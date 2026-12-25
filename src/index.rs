@@ -1,0 +1,434 @@
+//! Per-collection indexes: record ids to log offsets, _id to record id, and ordered secondary indexes.
+use crate::bson::*;
+use crate::btree::Tree;
+use crate::err::*;
+use crate::log::Log;
+use crate::query::{self, M, Path, key_str, seg_index};
+use std::sync::atomic::{AtomicU8, AtomicU64};
+
+pub const NO_RID: u32 = u32::MAX;
+const OFF_BITS: u32 = 36;
+const OFF_MASK: u64 = (1 << OFF_BITS) - 1;
+const PARTS: usize = 64;
+const GONE: u8 = 1; // a deleted slot; 0 is an empty one, full ones have the top bit set
+
+/// One of 64 open-addressing tables, each growing on its own so no insert pays for the whole index.
+#[derive(Default)]
+struct Part {
+    ctrl: Box<[u8]>,
+    rids: Box<[u32]>,
+    used: u32,
+    count: u32,
+}
+/// `loc[rid]` is 28 bits of _id hash << 36 | offset / 8, or 0 when the id is unused.
+#[derive(Default)]
+pub struct Ids {
+    pub loc: Vec<u64>,
+    free: Vec<u32>,
+    parts: Vec<Part>,
+    pub count: usize,
+}
+fn split(hash: u64) -> (u64, usize) {
+    (hash >> OFF_BITS, (hash >> 28) as usize % PARTS)
+}
+fn ctrl(tag: u64) -> u8 {
+    0x80 | (tag >> 21) as u8
+}
+impl Ids {
+    #[inline]
+    pub fn off(&self, rid: u32) -> Option<u64> {
+        match self.loc.get(rid as usize) {
+            Some(&l) if l != 0 => Some((l & OFF_MASK) << 3),
+            _ => None,
+        }
+    }
+    pub fn find(&self, log: &Log, id: &El, hash: u64) -> Option<u32> {
+        let (tag, p) = split(hash);
+        let p = self.parts.get(p)?;
+        if p.ctrl.is_empty() {
+            return None;
+        }
+        let mask = p.ctrl.len() - 1;
+        let want = ctrl(tag);
+        let mut i = tag as usize & mask;
+        loop {
+            let c = p.ctrl[i];
+            if c == 0 {
+                return None;
+            }
+            if c == want {
+                let rid = p.rids[i];
+                let l = self.loc[rid as usize];
+                if l >> OFF_BITS == tag && get(log.rec((l & OFF_MASK) << 3).data, b"_id").is_some_and(|e| e.same(id)) {
+                    return Some(rid);
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    /// The record id the next new document will get. Freed ids are reused only once they are plentiful, so that small
+    /// collections list in insertion order.
+    pub fn next_rid(&self) -> u32 {
+        match self.free.last() {
+            Some(&r) if self.free.len() > 1024 + self.count / 4 => r,
+            _ => self.loc.len() as u32,
+        }
+    }
+    /// Adds a document stored at off under next_rid().
+    pub fn add(&mut self, rid: u32, hash: u64, off: u64) {
+        if rid as usize == self.loc.len() {
+            self.loc.push(0);
+        } else {
+            self.free.pop();
+        }
+        self.loc[rid as usize] = split(hash).0 << OFF_BITS | off >> 3;
+        self.link(rid, split(hash).1);
+    }
+    fn link(&mut self, rid: u32, part: usize) {
+        if self.parts.is_empty() {
+            self.parts.resize_with(PARTS, Part::default);
+        }
+        let p = &mut self.parts[part];
+        if (p.used + 1) as usize * 5 > p.ctrl.len() * 4 {
+            let mut cap = 8usize;
+            while (p.count + 1) as usize * 8 > cap * 5 {
+                cap *= 2;
+            }
+            let old = std::mem::replace(p, Part { ctrl: vec![0; cap].into(), rids: vec![0; cap].into(), used: 0, count: 0 });
+            for (i, &c) in old.ctrl.iter().enumerate() {
+                if c & 0x80 != 0 {
+                    p.put(self.loc[old.rids[i] as usize] >> OFF_BITS, old.rids[i]);
+                }
+            }
+        }
+        p.put(self.loc[rid as usize] >> OFF_BITS, rid);
+        self.count += 1;
+    }
+    /// The document moved to a new place in the log.
+    pub fn moved(&mut self, rid: u32, off: u64) {
+        let l = &mut self.loc[rid as usize];
+        *l = *l & !OFF_MASK | off >> 3;
+    }
+    pub fn remove(&mut self, rid: u32, hash: u64) {
+        let (tag, p) = split(hash);
+        let p = &mut self.parts[p];
+        let mask = p.ctrl.len() - 1;
+        let mut i = tag as usize & mask;
+        while p.ctrl[i] & 0x80 == 0 || p.rids[i] != rid {
+            i = (i + 1) & mask;
+        }
+        // an empty neighbour means no probe passes through here
+        if p.ctrl[(i + 1) & mask] == 0 {
+            p.ctrl[i] = 0;
+            p.used -= 1;
+        } else {
+            p.ctrl[i] = GONE;
+        }
+        p.count -= 1;
+        self.loc[rid as usize] = 0;
+        self.free.push(rid);
+        self.count -= 1;
+        if self.count == 0 {
+            *self = Ids::default();
+        }
+    }
+    /// Recovery: remembers where rid's newest version is, before any lookup table exists.
+    pub fn recover(&mut self, rid: u32, at: Option<(u64, u64)>) -> Option<u64> {
+        let r = rid as usize;
+        if r >= self.loc.len() {
+            self.loc.resize(r + 1, 0);
+        }
+        let old = self.off(rid);
+        self.loc[r] = at.map_or(0, |(hash, off)| split(hash).0 << OFF_BITS | off >> 3);
+        old
+    }
+    /// Recovery: builds the lookup tables once every record has been read.
+    pub fn recovered(&mut self, log: &Log) {
+        while self.loc.last() == Some(&0) {
+            self.loc.pop();
+        }
+        for rid in 0..self.loc.len() as u32 {
+            match self.off(rid) {
+                Some(off) => {
+                    let h = get(log.rec(off).data, b"_id").map_or(0, |e| e.hash());
+                    self.link(rid, split(h).1);
+                }
+                None => self.free.push(rid),
+            }
+        }
+    }
+    pub fn mem(&self) -> usize {
+        self.loc.capacity() * 8 + self.free.capacity() * 4 + self.parts.iter().map(|p| p.ctrl.len() * 5).sum::<usize>()
+    }
+}
+impl Part {
+    fn put(&mut self, tag: u64, rid: u32) {
+        let mask = self.ctrl.len() - 1;
+        let mut i = tag as usize & mask;
+        while self.ctrl[i] & 0x80 != 0 {
+            i = (i + 1) & mask;
+        }
+        self.used += (self.ctrl[i] == 0) as u32;
+        self.count += 1;
+        self.ctrl[i] = ctrl(tag);
+        self.rids[i] = rid;
+    }
+}
+
+/// Longest key stored whole; longer ones end in a hash of the rest, which keeps equality but not order.
+pub const MAX_KEY: usize = 1024;
+
+pub struct Def {
+    pub name: String,
+    pub key: Vec<(Path, bool)>,
+    pub key_doc: Vec<u8>,
+    pub unique: bool,
+    pub sparse: bool,
+    pub partial: Option<(Vec<u8>, M)>,
+    pub ttl: Option<i64>,
+    pub hidden: bool,
+}
+impl Def {
+    pub fn parse(d: &[u8]) -> Res<Def> {
+        let Some(k) = get(d, b"key").filter(|k| k.t == DOC && !is_empty(k.v)) else { return err(67, "The 'key' field must be a non-empty object") };
+        let mut key = vec![];
+        for e in iter(k.v) {
+            let n = key_str(e.key)?;
+            if let Some(s) = e.as_str() {
+                if s != "hashed" {
+                    return err(67, format!("{s} indexes are not supported"));
+                }
+            } else if !e.is_num() || e.as_f64() == 0.0 {
+                return err(67, "Values in the index key pattern must be non-zero numbers or 'hashed'");
+            }
+            if n.is_empty() || n.split('.').any(str::is_empty) {
+                return err(67, "Index keys cannot contain an empty field.");
+            }
+            if n.contains("$**") {
+                return err(67, "wildcard indexes are not supported");
+            }
+            if n.split('.').any(|s| s.starts_with('$') && !matches!(s, "$id" | "$ref" | "$db")) {
+                return err(67, "Index key contains an illegal field name: field name starts with '$'.");
+            }
+            if key.iter().any(|(p, _): &(Path, bool)| p.s == n) {
+                return bad(format!("Field '{n}' appears more than once in the key pattern"));
+            }
+            key.push((Path::new(n), e.is_num() && e.as_f64() < 0.0));
+        }
+        if key.len() > 32 {
+            return err(67, "too many fields in the index key");
+        }
+        let auto = || iter(k.v).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), crate::expr::to_string(&e).unwrap_or_default())).collect::<Vec<_>>().join("_");
+        let name = opt_str(d, "name").map(str::to_string).unwrap_or_else(auto);
+        for (o, what) in [("collation", "collation"), ("wildcardProjection", "wildcardProjection")] {
+            if let Some(c) = get(d, o.as_bytes()) && !(c.t == DOC && opt_str(c.v, "locale") == Some("simple")) {
+                return err(67, format!("index option {what} is not supported"));
+            }
+        }
+        let partial = match get(d, b"partialFilterExpression") {
+            None => None,
+            Some(p) if p.t == DOC => Some((p.v.to_vec(), query::parse(p.v)?)),
+            Some(_) => return err(TYPE, "The field 'partialFilterExpression' must be an object"),
+        };
+        let sparse = opt_bool(d, "sparse", false);
+        if sparse && partial.is_some() {
+            return err(67, "cannot mix \"partialFilterExpression\" and \"sparse\" options");
+        }
+        let ttl = match get(d, b"expireAfterSeconds") {
+            None => None,
+            Some(t) if t.is_num() && t.as_f64() >= 0.0 && t.as_f64() <= i32::MAX as f64 => Some(t.as_f64() as i64),
+            Some(_) => return err(67, "TTL index 'expireAfterSeconds' option must be numeric and within an acceptable range"),
+        };
+        if ttl.is_some() && key.len() > 1 {
+            return err(67, "TTL indexes are single-field indexes, compound indexes do not support TTL");
+        }
+        Ok(Def { name, key, key_doc: k.v.to_vec(), unique: opt_bool(d, "unique", false), sparse, partial, ttl, hidden: opt_bool(d, "hidden", false) })
+    }
+    pub fn to_doc(&self) -> Vec<u8> {
+        let mut o = Vec::new();
+        let d = o.begin();
+        o.i32("v", 2);
+        o.doc("key", &self.key_doc);
+        o.str("name", &self.name);
+        if self.unique && self.name != "_id_" {
+            o.bool("unique", true);
+        }
+        if self.sparse {
+            o.bool("sparse", true);
+        }
+        if let Some((p, _)) = &self.partial {
+            o.doc("partialFilterExpression", p);
+        }
+        if let Some(t) = self.ttl {
+            o.int("expireAfterSeconds", t);
+        }
+        if self.hidden {
+            o.bool("hidden", true);
+        }
+        o.end(d);
+        o
+    }
+}
+
+/// What one value of an index field is, while its key is being worked out.
+#[derive(Clone, Copy)]
+struct Part2<'a> {
+    e: El<'a>,
+    rest: &'a [Box<[u8]>],
+}
+
+pub struct Index {
+    pub def: Def,
+    pub tree: Tree,
+    /// Some document has an array at an indexed path.
+    pub multikey: bool,
+    /// Keys cut short exist, so the order of the tree is not exact.
+    pub cut: bool,
+    /// Per field: which types it has held. Tells whether values can be read back from keys.
+    pub seen: Vec<AtomicU8>,
+    pub uses: AtomicU64,
+    pub since: i64,
+}
+pub const SEEN_I32: u8 = 1;
+pub const SEEN_I64: u8 = 2;
+pub const SEEN_F64: u8 = 4;
+pub const SEEN_OTHER: u8 = 8; // cannot be read back
+
+/// Keys (without record id) of one document, sorted and distinct.
+#[derive(Default)]
+pub struct Keys {
+    pub v: Vec<Vec<u8>>,
+    pub multikey: bool,
+    pub cut: bool,
+    pub seen: Vec<u8>,
+}
+
+impl Index {
+    pub fn new(def: Def) -> Index {
+        let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
+        Index { def, tree: Tree::default(), multikey: false, cut: false, seen, uses: AtomicU64::new(0), since: crate::expr::now() }
+    }
+    pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
+        self.def.keys(doc)
+    }
+    /// Folds in what a document's keys said about types and shape.
+    pub fn note(&mut self, k: &Keys) {
+        self.multikey |= k.multikey;
+        self.cut |= k.cut;
+        for (a, b) in self.seen.iter_mut().zip(&k.seen) {
+            *a.get_mut() |= b;
+        }
+    }
+    /// The number type a covered read gives field i, or None when keys cannot be turned back into values.
+    pub fn readable(&self, i: usize) -> Option<u8> {
+        match self.seen[i].load(std::sync::atomic::Ordering::Relaxed) {
+            0 | SEEN_I32 => Some(I32),
+            SEEN_I64 => Some(I64),
+            SEEN_F64 => Some(DOUBLE),
+            _ => None,
+        }
+    }
+}
+impl Def {
+    pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
+        let mut k = Keys { seen: vec![0; self.key.len()], ..Default::default() };
+        if self.partial.as_ref().is_some_and(|(_, m)| !m.matches(doc)) {
+            return Ok(k);
+        }
+        let root = El { t: DOC, key: b"", v: doc };
+        let parts: Vec<Part2> = self.key.iter().map(|(p, _)| Part2 { e: root, rest: &p.segs }).collect();
+        self.expand(parts, &mut k)?;
+        if k.v.len() > 1 {
+            k.v.sort();
+            k.v.dedup();
+        }
+        Ok(k)
+    }
+    /// Walks every field down to its value; when some meet an array, continues once per item.
+    fn expand(&self, mut parts: Vec<Part2>, k: &mut Keys) -> Res<()> {
+        let mut array: Option<El> = None;
+        for p in &mut parts {
+            loop {
+                match (p.e.t, p.rest.split_first()) {
+                    (DOC, Some((s, rest))) => {
+                        p.e = get(p.e.v, s).unwrap_or(El::MISSING);
+                        p.rest = rest;
+                        if p.e.t == MISSING {
+                            p.rest = &[];
+                        }
+                    }
+                    (ARRAY, Some((s, rest))) if seg_index(s).is_some_and(|i| iter(p.e.v).nth(i).is_some() && !iter(p.e.v).any(|x| x.t == DOC && get(x.v, s).is_some())) => {
+                        p.e = iter(p.e.v).nth(seg_index(s).unwrap()).unwrap();
+                        p.rest = rest;
+                    }
+                    // key b"\0" marks an array's own item: not expanded again
+                    (ARRAY, _) if p.e.key != b"\0" || !p.rest.is_empty() => {
+                        if array.is_some_and(|a| a.v.as_ptr() != p.e.v.as_ptr()) {
+                            return err(171, format!("cannot index parallel arrays [{}] [{}]", String::from_utf8_lossy(p.e.key), String::from_utf8_lossy(array.unwrap().key)));
+                        }
+                        array = Some(p.e);
+                        break;
+                    }
+                    (_, Some(_)) => {
+                        p.e = El::MISSING;
+                        p.rest = &[];
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let Some(a) = array else {
+            if self.sparse && parts.iter().all(|p| p.e.t == MISSING) {
+                return Ok(());
+            }
+            let mut o = Vec::with_capacity(32);
+            for (i, (p, (_, desc))) in parts.iter().zip(&self.key).enumerate() {
+                encode_dir(&p.e, *desc, &mut o);
+                k.seen[i] |= match p.e.t {
+                    I32 => SEEN_I32,
+                    I64 => SEEN_I64,
+                    DOUBLE if p.e.as_f64() == 0.0 && p.e.as_f64().is_sign_negative() => SEEN_OTHER,
+                    DOUBLE => SEEN_F64,
+                    STR | OID | BOOL | DATE | NULL | MISSING | MINKEY | MAXKEY => 0,
+                    _ => SEEN_OTHER,
+                };
+            }
+            if o.len() > MAX_KEY {
+                cut_key(&mut o);
+                k.cut = true;
+            }
+            k.v.push(o);
+            return Ok(());
+        };
+        k.multikey = true;
+        let on = |p: &Part2| p.e.t == ARRAY && p.e.key != b"\0" && p.e.v.as_ptr() == a.v.as_ptr() || p.e.t == ARRAY && !p.rest.is_empty();
+        let mut none = true;
+        for x in iter(a.v) {
+            none = false;
+            let next = parts.iter().map(|p| {
+                if !on(p) {
+                    *p
+                } else if p.rest.is_empty() {
+                    Part2 { e: El { key: b"\0", ..x }, rest: &[] }
+                } else if x.t == DOC {
+                    Part2 { e: x, rest: p.rest }
+                } else {
+                    Part2 { e: El::MISSING, rest: &[] }
+                }
+            });
+            self.expand(next.collect(), k)?;
+        }
+        if none {
+            let undef = El { t: UNDEF, key: b"", v: b"" };
+            self.expand(parts.iter().map(|p| if !on(p) { *p } else { Part2 { e: if p.rest.is_empty() { undef } else { El::MISSING }, rest: &[] } }).collect(), k)?;
+        }
+        Ok(())
+    }
+}
+/// Cuts a long key, keeping it unique with a hash of all of it.
+pub fn cut_key(k: &mut Vec<u8>) {
+    let (a, b) = (hash_bytes(1, k), hash_bytes(2, k));
+    k.truncate(MAX_KEY - 16);
+    k.extend_from_slice(&a.to_be_bytes());
+    k.extend_from_slice(&b.to_be_bytes());
+}

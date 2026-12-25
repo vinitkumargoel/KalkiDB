@@ -1,0 +1,732 @@
+//! BSON reading, writing, ordering and the byte-comparable key encoding used by indexes and sorts.
+use std::borrow::Cow;
+use std::cmp::Ordering;
+
+pub const MAX_DEPTH: usize = 180;
+pub const MISSING: u8 = 0x00; // never on the wire: "no such field"
+pub const DOUBLE: u8 = 0x01;
+pub const STR: u8 = 0x02;
+pub const DOC: u8 = 0x03;
+pub const ARRAY: u8 = 0x04;
+pub const BIN: u8 = 0x05;
+pub const UNDEF: u8 = 0x06;
+pub const OID: u8 = 0x07;
+pub const BOOL: u8 = 0x08;
+pub const DATE: u8 = 0x09;
+pub const NULL: u8 = 0x0A;
+pub const REGEX: u8 = 0x0B;
+pub const DBPTR: u8 = 0x0C;
+pub const CODE: u8 = 0x0D;
+pub const SYMBOL: u8 = 0x0E;
+pub const CODEWS: u8 = 0x0F;
+pub const I32: u8 = 0x10;
+pub const TS: u8 = 0x11;
+pub const I64: u8 = 0x12;
+pub const DEC: u8 = 0x13;
+pub const MINKEY: u8 = 0xFF;
+pub const MAXKEY: u8 = 0x7F;
+pub const EMPTY: &[u8] = &[5, 0, 0, 0, 0];
+
+pub fn rd32(p: &[u8]) -> u32 {
+    u32::from_le_bytes(p[..4].try_into().unwrap())
+}
+pub fn rd64(p: &[u8]) -> u64 {
+    u64::from_le_bytes(p[..8].try_into().unwrap())
+}
+/// Position of the first NUL byte.
+#[inline]
+pub fn nul(p: &[u8]) -> Option<usize> {
+    // Field names are short: a byte loop beats a memchr call.
+    let head = p.len().min(16);
+    if let Some(i) = p[..head].iter().position(|&b| b == 0) {
+        return Some(i);
+    }
+    // SAFETY: the pointer and length describe p.
+    let r = unsafe { libc::memchr(p.as_ptr().cast(), 0, p.len()) };
+    (!r.is_null()).then(|| r as usize - p.as_ptr() as usize)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct El<'a> {
+    pub t: u8,
+    pub key: &'a [u8],
+    pub v: &'a [u8],
+}
+
+/// Size of a value of the given type, or None when it does not fit in v.
+#[inline]
+fn val_size(t: u8, v: &[u8]) -> Option<usize> {
+    let n = match t {
+        DOUBLE | DATE | TS | I64 => 8,
+        I32 => 4,
+        OID => 12,
+        BOOL => 1,
+        DEC => 16,
+        UNDEF | NULL | MINKEY | MAXKEY => 0,
+        STR | CODE | SYMBOL | DBPTR => {
+            if v.len() < 5 {
+                return None;
+            }
+            let s = rd32(v) as usize;
+            if s < 1 || s > v.len() - 4 || v[4 + s - 1] != 0 {
+                return None;
+            }
+            4 + s + if t == DBPTR { 12 } else { 0 }
+        }
+        DOC | ARRAY | CODEWS => {
+            if v.len() < 5 {
+                return None;
+            }
+            let n = rd32(v) as usize;
+            if n < 5 {
+                return None;
+            }
+            n
+        }
+        BIN => {
+            if v.len() < 5 {
+                return None;
+            }
+            5 + rd32(v) as usize
+        }
+        REGEX => {
+            let a = nul(v)? + 1;
+            a + nul(&v[a..])? + 1
+        }
+        _ => return None,
+    };
+    (n <= v.len()).then_some(n)
+}
+
+/// Iterates over the elements of a document; stops early on malformed data.
+#[derive(Clone)]
+pub struct Iter<'a> {
+    pub rest: &'a [u8],
+}
+#[inline]
+pub fn iter(doc: &[u8]) -> Iter<'_> {
+    let n = rd32(doc) as usize;
+    Iter { rest: &doc[4..n - 1] }
+}
+impl<'a> Iterator for Iter<'a> {
+    type Item = El<'a>;
+    #[inline]
+    fn next(&mut self) -> Option<El<'a>> {
+        let (&t, p) = self.rest.split_first()?;
+        let k = nul(p)?;
+        let (key, v) = (&p[..k], &p[k + 1..]);
+        let n = val_size(t, v)?;
+        self.rest = &v[n..];
+        Some(El { t, key, v: &v[..n] })
+    }
+}
+
+/// Checks that p starts with a well-formed document and returns it.
+pub fn validate(p: &[u8], depth: usize) -> Option<&[u8]> {
+    if p.len() < 5 || depth > MAX_DEPTH {
+        return None;
+    }
+    let n = rd32(p) as usize;
+    if n < 5 || n > p.len() || p[n - 1] != 0 {
+        return None;
+    }
+    let mut it = iter(p);
+    while let Some(e) = it.next() {
+        if e.t == DOC || e.t == ARRAY {
+            // the inner size must fill the element exactly
+            if validate(e.v, depth + 1)?.len() != e.v.len() {
+                return None;
+            }
+        }
+        if e.t == BOOL && e.v[0] > 1 {
+            return None;
+        }
+    }
+    it.rest.is_empty().then_some(&p[..n])
+}
+
+#[inline]
+pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
+    iter(doc).find(|e| e.key == key)
+}
+/// Follows a dotted path through documents only (no arrays).
+pub fn get_path<'a>(doc: &'a [u8], path: &[u8]) -> Option<El<'a>> {
+    let mut d = doc;
+    let mut segs = path.split(|&b| b == b'.').peekable();
+    while let Some(s) = segs.next() {
+        let e = get(d, s)?;
+        if segs.peek().is_none() {
+            return Some(e);
+        }
+        if e.t != DOC && e.t != ARRAY {
+            return None;
+        }
+        d = e.v;
+    }
+    None
+}
+pub fn opt_doc<'a>(doc: &'a [u8], key: &str) -> &'a [u8] {
+    match get(doc, key.as_bytes()) {
+        Some(e) if e.t == DOC => e.v,
+        _ => EMPTY,
+    }
+}
+pub fn opt_bool(doc: &[u8], key: &str, default: bool) -> bool {
+    get(doc, key.as_bytes()).map_or(default, |e| e.truthy())
+}
+pub fn opt_int(doc: &[u8], key: &str, default: i64) -> i64 {
+    get(doc, key.as_bytes()).and_then(|e| e.as_i64()).unwrap_or(default)
+}
+pub fn opt_str<'a>(doc: &'a [u8], key: &str) -> Option<&'a str> {
+    get(doc, key.as_bytes()).and_then(|e| e.as_str())
+}
+pub fn is_empty(doc: &[u8]) -> bool {
+    doc.len() <= 5
+}
+
+/// Canonical type order, as MongoDB sorts values of different types.
+pub fn class(t: u8) -> u8 {
+    match t {
+        MINKEY => 1,
+        MISSING | UNDEF => 3,
+        NULL => 5,
+        DOUBLE | I32 | I64 | DEC => 10,
+        STR | SYMBOL => 15,
+        DOC => 20,
+        ARRAY => 25,
+        BIN => 30,
+        OID => 35,
+        BOOL => 40,
+        DATE => 45,
+        TS => 47,
+        REGEX => 50,
+        DBPTR => 55,
+        CODE => 60,
+        CODEWS => 65,
+        MAXKEY => 127,
+        _ => 100,
+    }
+}
+pub fn type_name(t: u8) -> &'static str {
+    match t {
+        MISSING => "missing",
+        DOUBLE => "double",
+        STR => "string",
+        DOC => "object",
+        ARRAY => "array",
+        BIN => "binData",
+        UNDEF => "undefined",
+        OID => "objectId",
+        BOOL => "bool",
+        DATE => "date",
+        NULL => "null",
+        REGEX => "regex",
+        DBPTR => "dbPointer",
+        CODE => "javascript",
+        SYMBOL => "symbol",
+        CODEWS => "javascriptWithScope",
+        I32 => "int",
+        TS => "timestamp",
+        I64 => "long",
+        DEC => "decimal",
+        MINKEY => "minKey",
+        _ => "maxKey",
+    }
+}
+pub fn type_code(name: &str) -> Option<u8> {
+    (0..=0x13u8).chain([MINKEY, MAXKEY]).find(|&t| t != 0 && type_name(t) == name)
+}
+
+/// Decimal128 as the nearest double. Decimals are stored exactly and compared at double precision.
+pub fn dec_to_f64(v: &[u8]) -> f64 {
+    let bits = u128::from_le_bytes(v[..16].try_into().unwrap());
+    let neg = bits >> 127 == 1;
+    let comb = (bits >> 122) as u32 & 31;
+    if comb == 31 {
+        return f64::NAN;
+    }
+    if comb == 30 {
+        return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+    }
+    let (exp, coef) = if bits >> 125 & 3 == 3 {
+        ((bits >> 111) as i32 & 0x3FFF, 0)
+    } else {
+        ((bits >> 113) as i32 & 0x3FFF, bits & ((1 << 113) - 1))
+    };
+    let d: f64 = format!("{coef}e{}", exp - 6176).parse().unwrap_or(0.0);
+    if neg { -d } else { d }
+}
+
+fn cmp_f64(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        _ => a.partial_cmp(&b).unwrap(),
+    }
+}
+/// Exact comparison of an integer with a double.
+fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
+    if b.is_nan() {
+        return Ordering::Greater;
+    }
+    if b >= 9223372036854775808.0 {
+        return Ordering::Less;
+    }
+    if b < -9223372036854775808.0 {
+        return Ordering::Greater;
+    }
+    let t = b.trunc();
+    a.cmp(&(t as i64)).then_with(|| 0.0.partial_cmp(&(b - t)).unwrap())
+}
+
+impl<'a> El<'a> {
+    pub const MISSING: El<'static> = El { t: MISSING, key: b"", v: b"" };
+    pub fn is_num(&self) -> bool {
+        matches!(self.t, DOUBLE | I32 | I64 | DEC)
+    }
+    pub fn is_int(&self) -> bool {
+        matches!(self.t, I32 | I64)
+    }
+    pub fn is_nullish(&self) -> bool {
+        matches!(self.t, MISSING | NULL | UNDEF)
+    }
+    pub fn as_i64(&self) -> Option<i64> {
+        match self.t {
+            I32 => Some(rd32(self.v) as i32 as i64),
+            I64 => Some(rd64(self.v) as i64),
+            DOUBLE | DEC => {
+                let d = self.as_f64();
+                ((-9.2e18..=9.2e18).contains(&d) && d as i64 as f64 == d).then_some(d as i64)
+            }
+            _ => None,
+        }
+    }
+    pub fn as_f64(&self) -> f64 {
+        match self.t {
+            DOUBLE => f64::from_bits(rd64(self.v)),
+            I32 => rd32(self.v) as i32 as f64,
+            I64 => rd64(self.v) as i64 as f64,
+            DEC => dec_to_f64(self.v),
+            _ => 0.0,
+        }
+    }
+    /// Milliseconds of a date.
+    pub fn millis(&self) -> i64 {
+        rd64(self.v) as i64
+    }
+    pub fn str_bytes(&self) -> &'a [u8] {
+        &self.v[4..self.v.len() - 1]
+    }
+    pub fn as_str(&self) -> Option<&'a str> {
+        if self.t == STR || self.t == SYMBOL { std::str::from_utf8(self.str_bytes()).ok() } else { None }
+    }
+    /// Truth as command options read it.
+    pub fn truthy(&self) -> bool {
+        match self.t {
+            BOOL => self.v[0] != 0,
+            DOUBLE | DEC => self.as_f64() != 0.0,
+            I32 | I64 => self.as_i64() != Some(0),
+            MISSING | NULL | UNDEF => false,
+            _ => true,
+        }
+    }
+    pub fn items(&self) -> Iter<'a> {
+        if self.t == ARRAY || self.t == DOC { iter(self.v) } else { Iter { rest: &[] } }
+    }
+    pub fn cmp(&self, o: &El) -> Ordering {
+        class(self.t).cmp(&class(o.t)).then_with(|| self.cmp_same(o))
+    }
+    /// Orders two values of the same class.
+    fn cmp_same(&self, o: &El) -> Ordering {
+        match class(self.t) {
+            10 => match (self.is_int(), o.is_int()) {
+                (true, true) => self.as_i64().cmp(&o.as_i64()),
+                (false, false) => cmp_f64(self.as_f64(), o.as_f64()),
+                (true, false) => cmp_i64_f64(self.as_i64().unwrap(), o.as_f64()),
+                (false, true) => cmp_i64_f64(o.as_i64().unwrap(), self.as_f64()).reverse(),
+            },
+            15 | 60 => self.str_bytes().cmp(o.str_bytes()),
+            20 | 25 => cmp_docs(self.v, o.v, self.t == DOC),
+            30 => rd32(self.v).cmp(&rd32(o.v)).then_with(|| self.v[4..].cmp(&o.v[4..])),
+            45 => (rd64(self.v) as i64).cmp(&(rd64(o.v) as i64)),
+            47 => rd64(self.v).cmp(&rd64(o.v)),
+            _ => self.v.cmp(o.v),
+        }
+    }
+    pub fn same(&self, o: &El) -> bool {
+        if self.t == o.t && matches!(self.t, OID | STR | I32 | BOOL | DATE) {
+            return self.v == o.v;
+        }
+        self.cmp(o) == Ordering::Equal
+    }
+    /// Equal values (across number types) hash equally.
+    pub fn hash(&self) -> u64 {
+        match self.t {
+            OID | STR | DATE | BOOL => hash_bytes(class(self.t) as u64, self.v),
+            I32 | I64 => hash_bytes(I64 as u64, &self.as_i64().unwrap().to_le_bytes()),
+            _ => {
+                let mut k = Vec::with_capacity(self.v.len() + 16);
+                match self.as_i64() {
+                    Some(i) => return hash_bytes(I64 as u64, &i.to_le_bytes()),
+                    None => encode(self, &mut k),
+                }
+                hash_bytes(self.t as u64 & 0, &k)
+            }
+        }
+    }
+}
+
+fn cmp_docs(a: &[u8], b: &[u8], names: bool) -> Ordering {
+    let (mut x, mut y) = (iter(a), iter(b));
+    loop {
+        match (x.next(), y.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(p), Some(q)) => {
+                let mut c = class(p.t).cmp(&class(q.t));
+                if names {
+                    c = c.then_with(|| p.key.cmp(q.key));
+                }
+                c = c.then_with(|| p.cmp_same(&q));
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+        }
+    }
+}
+
+// ---- byte-comparable encoding: memcmp order equals El::cmp order, and no encoding is a prefix of another ----
+
+fn enc_bytes(p: &[u8], o: &mut Vec<u8>) {
+    let mut rest = p;
+    while let Some(i) = nul(rest) {
+        o.extend_from_slice(&rest[..i]);
+        o.extend_from_slice(&[0, 0xFF]);
+        rest = &rest[i + 1..];
+    }
+    o.extend_from_slice(rest);
+    o.extend_from_slice(&[0, 0]);
+}
+const TWO53: f64 = 9007199254740992.0;
+fn enc_f64(d: f64, o: &mut Vec<u8>) {
+    let b = if d.is_nan() {
+        0
+    } else {
+        let b = (if d == 0.0 { 0.0 } else { d }).to_bits();
+        if b >> 63 == 1 { !b } else { b | 1 << 63 }
+    };
+    o.extend_from_slice(&b.to_be_bytes());
+}
+/// The largest double at or below i, and what is left.
+fn split_i64(i: i64) -> (f64, u16) {
+    let mut d = i as f64;
+    if d as i128 > i as i128 {
+        d = d.next_down();
+    }
+    (d, (i as i128 - d as i128) as u16)
+}
+
+pub fn encode(e: &El, o: &mut Vec<u8>) {
+    let c = class(e.t);
+    // A missing field sorts and indexes as null.
+    o.push(if e.t == MISSING { 5 } else { c });
+    match c {
+        10 => {
+            let (d, r) = if e.is_int() { split_i64(e.as_i64().unwrap()) } else { (e.as_f64(), 0) };
+            enc_f64(d, o);
+            if d.abs() >= TWO53 {
+                o.extend_from_slice(&r.to_be_bytes());
+            }
+        }
+        15 | 60 => enc_bytes(e.str_bytes(), o),
+        20 => {
+            for x in iter(e.v) {
+                o.push(class(x.t));
+                enc_bytes(x.key, o);
+                encode(&x, o);
+            }
+            o.push(0);
+        }
+        25 => {
+            for x in iter(e.v) {
+                encode(&x, o);
+            }
+            o.push(0);
+        }
+        30 => {
+            o.extend_from_slice(&rd32(e.v).to_be_bytes());
+            o.extend_from_slice(&e.v[4..]);
+        }
+        35 | 40 => o.extend_from_slice(e.v),
+        45 => o.extend_from_slice(&((rd64(e.v) ^ 1 << 63).to_be_bytes())),
+        47 => o.extend_from_slice(&rd64(e.v).to_be_bytes()),
+        50 | 55 | 65 => enc_bytes(e.v, o),
+        _ => {}
+    }
+}
+/// Encodes one index field; descending fields are stored inverted.
+pub fn encode_dir(e: &El, desc: bool, o: &mut Vec<u8>) {
+    let at = o.len();
+    encode(e, o);
+    if desc {
+        o[at..].iter_mut().for_each(|b| *b = !*b);
+    }
+}
+
+/// Reads one encoded scalar back. `num` is the BSON type numbers had. Returns the bytes used, or None for
+/// values that cannot be rebuilt (documents, arrays, regexes...).
+pub fn decode(p: &[u8], desc: bool, num: u8, key: &[u8], o: &mut Vec<u8>) -> Option<usize> {
+    let at = |i: usize| p.get(i).map(|&b| if desc { !b } else { b });
+    let take = |from: usize, n: usize| -> Option<Vec<u8>> { (from..from + n).map(at).collect() };
+    let w8 = |from: usize| -> Option<u64> { Some(u64::from_be_bytes(take(from, 8)?.try_into().unwrap())) };
+    let n = match at(0)? {
+        1 => {
+            o.raw(MINKEY, key, &[]);
+            1
+        }
+        5 => {
+            o.raw(NULL, key, &[]);
+            1
+        }
+        10 => {
+            let b = w8(1)?;
+            let d = if b == 0 {
+                f64::NAN
+            } else {
+                f64::from_bits(if b >> 63 == 1 { b & !(1 << 63) } else { !b })
+            };
+            let big = d.abs() >= TWO53;
+            let r = if big { u16::from_be_bytes(take(9, 2)?.try_into().unwrap()) } else { 0 };
+            match num {
+                I32 => o.raw(I32, key, &(d as i32).to_le_bytes()),
+                I64 => o.raw(I64, key, &((d as i128 + r as i128) as i64).to_le_bytes()),
+                DOUBLE => o.raw(DOUBLE, key, &d.to_le_bytes()),
+                _ => return None,
+            }
+            if big { 11 } else { 9 }
+        }
+        15 => {
+            let mut s = Vec::new();
+            let mut i = 1;
+            loop {
+                let b = at(i)?;
+                if b == 0 {
+                    if at(i + 1)? == 0 {
+                        break;
+                    }
+                    i += 1;
+                }
+                s.push(b);
+                i += 1;
+            }
+            o.raw(STR, key, &(s.len() as u32 + 1).to_le_bytes());
+            o.extend_from_slice(&s);
+            o.push(0);
+            i + 2
+        }
+        35 => {
+            o.raw(OID, key, &take(1, 12)?);
+            13
+        }
+        40 => {
+            o.raw(BOOL, key, &[at(1)?]);
+            2
+        }
+        45 => {
+            o.raw(DATE, key, &(w8(1)? ^ 1 << 63).to_le_bytes());
+            9
+        }
+        127 => {
+            o.raw(MAXKEY, key, &[]);
+            1
+        }
+        _ => return None,
+    };
+    Some(n)
+}
+
+const K: u64 = 0x9E3779B97F4A7C15;
+pub fn hash_bytes(seed: u64, p: &[u8]) -> u64 {
+    let mut h = seed ^ (p.len() as u64).wrapping_mul(K);
+    let mut words = p.chunks_exact(8);
+    for w in &mut words {
+        h = (h ^ rd64(w)).wrapping_mul(K);
+        h ^= h >> 32;
+    }
+    let r = words.remainder();
+    if !r.is_empty() {
+        let mut w = [0u8; 8];
+        w[..r.len()].copy_from_slice(r);
+        h = (h ^ u64::from_le_bytes(w)).wrapping_mul(K);
+        h ^= h >> 32;
+    }
+    h
+}
+
+/// BSON writer methods on a plain byte vector.
+pub trait Write {
+    fn raw(&mut self, t: u8, key: &[u8], v: &[u8]);
+    fn el(&mut self, e: &El);
+    fn i32(&mut self, key: &str, v: i32);
+    fn i64(&mut self, key: &str, v: i64);
+    /// The smallest of int, long that holds v (as MongoDB reports counts).
+    fn int(&mut self, key: &str, v: i64);
+    fn f64(&mut self, key: &str, v: f64);
+    fn bool(&mut self, key: &str, v: bool);
+    fn date(&mut self, key: &str, ms: i64);
+    fn str(&mut self, key: &str, s: &str);
+    fn doc(&mut self, key: &str, d: &[u8]);
+    fn begin(&mut self) -> usize;
+    fn begin_el(&mut self, t: u8, key: &[u8]) -> usize;
+    fn end(&mut self, at: usize);
+}
+impl Write for Vec<u8> {
+    #[inline]
+    fn raw(&mut self, t: u8, key: &[u8], v: &[u8]) {
+        self.reserve(key.len() + v.len() + 2);
+        self.push(t);
+        self.extend_from_slice(key);
+        self.push(0);
+        self.extend_from_slice(v);
+    }
+    fn el(&mut self, e: &El) {
+        self.raw(e.t, e.key, e.v);
+    }
+    fn i32(&mut self, key: &str, v: i32) {
+        self.raw(I32, key.as_bytes(), &v.to_le_bytes());
+    }
+    fn i64(&mut self, key: &str, v: i64) {
+        self.raw(I64, key.as_bytes(), &v.to_le_bytes());
+    }
+    fn int(&mut self, key: &str, v: i64) {
+        match i32::try_from(v) {
+            Ok(i) => self.i32(key, i),
+            Err(_) => self.i64(key, v),
+        }
+    }
+    fn f64(&mut self, key: &str, v: f64) {
+        self.raw(DOUBLE, key.as_bytes(), &v.to_le_bytes());
+    }
+    fn bool(&mut self, key: &str, v: bool) {
+        self.raw(BOOL, key.as_bytes(), &[v as u8]);
+    }
+    fn date(&mut self, key: &str, ms: i64) {
+        self.raw(DATE, key.as_bytes(), &ms.to_le_bytes());
+    }
+    fn str(&mut self, key: &str, s: &str) {
+        self.raw(STR, key.as_bytes(), &(s.len() as i32 + 1).to_le_bytes());
+        self.extend_from_slice(s.as_bytes());
+        self.push(0);
+    }
+    fn doc(&mut self, key: &str, d: &[u8]) {
+        self.raw(DOC, key.as_bytes(), d);
+    }
+    fn begin(&mut self) -> usize {
+        self.extend_from_slice(&[0; 4]);
+        self.len() - 4
+    }
+    fn begin_el(&mut self, t: u8, key: &[u8]) -> usize {
+        self.raw(t, key, &[]);
+        self.begin()
+    }
+    fn end(&mut self, at: usize) {
+        self.push(0);
+        let n = (self.len() - at) as u32;
+        self[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    }
+}
+
+/// Decimal digits of an array index, without allocating.
+pub struct Idx([u8; 10], usize);
+pub fn idx(mut n: usize) -> Idx {
+    let mut b = [0; 10];
+    let mut i = 10;
+    loop {
+        i -= 1;
+        b[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 || i == 0 {
+            return Idx(b, i);
+        }
+    }
+}
+impl std::ops::Deref for Idx {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0[self.1..]
+    }
+}
+
+/// An owned or borrowed value: a type and its BSON bytes.
+#[derive(Clone, Debug)]
+pub struct V<'a> {
+    pub t: u8,
+    pub b: Cow<'a, [u8]>,
+}
+impl<'a> V<'a> {
+    pub fn new(t: u8, b: &[u8]) -> V<'static> {
+        V { t, b: Cow::Owned(b.to_vec()) }
+    }
+    pub fn own(t: u8, b: Vec<u8>) -> V<'static> {
+        V { t, b: Cow::Owned(b) }
+    }
+    pub fn of(e: El<'a>) -> V<'a> {
+        V { t: e.t, b: Cow::Borrowed(e.v) }
+    }
+    pub const fn missing() -> V<'static> {
+        V { t: MISSING, b: Cow::Borrowed(&[]) }
+    }
+    pub const fn null() -> V<'static> {
+        V { t: NULL, b: Cow::Borrowed(&[]) }
+    }
+    pub fn bool(x: bool) -> V<'static> {
+        V { t: BOOL, b: Cow::Borrowed(if x { &[1] } else { &[0] }) }
+    }
+    pub fn i32(x: i32) -> V<'static> {
+        V::new(I32, &x.to_le_bytes())
+    }
+    pub fn i64(x: i64) -> V<'static> {
+        V::new(I64, &x.to_le_bytes())
+    }
+    pub fn int(x: i64) -> V<'static> {
+        i32::try_from(x).map_or_else(|_| V::i64(x), V::i32)
+    }
+    pub fn f64(x: f64) -> V<'static> {
+        V::new(DOUBLE, &x.to_le_bytes())
+    }
+    pub fn date(ms: i64) -> V<'static> {
+        V::new(DATE, &ms.to_le_bytes())
+    }
+    pub fn str(s: &str) -> V<'static> {
+        V::str_bytes(s.as_bytes())
+    }
+    pub fn str_bytes(s: &[u8]) -> V<'static> {
+        let mut b = Vec::with_capacity(s.len() + 5);
+        b.extend_from_slice(&(s.len() as u32 + 1).to_le_bytes());
+        b.extend_from_slice(s);
+        b.push(0);
+        V::own(STR, b)
+    }
+    pub fn array<'x>(items: impl IntoIterator<Item = V<'x>>) -> V<'static> {
+        let mut o = Vec::new();
+        let at = o.begin();
+        for (i, v) in items.into_iter().enumerate() {
+            let t = if v.t == MISSING { NULL } else { v.t };
+            o.raw(t, &idx(i), &v.b);
+        }
+        o.end(at);
+        V::own(ARRAY, o)
+    }
+    pub fn el(&self) -> El<'_> {
+        El { t: self.t, key: b"", v: &self.b }
+    }
+    pub fn owned(self) -> V<'static> {
+        V { t: self.t, b: Cow::Owned(self.b.into_owned()) }
+    }
+    pub fn is_nullish(&self) -> bool {
+        self.el().is_nullish()
+    }
+}

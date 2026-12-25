@@ -1,0 +1,17 @@
+[package]
+name = "sandpiperdb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = "0.2"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "fat"
+debug = "line-tables-only"
+strip = "none"

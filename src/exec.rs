@@ -1,0 +1,586 @@
+//! Runs queries: cursors over a plan, and the writes that start from a query.
+use crate::bson::*;
+use crate::err::*;
+use crate::expr;
+use crate::index::NO_RID;
+use crate::log::Log;
+use crate::plan::{self, Access, Choice, Plan, Want};
+use crate::project::Proj;
+use crate::query::{M, Path};
+use crate::store::{Coll, Data, Db};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::time::Instant;
+
+/// Limits and counters of the command being run.
+pub struct Run {
+    pub deadline: Option<Instant>,
+    /// Documents a network thread may look at before the command moves to the pool.
+    pub budget: i64,
+    /// A write has happened: the command can no longer start over elsewhere.
+    pub wrote: bool,
+    pub killed: Option<Arc<AtomicBool>>,
+    pub docs: u64,
+    pub keys: u64,
+    pub plan: String,
+    pub plan_detail: Option<Plan>,
+}
+impl Default for Run {
+    fn default() -> Run {
+        Run { deadline: None, budget: i64::MAX, wrote: false, killed: None, docs: 0, keys: 0, plan: String::new(), plan_detail: None }
+    }
+}
+impl Run {
+    pub fn tick(&mut self, looked: i64) -> Res<()> {
+        self.budget -= looked;
+        if self.budget < 0 && !self.wrote {
+            return err(OFFLOAD, "");
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return err(TIMEOUT, "operation exceeded time limit");
+        }
+        if self.killed.as_ref().is_some_and(|k| k.load(Relaxed)) {
+            return err(INTERRUPTED, "operation was interrupted");
+        }
+        Ok(())
+    }
+    /// For work that is always too long for a network thread.
+    pub fn heavy(&mut self) -> Res<()> {
+        self.tick(if self.budget == i64::MAX { 0 } else { self.budget + 1 })
+    }
+    fn saw(&mut self, p: &Plan) {
+        if self.plan.is_empty() || self.plan == "IDHACK" {
+            self.plan = p.access.summary();
+        }
+        self.plan_detail = Some(p.clone());
+    }
+}
+
+pub struct Query {
+    pub filter: M,
+    pub sort: Vec<(Path, bool)>,
+    pub skip: i64,
+    pub limit: i64, // 0: none
+    pub hint: Option<Vec<u8>>, // {"": hint}
+    /// Fields read by the caller, for index-only answers.
+    pub fields: Option<Vec<String>>,
+}
+impl Default for Query {
+    fn default() -> Query {
+        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None }
+    }
+}
+
+/// Where a plan has got to.
+#[derive(Default)]
+struct At {
+    n: usize,      // range, id or branch
+    key: Vec<u8>,  // last key read in it
+    rid: u32,      // next record of a scan
+    begun: bool,
+}
+pub struct Scan {
+    access: Vec<Access>,
+    branch: usize,
+    at: At,
+    /// Documents already given, when a plan can meet one twice.
+    seen: Option<HashSet<u32>>,
+    done: bool,
+}
+const CHUNK: i64 = 512;
+
+impl Scan {
+    fn new(a: Access) -> Scan {
+        let seen = match &a {
+            Access::Or(_) | Access::Index { dedup: true, .. } => Some(HashSet::new()),
+            _ => None,
+        };
+        let access = if let Access::Or(v) = a { v } else { vec![a] };
+        Scan { access, branch: 0, at: At::default(), seen, done: false }
+    }
+    /// Looks at up to CHUNK entries under one lock, passing each match on until f says stop.
+    fn step(&mut self, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
+        let mut left = CHUNK;
+        let mut buf = Vec::new();
+        let mut fake = Vec::new();
+        while left > 0 {
+            let Some(a) = self.access.get(self.branch) else {
+                self.done = true;
+                return Ok(true);
+            };
+            let at = &mut self.at;
+            let mut give = |rid: u32, doc: &[u8], run: &mut Run, seen: &mut Option<HashSet<u32>>| -> Res<bool> {
+                if !m.matches(doc) || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
+                    return Ok(true);
+                }
+                f(rid, doc, run)
+            };
+            match a {
+                Access::Ids(v) => {
+                    let Some(id) = v.get(at.n) else {
+                        self.branch += 1;
+                        *at = At::default();
+                        continue;
+                    };
+                    at.n += 1;
+                    left -= 1;
+                    let e = id.el();
+                    run.keys += 1;
+                    if let Some(rid) = d.ids.find(log, &e, e.hash()) {
+                        run.docs += 1;
+                        if !give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Access::Scan { back } => {
+                    if !at.begun {
+                        at.begun = true;
+                        at.rid = if *back { d.ids.loc.len() as u32 } else { 0 };
+                    }
+                    loop {
+                        if *back && at.rid == 0 || !*back && at.rid as usize >= d.ids.loc.len() {
+                            self.branch += 1;
+                            *at = At::default();
+                            break;
+                        }
+                        if left <= 0 {
+                            return Ok(true);
+                        }
+                        if *back {
+                            at.rid -= 1;
+                        }
+                        let rid = at.rid;
+                        if !*back {
+                            at.rid += 1;
+                        }
+                        let Some(off) = d.ids.off(rid) else {
+                            left -= (rid % 16 == 0) as i64;
+                            continue;
+                        };
+                        left -= 1;
+                        if off >> 20 != at.n as u64 {
+                            // entering another megabyte of the log: have it read ahead
+                            at.n = (off >> 20) as usize;
+                            log.prefetch(off, 1 << 20);
+                        }
+                        run.docs += 1;
+                        if !give(rid, log.rec(off).data, run, &mut self.seen)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Access::Index { name, ranges, back, covered, on_key, .. } => {
+                    let Some(ix) = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name) else {
+                        return err(175, format!("query plan killed :: index '{name}' dropped"));
+                    };
+                    let Some((lo, hi)) = (if *back { ranges.len().checked_sub(at.n + 1).map(|i| &ranges[i]) } else { ranges.get(at.n) }) else {
+                        self.branch += 1;
+                        *at = At::default();
+                        continue;
+                    };
+                    let t = &ix.tree;
+                    let mut p = match (at.begun, *back) {
+                        (false, false) => t.seek(lo),
+                        (false, true) => t.seek_back(hi),
+                        (true, false) => {
+                            at.key.push(0); // just past the last key
+                            t.seek(&at.key)
+                        }
+                        (true, true) => t.seek_back(&at.key),
+                    };
+                    at.begun = true;
+                    loop {
+                        if !t.read(p, &mut buf) || (if *back { buf < *lo } else { buf >= *hi }) {
+                            at.n += 1;
+                            at.begun = false;
+                            left -= 1;
+                            break;
+                        }
+                        let rid = u32::from_be_bytes(buf[buf.len() - 4..].try_into().unwrap());
+                        run.keys += 1;
+                        left -= 1;
+                        let mut go = true;
+                        if *covered || on_key.is_some() {
+                            fake.clear();
+                            let s = fake.begin();
+                            let mut o = 0;
+                            for (n, (path, desc)) in ix.def.key.iter().enumerate() {
+                                // a value keys cannot give back arrived after planning
+                                let Some(used) = ix.readable(n).and_then(|num| decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)) else {
+                                    return err(175, "query plan killed :: the index no longer covers the query");
+                                };
+                                o += used;
+                            }
+                            fake.end(s);
+                            if *covered {
+                                go = give(rid, &fake, run, &mut self.seen)?;
+                            }
+                        }
+                        if !*covered && on_key.as_ref().is_none_or(|m| m.matches(&fake)) {
+                            run.docs += 1;
+                            go = give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen)?;
+                        }
+                        if !go || left <= 0 {
+                            std::mem::swap(&mut at.key, &mut buf);
+                            return Ok(go);
+                        }
+                        p = if *back { t.prev(p) } else { t.next(p) };
+                    }
+                }
+                Access::Or(_) => unreachable!(),
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
+    loop {
+        let d = c.read();
+        let hint = q.hint.as_ref().and_then(|h| get(h, b""));
+        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit + q.skip } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref() };
+        match plan::choose(&d, &w)? {
+            Choice::Ready(p) => {
+                run.saw(&p);
+                fn used(d: &Data, a: &Access) {
+                    match a {
+                        Access::Index { name, .. } => {
+                            if let Some(i) = d.idx.iter().find(|i| i.def.name == *name) {
+                                i.uses.fetch_add(1, Relaxed);
+                            }
+                        }
+                        Access::Or(v) => v.iter().for_each(|a| used(d, a)),
+                        _ => {}
+                    }
+                }
+                used(&d, &p.access);
+                return Ok(p);
+            }
+            Choice::NeedById => {
+                drop(d);
+                run.heavy()?;
+                c.need_by_id(&db.log, &mut || run.tick(0))?;
+            }
+        }
+    }
+}
+/// The bytes a sort compares.
+pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) {
+    let root = El { t: DOC, key: b"", v: doc };
+    for (p, desc) in sort {
+        // arrays sort by their lowest item, or highest when descending
+        let mut best: Option<Vec<u8>> = None;
+        let mut add = |e: &El| {
+            let mut k = vec![];
+            encode(e, &mut k);
+            if best.as_ref().is_none_or(|b| if *desc { k > *b } else { k < *b }) {
+                best = Some(k);
+            }
+        };
+        if let [s] = &p.segs[..] {
+            match get(doc, s) {
+                Some(e) if e.t == ARRAY => {
+                    if is_empty(e.v) {
+                        add(&El { t: UNDEF, key: b"", v: b"" });
+                    }
+                    iter(e.v).for_each(|x| add(&x));
+                }
+                Some(e) => {
+                    encode_dir(&e, *desc, o);
+                    continue;
+                }
+                None => add(&El::MISSING),
+            }
+        } else {
+            values(&root, &p.segs, &mut add);
+        }
+        let k = best.unwrap_or(vec![5]);
+        o.extend(k.iter().map(|b| if *desc { !b } else { *b }));
+    }
+}
+/// Values at a path the way index keys see them.
+pub fn values(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El)) {
+    match (segs.split_first(), v.t) {
+        (None, ARRAY) => {
+            if is_empty(v.v) {
+                f(&El { t: UNDEF, key: b"", v: b"" });
+            }
+            iter(v.v).for_each(|x| f(&x))
+        }
+        (None, _) => f(v),
+        (Some((s, rest)), DOC) => match get(v.v, s) {
+            Some(e) => values(&e, rest, f),
+            None => f(&El::MISSING),
+        },
+        (Some((s, rest)), ARRAY) => {
+            if let Some(e) = crate::query::seg_index(s).and_then(|i| iter(v.v).nth(i)) {
+                return values(&e, rest, f);
+            }
+            let mut any = false;
+            for x in iter(v.v) {
+                any = true;
+                if x.t == DOC { values(&x, segs, f) } else { f(&El::MISSING) }
+            }
+            if !any {
+                f(&El::MISSING);
+            }
+        }
+        _ => f(&El::MISSING),
+    }
+}
+
+/// An open query. Holds no lock between batches.
+pub struct Cursor {
+    pub c: Arc<Coll>,
+    pub q: Query,
+    pub plan: Plan,
+    scan: Scan,
+    /// Set after a sort: records in order.
+    list: Option<std::vec::IntoIter<u32>>,
+    pub skip: i64,
+    pub left: i64, // -1: no limit
+    pub done: bool,
+}
+const SORT_MEM: usize = 100 << 20;
+
+impl Cursor {
+    pub fn open(db: &Db, c: Arc<Coll>, q: Query, run: &mut Run) -> Res<Cursor> {
+        let plan = make_plan(db, &c, &q, run)?;
+        let mut cu = Cursor { scan: Scan::new(plan.access.clone()), skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, done: false };
+        if !cu.plan.sorted {
+            cu.sort(db, run)?;
+        }
+        Ok(cu)
+    }
+    fn gone(&self) -> bool {
+        self.c.drop.load(Acquire)
+    }
+    fn sort(&mut self, db: &Db, run: &mut Run) -> Res<()> {
+        let top = if self.q.limit > 0 { (self.q.limit + self.q.skip) as usize } else { usize::MAX };
+        let mut v: Vec<(Box<[u8]>, u32)> = vec![];
+        let (mut mem, mut k) = (0, vec![]);
+        let mut worst: Option<Box<[u8]>> = None;
+        let Cursor { scan, q, c, .. } = self;
+        while !scan.done {
+            let d = c.read();
+            let looked = run.docs + run.keys;
+            scan.step(&d, &db.log, &q.filter, run, &mut |rid, doc, _| {
+                k.clear();
+                sort_key(doc, &q.sort, &mut k);
+                if worst.as_ref().is_some_and(|w| k[..] > w[..]) {
+                    return Ok(true);
+                }
+                mem += k.len() + 40;
+                v.push((k[..].into(), rid));
+                if top < 100_000 && v.len() > top * 2 + 256 {
+                    v.select_nth_unstable(top);
+                    v.truncate(top + 1);
+                    worst = v.iter().max().map(|x| x.0.clone());
+                    mem = v.iter().map(|x| x.0.len() + 40).sum();
+                }
+                if mem > SORT_MEM {
+                    return err(292, "Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.");
+                }
+                Ok(true)
+            })?;
+            drop(d);
+            run.tick((run.docs + run.keys - looked) as i64)?;
+        }
+        v.sort_unstable();
+        v.truncate(top);
+        self.list = Some(v.into_iter().map(|x| x.1).collect::<Vec<_>>().into_iter());
+        Ok(())
+    }
+    /// Gives matching documents to f until it says stop or the query ends (then `done` is set).
+    pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
+        let mut go = true;
+        while go && !self.done {
+            if self.gone() {
+                return err(175, "query plan killed :: collection dropped");
+            }
+            let looked = run.docs + run.keys;
+            let c = self.c.clone();
+            let d = c.read();
+            let Cursor { skip, left, q, scan, list, .. } = self;
+            let mut take = |rid: u32, doc: &[u8], _: &mut Run| -> Res<bool> {
+                if *skip > 0 {
+                    *skip -= 1;
+                    return Ok(true);
+                }
+                if *left > 0 {
+                    *left -= 1;
+                }
+                Ok(f(rid, doc)? && *left != 0)
+            };
+            if let Some(l) = list {
+                let mut n = 0;
+                loop {
+                    let Some(rid) = l.next() else {
+                        self.done = true;
+                        break;
+                    };
+                    if let Some(doc) = d.doc(&db.log, rid) {
+                        run.docs += scan.access.iter().any(|a| matches!(a, Access::Index { covered: true, .. })) as u64;
+                        if q.filter.matches(doc) && !take(rid, doc, run)? {
+                            go = false;
+                            break;
+                        }
+                    }
+                    n += 1;
+                    if n > CHUNK {
+                        break;
+                    }
+                }
+            } else {
+                go = scan.step(&d, &db.log, &q.filter, run, &mut take)?;
+                if go && scan.done {
+                    self.done = true;
+                }
+            }
+            if self.left == 0 {
+                self.done = true;
+            }
+            drop(d);
+            if !self.done {
+                run.tick((run.docs + run.keys - looked) as i64)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The projected document (or the whole one) appended to o.
+pub fn emit(doc: &[u8], p: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {
+    match p {
+        None => o.extend_from_slice(doc),
+        Some(p) => p.apply(doc, m, o)?,
+    }
+    Ok(())
+}
+
+pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
+    if matches!(q.filter, M::True) {
+        let n = (c.read().ids.count as i64 - q.skip).max(0);
+        return Ok(if q.limit > 0 { n.min(q.limit) } else { n });
+    }
+    let mut n = 0;
+    let mut cu = Cursor::open(db, c.clone(), Query { fields: Some(vec![]), ..q }, run)?;
+    cu.each(db, run, &mut |_, _| {
+        n += 1;
+        Ok(true)
+    })?;
+    Ok(n)
+}
+
+/// Finds the first match in order and changes it, all under one write lock.
+/// `f` gets the locked data, the record and its document.
+pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Data, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
+    // Straight to one document: the common case.
+    if let Some(id) = single_id(&q.filter) {
+        run.plan.clear();
+        run.plan.push_str("IDHACK");
+        let hash = id.hash();
+        let mut d = c.write();
+        check_live(c)?;
+        run.keys += 1;
+        let Some(rid) = d.ids.find(&db.log, &id, hash) else { return Ok(None) };
+        run.docs += 1;
+        let doc = d.doc(&db.log, rid).unwrap();
+        if !matches!(q.filter, M::Path(..)) && !q.filter.matches(doc) {
+            return Ok(None);
+        }
+        let r = f(&mut d, rid, doc)?;
+        run.wrote = true;
+        return Ok(Some(r));
+    }
+    loop {
+        let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), fields: None };
+        let mut cu = Cursor::open(db, c.clone(), q2, run)?;
+        let mut hit = NO_RID;
+        cu.each(db, run, &mut |rid, _| {
+            hit = rid;
+            Ok(false)
+        })?;
+        if hit == NO_RID {
+            return Ok(None);
+        }
+        let mut d = c.write();
+        check_live(c)?;
+        // someone may have changed it between the locks: look again then
+        let Some(doc) = d.doc(&db.log, hit).filter(|doc| q.filter.matches(doc)) else {
+            drop(d);
+            run.tick(1)?;
+            continue;
+        };
+        let r = f(&mut d, hit, doc)?;
+        run.wrote = true;
+        return Ok(Some(r));
+    }
+}
+/// Refuses a collection that was dropped or renamed after it was looked up. Call with its lock held.
+pub fn check_live(c: &Coll) -> Res<()> {
+    if c.drop.load(Acquire) { err(MOVED, "the collection was dropped") } else { Ok(()) }
+}
+/// The command should look its collection up again.
+pub const MOVED: i32 = -2;
+
+/// The one _id a filter asks for.
+pub fn single_id(m: &M) -> Option<El<'_>> {
+    use crate::query::{Cmp, P};
+    m.conjuncts().iter().find_map(|m| match m {
+        M::Path(p, P::Cmp(Cmp::Eq, v)) if p.s == "_id" && !matches!(v.t, ARRAY | REGEX) => Some(v.el()),
+        _ => None,
+    })
+}
+/// Changes every match, a group of records per lock.
+pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn FnMut(&mut Data, u32, &[u8]) -> Res<()>) -> Res<()> {
+    let filter = q.filter.clone();
+    let mut cu = Cursor::open(db, c.clone(), q, run)?;
+    // the full list first, so that documents an update moves in an index are not met again
+    let mut rids = vec![];
+    cu.each(db, run, &mut |rid, _| {
+        rids.push(rid);
+        Ok(true)
+    })?;
+    for part in rids.chunks(64) {
+        let mut d = c.write();
+        check_live(c)?;
+        for &rid in part {
+            let Some(doc) = d.doc(&db.log, rid).filter(|doc| filter.matches(doc)) else { continue };
+            f(&mut d, rid, doc)?;
+            run.wrote = true;
+        }
+        drop(d);
+        run.tick(0)?;
+    }
+    Ok(())
+}
+/// Is there a match? Asked with the write lock held, before an upsert inserts.
+pub fn exists_locked(db: &Db, d: &Data, m: &M, run: &mut Run) -> Res<bool> {
+    let w = Want { filter: m, sort: &[], limit: 1, hint: None, fields: None };
+    let p = match plan::choose(d, &w)? {
+        Choice::Ready(p) => p,
+        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true },
+    };
+    let mut s = Scan::new(p.access);
+    let mut hit = false;
+    while !s.done && !hit {
+        s.step(d, &db.log, m, run, &mut |_, _, _| {
+            hit = true;
+            Ok(false)
+        })?;
+    }
+    Ok(hit)
+}
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+pub fn begin(run: &mut Run, body: &[u8]) {
+    expr::set_now(now_ms());
+    let ms = opt_int(body, "maxTimeMS", 0);
+    if ms > 0 {
+        run.deadline = Some(Instant::now() + std::time::Duration::from_millis(ms as u64));
+    }
+}

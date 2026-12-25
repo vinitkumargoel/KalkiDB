@@ -1,0 +1,705 @@
+//! The database: collections, their indexes, the catalog file, space reclaiming and recovery.
+//!
+//! Lock order: catalog, then one collection's data, then the log's tail. No thread holds two collections at once.
+use crate::bson::*;
+use crate::btree::Tree;
+use crate::err::*;
+use crate::index::*;
+use crate::log::{DEL, Log, PUT};
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+pub const MAX_DOC: usize = 16_777_216;
+
+pub struct Coll {
+    pub id: u32,
+    pub ns: String,
+    pub uuid: [u8; 16],
+    /// Most bytes and documents a capped collection keeps.
+    pub capped: Option<(i64, i64)>,
+    data: RwLock<Data>,
+    pub drop: AtomicBool,
+}
+#[derive(Default)]
+pub struct Data {
+    pub ids: Ids,
+    pub idx: Vec<Index>,
+    /// Size of all documents.
+    pub bytes: u64,
+    /// Ordered _id index, built the first time a query wants _id order or a range of _ids.
+    pub by_id: Option<Box<Index>>,
+    /// Counts changes, so work done under a read lock can tell whether it is stale.
+    pub ver: u64,
+    first: u32,
+}
+impl Coll {
+    fn new(id: u32, ns: &str, uuid: [u8; 16], capped: Option<(i64, i64)>) -> Coll {
+        Coll { id, ns: ns.into(), uuid, capped, data: RwLock::default(), drop: AtomicBool::new(false) }
+    }
+    pub fn read(&self) -> RwLockReadGuard<'_, Data> {
+        self.data.read().unwrap()
+    }
+    pub fn write(&self) -> RwLockWriteGuard<'_, Data> {
+        self.data.write().unwrap()
+    }
+    pub fn db_name(&self) -> &str {
+        self.ns.split_once('.').map_or(&self.ns, |x| x.0)
+    }
+    pub fn name(&self) -> &str {
+        self.ns.split_once('.').map_or("", |x| x.1)
+    }
+}
+
+pub struct User {
+    pub db: String,
+    pub name: String,
+    pub salt: Vec<u8>,
+    pub iter: u32,
+    pub stored: Vec<u8>,
+    pub server: Vec<u8>,
+    pub roles: Vec<(String, String)>, // role, db
+    pub custom: Vec<u8>,
+}
+pub struct Role {
+    pub db: String,
+    pub name: String,
+    /// Raw privilege documents, as createRole gave them.
+    pub privileges: Vec<Vec<u8>>,
+    pub roles: Vec<(String, String)>,
+}
+#[derive(Default)]
+pub struct Catalog {
+    pub colls: BTreeMap<String, Arc<Coll>>,
+    pub users: Vec<User>,
+    pub roles: Vec<Role>,
+    next: u32,
+}
+/// Profiler settings of one database.
+#[derive(Clone)]
+pub struct Profile {
+    pub level: i32,
+    pub slow_ms: i64,
+    pub sample: f64,
+    pub filter: Option<(Vec<u8>, crate::query::M)>,
+}
+
+pub struct Db {
+    dir: PathBuf,
+    pub log: Log,
+    pub cat: RwLock<Catalog>,
+    /// Changes whenever the catalog does; lets threads keep their own collection lookups.
+    pub version: AtomicU64,
+    dropped: Mutex<Vec<Arc<Coll>>>,
+    pub profiles: RwLock<HashMap<String, Profile>>,
+    pub profiling: AtomicBool,
+    pub started: std::time::Instant,
+    pub cleaned: AtomicU64,
+}
+
+fn roles_doc(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
+    let a = o.begin_el(ARRAY, key.as_bytes());
+    for (i, (r, d)) in roles.iter().enumerate() {
+        let x = o.begin_el(DOC, &idx(i));
+        o.str("role", r);
+        o.str("db", d);
+        o.end(x);
+    }
+    o.end(a);
+}
+pub fn put_roles(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
+    roles_doc(o, key, roles)
+}
+fn read_roles(d: &[u8]) -> Vec<(String, String)> {
+    get(d, b"roles").iter().flat_map(|r| r.items()).filter_map(|r| Some((opt_str(r.v, "role")?.into(), opt_str(r.v, "db")?.into()))).collect()
+}
+
+impl Db {
+    pub fn open(dir: &str) -> io::Result<Arc<Db>> {
+        std::fs::create_dir_all(dir)?;
+        lock_dir(dir)?;
+        let mut cat = Catalog { next: 1, ..Default::default() };
+        let mut by_id: HashMap<u32, Arc<Coll>> = HashMap::new();
+        let mut defs: Vec<(u32, Vec<Def>)> = vec![];
+        let bad = |m: &str| io::Error::other(format!("catalog: {m}"));
+        match std::fs::read(Path::new(dir).join("catalog")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if std::fs::read_dir(dir)?.flatten().any(|f| f.path().extension().is_some_and(|x| x == "seg")) {
+                    return Err(bad("the catalog file is missing but data files exist"));
+                }
+            }
+            Err(e) => return Err(e),
+            Ok(b) => {
+                if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..], 0).is_none() {
+                    return Err(bad("the catalog file is damaged"));
+                }
+                let d = &b[8..];
+                cat.next = opt_int(d, "next", 1) as u32;
+                for c in get(d, b"colls").iter().flat_map(|c| c.items()) {
+                    let id = opt_int(c.v, "id", 0) as u32;
+                    let ns = opt_str(c.v, "ns").ok_or_else(|| bad("a collection has no name"))?;
+                    let uuid = get(c.v, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
+                    let cap = get(c.v, b"size").map(|s| (s.as_i64().unwrap_or(0), opt_int(c.v, "max", 0)));
+                    let c2 = Arc::new(Coll::new(id, ns, uuid, cap));
+                    let mut v = vec![];
+                    for i in get(c.v, b"idx").iter().flat_map(|i| i.items()) {
+                        v.push(Def::parse(i.v).map_err(|e| bad(&e.msg))?);
+                    }
+                    defs.push((id, v));
+                    by_id.insert(id, c2.clone());
+                    cat.colls.insert(ns.into(), c2);
+                }
+                for u in get(d, b"users").iter().flat_map(|u| u.items()) {
+                    let bin = |k: &[u8]| get(u.v, k).map_or(vec![], |b| b.v[5..].to_vec());
+                    let s = |k| opt_str(u.v, k).unwrap_or("").to_string();
+                    cat.users.push(User { db: s("db"), name: s("user"), salt: bin(b"salt"), iter: opt_int(u.v, "iter", 0) as u32, stored: bin(b"stored"), server: bin(b"server"), roles: read_roles(u.v), custom: opt_doc(u.v, "custom").to_vec() });
+                }
+                for r in get(d, b"roles").iter().flat_map(|u| u.items()) {
+                    let s = |k| opt_str(r.v, k).unwrap_or("").to_string();
+                    let p = get(r.v, b"privileges").iter().flat_map(|p| p.items()).map(|p| p.v.to_vec()).collect();
+                    cat.roles.push(Role { db: s("db"), name: s("role"), privileges: p, roles: read_roles(r.v) });
+                }
+            }
+        }
+        let log = {
+            let mut open: HashMap<u32, RwLockWriteGuard<Data>> = by_id.iter().map(|(id, c)| (*id, c.write())).collect();
+            Log::open(dir, |log, off, r| {
+                let Some(d) = open.get_mut(&r.coll) else {
+                    // a dropped collection
+                    return;
+                };
+                let at = match r.kind {
+                    PUT => {
+                        log.info(off).live.fetch_add(r.size as u32, Relaxed);
+                        Some((get(r.data, b"_id").map_or(0, |e| e.hash()), off))
+                    }
+                    _ => {
+                        log.info(off).tomb.fetch_add(r.size as u32, Relaxed);
+                        None
+                    }
+                };
+                if let Some(old) = d.ids.recover(r.rid, at) {
+                    log.dead(old);
+                }
+            })?
+        };
+        // Rebuild lookup tables and indexes, one collection per core at a time.
+        let work = Mutex::new(defs);
+        let fail = Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+                s.spawn(|| {
+                    loop {
+                        let Some((id, defs)) = work.lock().unwrap().pop() else { return };
+                        let mut d = by_id[&id].write();
+                        d.ids.recovered(&log);
+                        d.bytes = d.ids.loc.iter().filter(|&&l| l != 0).map(|&l| log.rec((l & ((1 << 36) - 1)) << 3).data.len() as u64).sum();
+                        for def in defs {
+                            match d.build(&log, def, &by_id[&id].ns, &mut || Ok(())) {
+                                Ok(i) => d.idx.push(i),
+                                Err(e) => *fail.lock().unwrap() = Some(e.msg),
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(m) = fail.into_inner().unwrap() {
+            return Err(io::Error::other(format!("rebuilding indexes: {m}")));
+        }
+        Ok(Arc::new(Db {
+            dir: dir.into(),
+            log,
+            cat: RwLock::new(cat),
+            version: AtomicU64::new(1),
+            dropped: Mutex::default(),
+            profiles: RwLock::default(),
+            profiling: AtomicBool::new(false),
+            started: std::time::Instant::now(),
+            cleaned: AtomicU64::new(0),
+        }))
+    }
+
+    /// Writes the catalog to disk, replacing the old file in one step.
+    pub fn save(&self, cat: &Catalog) -> Res<()> {
+        let mut o = vec![0; 8];
+        let d = o.begin();
+        o.i64("next", cat.next as i64);
+        let a = o.begin_el(ARRAY, b"colls");
+        for (i, c) in cat.colls.values().enumerate() {
+            let x = o.begin_el(DOC, &idx(i));
+            o.i64("id", c.id as i64);
+            o.str("ns", &c.ns);
+            o.raw(BIN, b"uuid", &[&[16, 0, 0, 0, 4][..], &c.uuid].concat());
+            if let Some((s, m)) = c.capped {
+                o.i64("size", s);
+                o.i64("max", m);
+            }
+            let y = o.begin_el(ARRAY, b"idx");
+            for (j, i) in c.read().idx.iter().enumerate() {
+                o.raw(DOC, &idx(j), &i.def.to_doc());
+            }
+            o.end(y);
+            o.end(x);
+        }
+        o.end(a);
+        let a = o.begin_el(ARRAY, b"users");
+        for (i, u) in cat.users.iter().enumerate() {
+            let x = o.begin_el(DOC, &idx(i));
+            o.str("db", &u.db);
+            o.str("user", &u.name);
+            o.i32("iter", u.iter as i32);
+            for (k, v) in [("salt", &u.salt), ("stored", &u.stored), ("server", &u.server)] {
+                o.raw(BIN, k.as_bytes(), &[&(v.len() as u32).to_le_bytes()[..], &[0], v].concat());
+            }
+            roles_doc(&mut o, "roles", &u.roles);
+            o.doc("custom", &u.custom);
+            o.end(x);
+        }
+        o.end(a);
+        let a = o.begin_el(ARRAY, b"roles");
+        for (i, r) in cat.roles.iter().enumerate() {
+            let x = o.begin_el(DOC, &idx(i));
+            o.str("db", &r.db);
+            o.str("role", &r.name);
+            let y = o.begin_el(ARRAY, b"privileges");
+            r.privileges.iter().enumerate().for_each(|(j, p)| o.raw(DOC, &idx(j), p));
+            o.end(y);
+            roles_doc(&mut o, "roles", &r.roles);
+            o.end(x);
+        }
+        o.end(a);
+        o.end(d);
+        let sum = hash_bytes(7, &o[8..]);
+        o[..8].copy_from_slice(&sum.to_le_bytes());
+        let tmp = self.dir.join("catalog.new");
+        let mut f = std::os::unix::fs::OpenOptionsExt::mode(std::fs::File::options().write(true).create(true).truncate(true), 0o600).open(&tmp)?;
+        io::Write::write_all(&mut f, &o)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, self.dir.join("catalog"))?;
+        std::fs::File::open(&self.dir)?.sync_all()?;
+        self.version.fetch_add(1, Release);
+        Ok(())
+    }
+
+    pub fn coll(&self, ns: &str) -> Option<Arc<Coll>> {
+        self.cat.read().unwrap().colls.get(ns).cloned()
+    }
+    pub fn create(&self, ns: &str, capped: Option<(i64, i64)>) -> Res<Arc<Coll>> {
+        let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
+        if db.is_empty() || db.len() > 63 || db.contains(['/', '\\', ' ', '"', '$', '\0']) || name.is_empty() || name.starts_with('.') || name.contains(['$', '\0']) || ns.len() > 255 {
+            return err(73, format!("Invalid namespace specified '{ns}'"));
+        }
+        let mut cat = self.cat.write().unwrap();
+        if let Some(c) = cat.colls.get(ns) {
+            return Ok(c.clone());
+        }
+        let mut uuid = [0u8; 16];
+        uuid[..8].copy_from_slice(&crate::expr::random_u64().to_le_bytes());
+        uuid[8..].copy_from_slice(&crate::expr::random_u64().to_le_bytes());
+        uuid[6] = uuid[6] & 0x0F | 0x40;
+        uuid[8] = uuid[8] & 0x3F | 0x80;
+        let c = Arc::new(Coll::new(cat.next, ns, uuid, capped));
+        cat.next += 1;
+        cat.colls.insert(ns.into(), c.clone());
+        // On disk before any document that names it.
+        if let Err(e) = self.save(&cat) {
+            cat.colls.remove(ns);
+            return Err(e);
+        }
+        Ok(c)
+    }
+    pub fn drop_coll(&self, ns: &str) -> Res<Option<usize>> {
+        let mut cat = self.cat.write().unwrap();
+        let Some(c) = cat.colls.remove(ns) else { return Ok(None) };
+        if let Err(e) = self.save(&cat) {
+            cat.colls.insert(ns.into(), c);
+            return Err(e);
+        }
+        let n = c.read().idx.len() + 1;
+        self.discard(c);
+        Ok(Some(n))
+    }
+    pub fn drop_db(&self, db: &str) -> Res<bool> {
+        let mut cat = self.cat.write().unwrap();
+        let pre = format!("{db}.");
+        let names: Vec<String> = cat.colls.keys().filter(|k| k.starts_with(&pre)).cloned().collect();
+        let gone: Vec<Arc<Coll>> = names.iter().filter_map(|n| cat.colls.remove(n)).collect();
+        if gone.is_empty() {
+            return Ok(false);
+        }
+        if let Err(e) = self.save(&cat) {
+            cat.colls.extend(gone.into_iter().map(|c| (c.ns.clone(), c)));
+            return Err(e);
+        }
+        gone.into_iter().for_each(|c| self.discard(c));
+        Ok(true)
+    }
+    pub fn rename(&self, from: &str, to: &str, replace: bool) -> Res<()> {
+        let mut cat = self.cat.write().unwrap();
+        let Some(c) = cat.colls.get(from).cloned() else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
+        if from == to {
+            return err(20, "Can't rename a collection to itself");
+        }
+        if cat.colls.contains_key(to) && !replace {
+            return err(48, "target namespace exists");
+        }
+        let old = cat.colls.remove(to);
+        cat.colls.remove(from);
+        let mut d = c.write();
+        let n = Coll { id: c.id, ns: to.into(), uuid: c.uuid, capped: c.capped, data: RwLock::new(std::mem::take(&mut d)), drop: AtomicBool::new(false) };
+        c.drop.store(true, Release);
+        drop(d);
+        cat.colls.insert(to.into(), Arc::new(n));
+        self.save(&cat)?;
+        if let Some(o) = old {
+            self.discard(o);
+        }
+        Ok(())
+    }
+    fn discard(&self, c: Arc<Coll>) {
+        c.drop.store(true, Release);
+        self.dropped.lock().unwrap().push(c);
+    }
+
+    // ---- space ----
+
+    /// Accounts for dropped collections, then rewrites the emptiest segments while a third of the space is dead.
+    pub fn tidy(&self) -> Res<()> {
+        for c in std::mem::take(&mut *self.dropped.lock().unwrap()) {
+            let d = std::mem::take(&mut *c.write());
+            for rid in 0..d.ids.loc.len() as u32 {
+                if let Some(off) = d.ids.off(rid) {
+                    self.log.dead(off);
+                }
+            }
+        }
+        while let Some(slot) = self.victim() {
+            if !self.clean(slot)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn victim(&self) -> Option<usize> {
+        let active = self.log.active_slot();
+        let (used, live) = self.log.usage();
+        let mut best: Option<(f64, usize)> = None;
+        let mut oldest = (u64::MAX, 0);
+        for (i, s) in self.log.segs.iter().enumerate() {
+            let q = s.seq.load(Relaxed);
+            if q != 0 && q < oldest.0 {
+                oldest = (q, i);
+            }
+        }
+        for (i, s) in self.log.segs.iter().enumerate() {
+            if i == active || s.seq.load(Acquire) == 0 {
+                continue;
+            }
+            let u = s.used.load(Relaxed) as f64;
+            let keep = s.live.load(Relaxed) as f64 + if i == oldest.1 { 0.0 } else { s.tomb.load(Relaxed) as f64 };
+            let f = keep / u;
+            if best.is_none_or(|b| f < b.0) {
+                best = Some((f, i));
+            }
+        }
+        let dead = used.saturating_sub(live);
+        // entirely dead segments go at once; the rest only when it is worth the copying
+        best.filter(|b| b.0 < 0.001 || b.0 < 0.9 && dead * 3 > used && dead > 32 << 20).map(|b| b.1)
+    }
+    /// Copies what is still in use to the end of the log and deletes the segment.
+    fn clean(&self, slot: usize) -> Res<bool> {
+        let by_id: HashMap<u32, Arc<Coll>> = self.cat.read().unwrap().colls.values().map(|c| (c.id, c.clone())).collect();
+        let my_seq = self.log.segs[slot].seq.load(Relaxed);
+        let oldest = self.log.segs.iter().all(|s| s.seq.load(Relaxed) == 0 || s.seq.load(Relaxed) >= my_seq);
+        let end = self.log.end(slot);
+        let mut off = Log::first(slot);
+        while off < end {
+            let r = self.log.rec(off);
+            let coll = r.coll;
+            let Some(c) = by_id.get(&coll) else {
+                off += r.size;
+                continue;
+            };
+            // a run of records of one collection per lock
+            let mut d = c.write();
+            for _ in 0..64 {
+                if off >= end {
+                    break;
+                }
+                let r = self.log.rec(off);
+                if r.coll != coll {
+                    break;
+                }
+                if r.kind == PUT && d.ids.off(r.rid) == Some(off) {
+                    let to = self.log.put(PUT, coll, r.rid, r.data)?;
+                    d.ids.moved(r.rid, to);
+                    self.log.dead(off);
+                }
+                if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.drop.load(Acquire) {
+                    self.log.put(DEL, coll, r.rid, r.data)?;
+                }
+                off += r.size;
+            }
+        }
+        // Collections created or renamed since the list was made cannot have records here: their ids are newer, or
+        // the same id under a new name.
+        if self.log.segs[slot].live.load(Acquire) != 0 {
+            return Ok(false); // something was renamed or dropped meanwhile; the next round takes it
+        }
+        self.log.sync();
+        self.log.release(slot)?;
+        self.cleaned.fetch_add(1, Relaxed);
+        Ok(true)
+    }
+}
+fn lock_dir(dir: &str) -> io::Result<()> {
+    let f = std::fs::File::options().write(true).create(true).truncate(false).open(Path::new(dir).join("lock"))?;
+    f.try_lock().map_err(|_| io::Error::other("another server is using this directory"))?;
+    std::mem::forget(f); // held until the process ends
+    Ok(())
+}
+
+fn dup(ns: &str, i: &Def, doc: &[u8]) -> Err {
+    let mut kv = Vec::new();
+    let a = kv.begin();
+    for (p, _) in &i.key {
+        let v = get_path(doc, p.s.as_bytes()).unwrap_or(El { t: NULL, key: b"", v: b"" });
+        kv.raw(v.t, p.s.as_bytes(), v.v);
+    }
+    kv.end(a);
+    let msg = format!("E11000 duplicate key error collection: {ns} index: {} dup key: {}", i.name, crate::expr::json(&El { t: DOC, key: b"", v: &kv }));
+    let mut extra = Vec::new();
+    extra.doc("keyPattern", &i.key_doc);
+    extra.doc("keyValue", &kv);
+    Err { code: DUP, msg, extra }
+}
+fn id_def() -> Def {
+    Def { name: "_id_".into(), key: vec![(crate::query::Path::new("_id"), false)], key_doc: id_key(), unique: true, sparse: false, partial: None, ttl: None, hidden: false }
+}
+pub fn id_key() -> Vec<u8> {
+    let mut o = Vec::new();
+    let d = o.begin();
+    o.i32("_id", 1);
+    o.end(d);
+    o
+}
+
+impl Data {
+    fn trees(&mut self) -> impl Iterator<Item = &mut Index> {
+        self.idx.iter_mut().chain(self.by_id.iter_mut().map(|b| &mut **b))
+    }
+    pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
+        self.ids.off(rid).map(|o| log.rec(o).data)
+    }
+    /// Refuses keys another document already has in a unique index.
+    fn check_unique(i: &Index, k: &Keys, me: u32, ns: &str, doc: &[u8]) -> Res<()> {
+        if !i.def.unique {
+            return Ok(());
+        }
+        let mut b = Vec::new();
+        for key in &k.v {
+            let mut p = i.tree.seek(key);
+            while i.tree.read(p, &mut b) && b.starts_with(key) {
+                if b[b.len() - 4..] != me.to_be_bytes() {
+                    return Err(dup(ns, &i.def, doc));
+                }
+                p = i.tree.next(p);
+            }
+        }
+        Ok(())
+    }
+    /// Stores a new document, which must have an _id.
+    pub fn insert(&mut self, log: &Log, c: &Coll, doc: &[u8]) -> Res<u32> {
+        let id = get(doc, b"_id").unwrap();
+        let hash = id.hash();
+        if self.ids.find(log, &id, hash).is_some() {
+            return Err(dup(&c.ns, &id_def(), doc));
+        }
+        let rid = self.ids.next_rid();
+        if rid == NO_RID {
+            return err(1, "the collection has reached 4 billion documents");
+        }
+        let mut keys = Vec::with_capacity(self.idx.len() + 1);
+        for i in self.trees() {
+            let k = i.keys(doc)?;
+            Self::check_unique(i, &k, rid, &c.ns, doc)?;
+            keys.push(k);
+        }
+        let off = log.put(PUT, c.id, rid, doc)?;
+        self.ids.add(rid, hash, off);
+        for (i, mut k) in self.trees().zip(keys) {
+            i.note(&k);
+            for key in &mut k.v {
+                key.extend_from_slice(&rid.to_be_bytes());
+                i.tree.insert(key);
+            }
+        }
+        self.bytes += doc.len() as u64;
+        self.ver += 1;
+        if let Some((size, max)) = c.capped {
+            while self.ids.count > 1 && (self.bytes as i64 > size || max > 0 && self.ids.count as i64 > max) {
+                while self.ids.off(self.first).is_none() {
+                    self.first = if self.first as usize >= self.ids.loc.len() { 0 } else { self.first + 1 };
+                }
+                self.remove(log, c, self.first)?;
+            }
+        }
+        Ok(rid)
+    }
+    /// Swaps a document for its new version (same _id).
+    pub fn replace(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8]) -> Res<()> {
+        let old_off = self.ids.off(rid).unwrap();
+        let old = log.rec(old_off).data;
+        let mut change = vec![];
+        for (n, i) in self.trees().enumerate() {
+            // untouched fields mean untouched keys
+            if i.def.partial.is_none() && i.def.key.iter().all(|(p, _)| {
+                let f = |d| get(d, &p.segs[0]).map(|e| (e.t, e.v));
+                f(old) == f(doc)
+            }) {
+                continue;
+            }
+            let (a, b) = (i.keys(old)?, i.keys(doc)?);
+            if a.v == b.v {
+                i.note(&b);
+                continue;
+            }
+            Self::check_unique(i, &b, rid, &c.ns, doc)?;
+            change.push((n, a, b));
+        }
+        let off = log.put(PUT, c.id, rid, doc)?;
+        self.ids.moved(rid, off);
+        let mut change = change.into_iter().peekable();
+        for (n, i) in self.trees().enumerate() {
+            let Some((_, a, b)) = change.next_if(|x| x.0 == n) else { continue };
+            i.note(&b);
+            let full = |k: &Vec<u8>| [&k[..], &rid.to_be_bytes()].concat();
+            for k in a.v.iter().filter(|k| b.v.binary_search(k).is_err()) {
+                i.tree.remove(&full(k));
+            }
+            for k in b.v.iter().filter(|k| a.v.binary_search(k).is_err()) {
+                i.tree.insert(&full(k));
+            }
+        }
+        self.bytes = self.bytes + doc.len() as u64 - old.len() as u64;
+        self.ver += 1;
+        log.dead(old_off);
+        Ok(())
+    }
+    pub fn remove(&mut self, log: &Log, c: &Coll, rid: u32) -> Res<()> {
+        let off = self.ids.off(rid).unwrap();
+        let old = log.rec(off).data;
+        log.put(DEL, c.id, rid, &[])?;
+        for i in self.trees() {
+            for mut k in i.keys(old)?.v {
+                k.extend_from_slice(&rid.to_be_bytes());
+                i.tree.remove(&k);
+            }
+        }
+        self.bytes -= old.len() as u64;
+        self.ids.remove(rid, get(old, b"_id").map_or(0, |e| e.hash()));
+        if self.ids.count == 0 {
+            // an empty index can forget what it once held
+            for i in self.trees() {
+                let def = std::mem::replace(&mut i.def, id_def());
+                let (uses, since) = (i.uses.load(Relaxed), i.since);
+                *i = Index { uses: AtomicU64::new(uses), since, ..Index::new(def) };
+            }
+        }
+        self.ver += 1;
+        log.dead(off);
+        Ok(())
+    }
+    /// Builds an index over the documents there are. `tick` can stop it.
+    pub fn build(&self, log: &Log, def: Def, ns: &str, tick: &mut dyn FnMut() -> Res<()>) -> Res<Index> {
+        let mut ix = Index::new(def);
+        // keys back to back in one buffer, then an order over them
+        let mut buf: Vec<u8> = Vec::new();
+        let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count); // first 8 bytes, start / 4, length
+        for rid in 0..self.ids.loc.len() as u32 {
+            if rid % 4096 == 0 {
+                tick()?;
+            }
+            let Some(doc) = self.doc(log, rid) else { continue };
+            let k = ix.keys(doc)?;
+            ix.note(&k);
+            for key in &k.v {
+                buf.resize(buf.len().div_ceil(4) * 4, 0);
+                let start = buf.len();
+                buf.extend_from_slice(key);
+                buf.extend_from_slice(&rid.to_be_bytes());
+                let mut h = [0u8; 8];
+                let n = key.len().min(8);
+                h[..n].copy_from_slice(&key[..n]);
+                let Ok(s) = u32::try_from(start / 4) else { return err(292, "the index is too large to build in memory") };
+                at.push((u64::from_be_bytes(h), s, (buf.len() - start) as u32));
+            }
+        }
+        let key = |x: &(u64, u32, u32)| &buf[x.1 as usize * 4..x.1 as usize * 4 + x.2 as usize];
+        at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a).cmp(key(b))));
+        tick()?;
+        if ix.def.unique {
+            for w in at.windows(2) {
+                let (a, b) = (key(&w[0]), key(&w[1]));
+                if a[..a.len() - 4] == b[..b.len() - 4] {
+                    let rid = u32::from_be_bytes(b[b.len() - 4..].try_into().unwrap());
+                    return Err(dup(ns, &ix.def, self.doc(log, rid).unwrap()));
+                }
+            }
+        }
+        ix.tree = Tree::build(&mut at.iter().map(key));
+        Ok(ix)
+    }
+    pub fn build_by_id(&self, log: &Log, tick: &mut dyn FnMut() -> Res<()>) -> Res<Index> {
+        self.build(log, id_def(), "", tick)
+    }
+}
+impl Coll {
+    /// Builds an index while reads go on; writes wait only if they keep changing the collection.
+    pub fn build_index(&self, log: &Log, def: impl Fn() -> Res<Def>, tick: &mut dyn FnMut() -> Res<()>) -> Res<RwLockWriteGuard<'_, Data>> {
+        for _ in 0..2 {
+            let d = self.read();
+            let ver = d.ver;
+            let ix = d.build(log, def()?, &self.ns, tick)?;
+            drop(d);
+            let mut d = self.write();
+            if d.ver == ver {
+                d.idx.push(ix);
+                return Ok(d);
+            }
+        }
+        let mut d = self.write();
+        let ix = d.build(log, def()?, &self.ns, tick)?;
+        d.idx.push(ix);
+        Ok(d)
+    }
+    /// Makes sure the ordered _id index exists.
+    pub fn need_by_id(&self, log: &Log, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+        for t in 0..3 {
+            let d = self.read();
+            if d.by_id.is_some() {
+                return Ok(());
+            }
+            if t == 2 {
+                drop(d);
+                let mut d = self.write();
+                if d.by_id.is_none() {
+                    d.by_id = Some(Box::new(d.build_by_id(log, tick)?));
+                }
+                return Ok(());
+            }
+            let ver = d.ver;
+            let ix = d.build_by_id(log, tick)?;
+            drop(d);
+            let mut d = self.write();
+            if d.ver == ver && d.by_id.is_none() {
+                d.by_id = Some(Box::new(ix));
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
