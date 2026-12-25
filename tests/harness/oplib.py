@@ -76,8 +76,9 @@ def triples(feature, make, values, name="combinations", area=EXPR):
 def arity(feature, area=EXPR):
     """Arguments of a shape or number that few operators take."""
     shapes = [[], [1], [1, 2], [1, 2, 3], [1, 2, 3, 4, 5], {}, None, 1, "x", "$none", "$", "$$nope", "$a..b", [[]], [[1, 2]], {"nope": 1}, {"$literal": 1, "x": 1}, {"$nope": 1}]
+    seen = (lambda e: {"$type": e}) if feature in ("$rand", "$createUUID") else lambda e: e   # these two are never the same twice
     return [case(area, feature, "arguments of the wrong shape or number", {"c": [{"_id": 1}]},
-                 [maybe(project({feature: s})) for s in shapes] + [maybe(project({feature: [1, 2], "x": 1})), maybe(project({"x": 1, feature: [1, 2]}))], state=False)]
+                 [maybe(project(seen({feature: s}))) for s in shapes] + [maybe(project(seen({feature: [1, 2], "x": 1}))), maybe(project(seen({"x": 1, feature: [1, 2]})))], state=False)]
 
 def parts(v, at=()):
     """The path of every part of a value, outermost first."""
@@ -131,11 +132,6 @@ def contexts(feature, e, docs, area=EXPR):
         maybe(find({}, projection={"r": e})), maybe(find({"$expr": e})),
         maybe({"update": "c", "updates": [{"q": {}, "u": [{"$set": {"r": e}}], "multi": True}]})])]
 
-def missing_features(cases, area, path):
-    """Features of an area that have no case."""
-    import json
-    have = {c["feature"] for c in cases if c["area"] == area}
-    return [f["feature"] for f in json.load(open(path)) if f["area"] == area and f["feature"] not in have]
 def adder(cases):
     """A function that adds cases, and lists of them however deep, to a module's CASES."""
     def add(*items):
