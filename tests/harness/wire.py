@@ -1,0 +1,59 @@
+"""A connection that sends commands exactly as given. A driver would add sessions and retries, and hide field order."""
+import base64, hashlib, hmac, os, socket, ssl, struct, time
+import bson
+from bson.binary import UuidRepresentation
+from bson.codec_options import CodecOptions, DatetimeConversion
+
+CODEC = CodecOptions(datetime_conversion=DatetimeConversion.DATETIME_AUTO, uuid_representation=UuidRepresentation.UNSPECIFIED, unicode_decode_error_handler="replace")
+
+class Lost(Exception):
+    """The server closed the connection, or gave no answer in time."""
+
+class Wire:
+    def __init__(self, port, user=None, timeout=60, tls=None):
+        for wait in range(100):   # a server that was just restarted may not listen yet
+            try: self.sock = socket.create_connection(("127.0.0.1", port), timeout); break
+            except ConnectionRefusedError:
+                if wait == 99: raise Lost("the server doesn't accept connections") from None
+                time.sleep(.1)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if tls: self.sock = ssl.create_default_context(cafile=tls).wrap_socket(self.sock, server_hostname="localhost")
+        self.id = 0
+        if user: self.sign_in(*user)
+    def close(self): self.sock.close()
+    def read(self, n):
+        b = bytearray()
+        while len(b) < n:
+            d = self.sock.recv(max(n - len(b), 4096) if not b else n - len(b)) if n > 65536 else self.sock.recv(n - len(b))
+            if not d: raise Lost("the server closed the connection")
+            b += d
+        return bytes(b)
+    def raw(self, cmd):
+        """Sends a command and gives the reply's bytes."""
+        self.id += 1
+        body = b"\0" * 5 + bson.encode(cmd, codec_options=CODEC)
+        try:
+            self.sock.sendall(struct.pack("<iiii", 16 + len(body), self.id, 0, 2013) + body)
+            size, _, _, op = struct.unpack("<iiii", self.read(16))
+            reply = self.read(size - 16)
+        except TimeoutError: raise Lost(f"no answer in {self.sock.gettimeout():g} seconds") from None
+        except OSError as e: raise Lost(f"connection lost: {e.strerror or e}") from None
+        if op != 2013 or reply[4] != 0: raise Lost(f"an answer in another format: opcode {op}")
+        return reply[5:]
+    def run(self, cmd): return bson.decode(self.raw(cmd), codec_options=CODEC)
+    def sign_in(self, user, password, db="admin"):
+        nonce = base64.b64encode(os.urandom(18)).decode(); first = f"n={user.replace('=', '=3D').replace(',', '=2C')},r={nonce}"
+        r = self.check(self.run({"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": ("n,," + first).encode(), "options": {"skipEmptyExchange": True}, "$db": db}))
+        server = r["payload"].decode(); f = dict(x.split("=", 1) for x in server.split(","))
+        salted = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(f["s"]), int(f["i"]))
+        mac = lambda k, m: hmac.digest(k, m, "sha256")
+        key = mac(salted, b"Client Key"); last = f"c=biws,r={f['r']}"
+        proof = bytes(a ^ b for a, b in zip(key, mac(hashlib.sha256(key).digest(), f"{first},{server},{last}".encode())))
+        self.check(self.run({"saslContinue": 1, "conversationId": r["conversationId"], "payload": f"{last},p={base64.b64encode(proof).decode()}".encode(), "$db": db}))
+    def check(self, r):
+        if r.get("ok") != 1: self.close(); raise Refused(r)
+        return r
+
+class Refused(Exception):
+    """A sign-in that the server refused."""
+    def __init__(self, reply): super().__init__(reply.get("errmsg")); self.reply = reply
