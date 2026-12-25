@@ -50,21 +50,27 @@ pub enum Stage {
     Limit(i64),
     Skip(i64),
     Count(String),
-    Unwind { path: Path, index: Option<Path>, keep: bool },
+    Unwind {
+        path: Path,
+        index: Option<Path>,
+        keep: bool,
+    },
     Root(Ex),
     Lookup(Box<Lookup>),
     Facet(Vec<(String, Vec<Stage>)>),
-    Window { by: Ex, sort: SortSpec, out: Vec<Win> },
+    Window {
+        by: Ex,
+        sort: SortSpec,
+        out: Vec<Win>,
+    },
     Sample(usize),
     Union(String, Vec<Stage>),
     /// A first stage that makes its own documents: name and argument.
     Source(String, Vec<u8>),
 }
 
-const ACCS: &[&str] = &[
-    "$sum", "$avg", "$min", "$max", "$first", "$last", "$push", "$addToSet", "$stdDevPop", "$stdDevSamp", "$mergeObjects", "$count", "$firstN", "$lastN", "$minN", "$maxN", "$top",
-    "$bottom", "$topN", "$bottomN",
-];
+const ACCS: &[&str] =
+    &["$sum", "$avg", "$min", "$max", "$first", "$last", "$push", "$addToSet", "$stdDevPop", "$stdDevSamp", "$mergeObjects", "$count", "$firstN", "$lastN", "$minN", "$maxN", "$top", "$bottom", "$topN", "$bottomN"];
 
 fn acc(name: &str, e: &El) -> Res<AccDef> {
     let one = if e.t == DOC { iter(e.v).next() } else { None };
@@ -111,16 +117,19 @@ fn acc(name: &str, e: &El) -> Res<AccDef> {
     Ok(d)
 }
 fn accs(d: &[u8], skip: &[u8]) -> Res<Vec<AccDef>> {
-    iter(d).filter(|e| e.key != skip).map(|e| {
-        let n = key_str(e.key)?;
-        if n.contains('.') {
-            return err(40235, format!("The field name '{n}' cannot contain '.'"));
-        }
-        if n.starts_with('$') {
-            return err(40236, format!("The field name '{n}' cannot be an operator name"));
-        }
-        acc(n, &e)
-    }).collect()
+    iter(d)
+        .filter(|e| e.key != skip)
+        .map(|e| {
+            let n = key_str(e.key)?;
+            if n.contains('.') {
+                return err(40235, format!("The field name '{n}' cannot contain '.'"));
+            }
+            if n.starts_with('$') {
+                return err(40236, format!("The field name '{n}' cannot be an operator name"));
+            }
+            acc(n, &e)
+        })
+        .collect()
 }
 
 pub fn parse(p: &El) -> Res<Vec<Stage>> {
@@ -187,11 +196,7 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
         },
         "$unwind" => match e.t {
             STR => Stage::Unwind { path: field_path(name, Some(*e))?, index: None, keep: false },
-            DOC => Stage::Unwind {
-                path: field_path(name, get(e.v, b"path"))?,
-                index: opt_str(e.v, "includeArrayIndex").map(Path::new),
-                keep: opt_bool(e.v, "preserveNullAndEmptyArrays", false),
-            },
+            DOC => Stage::Unwind { path: field_path(name, get(e.v, b"path"))?, index: opt_str(e.v, "includeArrayIndex").map(Path::new), keep: opt_bool(e.v, "preserveNullAndEmptyArrays", false) },
             _ => return err(15981, format!("expected either a string or an object as specification for $unwind stage, got {}", type_name(e.t))),
         },
         "$replaceRoot" => match get(want_doc(name, e)?, b"newRoot") {
@@ -364,7 +369,9 @@ impl AccDef {
         }
     }
     fn add(&self, s: &mut St, c: &Ctx, doc: &[u8]) -> Res<()> {
-        if let St::One(Some(_)) = s && self.op == "$first" {
+        if let St::One(Some(_)) = s
+            && self.op == "$first"
+        {
             return Ok(());
         }
         let v = self.arg.eval(c)?;
@@ -534,7 +541,12 @@ enum Work {
     Left(i64),
     Groups(Groups),
     /// Sort: key, number, document; `top` to keep, 0 for all.
-    Sort { v: Vec<(Vec<u8>, u64, Vec<u8>)>, n: u64, mem: usize, top: usize },
+    Sort {
+        v: Vec<(Vec<u8>, u64, Vec<u8>)>,
+        n: u64,
+        mem: usize,
+        top: usize,
+    },
     Docs(Vec<Vec<u8>>, u64),
     Facet(Vec<Pipe>),
 }
@@ -661,7 +673,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Vec<u8>, n: &mut usize, env: &mut 
             *n += 1;
             *mem += k.len() + doc.len() + 80;
             v.push((k, *n, doc.to_vec()));
-            if *top > 0 && v.len() >= *top * 2 + 64 {
+            if *top > 0 && v.len() >= top.saturating_mul(2).saturating_add(64) {
                 v.select_nth_unstable(*top - 1);
                 v.truncate(*top);
                 *mem = v.iter().map(|x| x.0.len() + x.2.len() + 80).sum();
@@ -692,9 +704,21 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Vec<u8>, n: &mut usize, env: &mut 
                     }
                     Ok(true)
                 }
-                Some(a) if a.t == ARRAY => if *keep { give(None, None, buf) } else { Ok(true) },
+                Some(a) if a.t == ARRAY => {
+                    if *keep {
+                        give(None, None, buf)
+                    } else {
+                        Ok(true)
+                    }
+                }
                 Some(a) if !a.is_nullish() => give(Some(a), None, buf),
-                a => if *keep { give(a, None, buf) } else { Ok(true) },
+                a => {
+                    if *keep {
+                        give(a, None, buf)
+                    } else {
+                        Ok(true)
+                    }
+                }
             }
         }
         (Stage::Lookup(l), _) => {
@@ -988,12 +1012,14 @@ impl Lookup {
 }
 impl Stage {
     fn bind(&mut self, vars: &[(String, V<'static>)]) {
-        let accs = |a: &mut Vec<AccDef>| a.iter_mut().for_each(|a| {
-            a.arg.bind(vars);
-            if let Some(n) = &mut a.n {
-                n.bind(vars);
-            }
-        });
+        let accs = |a: &mut Vec<AccDef>| {
+            a.iter_mut().for_each(|a| {
+                a.arg.bind(vars);
+                if let Some(n) = &mut a.n {
+                    n.bind(vars);
+                }
+            })
+        };
         match self {
             Stage::Match(m) => m.bind(vars),
             Stage::Project(p) => p.bind(vars),
@@ -1108,33 +1134,34 @@ impl Agg {
         // counting everything needs no documents
         if matches!(q.filter, M::True)
             && let Some(Stage::Group(Key::Ex(Ex::Const(id)), acc)) = stages.first()
-            && acc.iter().all(|a| a.op == "$sum" && matches!(&a.arg, Ex::Const(v) if v.el().is_int())) {
-                let n = c.read().ids.count as i64;
-                let id = id.clone();
-                let mut d = vec![];
-                if n > 0 {
-                    let x = d.begin();
-                    d.raw(id.t, b"_id", &id.b);
-                    for a in acc {
-                        if let Ex::Const(v) = &a.arg {
-                            let v = expr::multiply(&V::int(n).el(), &v.el());
-                            d.raw(v.t, a.name.as_bytes(), &v.b);
-                        }
+            && acc.iter().all(|a| a.op == "$sum" && matches!(&a.arg, Ex::Const(v) if v.el().is_int()))
+        {
+            let n = c.read().ids.count as i64;
+            let id = id.clone();
+            let mut d = vec![];
+            if n > 0 {
+                let x = d.begin();
+                d.raw(id.t, b"_id", &id.b);
+                for a in acc {
+                    if let Ex::Const(v) = &a.arg {
+                        let v = expr::multiply(&V::int(n).el(), &v.el());
+                        d.raw(v.t, a.name.as_bytes(), &v.b);
                     }
-                    d.end(x);
                 }
-                stages.remove(0);
-                a.input = d;
-                a.pipe = Pipe::new(stages);
-                return Ok(a);
+                d.end(x);
             }
+            stages.remove(0);
+            a.input = d;
+            a.pipe = Pipe::new(stages);
+            return Ok(a);
+        }
         if let Some(Stage::Sort(s)) = stages.first() {
             q.sort = s.clone();
             stages.remove(0);
         }
         loop {
             match stages.first() {
-                Some(Stage::Skip(n)) if q.limit == 0 => q.skip += n,
+                Some(Stage::Skip(n)) if q.limit == 0 => q.skip = q.skip.saturating_add(*n),
                 Some(Stage::Limit(n)) => q.limit = if q.limit == 0 { *n } else { q.limit.min(*n) },
                 _ => break,
             }

@@ -182,16 +182,8 @@ impl Loop {
         let addr = sock.peer_addr().ok();
         let id = self.srv.conns_made.fetch_add(1, Relaxed) + 1;
         self.srv.conns.fetch_add(1, Relaxed);
-        let sess = Session {
-            id,
-            addr: addr.map_or(String::new(), |a| a.to_string()),
-            local: addr.is_some_and(|a: SocketAddr| a.ip().is_loopback()),
-            app: String::new(),
-            users: vec![],
-            privs: vec![],
-            ver: 0,
-            scram: None,
-        };
+        let sess =
+            Session { id, addr: addr.map_or(String::new(), |a| a.to_string()), local: addr.is_some_and(|a: SocketAddr| a.ip().is_loopback()), app: String::new(), users: vec![], privs: vec![], ver: 0, scram: None };
         self.conns[fd] = Some(Box::new(Conn { sock, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, dead: false }));
     }
     fn close(&mut self, fd: usize) {

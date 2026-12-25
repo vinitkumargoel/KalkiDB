@@ -4,7 +4,7 @@ use crate::agg::{self, Agg, Env};
 use crate::auth::{self, On, Priv, Scram, action, allows};
 use crate::bson::*;
 use crate::err::*;
-use crate::exec::{self, Cursor, MOVED, Query, Run, check_live};
+use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, check_live};
 use crate::expr;
 use crate::project::Proj;
 use crate::query::{self, M};
@@ -756,7 +756,9 @@ fn others(p: &El, out: &mut Vec<String>) {
                 b"$lookup" | b"$unionWith" | b"$graphLookup" => {
                     let n = opt_str(if e.t == DOC { e.v } else { EMPTY }, if e.key == b"$unionWith" { "coll" } else { "from" });
                     out.extend(n.or(e.as_str()).map(str::to_string));
-                    if e.t == DOC && let Some(p) = get(e.v, b"pipeline") {
+                    if e.t == DOC
+                        && let Some(p) = get(e.v, b"pipeline")
+                    {
                         others(&p, out);
                     }
                 }
@@ -791,7 +793,9 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         agg::bind(&mut stages, &vars);
     }
     let mut made = None;
-    if let Some(agg::Stage::Source(n, e)) = stages.first() && n != "$documents" {
+    if let Some(agg::Stage::Source(n, e)) = stages.first()
+        && n != "$documents"
+    {
         made = Some(admin::source(cx, n, &get(e, b"").unwrap(), from)?);
     }
     let mut env = Env { db: &srv.db, run: &mut cx.run, dbname: cx.db };
@@ -857,7 +861,7 @@ struct WriteErrors {
 impl WriteErrors {
     /// Notes a statement's failure; errors that end the whole command are passed on.
     fn add(&mut self, index: usize, e: Err) -> Res<()> {
-        if matches!(e.code, OFFLOAD | MOVED | TIMEOUT | INTERRUPTED) {
+        if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) {
             return Err(e);
         }
         let d = self.buf.begin_el(DOC, &idx(self.n));
@@ -946,7 +950,7 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         }
     }
-    cx.run.wrote = true;
+    cx.run.changes += 1;
     cx.nret = n;
     o.int("n", n);
     errs.finish(o);
@@ -976,7 +980,7 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, filter: &M) -> Res<Option<Vec<u8>>>
         return Ok(None);
     }
     d.insert(&db.log, &c, &new)?;
-    cx.run.wrote = true;
+    cx.run.changes += 1;
     Ok(Some(new))
 }
 fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -993,63 +997,72 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
-        let mut one = || -> Res<()> {
-            let vars = cx.vars(cx.body)?;
-            let mut filter = cx.filter(get(s, b"q"))?;
-            if !vars.is_empty() {
-                filter.bind(&vars);
-            }
-            let Some(u) = get(s, b"u") else { return err(40414, "BSON field 'update.updates.u' is missing but a required field") };
-            let u = Update::parse(&u, get(s, b"arrayFilters"))?;
-            let many = opt_bool(s, "multi", false);
-            let up = opt_bool(s, "upsert", false);
-            if many && matches!(u, Update::Replace(_)) {
-                return err(PARSE, "multi update is not supported for replacement-style update");
-            }
-            if up && cx.srv.auth {
-                cx.need(On::Ns(cx.db, name), "insert")?;
-            }
-            let q = Query { filter, hint: hint(s), sort: sort(s, "sort")?, ..Default::default() };
-            loop {
-                let mut hits = 0;
-                if let Some(c) = cx.srv.db.coll(&ns) {
-                    let db = &cx.srv.db;
-                    if many {
-                        if exec::single_id(&q.filter).is_none() && c.read().ids.count > 2000 {
-                            cx.run.heavy()?;
-                        }
-                        let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
-                        exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
+        let r = loop {
+            let before = cx.run.changes;
+            let mut one = || -> Res<()> {
+                let vars = cx.vars(cx.body)?;
+                let mut filter = cx.filter(get(s, b"q"))?;
+                if !vars.is_empty() {
+                    filter.bind(&vars);
+                }
+                let Some(u) = get(s, b"u") else { return err(40414, "BSON field 'update.updates.u' is missing but a required field") };
+                let u = Update::parse(&u, get(s, b"arrayFilters"))?;
+                let many = opt_bool(s, "multi", false);
+                let up = opt_bool(s, "upsert", false);
+                if many && matches!(u, Update::Replace(_)) {
+                    return err(PARSE, "multi update is not supported for replacement-style update");
+                }
+                if up && cx.srv.auth {
+                    cx.need(On::Ns(cx.db, name), "insert")?;
+                }
+                let q = Query { filter, hint: hint(s), sort: sort(s, "sort")?, ..Default::default() };
+                loop {
+                    let mut hits = 0;
+                    if let Some(c) = cx.srv.db.coll(&ns) {
+                        let db = &cx.srv.db;
+                        if many {
+                            if exec::single_id(&q.filter).is_none() && c.read().ids.count > 2000 {
+                                cx.run.heavy()?;
+                            }
+                            let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
+                            exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
+                                let new = u.apply(old, &q.filter, false)?;
+                                modified += put(db, &c, d, rid, old, &new)?.modified as i64;
+                                hits += 1;
+                                Ok(())
+                            })
+                            .inspect_err(|_| n += hits)?;
+                        } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                             let new = u.apply(old, &q.filter, false)?;
-                            modified += put(db, &c, d, rid, old, &new)?.modified as i64;
-                            hits += 1;
-                            Ok(())
-                        }).inspect_err(|_| n += hits)?;
-                    } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
-                        let new = u.apply(old, &q.filter, false)?;
-                        put(db, &c, d, rid, old, &new)
-                    })? {
-                        hits = 1;
-                        modified += x.modified as i64;
+                            put(db, &c, d, rid, old, &new)
+                        })? {
+                            hits = 1;
+                            modified += x.modified as i64;
+                        }
+                    }
+                    if hits > 0 || !up {
+                        n += hits;
+                        return Ok(());
+                    }
+                    if let Some(new) = upsert(cx, &ns, &u, &q.filter)? {
+                        n += 1;
+                        let id = get(&new, b"_id").unwrap();
+                        let d = ups.begin_el(DOC, &idx(nups));
+                        ups.i32("index", i as i32);
+                        ups.el(&id);
+                        ups.end(d);
+                        nups += 1;
+                        return Ok(());
                     }
                 }
-                if hits > 0 || !up {
-                    n += hits;
-                    return Ok(());
-                }
-                if let Some(new) = upsert(cx, &ns, &u, &q.filter)? {
-                    n += 1;
-                    let id = get(&new, b"_id").unwrap();
-                    let d = ups.begin_el(DOC, &idx(nups));
-                    ups.i32("index", i as i32);
-                    ups.el(&id);
-                    ups.end(d);
-                    nups += 1;
-                    return Ok(());
-                }
+            };
+            match one() {
+                Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
+                Err(e) if e.code == MOVED => break err(KILLED, "query plan killed :: collection dropped"),
+                r => break r,
             }
         };
-        if let Err(e) = one() {
+        if let Err(e) = r {
             errs.add(i, e)?;
             if ordered {
                 break;
@@ -1080,28 +1093,36 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
-        let mut one = || -> Res<()> {
-            let q = Query { filter: cx.filter(get(s, b"q"))?, hint: hint(s), ..Default::default() };
-            let limit = match get(s, b"limit").and_then(|l| l.as_i64()) {
-                Some(l @ (0 | 1)) => l,
-                Some(l) => return err(PARSE, format!("The limit field in delete objects must be 0 or 1. Got {l}")),
-                None => return err(40414, "BSON field 'delete.deletes.limit' is missing but a required field"),
+        let r = loop {
+            let before = cx.run.changes;
+            let mut one = || -> Res<()> {
+                let q = Query { filter: cx.filter(get(s, b"q"))?, hint: hint(s), ..Default::default() };
+                let limit = match get(s, b"limit").and_then(|l| l.as_i64()) {
+                    Some(l @ (0 | 1)) => l,
+                    Some(l) => return err(PARSE, format!("The limit field in delete objects must be 0 or 1. Got {l}")),
+                    None => return err(40414, "BSON field 'delete.deletes.limit' is missing but a required field"),
+                };
+                let db = &cx.srv.db;
+                let Some(c) = db.coll(&ns) else { return Ok(()) };
+                if limit == 1 {
+                    n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, _| d.remove(&db.log, &c, rid))?.is_some() as i64;
+                    return Ok(());
+                }
+                if exec::single_id(&q.filter).is_none() && c.read().ids.count > 2000 {
+                    cx.run.heavy()?;
+                }
+                exec::change_many(db, &c, q, &mut cx.run, &mut |d, rid, _| {
+                    n += 1;
+                    d.remove(&db.log, &c, rid)
+                })
             };
-            let db = &cx.srv.db;
-            let Some(c) = db.coll(&ns) else { return Ok(()) };
-            if limit == 1 {
-                n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, _| d.remove(&db.log, &c, rid))?.is_some() as i64;
-                return Ok(());
+            match one() {
+                Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
+                Err(e) if e.code == MOVED => break err(KILLED, "query plan killed :: collection dropped"),
+                r => break r,
             }
-            if exec::single_id(&q.filter).is_none() && c.read().ids.count > 2000 {
-                cx.run.heavy()?;
-            }
-            exec::change_many(db, &c, q, &mut cx.run, &mut |d, rid, _| {
-                n += 1;
-                d.remove(&db.log, &c, rid)
-            })
         };
-        if let Err(e) = one() {
+        if let Err(e) = r {
             errs.add(i, e)?;
             if ordered {
                 break;
@@ -1158,7 +1179,8 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
                 put(db, &c, d, rid, old, &doc)?;
                 Ok(())
-            })?.is_some();
+            })?
+            .is_some();
         }
         if hit {
             cx.nret = 1;

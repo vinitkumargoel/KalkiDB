@@ -34,6 +34,8 @@ pub struct Data {
     /// Counts changes, so work done under a read lock can tell whether it is stale.
     pub ver: u64,
     first: u32,
+    /// Set while records and indexes disagree.
+    busy: bool,
 }
 /// A thread failed halfway through a change. The log on disk is sound, so a restart puts memory right again.
 fn broken(ns: &str) -> ! {
@@ -45,10 +47,18 @@ impl Coll {
         Coll { id, ns: ns.into(), uuid, capped, data: RwLock::default(), drop: AtomicBool::new(false) }
     }
     pub fn read(&self) -> RwLockReadGuard<'_, Data> {
-        self.data.read().unwrap_or_else(|_| broken(&self.ns))
+        self.data.read().unwrap_or_else(|e| self.usable(e.into_inner()))
     }
     pub fn write(&self) -> RwLockWriteGuard<'_, Data> {
-        self.data.write().unwrap_or_else(|_| broken(&self.ns))
+        self.data.write().unwrap_or_else(|e| self.usable(e.into_inner()))
+    }
+    /// After a failure under the lock: carries on if it came before anything had changed.
+    fn usable<G: std::ops::Deref<Target = Data>>(&self, d: G) -> G {
+        if d.busy {
+            broken(&self.ns);
+        }
+        self.data.clear_poison();
+        d
     }
     pub fn db_name(&self) -> &str {
         self.ns.split_once('.').map_or(&self.ns, |x| x.0)
@@ -166,7 +176,16 @@ impl Db {
                 for u in get(d, b"users").iter().flat_map(|u| u.items()) {
                     let bin = |k: &[u8]| get(u.v, k).map_or(vec![], |b| b.v[5..].to_vec());
                     let s = |k| opt_str(u.v, k).unwrap_or("").to_string();
-                    cat.users.push(User { db: s("db"), name: s("user"), salt: bin(b"salt"), iter: opt_int(u.v, "iter", 0) as u32, stored: bin(b"stored"), server: bin(b"server"), roles: read_roles(u.v), custom: opt_doc(u.v, "custom").to_vec() });
+                    cat.users.push(User {
+                        db: s("db"),
+                        name: s("user"),
+                        salt: bin(b"salt"),
+                        iter: opt_int(u.v, "iter", 0) as u32,
+                        stored: bin(b"stored"),
+                        server: bin(b"server"),
+                        roles: read_roles(u.v),
+                        custom: opt_doc(u.v, "custom").to_vec(),
+                    });
                 }
                 for r in get(d, b"roles").iter().flat_map(|u| u.items()) {
                     let s = |k| opt_str(r.v, k).unwrap_or("").to_string();
@@ -449,7 +468,7 @@ impl Db {
         }
         let dead = used.saturating_sub(live);
         // entirely dead segments go at once; the rest only when it is worth the copying
-        best.filter(|b| b.0 < 0.001 || b.0 < 0.9 && dead * 3 > used && dead > 32 << 20).map(|b| b.1)
+        best.filter(|b| b.0 < 0.001 || b.0 < 0.9 && dead * 3 > used && dead > crate::log::SEG / 2).map(|b| b.1)
     }
     /// Copies what is still in use to the end of the log and deletes the segment.
     fn clean(&self, slot: usize) -> Res<bool> {
@@ -576,10 +595,12 @@ impl Data {
             keys.push(k);
         }
         let off = log.put(PUT, c.id, rid, doc)?;
+        self.busy = true;
         self.ids.add(rid, hash, off);
         for (i, k) in self.trees(rid).zip(keys) {
             i.put(k, rid);
         }
+        self.busy = false;
         self.bytes += doc.len() as u64;
         self.ver += 1;
         if let Some((size, max)) = c.capped {
@@ -599,10 +620,12 @@ impl Data {
         let mut change = vec![];
         for (n, i) in self.trees(rid).enumerate() {
             // untouched fields mean untouched keys
-            if i.def.partial.is_none() && i.def.key.iter().all(|(p, _)| {
-                let f = |d| get(d, &p.segs[0]).map(|e| (e.t, e.v));
-                f(old) == f(doc)
-            }) {
+            if i.def.partial.is_none()
+                && i.def.key.iter().all(|(p, _)| {
+                    let f = |d| get(d, &p.segs[0]).map(|e| (e.t, e.v));
+                    f(old) == f(doc)
+                })
+            {
                 continue;
             }
             let (a, b) = (i.keys(old)?, i.keys(doc)?);
@@ -614,6 +637,7 @@ impl Data {
             change.push((n, a, b));
         }
         let off = log.put(PUT, c.id, rid, doc)?;
+        self.busy = true;
         self.ids.moved(rid, off);
         let mut change = change.into_iter().peekable();
         for (n, i) in self.trees(rid).enumerate() {
@@ -627,6 +651,7 @@ impl Data {
                 i.tree.insert(&full(k));
             }
         }
+        self.busy = false;
         self.bytes = self.bytes + doc.len() as u64 - old.len() as u64;
         self.ver += 1;
         log.dead(old_off);
@@ -635,15 +660,18 @@ impl Data {
     pub fn remove(&mut self, log: &Log, c: &Coll, rid: u32) -> Res<()> {
         let off = self.ids.off(rid).unwrap();
         let old = log.rec(off).data;
+        let keys = self.trees(rid).map(|i| i.keys(old)).collect::<Res<Vec<_>>>()?;
         log.put(DEL, c.id, rid, &[])?;
-        for i in self.trees(rid) {
-            for mut k in i.keys(old)?.v {
+        self.busy = true;
+        for (i, k) in self.trees(rid).zip(keys) {
+            for mut k in k.v {
                 k.extend_from_slice(&rid.to_be_bytes());
                 i.tree.remove(&k);
             }
         }
         self.bytes -= old.len() as u64;
         self.ids.remove(rid, get(old, b"_id").map_or(0, |e| e.hash()));
+        self.busy = false;
         if self.ids.count == 0 {
             // an empty index can forget what it once held
             for i in self.trees(0) {

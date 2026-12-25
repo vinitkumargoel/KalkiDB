@@ -19,7 +19,8 @@ pub struct Run {
     /// Documents a network thread may look at before the command moves to the pool.
     pub budget: i64,
     /// A write has happened: the command can no longer start over elsewhere.
-    pub wrote: bool,
+    /// Documents changed so far. Once there are any, the command cannot start over.
+    pub changes: u64,
     pub killed: Option<Arc<AtomicBool>>,
     pub docs: u64,
     pub keys: u64,
@@ -28,13 +29,13 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, wrote: false, killed: None, docs: 0, keys: 0, plan: String::new(), plan_detail: None }
+        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, docs: 0, keys: 0, plan: String::new(), plan_detail: None }
     }
 }
 impl Run {
     pub fn tick(&mut self, looked: i64) -> Res<()> {
         self.budget -= looked;
-        if self.budget < 0 && !self.wrote {
+        if self.budget < 0 && self.changes == 0 {
             return err(OFFLOAD, "");
         }
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
@@ -61,7 +62,7 @@ pub struct Query {
     pub filter: M,
     pub sort: Vec<(Path, bool)>,
     pub skip: i64,
-    pub limit: i64, // 0: none
+    pub limit: i64,            // 0: none
     pub hint: Option<Vec<u8>>, // {"": hint}
     /// Fields read by the caller, for index-only answers.
     pub fields: Option<Vec<String>>,
@@ -75,9 +76,9 @@ impl Default for Query {
 /// Where a plan has got to.
 #[derive(Default)]
 struct At {
-    n: usize,      // range, id or branch
-    key: Vec<u8>,  // last key read in it
-    rid: u32,      // next record of a scan
+    n: usize,     // range, id or branch
+    key: Vec<u8>, // last key read in it
+    rid: u32,     // next record of a scan
     begun: bool,
 }
 pub struct Scan {
@@ -174,7 +175,7 @@ impl Scan {
                 }
                 Access::Index { name, ranges, back, covered, on_key, .. } => {
                     let Some(ix) = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name) else {
-                        return err(175, format!("query plan killed :: index '{name}' dropped"));
+                        return err(KILLED, format!("query plan killed :: index '{name}' dropped"));
                     };
                     let Some((lo, hi)) = (if *back { ranges.len().checked_sub(at.n + 1).map(|i| &ranges[i]) } else { ranges.get(at.n) }) else {
                         self.branch += 1;
@@ -212,7 +213,7 @@ impl Scan {
                                 let from = fake.len();
                                 let Some((used, missing)) = ix.readable(n).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
                                     // a value keys cannot give back arrived after planning
-                                    return err(175, "query plan killed :: the index no longer covers the query");
+                                    return err(KILLED, "query plan killed :: the index no longer covers the query");
                                 };
                                 o += used;
                                 if missing && fake[from] == NULL {
@@ -251,7 +252,7 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
     loop {
         let d = c.read();
         let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit + q.skip } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref() };
+        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref() };
         match plan::choose(&d, &w)? {
             Choice::Ready(p) => {
                 run.saw(&p);
@@ -397,7 +398,7 @@ impl Cursor {
         self.c.drop.load(Acquire)
     }
     fn sort(&mut self, db: &Db, run: &mut Run) -> Res<()> {
-        let top = if self.q.limit > 0 { (self.q.limit + self.q.skip) as usize } else { usize::MAX };
+        let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
         let mut v: Vec<(Box<[u8]>, u32)> = vec![];
         let (mut mem, mut k) = (0, vec![]);
         let mut worst: Option<Box<[u8]>> = None;
@@ -437,7 +438,7 @@ impl Cursor {
         let mut go = true;
         while go && !self.done {
             if self.gone() {
-                return err(175, "query plan killed :: collection dropped");
+                return err(KILLED, "query plan killed :: collection dropped");
             }
             let looked = run.docs + run.keys;
             let c = self.c.clone();
@@ -531,17 +532,20 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
             return Ok(None);
         }
         let r = f(&mut d, rid, doc)?;
-        run.wrote = true;
+        run.changes += 1;
         return Ok(Some(r));
     }
     loop {
         let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), fields: None };
         let mut cu = Cursor::open(db, c.clone(), q2, run)?;
         let mut hit = NO_RID;
-        cu.each(db, run, &mut |rid, _| {
+        match cu.each(db, run, &mut |rid, _| {
             hit = rid;
             Ok(false)
-        })?;
+        }) {
+            Err(e) if e.code == KILLED => continue, // its index was dropped: plan again
+            r => r?,
+        };
         if hit == NO_RID {
             return Ok(None);
         }
@@ -554,7 +558,7 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
             continue;
         };
         let r = f(&mut d, hit, doc)?;
-        run.wrote = true;
+        run.changes += 1;
         return Ok(Some(r));
     }
 }
@@ -564,6 +568,8 @@ pub fn check_live(c: &Coll) -> Res<()> {
 }
 /// The command should look its collection up again.
 pub const MOVED: i32 = -2;
+/// An index or collection a query was using is gone.
+pub const KILLED: i32 = 175;
 
 /// The one _id a filter asks for.
 pub fn single_id(m: &M) -> Option<El<'_>> {
@@ -576,20 +582,26 @@ pub fn single_id(m: &M) -> Option<El<'_>> {
 /// Changes every match, a group of records per lock.
 pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn FnMut(&mut Data, u32, &[u8]) -> Res<()>) -> Res<()> {
     let filter = q.filter.clone();
-    let mut cu = Cursor::open(db, c.clone(), q, run)?;
     // the full list first, so that documents an update moves in an index are not met again
     let mut rids = vec![];
-    cu.each(db, run, &mut |rid, _| {
-        rids.push(rid);
-        Ok(true)
-    })?;
+    loop {
+        let q2 = Query { filter: q.filter.clone(), sort: vec![], hint: q.hint.clone(), ..Default::default() };
+        let mut cu = Cursor::open(db, c.clone(), q2, run)?;
+        match cu.each(db, run, &mut |rid, _| {
+            rids.push(rid);
+            Ok(true)
+        }) {
+            Err(e) if e.code == KILLED => rids.clear(), // its index was dropped: plan again
+            r => break r?,
+        };
+    }
     for part in rids.chunks(64) {
         let mut d = c.write();
         check_live(c)?;
         for &rid in part {
             let Some(doc) = d.doc(&db.log, rid).filter(|doc| filter.matches(doc)) else { continue };
             f(&mut d, rid, doc)?;
-            run.wrote = true;
+            run.changes += 1;
         }
         drop(d);
         run.tick(0)?;

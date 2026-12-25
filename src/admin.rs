@@ -2,7 +2,7 @@
 use crate::agg::Env;
 use crate::auth::{self, On, Scram};
 use crate::bson::*;
-use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, find_query, hint, open_agg, open_cursor, op_kind, short};
+use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, find_query, hint, op_kind, open_agg, open_cursor, short};
 use crate::err::*;
 use crate::exec::{self, Cursor, Query, Run, check_live, now_ms};
 use crate::expr::json;
@@ -782,7 +782,10 @@ fn compare(have: &Def, new: &Def) -> Res<bool> {
     let both = || format!("Requested index: {}, existing index: {}", show(new), show(have));
     if have.name == new.name {
         if !same {
-            return err(86, format!("An existing index has the same name as the requested index. When index names are not specified, they are auto generated and can cause conflicts. Please refer to our documentation. {}", both()));
+            return err(
+                86,
+                format!("An existing index has the same name as the requested index. When index names are not specified, they are auto generated and can cause conflicts. Please refer to our documentation. {}", both()),
+            );
         }
         if !opts {
             return err(85, format!("An equivalent index already exists with the same name but different options. {}", both()));
@@ -917,7 +920,9 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 // ---- users and roles ----
 
 fn password(cx: &Cx) -> Res<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>> {
-    if let Some(m) = get(cx.body, b"mechanisms") && !m.items().any(|m| m.as_str() == Some("SCRAM-SHA-256")) {
+    if let Some(m) = get(cx.body, b"mechanisms")
+        && !m.items().any(|m| m.as_str() == Some("SCRAM-SHA-256"))
+    {
         return bad("only the SCRAM-SHA-256 mechanism is supported");
     }
     match get(cx.body, b"pwd") {
@@ -1385,7 +1390,9 @@ fn winning(p: Option<&Plan>, s: &Shape, c: Option<&Coll>, ran: Option<(i64, &Run
                 o.str("stage", "IXSCAN");
                 o.doc("keyPattern", key_doc);
                 o.str("indexName", name);
-                if let Some(c) = c && let Some(i) = c.read().idx.iter().find(|i| i.def.name == *name) {
+                if let Some(c) = c
+                    && let Some(i) = c.read().idx.iter().find(|i| i.def.name == *name)
+                {
                     o.bool("isMultiKey", i.multikey);
                     o.bool("isUnique", i.def.unique);
                     o.bool("isSparse", i.def.sparse);
@@ -1452,9 +1459,10 @@ pub fn expire(db: &Db) {
             let q = Query { filter: M::And(f), ..Default::default() };
             let c2 = c.clone();
             if let Err(e) = exec::change_many(db, &c, q, &mut run, &mut |d, rid, _| d.remove(&db.log, &c2, rid))
-                && e.code != exec::MOVED {
-                    eprintln!("ttl: {}: {}", c.ns, e.msg);
-                }
+                && e.code != exec::MOVED
+            {
+                eprintln!("ttl: {}: {}", c.ns, e.msg);
+            }
         }
     }
 }

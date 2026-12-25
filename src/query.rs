@@ -45,6 +45,7 @@ pub struct Path {
 }
 impl Path {
     pub fn new(s: &str) -> Path {
+        let s = s.split('\0').next().unwrap(); // names end at a NUL byte
         Path { s: s.into(), segs: s.split('.').map(|x| x.as_bytes().into()).collect() }
     }
     fn this() -> Path {

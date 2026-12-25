@@ -168,7 +168,15 @@ impl Zone {
             Zone::Table(t, before, rule) => {
                 let s = ms.div_euclid(1000);
                 let i = t.partition_point(|x| x.0 <= s);
-                1000 * if i == t.len() && let Some(r) = rule { r.at(s) } else if i == 0 { *before } else { t[i - 1].1 }
+                1000 * if i == t.len()
+                    && let Some(r) = rule
+                {
+                    r.at(s)
+                } else if i == 0 {
+                    *before
+                } else {
+                    t[i - 1].1
+                }
             }
         }
     }
@@ -182,6 +190,7 @@ impl Zone {
 
 pub fn format(f: &str, ms: i64, z: &Zone) -> Res<String> {
     use std::fmt::Write;
+    let ms = sane(ms);
     let off = z.offset(ms);
     let p = parts(ms + off);
     let mut o = String::new();
@@ -332,6 +341,10 @@ pub fn read(s: &str, f: Option<&str>, z: &Zone) -> Option<i64> {
 fn monday(s: &str) -> Option<i64> {
     ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].iter().position(|d| s.to_ascii_lowercase().starts_with(d)).map(|i| i as i64)
 }
+/// Keeps a date far enough from the end of the number range to do sums with it.
+fn sane(ms: i64) -> i64 {
+    ms.clamp(-(1 << 61), 1 << 61)
+}
 /// Adds n units; month-based units clamp to the month's last day.
 pub fn add(ms: i64, unit: &str, n: i64, z: &Zone) -> Res<i64> {
     let small = match unit {
@@ -344,22 +357,35 @@ pub fn add(ms: i64, unit: &str, n: i64, z: &Zone) -> Res<i64> {
     if small > 0 {
         return n.checked_mul(small).and_then(|x| ms.checked_add(x)).map_or_else(|| err(5166406, "$dateAdd overflowed"), Ok);
     }
+    let ms = sane(ms);
     let local = ms + z.offset(ms);
+    if n.unsigned_abs() > 1 << 40 {
+        return err(5166406, "$dateAdd overflowed");
+    }
     let p = parts(local);
     let day = match unit {
         "day" => p.day + n,
         "week" => p.day + 7 * n,
         "month" | "quarter" | "year" => {
-            let m = p.mo + n * match unit { "month" => 1, "quarter" => 3, _ => 12 };
+            let m = p.mo
+                + n * match unit {
+                    "month" => 1,
+                    "quarter" => 3,
+                    _ => 12,
+                };
             days(p.y, m, 1) + (p.d - 1).min(days(p.y, m + 1, 1) - days(p.y, m, 1) - 1)
         }
         _ => return err(PARSE, format!("unknown time unit value: {unit}")),
     };
+    if day.unsigned_abs() > 1 << 36 {
+        return err(5166406, "$dateAdd overflowed");
+    }
     Ok(z.to_utc(day * DAY + local.rem_euclid(DAY)))
 }
 /// Start of the bin that holds ms.
 pub fn trunc(ms: i64, unit: &str, bin: i64, z: &Zone, week_start: &str) -> Res<i64> {
     const EPOCH: i64 = 10957; // 2000-01-01, a Saturday
+    let (ms, bin) = (sane(ms), bin.min(1 << 36));
     let small = match unit {
         "millisecond" => 1,
         "second" => 1000,
@@ -381,7 +407,12 @@ pub fn trunc(ms: i64, unit: &str, bin: i64, z: &Zone, week_start: &str) -> Res<i
             zero + (p.day - zero).div_euclid(7 * bin) * 7 * bin
         }
         "month" | "quarter" | "year" => {
-            let k = bin * match unit { "month" => 1, "quarter" => 3, _ => 12 };
+            let k = bin
+                * match unit {
+                    "month" => 1,
+                    "quarter" => 3,
+                    _ => 12,
+                };
             let m = (p.y - 2000) * 12 + p.mo - 1;
             days(2000, m.div_euclid(k) * k + 1, 1)
         }
@@ -398,6 +429,7 @@ pub fn diff(a: i64, b: i64, unit: &str, z: &Zone, week_start: &str) -> Res<i64> 
         "hour" => 3_600_000,
         _ => 0,
     };
+    let (a, b) = (sane(a), sane(b));
     let (p, q) = (parts(a + z.offset(a)), parts(b + z.offset(b)));
     if small > 0 {
         return Ok((b + z.offset(a) * (unit == "hour") as i64).div_euclid(small) - (a + z.offset(a) * (unit == "hour") as i64).div_euclid(small));

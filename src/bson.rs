@@ -98,15 +98,15 @@ fn val_size(t: u8, v: &[u8]) -> Option<usize> {
     (n <= v.len()).then_some(n)
 }
 
-/// Iterates over the elements of a document; stops early on malformed data.
+/// Iterates over the elements of a document. Anything else, such as a number's bytes, reads as an empty one.
 #[derive(Clone)]
 pub struct Iter<'a> {
     pub rest: &'a [u8],
 }
 #[inline]
 pub fn iter(doc: &[u8]) -> Iter<'_> {
-    let n = rd32(doc) as usize;
-    Iter { rest: &doc[4..n - 1] }
+    let n = doc.first_chunk().map_or(0, |n| u32::from_le_bytes(*n) as usize);
+    Iter { rest: doc.get(4..n.wrapping_sub(1)).unwrap_or(&[]) }
 }
 impl<'a> Iterator for Iter<'a> {
     type Item = El<'a>;
@@ -138,8 +138,8 @@ pub fn validate(p: &[u8], depth: usize) -> Option<&[u8]> {
                 return None;
             }
         }
-        if e.t == BOOL && e.v[0] > 1 {
-            return None;
+        if e.t == BOOL && e.v[0] > 1 || e.t == CODEWS {
+            return None; // scoped code has no use here
         }
     }
     it.rest.is_empty().then_some(&p[..n])
@@ -248,11 +248,7 @@ pub fn dec_to_f64(v: &[u8]) -> f64 {
     if comb == 30 {
         return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
     }
-    let (exp, coef) = if bits >> 125 & 3 == 3 {
-        ((bits >> 111) as i32 & 0x3FFF, 0)
-    } else {
-        ((bits >> 113) as i32 & 0x3FFF, bits & ((1 << 113) - 1))
-    };
+    let (exp, coef) = if bits >> 125 & 3 == 3 { ((bits >> 111) as i32 & 0x3FFF, 0) } else { ((bits >> 113) as i32 & 0x3FFF, bits & ((1 << 113) - 1)) };
     let d: f64 = format!("{coef}e{}", exp - 6176).parse().unwrap_or(0.0);
     if neg { -d } else { d }
 }
@@ -493,11 +489,7 @@ pub fn decode(p: &[u8], desc: bool, num: u8, key: &[u8], o: &mut Vec<u8>) -> Opt
         }
         10 => {
             let b = w8(1)?;
-            let d = if b == 0 {
-                f64::NAN
-            } else {
-                f64::from_bits(if b >> 63 == 1 { b & !(1 << 63) } else { !b })
-            };
+            let d = if b == 0 { f64::NAN } else { f64::from_bits(if b >> 63 == 1 { b & !(1 << 63) } else { !b }) };
             let big = d.abs() >= TWO53;
             let r = if big { u16::from_be_bytes(take(9, 2)?.try_into().unwrap()) } else { 0 };
             match num {

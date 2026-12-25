@@ -81,7 +81,12 @@ fn main() {
         let c = srv.db.cat.read().unwrap();
         (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())
     };
-    eprintln!("sandpiperdb {}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}", env!("CARGO_PKG_VERSION"), start.elapsed().as_millis(), if auth { "" } else { ", no sign-in required" });
+    eprintln!(
+        "sandpiperdb {}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
+        env!("CARGO_PKG_VERSION"),
+        start.elapsed().as_millis(),
+        if auth { "" } else { ", no sign-in required" }
+    );
     if let Err(e) = net::serve(srv, &bind, threads) {
         fail(format!("{bind}:{port}: {e}"));
     }

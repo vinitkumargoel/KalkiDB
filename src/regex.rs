@@ -546,15 +546,16 @@ impl Regex {
         let text = |v: &[N]| v.iter().map_while(|n| if let N::Char(c) = n { Some(*c) } else { None }).collect::<String>();
         let (mut prefix, mut literal) = (None, None);
         if let N::Seq(v) = &n
-            && !has('i') {
-                if matches!(v.first(), Some(N::Start | N::AbsStart)) && !has('m') {
-                    prefix = Some(text(&v[1..])).filter(|s| !s.is_empty());
-                }
-                let t = text(v);
-                if t.chars().count() == v.len() {
-                    literal = Some(t);
-                }
+            && !has('i')
+        {
+            if matches!(v.first(), Some(N::Start | N::AbsStart)) && !has('m') {
+                prefix = Some(text(&v[1..])).filter(|s| !s.is_empty());
             }
+            let t = text(v);
+            if t.chars().count() == v.len() {
+                literal = Some(t);
+            }
+        }
         Ok(Regex { n, icase: has('i'), multi: has('m'), dotall: has('s'), groups: p.groups, names: p.names, prefix, literal })
     }
     /// First match at or after `from`: the whole match, then each group.
@@ -590,12 +591,30 @@ mod tests {
     #[test]
     fn patterns() {
         for (p, o, s, want) in [
-            ("^ab+c$", "", "abbbc", true), ("^ab+c$", "", "ac", false), ("B", "i", "abc", true), ("a.c", "", "a\nc", false), ("a.c", "s", "a\nc", true),
-            ("^(?!site:|project:).*:(2026-01-01|2026-01-02)$", "", "user:1:2026-01-02", true), ("^(?!site:|project:).*:(2026-01-01)$", "", "site:1:2026-01-01", false),
-            ("^[^:]+:(x|y)$", "", "a:b:x", false), ("^[^:]+:(x|y)$", "", "ab:y", true), ("^p(\\|.*)?$", "", "p|z", true), ("^p(\\|.*)?$", "", "pq", false),
-            ("(a|ab)(c|bcd)(d*)$", "", "abcd", true), ("(\\w+) \\1", "", "hey hey", true), ("\\bcat\\b", "", "a cat.", true), ("\\bcat\\b", "", "concat", false),
-            ("^x{2,3}$", "", "xxxx", false), ("a{,3}", "", "a{,3}", true), ("(?<=\\$)\\d+", "", "cost $42", true), ("(a*)*b", "", "aaaa", false),
-            ("É", "i", "é", true), ("^b", "m", "a\nb", true), ("[\\w.-]+@[a-z]+\\.com", "", "ana.b@example.com", true), ("a # c\n b", "x", "ab", true), ("(a+)+$", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!", false),
+            ("^ab+c$", "", "abbbc", true),
+            ("^ab+c$", "", "ac", false),
+            ("B", "i", "abc", true),
+            ("a.c", "", "a\nc", false),
+            ("a.c", "s", "a\nc", true),
+            ("^(?!site:|project:).*:(2026-01-01|2026-01-02)$", "", "user:1:2026-01-02", true),
+            ("^(?!site:|project:).*:(2026-01-01)$", "", "site:1:2026-01-01", false),
+            ("^[^:]+:(x|y)$", "", "a:b:x", false),
+            ("^[^:]+:(x|y)$", "", "ab:y", true),
+            ("^p(\\|.*)?$", "", "p|z", true),
+            ("^p(\\|.*)?$", "", "pq", false),
+            ("(a|ab)(c|bcd)(d*)$", "", "abcd", true),
+            ("(\\w+) \\1", "", "hey hey", true),
+            ("\\bcat\\b", "", "a cat.", true),
+            ("\\bcat\\b", "", "concat", false),
+            ("^x{2,3}$", "", "xxxx", false),
+            ("a{,3}", "", "a{,3}", true),
+            ("(?<=\\$)\\d+", "", "cost $42", true),
+            ("(a*)*b", "", "aaaa", false),
+            ("É", "i", "é", true),
+            ("^b", "m", "a\nb", true),
+            ("[\\w.-]+@[a-z]+\\.com", "", "ana.b@example.com", true),
+            ("a # c\n b", "x", "ab", true),
+            ("(a+)+$", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!", false),
         ] {
             assert_eq!(Regex::new(p, o).unwrap().is_match(s), want, "{p} on {s}");
         }

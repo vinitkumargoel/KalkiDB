@@ -217,7 +217,13 @@ impl Tree {
             } else {
                 let total: usize = keys.iter().map(|k| k.len()).sum();
                 let mut acc = 0;
-                keys.iter().position(|k| { acc += k.len(); acc * 2 >= total }).unwrap().clamp(1, keys.len() - 1)
+                keys.iter()
+                    .position(|k| {
+                        acc += k.len();
+                        acc * 2 >= total
+                    })
+                    .unwrap()
+                    .clamp(1, keys.len() - 1)
             };
             let (leafy, next) = (n.leaf, n.next);
             n.fill(keys[..cut].iter().map(|k| &k[..]));
@@ -398,8 +404,7 @@ impl Tree {
     }
     /// Memory held, roughly.
     pub fn mem(&self) -> usize {
-        self.nodes.iter().map(|n| n.data.capacity() + 2 * n.ends.capacity() + n.prefix.capacity()).sum::<usize>()
-            + self.nodes.capacity() * std::mem::size_of::<Node>()
+        self.nodes.iter().map(|n| n.data.capacity() + 2 * n.ends.capacity() + n.prefix.capacity()).sum::<usize>() + self.nodes.capacity() * std::mem::size_of::<Node>()
     }
     /// Builds from sorted, distinct keys: packed leaves, no splits.
     pub fn build(keys: &mut dyn Iterator<Item = &[u8]>) -> Tree {
@@ -516,10 +521,11 @@ mod tests {
                 } else {
                     assert_eq!(t.remove(&k), m.remove(&k));
                     if step > 30_000
-                        && let Some(k) = m.range(k..).next().cloned() {
-                            m.remove(&k);
-                            assert!(t.remove(&k));
-                        }
+                        && let Some(k) = m.range(k..).next().cloned()
+                    {
+                        m.remove(&k);
+                        assert!(t.remove(&k));
+                    }
                 }
                 if step % 5000 == 0 {
                     same(&t, &m);

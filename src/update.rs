@@ -54,7 +54,10 @@ impl Update {
         }
         if !iter(u.v).next().is_some_and(|e| e.key.starts_with(b"$")) {
             if let Some(e) = iter(u.v).find(|e| e.key.starts_with(b"$")) {
-                return err(52, format!("The dollar ($) prefixed field '{}' is not allowed in the context of an update's replacement document. Consider using an aggregation pipeline with $replaceWith.", key_str(e.key)?));
+                return err(
+                    52,
+                    format!("The dollar ($) prefixed field '{}' is not allowed in the context of an update's replacement document. Consider using an aggregation pipeline with $replaceWith.", key_str(e.key)?),
+                );
             }
             return Ok(Update::Replace(u.v.to_vec()));
         }
@@ -126,9 +129,7 @@ impl Update {
             }
         }
         // Fields are handled in name order, numbers as numbers.
-        items.sort_by(|a, b| {
-            a.segs.iter().zip(&b.segs).map(|(x, y)| seg_cmp(x, y)).find(|o| *o != Ordering::Equal).unwrap_or(a.segs.len().cmp(&b.segs.len()))
-        });
+        items.sort_by(|a, b| a.segs.iter().zip(&b.segs).map(|(x, y)| seg_cmp(x, y)).find(|o| *o != Ordering::Equal).unwrap_or(a.segs.len().cmp(&b.segs.len())));
         for (i, a) in items.iter().enumerate() {
             let clash = |p: &str, q: &str| p == q || p.strip_prefix(q).is_some_and(|r| r.starts_with('.')) || q.strip_prefix(p).is_some_and(|r| r.starts_with('.'));
             for b in &items[i + 1..] {
@@ -138,9 +139,10 @@ impl Update {
                 }
             }
             if let Op::Rename(to) = &a.op
-                && (items[i + 1..].iter().any(|b| matches!(&b.op, Op::Rename(t) if clash(t, to))) || items.iter().any(|b| b.path != a.path && clash(&b.path, to)) || clash(&a.path, to)) {
-                    return err(40, format!("Updating the path '{to}' would create a conflict at '{to}'"));
-                }
+                && (items[i + 1..].iter().any(|b| matches!(&b.op, Op::Rename(t) if clash(t, to))) || items.iter().any(|b| b.path != a.path && clash(&b.path, to)) || clash(&a.path, to))
+            {
+                return err(40, format!("Updating the path '{to}' would create a conflict at '{to}'"));
+            }
         }
         let positional = items.iter().any(|i| i.segs.iter().any(|s| &**s == b"$"));
         let mut fs = vec![];
@@ -348,7 +350,15 @@ fn edit(old: &[u8], array: bool, items: &[&Item], d: usize, filters: &[(String, 
         }
         if array {
             let Some(i) = seg_index(s) else {
-                return err(28, format!("Cannot create field '{}' in element {{{}: {}}}", String::from_utf8_lossy(s), if d > 0 { String::from_utf8_lossy(&items[0].segs[d - 1]) } else { "".into() }, expr::json(&El { t: ARRAY, key: b"", v: old })));
+                return err(
+                    28,
+                    format!(
+                        "Cannot create field '{}' in element {{{}: {}}}",
+                        String::from_utf8_lossy(s),
+                        if d > 0 { String::from_utf8_lossy(&items[0].segs[d - 1]) } else { "".into() },
+                        expr::json(&El { t: ARRAY, key: b"", v: old })
+                    ),
+                );
             };
             if i > n + 1_500_000 {
                 return err(28, "can't backfill more than 1500000 elements");
@@ -419,7 +429,12 @@ impl Op {
                         }
                         r
                     }
-                    Some(e) => return err(TYPE, format!("Cannot apply {} to a value of non-numeric type. {{{path}: {}}} has the field '{path}' of non-numeric type {}", if inc { "$inc" } else { "$mul" }, expr::json(&e), type_name(e.t))),
+                    Some(e) => {
+                        return err(
+                            TYPE,
+                            format!("Cannot apply {} to a value of non-numeric type. {{{path}: {}}} has the field '{path}' of non-numeric type {}", if inc { "$inc" } else { "$mul" }, expr::json(&e), type_name(e.t)),
+                        );
+                    }
                 }
             }
             Op::Min(v) | Op::Max(v) => match old {

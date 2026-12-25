@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-pub const SEG: u64 = 64 << 20;
+/// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
+pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
 const SLOTS: usize = 8192; // 512 GB
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
@@ -89,9 +90,7 @@ impl Log {
     pub fn open(dir: &str, mut replay: impl FnMut(&Log, u64, &Rec)) -> io::Result<Log> {
         let dir = PathBuf::from(dir);
         // SAFETY: reserves address space only.
-        let base = unsafe {
-            libc::mmap(std::ptr::null_mut(), SEG as usize * SLOTS, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0)
-        };
+        let base = unsafe { libc::mmap(std::ptr::null_mut(), SEG as usize * SLOTS, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
         if base == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
@@ -162,6 +161,9 @@ impl Log {
                 }
             }
             if pos < len {
+                if is_last && log.bytes(slot, pos, len).iter().any(|&b| b != 0) {
+                    eprintln!("recovery: dropping a write cut short at segment {slot:05} byte {pos}");
+                }
                 file.set_len(pos)?;
             }
             last = Some((slot, *seq, pos, file));
@@ -196,6 +198,10 @@ impl Log {
             libc::madvise(at, SEG as usize, libc::MADV_RANDOM);
         }
         Ok(())
+    }
+    fn bytes(&self, slot: usize, from: u64, to: u64) -> &[u8] {
+        // SAFETY: callers stay inside the file, and only recovery, which has the log to itself, looks here.
+        unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG + from), (to - from) as usize) }
     }
     /// The record at pos when it is whole and its checksum holds.
     fn valid(&self, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {

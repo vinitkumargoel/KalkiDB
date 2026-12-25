@@ -157,11 +157,7 @@ impl Proj {
         }
         go(d, "", find, &mut n, &mut inc, &mut exc, &mut id, &mut first, &mut computed)?;
         let slices = n.iter().any(|x| matches!(x.1, Child::Slice(..)));
-        let mode = if inc.is_some() || computed || exc.is_none() && id == Some(true) && !slices {
-            Mode::Include
-        } else {
-            Mode::Exclude
-        };
+        let mode = if inc.is_some() || computed || exc.is_none() && id == Some(true) && !slices { Mode::Include } else { Mode::Exclude };
         let has_id = n.iter().any(|x| &*x.0 == b"_id");
         match mode {
             Mode::Include if id != Some(false) && !has_id => n.insert(0, (b"_id"[..].into(), Child::Keep)),
@@ -175,7 +171,9 @@ impl Proj {
         let at = match &self.first {
             Some(p) => match m.position(doc, p) {
                 Some(i) => i,
-                None if get_path(doc, p.as_bytes()).is_some_and(|a| a.t == ARRAY) => return err(51246, "Executor error during find command :: caused by :: positional operator '.$' couldn't find a matching element in the array"),
+                None if get_path(doc, p.as_bytes()).is_some_and(|a| a.t == ARRAY) => {
+                    return err(51246, "Executor error during find command :: caused by :: positional operator '.$' couldn't find a matching element in the array");
+                }
                 None => 0,
             },
             None => 0,
@@ -195,7 +193,7 @@ impl Proj {
                 }
                 continue;
             };
-            left -= 1;
+            left = left.saturating_sub(1); // a name can be there twice
             match ch {
                 Child::Keep => o.el(&e),
                 Child::Drop => {}
@@ -247,7 +245,10 @@ impl Proj {
                     }
                 }
                 Child::Elem(m) => {
-                    if let Some(e) = get(doc, k) && e.t == ARRAY && let Some(x) = iter(e.v).find(|x| m.matches_value(x)) {
+                    if let Some(e) = get(doc, k)
+                        && e.t == ARRAY
+                        && let Some(x) = iter(e.v).find(|x| m.matches_value(x))
+                    {
                         o.raw(ARRAY, k, &V::array([V::of(x)]).b);
                     }
                 }

@@ -73,11 +73,7 @@ impl Iv {
     fn range(&self, desc: bool) -> Range {
         let inv = |k: &[u8]| k.iter().map(|b| !b).collect::<Vec<u8>>();
         let at = |k: &[u8], past: bool| if past { after(k) } else { k.to_vec() };
-        if desc {
-            (at(&inv(&self.hi.0), !self.hi.1), at(&inv(&self.lo.0), self.lo.1))
-        } else {
-            (at(&self.lo.0, !self.lo.1), at(&self.hi.0, self.hi.1))
-        }
+        if desc { (at(&inv(&self.hi.0), !self.hi.1), at(&inv(&self.lo.0), self.lo.1)) } else { (at(&self.lo.0, !self.lo.1), at(&self.hi.0, self.hi.1)) }
     }
 }
 
@@ -244,7 +240,13 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
             iv = Some(match iv {
                 None => b,
                 // conditions on one array may be met by different items, unless one $elemMatch holds both
-                Some(a) if i.multikey && !(elem && *e) => if points(&b) < points(&a) { b } else { a },
+                Some(a) if i.multikey && !(elem && *e) => {
+                    if points(&b) < points(&a) {
+                        b
+                    } else {
+                        a
+                    }
+                }
                 Some(a) => both(a, &b),
             });
             elem = *e;
@@ -253,10 +255,14 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
     }
     if i.def.sparse {
         // rows missing every field are not in the index
-        let has = i.def.key.iter().any(|(p, _)| ps.iter().any(|(s, x, _)| *s == p.s && {
-            let m = M::Path(p.clone(), (*x).clone());
-            implies(std::slice::from_ref(&m), &M::Path(p.clone(), P::Exists))
-        }));
+        let has = i.def.key.iter().any(|(p, _)| {
+            ps.iter().any(|(s, x, _)| {
+                *s == p.s && {
+                    let m = M::Path(p.clone(), (*x).clone());
+                    implies(std::slice::from_ref(&m), &M::Path(p.clone(), P::Exists))
+                }
+            })
+        });
         if !has {
             return None;
         }
@@ -273,11 +279,18 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
         }
         if iv.iter().all(Iv::is_point) && pre.len() * iv.len() <= MAX_RANGES {
             single.push(iv.len() == 1);
-            pre = pre.iter().flat_map(|p| iv.iter().map(|x| {
-                let mut k = p.clone();
-                k.extend(x.lo.0.iter().map(|b| if *desc { !b } else { *b }));
-                k
-            }).collect::<Vec<_>>()).collect();
+            pre = pre
+                .iter()
+                .flat_map(|p| {
+                    iv.iter()
+                        .map(|x| {
+                            let mut k = p.clone();
+                            k.extend(x.lo.0.iter().map(|b| if *desc { !b } else { *b }));
+                            k
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
             continue;
         }
         if pre.len() * iv.len() > MAX_RANGES {
@@ -286,21 +299,31 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
             let hi = iv.iter().map(|x| x.range(*desc).1).max().unwrap();
             ranges = Some(pre.iter().map(|p| ([&p[..], &lo].concat(), [&p[..], &hi].concat())).collect());
         } else {
-            ranges = Some(pre.iter().flat_map(|p| iv.iter().map(|x| {
-                let (a, b) = x.range(*desc);
-                ([&p[..], &a].concat(), [&p[..], &b].concat())
-            }).collect::<Vec<_>>()).collect());
+            ranges = Some(
+                pre.iter()
+                    .flat_map(|p| {
+                        iv.iter()
+                            .map(|x| {
+                                let (a, b) = x.range(*desc);
+                                ([&p[..], &a].concat(), [&p[..], &b].concat())
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect(),
+            );
         }
         break;
     }
     let mut ranges = ranges.unwrap_or_else(|| {
-        pre.into_iter().map(|mut p| {
-            if p.len() > MAX_KEY - 16 {
-                p.truncate(MAX_KEY - 16); // long keys are cut in the index
-            }
-            let hi = if p.is_empty() { vec![255; 8] } else { after(&p) };
-            (p, hi)
-        }).collect()
+        pre.into_iter()
+            .map(|mut p| {
+                if p.len() > MAX_KEY - 16 {
+                    p.truncate(MAX_KEY - 16); // long keys are cut in the index
+                }
+                let hi = if p.is_empty() { vec![255; 8] } else { after(&p) };
+                (p, hi)
+            })
+            .collect()
     });
     if i.cut {
         for r in &mut ranges {
@@ -347,7 +370,17 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
     Some(Cand { i, ranges: merged, bound, sorted })
 }
 fn points(v: &[Iv]) -> usize {
-    v.iter().map(|x| if x.is_point() { 1 } else if x.lo.0.len() > 1 && x.hi.0.len() > 1 { 100 } else { 1000 }).sum()
+    v.iter()
+        .map(|x| {
+            if x.is_point() {
+                1
+            } else if x.lo.0.len() > 1 && x.hi.0.len() > 1 {
+                100
+            } else {
+                1000
+            }
+        })
+        .sum()
 }
 /// Keys in the ranges, counted up to a limit.
 fn count(i: &Index, r: &[Range], max: usize) -> usize {
@@ -407,28 +440,28 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         return ready(Access::Scan { back }, true);
     }
     if hinted.as_deref().is_none_or(|h| h == "_id_")
-        && let Some(Access::Ids(mut v)) = by_id(&ps) {
-            // each once, and in _id order, which a sort may want
-            v.sort_by(|a, b| a.el().cmp(&b.el()));
-            v.dedup_by(|a, b| a.el().same(&b.el()));
-            let mut sorted = w.sort.is_empty() || v.len() <= 1;
-            if let Some((p, desc)) = w.sort.first() && p.s == "_id" {
-                sorted = true;
-                if *desc {
-                    v.reverse();
-                }
+        && let Some(Access::Ids(mut v)) = by_id(&ps)
+    {
+        // each once, and in _id order, which a sort may want
+        v.sort_by(|a, b| a.el().cmp(&b.el()));
+        v.dedup_by(|a, b| a.el().same(&b.el()));
+        let mut sorted = w.sort.is_empty() || v.len() <= 1;
+        if let Some((p, desc)) = w.sort.first()
+            && p.s == "_id"
+        {
+            sorted = true;
+            if *desc {
+                v.reverse();
             }
-            return ready(Access::Ids(v), sorted);
         }
+        return ready(Access::Ids(v), sorted);
+    }
     // _id order or ranges use an index built on first need
     let wants_id = hinted.as_deref() == Some("_id_") || ps.iter().any(|p| p.0 == "_id" && bounds(p.1).is_some()) || w.sort.first().is_some_and(|s| s.0.s == "_id");
     if wants_id && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
         return Ok(Choice::NeedById);
     }
-    let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done()))
-        .filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name))
-        .filter_map(|i| candidate(i, all, &ps, w.sort))
-        .collect();
+    let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name)).filter_map(|i| candidate(i, all, &ps, w.sort)).collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {
         return ready(Access::Index { name: x.i.def.name.clone(), ranges: vec![], back: false, dedup: false, covered: false, on_key: None, key_doc: x.i.def.key_doc.clone() }, true);
     }
@@ -446,17 +479,20 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         1 => c.pop(),
         _ => {
             const MAX: usize = 1000;
-            c.into_iter().map(|c| {
-                let mut est = if c.bound == 0 { MAX } else { count(c.i, &c.ranges, MAX) };
-                if w.limit > 0 && c.sorted.is_some() && est as i64 > 4 * w.limit && sorts {
-                    est = (4 * w.limit).max(8) as usize; // stops early
-                }
-                let mut cost = est * 4 + if sorts && c.sorted.is_none() { est } else { 0 };
-                if covers(c.i, w) {
-                    cost /= 2;
-                }
-                ((cost, sorts && c.sorted.is_none(), std::cmp::Reverse(c.bound), c.i.def.key.len()), c)
-            }).min_by(|a, b| a.0.cmp(&b.0)).map(|x| x.1)
+            c.into_iter()
+                .map(|c| {
+                    let mut est = if c.bound == 0 { MAX } else { count(c.i, &c.ranges, MAX) };
+                    if w.limit > 0 && c.sorted.is_some() && est as i64 / 4 > w.limit && sorts {
+                        est = w.limit.saturating_mul(4).max(8) as usize; // stops early
+                    }
+                    let mut cost = est * 4 + if sorts && c.sorted.is_none() { est } else { 0 };
+                    if covers(c.i, w) {
+                        cost /= 2;
+                    }
+                    ((cost, sorts && c.sorted.is_none(), std::cmp::Reverse(c.bound), c.i.def.key.len()), c)
+                })
+                .min_by(|a, b| a.0.cmp(&b.0))
+                .map(|x| x.1)
         }
     };
     // an $or whose branches can each use an index
@@ -466,7 +502,7 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
             if v.len() > 1000 {
                 continue;
             }
-            let mut subs = vec![];
+            let (mut subs, mut found) = (vec![], 0);
             for b in v {
                 // the other conditions narrow each branch too
                 let mut f: Vec<M> = b.conjuncts().to_vec();
@@ -474,10 +510,17 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
                 match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: None, fields: None })? {
                     Choice::NeedById => return Ok(Choice::NeedById),
                     Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) => break,
-                    Choice::Ready(p) => subs.push(p.access),
+                    Choice::Ready(Plan { access: Access::Or(v), .. }) => {
+                        subs.extend(v);
+                        found += 1;
+                    }
+                    Choice::Ready(p) => {
+                        subs.push(p.access);
+                        found += 1;
+                    }
                 }
             }
-            if subs.len() == v.len() {
+            if found == v.len() {
                 return ready(Access::Or(subs), !sorts);
             }
         }
@@ -488,10 +531,14 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         None
     } else {
         let later: Vec<&(Path, bool)> = b.i.def.key.iter().skip(b.bound.max(1) - 1).collect();
-        let v: Vec<M> = all.iter().filter(|m| {
-            let mut f = vec![];
-            filter_fields(m, &mut f) && f.iter().all(|f| later.iter().any(|(p, _)| p.s == *f && p.segs.len() == 1)) && f.iter().any(|f| later.iter().skip(1).any(|(p, _)| p.s == *f))
-        }).cloned().collect();
+        let v: Vec<M> = all
+            .iter()
+            .filter(|m| {
+                let mut f = vec![];
+                filter_fields(m, &mut f) && f.iter().all(|f| later.iter().any(|(p, _)| p.s == *f && p.segs.len() == 1)) && f.iter().any(|f| later.iter().skip(1).any(|(p, _)| p.s == *f))
+            })
+            .cloned()
+            .collect();
         (!v.is_empty() && (0..b.i.def.key.len()).all(|n| b.i.readable(n).is_some())).then(|| Box::new(M::And(v)))
     };
     let sorted = !sorts || b.sorted.is_some();
@@ -507,8 +554,7 @@ fn covers(i: &Index, w: &Want) -> bool {
         return false;
     }
     need.extend(w.sort.iter().map(|s| s.0.s.clone()));
-    need.iter().all(|f| i.def.key.iter().enumerate().any(|(n, (p, _))| p.s == *f && p.segs.len() == 1 && i.readable(n).is_some()))
-        && (0..i.def.key.len()).all(|n| i.readable(n).is_some())
+    need.iter().all(|f| i.def.key.iter().enumerate().any(|(n, (p, _))| p.s == *f && p.segs.len() == 1 && i.readable(n).is_some())) && (0..i.def.key.len()).all(|n| i.readable(n).is_some())
 }
 
 impl Access {

@@ -6,10 +6,10 @@ use crate::store::{Catalog, Role, User};
 // ---- SHA-256 ----
 
 const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 #[derive(Clone)]
 pub struct Sha {
@@ -187,16 +187,8 @@ impl Scram {
         let (salt, iter) = u.map_or((&fake[..28], ITERATIONS), |u| (&u.salt[..], u.iter));
         let nonce = format!("{nonce}{}", base64(&random_bytes::<24>()));
         let first = format!("r={nonce},s={},i={iter}", base64(salt));
-        let s = Scram {
-            db: db.into(),
-            nonce,
-            said: format!("{bare},{first}"),
-            stored: u.map_or(vec![0; 32], |u| u.stored.clone()),
-            server: u.map_or(vec![0; 32], |u| u.server.clone()),
-            real: u.is_some(),
-            user,
-            ok: false,
-        };
+        let s =
+            Scram { db: db.into(), nonce, said: format!("{bare},{first}"), stored: u.map_or(vec![0; 32], |u| u.stored.clone()), server: u.map_or(vec![0; 32], |u| u.server.clone()), real: u.is_some(), user, ok: false };
         o.i32("conversationId", 1);
         o.bool("done", false);
         o.raw(BIN, b"payload", &payload(first.as_bytes()));
@@ -235,13 +227,98 @@ impl Scram {
 // ---- privileges ----
 
 pub const ACTIONS: &[&str] = &[
-    "find", "insert", "update", "remove", "createIndex", "dropIndex", "createCollection", "dropCollection", "collStats", "listIndexes", "indexStats", "collMod", "dbStats", "listCollections", "enableProfiler",
-    "validate", "compact", "renameCollectionSameDB", "dropDatabase", "createUser", "createRole", "dropUser", "dropRole", "grantRole", "revokeRole", "viewUser", "viewRole", "changePassword", "changeCustomData",
-    "changeOwnPassword", "changeOwnCustomData", "killCursors", "killAnyCursor", "listDatabases", "serverStatus", "replSetGetStatus", "inprog", "killop", "getParameter", "setParameter", "getCmdLineOpts", "getLog",
-    "hostInfo", "fsync", "shutdown", "top", "connPoolStats", "bypassDocumentValidation", "changeStream", "planCacheRead", "planCacheWrite", "planCacheIndexFilter", "storageDetails", "convertToCapped",
-    "listSessions", "killAnySession", "killAnyOperation", "impersonate", "listShards", "replSetGetConfig", "replSetHeartbeat", "unlock", "logRotate", "invalidateUserCache", "useUUID", "reIndex",
-    "setUserWriteBlockMode", "bypassWriteBlockingMode", "forceUUID", "internal", "anyAction", "applyOps", "setFeatureCompatibilityVersion", "authSchemaUpgrade", "netstat", "queryStatsRead", "getDefaultRWConcern",
-    "setDefaultRWConcern", "checkFreeMonitoringStatus", "setFreeMonitoring", "listCachedAndActiveUsers", "operationMetrics", "analyze", "repairDatabase", "killCursor", "dbHash", "dbCheck", "splitVector", "replSetConfigure", "replSetStateChange", "resync", "appendOplogNote",
+    "find",
+    "insert",
+    "update",
+    "remove",
+    "createIndex",
+    "dropIndex",
+    "createCollection",
+    "dropCollection",
+    "collStats",
+    "listIndexes",
+    "indexStats",
+    "collMod",
+    "dbStats",
+    "listCollections",
+    "enableProfiler",
+    "validate",
+    "compact",
+    "renameCollectionSameDB",
+    "dropDatabase",
+    "createUser",
+    "createRole",
+    "dropUser",
+    "dropRole",
+    "grantRole",
+    "revokeRole",
+    "viewUser",
+    "viewRole",
+    "changePassword",
+    "changeCustomData",
+    "changeOwnPassword",
+    "changeOwnCustomData",
+    "killCursors",
+    "killAnyCursor",
+    "listDatabases",
+    "serverStatus",
+    "replSetGetStatus",
+    "inprog",
+    "killop",
+    "getParameter",
+    "setParameter",
+    "getCmdLineOpts",
+    "getLog",
+    "hostInfo",
+    "fsync",
+    "shutdown",
+    "top",
+    "connPoolStats",
+    "bypassDocumentValidation",
+    "changeStream",
+    "planCacheRead",
+    "planCacheWrite",
+    "planCacheIndexFilter",
+    "storageDetails",
+    "convertToCapped",
+    "listSessions",
+    "killAnySession",
+    "killAnyOperation",
+    "impersonate",
+    "listShards",
+    "replSetGetConfig",
+    "replSetHeartbeat",
+    "unlock",
+    "logRotate",
+    "invalidateUserCache",
+    "useUUID",
+    "reIndex",
+    "setUserWriteBlockMode",
+    "bypassWriteBlockingMode",
+    "forceUUID",
+    "internal",
+    "anyAction",
+    "applyOps",
+    "setFeatureCompatibilityVersion",
+    "authSchemaUpgrade",
+    "netstat",
+    "queryStatsRead",
+    "getDefaultRWConcern",
+    "setDefaultRWConcern",
+    "checkFreeMonitoringStatus",
+    "setFreeMonitoring",
+    "listCachedAndActiveUsers",
+    "operationMetrics",
+    "analyze",
+    "repairDatabase",
+    "killCursor",
+    "dbHash",
+    "dbCheck",
+    "splitVector",
+    "replSetConfigure",
+    "replSetStateChange",
+    "resync",
+    "appendOplogNote",
 ];
 pub fn action(name: &str) -> u128 {
     ACTIONS.iter().position(|a| *a == name).map_or(0, |i| 1 << i)
@@ -282,18 +359,18 @@ const READ: &str = "find collStats dbStats dbHash killCursors listIndexes listCo
 const WRITE: &str = "insert update remove createIndex dropIndex createCollection dropCollection renameCollectionSameDB convertToCapped";
 const DB_ADMIN: &str = "bypassDocumentValidation collMod collStats compact convertToCapped createCollection createIndex dbStats dropCollection dropDatabase dropIndex enableProfiler indexStats killCursors listCollections listIndexes planCacheIndexFilter planCacheRead planCacheWrite reIndex renameCollectionSameDB storageDetails validate";
 const USER_ADMIN: &str = "changeCustomData changePassword createRole createUser dropRole dropUser grantRole revokeRole viewRole viewUser";
-const MONITOR: &str = "serverStatus replSetGetStatus replSetGetConfig inprog getCmdLineOpts getLog getParameter hostInfo listDatabases listSessions top connPoolStats listShards queryStatsRead getDefaultRWConcern netstat";
+const MONITOR: &str =
+    "serverStatus replSetGetStatus replSetGetConfig inprog getCmdLineOpts getLog getParameter hostInfo listDatabases listSessions top connPoolStats listShards queryStatsRead getDefaultRWConcern netstat";
 const HOST: &str = "fsync killAnyCursor killAnySession killop setParameter shutdown logRotate unlock applyOps compact resync";
 const BUILTIN: &[&str] = &["read", "readWrite", "dbAdmin", "dbOwner", "userAdmin"];
-const BUILTIN_ADMIN: &[&str] = &["readAnyDatabase", "readWriteAnyDatabase", "dbAdminAnyDatabase", "userAdminAnyDatabase", "clusterMonitor", "clusterManager", "hostManager", "clusterAdmin", "backup", "restore", "root", "__system"];
+const BUILTIN_ADMIN: &[&str] =
+    &["readAnyDatabase", "readWriteAnyDatabase", "dbAdminAnyDatabase", "userAdminAnyDatabase", "clusterMonitor", "clusterManager", "hostManager", "clusterAdmin", "backup", "restore", "root", "__system"];
 
 fn builtin(role: &str, db: &str) -> Option<Vec<Priv>> {
     if !(BUILTIN.contains(&role) || db == "admin" && BUILTIN_ADMIN.contains(&role)) {
         return None;
     }
-    let here = |a: u128| vec![
-        Priv { db: Some(db.into()), coll: String::new(), cluster: false, acts: a },
-    ];
+    let here = |a: u128| vec![Priv { db: Some(db.into()), coll: String::new(), cluster: false, acts: a }];
     let sys = |d: Option<&str>, c: &str, a: &str| Priv { db: d.map(str::to_string), coll: c.into(), cluster: false, acts: acts(a) };
     let any = |a: u128| Priv { db: None, coll: String::new(), cluster: false, acts: a };
     let cluster = |a: &str| Priv { db: None, coll: String::new(), cluster: true, acts: acts(a) };
@@ -322,7 +399,16 @@ fn builtin(role: &str, db: &str) -> Option<Vec<Priv>> {
         "clusterManager" => v = vec![cluster(MONITOR)],
         "hostManager" => v = vec![cluster(HOST)],
         "clusterAdmin" => v = vec![any(acts("dropDatabase collStats dbStats indexStats listIndexes listCollections")), cluster(MONITOR), cluster(HOST)],
-        "backup" => v = vec![any(acts(READ)), sys(None, "system.profile", "find"), sys(Some("admin"), "system.users", "find"), sys(Some("admin"), "system.roles", "find"), sys(Some("admin"), "system.version", "find"), cluster("listDatabases serverStatus getParameter appendOplogNote")],
+        "backup" => {
+            v = vec![
+                any(acts(READ)),
+                sys(None, "system.profile", "find"),
+                sys(Some("admin"), "system.users", "find"),
+                sys(Some("admin"), "system.roles", "find"),
+                sys(Some("admin"), "system.version", "find"),
+                cluster("listDatabases serverStatus getParameter appendOplogNote"),
+            ]
+        }
         "restore" => {
             v = vec![any(acts(WRITE) | acts(DB_ADMIN) | acts(USER_ADMIN)), sys(None, "system.profile", "find insert createCollection dropCollection"), cluster("listDatabases getParameter bypassWriteBlockingMode")];
             v.push(sys(Some("admin"), "system.version", "find insert"));

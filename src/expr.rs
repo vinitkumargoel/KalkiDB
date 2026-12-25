@@ -84,23 +84,90 @@ pub fn truthy(e: &El) -> bool {
 
 /// name, fewest and most arguments
 const FNS: &[(&str, usize, usize)] = &[
-    ("$add", 0, 999), ("$subtract", 2, 2), ("$multiply", 0, 999), ("$divide", 2, 2), ("$mod", 2, 2), ("$abs", 1, 1), ("$ceil", 1, 1),
-    ("$floor", 1, 1), ("$round", 1, 2), ("$trunc", 1, 2), ("$sqrt", 1, 1), ("$pow", 2, 2), ("$exp", 1, 1), ("$ln", 1, 1), ("$log", 2, 2),
-    ("$log10", 1, 1), ("$min", 0, 999), ("$max", 0, 999), ("$avg", 0, 999), ("$sum", 0, 999), ("$stdDevPop", 0, 999), ("$stdDevSamp", 0, 999),
-    ("$concat", 0, 999), ("$toLower", 1, 1), ("$toUpper", 1, 1), ("$substr", 3, 3), ("$substrBytes", 3, 3), ("$substrCP", 3, 3),
-    ("$strLenCP", 1, 1), ("$strLenBytes", 1, 1), ("$split", 2, 2), ("$indexOfCP", 2, 4), ("$indexOfBytes", 2, 4), ("$strcasecmp", 2, 2),
-    ("$toString", 1, 1), ("$toInt", 1, 1), ("$toLong", 1, 1), ("$toDouble", 1, 1), ("$toBool", 1, 1), ("$toDate", 1, 1), ("$toObjectId", 1, 1),
-    ("$toDecimal", 1, 1), ("$type", 1, 1), ("$isNumber", 1, 1), ("$size", 1, 1), ("$arrayElemAt", 2, 2), ("$slice", 2, 3), ("$concatArrays", 0, 999),
-    ("$in", 2, 2), ("$isArray", 1, 1), ("$range", 2, 3), ("$reverseArray", 1, 1), ("$indexOfArray", 2, 4), ("$arrayToObject", 1, 1),
-    ("$objectToArray", 1, 1), ("$first", 1, 1), ("$last", 1, 1), ("$setUnion", 0, 999), ("$setIntersection", 0, 999), ("$setDifference", 2, 2),
-    ("$setEquals", 2, 999), ("$setIsSubset", 2, 2), ("$anyElementTrue", 1, 1), ("$allElementsTrue", 1, 1), ("$mergeObjects", 0, 999),
-    ("$binarySize", 1, 1), ("$bsonSize", 1, 1), ("$rand", 0, 0), ("$not", 1, 1), ("$cmp", 2, 2), ("$eq", 2, 2), ("$ne", 2, 2), ("$gt", 2, 2),
-    ("$gte", 2, 2), ("$lt", 2, 2), ("$lte", 2, 2), ("$bitAnd", 0, 999), ("$bitOr", 0, 999), ("$bitXor", 0, 999), ("$bitNot", 1, 1),
-    ("$tsSecond", 1, 1), ("$tsIncrement", 1, 1),
+    ("$add", 0, 999),
+    ("$subtract", 2, 2),
+    ("$multiply", 0, 999),
+    ("$divide", 2, 2),
+    ("$mod", 2, 2),
+    ("$abs", 1, 1),
+    ("$ceil", 1, 1),
+    ("$floor", 1, 1),
+    ("$round", 1, 2),
+    ("$trunc", 1, 2),
+    ("$sqrt", 1, 1),
+    ("$pow", 2, 2),
+    ("$exp", 1, 1),
+    ("$ln", 1, 1),
+    ("$log", 2, 2),
+    ("$log10", 1, 1),
+    ("$min", 0, 999),
+    ("$max", 0, 999),
+    ("$avg", 0, 999),
+    ("$sum", 0, 999),
+    ("$stdDevPop", 0, 999),
+    ("$stdDevSamp", 0, 999),
+    ("$concat", 0, 999),
+    ("$toLower", 1, 1),
+    ("$toUpper", 1, 1),
+    ("$substr", 3, 3),
+    ("$substrBytes", 3, 3),
+    ("$substrCP", 3, 3),
+    ("$strLenCP", 1, 1),
+    ("$strLenBytes", 1, 1),
+    ("$split", 2, 2),
+    ("$indexOfCP", 2, 4),
+    ("$indexOfBytes", 2, 4),
+    ("$strcasecmp", 2, 2),
+    ("$toString", 1, 1),
+    ("$toInt", 1, 1),
+    ("$toLong", 1, 1),
+    ("$toDouble", 1, 1),
+    ("$toBool", 1, 1),
+    ("$toDate", 1, 1),
+    ("$toObjectId", 1, 1),
+    ("$toDecimal", 1, 1),
+    ("$type", 1, 1),
+    ("$isNumber", 1, 1),
+    ("$size", 1, 1),
+    ("$arrayElemAt", 2, 2),
+    ("$slice", 2, 3),
+    ("$concatArrays", 0, 999),
+    ("$in", 2, 2),
+    ("$isArray", 1, 1),
+    ("$range", 2, 3),
+    ("$reverseArray", 1, 1),
+    ("$indexOfArray", 2, 4),
+    ("$arrayToObject", 1, 1),
+    ("$objectToArray", 1, 1),
+    ("$first", 1, 1),
+    ("$last", 1, 1),
+    ("$setUnion", 0, 999),
+    ("$setIntersection", 0, 999),
+    ("$setDifference", 2, 2),
+    ("$setEquals", 2, 999),
+    ("$setIsSubset", 2, 2),
+    ("$anyElementTrue", 1, 1),
+    ("$allElementsTrue", 1, 1),
+    ("$mergeObjects", 0, 999),
+    ("$binarySize", 1, 1),
+    ("$bsonSize", 1, 1),
+    ("$rand", 0, 0),
+    ("$not", 1, 1),
+    ("$cmp", 2, 2),
+    ("$eq", 2, 2),
+    ("$ne", 2, 2),
+    ("$gt", 2, 2),
+    ("$gte", 2, 2),
+    ("$lt", 2, 2),
+    ("$lte", 2, 2),
+    ("$bitAnd", 0, 999),
+    ("$bitOr", 0, 999),
+    ("$bitXor", 0, 999),
+    ("$bitNot", 1, 1),
+    ("$tsSecond", 1, 1),
+    ("$tsIncrement", 1, 1),
 ];
-const DATE_PARTS: &[&str] = &[
-    "$year", "$month", "$dayOfMonth", "$hour", "$minute", "$second", "$millisecond", "$dayOfWeek", "$dayOfYear", "$week", "$isoWeek", "$isoWeekYear", "$isoDayOfWeek",
-];
+const DATE_PARTS: &[&str] = &["$year", "$month", "$dayOfMonth", "$hour", "$minute", "$second", "$millisecond", "$dayOfWeek", "$dayOfYear", "$week", "$isoWeek", "$isoWeekYear", "$isoDayOfWeek"];
 /// name, argument names; those after "|" are optional
 const NAMED: &[(&str, &[&str])] = &[
     ("$dateToString", &["date", "|", "format", "timezone", "onNull"]),
@@ -187,7 +254,13 @@ pub fn parse(e: &El) -> Res<Ex> {
     }
 }
 fn args(op: &str, e: &El, min: usize, max: usize) -> Res<Vec<Ex>> {
-    let v = if e.t == ARRAY { iter(e.v).map(|x| parse(&x)).collect::<Res<Vec<_>>>()? } else if e.t == DOC && is_empty(e.v) && max == 0 { vec![] } else { vec![parse(e)?] };
+    let v = if e.t == ARRAY {
+        iter(e.v).map(|x| parse(&x)).collect::<Res<Vec<_>>>()?
+    } else if e.t == DOC && is_empty(e.v) && max == 0 {
+        vec![]
+    } else {
+        vec![parse(e)?]
+    };
     if v.len() < min || v.len() > max {
         let want = if min == max { format!("exactly {min}") } else { format!("at least {min} arguments, and at most {max}") };
         return err(16020, format!("Expression {op} takes {want} arguments. {} were passed in.", v.len()));
@@ -624,9 +697,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
         }
         Ok(V::f64(f(a[0].el().as_f64())))
     };
-    let arr = |i: usize| -> Res<El<'_>> {
-        if a[i].t == ARRAY { Ok(a[i].el()) } else { err(17124, format!("The argument to {op} must be an array, but was of type: {}", type_name(a[i].t))) }
-    };
+    let arr = |i: usize| -> Res<El<'_>> { if a[i].t == ARRAY { Ok(a[i].el()) } else { err(17124, format!("The argument to {op} must be an array, but was of type: {}", type_name(a[i].t))) } };
     let string = |i: usize| -> Res<&str> { a[i].el().as_str().map_or_else(|| err(34471, format!("{op} requires a string argument, found: {}", type_name(a[i].t))), |s| Ok(unsafe { &*(s as *const str) })) };
     Ok(match op {
         "$eq" => V::bool(e(0).cmp(&e(1)) == Ordering::Equal),
@@ -656,7 +727,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
                 }
             }
             match date {
-                Some(d) => V::date(d + s.el().as_f64().round() as i64),
+                Some(d) => V::date(d.saturating_add(s.el().as_f64().round() as i64)),
                 None => s,
             }
         }
@@ -863,16 +934,19 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
             if null0() {
                 return Ok(V::null());
             }
-            convert(&e(0), match op {
-                "$toString" => STR,
-                "$toInt" => I32,
-                "$toLong" => I64,
-                "$toDouble" => DOUBLE,
-                "$toBool" => BOOL,
-                "$toDate" => DATE,
-                "$toObjectId" => OID,
-                _ => DEC,
-            })?
+            convert(
+                &e(0),
+                match op {
+                    "$toString" => STR,
+                    "$toInt" => I32,
+                    "$toLong" => I64,
+                    "$toDouble" => DOUBLE,
+                    "$toBool" => BOOL,
+                    "$toDate" => DATE,
+                    "$toObjectId" => OID,
+                    _ => DEC,
+                },
+            )?
         }
         "$type" => V::str(type_name(a[0].t)),
         "$isNumber" => V::bool(e(0).is_num()),
@@ -1204,7 +1278,7 @@ fn call_named(op: &'static str, args: &[(&'static str, Ex)], c: &Ctx) -> Res<V<'
         }
         "$dateAdd" | "$dateSubtract" => {
             let (Some(d), Some(u), Some(z), Some(n)) = (a.date("startDate")?, a.text("unit", "")?, a.zone()?, a.int("amount", 0)?) else { return Ok(NULL) };
-            V::date(date::add(d, &u, if op == "$dateAdd" { n } else { -n }, &z)?)
+            V::date(date::add(d, &u, if op == "$dateAdd" { n } else { n.saturating_neg() }, &z)?)
         }
         "$dateDiff" => {
             let (Some(x), Some(y), Some(u), Some(z), Some(w)) = (a.date("startDate")?, a.date("endDate")?, a.text("unit", "")?, a.zone()?, a.text("startOfWeek", "sunday")?) else { return Ok(NULL) };
@@ -1281,7 +1355,9 @@ fn call_named(op: &'static str, args: &[(&'static str, Ex)], c: &Ctx) -> Res<V<'
                 return Ok(r.find(s, 0).map_or(NULL, |m| doc(&m)));
             }
             let (mut v, mut at) = (vec![], 0);
-            while at <= s.len() && let Some(m) = r.find(s, at) {
+            while at <= s.len()
+                && let Some(m) = r.find(s, at)
+            {
                 let (st, en) = m[0].unwrap();
                 v.push(doc(&m));
                 at = if en > st { en } else { en + s[en..].chars().next().map_or(1, char::len_utf8) };
@@ -1486,7 +1562,11 @@ impl Ex {
                 V::bool(false)
             }
             Ex::Cond(v) => {
-                if truthy(&v[0].eval(c)?.el()) { v[1].eval(c)? } else { v[2].eval(c)? }
+                if truthy(&v[0].eval(c)?.el()) {
+                    v[1].eval(c)?
+                } else {
+                    v[2].eval(c)?
+                }
             }
             Ex::IfNull(v) => {
                 let (last, rest) = v.split_last().unwrap();
