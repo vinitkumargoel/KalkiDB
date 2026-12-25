@@ -291,7 +291,7 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
                 Stage::Union(other(name, get(d, b"coll"), &pipe)?, pipe)
             }
         },
-        "$collStats" | "$indexStats" | "$currentOp" | "$documents" | "$listLocalSessions" | "$listSessions" => {
+        "$collStats" | "$indexStats" | "$currentOp" | "$documents" | "$listLocalSessions" | "$listSessions" | "$querySettings" => {
             if at != 0 {
                 return err(40602, format!("{name} is only valid as the first stage in a pipeline."));
             }

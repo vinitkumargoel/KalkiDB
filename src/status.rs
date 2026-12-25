@@ -317,6 +317,9 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     v.insert("mem/supported", V::bool(true));
     v.insert("storageEngine/name", V::str("sandpiperdb"));
     v.insert("storageEngine/persistent", V::bool(true));
+    for (k, n) in ["querySettings/count", "querySettings/size", "querySettings/rejectCount"].into_iter().zip(crate::state::count_settings()) {
+        v.insert(k, V::i64(n));
+    }
     let mut x = vec![];
     let d = x.begin();
     STAGES.iter().zip(&USED).for_each(|(s, n)| x.i64(s, n.load(Relaxed) as i64));

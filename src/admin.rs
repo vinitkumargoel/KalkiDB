@@ -11,6 +11,7 @@ use crate::plan::{Access, Plan};
 use crate::query::{self, M};
 use crate::rights::{self, On};
 use crate::server::say;
+use crate::state;
 use crate::status::{self, Event};
 use crate::store::{Coll, Data, Db, Profile, id_key, put_roles};
 use crate::users;
@@ -213,6 +214,7 @@ fn logout(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn rotate_certificates(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("message", "s")])?;
     crate::tls::rotate(cx.srv)
 }
 fn whatsmyuri(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -550,6 +552,7 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
                 one(&i.def.name, &i.def.key_doc, i.uses.load(Relaxed), i.since, &i.def.to_doc());
             }
         }
+        "$querySettings" => state::list_settings(&mut o),
         "$currentOp" => {
             let all = opt_bool(e.v, "allUsers", false);
             if all || cx.srv.auth && cx.sess.users.is_empty() {
@@ -1165,6 +1168,7 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
     for a in acts {
         cx.need(On::Ns(cx.db, coll), a)?;
     }
+    cx.run.settings = state::settings_for(name, b, cx.db);
     let start = std::time::Instant::now();
     let mut n = 0;
     let (mut proj, mut q) = (None, Query::default());
@@ -1212,7 +1216,7 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
             shape = Shape { sort: sort.clone(), limit: *limit, skip: *skip, proj: fields.then_some(true), unproject: true };
         }
     } else if let Some(c) = &c {
-        let mut r = Run { deadline: cx.run.deadline, killed: cx.run.killed.clone(), ..Default::default() };
+        let mut r = Run { deadline: cx.run.deadline, killed: cx.run.killed.clone(), settings: cx.run.settings.clone(), ..Default::default() };
         let mut cu = Cursor::open(&cx.srv.db, c.clone(), q, &mut r)?;
         if run {
             cu.each(&cx.srv.db, &mut r, &mut |_, _| {
@@ -1220,13 +1224,16 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
                 Ok(true)
             })?;
         }
-        (cx.run.docs, cx.run.keys, cx.run.plan_detail) = (r.docs, r.keys, r.plan_detail);
+        (cx.run.docs, cx.run.keys, cx.run.plan_detail, cx.run.filtered) = (r.docs, r.keys, r.plan_detail, r.filtered);
     }
     let plan = cx.run.plan_detail.clone();
     let body = |o: &mut Vec<u8>, cx: &Cx| {
         let p = o.begin_el(DOC, b"queryPlanner");
         o.str("namespace", &ns);
-        o.bool("indexFilterSet", false);
+        o.bool("indexFilterSet", cx.run.filtered);
+        if let Some(s) = &cx.run.settings {
+            o.doc("querySettings", &s.doc());
+        }
         let w = winning(plan.as_ref(), &shape, c.as_deref(), None);
         o.doc("winningPlan", &w);
         o.raw(ARRAY, b"rejectedPlans", EMPTY);
@@ -1400,7 +1407,7 @@ pub fn expire(db: &Db) {
     let Ok(cat) = db.catalog() else { return };
     let all: Vec<Arc<Coll>> = cat.colls.values().cloned().collect();
     drop(cat);
-    for c in all {
+    for c in all.into_iter().filter(|c| !state::blocked(&c.ns)) {
         crate::work::begin(false, None, vec![]);
         let due: Vec<(String, i64, Vec<M>)> = c.read().ready().filter_map(|i| Some((i.def.key[0].0.s.clone(), i.def.ttl?, i.def.partial.iter().map(|p| p.1.clone()).collect()))).collect();
         for (field, secs, mut f) in due {

@@ -11,6 +11,7 @@ use crate::project::Proj;
 use crate::query::{self, M};
 use crate::rights::{self, On, Priv};
 use crate::server;
+use crate::state;
 use crate::status::{self, Event, Stats};
 use crate::store::{Catalog, Coll, Data, Db, MAX_DOC};
 use crate::tls::Tls;
@@ -283,7 +284,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "distinct" => Spec(distinct, Ns("find"), false),
         "killCursors" => Spec(kill_cursors, Signed, false),
         "explain" => Spec(admin::explain, Signed, true),
-        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| admin::spec(name)),
+        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| admin::spec(name)),
     })
 }
 
@@ -445,7 +446,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         None
     };
     exec::begin(&mut cx.run, body);
-    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| {
+    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| state::start(&mut cx)).and_then(|_| {
         loop {
             // a collection that was dropped or renamed in between is looked up again
             match sp.0(&mut cx, o) {
@@ -765,10 +766,11 @@ fn options(name: &str) -> Option<&'static [&'static str]> {
         "saslStart" => &["mechanism", "payload", "options", "autoAuthorize"],
         "saslContinue" => &["conversationId", "payload"],
         "authenticate" => &["mechanism", "user"],
-        "logout" | "rotateCertificates" => &[],
+        "logout" => &[],
+        "rotateCertificates" => &["message"],
         "connectionStatus" => &["showPrivileges"],
         "ping" | "drop" | "dropDatabase" | "endSessions" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
-        _ => return users::options(name).or_else(|| server::options(name)).or_else(|| upkeep::options(name)),
+        _ => return users::options(name).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
     })
 }
 fn takes(name: &str, k: &[u8]) -> bool {
@@ -836,7 +838,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
         return err(51024, format!("BSON field 'limit' value must be >= 0, actual value '{limit}'"));
     }
     let fields = proj.as_ref().and_then(|p| p.covered_fields());
-    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b), fields }, proj))
+    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b), fields, proj: state::projection(b) }, proj))
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -1131,6 +1133,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
                 cx.need(On::Cluster, "listSessions")?;
             }
             b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" => {}
+            b"$querySettings" => cx.need(On::Cluster, "querySettings")?,
             s => {
                 let act = if s == b"$collStats" {
                     "collStats"
@@ -1306,6 +1309,18 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut errs = WriteErrors::default();
     let (mut n, mut buf) = (0, vec![]);
     let db = &cx.srv.db;
+    if let Err(e) = cx.run.free(&ns) {
+        for (i, _) in docs {
+            errs.add(i, Err { extra: vec![], msg: e.msg.clone(), ..e })?;
+            if ordered {
+                break;
+            }
+        }
+        cx.parts = errs.n as u64;
+        o.int("n", 0);
+        errs.finish(o);
+        return Ok(());
+    }
     let mut c = db.coll(&ns)?.map_or_else(|| db.create(&ns, None), Ok)?;
     'all: while docs.peek().is_some() {
         let mut d = c.change()?;
@@ -1351,10 +1366,11 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
     let db = &cx.srv.db;
     let new = u.upsert(&q.filter)?;
     check_id(&get(&new, b"_id").unwrap())?;
+    cx.run.free(ns)?;
     let c = db.coll(ns)?.map_or_else(|| db.create(ns, None), Ok)?;
     let mut d = c.change()?;
     check_live(&c)?;
-    if exec::exists_locked(db, &d, q, &mut cx.run)? {
+    if exec::exists_locked(db, &c, &d, q, &mut cx.run)? {
         return Ok(None);
     }
     d.insert(&db.log, &c, &new)?;

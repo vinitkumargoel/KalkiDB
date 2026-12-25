@@ -11,6 +11,7 @@ network{ bytesIn bytesOut physicalBytesIn physicalBytesOut numSlowDNSOperations 
 opLatencies{ commands{ latency ops queryableEncryptionLatencyMicros } reads{ latency ops queryableEncryptionLatencyMicros } writes{ latency ops queryableEncryptionLatencyMicros } transactions{ latency ops queryableEncryptionLatencyMicros } }
 opcounters{ insert query update delete getmore command aggregate }
 opcountersRepl{ insert query update delete getmore command aggregate }
+querySettings{ count size rejectCount backfill{ memoryUsedBytes missingRepresentativeQueries bufferedRepresentativeQueries insertedRepresentativeQueries succeededBackfills failedBackfills } }
 scramCache{ SCRAM-SHA-1{ count hits misses } SCRAM-SHA-256{ count hits misses } }
 security{ authentication{ saslSupportedMechsReceived mechanisms{ MONGODB-X509{ ingress{ speculativeAuthenticate{ total successful } clusterAuthenticate{ total successful } authenticate{ total successful } } } SCRAM-SHA-1{ ingress{ speculativeAuthenticate{ total successful } clusterAuthenticate{ total successful } authenticate{ total successful } } } SCRAM-SHA-256{ ingress{ speculativeAuthenticate{ total successful } clusterAuthenticate{ total successful } authenticate{ total successful } } } } } }
 storageEngine{ name:s supportsCommittedReads:b dropPendingIdents supportsSnapshotReadConcern:b readOnly:b persistent:b backupCursorOpen:b }

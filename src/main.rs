@@ -22,6 +22,7 @@ mod query;
 mod regex;
 mod rights;
 mod server;
+mod state;
 mod status;
 mod store;
 mod tls;
@@ -151,6 +152,7 @@ fn main() {
     let tls = tls::Tls::new(tls).unwrap_or_else(|e| fail(e));
     let start = std::time::Instant::now();
     let db = store::Db::open(&dir).unwrap_or_else(|e| fail(format!("{dir}: {e}")));
+    state::load(&db).unwrap_or_else(|e| fail(format!("{dir}: {}", e.msg)));
     let srv = Arc::new(cmd::Server::new(db, auth, port, tls, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64)));
     let (n, docs) = {
         let c = srv.db.catalog().unwrap();
