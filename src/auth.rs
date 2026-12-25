@@ -411,6 +411,7 @@ fn builtin(role: &str, db: &str) -> Option<Vec<Priv>> {
             v = vec![any(acts(READ) | acts(WRITE) | acts(DB_ADMIN) | acts(USER_ADMIN) | acts("validate"))];
             v.push(Priv { db: None, coll: String::new(), cluster: true, acts: !action("anyAction") });
             admin(&mut v, None);
+            v.push(sys(None, "system.profile", "validate"));
             v.extend(["system.users", "system.roles", "system.version"].map(|c| sys(Some("admin"), c, "find")));
         }
         _ => v = vec![any(!0), cluster("anyAction")],

@@ -325,6 +325,9 @@ impl Log {
         let a = data.len() as u32 | kind << 28;
         let sum = checksum(a, coll, rid, data);
         let size = rec_size(data.len());
+        if size > SEG - SHDR {
+            return Err(io::Error::from_raw_os_error(libc::EFBIG)); // only with segments made tiny for tests
+        }
         let mut t = self.tail.lock().unwrap();
         if t.pos + size > SEG {
             if !spare && self.tight() {

@@ -97,6 +97,7 @@ impl Node {
         for e in &mut self.ends[i..] {
             *e += k.len() as u16;
         }
+        assert!(self.data.len() <= u16::MAX as usize, "index node too large");
     }
     fn remove(&mut self, i: usize) {
         let (a, b) = (self.start(i), self.ends[i] as usize);
@@ -122,6 +123,7 @@ impl Node {
             self.data.extend_from_slice(&k[p..]);
             self.ends.push(self.data.len() as u16);
         }
+        assert!(self.data.len() <= u16::MAX as usize, "index node too large");
     }
     fn all(&self) -> Vec<Vec<u8>> {
         (0..self.n()).map(|i| self.full(i)).collect()
@@ -198,22 +200,40 @@ impl Tree {
         let mut key = key.to_vec();
         loop {
             let n = &mut self.nodes[at as usize];
-            let i = n.lower(if n.leaf { &key } else { &key[..key.len() - 4] });
+            let mut i = n.lower(if n.leaf { &key } else { &key[..key.len() - 4] });
+            // The first child also holds what lies below its separator (it took over the range of a dropped
+            // neighbour). When that part splits off, give the child a separator below the new one.
+            let mut low = None;
+            if !n.leaf && i == 0 {
+                low = Some([&key[..key.len() - 5], &n.child(0).to_be_bytes()[..]].concat());
+                i = 1;
+            }
             let need = key.len() + 2;
             let fits = n.bytes() + need <= MAX_BYTES || n.n() < 3;
             // a key that would undo a long shared prefix may overflow the node: split first
             let c = common(&n.prefix, &key[..key.len() - 4]);
-            let blown = n.bytes() + need + (n.prefix.len() - c) * n.n();
+            let blown = n.bytes() + need + low.as_ref().map_or(0, |l| l.len()) + (n.prefix.len() - c) * n.n();
             if (fits && blown <= 2 * MAX_BYTES) || (n.n() < 3 && blown < 60_000) || n.n() == 0 {
+                if let Some(l) = &low {
+                    n.remove(0);
+                    n.insert(0, l);
+                }
                 n.insert(i, &key);
                 return;
             }
             // Split. Keys arriving in order leave full nodes behind.
             let append = i == n.n() && n.next == NONE;
             let mut keys = n.all();
+            if let Some(l) = low.clone() {
+                keys[0] = l;
+            }
             keys.insert(i, key);
             let cut = if append {
                 keys.len() - 1
+            } else if blown > 2 * MAX_BYTES && (i == 0 || low.is_some()) {
+                i + 1 // apart from the others, which would not fit in half a node without their prefix
+            } else if blown > 2 * MAX_BYTES && i + 1 == keys.len() {
+                i
             } else {
                 let total: usize = keys.iter().map(|k| k.len()).sum();
                 let mut acc = 0;
@@ -491,11 +511,28 @@ mod tests {
             0 => format!("user{:08}", x % 5000).into_bytes(),
             1 => x.to_be_bytes().to_vec(),
             2 => vec![b'a'; (x % 700) as usize],
+            // long keys that differ at the very start and the very end
+            4 => [&[(x % 9) as u8 + 1][..], &[b'x'; 1000], &(x / 9 % 3000).to_be_bytes()].concat(),
             _ => format!("{}{}", "p".repeat((x % 3) as usize * 40), x % 900).into_bytes(),
         };
         k.extend_from_slice(&[0, 0]); // prefix-free
         k.extend_from_slice(&(x % 7).to_be_bytes());
         k
+    }
+    /// Every node's entries lie in the range its parent sends there, in order.
+    fn sound(t: &Tree, at: u32, lo: &[u8], hi: Option<&[u8]>) {
+        let n = &t.nodes[at as usize];
+        let cut = if n.leaf { 0 } else { 4 };
+        let k: Vec<Vec<u8>> = n.all().into_iter().map(|k| k[..k.len() - cut].to_vec()).collect();
+        assert!(k.is_sorted_by(|a, b| a < b), "order");
+        // an inner node's first separator only has to be below the second
+        assert!(k.get(!n.leaf as usize).is_none_or(|a| &a[..] >= lo), "below its range");
+        assert!(k.last().is_none_or(|b| hi.is_none_or(|h| &b[..] < h)), "above its range");
+        if !n.leaf {
+            for i in 0..n.n() {
+                sound(t, n.child(i), if i == 0 { lo } else { &k[i] }, k.get(i + 1).map_or(hi, |x| Some(x)));
+            }
+        }
     }
     fn same(t: &Tree, m: &BTreeSet<Vec<u8>>) {
         assert_eq!(t.len, m.len());
@@ -516,9 +553,12 @@ mod tests {
     }
     #[test]
     fn behaves_like_a_sorted_set() {
-        for mode in 0..4 {
+        for mode in 0..5 {
             let (mut t, mut m, mut r) = (Tree::default(), BTreeSet::new(), 9 + mode as u64);
             for step in 0..60_000 {
+                if step % 16 == 0 {
+                    sound(&t, t.root, &[], None);
+                }
                 let k = key(&mut r, mode);
                 // grow, then shrink to nothing
                 if (r >> 20) % 10 < if step < 30_000 { 7 } else { 2 } {

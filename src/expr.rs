@@ -202,6 +202,9 @@ pub fn path_segs(p: &str) -> Res<Vec<Box<[u8]>>> {
     if p.is_empty() || p.split('.').any(str::is_empty) {
         return err(40353, "FieldPath must not end with a '.' or contain empty parts.");
     }
+    if p.contains('\0') {
+        return err(16411, "FieldPath field names may not contain '\\0'.");
+    }
     if p.split('.').count() > 200 {
         return err(15, "FieldPath is too deep");
     }

@@ -106,5 +106,6 @@ c = pymongo.MongoClient("127.0.0.1", port)
 valid = [c.f.command("validate", n)["valid"] for n in c.f.list_collection_names()]
 text = open(root + "/log").read()
 print(f"seed {seed}: {sent} messages, {good} done, {closed} connections closed, {slow} slow, {text.count('panicked')} internal failures, collections valid: {all(valid)}")
+if "panicked" in text and "BT" in __import__("os").environ: open("/tmp/fuzzlog", "w").write(text)
 if "panicked" in text: print("\n".join(sorted({l + " " + n for l, n in zip(text.split("\n"), text.split("\n")[1:]) if "panicked" in l}))[:3000])
 server.terminate(); server.wait(); shutil.rmtree(root)
