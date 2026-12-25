@@ -8,19 +8,11 @@ import struct
 import bson
 from bson import Int64
 
+from cases._make import maker, no
 from lib import Ref
 
-AREA = "Users and security"
-CASES = []
 SETS = [f"authInfo.{f}" for f in ("authenticatedUsers", "authenticatedUserRoles", "authenticatedUserPrivileges", "authenticatedUserPrivileges.*.actions")]
-
-
-def case(feature, name, *steps, **more):
-    CASES.append({"area": AREA, "feature": feature, "name": name, "on": "auth", "sets": SETS, "ignore": ["uuid"], **({"call": steps[0]} if callable(steps[0]) else {"steps": list(steps)}), **more})
-
-
-def no(cmd, **more):
-    return {"run": cmd, "fails": True, **more}
+CASES, case, _ = maker("Users and security", on="auth", sets=SETS, ignore=["uuid"])
 
 
 def on(client, cmd, who=None, **more):

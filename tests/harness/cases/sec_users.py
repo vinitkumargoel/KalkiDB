@@ -1,21 +1,13 @@
 """Making, changing, showing and removing users. Every user lives in the case's own database, so cases can run side by side."""
 from bson import Binary, Int64, ObjectId
 
-AREA = "Users and security"
-CASES = []
+from cases._make import maker, no
+
 SALTS = ["users.*.userId", "users.*.credentials.*.salt", "users.*.credentials.*.storedKey", "users.*.credentials.*.serverKey"]
 SETS = ["users.*.roles", "users.*.mechanisms", "users.*.inheritedRoles", "users.*.inheritedPrivileges", "users.*.inheritedPrivileges.*.actions"]
+CASES, case, table = maker("Users and security", on="auth", ignore=SALTS, sets=SETS)
 READ, WRITE = {"role": "read", "db": "@db"}, {"role": "readWrite", "db": "@db"}
 ANY = {"role": "readAnyDatabase", "db": "admin"}
-
-
-def case(feature, name, *steps, **more):
-    CASES.append({"area": AREA, "feature": feature, "name": name, "on": "auth", "steps": list(steps), "ignore": SALTS, "sets": SETS, **more})
-
-
-def no(cmd, **more):
-    """A step that MongoDB refuses."""
-    return {"run": cmd, "fails": True, **more}
 
 
 def user(name="u", **more):
@@ -24,13 +16,6 @@ def user(name="u", **more):
 
 def show(who=1, **more):
     return {"usersInfo": who, **more}
-
-
-def table(feature, rows, before=(), after=(), ok=True):
-    """One case per row: the steps before, the command, the steps after."""
-    for name, cmd in rows.items():
-        steps = cmd if isinstance(cmd, list) else [cmd]
-        case(feature, name, *before, *(steps if ok else [no(c) for c in steps]), *after)
 
 
 ALL = show(showCredentials=True, showPrivileges=False)

@@ -1,21 +1,9 @@
 """Making, changing, showing and removing roles, and what the built-in roles hold."""
-AREA = "Users and security"
-CASES = []
+from cases._make import maker, no
+
 SETS = [f"roles.*.{f}" for f in ("roles", "inheritedRoles", "privileges", "inheritedPrivileges", "privileges.*.actions", "inheritedPrivileges.*.actions")]
-
-
-def case(feature, name, *steps, **more):
-    CASES.append({"area": AREA, "feature": feature, "name": name, "on": "auth", "steps": list(steps), "sets": SETS, **more})
-
-
-def no(cmd):
-    return {"run": cmd, "fails": True}
-
-
-def table(feature, rows, before=(), after=(), ok=True):
-    for name, cmd in rows.items():
-        steps = cmd if isinstance(cmd, list) else [cmd]
-        case(feature, name, *before, *(steps if ok else [no(c) for c in steps]), *after)
+FEATURES = {"Users and security": ["Built-in role: enableSharding", "Built-in role: directShardOperations", "Built-in role: searchCoordinator", "Built-in role: __system"]}
+CASES, case, table = maker("Users and security", on="auth", sets=SETS)
 
 
 def priv(actions, db="@db", collection="c", **resource):

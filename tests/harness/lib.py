@@ -247,9 +247,9 @@ def run_side(process, pair, db, case):
     """The answers of one server: to the setup, to each step, and what is stored at the end."""
     side = Side(process, pair, db, case); answers = [Answer("ok", "(made)")]
     try:
-        if "call" in case: return [called(side, case["call"])]
         try: side.setup()
         except (Setup, Lost) as e: return [Answer("lost" if isinstance(e, Lost) else "refused", str(e))]
+        if "call" in case: return [called(side, case["call"])]
         for s in case["steps"]: answers.append(side.step(s, options(case, s)))
         if case.get("state", True):
             try: answers.append(side.state())
@@ -270,7 +270,9 @@ def run_case(case, pair, db):
         for a in (*ours, *real):
             if a: a.value = re.sub(r"(\d)L\b", r"\1", a.value)
     refused = any(b and b.refused for b in real)
-    mistakes = [f"MongoDB: {b} {getattr(b, 'message', '')} at {name}" for (name, step), b in zip(steps, real) if b and (b.kind == "lost" or b.refused and not may_fail(case, step))]
+    seen = [(name, step, b) for (name, step), b in zip(steps, real) if b]
+    mistakes = [f"MongoDB: {b} {getattr(b, 'message', '')} at {name}" for name, step, b in seen if b.kind == "lost" and may_fail(case, step) != "lost" or b.refused and not may_fail(case, step)]
+    mistakes += [f"marked as fails, but MongoDB does it: {name}" for name, step, b in seen if step.get("fails") is True and b.kind == "ok" and not b.refused]
     diffs = [{"step": name, "ours": shown(a), "mongodb": shown(b), "silent": a.kind == "ok", "lost": a.kind == "lost", "order": only_order(a, b)} for (name, _), a, b in zip(steps, ours, real) if b and a != b]
     if case.get("fails") is True and not refused: mistakes.append("marked as fails, but MongoDB refuses nothing")
     diffs += disagreements(case, ours)
