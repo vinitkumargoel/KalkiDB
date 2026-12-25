@@ -22,7 +22,7 @@ enum Op {
     PullAll(Vec<V<'static>>),
     Pop(bool),
     Date(bool),
-    Bit(Vec<(u8, i64)>),
+    Bit(Vec<(u8, i64, bool)>),
     Rename(String),
 }
 pub struct Item {
@@ -146,7 +146,7 @@ impl Update {
                                 _ => return bad("The $bit modifier only supports 'and', 'or', and 'xor'"),
                             };
                             match x.as_i64() {
-                                Some(i) if x.is_int() => b.push((k, i)),
+                                Some(i) if x.is_int() => b.push((k, i, x.t == I64)),
                                 _ => return bad("The $bit modifier field must be an Integer(32/64 bit)"),
                             }
                         }
@@ -191,6 +191,13 @@ impl Update {
             }
             fs.push((name, query::parse(f.v)?));
         }
+        for i in &items {
+            for s in &i.segs {
+                if let Some(n) = s.strip_prefix(b"$[").and_then(|s| s.strip_suffix(b"]")).filter(|n| !n.is_empty() && !fs.iter().any(|f| f.0.as_bytes() == *n)) {
+                    return bad(format!("No array filter found for identifier '{}' in path '{}'", String::from_utf8_lossy(n), i.path));
+                }
+            }
+        }
         Ok(Update::Ops { items, positional, filters: fs })
     }
     /// Gives a pipeline its variables.
@@ -223,8 +230,10 @@ impl Update {
         Ok(Op::Push { each: vals, slice: int("$slice")?, sort, pos: int("$position")? })
     }
 
-    /// The document after the update. `insert` is set when an upsert is making a new one.
-    pub fn apply(&self, old: &[u8], filter: &M, insert: bool) -> Res<Vec<u8>> {
+    /// The document after the update, and whether an operator wrote to it, maybe what was there before. `insert` is set when
+    /// an upsert is making a new one.
+    pub fn apply(&self, old: &[u8], filter: &M, insert: bool) -> Res<(Vec<u8>, bool)> {
+        let mut wrote = false;
         let new = match self {
             Update::Replace(u) => {
                 let id = get(old, b"_id");
@@ -264,6 +273,7 @@ impl Update {
                 let mut extra = vec![];
                 for i in &list {
                     if let Op::Rename(to) = &i.op {
+                        check_rename(old, i, to)?;
                         if let Some(v) = get_path(old, i.path.as_bytes()) {
                             extra.push(Item { path: to.clone(), segs: to.split('.').map(|s| s.as_bytes().into()).collect(), op: Op::Set(V::new(v.t, v.v)), insert_only: false });
                         }
@@ -271,7 +281,7 @@ impl Update {
                 }
                 list.extend(&extra);
                 let mut o = Vec::with_capacity(old.len() + 64);
-                edit(old, false, &list, 0, filters, &mut o)?;
+                edit(old, false, &list, 0, filters, &mut o, &mut wrote)?;
                 o
             }
         };
@@ -286,7 +296,7 @@ impl Update {
         if new.len() > MAX_DOC {
             return err(17419, format!("Resulting document after update is larger than {MAX_DOC}"));
         }
-        Ok(new)
+        Ok((new, wrote))
     }
     /// The document an upsert inserts.
     pub fn upsert(&self, filter: &M) -> Res<Vec<u8>> {
@@ -303,8 +313,8 @@ impl Update {
             return err(54, format!("cannot infer query fields to set, path '{}' is matched twice", w[1].path));
         }
         let mut start = Vec::new();
-        edit(EMPTY, false, &items.iter().collect::<Vec<_>>(), 0, &[], &mut start)?;
-        let new = self.apply(&start, filter, true)?;
+        edit(EMPTY, false, &items.iter().collect::<Vec<_>>(), 0, &[], &mut start, &mut false)?;
+        let (new, _) = self.apply(&start, filter, true)?;
         // _id first, made here when nothing gave one
         let mut o = Vec::with_capacity(new.len() + 20);
         let d = o.begin();
@@ -333,7 +343,7 @@ pub fn new_oid() -> [u8; 12] {
 }
 
 /// Copies a document or array into o with the items (which share segs[..d]) applied.
-fn edit(old: &[u8], array: bool, items: &[&Item], d: usize, filters: &[(String, M)], o: &mut Vec<u8>) -> Res<()> {
+fn edit(old: &[u8], array: bool, items: &[&Item], d: usize, filters: &[(String, M)], o: &mut Vec<u8>, wrote: &mut bool) -> Res<()> {
     let at = o.begin();
     let mut used = vec![false; items.len()];
     let mut n = 0;
@@ -375,17 +385,20 @@ fn edit(old: &[u8], array: bool, items: &[&Item], d: usize, filters: &[(String, 
             return err(40, format!("Update created a conflict at '{}'", i.path));
         }
         if mine[0].segs.len() == d + 1 {
-            match mine[0].op.apply(Some(e), &mine[0].path)? {
+            match mine[0].op.apply(Some(e), &mine[0].path, wrote)? {
                 Some(v) => o.raw(v.t, e.key, &v.b),
                 None if array => o.raw(NULL, e.key, &[]),
                 None => {}
             }
         } else if e.t == DOC || e.t == ARRAY {
             o.raw(e.t, e.key, &[]);
-            edit(e.v, e.t == ARRAY, &mine, d + 1, filters, o)?;
+            edit(e.v, e.t == ARRAY, &mine, d + 1, filters, o, wrote)?;
         } else {
             if let Some(i) = mine.iter().find(|i| i.op.creates()) {
                 return err(28, format!("Cannot create field '{}' in element {{{}: {}}}", String::from_utf8_lossy(&i.segs[d + 1]), String::from_utf8_lossy(e.key), expr::json(&e)));
+            }
+            if let Some(i) = mine.iter().find(|i| i.op.shrinks()) {
+                return i.stuck(d + 1, &e);
             }
             o.el(&e);
         }
@@ -401,10 +414,16 @@ fn edit(old: &[u8], array: bool, items: &[&Item], d: usize, filters: &[(String, 
         }
         let skip = used[k];
         k = end;
+        if array && !skip && !s.starts_with(b"$[") && seg_index(s).is_none() && let Some(i) = group.iter().find(|i| i.op.shrinks()) {
+            return i.stuck(d, &El { t: ARRAY, key: if d > 0 { &i.segs[d - 1] } else { b"" }, v: old });
+        }
         if skip || !group.iter().any(|i| i.op.creates()) {
             continue;
         }
         if s.starts_with(b"$[") {
+            if array {
+                continue; // an empty one
+            }
             return bad(format!("The path '{}' must exist in the document in order to apply array updates.", group[0].path));
         }
         if array {
@@ -429,15 +448,56 @@ fn edit(old: &[u8], array: bool, items: &[&Item], d: usize, filters: &[(String, 
             n += 1;
         }
         if group[0].segs.len() == d + 1 {
-            if let Some(v) = group[0].op.apply(None, &group[0].path)? {
+            if let Some(v) = group[0].op.apply(None, &group[0].path, wrote)? {
                 o.raw(v.t, s, &v.b);
             }
         } else {
             o.raw(DOC, s, &[]);
-            edit(EMPTY, false, group, d + 1, filters, o)?;
+            edit(EMPTY, false, group, d + 1, filters, o, wrote)?;
         }
     }
     o.end(at);
+    Ok(())
+}
+
+impl Item {
+    /// The path leads on where there are no fields.
+    fn stuck<T>(&self, d: usize, e: &El) -> Res<T> {
+        err(28, format!("Cannot use the part ({}) of ({}) to traverse the element ({{{}: {}}})", String::from_utf8_lossy(&self.segs[d]), self.path, String::from_utf8_lossy(e.key), expr::json(e)))
+    }
+}
+/// Refuses to rename from or to a place in an array, or from behind a plain value.
+fn check_rename(old: &[u8], from: &Item, to: &str) -> Res<()> {
+    let to: Vec<&[u8]> = to.split('.').map(str::as_bytes).collect();
+    let from_segs: Vec<&[u8]> = from.segs.iter().map(|s| &**s).collect();
+    let id = || get(old, b"_id").map_or("no _id".into(), |i| format!("_id: {}", expr::json(&i)));
+    for (what, path, segs) in [("source", &from.path[..], from_segs), ("destination", &String::from_utf8_lossy(&to.join(&b'.')), to)] {
+        let mut at = El { t: DOC, key: b"", v: old };
+        let mut list = None;
+        for (d, s) in segs.iter().enumerate() {
+            let next = match at.t {
+                DOC => get(at.v, s),
+                ARRAY if what == "destination" => {
+                    list = Some(at.key);
+                    break;
+                }
+                ARRAY if seg_index(s).is_some() => {
+                    list = Some(at.key);
+                    get(at.v, s)
+                }
+                _ if what == "destination" => break, // said when the field is made
+                _ => return err(28, format!("cannot use the part ({} of {path}) to traverse the element ({{{}: {}}})", String::from_utf8_lossy(segs[d - 1]), String::from_utf8_lossy(at.key), expr::json(&at))),
+            };
+            match next {
+                Some(e) => at = e,
+                None if what == "source" => return Ok(()),
+                None => break,
+            }
+        }
+        if let Some(l) = list {
+            return bad(format!("The {what} field cannot be an array element, '{path}' in doc with {} has an array field called '{}'", id(), String::from_utf8_lossy(l)));
+        }
+    }
     Ok(())
 }
 
@@ -460,11 +520,15 @@ impl Op {
             Op::Rename(s) => Op::Rename(s.clone()),
         }
     }
+    /// Does nothing when the field is missing, but wants to be able to get there.
+    fn shrinks(&self) -> bool {
+        matches!(self, Op::Pull(_) | Op::PullAll(_) | Op::Pop(_))
+    }
     /// Makes the field when it is missing.
     fn creates(&self) -> bool {
         !matches!(self, Op::Unset | Op::Pull(_) | Op::PullAll(_) | Op::Pop(_) | Op::Rename(_))
     }
-    fn apply(&self, old: Option<El>, path: &str) -> Res<Option<V<'static>>> {
+    fn apply(&self, old: Option<El>, path: &str, wrote: &mut bool) -> Res<Option<V<'static>>> {
         let same = |e: El| Ok(Some(V::new(e.t, e.v)));
         let array = |w: &str| -> Res<Vec<El>> {
             match old {
@@ -486,6 +550,11 @@ impl Op {
                         if r.t == DOUBLE && e.is_int() && v.el().is_int() {
                             return bad(format!("Failed to apply {} operations to current value ({}) for document", if inc { "$inc" } else { "$mul" }, expr::json(&e)));
                         }
+                        // an equal number stays as it was written; NaN equals nothing
+                        if r.t == e.t && r.el().cmp(&e) == Ordering::Equal && !(e.as_f64().is_nan()) {
+                            return same(e);
+                        }
+                        *wrote = true;
                         r
                     }
                     Some(e) => {
@@ -508,8 +577,8 @@ impl Op {
                     Some(e) if e.is_int() => (e.as_i64().unwrap(), e.t == I64),
                     Some(e) => return bad(format!("Cannot apply $bit to a value of non-integral type {}", type_name(e.t))),
                 };
-                for (k, x) in ops {
-                    long |= i32::try_from(*x).is_err();
+                for (k, x, l) in ops {
+                    long |= l;
                     i = match k {
                         0 => i & x,
                         1 => i | x,
@@ -520,6 +589,7 @@ impl Op {
             }
             Op::Push { each, slice, sort, pos } => {
                 let mut v = array("The field")?;
+                *wrote |= !each.is_empty() || sort.is_some(); // cutting shows by itself
                 let at = match pos {
                     None => v.len(),
                     Some(p) if *p < 0 => (v.len() as i64 + p).max(0) as usize,

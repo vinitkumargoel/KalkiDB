@@ -2,6 +2,7 @@
 //!
 //! Lock order: one collection's data, then the catalog, then the log's tail. No thread holds two collections at once. A
 //! collection can be in use for long, so nobody waits for one with the catalog locked.
+use crate::auth::{self, Cred, Mech};
 use crate::bson::*;
 use crate::btree::Tree;
 use crate::err::*;
@@ -145,12 +146,84 @@ impl Coll {
 pub struct User {
     pub db: String,
     pub name: String,
-    pub salt: Vec<u8>,
-    pub iter: u32,
-    pub stored: Vec<u8>,
-    pub server: Vec<u8>,
+    pub id: [u8; 16],
+    /// How the password can be checked, for each way to sign in.
+    pub sha1: Option<Cred>,
+    pub sha256: Option<Cred>,
     pub roles: Vec<(String, String)>, // role, db
     pub custom: Vec<u8>,
+    /// Raw authenticationRestrictions; empty when there are none.
+    pub limits: Vec<u8>,
+    /// They came after the user was made. MongoDB then shows them after the roles.
+    pub late: bool,
+}
+impl User {
+    pub fn cred(&self, m: Mech) -> Option<&Cred> {
+        match m {
+            Mech::Sha1 => self.sha1.as_ref(),
+            Mech::Sha256 => self.sha256.as_ref(),
+        }
+    }
+    pub fn mechs(&self) -> Vec<&'static str> {
+        if self.db == "$external" { vec!["external"] } else { Mech::ALL.into_iter().filter(|m| self.cred(*m).is_some()).map(Mech::name).collect() }
+    }
+    pub fn put_name(&self, o: &mut Vec<u8>) {
+        o.str("_id", &format!("{}.{}", self.db, self.name));
+        o.raw(BIN, b"userId", &uuid(&self.id));
+        o.str("user", &self.name);
+        o.str("db", &self.db);
+    }
+    pub fn put_creds(&self, o: &mut Vec<u8>) {
+        let c = o.begin_el(DOC, b"credentials");
+        if self.db == "$external" {
+            o.bool("external", true);
+        }
+        Mech::ALL.into_iter().filter_map(|m| Some((m, self.cred(m)?))).for_each(|(m, c)| o.doc(m.name(), &c.to_doc()));
+        o.end(c);
+    }
+    /// The document of system.users.
+    pub fn to_doc(&self) -> Vec<u8> {
+        let mut o = vec![];
+        let d = o.begin();
+        self.put_name(&mut o);
+        self.put_creds(&mut o);
+        self.put_rest(&mut o, true, true);
+        o.end(d);
+        o
+    }
+    pub fn put_rest(&self, o: &mut Vec<u8>, custom: bool, limits: bool) {
+        let some = limits && !self.limits.is_empty();
+        if some && !self.late {
+            o.raw(ARRAY, b"authenticationRestrictions", &self.limits);
+        }
+        if custom && !self.custom.is_empty() {
+            o.doc("customData", &self.custom);
+        }
+        put_roles(o, "roles", &self.roles);
+        if some && self.late {
+            o.raw(ARRAY, b"authenticationRestrictions", &self.limits);
+        }
+    }
+    pub fn parse(d: &[u8]) -> Option<User> {
+        let c = opt_doc(d, "credentials");
+        let cred = |m: Mech| get(c, m.name().as_bytes()).map_or(Some(None), |x| Cred::parse(x.v, m).map(Some));
+        let (db, name) = (opt_str(d, "db")?.to_string(), opt_str(d, "user").filter(|n| !n.is_empty())?.to_string());
+        let id = get(d, b"userId").filter(|u| u.t == BIN).and_then(|u| u.v.get(5..21)?.try_into().ok());
+        let limits = get(d, b"authenticationRestrictions").map_or(Some(vec![]), |l| auth::limits("createUser", &l).ok())?;
+        let late = iter(d).position(|e| e.key == b"authenticationRestrictions") > iter(d).position(|e| e.key == b"roles");
+        let u = User {
+            late,
+            id: id.unwrap_or_else(random_bytes),
+            sha1: cred(Mech::Sha1)?,
+            sha256: cred(Mech::Sha256)?,
+            roles: read_roles(d),
+            custom: get(d, b"customData").map_or(vec![], |c| c.v.to_vec()),
+            limits,
+            db,
+            name,
+        };
+        (u.db == "$external" || u.sha1.is_some() || u.sha256.is_some()).then_some(u)
+    }
 }
 #[derive(Clone)]
 pub struct Role {
@@ -159,44 +232,60 @@ pub struct Role {
     /// Raw privilege documents, as createRole gave them.
     pub privileges: Vec<Vec<u8>>,
     pub roles: Vec<(String, String)>,
+    /// Raw authenticationRestrictions; empty when there are none.
+    pub limits: Vec<u8>,
 }
-impl User {
-    pub fn entry(&self) -> Vec<u8> {
-        let mut o = Vec::new();
+impl Role {
+    /// The document of system.roles.
+    pub fn to_doc(&self) -> Vec<u8> {
+        let mut o = vec![];
         let d = o.begin();
+        o.str("_id", &format!("{}.{}", self.db, self.name));
+        o.str("role", &self.name);
         o.str("db", &self.db);
-        o.str("user", &self.name);
-        o.i32("iter", self.iter as i32);
-        for (k, v) in [("salt", &self.salt), ("stored", &self.stored), ("server", &self.server)] {
-            o.raw(BIN, k.as_bytes(), &[&(v.len() as u32).to_le_bytes()[..], &[0], v].concat());
-        }
+        o.raw(ARRAY, b"privileges", &V::array(self.privileges.iter().map(|p| V::new(DOC, p))).b);
         put_roles(&mut o, "roles", &self.roles);
-        o.doc("custom", &self.custom);
+        if !self.limits.is_empty() {
+            o.raw(ARRAY, b"authenticationRestrictions", &self.limits);
+        }
         o.end(d);
         o
     }
-    pub fn from_entry(e: &[u8]) -> User {
-        let bin = |k: &[u8]| get(e, k).and_then(|b| b.v.get(5..)).map_or(vec![], <[u8]>::to_vec);
-        let s = |k| opt_str(e, k).unwrap_or("").to_string();
-        User { db: s("db"), name: s("user"), salt: bin(b"salt"), iter: opt_int(e, "iter", 0) as u32, stored: bin(b"stored"), server: bin(b"server"), roles: read_roles(e), custom: opt_doc(e, "custom").to_vec() }
+    pub fn parse(d: &[u8]) -> Option<Role> {
+        let privileges = get(d, b"privileges").iter().flat_map(|p| p.items()).map(|p| p.v.to_vec()).collect::<Vec<_>>();
+        let limits = get(d, b"authenticationRestrictions").map_or(Some(vec![]), |l| auth::limits("createRole", &l).ok())?;
+        let r = Role { db: opt_str(d, "db")?.into(), name: opt_str(d, "role").filter(|n| !n.is_empty())?.into(), roles: read_roles(d), privileges, limits };
+        r.privileges.iter().all(|p| crate::rights::parse("", p).is_ok()).then_some(r)
+    }
+}
+/// A UUID as the value of a binary field.
+fn uuid(id: &[u8; 16]) -> Vec<u8> {
+    [&[16, 0, 0, 0, 4][..], id].concat()
+}
+/// A user as catalogs kept them before there were several ways to sign in.
+fn old_user(d: &[u8]) -> Option<User> {
+    let bin = |k: &[u8]| Some(get(d, k)?.v.get(5..)?.to_vec());
+    let (db, name) = (opt_str(d, "db")?.to_string(), opt_str(d, "user")?.to_string());
+    let c = Cred { rounds: opt_int(d, "iter", 0) as u32, salt: bin(b"salt")?, stored: bin(b"stored")?, server: bin(b"server")? };
+    let id = crate::hash::md5(format!("{db}.{name}").as_bytes()); // the same after every start
+    Some(User { id, sha1: None, sha256: Some(c), roles: read_roles(d), custom: opt_doc(d, "custom").to_vec(), limits: vec![], late: false, db, name })
+}
+/// How the catalog and the replication log keep them.
+impl User {
+    pub fn entry(&self) -> Vec<u8> {
+        self.to_doc()
+    }
+    pub fn from_entry(e: &[u8]) -> Res<User> {
+        let u = if get(e, b"credentials").is_none() { old_user(e) } else { User::parse(e) };
+        u.map_or_else(|| err(1, "a user is damaged"), Ok)
     }
 }
 impl Role {
     pub fn entry(&self) -> Vec<u8> {
-        let mut o = Vec::new();
-        let d = o.begin();
-        o.str("db", &self.db);
-        o.str("role", &self.name);
-        let a = o.begin_el(ARRAY, b"privileges");
-        self.privileges.iter().enumerate().for_each(|(i, p)| o.raw(DOC, &idx(i), p));
-        o.end(a);
-        put_roles(&mut o, "roles", &self.roles);
-        o.end(d);
-        o
+        self.to_doc()
     }
-    pub fn from_entry(e: &[u8]) -> Role {
-        let s = |k| opt_str(e, k).unwrap_or("").to_string();
-        Role { db: s("db"), name: s("role"), privileges: get(e, b"privileges").iter().flat_map(|p| p.items()).map(|p| p.v.to_vec()).collect(), roles: read_roles(e) }
+    pub fn from_entry(e: &[u8]) -> Res<Role> {
+        Role::parse(e).map_or_else(|| err(1, "a role is damaged"), Ok)
     }
 }
 #[derive(Default)]
@@ -285,8 +374,8 @@ impl Db {
                     by_id.insert(id, c2.clone());
                     cat.colls.insert(ns, c2);
                 }
-                cat.users = get(d, b"users").iter().flat_map(|u| u.items()).map(|u| User::from_entry(u.v)).collect();
-                cat.roles = get(d, b"roles").iter().flat_map(|r| r.items()).map(|r| Role::from_entry(r.v)).collect();
+                cat.users = get(d, b"users").iter().flat_map(|u| u.items()).map(|u| User::from_entry(u.v)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
+                cat.roles = get(d, b"roles").iter().flat_map(|r| r.items()).map(|r| Role::from_entry(r.v)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
             }
         }
         let log = {

@@ -1,6 +1,7 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
 use crate::bson::rd32;
 use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Stats, handle};
+use crate::tls::Secure;
 use crate::work::Mem;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
@@ -18,8 +19,16 @@ const LISTENER: u64 = 1 << 32;
 const STACK: usize = 16 << 20;
 const MAX_POOL: usize = 128;
 
+/// How a connection talks.
+enum Line {
+    /// Nothing has arrived yet that would tell.
+    New,
+    Plain,
+    Tls(Box<Secure>),
+}
 struct Conn {
     sock: TcpStream,
+    line: Line,
     /// Away while a pool thread runs the connection's command.
     sess: Option<Box<Session>>,
     input: Vec<u8>,
@@ -40,12 +49,48 @@ impl Conn {
     fn most(&self, srv: &Server) -> usize {
         if srv.auth && self.sess.as_ref().is_some_and(|s| s.users.is_empty()) { MAX_STRANGER } else { MAX_MSG }
     }
+    /// Reads what has arrived into `v`, through `buf`. False: the client has closed the connection.
+    fn take(&mut self, srv: &Server, buf: &mut [u8], v: &mut Vec<u8>) -> io::Result<bool> {
+        let n = self.sock.read(buf)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        if let Line::New = self.line {
+            let t = srv.tls.as_ref().unwrap(); // or it would have started as Plain
+            self.line = match crate::tls::hello(&buf[..n]) {
+                true => Line::Tls(Box::new(Secure::new(t)?)),
+                false if t.required() => return Ok(false),
+                false => Line::Plain,
+            };
+        }
+        match &mut self.line {
+            Line::Tls(s) => {
+                if let Some(name) = s.take(&self.sock, &buf[..n], srv.tls.as_ref().unwrap(), v)? {
+                    // still here: no command can have run before the handshake was over
+                    self.sess.as_mut().unwrap().cert = Some(name);
+                }
+            }
+            _ => v.extend_from_slice(&buf[..n]),
+        }
+        Ok(true)
+    }
+    /// Sends as much of p as the client takes for now.
+    fn send(&mut self, p: &[u8]) -> io::Result<usize> {
+        match &mut self.line {
+            Line::Tls(s) => s.send(&self.sock, p),
+            _ => self.sock.write(p),
+        }
+    }
+    /// Encrypted bytes still wait for the socket.
+    fn unsent(&self) -> bool {
+        matches!(&self.line, Line::Tls(s) if s.unsent())
+    }
     /// Has the other side closed? Looks without taking any input.
     fn left(&self) -> bool {
         matches!(self.sock.peek(&mut [0]), Ok(0))
     }
     fn busy(&self) -> bool {
-        self.sess.is_none() || !self.out.is_empty()
+        self.sess.is_none() || !self.out.is_empty() || self.unsent()
     }
     /// Between commands, with nothing half read or unsent.
     fn quiet(&self) -> bool {
@@ -217,6 +262,9 @@ impl Loop {
             let _ = self.me.ep.ctl(libc::EPOLL_CTL_DEL, fd as RawFd, 0, 0);
             return;
         }
+        if let Line::Tls(s) = &mut c.line {
+            s.bye(&c.sock);
+        }
         self.conns[fd] = None;
         self.parked.retain(|p| *p != fd);
         self.srv.conns.fetch_sub(1, Relaxed);
@@ -274,6 +322,22 @@ impl Loop {
     }
     fn read(&mut self, fd: usize) -> Next {
         let c = self.conns[fd].as_mut().unwrap();
+        if !matches!(c.line, Line::Plain) {
+            let mut input = std::mem::take(&mut c.input);
+            let r = c.take(&self.srv, &mut self.rbuf, &mut input);
+            c.input = input;
+            return match r {
+                Ok(true) if c.unsent() => {
+                    // the handshake waits for the socket
+                    c.muted = true;
+                    self.events(fd, libc::EPOLLOUT);
+                    Next::Go
+                }
+                Ok(true) => self.again(fd),
+                Err(e) if would_block(&e) => Next::Go,
+                _ => Next::Close,
+            };
+        }
         if c.input.is_empty() {
             // common case: parse straight from the shared buffer
             let mut buf = std::mem::take(&mut self.rbuf);
@@ -324,8 +388,11 @@ impl Loop {
         loop {
             self.srv.db.log.push();
             let Some(c) = &mut self.conns[fd] else { return };
-            while c.sent < c.out.len() {
-                match c.sock.write(&c.out[c.sent..]) {
+            while c.sent < c.out.len() || c.unsent() {
+                let out = std::mem::take(&mut c.out);
+                let r = c.send(&out[c.sent..]);
+                c.out = out;
+                match r {
                     Ok(n) => c.sent += n,
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) if would_block(&e) => {
@@ -368,8 +435,12 @@ impl Loop {
     fn event(&mut self, fd: usize, ev: i32) {
         // closed earlier in the same round
         let Some(Some(c)) = self.conns.get_mut(fd) else { return };
-        if ev & (libc::EPOLLHUP | libc::EPOLLERR) != 0 {
+        // an encrypted goodbye comes before the end of the stream, so that left() does not see the end: this does
+        if ev & (libc::EPOLLHUP | libc::EPOLLERR) != 0 || ev & libc::EPOLLRDHUP != 0 && c.sess.is_none() {
             return self.close(fd);
+        }
+        if ev & libc::EPOLLRDHUP != 0 && c.busy() {
+            return self.events(fd, 0);
         }
         if ev & libc::EPOLLOUT != 0 {
             return self.drain(fd);
@@ -380,7 +451,8 @@ impl Loop {
             }
             // it sends on without waiting for replies: read that later
             c.muted = true;
-            return self.events(fd, 0);
+            let ev = if c.sess.is_none() && !matches!(c.line, Line::Plain) { libc::EPOLLRDHUP } else { 0 };
+            return self.events(fd, ev);
         }
         if let Next::Close = self.read(fd) {
             self.close(fd);
@@ -467,7 +539,7 @@ impl Loop {
             for (fd, a, b) in std::mem::take(&mut self.sends) {
                 let Some(c) = self.conns[fd].as_mut() else { continue };
                 let w = if c.out.is_empty() {
-                    match c.sock.write(&self.out[a..b]) {
+                    match c.send(&self.out[a..b]) {
                         Ok(w) => w,
                         Err(e) if would_block(&e) => 0,
                         Err(_) => {
@@ -478,7 +550,7 @@ impl Loop {
                 } else {
                     0
                 };
-                if w < b - a {
+                if w < b - a || c.unsent() {
                     c.out.extend_from_slice(&self.out[a + w..b]);
                     c.muted = true;
                     // many clients that do not read must not fill the memory
@@ -561,8 +633,24 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
     set(&sock, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 5);
     let id = srv.conns_made.fetch_add(1, Relaxed) + 1;
     let gone = Arc::new(AtomicBool::new(false));
-    let sess = Session { id, addr: addr.to_string(), local: addr.ip().is_loopback(), app: String::new(), users: vec![], privs: vec![], ver: 0, scram: None, gone: gone.clone() };
-    let c = Conn { sock, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, dead: false, held: Mem::default(), gone };
+    let server = sock.local_addr().map_or(addr.ip(), |a| a.ip()).to_canonical();
+    let sess = Session {
+        id,
+        addr: addr.to_string(),
+        client: addr.ip().to_canonical(),
+        server,
+        local: addr.ip().to_canonical().is_loopback(),
+        app: String::new(),
+        cert: None,
+        users: vec![],
+        ids: vec![],
+        privs: vec![],
+        ver: 0,
+        scram: None,
+        gone: gone.clone(),
+    };
+    let line = if srv.tls.is_some() { Line::New } else { Line::Plain };
+    let c = Conn { sock, line, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, dead: false, held: Mem::default(), gone };
     let w = all.iter().min_by_key(|w| w.conns.load(Relaxed)).unwrap();
     w.conns.fetch_add(1, Relaxed);
     w.moved.lock().unwrap().push((c.sock.as_raw_fd() as usize, Box::new(c)));
@@ -640,6 +728,6 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize) -> io::Result<()> {
         let x = h.join().unwrap_or_else(|_| Err(io::Error::other("an event loop failed")));
         r = r.and(x);
     }
-    srv.db.log.sync();
+    srv.db.log.close();
     r
 }

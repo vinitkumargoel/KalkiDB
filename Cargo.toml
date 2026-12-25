@@ -8,6 +8,12 @@ edition = "2024"
 
 [dependencies]
 libc = "0.2"
+# the TLS protocol and its cryptography, which must not be home-made
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# the same cryptography for passwords; rustls brings it along
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+# how passwords with letters beyond ASCII have to be written before they are hashed (RFC 4013)
+stringprep = "0.1"
 
 [profile.dev]
 opt-level = 1

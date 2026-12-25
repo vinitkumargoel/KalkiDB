@@ -1,17 +1,22 @@
 //! Wire messages in, replies out: command dispatch, reads and writes. Administration is in admin.rs.
 use crate::admin;
 use crate::agg::{self, Agg, Env};
-use crate::auth::{self, On, Priv, Scram, action, allows};
+use crate::auth::{self, Scram};
 use crate::bson::*;
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, check_live};
 use crate::expr;
 use crate::project::Proj;
 use crate::query::{self, M};
-use crate::store::{Coll, Data, Db, MAX_DOC};
+use crate::rights::{self, On, Priv};
+use crate::server;
+use crate::store::{Catalog, Coll, Data, Db, MAX_DOC};
+use crate::tls::Tls;
 use crate::update::{Update, new_oid};
+use crate::users;
 use crate::work;
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,6 +59,7 @@ pub struct Server {
     pub db: Arc<Db>,
     pub auth: bool,
     pub port: u16,
+    pub tls: Option<Tls>,
     pub cursors: Mutex<HashMap<i64, Box<Cur>>>,
     pub ops: Mutex<BTreeMap<i64, Arc<OpInfo>>>,
     pub next_op: AtomicI64,
@@ -68,11 +74,12 @@ pub struct Server {
     pub refused: AtomicI64,
 }
 impl Server {
-    pub fn new(db: Arc<Db>, auth: bool, port: u16, max_conns: i64) -> Server {
+    pub fn new(db: Arc<Db>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64) -> Server {
         Server {
             db,
             auth,
             port,
+            tls,
             cursors: Mutex::default(),
             ops: Mutex::default(),
             next_op: AtomicI64::new(1),
@@ -130,9 +137,16 @@ impl Server {
 pub struct Session {
     pub id: i64,
     pub addr: String,
+    /// Both ends of the connection, as address restrictions see them.
+    pub client: IpAddr,
+    pub server: IpAddr,
     pub local: bool,
     pub app: String,
+    /// The name in the client's certificate, once that has been checked.
+    pub cert: Option<String>,
     pub users: Vec<(String, String)>,
+    /// The ids of those users: one that was dropped and made again is someone else.
+    pub ids: Vec<[u8; 16]>,
     pub privs: Vec<Priv>,
     pub ver: u64,
     pub scram: Option<Scram>,
@@ -151,6 +165,8 @@ pub struct Cur {
     pub ns: String,
     db: String,
     owner: Vec<(String, String)>,
+    /// The collections it reads and the right that takes, which every further batch needs again.
+    needs: Vec<(String, &'static str)>,
     /// The id of the session it was opened in.
     pub session: Option<Vec<u8>>,
     pub used: Instant,
@@ -176,6 +192,8 @@ pub struct Cx<'a> {
     pub command: Option<Vec<u8>>,
     pub lsn: u64,
     pub stats: &'a Stats,
+    /// What an aggregation reads, for its cursor.
+    needs: Vec<(String, &'static str)>,
 }
 
 pub enum Outcome {
@@ -217,7 +235,7 @@ type Run1 = fn(&mut Cx, &mut Vec<u8>) -> Res<()>;
 /// A command: what runs it, what it takes to be allowed, and whether it always leaves the network thread.
 pub struct Spec(pub Run1, pub Need, pub bool);
 
-fn spec(name: &str) -> Option<Spec> {
+pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
     Some(match name {
         "find" => Spec(find, Ns("find"), false),
@@ -231,7 +249,7 @@ fn spec(name: &str) -> Option<Spec> {
         "distinct" => Spec(distinct, Ns("find"), false),
         "killCursors" => Spec(kill_cursors, Signed, false),
         "explain" => Spec(admin::explain, Signed, true),
-        _ => return admin::spec(name),
+        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| admin::spec(name)),
     })
 }
 
@@ -369,7 +387,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if sp.2 && !pooled {
         return None;
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, ns: None, command: None, lsn: 0, stats };
+    if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
+        return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
+    }
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, ns: None, command: None, lsn: 0, stats, needs: vec![] };
     let profiling = srv.db.profiling.load(Relaxed);
     let start = (profiling || pooled).then(Instant::now);
     let op = if pooled {
@@ -466,6 +487,9 @@ pub fn shown(name: &str, body: &[u8]) -> Vec<u8> {
     o
 }
 
+fn roles_of(cat: &Catalog, s: &Session) -> Vec<(String, String)> {
+    cat.users.iter().filter(|u| s.ids.contains(&u.id)).flat_map(|u| u.roles.clone()).collect()
+}
 impl<'a> Cx<'a> {
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
@@ -479,15 +503,20 @@ impl<'a> Cx<'a> {
         let v = self.srv.db.version.load(Acquire);
         if self.sess.ver != v {
             let cat = self.srv.db.catalog()?;
-            self.sess.users.retain(|u| cat.users.iter().any(|x| x.name == u.0 && x.db == u.1));
-            let roles: Vec<_> = cat.users.iter().filter(|u| self.sess.users.iter().any(|x| x.0 == u.name && x.1 == u.db)).flat_map(|u| u.roles.clone()).collect();
-            self.sess.privs = auth::privileges(&cat, &roles);
+            let s = &mut *self.sess;
+            s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
+            s.users = s.ids.iter().filter_map(|id| cat.users.iter().find(|u| u.id == *id)).map(|u| (u.name.clone(), u.db.clone())).collect();
+            s.privs = rights::privileges(&cat, &roles_of(&cat, s));
             self.sess.ver = v;
         }
         Ok(())
     }
     pub fn may(&self, on: &On, act: &str) -> bool {
-        !self.srv.auth || allows(&self.sess.privs, on, action(act))
+        !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a))
+    }
+    /// The roles given to the signed-in users.
+    pub fn roles(&self) -> Res<Vec<(String, String)>> {
+        Ok(roles_of(&*self.srv.db.catalog()?, self.sess))
     }
     pub fn need(&mut self, on: On, act: &str) -> Res<()> {
         if self.may(&on, act) {
@@ -531,7 +560,12 @@ impl<'a> Cx<'a> {
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
                 b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1", self.name)),
                 b"txnNumber" | b"autocommit" | b"startTransaction" => return err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
-                b"writeConcern" if e.t == DOC => {
+                b"bypassDocumentValidation" if e.truthy() => {
+                    let c = self.arg.as_str().unwrap_or("");
+                    self.need(On::Ns(self.db, c), "bypassDocumentValidation")?;
+                }
+                b"writeConcern" if e.t != DOC => return err(TYPE, format!("BSON field '{}.writeConcern' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t))),
+                b"writeConcern" => {
                     if get(e.v, b"w").is_some_and(|w| w.as_i64().is_some_and(|w| w > 1)) {
                         return bad("cannot use 'w' > 1 when a host is not replicated");
                     }
@@ -644,15 +678,13 @@ fn options(name: &str) -> Option<&'static [&'static str]> {
         "dbStats" => &["scale", "freeStorage"],
         "dataSize" => &["keyPattern", "min", "max", "estimate"],
         "profile" => &["slowms", "sampleRate", "filter"],
-        "createUser" | "updateUser" => &["pwd", "customData", "roles", "digestPassword", "mechanisms", "authenticationRestrictions"],
-        "grantRolesToUser" | "revokeRolesFromUser" | "grantRolesToRole" | "revokeRolesFromRole" => &["roles"],
-        "usersInfo" => &["filter", "showCredentials", "showCustomData", "showPrivileges", "showAuthenticationRestrictions"],
-        "createRole" | "updateRole" => &["privileges", "roles", "authenticationRestrictions"],
-        "grantPrivilegesToRole" | "revokePrivilegesFromRole" => &["privileges"],
-        "rolesInfo" => &["showPrivileges", "showBuiltinRoles", "showAuthenticationRestrictions"],
+        "saslStart" => &["mechanism", "payload", "options", "autoAuthorize"],
+        "saslContinue" => &["conversationId", "payload"],
+        "authenticate" => &["mechanism", "user"],
+        "logout" | "rotateCertificates" => &[],
         "connectionStatus" => &["showPrivileges"],
-        "ping" | "drop" | "dropDatabase" | "endSessions" | "dropUser" | "dropRole" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
-        _ => return None,
+        "ping" | "drop" | "dropDatabase" | "endSessions" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
+        _ => return users::options(name).or_else(|| server::options(name)),
     })
 }
 fn takes(name: &str, k: &[u8]) -> bool {
@@ -745,6 +777,16 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (srv, b) = (cx.srv, cx.body);
     let ns = cx.ns()?;
     let coll = srv.db.coll(&ns)?;
+    if coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
+        let p = users::stages(b)?;
+        let mut all = vec![];
+        let d = all.begin();
+        all.str("aggregate", cx.arg.as_str().unwrap());
+        all.raw(ARRAY, b"pipeline", &p.b);
+        all.end(d);
+        let (a, ns) = open_agg(cx, &all)?;
+        return open_cursor(cx, Kind::Agg(Box::new(a)), ns, opt_int(b, "batchSize", 101).max(0) as usize, opt_bool(b, "singleBatch", false), false, o);
+    }
     if let Some(id) = plain_id(b) {
         let proj = match get(b, b"projection") {
             Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
@@ -791,7 +833,19 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Writes the first batch and keeps the cursor when there may be more.
 pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bool, light: bool, o: &mut Vec<u8>) -> Res<()> {
     let keep = opt_bool(cx.body, "noCursorTimeout", false);
-    let mut cur = Box::new(Cur { kind, ns, db: cx.db.into(), owner: cx.sess.users.clone(), session: get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v.to_vec()), used: Instant::now(), keep, light, plan: String::new(), command: vec![] });
+    let mut cur = Box::new(Cur {
+        kind,
+        ns,
+        db: cx.db.into(),
+        owner: cx.sess.users.clone(),
+        needs: vec![],
+        session: get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v.to_vec()),
+        used: Instant::now(),
+        keep,
+        light,
+        plan: String::new(),
+        command: vec![],
+    });
     let c = o.begin_el(DOC, b"cursor");
     let a = o.begin_el(ARRAY, b"firstBatch");
     let more = batch == 0 && !single && !matches!(&cur.kind, Kind::List(v, _) if v.is_empty()) || cur.fill(cx, batch, o)?;
@@ -800,6 +854,9 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     let mut id = 0;
     if more && !single {
         id = (expr::random_u64() >> 1) as i64;
+        if cx.srv.auth {
+            cur.needs = if cx.name == "find" { vec![(cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
+        }
         cur.plan = cx.run.plan.clone();
         if cx.srv.db.profiling.load(Relaxed) {
             cur.command = shown(cx.name, cx.body);
@@ -881,6 +938,9 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if c.ns != format!("{}.{}", cx.db, opt_str(cx.body, "collection").unwrap_or("")) {
             return err(UNAUTHORIZED, format!("Requested getMore on namespace '{}.{}', but cursor belongs to a different namespace {}", cx.db, opt_str(cx.body, "collection").unwrap_or(""), c.ns));
         }
+        if cx.srv.auth && !c.needs.iter().all(|(n, act)| cx.may(&On::Ns(cx.db, n), act)) {
+            return err(UNAUTHORIZED, format!("not authorized for getMore with cursor id {id}"));
+        }
         if !c.light {
             cx.run.heavy()?; // before the cursor moves: a batch cannot start over
         }
@@ -906,10 +966,17 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (mut gone, mut none) = (vec![], vec![]);
     let ns = cx.ns()?;
-    for e in get(cx.body, b"cursors").iter().flat_map(|e| e.items()) {
+    let ids = get(cx.body, b"cursors");
+    if cx.srv.auth {
+        let foreign = |id: i64| cx.srv.cursors.lock().unwrap().get(&id).is_some_and(|c| c.owner != cx.sess.users);
+        if ids.iter().flat_map(|e| e.items()).any(|e| foreign(e.as_i64().unwrap_or(0))) {
+            cx.need(On::Ns(cx.db, cx.arg.as_str().unwrap_or("")), "killAnyCursor")?;
+        }
+    }
+    for e in ids.iter().flat_map(|e| e.items()) {
         let id = e.as_i64().unwrap_or(0);
         let mut all = cx.srv.cursors.lock().unwrap();
-        if all.get(&id).is_some_and(|c| c.ns == ns && (!cx.srv.auth || c.owner == cx.sess.users)) {
+        if all.get(&id).is_some_and(|c| c.ns == ns) {
             let c = all.remove(&id);
             drop(all);
             drop(c);
@@ -944,6 +1011,14 @@ fn others(p: &El, out: &mut Vec<String>) {
         }
     }
 }
+/// {"": {}}: a stage's argument when there is none.
+fn empty_element() -> Vec<u8> {
+    let mut o = vec![];
+    let d = o.begin();
+    o.doc("", EMPTY);
+    o.end(d);
+    o
+}
 pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let srv = cx.srv;
     let from = get(body, b"aggregate").and_then(|e| e.as_str());
@@ -953,15 +1028,26 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     if srv.auth {
         let first = p.items().next().and_then(|s| s.items().next().map(|e| e.key.to_vec())).unwrap_or_default();
         match &first[..] {
-            b"$collStats" => cx.need(On::Ns(cx.db, from.unwrap_or("")), "collStats")?,
-            b"$indexStats" => cx.need(On::Ns(cx.db, from.unwrap_or("")), "indexStats")?,
+            b"$listLocalSessions" | b"$listSessions" if stages.iter().any(|s| matches!(s, agg::Stage::Source(_, e) if get(e, b"").is_some_and(|e| opt_bool(e.v, "allUsers", false)))) => {
+                cx.need(On::Cluster, "listSessions")?;
+            }
             b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" => {}
-            _ => cx.need(On::Ns(cx.db, from.unwrap_or("")), "find")?,
+            s => {
+                let act = if s == b"$collStats" {
+                    "collStats"
+                } else if s == b"$indexStats" {
+                    "indexStats"
+                } else {
+                    "find"
+                };
+                cx.needs.push((from.unwrap_or("").into(), act));
+            }
         }
         let mut more = vec![];
         others(&p, &mut more);
-        for c in more {
-            cx.need(On::Ns(cx.db, &c), "find")?;
+        cx.needs.extend(more.into_iter().map(|c| (c, "find")));
+        for (c, act) in cx.needs.clone() {
+            cx.need(On::Ns(cx.db, &c), act)?;
         }
     }
     let vars = cx.vars(body)?;
@@ -973,6 +1059,9 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         && n != "$documents"
     {
         made = Some(admin::source(cx, n, &get(e, b"").unwrap(), from)?);
+    } else if let Some(d) = from.map_or(Ok(None), |n| users::system(cx, n))? {
+        stages.insert(0, agg::Stage::Source("$system".into(), empty_element()));
+        made = Some(d);
     }
     let mut env = Env { db: &srv.db, run: &mut cx.run, dbname: cx.db };
     let a = Agg::open(&mut env, from, stages, hint(body), &mut |_, _| Ok(made.take().unwrap_or_default()))?;
@@ -987,12 +1076,16 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (a, ns) = open_agg(cx, cx.body)?;
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
 }
+/// Documents that follow one another.
+pub fn list(d: &[u8]) -> Docs<'_> {
+    Docs::Seq(d)
+}
 fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let filter = cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body), ..Default::default() };
     let n = match cx.srv.db.coll(&cx.ns()?)? {
         Some(c) => exec::count(&cx.srv.db, &c, q, &mut cx.run)?,
-        None => 0,
+        None => users::system(cx, cx.arg.as_str().unwrap())?.map_or(0, |d| list(&d).filter(|d| q.filter.matches(d)).count() as i64),
     };
     o.int("n", n);
     Ok(())
@@ -1003,24 +1096,24 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
     let (mut out, mut size) = (vec![], 0);
-    if let Some(c) = cx.srv.db.coll(&cx.ns()?)? {
-        Cursor::open(&cx.srv.db, c, q, &mut cx.run)?.each(&cx.srv.db, &mut cx.run, &mut |_, d| {
-            exec::values(&El { t: DOC, key: b"", v: d }, &path.segs, &mut |v| {
-                if v.t == MISSING || v.t == UNDEF {
-                    return;
-                }
-                let l = set.entry(v.hash()).or_default();
-                if !l.iter().any(|x| x.el().same(v)) {
-                    l.push(V::new(v.t, v.v));
-                    out.push(V::new(v.t, v.v));
-                    size += v.v.len() + 3;
-                }
-            });
-            if size > MAX_DOC {
-                return err(17217, "distinct too big, 16mb cap");
+    let mut take = |d: &[u8]| {
+        exec::values(&El { t: DOC, key: b"", v: d }, &path.segs, &mut |v| {
+            if v.t == MISSING || v.t == UNDEF {
+                return;
             }
-            Ok(true)
-        })?;
+            let l = set.entry(v.hash()).or_default();
+            if !l.iter().any(|x| x.el().same(v)) {
+                l.push(V::new(v.t, v.v));
+                out.push(V::new(v.t, v.v));
+                size += v.v.len() + 3;
+            }
+        });
+        if size > MAX_DOC { err(17217, "distinct too big, 16mb cap") } else { Ok(true) }
+    };
+    if let Some(c) = cx.srv.db.coll(&cx.ns()?)? {
+        Cursor::open(&cx.srv.db, c, q, &mut cx.run)?.each(&cx.srv.db, &mut cx.run, &mut |_, d| take(d))?;
+    } else if let Some(all) = users::system(cx, cx.arg.as_str().unwrap())? {
+        list(&all).filter(|d| q.filter.matches(d)).try_for_each(|d| take(d).map(|_| ()))?;
     }
     out.sort_by(|a, b| a.el().cmp(&b.el()));
     let v = V::array(out);
@@ -1100,6 +1193,9 @@ fn writable(name: &str) -> Res<()> {
 }
 fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
+    if let Some(r) = users::write(cx, o) {
+        return r;
+    }
     writable(cx.arg.as_str().unwrap())?;
     let ordered = opt_bool(cx.body, "ordered", true);
     let mut docs = cx.docs("documents")?.0.enumerate().peekable();
@@ -1164,6 +1260,9 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
 fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let name = cx.arg.as_str().unwrap();
+    if let Some(r) = users::write(cx, o) {
+        return r;
+    }
     writable(name)?;
     let ordered = opt_bool(cx.body, "ordered", true);
     let (mut n, mut modified) = (0i64, 0i64);
@@ -1212,18 +1311,18 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                             }
                             let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
                             exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
-                                let new = u.apply(old, &q.filter, false)?;
-                                modified += put(db, &c, d, rid, old, &new)?.modified as i64;
+                                let (new, wrote) = u.apply(old, &q.filter, false)?;
+                                modified += (put(db, &c, d, rid, old, &new)?.modified | wrote) as i64;
                                 hits += 1;
                                 Ok(())
                             })
                             .inspect_err(|_| n += hits)?;
                         } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
-                            let new = u.apply(old, &q.filter, false)?;
-                            put(db, &c, d, rid, old, &new)
+                            let (new, wrote) = u.apply(old, &q.filter, false)?;
+                            Ok(put(db, &c, d, rid, old, &new)?.modified | wrote)
                         })? {
                             hits = 1;
-                            modified += x.modified as i64;
+                            modified += x as i64;
                         }
                     }
                     if hits > 0 || !up {
@@ -1257,18 +1356,21 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     cx.nret = n;
     o.int("n", n);
+    errs.finish(o);
     if nups > 0 {
         let a = o.begin_el(ARRAY, b"upserted");
         o.extend_from_slice(&ups);
         o.end(a);
     }
     o.int("nModified", modified);
-    errs.finish(o);
     Ok(())
 }
 fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let name = cx.arg.as_str().unwrap();
+    if let Some(r) = users::write(cx, o) {
+        return r;
+    }
     if name != "system.profile" {
         writable(name)?;
     }
@@ -1365,7 +1467,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     exec::emit(old, &proj, &q.filter, o)?;
                     return d.remove(&db.log, &c, rid);
                 };
-                let doc = u.apply(old, &q.filter, false)?;
+                let (doc, _) = u.apply(old, &q.filter, false)?;
                 o.raw(DOC, b"value", &[]);
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
                 put(db, &c, d, rid, old, &doc)?;

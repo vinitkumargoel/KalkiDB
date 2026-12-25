@@ -1,6 +1,6 @@
 # SandpiperDB
 
-A small, fast database that speaks the MongoDB 9.0 protocol, written in Rust. Its only library is `libc`.
+A small, fast database that speaks the MongoDB 9.0 protocol, written in Rust. Its only libraries are `libc` and, for encrypted connections, `rustls`.
 MongoDB's own drivers, `mongosh`, `mongodump` and `mongorestore` work with it.
 
 **Not ready for production yet.** Tests that try to break it are still running and features are being added.
@@ -94,7 +94,7 @@ Run it with `tests/bench/run.py`; its first lines say how.
 - **Stages:** `$merge`, `$out`, `$graphLookup`, `$bucketAuto`, `$geoNear`. **Accumulators:** `$median`, `$percentile`.
 - **Indexes:** text, geo, wildcard. **Collections:** views, time series, validators. Only the simple collation.
 - `$exp`, `$ln`, `$log`, `$log10` and `$pow` of Decimal128 values are worked out at double precision; everything else is exact.
-- No encrypted connections (TLS), so keep it on a private address, and no compression of messages or files.
+- No compression of messages or files.
 - At most 512 GB of data files.
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
   database alone loses nothing that was answered.
@@ -109,8 +109,10 @@ Run it with `tests/bench/run.py`; its first lines say how.
 | `tests/fuzz.py` | sends damaged messages |
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
+| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](tests/harness/README.md)) |
+| `tests/harness/speed.py` | compares the speed and memory of two builds, or of a build and MongoDB, with one kind of query at a time and under load |
 
 ## License
 
