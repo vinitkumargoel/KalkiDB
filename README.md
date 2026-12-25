@@ -1,6 +1,6 @@
 # SandpiperDB
 
-A small, fast database that speaks the MongoDB 9.0 protocol, written in Rust. Its only library is `libc`.
+A small, fast database that speaks the MongoDB 9.0 protocol, written in Rust. Its only libraries are `libc` and, for encrypted connections, `rustls`.
 MongoDB's own drivers, `mongosh`, `mongodump` and `mongorestore` work with it.
 
 **Not ready for production yet.** Tests that try to break it are still running and features are being added.
@@ -86,7 +86,7 @@ Run it with `tests/bench/run.py`; its first lines say how.
 - **Stages:** `$merge`, `$out`, `$graphLookup`, `$bucketAuto`, `$geoNear`. **Accumulators:** `$median`, `$percentile`.
 - **Indexes:** text, geo, wildcard. **Collections:** views, time series, validators. Only the simple collation.
 - `$exp`, `$ln`, `$log`, `$log10` and `$pow` of Decimal128 values are worked out at double precision; everything else is exact.
-- No encrypted connections (TLS), so keep it on a private address, and no compression of messages or files.
+- No compression of messages or files.
 - At most 512 GB of data files.
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
   database alone loses nothing that was answered.
