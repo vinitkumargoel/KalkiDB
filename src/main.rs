@@ -18,7 +18,9 @@ mod plan;
 mod project;
 mod query;
 mod regex;
+mod stem;
 mod store;
+mod text;
 mod update;
 mod work;
 
