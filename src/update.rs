@@ -4,6 +4,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, SortSpec};
 use crate::query::{self, M, key_str, seg_index};
+use crate::work;
 use std::cmp::Ordering;
 
 const MAX_DOC: usize = 16_777_216;
@@ -39,8 +40,30 @@ pub enum Update {
 fn seg_cmp(a: &[u8], b: &[u8]) -> Ordering {
     match (seg_index(a), seg_index(b)) {
         (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
         _ => a.cmp(b),
     }
+}
+fn path_cmp(a: &[Box<[u8]>], b: &[Box<[u8]>]) -> Ordering {
+    a.iter().zip(b).map(|(x, y)| seg_cmp(x, y)).find(|o| *o != Ordering::Equal).unwrap_or(a.len().cmp(&b.len()))
+}
+/// The parts of a dotted path that is going to be written.
+fn segments(path: &str) -> Res<Vec<Box<[u8]>>> {
+    if path.is_empty() || path.split('.').any(str::is_empty) {
+        return err(56, format!("The update path '{path}' contains an empty field name, which is not allowed."));
+    }
+    if path.contains('\0') {
+        return bad("Field names cannot contain null bytes");
+    }
+    let v: Vec<Box<[u8]>> = path.split('.').map(|s| s.as_bytes().into()).collect();
+    if v.len() > MAX_DEPTH {
+        return err(15, "the update path is nested too deeply");
+    }
+    if let Some(s) = v.iter().find(|s| s.starts_with(b"$[") && !s.ends_with(b"]")) {
+        return bad(format!("Cannot use '{}' in the path '{path}': the array filter's name has no closing bracket", String::from_utf8_lossy(s)));
+    }
+    Ok(v)
 }
 
 impl Update {
@@ -72,9 +95,7 @@ impl Update {
             }
             for e in iter(op.v) {
                 let path = key_str(e.key)?;
-                if path.is_empty() || path.split('.').any(str::is_empty) {
-                    return err(56, format!("The update path '{path}' contains an empty field name, which is not allowed."));
-                }
+                let segs = segments(path)?;
                 let own = || V::new(e.t, e.v);
                 let num = |w: &str| if e.is_num() { Ok(own()) } else { err(TYPE, format!("Cannot {w} with non-numeric argument: {{{path}: {}}}", expr::json(&e))) };
                 let o = match name {
@@ -91,7 +112,12 @@ impl Update {
                         _ => return bad("The '$type' string field is required to be 'date' or 'timestamp'"),
                     },
                     "$rename" => match e.as_str() {
-                        Some(to) => Op::Rename(to.into()),
+                        Some(to) => {
+                            if segments(to)?.iter().chain(&segs).any(|s| s.starts_with(b"$")) {
+                                return bad(format!("The source and destination fields for $rename may not be dynamic: {path}: {}", expr::json(&e)));
+                            }
+                            Op::Rename(to.into())
+                        }
                         None => return bad(format!("The 'to' field for $rename must be a string: {path}: {}", expr::json(&e))),
                     },
                     "$push" | "$addToSet" => Self::push(name, &e)?,
@@ -125,22 +151,27 @@ impl Update {
                     }
                     _ => return err(PARSE, format!("Unknown modifier: {name}. Expected a valid update modifier or pipeline-style update specified as an array")),
                 };
-                items.push(Item { path: path.into(), segs: path.split('.').map(|s| s.as_bytes().into()).collect(), op: o, insert_only: name == "$setOnInsert" });
+                items.push(Item { path: path.into(), segs, op: o, insert_only: name == "$setOnInsert" });
             }
         }
         // Fields are handled in name order, numbers as numbers.
-        items.sort_by(|a, b| a.segs.iter().zip(&b.segs).map(|(x, y)| seg_cmp(x, y)).find(|o| *o != Ordering::Equal).unwrap_or(a.segs.len().cmp(&b.segs.len())));
-        for (i, a) in items.iter().enumerate() {
-            let clash = |p: &str, q: &str| p == q || p.strip_prefix(q).is_some_and(|r| r.starts_with('.')) || q.strip_prefix(p).is_some_and(|r| r.starts_with('.'));
-            for b in &items[i + 1..] {
-                if clash(&a.path, &b.path) {
-                    let short = if a.path.len() < b.path.len() { &a.path } else { &b.path };
-                    return err(40, format!("Updating the path '{}' would create a conflict at '{short}'", b.path));
+        items.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
+        // In this order a path comes right before those that lead through it, so neighbours show every clash.
+        for w in items.windows(2) {
+            if w[1].segs.starts_with(&w[0].segs) {
+                return err(40, format!("Updating the path '{}' would create a conflict at '{}'", w[1].path, w[0].path));
+            }
+        }
+        if items.iter().any(|i| matches!(i.op, Op::Rename(_))) {
+            let mut all: Vec<(Vec<Box<[u8]>>, Option<&str>)> = items.iter().map(|i| (i.segs.clone(), None)).collect();
+            for i in &items {
+                if let Op::Rename(to) = &i.op {
+                    all.push((segments(to)?, Some(to)));
                 }
             }
-            if let Op::Rename(to) = &a.op
-                && (items[i + 1..].iter().any(|b| matches!(&b.op, Op::Rename(t) if clash(t, to))) || items.iter().any(|b| b.path != a.path && clash(&b.path, to)) || clash(&a.path, to))
-            {
+            all.sort_by(|a, b| path_cmp(&a.0, &b.0));
+            if let Some(w) = all.windows(2).find(|w| w[1].0.starts_with(&w[0].0)) {
+                let to = w[0].1.or(w[1].1).unwrap_or("");
                 return err(40, format!("Updating the path '{to}' would create a conflict at '{to}'"));
             }
         }
@@ -233,6 +264,10 @@ impl Update {
         if !insert && !id.zip(get(&new, b"_id")).is_some_and(|(a, b)| a.t == b.t && a.v == b.v || a.same(&b)) {
             return err(66, "Performing an update on the path '_id' would modify the immutable field '_id'");
         }
+        work::check()?;
+        if too_deep(&new) {
+            return err(15, "the update makes a document that is nested too deeply");
+        }
         if new.len() > MAX_DOC {
             return err(17419, format!("Resulting document after update is larger than {MAX_DOC}"));
         }
@@ -246,11 +281,11 @@ impl Update {
             Update::Replace(_) => eq.into_iter().filter(|e| e.0 == "_id").collect(),
             _ => eq,
         };
-        let items: Vec<Item> = base.into_iter().map(|(p, v)| Item { segs: p.split('.').map(|s| s.as_bytes().into()).collect(), path: p, op: Op::Set(v), insert_only: false }).collect();
-        for (i, a) in items.iter().enumerate() {
-            if items[..i].iter().any(|b| b.path == a.path || a.path.starts_with(&format!("{}.", b.path)) || b.path.starts_with(&format!("{}.", a.path))) {
-                return err(54, format!("cannot infer query fields to set, path '{}' is matched twice", a.path));
-            }
+        let items = base.into_iter().map(|(p, v)| Ok(Item { segs: segments(&p)?, path: p, op: Op::Set(v), insert_only: false })).collect::<Res<Vec<_>>>()?;
+        let mut order: Vec<&Item> = items.iter().collect();
+        order.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
+        if let Some(w) = order.windows(2).find(|w| w[1].segs.starts_with(&w[0].segs)) {
+            return err(54, format!("cannot infer query fields to set, path '{}' is matched twice", w[1].path));
         }
         let mut start = Vec::new();
         edit(EMPTY, false, &items.iter().collect::<Vec<_>>(), 0, &[], &mut start)?;
@@ -288,6 +323,7 @@ fn edit(old: &[u8], array: bool, items: &[&Item], d: usize, filters: &[(String, 
     let mut used = vec![false; items.len()];
     let mut n = 0;
     for e in iter(old) {
+        work::spend(1 + items.len())?;
         let mut mine: Vec<&Item> = vec![];
         for (k, i) in items.iter().enumerate() {
             let s = &i.segs[d];
@@ -319,6 +355,10 @@ fn edit(old: &[u8], array: bool, items: &[&Item], d: usize, filters: &[(String, 
             o.el(&e);
             continue;
         }
+        // "a.0" and "a.$[]" only turn out to be one place here
+        if mine.len() > 1 && let Some(i) = mine.iter().find(|i| i.segs.len() == d + 1) {
+            return err(40, format!("Update created a conflict at '{}'", i.path));
+        }
         if mine[0].segs.len() == d + 1 {
             match mine[0].op.apply(Some(e), &mine[0].path)? {
                 Some(v) => o.raw(v.t, e.key, &v.b),
@@ -340,6 +380,10 @@ fn edit(old: &[u8], array: bool, items: &[&Item], d: usize, filters: &[(String, 
         let s = &items[k].segs[d];
         let end = (k..items.len()).find(|&j| items[j].segs[d] != *s).unwrap_or(items.len());
         let group = &items[k..end];
+        work::spend(1 + (end - k))?;
+        if o.len() > 2 * MAX_DOC {
+            return err(17419, format!("Resulting document after update is larger than {MAX_DOC}"));
+        }
         let skip = used[k];
         k = end;
         if skip || !group.iter().any(|i| i.op.creates()) {
@@ -481,6 +525,7 @@ impl Op {
                 let mut v = array("Cannot apply $addToSet to non-array field. Field named")?;
                 let n = v.len();
                 for x in each {
+                    work::spend(v.len())?;
                     if !v.iter().any(|y| y.same(&x.el())) {
                         v.push(x.el());
                     }
@@ -497,6 +542,9 @@ impl Op {
                     Err(_) => return bad("Cannot apply $pull to a non-array value"),
                 };
                 let n = v.len();
+                if let Op::PullAll(p) = self {
+                    work::spend(n * p.len() / 4)?;
+                }
                 match self {
                     Op::Pull(m) => v.retain(|x| !m.matches_value(x)),
                     Op::PullAll(p) => v.retain(|x| !p.iter().any(|y| y.el().same(x))),

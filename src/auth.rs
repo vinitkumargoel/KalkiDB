@@ -122,13 +122,6 @@ fn unbase64(s: &str) -> Option<Vec<u8>> {
     }
     Some(o)
 }
-fn random_bytes<const N: usize>() -> [u8; N] {
-    let mut b = [0u8; N];
-    // SAFETY: fills our own buffer. These must not be guessable, so they come from the kernel.
-    let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), N, 0) };
-    assert_eq!(n as usize, N, "no random numbers from the system");
-    b
-}
 
 // ---- SCRAM ----
 
@@ -320,6 +313,7 @@ pub const ACTIONS: &[&str] = &[
     "resync",
     "appendOplogNote",
 ];
+const _: () = assert!(ACTIONS.len() < 128);
 pub fn action(name: &str) -> u128 {
     ACTIONS.iter().position(|a| *a == name).map_or(0, |i| 1 << i)
 }
@@ -336,7 +330,7 @@ pub struct Priv {
 }
 pub enum On<'a> {
     Ns(&'a str, &'a str),
-    /// The database as a whole.
+    /// The database as a whole; "" asks for a right that covers every database.
     Db(&'a str),
     Cluster,
 }
@@ -353,7 +347,7 @@ pub fn allows(p: &[Priv], on: &On, act: u128) -> bool {
             have |= p.acts;
         }
     }
-    have & act == act || have & action("anyAction") != 0
+    act != 0 && have & act == act || have & action("anyAction") != 0
 }
 const READ: &str = "find collStats dbStats dbHash killCursors listIndexes listCollections planCacheRead changeStream";
 const WRITE: &str = "insert update remove createIndex dropIndex createCollection dropCollection renameCollectionSameDB convertToCapped";
@@ -505,7 +499,7 @@ pub fn role_list(cat: Option<&Catalog>, e: Option<El>, db: &str) -> Res<Vec<(Str
     Ok(v)
 }
 /// Which of these names a usersInfo or rolesInfo asks for: (name, db); an empty name is every one of the db.
-fn asked(e: &El, db: &str, field: &str) -> Vec<(String, Option<String>)> {
+pub fn asked(e: &El, db: &str, field: &str) -> Vec<(String, Option<String>)> {
     match e.t {
         STR => vec![(e.as_str().unwrap_or("").into(), Some(db.into()))],
         DOC if opt_bool(e.v, "forAllDBs", false) => vec![(String::new(), None)],

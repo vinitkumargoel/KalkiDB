@@ -4,6 +4,7 @@ use crate::date::{self, Zone};
 use crate::err::*;
 use crate::query::key_str;
 use crate::regex::Regex;
+use crate::work;
 use std::cell::Cell;
 use std::cmp::Ordering;
 
@@ -32,9 +33,9 @@ pub enum Ex {
 /// Sort keys: path, descending. An empty path sorts whole values.
 pub type SortSpec = Vec<(crate::query::Path, bool)>;
 
+/// Variables one operator defines, and those around it.
 pub struct Scope<'a> {
-    name: &'a str,
-    v: V<'a>,
+    vars: &'a [(&'a str, V<'a>)],
     up: Option<&'a Scope<'a>>,
 }
 #[derive(Clone, Copy)]
@@ -197,9 +198,12 @@ const NAMED: &[(&str, &[&str])] = &[
     ("$unsetField", &["field", "input"]),
 ];
 
-fn path_segs(p: &str) -> Res<Vec<Box<[u8]>>> {
+pub fn path_segs(p: &str) -> Res<Vec<Box<[u8]>>> {
     if p.is_empty() || p.split('.').any(str::is_empty) {
         return err(40353, "FieldPath must not end with a '.' or contain empty parts.");
+    }
+    if p.split('.').count() > 200 {
+        return err(15, "FieldPath is too deep");
     }
     if let Some(s) = p.split('.').find(|s| s.starts_with('$')) {
         return err(16410, format!("FieldPath field names may not start with '$'. Consider using $getField or $setField: {s}"));
@@ -486,12 +490,40 @@ pub fn to_string(e: &El) -> Option<String> {
         _ => return None,
     })
 }
-/// Text for messages and explain, close to the shell's.
+/// Text for messages and explain, close to the shell's. Long values are cut.
 pub fn json(e: &El) -> String {
-    match e.t {
-        STR => format!("{:?}", String::from_utf8_lossy(e.str_bytes())),
-        DOC => format!("{{ {} }}", iter(e.v).map(|x| format!("{}: {}", String::from_utf8_lossy(x.key), json(&x))).collect::<Vec<_>>().join(", ")).replace("{  }", "{}"),
-        ARRAY => format!("[ {} ]", iter(e.v).map(|x| json(&x)).collect::<Vec<_>>().join(", ")).replace("[  ]", "[]"),
+    let mut o = String::new();
+    write_json(e, &mut o);
+    if o.len() > MAX_TEXT {
+        let end = (0..=MAX_TEXT).rev().find(|&i| o.is_char_boundary(i)).unwrap_or(0);
+        o.truncate(end);
+        o.push_str("...");
+    }
+    o
+}
+const MAX_TEXT: usize = 2000;
+fn write_json(e: &El, o: &mut String) {
+    let head = |p: &[u8]| String::from_utf8_lossy(&p[..p.len().min(MAX_TEXT)]).into_owned();
+    let list = |open: &str, close: &str, names: bool, o: &mut String| {
+        o.push_str(open);
+        for (i, x) in iter(e.v).enumerate() {
+            if o.len() > MAX_TEXT {
+                break;
+            }
+            o.push_str(if i > 0 { ", " } else { " " });
+            if names {
+                o.push_str(&head(x.key));
+                o.push_str(": ");
+            }
+            write_json(&x, o);
+        }
+        o.push_str(if is_empty(e.v) { "" } else { " " });
+        o.push_str(close);
+    };
+    let s = match e.t {
+        STR => format!("{:?}", head(e.str_bytes())),
+        DOC => return list("{", "}", true, o),
+        ARRAY => return list("[", "]", false, o),
         OID => format!("ObjectId('{}')", to_string(e).unwrap()),
         DATE => format!("new Date({})", e.millis()),
         DOUBLE => {
@@ -501,7 +533,7 @@ pub fn json(e: &El) -> String {
         NULL | MISSING => "null".into(),
         REGEX => {
             let i = nul(e.v).unwrap_or(0);
-            format!("/{}/{}", String::from_utf8_lossy(&e.v[..i]), String::from_utf8_lossy(&e.v[i + 1..e.v.len() - 1]))
+            format!("/{}/{}", head(&e.v[..i]), head(&e.v[i + 1..e.v.len() - 1]))
         }
         BIN if e.v[4] == 4 && e.v.len() == 21 => {
             let h: String = e.v[5..].iter().map(|b| format!("{b:02x}")).collect();
@@ -511,7 +543,8 @@ pub fn json(e: &El) -> String {
         MINKEY => "MinKey".into(),
         MAXKEY => "MaxKey".into(),
         _ => to_string(e).unwrap_or_else(|| type_name(e.t).into()),
-    }
+    };
+    o.push_str(&s);
 }
 fn trunc_i64(d: f64) -> Option<i64> {
     (d.is_finite() && (-9223372036854775808.0..9223372036854775808.0).contains(&d)).then_some(d as i64)
@@ -686,6 +719,34 @@ fn index_arg(op: &str, a: &[V], i: usize, default: usize) -> Res<usize> {
             _ => err(40096, format!("{op} requires an integral non-negative index")),
         },
     }
+}
+
+const EMPTY_ARRAY: V<'static> = V { t: ARRAY, b: std::borrow::Cow::Borrowed(EMPTY) };
+/// An array of computed values, within the limits on work and size.
+fn arr_of<'x>(items: impl IntoIterator<Item = V<'x>>) -> Res<V<'static>> {
+    let mut o = Vec::new();
+    let at = o.begin();
+    for (i, v) in items.into_iter().enumerate() {
+        work::spend(4 + v.b.len() / 64)?;
+        work::room(o.len() + v.b.len())?;
+        o.raw(if v.t == MISSING { NULL } else { v.t }, &idx(i), &v.b);
+    }
+    o.end(at);
+    Ok(V::own(ARRAY, o))
+}
+/// Evaluates a list, keeping an eye on the size of all of it.
+fn eval_all<'a>(v: &'a [Ex], c: &Ctx<'a>) -> Res<Vec<V<'a>>> {
+    let mut size = 0;
+    let mut o = Vec::with_capacity(v.len());
+    for x in v {
+        let v = x.eval(c)?;
+        if let std::borrow::Cow::Owned(b) = &v.b {
+            size += b.len();
+            work::room(size)?;
+        }
+        o.push(v);
+    }
+    Ok(o)
 }
 
 fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
@@ -870,6 +931,8 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
                 if x.t != STR {
                     return err(16702, format!("$concat only supports strings, not {}", type_name(x.t)));
                 }
+                work::room(s.len() + x.b.len())?;
+                work::spend(x.b.len() / 64)?;
                 s.extend_from_slice(x.el().str_bytes());
             }
             V::str_bytes(&s)
@@ -914,7 +977,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
             if by.is_empty() {
                 return err(40087, "$split requires a non-empty separator");
             }
-            V::array(s.split(by).map(V::str))
+            arr_of(s.split(by).map(V::str))?
         }
         "$indexOfCP" | "$indexOfBytes" => {
             if null0() {
@@ -988,7 +1051,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
                 }
                 (if n[0] < 0 { (len + n[0]).max(0) } else { n[0].min(len) }, n[1])
             };
-            V::array(v.into_iter().skip(st as usize).take(cnt as usize).map(own))
+            arr_of(v.into_iter().skip(st as usize).take(cnt as usize).map(own))?
         }
         "$concatArrays" => {
             if any_null() {
@@ -999,7 +1062,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
                     return err(28664, format!("$concatArrays only supports arrays, not {}", type_name(a[i].t)));
                 }
             }
-            V::array(a.iter().flat_map(|x| iter(&x.b)).map(own))
+            arr_of(a.iter().flat_map(|x| iter(&x.b)).map(own))?
         }
         "$in" => {
             if a[1].t != ARRAY {
@@ -1018,14 +1081,14 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
             if n > 1e6 {
                 return err(292, "$range would produce too large an array");
             }
-            V::array((0..n as i64).map(|i| V::int(v[0] + i * step)))
+            arr_of((0..n as i64).map(|i| V::int(v[0] + i * step)))?
         }
         "$reverseArray" => {
             if null0() {
                 return Ok(V::null());
             }
             let v: Vec<El> = arr(0)?.items().collect();
-            V::array(v.into_iter().rev().map(own))
+            arr_of(v.into_iter().rev().map(own))?
         }
         "$indexOfArray" => {
             if null0() {
@@ -1042,20 +1105,21 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
             if a[0].t != DOC {
                 return err(40390, format!("$objectToArray requires a document input, found: {}", type_name(a[0].t)));
             }
-            V::array(iter(&a[0].b).map(|x| {
+            arr_of(iter(&a[0].b).map(|x| {
                 let mut o = Vec::new();
                 let d = o.begin();
                 o.raw(STR, b"k", &V::str_bytes(x.key).b);
                 o.raw(x.t, b"v", x.v);
                 o.end(d);
                 V::own(DOC, o)
-            }))
+            }))?
         }
         "$arrayToObject" => {
             if null0() {
                 return Ok(V::null());
             }
-            let mut m: Vec<(Vec<u8>, El)> = vec![];
+            let mut m: Vec<(&[u8], El)> = vec![];
+            let mut at: std::collections::HashMap<&[u8], usize> = Default::default();
             for x in arr(0)?.items() {
                 let kv = if x.t == ARRAY {
                     let p: Vec<El> = iter(x.v).collect();
@@ -1072,9 +1136,12 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
                 if k.contains(&0) {
                     return err(4940400, "Key field cannot contain an embedded null byte");
                 }
-                match m.iter_mut().find(|y| y.0 == k) {
-                    Some(y) => y.1 = v,
-                    None => m.push((k.to_vec(), v)),
+                match at.entry(k) {
+                    std::collections::hash_map::Entry::Occupied(i) => m[*i.get()].1 = v,
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(m.len());
+                        m.push((k, v));
+                    }
                 }
             }
             let mut o = Vec::new();
@@ -1092,6 +1159,8 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
                 if x.t != DOC {
                     return err(40400, format!("$mergeObjects requires object inputs, but input {} is of type {}", json(&x), type_name(x.t)));
                 }
+                work::room(o.len() + x.v.len())?;
+                work::spend((o.len() + x.v.len()) / 16)?;
                 o = merge(&o, x.v);
             }
             V::own(DOC, o)
@@ -1112,20 +1181,23 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
                     let mut v: Vec<El> = sets.into_iter().flatten().collect();
                     v.sort_by(|x, y| x.cmp(y));
                     v.dedup_by(|x, y| x.same(y));
-                    V::array(v.into_iter().map(own))
+                    arr_of(v.into_iter().map(own))?
                 }
                 "$setIntersection" => match sets.split_last() {
-                    None => V::array([]),
-                    Some((f, r)) => V::array(f.iter().filter(|x| r.iter().all(|s| has(s, x))).map(|x| own(*x))),
+                    None => EMPTY_ARRAY,
+                    Some((f, r)) => arr_of(f.iter().filter(|x| r.iter().all(|s| has(s, x))).map(|x| own(*x)))?,
                 },
                 "$setDifference" => {
+                    // in the order of the first array, each value once
+                    let mut first = vec![true; sets[0].len()];
                     let mut seen: Vec<El> = vec![];
                     for x in iter(&a[0].b) {
-                        if !has(&sets[1], &x) && !seen.iter().any(|y| y.same(&x)) {
+                        let at = sets[0].binary_search_by(|y| y.cmp(&x)).unwrap();
+                        if std::mem::take(&mut first[at]) && !has(&sets[1], &x) {
                             seen.push(x);
                         }
                     }
-                    V::array(seen.into_iter().map(own))
+                    arr_of(seen.into_iter().map(own))?
                 }
                 "$setIsSubset" => V::bool(sets[0].iter().all(|x| has(&sets[1], x))),
                 _ => V::bool(sets.windows(2).all(|w| w[0].len() == w[1].len() && w[0].iter().zip(&w[1]).all(|(x, y)| x.same(y)))),
@@ -1178,14 +1250,27 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
 }
 /// b's fields over a's, keeping a's order.
 pub fn merge(a: &[u8], b: &[u8]) -> Vec<u8> {
+    use std::collections::HashMap;
     let mut o = Vec::with_capacity(a.len() + b.len());
     let d = o.begin();
+    // looking up every field from the start is only fast in small documents
+    let table = |d| -> Option<HashMap<&[u8], El>> {
+        let big = iter(a).nth(32).is_some() && iter(b).nth(8).is_some();
+        big.then(|| {
+            let mut m = HashMap::new();
+            iter(d).for_each(|x| {
+                m.entry(x.key).or_insert(x);
+            });
+            m
+        })
+    };
+    let (ta, tb) = (table(a), table(b));
     for x in iter(a) {
-        let y = get(b, x.key).unwrap_or(x);
+        let y = tb.as_ref().map_or_else(|| get(b, x.key), |t| t.get(x.key).copied()).unwrap_or(x);
         o.raw(y.t, x.key, y.v);
     }
     for y in iter(b) {
-        if get(a, y.key).is_none() {
+        if ta.as_ref().map_or_else(|| get(a, y.key).is_none(), |t| !t.contains_key(y.key)) {
             o.el(&y);
         }
     }
@@ -1327,7 +1412,7 @@ fn call_named(op: &'static str, args: &[(&'static str, Ex)], c: &Ctx) -> Res<V<'
             let none = || match op {
                 "$regexMatch" => V::bool(false),
                 "$regexFind" => NULL,
-                _ => V::array([]),
+                _ => EMPTY_ARRAY,
             };
             if input.is_nullish() || re.is_nullish() {
                 return Ok(none());
@@ -1345,28 +1430,34 @@ fn call_named(op: &'static str, args: &[(&'static str, Ex)], c: &Ctx) -> Res<V<'
             if op == "$regexMatch" {
                 return Ok(V::bool(r.is_match(s)));
             }
-            let doc = |m: &[Option<(usize, usize)>]| {
+            let mut counted = (0, 0); // bytes, and the characters in them
+            let mut doc = |m: &[Option<(usize, usize)>]| -> Res<V<'static>> {
                 let (st, en) = m[0].unwrap();
+                counted = (st, counted.1 + s[counted.0..st].chars().count());
                 let mut o = Vec::new();
                 let d = o.begin();
                 o.str("match", &s[st..en]);
-                o.i32("idx", s[..st].chars().count() as i32);
-                o.raw(ARRAY, b"captures", &V::array(m[1..].iter().map(|c| c.map_or(V::null(), |(x, y)| V::str(&s[x..y])))).b);
+                o.i32("idx", counted.1 as i32);
+                o.raw(ARRAY, b"captures", &arr_of(m[1..].iter().map(|c| c.map_or(V::null(), |(x, y)| V::str(&s[x..y]))))?.b);
                 o.end(d);
-                V::own(DOC, o)
+                Ok(V::own(DOC, o))
             };
             if op == "$regexFind" {
-                return Ok(r.find(s, 0).map_or(NULL, |m| doc(&m)));
+                return r.find(s, 0).map_or(Ok(NULL), |m| doc(&m));
             }
-            let (mut v, mut at) = (vec![], 0);
+            let (mut v, mut at, mut size) = (vec![], 0, 0);
             while at <= s.len()
                 && let Some(m) = r.find(s, at)
             {
                 let (st, en) = m[0].unwrap();
-                v.push(doc(&m));
+                let d = doc(&m)?;
+                size += d.b.len();
+                work::room(size)?;
+                v.push(d);
                 at = if en > st { en } else { en + s[en..].chars().next().map_or(1, char::len_utf8) };
             }
-            V::array(v)
+            work::check()?;
+            arr_of(v)?
         }
         "$trim" | "$ltrim" | "$rtrim" => {
             let v = a.get("input")?;
@@ -1374,6 +1465,7 @@ fn call_named(op: &'static str, args: &[(&'static str, Ex)], c: &Ctx) -> Res<V<'
             if v.is_nullish() {
                 return Ok(NULL);
             }
+            work::spend(v.b.len() * ch.len() / 64)?;
             let Some(mut s) = v.el().as_str() else { return err(50699, format!("{op} requires its input to be a string, got {}", type_name(v.t))) };
             if op != "$rtrim" {
                 s = s.trim_start_matches(|c| ch.contains(c));
@@ -1394,6 +1486,9 @@ fn call_named(op: &'static str, args: &[(&'static str, Ex)], c: &Ctx) -> Res<V<'
                 return Ok(NULL);
             }
             let s: Vec<&str> = v.iter().map(|x| x.el().as_str().unwrap_or("")).map(|s| unsafe { &*(s as *const str) }).collect();
+            let hits = if s[2].len() <= s[1].len() { 0 } else { s[0].matches(s[1]).count() };
+            work::room(s[0].len() + if op == "$replaceOne" { s[2].len() } else { hits.saturating_mul(s[2].len()) })?;
+            work::spend(s[0].len() / 16)?;
             V::str(&if op == "$replaceOne" { s[0].replacen(s[1], s[2], 1) } else { s[0].replace(s[1], s[2]) })
         }
         "$convert" => {
@@ -1407,7 +1502,7 @@ fn call_named(op: &'static str, args: &[(&'static str, Ex)], c: &Ctx) -> Res<V<'
             let name = if to.t == DOC { get(&to.b, b"type").map(|t| V::of(t).owned()).unwrap_or(V::missing()) } else { to.owned() };
             let t = match name.el().as_str() {
                 Some(s) => type_code(s),
-                None => name.el().as_i64().map(|i| i as u8),
+                None => name.el().as_i64().and_then(|i| u8::try_from(if i == -1 { 255 } else { i }).ok()),
             };
             let Some(t) = t else { return bad(format!("Unknown type name: {}", json(&name.el()))) };
             match convert(&v.el(), t) {
@@ -1438,7 +1533,14 @@ fn call_named(op: &'static str, args: &[(&'static str, Ex)], c: &Ctx) -> Res<V<'
             let n = cols.iter().map(Vec::len);
             let n = if longest { n.max() } else { n.min() }.unwrap_or(0);
             let df: Vec<El> = defaults.el().items().collect();
-            V::array((0..n).map(|i| V::array(cols.iter().enumerate().map(|(k, c)| c.get(i).or(df.get(k)).map_or(V::null(), |x| own(*x))))))
+            let (mut rows, mut size) = (vec![], 0);
+            for i in 0..n {
+                let row = arr_of(cols.iter().enumerate().map(|(k, c)| c.get(i).or(df.get(k)).map_or(V::null(), |x| own(*x))))?;
+                size += row.b.len();
+                work::room(size)?;
+                rows.push(row);
+            }
+            arr_of(rows)?
         }
         "$firstN" | "$lastN" | "$minN" | "$maxN" => {
             let v = a.get("input")?;
@@ -1457,7 +1559,7 @@ fn call_named(op: &'static str, args: &[(&'static str, Ex)], c: &Ctx) -> Res<V<'
                     x.truncate(n);
                 }
             }
-            V::array(x.into_iter().map(own))
+            arr_of(x.into_iter().map(own))?
         }
         "$getField" | "$setField" | "$unsetField" => {
             let f = a.get("field")?;
@@ -1466,6 +1568,9 @@ fn call_named(op: &'static str, args: &[(&'static str, Ex)], c: &Ctx) -> Res<V<'
                 Some(i) => i,
                 None => V { t: DOC, b: std::borrow::Cow::Borrowed(c.root) },
             };
+            if f.contains('\0') && op == "$setField" {
+                return err(5654600, format!("{op} requires a field name without NUL bytes"));
+            }
             if input.t != DOC {
                 return Ok(if op == "$getField" { V::missing() } else { NULL });
             }
@@ -1523,11 +1628,11 @@ impl Ex {
                 let mut s = c.vars;
                 loop {
                     match s {
-                        Some(x) if x.name == name => {
-                            // borrow from the scope, which outlives this evaluation
-                            break resolve(El { t: x.v.t, key: b"", v: &x.v.b }, segs);
-                        }
-                        Some(x) => s = x.up,
+                        // borrows from the scope, which outlives this evaluation
+                        Some(x) => match x.vars.iter().rev().find(|v| v.0 == name) {
+                            Some((_, v)) => break resolve(El { t: v.t, key: b"", v: &v.b }, segs),
+                            None => s = x.up,
+                        },
                         None => return err(17276, format!("Use of undefined variable: {name}")),
                     }
                 }
@@ -1539,16 +1644,14 @@ impl Ex {
                 for (k, x) in f {
                     let v = x.eval(c)?;
                     if v.t != MISSING {
+                        work::room(o.len() + v.b.len())?;
                         o.raw(v.t, k, &v.b);
                     }
                 }
                 o.end(d);
                 V::own(DOC, o)
             }
-            Ex::Arr(v) => {
-                let v = v.iter().map(|x| x.eval(c)).collect::<Res<Vec<_>>>()?;
-                V::array(v)
-            }
+            Ex::Arr(v) => arr_of(eval_all(v, c)?)?,
             Ex::And(v) => {
                 for x in v {
                     if !truthy(&x.eval(c)?.el()) {
@@ -1594,21 +1697,8 @@ impl Ex {
                 }
             }
             Ex::Let(vars, body) => {
-                let vals = vars.iter().map(|(n, x)| Ok((n, x.eval(c)?))).collect::<Res<Vec<_>>>()?;
-                fn go<'x>(vals: &[(&'x String, V<'x>)], body: &'x Ex, c: Ctx<'x>) -> Res<V<'static>> {
-                    match vals.split_first() {
-                        None => Ok(body.eval(&c)?.owned()),
-                        Some(((n, v), rest)) => {
-                            let s = Scope { name: n, v: v.clone(), up: c.vars };
-                            inner(rest, body, &c, &s)
-                        }
-                    }
-                }
-                fn inner(rest: &[(&String, V)], body: &Ex, c: &Ctx, s: &Scope) -> Res<V<'static>> {
-                    let rest: Vec<(&String, V)> = rest.iter().map(|(n, v)| (*n, V::of(v.el()))).collect();
-                    go(&rest, body, c.with(s))
-                }
-                go(&vals, body, *c)?
+                let vals = vars.iter().map(|(n, x)| Ok((&n[..], x.eval(c)?))).collect::<Res<Vec<_>>>()?;
+                body.eval(&c.with(&Scope { vars: &vals, up: c.vars }))?.owned()
             }
             Ex::Map(input, name, body) => {
                 let v = input.eval(c)?;
@@ -1618,12 +1708,15 @@ impl Ex {
                 if v.t != ARRAY {
                     return err(16883, format!("input to $map must be an array not {}", type_name(v.t)));
                 }
-                let mut out = vec![];
+                let (mut out, mut size) = (vec![], 0);
                 for x in iter(&v.b) {
-                    let s = Scope { name, v: V::of(x), up: c.vars };
-                    out.push(body.eval(&c.with(&s))?.owned());
+                    work::spend(20)?;
+                    let y = body.eval(&c.with(&Scope { vars: &[(name, V::of(x))], up: c.vars }))?.owned();
+                    size += y.b.len();
+                    work::room(size)?;
+                    out.push(y);
                 }
-                V::array(out)
+                arr_of(out)?
             }
             Ex::Filter(input, name, cond, limit) => {
                 let v = input.eval(c)?;
@@ -1642,12 +1735,12 @@ impl Ex {
                     if out.len() as i64 >= max {
                         break;
                     }
-                    let s = Scope { name, v: V::of(x), up: c.vars };
-                    if truthy(&cond.eval(&c.with(&s))?.el()) {
+                    work::spend(20)?;
+                    if truthy(&cond.eval(&c.with(&Scope { vars: &[(name, V::of(x))], up: c.vars }))?.el()) {
                         out.push(V::of(x));
                     }
                 }
-                V::array(out)
+                arr_of(out)?
             }
             Ex::Reduce(p) => {
                 let v = p[0].eval(c)?;
@@ -1659,11 +1752,11 @@ impl Ex {
                 }
                 let mut acc = p[1].eval(c)?.owned();
                 for x in iter(&v.b) {
-                    let next = {
-                        let s1 = Scope { name: "value", v: V::of(acc.el()), up: c.vars };
-                        let s2 = Scope { name: "this", v: V::of(x), up: Some(&s1) };
-                        p[2].eval(&c.with(&s2))?.owned()
-                    };
+                    work::spend(20 + acc.b.len() / 64)?;
+                    let next = p[2].eval(&c.with(&Scope { vars: &[("value", V::of(acc.el())), ("this", V::of(x))], up: c.vars }))?.owned();
+                    if matches!(next.t, DOC | ARRAY) && too_deep(&next.b) {
+                        return err(15, "$reduce built a value that is nested too deeply");
+                    }
                     acc = next;
                 }
                 acc
@@ -1678,7 +1771,7 @@ impl Ex {
                 }
                 let mut x: Vec<El> = iter(&v.b).collect();
                 x.sort_by(|a, b| cmp_spec(a, b, spec));
-                V::array(x.into_iter().map(own))
+                arr_of(x.into_iter().map(own))?
             }
             Ex::Fn(op, a) => {
                 // comparisons of borrowed values skip the argument list
@@ -1691,7 +1784,7 @@ impl Ex {
                         _ => {}
                     }
                 }
-                call(op, a.iter().map(|x| x.eval(c)).collect::<Res<Vec<_>>>()?)?
+                call(op, eval_all(a, c)?)?
             }
             Ex::Named(op, a) => call_named(op, a, c)?,
         })

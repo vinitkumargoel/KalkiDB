@@ -8,6 +8,7 @@ use crate::plan::{self, Access, Choice, Plan, Want};
 use crate::project::Proj;
 use crate::query::{M, Path};
 use crate::store::{Coll, Data, Db};
+use crate::work;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -22,6 +23,8 @@ pub struct Run {
     /// Documents changed so far. Once there are any, the command cannot start over.
     pub changes: u64,
     pub killed: Option<Arc<AtomicBool>>,
+    /// Set when the client has left. Only reading stops for that.
+    pub gone: Option<Arc<AtomicBool>>,
     pub docs: u64,
     pub keys: u64,
     pub plan: String,
@@ -29,7 +32,7 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, docs: 0, keys: 0, plan: String::new(), plan_detail: None }
+        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, plan: String::new(), plan_detail: None }
     }
 }
 impl Run {
@@ -41,7 +44,7 @@ impl Run {
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
             return err(TIMEOUT, "operation exceeded time limit");
         }
-        if self.killed.as_ref().is_some_and(|k| k.load(Relaxed)) {
+        if self.killed.iter().chain(&self.gone).any(|k| k.load(Relaxed)) {
             return err(INTERRUPTED, "operation was interrupted");
         }
         Ok(())
@@ -103,7 +106,10 @@ impl Scan {
     /// Looks at up to CHUNK entries under one lock, passing each match on until f says stop.
     fn step(&mut self, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
         let exact = m.has_expr(); // expressions can fail, and then the query does
+        // costly filters and stages look at fewer documents per lock
         let mut left = CHUNK;
+        let per = 1 + m.weight() as i64 / 64;
+        let (from, mut paid) = (work::done(), 0);
         let mut buf = Vec::new();
         let mut fake = Vec::new();
         while left > 0 {
@@ -113,11 +119,16 @@ impl Scan {
             };
             let at = &mut self.at;
             let mut give = |rid: u32, doc: &[u8], run: &mut Run, seen: &mut Option<HashSet<u32>>| -> Res<bool> {
-                if !(if exact { m.check(doc)? } else { m.matches(doc) }) || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
+                let hit = if exact { m.check(doc)? } else { m.matches(doc) };
+                work::check()?;
+                if !hit || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
                     return Ok(true);
                 }
                 f(rid, doc, run)
             };
+            let units = (work::done() - from) / 4000;
+            left -= units - paid;
+            paid = units;
             match a {
                 Access::Ids(v) => {
                     let Some(id) = v.get(at.n) else {
@@ -126,7 +137,7 @@ impl Scan {
                         continue;
                     };
                     at.n += 1;
-                    left -= 1;
+                    left -= per;
                     let e = id.el();
                     run.keys += 1;
                     if let Some(rid) = d.ids.find(log, &e, e.hash()) {
@@ -161,7 +172,8 @@ impl Scan {
                             left -= (rid % 16 == 0) as i64;
                             continue;
                         };
-                        left -= 1;
+                        left -= per + (work::done() - from) / 4000 - paid;
+                        paid = (work::done() - from) / 4000;
                         if let Some(o) = d.ids.off(if *back { rid.wrapping_sub(8) } else { rid.saturating_add(8) }) {
                             log.soon(o);
                         }
@@ -229,7 +241,8 @@ impl Scan {
                         }
                         let rid = u32::from_be_bytes(buf[buf.len() - 4..].try_into().unwrap());
                         run.keys += 1;
-                        left -= 1;
+                        left -= per + (work::done() - from) / 4000 - paid;
+                        paid = (work::done() - from) / 4000;
                         let mut go = true;
                         if *covered || on_key.is_some() {
                             fake.clear();
@@ -427,7 +440,7 @@ impl Cursor {
     fn sort(&mut self, db: &Db, run: &mut Run) -> Res<()> {
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
         let mut v: Vec<(Box<[u8]>, u32)> = vec![];
-        let (mut mem, mut k) = (0, vec![]);
+        let (mut mem, mut k, mut held) = (0, vec![], crate::work::Mem::default());
         let mut worst: Option<Box<[u8]>> = None;
         let Cursor { scan, q, c, .. } = self;
         while !scan.done {
@@ -446,6 +459,9 @@ impl Cursor {
                     v.truncate(top + 1);
                     worst = v.iter().max().map(|x| x.0.clone());
                     mem = v.iter().map(|x| x.0.len() + 40).sum();
+                }
+                if v.len() % 1024 == 0 {
+                    held.set(mem)?;
                 }
                 if mem > SORT_MEM {
                     return err(292, "Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.");
@@ -489,6 +505,7 @@ impl Cursor {
                         break;
                     };
                     if let Some(doc) = d.doc(&db.log, rid) {
+                        work::spend(1)?;
                         run.docs += scan.access.iter().any(|a| matches!(a, Access::Index { covered: true, .. })) as u64;
                         if q.filter.matches(doc) && !take(rid, doc, run)? {
                             go = false;
@@ -555,7 +572,7 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         let Some(rid) = d.ids.find(&db.log, &id, hash) else { return Ok(None) };
         run.docs += 1;
         let doc = d.doc(&db.log, rid).unwrap();
-        if !matches!(q.filter, M::Path(..)) && !q.filter.matches(doc) {
+        if !matches!(q.filter, M::Path(..)) && !matches(&q.filter, doc)? {
             return Ok(None);
         }
         let r = f(&mut d, rid, doc)?;
@@ -579,7 +596,11 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         let mut d = c.write();
         check_live(c)?;
         // someone may have changed it between the locks: look again then
-        let Some(doc) = d.doc(&db.log, hit).filter(|doc| q.filter.matches(doc)) else {
+        let found = match d.doc(&db.log, hit) {
+            Some(doc) if matches(&q.filter, doc)? => Some(doc),
+            _ => None,
+        };
+        let Some(doc) = found else {
             drop(d);
             run.tick(1)?;
             continue;
@@ -588,6 +609,10 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         run.changes += 1;
         return Ok(Some(r));
     }
+}
+fn matches(m: &M, doc: &[u8]) -> Res<bool> {
+    let hit = m.matches(doc);
+    work::check().map(|_| hit)
 }
 /// Refuses a collection that was dropped or renamed after it was looked up. Call with its lock held.
 pub fn check_live(c: &Coll) -> Res<()> {
@@ -626,7 +651,10 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn 
         let mut d = c.write();
         check_live(c)?;
         for &rid in part {
-            let Some(doc) = d.doc(&db.log, rid).filter(|doc| filter.matches(doc)) else { continue };
+            let Some(doc) = d.doc(&db.log, rid) else { continue };
+            if !matches(&filter, doc)? {
+                continue;
+            }
             f(&mut d, rid, doc)?;
             run.changes += 1;
         }
@@ -636,8 +664,11 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn 
     Ok(())
 }
 /// Is there a match? Asked with the write lock held, before an upsert inserts.
-pub fn exists_locked(db: &Db, d: &Data, m: &M, run: &mut Run) -> Res<bool> {
-    let w = Want { filter: m, sort: &[], limit: 1, hint: None, fields: None };
+pub fn exists_locked(db: &Db, d: &Data, q: &Query, run: &mut Run) -> Res<bool> {
+    let m = &q.filter;
+    // through the same index: one with gaps would otherwise see less than this does, and the upsert would never end
+    let hint = q.hint.as_ref().and_then(|h| get(h, b""));
+    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
         Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true },
@@ -659,6 +690,7 @@ pub fn begin(run: &mut Run, body: &[u8]) {
     expr::set_now(now_ms());
     let ms = opt_int(body, "maxTimeMS", 0);
     if ms > 0 {
-        run.deadline = Some(Instant::now() + std::time::Duration::from_millis(ms as u64));
+        run.deadline = Some(Instant::now() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
     }
+    work::begin(run.budget != i64::MAX, run.deadline, run.killed.iter().chain(&run.gone).cloned().collect());
 }

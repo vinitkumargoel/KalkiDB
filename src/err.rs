@@ -21,6 +21,7 @@ pub const NS_NOT_FOUND: i32 = 26;
 pub const CURSOR_NOT_FOUND: i32 = 43;
 pub const TIMEOUT: i32 = 50;
 pub const DUP: i32 = 11000;
+pub const REGEX_LIMIT: i32 = 51156;
 /// Not an answer: the work is too big for a network thread and starts again on a pool thread.
 pub const OFFLOAD: i32 = -1;
 /// The operation was stopped by killOp.
@@ -34,6 +35,7 @@ pub fn code_name(code: i32) -> &'static str {
         11 => "UserNotFound",
         13 => "Unauthorized",
         14 => "TypeMismatch",
+        15 => "Overflow",
         18 => "AuthenticationFailed",
         20 => "IllegalOperation",
         26 => "NamespaceNotFound",
@@ -53,6 +55,7 @@ pub fn code_name(code: i32) -> &'static str {
         85 => "IndexOptionsConflict",
         86 => "IndexKeySpecsConflict",
         115 => "CommandNotSupported",
+        146 => "ExceededMemoryLimit",
         168 => "InvalidPipelineOperator",
         171 => "CannotIndexParallelArrays",
         197 => "InvalidIndexSpecificationOption",

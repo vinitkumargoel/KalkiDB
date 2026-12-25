@@ -1,0 +1,156 @@
+//! Limits on what one command may use. Loops whose length a client controls report their work here, so that a command can
+//! move off a network thread, run out of time, be killed, or end when its client has left. Memory has a limit per stage
+//! and one for all commands together.
+use crate::err::*;
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::time::Instant;
+
+/// Units of work (a few nanoseconds each) between looks at the clock.
+const SLICE: i64 = 200_000;
+/// Units a network thread may spend on one command before it moves to the pool.
+const QUICK: i64 = 1_000_000;
+
+thread_local! {
+    static LEFT: Cell<i64> = const { Cell::new(0) };
+    static SPENT: Cell<i64> = const { Cell::new(0) };
+    /// Why the command has to stop; 0 while it may go on.
+    static STOP: Cell<i32> = const { Cell::new(0) };
+    /// The command is on a network thread and has changed nothing yet.
+    static MOVABLE: Cell<bool> = const { Cell::new(false) };
+    static ENDS: RefCell<Ends> = const { RefCell::new((None, vec![])) };
+}
+type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
+
+/// Starts the account of a command. Any of the flags ends it early.
+pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool>>) {
+    LEFT.set(SLICE);
+    SPENT.set(0);
+    STOP.set(0);
+    MOVABLE.set(movable);
+    ENDS.set((deadline, flags));
+}
+/// From here on the command cannot start over on another thread.
+pub fn pin() {
+    MOVABLE.set(false);
+}
+/// Work done by the running command so far.
+#[inline]
+pub fn done() -> i64 {
+    SPENT.get() + SLICE - LEFT.get()
+}
+/// Reports n units of work. False: stop, and let check() say why.
+#[inline]
+pub fn more(n: usize) -> bool {
+    let left = LEFT.get() - n as i64;
+    LEFT.set(left);
+    left >= 0 && STOP.get() == 0 || look()
+}
+#[inline]
+pub fn spend(n: usize) -> Res<()> {
+    if more(n) { Ok(()) } else { check() }
+}
+#[cold]
+fn look() -> bool {
+    if STOP.get() != 0 {
+        return false;
+    }
+    SPENT.set(done());
+    LEFT.set(SLICE);
+    let why = ENDS.with_borrow(|(deadline, flags)| {
+        if MOVABLE.get() && SPENT.get() > QUICK {
+            OFFLOAD
+        } else if deadline.is_some_and(|d| Instant::now() >= d) {
+            TIMEOUT
+        } else if flags.iter().any(|f| f.load(Relaxed)) {
+            INTERRUPTED
+        } else {
+            0
+        }
+    });
+    STOP.set(why);
+    why == 0
+}
+/// Gives the command up for a reason found where no error can be returned.
+pub fn stop(code: i32) {
+    if STOP.get() == 0 {
+        STOP.set(code);
+    }
+}
+#[inline]
+pub fn check() -> Res<()> {
+    if STOP.get() == 0 { Ok(()) } else { stopped() }
+}
+#[cold]
+fn stopped() -> Res<()> {
+    let c = STOP.get();
+    err(
+        c,
+        match c {
+            TIMEOUT => "operation exceeded time limit",
+            INTERRUPTED => "operation was interrupted",
+            REGEX_LIMIT => "Error occurred while executing the regular expression. Result code: match limit exceeded",
+            _ => "",
+        },
+    )
+}
+
+// ---- memory ----
+
+/// Largest value an expression may make on its way to a result.
+pub const MAX_VALUE: usize = 64 << 20;
+/// What one stage of a pipeline may hold.
+const MAX_STAGE: usize = 512 << 20;
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+pub fn room(n: usize) -> Res<()> {
+    if n > MAX_VALUE { err(13548, format!("BufBuilder attempted to grow() to {n} bytes, past the 64MB limit.")) } else { Ok(()) }
+}
+/// Memory this process can count on: the machine's, or its container's when that is less.
+pub fn machine() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        // SAFETY: plain queries.
+        let all = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * libc::sysconf(libc::_SC_PAGESIZE) as u64 };
+        let group = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
+        group.iter().filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok()).fold(all, u64::min)
+    })
+}
+/// Memory held by a part of a command, given back when it goes.
+#[derive(Default)]
+pub struct Mem(usize, isize);
+impl Mem {
+    /// Counts small changes and reports them once they add up.
+    #[inline]
+    pub fn grow(&mut self, n: isize) -> Res<()> {
+        self.1 += n;
+        if self.1.abs() < 1 << 16 {
+            return Ok(());
+        }
+        let n = self.0.saturating_add_signed(self.1);
+        self.1 = 0;
+        self.set(n)
+    }
+    pub fn add(&mut self, n: usize) -> Res<()> {
+        self.set(self.0 + n)
+    }
+    pub fn set(&mut self, n: usize) -> Res<()> {
+        let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };
+        let grew = n > self.0;
+        self.0 = n;
+        if grew && n > MAX_STAGE {
+            return err(292, format!("Exceeded memory limit of {MAX_STAGE} bytes, and writing to disk is not supported."));
+        }
+        if grew && n > 1 << 20 && all as u64 > machine() / 3 {
+            return err(292, "The server has too little memory left for this operation; try again when fewer large ones are running.");
+        }
+        Ok(())
+    }
+}
+impl Drop for Mem {
+    fn drop(&mut self) {
+        HELD.fetch_sub(self.0, Relaxed);
+    }
+}

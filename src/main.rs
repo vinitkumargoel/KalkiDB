@@ -18,6 +18,7 @@ mod query;
 mod regex;
 mod store;
 mod update;
+mod work;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -26,8 +27,9 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
 
   --dbpath <dir>     where the data is kept (default: ./data)
   --port <n>         port to listen on (default: 27017)
-  --bind_ip <addr>   address to listen on (default: 127.0.0.1; 0.0.0.0 for every one)
+  --bind_ip <addr>   addresses to listen on, separated by commas (default: 127.0.0.1; 0.0.0.0 for every one)
   --threads <n>      event loops (default: one per core)
+  --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
   --auth             require users to sign in";
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -44,6 +46,7 @@ fn fail(m: impl std::fmt::Display) -> ! {
 }
 fn main() {
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
+    let mut max = None;
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -54,12 +57,14 @@ fn main() {
             "--port" => port = val().parse().unwrap_or_else(|_| fail("--port needs a number")),
             "--bind_ip" => bind = val(),
             "--threads" => threads = val().parse().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| fail("--threads needs a number from 1")),
+            "--maxConns" => max = Some(val().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--maxConns needs a number from 1"))),
             "--auth" => auth = true,
             "--help" | "-h" => return println!("{USAGE}"),
             "--version" => return println!("sandpiperdb {} (MongoDB {} protocol)", env!("CARGO_PKG_VERSION"), admin::VERSION),
             _ => fail(format!("unknown option {k}\n\n{USAGE}")),
         }
     }
+    let mut files = 1024;
     // SAFETY: simple process settings; the handler only sets a flag.
     unsafe {
         for s in [libc::SIGTERM, libc::SIGINT] {
@@ -72,11 +77,12 @@ fn main() {
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
             r.rlim_cur = r.rlim_max;
             libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+            files = r.rlim_max;
         }
     }
     let start = std::time::Instant::now();
     let db = store::Db::open(&dir).unwrap_or_else(|e| fail(format!("{dir}: {e}")));
-    let srv = Arc::new(cmd::Server::new(db, auth, port));
+    let srv = Arc::new(cmd::Server::new(db, auth, port, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64)));
     let (n, docs) = {
         let c = srv.db.cat.read().unwrap();
         (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())

@@ -5,9 +5,10 @@ use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::project::Proj;
 use crate::query::{self, Cmp, M, P, Path, key_str};
-use crate::store::Db;
+use crate::store::{Db, MAX_DOC};
+use crate::work::{self, Mem};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Clone)]
 pub struct AccDef {
@@ -33,7 +34,7 @@ pub struct Lookup {
 }
 #[derive(Clone)]
 pub struct Win {
-    to: String,
+    to: Path,
     acc: AccDef,
     /// Rows relative to the current one; None is unbounded.
     lo: Option<f64>,
@@ -69,6 +70,7 @@ pub enum Stage {
     Source(String, Vec<u8>),
 }
 
+const MAX_STAGES: usize = 1000;
 const ACCS: &[&str] =
     &["$sum", "$avg", "$min", "$max", "$first", "$last", "$push", "$addToSet", "$stdDevPop", "$stdDevSamp", "$mergeObjects", "$count", "$firstN", "$lastN", "$minN", "$maxN", "$top", "$bottom", "$topN", "$bottomN"];
 
@@ -142,14 +144,32 @@ pub fn parse(p: &El) -> Res<Vec<Stage>> {
         let Some(e) = one.filter(|_| iter(s.v).count() == 1) else { return err(40323, "A pipeline stage specification object must contain exactly one field.") };
         stage(key_str(e.key)?, &e, i, &mut v)?;
     }
+    // each stage calls the next, so their number is also a depth
+    if count(&v) > MAX_STAGES {
+        return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
+    }
     Ok(v)
+}
+fn count(v: &[Stage]) -> usize {
+    v.iter()
+        .map(|s| match s {
+            Stage::Lookup(l) => 1 + count(&l.pipe),
+            Stage::Union(_, p) => 1 + count(p),
+            Stage::Facet(f) => 1 + f.iter().map(|x| count(&x.1)).sum::<usize>(),
+            _ => 1,
+        })
+        .sum()
+}
+/// A path a stage writes to.
+fn place(p: &str) -> Res<Path> {
+    Ok(Path { segs: expr::path_segs(p)?, s: p.into() })
 }
 fn want_doc<'a>(name: &str, e: &El<'a>) -> Res<&'a [u8]> {
     if e.t == DOC { Ok(e.v) } else { err(PARSE, format!("{name} specification must be an object, got {}", type_name(e.t))) }
 }
 fn field_path(name: &str, e: Option<El>) -> Res<Path> {
     match e.and_then(|e| e.as_str()).and_then(|s| s.strip_prefix('$')) {
-        Some(s) if !s.is_empty() && !s.starts_with('$') => Ok(Path::new(s)),
+        Some(s) if !s.is_empty() && !s.starts_with('$') => place(s),
         _ => err(28818, format!("path option to {name} stage should be prefixed with a '$'")),
     }
 }
@@ -191,12 +211,12 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
             if name == "$limit" { Stage::Limit(n) } else { Stage::Skip(n) }
         }
         "$count" => match e.as_str() {
-            Some(s) if !s.is_empty() && !s.starts_with('$') && !s.contains('.') => Stage::Count(s.into()),
+            Some(s) if !s.is_empty() && !s.starts_with('$') && !s.contains(['.', '\0']) => Stage::Count(s.into()),
             _ => return err(40156, "the count field must be a non-empty string that does not start with '$' or contain '.'"),
         },
         "$unwind" => match e.t {
             STR => Stage::Unwind { path: field_path(name, Some(*e))?, index: None, keep: false },
-            DOC => Stage::Unwind { path: field_path(name, get(e.v, b"path"))?, index: opt_str(e.v, "includeArrayIndex").map(Path::new), keep: opt_bool(e.v, "preserveNullAndEmptyArrays", false) },
+            DOC => Stage::Unwind { path: field_path(name, get(e.v, b"path"))?, index: opt_str(e.v, "includeArrayIndex").map(place).transpose()?, keep: opt_bool(e.v, "preserveNullAndEmptyArrays", false) },
             _ => return err(15981, format!("expected either a string or an object as specification for $unwind stage, got {}", type_name(e.t))),
         },
         "$replaceRoot" => match get(want_doc(name, e)?, b"newRoot") {
@@ -239,7 +259,8 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
             for x in get(d, b"let").iter().flat_map(|l| l.items()) {
                 lets.push((key_str(x.key)?.to_string(), expr::parse(&x)?));
             }
-            Stage::Lookup(Box::new(Lookup { from: opt_str(d, "from").unwrap_or("").into(), local, foreign, lets, pipe: sub(pipe, "$lookup")?, to: Path::new(to) }))
+            let (pipe, to) = (sub(pipe, "$lookup")?, place(to)?);
+            Stage::Lookup(Box::new(Lookup { from: other(name, get(d, b"from"), &pipe)?, local, foreign, lets, pipe, to }))
         }
         "$facet" => {
             let d = want_doc(name, e)?;
@@ -262,7 +283,11 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
         },
         "$unionWith" => match e.t {
             STR => Stage::Union(e.as_str().unwrap_or("").into(), vec![]),
-            _ => Stage::Union(opt_str(want_doc(name, e)?, "coll").unwrap_or("").into(), sub(get(e.v, b"pipeline"), name)?),
+            _ => {
+                let d = want_doc(name, e)?;
+                let pipe = sub(get(d, b"pipeline"), name)?;
+                Stage::Union(other(name, get(d, b"coll"), &pipe)?, pipe)
+            }
         },
         "$collStats" | "$indexStats" | "$currentOp" | "$documents" | "$listLocalSessions" | "$listSessions" => {
             if at != 0 {
@@ -281,11 +306,19 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
     v.push(s);
     Ok(())
 }
+/// The other collection a stage names. It may only be missing when the pipeline brings its own documents.
+fn other(stage: &str, e: Option<El>, pipe: &[Stage]) -> Res<String> {
+    match e {
+        Some(e) if e.as_str().is_some_and(|s| !s.is_empty()) => Ok(e.as_str().unwrap_or("").into()),
+        None if matches!(pipe.first(), Some(Stage::Source(..))) => Ok(String::new()),
+        _ => err(PARSE, format!("{stage} must name the other collection of this database with a string")),
+    }
+}
 fn window(e: &El, sort: &SortSpec) -> Res<Win> {
-    let to = key_str(e.key)?.to_string();
+    let to = place(key_str(e.key)?)?;
     let d = want_doc("window function", e)?;
     let win = get(d, b"window");
-    let Some(f) = iter(d).find(|x| x.key != b"window") else { return err(PARSE, format!("Expected a $-prefixed window function for {to}")) };
+    let Some(f) = iter(d).find(|x| x.key != b"window") else { return err(PARSE, format!("Expected a $-prefixed window function for {}", to.s)) };
     let k = key_str(f.key)?;
     let mut w = Win { to, acc: AccDef { name: String::new(), op: "$sum", arg: Ex::Const(V::null()), n: None, sort: vec![] }, lo: None, hi: None, range: None, shift: None };
     if let Some(op) = ["$rank", "$denseRank", "$documentNumber"].iter().find(|n| **n == k) {
@@ -343,7 +376,7 @@ enum St {
     Num { i: i64, f: f64, err: f64, kind: u8, n: u64 },
     One(Option<V<'static>>),
     List(Vec<V<'static>>),
-    Set(Vec<V<'static>>, HashSet<u64>),
+    Set(Vec<V<'static>>, HashMap<u64, u32>),
     Dev(Vec<f64>),
     Doc(Vec<u8>),
     Top(Vec<(Vec<u8>, V<'static>)>, u64),
@@ -353,7 +386,7 @@ impl AccDef {
         match self.op {
             "$sum" | "$avg" => St::Num { i: 0, f: 0.0, err: 0.0, kind: I32, n: 0 },
             "$min" | "$max" | "$first" | "$last" => St::One(None),
-            "$addToSet" => St::Set(vec![], HashSet::new()),
+            "$addToSet" => St::Set(vec![], HashMap::new()),
             "$stdDevPop" | "$stdDevSamp" => St::Dev(vec![]),
             "$mergeObjects" => St::Doc(EMPTY.to_vec()),
             "$top" | "$bottom" | "$topN" | "$bottomN" => St::Top(vec![], 0),
@@ -368,16 +401,20 @@ impl AccDef {
             _ => err(5787908, format!("'n' must be greater than 0, found {}", expr::json(&v.el()))),
         }
     }
-    fn add(&self, s: &mut St, c: &Ctx, doc: &[u8]) -> Res<()> {
+    /// Takes in one document. Gives how much more memory that holds.
+    fn add(&self, s: &mut St, c: &Ctx, doc: &[u8]) -> Res<isize> {
         if let St::One(Some(_)) = s
             && self.op == "$first"
         {
-            return Ok(());
+            return Ok(0);
         }
         let v = self.arg.eval(c)?;
         self.value(s, v, doc)
     }
-    fn value(&self, s: &mut St, v: V, doc: &[u8]) -> Res<()> {
+    fn value(&self, s: &mut St, v: V, doc: &[u8]) -> Res<isize> {
+        const EACH: isize = 64;
+        let size = |v: &V| v.b.len() as isize + EACH;
+        let mut grew = 0;
         match s {
             St::Num { i, f, err, kind, n } => {
                 let e = v.el();
@@ -406,7 +443,7 @@ impl AccDef {
                         *f = t;
                         *kind = DOUBLE;
                     }
-                    _ => return Ok(()),
+                    _ => return Ok(0),
                 }
                 *n += 1;
             }
@@ -419,13 +456,21 @@ impl AccDef {
                     _ => true,
                 };
                 if better {
+                    grew = size(&v) - o.as_ref().map_or(0, size);
                     *o = Some(v.owned());
                 }
             }
             St::Set(l, h) => {
                 if v.t != MISSING {
                     let k = v.el().hash();
-                    if h.insert(k) || !l.iter().any(|x| x.el().same(&v.el())) {
+                    let seen = match h.get(&k) {
+                        // two values with one hash are next to impossible, but must not be taken for one
+                        Some(&i) => l[i as usize].el().same(&v.el()) || l.iter().any(|x| x.el().same(&v.el())),
+                        None => false,
+                    };
+                    if !seen {
+                        h.insert(k, l.len() as u32);
+                        grew = size(&v);
                         l.push(v.owned());
                     }
                 }
@@ -433,10 +478,17 @@ impl AccDef {
             St::Dev(l) => {
                 if v.el().is_num() {
                     l.push(v.el().as_f64());
+                    grew = 8;
                 }
             }
             St::Doc(d) => match v.t {
-                DOC => *d = expr::merge(d, &v.b),
+                DOC => {
+                    work::spend((d.len() + v.b.len()) / 64)?;
+                    let new = expr::merge(d, &v.b);
+                    work::room(new.len())?;
+                    grew = new.len() as isize - d.len() as isize;
+                    *d = new;
+                }
                 NULL | MISSING | UNDEF => {}
                 _ => return err(40400, format!("$mergeObjects requires object inputs, but input {} is of type {}", expr::json(&v.el()), type_name(v.t))),
             },
@@ -447,15 +499,20 @@ impl AccDef {
                 k.extend_from_slice(&seq.to_be_bytes());
                 let n = self.limit()?;
                 let at = l.partition_point(|x| x.0 < k);
+                work::spend(l.len() / 8)?;
+                let held = |x: &(Vec<u8>, V)| x.0.len() as isize + size(&x.1);
                 let v = if v.t == MISSING { V::null() } else { v.owned() };
                 if self.op.starts_with("$top") {
                     if at < n {
                         l.insert(at, (k, v));
+                        grew = held(&l[at]) - l.get(n).map_or(0, held);
                         l.truncate(n);
                     }
                 } else if at > 0 || l.len() < n {
                     l.insert(at, (k, v));
+                    grew = held(&l[at]);
                     if l.len() > n {
+                        grew -= held(&l[0]);
                         l.remove(0);
                     }
                 }
@@ -464,36 +521,44 @@ impl AccDef {
                 let v = if v.t != MISSING {
                     v.owned()
                 } else if self.op == "$push" {
-                    return Ok(());
+                    return Ok(0);
                 } else {
                     V::null()
                 };
+                grew = size(&v);
                 match self.op {
                     "$push" => l.push(v),
                     "$firstN" => {
                         if l.len() < self.limit()? {
                             l.push(v);
+                        } else {
+                            grew = 0;
                         }
                     }
                     "$lastN" => {
                         if l.len() == self.limit()? {
+                            work::spend(l.len() / 8)?;
+                            grew -= size(&l[0]);
                             l.remove(0);
                         }
                         l.push(v);
                     }
                     _ => {
                         if v.is_nullish() {
-                            return Ok(());
+                            return Ok(0);
                         }
+                        work::spend(l.len() / 8)?;
                         let min = self.op == "$minN";
                         let at = l.partition_point(|x| (x.el().cmp(&v.el()) == Ordering::Greater) != min || x.el().same(&v.el()));
                         l.insert(at, v);
-                        l.truncate(self.limit()?);
+                        let n = self.limit()?;
+                        grew -= l.get(n).map_or(0, size);
+                        l.truncate(n);
                     }
                 }
             }
         }
-        Ok(())
+        Ok(grew)
     }
     fn finish(&self, s: &St) -> V<'static> {
         match s {
@@ -544,7 +609,6 @@ enum Work {
     Sort {
         v: Vec<(Vec<u8>, u64, Vec<u8>)>,
         n: u64,
-        mem: usize,
         top: usize,
     },
     Docs(Vec<Vec<u8>>, u64),
@@ -554,12 +618,20 @@ struct Op {
     s: Stage,
     w: Work,
     buf: Vec<u8>,
+    mem: Mem,
 }
+/// Finished documents.
+#[derive(Default)]
+struct Out {
+    buf: Vec<u8>,
+    n: usize,
+    mem: Mem,
+}
+
 #[derive(Default)]
 struct Pipe {
     ops: Vec<Op>,
-    out: Vec<u8>,
-    n: usize,
+    out: Out,
     closed: bool,
 }
 pub struct Env<'a> {
@@ -567,7 +639,15 @@ pub struct Env<'a> {
     pub run: &'a mut Run,
     pub dbname: &'a str,
 }
-const SORT_MEM: usize = 512 << 20;
+/// Looks at a document a stage made: later stages and clients must be able to handle it.
+fn made(doc: &[u8]) -> Res<()> {
+    work::spend(doc.len() / 64 + 1)?;
+    work::room(doc.len())?;
+    if too_deep(doc) {
+        return err(15, "a document made by the pipeline is nested too deeply");
+    }
+    Ok(())
+}
 
 impl Pipe {
     fn new(stages: Vec<Stage>) -> Pipe {
@@ -578,17 +658,17 @@ impl Pipe {
                 Stage::Limit(n) | Stage::Skip(n) => Work::Left(*n),
                 Stage::Count(_) => Work::Left(0),
                 Stage::Group(..) => Work::Groups(Groups::default()),
-                Stage::Sort(_) => Work::Sort { v: vec![], n: 0, mem: 0, top: if let Some(Stage::Limit(n)) = it.peek() { *n as usize } else { 0 } },
+                Stage::Sort(_) => Work::Sort { v: vec![], n: 0, top: if let Some(Stage::Limit(n)) = it.peek() { *n as usize } else { 0 } },
                 Stage::Window { .. } | Stage::Sample(_) => Work::Docs(vec![], 0),
                 Stage::Facet(f) => Work::Facet(f.iter().map(|x| Pipe::new(x.1.clone())).collect()),
                 _ => Work::None,
             };
-            ops.push(Op { s, w, buf: vec![] });
+            ops.push(Op { s, w, buf: vec![], mem: Mem::default() });
         }
         Pipe { ops, ..Default::default() }
     }
     fn feed(&mut self, doc: &[u8], env: &mut Option<Env>) -> Res<bool> {
-        if !self.closed && !feed(&mut self.ops, doc, &mut self.out, &mut self.n, env)? {
+        if !self.closed && !feed(&mut self.ops, doc, &mut self.out, env)? {
             self.closed = true;
         }
         Ok(!self.closed)
@@ -596,43 +676,50 @@ impl Pipe {
     fn finish(&mut self, env: &mut Option<Env>) -> Res<()> {
         for i in 0..self.ops.len() {
             let (a, rest) = self.ops.split_at_mut(i + 1);
-            a[i].flush(&mut |d, env| feed(rest, d, &mut self.out, &mut self.n, env), env)?;
+            a[i].flush(&mut |d, env| feed(rest, d, &mut self.out, env), env)?;
+            a[i].mem.set(0)?;
         }
         self.closed = true;
         Ok(())
     }
 }
 /// Pushes one document into the stages. False: no more are wanted.
-fn feed(ops: &mut [Op], doc: &[u8], out: &mut Vec<u8>, n: &mut usize, env: &mut Option<Env>) -> Res<bool> {
+fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res<bool> {
     let Some((op, rest)) = ops.split_first_mut() else {
-        out.extend_from_slice(doc);
-        *n += 1;
+        if doc.len() > MAX_DOC + 16384 {
+            return err(10334, format!("BSONObj size: {} is invalid. Size must be between 0 and 16793600(16MB)", doc.len()));
+        }
+        out.mem.grow(doc.len() as isize)?;
+        out.buf.extend_from_slice(doc);
+        out.n += 1;
         return Ok(true);
     };
-    let Op { s, w, buf } = op;
+    let Op { s, w, buf, mem } = op;
+    work::spend(1)?;
     match (s, w) {
         (Stage::Match(m), _) => {
             let hit = if m.has_expr() { m.check(doc)? } else { m.matches(doc) };
-            if hit { feed(rest, doc, out, n, env) } else { Ok(true) }
+            if hit { feed(rest, doc, out, env) } else { Ok(true) }
         }
         (Stage::Project(p), _) => {
             buf.clear();
             p.apply(doc, &M::True, buf)?;
-            feed(rest, buf, out, n, env)
+            feed(rest, buf, out, env)
         }
         (Stage::Root(e), _) => {
             let v = e.eval(&Ctx::new(doc))?;
             if v.t != DOC {
                 return err(40228, format!("'newRoot' expression must evaluate to an object, but resulting value was: {}", if v.t == MISSING { "MISSING".into() } else { expr::json(&v.el()) }));
             }
-            feed(rest, &v.b, out, n, env)
+            made(&v.b)?;
+            feed(rest, &v.b, out, env)
         }
         (Stage::Skip(_), Work::Left(left)) => {
             if *left > 0 {
                 *left -= 1;
                 return Ok(true);
             }
-            feed(rest, doc, out, n, env)
+            feed(rest, doc, out, env)
         }
         (Stage::Limit(_), Work::Left(left)) => {
             if *left == 0 {
@@ -640,7 +727,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Vec<u8>, n: &mut usize, env: &mut 
             }
             *left -= 1;
             let more = *left > 0;
-            Ok(feed(rest, doc, out, n, env)? && more)
+            Ok(feed(rest, doc, out, env)? && more)
         }
         (Stage::Count(_), Work::Left(k)) => {
             *k += 1;
@@ -661,25 +748,25 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Vec<u8>, n: &mut usize, env: &mut 
                 }
             };
             let id = if id.t == MISSING { V::null() } else { id };
+            let (had, size) = (g.list.len(), id.b.len());
             let i = g.slot(id, accs);
+            let mut grew = if g.list.len() > had { size + 100 + accs.len() * std::mem::size_of::<St>() } else { 0 } as isize;
             for (a, s) in accs.iter().zip(&mut g.list[i].2) {
-                a.add(s, &c, doc)?;
+                grew += a.add(s, &c, doc)?;
             }
+            mem.grow(grew)?;
             Ok(true)
         }
-        (Stage::Sort(spec), Work::Sort { v, n, mem, top }) => {
+        (Stage::Sort(spec), Work::Sort { v, n, top }) => {
             let mut k = vec![];
             sort_key(doc, spec, &mut k)?;
             *n += 1;
-            *mem += k.len() + doc.len() + 80;
+            mem.grow((k.len() + doc.len() + 80) as isize)?;
             v.push((k, *n, doc.to_vec()));
             if *top > 0 && v.len() >= top.saturating_mul(2).saturating_add(64) {
                 v.select_nth_unstable(*top - 1);
                 v.truncate(*top);
-                *mem = v.iter().map(|x| x.0.len() + x.2.len() + 80).sum();
-            }
-            if *mem > SORT_MEM {
-                return err(292, "Sort exceeded memory limit of 536870912 bytes.");
+                mem.set(v.iter().map(|x| x.0.len() + x.2.len() + 80).sum())?;
             }
             Ok(true)
         }
@@ -692,8 +779,10 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Vec<u8>, n: &mut usize, env: &mut 
                     let mut b = Vec::new();
                     set_path(buf, &p.segs, Some(&i.map_or(V::null(), V::i64).el()), &mut b);
                     *buf = b;
+                    made(buf)?;
                 }
-                feed(rest, buf, out, n, env)
+                work::spend(buf.len() / 64)?;
+                feed(rest, buf, out, env)
             };
             match v {
                 Some(a) if a.t == ARRAY && !is_empty(a.v) => {
@@ -725,7 +814,8 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Vec<u8>, n: &mut usize, env: &mut 
             let found = l.find(doc, env.as_mut().unwrap())?;
             buf.clear();
             set_path(doc, &l.to.segs, Some(&found.el()), buf);
-            feed(rest, buf, out, n, env)
+            made(buf)?;
+            feed(rest, buf, out, env)
         }
         (Stage::Facet(_), Work::Facet(p)) => {
             let mut more = false;
@@ -735,22 +825,25 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Vec<u8>, n: &mut usize, env: &mut 
             Ok(more)
         }
         (Stage::Window { .. }, Work::Docs(v, _)) => {
+            mem.grow(doc.len() as isize + 64)?;
             v.push(doc.to_vec());
             Ok(true)
         }
         (Stage::Sample(k), Work::Docs(v, seen)) => {
             *seen += 1;
             if v.len() < *k {
+                mem.grow(doc.len() as isize + 24)?;
                 v.push(doc.to_vec());
             } else {
                 let i = expr::random_u64() % *seen;
                 if let Some(x) = v.get_mut(i as usize) {
+                    mem.grow(doc.len() as isize - x.len() as isize)?;
                     *x = doc.to_vec();
                 }
             }
             Ok(true)
         }
-        _ => feed(rest, doc, out, n, env),
+        _ => feed(rest, doc, out, env),
     }
 }
 impl Groups {
@@ -798,8 +891,10 @@ impl Op {
                     for (a, s) in accs.iter().zip(&st) {
                         let v = a.finish(s);
                         buf.raw(v.t, a.name.as_bytes(), &v.b);
+                        work::room(buf.len())?;
                     }
                     buf.end(d);
+                    made(buf)?;
                     if !sink(buf, env)? {
                         break;
                     }
@@ -822,10 +917,13 @@ impl Op {
                 for ((name, _), p) in names.iter().zip(&mut p) {
                     p.finish(env)?;
                     let a = buf.begin_el(ARRAY, name.as_bytes());
-                    each_doc(&p.out, |i, d| buf.raw(DOC, &idx(i), d));
+                    each_doc(&p.out.buf, |i, d| buf.raw(DOC, &idx(i), d));
                     buf.end(a);
+                    p.out = Out::default();
+                    work::room(buf.len())?;
                 }
                 buf.end(d);
+                made(buf)?;
                 sink(buf, env)?;
             }
             (Stage::Window { by, sort, out }, Work::Docs(docs, _)) => windows(docs, by, sort, out, sink, env)?,
@@ -843,7 +941,7 @@ impl Op {
                 let e = env.as_mut().unwrap();
                 let mut a = Agg::open(e, Some(from), pipe.clone(), None, &mut |_, _| err(40602, "not a source"))?;
                 let mut docs = vec![];
-                a.all(e, &mut docs)?;
+                a.all(e, &mut docs)?; // `a` keeps them accounted for
                 let mut o = 0;
                 while o < docs.len() {
                     let n = rd32(&docs[o..]) as usize;
@@ -898,12 +996,15 @@ pub fn set_path(doc: &[u8], segs: &[Box<[u8]>], v: Option<&El>, o: &mut Vec<u8>)
 }
 
 fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
+    let mut mem = Mem::default();
     let mut rows: Vec<(Vec<u8>, Vec<u8>, usize)> = vec![];
     for (i, d) in docs.iter().enumerate() {
         let (mut p, mut k) = (vec![], vec![]);
         let v = by.eval(&Ctx::new(d))?;
         encode(&if v.t == MISSING { El { t: NULL, key: b"", v: b"" } } else { v.el() }, &mut p);
         sort_key(d, sort, &mut k)?;
+        work::spend(d.len() / 64 + 1)?;
+        mem.grow((p.len() + k.len() + 80) as isize)?;
         rows.push((p, k, i));
     }
     rows.sort();
@@ -914,6 +1015,7 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
         from += len;
         let doc = |i: usize| &docs[part[i].2][..];
         let mut cols: Vec<Vec<V>> = vec![];
+        let mut kept = Mem::default();
         for w in out {
             let mut col = vec![];
             let at: Vec<f64> = match w.range {
@@ -923,6 +1025,7 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
             let (mut a, mut b, mut st) = (0, 0, w.acc.start());
             let (mut rank, mut dense) = (0, 0);
             for i in 0..len {
+                work::spend(1)?;
                 if i == 0 || part[i].1 != part[i - 1].1 {
                     rank = i as i64 + 1;
                     dense += 1;
@@ -937,8 +1040,9 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
                     continue;
                 }
                 if let Some((by, default)) = &w.shift {
-                    let j = i as i64 + by;
+                    let j = (i as i64).saturating_add(*by);
                     let v = if (0..len as i64).contains(&j) { w.acc.arg.run(doc(j as usize))? } else { default.run(EMPTY)? };
+                    kept.grow(v.b.len() as isize + 32)?;
                     col.push(if v.t == MISSING { V::null() } else { v });
                     continue;
                 }
@@ -957,9 +1061,14 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
                 while b < hi {
                     let d = doc(b);
                     w.acc.add(&mut st, &Ctx::new(d), d)?;
+                    work::spend(1)?;
                     b += 1;
                 }
-                col.push(w.acc.finish(&st));
+                let v = w.acc.finish(&st);
+                work::spend(v.b.len() / 16)?;
+                work::room(v.b.len())?;
+                kept.grow(v.b.len() as isize + 32)?;
+                col.push(v);
             }
             cols.push(col);
         }
@@ -967,9 +1076,10 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
             let mut d = doc(i).to_vec();
             for (w, c) in out.iter().zip(&cols) {
                 let mut o = vec![];
-                set_path(&d, &Path::new(&w.to).segs, Some(&c[i].el()), &mut o);
+                set_path(&d, &w.to.segs, Some(&c[i].el()), &mut o);
                 d = o;
             }
+            made(&d)?;
             if !sink(&d, env)? {
                 return Ok(());
             }
@@ -980,6 +1090,7 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
 
 impl Lookup {
     fn find(&self, doc: &[u8], env: &mut Env) -> Res<V<'static>> {
+        work::spend(200)?;
         let mut pipe = self.pipe.clone();
         if !self.lets.is_empty() {
             let vars = self.lets.iter().map(|(n, e)| Ok((n.clone(), e.run(doc)?))).collect::<Res<Vec<_>>>()?;
@@ -1052,6 +1163,11 @@ impl Stage {
             _ => false,
         }
     }
+    /// Must no lock be held on the collection being read? Either because others are read too, or because one document
+    /// can lead to very much work.
+    fn aside(&self) -> bool {
+        self.needs_db() || matches!(self, Stage::Unwind { .. } | Stage::Facet(_))
+    }
 }
 /// Fields the pipeline reads from the documents it is given; None when it may need them whole.
 fn deps(v: &[Stage]) -> Option<Vec<String>> {
@@ -1085,7 +1201,7 @@ pub struct Agg {
     pub cursor: Option<Cursor>,
     input: Vec<u8>, // documents from a source stage
     pipe: Pipe,
-    needs_db: bool,
+    aside: bool,
     pub covered: bool,
     pos: usize,
     given: usize,
@@ -1093,10 +1209,12 @@ pub struct Agg {
 }
 type Source<'s> = dyn FnMut(&str, &El) -> Res<Vec<u8>> + 's;
 
+/// How many documents to get ready: every one.
+const ALL: usize = usize::MAX;
 impl Agg {
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
-        let mut a = Agg { cursor: None, input: vec![], pipe: Pipe::default(), needs_db: stages.iter().any(Stage::needs_db), covered: false, pos: 0, given: 0, done: false };
+        let mut a = Agg { cursor: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false };
         if let Some(Stage::Source(n, e)) = stages.first() {
             a.input = if n == "$documents" {
                 let v = expr::parse(&get(e, b"").unwrap())?.run(EMPTY)?;
@@ -1178,8 +1296,10 @@ impl Agg {
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
-        let Agg { cursor, pipe, needs_db, input, .. } = self;
-        let target = pipe.n.saturating_add(want);
+        let Agg { cursor, pipe, aside, input, .. } = self;
+        let target = pipe.out.n.saturating_add(want);
+        // a batch is 16 MB at most, so there is no point in holding much more
+        let more = move |o: &Out| o.n < target && (want == ALL || o.buf.len() < MAX_DOC);
         let mut end = true;
         if !input.is_empty() {
             let docs = std::mem::take(input);
@@ -1194,9 +1314,9 @@ impl Agg {
             }
         }
         if let Some(cu) = cursor {
-            if *needs_db {
+            if *aside {
                 // other collections are read with no lock held on this one
-                while !cu.done && !pipe.closed && pipe.n < target {
+                while !cu.done && !pipe.closed && more(&pipe.out) {
                     let mut part = vec![];
                     let mut n = 0;
                     cu.each(env.db, env.run, &mut |_, d| {
@@ -1215,7 +1335,7 @@ impl Agg {
                     }
                 }
             } else {
-                cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && pipe.n < target))?;
+                cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out)))?;
             }
             end = cu.done || pipe.closed;
         }
@@ -1229,32 +1349,33 @@ impl Agg {
     }
     /// The next result, or None at the end.
     pub fn next(&mut self, env: &mut Env, ahead: usize) -> Res<Option<&[u8]>> {
-        while self.pos >= self.pipe.out.len() {
+        while self.pos >= self.pipe.out.buf.len() {
             if self.done {
                 return Ok(None);
             }
-            self.pipe.out.clear();
+            self.pipe.out.buf.clear();
+            self.pipe.out.mem.set(0)?;
             self.pos = 0;
             self.fill(env, ahead.max(1))?;
         }
-        let d = &self.pipe.out[self.pos..];
+        let d = &self.pipe.out.buf[self.pos..];
         Ok(Some(&d[..rd32(d) as usize]))
     }
     /// Moves past what next() gave.
     pub fn took(&mut self) {
-        self.pos += rd32(&self.pipe.out[self.pos..]) as usize;
+        self.pos += rd32(&self.pipe.out.buf[self.pos..]) as usize;
         self.given += 1;
     }
     pub fn all(&mut self, env: &mut Env, o: &mut Vec<u8>) -> Res<()> {
         while !self.done {
-            self.fill(env, usize::MAX / 2)?;
+            self.fill(env, ALL)?;
         }
-        *o = std::mem::take(&mut self.pipe.out);
+        *o = std::mem::take(&mut self.pipe.out.buf);
         Ok(())
     }
     /// True when nothing is left to give.
     pub fn finished(&self) -> bool {
-        self.done && self.pos >= self.pipe.out.len()
+        self.done && self.pos >= self.pipe.out.buf.len()
     }
 }
 
@@ -1280,6 +1401,7 @@ pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
                 if v.t != DOC {
                     return err(40228, format!("'newRoot' expression must evaluate to an object, but resulting value was: {}", expr::json(&v.el())));
                 }
+                made(&v.b)?;
                 o = v.b.into_owned();
             }
             _ => {}

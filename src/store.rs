@@ -6,6 +6,7 @@ use crate::btree::Tree;
 use crate::err::*;
 use crate::index::*;
 use crate::log::{DEL, Log, PUT};
+use crate::work;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -77,6 +78,7 @@ impl Coll {
     }
 }
 
+#[derive(Clone)]
 pub struct User {
     pub db: String,
     pub name: String,
@@ -87,6 +89,7 @@ pub struct User {
     pub roles: Vec<(String, String)>, // role, db
     pub custom: Vec<u8>,
 }
+#[derive(Clone)]
 pub struct Role {
     pub db: String,
     pub name: String,
@@ -105,7 +108,7 @@ pub struct Catalog {
 impl Catalog {
     /// A key made anew in each process, for answers about users that do not exist.
     pub fn secret(&self) -> [u8; 32] {
-        *self.secret.get_or_init(|| std::array::from_fn(|_| (crate::expr::random_u64() >> 32) as u8))
+        *self.secret.get_or_init(random_bytes)
     }
 }
 /// Profiler settings of one database.
@@ -130,6 +133,14 @@ pub struct Db {
     pub cleaned: AtomicU64,
 }
 
+pub fn valid_db(db: &str) -> bool {
+    !db.is_empty() && db.len() <= 63 && !db.contains(['/', '\\', '.', ' ', '"', '*', '<', '>', ':', '|', '?', '\0']) && (!db.contains('$') || db == "$external")
+}
+fn valid_ns(ns: &str) -> bool {
+    let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
+    let system = name.starts_with("system.") && name != "system.profile";
+    valid_db(db) && db != "$external" && !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
+}
 fn roles_doc(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
     let a = o.begin_el(ARRAY, key.as_bytes());
     for (i, (r, d)) in roles.iter().enumerate() {
@@ -149,7 +160,7 @@ fn read_roles(d: &[u8]) -> Vec<(String, String)> {
 
 impl Db {
     pub fn open(dir: &str) -> io::Result<Arc<Db>> {
-        std::fs::create_dir_all(dir)?;
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
         lock_dir(dir)?;
         let mut cat = Catalog { next: 1, ..Default::default() };
         let mut by_id: HashMap<u32, Arc<Coll>> = HashMap::new();
@@ -312,6 +323,10 @@ impl Db {
         }
         o.end(a);
         o.end(d);
+        // what cannot be read back must not replace what can
+        if validate(&o[8..], 0).is_none() {
+            return err(15, "these settings are nested too deeply to be stored");
+        }
         let sum = hash_bytes(7, &o[8..]);
         o[..8].copy_from_slice(&sum.to_le_bytes());
         // The writes before this change first: a renamed collection must not come back from a power cut without its documents.
@@ -360,17 +375,14 @@ impl Db {
         ((s.f_blocks - s.f_bfree) as u64 * b, s.f_blocks as u64 * b)
     }
     pub fn create(&self, ns: &str, capped: Option<(i64, i64)>) -> Res<Arc<Coll>> {
-        let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-        if db.is_empty() || db.len() > 63 || db.contains(['/', '\\', ' ', '"', '$', '\0']) || name.is_empty() || name.starts_with('.') || name.contains(['$', '\0']) || ns.len() > 255 {
+        if !valid_ns(ns) {
             return err(73, format!("Invalid namespace specified '{ns}'"));
         }
         let mut cat = self.cat.write().unwrap();
         if let Some(c) = cat.colls.get(ns) {
             return Ok(c.clone());
         }
-        let mut uuid = [0u8; 16];
-        uuid[..8].copy_from_slice(&crate::expr::random_u64().to_le_bytes());
-        uuid[8..].copy_from_slice(&crate::expr::random_u64().to_le_bytes());
+        let mut uuid: [u8; 16] = random_bytes();
         uuid[6] = uuid[6] & 0x0F | 0x40;
         uuid[8] = uuid[8] & 0x3F | 0x80;
         let c = Arc::new(Coll::new(cat.next, ns, uuid, capped));
@@ -410,6 +422,9 @@ impl Db {
         Ok(true)
     }
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Res<()> {
+        if !valid_ns(from) || !valid_ns(to) {
+            return err(73, format!("Invalid namespace: {}", if valid_ns(from) { to } else { from }));
+        }
         let mut cat = self.cat.write().unwrap();
         let Some(c) = cat.colls.get(from).cloned() else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
         if from == to {
@@ -420,12 +435,21 @@ impl Db {
         }
         let old = cat.colls.remove(to);
         cat.colls.remove(from);
-        let mut d = c.write();
-        let n = Coll { id: c.id, ns: to.into(), uuid: c.uuid, capped: c.capped, data: RwLock::new(std::mem::take(&mut d)), drop: AtomicBool::new(false) };
-        c.drop.store(true, Release);
-        drop(d);
-        cat.colls.insert(to.into(), Arc::new(n));
-        self.save(&cat)?;
+        let give = |c: &Coll, ns: &str| {
+            let mut d = c.write();
+            c.drop.store(true, Release);
+            Arc::new(Coll { id: c.id, ns: ns.into(), uuid: c.uuid, capped: c.capped, data: RwLock::new(std::mem::take(&mut d)), drop: AtomicBool::new(false) })
+        };
+        let new = give(&c, to);
+        cat.colls.insert(to.into(), new.clone());
+        if let Err(e) = self.save(&cat) {
+            // back as it was, under an object of its own: threads may already have met the new one
+            cat.colls.remove(to);
+            cat.colls.insert(from.into(), give(&new, from));
+            cat.colls.extend(old.map(|o| (to.to_string(), o)));
+            self.version.fetch_add(1, Release);
+            return Err(e);
+        }
         if let Some(o) = old {
             self.discard(o);
         }
@@ -478,8 +502,8 @@ impl Db {
             }
         }
         let dead = used.saturating_sub(live);
-        // entirely dead segments go at once; the rest only when it is worth the copying
-        best.filter(|b| b.0 < 0.001 || b.0 < 0.9 && dead * 3 > used && dead > crate::log::SEG / 2).map(|b| b.1)
+        // entirely dead segments go at once; the rest only when it is worth the copying, or the disk is filling up
+        best.filter(|b| b.0 < 0.001 || b.0 < 0.9 && dead > crate::log::SEG / 2 && (dead * 3 > used || self.log.tight())).map(|b| b.1)
     }
     /// Copies what is still in use to the end of the log and deletes the segment.
     fn clean(&self, slot: usize) -> Res<bool> {
@@ -506,12 +530,12 @@ impl Db {
                     break;
                 }
                 if r.kind == PUT && d.ids.off(r.rid) == Some(off) {
-                    let to = self.log.put(PUT, coll, r.rid, r.data)?;
+                    let to = self.log.keep(PUT, coll, r.rid, r.data)?;
                     d.ids.moved(r.rid, to);
                     self.log.dead(off);
                 }
                 if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.drop.load(Acquire) {
-                    self.log.put(DEL, coll, r.rid, r.data)?;
+                    self.log.keep(DEL, coll, r.rid, r.data)?;
                 }
                 off += r.size;
             }
@@ -588,6 +612,18 @@ impl Data {
         }
         Ok(())
     }
+    /// The last look at a document before it is stored.
+    fn storable(doc: &[u8]) -> Res<()> {
+        if doc.len() > MAX_DOC + 16384 {
+            return err(10334, format!("BSONObj size: {} is invalid. Size must be between 0 and 16793600(16MB)", doc.len()));
+        }
+        if too_deep(doc) {
+            return err(15, "the document is nested too deeply to be stored");
+        }
+        work::check()?; // a filter that gave up may have led here
+        work::pin();
+        Ok(())
+    }
     /// Stores a new document, which must have an _id.
     pub fn insert(&mut self, log: &Log, c: &Coll, doc: &[u8]) -> Res<u32> {
         let id = get(doc, b"_id").unwrap();
@@ -605,6 +641,7 @@ impl Data {
             Self::check_unique(i, &k, rid, &c.ns, doc)?;
             keys.push(k);
         }
+        Self::storable(doc)?;
         let off = log.put(PUT, c.id, rid, doc)?;
         self.busy = true;
         self.ids.add(rid, hash, off);
@@ -647,6 +684,7 @@ impl Data {
             Self::check_unique(i, &b, rid, &c.ns, doc)?;
             change.push((n, a, b));
         }
+        Self::storable(doc)?;
         let off = log.put(PUT, c.id, rid, doc)?;
         self.busy = true;
         self.ids.moved(rid, off);
@@ -672,6 +710,8 @@ impl Data {
         let off = self.ids.off(rid).unwrap();
         let old = log.rec(off).data;
         let keys = self.trees(rid).map(|i| i.keys(old)).collect::<Res<Vec<_>>>()?;
+        work::check()?;
+        work::pin();
         log.put(DEL, c.id, rid, &[])?;
         self.busy = true;
         for (i, k) in self.trees(rid).zip(keys) {

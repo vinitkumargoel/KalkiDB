@@ -1,5 +1,6 @@
 //! A small backtracking regular expression engine for the PCRE subset applications send in $regex.
 //! Works on UTF-8 characters. A step limit stops patterns that would run away.
+use crate::work;
 #[derive(Debug, Clone)]
 enum N {
     Char(char),
@@ -117,6 +118,7 @@ impl P<'_> {
     }
     fn quant(&mut self, a: N) -> R<N> {
         let mut a = a;
+        let mut n = 0;
         loop {
             let at = self.i;
             let (min, max) = match self.peek() {
@@ -137,12 +139,16 @@ impl P<'_> {
             }
             let lazy = self.eat('?');
             let poss = !lazy && self.eat('+');
+            n += 1;
+            if n > 20 {
+                return Err("too many quantifiers on one item".into());
+            }
             a = N::Rep { n: Box::new(a), min, max, lazy, poss };
         }
     }
     fn braces(&mut self) -> Option<(u32, u32)> {
-        let rest: String = self.s[self.i + 1..].iter().take_while(|&&c| c != '}').collect();
-        if self.i + 1 + rest.chars().count() >= self.s.len() {
+        let rest: String = self.s[self.i + 1..].iter().take(24).take_while(|&&c| c != '}').collect();
+        if rest.len() > 22 || self.i + 1 + rest.chars().count() >= self.s.len() {
             return None;
         }
         let (a, b) = match rest.split_once(',') {
@@ -363,6 +369,8 @@ struct M<'a> {
     caps: Vec<Option<(usize, usize)>>,
     steps: u32,
     depth: u32,
+    /// Steps already reported to the command's account.
+    told: u32,
 }
 const MAX_STEPS: u32 = 5_000_000;
 const MAX_DEPTH: u32 = 8_000;
@@ -375,6 +383,11 @@ fn is_word(c: Option<char>) -> bool {
 }
 
 impl<'a> M<'a> {
+    fn tell(&mut self) -> bool {
+        let n = self.steps - self.told;
+        self.told = self.steps;
+        work::more(n as usize * 4)
+    }
     fn next(&self, i: usize) -> Option<char> {
         self.s[i..].chars().next()
     }
@@ -387,6 +400,9 @@ impl<'a> M<'a> {
             N::Char(x) => c == *x || self.re.icase && fold(c) == fold(*x),
             N::Any => self.re.dotall || c != '\n',
             N::Set(r, neg) => {
+                if r.len() > 32 && !work::more(r.len() / 8) {
+                    return None;
+                }
                 let has = |c: char| r.iter().any(|&(a, b)| a <= c && c <= b);
                 let hit = has(c) || self.re.icase && (has(fold(c)) || c.to_uppercase().next().is_some_and(has));
                 hit != *neg
@@ -399,6 +415,12 @@ impl<'a> M<'a> {
     fn go(&mut self, n: &'a N, i: usize, k: &mut dyn FnMut(&mut M<'a>, usize) -> bool) -> bool {
         self.steps += 1;
         if self.steps > MAX_STEPS || self.depth > MAX_DEPTH {
+            work::stop(crate::err::REGEX_LIMIT); // "no match" would be a wrong answer
+            self.steps = MAX_STEPS + 1;
+            return false;
+        }
+        if self.steps - self.told > 4096 && !self.tell() {
+            self.steps = MAX_STEPS + 1;
             return false;
         }
         self.depth += 1;
@@ -442,6 +464,7 @@ impl<'a> M<'a> {
             }
             N::Look { ahead: true, neg, n } => self.go(n, i, &mut |_, _| true) != *neg && k(self, i),
             N::Look { ahead: false, neg, n } => {
+                self.steps = self.steps.saturating_add(i as u32 / 8);
                 let hit = (0..=i).rev().filter(|&a| self.s.is_char_boundary(a)).collect::<Vec<_>>().into_iter().any(|a| self.go(n, a, &mut |_, j| j == i));
                 hit != *neg && k(self, i)
             }
@@ -459,7 +482,11 @@ impl<'a> M<'a> {
                                 return true;
                             }
                             self.steps += 1;
-                            if c == *max || self.steps > MAX_STEPS {
+                            if self.steps > MAX_STEPS {
+                                work::stop(crate::err::REGEX_LIMIT);
+                                return false;
+                            }
+                            if c == *max {
                                 return false;
                             }
                             match self.one(n, j) {
@@ -501,6 +528,7 @@ impl<'a> M<'a> {
     }
     fn seq(&mut self, v: &'a [N], i: usize, k: &mut dyn FnMut(&mut M<'a>, usize) -> bool) -> bool {
         let (mut v, mut i) = (v, i);
+        let from = i;
         // plain characters need no recursion
         while let Some((n @ (N::Char(_) | N::Any | N::Set(..)), rest)) = v.split_first() {
             match self.one(n, i) {
@@ -509,6 +537,7 @@ impl<'a> M<'a> {
             }
             v = rest;
         }
+        self.steps += (i - from) as u32 / 8;
         match v.split_first() {
             None => k(self, i),
             Some((n, rest)) => self.go(n, i, &mut |m, j| m.seq(rest, j, k)),
@@ -531,6 +560,9 @@ impl<'a> M<'a> {
 
 impl Regex {
     pub fn new(pat: &str, opts: &str) -> R<Regex> {
+        if pat.len() > 32764 {
+            return Err("the pattern is too long".into());
+        }
         if pat.contains('\0') {
             return Err("Regular expression cannot contain an embedded null byte".into());
         }
@@ -560,7 +592,7 @@ impl Regex {
     }
     /// First match at or after `from`: the whole match, then each group.
     pub fn find(&self, s: &str, from: usize) -> Option<Vec<Option<(usize, usize)>>> {
-        let mut m = M { re: self, s, caps: vec![None; self.groups + 1], steps: 0, depth: 0 };
+        let mut m = M { re: self, s, caps: vec![None; self.groups + 1], steps: 0, depth: 0, told: 0 };
         let anchored = matches!(&self.n, N::Seq(v) if matches!(v.first(), Some(N::Start | N::AbsStart))) && !self.multi;
         for i in (from..=s.len()).filter(|&i| s.is_char_boundary(i)) {
             let mut end = None;
@@ -569,17 +601,22 @@ impl Regex {
                 true
             }) {
                 m.caps[0] = Some((i, end.unwrap()));
+                m.tell();
                 return Some(m.caps);
             }
             if anchored || m.steps > MAX_STEPS {
                 break;
             }
         }
+        m.tell();
         None
     }
     pub fn is_match(&self, s: &str) -> bool {
         match &self.literal {
-            Some(l) => s.contains(&l[..]),
+            Some(l) => {
+                work::more(s.len() / 32);
+                s.contains(&l[..])
+            }
             None => self.find(s, 0).is_some(),
         }
     }

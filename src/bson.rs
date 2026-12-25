@@ -145,6 +145,15 @@ pub fn validate(p: &[u8], depth: usize) -> Option<&[u8]> {
     it.rest.is_empty().then_some(&p[..n])
 }
 
+/// Is something in a computed document nested deeper than stored ones may be?
+pub fn too_deep(doc: &[u8]) -> bool {
+    fn go(d: &[u8], left: usize) -> bool {
+        // a level takes 7 bytes at least, so small documents need no look inside
+        d.len() / 7 >= left && (left == 0 || iter(d).any(|e| matches!(e.t, DOC | ARRAY) && go(e.v, left - 1)))
+    }
+    go(doc, MAX_DEPTH + 1)
+}
+
 #[inline]
 pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
     iter(doc).find(|e| e.key == key)
@@ -356,18 +365,18 @@ impl<'a> El<'a> {
         }
         self.cmp(o) == Ordering::Equal
     }
-    /// Equal values (across number types) hash equally.
+    /// Equal values (across number types) hash equally. Differs from one run of the server to the next.
     pub fn hash(&self) -> u64 {
         match self.t {
-            OID | STR | DATE | BOOL => hash_bytes(class(self.t) as u64, self.v),
-            I32 | I64 => hash_bytes(I64 as u64, &self.as_i64().unwrap().to_le_bytes()),
+            OID | STR | DATE | BOOL => hash_secret(class(self.t) as u64, self.v),
+            I32 | I64 => hash_secret(I64 as u64, &self.as_i64().unwrap().to_le_bytes()),
             _ => {
                 let mut k = Vec::with_capacity(self.v.len() + 16);
                 match self.as_i64() {
-                    Some(i) => return hash_bytes(I64 as u64, &i.to_le_bytes()),
+                    Some(i) => return hash_secret(I64 as u64, &i.to_le_bytes()),
                     None => encode(self, &mut k),
                 }
-                hash_bytes(self.t as u64 & 0, &k)
+                hash_secret(0, &k)
             }
         }
     }
@@ -558,6 +567,35 @@ pub fn hash_bytes(seed: u64, p: &[u8]) -> u64 {
     h
 }
 
+/// Hash for tables that hold what clients send. Its key is new in each process, so nobody can prepare values that all
+/// meet in one place of a table.
+pub fn hash_secret(seed: u64, p: &[u8]) -> u64 {
+    static KEY: std::sync::OnceLock<[u64; 3]> = std::sync::OnceLock::new();
+    let k = KEY.get_or_init(|| std::array::from_fn(|_| u64::from_le_bytes(random_bytes())));
+    let fold = |a: u64, b: u64| {
+        let r = a as u128 * b as u128;
+        r as u64 ^ (r >> 64) as u64
+    };
+    let mut h = k[0] ^ seed;
+    let mut pairs = p.chunks_exact(16);
+    for c in &mut pairs {
+        h = fold(rd64(c) ^ k[1], rd64(&c[8..]) ^ h);
+    }
+    let r = pairs.remainder();
+    let mut w = [0u8; 16];
+    w[..r.len()].copy_from_slice(r);
+    h = fold(rd64(&w) ^ k[1], rd64(&w[8..]) ^ h);
+    fold(h ^ p.len() as u64, k[2])
+}
+/// Bytes nobody can guess, from the kernel.
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    // SAFETY: fills our own buffer.
+    let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), N, 0) };
+    assert_eq!(n as usize, N, "no random numbers from the system");
+    b
+}
+
 /// BSON writer methods on a plain byte vector.
 pub trait Write {
     fn raw(&mut self, t: u8, key: &[u8], v: &[u8]);
@@ -578,6 +616,7 @@ pub trait Write {
 impl Write for Vec<u8> {
     #[inline]
     fn raw(&mut self, t: u8, key: &[u8], v: &[u8]) {
+        debug_assert!(!key.contains(&0), "a field name with a NUL byte");
         self.reserve(key.len() + v.len() + 2);
         self.push(t);
         self.extend_from_slice(key);

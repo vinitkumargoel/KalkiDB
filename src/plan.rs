@@ -4,6 +4,7 @@ use crate::err::*;
 use crate::index::*;
 use crate::query::{Cmp, M, P, Path};
 use crate::store::Data;
+use crate::work;
 
 /// Half-open range of index keys.
 pub type Range = (Vec<u8>, Vec<u8>);
@@ -269,10 +270,23 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
     }
     let mut pre: Vec<Vec<u8>> = vec![vec![]];
     let mut single = vec![]; // fields fixed to one value
+    let mut cut = false;
+    // no key is longer than this, so longer bounds only cost memory
+    let clip = |(mut lo, mut hi): Range| {
+        lo.truncate(MAX_KEY);
+        if hi.len() > MAX_KEY {
+            hi.truncate(MAX_KEY);
+            hi = after(&hi);
+        }
+        (lo, hi)
+    };
     let mut bound = 0;
     let mut ranges: Option<Vec<Range>> = None;
     for ((_, desc), iv) in i.def.key.iter().zip(&fields) {
         let Some(iv) = iv else { break };
+        if cut {
+            break; // nothing after a key's cut can narrow it
+        }
         bound += 1;
         if iv.is_empty() {
             return Some(Cand { i, ranges: vec![], bound: 99, sorted: Some(false) });
@@ -285,7 +299,11 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
                     iv.iter()
                         .map(|x| {
                             let mut k = p.clone();
-                            k.extend(x.lo.0.iter().map(|b| if *desc { !b } else { *b }));
+                            k.extend(x.lo.0.iter().take(MAX_KEY).map(|b| if *desc { !b } else { *b }));
+                            if k.len() > MAX_KEY - 16 {
+                                k.truncate(MAX_KEY - 16); // long keys are cut in the index
+                                cut = true;
+                            }
                             k
                         })
                         .collect::<Vec<_>>()
@@ -295,8 +313,8 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
         }
         if pre.len() * iv.len() > MAX_RANGES {
             // too many: cover them with one range
-            let lo = iv.iter().map(|x| x.range(*desc).0).min().unwrap();
-            let hi = iv.iter().map(|x| x.range(*desc).1).max().unwrap();
+            let lo = iv.iter().map(|x| clip(x.range(*desc)).0).min().unwrap();
+            let hi = iv.iter().map(|x| clip(x.range(*desc)).1).max().unwrap();
             ranges = Some(pre.iter().map(|p| ([&p[..], &lo].concat(), [&p[..], &hi].concat())).collect());
         } else {
             ranges = Some(
@@ -304,7 +322,7 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
                     .flat_map(|p| {
                         iv.iter()
                             .map(|x| {
-                                let (a, b) = x.range(*desc);
+                                let (a, b) = clip(x.range(*desc));
                                 ([&p[..], &a].concat(), [&p[..], &b].concat())
                             })
                             .collect::<Vec<_>>()
@@ -316,10 +334,7 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
     }
     let mut ranges = ranges.unwrap_or_else(|| {
         pre.into_iter()
-            .map(|mut p| {
-                if p.len() > MAX_KEY - 16 {
-                    p.truncate(MAX_KEY - 16); // long keys are cut in the index
-                }
+            .map(|p| {
                 let hi = if p.is_empty() { vec![255; 8] } else { after(&p) };
                 (p, hi)
             })
@@ -499,11 +514,20 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
     if best.as_ref().is_none_or(|b| b.bound == 0) && hinted.is_none() {
         for m in all {
             let M::Or(v) = m else { continue };
-            if v.len() > 1000 {
-                continue;
+            if v.len() > 1000 || w.filter.weight() > 5000 {
+                continue; // planning would cost more than it saves
             }
             let (mut subs, mut found) = (vec![], 0);
+            let size = |a: &Access| match a {
+                Access::Index { ranges, .. } => ranges.len(),
+                Access::Ids(v) => v.len(),
+                _ => 0,
+            };
             for b in v {
+                work::spend(1000)?;
+                if subs.iter().map(size).sum::<usize>() > 4 * MAX_RANGES {
+                    break;
+                }
                 // the other conditions narrow each branch too
                 let mut f: Vec<M> = b.conjuncts().to_vec();
                 f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).cloned());

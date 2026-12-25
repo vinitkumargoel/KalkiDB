@@ -2,16 +2,16 @@
 use crate::agg::Env;
 use crate::auth::{self, On, Scram};
 use crate::bson::*;
-use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, find_query, hint, op_kind, open_agg, open_cursor, short};
+use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, find_query, hint, op_kind, open_agg, open_cursor, shown};
 use crate::err::*;
 use crate::exec::{self, Cursor, Query, Run, check_live, now_ms};
 use crate::expr::json;
 use crate::index::Def;
 use crate::plan::{Access, Plan};
 use crate::query::{self, M};
-use crate::store::{Coll, Data, Db, Profile, Role, User, id_key, put_roles};
+use crate::store::{Catalog, Coll, Data, Db, Profile, Role, User, id_key, put_roles};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicI64, Ordering::*};
 use std::time::Duration;
 
 /// The MongoDB release whose behaviour clients may expect.
@@ -58,13 +58,13 @@ pub fn spec(name: &str) -> Option<Spec> {
         "updateUser" => Spec(update_user, Signed, true),
         "dropUser" => Spec(drop_user, Db("dropUser"), true),
         "dropAllUsersFromDatabase" => Spec(drop_users, Db("dropUser"), true),
-        "grantRolesToUser" | "revokeRolesFromUser" => Spec(user_roles, Db("grantRole"), true),
+        "grantRolesToUser" | "revokeRolesFromUser" => Spec(user_roles, Signed, true),
         "usersInfo" => Spec(users_info, Signed, true),
         "createRole" => Spec(create_role, Db("createRole"), true),
-        "updateRole" => Spec(update_role, Db("grantRole"), true),
+        "updateRole" => Spec(update_role, Signed, true),
         "dropRole" => Spec(drop_role, Db("dropRole"), true),
         "dropAllRolesFromDatabase" => Spec(drop_roles, Db("dropRole"), true),
-        "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "grantRolesToRole" | "revokeRolesFromRole" => Spec(role_parts, Db("grantRole"), true),
+        "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "grantRolesToRole" | "revokeRolesFromRole" => Spec(role_parts, Signed, true),
         "rolesInfo" => Spec(roles_info, Signed, true),
         "shutdown" => Spec(shutdown, Cluster("shutdown"), true),
         "listCommands" => Spec(nothing, None, false),
@@ -83,7 +83,7 @@ fn nothing(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
     if let Some(a) = get(cx.body, b"client").and_then(|c| get_path(c.v, b"application.name")).and_then(|n| n.as_str()) {
-        cx.sess.app = a.into();
+        cx.sess.app = a.chars().take(128).collect();
     }
     if opt_bool(cx.body, "helloOk", false) {
         o.bool("helloOk", true);
@@ -99,8 +99,8 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("maxWireVersion", 29);
     o.bool("readOnly", false);
     if let Some(u) = opt_str(cx.body, "saslSupportedMechs") {
-        let cat = cx.srv.db.cat.read().unwrap();
-        if u.split_once('.').is_some_and(|(d, n)| cat.users.iter().any(|x| x.db == d && x.name == n)) {
+        // the same for every name, or it would tell which users exist
+        if u.contains('.') {
             let a = o.begin_el(ARRAY, b"saslSupportedMechs");
             o.str("0", "SCRAM-SHA-256");
             o.end(a);
@@ -129,7 +129,13 @@ fn sasl_start(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn sasl_continue(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(mut s) = cx.sess.scram.take() else { return err(17, "No SASL session state found") };
     let again = s.ok;
-    s.step(cx.body, o)?;
+    s.step(cx.body, o).inspect_err(|_| {
+        // once a second at most: a guessing run must not fill the disk with these
+        static LAST: AtomicI64 = AtomicI64::new(0);
+        if LAST.swap(now_ms() / 1000, Relaxed) != now_ms() / 1000 {
+            eprintln!("sign-in failed for {:?} from {}", s.who(), cx.sess.addr);
+        }
+    })?;
     if !again {
         let who = s.who();
         // one identity per database, the newest wins
@@ -269,7 +275,8 @@ fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let d = o.begin_el(DOC, b"connections");
     let n = srv.conns.load(Relaxed);
     o.int("current", n);
-    o.int("available", 65536 - n);
+    o.int("available", srv.max_conns - n);
+    o.int("rejected", srv.refused.load(Relaxed));
     o.int("totalCreated", srv.conns_made.load(Relaxed));
     o.int("active", srv.ops.lock().unwrap().len() as i64);
     o.end(d);
@@ -307,7 +314,7 @@ fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = o.begin_el(DOC, b"cache");
     o.i64("bytes currently in the cache", used);
     o.i64("maximum bytes configured", proc_kb("/proc/meminfo", "MemTotal:") << 10);
-    o.i64("tracked dirty bytes in the cache", (srv.db.log.written() - srv.db.log.synced()) as i64);
+    o.i64("tracked dirty bytes in the cache", srv.db.log.written().saturating_sub(srv.db.log.synced()) as i64);
     o.i64("pages read into cache", major_faults());
     o.i64("pages evicted by application threads", 0);
     o.end(c);
@@ -803,10 +810,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(73, format!("cannot create an index on {ns}"));
     }
     let db = &cx.srv.db;
-    let specs: Vec<&[u8]> = cx.docs("indexes")?.collect();
-    if specs.is_empty() {
-        return bad("Must specify at least one index to create");
-    }
+    let specs: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == 16 { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
     for s in &specs {
         if opt_str(s, "name").is_none() {
             return err(PARSE, "The 'name' field is a required property of an index specification");
@@ -815,7 +819,8 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let made = db.coll(&ns).is_none();
     let c = db.create(&ns, None)?;
-    let before = c.read().ready().count() + 1;
+    let had: Vec<String> = c.read().ready().map(|i| i.def.name.clone()).collect();
+    let before = had.len() + 1;
     for s in specs {
         let new = Def::parse(s)?;
         if new.key_doc == id_key() {
@@ -824,10 +829,17 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if new.name == "_id_" {
             return err(86, "The index name '_id_' is reserved for the _id index");
         }
+        // stored later with the catalog, so it must survive being written and read
+        if too_deep(&new.to_doc()) {
+            return err(15, "the index specification is nested too deeply");
+        }
         c.build_index(&db.log, new, compare, &mut || cx.run.tick(0))?;
     }
     let cat = db.cat.write().unwrap();
-    db.save(&cat)?;
+    if let Err(e) = db.save(&cat) {
+        c.write().idx.retain(|i| !i.done() || had.contains(&i.def.name));
+        return Err(e);
+    }
     drop(cat);
     let after = c.read().ready().count() + 1;
     o.int("numIndexesBefore", before as i64);
@@ -934,6 +946,35 @@ fn password(cx: &Cx) -> Res<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>> {
         },
     }
 }
+/// Changes users or roles and stores that. All or nothing.
+fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
+    let mut cat = cx.srv.db.cat.write().unwrap();
+    let old = (cat.users.clone(), cat.roles.clone());
+    let r = f(&mut cat).and_then(|_| cx.srv.db.save(&cat));
+    if r.is_err() {
+        (cat.users, cat.roles) = old;
+    }
+    r
+}
+/// The roles a command names. Handing them out or taking them away needs that right on the database of each.
+fn roles_of(cx: &mut Cx, act: &str) -> Res<Option<Vec<(String, String)>>> {
+    let Some(r) = get(cx.body, b"roles") else { return Ok(None) };
+    if r.t != ARRAY {
+        return err(TYPE, format!("BSON field '{}.roles' is the wrong type '{}', expected type 'array'", cx.name, type_name(r.t)));
+    }
+    let list = auth::role_list(None, Some(r), cx.db)?;
+    for (_, db) in &list {
+        // "" would ask for the right on every database, which is not what a missing name means
+        cx.need(On::Db(if db.is_empty() { "admin" } else { db }), act)?;
+    }
+    Ok(Some(list))
+}
+fn known(cat: &Catalog, list: &[(String, String)]) -> Res<()> {
+    match list.iter().find(|r| !auth::role_exists(cat, r)) {
+        Some(r) => err(31, format!("Could not find role: {}@{}", r.0, r.1)),
+        None => Ok(()),
+    }
+}
 fn named(cx: &Cx) -> Res<String> {
     match cx.arg.as_str() {
         Some(n) if !n.is_empty() => Ok(n.into()),
@@ -948,14 +989,21 @@ fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         cx.need(On::Db(cx.db), "createUser")?;
     }
     let Some((salt, stored, server)) = password(cx)? else { return bad("Must provide a 'pwd' field for all user documents, except those with '$external' as the user's source db") };
-    let mut cat = cx.srv.db.cat.write().unwrap();
-    if cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
-        return err(51003, format!("User \"{name}@{}\" already exists", cx.db));
+    if get(cx.body, b"roles").is_none() {
+        return bad("\"createUser\" command requires a \"roles\" array");
     }
-    let Some(r) = get(cx.body, b"roles").filter(|r| r.t == ARRAY) else { return bad("\"createUser\" command requires a \"roles\" array") };
-    let roles = auth::role_list(Some(&cat), Some(r), cx.db)?;
-    cat.users.push(User { db: cx.db.into(), name, salt, iter: auth::ITERATIONS, stored, server, roles, custom: opt_doc(cx.body, "customData").to_vec() });
-    cx.srv.db.save(&cat).inspect_err(|_| drop(cat.users.pop()))
+    let roles = if first { auth::role_list(None, get(cx.body, b"roles"), cx.db)? } else { roles_of(cx, "grantRole")?.unwrap_or_default() };
+    accounts(cx, |cat| {
+        if first && !cat.users.is_empty() {
+            return err(UNAUTHORIZED, "Command createUser requires authentication"); // someone else was first
+        }
+        if cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
+            return err(51003, format!("User \"{name}@{}\" already exists", cx.db));
+        }
+        known(cat, &roles)?;
+        cat.users.push(User { db: cx.db.into(), name, salt, iter: auth::ITERATIONS, stored, server, roles, custom: opt_doc(cx.body, "customData").to_vec() });
+        Ok(())
+    })
 }
 fn no_user<T>(name: &str, db: &str) -> Res<T> {
     err(11, format!("User '{name}@{db}' not found"))
@@ -967,50 +1015,57 @@ fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         cx.need(On::Db(cx.db), "changePassword")?;
     }
     if get(cx.body, b"roles").is_some() {
-        cx.need(On::Db(cx.db), "grantRole")?;
+        cx.need(On::Db(""), "revokeRole")?; // a new list takes away whatever it leaves out
     }
+    let roles = roles_of(cx, "grantRole")?;
     if get(cx.body, b"customData").is_some() {
         cx.need(On::Db(cx.db), "changeCustomData")?;
     }
     let pw = password(cx)?;
-    let mut cat = cx.srv.db.cat.write().unwrap();
-    let roles = match get(cx.body, b"roles") {
-        Some(r) => Some(auth::role_list(Some(&cat), Some(r), cx.db)?),
-        None => None,
-    };
-    let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
-    if let Some((a, b, c)) = pw {
-        (u.salt, u.stored, u.server, u.iter) = (a, b, c, auth::ITERATIONS);
-    }
-    if let Some(r) = roles {
-        u.roles = r;
-    }
-    if let Some(d) = get(cx.body, b"customData").filter(|d| d.t == DOC) {
-        u.custom = d.v.to_vec();
-    }
-    cx.srv.db.save(&cat)
+    accounts(cx, |cat| {
+        known(cat, roles.as_deref().unwrap_or_default())?;
+        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
+        if let Some((a, b, c)) = pw {
+            (u.salt, u.stored, u.server, u.iter) = (a, b, c, auth::ITERATIONS);
+        }
+        if let Some(r) = roles {
+            u.roles = r;
+        }
+        if let Some(d) = get(cx.body, b"customData").filter(|d| d.t == DOC) {
+            u.custom = d.v.to_vec();
+        }
+        Ok(())
+    })
 }
 fn drop_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
-    let mut cat = cx.srv.db.cat.write().unwrap();
-    let Some(i) = cat.users.iter().position(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
-    cat.users.remove(i);
-    cx.srv.db.save(&cat)
+    accounts(cx, |cat| {
+        let Some(i) = cat.users.iter().position(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
+        cat.users.remove(i);
+        Ok(())
+    })
 }
 fn drop_users(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let mut cat = cx.srv.db.cat.write().unwrap();
-    let n = cat.users.len();
-    cat.users.retain(|u| u.db != cx.db);
-    o.int("n", (n - cat.users.len()) as i64);
-    cx.srv.db.save(&cat)
+    let mut n = 0;
+    accounts(cx, |cat| {
+        n = cat.users.len();
+        cat.users.retain(|u| u.db != cx.db);
+        n -= cat.users.len();
+        Ok(())
+    })?;
+    o.int("n", n as i64);
+    Ok(())
 }
 fn user_roles(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
-    let mut cat = cx.srv.db.cat.write().unwrap();
-    let list = auth::role_list(Some(&cat), get(cx.body, b"roles"), cx.db)?;
-    let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
-    change_roles(&mut u.roles, list, cx.name.starts_with("grant"));
-    cx.srv.db.save(&cat)
+    let add = cx.name.starts_with("grant");
+    let Some(list) = roles_of(cx, if add { "grantRole" } else { "revokeRole" })? else { return bad(format!("\"{}\" command requires a \"roles\" array", cx.name)) };
+    accounts(cx, |cat| {
+        known(cat, &list)?;
+        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
+        change_roles(&mut u.roles, list, add);
+        Ok(())
+    })
 }
 fn change_roles(have: &mut Vec<(String, String)>, list: Vec<(String, String)>, add: bool) {
     have.retain(|r| !list.contains(r));
@@ -1019,20 +1074,24 @@ fn change_roles(have: &mut Vec<(String, String)>, list: Vec<(String, String)>, a
     }
 }
 fn users_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let all = cx.arg.t == DOC && opt_bool(cx.arg.v, "forAllDBs", false);
-    let own = cx.sess.users.iter().any(|u| u.1 == cx.db && Some(&u.0[..]) == cx.arg.as_str().or(if cx.arg.t == DOC { opt_str(cx.arg.v, "user") } else { None }));
-    if !own {
-        cx.need(On::Db(if all { "admin" } else { cx.db }), "viewUser")?;
+    let secrets = opt_bool(cx.body, "showCredentials", false);
+    for (name, db) in auth::asked(&cx.arg, cx.db, "user") {
+        let db = db.unwrap_or_default();
+        if secrets || !cx.sess.users.iter().any(|u| u.0 == name && u.1 == db) {
+            cx.need(On::Db(&db), "viewUser")?;
+        }
     }
     auth::users_info(&cx.srv.db.cat.read().unwrap(), &cx.arg, cx.db, cx.body, o);
     Ok(())
 }
 fn roles_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    cx.need(On::Db(cx.db), "viewRole")?;
+    for (_, db) in auth::asked(&cx.arg, cx.db, "role") {
+        cx.need(On::Db(&db.unwrap_or_default()), "viewRole")?;
+    }
     auth::roles_info(&cx.srv.db.cat.read().unwrap(), &cx.arg, cx.db, cx.body, o);
     Ok(())
 }
-fn priv_docs(cx: &Cx) -> Res<Option<Vec<Vec<u8>>>> {
+fn priv_docs(cx: &mut Cx, act: &str) -> Res<Option<Vec<Vec<u8>>>> {
     let Some(p) = get(cx.body, b"privileges").filter(|p| p.t == ARRAY) else { return Ok(None) };
     let v: Vec<Vec<u8>> = iter(p.v).map(|x| x.v.to_vec()).collect();
     for p in &v {
@@ -1040,88 +1099,103 @@ fn priv_docs(cx: &Cx) -> Res<Option<Vec<Vec<u8>>>> {
         if cx.db != "admin" && (p.cluster || p.db.as_deref() != Some(cx.db)) {
             return bad(format!("Roles on the '{}' database cannot be granted privileges that target other databases or the cluster", cx.db));
         }
+        cx.need(On::Db(p.db.as_deref().filter(|_| !p.cluster).unwrap_or("admin")), act)?;
     }
     Ok(Some(v))
 }
+/// The roles a role is given: outside admin only those of its own database.
+fn sub_roles(cx: &mut Cx, act: &str) -> Res<Option<Vec<(String, String)>>> {
+    let list = roles_of(cx, act)?;
+    if cx.db != "admin" && list.iter().flatten().any(|r| r.1 != cx.db) {
+        return bad(format!("Roles on the '{}' database cannot be granted roles from other databases", cx.db));
+    }
+    Ok(list)
+}
 fn create_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
-    let Some(privileges) = priv_docs(cx)? else { return bad("\"createRole\" command requires a \"privileges\" array") };
-    let mut cat = cx.srv.db.cat.write().unwrap();
-    if auth::role_exists(&cat, &(name.clone(), cx.db.into())) {
-        return err(51002, format!("Role \"{name}@{}\" already exists", cx.db));
-    }
-    let roles = auth::role_list(Some(&cat), get(cx.body, b"roles"), cx.db)?;
-    cat.roles.push(Role { db: cx.db.into(), name, privileges, roles });
-    cx.srv.db.save(&cat).inspect_err(|_| drop(cat.roles.pop()))
+    let Some(privileges) = priv_docs(cx, "grantRole")? else { return bad("\"createRole\" command requires a \"privileges\" array") };
+    let roles = sub_roles(cx, "grantRole")?.unwrap_or_default();
+    accounts(cx, |cat| {
+        if auth::role_exists(cat, &(name.clone(), cx.db.into())) {
+            return err(51002, format!("Role \"{name}@{}\" already exists", cx.db));
+        }
+        known(cat, &roles)?;
+        cat.roles.push(Role { db: cx.db.into(), name, privileges, roles });
+        Ok(())
+    })
 }
 fn no_role<T>(name: &str, db: &str) -> Res<T> {
     err(31, format!("Role '{name}@{db}' not found"))
 }
 fn update_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
-    let p = priv_docs(cx)?;
-    let mut cat = cx.srv.db.cat.write().unwrap();
-    let roles = match get(cx.body, b"roles") {
-        Some(r) => Some(auth::role_list(Some(&cat), Some(r), cx.db)?),
-        None => None,
-    };
-    let Some(r) = cat.roles.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_role(&name, cx.db) };
-    if let Some(p) = p {
-        r.privileges = p;
-    }
-    if let Some(x) = roles {
-        r.roles = x;
-    }
-    cx.srv.db.save(&cat)
+    cx.need(On::Db(""), "revokeRole")?;
+    let (p, roles) = (priv_docs(cx, "grantRole")?, sub_roles(cx, "grantRole")?);
+    accounts(cx, |cat| {
+        known(cat, roles.as_deref().unwrap_or_default())?;
+        let Some(r) = cat.roles.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_role(&name, cx.db) };
+        if let Some(p) = p {
+            r.privileges = p;
+        }
+        if let Some(x) = roles {
+            r.roles = x;
+        }
+        Ok(())
+    })
 }
 fn role_parts(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
     let add = cx.name.starts_with("grant");
-    let p = priv_docs(cx)?;
-    let mut cat = cx.srv.db.cat.write().unwrap();
-    let list = auth::role_list(Some(&cat), get(cx.body, b"roles"), cx.db)?;
-    let Some(r) = cat.roles.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_role(&name, cx.db) };
-    if let Some(p) = p {
-        r.privileges.retain(|x| !p.contains(x));
-        if add {
-            r.privileges.extend(p);
+    let act = if add { "grantRole" } else { "revokeRole" };
+    let (p, list) = (priv_docs(cx, act)?, sub_roles(cx, act)?.unwrap_or_default());
+    accounts(cx, |cat| {
+        known(cat, &list)?;
+        let Some(r) = cat.roles.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_role(&name, cx.db) };
+        if let Some(p) = p {
+            r.privileges.retain(|x| !p.contains(x));
+            if add {
+                r.privileges.extend(p);
+            }
         }
-    }
-    change_roles(&mut r.roles, list, add);
-    cx.srv.db.save(&cat)
+        change_roles(&mut r.roles, list, add);
+        Ok(())
+    })
 }
 fn drop_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
-    let mut cat = cx.srv.db.cat.write().unwrap();
-    let Some(i) = cat.roles.iter().position(|u| u.db == cx.db && u.name == name) else { return no_role(&name, cx.db) };
-    cat.roles.remove(i);
-    let gone = (name, cx.db.to_string());
-    cat.users.iter_mut().for_each(|u| u.roles.retain(|r| *r != gone));
-    cat.roles.iter_mut().for_each(|u| u.roles.retain(|r| *r != gone));
-    cx.srv.db.save(&cat)
+    accounts(cx, |cat| {
+        let Some(i) = cat.roles.iter().position(|u| u.db == cx.db && u.name == name) else { return no_role(&name, cx.db) };
+        cat.roles.remove(i);
+        let gone = (name, cx.db.to_string());
+        cat.users.iter_mut().for_each(|u| u.roles.retain(|r| *r != gone));
+        cat.roles.iter_mut().for_each(|u| u.roles.retain(|r| *r != gone));
+        Ok(())
+    })
 }
 fn drop_roles(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let mut cat = cx.srv.db.cat.write().unwrap();
-    let n = cat.roles.len();
-    cat.roles.retain(|u| u.db != cx.db);
-    let custom: Vec<_> = cat.roles.iter().map(|r| (r.name.clone(), r.db.clone())).collect();
-    let db = cx.db;
-    cat.users.iter_mut().for_each(|u| u.roles.retain(|r| r.1 != db || custom.contains(r)));
-    o.int("n", (n - cat.roles.len()) as i64);
-    cx.srv.db.save(&cat)
+    let mut n = 0;
+    accounts(cx, |cat| {
+        let gone: Vec<_> = cat.roles.extract_if(.., |r| r.db == cx.db).map(|r| (r.name, r.db)).collect();
+        cat.users.iter_mut().for_each(|u| u.roles.retain(|r| !gone.contains(r)));
+        cat.roles.iter_mut().for_each(|u| u.roles.retain(|r| !gone.contains(r)));
+        n = gone.len();
+        Ok(())
+    })?;
+    o.int("n", n as i64);
+    Ok(())
 }
 
 // ---- profiler ----
 
 fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let level = cx.arg.as_i64().unwrap_or(-1);
-    let mut all = cx.srv.db.profiles.write().unwrap();
-    let p = all.entry(cx.db.into()).or_insert(Profile { level: 0, slow_ms: 100, sample: 1.0, filter: None });
-    let was = p.clone();
-    let changes = ["slowms", "sampleRate", "filter"].iter().any(|k| get(cx.body, k.as_bytes()).is_some()) || (0..=2).contains(&level);
-    if changes {
+    let asked = |k: &str| get(cx.body, k.as_bytes()).is_some();
+    let steers = asked("slowms") || asked("sampleRate");
+    let fresh = Profile { level: 0, slow_ms: 100, sample: 1.0, filter: None };
+    let was;
+    if steers || asked("filter") || (0..=2).contains(&level) {
         cx.need(On::Db(cx.db), "enableProfiler")?;
-        if ["slowms", "sampleRate"].iter().any(|k| get(cx.body, k.as_bytes()).is_some()) {
+        if steers {
             cx.need(On::Cluster, "enableProfiler")?; // these also steer the server's own slow query log
         }
         let filter = match get(cx.body, b"filter") {
@@ -1130,24 +1204,27 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             Some(_) => return bad("Expected an object, or the string 'unset'."),
             None => None,
         };
-        if let Some(f) = filter {
-            p.filter = f;
+        let sample = get(cx.body, b"sampleRate").filter(|s| s.is_num()).map(|s| s.as_f64());
+        if sample.is_some_and(|s| !(0.0..=1.0).contains(&s)) {
+            return bad("'sampleRate' must be between 0.0 and 1.0 inclusive");
         }
+        let mut all = cx.srv.db.profiles.write().unwrap();
+        let p = all.entry(cx.db.into()).or_insert(fresh);
+        was = p.clone();
+        p.filter = filter.unwrap_or(p.filter.take());
         p.slow_ms = opt_int(cx.body, "slowms", p.slow_ms);
-        if let Some(s) = get(cx.body, b"sampleRate").filter(|s| s.is_num()) {
-            if !(0.0..=1.0).contains(&s.as_f64()) {
-                return bad("'sampleRate' must be between 0.0 and 1.0 inclusive");
-            }
-            p.sample = s.as_f64();
-        }
+        p.sample = sample.unwrap_or(p.sample);
         if (0..=2).contains(&level) {
             p.level = level as i32;
         }
-    } else if !cx.may(&On::Db(cx.db), "enableProfiler") {
-        cx.need(On::Ns(cx.db, "system.profile"), "find")?;
+        let on = all.values().any(|p| p.level > 0);
+        cx.srv.db.profiling.store(on, Relaxed);
+    } else {
+        if !cx.may(&On::Db(cx.db), "enableProfiler") {
+            cx.need(On::Ns(cx.db, "system.profile"), "find")?;
+        }
+        was = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned().unwrap_or(fresh);
     }
-    let on = all.values().any(|p| p.level > 0);
-    cx.srv.db.profiling.store(on, Relaxed);
     o.i32("was", was.level);
     o.int("slowms", was.slow_ms);
     o.i32("slowinprogms", 5000);
@@ -1171,11 +1248,7 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     o.str("op", op_kind(cx.name));
     o.str("ns", &cx.ns.clone().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db))));
     let c = cx.command.as_deref().unwrap_or(cx.body);
-    if c.len() < 50_000 {
-        o.doc("command", c);
-    } else {
-        o.doc("command", &short(c));
-    }
+    o.doc("command", &shown(cx.name, c));
     o.int("keysExamined", cx.run.keys as i64);
     o.int("docsExamined", cx.run.docs as i64);
     o.int("nreturned", cx.nret);
@@ -1242,7 +1315,7 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
             let k = if name == "update" { "updates" } else { "deletes" };
             let s = match get(b, k.as_bytes()) {
                 Some(e) if e.t == ARRAY => e.items().next().map(|e| e.v.to_vec()),
-                _ => cx.docs(k)?.next().map(<[u8]>::to_vec),
+                _ => cx.docs(k)?.0.next().map(<[u8]>::to_vec),
             };
             let s = s.unwrap_or(EMPTY.to_vec());
             q.filter = cx.filter(get(&s, b"q"))?;
@@ -1456,6 +1529,7 @@ pub fn expire(db: &Db) {
     crate::expr::set_now(now_ms());
     let all: Vec<Arc<Coll>> = db.cat.read().unwrap().colls.values().cloned().collect();
     for c in all {
+        crate::work::begin(false, None, vec![]);
         let due: Vec<(String, i64, Vec<M>)> = c.read().ready().filter_map(|i| Some((i.def.key[0].0.s.clone(), i.def.ttl?, i.def.partial.iter().map(|p| p.1.clone()).collect()))).collect();
         for (field, secs, mut f) in due {
             let mut run = Run::default();

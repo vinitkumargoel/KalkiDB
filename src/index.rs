@@ -310,6 +310,8 @@ pub const SEEN_MISSING: u8 = 32; // looks like null in a key
 /// Keys (without record id) of one document, sorted and distinct.
 #[derive(Default)]
 pub struct Keys {
+    /// Bytes the keys take together.
+    size: usize,
     pub v: Vec<Vec<u8>>,
     pub multikey: bool,
     pub cut: bool,
@@ -428,6 +430,10 @@ impl Def {
             if o.len() > MAX_KEY {
                 cut_key(&mut o);
                 k.cut = true;
+            }
+            k.size += o.len() + 24;
+            if k.size > 100 << 20 {
+                return err(146, format!("the keys of index '{}' for one document take more than 100 MB", self.name));
             }
             k.v.push(o);
             return Ok(());

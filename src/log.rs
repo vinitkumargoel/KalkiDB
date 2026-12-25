@@ -11,7 +11,7 @@
 use crate::bson::{hash_bytes, rd32, rd64};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
@@ -26,6 +26,8 @@ const RHDR: usize = 16;
 const MAGIC: &[u8; 8] = b"SPDBSEG1";
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = SEG / 64;
+/// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
+const SPARE: u64 = 2 * SEG;
 pub const PUT: u32 = 1;
 pub const DEL: u32 = 2;
 
@@ -118,6 +120,10 @@ pub fn prefetch<T>(p: *const T) {
     #[cfg(not(target_arch = "x86_64"))]
     let _ = p;
 }
+/// Creates or empties a file only this user can read.
+fn private(p: &std::path::Path) -> io::Result<File> {
+    std::os::unix::fs::OpenOptionsExt::mode(File::options().read(true).write(true).create(true).truncate(true), 0o600).open(p)
+}
 fn check(r: i32) -> io::Result<()> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
@@ -155,8 +161,7 @@ impl Log {
         }
         let segs = (0..SLOTS).map(|_| SegInfo::default()).collect();
         let mut log = Log {
-            // SAFETY: plain queries.
-            roomy: unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * libc::sysconf(libc::_SC_PAGESIZE) as u64 } / 2,
+            roomy: crate::work::machine() / 2,
             dir,
             base: base.cast(),
             tail: Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false }),
@@ -204,6 +209,12 @@ impl Log {
             if pos < len {
                 if is_last && log.bytes(slot, pos, len).iter().any(|&b| b != 0) {
                     eprintln!("recovery: dropping a write cut short at segment {slot:05} byte {pos}");
+                    // Whole records behind it mean more than a torn last write: keep the bytes for someone to look at.
+                    if (pos + 8..len).step_by(8).any(|p| log.valid(slot, p, len).is_some()) {
+                        let to = log.dir.join(format!("dropped-{slot:05}-{pos}"));
+                        private(&to)?.write_all(log.bytes(slot, pos, len))?;
+                        eprintln!("recovery: intact records followed it; they were not on disk when the server stopped, or the file was damaged later. Saved as {}", to.display());
+                    }
                 }
                 file.set_len(pos)?;
             }
@@ -304,14 +315,27 @@ impl Log {
 
     /// Appends a record and returns its offset. It is visible to every thread at once and on disk after the next sync.
     pub fn put(&self, kind: u32, coll: u32, rid: u32, data: &[u8]) -> io::Result<u64> {
+        self.append(kind, coll, rid, data, kind == DEL)
+    }
+    /// put() for the cleaner, which frees more than it writes and may use the spare space.
+    pub fn keep(&self, kind: u32, coll: u32, rid: u32, data: &[u8]) -> io::Result<u64> {
+        self.append(kind, coll, rid, data, true)
+    }
+    fn append(&self, kind: u32, coll: u32, rid: u32, data: &[u8], spare: bool) -> io::Result<u64> {
         let a = data.len() as u32 | kind << 28;
         let sum = checksum(a, coll, rid, data);
         let size = rec_size(data.len());
         let mut t = self.tail.lock().unwrap();
         if t.pos + size > SEG {
+            if !spare && self.tight() {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
             self.roll(&mut t)?;
         }
         if t.pos + size > t.alloc {
+            if !spare && self.tight() {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
             self.extend(&mut t, size)?;
         }
         if t.pos + size > t.window {
@@ -342,6 +366,24 @@ impl Log {
     pub fn dead(&self, off: u64) {
         self.info(off).live.fetch_sub(self.rec(off).size as u32, Relaxed);
     }
+    /// Is the disk so full that only the spare space is left?
+    pub fn tight(&self) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(p) = std::ffi::CString::new(self.dir.as_os_str().as_bytes()) else { return false };
+        // SAFETY: a plain C struct filled in by the call.
+        unsafe {
+            let mut s: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(p.as_ptr(), &mut s) != 0 {
+                return false;
+            }
+            let b = s.f_frsize as u64;
+            (s.f_bavail as u64 * b) < SPARE.min(s.f_blocks as u64 * b / 4)
+        }
+    }
+    /// False when a thread failed while it held the log: what is in memory can no longer be trusted.
+    pub fn sound(&self) -> bool {
+        !self.tail.is_poisoned() && !self.push_lock.is_poisoned() && !self.sync_lock.is_poisoned()
+    }
     fn extend(&self, t: &mut Tail, size: u64) -> io::Result<()> {
         let want = (t.pos + size.max(t.pos.clamp(256 << 10, 8 << 20))).div_ceil(4096) * 4096;
         let want = want.min(SEG);
@@ -364,7 +406,7 @@ impl Log {
             None => return Err(io::Error::other("the database is full (512 GB)")),
         };
         let path = self.path(slot);
-        let file = File::options().read(true).write(true).create(true).truncate(true).open(&path)?;
+        let file = private(&path)?;
         let mut h = [0u8; SHDR as usize];
         h[..8].copy_from_slice(MAGIC);
         h[8..16].copy_from_slice(&(t.seq + 1).to_le_bytes());

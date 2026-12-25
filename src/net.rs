@@ -1,17 +1,18 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
 use crate::bson::rd32;
-use crate::cmd::{MAX_MSG, Outcome, Server, Session, Stats, handle};
+use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Stats, handle};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const RBUF: usize = 256 * 1024;
-const LISTENER: u64 = u64::MAX;
-const WAKE: u64 = u64::MAX - 1;
+const WAKE: u64 = u64::MAX;
+/// Listeners' tokens start here; below are the connections, by descriptor.
+const LISTENER: u64 = 1 << 32;
 /// Regular expressions and nested documents recurse.
 const STACK: usize = 16 << 20;
 const MAX_POOL: usize = 128;
@@ -28,14 +29,34 @@ struct Conn {
     /// Events are switched off, because more input came while a command was running.
     muted: bool,
     dead: bool,
+    /// The session's flag that tells a running command its client has left.
+    gone: Arc<AtomicBool>,
 }
 impl Conn {
+    /// Longest message taken from this client.
+    fn most(&self, srv: &Server) -> usize {
+        if srv.auth && self.sess.as_ref().is_some_and(|s| s.users.is_empty()) { MAX_STRANGER } else { MAX_MSG }
+    }
+    /// Has the other side closed? Looks without taking any input.
+    fn left(&self) -> bool {
+        matches!(self.sock.peek(&mut [0]), Ok(0))
+    }
     fn busy(&self) -> bool {
         self.sess.is_none() || !self.out.is_empty()
     }
     /// Between commands, with nothing half read or unsent.
     fn quiet(&self) -> bool {
         !self.busy() && self.input.is_empty() && self.wait == 0 && !self.muted && !self.dead
+    }
+}
+/// Ends the process when a thread it cannot do without ends in a panic. A restart recovers; half a server would not.
+struct Vital(&'static str);
+impl Drop for Vital {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("fatal: the {} thread failed; stopping", self.0);
+            std::process::abort();
+        }
     }
 }
 struct Epoll(OwnedFd);
@@ -76,7 +97,7 @@ struct Worker {
     ep: Epoll,
     wake: OwnedFd,
     inbox: Mutex<Vec<Back>>,
-    /// Connections another loop hands over to even out the load.
+    /// New connections, and those another loop hands over to even out the load.
     moved: Mutex<Vec<(usize, Box<Conn>)>>,
     /// Some reply waits for the disk.
     parked: AtomicBool,
@@ -112,6 +133,7 @@ impl Pool {
         }
     }
     fn run(&self, srv: &Server) {
+        let _vital = Vital("pool");
         let stats = srv.thread_stats();
         loop {
             let job = {
@@ -181,24 +203,12 @@ enum Next {
     Close,
 }
 impl Loop {
-    fn adopt(&mut self, fd: usize) {
-        if self.conns.len() <= fd {
-            self.conns.resize_with(fd + 1, || None);
-        }
-        // SAFETY: the accepting thread handed this descriptor over by adding it to our epoll set.
-        let sock = unsafe { TcpStream::from_raw_fd(fd as RawFd) };
-        let addr = sock.peer_addr().ok();
-        let id = self.srv.conns_made.fetch_add(1, Relaxed) + 1;
-        self.srv.conns.fetch_add(1, Relaxed);
-        let sess =
-            Session { id, addr: addr.map_or(String::new(), |a| a.to_string()), local: addr.is_some_and(|a: SocketAddr| a.ip().is_loopback()), app: String::new(), users: vec![], privs: vec![], ver: 0, scram: None };
-        self.conns[fd] = Some(Box::new(Conn { sock, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, dead: false }));
-    }
     fn close(&mut self, fd: usize) {
         let Some(c) = &mut self.conns[fd] else { return };
         if c.sess.is_none() {
             // its command is still running: the descriptor must stay ours until that is over
             c.dead = true;
+            c.gone.store(true, Relaxed);
             let _ = self.me.ep.ctl(libc::EPOLL_CTL_DEL, fd as RawFd, 0, 0);
             return;
         }
@@ -220,7 +230,7 @@ impl Loop {
         let c = self.conns[fd].as_mut().unwrap();
         while p.len() - used >= 16 {
             let len = rd32(&p[used..]) as usize;
-            if !(16..=MAX_MSG).contains(&len) {
+            if !(16..=c.most(&self.srv)).contains(&len) {
                 return (used, Next::Close);
             }
             let Some(m) = p.get(used..used + len) else { break };
@@ -278,7 +288,7 @@ impl Loop {
         let mut want = 65536;
         if c.input.len() >= 4 {
             let len = rd32(&c.input) as usize;
-            if !(16..=MAX_MSG).contains(&len) {
+            if !(16..=c.most(&self.srv)).contains(&len) {
                 return Next::Close;
             }
             want = want.max(len.saturating_sub(c.input.len()));
@@ -344,10 +354,8 @@ impl Loop {
         }
     }
     fn event(&mut self, fd: usize, ev: i32) {
-        if self.conns.get(fd).is_none_or(|c| c.is_none()) {
-            self.adopt(fd);
-        }
-        let c = self.conns[fd].as_mut().unwrap();
+        // closed earlier in the same round
+        let Some(Some(c)) = self.conns.get_mut(fd) else { return };
         if ev & (libc::EPOLLHUP | libc::EPOLLERR) != 0 {
             return self.close(fd);
         }
@@ -355,6 +363,9 @@ impl Loop {
             return self.drain(fd);
         }
         if c.busy() {
+            if c.sess.is_none() && c.left() {
+                return self.close(fd);
+            }
             // it sends on without waiting for replies: read that later
             c.muted = true;
             return self.events(fd, 0);
@@ -437,7 +448,8 @@ impl Loop {
             self.drain(fd);
         }
     }
-    fn run(&mut self, listener: Option<(TcpListener, Vec<Arc<Worker>>)>) -> io::Result<()> {
+    fn run(&mut self, listeners: Vec<TcpListener>) -> io::Result<()> {
+        let _vital = Vital("network");
         let mut evs = vec![libc::epoll_event { events: 0, u64: 0 }; 256];
         let me = self.me.clone();
         loop {
@@ -452,11 +464,8 @@ impl Loop {
             for ev in ready {
                 let (token, bits) = (ev.u64, ev.events as i32);
                 match token {
-                    LISTENER => {
-                        let (l, all) = listener.as_ref().unwrap();
-                        accept(l, all);
-                    }
                     WAKE => self.woken(),
+                    LISTENER.. => accept(&listeners[(token - LISTENER) as usize], &self.all, &self.srv),
                     fd => self.event(fd as usize, bits),
                 }
             }
@@ -498,10 +507,14 @@ impl Loop {
         }
     }
 }
-fn accept(l: &TcpListener, all: &[Arc<Worker>]) {
+fn set(sock: &TcpStream, level: i32, name: i32, v: i32) {
+    // SAFETY: v outlives the call. Failing is harmless: these only help to notice clients that vanished.
+    unsafe { libc::setsockopt(sock.as_raw_fd(), level, name, (&raw const v).cast(), 4) };
+}
+fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
     // one at a time: the listener stays ready while more are waiting
-    let sock = match l.accept() {
-        Ok((s, _)) => s,
+    let (sock, addr) = match l.accept() {
+        Ok(x) => x,
         Err(e) => {
             if !would_block(&e) {
                 eprintln!("accept: {e}");
@@ -510,23 +523,54 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>]) {
             return;
         }
     };
-    if sock.set_nonblocking(true).is_err() || sock.set_nodelay(true).is_err() {
-        return;
+    let n = srv.conns.fetch_add(1, Relaxed) + 1;
+    if n > srv.max_conns || sock.set_nonblocking(true).is_err() || sock.set_nodelay(true).is_err() {
+        srv.conns.fetch_sub(1, Relaxed);
+        srv.refused.fetch_add(1, Relaxed);
+        return; // closes it: descriptors have to be left for the data files
     }
+    set(&sock, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    set(&sock, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 120);
+    set(&sock, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15);
+    set(&sock, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 5);
+    let id = srv.conns_made.fetch_add(1, Relaxed) + 1;
+    let gone = Arc::new(AtomicBool::new(false));
+    let sess = Session { id, addr: addr.to_string(), local: addr.ip().is_loopback(), app: String::new(), users: vec![], privs: vec![], ver: 0, scram: None, gone: gone.clone() };
+    let c = Conn { sock, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, dead: false, gone };
     let w = all.iter().min_by_key(|w| w.conns.load(Relaxed)).unwrap();
     w.conns.fetch_add(1, Relaxed);
-    let fd = sock.into_raw_fd();
-    if w.ep.ctl(libc::EPOLL_CTL_ADD, fd, libc::EPOLLIN, fd as u64).is_err() {
-        w.conns.fetch_sub(1, Relaxed);
-        // SAFETY: the descriptor is still ours.
-        drop(unsafe { TcpStream::from_raw_fd(fd) });
-    }
+    w.moved.lock().unwrap().push((c.sock.as_raw_fd() as usize, Box::new(c)));
+    w.ring();
+}
+/// A listening socket with a longer queue than the standard library asks for.
+fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+    let l = TcpListener::bind(addr)?;
+    l.set_nonblocking(true)?;
+    // SAFETY: listening again only changes the length of the queue.
+    unsafe { libc::listen(l.as_raw_fd(), 4096) };
+    Ok(l)
 }
 
-/// Serves until a shutdown is asked for. `threads` event loops share the connections.
+/// Serves until a shutdown is asked for. `bind` names one or more addresses. `threads` event loops share the connections.
 pub fn serve(srv: Arc<Server>, bind: &str, threads: usize) -> io::Result<()> {
-    let listener = TcpListener::bind((bind, srv.port))?;
-    listener.set_nonblocking(true)?;
+    let mut listeners = vec![];
+    for a in bind.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+        for addr in (a, srv.port).to_socket_addrs()? {
+            // "localhost" may name an address this machine does not have
+            match listen(addr) {
+                Ok(l) => listeners.push(l),
+                Err(e) if e.kind() == ErrorKind::AddrNotAvailable && a == "localhost" => {}
+                Err(e) => return Err(io::Error::new(e.kind(), format!("{addr}: {e}"))),
+            }
+        }
+    }
+    if listeners.is_empty() {
+        return Err(io::Error::other("no address to listen on"));
+    }
+    let open = listeners.iter().any(|l| l.local_addr().is_ok_and(|a| !a.ip().is_loopback()));
+    if open && !srv.auth {
+        eprintln!("WARNING: anyone who can reach this address can read and change everything. Start with --auth, or listen on 127.0.0.1.");
+    }
     let mut all = vec![];
     for _ in 0..threads {
         // SAFETY: a new descriptor, owned here.
@@ -541,24 +585,29 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize) -> io::Result<()> {
         ep.ctl(libc::EPOLL_CTL_ADD, wake.as_raw_fd(), libc::EPOLLIN, WAKE)?;
         all.push(Arc::new(Worker { ep, wake, inbox: Mutex::default(), moved: Mutex::default(), parked: AtomicBool::new(false), conns: AtomicUsize::new(0) }));
     }
-    all[0].ep.ctl(libc::EPOLL_CTL_ADD, listener.as_raw_fd(), libc::EPOLLIN, LISTENER)?;
+    for (i, l) in listeners.iter().enumerate() {
+        all[0].ep.ctl(libc::EPOLL_CTL_ADD, l.as_raw_fd(), libc::EPOLLIN, LISTENER + i as u64)?;
+    }
     let pool = Arc::new(Pool::default());
     {
         let (all, srv) = (all.clone(), srv.clone());
         std::thread::Builder::new().name("sync".into()).stack_size(256 << 10).spawn(move || {
+            let _vital = Vital("sync");
             srv.db.log.sync_loop(|| all.iter().filter(|w| w.parked.load(SeqCst)).for_each(|w| w.ring()));
         })?;
     }
     {
         let (all, srv) = (all.clone(), srv.clone());
-        std::thread::Builder::new().name("chores".into()).stack_size(STACK).spawn(move || srv.chores(|| all.iter().for_each(|w| w.ring())))?;
+        std::thread::Builder::new().name("chores".into()).stack_size(STACK).spawn(move || {
+            let _vital = Vital("chores");
+            srv.chores(|| all.iter().for_each(|w| w.ring()))
+        })?;
     }
-    let mut listener = Some((listener, all.clone()));
     let mut hands = vec![];
     for (i, me) in all.iter().enumerate() {
         let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], all: all.clone(), rounds: 0 };
-        let listener = listener.take_if(|_| i == 0);
-        hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listener))?);
+        let listeners = if i == 0 { std::mem::take(&mut listeners) } else { vec![] };
+        hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listeners))?);
     }
     let mut r = Ok(());
     for h in hands {

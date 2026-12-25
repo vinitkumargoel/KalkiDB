@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ex};
 use crate::regex::Regex;
+use crate::work;
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -295,6 +296,10 @@ pub fn seg_index(s: &[u8]) -> Option<usize> {
 /// Calls f with every value the path reaches in v, following arrays, until one returns true.
 fn walk(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El) -> bool) -> bool {
     let Some((s, rest)) = segs.split_first() else { return f(v) };
+    // a number in the path can mean an item or a field, so arrays in arrays can be walked in very many ways
+    if !work::more(1) {
+        return true;
+    }
     if v.t == DOC {
         return match get(v.v, s) {
             None => f(&El::MISSING),
@@ -305,20 +310,17 @@ fn walk(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El) -> bool) -> bool {
         return f(&El::MISSING);
     }
     let n = seg_index(s);
-    let mut any = false;
     for (i, x) in iter(v.v).enumerate() {
         if n == Some(i) && walk(&x, rest, f) {
             return true;
         }
         if x.t == DOC {
-            any = true;
             if walk(&x, segs, f) {
                 return true;
             }
         }
     }
-    // an array without documents holds nothing at this path
-    !any && n.is_none() && false
+    false
 }
 
 fn cmp_ok(c: Cmp, have: &El, want: &El) -> bool {
@@ -457,6 +459,16 @@ impl M {
             M::And(v) | M::Or(v) => v.iter().any(M::has_expr),
             M::Not(m) => m.has_expr(),
             _ => false,
+        }
+    }
+    /// Roughly how many tests this makes on a document.
+    pub fn weight(&self) -> usize {
+        match self {
+            M::And(v) | M::Or(v) => v.iter().map(M::weight).sum::<usize>() + 1,
+            M::Not(m) => m.weight(),
+            M::Path(_, P::Elem(m)) => m.weight() * 4,
+            M::Path(_, P::In(v, r)) => 1 + v.len().min(8) + r.len(),
+            _ => 1,
         }
     }
     /// The parts that must all hold.

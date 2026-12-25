@@ -10,6 +10,7 @@ use crate::project::Proj;
 use crate::query::{self, M};
 use crate::store::{Coll, Data, Db, MAX_DOC};
 use crate::update::{Update, new_oid};
+use crate::work;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,9 @@ use std::time::{Duration, Instant};
 
 pub const MAX_MSG: usize = 48_000_000;
 const BATCH_BYTES: usize = 16 << 20;
+/// Longest message taken from a client that has yet to sign in.
+pub const MAX_STRANGER: usize = 64 << 10;
+const MAX_WRITES: usize = 100_000;
 /// Documents and keys a command may look at on a network thread.
 const BUDGET: i64 = 5000;
 
@@ -59,9 +63,12 @@ pub struct Server {
     pub conns_made: AtomicI64,
     pub ttl_secs: AtomicU64,
     pub quit: AtomicBool,
+    /// Most clients at a time, and how many were turned away.
+    pub max_conns: i64,
+    pub refused: AtomicI64,
 }
 impl Server {
-    pub fn new(db: Arc<Db>, auth: bool, port: u16) -> Server {
+    pub fn new(db: Arc<Db>, auth: bool, port: u16, max_conns: i64) -> Server {
         Server {
             db,
             auth,
@@ -75,6 +82,8 @@ impl Server {
             conns_made: AtomicI64::new(0),
             ttl_secs: AtomicU64::new(60),
             quit: AtomicBool::new(false),
+            max_conns,
+            refused: AtomicI64::new(0),
         }
     }
     pub fn thread_stats(&self) -> Arc<Stats> {
@@ -94,6 +103,7 @@ impl Server {
     /// Timed work until the server stops: cleaning the log, expiring documents, closing idle cursors.
     pub fn chores(&self, stop: impl Fn()) {
         let mut ttl = Instant::now();
+        let mut said = (String::new(), Instant::now());
         loop {
             for _ in 0..5 {
                 std::thread::sleep(Duration::from_millis(200));
@@ -103,7 +113,10 @@ impl Server {
                 }
             }
             if let Err(e) = self.db.tidy() {
-                eprintln!("cleaning up: {}", e.msg);
+                if said.0 != e.msg || said.1.elapsed().as_secs() >= 600 {
+                    eprintln!("cleaning up: {}", e.msg);
+                    said = (e.msg, Instant::now());
+                }
             }
             if ttl.elapsed().as_secs() >= self.ttl_secs.load(Relaxed) {
                 ttl = Instant::now();
@@ -123,6 +136,8 @@ pub struct Session {
     pub privs: Vec<Priv>,
     pub ver: u64,
     pub scram: Option<Scram>,
+    /// Raised when the client leaves while a command of its runs.
+    pub gone: Arc<AtomicBool>,
 }
 
 pub enum Kind {
@@ -253,6 +268,10 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     // collection's lock refuses to go on (see Coll::write).
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(srv, sess, stats, body, &seqs, pooled, o)));
     let r = r.unwrap_or_else(|_| {
+        if !srv.db.log.sound() || srv.db.cat.is_poisoned() {
+            eprintln!("fatal: a command failed while it changed shared data; stopping, a restart recovers");
+            std::process::abort();
+        }
         o.truncate(at + 4);
         write_error(&Err { code: 1, msg: "internal error; the server's log says more".into(), extra: vec![] }, o);
         Some(0)
@@ -328,6 +347,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let Some(arg) = first else { return fail(&Err { code: PARSE, msg: "no command given".into(), extra: vec![] }, o) };
     let name = std::str::from_utf8(arg.key).unwrap_or("?");
     let db = opt_str(body, "$db").unwrap_or("admin");
+    // a dot here would name another database's collections, past the rights check
+    if !crate::store::valid_db(db) {
+        return fail(&Err { code: 73, msg: format!("Invalid database name: '{}'", &db[..(0..=db.len().min(80)).rev().find(|&i| db.is_char_boundary(i)).unwrap()]), extra: vec![] }, o);
+    }
     let Some(sp) = spec(name) else {
         return fail(&Err { code: 59, msg: format!("no such command: '{name}'"), extra: vec![] }, o);
     };
@@ -342,10 +365,11 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         cx.run.killed = Some(killed.clone());
         let id = srv.next_op.fetch_add(1, Relaxed);
         let ns = arg.as_str().map_or_else(|| format!("{db}.$cmd"), |c| format!("{db}.{c}"));
-        let command = if body.len() < 10_000 { body.to_vec() } else { short(body) };
+        let command = shown(name, body);
+        cx.run.gone = matches!(name, "find" | "getMore" | "aggregate" | "count" | "distinct" | "explain" | "validate").then(|| cx.sess.gone.clone());
         let i = OpInfo { id, conn: cx.sess.id, addr: cx.sess.addr.clone(), app: cx.sess.app.clone(), users: cx.sess.users.clone(), start: Instant::now(), kind: op_kind(name), ns, command, killed };
         srv.ops.lock().unwrap().insert(id, Arc::new(i));
-        Some(id)
+        Some(Listed(srv, id))
     } else {
         cx.run.budget = BUDGET;
         None
@@ -360,9 +384,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             }
         }
     });
-    if let Some(id) = op {
-        srv.ops.lock().unwrap().remove(&id);
-    }
+    // a limit met where no error could be returned: what was found so far is not the answer
+    let r = r.and_then(|_| work::check());
+    drop(op);
     let failed = match r {
         Err(e) if e.code == OFFLOAD => return None,
         Err(e) => {
@@ -392,6 +416,13 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     Some(cx.lsn)
 }
+/// Takes a command off the list of running ones, however it ends.
+struct Listed<'a>(&'a Server, i64);
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.0.ops.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
+}
 pub fn op_kind(name: &str) -> &'static str {
     match name {
         "find" => "query",
@@ -402,15 +433,21 @@ pub fn op_kind(name: &str) -> &'static str {
         _ => "command",
     }
 }
-/// A large command cut down for logs.
-pub fn short(body: &[u8]) -> Vec<u8> {
+/// A command as others may see it: large parts cut, secrets left out.
+pub fn shown(name: &str, body: &[u8]) -> Vec<u8> {
+    let secret = matches!(name, "createUser" | "updateUser" | "saslStart" | "saslContinue" | "hello" | "isMaster" | "ismaster");
+    if body.len() < 10_000 && !secret {
+        return body.to_vec();
+    }
     let mut o = Vec::new();
     let d = o.begin();
     for e in iter(body) {
-        if e.v.len() < 2000 {
+        if secret && matches!(e.key, b"pwd" | b"payload" | b"speculativeAuthenticate" | b"customData") {
+            o.raw(STR, e.key, &V::str("xxx").b);
+        } else if e.v.len() < 2000 {
             o.el(&e);
         } else {
-            o.str(&String::from_utf8_lossy(e.key), "(too long)");
+            o.raw(STR, e.key, &V::str("(too long)").b);
         }
     }
     o.end(d);
@@ -447,7 +484,7 @@ impl<'a> Cx<'a> {
         if self.sess.users.is_empty() {
             return err(UNAUTHORIZED, format!("Command {} requires authentication", self.name));
         }
-        err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, expr::json(&El { t: DOC, key: b"", v: &short(self.body) })))
+        err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, expr::json(&El { t: DOC, key: b"", v: &shown(self.name, self.body) })))
     }
     fn allowed(&mut self, n: Need) -> Res<()> {
         if !self.srv.auth {
@@ -456,8 +493,13 @@ impl<'a> Cx<'a> {
         let c = self.arg.as_str().unwrap_or("");
         match n {
             Need::None => Ok(()),
-            Need::Signed if self.sess.users.is_empty() => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),
-            Need::Signed => Ok(()),
+            Need::Signed => {
+                self.privs(); // forgets users dropped meanwhile
+                if self.sess.users.is_empty() {
+                    return err(UNAUTHORIZED, format!("Command {} requires authentication", self.name));
+                }
+                Ok(())
+            }
             Need::Ns(a) => self.need(On::Ns(self.db, c), a),
             Need::Db(a) => self.need(On::Db(self.db), a),
             Need::Cluster(a) => self.need(On::Cluster, a),
@@ -479,14 +521,36 @@ impl<'a> Cx<'a> {
         }
         Ok(())
     }
-    pub fn docs(&self, name: &str) -> Res<Docs<'a>> {
+    /// The documents of a write, and how many there are.
+    pub fn docs(&self, name: &str) -> Res<(Docs<'a>, usize)> {
+        let some = |d: Docs<'a>, n: usize| {
+            if n == 0 || n > MAX_WRITES {
+                return err(16, format!("Write batch sizes must be between 1 and {MAX_WRITES}. Got {n} operations."));
+            }
+            Ok((d, n))
+        };
         if let Some((_, s)) = self.seqs.iter().find(|s| s.0 == name) {
-            return Ok(Docs::Seq(s));
+            return some(Docs::Seq(s), Docs::Seq(s).count());
         }
         match get(self.body, name.as_bytes()) {
-            Some(e) if e.t == ARRAY => Ok(Docs::Array(iter(e.v))),
+            Some(e) if e.t == ARRAY => {
+                if let Some(x) = iter(e.v).find(|x| x.t != DOC) {
+                    return err(TYPE, format!("BSON field '{}.{name}.{}' is the wrong type '{}', expected type 'object'", self.name, String::from_utf8_lossy(x.key), type_name(x.t)));
+                }
+                some(Docs::Array(iter(e.v)), iter(e.v).count())
+            }
             _ => err(40414, format!("BSON field '{}.{name}' is missing but a required field", self.name)),
         }
+    }
+    /// The statements of an update or delete. After the first change a command has to stay on its thread, so a list
+    /// that may take long moves to the pool before it starts.
+    fn many(&mut self, name: &str) -> Res<Docs<'a>> {
+        let (d, n) = self.docs(name)?;
+        let by_id = |s: &[u8]| iter(opt_doc(s, "q")).any(|e| e.key == b"_id" && !query::is_ops(&e) && e.t != REGEX);
+        if n > 1000 || n > 1 && !self.docs(name)?.0.all(by_id) {
+            self.run.heavy()?;
+        }
+        Ok(d)
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
         get(from, b"let").iter().flat_map(|l| l.items()).map(|e| Ok((query::key_str(e.key)?.to_string(), expr::parse(&e)?.run(EMPTY)?))).collect()
@@ -612,7 +676,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.run.plan.push_str("EOF");
         return open_cursor(cx, Kind::List(vec![], 0), ns, 0, true, false, o);
     };
-    let light = matches!(q.filter, M::True) && q.sort.is_empty();
+    let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none();
     let cu = Cursor::open(&srv.db, coll, q, &mut cx.run)?;
     open_cursor(cx, Kind::Find(Box::new(cu), proj), ns, batch as usize, single, light, o)
 }
@@ -630,7 +694,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         id = (expr::random_u64() >> 1) as i64;
         cur.plan = cx.run.plan.clone();
         if cx.srv.db.profiling.load(Relaxed) {
-            cur.command = if cx.body.len() < 10_000 { cx.body.to_vec() } else { short(cx.body) };
+            cur.command = shown(cx.name, cx.body);
         }
         cx.srv.cursors.lock().unwrap().insert(id, cur);
     }
@@ -711,6 +775,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         all.remove(&id).unwrap()
     };
+    work::pin();
     cx.run.budget = i64::MAX;
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
@@ -826,7 +891,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body), fields: Some(vec![key.into()]), ..Default::default() };
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
-    let mut out = vec![];
+    let (mut out, mut size) = (vec![], 0);
     if let Some(c) = cx.srv.db.coll(&cx.ns()?) {
         Cursor::open(&cx.srv.db, c, q, &mut cx.run)?.each(&cx.srv.db, &mut cx.run, &mut |_, d| {
             exec::values(&El { t: DOC, key: b"", v: d }, &path.segs, &mut |v| {
@@ -837,8 +902,12 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 if !l.iter().any(|x| x.el().same(v)) {
                     l.push(V::new(v.t, v.v));
                     out.push(V::new(v.t, v.v));
+                    size += v.v.len() + 3;
                 }
             });
+            if size > MAX_DOC {
+                return err(17217, "distinct too big, 16mb cap");
+            }
             Ok(true)
         })?;
     }
@@ -921,11 +990,7 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     writable(cx.arg.as_str().unwrap())?;
     let ordered = opt_bool(cx.body, "ordered", true);
-    let docs = cx.docs("documents")?;
-    let mut docs = docs.enumerate().peekable();
-    if docs.peek().is_none() {
-        return err(16, "Write batch sizes must be between 1 and 100000. Got 0 operations.");
-    }
+    let mut docs = cx.docs("documents")?.0.enumerate().peekable();
     let mut errs = WriteErrors::default();
     let (mut n, mut buf) = (0, vec![]);
     let db = &cx.srv.db;
@@ -969,14 +1034,14 @@ fn put(db: &Db, c: &Coll, d: &mut Data, rid: u32, old: &[u8], new: &[u8]) -> Res
     Ok(Changed { modified: true })
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
-fn upsert(cx: &mut Cx, ns: &str, u: &Update, filter: &M) -> Res<Option<Vec<u8>>> {
+fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
     let db = &cx.srv.db;
-    let new = u.upsert(filter)?;
+    let new = u.upsert(&q.filter)?;
     check_id(&get(&new, b"_id").unwrap())?;
     let c = db.coll(ns).map_or_else(|| db.create(ns, None), Ok)?;
     let mut d = c.write();
     check_live(&c)?;
-    if exec::exists_locked(db, &d, filter, &mut cx.run)? {
+    if exec::exists_locked(db, &d, q, &mut cx.run)? {
         return Ok(None);
     }
     d.insert(&db.log, &c, &new)?;
@@ -992,11 +1057,10 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut errs = WriteErrors::default();
     let mut ups: Vec<u8> = vec![];
     let mut nups = 0;
-    if cx.srv.auth && cx.docs("updates")?.any(|s| opt_bool(s, "upsert", false)) {
+    if cx.srv.auth && cx.docs("updates")?.0.any(|s| opt_bool(s, "upsert", false)) {
         cx.need(On::Ns(cx.db, name), "insert")?;
     }
-    let list = cx.docs("updates")?;
-    for (i, s) in list.enumerate() {
+    for (i, s) in cx.many("updates")?.enumerate() {
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
@@ -1044,7 +1108,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                         n += hits;
                         return Ok(());
                     }
-                    if let Some(new) = upsert(cx, &ns, &u, &q.filter)? {
+                    if let Some(new) = upsert(cx, &ns, &u, &q)? {
                         n += 1;
                         let id = get(&new, b"_id").unwrap();
                         let d = ups.begin_el(DOC, &idx(nups));
@@ -1089,7 +1153,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ordered = opt_bool(cx.body, "ordered", true);
     let mut n = 0i64;
     let mut errs = WriteErrors::default();
-    for (i, s) in cx.docs("deletes")?.enumerate() {
+    for (i, s) in cx.many("deletes")?.enumerate() {
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
@@ -1190,7 +1254,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut made = None;
         if up {
             let u = u.as_ref().unwrap();
-            made = upsert(cx, &ns, u, &q.filter)?;
+            made = upsert(cx, &ns, u, &q)?;
             if made.is_none() {
                 continue; // someone else inserted it first
             }

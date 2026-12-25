@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ctx, Ex};
 use crate::query::{self, M, key_str};
+use crate::work;
 
 #[derive(Debug, Clone)]
 enum Child {
@@ -30,11 +31,15 @@ pub struct Proj {
 }
 
 fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
+    if path.len() > 400 && path.split('.').count() > 200 {
+        return err(15, "FieldPath is too deep");
+    }
     let (s, rest) = path.split_once('.').map_or((path, None), |(a, b)| (a, Some(b)));
     if s.is_empty() || rest == Some("") {
         return err(40353, "FieldPath must not end with a '.'.");
     }
     let clash = || err(31249, format!("Path collision at {path}"));
+    work::spend(1 + n.len() / 4)?;
     let i = n.iter().position(|x| *x.0 == *s.as_bytes());
     match (i, rest) {
         (None, None) => n.push((s.as_bytes().into(), c)),
@@ -178,7 +183,12 @@ impl Proj {
             },
             None => 0,
         };
-        self.node(&self.n, doc, &Ctx::new(doc), at, o)
+        let from = o.len();
+        self.node(&self.n, doc, &Ctx::new(doc), at, o)?;
+        if too_deep(&o[from..]) {
+            return err(15, "the projection makes a document that is nested too deeply");
+        }
+        work::check()
     }
     fn node(&self, n: &Node, doc: &[u8], c: &Ctx, at: usize, o: &mut Vec<u8>) -> Res<()> {
         let start = o.begin();
@@ -186,6 +196,9 @@ impl Proj {
         for e in iter(doc) {
             if left == 0 && self.mode == Mode::Include {
                 break;
+            }
+            if n.len() > 16 {
+                work::spend(n.len() / 8)?;
             }
             let Some((_, ch)) = n.iter().find(|x| *x.0 == *e.key) else {
                 if self.mode != Mode::Include {
@@ -237,6 +250,9 @@ impl Proj {
         }
         // computed fields that were not already there
         for (k, ch) in n {
+            if !matches!(ch, Child::Keep | Child::Drop) {
+                work::spend(4 + doc.len() / 256)?;
+            }
             match ch {
                 Child::Expr(x) if &**k != b"_id" && self.mode == Mode::Include || matches!(ch, Child::Expr(_)) && get(doc, k).is_none() => {
                     let v = x.eval(c)?;
