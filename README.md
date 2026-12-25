@@ -17,7 +17,7 @@ cargo build --release                          # about 35 seconds on 4 cores
 
 ## What works
 
-Every feature is run on SandpiperDB and on MongoDB 9.0.9 and the answers are compared (`tests/parity.py`). "Partly" means that
+Every feature is run on SandpiperDB and on MongoDB 9.0.9 and the answers are compared (`tests/harness`). "Partly" means that
 some options are refused or some answers differ. What isn't supported is refused with an error, not passed over.
 
 | Area | Works | Partly | Not yet | Total |
@@ -101,8 +101,9 @@ Run it with `tests/bench/run.py`; its first lines say how.
 | `tests/fuzz.py` | sends damaged messages |
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
+| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
-| `tests/parity.py` | runs MongoDB's features one by one on both and counts how many match |
+| `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](tests/harness/README.md)) |
 
 ## License
 

@@ -4,6 +4,9 @@
 //! payload padded to 8 bytes. A record is found by its offset: slot * SEG + position in the slot's file. Slots are
 //! reused; the sequence number in the header gives the order segments were written in.
 //!
+//! The file "list" names the segments there must be and how far the log had certainly got. It is replaced when a segment
+//! is completed or deleted and when the server stops. The segments left over can't tell by themselves that one is lost.
+//!
 //! Files are mapped read-only. The part being written is plain memory (the window) lying over its place in the map, so a
 //! record can be read at its offset at once. push() writes the window to the file, many records per call, and lays the
 //! file back over each full chunk. Writing through the map instead would cost a page fault per page and an interrupt to
@@ -23,6 +26,7 @@ pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 <<
 const SLOTS: usize = 8192; // 512 GB
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
+const RESTORE: &str = "Restore a backup, or delete the file \"list\" to go on without what is lost";
 const MAGIC: &[u8; 8] = b"SPDBSEG1";
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = SEG / 64;
@@ -90,6 +94,8 @@ pub struct Log {
     push_lock: Mutex<()>,
     synced: AtomicU64,
     sync_lock: Mutex<()>,
+    /// How far the file "list" says the log had got: sequence number, position.
+    listed: Mutex<(u64, u64)>,
     want: Mutex<u64>,
     wake: Condvar,
     pub stop: AtomicBool,
@@ -171,10 +177,25 @@ impl Log {
             push_lock: Mutex::new(()),
             synced: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
+            listed: Mutex::new((0, 0)),
             want: Mutex::new(0),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             fsyncs: AtomicU64::new(0),
+        };
+        let (end, listed) = log.read_list()?;
+        *log.listed.get_mut().unwrap() = end;
+        if let Some(seq) = listed.iter().find(|&s| !found.contains_key(s)) {
+            return Err(io::Error::other(format!("a data file, segment number {seq}, is missing or cut short. {RESTORE}")));
+        }
+        let reached = |seq: u64, pos: u64| {
+            if (seq, pos) >= end {
+                return Ok(());
+            }
+            Err(io::Error::other(format!(
+                "the data ends at byte {pos} of segment number {seq}, but byte {} of number {} had been written: a data file is cut short or damaged. {RESTORE}",
+                end.1, end.0
+            )))
         };
         let seqs: Vec<u64> = found.keys().copied().collect();
         let mut last = None;
@@ -198,6 +219,7 @@ impl Log {
                     if safe {
                         return Err(io::Error::other(format!("segment {slot:05}.seg is damaged at byte {pos} of {want}; restore it from a backup")));
                     }
+                    reached(*seq, pos)?;
                     // Power was lost before this segment reached the disk: nothing after it was promised to anyone.
                     eprintln!("recovery: dropping writes that had not reached the disk after segment {slot:05} byte {pos}");
                     for (_, (s, ..)) in std::mem::take(&mut found) {
@@ -205,6 +227,9 @@ impl Log {
                         taken[s] = false;
                     }
                 }
+            }
+            if is_last {
+                reached(*seq, pos)?;
             }
             if pos < len {
                 if is_last && log.bytes(slot, pos, len).iter().any(|&b| b != 0) {
@@ -222,6 +247,9 @@ impl Log {
             if found.is_empty() {
                 break;
             }
+        }
+        if last.is_none() {
+            reached(0, 0)?;
         }
         let t = log.tail.get_mut().unwrap();
         t.next_slot = taken.iter().rposition(|&x| x).map_or(0, |i| i + 1);
@@ -483,18 +511,20 @@ impl Log {
     /// Puts everything written so far on disk. A failed flush ends the process: the data's state is unknown after it.
     pub fn sync(&self) {
         let _one = self.sync_lock.lock().unwrap();
-        let (sealed, active, dir, upto) = loop {
+        let (sealed, active, dir, upto, at) = loop {
             self.push();
             let _still = self.push_lock.lock().unwrap();
             let mut t = self.tail.lock().unwrap();
             if !t.left.is_empty() {
                 continue; // a segment filled up since the push
             }
-            break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire))
+            break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire), (t.seq, t.pos))
         };
-        if self.synced() >= upto && sealed.is_empty() {
+        let stopping = self.stop.load(Relaxed);
+        if self.synced() >= upto && sealed.is_empty() && !stopping {
             return;
         }
+        let mark = !sealed.is_empty() || stopping;
         let run = || -> io::Result<()> {
             for (f, next) in sealed {
                 f.sync_all()?;
@@ -504,7 +534,11 @@ impl Log {
             if dir {
                 File::open(&self.dir)?.sync_all()?;
             }
-            active.sync_data()
+            active.sync_data()?;
+            if mark {
+                self.write_list(Some(at))?;
+            }
+            Ok(())
         };
         if let Err(e) = run() {
             eprintln!("fatal: flushing to disk failed: {e}");
@@ -512,6 +546,39 @@ impl Log {
         }
         self.fsyncs.fetch_add(1, Relaxed);
         self.synced.store(upto, Release);
+    }
+    /// The last flush, for a server that stops in good order.
+    pub fn close(&self) {
+        self.stop.store(true, Relaxed);
+        self.sync();
+    }
+    /// Replaces the list on disk. Everything before `end` (sequence number, position) must be on disk already.
+    fn write_list(&self, end: Option<(u64, u64)>) -> io::Result<()> {
+        let mut listed = self.listed.lock().unwrap();
+        let end = end.map_or(*listed, |e| e.max(*listed));
+        let seqs = self.segs.iter().map(|s| s.seq.load(Acquire)).filter(|&s| s != 0 && s <= end.0);
+        let mut b: Vec<u8> = [end.0, end.1].into_iter().chain(seqs).flat_map(u64::to_le_bytes).collect();
+        b.extend(hash_bytes(2, &b).to_le_bytes());
+        let new = self.dir.join("list.new");
+        let mut f = private(&new)?;
+        f.write_all(&b)?;
+        f.sync_all()?;
+        std::fs::rename(&new, self.dir.join("list"))?;
+        File::open(&self.dir)?.sync_all()?;
+        *listed = end;
+        Ok(())
+    }
+    /// How far the log had got, and the sequence numbers of the segments there must be.
+    fn read_list(&self) -> io::Result<((u64, u64), Vec<u64>)> {
+        let b = match std::fs::read(self.dir.join("list")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(((0, 0), vec![])),
+            b => b?,
+        };
+        let n = b.len().saturating_sub(8);
+        if n < 16 || n % 8 != 0 || hash_bytes(2, &b[..n]) != rd64(&b[n..]) {
+            return Err(io::Error::other(format!("the file \"list\" is damaged, and others may be too. {RESTORE}")));
+        }
+        Ok(((rd64(&b), rd64(&b[8..])), b[16..n].chunks(8).map(rd64).collect()))
     }
     /// Asks the sync thread to flush up to `upto` soon.
     pub fn ask_sync(&self, upto: u64) {
@@ -549,6 +616,8 @@ impl Log {
     }
     /// Deletes a sealed segment nothing points into any more.
     pub fn release(&self, slot: usize) -> io::Result<()> {
+        self.segs[slot].seq.store(0, Release);
+        self.write_list(None)?;
         std::fs::remove_file(self.path(slot))?;
         // SAFETY: puts plain reserved address space back in place of the file.
         unsafe {
@@ -557,7 +626,6 @@ impl Log {
                 return Err(io::Error::last_os_error());
             }
         }
-        self.segs[slot].seq.store(0, Release);
         self.tail.lock().unwrap().free.push(slot as u32);
         Ok(())
     }

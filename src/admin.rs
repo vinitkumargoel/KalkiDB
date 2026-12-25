@@ -782,7 +782,7 @@ fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut errors = vec![];
     for rid in 0..d.ids.loc.len() as u32 {
         let Some(doc) = d.doc(&db.log, rid) else { continue };
-        let ok = validate(doc, 0).is_some_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.ids.find(&db.log, &id, id.hash()) == Some(rid));
+        let ok = validate(doc, 0).is_some_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(&db.log, &id) == Some(rid));
         if !ok {
             errors.push(V::str(&format!("record {rid} is damaged or cannot be found by its _id")));
         }

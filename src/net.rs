@@ -728,6 +728,6 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize) -> io::Result<()> {
         let x = h.join().unwrap_or_else(|_| Err(io::Error::other("an event loop failed")));
         r = r.and(x);
     }
-    srv.db.log.sync();
+    srv.db.log.close();
     r
 }

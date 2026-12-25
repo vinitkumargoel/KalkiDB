@@ -1,27 +1,12 @@
-#!/usr/bin/env python3
-"""Tries MongoDB's features one by one on this server and on a real MongoDB, and counts how many give the same answer.
-usage: parity.py <our port> <mongodb port> [options]
-  --replset <port>             a MongoDB started with --replSet and initiated, for what a single server refuses (transactions,
-                               change streams...), for commands that change server-wide settings and for users. A spare one.
-  --auth <ours> <mongodb>      two empty servers started with --auth, for sign-in and roles. The last probe shuts them down.
-  --tls <ca.pem> <client.pem>  certificates for the --auth servers (MongoDB with --tlsMode preferTLS), for TLS and x.509
-  --tools <prefix>             where MongoDB's tools are: a directory with a / at the end, or a command to start
-                               them with, then a space and that directory
-  --json <file>  --area <text>  --only <feature>  --verbose     write every result; run a part; show every answer
-A feature works if every probe gives MongoDB's answer (values, types, field order and error codes; numbers to 13 digits),
-is partial if it answers but not always the same, and is pending if it is refused or has no effect. Without an option, the
-features that need it are reported as not tested. Databases named parity_* are dropped before and after."""
-import argparse, collections, datetime, hashlib, json, math, re, shlex, socket, struct, subprocess, threading, time, uuid, zlib
+"""MongoDB's features one by one: at least one case for each. They share servers of their own, because some change settings of the whole server.
+A case is a function of a Server; F, Q, E, U and the others make them."""
+import collections, datetime, functools, hashlib, json, math, re, socket, struct, threading, time, uuid, zlib
 import bson, gridfs, pymongo
 from bson import Binary, Code, DBRef, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Timestamp, json_util
 from bson.raw_bson import RawBSONDocument
 from pymongo.errors import AutoReconnect, NetworkTimeout, PyMongoError
+from lib import code_of, tool
 
-P = argparse.ArgumentParser(usage=__doc__)
-P.add_argument("ours", type=int); P.add_argument("real", type=int)
-P.add_argument("--replset", type=int); P.add_argument("--auth", type=int, nargs=2); P.add_argument("--tls", nargs=2)
-P.add_argument("--tools"); P.add_argument("--json"); P.add_argument("--area", default=""); P.add_argument("--only"); P.add_argument("--verbose", action="store_true")
-args = P.parse_args()
 D = lambda *a: datetime.datetime(*a)
 O = lambda n: ObjectId(b"%012d" % n)
 
@@ -82,20 +67,12 @@ def norm(v):
     except TypeError: return f"({type(v).__name__})"
 def pick(d, *keys): return {k: d.get(k, "(missing)") for k in keys}
 def kinds(d, *keys): return {k: type(d[k]).__name__.replace("Int64", "int") if k in d else "(missing)" for k in keys}
-def code_of(e): return getattr(e, "code", None) or ((getattr(e, "details", None) or {}).get("writeErrors") or [{}])[0].get("code") or type(e).__name__
 def caught(f):
     """The code of the error that f ends with. An unknown command is never a right answer."""
     try: f(); return "no error"
     except PyMongoError as e:
         if code_of(e) == 59: raise
         return code_of(e)
-def attempt(f, s):
-    try: v = f(s); return "ok", v if isinstance(v, Rights) else norm(v)
-    except NetworkTimeout: return "error", "no answer in time"
-    except AutoReconnect as e: return "error", f"connection lost: {e}"[:200]
-    except PyMongoError as e: return "error", f"{code_of(e)}: {str(e).split(', full error')[0]}"
-    except Exception as e: return "error", f"{type(e).__name__}: {e}"   # an answer without its fields, a tool that fails
-
 FEATURES = collections.OrderedDict()   # (area, name) -> [(label, function, where, may fail)]
 AREA, WHERE = "", "real"
 def area(a, on="real"): global AREA, WHERE; AREA, WHERE = a, on
@@ -599,11 +576,11 @@ def may(role, custom=None):
 F("Access control (--auth)", ("nothing without signing in", lambda s: [boss(s) and None, caught(lambda: s.client().parity_r.c.find_one()), caught(lambda: s.client().admin.command("hello")), caught(lambda: s.client().admin.command("listDatabases")), caught(lambda: s.client(username="boss", password="pw").parity_r.c.find_one())]), ("first user only from this machine, once", lambda s: [boss(s) and None, caught(lambda: s.client().admin.command("createUser", "x", pwd="x", roles=["root"]))]), on="auth")
 for r in ROLES: F(f"Built-in role: {r}", ("what it may do", may(r)), on="auth")
 F("Custom roles", ("one collection, two actions", may("own", [{"resource": {"db": "parity_r", "collection": "c"}, "actions": ["find", "collStats"]}])), ("a whole database, three actions", may("own", [{"resource": {"db": "parity_r", "collection": ""}, "actions": ["insert", "createIndex", "listCollections"]}])), on="auth")
-tls = lambda s, **k: s.client(tls=True, tlsCAFile=args.tls[0], tlsAllowInvalidHostnames=True, **k)
-F("TLS connections", lambda s: tls(s, tlsCertificateKeyFile=args.tls[1]).admin.command("ping")["ok"], on="tls")
+tls = lambda s, **k: s.client(tls=True, tlsCAFile=s.side.ca, tlsAllowInvalidHostnames=True, **k)
+F("TLS connections", lambda s: tls(s, tlsCertificateKeyFile=s.side.client_pem).admin.command("ping")["ok"], on="tls")
 def x509(s):
     who = "CN=parity-client"; b = boss(s); caught(lambda: b["$external"].command("dropUser", who)); b["$external"].command("createUser", who, roles=[{"role": "read", "db": "parity_r"}])
-    return tls(s, tlsCertificateKeyFile=args.tls[1], authMechanism="MONGODB-X509").admin.command("connectionStatus")["authInfo"]["authenticatedUsers"]
+    return tls(s, tlsCertificateKeyFile=s.side.client_pem, authMechanism="MONGODB-X509").admin.command("connectionStatus")["authInfo"]["authenticatedUsers"]
 F("x.509 sign-in", x509, on="tls")
 
 # ---------------------------------------------------------------- large features
@@ -652,9 +629,6 @@ api = lambda s, **k: s.client(server_api=pymongo.server_api.ServerApi("1", **k))
 F("Stable API", ("a client that asks for version 1", lambda s: api(s).parity_data.items.count_documents({})), ("apiStrict refuses other commands", lambda s: caught(lambda: api(s, strict=True).parity_data.command("collStats", "items"))), ("unknown version refused", lambda s: wire(s, {"ping": 1, "apiVersion": "7"})[0].get("code")))
 F("Exhaust cursors", lambda s: len(list(s.db.orders.find({}, batch_size=3, cursor_type=pymongo.CursorType.EXHAUST))))
 F("maxTimeMS", ("stops a slow query", lambda s: caught(lambda: list(s.db.orders.aggregate([{"$lookup": {"from": "orders", "as": "a", "pipeline": []}}, {"$unwind": "$a"}, {"$lookup": {"from": "orders", "as": "b", "pipeline": []}}, {"$unwind": "$b"}, {"$lookup": {"from": "orders", "as": "c", "pipeline": []}}, {"$unwind": "$c"}, {"$group": {"_id": "$c.day", "n": {"$sum": "$a.price"}}}], maxTimeMS=50)))))
-def tool(name, *a, inp=None):
-    pre = args.tools; cmd = (shlex.split(pre.rsplit(" ", 1)[0]) + [pre.rsplit(" ", 1)[1] + name] if " " in pre else [pre + name]) + list(a)
-    r = subprocess.run(cmd, input=inp, capture_output=True, timeout=100); assert r.returncode == 0, (r.stderr or r.stdout).decode(errors="replace")[-300:]; return r.stdout
 def dump(s, *more):
     d = s.c.parity_dump; s.c.drop_database("parity_dump"); d.a.insert_many([{"_id": i, "v": Decimal128("1.10"), "x": [i, D(2024, 1, 1)]} for i in range(500)]); d.a.create_index([("x", 1)], unique=False, name="ix"); d.create_collection("cap", capped=True, size=4096)
     out = tool("mongodump", "--quiet", "--host=127.0.0.1", f"--port={s.port}", "--db=parity_dump", "--archive", *more); tool("mongorestore", "--quiet", "--host=127.0.0.1", f"--port={s.port}", "--archive", "--nsFrom=parity_dump.*", "--nsTo=parity_back.*", "--drop", *more, inp=out)
@@ -666,46 +640,27 @@ sh = lambda js: lambda s: re.sub(r"\b(ObjectId|UUID)\('[^']+'\)", r"\1", tool("m
 F("mongosh", ("write and read", sh("db.dropDatabase(); db.t.insertMany([{_id:1,a:1},{_id:2,a:2}]); printjson(db.t.find({a:{$gt:1}}).toArray()); printjson(db.t.updateMany({}, {$inc:{a:1}})); printjson(db.t.aggregate([{$group:{_id:null,s:{$sum:'$a'}}}]).toArray()); db.t.deleteOne({_id:1}).deletedCount")), ("helpers", sh("db.t.createIndex({a:1}); printjson(db.t.getIndexes()); printjson(db.getCollectionNames()); printjson(db.t.stats().count); printjson(db.t.countDocuments()); printjson(db.t.find().explain().queryPlanner.winningPlan.stage); db.t.drop()")), on="tools")
 F("mongostat", lambda s: json.loads(tool("mongostat", "--quiet", "--host=127.0.0.1", f"--port={s.port}", "-n=1", "--json")) != {}, on="tools"); F("mongotop", lambda s: "totals" in tool("mongotop", "--host=127.0.0.1", f"--port={s.port}", "-n=1", "--json").decode(), on="tools")
 
-# ---------------------------------------------------------------- running and reporting
 
-STUBS = ("startSession", "killSessions", "killAllSessions", "killOp", "prepareUnique", "Snapshot reads", "Retryable writes", "SCRAM-SHA-1")   # a wrong answer here is no feature at all, not a detail
-def compare(area, x, y):
-    """Leaves out what is no difference: rights to commands that one server lacks, and int or long in a server's own figures."""
-    if isinstance(x[1], Rights) and isinstance(y[1], Rights):
-        d = [k for k in x[1] if x[1][k] != y[1][k] and "missing" not in (x[1][k], y[1][k])]
-        return ("ok", norm({k: x[1][k] for k in d})), ("ok", norm({k: y[1][k] for k in d}))
-    x, y = [(k, norm(v) if isinstance(v, Rights) else v) for k, v in (x, y)]
-    if area.startswith("Other commands"): x, y = [(k, v.replace("$numberLong", "$numberInt")) for k, v in (x, y)]
-    return x, y
-def main():
-    ours, real = Server(args.ours), Server(args.real); rs = Server(args.replset) if args.replset else None
-    auth = [Server.__new__(Server) for _ in args.auth or []]
-    for s, p in zip(auth, args.auth or []): s.port, s.n, s.c = p, 0, None; s.c = s.client()
-    pairs = {"real": (ours, real), "rs": (ours, rs) if rs else None, "auth": auth or None, "last": auth or None, "tls": auth if args.tls else None, "tools": (ours, real) if args.tools else None, "cluster": (ours, None)}
-    out = []; order = sorted(FEATURES.items(), key=lambda f: any(p[2] == "last" for p in f[1]))
-    for (ar, name), probes in order:
-        if args.area.lower() not in ar.lower() or args.only and args.only != name: continue
-        good = same = answered = 0; diffs = []; tested = False
+# ---------------------------------------------------------------- as cases
+
+SERVERS = {}
+def server(side):
+    """The Server for a port. It keeps its connections and data between cases."""
+    if side.port not in SERVERS:
+        s = SERVERS[side.port] = Server.__new__(Server) if side.auth else Server(side.port)
+        if side.auth: s.port, s.n = side.port, 0; s.c = s.client()
+    s = SERVERS[side.port]; s.side = side; return s
+def rights(a, b):
+    """The rights that differ. Commands that one of the servers lacks don't count."""
+    if not isinstance(a, Rights): return a, b
+    d = [k for k in a if a[k] != b[k] and "missing" not in (a[k], b[k])]
+    return {k: a[k] for k in d}, {k: b[k] for k in d}
+def cases():
+    for (ar, name), probes in FEATURES.items():
+        names = collections.Counter()
         for label, f, on, fails in probes:
-            if not pairs[on]: continue
-            tested = True; a, b = pairs[on]; x, y = attempt(f, a), attempt(f, b) if b else ("ok", "(needs a sharded cluster, not run)")
-            x, y = compare(ar, x, y); alike = x[0] == y[0] and (x[1] == y[1] if x[0] == "ok" else x[1].split(":")[0] == y[1].split(":")[0])
-            if y[0] == "error" and not fails: print(f"CHECK THE PROBE: MongoDB refuses {name} / {label}: {y[1][:300]}", flush=True)
-            if y[0] == "ok": good += 1; same += alike; answered += x[0] == "ok" and name not in STUBS
-            if not alike: diffs.append({"probe": label, "ours": x[1], "mongodb": y[1], "silent": x[0] == "ok"})
-            if args.verbose: print(f"{ar} / {name} / {label}\n    mongodb: {y[0]} {y[1][:600]}\n    ours:    " + ("the same" if alike else f"{x[0]} {x[1][:600]}"), flush=True)
-        status = "not tested" if not tested else "works" if not diffs else "partial" if same or answered else "pending"
-        reason = "; ".join(f"{d['probe']}: " + ("another answer" if d["silent"] else d["ours"][:140]) for d in diffs[:4]) + (f"; and {len(diffs) - 4} more" if len(diffs) > 4 else "")
-        out.append({"area": ar, "feature": name, "status": status, **({"reason": reason, "differences": diffs} if diffs else {})})
-    print(f"\n| {'Area':42} | Works | Partial | Pending | Total |\n| {'-' * 42} | ----: | ------: | ------: | ----: |")
-    count = lambda a, st: sum(r["status"] == st for r in out if a in (None, r["area"]))
-    for a in [*dict.fromkeys(r["area"] for r in out), None]: n = [count(a, st) for st in ("works", "partial", "pending")]; print(f"| {a or 'Total':42} | {n[0]:5} | {n[1]:7} | {n[2]:7} | {sum(n):5} |")
-    for st in ("partial", "pending", "not tested"):
-        l = [r for r in out if r["status"] == st]
-        if l: print(f"\n{st.capitalize()} ({len(l)}):"); [print(f"  {r['area']} / {r['feature']}" + (f": {r['reason']}" if r.get("reason") else "")) for r in l]
-    if args.json: json.dump([{**r, "differences": [{**d, "ours": d["ours"][:1500], "mongodb": d["mongodb"][:1500]} for d in r["differences"]]} if "differences" in r else r for r in out], open(args.json, "w"), indent=1, ensure_ascii=False)
-    for s in (ours, real, rs):
-        if s: s.wipe()
-    for s in (ours, rs):
-        if rs: caught(lambda: s.c.parity_users.command("dropAllUsersFromDatabase")); caught(lambda: s.c.parity_users.command("dropAllRolesFromDatabase"))
-main()
+            names[label] += 1; auth = on in ("auth", "tls", "last")
+            yield {"area": ar, "feature": name, "name": label + (f" {names[label]}" if names[label] > 1 else ""), "call": lambda side, f=f: f(server(side)),
+                   "on": {"rs": "replset", "cluster": "sharded"}.get(on, "auth" if auth else "single"), "lane": "features " + ("auth" if auth else on), "last": on == "last", "fails": fails and "maybe",
+                   "loose_ints": ar == "Other commands", "compare": rights}
+CASES = list(cases())

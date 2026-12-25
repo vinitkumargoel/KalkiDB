@@ -104,6 +104,32 @@ impl Coll {
     pub fn change(&self) -> Res<Changing<'_>> {
         or_move(|t| self.data.write(t)).map(Changing)
     }
+    /// What the catalog says about the collection. Everything it needs after a restart, or on another member of a replica set,
+    /// is in here.
+    pub fn entry(&self) -> Vec<u8> {
+        let mut o = Vec::new();
+        let d = o.begin();
+        o.i64("id", self.id as i64);
+        o.str("ns", &self.ns);
+        o.raw(BIN, b"uuid", &[&[16, 0, 0, 0, 4][..], &self.uuid].concat());
+        if let Some((s, m)) = self.capped {
+            o.i64("size", s);
+            o.i64("max", m);
+        }
+        let a = o.begin_el(ARRAY, b"idx");
+        self.defs.lock().unwrap().iter().enumerate().for_each(|(i, d)| o.raw(DOC, &idx(i), d));
+        o.end(a);
+        o.end(d);
+        o
+    }
+    /// The collection an entry describes, still empty, and the indexes it is to have.
+    pub fn from_entry(e: &[u8]) -> Res<(Coll, Vec<Def>)> {
+        let Some(ns) = opt_str(e, "ns") else { return bad("a collection has no name") };
+        let uuid = get(e, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
+        let capped = get(e, b"size").map(|s| (s.as_i64().unwrap_or(0), opt_int(e, "max", 0)));
+        let defs = get(e, b"idx").iter().flat_map(|i| i.items()).map(|i| Def::parse(i.v)).collect::<Res<_>>()?;
+        Ok((Coll::new(opt_int(e, "id", 0) as u32, ns, uuid, capped, Data::default()), defs))
+    }
     /// Keeps what the catalog will say about the indexes up to date. Call after changing them, with the data locked.
     pub fn note(&self, d: &Data) {
         *self.defs.lock().unwrap() = d.ready().map(|i| i.def.to_doc()).collect();
@@ -155,7 +181,7 @@ impl User {
         Mech::ALL.into_iter().filter_map(|m| Some((m, self.cred(m)?))).for_each(|(m, c)| o.doc(m.name(), &c.to_doc()));
         o.end(c);
     }
-    /// The document of system.users, which is also how the catalog keeps it.
+    /// The document of system.users.
     pub fn to_doc(&self) -> Vec<u8> {
         let mut o = vec![];
         let d = o.begin();
@@ -210,7 +236,7 @@ pub struct Role {
     pub limits: Vec<u8>,
 }
 impl Role {
-    /// The document of system.roles, which is also how the catalog keeps it.
+    /// The document of system.roles.
     pub fn to_doc(&self) -> Vec<u8> {
         let mut o = vec![];
         let d = o.begin();
@@ -243,6 +269,24 @@ fn old_user(d: &[u8]) -> Option<User> {
     let c = Cred { rounds: opt_int(d, "iter", 0) as u32, salt: bin(b"salt")?, stored: bin(b"stored")?, server: bin(b"server")? };
     let id = crate::hash::md5(format!("{db}.{name}").as_bytes()); // the same after every start
     Some(User { id, sha1: None, sha256: Some(c), roles: read_roles(d), custom: opt_doc(d, "custom").to_vec(), limits: vec![], late: false, db, name })
+}
+/// How the catalog and the replication log keep them.
+impl User {
+    pub fn entry(&self) -> Vec<u8> {
+        self.to_doc()
+    }
+    pub fn from_entry(e: &[u8]) -> Res<User> {
+        let u = if get(e, b"credentials").is_none() { old_user(e) } else { User::parse(e) };
+        u.map_or_else(|| err(1, "a user is damaged"), Ok)
+    }
+}
+impl Role {
+    pub fn entry(&self) -> Vec<u8> {
+        self.to_doc()
+    }
+    pub fn from_entry(e: &[u8]) -> Res<Role> {
+        Role::parse(e).map_or_else(|| err(1, "a role is damaged"), Ok)
+    }
 }
 #[derive(Default)]
 pub struct Catalog {
@@ -324,26 +368,14 @@ impl Db {
                 let d = &b[8..];
                 cat.next = opt_int(d, "next", 1) as u32;
                 for c in get(d, b"colls").iter().flat_map(|c| c.items()) {
-                    let id = opt_int(c.v, "id", 0) as u32;
-                    let ns = opt_str(c.v, "ns").ok_or_else(|| bad("a collection has no name"))?;
-                    let uuid = get(c.v, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
-                    let cap = get(c.v, b"size").map(|s| (s.as_i64().unwrap_or(0), opt_int(c.v, "max", 0)));
-                    let c2 = Arc::new(Coll::new(id, ns, uuid, cap, Data::default()));
-                    let mut v = vec![];
-                    for i in get(c.v, b"idx").iter().flat_map(|i| i.items()) {
-                        v.push(Def::parse(i.v).map_err(|e| bad(&e.msg))?);
-                    }
+                    let (c2, v) = Coll::from_entry(c.v).map_err(|e| bad(&e.msg))?;
+                    let (id, ns, c2) = (c2.id, c2.ns.clone(), Arc::new(c2));
                     defs.push((id, v));
                     by_id.insert(id, c2.clone());
-                    cat.colls.insert(ns.into(), c2);
+                    cat.colls.insert(ns, c2);
                 }
-                for u in get(d, b"users").iter().flat_map(|u| u.items()) {
-                    let old = get(u.v, b"credentials").is_none();
-                    cat.users.push(if old { old_user(u.v) } else { User::parse(u.v) }.ok_or_else(|| bad("a user is damaged"))?);
-                }
-                for r in get(d, b"roles").iter().flat_map(|u| u.items()) {
-                    cat.roles.push(Role::parse(r.v).ok_or_else(|| bad("a role is damaged"))?);
-                }
+                cat.users = get(d, b"users").iter().flat_map(|u| u.items()).map(|u| User::from_entry(u.v)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
+                cat.roles = get(d, b"roles").iter().flat_map(|r| r.items()).map(|r| Role::from_entry(r.v)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
             }
         }
         let log = {
@@ -411,30 +443,14 @@ impl Db {
         let mut o = vec![0; 8];
         let d = o.begin();
         o.i64("next", cat.next as i64);
-        let a = o.begin_el(ARRAY, b"colls");
-        for (i, c) in cat.colls.values().enumerate() {
-            let x = o.begin_el(DOC, &idx(i));
-            o.i64("id", c.id as i64);
-            o.str("ns", &c.ns);
-            o.raw(BIN, b"uuid", &uuid(&c.uuid));
-            if let Some((s, m)) = c.capped {
-                o.i64("size", s);
-                o.i64("max", m);
-            }
-            let y = o.begin_el(ARRAY, b"idx");
-            for (j, d) in c.defs.lock().unwrap().iter().enumerate() {
-                o.raw(DOC, &idx(j), d);
-            }
-            o.end(y);
-            o.end(x);
-        }
-        o.end(a);
-        let a = o.begin_el(ARRAY, b"users");
-        cat.users.iter().enumerate().for_each(|(i, u)| o.raw(DOC, &idx(i), &u.to_doc()));
-        o.end(a);
-        let a = o.begin_el(ARRAY, b"roles");
-        cat.roles.iter().enumerate().for_each(|(i, r)| o.raw(DOC, &idx(i), &r.to_doc()));
-        o.end(a);
+        let mut list = |key: &str, entries: &mut dyn Iterator<Item = Vec<u8>>| {
+            let a = o.begin_el(ARRAY, key.as_bytes());
+            entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
+            o.end(a);
+        };
+        list("colls", &mut cat.colls.values().map(|c| c.entry()));
+        list("users", &mut cat.users.iter().map(User::entry));
+        list("roles", &mut cat.roles.iter().map(Role::entry));
         o.end(d);
         // what cannot be read back must not replace what can
         if validate(&o[8..], 0).is_none() {
@@ -727,6 +743,10 @@ impl Data {
     pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
         self.ids.off(rid).map(|o| log.rec(o).data)
     }
+    /// The document with this _id.
+    pub fn find_id(&self, log: &Log, id: &El) -> Option<u32> {
+        self.ids.find(log, id, id.hash())
+    }
     /// Refuses keys another document already has in a unique index.
     fn check_unique(i: &Index, k: &Keys, me: u32, ns: &str, doc: &[u8]) -> Res<()> {
         if !i.def.unique {
@@ -760,7 +780,7 @@ impl Data {
     pub fn insert(&mut self, log: &Log, c: &Coll, doc: &[u8]) -> Res<u32> {
         let id = get(doc, b"_id").unwrap();
         let hash = id.hash();
-        if self.ids.find(log, &id, hash).is_some() {
+        if self.find_id(log, &id).is_some() {
             return Err(dup(&c.ns, &id_def(), doc));
         }
         let rid = self.ids.next_rid();

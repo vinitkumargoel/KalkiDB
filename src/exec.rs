@@ -144,7 +144,7 @@ impl Scan {
                     left -= per;
                     let e = id.el();
                     run.keys += 1;
-                    if let Some(rid) = d.ids.find(log, &e, e.hash()) {
+                    if let Some(rid) = d.find_id(log, &e) {
                         run.docs += 1;
                         if !give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen)? {
                             return Ok(false);
@@ -569,11 +569,10 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
     if let Some(id) = single_id(&q.filter) {
         run.plan.clear();
         run.plan.push_str("IDHACK");
-        let hash = id.hash();
         let mut d = c.change()?;
         check_live(c)?;
         run.keys += 1;
-        let Some(rid) = d.ids.find(&db.log, &id, hash) else { return Ok(None) };
+        let Some(rid) = d.find_id(&db.log, &id) else { return Ok(None) };
         run.docs += 1;
         let doc = d.doc(&db.log, rid).unwrap();
         if !matches!(q.filter, M::Path(..)) && !matches(&q.filter, doc)? {
