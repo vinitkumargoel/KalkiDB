@@ -292,6 +292,8 @@ pub struct Index {
     pub tree: Tree,
     /// Some document has an array at an indexed path.
     pub multikey: bool,
+    /// Per field: after how many steps of its path some document has an array, a bit for each. Empty: nowhere.
+    pub arrays: Vec<u64>,
     /// Keys cut short exist, so the order of the tree is not exact.
     pub cut: bool,
     /// Per field: which types it has held. Tells whether values can be read back from keys.
@@ -315,6 +317,8 @@ pub struct Keys {
     size: usize,
     pub v: Vec<Vec<u8>>,
     pub multikey: bool,
+    /// As in Index.
+    pub arrays: Vec<u64>,
     pub cut: bool,
     pub seen: Vec<u8>,
 }
@@ -322,7 +326,7 @@ pub struct Keys {
 impl Index {
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
-        Index { def, tree: Tree::default(), multikey: false, cut: false, seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID }
+        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
@@ -341,6 +345,10 @@ impl Index {
     /// Folds in what a document's keys said about types and shape.
     pub fn note(&mut self, k: &Keys) {
         self.multikey |= k.multikey;
+        if !k.arrays.is_empty() {
+            self.arrays.resize(k.arrays.len(), 0);
+            self.arrays.iter_mut().zip(&k.arrays).for_each(|(a, b)| *a |= b);
+        }
         self.cut |= k.cut;
         for (a, b) in self.seen.iter_mut().zip(&k.seen) {
             *a.get_mut() |= b;
@@ -441,6 +449,10 @@ impl Def {
         };
         k.multikey = true;
         let on = |p: &Part2| p.e.t == ARRAY && p.e.key != b"\0" && p.e.v.as_ptr() == a.v.as_ptr() || p.e.t == ARRAY && !p.rest.is_empty();
+        k.arrays.resize(self.key.len(), 0);
+        for (i, p) in parts.iter().enumerate().filter(|(_, p)| on(p)) {
+            k.arrays[i] |= 1 << (self.key[i].0.segs.len() - p.rest.len()).min(63);
+        }
         let mut none = true;
         for x in iter(a.v) {
             none = false;
