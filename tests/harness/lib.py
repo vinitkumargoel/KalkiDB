@@ -77,10 +77,18 @@ def documents(reply):
 
 class Answer:
     """What a server answered to one step: ok with a text to compare, or refused, or lost."""
-    def __init__(self, kind, value, reply=None): self.kind, self.value, self.reply = kind, value, reply
+    def __init__(self, kind, value, reply=None, doc=None):
+        self.kind, self.value, self.reply, self.doc = kind, value, reply, doc
+        self.refused = kind == "refused" or kind == "ok" and isinstance(reply, dict) and bool(reply.get("writeErrors") or reply.get("writeConcernError"))
     def __eq__(self, o): return (self.kind, self.value) == (o.kind, o.value)
     def __str__(self): return self.value if self.kind == "ok" else f"{self.kind}: {self.value}"
 
+def sorted_fields(v):
+    if isinstance(v, dict): return {k: sorted_fields(v[k]) for k in sorted(v)}
+    return [sorted_fields(x) for x in v] if isinstance(v, list) else v
+def only_order(a, b):
+    """Do two answers differ in nothing but the order of fields?"""
+    return a.doc is not None and b.doc is not None and text(sorted_fields(a.doc), UNSTABLE | {"errmsg"}) == text(sorted_fields(b.doc), UNSTABLE | {"errmsg"})
 def tidy(reply, opts):
     """A reply as an Answer, without what differs between any two servers."""
     skip = UNSTABLE if opts.get("message") else UNSTABLE | {"errmsg"}
@@ -95,7 +103,7 @@ def tidy(reply, opts):
     as_sets(r, opts.get("sets", ()), skip)
     if opts.get("unordered") and isinstance(d := documents(r), list): d.sort(key=lambda x: text(x, skip))
     if "only" in opts: r = {p: list(walk(r, p.split("."))) for p in opts["only"]}
-    return Answer("ok", text(r, skip), reply)
+    return Answer("ok", text(r, skip), reply, r)
 
 # ---------------------------------------------------------------- running a case on one server
 
@@ -264,9 +272,9 @@ def run_case(case, pair, db):
     diffs, mistakes, refused = [], [], False
     for (name, step), a, b in zip(steps, ours, real):
         if b is None: continue
-        allowed = may_fail(case, step); refused |= b.kind == "refused"
-        if b.kind == "lost" or b.kind == "refused" and not allowed: mistakes.append(f"MongoDB: {b} {getattr(b, 'message', '')} at {name}")
-        if a != b: diffs.append({"step": name, "ours": shown(a), "mongodb": shown(b), "silent": a.kind == "ok", "lost": a.kind == "lost"})
+        allowed = may_fail(case, step); refused |= b.refused
+        if b.kind == "lost" or b.refused and not allowed: mistakes.append(f"MongoDB: {b} {getattr(b, 'message', '')} at {name}")
+        if a != b: diffs.append({"step": name, "ours": shown(a), "mongodb": shown(b), "silent": a.kind == "ok", "lost": a.kind == "lost", "order": only_order(a, b)})
     if case.get("fails") is True and not refused: mistakes.append("marked as fails, but MongoDB refuses nothing")
     diffs += disagreements(case, ours)
     return {"status": "fail" if diffs else "pass", "diffs": diffs, "mistakes": mistakes, "refused": refused, "answered": all(a is None or a.kind == "ok" for a in ours)}

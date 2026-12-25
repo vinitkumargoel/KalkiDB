@@ -103,6 +103,7 @@ Run it with `tests/bench/run.py`; its first lines say how.
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](tests/harness/README.md)) |
+| `tests/harness/speed.py` | compares the speed and memory of two builds, or of a build and MongoDB, with one kind of query at a time and under load |
 
 ## License
 
