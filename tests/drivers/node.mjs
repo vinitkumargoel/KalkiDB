@@ -48,7 +48,7 @@ await check("change stream", async () => {
   for (let i = 0; i < 2; i++) { const e = await t.next(); out.push([e.operationType, e.documentKey._id, e.fullDocument ?? null]); }
   await t.close(); return out;
 });
-await check("change stream as events", async () => { const w = db.collection("w"); const s = w.watch(); const got = new Promise((r) => s.once("change", (e) => r(e.fullDocument))); await later(500); await w.insertOne({ _id: "ev" }); const r = await got; await s.close(); return r; });
+await check("change stream as events", async () => { const w = db.collection("w"); const s = w.watch(); const got = new Promise((r, no) => { s.once("change", (e) => r(e.fullDocument)); s.once("error", no); }); got.catch(() => {}); await later(500); await w.insertOne({ _id: "ev" }); const r = await got; await s.close(); return r; });
 await check("majority and snapshot", async () => { const s = client.startSession({ snapshot: true }); const a = await c.countDocuments({}, { session: s }); await c.insertOne({ _id: "late" }); const b = await c.countDocuments({}, { session: s }); await s.endSession(); return a === b; });
 await check("GridFS", async () => {
   const b = new GridFSBucket(db); const data = Buffer.alloc(700000, 7);
