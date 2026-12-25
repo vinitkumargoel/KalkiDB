@@ -73,9 +73,10 @@ DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 w
 - DocumentDB's connections were signed in before the clock started; the other two ran without users. No connection was encrypted.
 - DocumentDB's own memory is that of all its processes with shared pages counted once. Its disk space includes PostgreSQL's
   write-ahead log. Its index time includes waiting for the background job that builds indexes.
-- **Features:** on the 554 features above, DocumentDB gives MongoDB's answers for 310, partly for 93 and not for 151. Leaving out
-  differences in form only, such as the order of fields, it is 320, 83 and 151, and SandpiperDB's figures stay the same. DocumentDB has
-  transactions and text, geo and wildcard indexes, which SandpiperDB doesn't have yet.
+- **Features:** in the 1,385 cases of `features.py` and `format.py` at commit e62d1e1, over the 554 features above, DocumentDB gives
+  MongoDB's answers for 310 features, partly for 93 and not for 151. SandpiperDB at aac8f3e: 356, 36 and 162. Leaving out differences
+  in form only, such as the order of fields, DocumentDB has 320, 83 and 151. It has transactions and text and geo queries, which
+  SandpiperDB didn't have yet at that commit. The stricter cases added since then haven't been run on DocumentDB.
 - The rounds are timed, so by the end of a round a faster server has inserted more documents.
 - SandpiperDB leaves documents in the operating system's file cache instead of a cache of its own. That memory counts as
   resident, but the system takes it back whenever another program needs it. Reads are slower until it fills again.
