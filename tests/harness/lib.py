@@ -269,12 +269,9 @@ def run_case(case, pair, db):
     if case.get("loose_ints"):
         for a in (*ours, *real):
             if a: a.value = re.sub(r"(\d)L\b", r"\1", a.value)
-    diffs, mistakes, refused = [], [], False
-    for (name, step), a, b in zip(steps, ours, real):
-        if b is None: continue
-        allowed = may_fail(case, step); refused |= b.refused
-        if b.kind == "lost" or b.refused and not allowed: mistakes.append(f"MongoDB: {b} {getattr(b, 'message', '')} at {name}")
-        if a != b: diffs.append({"step": name, "ours": shown(a), "mongodb": shown(b), "silent": a.kind == "ok", "lost": a.kind == "lost", "order": only_order(a, b)})
+    refused = any(b and b.refused for b in real)
+    mistakes = [f"MongoDB: {b} {getattr(b, 'message', '')} at {name}" for (name, step), b in zip(steps, real) if b and (b.kind == "lost" or b.refused and not may_fail(case, step))]
+    diffs = [{"step": name, "ours": shown(a), "mongodb": shown(b), "silent": a.kind == "ok", "lost": a.kind == "lost", "order": only_order(a, b)} for (name, _), a, b in zip(steps, ours, real) if b and a != b]
     if case.get("fails") is True and not refused: mistakes.append("marked as fails, but MongoDB refuses nothing")
     diffs += disagreements(case, ours)
     return {"status": "fail" if diffs else "pass", "diffs": diffs, "mistakes": mistakes, "refused": refused, "answered": all(a is None or a.kind == "ok" for a in ours)}

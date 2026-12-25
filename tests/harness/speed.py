@@ -4,7 +4,7 @@ usage: speed.py <before> <after> [options]     <before> and <after> are server b
   python3 speed.py /tmp/main/sandpiperdb target/release/sandpiperdb     is this change slower, or bigger? Exit code 1 if so
   python3 speed.py mongodb target/release/sandpiperdb --queries         which kinds of query are slower than in MongoDB?
 Both servers run all the time and take turns in short slices, so that a busy moment of the machine hits both. The servers use
-the first half of the CPUs and the clients the other half. The load runs on several servers of each build, because how the
+the first half of the CPUs and the clients the other half. Work runs on several servers of each build, because how the
 system happened to lay out one server's data can alone make 30% difference."""
 import argparse, json, math, os, signal, statistics, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [HERE]; sys.dont_write_bytecode = True
@@ -95,28 +95,29 @@ def load_test(lab, report, args):
     for p in servers["before"] + servers["after"]: p.stop()
 
 def query_test(lab, report, args):
-    a, b = servers = lab.server("before", args.before), lab.server("after", args.after); wires = {p: Wire(p.port) for p in servers}
+    pairs = [{side: lab.server(side, getattr(args, side)) for side in order} for order in (("before", "after"), ("after", "before"))]
+    everyone = [p for pair in pairs for p in pair.values()]; wires = {p: Wire(p.port) for p in everyone}
     docs, few = list(queries.documents()), list(queries.small())
-    for p in servers:
+    for p in everyone:
         for i in range(0, len(docs), 5000): must(wires[p], {"insert": "d", "documents": docs[i:i + 5000]})
         must(wires[p], {"insert": "small", "documents": few})
-    def once(p, cmd):
-        start = time.perf_counter(); r = wires[p].raw({**cmd, "$db": "bench"}); return time.perf_counter() - start, r
+    def once(p, cmd): start = time.perf_counter(); wires[p].raw({**cmd, "$db": "bench"}); return (time.perf_counter() - start) * 1000
+    def ready(p, indexes, cmd):
+        """Makes the indexes and warms up. Gives how many runs fill a slice of about 20 ms, or 0 if the server can't do it."""
+        wires[p].run({"dropIndexes": "d", "index": "*", "$db": "bench"})
+        for i, key in enumerate(indexes):
+            if wires[p].run({"createIndexes": "d", "indexes": [{"key": key, "name": f"i{i}"}], "$db": "bench"}).get("ok") != 1: return 0
+        return max(1, min(200, int(20 / min(once(p, cmd) for _ in range(3))))) if wires[p].run({**cmd, "$db": "bench"}).get("ok") == 1 else 0
     os.sched_setaffinity(0, range(CPUS // 2, CPUS) if CPUS > 1 else [0])
     for name, indexes, cmd in queries.QUERIES:
         if args.only not in name: continue
-        got = {}
-        for p in servers:
-            wires[p].run({"dropIndexes": "d", "index": "*", "$db": "bench"}); made = True
-            for i, key in enumerate(indexes): made &= wires[p].run({"createIndexes": "d", "indexes": [{"key": key, "name": f"i{i}"}], "$db": "bench"}).get("ok") == 1
-            ok = made and wires[p].run({**cmd, "$db": "bench"}).get("ok") == 1
-            if ok: first = min(once(p, cmd)[0] for _ in range(3)); got[p] = [], max(1, min(200, int(.02 / first)))   # slices of about 20 ms
-        if len(got) == 2:
-            for i in range(args.rounds):
-                for p in servers if i % 2 else reversed(servers): times, n = got[p]; times.append(statistics.median(once(p, cmd)[0] for _ in range(n)) * 1000)
-        else: got = {p: ([once(p, cmd)[0] * 1000 for _ in range(3)], 1) for p in got}
-        report.add(name, *(got[p][0] if p in got else [] for p in servers), "ms", slack=.01)
-    for p in servers: wires[p].close(); p.stop()
+        runs = {p: ready(p, indexes, cmd) for p in everyone}; got = {"before": [], "after": []}
+        for i in range(args.rounds):
+            pair = pairs[i % 2]
+            for side in pair if i // 2 % 2 else reversed(pair):
+                if n := runs[pair[side]]: got[side].append(statistics.median(once(pair[side], cmd) for _ in range(n)))
+        report.add(name, got["before"], got["after"], "ms", slack=.01)
+    for p in everyone: wires[p].close(); p.stop()
 
 def main():
     args = P.parse_args(); report = Report(args.tolerance); lab = Speed(); signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))

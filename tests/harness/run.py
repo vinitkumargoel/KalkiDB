@@ -36,10 +36,10 @@ def load(args):
         m = importlib.import_module(f"cases.{f[:-3]}")
         if hasattr(m, "generate"): generators.append((f, m.generate))
         for c in getattr(m, "CASES", ()):
-            check(c, f); key = c["area"], c["feature"], c["name"]
+            check(c, f); key = f, c["area"], c["feature"], c["name"]
             if key in seen: sys.exit(f"{f}: two cases named {key}")
             seen.add(key)
-            if chosen(c, args): cases.append(c)
+            if chosen(c, args): cases.append({**c, "file": f[:-3]})
     return cases, generators
 def check(c, f):
     problem = "unknown keys " + str(set(c) - KEYS) if set(c) - KEYS else "needs either steps or call" if ("steps" in c) == ("call" in c) else \
@@ -183,7 +183,7 @@ def difference(a, b):
     i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))); s = max(0, i - 120); cut = lambda t: ("..." if s else "") + t[s:s + 420] + ("..." if len(t) > s + 420 else "")
     return cut(a), cut(b)
 def show(case, r, limit=3):
-    print(f"\n{case['area']} / {case['feature']} / {case['name']}" + (f"\n    CRASH: {r['crash']}" if r.get("crash") else ""))
+    print(f"\n{case['area']} / {case['feature']} / {case['name']}" + (f" ({case['file']}.py)" if "file" in case else "") + (f"\n    CRASH: {r['crash']}" if r.get("crash") else ""))
     for m in r["mistakes"][:2]: print(f"    check the case: {m[:600]}")
     for d in r["diffs"][:limit]: a, b = difference(d["ours"], d["mongodb"]); print(f"    {d['step']}" + (" (only the order of fields)" if d.get("order") else "") + f"\n      ours:    {a}\n      mongodb: {b}")
     if len(r["diffs"]) > limit: print(f"    and {len(r['diffs']) - limit} more steps")
@@ -194,7 +194,7 @@ def table(features):
         print(f"| {a or 'Total':42} | {n['works']:5} | {n['partial']:7} | {n['pending']:7} | {len(l):5} | {sum(f['passed'] for f in l):5} of {sum(f['cases'] for f in l):5} | {sum(f['wrong'] for f in l):12} | {sum(f['order'] for f in l):16} |")
 def changes(now, before):
     """Prints what is better and worse than in an earlier run, and gives how much is worse."""
-    old, new = ({(c["area"], c["feature"], c["name"]): c["status"] for c in x["cases"]} for x in (before, now)); both = old.keys() & new.keys()
+    old, new = ({(c["file"], c["area"], c["feature"], c["name"]): c["status"] for c in x["cases"]} for x in (before, now)); both = old.keys() & new.keys()
     worse, better = ([k for k in new if k in both and new[k] != old[k] and new[k] == s] for s in ("fail", "pass"))
     print(f"\nAgainst the earlier run: {len(better)} cases better, {len(worse)} worse, {len(new.keys() - both)} new, {len(old.keys() - both)} not run now.")
     for k in worse[:40]: print("  WORSE " + " / ".join(k))
@@ -218,7 +218,7 @@ def main():
     features = score(CASES, results, included); full = [(c, r) for c, r in zip(CASES, results) if r["status"] == "fail" or r["mistakes"]]
     for c, r in full if args.verbose else [x for x in full if x[1].get("crash")]: show(c, r, 100 if args.verbose else 3)
     if not args.verbose and any(r["mistakes"] for _, r in full):
-        print("\nCheck these cases, MongoDB doesn't do what they expect:"); [print(f"  {c['area']} / {c['feature']} / {c['name']}: {r['mistakes'][0][:200]}") for c, r in full if r["mistakes"]]
+        print("\nCheck these cases, MongoDB doesn't do what they expect:"); [print(f"  {c['area']} / {c['feature']} / {c['name']} ({c['file']}.py): {r['mistakes'][0][:200]}") for c, r in full if r["mistakes"]]
     if not args.verbose:
         for st in ("partial", "pending"):
             l = [f for f in features if f["status"] == st]
@@ -231,7 +231,7 @@ def main():
     print(f"\n{len(CASES)} cases in {time.time() - ready:.1f} s, and {ready - start:.1f} s to start the servers" + (f"; files kept in {LAB.home}" if args.keep else ""))
     crashes = [f"{p.name}: {x}" for p in LAB.procs for x in p.crashes]
     if crashes: print(f"\nOUR SERVER CRASHED {len(crashes)} times:"); [print(f"  {x[:700]}") for x in crashes[:5]]
-    now = {"features": features, "cases": [{"area": c["area"], "feature": c["feature"], "name": c["name"], **{k: v for k, v in r.items() if v}} for c, r in zip(CASES, results)]}
+    now = {"features": features, "cases": [{"file": c["file"], "area": c["area"], "feature": c["feature"], "name": c["name"], **{k: v for k, v in r.items() if v}} for c, r in zip(CASES, results)]}
     if args.json: json.dump(now, open(args.json, "w"), indent=1, ensure_ascii=False)
     if args.against: return int(changes(now, json.load(open(args.against))) > 0 or bool(crashes))
     return int(bool(crashes) or bool(bad))

@@ -53,7 +53,7 @@ CASES = [
 
 | Key of a case | Meaning |
 | --- | --- |
-| `area`, `feature`, `name` | Area and feature as spelled in `features.json`. `name` is unique in the feature. A new feature may be added there. |
+| `area`, `feature`, `name` | Area and feature as spelled in `features.json`. `name` is unique for the feature within a file. A new feature may be added there. |
 | `setup` | Collections to make: `{"c": [documents]}` or `{"c": {"options": {...}, "docs": [...], "indexes": [{"key": {"a": 1}, "name": "a_1"}]}}`. `options` go to `create`. |
 | `steps` | What to run, in order. See below. |
 | `on` | Servers it needs: `"single"` (default), `"replset"` (one member), `"replset3"`, `"sharded"`, `"auth"` (with TLS offered). |
