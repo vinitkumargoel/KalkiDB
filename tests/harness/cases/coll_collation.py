@@ -70,6 +70,6 @@ def generate(seed):
         if c.get("strength", 3) == 1: c.pop("backwards", None)
         if c.get("strength", 3) < 3: c.update({k: v for k, v in OWN.get(c["locale"], {}).items() if k not in c})
         idx = {"key": {"s": 1}, "name": "s", "collation": c}; q = lambda: {R.choice(["$eq", "$gt", "$gte", "$lt", "$lte", "$ne"]): R.choice(words)}
-        steps = [order(c), order(c, -1)]
+        steps = [order(c), order(c, -1), {"createIndexes": "c", "indexes": [idx]}]
         for _ in range(6): f = {"s": q()}; steps += [{**find(f, c, hint={"$natural": 1}), "same": str(f)}, {**find(f, c, hint="s"), "same": str(f)}]
-        yield {"area": A, "feature": "Collation: language order", "name": f"random {seed}/{n}", "setup": {"c": {"docs": docs(words), "indexes": [idx]}}, "steps": steps, "random": True}; n += 1
+        yield {"area": A, "feature": "Collation: language order", "name": f"random {seed}/{n}", "setup": {"c": docs(words)}, "steps": steps, "random": True}; n += 1
