@@ -308,30 +308,36 @@ pub fn seg_index(s: &[u8]) -> Option<usize> {
 }
 
 /// Calls f with every value the path reaches in v, following arrays, until one returns true.
-fn walk(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El) -> bool) -> bool {
-    let Some((s, rest)) = segs.split_first() else { return f(v) };
+/// f also learns whether to look inside an array it gets: not when the path's last step was a position in an array.
+fn walk(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El, bool) -> bool) -> bool {
+    let Some((s, rest)) = segs.split_first() else { return f(v, true) };
     // a number in the path can mean an item or a field, so arrays in arrays can be walked in very many ways
     if !work::more(1) {
         return true;
     }
     if v.t == DOC {
         return match get(v.v, s) {
-            None => f(&El::MISSING),
+            None => f(&El::MISSING, true),
             Some(e) => walk(&e, rest, f),
         };
     }
     if v.t != ARRAY {
-        return f(&El::MISSING);
+        return f(&El::MISSING, true);
     }
     let n = seg_index(s);
     for (i, x) in iter(v.v).enumerate() {
-        if n == Some(i) && walk(&x, rest, f) {
-            return true;
-        }
-        if x.t == DOC {
-            if walk(&x, segs, f) {
+        if n == Some(i) {
+            let hit = match rest {
+                [] => f(&x, false),
+                // nothing lies behind a plain value in an array, not even a missing field
+                _ => matches!(x.t, DOC | ARRAY) && walk(&x, rest, f),
+            };
+            if hit {
                 return true;
             }
+        }
+        if x.t == DOC && walk(&x, segs, f) {
+            return true;
         }
     }
     false
@@ -424,6 +430,10 @@ impl P {
         self.one(e) || e.t == ARRAY && self.expands() && iter(e.v).any(|x| work::more(1) && self.one(&x))
     }
 }
+/// Expressions come last, so that one that fails is only reported when the other parts leave it to decide.
+fn cheap_first(v: &[M]) -> impl Iterator<Item = &M> {
+    v.iter().filter(|m| !m.has_expr()).chain(v.iter().filter(|m| m.has_expr()))
+}
 impl M {
     /// Matches a whole document.
     #[inline]
@@ -440,7 +450,7 @@ impl M {
             M::Path(p, pred) => match &p.segs[..] {
                 [] => pred.one(root),
                 [s] if root.t == DOC => pred.test(&get(root.v, s).unwrap_or(El::MISSING)),
-                segs => walk(root, segs, &mut |e| pred.test(e)),
+                segs => walk(root, segs, &mut |e, inside| if inside { pred.test(e) } else { pred.one(e) }),
             },
             M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| expr::truthy(&v.el())),
             M::Sample(r) => expr::random() < *r,
@@ -456,7 +466,7 @@ impl M {
         match self {
             M::Expr(e) => e.eval(&expr::Ctx::new(doc)).map(|v| expr::truthy(&v.el())),
             M::And(v) => {
-                for m in v {
+                for m in cheap_first(v) {
                     if !m.check(doc)? {
                         return Ok(false);
                     }
@@ -464,7 +474,7 @@ impl M {
                 Ok(true)
             }
             M::Or(v) => {
-                for m in v {
+                for m in cheap_first(v) {
                     if m.check(doc)? {
                         return Ok(true);
                     }
@@ -520,7 +530,7 @@ impl M {
                     }
                     let hit = iter(a.v).position(|x| match pred {
                         P::Elem(m) if segs.is_empty() => m.test_item(&x),
-                        _ => walk(&x, &segs, &mut |e| pred.test(e)),
+                        _ => walk(&x, &segs, &mut |e, inside| if inside { pred.test(e) } else { pred.one(e) }),
                     });
                     found = hit.or(found);
                 }
