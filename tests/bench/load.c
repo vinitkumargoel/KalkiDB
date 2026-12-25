@@ -1,0 +1,143 @@
+// Closed-loop load generator for any MongoDB-compatible server.
+// usage: load port workload conns threads seconds ndocs [journal]
+// workloads: load ping read insert update mixed scan query group (the last two want an index on group, created)
+// Prints one JSON line. Every reply is checked for ok:1 and the expected n.
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
+enum { LOAD, PING, READ, INSERT, UPDATE, MIXED, SCAN, QUERY, GROUP };
+static const char *names[] = {"load", "ping", "read", "insert", "update", "mixed", "scan", "query", "group"};
+static int port, wl, conns, threads, journal; static double secs; static u64 ndocs;
+static u64 now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
+static u64 mix(u64 x) { x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull; x ^= x >> 27; x *= 0x94d049bb133111ebull; return x ^ x >> 31; }
+
+typedef struct { u8 *p; size_t n, cap; } B;
+static void put(B *b, const void *d, size_t n) { if (b->n + n > b->cap) { b->cap = (b->n + n) * 2; b->p = realloc(b->p, b->cap); } memcpy(b->p + b->n, d, n); b->n += n; }
+static void key(B *b, u8 t, const char *k) { put(b, &t, 1); put(b, k, strlen(k) + 1); }
+static void i32(B *b, const char *k, int v) { key(b, 16, k); put(b, &v, 4); }
+static void bol(B *b, const char *k, u8 v) { key(b, 8, k); put(b, &v, 1); }
+static void str(B *b, const char *k, const char *s) { key(b, 2, k); int n = strlen(s) + 1; put(b, &n, 4); put(b, s, n); }
+static size_t beg(B *b) { put(b, "\0\0\0\0", 4); return b->n - 4; }
+static size_t sub(B *b, u8 t, const char *k) { key(b, t, k); return beg(b); }
+static void end(B *b, size_t a) { put(b, "", 1); int n = b->n - a; memcpy(b->p + a, &n, 4); }
+static void oid(B *b, u64 i) { u8 o[12]; u64 h = mix(i + 1); memcpy(o, &h, 8); u32 c = i; memcpy(o + 8, &c, 4); key(b, 7, "_id"); put(b, o, 12); }
+// ~290 byte document with 10 fields
+static void doc(B *b, u64 i) {
+  size_t d = beg(b); char s[120];
+  oid(b, i);
+  snprintf(s, sizeof s, "user%012llu", (unsigned long long)i); str(b, "username", s);
+  snprintf(s, sizeof s, "user%llu@example.com", (unsigned long long)i); str(b, "email", s);
+  i32(b, "age", 18 + mix(i) % 60); i32(b, "group", mix(i ^ 7) % 1000);
+  double v = (mix(i ^ 9) % 100000) / 100.0; key(b, 1, "balance"); put(b, &v, 8);
+  long long ts = 1700000000000ll + i; key(b, 9, "created"); put(b, &ts, 8);
+  bol(b, "active", i & 1);
+  size_t a = sub(b, 3, "address"); str(b, "city", "Bengaluru"); str(b, "zip", "560001"); end(b, a);
+  for (int j = 0; j < 80; j++) s[j] = 'a' + mix(i * 131 + j) % 26;
+  s[80] = 0; str(b, "bio", s);
+  end(b, d);
+}
+static size_t msg(B *b, const char *cmd, size_t *body) {
+  b->n = 0; u32 h[5] = {0, 1, 0, 2013, 0}; put(b, h, 20); put(b, "", 1); *body = beg(b); str(b, cmd, "docs"); return 0;
+}
+static void fin(B *b, size_t body) { str(b, "$db", "bench"); end(b, body); }
+static void wc(B *b) { size_t w = sub(b, 3, "writeConcern"); i32(b, "w", 1); bol(b, "j", journal); end(b, w); }
+static void len(B *b) { u32 n = b->n; memcpy(b->p, &n, 4); }
+static size_t seq(B *b, const char *k) { put(b, "\1", 1); size_t a = b->n; put(b, "\0\0\0\0", 4); put(b, k, strlen(k) + 1); return a; }
+static void seqend(B *b, size_t a) { u32 n = b->n - a; memcpy(b->p + a, &n, 4); }
+
+typedef struct { int fd; B out, in; size_t sent; u64 t0; int kind; u64 id; } C;
+typedef struct { pthread_t th; int idx, nc; u64 ops, errs, seed; u32 *hist; } T;
+static _Atomic u64 next_id; static u64 t_end; static int batch = 500;
+#define HB 200000 // 1 us buckets up to 200 ms, then 1 overflow bucket
+static void build(T *t, C *c) {
+  size_t b, a, s; u64 r = mix(t->seed++);
+  c->kind = wl == MIXED ? (r >> 40 & 1 ? READ : UPDATE) : wl;
+  c->id = r % ndocs;
+  switch (c->kind) {
+  case PING: msg(&c->out, "ping", &b); fin(&c->out, b); break;
+  case LOAD: msg(&c->out, "insert", &b); wc(&c->out); fin(&c->out, b); s = seq(&c->out, "documents");
+    for (int i = 0; i < batch; i++) doc(&c->out, c->id + i); seqend(&c->out, s); break;
+  case INSERT: msg(&c->out, "insert", &b); wc(&c->out); fin(&c->out, b); s = seq(&c->out, "documents"); doc(&c->out, next_id++); seqend(&c->out, s); break;
+  case READ: msg(&c->out, "find", &b); a = sub(&c->out, 3, "filter"); oid(&c->out, c->id); end(&c->out, a); i32(&c->out, "limit", 1); bol(&c->out, "singleBatch", 1); fin(&c->out, b); break;
+  case UPDATE: { msg(&c->out, "update", &b); wc(&c->out); fin(&c->out, b); s = seq(&c->out, "updates"); size_t d = beg(&c->out);
+    a = sub(&c->out, 3, "q"); oid(&c->out, c->id); end(&c->out, a);
+    a = sub(&c->out, 3, "u"); size_t i = sub(&c->out, 3, "$inc"); i32(&c->out, "age", 1); end(&c->out, i);
+    i = sub(&c->out, 3, "$set"); double v = r % 1000 / 7.0; key(&c->out, 1, "balance"); put(&c->out, &v, 8); end(&c->out, i); end(&c->out, a);
+    end(&c->out, d); seqend(&c->out, s); break; }
+  case QUERY: msg(&c->out, "find", &b); a = sub(&c->out, 3, "filter"); i32(&c->out, "group", r % 1000); end(&c->out, a);
+    a = sub(&c->out, 3, "sort"); i32(&c->out, "created", -1); end(&c->out, a); i32(&c->out, "limit", 20); bol(&c->out, "singleBatch", 1); fin(&c->out, b); break;
+  case GROUP: { msg(&c->out, "aggregate", &b); size_t p = sub(&c->out, 4, "pipeline"), m = sub(&c->out, 3, "0");
+    a = sub(&c->out, 3, "$match"); i32(&c->out, "group", r % 1000); end(&c->out, a); end(&c->out, m);
+    m = sub(&c->out, 3, "1"); a = sub(&c->out, 3, "$group"); str(&c->out, "_id", "$age"); size_t i = sub(&c->out, 3, "total"); str(&c->out, "$sum", "$balance"); end(&c->out, i); end(&c->out, a); end(&c->out, m);
+    end(&c->out, p); a = sub(&c->out, 3, "cursor"); end(&c->out, a); fin(&c->out, b); break; }
+  case SCAN: msg(&c->out, "find", &b); a = sub(&c->out, 3, "filter"); str(&c->out, "username", "nobody"); end(&c->out, a); fin(&c->out, b); break;
+  }
+  len(&c->out); c->sent = 0;
+}
+static int check(C *c, const u8 *p, size_t n) { // reply body starts at 21
+  static const u8 ok[] = {1, 'o', 'k', 0, 0, 0, 0, 0, 0, 0, 0xF0, 0x3F};
+  if (n < 33 || !memmem(p + 21, n - 21, ok, 12) || memmem(p + 21, n - 21, "writeErrors", 11)) return 0;
+  if (c->kind == READ) { u8 o[12]; u64 h = mix(c->id + 1); memcpy(o, &h, 8); u32 x = c->id; memcpy(o + 8, &x, 4); return memmem(p, n, o, 12) != 0; }
+  if (c->kind == LOAD || c->kind == INSERT || c->kind == UPDATE) { u8 k[7] = {16, 'n', 0}; int want = c->kind == LOAD ? batch : 1; memcpy(k + 3, &want, 4); return memmem(p + 21, n - 21, k, 7) != 0; }
+  return 1;
+}
+static void step_send(C *c) {
+  while (c->sent < c->out.n) { ssize_t w = send(c->fd, c->out.p + c->sent, c->out.n - c->sent, MSG_NOSIGNAL); if (w < 0) { if (errno == EAGAIN) { struct pollfd; usleep(50); continue; } perror("send"); exit(1); } c->sent += w; }
+}
+static int start_op(T *t, C *c) {
+  if (wl == LOAD) { u64 id = atomic_fetch_add(&next_id, batch); if (id >= ndocs) return 0; build(t, c); c->id = id;
+    size_t b, s; msg(&c->out, "insert", &b); wc(&c->out); fin(&c->out, b); s = seq(&c->out, "documents"); for (int i = 0; i < batch; i++) doc(&c->out, id + i); seqend(&c->out, s); len(&c->out);
+  } else { if (now() >= t_end) return 0; build(t, c); }
+  c->t0 = now(); step_send(c); return 1;
+}
+static void *run(void *arg) {
+  T *t = arg; int ep = epoll_create1(0), live = 0; C *cs = calloc(t->nc, sizeof(C)); static __thread u8 rb[1 << 18];
+  for (int i = 0; i < t->nc; i++) {
+    C *c = &cs[i]; c->fd = socket(AF_INET, SOCK_STREAM, 0); int one = 1; setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, 4);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    if (connect(c->fd, (void *)&a, sizeof a)) { perror("connect"); exit(1); }
+    struct epoll_event e = {.events = EPOLLIN, .data.ptr = c}; epoll_ctl(ep, EPOLL_CTL_ADD, c->fd, &e);
+  }
+  for (int i = 0; i < t->nc; i++) live += start_op(t, &cs[i]);
+  while (live) {
+    struct epoll_event ev[128]; int n = epoll_wait(ep, ev, 128, 5000);
+    if (n == 0) { fprintf(stderr, "stalled\n"); exit(1); }
+    for (int i = 0; i < n; i++) {
+      C *c = ev[i].data.ptr; ssize_t r = recv(c->fd, rb, sizeof rb, 0);
+      if (r <= 0) { fprintf(stderr, "server closed connection\n"); exit(1); }
+      const u8 *p = rb; size_t have = r;
+      if (c->in.n || have < 4 || *(u32 *)rb > have) { put(&c->in, rb, r); p = c->in.p; have = c->in.n; }
+      if (have < 4 || *(u32 *)p > have) continue;
+      u64 us = (now() - c->t0) / 1000; t->hist[us < HB ? us : HB]++;
+      if (check(c, p, have)) t->ops++; else t->errs++;
+      c->in.n = 0; if (!start_op(t, c)) live--;
+    }
+  }
+  return 0;
+}
+int main(int c, char **v) {
+  if (c < 7) return 1;
+  port = atoi(v[1]); for (wl = 0; strcmp(names[wl], v[2]); wl++) ; conns = atoi(v[3]); threads = atoi(v[4]); secs = atof(v[5]); ndocs = strtoull(v[6], 0, 10); journal = c > 7 && atoi(v[7]);
+  next_id = wl == LOAD ? 0 : ndocs + (now() & 0xffffffffull) * 64;
+  T *ts = calloc(threads, sizeof *ts); u64 t0 = now(); t_end = t0 + secs * 1e9;
+  for (int i = 0; i < threads; i++) { ts[i] = (T){.idx = i, .nc = conns / threads + (i < conns % threads), .seed = mix(t0 + i), .hist = calloc(HB + 1, 4)}; pthread_create(&ts[i].th, 0, run, &ts[i]); }
+  u64 ops = 0, errs = 0, tot = 0;
+  for (int i = 0; i < threads; i++) { pthread_join(ts[i].th, 0); ops += ts[i].ops; errs += ts[i].errs; if (i) for (int j = 0; j <= HB; j++) ts[0].hist[j] += ts[i].hist[j]; }
+  double el = (now() - t0) / 1e9; for (int j = 0; j <= HB; j++) tot += ts[0].hist[j];
+  u64 q[3] = {tot / 2, tot * 99 / 100, tot * 999 / 1000}, acc = 0; int pv[3] = {0}, k = 0;
+  for (int j = 0; j <= HB && k < 3; j++) { acc += ts[0].hist[j]; while (k < 3 && acc > q[k]) pv[k++] = j; }
+  if (wl == LOAD) ops *= batch;
+  printf("{\"ops\":%llu,\"errs\":%llu,\"secs\":%.3f,\"ops_s\":%.0f,\"p50_us\":%d,\"p99_us\":%d,\"p999_us\":%d}\n", (unsigned long long)ops, (unsigned long long)errs, el, ops / el, pv[0], pv[1], pv[2]);
+}
