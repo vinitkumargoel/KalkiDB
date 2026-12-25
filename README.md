@@ -1,7 +1,9 @@
 # SandpiperDB
 
-A small, fast database that speaks MongoDB's protocol, written in Rust. Its only library is `libc`.
+A small, fast database that speaks the MongoDB 9.0 protocol, written in Rust. Its only library is `libc`.
 MongoDB's own drivers, `mongosh`, `mongodump` and `mongorestore` work with it.
+
+**Not ready for production yet.** Tests that try to break it are still running and features are being added.
 
 ## Build and run
 
@@ -12,6 +14,29 @@ cargo build --release                          # about 35 seconds on 4 cores
 
 `--bind_ip` sets the address (default 127.0.0.1), `--threads` the number of event loops (default one per core) and
 `--auth` makes users sign in. As with MongoDB, the first user can be created from the same machine.
+
+## What works
+
+Every feature is run on SandpiperDB and on MongoDB 9.0.9 and the answers are compared (`tests/parity.py`). "Partly" means that
+some options are refused or some answers differ. What isn't supported is refused with an error, not passed over.
+
+| Area | Works | Partly | Not yet | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Reading and writing | 3 | 8 | 2 | 13 |
+| Other commands | 24 | 12 | 42 | 78 |
+| Query and projection operators | 28 | 1 | 8 | 37 |
+| Update operators | 23 | 0 | 0 | 23 |
+| Aggregation stages | 23 | 1 | 19 | 43 |
+| Accumulators | 20 | 0 | 5 | 25 |
+| Window functions | 23 | 1 | 12 | 36 |
+| Expression operators | 120 | 11 | 39 | 170 |
+| Aggregation variables | 4 | 0 | 3 | 7 |
+| Index types and options | 11 | 0 | 7 | 18 |
+| Collection types, validation and collation | 2 | 0 | 16 | 18 |
+| BSON types | 23 | 1 | 1 | 25 |
+| Users and security | 29 | 7 | 4 | 40 |
+| Large features and tools | 10 | 1 | 10 | 21 |
+| **Total** | **343** | **43** | **168** | **554** |
 
 ## Benchmark against MongoDB 9.0.9
 
@@ -60,7 +85,7 @@ Run it with `tests/bench/run.py`; its first lines say how.
   documents with one extra index took 2.1 seconds and 45 MB.
 - **Stages:** `$merge`, `$out`, `$graphLookup`, `$bucketAuto`, `$geoNear`. **Accumulators:** `$median`, `$percentile`.
 - **Indexes:** text, geo, wildcard. **Collections:** views, time series, validators. Only the simple collation.
-- Decimal128 values are stored exactly, but compared and calculated at double precision.
+- `$exp`, `$ln`, `$log`, `$log10` and `$pow` of Decimal128 values are worked out at double precision; everything else is exact.
 - No encrypted connections (TLS), so keep it on a private address, and no compression of messages or files.
 - At most 512 GB of data files.
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
@@ -75,4 +100,10 @@ Run it with `tests/bench/run.py`; its first lines say how.
 | `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write |
 | `tests/fuzz.py` | sends damaged messages |
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
-| `tests/roles.py` | compares what each role may do with MongoDB |
+| `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
+| `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
+| `tests/parity.py` | runs MongoDB's features one by one on both and counts how many match |
+
+## License
+
+Apache 2.0, see `LICENSE`. MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.

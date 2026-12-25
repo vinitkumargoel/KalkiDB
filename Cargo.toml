@@ -1,6 +1,9 @@
 [package]
 name = "sandpiperdb"
 version = "0.1.0"
+description = "A small, fast database that speaks MongoDB's protocol"
+license = "Apache-2.0"
+repository = "https://github.com/vinitkumargoel/sandpiperdb"
 edition = "2024"
 
 [dependencies]
