@@ -10,6 +10,7 @@ mod err;
 mod exec;
 mod expr;
 mod index;
+mod lock;
 mod log;
 mod net;
 mod plan;
@@ -84,7 +85,7 @@ fn main() {
     let db = store::Db::open(&dir).unwrap_or_else(|e| fail(format!("{dir}: {e}")));
     let srv = Arc::new(cmd::Server::new(db, auth, port, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64)));
     let (n, docs) = {
-        let c = srv.db.cat.read().unwrap();
+        let c = srv.db.catalog().unwrap();
         (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())
     };
     eprintln!(

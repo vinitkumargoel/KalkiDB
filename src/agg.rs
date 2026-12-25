@@ -1241,7 +1241,7 @@ impl Agg {
             }
         }
         q.filter = if f.is_empty() { M::True } else { M::And(f) };
-        let coll = from.and_then(|n| env.db.coll(&format!("{}.{n}", env.dbname)));
+        let coll = from.map(|n| env.db.coll(&format!("{}.{n}", env.dbname))).transpose()?.flatten();
         let Some(c) = coll else {
             if from.is_none() {
                 return err(73, "{aggregate: 1} is not valid for this pipeline; a collection name is needed");
@@ -1254,7 +1254,7 @@ impl Agg {
             && let Some(Stage::Group(Key::Ex(Ex::Const(id)), acc)) = stages.first()
             && acc.iter().all(|a| a.op == "$sum" && matches!(&a.arg, Ex::Const(v) if v.el().is_int()))
         {
-            let n = c.read().ids.count as i64;
+            let n = c.look()?.ids.count as i64;
             let id = id.clone();
             let mut d = vec![];
             if n > 0 {

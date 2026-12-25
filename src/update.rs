@@ -524,10 +524,23 @@ impl Op {
             Op::AddToSet(each) => {
                 let mut v = array("Cannot apply $addToSet to non-array field. Field named")?;
                 let n = v.len();
-                for x in each {
-                    work::spend(v.len())?;
-                    if !v.iter().any(|y| y.same(&x.el())) {
-                        v.push(x.el());
+                if each.len() < 16 {
+                    for x in each {
+                        work::spend(v.len())?;
+                        if !v.iter().any(|y| y.same(&x.el())) {
+                            v.push(x.el());
+                        }
+                    }
+                } else {
+                    work::spend(n + each.len())?;
+                    let mut seen: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
+                    v.iter().enumerate().for_each(|(i, y)| seen.entry(y.hash()).or_default().push(i));
+                    for x in each {
+                        let same = seen.entry(x.el().hash()).or_default();
+                        if !same.iter().any(|&i| v[i].same(&x.el())) {
+                            same.push(v.len());
+                            v.push(x.el());
+                        }
                     }
                 }
                 match old {

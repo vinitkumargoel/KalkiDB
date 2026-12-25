@@ -750,6 +750,8 @@ fn eval_all<'a>(v: &'a [Ex], c: &Ctx<'a>) -> Res<Vec<V<'a>>> {
 }
 
 fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
+    // most operators look at all of their arguments
+    work::spend(a.iter().map(|x| x.b.len() / 16 + 1).sum())?;
     let e = |i: usize| a[i].el();
     let null0 = || a[0].is_nullish();
     let any_null = || a.iter().any(V::is_nullish);
@@ -1174,6 +1176,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
                     return err(17043, format!("All operands of {op} must be arrays. One argument is of type: {}", type_name(x.t)));
                 }
             }
+            work::room(a.iter().map(|x| x.b.len()).sum())?;
             let sets: Vec<Vec<El>> = a.iter().map(sorted_set).collect();
             let has = |s: &[El], x: &El| s.binary_search_by(|y| y.cmp(x)).is_ok();
             match op {

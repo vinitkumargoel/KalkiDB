@@ -36,6 +36,10 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
 pub fn pin() {
     MOVABLE.set(false);
 }
+/// May the command still start over on another thread?
+pub fn movable() -> bool {
+    MOVABLE.get()
+}
 /// Work done by the running command so far.
 #[inline]
 pub fn done() -> i64 {
@@ -46,14 +50,19 @@ pub fn done() -> i64 {
 pub fn more(n: usize) -> bool {
     let left = LEFT.get() - n as i64;
     LEFT.set(left);
-    left >= 0 && STOP.get() == 0 || look()
+    left >= 0 && STOP.get() == 0 || ask()
 }
 #[inline]
 pub fn spend(n: usize) -> Res<()> {
     if more(n) { Ok(()) } else { check() }
 }
+/// Looks at the clock and the flags now.
+pub fn look() -> Res<()> {
+    ask();
+    check()
+}
 #[cold]
-fn look() -> bool {
+fn ask() -> bool {
     if STOP.get() != 0 {
         return false;
     }

@@ -1,6 +1,7 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
 use crate::bson::rd32;
 use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Stats, handle};
+use crate::work::Mem;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -29,6 +30,8 @@ struct Conn {
     /// Events are switched off, because more input came while a command was running.
     muted: bool,
     dead: bool,
+    /// Accounts for `out`.
+    held: Mem,
     /// The session's flag that tells a running command its client has left.
     gone: Arc<AtomicBool>,
 }
@@ -59,6 +62,8 @@ impl Drop for Vital {
         }
     }
 }
+/// Replies to one client, or in one round, that may gather before they are sent.
+const BACKLOG: usize = 4 << 20;
 struct Epoll(OwnedFd);
 impl Epoll {
     fn new() -> io::Result<Epoll> {
@@ -234,6 +239,9 @@ impl Loop {
                 return (used, Next::Close);
             }
             let Some(m) = p.get(used..used + len) else { break };
+            if self.out.len() - start > BACKLOG {
+                break; // the rest waits in c.input until these replies are gone
+            }
             used += len;
             let mut sess = c.sess.take().unwrap();
             match handle(&self.srv, &mut sess, &self.stats, m, false, &mut self.out) {
@@ -322,6 +330,9 @@ impl Loop {
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) if would_block(&e) => {
                         c.muted = true; // wants its reading switched on again afterwards
+                        if c.held.set(c.out.len()).is_err() {
+                            return self.close(fd);
+                        }
                         return self.events(fd, libc::EPOLLOUT);
                     }
                     Err(_) => return self.close(fd),
@@ -329,6 +340,7 @@ impl Loop {
             }
             c.out = Vec::new();
             c.sent = 0;
+            let _ = c.held.set(0);
             if c.muted {
                 c.muted = false;
                 self.events(fd, libc::EPOLLIN);
@@ -448,6 +460,43 @@ impl Loop {
             self.drain(fd);
         }
     }
+    /// Sends the replies of this round.
+    fn flush(&mut self) {
+        while !self.sends.is_empty() {
+            self.srv.db.log.push(); // one write for all of them, before anyone is told
+            for (fd, a, b) in std::mem::take(&mut self.sends) {
+                let Some(c) = self.conns[fd].as_mut() else { continue };
+                let w = if c.out.is_empty() {
+                    match c.sock.write(&self.out[a..b]) {
+                        Ok(w) => w,
+                        Err(e) if would_block(&e) => 0,
+                        Err(_) => {
+                            self.close(fd);
+                            continue;
+                        }
+                    }
+                } else {
+                    0
+                };
+                if w < b - a {
+                    c.out.extend_from_slice(&self.out[a + w..b]);
+                    c.muted = true;
+                    // many clients that do not read must not fill the memory
+                    if c.held.set(c.out.len()).is_err() {
+                        self.close(fd);
+                        continue;
+                    }
+                    self.events(fd, libc::EPOLLOUT);
+                } else if b - a > BACKLOG {
+                    self.drain(fd); // messages held back for this reply can go on
+                }
+            }
+        }
+        self.out.clear();
+        if self.out.capacity() > 4 << 20 {
+            self.out = Vec::new();
+        }
+    }
     fn run(&mut self, listeners: Vec<TcpListener>) -> io::Result<()> {
         let _vital = Vital("network");
         let mut evs = vec![libc::epoll_event { events: 0, u64: 0 }; 256];
@@ -468,34 +517,11 @@ impl Loop {
                     LISTENER.. => accept(&listeners[(token - LISTENER) as usize], &self.all, &self.srv),
                     fd => self.event(fd as usize, bits),
                 }
-            }
-            if !self.sends.is_empty() {
-                self.srv.db.log.push(); // one write for the whole round, before anyone is told
-            }
-            for (fd, a, b) in std::mem::take(&mut self.sends) {
-                let Some(c) = self.conns[fd].as_mut() else { continue };
-                let w = if c.out.is_empty() {
-                    match c.sock.write(&self.out[a..b]) {
-                        Ok(w) => w,
-                        Err(e) if would_block(&e) => 0,
-                        Err(_) => {
-                            self.close(fd);
-                            continue;
-                        }
-                    }
-                } else {
-                    0
-                };
-                if w < b - a {
-                    c.out.extend_from_slice(&self.out[a + w..b]);
-                    c.muted = true;
-                    self.events(fd, libc::EPOLLOUT);
+                if self.out.len() > BACKLOG {
+                    self.flush();
                 }
             }
-            self.out.clear();
-            if self.out.capacity() > 4 << 20 {
-                self.out = Vec::new();
-            }
+            self.flush();
             self.rounds = self.rounds.wrapping_add(1);
             if self.rounds % 64 == 0 {
                 self.balance();
@@ -536,7 +562,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
     let id = srv.conns_made.fetch_add(1, Relaxed) + 1;
     let gone = Arc::new(AtomicBool::new(false));
     let sess = Session { id, addr: addr.to_string(), local: addr.ip().is_loopback(), app: String::new(), users: vec![], privs: vec![], ver: 0, scram: None, gone: gone.clone() };
-    let c = Conn { sock, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, dead: false, gone };
+    let c = Conn { sock, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, dead: false, held: Mem::default(), gone };
     let w = all.iter().min_by_key(|w| w.conns.load(Relaxed)).unwrap();
     w.conns.fetch_add(1, Relaxed);
     w.moved.lock().unwrap().push((c.sock.as_raw_fd() as usize, Box::new(c)));

@@ -385,7 +385,7 @@ impl P {
                 REGEX => e.v == &val.b[..],
                 _ => false,
             },
-            P::Elem(m) => e.t == ARRAY && iter(e.v).any(|x| m.test_item(&x)),
+            P::Elem(m) => e.t == ARRAY && iter(e.v).any(|x| work::more(1) && m.test_item(&x)),
             P::Bits(mask, set, all) => match e.as_i64() {
                 Some(i) if e.is_num() => {
                     let hit = if *set { i as u64 } else { !(i as u64) } & mask;
@@ -399,7 +399,7 @@ impl P {
         !matches!(self, P::Exists | P::Size(_) | P::Elem(_))
     }
     pub fn test(&self, e: &El) -> bool {
-        self.one(e) || e.t == ARRAY && self.expands() && iter(e.v).any(|x| self.one(&x))
+        self.one(e) || e.t == ARRAY && self.expands() && iter(e.v).any(|x| work::more(1) && self.one(&x))
     }
 }
 impl M {
@@ -412,8 +412,8 @@ impl M {
         match self {
             M::True => true,
             M::False => false,
-            M::And(v) => v.iter().all(|m| m.test(root)),
-            M::Or(v) => v.iter().any(|m| m.test(root)),
+            M::And(v) => v.iter().all(|m| work::more(1 + root.v.len() / 1024) && m.test(root)),
+            M::Or(v) => v.iter().any(|m| work::more(1 + root.v.len() / 1024) && m.test(root)),
             M::Not(m) => !m.test(root),
             M::Path(p, pred) => match &p.segs[..] {
                 [] => pred.one(root),

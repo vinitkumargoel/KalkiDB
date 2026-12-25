@@ -49,9 +49,13 @@ impl Run {
         }
         Ok(())
     }
+    /// Is this already a pool thread? Its budget starts at the largest number and never gets near zero.
+    fn pooled(&self) -> bool {
+        self.budget > i64::MAX / 2
+    }
     /// For work that is always too long for a network thread.
     pub fn heavy(&mut self) -> Res<()> {
-        self.tick(if self.budget == i64::MAX { 0 } else { self.budget + 1 })
+        self.tick(if self.pooled() { 0 } else { self.budget + 1 })
     }
     fn saw(&mut self, p: &Plan) {
         if self.plan.is_empty() || self.plan == "IDHACK" {
@@ -290,7 +294,7 @@ impl Scan {
 
 fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
     loop {
-        let d = c.read();
+        let d = c.look()?;
         let hint = q.hint.as_ref().and_then(|h| get(h, b""));
         let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref() };
         match plan::choose(&d, &w)? {
@@ -444,7 +448,7 @@ impl Cursor {
         let mut worst: Option<Box<[u8]>> = None;
         let Cursor { scan, q, c, .. } = self;
         while !scan.done {
-            let d = c.read();
+            let d = c.look()?;
             let looked = run.docs + run.keys;
             scan.step(&d, &db.log, &q.filter, run, &mut |rid, doc, _| {
                 k.clear();
@@ -485,7 +489,7 @@ impl Cursor {
             }
             let looked = run.docs + run.keys;
             let c = self.c.clone();
-            let d = c.read();
+            let d = c.look()?;
             let Cursor { skip, left, q, scan, list, .. } = self;
             let mut take = |rid: u32, doc: &[u8], _: &mut Run| -> Res<bool> {
                 if *skip > 0 {
@@ -546,7 +550,7 @@ pub fn emit(doc: &[u8], p: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {
 
 pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
     if matches!(q.filter, M::True) {
-        let n = (c.read().ids.count as i64 - q.skip).max(0);
+        let n = (c.look()?.ids.count as i64 - q.skip).max(0);
         return Ok(if q.limit > 0 { n.min(q.limit) } else { n });
     }
     let mut n = 0;
@@ -566,7 +570,7 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         run.plan.clear();
         run.plan.push_str("IDHACK");
         let hash = id.hash();
-        let mut d = c.write();
+        let mut d = c.change()?;
         check_live(c)?;
         run.keys += 1;
         let Some(rid) = d.ids.find(&db.log, &id, hash) else { return Ok(None) };
@@ -593,7 +597,7 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         if hit == NO_RID {
             return Ok(None);
         }
-        let mut d = c.write();
+        let mut d = c.change()?;
         check_live(c)?;
         // someone may have changed it between the locks: look again then
         let found = match d.doc(&db.log, hit) {
@@ -647,10 +651,14 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn 
             r => break r?,
         };
     }
-    for part in rids.chunks(64) {
-        let mut d = c.write();
+    let mut left = &rids[..];
+    while !left.is_empty() {
+        let mut d = c.change()?;
         check_live(c)?;
-        for &rid in part {
+        let (mut n, start) = (0, work::done());
+        while n < left.len().min(64) && work::done() - start < 100_000 {
+            let rid = left[n];
+            n += 1;
             let Some(doc) = d.doc(&db.log, rid) else { continue };
             if !matches(&filter, doc)? {
                 continue;
@@ -659,6 +667,7 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn 
             run.changes += 1;
         }
         drop(d);
+        left = &left[n..];
         run.tick(0)?;
     }
     Ok(())
@@ -692,5 +701,5 @@ pub fn begin(run: &mut Run, body: &[u8]) {
     if ms > 0 {
         run.deadline = Some(Instant::now() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
     }
-    work::begin(run.budget != i64::MAX, run.deadline, run.killed.iter().chain(&run.gone).cloned().collect());
+    work::begin(!run.pooled(), run.deadline, run.killed.iter().chain(&run.gone).cloned().collect());
 }

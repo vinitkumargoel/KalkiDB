@@ -251,8 +251,12 @@ pub fn write_error(e: &Err, o: &mut Vec<u8>) {
 pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, o: &mut Vec<u8>) -> Outcome {
     let op = rd32(&m[12..]);
     let start = o.len();
-    let Some((body, seqs, flags)) = parse_message(op, m) else { return Outcome::Close };
-    let quiet = op == 2013 && flags & 2 != 0; // moreToCome: the sender wants no reply
+    let parsed = parse_message(op, m);
+    if parsed.is_none() && op != 2013 {
+        return Outcome::Close;
+    }
+    // moreToCome: the sender wants no reply
+    let quiet = op == 2013 && m.get(16).is_some_and(|f| f & 2 != 0);
     o.extend_from_slice(&[0; 4]);
     o.extend_from_slice(&(srv.next_op.load(Relaxed) as u32).to_le_bytes());
     o.extend_from_slice(&m[4..8]);
@@ -266,9 +270,15 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     let at = o.begin();
     // A bug in one command must not take the others down: it fails alone, unless it was changing data, when the
     // collection's lock refuses to go on (see Coll::write).
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(srv, sess, stats, body, &seqs, pooled, o)));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &parsed {
+        Some((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, o),
+        None => {
+            write_error(&Err { code: 22, msg: "the message holds a document that is damaged or nested too deeply".into(), extra: vec![] }, o);
+            Some(0)
+        }
+    }));
     let r = r.unwrap_or_else(|_| {
-        if !srv.db.log.sound() || srv.db.cat.is_poisoned() {
+        if !srv.db.log.sound() {
             eprintln!("fatal: a command failed while it changed shared data; stopping, a restart recovers");
             std::process::abort();
         }
@@ -292,7 +302,7 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     }
     Outcome::Done(lsn)
 }
-type Parsed<'a> = (&'a [u8], Vec<(&'a str, &'a [u8])>, u32);
+type Parsed<'a> = (&'a [u8], Vec<(&'a str, &'a [u8])>);
 fn parse_message(op: u32, m: &[u8]) -> Option<Parsed<'_>> {
     match op {
         2013 => {
@@ -322,13 +332,13 @@ fn parse_message(op: u32, m: &[u8]) -> Option<Parsed<'_>> {
                     return None;
                 }
             }
-            Some((body?, seqs, flags))
+            Some((body?, seqs))
         }
         2004 => {
             // the old query message, which clients still open with
             let p = m.get(20..)?;
             let z = nul(p)?;
-            Some((validate(p.get(z + 9..)?, 0)?, vec![], 0))
+            Some((validate(p.get(z + 9..)?, 0)?, vec![]))
         }
         _ => None,
     }
@@ -462,20 +472,20 @@ impl<'a> Cx<'a> {
             None => err(73, format!("collection name has invalid type {}", type_name(self.arg.t))),
         }
     }
-    /// The signed-in users' rights, worked out again after any change to users or roles.
-    fn privs(&mut self) -> &[Priv] {
+    /// Works the signed-in users' rights out again after any change to users or roles.
+    fn refresh(&mut self) -> Res<()> {
         let v = self.srv.db.version.load(Acquire);
         if self.sess.ver != v {
-            let cat = self.srv.db.cat.read().unwrap();
+            let cat = self.srv.db.catalog()?;
             self.sess.users.retain(|u| cat.users.iter().any(|x| x.name == u.0 && x.db == u.1));
             let roles: Vec<_> = cat.users.iter().filter(|u| self.sess.users.iter().any(|x| x.0 == u.name && x.1 == u.db)).flat_map(|u| u.roles.clone()).collect();
             self.sess.privs = auth::privileges(&cat, &roles);
             self.sess.ver = v;
         }
-        &self.sess.privs
+        Ok(())
     }
-    pub fn may(&mut self, on: &On, act: &str) -> bool {
-        !self.srv.auth || allows(self.privs(), on, action(act))
+    pub fn may(&self, on: &On, act: &str) -> bool {
+        !self.srv.auth || allows(&self.sess.privs, on, action(act))
     }
     pub fn need(&mut self, on: On, act: &str) -> Res<()> {
         if self.may(&on, act) {
@@ -490,16 +500,12 @@ impl<'a> Cx<'a> {
         if !self.srv.auth {
             return Ok(());
         }
+        self.refresh()?;
         let c = self.arg.as_str().unwrap_or("");
         match n {
             Need::None => Ok(()),
-            Need::Signed => {
-                self.privs(); // forgets users dropped meanwhile
-                if self.sess.users.is_empty() {
-                    return err(UNAUTHORIZED, format!("Command {} requires authentication", self.name));
-                }
-                Ok(())
-            }
+            Need::Signed if self.sess.users.is_empty() => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),
+            Need::Signed => Ok(()),
             Need::Ns(a) => self.need(On::Ns(self.db, c), a),
             Need::Db(a) => self.need(On::Db(self.db), a),
             Need::Cluster(a) => self.need(On::Cluster, a),
@@ -635,7 +641,7 @@ fn plain_id(b: &[u8]) -> Option<El<'_>> {
 fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (srv, b) = (cx.srv, cx.body);
     let ns = cx.ns()?;
-    let coll = srv.db.coll(&ns);
+    let coll = srv.db.coll(&ns)?;
     if let Some(id) = plain_id(b) {
         let proj = match get(b, b"projection") {
             Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
@@ -646,7 +652,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.run.plan.push_str("IDHACK");
         if let Some(coll) = coll {
             let hash = id.hash();
-            let d = coll.read();
+            let d = coll.look()?;
             cx.run.keys = 1;
             if let Some(rid) = d.ids.find(&srv.db.log, &id, hash) {
                 o.raw(DOC, b"0", &[]);
@@ -879,7 +885,7 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let filter = cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body), ..Default::default() };
-    let n = match cx.srv.db.coll(&cx.ns()?) {
+    let n = match cx.srv.db.coll(&cx.ns()?)? {
         Some(c) => exec::count(&cx.srv.db, &c, q, &mut cx.run)?,
         None => 0,
     };
@@ -892,7 +898,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
     let (mut out, mut size) = (vec![], 0);
-    if let Some(c) = cx.srv.db.coll(&cx.ns()?) {
+    if let Some(c) = cx.srv.db.coll(&cx.ns()?)? {
         Cursor::open(&cx.srv.db, c, q, &mut cx.run)?.each(&cx.srv.db, &mut cx.run, &mut |_, d| {
             exec::values(&El { t: DOC, key: b"", v: d }, &path.segs, &mut |v| {
                 if v.t == MISSING || v.t == UNDEF {
@@ -994,9 +1000,9 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut errs = WriteErrors::default();
     let (mut n, mut buf) = (0, vec![]);
     let db = &cx.srv.db;
-    let mut c = db.coll(&ns).map_or_else(|| db.create(&ns, None), Ok)?;
+    let mut c = db.coll(&ns)?.map_or_else(|| db.create(&ns, None), Ok)?;
     'all: while docs.peek().is_some() {
-        let mut d = c.write();
+        let mut d = c.change()?;
         if c.drop.load(Acquire) {
             drop(d);
             c = db.create(&ns, None)?;
@@ -1038,8 +1044,8 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
     let db = &cx.srv.db;
     let new = u.upsert(&q.filter)?;
     check_id(&get(&new, b"_id").unwrap())?;
-    let c = db.coll(ns).map_or_else(|| db.create(ns, None), Ok)?;
-    let mut d = c.write();
+    let c = db.coll(ns)?.map_or_else(|| db.create(ns, None), Ok)?;
+    let mut d = c.change()?;
     check_live(&c)?;
     if exec::exists_locked(db, &d, q, &mut cx.run)? {
         return Ok(None);
@@ -1082,10 +1088,10 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 let q = Query { filter, hint: hint(s), sort: sort(s, "sort")?, ..Default::default() };
                 loop {
                     let mut hits = 0;
-                    if let Some(c) = cx.srv.db.coll(&ns) {
+                    if let Some(c) = cx.srv.db.coll(&ns)? {
                         let db = &cx.srv.db;
                         if many {
-                            if exec::single_id(&q.filter).is_none() && c.read().ids.count > 2000 {
+                            if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
                                 cx.run.heavy()?;
                             }
                             let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
@@ -1167,12 +1173,12 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     None => return err(40414, "BSON field 'delete.deletes.limit' is missing but a required field"),
                 };
                 let db = &cx.srv.db;
-                let Some(c) = db.coll(&ns) else { return Ok(()) };
+                let Some(c) = db.coll(&ns)? else { return Ok(()) };
                 if limit == 1 {
                     n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, _| d.remove(&db.log, &c, rid))?.is_some() as i64;
                     return Ok(());
                 }
-                if exec::single_id(&q.filter).is_none() && c.read().ids.count > 2000 {
+                if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
                     cx.run.heavy()?;
                 }
                 exec::change_many(db, &c, q, &mut cx.run, &mut |d, rid, _| {
@@ -1224,7 +1230,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     loop {
         let mark = o.len();
         let mut hit = false;
-        if let Some(c) = cx.srv.db.coll(&ns) {
+        if let Some(c) = cx.srv.db.coll(&ns)? {
             let db = &cx.srv.db;
             hit = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                 let l = o.begin_el(DOC, b"lastErrorObject");

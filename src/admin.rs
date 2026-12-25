@@ -112,7 +112,7 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mark = o.len();
         let d = o.begin_el(DOC, b"speculativeAuthenticate");
         let db = opt_str(s, "db").unwrap_or("admin");
-        match Scram::start(&cx.srv.db.cat.read().unwrap(), db, s, o) {
+        match Scram::start(&*cx.srv.db.catalog()?, db, s, o) {
             Ok(x) => {
                 cx.sess.scram = Some(x);
                 o.end(d);
@@ -123,7 +123,7 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn sasl_start(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    cx.sess.scram = Some(Scram::start(&cx.srv.db.cat.read().unwrap(), cx.db, cx.body, o)?);
+    cx.sess.scram = Some(Scram::start(&*cx.srv.db.catalog()?, cx.db, cx.body, o)?);
     Ok(())
 }
 fn sasl_continue(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -168,7 +168,7 @@ fn put_users(o: &mut Vec<u8>, key: &str, users: &[(String, String)]) {
 }
 fn connection_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let show = opt_bool(cx.body, "showPrivileges", false);
-    let cat = cx.srv.db.cat.read().unwrap();
+    let cat = cx.srv.db.catalog()?;
     let roles: Vec<_> = cat.users.iter().filter(|u| cx.sess.users.iter().any(|x| x.0 == u.name && x.1 == u.db)).flat_map(|u| u.roles.clone()).collect();
     let d = o.begin_el(DOC, b"authInfo");
     put_users(o, "authenticatedUsers", &cx.sess.users);
@@ -352,9 +352,9 @@ fn fsync(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 // ---- listings and statistics ----
 
-fn colls(db: &Db, name: &str) -> Vec<Arc<Coll>> {
+fn colls(db: &Db, name: &str) -> Res<Vec<Arc<Coll>>> {
     let pre = format!("{name}.");
-    db.cat.read().unwrap().colls.range(pre.clone()..).take_while(|(k, _)| k.starts_with(&pre)).map(|(_, c)| c.clone()).collect()
+    Ok(db.catalog()?.colls.range(pre.clone()..).take_while(|(k, _)| k.starts_with(&pre)).map(|(_, c)| c.clone()).collect())
 }
 /// Bytes on disk: documents with their record headers.
 fn disk(d: &Data) -> i64 {
@@ -399,7 +399,7 @@ fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
 fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let scale = opt_int(cx.body, "scale", 1);
-    match cx.srv.db.coll(&ns) {
+    match cx.srv.db.coll(&ns)? {
         Some(c) => stats_of(&c, scale, o),
         None => {
             o.str("ns", &ns);
@@ -416,7 +416,7 @@ fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     let (d, c) = ns.split_once('.').unwrap_or((ns, ""));
     cx.need(On::Ns(d, c), "find")?;
-    let (size, n) = cx.srv.db.coll(ns).map_or((0, 0), |c| {
+    let (size, n) = cx.srv.db.coll(ns)?.map_or((0, 0), |c| {
         let d = c.read();
         (d.bytes, d.ids.count)
     });
@@ -427,7 +427,7 @@ fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let scale = opt_int(cx.body, "scale", 1).max(1);
     let (mut n, mut objs, mut data, mut store, mut idxs, mut isize) = (0, 0, 0, 0, 0, 0);
-    for c in colls(&cx.srv.db, cx.db) {
+    for c in colls(&cx.srv.db, cx.db)? {
         let d = c.read();
         n += 1;
         objs += d.ids.count as i64;
@@ -458,7 +458,7 @@ fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let filter = cx.filter(get(cx.body, b"filter"))?;
     let name_only = opt_bool(cx.body, "nameOnly", false);
     let mut sizes: std::collections::BTreeMap<String, i64> = Default::default();
-    let list: Vec<Arc<Coll>> = cx.srv.db.cat.read().unwrap().colls.values().cloned().collect();
+    let list: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().cloned().collect();
     for c in list {
         let d = c.read();
         *sizes.entry(c.db_name().into()).or_default() += disk(&d) + index_sizes(&d).iter().map(|x| x.1).sum::<i64>();
@@ -501,7 +501,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let filter = cx.filter(get(cx.body, b"filter"))?;
     let mut v = vec![];
-    for c in colls(&cx.srv.db, cx.db) {
+    for c in colls(&cx.srv.db, cx.db)? {
         if own && !cx.may(&On::Ns(cx.db, c.name()), "find") {
             continue;
         }
@@ -544,12 +544,12 @@ fn id_spec() -> Vec<u8> {
 }
 fn need_coll(cx: &Cx, what: &str) -> Res<Arc<Coll>> {
     let ns = cx.ns()?;
-    cx.srv.db.coll(&ns).map_or_else(|| err(NS_NOT_FOUND, format!("{what}{ns}")), Ok)
+    cx.srv.db.coll(&ns)?.map_or_else(|| err(NS_NOT_FOUND, format!("{what}{ns}")), Ok)
 }
 fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = need_coll(cx, "ns does not exist: ")?;
     let mut v = vec![id_spec()];
-    v.extend(c.read().ready().map(|i| i.def.to_doc()));
+    v.extend(c.look()?.ready().map(|i| i.def.to_doc()));
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     open_cursor(cx, Kind::List(v, 0), c.ns.clone(), batch, false, true, o)
 }
@@ -559,7 +559,7 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
     let me = format!("{}:{}", host(), cx.srv.port);
     let coll = || -> Res<Arc<Coll>> {
         let ns = format!("{}.{}", cx.db, from.unwrap_or(""));
-        cx.srv.db.coll(&ns).map_or_else(|| err(NS_NOT_FOUND, format!("Collection [{ns}] not found.")), Ok)
+        cx.srv.db.coll(&ns)?.map_or_else(|| err(NS_NOT_FOUND, format!("Collection [{ns}] not found.")), Ok)
     };
     match name {
         "$collStats" => {
@@ -574,7 +574,7 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
                 o.end(x);
             }
             if get(e.v, b"count").is_some() {
-                o.int("count", c.read().ids.count as i64);
+                o.int("count", c.look()?.ids.count as i64);
             }
             o.end(d);
         }
@@ -744,7 +744,7 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     } else {
         None
     };
-    if cx.srv.db.coll(&ns).is_some_and(|c| c.capped != capped) {
+    if cx.srv.db.coll(&ns)?.is_some_and(|c| c.capped != capped) {
         return err(48, format!("namespace {ns} already exists, but with different options"));
     }
     cx.srv.db.create(&ns, capped).map(|_| ())
@@ -817,7 +817,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         Def::parse(s)?;
     }
-    let made = db.coll(&ns).is_none();
+    let made = db.coll(&ns)?.is_none();
     let c = db.create(&ns, None)?;
     let had: Vec<String> = c.read().ready().map(|i| i.def.name.clone()).collect();
     let before = had.len() + 1;
@@ -835,12 +835,13 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         c.build_index(&db.log, new, compare, &mut || cx.run.tick(0))?;
     }
-    let cat = db.cat.write().unwrap();
-    if let Err(e) = db.save(&cat) {
-        c.write().idx.retain(|i| !i.done() || had.contains(&i.def.name));
+    let saved = db.save(&db.change_catalog());
+    if let Err(e) = saved {
+        let mut d = c.write();
+        d.idx.retain(|i| !i.done() || had.contains(&i.def.name));
+        c.note(&d);
         return Err(e);
     }
-    drop(cat);
     let after = c.read().ready().count() + 1;
     o.int("numIndexesBefore", before as i64);
     o.int("numIndexesAfter", after as i64);
@@ -869,19 +870,22 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if which.as_str() == Some("*") {
             d.idx.retain(|i| !i.done());
         } else {
+            let mut gone = vec![];
             for e in list {
                 if e.as_str() == Some("_id_") || e.t == DOC && e.v == id_key() {
                     return err(72, "cannot drop _id index");
                 }
                 match find_index(&d, &e) {
-                    Some(n) => d.idx.retain(|i| i.def.name != n),
+                    Some(n) => gone.push(n),
                     None if e.t == DOC => return err(27, format!("can't find index with key: {}", json(&e))),
                     None => {}
                 }
             }
+            d.idx.retain(|i| !gone.contains(&i.def.name));
         }
+        c.note(&d);
     }
-    let cat = cx.srv.db.cat.write().unwrap();
+    let cat = cx.srv.db.change_catalog();
     cx.srv.db.save(&cat)?;
     o.int("nIndexesWas", was as i64);
     Ok(())
@@ -924,8 +928,9 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             ix.def.hidden = h.truthy();
             o.bool("hidden_new", ix.def.hidden);
         }
+        c.note(&d);
     }
-    let cat = cx.srv.db.cat.write().unwrap();
+    let cat = cx.srv.db.change_catalog();
     cx.srv.db.save(&cat)
 }
 
@@ -948,7 +953,7 @@ fn password(cx: &Cx) -> Res<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>> {
 }
 /// Changes users or roles and stores that. All or nothing.
 fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
-    let mut cat = cx.srv.db.cat.write().unwrap();
+    let mut cat = cx.srv.db.change_catalog();
     let old = (cat.users.clone(), cat.roles.clone());
     let r = f(&mut cat).and_then(|_| cx.srv.db.save(&cat));
     if r.is_err() {
@@ -984,7 +989,7 @@ fn named(cx: &Cx) -> Res<String> {
 fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
     // the first user may be made from this machine without signing in
-    let first = cx.srv.auth && cx.sess.users.is_empty() && cx.sess.local && cx.db == "admin" && cx.srv.db.cat.read().unwrap().users.is_empty();
+    let first = cx.srv.auth && cx.sess.users.is_empty() && cx.sess.local && cx.db == "admin" && cx.srv.db.catalog()?.users.is_empty();
     if !first {
         cx.need(On::Db(cx.db), "createUser")?;
     }
@@ -1081,14 +1086,14 @@ fn users_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             cx.need(On::Db(&db), "viewUser")?;
         }
     }
-    auth::users_info(&cx.srv.db.cat.read().unwrap(), &cx.arg, cx.db, cx.body, o);
+    auth::users_info(&*cx.srv.db.catalog()?, &cx.arg, cx.db, cx.body, o);
     Ok(())
 }
 fn roles_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for (_, db) in auth::asked(&cx.arg, cx.db, "role") {
         cx.need(On::Db(&db.unwrap_or_default()), "viewRole")?;
     }
-    auth::roles_info(&cx.srv.db.cat.read().unwrap(), &cx.arg, cx.db, cx.body, o);
+    auth::roles_info(&*cx.srv.db.catalog()?, &cx.arg, cx.db, cx.body, o);
     Ok(())
 }
 fn priv_docs(cx: &mut Cx, act: &str) -> Res<Option<Vec<Vec<u8>>>> {
@@ -1277,7 +1282,7 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     let ns = format!("{}.system.profile", cx.db);
     let db = &cx.srv.db;
     // Losing a profile entry must not fail the command it describes.
-    let _ = db.coll(&ns).map_or_else(|| db.create(&ns, Some((1 << 20, 0))), Ok).and_then(|c| c.write().insert(&db.log, &c, &o));
+    let _ = db.coll(&ns).and_then(|c| c.map_or_else(|| db.create(&ns, Some((1 << 20, 0))), Ok)).and_then(|c| c.write().insert(&db.log, &c, &o));
 }
 
 // ---- explain ----
@@ -1336,7 +1341,7 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
         }
         _ => return err(59, format!("Explain failed due to unknown command: {name}")),
     }
-    let c = cx.srv.db.coll(&ns);
+    let c = cx.srv.db.coll(&ns)?;
     let mut shape = Shape { sort: q.sort.clone(), limit: q.limit, skip: q.skip, proj: proj.as_ref().map(|p| p.covered_fields().is_some()), unproject: false };
     if let Some((_, info)) = &agg {
         if let Some((_, sort, limit, skip, _, fields)) = info {
@@ -1527,7 +1532,9 @@ fn winning(p: Option<&Plan>, s: &Shape, c: Option<&Coll>, ran: Option<(i64, &Run
 /// Deletes documents whose TTL index says they are over.
 pub fn expire(db: &Db) {
     crate::expr::set_now(now_ms());
-    let all: Vec<Arc<Coll>> = db.cat.read().unwrap().colls.values().cloned().collect();
+    let Ok(cat) = db.catalog() else { return };
+    let all: Vec<Arc<Coll>> = cat.colls.values().cloned().collect();
+    drop(cat);
     for c in all {
         crate::work::begin(false, None, vec![]);
         let due: Vec<(String, i64, Vec<M>)> = c.read().ready().filter_map(|i| Some((i.def.key[0].0.s.clone(), i.def.ttl?, i.def.partial.iter().map(|p| p.1.clone()).collect()))).collect();

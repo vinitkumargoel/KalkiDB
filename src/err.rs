@@ -37,6 +37,7 @@ pub fn code_name(code: i32) -> &'static str {
         14 => "TypeMismatch",
         15 => "Overflow",
         18 => "AuthenticationFailed",
+        22 => "InvalidBSON",
         20 => "IllegalOperation",
         26 => "NamespaceNotFound",
         27 => "IndexNotFound",

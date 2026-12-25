@@ -1,20 +1,23 @@
 //! The database: collections, their indexes, the catalog file, space reclaiming and recovery.
 //!
-//! Lock order: catalog, then one collection's data, then the log's tail. No thread holds two collections at once.
+//! Lock order: one collection's data, then the catalog, then the log's tail. No thread holds two collections at once. A
+//! collection can be in use for long, so nobody waits for one with the catalog locked.
 use crate::bson::*;
 use crate::btree::Tree;
 use crate::err::*;
 use crate::index::*;
+use crate::lock::{Lock, Reading, Writing};
 use crate::log::{DEL, Log, PUT};
 use crate::work;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-/// Tries at a busy lock before sleeping on it, a few microseconds in all.
-const SPINS: u32 = 100;
+/// How long a network thread waits for a lock before the command moves to the pool.
+const PATIENCE: Duration = Duration::from_millis(2);
 pub const MAX_DOC: usize = 16_777_216;
 
 pub struct Coll {
@@ -23,7 +26,9 @@ pub struct Coll {
     pub uuid: [u8; 16],
     /// Most bytes and documents a capped collection keeps.
     pub capped: Option<(i64, i64)>,
-    data: RwLock<Data>,
+    data: Lock<Data>,
+    /// The finished indexes as the catalog stores them.
+    defs: Mutex<Vec<Vec<u8>>>,
     pub drop: AtomicBool,
 }
 #[derive(Default)]
@@ -40,35 +45,67 @@ pub struct Data {
     /// Set while records and indexes disagree.
     busy: bool,
 }
-/// A thread failed halfway through a change. The log on disk is sound, so a restart puts memory right again.
-fn broken(ns: &str) -> ! {
-    eprintln!("fatal: a change to {ns} failed halfway; stopping, a restart recovers");
-    std::process::abort()
+/// The data of a collection, for changing it.
+pub struct Changing<'a>(Writing<'a, Data>);
+impl std::ops::Deref for Changing<'_> {
+    type Target = Data;
+    #[inline]
+    fn deref(&self) -> &Data {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Changing<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Data {
+        &mut self.0
+    }
+}
+impl Drop for Changing<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // The log on disk is sound, so a restart puts right what is in memory.
+        if self.0.busy && std::thread::panicking() {
+            eprintln!("fatal: a change to a collection failed halfway; stopping, a restart recovers");
+            std::process::abort()
+        }
+    }
+}
+/// Takes a lock for a command. A network thread may not wait long: there the command starts over in the pool. A pool thread
+/// waits until the command is given up.
+fn or_move<T>(got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
+    if work::movable() {
+        return got(Some(PATIENCE)).map_or_else(|| err(OFFLOAD, ""), Ok);
+    }
+    loop {
+        if let Some(g) = got(Some(Duration::from_millis(100))) {
+            return Ok(g);
+        }
+        work::look()?;
+    }
 }
 impl Coll {
-    fn new(id: u32, ns: &str, uuid: [u8; 16], capped: Option<(i64, i64)>) -> Coll {
-        Coll { id, ns: ns.into(), uuid, capped, data: RwLock::default(), drop: AtomicBool::new(false) }
+    fn new(id: u32, ns: &str, uuid: [u8; 16], capped: Option<(i64, i64)>, data: Data) -> Coll {
+        let c = Coll { id, ns: ns.into(), uuid, capped, data: Lock::new(data), defs: Mutex::default(), drop: AtomicBool::new(false) };
+        c.note(&c.read());
+        c
     }
-    pub fn read(&self) -> RwLockReadGuard<'_, Data> {
-        self.data.read().unwrap_or_else(|e| self.usable(e.into_inner()))
+    /// Waits as long as it takes. Only for the pool and background threads.
+    pub fn read(&self) -> Reading<'_, Data> {
+        self.data.read(None).unwrap()
     }
-    pub fn write(&self) -> RwLockWriteGuard<'_, Data> {
-        // most changes take less time than putting this thread to sleep and waking it
-        for _ in 0..SPINS {
-            if let Ok(d) = self.data.try_write() {
-                return d;
-            }
-            std::hint::spin_loop();
-        }
-        self.data.write().unwrap_or_else(|e| self.usable(e.into_inner()))
+    pub fn write(&self) -> Changing<'_> {
+        Changing(self.data.write(None).unwrap())
     }
-    /// After a failure under the lock: carries on if it came before anything had changed.
-    fn usable<G: std::ops::Deref<Target = Data>>(&self, d: G) -> G {
-        if d.busy {
-            broken(&self.ns);
-        }
-        self.data.clear_poison();
-        d
+    /// For commands, wherever they run.
+    pub fn look(&self) -> Res<Reading<'_, Data>> {
+        or_move(|t| self.data.read(t))
+    }
+    pub fn change(&self) -> Res<Changing<'_>> {
+        or_move(|t| self.data.write(t)).map(Changing)
+    }
+    /// Keeps what the catalog will say about the indexes up to date. Call after changing them, with the data locked.
+    pub fn note(&self, d: &Data) {
+        *self.defs.lock().unwrap() = d.ready().map(|i| i.def.to_doc()).collect();
     }
     pub fn db_name(&self) -> &str {
         self.ns.split_once('.').map_or(&self.ns, |x| x.0)
@@ -123,7 +160,7 @@ pub struct Profile {
 pub struct Db {
     dir: PathBuf,
     pub log: Log,
-    pub cat: RwLock<Catalog>,
+    cat: Lock<Catalog>,
     /// Changes whenever the catalog does; lets threads keep their own collection lookups.
     pub version: AtomicU64,
     dropped: Mutex<Vec<Arc<Coll>>>,
@@ -184,7 +221,7 @@ impl Db {
                     let ns = opt_str(c.v, "ns").ok_or_else(|| bad("a collection has no name"))?;
                     let uuid = get(c.v, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
                     let cap = get(c.v, b"size").map(|s| (s.as_i64().unwrap_or(0), opt_int(c.v, "max", 0)));
-                    let c2 = Arc::new(Coll::new(id, ns, uuid, cap));
+                    let c2 = Arc::new(Coll::new(id, ns, uuid, cap, Data::default()));
                     let mut v = vec![];
                     for i in get(c.v, b"idx").iter().flat_map(|i| i.items()) {
                         v.push(Def::parse(i.v).map_err(|e| bad(&e.msg))?);
@@ -215,7 +252,7 @@ impl Db {
             }
         }
         let log = {
-            let mut open: HashMap<u32, RwLockWriteGuard<Data>> = by_id.iter().map(|(id, c)| (*id, c.write())).collect();
+            let mut open: HashMap<u32, Changing> = by_id.iter().map(|(id, c)| (*id, c.write())).collect();
             Log::open(dir, |log, off, r| {
                 let Some(d) = open.get_mut(&r.coll) else {
                     // a dropped collection
@@ -253,6 +290,7 @@ impl Db {
                                 Err(e) => *fail.lock().unwrap() = Some(e.msg),
                             }
                         }
+                        by_id[&id].note(&d);
                     }
                 });
             }
@@ -263,7 +301,7 @@ impl Db {
         Ok(Arc::new(Db {
             dir: dir.into(),
             log,
-            cat: RwLock::new(cat),
+            cat: Lock::new(cat),
             version: AtomicU64::new(1),
             dropped: Mutex::default(),
             profiles: RwLock::default(),
@@ -289,8 +327,8 @@ impl Db {
                 o.i64("max", m);
             }
             let y = o.begin_el(ARRAY, b"idx");
-            for (j, i) in c.read().ready().enumerate() {
-                o.raw(DOC, &idx(j), &i.def.to_doc());
+            for (j, d) in c.defs.lock().unwrap().iter().enumerate() {
+                o.raw(DOC, &idx(j), d);
             }
             o.end(y);
             o.end(x);
@@ -341,7 +379,14 @@ impl Db {
         Ok(())
     }
 
-    pub fn coll(&self, ns: &str) -> Option<Arc<Coll>> {
+    /// The catalog, for commands.
+    pub fn catalog(&self) -> Res<Reading<'_, Catalog>> {
+        or_move(|t| self.cat.read(t))
+    }
+    pub fn change_catalog(&self) -> Writing<'_, Catalog> {
+        self.cat.write(None).unwrap()
+    }
+    pub fn coll(&self, ns: &str) -> Res<Option<Arc<Coll>>> {
         // each thread keeps the collections it found until the catalog changes
         thread_local! {
             static SEEN: std::cell::RefCell<(u64, HashMap<String, Arc<Coll>>)> = std::cell::RefCell::default();
@@ -353,11 +398,13 @@ impl Db {
                 *ver = now;
             }
             if let Some(c) = map.get(ns) {
-                return Some(c.clone());
+                return Ok(Some(c.clone()));
             }
-            let c = self.cat.read().unwrap().colls.get(ns).cloned()?;
-            map.insert(ns.into(), c.clone());
-            Some(c)
+            let c = self.catalog()?.colls.get(ns).cloned();
+            if let Some(c) = &c {
+                map.insert(ns.into(), c.clone());
+            }
+            Ok(c)
         })
     }
     /// Bytes used and in all on the disk the data is on.
@@ -378,14 +425,17 @@ impl Db {
         if !valid_ns(ns) {
             return err(73, format!("Invalid namespace specified '{ns}'"));
         }
-        let mut cat = self.cat.write().unwrap();
+        if work::movable() {
+            return err(OFFLOAD, ""); // this waits for the disk
+        }
+        let mut cat = self.change_catalog();
         if let Some(c) = cat.colls.get(ns) {
             return Ok(c.clone());
         }
         let mut uuid: [u8; 16] = random_bytes();
         uuid[6] = uuid[6] & 0x0F | 0x40;
         uuid[8] = uuid[8] & 0x3F | 0x80;
-        let c = Arc::new(Coll::new(cat.next, ns, uuid, capped));
+        let c = Arc::new(Coll::new(cat.next, ns, uuid, capped, Data::default()));
         cat.next += 1;
         cat.colls.insert(ns.into(), c.clone());
         // On disk before any document that names it.
@@ -396,18 +446,18 @@ impl Db {
         Ok(c)
     }
     pub fn drop_coll(&self, ns: &str) -> Res<Option<usize>> {
-        let mut cat = self.cat.write().unwrap();
+        let mut cat = self.change_catalog();
         let Some(c) = cat.colls.remove(ns) else { return Ok(None) };
         if let Err(e) = self.save(&cat) {
             cat.colls.insert(ns.into(), c);
             return Err(e);
         }
-        let n = c.read().idx.len() + 1;
+        let n = c.defs.lock().unwrap().len() + 1;
         self.discard(c);
         Ok(Some(n))
     }
     pub fn drop_db(&self, db: &str) -> Res<bool> {
-        let mut cat = self.cat.write().unwrap();
+        let mut cat = self.change_catalog();
         let pre = format!("{db}.");
         let names: Vec<String> = cat.colls.keys().filter(|k| k.starts_with(&pre)).cloned().collect();
         let gone: Vec<Arc<Coll>> = names.iter().filter_map(|n| cat.colls.remove(n)).collect();
@@ -425,31 +475,38 @@ impl Db {
         if !valid_ns(from) || !valid_ns(to) {
             return err(73, format!("Invalid namespace: {}", if valid_ns(from) { to } else { from }));
         }
-        let mut cat = self.cat.write().unwrap();
-        let Some(c) = cat.colls.get(from).cloned() else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
-        if from == to {
+        loop {
+            let Some(c) = self.catalog()?.colls.get(from).cloned() else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
+            let mut d = c.write();
+            if !c.drop.load(Acquire) {
+                return self.move_to(&c, &mut d, to, replace);
+            }
+        }
+    }
+    /// Gives a collection's data to a new one with another name.
+    fn move_to(&self, c: &Coll, d: &mut Data, to: &str, replace: bool) -> Res<()> {
+        let mut cat = self.change_catalog();
+        if c.drop.load(Acquire) {
+            return err(crate::exec::MOVED, "");
+        }
+        if c.ns == to {
             return err(20, "Can't rename a collection to itself");
         }
         if cat.colls.contains_key(to) && !replace {
             return err(48, "target namespace exists");
         }
         let old = cat.colls.remove(to);
-        cat.colls.remove(from);
-        let give = |c: &Coll, ns: &str| {
-            let mut d = c.write();
-            c.drop.store(true, Release);
-            Arc::new(Coll { id: c.id, ns: ns.into(), uuid: c.uuid, capped: c.capped, data: RwLock::new(std::mem::take(&mut d)), drop: AtomicBool::new(false) })
-        };
-        let new = give(&c, to);
+        let here = cat.colls.remove(&c.ns);
+        let new = Arc::new(Coll::new(c.id, to, c.uuid, c.capped, std::mem::take(d)));
         cat.colls.insert(to.into(), new.clone());
         if let Err(e) = self.save(&cat) {
-            // back as it was, under an object of its own: threads may already have met the new one
             cat.colls.remove(to);
-            cat.colls.insert(from.into(), give(&new, from));
             cat.colls.extend(old.map(|o| (to.to_string(), o)));
-            self.version.fetch_add(1, Release);
+            cat.colls.extend(here.map(|h| (c.ns.clone(), h)));
+            std::mem::swap(d, &mut new.write());
             return Err(e);
         }
+        c.drop.store(true, Release);
         if let Some(o) = old {
             self.discard(o);
         }
@@ -507,7 +564,7 @@ impl Db {
     }
     /// Copies what is still in use to the end of the log and deletes the segment.
     fn clean(&self, slot: usize) -> Res<bool> {
-        let by_id: HashMap<u32, Arc<Coll>> = self.cat.read().unwrap().colls.values().map(|c| (c.id, c.clone())).collect();
+        let by_id: HashMap<u32, Arc<Coll>> = self.cat.read(None).unwrap().colls.values().map(|c| (c.id, c.clone())).collect();
         let my_seq = self.log.segs[slot].seq.load(Relaxed);
         let oldest = self.log.segs.iter().all(|s| s.seq.load(Relaxed) == 0 || s.seq.load(Relaxed) >= my_seq);
         let end = self.log.end(slot);
@@ -823,6 +880,7 @@ impl Coll {
             }
             if r.is_ok() && to == end {
                 pick(&mut d, name).unwrap().upto = NO_RID;
+                self.note(&d);
                 return Ok(());
             }
             drop(d);
@@ -851,6 +909,7 @@ impl Coll {
                 if d.ids.count <= 2000 {
                     let i = d.build(log, def, &self.ns, tick)?;
                     d.idx.push(i);
+                    self.note(&d);
                     return Ok(());
                 }
                 d.idx.push(Index { upto: 0, ..Index::new(def) });
