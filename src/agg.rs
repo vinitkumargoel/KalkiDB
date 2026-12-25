@@ -284,6 +284,9 @@ fn window(e: &El, sort: &SortSpec) -> Res<Win> {
     let k = key_str(f.key)?;
     let mut w = Win { to, acc: AccDef { name: String::new(), op: "$sum", arg: Ex::Const(V::null()), n: None, sort: vec![] }, lo: None, hi: None, range: None, shift: None };
     if let Some(op) = ["$rank", "$denseRank", "$documentNumber"].iter().find(|n| **n == k) {
+        if sort.len() != 1 {
+            return err(5371602, format!("{k} must be specified with a top level sortBy expression with exactly one element"));
+        }
         w.acc.op = op;
         return Ok(w);
     }
@@ -432,7 +435,7 @@ impl AccDef {
             },
             St::Top(l, seq) => {
                 let mut k = vec![];
-                sort_key(doc, &self.sort, &mut k);
+                sort_key(doc, &self.sort, &mut k)?;
                 *seq += 1;
                 k.extend_from_slice(&seq.to_be_bytes());
                 let n = self.limit()?;
@@ -654,7 +657,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Vec<u8>, n: &mut usize, env: &mut 
         }
         (Stage::Sort(spec), Work::Sort { v, n, mem, top }) => {
             let mut k = vec![];
-            sort_key(doc, spec, &mut k);
+            sort_key(doc, spec, &mut k)?;
             *n += 1;
             *mem += k.len() + doc.len() + 80;
             v.push((k, *n, doc.to_vec()));
@@ -876,7 +879,7 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
         let (mut p, mut k) = (vec![], vec![]);
         let v = by.eval(&Ctx::new(d))?;
         encode(&if v.t == MISSING { El { t: NULL, key: b"", v: b"" } } else { v.el() }, &mut p);
-        sort_key(d, sort, &mut k);
+        sort_key(d, sort, &mut k)?;
         rows.push((p, k, i));
     }
     rows.sort();
@@ -901,9 +904,9 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
                     dense += 1;
                 }
                 match w.acc.op {
-                    "$documentNumber" => col.push(V::i64(i as i64 + 1)),
-                    "$rank" => col.push(V::i64(rank)),
-                    "$denseRank" => col.push(V::i64(dense)),
+                    "$documentNumber" => col.push(V::int(i as i64 + 1)),
+                    "$rank" => col.push(V::int(rank)),
+                    "$denseRank" => col.push(V::int(dense)),
                     _ => {}
                 }
                 if w.acc.op.ends_with("ank") || w.acc.op == "$documentNumber" {
@@ -961,11 +964,12 @@ impl Lookup {
         if let (Some(l), Some(f)) = (&self.local, &self.foreign) {
             let mut v = vec![];
             values(&El { t: DOC, key: b"", v: doc }, &l.segs, &mut |x| match x.t {
-                MISSING => v.push(V::null()),
-                UNDEF => {}
+                MISSING | UNDEF => {}
                 _ => v.push(V::new(x.t, x.v)),
             });
-            v.dedup_by(|a, b| a.el().same(&b.el()));
+            if v.is_empty() {
+                v.push(V::null()); // nothing there finds what has nothing or null
+            }
             let p = if v.len() == 1 && v[0].t != REGEX { P::Cmp(Cmp::Eq, v.pop().unwrap()) } else { P::In(v, vec![]) };
             pipe.insert(0, Stage::Match(M::Path(f.clone(), p)));
         }
@@ -1148,7 +1152,7 @@ impl Agg {
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
         let Agg { cursor, pipe, needs_db, input, .. } = self;
-        let target = pipe.n + want;
+        let target = pipe.n.saturating_add(want);
         let mut end = true;
         if !input.is_empty() {
             let docs = std::mem::take(input);

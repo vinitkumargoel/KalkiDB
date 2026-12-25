@@ -35,15 +35,20 @@ pub struct Data {
     pub ver: u64,
     first: u32,
 }
+/// A thread failed halfway through a change. The log on disk is sound, so a restart puts memory right again.
+fn broken(ns: &str) -> ! {
+    eprintln!("fatal: a change to {ns} failed halfway; stopping, a restart recovers");
+    std::process::abort()
+}
 impl Coll {
     fn new(id: u32, ns: &str, uuid: [u8; 16], capped: Option<(i64, i64)>) -> Coll {
         Coll { id, ns: ns.into(), uuid, capped, data: RwLock::default(), drop: AtomicBool::new(false) }
     }
     pub fn read(&self) -> RwLockReadGuard<'_, Data> {
-        self.data.read().unwrap()
+        self.data.read().unwrap_or_else(|_| broken(&self.ns))
     }
     pub fn write(&self) -> RwLockWriteGuard<'_, Data> {
-        self.data.write().unwrap()
+        self.data.write().unwrap_or_else(|_| broken(&self.ns))
     }
     pub fn db_name(&self) -> &str {
         self.ns.split_once('.').map_or(&self.ns, |x| x.0)

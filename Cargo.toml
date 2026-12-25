@@ -10,7 +10,6 @@ libc = "0.2"
 opt-level = 1
 
 [profile.release]
-panic = "abort"
 codegen-units = 1
 lto = "fat"
 debug = "line-tables-only"

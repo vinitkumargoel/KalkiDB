@@ -249,7 +249,15 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
         o.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
     }
     let at = o.begin();
-    let Some(lsn) = command(srv, sess, stats, body, &seqs, pooled, o) else {
+    // A bug in one command must not take the others down: it fails alone, unless it was changing data, when the
+    // collection's lock refuses to go on (see Coll::write).
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(srv, sess, stats, body, &seqs, pooled, o)));
+    let r = r.unwrap_or_else(|_| {
+        o.truncate(at + 4);
+        write_error(&Err { code: 1, msg: "internal error; the server's log says more".into(), extra: vec![] }, o);
+        Some(0)
+    });
+    let Some(lsn) = r else {
         o.truncate(start);
         return Outcome::Offload;
     };

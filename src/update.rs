@@ -138,7 +138,7 @@ impl Update {
                 }
             }
             if let Op::Rename(to) = &a.op
-                && (items.iter().any(|b| b.path != a.path && clash(&b.path, to)) || clash(&a.path, to)) {
+                && (items[i + 1..].iter().any(|b| matches!(&b.op, Op::Rename(t) if clash(t, to))) || items.iter().any(|b| b.path != a.path && clash(&b.path, to)) || clash(&a.path, to)) {
                     return err(40, format!("Updating the path '{to}' would create a conflict at '{to}'"));
                 }
         }

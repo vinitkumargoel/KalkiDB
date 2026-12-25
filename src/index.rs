@@ -295,6 +295,8 @@ pub const SEEN_I32: u8 = 1;
 pub const SEEN_I64: u8 = 2;
 pub const SEEN_F64: u8 = 4;
 pub const SEEN_OTHER: u8 = 8; // cannot be read back
+pub const SEEN_NULL: u8 = 16;
+pub const SEEN_MISSING: u8 = 32; // looks like null in a key
 
 /// Keys (without record id) of one document, sorted and distinct.
 #[derive(Default)]
@@ -332,14 +334,20 @@ impl Index {
             *a.get_mut() |= b;
         }
     }
-    /// The number type a covered read gives field i, or None when keys cannot be turned back into values.
-    pub fn readable(&self, i: usize) -> Option<u8> {
-        match self.seen[i].load(std::sync::atomic::Ordering::Relaxed) {
-            0 | SEEN_I32 => Some(I32),
-            SEEN_I64 => Some(I64),
-            SEEN_F64 => Some(DOUBLE),
-            _ => None,
+    /// How to turn field i's part of a key back into a value, or None when that cannot be done: the type of its numbers,
+    /// and whether an empty key stands for a missing field (else for null).
+    pub fn readable(&self, i: usize) -> Option<(u8, bool)> {
+        let s = self.seen[i].load(std::sync::atomic::Ordering::Relaxed);
+        if s & SEEN_NULL != 0 && s & SEEN_MISSING != 0 {
+            return None;
         }
+        let num = match s & 15 {
+            0 | SEEN_I32 => I32,
+            SEEN_I64 => I64,
+            SEEN_F64 => DOUBLE,
+            _ => return None,
+        };
+        Some((num, s & SEEN_MISSING != 0))
     }
 }
 impl Def {
@@ -402,7 +410,9 @@ impl Def {
                     I64 => SEEN_I64,
                     DOUBLE if p.e.as_f64() == 0.0 && p.e.as_f64().is_sign_negative() => SEEN_OTHER,
                     DOUBLE => SEEN_F64,
-                    STR | OID | BOOL | DATE | NULL | MISSING | MINKEY | MAXKEY => 0,
+                    NULL => SEEN_NULL,
+                    MISSING => SEEN_MISSING,
+                    STR | OID | BOOL | DATE | MINKEY | MAXKEY => 0,
                     _ => SEEN_OTHER,
                 };
             }
@@ -444,4 +454,10 @@ pub fn cut_key(k: &mut Vec<u8>) {
     k.truncate(MAX_KEY - 16);
     k.extend_from_slice(&a.to_be_bytes());
     k.extend_from_slice(&b.to_be_bytes());
+}
+
+/// Every key a compound sort could give a document whose sort fields share an array.
+pub fn sort_keys(doc: &[u8], sort: &[(Path, bool)]) -> Res<Vec<Vec<u8>>> {
+    let d = Def { name: String::new(), key: sort.to_vec(), key_doc: vec![], unique: false, sparse: false, partial: None, ttl: None, hidden: false };
+    Ok(d.keys(doc)?.v)
 }

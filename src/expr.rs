@@ -1036,7 +1036,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
                     v.dedup_by(|x, y| x.same(y));
                     V::array(v.into_iter().map(own))
                 }
-                "$setIntersection" => match sets.split_first() {
+                "$setIntersection" => match sets.split_last() {
                     None => V::array([]),
                     Some((f, r)) => V::array(f.iter().filter(|x| r.iter().all(|s| has(s, x))).map(|x| own(*x))),
                 },

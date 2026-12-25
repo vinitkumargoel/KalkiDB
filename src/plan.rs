@@ -407,9 +407,18 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         return ready(Access::Scan { back }, true);
     }
     if hinted.as_deref().is_none_or(|h| h == "_id_")
-        && let Some(a) = by_id(&ps) {
-            let one = matches!(&a, Access::Ids(v) if v.len() == 1);
-            return ready(a, w.sort.is_empty() || one);
+        && let Some(Access::Ids(mut v)) = by_id(&ps) {
+            // each once, and in _id order, which a sort may want
+            v.sort_by(|a, b| a.el().cmp(&b.el()));
+            v.dedup_by(|a, b| a.el().same(&b.el()));
+            let mut sorted = w.sort.is_empty() || v.len() <= 1;
+            if let Some((p, desc)) = w.sort.first() && p.s == "_id" {
+                sorted = true;
+                if *desc {
+                    v.reverse();
+                }
+            }
+            return ready(Access::Ids(v), sorted);
         }
     // _id order or ranges use an index built on first need
     let wants_id = hinted.as_deref() == Some("_id_") || ps.iter().any(|p| p.0 == "_id" && bounds(p.1).is_some()) || w.sort.first().is_some_and(|s| s.0.s == "_id");

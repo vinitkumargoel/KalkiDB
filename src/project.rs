@@ -121,7 +121,7 @@ impl Proj {
                 }
                 if e.t == DOC && !is_empty(e.v) {
                     let f = iter(e.v).next().unwrap();
-                    if find && f.key == b"$slice" {
+                    if find && f.key == b"$slice" && (f.t != ARRAY || iter(f.v).next().is_some_and(|x| x.is_num())) {
                         let c = match (f.as_i64(), f.t) {
                             (Some(i), _) => Child::Slice(i, None),
                             (_, ARRAY) => {
@@ -227,11 +227,7 @@ impl Proj {
                     };
                     o.raw(ARRAY, e.key, &V::array(iter(e.v).skip(skip as usize).take(n as usize).map(V::of)).b);
                 }
-                Child::Elem(m) => {
-                    if e.t == ARRAY && let Some(x) = iter(e.v).find(|x| m.matches_value(x)) {
-                        o.raw(ARRAY, e.key, &V::array([V::of(x)]).b);
-                    }
-                }
+                Child::Elem(_) => {}
                 Child::First => {
                     if e.t == ARRAY {
                         o.raw(ARRAY, e.key, &V::array(iter(e.v).skip(at).take(1).map(V::of)).b);
@@ -248,6 +244,11 @@ impl Proj {
                     let v = x.eval(c)?;
                     if v.t != MISSING {
                         o.raw(v.t, k, &v.b);
+                    }
+                }
+                Child::Elem(m) => {
+                    if let Some(e) = get(doc, k) && e.t == ARRAY && let Some(x) = iter(e.v).find(|x| m.matches_value(x)) {
+                        o.raw(ARRAY, k, &V::array([V::of(x)]).b);
                     }
                 }
                 Child::Sub(s) if computes(s) && get(doc, k).is_none() => {

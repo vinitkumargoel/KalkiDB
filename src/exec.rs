@@ -101,6 +101,7 @@ impl Scan {
     }
     /// Looks at up to CHUNK entries under one lock, passing each match on until f says stop.
     fn step(&mut self, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
+        let exact = m.has_expr(); // expressions can fail, and then the query does
         let mut left = CHUNK;
         let mut buf = Vec::new();
         let mut fake = Vec::new();
@@ -111,7 +112,7 @@ impl Scan {
             };
             let at = &mut self.at;
             let mut give = |rid: u32, doc: &[u8], run: &mut Run, seen: &mut Option<HashSet<u32>>| -> Res<bool> {
-                if !m.matches(doc) || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
+                if !(if exact { m.check(doc)? } else { m.matches(doc) }) || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
                     return Ok(true);
                 }
                 f(rid, doc, run)
@@ -206,12 +207,22 @@ impl Scan {
                             fake.clear();
                             let s = fake.begin();
                             let mut o = 0;
+                            let mut id = None;
                             for (n, (path, desc)) in ix.def.key.iter().enumerate() {
-                                // a value keys cannot give back arrived after planning
-                                let Some(used) = ix.readable(n).and_then(|num| decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)) else {
+                                let from = fake.len();
+                                let Some((used, missing)) = ix.readable(n).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
+                                    // a value keys cannot give back arrived after planning
                                     return err(175, "query plan killed :: the index no longer covers the query");
                                 };
                                 o += used;
+                                if missing && fake[from] == NULL {
+                                    fake.truncate(from);
+                                } else if path.s == "_id" && n > 0 {
+                                    id = Some(from..fake.len());
+                                }
+                            }
+                            if let Some(r) = id {
+                                fake[s + 4..r.end].rotate_right(r.len()); // first, as in documents
                             }
                             fake.end(s);
                             if *covered {
@@ -267,8 +278,25 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
     }
 }
 /// The bytes a sort compares.
-pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) {
+pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
     let root = El { t: DOC, key: b"", v: doc };
+    if sort.len() > 1 {
+        let (mut one, mut n) = (None, 0);
+        for (p, _) in sort {
+            if let Some(a) = first_array(root, &p.segs) {
+                n += 1;
+                if one.replace(a).is_some_and(|b| a != b) {
+                    return bad("cannot sort with keys that are parallel arrays");
+                }
+            }
+        }
+        if n > 1 {
+            // fields inside one array are compared item by item, together
+            let k = crate::index::sort_keys(doc, sort)?;
+            o.extend_from_slice(k.iter().min().map_or(&[][..], |k| k));
+            return Ok(());
+        }
+    }
     for (p, desc) in sort {
         // arrays sort by their lowest item, or highest when descending
         let mut best: Option<Vec<u8>> = None;
@@ -299,6 +327,17 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) {
         let k = best.unwrap_or(vec![5]);
         o.extend(k.iter().map(|b| if *desc { !b } else { *b }));
     }
+    Ok(())
+}
+/// The array a path runs into first, by address.
+fn first_array(mut e: El, segs: &[Box<[u8]>]) -> Option<*const u8> {
+    for s in segs {
+        if e.t != DOC {
+            break;
+        }
+        e = get(e.v, s)?;
+    }
+    (e.t == ARRAY).then_some(e.v.as_ptr())
 }
 /// Values at a path the way index keys see them.
 pub fn values(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El)) {
@@ -368,7 +407,7 @@ impl Cursor {
             let looked = run.docs + run.keys;
             scan.step(&d, &db.log, &q.filter, run, &mut |rid, doc, _| {
                 k.clear();
-                sort_key(doc, &q.sort, &mut k);
+                sort_key(doc, &q.sort, &mut k)?;
                 if worst.as_ref().is_some_and(|w| k[..] > w[..]) {
                     return Ok(true);
                 }

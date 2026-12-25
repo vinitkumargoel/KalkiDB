@@ -382,7 +382,7 @@ impl P {
                 REGEX => e.v == &val.b[..],
                 _ => false,
             },
-            P::Elem(m) => e.t == ARRAY && iter(e.v).any(|x| m.test(&x)),
+            P::Elem(m) => e.t == ARRAY && iter(e.v).any(|x| m.test_item(&x)),
             P::Bits(mask, set, all) => match e.as_i64() {
                 Some(i) if e.is_num() => {
                     let hit = if *set { i as u64 } else { !(i as u64) } & mask;
@@ -420,6 +420,11 @@ impl M {
             M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| expr::truthy(&v.el())),
             M::Sample(r) => expr::random() < *r,
         }
+    }
+    /// Tests an array's item. A filter on fields reads an item that is an array as if it were a document.
+    fn test_item(&self, x: &El) -> bool {
+        let fields = matches!(self, M::And(v) if matches!(&v[..], [M::Path(p, P::Type(_)), _] if p.segs.is_empty()));
+        if x.t == ARRAY && fields { self.test(&El { t: DOC, ..*x }) } else { self.test(x) }
     }
     /// Runs $expr parts once so that a failing expression is reported instead of read as "no match".
     pub fn check(&self, doc: &[u8]) -> Res<bool> {
@@ -479,7 +484,7 @@ impl M {
                         continue;
                     }
                     let hit = iter(a.v).position(|x| match pred {
-                        P::Elem(m) if segs.is_empty() => m.test(&x),
+                        P::Elem(m) if segs.is_empty() => m.test_item(&x),
                         _ => walk(&x, &segs, &mut |e| pred.test(e)),
                     });
                     found = hit.or(found);
