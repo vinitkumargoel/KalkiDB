@@ -633,7 +633,22 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
     set(&sock, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 5);
     let id = srv.conns_made.fetch_add(1, Relaxed) + 1;
     let gone = Arc::new(AtomicBool::new(false));
-    let sess = Session { id, addr: addr.to_string(), local: addr.ip().is_loopback(), app: String::new(), cert: None, users: vec![], privs: vec![], ver: 0, scram: None, gone: gone.clone() };
+    let server = sock.local_addr().map_or(addr.ip(), |a| a.ip()).to_canonical();
+    let sess = Session {
+        id,
+        addr: addr.to_string(),
+        client: addr.ip().to_canonical(),
+        server,
+        local: addr.ip().to_canonical().is_loopback(),
+        app: String::new(),
+        cert: None,
+        users: vec![],
+        ids: vec![],
+        privs: vec![],
+        ver: 0,
+        scram: None,
+        gone: gone.clone(),
+    };
     let line = if srv.tls.is_some() { Line::New } else { Line::Plain };
     let c = Conn { sock, line, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, dead: false, held: Mem::default(), gone };
     let w = all.iter().min_by_key(|w| w.conns.load(Relaxed)).unwrap();

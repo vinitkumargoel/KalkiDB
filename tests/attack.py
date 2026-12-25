@@ -94,7 +94,7 @@ def rights():
         (ro, "one", {"drop": "c"}, 13), (ro, "one", {"createIndexes": "c", "indexes": [{"key": {"a": 1}, "name": "a"}]}, 13), (ro, "one", {"collMod": "c"}, 13), (ro, "one", {"dropDatabase": 1}, 13), (ro, "one", {"profile": 2}, 13), (rw, "one", {"dropDatabase": 1}, 13),
         (rw, "admin", {"renameCollection": "two.secret", "to": "one.stolen"}, 13), (rw, "admin", {"renameCollection": "one.c", "to": "two.c"}, 13), (owner, "admin", {"renameCollection": "two.secret", "to": "one.stolen"}, 13),
         (owner, "admin", {"shutdown": 1}, 13), (owner, "admin", {"setParameter": 1, "logLevel": 1}, 13), (owner, "admin", {"currentOp": 1}, 13), (owner, "admin", {"fsync": 1}, 13), (owner, "admin", {"getLog": "global"}, 13), (owner, "admin", {"killOp": 1, "op": 1}, 13), (owner, "one", {"createUser": "x4", "pwd": "x", "roles": [{"role": "readAnyDatabase", "db": "admin"}]}, 13),
-        (owner, "one", {"insert": "system.users", "documents": [{"a": 1}]}, None), (r, "admin", {"insert": "system.users", "documents": [{"a": 1}]}, None), (r, "admin", {"update": "system.users", "updates": [{"q": {}, "u": {"$set": {"roles": []}}}]}, None), (owner, "one", {"insert": "system.profile", "documents": [{"a": 1}]}, None),
+        (owner, "one", {"insert": "system.users", "documents": [{"a": 1}]}, None), (r, "admin", {"insert": "system.users", "documents": [{"a": 1}]}, None), (r, "admin", {"update": "system.users", "updates": [{"q": {}, "u": {"$unset": {"credentials": 1}}}]}, None), (client("uaany", "pw"), "admin", {"update": "system.users", "updates": [{"q": {}, "u": {"$set": {"roles": []}}}]}, 13), (owner, "one", {"insert": "system.profile", "documents": [{"a": 1}]}, None),
     ]
     for who, db, cmd, want in T:
         if other and who is r: continue  # there root may write to the system collections
@@ -129,7 +129,7 @@ def rights():
 def sock_auth(s, user, pw, db, cheat=None):
     """SCRAM-SHA-256 by hand; cheat names a step to do wrong."""
     nonce = base64.b64encode(os.urandom(18)).decode(); bare = f"n={user},r={nonce}"
-    a = ask(s, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": ("n,," + bare).encode(), "$db": db})
+    a = ask(s, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": ("n,," + bare).encode(), "options": {"skipEmptyExchange": True}, "$db": db})
     if a is None or a["ok"] == 0: return a
     first = a["payload"].decode(); p = dict(x.split("=", 1) for x in first.split(","))
     salted = hashlib.pbkdf2_hmac("sha256", pw.encode(), base64.b64decode(p["s"]), int(p["i"])); ck = hmac.digest(salted, b"Client Key", "sha256"); sk = hashlib.sha256(ck).digest()
@@ -153,10 +153,10 @@ def signin():
         x = ask(s, probe); check(x is None or x.get("code") == 13, f"rights after a failed sign-in {cheat}: {x}")
     s = raw(); x = sock_auth(s, "root", "right horse", "admin"); check(x["ok"] == 1, x); check(ask(s, probe)["ok"] == 1, "signed in")
     # a proof seen on one connection is worth nothing on another, nor twice
-    a = raw(); st, final = sock_auth(a, "root", "right horse", "admin", "keep"); b = raw(); ask(b, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": b"n,,n=root,r=abc", "$db": "admin"})
+    a = raw(); st, final = sock_auth(a, "root", "right horse", "admin", "keep"); b = raw(); ask(b, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": b"n,,n=root,r=abcdef", "$db": "admin"})
     for x in (b, raw()): y = ask(x, {"saslContinue": 1, "conversationId": 1, "payload": final, "$db": "admin"}); check(y["ok"] == 0, "proof replayed"); check(ask(x, probe)["code"] == 13, "replay gave rights")
     # names cannot be tried out: known and unknown ones look alike, and stay the same when asked again
-    def salt(n): s = raw(); return dict(x.split("=", 1) for x in ask(s, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": f"n,,n={n},r=abc".encode(), "$db": "admin"})["payload"].decode().split(","))
+    def salt(n): s = raw(); return dict(x.split("=", 1) for x in ask(s, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": f"n,,n={n},r=abcdef".encode(), "$db": "admin"})["payload"].decode().split(","))
     k, u = salt("root"), salt("ghost"); check(len(k["s"]) == len(u["s"]) and k["i"] == u["i"] and salt("ghost")["s"] == u["s"] and salt("root")["s"] == k["s"], "unknown names can be told apart")
     h = [ask(raw(), {"hello": 1, "saslSupportedMechs": f"admin.{n}", "$db": "admin"}).get("saslSupportedMechs") for n in ("root", "ghost")]; check(h[0] == h[1], f"hello tells names apart {h}")
     # strange payloads
@@ -177,7 +177,7 @@ def signin():
     def guess():
         s = raw()
         for i in range(500): x = sock_guess(s); n[0] += x["ok"] == 0
-    def sock_guess(s): ask(s, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": b"n,,n=root,r=abc", "$db": "admin"}); return ask(s, {"saslContinue": 1, "conversationId": 1, "payload": b"c=biws,r=abc,p=" + base64.b64encode(os.urandom(32)), "$db": "admin"})
+    def sock_guess(s): ask(s, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": b"n,,n=root,r=abcdef", "$db": "admin"}); return ask(s, {"saslContinue": 1, "conversationId": 1, "payload": b"c=biws,r=abcdef,p=" + base64.b64encode(os.urandom(32)), "$db": "admin"})
     th = [threading.Thread(target=guess) for _ in range(8)]; [x.start() for x in th]
     lat = []
     c = client("root", "right horse")
