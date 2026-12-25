@@ -22,7 +22,7 @@ enum Op {
     PullAll(Vec<V<'static>>),
     Pop(bool),
     Date(bool),
-    Bit(Vec<(u8, i64)>),
+    Bit(Vec<(u8, i64, bool)>),
     Rename(String),
 }
 pub struct Item {
@@ -146,7 +146,7 @@ impl Update {
                                 _ => return bad("The $bit modifier only supports 'and', 'or', and 'xor'"),
                             };
                             match x.as_i64() {
-                                Some(i) if x.is_int() => b.push((k, i)),
+                                Some(i) if x.is_int() => b.push((k, i, x.t == I64)),
                                 _ => return bad("The $bit modifier field must be an Integer(32/64 bit)"),
                             }
                         }
@@ -577,15 +577,14 @@ impl Op {
                     Some(e) if e.is_int() => (e.as_i64().unwrap(), e.t == I64),
                     Some(e) => return bad(format!("Cannot apply $bit to a value of non-integral type {}", type_name(e.t))),
                 };
-                for (k, x) in ops {
-                    long |= i32::try_from(*x).is_err();
+                for (k, x, l) in ops {
+                    long |= l;
                     i = match k {
                         0 => i & x,
                         1 => i | x,
                         _ => i ^ x,
                     };
                 }
-                *wrote = true;
                 if long { V::i64(i) } else { V::i32(i as i32) }
             }
             Op::Push { each, slice, sort, pos } => {
