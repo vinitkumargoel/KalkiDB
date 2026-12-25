@@ -96,7 +96,7 @@ def pipeline():
 check("100 requests before the first answer is read", True, pipeline)
 def gone():
     s = raw(prefer)
-    s.sendall(msg({"aggregate": "crowd", "cursor": {}, "$db": "t", "comment": "gone", "pipeline": [{"$lookup": {"from": "crowd", "pipeline": [{"$lookup": {"from": "crowd", "pipeline": [], "as": "x"}}, {"$count": "n"}], "as": "x"}}, {"$count": "n"}]}))
+    s.sendall(msg({"aggregate": "crowd", "cursor": {}, "$db": "t", "comment": "gone", "pipeline": [{"$lookup": {"from": "crowd", "let": {"i": "$_id"}, "pipeline": [{"$match": {"$expr": {"$ne": [{"$concat": ["$_id", "$$i"]}, ""]}}}, {"$count": "n"}], "as": "x"}}, {"$count": "n"}]}))
     a = client(prefer).admin
     runs = lambda: sum(o.get("command", {}).get("comment") == "gone" for o in a.command("currentOp")["inprog"])
     time.sleep(0.5); before = runs(); s.close(); time.sleep(1.5)
