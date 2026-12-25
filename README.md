@@ -80,7 +80,7 @@ DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 w
 - SandpiperDB leaves documents in the operating system's file cache instead of a cache of its own. That memory counts as
   resident, but the system takes it back whenever another program needs it. Reads are slower until it fills again.
 - Why reads stop short of 10x MongoDB's: about 70% of SandpiperDB's time per read is spent in the kernel's network code. An empty
-  command (`ping`) reaches 412,000 a second, so a database that did no work would be about 12x here.
+  command (`ping`) reaches 304,000 a second, so a database that did no work would be about 9x here.
 - Through one Node.js process the difference is small (from 11% slower to 75% faster in a benchmark of one application),
   because the driver is the bottleneck.
 
