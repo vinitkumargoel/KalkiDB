@@ -48,7 +48,6 @@ pub fn spec(name: &str) -> Option<Spec> {
         "listIndexes" => Spec(list_indexes, Ns("listIndexes"), false),
         "collStats" | "collstats" => Spec(coll_stats, Ns("collStats"), true),
         "dbStats" | "dbstats" => Spec(db_stats, Db("dbStats"), true),
-        "dataSize" => Spec(data_size, Signed, true),
         "create" => Spec(create, Signed, true),
         "drop" => Spec(drop_coll, Ns("dropCollection"), true),
         "dropDatabase" => Spec(drop_database, Db("dropDatabase"), true),
@@ -56,7 +55,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "dropIndexes" | "deleteIndexes" => Spec(drop_indexes, Ns("dropIndex"), true),
         "collMod" => Spec(coll_mod, Ns("collMod"), true),
         "renameCollection" => Spec(rename, Signed, true),
-        "validate" => Spec(validate_coll, Ns("validate"), true),
+        "validate" => Spec(crate::upkeep::validate_coll, Ns("validate"), true),
         "compact" => Spec(compact, Ns("compact"), true),
         "fsync" => Spec(fsync, Cluster("fsync"), true),
         "profile" => Spec(set_profile, Signed, true),
@@ -298,7 +297,7 @@ fn get_log(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.raw(ARRAY, b"log", EMPTY);
     Ok(())
 }
-fn host() -> String {
+pub fn host() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map_or("localhost".into(), |s| s.trim().into())
 }
 fn proc_kb(file: &str, key: &str) -> i64 {
@@ -412,7 +411,7 @@ fn fsync(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 // ---- listings and statistics ----
 
-fn colls(db: &Db, name: &str) -> Res<Vec<Arc<Coll>>> {
+pub fn colls(db: &Db, name: &str) -> Res<Vec<Arc<Coll>>> {
     let pre = format!("{name}.");
     Ok(db.catalog()?.colls.range(pre.clone()..).take_while(|(k, _)| k.starts_with(&pre)).map(|(_, c)| c.clone()).collect())
 }
@@ -442,7 +441,7 @@ fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
     o.i32("freeStorageSize", 0);
     o.bool("capped", c.capped.is_some());
     if let Some((s, m)) = c.capped {
-        o.int("maxSize", s);
+        put_num(o, "maxSize", s, scale);
         o.int("max", m);
     }
     let sizes = index_sizes(&d);
@@ -458,7 +457,11 @@ fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
 }
 fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
-    let scale = opt_int(cx.body, "scale", 1);
+    cx.fields(&[("scale", "n")])?;
+    let scale = get(cx.body, b"scale").map_or(1, |s| s.as_f64() as i64);
+    if scale < 1 {
+        return bad(format!("BSON field 'scale' value must be >= 1, actual value '{scale}'"));
+    }
     match cx.srv.db.coll(&ns)? {
         Some(c) => stats_of(&c, scale, o),
         None => {
@@ -472,23 +475,14 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let ns = cx.arg.as_str().unwrap_or("");
-    let (d, c) = ns.split_once('.').unwrap_or((ns, ""));
-    if let Some(k) = ["min", "max", "keyPattern"].iter().find(|k| get(cx.body, k.as_bytes()).is_some_and(|e| !is_empty(e.v))) {
-        return err(115, format!("dataSize option '{k}' is not supported"));
-    }
-    cx.need(On::Ns(d, c), "find")?;
-    let (size, n) = cx.srv.db.coll(ns)?.map_or((0, 0), |c| {
-        let d = c.read();
-        (d.bytes, d.ids.count)
-    });
-    o.i64("size", size as i64);
-    o.i64("numObjects", n as i64);
-    Ok(())
-}
 fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let scale = opt_int(cx.body, "scale", 1).max(1);
+    cx.fields(&[("scale", "n"), ("freeStorage", "n")])?;
+    let scale = get(cx.body, b"scale").map_or(1, |s| s.as_f64() as i64);
+    if !(1..=1 << 50).contains(&scale) {
+        return bad("Scale factor must be greater than zero and less than or equal to 2^50");
+    }
+    let free = opt_int(cx.body, "freeStorage", 0) != 0;
+    let size = |n: i64| n as f64 / scale as f64;
     let (mut n, mut objs, mut data, mut store, mut idxs, mut isize) = (0, 0, 0, 0, 0, 0);
     for c in colls(&cx.srv.db, cx.db)? {
         let d = c.read();
@@ -501,19 +495,31 @@ fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         isize += s.iter().map(|x| x.1).sum::<i64>();
     }
     o.str("db", cx.db);
-    o.int("collections", n);
-    o.i32("views", 0);
-    o.int("objects", objs);
+    o.i64("collections", n);
+    o.i64("views", 0);
+    o.i64("objects", objs);
     o.f64("avgObjSize", if objs > 0 { data as f64 / objs as f64 } else { 0.0 });
-    o.f64("dataSize", (data / scale) as f64);
-    o.f64("storageSize", (store / scale) as f64);
-    o.int("indexes", idxs);
-    o.f64("indexSize", (isize / scale) as f64);
-    o.f64("totalSize", ((store + isize) / scale) as f64);
-    o.int("scaleFactor", scale);
+    o.f64("dataSize", size(data));
+    o.f64("storageSize", size(store));
+    if free {
+        o.f64("freeStorageSize", 0.0);
+    }
+    o.i64("indexes", idxs);
+    o.f64("indexSize", size(isize));
+    if free {
+        o.f64("indexFreeStorageSize", 0.0);
+    }
+    o.f64("totalSize", size(store + isize));
+    if free {
+        o.f64("totalFreeStorageSize", 0.0);
+    }
+    o.i64("scaleFactor", scale);
+    if n == 0 {
+        return Ok(());
+    }
     let (used, total) = cx.srv.db.disk_space();
-    o.f64("fsUsedSize", (used / scale as u64) as f64);
-    o.f64("fsTotalSize", (total / scale as u64) as f64);
+    o.f64("fsUsedSize", size(used as i64));
+    o.f64("fsTotalSize", size(total as i64));
     Ok(())
 }
 fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -621,7 +627,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     open_cursor(cx, Kind::List(v, 0), format!("{}.$cmd.listCollections", cx.db), batch, false, true, o)
 }
-fn id_spec() -> Vec<u8> {
+pub fn id_spec() -> Vec<u8> {
     let mut o = Vec::new();
     let d = o.begin();
     o.i32("v", 2);
@@ -649,7 +655,7 @@ fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// The documents of $collStats, $indexStats and $currentOp.
 pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8>> {
     let mut o = vec![];
-    let me = format!("{}:{}", host(), cx.srv.port);
+    let me = cx.srv.host();
     let coll = || -> Res<Arc<Coll>> {
         let ns = format!("{}.{}", cx.db, from.unwrap_or(""));
         cx.srv.db.coll(&ns)?.map_or_else(|| err(NS_NOT_FOUND, format!("Collection [{ns}] not found.")), Ok)
@@ -743,7 +749,7 @@ fn current_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if !own {
         cx.need(On::Cluster, "inprog")?;
     }
-    let me = format!("{}:{}", host(), cx.srv.port);
+    let me = cx.srv.host();
     // everything that is not an option of its own is a test for the operations
     let mut f = vec![];
     let d = f.begin();
@@ -775,51 +781,11 @@ fn kill_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("info", "attempting to kill op");
     Ok(())
 }
-fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let c = need_coll(cx, "Collection '")?;
-    let db = &cx.srv.db;
-    let d = c.read();
-    let mut errors = vec![];
-    for rid in 0..d.ids.loc.len() as u32 {
-        let Some(doc) = d.doc(&db.log, rid) else { continue };
-        let ok = validate(doc, 0).is_some_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(&db.log, &id) == Some(rid));
-        if !ok {
-            errors.push(V::str(&format!("record {rid} is damaged or cannot be found by its _id")));
-        }
-    }
-    let mut keys = vec![("_id_".to_string(), d.ids.count)];
-    for i in d.ready() {
-        // every key an index should have, and no others
-        let (mut n, mut b) = (0, vec![]);
-        for rid in 0..d.ids.loc.len() as u32 {
-            let Some(doc) = d.doc(&db.log, rid) else { continue };
-            for mut k in i.keys(doc)?.v {
-                k.extend_from_slice(&rid.to_be_bytes());
-                n += 1;
-                if !i.tree.read(i.tree.seek(&k), &mut b) || b != k {
-                    errors.push(V::str(&format!("index {} misses a key of record {rid}", i.def.name)));
-                }
-            }
-        }
-        if n != i.tree.len {
-            errors.push(V::str(&format!("index {} has {} keys, expected {n}", i.def.name, i.tree.len)));
-        }
-        keys.push((i.def.name.clone(), n));
-    }
-    o.str("ns", &c.ns);
-    o.bool("valid", errors.is_empty());
-    o.int("nInvalidDocuments", 0);
-    o.int("nrecords", d.ids.count as i64);
-    o.int("nIndexes", keys.len() as i64);
-    let k = o.begin_el(DOC, b"keysPerIndex");
-    keys.iter().for_each(|(n, c)| o.int(n, *c as i64));
-    o.end(k);
-    o.raw(ARRAY, b"warnings", EMPTY);
-    errors.truncate(100);
-    o.raw(ARRAY, b"errors", &V::array(errors).b);
-    Ok(())
-}
 fn compact(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("force", "f"), ("dryRun", "f"), ("freeSpaceTargetMB", "n")])?;
+    if get(cx.body, b"freeSpaceTargetMB").is_some_and(|t| t.is_num() && t.as_f64() < 1.0) {
+        return bad(format!("BSON field 'freeSpaceTargetMB' value must be >= 1, actual value '{}'", opt_int(cx.body, "freeSpaceTargetMB", 0)));
+    }
     need_coll(cx, "collection does not exist: ")?;
     let before = cx.srv.db.log.usage().0;
     cx.srv.db.tidy()?;
@@ -869,10 +835,21 @@ fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[(cx.name, "n!")])?;
+    if cx.arg.as_i64() != Some(1) {
+        return err(5255100, "Have to pass 1 as 'drop' parameter");
+    }
+    if cx.db == "admin" {
+        return err(20, "Dropping the 'admin' database is prohibited.");
+    }
     cx.srv.db.drop_db(cx.db).map(|_| ())
 }
 fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let (Some(from), Some(to)) = (cx.arg.as_str(), opt_str(cx.body, "to")) else { return err(PARSE, "renameCollection needs a source and 'to'") };
+    cx.fields(&[(cx.name, "s!"), ("to", "s!"), ("stayTemp", "b")])?;
+    if get(cx.body, b"dropTarget").is_some_and(|e| !matches!(e.t, BOOL | BIN | NULL)) {
+        return err(TYPE, "BSON field 'renameCollection.dropTarget' is the wrong type, expected types '[bool, binData]'");
+    }
+    let (from, to) = (cx.arg.as_str().unwrap_or(""), opt_str(cx.body, "to").unwrap_or(""));
     let split = |n: &str| n.split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
     let ((fd, fc), (td, tc)) = (split(from), split(to));
     let replace = opt_bool(cx.body, "dropTarget", false);
@@ -889,9 +866,6 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     if replace {
         cx.need(On::Ns(&td, &tc), "dropCollection")?;
-    }
-    if tc.is_empty() || tc.contains('$') {
-        return err(73, format!("Invalid target namespace: {to}"));
     }
     cx.srv.db.rename(from, to, replace)
 }
@@ -983,14 +957,18 @@ fn find_index(d: &Data, e: &El) -> Option<String> {
 fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = need_coll(cx, "ns not found ")?;
     let Some(which) = get(cx.body, b"index") else { return err(40414, "BSON field 'dropIndexes.index' is missing but a required field") };
+    if !matches!(which.t, STR | DOC | ARRAY) || which.items().any(|e| which.t == ARRAY && e.t != STR) {
+        return err(TYPE, format!("BSON field 'dropIndexes.index' is the wrong type '{}', expected types '[string, object]'", type_name(which.t)));
+    }
     let was;
+    let all = which.as_str() == Some("*") || which.t == ARRAY && iter(which.v).any(|e| e.as_str() == Some("*"));
     {
         let mut d = c.write();
         check_live(&c)?;
         was = d.ready().count() + 1;
         let one = [which];
         let list: Vec<El> = if which.t == ARRAY { iter(which.v).collect() } else { one.to_vec() };
-        if which.as_str() == Some("*") {
+        if all {
             d.idx.retain(|i| !i.done());
         } else {
             let mut gone = vec![];
@@ -998,11 +976,7 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 if e.as_str() == Some("_id_") || e.t == DOC && e.v == id_key() {
                     return err(72, "cannot drop _id index");
                 }
-                match find_index(&d, &e) {
-                    Some(n) => gone.push(n),
-                    None if e.t == DOC => return err(27, format!("can't find index with key: {}", json(&e))),
-                    None => {}
-                }
+                gone.extend(find_index(&d, &e));
             }
             d.idx.retain(|i| !gone.contains(&i.def.name));
         }
@@ -1011,20 +985,46 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let cat = cx.srv.db.change_catalog();
     cx.srv.db.save(&cat)?;
     o.int("nIndexesWas", was as i64);
+    if all {
+        o.str("msg", "non-_id indexes dropped for collection");
+    }
     Ok(())
+}
+/// collMod's cappedSize and cappedMax.
+fn relimit(cx: &Cx, c: &Coll) -> Res<()> {
+    let [size, max] = ["cappedSize", "cappedMax"].map(|k| get(cx.body, k.as_bytes()).filter(|e| e.is_num()).map(|e| e.as_f64() as i64));
+    if size.or(max).is_none() {
+        return Ok(());
+    }
+    if let Some(s) = size.filter(|s| !(1..=1 << 50).contains(s)) {
+        return bad(if s < 1 { format!("BSON field 'cappedSize' value must be >= 1, actual value '{s}'") } else { format!("BSON field 'cappedSize' value must be <= 1125899906842624, actual value '{s}'") });
+    }
+    let Some((s, m)) = c.capped else { return err(72, "Collection must be capped.") };
+    let m = max.map_or(m, |m| if m <= 0 { i32::MAX as i64 } else { m });
+    cx.srv.db.limit(c, (size.unwrap_or(s), m), true)
 }
 fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = need_coll(cx, "ns does not exist: ")?;
-    for k in ["validator", "viewOn", "timeseries", "cappedSize", "cappedMax", "expireAfterSeconds", "changeStreamPreAndPostImages", "dryRun"] {
+    for k in ["validator", "viewOn", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages"] {
         if get(cx.body, k.as_bytes()).is_some_and(|e| if e.t == DOC { iter(e.v).any(|x| x.truthy()) } else { e.truthy() }) {
             return err(115, format!("collMod option '{k}' is not supported"));
         }
     }
+    cx.fields(&[("index", "o"), ("dryRun", "f"), ("cappedSize", "n"), ("cappedMax", "n")])?;
+    let dry = opt_bool(cx.body, "dryRun", false);
+    if dry && get(opt_doc(cx.body, "index"), b"unique").is_none() {
+        return err(72, "dry run mode requires an valid index modification.");
+    }
+    relimit(cx, &c)?;
+    let Some(c) = cx.srv.db.coll(&c.ns)? else { return Ok(()) };
     let Some(i) = get(cx.body, b"index").filter(|i| i.t == DOC) else { return Ok(()) };
     for e in iter(i.v) {
         match e.key {
-            b"name" | b"keyPattern" | b"hidden" | b"expireAfterSeconds" => {}
-            b"unique" | b"prepareUnique" | b"forceNonUnique" => return err(115, format!("changing an index's '{}' is not supported", String::from_utf8_lossy(e.key))),
+            b"name" | b"keyPattern" => {}
+            b"hidden" | b"unique" | b"prepareUnique" | b"forceNonUnique" | b"expireAfterSeconds" if e.is_num() || e.t == BOOL && e.key != b"expireAfterSeconds" => {}
+            k @ (b"hidden" | b"unique" | b"prepareUnique" | b"forceNonUnique" | b"expireAfterSeconds") => {
+                return err(TYPE, format!("BSON field 'collMod.index.{}' is the wrong type '{}', expected types '[long, int, bool, double, decimal]'", String::from_utf8_lossy(k), type_name(e.t)));
+            }
             k => return err(40415, format!("BSON field 'collMod.index.{}' is an unknown field.", String::from_utf8_lossy(k))),
         }
     }
@@ -1034,12 +1034,38 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let by = match (get(i.v, b"name"), get(i.v, b"keyPattern")) {
             (Some(n), None) => n,
             (None, Some(k)) => k,
+            (Some(_), _) => return err(72, "Cannot specify both key pattern and name."),
             _ => return err(72, "Must specify either index name or key pattern"),
         };
+        let changes = ["expireAfterSeconds", "hidden", "unique", "prepareUnique", "forceNonUnique"];
+        if !changes.iter().any(|k| get(i.v, k.as_bytes()).is_some()) {
+            return err(72, "no expireAfterSeconds, hidden, unique, or prepareUnique field");
+        }
+        if by.as_str() == Some("_id_") || by.t == DOC && by.v == id_key() {
+            if get(i.v, b"expireAfterSeconds").is_some() {
+                return err(72, "the _id field does not support TTL indexes");
+            }
+            return if opt_bool(i.v, "hidden", false) { bad("can't hide _id index") } else { Ok(()) };
+        }
         let Some(n) = find_index(&d, &by) else {
             return err(27, format!("cannot find index {} for ns {}", if by.t == DOC { json(&by) } else { by.as_str().unwrap_or("").into() }, c.ns));
         };
         let ix = d.idx.iter_mut().find(|i| i.def.name == n).unwrap();
+        // everything that can be refused comes before the first change
+        if let Some(u) = get(i.v, b"unique") {
+            if !u.truthy() {
+                return bad("Cannot make index non-unique");
+            }
+            if !ix.def.unique && !ix.def.prepare {
+                return err(72, "Cannot make index unique with 'prepareUnique=false'. Run collMod to set it first.");
+            }
+            if !ix.def.unique && ix.repeats() {
+                return err(359, "Cannot convert the index to unique. Please resolve conflicting documents before running collMod again.");
+            }
+        }
+        if dry {
+            return Ok(());
+        }
         if let Some(t) = get(i.v, b"expireAfterSeconds") {
             if !t.is_num() || t.as_f64() < 0.0 || t.as_f64() > i32::MAX as f64 {
                 return err(72, "TTL index 'expireAfterSeconds' option must be numeric and within an acceptable range");
@@ -1053,10 +1079,24 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
             o.i64("expireAfterSeconds_new", new);
         }
-        if let Some(h) = get(i.v, b"hidden") {
-            o.bool("hidden_old", ix.def.hidden);
-            ix.def.hidden = h.truthy();
-            o.bool("hidden_new", ix.def.hidden);
+        let mut switch = |k: &str, now: &mut bool| {
+            if let Some(new) = get(i.v, k.as_bytes()).map(|e| e.truthy()).filter(|n| n != now) {
+                o.bool(&format!("{k}_old"), *now);
+                o.bool(&format!("{k}_new"), new);
+                *now = new;
+            }
+        };
+        switch("hidden", &mut ix.def.hidden);
+        if !ix.def.unique {
+            switch("prepareUnique", &mut ix.def.prepare);
+        }
+        if opt_bool(i.v, "unique", false) && !ix.def.unique {
+            (ix.def.unique, ix.def.prepare) = (true, false);
+            o.bool("unique_new", true);
+        }
+        if opt_bool(i.v, "forceNonUnique", false) && ix.def.unique {
+            ix.def.unique = false;
+            o.bool("forceNonUnique_new", true);
         }
         c.note(&d);
     }

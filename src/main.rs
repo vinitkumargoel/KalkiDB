@@ -24,6 +24,7 @@ mod server;
 mod store;
 mod tls;
 mod update;
+mod upkeep;
 mod users;
 mod work;
 

@@ -13,6 +13,7 @@ use crate::server;
 use crate::store::{Catalog, Coll, Data, Db, MAX_DOC};
 use crate::tls::Tls;
 use crate::update::{Update, new_oid};
+use crate::upkeep;
 use crate::users;
 use crate::work;
 use std::collections::{BTreeMap, HashMap};
@@ -72,8 +73,14 @@ pub struct Server {
     /// Most clients at a time, and how many were turned away.
     pub max_conns: i64,
     pub refused: AtomicI64,
+    /// What autoCompact asked for: megabytes to win and whether once only.
+    pub compacting: Mutex<Option<(i64, bool)>>,
 }
 impl Server {
+    /// This server's name and port, as replies give them.
+    pub fn host(&self) -> String {
+        format!("{}:{}", admin::host(), self.port)
+    }
     pub fn new(db: Arc<Db>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64) -> Server {
         Server {
             db,
@@ -91,6 +98,7 @@ impl Server {
             quit: AtomicBool::new(false),
             max_conns,
             refused: AtomicI64::new(0),
+            compacting: Mutex::default(),
         }
     }
     pub fn thread_stats(&self) -> Arc<Stats> {
@@ -249,7 +257,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "distinct" => Spec(distinct, Ns("find"), false),
         "killCursors" => Spec(kill_cursors, Signed, false),
         "explain" => Spec(admin::explain, Signed, true),
-        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| admin::spec(name)),
+        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| admin::spec(name)),
     })
 }
 
@@ -493,10 +501,37 @@ fn roles_of(cat: &Catalog, s: &Session) -> Vec<(String, String)> {
 impl<'a> Cx<'a> {
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
+            Some(c) if c.contains('\0') => err(73, "namespaces cannot have embedded null characters"),
+            Some(c) if c.starts_with('.') => err(73, format!("Collection names cannot start with '.': {c}")),
             Some(c) if !c.is_empty() => Ok(format!("{}.{c}", self.db)),
             Some(_) => err(73, format!("Invalid namespace specified '{}.'", self.db)),
             None => err(73, format!("collection name has invalid type {}", type_name(self.arg.t))),
         }
+    }
+    /// Checks the types of a command's fields: s text, o object, a array, n number, b true or false, f that or a number. A ! says
+    /// that the field is needed.
+    pub fn fields(&self, want: &[(&str, &str)]) -> Res<()> {
+        for (k, t) in want {
+            let e = if *k == self.name { Some(self.arg) } else { get(self.body, k.as_bytes()) };
+            let Some(e) = e.filter(|e| !matches!(e.t, NULL | UNDEF)) else {
+                if t.ends_with('!') {
+                    return err(40414, format!("BSON field '{}.{k}' is missing but a required field", self.name));
+                }
+                continue;
+            };
+            let (ok, name) = match t.as_bytes()[0] {
+                b's' => (e.t == STR, " 'string'"),
+                b'o' => (e.t == DOC, " 'object'"),
+                b'a' => (e.t == ARRAY, " 'array'"),
+                b'n' => (e.is_num(), "s '[decimal, int, double, long]'"),
+                b'b' => (e.t == BOOL, " 'bool'"),
+                _ => (e.t == BOOL || e.is_num(), "s '[bool, double, decimal, int, long]'"),
+            };
+            if !ok {
+                return err(TYPE, format!("BSON field '{}.{k}' is the wrong type '{}', expected type{name}", self.name, type_name(e.t)));
+            }
+        }
+        Ok(())
     }
     /// Works the signed-in users' rights out again after any change to users or roles.
     fn refresh(&mut self) -> Res<()> {
@@ -669,14 +704,13 @@ fn options(name: &str) -> Option<&'static [&'static str]> {
         "createIndexes" => &["indexes", "commitQuorum", "ignoreUnknownIndexOptions"],
         "dropIndexes" | "deleteIndexes" => &["index"],
         "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun"],
-        "renameCollection" => &["to", "dropTarget"],
+        "renameCollection" => &["to", "dropTarget", "stayTemp"],
         "listCollections" => &["filter", "nameOnly", "authorizedCollections", "cursor"],
         "listIndexes" => &["cursor"],
         "listDatabases" => &["filter", "nameOnly", "authorizedDatabases"],
-        "compact" => &["force", "freeSpaceTargetMB"],
+        "compact" => &["force", "freeSpaceTargetMB", "dryRun"],
         "collStats" => &["scale"],
         "dbStats" => &["scale", "freeStorage"],
-        "dataSize" => &["keyPattern", "min", "max", "estimate"],
         "profile" => &["slowms", "sampleRate", "filter"],
         "saslStart" => &["mechanism", "payload", "options", "autoAuthorize"],
         "saslContinue" => &["conversationId", "payload"],
@@ -684,7 +718,7 @@ fn options(name: &str) -> Option<&'static [&'static str]> {
         "logout" | "rotateCertificates" => &[],
         "connectionStatus" => &["showPrivileges"],
         "ping" | "drop" | "dropDatabase" | "endSessions" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
-        _ => return users::options(name).or_else(|| server::options(name)),
+        _ => return users::options(name).or_else(|| server::options(name)).or_else(|| upkeep::options(name)),
     })
 }
 fn takes(name: &str, k: &[u8]) -> bool {
@@ -847,10 +881,17 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         command: vec![],
     });
     let c = o.begin_el(DOC, b"cursor");
+    let ns = cur.ns.clone();
+    let lead = cx.name.starts_with("list"); // these name the cursor before its documents, as in MongoDB
+    let mut at = 0;
+    if lead {
+        o.i64("id", 0);
+        at = o.len() - 8;
+        o.str("ns", &ns);
+    }
     let a = o.begin_el(ARRAY, b"firstBatch");
     let more = batch == 0 && !single && !matches!(&cur.kind, Kind::List(v, _) if v.is_empty()) || cur.fill(cx, batch, o)?;
     o.end(a);
-    let ns = cur.ns.clone();
     let mut id = 0;
     if more && !single {
         id = (expr::random_u64() >> 1) as i64;
@@ -863,8 +904,12 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         }
         cx.srv.cursors.lock().unwrap().insert(id, cur);
     }
-    o.i64("id", id);
-    o.str("ns", &ns);
+    if lead {
+        o[at..at + 8].copy_from_slice(&id.to_le_bytes());
+    } else {
+        o.i64("id", id);
+        o.str("ns", &ns);
+    }
     o.end(c);
     Ok(())
 }

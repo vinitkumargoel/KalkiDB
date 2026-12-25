@@ -190,6 +190,8 @@ pub struct Def {
     pub key: Vec<(Path, bool)>,
     pub key_doc: Vec<u8>,
     pub unique: bool,
+    /// Refuses new duplicates, while old ones may remain: the way to a unique index.
+    pub prepare: bool,
     pub sparse: bool,
     pub partial: Option<(Vec<u8>, M)>,
     pub ttl: Option<i64>,
@@ -227,7 +229,7 @@ impl Def {
         }
         let auto = || iter(k.v).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), crate::expr::to_string(&e).unwrap_or_default())).collect::<Vec<_>>().join("_");
         let name = opt_str(d, "name").map(str::to_string).unwrap_or_else(auto).replace('\0', "");
-        for (o, what) in [("collation", "collation"), ("wildcardProjection", "wildcardProjection"), ("prepareUnique", "prepareUnique")] {
+        for (o, what) in [("collation", "collation"), ("wildcardProjection", "wildcardProjection")] {
             if let Some(c) = get(d, o.as_bytes())
                 && !(c.t == DOC && opt_str(c.v, "locale") == Some("simple"))
                 && c.truthy()
@@ -252,7 +254,7 @@ impl Def {
         if ttl.is_some() && key.len() > 1 {
             return err(67, "TTL indexes are single-field indexes, compound indexes do not support TTL");
         }
-        Ok(Def { name, key, key_doc: k.v.to_vec(), unique: opt_bool(d, "unique", false), sparse, partial, ttl, hidden: opt_bool(d, "hidden", false) })
+        Ok(Def { name, key, key_doc: k.v.to_vec(), unique: opt_bool(d, "unique", false), prepare: opt_bool(d, "prepareUnique", false), sparse, partial, ttl, hidden: opt_bool(d, "hidden", false) })
     }
     pub fn to_doc(&self) -> Vec<u8> {
         let mut o = Vec::new();
@@ -263,17 +265,20 @@ impl Def {
         if self.unique && self.name != "_id_" {
             o.bool("unique", true);
         }
+        if self.prepare {
+            o.bool("prepareUnique", true);
+        }
         if self.sparse {
             o.bool("sparse", true);
         }
         if let Some((p, _)) = &self.partial {
             o.doc("partialFilterExpression", p);
         }
-        if let Some(t) = self.ttl {
-            o.int("expireAfterSeconds", t);
-        }
         if self.hidden {
             o.bool("hidden", true);
+        }
+        if let Some(t) = self.ttl {
+            o.int("expireAfterSeconds", t);
         }
         o.end(d);
         o
@@ -326,6 +331,19 @@ impl Index {
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
+    }
+    /// Two documents with the same key?
+    pub fn repeats(&self) -> bool {
+        let (mut p, mut last, mut b) = (self.tree.seek(&[]), vec![], vec![]);
+        while self.tree.read(p, &mut b) {
+            b.truncate(b.len() - 4);
+            if b == last && !last.is_empty() {
+                return true;
+            }
+            std::mem::swap(&mut b, &mut last);
+            p = self.tree.next(p);
+        }
+        false
     }
     pub fn done(&self) -> bool {
         self.upto == NO_RID
@@ -474,6 +492,6 @@ pub fn cut_key(k: &mut Vec<u8>) {
 
 /// Every key a compound sort could give a document whose sort fields share an array.
 pub fn sort_keys(doc: &[u8], sort: &[(Path, bool)]) -> Res<Vec<Vec<u8>>> {
-    let d = Def { name: String::new(), key: sort.to_vec(), key_doc: vec![], unique: false, sparse: false, partial: None, ttl: None, hidden: false };
+    let d = Def { name: String::new(), key: sort.to_vec(), key_doc: vec![], unique: false, prepare: false, sparse: false, partial: None, ttl: None, hidden: false };
     Ok(d.keys(doc)?.v)
 }
