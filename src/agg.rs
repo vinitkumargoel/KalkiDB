@@ -1261,6 +1261,7 @@ impl Agg {
         };
         // counting everything needs no documents
         if matches!(q.filter, M::True)
+            && q.hint.is_none()
             && let Some(Stage::Group(Key::Ex(Ex::Const(id)), acc)) = stages.first()
             && acc.iter().all(|a| a.op == "$sum" && matches!(&a.arg, Ex::Const(v) if v.el().is_int()))
         {

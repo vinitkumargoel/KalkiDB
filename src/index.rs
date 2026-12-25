@@ -292,6 +292,8 @@ pub struct Index {
     pub tree: Tree,
     /// Some document has an array at an indexed path.
     pub multikey: bool,
+    /// Per field: after how many steps of its path some document has an array, a bit for each. Empty: nowhere.
+    pub arrays: Vec<u64>,
     /// Keys cut short exist, so the order of the tree is not exact.
     pub cut: bool,
     /// Per field: which types it has held. Tells whether values can be read back from keys.
@@ -315,14 +317,18 @@ pub struct Keys {
     size: usize,
     pub v: Vec<Vec<u8>>,
     pub multikey: bool,
+    /// As in Index.
+    pub arrays: Vec<u64>,
     pub cut: bool,
     pub seen: Vec<u8>,
+    /// A key to look out for, and the values it was made of.
+    want: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Index {
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
-        Index { def, tree: Tree::default(), multikey: false, cut: false, seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID }
+        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
@@ -341,6 +347,10 @@ impl Index {
     /// Folds in what a document's keys said about types and shape.
     pub fn note(&mut self, k: &Keys) {
         self.multikey |= k.multikey;
+        if !k.arrays.is_empty() {
+            self.arrays.resize(k.arrays.len(), 0);
+            self.arrays.iter_mut().zip(&k.arrays).for_each(|(a, b)| *a |= b);
+        }
         self.cut |= k.cut;
         for (a, b) in self.seen.iter_mut().zip(&k.seen) {
             *a.get_mut() |= b;
@@ -376,6 +386,13 @@ impl Def {
             k.v.dedup();
         }
         Ok(k)
+    }
+    /// The values of a document's fields that gave this key, as a document.
+    pub fn values_of(&self, doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        let mut k = Keys { seen: vec![0; self.key.len()], want: Some((key.to_vec(), vec![])), ..Default::default() };
+        let root = El { t: DOC, key: b"", v: doc };
+        self.expand(self.key.iter().map(|(p, _)| Part2 { e: root, rest: &p.segs }).collect(), &mut k).ok()?;
+        k.want.map(|w| w.1).filter(|v| !v.is_empty())
     }
     /// Walks every field down to its value; when some meet an array, continues once per item.
     fn expand(&self, mut parts: Vec<Part2>, k: &mut Keys) -> Res<()> {
@@ -432,6 +449,14 @@ impl Def {
                 cut_key(&mut o);
                 k.cut = true;
             }
+            if let Some((want, values)) = k.want.as_mut().filter(|w| w.0 == o && w.1.is_empty()) {
+                let d = values.begin();
+                for (p, (path, _)) in parts.iter().zip(&self.key) {
+                    values.raw(if p.e.t == MISSING { NULL } else { p.e.t }, path.s.as_bytes(), p.e.v);
+                }
+                values.end(d);
+                want.clear();
+            }
             k.size += o.len() + 24;
             if k.size > 100 << 20 {
                 return err(146, format!("the keys of index '{}' for one document take more than 100 MB", self.name));
@@ -441,6 +466,10 @@ impl Def {
         };
         k.multikey = true;
         let on = |p: &Part2| p.e.t == ARRAY && p.e.key != b"\0" && p.e.v.as_ptr() == a.v.as_ptr() || p.e.t == ARRAY && !p.rest.is_empty();
+        k.arrays.resize(self.key.len(), 0);
+        for (i, p) in parts.iter().enumerate().filter(|(_, p)| on(p)) {
+            k.arrays[i] |= 1 << (self.key[i].0.segs.len() - p.rest.len()).min(63);
+        }
         let mut none = true;
         for x in iter(a.v) {
             none = false;

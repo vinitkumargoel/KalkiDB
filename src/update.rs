@@ -18,7 +18,8 @@ enum Op {
     Max(V<'static>),
     Push { each: Vec<V<'static>>, slice: Option<i64>, sort: Option<SortSpec>, pos: Option<i64> },
     AddToSet(Vec<V<'static>>),
-    Pull(M),
+    /// The flag: a condition, not a value to be equal to.
+    Pull(M, bool),
     PullAll(Vec<V<'static>>),
     Pop(bool),
     Date(bool),
@@ -124,7 +125,7 @@ impl Update {
                         None => return bad(format!("The 'to' field for $rename must be a string: {path}: {}", expr::json(&e))),
                     },
                     "$push" | "$addToSet" => Self::push(name, &e)?,
-                    "$pull" => Op::Pull(query::item(&e)?),
+                    "$pull" => Op::Pull(query::item(&e)?, e.t == REGEX || query::is_ops(&e)),
                     "$pullAll" => {
                         if e.t != ARRAY {
                             return bad(format!("$pullAll requires an array argument but was given a {}", type_name(e.t)));
@@ -512,7 +513,7 @@ impl Op {
             Op::Max(v) => Op::Max(v.clone()),
             Op::Push { each, slice, sort, pos } => Op::Push { each: each.clone(), slice: *slice, sort: sort.clone(), pos: *pos },
             Op::AddToSet(v) => Op::AddToSet(v.clone()),
-            Op::Pull(m) => Op::Pull(m.clone()),
+            Op::Pull(m, c) => Op::Pull(m.clone(), *c),
             Op::PullAll(v) => Op::PullAll(v.clone()),
             Op::Pop(b) => Op::Pop(*b),
             Op::Date(b) => Op::Date(*b),
@@ -522,11 +523,11 @@ impl Op {
     }
     /// Does nothing when the field is missing, but wants to be able to get there.
     fn shrinks(&self) -> bool {
-        matches!(self, Op::Pull(_) | Op::PullAll(_) | Op::Pop(_))
+        matches!(self, Op::Pull(..) | Op::PullAll(_) | Op::Pop(_))
     }
     /// Makes the field when it is missing.
     fn creates(&self) -> bool {
-        !matches!(self, Op::Unset | Op::Pull(_) | Op::PullAll(_) | Op::Pop(_) | Op::Rename(_))
+        !matches!(self, Op::Unset | Op::Pull(..) | Op::PullAll(_) | Op::Pop(_) | Op::Rename(_))
     }
     fn apply(&self, old: Option<El>, path: &str, wrote: &mut bool) -> Res<Option<V<'static>>> {
         let same = |e: El| Ok(Some(V::new(e.t, e.v)));
@@ -633,7 +634,7 @@ impl Op {
                     _ => V::array(v.into_iter().map(V::of)),
                 }
             }
-            Op::Pull(_) | Op::PullAll(_) => {
+            Op::Pull(..) | Op::PullAll(_) => {
                 let e = old.unwrap();
                 let mut v = match array("") {
                     Ok(v) => v,
@@ -644,7 +645,7 @@ impl Op {
                     work::spend(n * p.len() / 4)?;
                 }
                 match self {
-                    Op::Pull(m) => v.retain(|x| !m.matches_value(x)),
+                    Op::Pull(m, c) => v.retain(|x| !(if *c { m.matches_field(x) } else { m.matches_value(x) })),
                     Op::PullAll(p) => v.retain(|x| !p.iter().any(|y| y.el().same(x))),
                     _ => {}
                 }
