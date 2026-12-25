@@ -423,6 +423,8 @@ pub struct Cursor {
     scan: Scan,
     /// Set after a sort: records in order.
     list: Option<std::vec::IntoIter<u32>>,
+    /// The collection's state while it was sorted: until it changes, the records are known to match.
+    ver: Option<u64>,
     pub skip: i64,
     pub left: i64, // -1: no limit
     pub done: bool,
@@ -432,7 +434,7 @@ const SORT_MEM: usize = 100 << 20;
 impl Cursor {
     pub fn open(db: &Db, c: Arc<Coll>, q: Query, run: &mut Run) -> Res<Cursor> {
         let plan = make_plan(db, &c, &q, run)?;
-        let mut cu = Cursor { scan: Scan::new(plan.access.clone()), skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, done: false };
+        let mut cu = Cursor { scan: Scan::new(plan.access.clone()), skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, ver: None, done: false };
         if !cu.plan.sorted {
             cu.sort(db, run)?;
         }
@@ -446,9 +448,11 @@ impl Cursor {
         let mut v: Vec<(Box<[u8]>, u32)> = vec![];
         let (mut mem, mut k, mut held) = (0, vec![], crate::work::Mem::default());
         let mut worst: Option<Box<[u8]>> = None;
-        let Cursor { scan, q, c, .. } = self;
+        let Cursor { scan, q, c, ver, .. } = self;
+        let mut same = true;
         while !scan.done {
             let d = c.look()?;
+            same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
             scan.step(&d, &db.log, &q.filter, run, &mut |rid, doc, _| {
                 k.clear();
@@ -475,6 +479,9 @@ impl Cursor {
             drop(d);
             run.tick((run.docs + run.keys - looked) as i64)?;
         }
+        if !same {
+            *ver = None;
+        }
         v.sort_unstable();
         v.truncate(top);
         self.list = Some(v.into_iter().map(|x| x.1).collect::<Vec<_>>().into_iter());
@@ -490,7 +497,8 @@ impl Cursor {
             let looked = run.docs + run.keys;
             let c = self.c.clone();
             let d = c.look()?;
-            let Cursor { skip, left, q, scan, list, .. } = self;
+            let Cursor { skip, left, q, scan, list, ver, .. } = self;
+            let same = *ver == Some(d.ver);
             let mut take = |rid: u32, doc: &[u8], _: &mut Run| -> Res<bool> {
                 if *skip > 0 {
                     *skip -= 1;
@@ -511,7 +519,7 @@ impl Cursor {
                     if let Some(doc) = d.doc(&db.log, rid) {
                         work::spend(1)?;
                         run.docs += scan.access.iter().any(|a| matches!(a, Access::Index { covered: true, .. })) as u64;
-                        if q.filter.matches(doc) && !take(rid, doc, run)? {
+                        if (same || matches(&q.filter, doc)?) && !take(rid, doc, run)? {
                             go = false;
                             break;
                         }
@@ -615,6 +623,9 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
     }
 }
 fn matches(m: &M, doc: &[u8]) -> Res<bool> {
+    if m.has_expr() {
+        return m.check(doc);
+    }
     let hit = m.matches(doc);
     work::check().map(|_| hit)
 }

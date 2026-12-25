@@ -125,7 +125,10 @@ impl Update {
                         None => return bad(format!("The 'to' field for $rename must be a string: {path}: {}", expr::json(&e))),
                     },
                     "$push" | "$addToSet" => Self::push(name, &e)?,
-                    "$pull" => Op::Pull(query::item(&e)?, e.t == REGEX || query::is_ops(&e)),
+                    "$pull" => {
+                        query::no_where(&e)?;
+                        Op::Pull(query::item(&e)?, e.t == REGEX || query::is_ops(&e))
+                    }
                     "$pullAll" => {
                         if e.t != ARRAY {
                             return bad(format!("$pullAll requires an array argument but was given a {}", type_name(e.t)));
@@ -382,7 +385,9 @@ fn edit(old: &[u8], array: bool, items: &[&Item], d: usize, filters: &[(String, 
             continue;
         }
         // "a.0" and "a.$[]" only turn out to be one place here
-        if mine.len() > 1 && let Some(i) = mine.iter().find(|i| i.segs.len() == d + 1) {
+        if mine.len() > 1
+            && let Some(i) = mine.iter().find(|i| i.segs.len() == d + 1)
+        {
             return err(40, format!("Update created a conflict at '{}'", i.path));
         }
         if mine[0].segs.len() == d + 1 {

@@ -365,6 +365,20 @@ fn parse_message(op: u32, m: &[u8]) -> Option<Parsed<'_>> {
 }
 
 /// Runs a command into the reply document being built. None: it has to move to a pool thread.
+/// Errors of scripts say which command ran them.
+fn in_script(mut e: Err, name: &str, ns: &str) -> Err {
+    if crate::js::has_failed() {
+        let who = match name.to_ascii_lowercase().as_str() {
+            "find" => format!("Executor error during find command: {ns}"),
+            "getmore" => "Executor error during getMore".into(),
+            "update" | "delete" => format!("Plan executor error during {name}"),
+            "findandmodify" => "Plan executor error during findAndModify".into(),
+            _ => format!("Executor error during {name} command on namespace: {ns}"),
+        };
+        e.msg = format!("{who} :: caused by :: {}", e.msg);
+    }
+    e
+}
 fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &[(&str, &[u8])], pooled: bool, o: &mut Vec<u8>) -> Option<u64> {
     let mark = o.len();
     let fail = |e: &Err, o: &mut Vec<u8>| {
@@ -423,6 +437,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let failed = match r {
         Err(e) if e.code == OFFLOAD => return None,
         Err(e) => {
+            let e = in_script(e, name, &cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
             fail(&e, o);
             Some(e)
         }
@@ -633,7 +648,7 @@ impl<'a> Cx<'a> {
         if e.t != DOC {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }
-        let mut m = query::parse(e.v)?;
+        let mut m = query::parse_filter(e.v)?;
         if m.has_expr() {
             let vars = self.vars(self.body)?;
             if !vars.is_empty() {
@@ -1133,10 +1148,11 @@ struct WriteErrors {
 }
 impl WriteErrors {
     /// Notes a statement's failure; errors that end the whole command are passed on.
-    fn add(&mut self, index: usize, e: Err) -> Res<()> {
+    fn add(&mut self, name: &str, index: usize, e: Err) -> Res<()> {
         if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) {
             return Err(e);
         }
+        let e = in_script(e, name, "");
         let d = self.buf.begin_el(DOC, &idx(self.n));
         self.buf.i32("index", index as i32);
         self.buf.i32("code", e.code);
@@ -1216,7 +1232,7 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             match r {
                 Ok(_) => n += 1,
                 Err(e) => {
-                    errs.add(i, e)?;
+                    errs.add(cx.name, i, e)?;
                     if ordered {
                         break 'all;
                     }
@@ -1349,7 +1365,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         };
         if let Err(e) = r {
-            errs.add(i, e)?;
+            errs.add(cx.name, i, e)?;
             if ordered {
                 break;
             }
@@ -1413,7 +1429,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         };
         if let Err(e) = r {
-            errs.add(i, e)?;
+            errs.add(cx.name, i, e)?;
             if ordered {
                 break;
             }

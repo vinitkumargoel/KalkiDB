@@ -2,8 +2,10 @@
 use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ex};
+use crate::js::Func;
 use crate::regex::Regex;
 use crate::work;
+use std::cell::Cell;
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -38,6 +40,7 @@ pub enum M {
     Not(Box<M>),
     Path(Path, P),
     Expr(Box<Ex>),
+    Where(Func),
     Sample(f64),
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +61,35 @@ pub fn key_str(k: &[u8]) -> Res<&str> {
     std::str::from_utf8(k).or_else(|_| bad("field names must be valid UTF-8"))
 }
 
+thread_local! {
+    /// May the filter being read have a $where? If not, why.
+    static WHERE: Cell<Option<&'static str>> = const { Cell::new(Some(NO_WHERE)) };
+}
+const NO_WHERE: &str = "$where is not allowed in this context";
+fn with_where<T>(why: Option<&'static str>, f: impl FnOnce() -> T) -> T {
+    let old = WHERE.replace(why);
+    let r = f();
+    WHERE.set(old);
+    r
+}
+fn where_of(e: &El) -> Res<Func> {
+    if let Some(why) = WHERE.get() {
+        return bad(why);
+    }
+    match e.t {
+        STR | CODE if e.str_bytes().is_empty() => bad("code for $where cannot be empty"),
+        STR | CODE => Func::predicate(key_str(e.str_bytes())?),
+        CODEWS => err(4649201, "$where no longer supports deprecated BSON type CodeWScope"),
+        _ => bad("$where got bad type"),
+    }
+}
+pub fn no_where(e: &El) -> Res<()> {
+    if e.t == DOC && get(e.v, b"$where").is_some() { bad(NO_WHERE) } else { Ok(()) }
+}
+/// The filter of a command that reads or changes one collection: the only kind that may have a $where.
+pub fn parse_filter(f: &[u8]) -> Res<M> {
+    with_where(None, || parse(f))
+}
 pub fn parse(f: &[u8]) -> Res<M> {
     let mut v = vec![];
     for e in iter(f) {
@@ -75,7 +107,8 @@ pub fn parse(f: &[u8]) -> Res<M> {
             "$sampleRate" if e.is_num() => v.push(M::Sample(e.as_f64())),
             "$alwaysTrue" => {}
             "$alwaysFalse" => v.push(M::False),
-            "$where" | "$text" | "$jsonSchema" => return bad(format!("{k} is not supported")),
+            "$where" => v.push(M::Where(where_of(&e)?)),
+            "$text" | "$jsonSchema" => return bad(format!("{k} is not supported")),
             _ => return bad(format!("unknown top level operator: {k}. If you have a field name that starts with a '$' symbol, consider using $getField or $setField.")),
         }
     }
@@ -262,12 +295,12 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                     return bad("$elemMatch needs an Object");
                 }
                 let inner = match iter(x.v).next() {
-                    Some(f) if f.key.starts_with(b"$") && !matches!(f.key, b"$and" | b"$or" | b"$nor" | b"$expr") => {
+                    Some(f) if f.key.starts_with(b"$") && !matches!(f.key, b"$and" | b"$or" | b"$nor" | b"$expr" | b"$where") => {
                         let mut inner = vec![];
                         field(Path::this(), &x, &mut inner)?;
                         M::And(inner)
                     }
-                    _ => M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), parse(x.v)?]),
+                    _ => M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), with_where(Some("$where can only be applied to the top-level document"), || parse(x.v))?]),
                 };
                 P::Elem(Box::new(inner))
             }
@@ -293,6 +326,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                 P::Bits(mask, high, k.ends_with("Set"), k.starts_with("$bitsAll"))
             }
             "$comment" => continue,
+            "$where" => return bad("$where cannot be applied to a field"),
             _ => return bad(format!("unknown operator: {k}")),
         };
         v.push(M::Path(path.clone(), p));
@@ -454,6 +488,7 @@ impl M {
                 [s] if root.t == DOC => pred.test(&get(root.v, s).unwrap_or(El::MISSING)),
                 segs => walk(root, segs, &mut |e, inside| if inside { pred.test(e) } else { pred.one(e) }),
             },
+            M::Where(f) => root.t == DOC && f.test(root.v).is_ok_and(|b| b),
             M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| expr::truthy(&v.el())),
             M::Sample(r) => expr::random() < *r,
         }
@@ -466,6 +501,7 @@ impl M {
     /// Runs $expr parts once so that a failing expression is reported instead of read as "no match".
     pub fn check(&self, doc: &[u8]) -> Res<bool> {
         match self {
+            M::Where(f) => f.test(doc),
             M::Expr(e) => e.eval(&expr::Ctx::new(doc)).map(|v| expr::truthy(&v.el())),
             M::And(v) => {
                 for m in cheap_first(v) {
@@ -489,7 +525,7 @@ impl M {
     }
     pub fn has_expr(&self) -> bool {
         match self {
-            M::Expr(_) => true,
+            M::Expr(_) | M::Where(_) => true,
             M::And(v) | M::Or(v) => v.iter().any(M::has_expr),
             M::Not(m) => m.has_expr(),
             _ => false,
@@ -501,6 +537,7 @@ impl M {
             M::And(v) | M::Or(v) => v.iter().map(M::weight).sum::<usize>() + 1,
             M::Not(m) => m.weight(),
             M::Path(_, P::Elem(m)) => m.weight() * 4,
+            M::Where(_) => 100,
             M::Path(_, P::In(v, r)) => 1 + v.len().min(8) + r.len(),
             _ => 1,
         }

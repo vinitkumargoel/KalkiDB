@@ -30,6 +30,7 @@ pub enum Ex {
     /// Operators whose arguments have names.
     Named(&'static str, Vec<(&'static str, Ex)>),
     SortArray(Box<Ex>, SortSpec),
+    Js(Box<crate::js_use::Call>),
 }
 /// Sort keys: path, descending. An empty path sorts whole values.
 pub type SortSpec = Vec<(crate::query::Path, bool)>;
@@ -249,7 +250,8 @@ pub fn parse(e: &El) -> Res<Ex> {
         }
         ARRAY => {
             let v = iter(e.v).map(|x| parse(&x)).collect::<Res<Vec<_>>>()?;
-            Ok(if v.iter().all(|x| matches!(x, Ex::Const(c) if c.t != MISSING)) { Ex::Const(V::new(e.t, e.v)) } else { Ex::Arr(v) })
+            // taken as it is only if the parts mean themselves: {$literal: ..} does not
+            Ok(if v.iter().zip(iter(e.v)).all(|(x, e)| matches!(x, Ex::Const(c) if c.t == e.t && *c.b == *e.v)) { Ex::Const(V::new(e.t, e.v)) } else { Ex::Arr(v) })
         }
         DOC => {
             let mut it = iter(e.v);
@@ -388,6 +390,7 @@ fn parse_op(op: &str, e: &El) -> Res<Ex> {
             Some(s) if e.t == DOC => Ex::SortArray(Box::new(need(op, e, "input")?), parse_sort(&s)?),
             _ => return err(2942502, "$sortArray requires 'sortBy' to be specified"),
         },
+        "$function" => Ex::Js(Box::new(crate::js_use::Call::function(e)?)),
         "$meta" => return err(17308, "$meta is not supported"),
         _ => return err(168, format!("Unrecognized expression '{op}'")),
     })
@@ -1833,6 +1836,7 @@ impl Ex {
                 call(op, eval_all(a, c)?)?
             }
             Ex::Named(op, a) => call_named(op, a, c)?,
+            Ex::Js(f) => f.eval(c)?,
         })
     }
     /// Evaluates against a document, with variables from outside (a $lookup's let).
@@ -1878,6 +1882,7 @@ impl Ex {
             }
             Ex::Named(_, v) => v.iter_mut().for_each(|x| x.1.bind(vars)),
             Ex::SortArray(a, _) => a.bind(vars),
+            Ex::Js(f) => f.bind(vars),
         }
     }
     /// Fields of the document this reads; None when it needs the whole document.
@@ -1899,6 +1904,7 @@ impl Ex {
             Ex::Named("$getField", _) => false,
             Ex::Named(_, v) => v.iter().all(|x| x.1.deps(out)),
             Ex::SortArray(a, _) => a.deps(out),
+            Ex::Js(f) => f.deps(out),
         }
     }
 }

@@ -242,7 +242,7 @@ fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.raw(ARRAY, b"versionArray", &V::array(VERSION.split('.').map(|x| V::i32(x.parse().unwrap_or(0))).chain([V::i32(0)])).b);
     o.raw(ARRAY, b"modules", EMPTY);
     o.str("allocator", "system");
-    o.str("javascriptEngine", "none");
+    o.str("javascriptEngine", "sandpiperdb");
     o.i32("bits", 64);
     o.bool("debug", false);
     o.i32("maxBsonObjectSize", crate::store::MAX_DOC as i32);
