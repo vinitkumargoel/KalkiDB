@@ -25,7 +25,7 @@ static void names(const char *dir) { // the directory was flushed: files gone fr
 }
 static void keep(int fd) {
     static char a[1 << 16], b[1 << 16];
-    char link[64], path[512], to[600];
+    char link[64], path[512], to[600], whole[600];
     struct stat s;
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     ssize_t n = readlink(link, path, sizeof path - 1);
@@ -41,12 +41,16 @@ static void keep(int fd) {
         return;
     }
     snprintf(to, sizeof to, "%s/%s", shadow(), strrchr(path, '/') + 1);
+    // The server renames the catalog into place, so a kill during this copy must not leave half of it either.
+    int renamed = !strcmp(strrchr(path, '/'), "/catalog");
+    if (renamed) { strcpy(whole, to); snprintf(to, sizeof to, "%s.catalog", shadow()); }
     int o = open(to, O_RDWR | O_CREAT, 0600);
     for (off_t at = 0; (n = pread(fd, a, sizeof a, at)) > 0; at += n)
         if (pread(o, b, n, at) != n || memcmp(a, b, n)) pwrite(o, a, n, at);
     fstat(fd, &s);
     ftruncate(o, s.st_size);
     close(o);
+    if (renamed) rename(to, whole);
 }
 static int flush(const char *name, int fd) {
     int r = ((int (*)(int))dlsym(RTLD_NEXT, name))(fd);

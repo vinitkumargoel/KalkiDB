@@ -80,6 +80,8 @@ pub struct Log {
     base: *mut u8,
     tail: Mutex<Tail>,
     pub segs: Box<[SegInfo]>,
+    /// Half of the machine's memory: up to here the documents are taken to fit in the file cache.
+    roomy: u64,
     /// Total bytes ever appended, how many of them the files have, and how many are on disk.
     written: AtomicU64,
     pushed: AtomicU64,
@@ -153,6 +155,8 @@ impl Log {
         }
         let segs = (0..SLOTS).map(|_| SegInfo::default()).collect();
         let mut log = Log {
+            // SAFETY: plain queries.
+            roomy: unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * libc::sysconf(libc::_SC_PAGESIZE) as u64 } / 2,
             dir,
             base: base.cast(),
             tail: Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false }),
@@ -241,7 +245,11 @@ impl Log {
             if r == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            libc::madvise(at, n, libc::MADV_RANDOM);
+            // Data that fits in memory is read in larger pieces, so a file cache that was
+            // emptied fills again quickly. Beyond that a miss should cost one page only.
+            if self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).count() as u64 * SEG > self.roomy {
+                libc::madvise(at, n, libc::MADV_RANDOM);
+            }
         }
         Ok(())
     }
