@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Runs every command as every kind of user on this server and on a real MongoDB, and compares who is refused.
-usage: grid.py <our port> <mongodb port> [--user root --password rootpw] [--part roles|actions|narrow|nobody] [--show]
+usage: grid.py [--part roles|actions|narrow|nobody] [--show] [--binary target/release/sandpiperdb]
+       grid.py --ours <port> --mongodb <port> [--user boss --password pw]     on servers already running with --auth
 
-Both servers run with --auth and have the given administrator (made here on an empty server). The users are:
+The users are:
   roles    one for each built-in role, held for one database and, where it exists, for admin
   actions  one for each single action MongoDB knows, on everything
   narrow   one for each single action, on one collection, on one database, and on the cluster alone
@@ -21,13 +22,16 @@ import struct
 import sys
 
 import bson
-from bson import Int64, ObjectId, Timestamp
+from bson import Int64, ObjectId
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "../harness"))
 P = argparse.ArgumentParser()
-P.add_argument("ours", type=int)
-P.add_argument("mongodb", type=int)
-P.add_argument("--user", default="root")
-P.add_argument("--password", default="rootpw")
+P.add_argument("--binary", default=os.path.join(HERE, "../../target/release/sandpiperdb"))
+P.add_argument("--ours", type=int)
+P.add_argument("--mongodb", type=int)
+P.add_argument("--user", default="boss")
+P.add_argument("--password", default="pw")
 P.add_argument("--part", action="append")
 P.add_argument("--show", action="store_true", help="also explain every difference on stderr")
 A = P.parse_args()
@@ -60,14 +64,16 @@ class Conn:
     def sign_in(self, name, pw, db):
         bare = f"n={name},r={base64.b64encode(os.urandom(18)).decode()}"
         a = self.ask(db, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": ("n,," + bare).encode(), "options": {"skipEmptyExchange": True}})
-        first = a["payload"].decode() if a["ok"] else sys.exit(f"port {self.port}: {name} cannot sign in: {a}")
+        if not a["ok"]:
+            raise RuntimeError(f"port {self.port}: {name} cannot sign in: {a}")
+        first = a["payload"].decode()
         p = dict(x.split("=", 1) for x in first.split(","))
         key = hmac.digest(hashlib.pbkdf2_hmac("sha256", pw.encode(), base64.b64decode(p["s"]), int(p["i"])), b"Client Key", "sha256")
         final = f"c=biws,r={p['r']}"
         proof = bytes(x ^ y for x, y in zip(key, hmac.digest(hashlib.sha256(key).digest(), f"{bare},{first},{final}".encode(), "sha256")))
         r = self.ask(db, {"saslContinue": 1, "conversationId": 1, "payload": f"{final},p={base64.b64encode(proof).decode()}".encode()})
         if not r["ok"]:
-            sys.exit(f"port {self.port}: {name} cannot sign in: {r}")
+            raise RuntimeError(f"port {self.port}: {name} cannot sign in: {r}")
         return self
 
 
@@ -136,7 +142,9 @@ ADMIN = {
     "replSetMaintenance": {"replSetMaintenance": False}, "replSetSyncFrom": {"replSetSyncFrom": "x:1"}, "replSetResizeOplog": {"replSetResizeOplog": 1, "size": 990.0}, "replSetAbortPrimaryCatchUp": {"replSetAbortPrimaryCatchUp": 1}, "getDiagnosticData": {"getDiagnosticData": 1}, "rotateFTDC": {"rotateFTDC": 1}, "abortTransaction": {"abortTransaction": 1}, "commitTransaction": {"commitTransaction": 1},
 }
 # never in admin: an allowed one would remove the users and roles of this test
-OUTSIDE = {"dropDatabase": {"dropDatabase": 1}, "dropAllUsersFromDatabase": {"dropAllUsersFromDatabase": 1}, "dropAllRolesFromDatabase": {"dropAllRolesFromDatabase": 1}}
+OUTSIDE = {"dropDatabase": {"dropDatabase": 1}, "dropAllUsersFromDatabase": {"dropAllUsersFromDatabase": 1}}
+# takes built-in roles of that database from everyone too, so it runs at the end, one user at a time
+LAST = [("dropAllRolesFromDatabase", db, {"dropAllRolesFromDatabase": 1}) for db in (ONE, TWO)]
 CELLS = [(n, db, c) for n, c in ANYWHERE.items() for db in (ONE, TWO, "admin", "config", "local")] + [(n, "admin", c) for n, c in ADMIN.items()] + [(n, db, c) for n, c in OUTSIDE.items() for db in (ONE, TWO)]
 SETUP = [(db, c) for db in (ONE, TWO) for c in ({"insert": "c", "documents": [{"_id": i, "a": 1} for i in range(3)]}, {"insert": "d", "documents": [{"_id": 1, "a": 1}]})]
 
@@ -202,24 +210,25 @@ def prepare(port, people):
 
 
 def verdict(r):
+    """allowed also covers a command that got past the check and then failed, except where that is only for want of the feature."""
     if r["ok"]:
         errors = r.get("writeErrors") or []
         return "refused" if any(e.get("code") == 13 for e in errors) else "allowed"
-    return {13: "refused", 59: "no such command", 115: "not supported"}.get(r["code"], "allowed")
+    return {13: "refused", 59: "no such command", 115: "not supported", 40324: "no such stage"}.get(r["code"], "allowed")
 
 
-def row(port, person):
+def row(port, person, cells=CELLS):
     """What this user may do, cell by cell."""
     c = Conn(port)
     if person["name"]:
         c.sign_in(person["name"], "pw", HOME)
     out = []
-    for _, db, cmd in CELLS:
+    for _, db, cmd in cells:
         try:
             r = c.ask(db, fill(cmd, person if person["name"] else {**person, "name": "x"}, db))
-            out.append((verdict(r), str(r.get("errmsg", "ok"))[:160]))
+            out.append((verdict(r), str(r.get("errmsg", "ok"))[:160], bool(r["ok"])))
         except (ConnectionError, OSError) as e:
-            out.append(("connection lost", str(e)))
+            out.append(("connection lost", str(e), False))
             c = Conn(port)
             if person["name"]:
                 c.sign_in(person["name"], "pw", HOME)
@@ -228,6 +237,17 @@ def row(port, person):
 
 def task(job):
     return job[0], job[1]["name"], row(*job)
+
+
+def last(port, people, rows):
+    c = admin(port)
+    for p in people:
+        got = row(port, p, LAST)
+        rows[port, p["name"]] += got
+        for (_, db, _), r in zip(LAST, got):
+            for q in people if r[0] == "allowed" else ():
+                if q["roles"] and q["roles"][0]["db"] == db:
+                    c.ask(HOME, {"updateUser": q["name"], "roles": q["roles"]})
 
 
 def cleanup(port, people):
@@ -247,22 +267,32 @@ def cleanup(port, people):
             c.ask("admin", {"dropRole": p["name"]})
 
 
+lab = None
+if not (A.ours and A.mongodb):
+    from servers import ADMIN as BOSS, Lab
+    lab = Lab(A.binary)
+    pair = lab.pair("auth")
+    A.ours, A.mongodb, (A.user, A.password, _) = pair.ours.port, pair.real.port, BOSS
 people = users(admin(A.mongodb))
 missing = {port: prepare(port, people) for port in (A.mongodb, A.ours)}
 if missing[A.mongodb]:
     sys.exit(f"MongoDB refused to make: {missing[A.mongodb]}")
-rows, bad, cells = {}, 0, 0
+rows, bad, cells, holes = {}, 0, 0, 0
 with multiprocessing.Pool(4) as pool:
     for port, name, r in pool.imap_unordered(task, [(port, p) for port in {A.mongodb, A.ours} for p in people if p["name"] not in missing[port]], 4):
         rows[port, name] = r
+for port in {A.mongodb, A.ours}:
+    last(port, [p for p in people if p["name"] not in missing[port]], rows)
 for p in people:
     a, b = rows[A.mongodb, p["name"]], rows.get((A.ours, p["name"]))
     per = {}
-    for i, (name, db, _) in enumerate(CELLS):
+    for i, (name, db, _) in enumerate(CELLS + LAST):
         cells += 1
-        ours = b[i] if b else ("cannot be made: " + missing[A.ours][p["name"]], "")
+        ours = b[i] if b else ("cannot be made: " + missing[A.ours][p["name"]], "", False)
         if a[i][0] != ours[0]:
-            per.setdefault(name, []).append(f"{db}: MongoDB {a[i][0]}, ours {ours[0]}")
+            hole = a[i][0] == "refused" and ours[2]
+            holes += hole
+            per.setdefault(name, []).append(f"{db}: MongoDB {a[i][0]}, ours {ours[0]}{' AND DID IT' if hole else ''}")
             if A.show:
                 print(p["name"], name, db, a[i], ours, file=sys.stderr)
         else:
@@ -272,5 +302,7 @@ for p in people:
         print(json.dumps({"id": f"grid {p['name'] or 'not signed in'}: {name}", "area": AREA, "feature": p["feature"], "status": "fail" if wrong else "pass", "detail": "; ".join(wrong)[:400]}))
 for port in (A.mongodb, A.ours):
     cleanup(port, people)
-print(f"{cells} checks of who may do what, {bad} differ", file=sys.stderr)
+print(f"{cells} checks of who may do what, {bad} differ, {holes} of them done although MongoDB refuses", file=sys.stderr)
+if lab:
+    lab.close()
 sys.exit(bad > 0)
