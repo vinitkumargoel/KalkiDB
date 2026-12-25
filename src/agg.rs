@@ -182,6 +182,7 @@ fn sub(e: Option<El>, inside: &str) -> Res<Vec<Stage>> {
     Ok(v)
 }
 fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
+    crate::status::stage(name);
     let s = match name {
         "$match" => Stage::Match(query::parse(if e.t == DOC { e.v } else { return err(15959, "the match filter must be an expression in an object") })?),
         "$project" => Stage::Project(Proj::parse(if e.t == DOC { e.v } else { return err(15969, "$project specification must be an object") }, false)?),

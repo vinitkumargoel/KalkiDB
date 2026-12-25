@@ -1,0 +1,23 @@
+asserts{ regular:i warning:i msg:i user:i tripwire:i rollovers:i }
+catalogStats{ collections:i capped:i clustered:i timeseries:i views:i internalCollections:i internalViews:i csfle:i queryableEncryption:i systemProfile:i }
+connections{ current:i available:i totalCreated:i rejected:i active:i queuedForEstablishment:i establishmentRateLimit{ rejected:i exempted:i interruptedDueToClientDisconnect:i } threaded:i exhaustIsMaster exhaustHello awaitingTopologyChanges loadBalanced:i priority:i }
+electionMetrics{ stepUpCmd{ called successful } priorityTakeover{ called successful } catchUpTakeover{ called successful } electionTimeout{ called successful } freezeTimeout{ called successful } numStepDownsCausedByHigherTerm numCatchUps numCatchUpsSucceeded numCatchUpsAlreadyCaughtUp numCatchUpsSkipped numCatchUpsTimedOut numCatchUpsFailedWithError numCatchUpsFailedWithNewTerm numCatchUpsFailedWithReplSetAbortPrimaryCatchUpCmd averageCatchUpOps:f }
+extra_info{ note:s user_time_us system_time_us maximum_resident_set_kb input_blocks output_blocks page_reclaims page_faults voluntary_context_switches involuntary_context_switches threads }
+featureCompatibilityVersion{ major:i minor:i transitioning:i }
+flowControl{ enabled:b targetRateLimit:i timeAcquiringMicros locksPerKiloOp:f sustainerRate:i isLagged:b isLaggedCount:i isLaggedTimeMicros }
+globalLock{ totalTime currentQueue{ total readers writers } activeClients{ total readers writers } }
+indexStats{ count features{ 2d{ count accesses } 2dsphere{ count accesses } 2dsphere_bucket{ count accesses } collation{ count accesses } compound{ count accesses } hashed{ count accesses } id{ count accesses } normal{ count accesses } partial{ count accesses } prepareUnique{ count accesses } single{ count accesses } sparse{ count accesses } text{ count accesses } ttl{ count accesses } unique{ count accesses } wildcard{ count accesses } } }
+network{ bytesIn bytesOut physicalBytesIn physicalBytesOut numSlowDNSOperations numSlowSSLOperations numRequests serviceExecutors{ passthrough{ threadsRunning:i clientsInTotal:i clientsRunning:i clientsWaitingForData:i } } }
+opLatencies{ commands{ latency ops queryableEncryptionLatencyMicros } reads{ latency ops queryableEncryptionLatencyMicros } writes{ latency ops queryableEncryptionLatencyMicros } transactions{ latency ops queryableEncryptionLatencyMicros } }
+opcounters{ insert query update delete getmore command aggregate }
+opcountersRepl{ insert query update delete getmore command aggregate }
+scramCache{ SCRAM-SHA-1{ count hits misses } SCRAM-SHA-256{ count hits misses } }
+security{ authentication{ saslSupportedMechsReceived mechanisms{ MONGODB-X509{ ingress{ speculativeAuthenticate{ total successful } clusterAuthenticate{ total successful } authenticate{ total successful } } } SCRAM-SHA-1{ ingress{ speculativeAuthenticate{ total successful } clusterAuthenticate{ total successful } authenticate{ total successful } } } SCRAM-SHA-256{ ingress{ speculativeAuthenticate{ total successful } clusterAuthenticate{ total successful } authenticate{ total successful } } } } } }
+storageEngine{ name:s supportsCommittedReads:b dropPendingIdents supportsSnapshotReadConcern:b readOnly:b persistent:b backupCursorOpen:b }
+transactions{ retriedCommandsCount retriedStatementsCount transactionsCollectionWriteCount currentActive currentInactive currentOpen totalAborted totalCommitted totalStarted totalPrepared totalPreparedThenCommitted totalPreparedThenAborted currentPrepared }
+transportSecurity{ 1.0 1.1 1.2 1.3 unknown }
+twoPhaseCommitCoordinator{ totalCreated totalStartedTwoPhaseCommit totalAbortedTwoPhaseCommit totalCommittedTwoPhaseCommit currentInSteps{ writingParticipantList waitingForVotes writingDecision waitingForDecisionAcks writingEndOfTransaction deletingCoordinatorDoc } }
+wiredTiger{ cache{ bytes_currently_in_the_cache maximum_bytes_configured tracked_dirty_bytes_in_the_cache pages_read_into_cache pages_evicted_by_application_threads } }
+mem{ bits:i resident:i virtual:i supported:b secureAllocByteCount:i secureAllocBytesInPages:i }
+metrics{ abortExpiredTransactions{ passes successfulKills timedOutKills } aggStageCounters:x commands:x cursor{ moreThanOneBatch timedOut totalOpened open{ multiTarget noTimeout pinned queuedData singleTarget total } } document{ deleted inserted returned updated } getLastError{ wtimeouts default{ unsatisfiable wtimeouts } wtime{ num totalMillis } } operation{ insertFailedDueToDuplicateKeyError killedDueToMaxTimeMSExpired writeConflicts } queryExecutor{ scanned scannedObjects } ttl{ deletedDocuments passes } }
+sandpiperdb{ logBytes liveBytes segmentsCleaned flushes openCursors:i }

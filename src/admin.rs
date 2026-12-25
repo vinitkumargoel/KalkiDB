@@ -1,8 +1,8 @@
 //! Commands around the data: collections, indexes, users and roles, statistics, the profiler and explain.
 use crate::agg::Env;
-use crate::auth::{self, Mech, Scram};
+use crate::auth::{self, Scram, X509};
 use crate::bson::*;
-use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, find_query, hint, op_kind, open_agg, open_cursor, shown};
+use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, Who, find_query, hint, op_kind, open_agg, open_cursor, shown};
 use crate::err::*;
 use crate::exec::{self, Cursor, Query, Run, check_live, now_ms};
 use crate::expr::json;
@@ -10,6 +10,8 @@ use crate::index::Def;
 use crate::plan::{Access, Plan};
 use crate::query::{self, M};
 use crate::rights::{self, On};
+use crate::server::say;
+use crate::status::{self, Event};
 use crate::store::{Coll, Data, Db, Profile, id_key, put_roles};
 use crate::users;
 use std::sync::Arc;
@@ -33,15 +35,8 @@ pub fn spec(name: &str) -> Option<Spec> {
         "authenticate" => Spec(authenticate, None, false),
         "rotateCertificates" => Spec(rotate_certificates, Cluster("rotateCertificates"), true),
         "logout" => Spec(logout, Signed, false),
-        "buildInfo" | "buildinfo" => Spec(build_info, Signed, false),
         "whatsmyuri" => Spec(whatsmyuri, Signed, false),
         "connectionStatus" => Spec(connection_status, None, false),
-        "getParameter" => Spec(get_parameter, Cluster("getParameter"), false),
-        "setParameter" => Spec(set_parameter, Cluster("setParameter"), false),
-        "getCmdLineOpts" => Spec(cmd_line, Cluster("getCmdLineOpts"), false),
-        "getLog" => Spec(get_log, Cluster("getLog"), false),
-        "hostInfo" => Spec(host_info, Cluster("hostInfo"), false),
-        "serverStatus" => Spec(server_status, Cluster("serverStatus"), true),
         "replSetGetStatus" => Spec(repl_status, Cluster("replSetGetStatus"), false),
         "listDatabases" => Spec(list_databases, Signed, true),
         "listCollections" => Spec(list_collections, Signed, false),
@@ -61,7 +56,6 @@ pub fn spec(name: &str) -> Option<Spec> {
         "profile" => Spec(set_profile, Signed, true),
         "currentOp" => Spec(current_op, Signed, true),
         "killOp" => Spec(kill_op, Signed, false),
-        "shutdown" => Spec(shutdown, Cluster("shutdown"), true),
         _ => return Option::None,
     })
 }
@@ -103,8 +97,8 @@ fn end_all_sessions(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
-    if let Some(a) = get(cx.body, b"client").and_then(|c| get_path(c.v, b"application.name")).and_then(|n| n.as_str()) {
-        cx.sess.app = a.chars().take(128).collect();
+    if let Some(c) = get(cx.body, b"client").filter(|c| c.t == DOC && c.v.len() <= 512) {
+        cx.srv.introduce(&cx.sess.who, c.v);
     }
     if opt_bool(cx.body, "helloOk", false) {
         o.bool("helloOk", true);
@@ -120,6 +114,7 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("maxWireVersion", 29);
     o.bool("readOnly", false);
     if let Some(u) = get(cx.body, b"saslSupportedMechs") {
+        status::note(Event::MechsAsked, 1);
         let name = match u.t {
             STR => u.as_str().unwrap_or("").to_string(),
             DOC => format!("{}.{}", opt_str(u.v, "db").unwrap_or(""), opt_str(u.v, "user").unwrap_or("")),
@@ -140,6 +135,8 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             Some(k) => return err(51769, format!("Unknown speculativeAuthenticate command '{}'", String::from_utf8_lossy(k))),
         }
         let mark = o.len();
+        let mech = opt_str(s, "mechanism").unwrap_or("");
+        status::signed_in(mech, true, Option::None);
         let d = o.begin_el(DOC, b"speculativeAuthenticate");
         let cat = cx.srv.db.catalog()?;
         let r = if get(s, b"saslStart").is_some() {
@@ -150,7 +147,15 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             auth::auth_failed()
         };
         match r {
-            Ok(()) => o.end(d),
+            Ok(()) => {
+                o.end(d);
+                if mech == X509 {
+                    status::signed_in(mech, true, Some(true));
+                }
+                if let Some(s) = &mut cx.sess.scram {
+                    s.early = true;
+                }
+            }
             Err(_) => o.truncate(mark),
         }
     }
@@ -165,7 +170,9 @@ fn authenticate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(auth::X509) => {}
         _ => return auth::auth_failed(),
     }
-    let n = auth::certificate(&*cx.srv.db.catalog()?, cx.sess, cx.db, opt_str(cx.body, "user")).inspect_err(|e| failed(cx.sess.cert.as_deref().unwrap_or("no certificate"), &cx.sess.addr, e))?;
+    status::signed_in(X509, false, Option::None);
+    let n = auth::certificate(&*cx.srv.db.catalog()?, cx.sess, cx.db, opt_str(cx.body, "user")).inspect_err(|e| failed(cx.sess.cert.as_deref().unwrap_or("no certificate"), &cx.sess.who.addr, e))?;
+    status::signed_in(X509, false, Some(true));
     put_certified(&n, o);
     Ok(())
 }
@@ -173,11 +180,12 @@ fn authenticate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn failed(who: &str, addr: &str, e: &Err) {
     static LAST: AtomicI64 = AtomicI64::new(0);
     if LAST.swap(now_ms() / 1000, Relaxed) != now_ms() / 1000 {
-        eprintln!("sign-in failed for {who:?} from {addr}: {}", e.msg);
+        say('I', "ACCESS", &format!("sign-in failed for {who:?} from {addr}: {}", e.msg));
     }
 }
 fn sasl_start(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.sess.scram = None;
+    status::signed_in(opt_str(cx.body, "mechanism").unwrap_or(""), false, Option::None);
     cx.sess.scram = Some(Scram::start(&*cx.srv.db.catalog()?, cx.db, cx.body, o)?);
     Ok(())
 }
@@ -188,7 +196,10 @@ fn sasl_continue(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return auth::auth_failed(); // it belongs to another database
     }
     let done = s.step(cx.body, o).and_then(|done| if done { auth::signed_in(&cat, cx.sess, s.who()).map(|_| true) } else { Ok(false) });
-    if !done.inspect_err(|e| failed(&format!("{}@{}", s.who().0, s.who().1), &cx.sess.addr, e))? {
+    if matches!(done, Ok(true)) {
+        status::signed_in(s.mech.name(), s.early, Some(true));
+    }
+    if !done.inspect_err(|e| failed(&format!("{}@{}", s.who().0, s.who().1), &cx.sess.who.addr, e))? {
         cx.sess.scram = Some(s);
     }
     Ok(())
@@ -205,7 +216,7 @@ fn rotate_certificates(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     crate::tls::rotate(cx.srv)
 }
 fn whatsmyuri(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    o.str("you", &cx.sess.addr);
+    o.str("you", &cx.sess.who.addr);
     Ok(())
 }
 fn put_users(o: &mut Vec<u8>, key: &str, users: &[(String, String)]) {
@@ -235,170 +246,11 @@ fn connection_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 // ---- the server ----
 
-fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    o.str("version", VERSION);
-    o.str("gitVersion", concat!("sandpiperdb-", env!("CARGO_PKG_VERSION")));
-    o.raw(ARRAY, b"versionArray", &V::array(VERSION.split('.').map(|x| V::i32(x.parse().unwrap_or(0))).chain([V::i32(0)])).b);
-    o.raw(ARRAY, b"modules", EMPTY);
-    o.str("allocator", "system");
-    o.str("javascriptEngine", "none");
-    o.i32("bits", 64);
-    o.bool("debug", false);
-    o.i32("maxBsonObjectSize", crate::store::MAX_DOC as i32);
-    o.raw(ARRAY, b"storageEngines", &V::array([V::str("sandpiperdb")]).b);
-    Ok(())
-}
-fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let mark = o.len();
-    let all = cx.arg.as_str() == Some("*") || cx.arg.t == DOC && opt_bool(cx.arg.v, "allParameters", false);
-    let want = |k: &str| all || get(cx.body, k.as_bytes()).is_some();
-    if want("featureCompatibilityVersion") {
-        let d = o.begin_el(DOC, b"featureCompatibilityVersion");
-        o.str("version", "9.0");
-        o.end(d);
-    }
-    if want("authenticationMechanisms") {
-        o.raw(ARRAY, b"authenticationMechanisms", &V::array(Mech::ALL.map(|m| V::str(m.name())).into_iter().chain(cx.srv.tls.is_some().then(|| V::str(auth::X509)))).b);
-    }
-    if want("authSchemaVersion") {
-        o.i32("authSchemaVersion", 5);
-    }
-    if want("ttlMonitorSleepSecs") {
-        o.i32("ttlMonitorSleepSecs", cx.srv.ttl_secs.load(Relaxed) as i32);
-    }
-    if want("scramSHA256IterationCount") {
-        o.i32("scramSHA256IterationCount", Mech::Sha256.rounds() as i32);
-    }
-    if want("scramIterationCount") {
-        o.i32("scramIterationCount", Mech::Sha1.rounds() as i32);
-    }
-    if o.len() == mark { err(72, "no option found to get") } else { Ok(()) }
-}
-fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    match get(cx.body, b"ttlMonitorSleepSecs").and_then(|t| t.as_i64()) {
-        Some(t) if t > 0 => {
-            o.i32("was", cx.srv.ttl_secs.swap(t as u64, Relaxed) as i32);
-            Ok(())
-        }
-        _ => err(72, "attempted to set unrecognized parameter"),
-    }
-}
-fn cmd_line(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    o.raw(ARRAY, b"argv", &V::array(std::env::args().map(|a| V::str(&a))).b);
-    o.doc("parsed", EMPTY);
-    Ok(())
-}
-fn get_log(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    if cx.arg.as_str() == Some("*") {
-        o.raw(ARRAY, b"names", &V::array([V::str("global"), V::str("startupWarnings")]).b);
-        return Ok(());
-    }
-    o.i32("totalLinesWritten", 0);
-    o.raw(ARRAY, b"log", EMPTY);
-    Ok(())
-}
 pub fn host() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map_or("localhost".into(), |s| s.trim().into())
 }
-fn proc_kb(file: &str, key: &str) -> i64 {
-    let t = std::fs::read_to_string(file).unwrap_or_default();
-    t.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok()).unwrap_or(0)
-}
-fn host_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let d = o.begin_el(DOC, b"system");
-    o.date("currentTime", now_ms());
-    o.str("hostname", &host());
-    o.i32("cpuAddrSize", 64);
-    o.int("memSizeMB", proc_kb("/proc/meminfo", "MemTotal:") >> 10);
-    o.int("numCores", std::thread::available_parallelism().map_or(1, |n| n.get()) as i64);
-    o.str("cpuArch", std::env::consts::ARCH);
-    o.end(d);
-    let d = o.begin_el(DOC, b"os");
-    o.str("type", "Linux");
-    o.str("name", "Linux");
-    o.end(d);
-    o.doc("extra", EMPTY);
-    Ok(())
-}
-fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let srv = cx.srv;
-    let up = srv.db.started.elapsed();
-    o.str("host", &format!("{}:{}", host(), srv.port));
-    o.str("version", VERSION);
-    o.str("process", "mongod");
-    o.i64("pid", std::process::id() as i64);
-    o.f64("uptime", up.as_secs() as f64);
-    o.i64("uptimeMillis", up.as_millis() as i64);
-    o.i64("uptimeEstimate", up.as_secs() as i64);
-    o.date("localTime", now_ms());
-    let d = o.begin_el(DOC, b"connections");
-    let n = srv.conns.load(Relaxed);
-    o.int("current", n);
-    o.int("available", srv.max_conns - n);
-    o.int("rejected", srv.refused.load(Relaxed));
-    o.int("totalCreated", srv.conns_made.load(Relaxed));
-    o.int("active", srv.ops.lock().unwrap().len() as i64);
-    o.end(d);
-    let (mut net, mut ops) = ([0u64; 3], [0u64; 6]);
-    for s in srv.stats.lock().unwrap().iter().map(|s| &**s).chain([&srv.retired]) {
-        for (a, b) in net.iter_mut().zip([&s.bytes_in, &s.bytes_out, &s.requests]) {
-            *a += b.load(Relaxed);
-        }
-        ops.iter_mut().zip(&s.ops).for_each(|(a, b)| *a += b.load(Relaxed));
-    }
-    let d = o.begin_el(DOC, b"network");
-    for (k, v) in ["bytesIn", "bytesOut", "numRequests"].iter().zip(net) {
-        o.i64(k, v as i64);
-    }
-    o.end(d);
-    let d = o.begin_el(DOC, b"opcounters");
-    for (k, v) in ["insert", "query", "update", "delete", "getmore", "command"].iter().zip(ops) {
-        o.i64(k, v as i64);
-    }
-    o.end(d);
-    let d = o.begin_el(DOC, b"mem");
-    o.i32("bits", 64);
-    o.int("resident", proc_kb("/proc/self/status", "VmRSS:") >> 10);
-    o.int("virtual", proc_kb("/proc/self/status", "VmSize:") >> 10);
-    o.bool("supported", true);
-    o.end(d);
-    let d = o.begin_el(DOC, b"storageEngine");
-    o.str("name", "sandpiperdb");
-    o.bool("supportsCommittedReads", false);
-    o.bool("persistent", true);
-    o.end(d);
-    // the memory this server holds, under the names monitoring tools look for
-    let used = proc_kb("/proc/self/status", "RssAnon:") << 10;
-    let d = o.begin_el(DOC, b"wiredTiger");
-    let c = o.begin_el(DOC, b"cache");
-    o.i64("bytes currently in the cache", used);
-    o.i64("maximum bytes configured", proc_kb("/proc/meminfo", "MemTotal:") << 10);
-    o.i64("tracked dirty bytes in the cache", srv.db.log.written().saturating_sub(srv.db.log.synced()) as i64);
-    o.i64("pages read into cache", major_faults());
-    o.i64("pages evicted by application threads", 0);
-    o.end(c);
-    o.end(d);
-    let d = o.begin_el(DOC, b"sandpiperdb");
-    let (used, live) = srv.db.log.usage();
-    o.i64("logBytes", used as i64);
-    o.i64("liveBytes", live as i64);
-    o.i64("segmentsCleaned", srv.db.cleaned.load(Relaxed) as i64);
-    o.i64("flushes", srv.db.log.fsyncs.load(Relaxed) as i64);
-    o.int("openCursors", srv.cursors.lock().unwrap().len() as i64);
-    o.end(d);
-    Ok(())
-}
-/// Pages of the data files that had to come from disk.
-fn major_faults() -> i64 {
-    let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
-    s.rsplit(") ").next().and_then(|s| s.split(' ').nth(9)?.parse().ok()).unwrap_or(0)
-}
 fn repl_status(_: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     err(76, "not running with --replSet")
-}
-fn shutdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    cx.srv.quit.store(true, Release);
-    Ok(())
 }
 fn fsync(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if opt_bool(cx.body, "lock", false) {
@@ -714,31 +566,61 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
 fn ops(cx: &Cx, all: bool) -> Vec<Arc<OpInfo>> {
     cx.srv.ops.lock().unwrap().values().filter(|i| all || !cx.srv.auth || i.users == cx.sess.users).cloned().collect()
 }
-fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
-    let d = o.begin();
+/// Starts the description of a connection, up to the time.
+fn who_doc(id: i64, who: &Who, active: bool, start: i64, me: &str, o: &mut Vec<u8>) {
     o.str("type", "op");
     o.str("host", me);
-    o.str("desc", &format!("conn{}", i.conn));
-    o.int("connectionId", i.conn);
-    o.str("client", &i.addr);
-    if !i.app.is_empty() {
-        o.str("appName", &i.app);
+    o.str("desc", &format!("conn{id}"));
+    o.int("connectionId", id);
+    o.str("client", &who.addr);
+    if !who.app().is_empty() {
+        o.str("appName", who.app());
     }
-    o.bool("active", true);
-    let us = i.start.elapsed();
-    let at = crate::date::Zone::get("UTC").and_then(|z| crate::date::format("%Y-%m-%dT%H:%M:%S.%L+00:00", now_ms() - us.as_millis() as i64, &z)).unwrap_or_default();
+    if let Some(a) = who.about.get() {
+        o.doc("clientMetadata", a);
+    }
+    o.bool("active", active);
+    let at = crate::date::Zone::get("UTC").and_then(|z| crate::date::format("%Y-%m-%dT%H:%M:%S.%L+00:00", start, &z)).unwrap_or_default();
     o.str("currentOpTime", &at);
+    o.bool("isFromUserConnection", true);
+    o.bool("isFromPriorityPortConnection", false);
+    o.bool("threaded", true);
+}
+fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
+    let d = o.begin();
+    let us = i.start.elapsed();
+    who_doc(i.conn, &i.who, true, now_ms() - us.as_millis() as i64, me, o);
     if !i.users.is_empty() {
         put_users(o, "effectiveUsers", &i.users);
     }
     o.int("opid", i.id);
+    if let Some(s) = get(&i.command, b"lsid").filter(|s| s.t == DOC) {
+        o.doc("lsid", s.v);
+    }
     o.i64("secs_running", us.as_secs() as i64);
     o.i64("microsecs_running", us.as_micros() as i64);
     o.str("op", i.kind);
     o.str("ns", &i.ns);
+    o.bool("redacted", false);
     o.doc("command", &i.command);
+    if matches!(i.kind, "query" | "getmore") || get(&i.command, b"aggregate").is_some() {
+        o.str("queryFramework", "classic");
+    }
     o.i32("numYields", 0);
+    o.i32("numInterruptChecks", 0);
+    o.bool("priorityLowered", false);
+    o.bool("wasMarkedNonDeprioritizable", false);
+    o.i64("totalTimeQueuedMicros", 0);
+    o.i32("totalAdmissions", 0);
+    o.bool("wasLoadShed", false);
+    o.bool("wasDeprioritized", false);
+    o.doc("queues", EMPTY);
+    o.raw(NULL, b"currentQueue", &[]);
+    o.doc("locks", EMPTY);
     o.bool("waitingForLock", false);
+    o.doc("lockStats", EMPTY);
+    o.bool("waitingForFlowControl", false);
+    o.doc("flowControlStats", EMPTY);
     if i.killed.load(Relaxed) {
         o.bool("killPending", true);
     }
@@ -756,27 +638,56 @@ fn current_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     iter(cx.body).skip(1).filter(|e| !crate::cmd::generic(e.key) && !matches!(e.key, b"$ownOps" | b"$all" | b"$truncateOps")).for_each(|e| f.el(&e));
     f.end(d);
     let f = query::parse(&f)?;
-    let a = o.begin_el(ARRAY, b"inprog");
-    let mut n = 0;
-    for i in ops(cx, !own) {
+    let ops = ops(cx, !own);
+    let mut all = vec![];
+    for i in &ops {
         let mut x = vec![];
-        op_doc(&i, &me, &mut x);
-        if f.matches(&x) {
-            o.raw(DOC, &idx(n), &x);
-            n += 1;
+        op_doc(i, &me, &mut x);
+        all.push(x);
+    }
+    if !own && get(cx.body, b"$all").is_some_and(|a| a.truthy()) {
+        let clients: Vec<_> = cx.srv.clients.lock().unwrap().iter().filter(|(id, _)| !ops.iter().any(|i| i.conn == **id)).map(|(id, w)| (*id, w.clone())).collect();
+        for (id, who) in clients {
+            let mut x = vec![];
+            let d = x.begin();
+            who_doc(id, &who, false, now_ms(), &me, &mut x);
+            x.end(d);
+            all.push(x);
         }
     }
+    let a = o.begin_el(ARRAY, b"inprog");
+    all.iter().filter(|x| f.matches(x)).enumerate().for_each(|(n, x)| o.raw(DOC, &idx(n), x));
     o.end(a);
     Ok(())
 }
 fn kill_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let Some(id) = get(cx.body, b"op").and_then(|e| e.as_i64()) else { return err(PARSE, "Did not provide \"op\" field") };
-    let op = cx.srv.ops.lock().unwrap().get(&id).cloned();
-    if !op.as_ref().is_some_and(|i| !cx.sess.users.is_empty() && i.users == cx.sess.users) {
-        cx.need(On::Cluster, "killop")?;
+    let e = get(cx.body, b"op");
+    let mut ids = vec![];
+    for e in e.iter().flat_map(|e| if e.t == ARRAY { e.items().collect() } else { vec![*e] }) {
+        if !e.is_num() {
+            ids.clear();
+            break;
+        }
+        let n = e.as_f64();
+        if n.fract() != 0.0 {
+            return bad(format!("Expected field \"op\" to have a value exactly representable as a 64-bit integer, but found op: {}", json(&e)));
+        }
+        if !(-2147483648.0..4294967296.0).contains(&n) {
+            return err(26823, format!("invalid op : {n}. Op ID cannot be represented with 32 bits"));
+        }
+        ids.push(n as i64);
     }
-    if let Some(i) = op {
-        i.killed.store(true, Relaxed);
+    if ids.is_empty() {
+        return err(12212701, "\"op\" field must be a number or an array of numbers");
+    }
+    for id in ids {
+        let op = cx.srv.ops.lock().unwrap().get(&id).cloned();
+        if !op.as_ref().is_some_and(|i| !cx.sess.users.is_empty() && i.users == cx.sess.users) {
+            cx.need(On::Cluster, "killop")?;
+        }
+        if let Some(i) = op {
+            i.killed.store(true, Relaxed);
+        }
     }
     o.str("info", "attempting to kill op");
     Ok(())
@@ -829,7 +740,8 @@ fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(20, "turn off profiling before dropping system.profile collection");
     }
     if let Some(n) = cx.srv.db.drop_coll(&ns)? {
-        o.int("nIndexesWas", n as i64);
+        let own = cx.arg.as_str() == Some("system.profile"); // MongoDB gives this one no index
+        o.int("nIndexesWas", if own { 0 } else { n as i64 });
         o.str("ns", &ns);
     }
     Ok(())
@@ -1107,6 +1019,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 // ---- profiler ----
 
 fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("profile", "n"), ("slowms", "n"), ("sampleRate", "n")])?;
     let level = cx.arg.as_i64().unwrap_or(-1);
     let asked = |k: &str| get(cx.body, k.as_bytes()).is_some();
     let steers = asked("slowms") || asked("sampleRate");
@@ -1151,10 +1064,12 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.i32("was", was.level);
     o.int("slowms", was.slow_ms);
-    o.i32("slowinprogms", 5000);
+    o.i64("slowinprogms", 5000);
     o.f64("sampleRate", was.sample);
     if let Some((f, _)) = &was.filter {
         o.doc("filter", f);
+    }
+    if was.filter.is_some() || get(cx.body, b"filter").is_some_and(|f| f.t == DOC) {
         o.str("note", "When a filter expression is set, slowms and sampleRate are not used for profiling and slow-query log lines.");
     }
     Ok(())
@@ -1171,14 +1086,33 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     o.raw(OID, b"_id", &crate::update::new_oid());
     o.str("op", op_kind(cx.name));
     o.str("ns", &cx.ns.clone().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db))));
+    o.bool("isFromPriorityPortConnection", false);
     let c = cx.command.as_deref().unwrap_or(cx.body);
     o.doc("command", &shown(cx.name, c));
-    o.int("keysExamined", cx.run.keys as i64);
-    o.int("docsExamined", cx.run.docs as i64);
-    o.int("nreturned", cx.nret);
+    o.int("opid", cx.srv.next_op.load(Relaxed));
+    if matches!(cx.name, "find" | "getMore") {
+        o.i32("nBatches", 1);
+        o.bool("cursorExhausted", !cx.open);
+    }
+    if cx.name != "insert" {
+        o.int("keysExamined", cx.run.keys as i64);
+        o.int("docsExamined", cx.run.docs as i64);
+    }
+    match cx.name {
+        "insert" => o.int("ninserted", cx.did[0]),
+        "delete" => o.int("ndeleted", cx.did[2]),
+        "update" => {
+            o.int("nMatched", cx.did[1]);
+            o.int("nModified", cx.nmod);
+            o.i32("nUpserted", cx.did[0] as i32);
+        }
+        _ => o.int("nreturned", cx.nret),
+    }
+    o.i32("numYield", 0);
     o.int("responseLength", len as i64);
     o.str("protocol", "op_msg");
     o.int("millis", ms);
+    o.int("micros", took.as_micros() as i64);
     if !cx.run.plan.is_empty() {
         o.str("planSummary", &cx.run.plan);
     }
@@ -1188,9 +1122,9 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
         o.i32("errCode", e.code);
     }
     o.date("ts", now_ms());
-    o.str("client", cx.sess.addr.rsplit_once(':').map_or("", |x| x.0));
-    if !cx.sess.app.is_empty() {
-        o.str("appName", &cx.sess.app);
+    o.str("client", cx.sess.who.addr.rsplit_once(':').map_or("", |x| x.0));
+    if !cx.sess.who.app().is_empty() {
+        o.str("appName", cx.sess.who.app());
     }
     put_users(&mut o, "allUsers", &cx.sess.users);
     o.str("user", &cx.sess.users.first().map_or(String::new(), |u| format!("{}@{}", u.0, u.1)));
@@ -1461,6 +1395,7 @@ fn winning(p: Option<&Plan>, s: &Shape, c: Option<&Coll>, ran: Option<(i64, &Run
 
 /// Deletes documents whose TTL index says they are over.
 pub fn expire(db: &Db) {
+    status::note(Event::TtlPass, 1);
     crate::expr::set_now(now_ms());
     let Ok(cat) = db.catalog() else { return };
     let all: Vec<Arc<Coll>> = cat.colls.values().cloned().collect();
@@ -1473,10 +1408,13 @@ pub fn expire(db: &Db) {
             f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(now_ms() - secs * 1000))));
             let q = Query { filter: M::And(f), ..Default::default() };
             let c2 = c.clone();
-            if let Err(e) = exec::change_many(db, &c, q, &mut run, &mut |d, rid, _| d.remove(&db.log, &c2, rid))
+            if let Err(e) = exec::change_many(db, &c, q, &mut run, &mut |d, rid, _| {
+                status::note(Event::TtlDeleted, 1);
+                d.remove(&db.log, &c2, rid)
+            })
                 && e.code != exec::MOVED
             {
-                eprintln!("ttl: {}: {}", c.ns, e.msg);
+                say('W', "INDEX", &format!("ttl: {}: {}", c.ns, e.msg));
             }
         }
     }

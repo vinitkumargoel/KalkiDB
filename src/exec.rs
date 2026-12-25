@@ -292,6 +292,18 @@ impl Scan {
     }
 }
 
+/// Is this a collection of the server itself, which notablescan leaves alone?
+fn ours(ns: &str) -> bool {
+    matches!(ns.split('.').next(), Some("admin" | "config" | "local"))
+}
+/// Does the filter ask for something of _id, which always has an index?
+fn by_id(m: &M) -> bool {
+    match m {
+        M::Path(p, _) => p.s == "_id",
+        M::And(v) => v.iter().any(by_id),
+        _ => false,
+    }
+}
 fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
     loop {
         let d = c.look()?;
@@ -299,6 +311,9 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
         let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref() };
         match plan::choose(&d, &w)? {
             Choice::Ready(p) => {
+                if crate::params::NO_SCAN.load(Relaxed) && matches!(p.access, Access::Scan { .. }) && hint.is_none() && !matches!(&q.filter, M::True) && !by_id(&q.filter) && !ours(&c.ns) {
+                    return err(291, format!("error processing query: ns={} planner returned error :: caused by :: No indexed plans available, and running with 'notablescan' 2", c.ns));
+                }
                 run.saw(&p);
                 fn used(d: &Data, a: &Access) {
                     match a {

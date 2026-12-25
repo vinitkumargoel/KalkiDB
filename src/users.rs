@@ -3,6 +3,7 @@ use crate::auth::{self, Mech};
 use crate::bson::*;
 use crate::cmd::{Cx, Need, Spec};
 use crate::err::*;
+use crate::params;
 use crate::query;
 use crate::rights::{self, On};
 use crate::store::{Catalog, Role, User, put_roles};
@@ -156,7 +157,7 @@ type Creds = (Option<auth::Cred>, Option<auth::Cred>);
 fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
     // the first user may be made from this machine without signing in
-    let first = cx.srv.auth && cx.sess.users.is_empty() && cx.sess.local && cx.db == "admin" && cx.srv.db.catalog()?.users.is_empty();
+    let first = cx.srv.auth && params::on("enableLocalhostAuthBypass") && cx.sess.users.is_empty() && cx.sess.local && cx.db == "admin" && cx.srv.db.catalog()?.users.is_empty();
     if !first {
         cx.need(On::Db(cx.db), "createUser")?;
     }
