@@ -33,17 +33,19 @@ static void keep(int fd) {
     path[n] = 0;
     if (S_ISDIR(s.st_mode)) {
         names(path);
-        snprintf(link, sizeof link, "/catalog"); // renamed into place just before
-        strcat(path, link);
-        if ((fd = open(path, O_RDONLY)) < 0) return;
-        keep(fd);
-        close(fd);
+        static const char *const whole[] = {"/catalog", "/list"}; // renamed into place just before
+        for (int i = 0; i < 2; i++) {
+            strcpy(path + n, whole[i]);
+            if ((fd = open(path, O_RDONLY)) < 0) continue;
+            keep(fd);
+            close(fd);
+        }
         return;
     }
     snprintf(to, sizeof to, "%s/%s", shadow(), strrchr(path, '/') + 1);
     // The server renames the catalog into place, so a kill during this copy must not leave half of it either.
-    int renamed = !strcmp(strrchr(path, '/'), "/catalog");
-    if (renamed) { strcpy(whole, to); snprintf(to, sizeof to, "%s.catalog", shadow()); }
+    int renamed = !strcmp(strrchr(path, '/'), "/catalog") || !strcmp(strrchr(path, '/'), "/list");
+    if (renamed) { strcpy(whole, to); snprintf(to, sizeof to, "%s.new", shadow()); }
     int o = open(to, O_RDWR | O_CREAT, 0600);
     for (off_t at = 0; (n = pread(fd, a, sizeof a, at)) > 0; at += n)
         if (pread(o, b, n, at) != n || memcmp(a, b, n)) pwrite(o, a, n, at);
