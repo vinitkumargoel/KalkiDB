@@ -9,7 +9,7 @@ from cases._make import maker, no, taken
 from lib import Ref
 
 CASES, case, table = maker("Other commands")
-ALONE = {"alone": True}
+ALONE = {"lane": "server settings"}   # servers of their own
 
 
 def adm(name, value=1, **more):
@@ -199,7 +199,7 @@ RUNNING = {"run": SLOW, "client": "b", "background": True, "as": "slow", "fails"
 SEEN = {"run": adm("currentOp", **MINE), "until": {"inprog.0.op": "command"}, "timeout": 20, "as": "op"}
 KILL = {"run": adm("killOp", op=Ref("op.inprog.0.opid"))}
 case("currentOp", "shows and killOp ends a running command", RUNNING, {**SEEN, "only": ["inprog.*.op", "inprog.*.ns", "inprog.*.type", "inprog.*.active", "inprog.*.command.aggregate", "inprog.*.command.comment", "ok"]}, KILL, {"join": "slow", "fails": True}, {**SEEN, "until": {"inprog": []}, "timeout": 10, "only": ["ok", "inprog.*.ns"]}, setup=BUSY)
-case("currentOp", "fields of a running command", lambda x: running(x, lambda a, op: {k: v for k, v in kinds(op, 1).items() if k not in ("planSummary", "numYields", "locks", "waitingForFlowControl", "flowControlStats", "waitingForLatch", "currentOpTime", "cursor", "lsid", "transaction")}))
+case("currentOp", "fields of a running command", lambda x: running(x, lambda a, op: {k: v for k, v in kinds(op, 1).items() if k not in ("planSummary", "queryFramework", "numYields", "locks", "waitingForFlowControl", "flowControlStats", "waitingForLatch", "currentOpTime", "cursor", "lsid", "transaction")}))
 case("killOp", "a command that runs", RUNNING, {**SEEN, "only": ["ok"]}, KILL, {"join": "slow", "fails": True}, setup=BUSY)
 case("killOp", "one that does not exist", adm("killOp", op=987654321), adm("killOp", op=0), adm("killOp", op=-5), adm("killOp", op=5.0), adm("killOp", op=5, comment="x"))
 table("killOp", {"no op": adm("killOp"), "a text": adm("killOp", op="x"), "null": adm("killOp", op=None), "too large": adm("killOp", op=Int64(1 << 40)), "a fraction": adm("killOp", op=5.5)}, ok=False)
@@ -252,6 +252,6 @@ case("profile", "dropping the records while it runs", {"profile": 2}, no({"drop"
 
 # ---- shutdown ----
 for title, cmd in {"comment": {"comment": "bye"}, "force": {"force": True}, "timeoutSecs": {"timeoutSecs": 1}}.items():
-    case("shutdown", title, {"insert": "c", "documents": [{"_id": 1}]}, {"run": adm("shutdown", **cmd), "client": "b", "fails": "lost"}, {"restart": "clean"}, {"find": "c"}, **ALONE)
-table("shutdown", {"force a text": adm("shutdown", force="x"), "timeoutSecs a text": adm("shutdown", timeoutSecs="x"), "unknown option": adm("shutdown", x=1)}, after=[adm("ping")], ok=False, **ALONE)
-case("shutdown", "outside the admin database", no({"shutdown": 1}), **ALONE)
+    case("shutdown", title, {"insert": "c", "documents": [{"_id": 1}]}, {"run": adm("shutdown", **cmd), "client": "b", "fails": "lost"}, {"restart": "clean"}, {"find": "c"}, alone=True)
+table("shutdown", {"force a text": adm("shutdown", force="x"), "timeoutSecs a text": adm("shutdown", timeoutSecs="x"), "unknown option": adm("shutdown", x=1)}, after=[adm("ping")], ok=False, alone=True)
+case("shutdown", "outside the admin database", no({"shutdown": 1}), alone=True)
