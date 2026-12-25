@@ -463,7 +463,8 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
     let mut hinted = None;
     if let Some(h) = w.hint {
         let found = match (h.t, h.as_str()) {
-            (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: opt_int(h.v, "$natural", 1) < 0 }, w.sort.is_empty()),
+            (DOC, _) if natural.is_some_and(|b| get(h.v, b"$natural").is_some_and(|n| n.as_f64() < 0.0) != b) && get(h.v, b"$natural").is_some() => return bad("the hint and the sort ask for different $natural orders"),
+            (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: natural.unwrap_or(opt_int(h.v, "$natural", 1) < 0) }, w.sort.is_empty() || natural.is_some()),
             (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &crate::store::id_key() }) => "_id_".to_string(),
             (DOC, _) => d.ready().find(|i| El { t: DOC, key: b"", v: &i.def.key_doc }.same(h) && !i.def.hidden).map_or(String::new(), |i| i.def.name.clone()),
             (_, Some(s)) if s == "_id_" || d.ready().any(|i| i.def.name == s && !i.def.hidden) => s.to_string(),

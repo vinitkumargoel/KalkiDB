@@ -321,6 +321,8 @@ pub struct Keys {
     pub arrays: Vec<u64>,
     pub cut: bool,
     pub seen: Vec<u8>,
+    /// A key to look out for, and the values it was made of.
+    want: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Index {
@@ -385,6 +387,13 @@ impl Def {
         }
         Ok(k)
     }
+    /// The values of a document's fields that gave this key, as a document.
+    pub fn values_of(&self, doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        let mut k = Keys { seen: vec![0; self.key.len()], want: Some((key.to_vec(), vec![])), ..Default::default() };
+        let root = El { t: DOC, key: b"", v: doc };
+        self.expand(self.key.iter().map(|(p, _)| Part2 { e: root, rest: &p.segs }).collect(), &mut k).ok()?;
+        k.want.map(|w| w.1).filter(|v| !v.is_empty())
+    }
     /// Walks every field down to its value; when some meet an array, continues once per item.
     fn expand(&self, mut parts: Vec<Part2>, k: &mut Keys) -> Res<()> {
         let mut array: Option<El> = None;
@@ -439,6 +448,14 @@ impl Def {
             if o.len() > MAX_KEY {
                 cut_key(&mut o);
                 k.cut = true;
+            }
+            if let Some((want, values)) = k.want.as_mut().filter(|w| w.0 == o && w.1.is_empty()) {
+                let d = values.begin();
+                for (p, (path, _)) in parts.iter().zip(&self.key) {
+                    values.raw(if p.e.t == MISSING { NULL } else { p.e.t }, path.s.as_bytes(), p.e.v);
+                }
+                values.end(d);
+                want.clear();
             }
             k.size += o.len() + 24;
             if k.size > 100 << 20 {
