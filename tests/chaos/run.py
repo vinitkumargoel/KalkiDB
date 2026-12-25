@@ -1,0 +1,75 @@
+"""Kills, cuts, fills and splits, with many clients at work, and then proves that nothing was lost, doubled or half done.
+usage: run.py [--server <binary>] [--only <text>] [--seed n] [--seconds n] [--jobs n] [--list]
+--server takes our binary (default target/release/sandpiperdb), or "mongodb": the real one that the comparison harness
+downloads must pass every test, which is how the tests themselves are tested. Prints one JSON object per test; exit code 1 if any failed.
+Needs root on Linux with iptables, ext4 and loop devices. KEEP=1 keeps the servers' files and logs."""
+import argparse, json, os, subprocess, sys, time, traceback
+from concurrent.futures import ThreadPoolExecutor
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    a = argparse.ArgumentParser(usage=__doc__)
+    a.add_argument("--server", default=f"{here}/../../target/release/sandpiperdb")
+    a.add_argument("--only", default="")
+    a.add_argument("--seed", type=int, default=1)
+    a.add_argument("--seconds", type=float, default=15, help="how long the load runs in a test")
+    a.add_argument("--jobs", type=int, default=2)
+    a.add_argument("--list", action="store_true")
+    a.add_argument("--one", help=argparse.SUPPRESS)
+    o = a.parse_args()
+    if o.server == "mongodb":
+        sys.path.append(f"{here}/../harness")
+        import mongodb
+        mongodb.program("mongod")
+        o.server = mongodb.ROOT
+
+    if o.one:  # a process of its own for each test
+        import cluster, history, tests
+        history.self_test()
+        name, area, feature, f = next(t for t in tests.TESTS if t[0] == o.one)
+        cx, t0 = tests.Cx(o.server, o.seed, o.seconds), time.time()
+        try:
+            bad = f(cx)
+            broken = [f"{s.name} stopped by itself: {s.tail(500)}" for r in cx.open for s in r.servers if not s.up]
+            bad = bad + broken
+        except Exception as e:
+            bad = [f"{type(e).__name__}: {str(e)[:1200]}", traceback.format_exc()[-500:]]
+        print(json.dumps({"id": name, "area": area, "feature": feature, "status": "fail" if bad else "pass", "detail": "\n".join(bad) or "; ".join(cx.note), "seed": o.seed, "seconds": round(time.time() - t0, 1)}), flush=True)
+        try:
+            cx.close()
+        finally:
+            cluster.clean()
+            os._exit(bool(bad))
+
+    import tests
+    picked = [t for t in tests.TESTS if any(x in t[0] for x in o.only.split(","))]
+    if o.list:
+        for name, _, feature, f in picked:
+            print(f"{name:42} {feature}: {(f.__doc__ or '').split(chr(10))[0]}")
+        sys.exit()
+    if os.geteuid():
+        for name, area, feature, _ in picked:
+            print(json.dumps({"id": name, "area": area, "feature": feature, "status": "skipped", "detail": "needs root"}))
+        sys.exit()
+
+
+    def one(t):
+        try:
+            r = subprocess.run([sys.executable, __file__, "--one", t[0], "--server", os.path.abspath(o.server), "--seed", str(o.seed), "--seconds", str(o.seconds)], capture_output=True, text=True, timeout=o.seconds * 8 + 240)
+            line = r.stdout.strip().split("\n")[-1]
+            json.loads(line)
+        except (subprocess.TimeoutExpired, ValueError) as e:
+            line = json.dumps({"id": t[0], "area": t[1], "feature": t[2], "status": "fail", "detail": f"the test did not finish: {str(e)[:300]} {'' if isinstance(e, subprocess.TimeoutExpired) else r.stderr[-600:]}", "seed": o.seed})
+        print(line, flush=True)
+        return json.loads(line)["status"] == "pass"
+
+
+    with ThreadPoolExecutor(o.jobs) as pool:
+        ok = list(pool.map(one, picked))
+    print(f"{sum(ok)} of {len(ok)} passed", file=sys.stderr)
+    sys.exit(not all(ok))
+
+
+if __name__ == "__main__":  # clients are processes that import this file again
+    main()

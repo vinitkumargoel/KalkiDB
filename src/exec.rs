@@ -583,7 +583,8 @@ pub fn emit(doc: &[u8], p: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {
 }
 
 pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
-    if matches!(q.filter, M::True) {
+    // the index a hint names may leave documents out
+    if matches!(q.filter, M::True) && q.hint.is_none() {
         let n = (c.look()?.ids.count as i64 - q.skip).max(0);
         return Ok(if q.limit > 0 { n.min(q.limit) } else { n });
     }

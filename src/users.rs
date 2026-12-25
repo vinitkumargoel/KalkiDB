@@ -812,9 +812,9 @@ fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
                     let u = Update::parse(&u, get(s, b"arrayFilters"))?;
                     let most = if opt_bool(s, "multi", false) { usize::MAX } else { 1 };
                     for d in all.iter_mut().filter(|d| f.matches(d)).take(most) {
-                        let new = u.apply(d, &f, false)?;
+                        let (new, wrote) = u.apply(d, &f, false)?;
                         n += 1;
-                        modified += (new != *d) as i64;
+                        modified += (wrote || new != *d) as i64;
                         *d = new;
                     }
                 }

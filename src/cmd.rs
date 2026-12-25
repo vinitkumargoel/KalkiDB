@@ -1431,19 +1431,20 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                                 cx.run.heavy()?;
                             }
                             let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
+                            let mut changed = 0;
                             exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
-                                let new = u.apply(old, &q.filter, false)?;
-                                modified += put(db, &c, d, rid, old, &new)?.modified as i64;
+                                let (new, wrote) = u.apply(old, &q.filter, false)?;
+                                changed += (put(db, &c, d, rid, old, &new)?.modified | wrote) as i64;
                                 hits += 1;
                                 Ok(())
-                            })
-                            .inspect_err(|_| n += hits)?;
+                            })?;
+                            modified += changed;
                         } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
-                            let new = u.apply(old, &q.filter, false)?;
-                            put(db, &c, d, rid, old, &new)
+                            let (new, wrote) = u.apply(old, &q.filter, false)?;
+                            Ok(put(db, &c, d, rid, old, &new)?.modified | wrote)
                         })? {
                             hits = 1;
-                            modified += x.modified as i64;
+                            modified += x as i64;
                         }
                     }
                     if hits > 0 || !up {
@@ -1589,7 +1590,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     exec::emit(old, &proj, &q.filter, o)?;
                     return d.remove(&db.log, &c, rid);
                 };
-                let doc = u.apply(old, &q.filter, false)?;
+                let (doc, _) = u.apply(old, &q.filter, false)?;
                 o.raw(DOC, b"value", &[]);
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
                 put(db, &c, d, rid, old, &doc)?;

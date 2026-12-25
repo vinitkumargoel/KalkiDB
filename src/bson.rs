@@ -324,7 +324,8 @@ impl<'a> El<'a> {
     pub fn truthy(&self) -> bool {
         match self.t {
             BOOL => self.v[0] != 0,
-            DOUBLE | DEC => self.as_f64() != 0.0,
+            DOUBLE => self.as_f64() != 0.0,
+            DEC => !crate::dec::Dec::read(self.v).is_zero(),
             I32 | I64 => self.as_i64() != Some(0),
             MISSING | NULL | UNDEF => false,
             _ => true,
@@ -368,7 +369,7 @@ impl<'a> El<'a> {
     /// Equal values (across number types) hash equally. Differs from one run of the server to the next.
     pub fn hash(&self) -> u64 {
         match self.t {
-            OID | STR | DATE | BOOL => hash_secret(class(self.t) as u64, self.v),
+            OID | STR | SYMBOL | DATE | BOOL => hash_secret(class(self.t) as u64, self.v),
             I32 | I64 => hash_secret(I64 as u64, &self.as_i64().unwrap().to_le_bytes()),
             _ => {
                 let mut k = Vec::with_capacity(self.v.len() + 16);

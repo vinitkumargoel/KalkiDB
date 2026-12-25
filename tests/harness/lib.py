@@ -121,6 +121,7 @@ class Side:
     def wire(self, client=None, user=()):
         if client not in self.wires:
             if user == (): user = ADMIN if self.auth else None
+            if self.case.get("alone") and self.process.proc.poll() is not None: raise Lost("the server is not running")
             self.wires[client] = Wire(self.port, self.fill(user and list(user)), self.timeout)
         return self.wires[client]
     def fill(self, v):
@@ -168,11 +169,13 @@ class Side:
             r = self.send(cmd, wire)
             if step.get("all") and r.get("ok") == 1: r = self.drain(r, cmd, wire)
             end = time.time() + step.get("timeout", 75)
-            while "until" in step and time.time() < end and any(x not in walk(r, p.split(".")) for p, x in step["until"].items()): time.sleep(.1); r = self.send(cmd, wire)
+            while "until" in step and r.get("code") != 59 and time.time() < end and any(x not in walk(r, p.split(".")) for p, x in step["until"].items()): time.sleep(.1); r = self.send(cmd, wire)
             return tidy(r, opts)
         except (KeyError, TypeError) as e: return Answer("refused", f"an earlier reply has no {e}")
         except (Lost, bson.errors.InvalidBSON) as e:
-            self.wires = {k: w for k, w in self.wires.items() if w is not wire}; wire.close(); return Answer("lost", str(e))
+            self.wires = {k: w for k, w in self.wires.items() if w is not wire}; wire.close()
+            if self.case.get("alone"): time.sleep(.2)   # if it is about to end, let it
+            return Answer("lost", str(e))
     def drain(self, r, cmd, wire):
         c = r["cursor"]; docs = c["firstBatch"]; more = {k: cmd[k] for k in ("lsid", "txnNumber", "autocommit", "$db") if k in cmd}
         while c["id"]:
@@ -245,11 +248,12 @@ def may_fail(case, step): return step.get("fails", case.get("fails", "maybe" if 
 
 def run_side(process, pair, db, case):
     """The answers of one server: to the setup, to each step, and what is stored at the end."""
+    if case.get("alone") and process.proc.poll() is not None and not process.revive(): process.start(); process.tune()   # an earlier case has shut it down
     side = Side(process, pair, db, case); answers = [Answer("ok", "(made)")]
     try:
-        if "call" in case: return [called(side, case["call"])]
         try: side.setup()
         except (Setup, Lost) as e: return [Answer("lost" if isinstance(e, Lost) else "refused", str(e))]
+        if "call" in case: return [called(side, case["call"])]
         for s in case["steps"]: answers.append(side.step(s, options(case, s)))
         if case.get("state", True):
             try: answers.append(side.state())
@@ -270,7 +274,9 @@ def run_case(case, pair, db):
         for a in (*ours, *real):
             if a: a.value = re.sub(r"(\d)L\b", r"\1", a.value)
     refused = any(b and b.refused for b in real)
-    mistakes = [f"MongoDB: {b} {getattr(b, 'message', '')} at {name}" for (name, step), b in zip(steps, real) if b and (b.kind == "lost" or b.refused and not may_fail(case, step))]
+    seen = [(name, step, b) for (name, step), b in zip(steps, real) if b]
+    mistakes = [f"MongoDB: {b} {getattr(b, 'message', '')} at {name}" for name, step, b in seen if b.kind == "lost" and may_fail(case, step) != "lost" or b.refused and not may_fail(case, step)]
+    mistakes += [f"marked as fails, but MongoDB does it: {name}" for name, step, b in seen if step.get("fails") is True and b.kind == "ok" and not b.refused]
     diffs = [{"step": name, "ours": shown(a), "mongodb": shown(b), "silent": a.kind == "ok", "lost": a.kind == "lost", "order": only_order(a, b)} for (name, _), a, b in zip(steps, ours, real) if b and a != b]
     if case.get("fails") is True and not refused: mistakes.append("marked as fails, but MongoDB refuses nothing")
     diffs += disagreements(case, ours)

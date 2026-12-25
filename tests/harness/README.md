@@ -10,6 +10,7 @@ python3 tests/harness/run.py --area "Update operators"  # one area (any part of 
 python3 tests/harness/run.py --area Index --case unique --verbose     # only cases with that text in their name, all answers
 python3 tests/harness/run.py --area Aggregation --random 60           # also random cases for 60 seconds; --seed repeats a run
 python3 tests/harness/run.py --json now.json --against before.json    # what got better and worse; exit code 1 if anything got worse
+python3 tests/harness/run.py --documentdb ghcr.io/documentdb/documentdb/documentdb-local:latest --area Index   # DocumentDB in our place; needs Docker
 ```
 
 The first run downloads MongoDB from Docker Hub into `~/.cache/`. Every run starts its own servers on free ports and
@@ -57,7 +58,7 @@ CASES = [
 | `setup` | Collections to make: `{"c": [documents]}` or `{"c": {"options": {...}, "docs": [...], "indexes": [{"key": {"a": 1}, "name": "a_1"}]}}`. `options` go to `create`. |
 | `steps` | What to run, in order. See below. |
 | `on` | Servers it needs: `"single"` (default), `"replset"` (one member), `"replset3"`, `"sharded"`, `"auth"` (with TLS offered). |
-| `fails` | `True` if MongoDB refuses a step on purpose. Without it, an error from MongoDB, `writeErrors` included, is reported as a mistake in the case. `"maybe"`: whatever MongoDB answers is right. Steps after a refused one still run. |
+| `fails` | `True` if MongoDB refuses a step on purpose. Without it, an error from MongoDB, `writeErrors` included, is reported as a mistake in the case. `"lost"`: MongoDB closes the connection, as after `shutdown`. `"maybe"`: whatever MongoDB answers is right. Steps after a refused one still run. |
 | `unordered` | `True` if documents may come back in any order. |
 | `ignore`, `only` | Dotted paths to leave out of every reply, or the only ones to compare. `*` stands for any key or array position. |
 | `sets` | Dotted paths of arrays without an order, such as `["users.*.roles", "roles.*.privileges.*.actions"]`. |
