@@ -134,8 +134,9 @@ class Lab:
         ours = [self.sandpiper(f"ours-member{i}", "--replSet", "rs", "--oplogSize", "990") for i in range(3)]; initiate(ours)
         return Pair(ours[0], real[0])
     def make_sharded(self):
-        config = self.mongod("mongodb-config", "--configsvr", "--replSet", "config"); initiate([config], "config", configsvr=True)
-        shards = [self.mongod(f"mongodb-shard{i}", "--shardsvr", "--replSet", f"shard{i}") for i in range(2)]
+        quick = [a for p in ("reshardingMinimumOperationDurationMillis=0", "reshardingDelayBeforeRemainingOperationTimeQueryMillis=0", "reshardingMaxDelayBetweenRemainingOperationTimeQueriesMillis=200") for a in ("--setParameter", p)]   # not five minutes
+        config = self.mongod("mongodb-config", "--configsvr", "--replSet", "config", *quick); initiate([config], "config", configsvr=True)
+        shards = [self.mongod(f"mongodb-shard{i}", "--shardsvr", "--replSet", f"shard{i}", "--setParameter", "orphanCleanupDelaySecs=1") for i in range(2)]
         for i, s in enumerate(shards): initiate([s], f"shard{i}")
         router = self.add("mongodb-router", [*mongodb.program("mongos"), "--port", "{port}", "--bind_ip", "127.0.0.1", "--configdb", f"config/127.0.0.1:{config.port}"])
         for i, s in enumerate(shards): command(router, {"addShard": f"shard{i}/127.0.0.1:{s.port}"})
