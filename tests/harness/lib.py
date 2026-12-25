@@ -248,7 +248,7 @@ def may_fail(case, step): return step.get("fails", case.get("fails", "maybe" if 
 
 def run_side(process, pair, db, case):
     """The answers of one server: to the setup, to each step, and what is stored at the end."""
-    if case.get("alone") and process.proc.poll() is not None: process.start()   # an earlier case has shut it down
+    if case.get("alone") and process.proc.poll() is not None and not process.revive(): process.start(); process.tune()   # an earlier case has shut it down
     side = Side(process, pair, db, case); answers = [Answer("ok", "(made)")]
     try:
         try: side.setup()
