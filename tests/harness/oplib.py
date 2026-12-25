@@ -44,7 +44,7 @@ CORE_DOCS = [d for d in TYPE_DOCS if d["_id"] in CORE]
 
 def case(area, feature, name, setup, steps, **more):
     return {"area": area, "feature": feature, "name": name, "setup": setup, "steps": steps, **more}
-def agg(pipe, coll="c", **k): return {"aggregate": coll, "pipeline": pipe, "cursor": {}, **k}
+def agg(pipe, coll="c", **k): return {"aggregate": coll, "pipeline": pipe, "cursor": {"batchSize": 10000}, **k}
 def find(q, coll="c", **k): return {"find": coll, "filter": q, **({"sort": {"_id": 1}} | k)}
 def maybe(command, **k): return {"run": command, "fails": "maybe", **k}
 def bad(command, **k): return {"run": command, "fails": True, **k}

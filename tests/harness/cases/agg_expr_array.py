@@ -7,17 +7,20 @@ add = adder(CASES)
 A = [{"_id": 1, "a": [3, 1, 2], "b": [2, 9], "m": [1, "a", None, 2.5, 1.0, L(1), True], "o": [{"k": "p", "v": 1, "n": {"q": 3}}, {"k": "q", "v": 5, "n": {"q": 1}}, {"k": "r", "v": 3}], "i": 1, "s": "x", "z": None, "d": {"p": 1, "q": [2]}},
      {"_id": 2, "a": [], "b": [], "m": [], "o": [], "i": -1, "s": "", "z": None, "d": {}}, {"_id": 3, "a": [[1, 2], [3]], "b": [[1, 2]], "m": [[1]], "o": [{"k": "z", "v": None}], "i": 0, "s": "y", "z": None, "d": {"a": {"b": 1}}},
      {"_id": 4, "a": [5, 5, 5], "b": [5], "m": [NAN, 1, -0.0, 0], "o": [{"k": "a", "v": 1}, {"k": "a", "v": 2}], "i": 9, "s": "z", "z": None, "d": {"x": None}}]
+# MongoDB gives the elements of a set in no particular order.
+UNORDERED = ("$setUnion", "$setIntersection", "$setDifference")
+def anywhere(op, e): return contexts(op, {"$sortArray": {"input": e, "sortBy": 1}} if op in UNORDERED else e, A)
 ONE = ["$isArray", "$size", "$reverseArray", "$objectToArray", "$arrayToObject", "$first", "$last", "$sum", "$avg", "$min", "$max", "$stdDevPop", "$stdDevSamp", "$allElementsTrue", "$anyElementTrue", "$mergeObjects", "$concatArrays", "$setUnion", "$setIntersection"]
 TWO = ["$arrayElemAt", "$in", "$indexOfArray", "$slice", "$range", "$setDifference", "$setEquals", "$setIsSubset"]
 NAMED = ["$filter", "$map", "$reduce", "$zip", "$sortArray", "$firstN", "$lastN", "$minN", "$maxN", "$median", "$percentile", "$top", "$topN", "$bottom", "$bottomN"]
 for op in ONE + TWO + NAMED: add(arity(op))
 FIELD = {"$objectToArray": "$d", "$arrayToObject": "$o", "$mergeObjects": "$d"}
 for op in ONE:
-    add(sweep(op), sweep(op, lambda x: {op: [x]}, "every type in a list"), contexts(op, {op: FIELD.get(op, "$a")} if not op.startswith("$a") or op in ("$avg", "$arrayToObject") else {op: ["$a"]}, A))
+    add(sweep(op), sweep(op, lambda x: {op: [x]}, "every type in a list"), anywhere(op, {op: FIELD.get(op, "$a")} if not op.startswith("$a") or op in ("$avg", "$arrayToObject") else {op: ["$a"]}))
     if op not in ("$arrayToObject", "$objectToArray", "$mergeObjects"): add(sweep(op, lambda x: {op: [[x, 1]]}, "every type inside the array"))
 PAIRS = TWO + ["$setUnion", "$setIntersection", "$concatArrays"]
 for op in PAIRS: add(pairs(op, left=["missing", "null", "int", "string", "object", "array", "array empty", "array nested", "bindata"]), sweep(op, lambda x: {op: ["$v", x]}, "with itself"))
-for op in TWO: add(contexts(op, {op: ["$i", "$a"] if op in ("$in", "$range") else ["$a", "$i"] if op in ("$arrayElemAt", "$slice", "$indexOfArray") else ["$a", "$b"]}, A))
+for op in TWO: add(anywhere(op, {op: ["$i", "$a"] if op in ("$in", "$range") else ["$a", "$i"] if op in ("$arrayElemAt", "$slice", "$indexOfArray") else ["$a", "$b"]}))
 NUMS = [0, 1, 2, 3, 100, -1, -2, -3, -4, -100, L(1), 1.0, Dec("1"), None]
 add(exprs("$arrayElemAt", "positions", A, [{"$arrayElemAt": ["$a", n]} for n in NUMS] + [{"$arrayElemAt": ["$o.v", 1]}, {"$arrayElemAt": [["$i", "$none"], 1]}, {"$arrayElemAt": ["$z", 0]}, {"$arrayElemAt": ["$none", 0]}]),
     case(EXPR, "$arrayElemAt", "positions that are refused", {"c": A}, [maybe(project({"$arrayElemAt": ["$a", n]})) for n in (1.5, "1", L(I32), -I32, NAN, INF, True, [0], Dec("0.5"))], state=False),
@@ -84,3 +87,5 @@ for op in ("$setDifference", "$setEquals", "$setIsSubset", "$setUnion", "$setInt
     add(exprs(op, "sets", SETS, [{op: ["$a", "$b"]}, {op: ["$b", "$a"]}, {op: ["$a", "$a"]}, {op: ["$a", [1, 2]]}, {op: [[], "$b"]}, {op: [["$z", 1], "$a"]}, {op: [{"$setUnion": ["$a", [1]]}, "$b"]}]), case(EXPR, op, "none, one, many and null", {"c": SETS}, [maybe(project({op: x})) for x in ([], ["$a"], "$a", ["$a", "$b", [1]], ["$a", "$z"], ["$z", "$a"], ["$none", "$a"], ["$a", "$none"], ["$a", 1], ["$a", {}], ["$a", "$b", "$a", "$b"])], state=False),
         sweep(op, lambda x: {op: [[x, 1], [1]]}, "every type as an element"))
 for op in ("$allElementsTrue", "$anyElementTrue"): add(exprs(op, "sets", SETS, [{op: ["$a"]}, {op: [["$z", 1]]}, {op: [[]]}, {op: [[0, "$none"]]}, {op: [[[], ""]]}, {op: [["$a", 0]]}, {op: "$a"}]))
+for c in CASES:
+    if c["feature"] in UNORDERED: c["sets"] = ["cursor.firstBatch.*.r"]
