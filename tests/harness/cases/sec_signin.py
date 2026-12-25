@@ -70,6 +70,8 @@ def digest(mech, name, pw):
 def result(r):
     """What of a reply must agree: payloads are random, so only their shape."""
     keep = {k: r[k] for k in ("ok", "code", "codeName", "done", "conversationId") if k in r}
+    if isinstance(r.get("payload"), str):
+        r = {**r, "payload": base64.b64decode(r["payload"])}
     if "payload" in r:
         keep["payload"] = ",".join(p.split("=", 1)[0] for p in bytes(r["payload"]).decode().split(",")) if r["payload"] else ""
     return keep
