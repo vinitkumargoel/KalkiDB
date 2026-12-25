@@ -666,6 +666,7 @@ impl<'a> Cx<'a> {
                 }
                 let (at, _) = txn::snapshot_of(self)?;
                 let Some(snap) = log.snapshot(at) else { return err(txn::SNAPSHOT_GONE, "Read timestamp is older than the oldest available timestamp.") };
+                self.srv.db.window.keep(&snap);
                 self.run.view = Some(View { snap, txn: None });
             }
         }

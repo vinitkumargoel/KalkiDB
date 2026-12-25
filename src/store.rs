@@ -318,6 +318,7 @@ pub struct Db {
     cat: Lock<Catalog>,
     /// Changes whenever the catalog does; lets threads keep their own collection lookups.
     pub version: AtomicU64,
+    pub window: crate::mvcc::Window,
     dropped: Mutex<Vec<Arc<Coll>>>,
     /// Names that collections had, and until when, as long as a snapshot may ask for them.
     moved: Mutex<Vec<(String, u64)>>,
@@ -478,6 +479,7 @@ impl Db {
             oplog: AtomicU64::new(1 << 30),
             cat: Lock::new(cat),
             version: AtomicU64::new(1),
+            window: Default::default(),
             dropped: Mutex::default(),
             moved: Mutex::default(),
             profiles: RwLock::default(),
@@ -867,11 +869,15 @@ impl Db {
         self.log.drop_retired(self.committed.load(Acquire))?;
         if self.log.replicated() {
             let all: Vec<Arc<Coll>> = self.cat.read(None).unwrap().colls.values().cloned().collect();
+            let mut held = 0;
             for c in all {
                 if c.read().extra.is_some() {
-                    c.write().trim(&self.log);
+                    let mut d = c.write();
+                    d.trim(&self.log);
+                    held += d.extra.as_ref().map_or(0, |x| x.mem());
                 }
             }
+            self.window.trim(held);
             // catalogs no rollback can need: all but the newest from before the commit point
             let old = older_catalogs(&self.dir)?;
             let n = old.partition_point(|x| x.0 <= self.committed.load(Acquire));

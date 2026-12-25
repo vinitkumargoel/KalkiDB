@@ -7,7 +7,9 @@ use crate::index::{Index, MAX_KEY, cut_key};
 use crate::log::{Log, Snap};
 use crate::store::{Coll, Data};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A transaction has claimed the document or key: wait for its end and try again.
 pub const WAIT: i32 = -3;
@@ -119,6 +121,36 @@ pub struct Overlay {
     pub count: i64,
 }
 
+/// Snapshots kept open for a while so that later commands can read the same moment again, as snapshot sessions do.
+/// Empty until the first such read, so a server that has none pays nothing.
+#[derive(Default)]
+pub struct Window(Mutex<VecDeque<(Instant, Snap)>>);
+/// minSnapshotHistoryWindowInSeconds.
+pub static WINDOW: AtomicU64 = AtomicU64::new(300);
+/// Bytes that remembering replaced versions may take before old ones go early.
+const HISTORY: usize = 64 << 20;
+impl Window {
+    /// Everything since the oldest snapshot stays readable, so one now and then is enough.
+    pub fn keep(&self, snap: &Snap) {
+        let mut w = self.0.lock().unwrap();
+        let apart = Duration::from_millis(WINDOW.load(Relaxed) * 1000 / 16);
+        if !apart.is_zero() && w.back().is_none_or(|(t, _)| t.elapsed() > apart) {
+            w.push_back((Instant::now(), snap.clone()));
+        }
+    }
+    /// Closes snapshots that are too old, or of which too much has to be remembered.
+    pub fn trim(&self, held: usize) {
+        let most = Duration::from_secs(WINDOW.load(Relaxed));
+        let mut w = self.0.lock().unwrap();
+        while w.front().is_some_and(|(t, _)| t.elapsed() > most) {
+            w.pop_front();
+        }
+        if held > HISTORY {
+            let n = w.len().div_ceil(2);
+            w.drain(..n);
+        }
+    }
+}
 /// What a command sees instead of the newest versions: a snapshot, and on top the changes of its own transaction.
 #[derive(Clone)]
 pub struct View {

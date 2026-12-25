@@ -1,4 +1,5 @@
 //! Commands around the data: collections, indexes, users and roles, statistics, the profiler and explain.
+use crate::mvcc;
 use crate::agg::Env;
 use crate::auth::{self, On, Scram};
 use crate::bson::*;
@@ -262,6 +263,9 @@ fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if want("maxTransactionLockRequestTimeoutMillis") {
         o.int("maxTransactionLockRequestTimeoutMillis", txn::LOCK_WAIT.load(Relaxed));
     }
+    if want("minSnapshotHistoryWindowInSeconds") {
+        o.int("minSnapshotHistoryWindowInSeconds", mvcc::WINDOW.load(Relaxed) as i64);
+    }
     if want("localLogicalSessionTimeoutMinutes") {
         o.i32("localLogicalSessionTimeoutMinutes", 30);
     }
@@ -271,10 +275,15 @@ fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if o.len() == mark { err(72, "no option found to get") } else { Ok(()) }
 }
 fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    if let Some(e) = iter(cx.body).skip(1).find(|e| matches!(e.key, b"transactionLifetimeLimitSeconds" | b"maxTransactionLockRequestTimeoutMillis")) {
+    if let Some(e) = iter(cx.body).skip(1).find(|e| matches!(e.key, b"transactionLifetimeLimitSeconds" | b"maxTransactionLockRequestTimeoutMillis" | b"minSnapshotHistoryWindowInSeconds")) {
         let name = String::from_utf8_lossy(e.key);
         let Some(n) = e.as_i64() else { return bad(format!("Failed validating {name}: Unable to coerce value to integral type")) };
-        if name.starts_with("transaction") {
+        if name.starts_with("min") {
+            if n < 0 {
+                return bad(format!("Invalid value for parameter {name}: {n} is not greater than or equal to 0"));
+            }
+            o.int("was", mvcc::WINDOW.swap(n as u64, Relaxed) as i64);
+        } else if name.starts_with("transaction") {
             if n < 1 {
                 return bad(format!("Invalid value for parameter {name}: {n} is not greater than or equal to 1"));
             }
