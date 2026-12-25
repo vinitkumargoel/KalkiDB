@@ -34,6 +34,8 @@ def load(args):
     for f in sorted(os.listdir(f"{HERE}/cases")):
         if not f.endswith(".py") or f.startswith("_") or not f.startswith(args.module): continue
         m = importlib.import_module(f"cases.{f[:-3]}")
+        for area, names in getattr(m, "FEATURES", {}).items():
+            known = FEATURES.setdefault(area, []); known += [n for n in names if n not in known]
         if hasattr(m, "generate"): generators.append((f, m.generate))
         for c in getattr(m, "CASES", ()):
             check(c, f); key = f, c["area"], c["feature"], c["name"]
