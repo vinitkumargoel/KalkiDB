@@ -58,6 +58,7 @@ pub fn code_name(code: i32) -> &'static str {
         85 => "IndexOptionsConflict",
         86 => "IndexKeySpecsConflict",
         115 => "CommandNotSupported",
+        140 => "InvalidSSLConfiguration",
         146 => "ExceededMemoryLimit",
         168 => "InvalidPipelineOperator",
         171 => "CannotIndexParallelArrays",

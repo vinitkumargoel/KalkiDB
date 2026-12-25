@@ -9,6 +9,7 @@ use crate::expr;
 use crate::project::Proj;
 use crate::query::{self, M};
 use crate::store::{Coll, Data, Db, MAX_DOC};
+use crate::tls::Tls;
 use crate::update::{Update, new_oid};
 use crate::work;
 use std::collections::{BTreeMap, HashMap};
@@ -54,6 +55,7 @@ pub struct Server {
     pub db: Arc<Db>,
     pub auth: bool,
     pub port: u16,
+    pub tls: Option<Tls>,
     pub cursors: Mutex<HashMap<i64, Box<Cur>>>,
     pub ops: Mutex<BTreeMap<i64, Arc<OpInfo>>>,
     pub next_op: AtomicI64,
@@ -68,11 +70,12 @@ pub struct Server {
     pub refused: AtomicI64,
 }
 impl Server {
-    pub fn new(db: Arc<Db>, auth: bool, port: u16, max_conns: i64) -> Server {
+    pub fn new(db: Arc<Db>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64) -> Server {
         Server {
             db,
             auth,
             port,
+            tls,
             cursors: Mutex::default(),
             ops: Mutex::default(),
             next_op: AtomicI64::new(1),
@@ -132,6 +135,8 @@ pub struct Session {
     pub addr: String,
     pub local: bool,
     pub app: String,
+    /// The name in the client's certificate, once that has been checked.
+    pub cert: Option<String>,
     pub users: Vec<(String, String)>,
     pub privs: Vec<Priv>,
     pub ver: u64,
