@@ -17,20 +17,22 @@ for _ in range(300):
     except OSError: time.sleep(.1)
 time.sleep(3 if name == "mongodb" else .5)
 def cpu(): f = open(f"/proc/{p.pid}/stat").read().rsplit(")", 1)[1].split(); return (int(f[11]) + int(f[12])) / 100
+def stolen(): return int(open("/proc/stat").readline().split()[8]) / 100  # time the host gave to other machines
 def mem(): return {l.split(":")[0]: int(l.split()[1]) for l in open(f"/proc/{p.pid}/status") if l.startswith(("RssAnon", "RssFile", "VmRSS"))}
 def disk(): return sum(os.stat(os.path.join(r, f)).st_blocks * 512 for r, _, fs in os.walk(d) for f in fs)
 def rec(w, **k):
     k.update(mem=mem()); open(out, "a").write(json.dumps({"round": rnd, "server": name, "w": w, **k}) + "\n")
-    print(rnd, name, w, k.get("ops_s", k.get("secs", "")), "p50", k.get("p50_us"), "p99", k.get("p99_us"), "errors", k.get("errs", 0), "cpu", k.get("cpu"), "private MB", k["mem"]["RssAnon"] // 1024, flush=True)
+    print(rnd, name, w, k.get("ops_s", k.get("secs", "")), "p50", k.get("p50_us"), "p99", k.get("p99_us"), "errors", k.get("errs", 0), "cpu", k.get("cpu"), "stolen", k.get("stolen"), "private MB", k["mem"]["RssAnon"] // 1024, flush=True)
 rec("idle")
-for w, conns, threads, secs, j in [("load", 8, 2, 0, 0), ("ping", 64, 2, 2, 0), ("read", 64, 2, 4, 0), ("read1", 1, 1, 2, 0), ("scan", 2, 1, 3, 0), ("insert", 64, 2, 4, 0), ("insertj", 64, 2, 4, 1), ("update", 64, 2, 4, 0), ("mixed", 64, 2, 4, 0), ("index", 0, 0, 0, 0), ("query", 64, 2, 4, 0), ("group", 16, 2, 3, 0)]:
+for w, conns, threads, secs, j in [("load", 8, 2, 0, 0), ("ping", 64, 2, 2, 0), ("read", 64, 2, 4, 0), ("read1", 1, 1, 2, 0), ("scan", 2, 1, 3, 0), ("index", 0, 0, 0, 0), ("query", 64, 2, 4, 0), ("group", 16, 2, 3, 0), ("drop", 0, 0, 0, 0), ("insert", 64, 2, 4, 0), ("insertj", 64, 2, 4, 1), ("update", 64, 2, 4, 0), ("mixed", 64, 2, 4, 0)]:
     if only and w not in only and w != "load": continue
-    c0 = cpu()
+    c0, s0 = cpu(), stolen()
+    if w == "drop": pymongo.MongoClient("127.0.0.1", port, directConnection=True).bench.docs.drop_indexes(); continue
     if w == "index":
         t = time.time(); pymongo.MongoClient("127.0.0.1", port, directConnection=True).bench.docs.create_index([("group", 1), ("created", -1)]); rec(w, secs=round(time.time() - t, 2)); continue
     r = subprocess.run(["taskset", "-c", "2,3", load, str(port), w.rstrip("1j"), str(conns), str(threads), str(secs), str(NDOCS), str(j)], capture_output=True, text=True)
     if r.returncode: print(w, "FAILED", r.stderr[-300:]); break
-    x = json.loads(r.stdout); x["cpu"] = round(cpu() - c0, 2)
+    x = json.loads(r.stdout); x["cpu"], x["stolen"] = round(cpu() - c0, 2), round(stolen() - s0, 2)
     if w == "load": os.sync(); x["disk"] = disk()
     rec(w, **x)
 time.sleep(1); rec("end", disk=disk())

@@ -33,6 +33,10 @@ impl Conn {
     fn busy(&self) -> bool {
         self.sess.is_none() || !self.out.is_empty()
     }
+    /// Between commands, with nothing half read or unsent.
+    fn quiet(&self) -> bool {
+        !self.busy() && self.input.is_empty() && self.wait == 0 && !self.muted && !self.dead
+    }
 }
 struct Epoll(OwnedFd);
 impl Epoll {
@@ -72,6 +76,8 @@ struct Worker {
     ep: Epoll,
     wake: OwnedFd,
     inbox: Mutex<Vec<Back>>,
+    /// Connections another loop hands over to even out the load.
+    moved: Mutex<Vec<(usize, Box<Conn>)>>,
     /// Some reply waits for the disk.
     parked: AtomicBool,
     conns: AtomicUsize,
@@ -166,6 +172,8 @@ struct Loop {
     /// Replies in `out` to send at the end of the round: connection, start, end.
     sends: Vec<(usize, usize, usize)>,
     parked: Vec<usize>,
+    all: Vec<Arc<Worker>>,
+    rounds: u32,
 }
 /// What handling a connection's input led to.
 enum Next {
@@ -360,6 +368,16 @@ impl Loop {
         let mut n = 0u64;
         // SAFETY: reads 8 bytes from our own eventfd.
         unsafe { libc::read(self.me.wake.as_raw_fd(), (&raw mut n).cast(), 8) };
+        let moved = std::mem::take(&mut *self.me.moved.lock().unwrap());
+        for (fd, c) in moved {
+            if self.conns.len() <= fd {
+                self.conns.resize_with(fd + 1, || None);
+            }
+            self.conns[fd] = Some(c);
+            if self.me.ep.ctl(libc::EPOLL_CTL_ADD, fd as RawFd, libc::EPOLLIN, fd as u64).is_err() {
+                self.close(fd);
+            }
+        }
         let back = std::mem::take(&mut *self.me.inbox.lock().unwrap());
         for b in back {
             let c = self.conns[b.fd].as_mut().unwrap();
@@ -379,6 +397,27 @@ impl Loop {
             }
         }
         self.unpark();
+    }
+    /// Hands quiet connections to the loop with the fewest. New ones go there anyway, but when many clients leave and
+    /// others come at the same moment, the counts they are placed by are out of date.
+    fn balance(&mut self) {
+        let to = self.all.iter().min_by_key(|w| w.conns.load(Relaxed)).unwrap().clone();
+        let mut n = self.me.conns.load(Relaxed).saturating_sub(to.conns.load(Relaxed)) / 2;
+        if n == 0 {
+            return;
+        }
+        for fd in 0..self.conns.len() {
+            let Some(c) = self.conns[fd].take_if(|c| c.quiet()) else { continue };
+            let _ = self.me.ep.ctl(libc::EPOLL_CTL_DEL, fd as RawFd, 0, 0);
+            self.me.conns.fetch_sub(1, Relaxed);
+            to.conns.fetch_add(1, Relaxed);
+            to.moved.lock().unwrap().push((fd, c));
+            n -= 1;
+            if n == 0 {
+                break;
+            }
+        }
+        to.ring();
     }
     fn unpark(&mut self) {
         if self.parked.is_empty() {
@@ -448,6 +487,10 @@ impl Loop {
             if self.out.capacity() > 4 << 20 {
                 self.out = Vec::new();
             }
+            self.rounds = self.rounds.wrapping_add(1);
+            if self.rounds % 64 == 0 {
+                self.balance();
+            }
             me.parked.store(!self.parked.is_empty(), SeqCst);
             if !self.parked.is_empty() {
                 self.unpark(); // the flush may have finished before the flag was up
@@ -496,7 +539,7 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize) -> io::Result<()> {
         };
         let ep = Epoll::new()?;
         ep.ctl(libc::EPOLL_CTL_ADD, wake.as_raw_fd(), libc::EPOLLIN, WAKE)?;
-        all.push(Arc::new(Worker { ep, wake, inbox: Mutex::default(), parked: AtomicBool::new(false), conns: AtomicUsize::new(0) }));
+        all.push(Arc::new(Worker { ep, wake, inbox: Mutex::default(), moved: Mutex::default(), parked: AtomicBool::new(false), conns: AtomicUsize::new(0) }));
     }
     all[0].ep.ctl(libc::EPOLL_CTL_ADD, listener.as_raw_fd(), libc::EPOLLIN, LISTENER)?;
     let pool = Arc::new(Pool::default());
@@ -513,7 +556,7 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize) -> io::Result<()> {
     let mut listener = Some((listener, all.clone()));
     let mut hands = vec![];
     for (i, me) in all.iter().enumerate() {
-        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![] };
+        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], all: all.clone(), rounds: 0 };
         let listener = listener.take_if(|_| i == 0);
         hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listener))?);
     }

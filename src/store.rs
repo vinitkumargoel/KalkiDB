@@ -748,10 +748,13 @@ impl Coll {
             let Some(i) = pick(&mut d, name) else { return gone() };
             let from = i.upto;
             let def = std::mem::replace(&mut i.def, id_def());
-            let to = end.min(from + 256);
+            let to = end.min(from + 1024);
             let mut keys = vec![];
             let mut r = Ok(());
             for rid in from..to {
+                if let Some(off) = d.ids.off(rid + 8) {
+                    log.soon(off);
+                }
                 let Some(doc) = d.doc(log, rid) else { continue };
                 match def.keys(doc) {
                     Ok(k) => keys.push((rid, k)),
@@ -761,6 +764,7 @@ impl Coll {
                     }
                 }
             }
+            keys.sort_unstable_by(|a, b| a.1.v.first().cmp(&b.1.v.first())); // neighbours go to the same part of the tree
             let i = pick(&mut d, "_id_").unwrap(); // under its stand-in name
             i.def = def;
             let mut clash = None;
