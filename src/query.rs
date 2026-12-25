@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ex};
 use crate::js::Func;
+use crate::geo::{self, Near};
 use crate::regex::Regex;
 use crate::work;
 use std::cell::Cell;
@@ -30,6 +31,8 @@ pub enum P {
     Elem(Box<M>),
     /// Bits below 64, higher ones, want set, all (else any).
     Bits(u64, Vec<u32>, bool, bool),
+    /// $geoWithin (true) or $geoIntersects.
+    Geo(Box<geo::Shape>, bool),
 }
 #[derive(Debug, Clone)]
 pub enum M {
@@ -42,6 +45,8 @@ pub enum M {
     Expr(Box<Ex>),
     Where(Func),
     Sample(f64),
+    /// Only where a query can also order by distance.
+    Near(Box<Near>),
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Path {
@@ -53,7 +58,7 @@ impl Path {
         let s = s.split('\0').next().unwrap(); // names end at a NUL byte
         Path { s: s.into(), segs: s.split('.').map(|x| x.as_bytes().into()).collect() }
     }
-    fn this() -> Path {
+    pub fn this() -> Path {
         Path { s: String::new(), segs: vec![] }
     }
 }
@@ -88,9 +93,37 @@ pub fn no_where(e: &El) -> Res<()> {
 }
 /// The filter of a command that reads or changes one collection: the only kind that may have a $where.
 pub fn parse_filter(f: &[u8]) -> Res<M> {
-    with_where(None, || parse(f))
+    with_where(None, || parse_query(f))
 }
+/// A filter for a place that cannot order documents by distance, and so takes no $near.
 pub fn parse(f: &[u8]) -> Res<M> {
+    unordered(tree(f)?)
+}
+fn unordered(m: M) -> Res<M> {
+    if m.has_near() {
+        return err(
+            5626500,
+            "$geoNear, $near, and $nearSphere are not allowed in this context, as these operators require sorting geospatial data. If you do not need sort, consider using $geoWithin instead. Check out https://dochub.mongodb.org/core/near-sort-operation and https://dochub.mongodb.org/core/nearSphere-sort-operationfor more details.",
+        );
+    }
+    Ok(m)
+}
+/// The filter of a query, which may have one $near.
+pub fn parse_query(f: &[u8]) -> Res<M> {
+    /// Counts the $near that every result must meet; any other is an error.
+    fn nears(m: &M) -> Res<usize> {
+        match m {
+            M::Near(_) => Ok(1),
+            M::And(v) => v.iter().map(nears).sum(),
+            M::Or(v) if v.len() == 1 => nears(&v[0]),
+            m if m.has_near() => bad("geo $near must be top-level expr"),
+            _ => Ok(0),
+        }
+    }
+    let m = tree(f)?;
+    if nears(&m)? > 1 { bad("Too many geoNear expressions") } else { Ok(m) }
+}
+fn tree(f: &[u8]) -> Res<M> {
     let mut v = vec![];
     for e in iter(f) {
         let k = key_str(e.key)?;
@@ -126,7 +159,7 @@ fn list(e: &El) -> Res<Vec<M>> {
     if is_empty(e.v) {
         return bad("$and/$or/$nor must be a nonempty array");
     }
-    iter(e.v).map(|x| if x.t == DOC { parse(x.v) } else { bad("$or/$and/$nor entries need to be full objects") }).collect()
+    iter(e.v).map(|x| if x.t == DOC { tree(x.v) } else { bad("$or/$and/$nor entries need to be full objects") }).collect()
 }
 pub fn is_ops(e: &El) -> bool {
     e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$") && !matches!(x.key, b"$ref" | b"$id" | b"$db"))
@@ -300,7 +333,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                         field(Path::this(), &x, &mut inner)?;
                         M::And(inner)
                     }
-                    _ => M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), with_where(Some("$where can only be applied to the top-level document"), || parse(x.v))?]),
+                    _ => M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), with_where(Some("$where can only be applied to the top-level document"), || tree(x.v))?]),
                 };
                 P::Elem(Box::new(inner))
             }
@@ -324,6 +357,20 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                     _ => return bad(format!("{k} takes an Array, a number, or a BinData but received: {}", expr::json(&x))),
                 }
                 P::Bits(mask, high, k.ends_with("Set"), k.starts_with("$bitsAll"))
+            }
+            "$geoWithin" | "$within" | "$geoIntersects" => {
+                // alone among a field's operators
+                let mut ops = iter(e.v);
+                let other = if ops.next().is_some_and(|f| f.key == x.key) { ops.next() } else { Some(x) };
+                let p = P::Geo(Box::new(geo::query(&x, k != "$geoIntersects")?), k != "$geoIntersects");
+                if let Some(o) = other {
+                    return bad(format!("can't parse extra field: {}: {}", key_str(o.key)?, expr::json(&o)));
+                }
+                p
+            }
+            "$near" | "$nearSphere" | "$geoNear" => {
+                v.push(M::Near(Box::new(Near::parse(path, e)?)));
+                return Ok(());
             }
             "$comment" => continue,
             "$where" => return bad("$where cannot be applied to a field"),
@@ -457,6 +504,7 @@ impl P {
                 let hit = if *set { low } else { !low } & mask;
                 if *all { hit == *mask && high.iter().all(|b| is(b) == *set) } else { hit != 0 || high.iter().any(|b| is(b) == *set) }
             }
+            P::Geo(s, within) => matches!(e.t, DOC | ARRAY) && work::more(4) && geo::stored(e, !s.flat()).is_some_and(|o| if *within { s.holds(&o) } else { s.meets(&o) }),
         }
     }
     fn expands(&self) -> bool {
@@ -491,6 +539,7 @@ impl M {
             M::Where(f) => root.t == DOC && f.test(root.v).is_ok_and(|b| b),
             M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| expr::truthy(&v.el())),
             M::Sample(r) => expr::random() < *r,
+            M::Near(n) => n.wanted(root.v).is_some(),
         }
     }
     /// Tests an array's item. A filter on fields reads an item that is an array as if it were a document.
@@ -529,6 +578,23 @@ impl M {
             M::And(v) | M::Or(v) => v.iter().any(M::has_expr),
             M::Not(m) => m.has_expr(),
             _ => false,
+        }
+    }
+    fn has_near(&self) -> bool {
+        match self {
+            M::Near(_) => true,
+            M::And(v) | M::Or(v) => v.iter().any(M::has_near),
+            M::Not(m) | M::Path(_, P::Elem(m)) => m.has_near(),
+            _ => false,
+        }
+    }
+    /// The $near of a query, which orders its results.
+    pub fn near(&self) -> Option<&Near> {
+        match self {
+            M::Near(n) => Some(n),
+            M::And(v) => v.iter().find_map(M::near),
+            M::Or(v) if v.len() == 1 => v[0].near(),
+            _ => None,
         }
     }
     /// Roughly how many tests this makes on a document.
@@ -587,7 +653,7 @@ pub fn item(e: &El) -> Res<M> {
     }
     let mut v = vec![];
     field(Path::this(), e, &mut v)?;
-    Ok(M::And(v))
+    unordered(M::And(v))
 }
 impl M {
     pub fn matches_value(&self, e: &El) -> bool {

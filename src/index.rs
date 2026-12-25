@@ -202,7 +202,8 @@ impl Def {
         for e in iter(k.v) {
             let n = key_str(e.key)?;
             if let Some(s) = e.as_str() {
-                if s != "hashed" {
+                // see Cargo.toml for geo-scan
+                if s != "hashed" && !(cfg!(feature = "geo-scan") && matches!(s, "2d" | "2dsphere")) {
                     return err(67, format!("{s} indexes are not supported"));
                 }
             } else if !e.is_num() || e.as_f64() == 0.0 {

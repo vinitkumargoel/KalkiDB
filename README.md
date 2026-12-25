@@ -92,8 +92,9 @@ Run it with `tests/bench/run.py`; its first lines say how.
 - **No transactions, replication, sharding or change streams.** One server, no standby. Use `mongodump` for backups.
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds and 45 MB.
-- **Stages:** `$merge`, `$out`, `$graphLookup`, `$bucketAuto`, `$geoNear`. **Accumulators:** `$median`, `$percentile`.
-- **Indexes:** text, geo, wildcard. **Collections:** views, time series, validators. Only the simple collation.
+- **Stages:** `$merge`, `$out`, `$graphLookup`, `$bucketAuto`. **Accumulators:** `$median`, `$percentile`.
+- **Indexes:** text, geo, wildcard. So `$near` and `$geoNear`, which demand a geo index, give an error;
+  `$geoWithin` and `$geoIntersects` work. **Collections:** views, time series, validators. Only the simple collation.
 - `$exp`, `$ln`, `$log`, `$log10` and `$pow` of Decimal128 values are worked out at double precision; everything else is exact.
 - No compression of messages or files.
 - **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,

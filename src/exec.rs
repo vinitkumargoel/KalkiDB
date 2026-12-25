@@ -435,7 +435,7 @@ impl Cursor {
     pub fn open(db: &Db, c: Arc<Coll>, q: Query, run: &mut Run) -> Res<Cursor> {
         let plan = make_plan(db, &c, &q, run)?;
         let mut cu = Cursor { scan: Scan::new(plan.access.clone()), skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, ver: None, done: false };
-        if !cu.plan.sorted {
+        if !cu.plan.sorted || cu.q.sort.is_empty() && cu.q.filter.near().is_some() {
             cu.sort(db, run)?;
         }
         Ok(cu)
@@ -449,6 +449,7 @@ impl Cursor {
         let (mut mem, mut k, mut held) = (0, vec![], crate::work::Mem::default());
         let mut worst: Option<Box<[u8]>> = None;
         let Cursor { scan, q, c, ver, .. } = self;
+        let near = if q.sort.is_empty() { q.filter.near() } else { None };
         let mut same = true;
         while !scan.done {
             let d = c.look()?;
@@ -456,7 +457,10 @@ impl Cursor {
             let looked = run.docs + run.keys;
             scan.step(&d, &db.log, &q.filter, run, &mut |rid, doc, _| {
                 k.clear();
-                sort_key(doc, &q.sort, &mut k)?;
+                match near {
+                    Some(n) => n.sort_key(doc, &mut k),
+                    None => sort_key(doc, &q.sort, &mut k)?,
+                }
                 if worst.as_ref().is_some_and(|w| k[..] > w[..]) {
                     return Ok(true);
                 }
@@ -471,7 +475,7 @@ impl Cursor {
                 if v.len() % 1024 == 0 {
                     held.set(mem)?;
                 }
-                if mem > SORT_MEM {
+                if mem > SORT_MEM && near.is_none() {
                     return err(292, "Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.");
                 }
                 Ok(true)

@@ -5,6 +5,7 @@ use crate::err::*;
 use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::js_use;
+use crate::geonear::{self, GeoNear};
 use crate::project::Proj;
 use crate::query::{self, Cmp, M, P, Path, key_str};
 use crate::store::{Db, MAX_DOC};
@@ -68,6 +69,7 @@ pub enum Stage {
         out: Vec<Win>,
     },
     Sample(usize),
+    GeoNear(Box<GeoNear>),
     Union(String, Vec<Stage>),
     /// A first stage that makes its own documents: name and argument.
     Source(String, Vec<u8>),
@@ -169,6 +171,7 @@ pub fn parse(p: &El) -> Res<Vec<Stage>> {
         let Some(e) = one.filter(|_| iter(s.v).count() == 1) else { return err(40323, "A pipeline stage specification object must contain exactly one field.") };
         stage(key_str(e.key)?, &e, i, &mut v)?;
     }
+    geonear::placed(&v)?;
     // each stage calls the next, so their number is also a depth
     if count(&v) > MAX_STAGES {
         return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
@@ -200,6 +203,9 @@ fn field_path(name: &str, e: Option<El>) -> Res<Path> {
 }
 fn sub(e: Option<El>, inside: &str) -> Res<Vec<Stage>> {
     let v = e.map_or(Ok(vec![]), |p| parse(&p))?;
+    if inside == "$facet" && v.iter().any(|s| matches!(s, Stage::GeoNear(_))) {
+        return err(40600, "$geoNear is not allowed to be used within a $facet stage");
+    }
     if v.iter().any(|s| matches!(s, Stage::Facet(_)) && inside == "$facet" || matches!(s, Stage::Source(n, _) if n != "$documents")) {
         return err(40600, format!("a stage is not allowed to be used within a {inside} stage"));
     }
@@ -285,6 +291,9 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
                 lets.push((key_str(x.key)?.to_string(), expr::parse(&x)?));
             }
             let (pipe, to) = (sub(pipe, "$lookup")?, place(to)?);
+            if local.is_some() && matches!(pipe.first(), Some(Stage::GeoNear(_))) {
+                return err(40603, geonear::LATE); // the match on foreignField goes before it
+            }
             Stage::Lookup(Box::new(Lookup { from: other(name, get(d, b"from"), &pipe)?, local, foreign, lets, pipe, to }))
         }
         "$facet" => {
@@ -306,6 +315,7 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
             Some(n) if n.as_f64() > 0.0 => Stage::Sample(n.as_i64().unwrap_or(1) as usize),
             _ => return err(28747, "size argument to $sample must be a positive integer"),
         },
+        "$geoNear" => Stage::GeoNear(Box::new(GeoNear::parse(e)?)),
         "$unionWith" => match e.t {
             STR => Stage::Union(e.as_str().unwrap_or("").into(), vec![]),
             _ => {
@@ -751,6 +761,12 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             p.apply(doc, &M::True, buf)?;
             feed(rest, buf, out, env)
         }
+        (Stage::GeoNear(g), _) => {
+            buf.clear();
+            g.write(doc, buf);
+            made(buf)?;
+            feed(rest, buf, out, env)
+        }
         (Stage::Root(e), _) => {
             let v = e.eval(&Ctx::new(doc))?;
             if v.t != DOC {
@@ -1186,6 +1202,7 @@ impl Stage {
                 }
                 accs(a);
             }
+            Stage::GeoNear(g) => g.bind(vars),
             Stage::Root(e) => e.bind(vars),
             Stage::Lookup(l) => {
                 l.lets.iter_mut().for_each(|x| x.1.bind(vars));
@@ -1288,6 +1305,13 @@ impl Agg {
         }
         q.filter = if f.is_empty() { M::True } else { M::And(f) };
         let coll = from.map(|n| env.db.coll(&format!("{}.{n}", env.dbname))).transpose()?.flatten();
+        if let Some(Stage::GeoNear(g)) = stages.first_mut() {
+            let d = coll.as_ref().map(|c| c.look()).transpose()?;
+            q.filter = g.open(d.as_deref(), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
+            if let Some(Stage::Limit(n)) = stages.get(1) {
+                q.limit = *n;
+            }
+        }
         let Some(c) = coll else {
             if from.is_none() {
                 return err(73, "{aggregate: 1} is not valid for this pipeline; a collection name is needed");

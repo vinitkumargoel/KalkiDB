@@ -11,6 +11,8 @@ mod err;
 mod exec;
 mod expr;
 mod hash;
+mod geo;
+mod geonear;
 mod index;
 mod js;
 mod js_comp;
