@@ -754,10 +754,9 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let a = o.begin_el(ARRAY, b"firstBatch");
         cx.run.plan.push_str("IDHACK");
         if let Some(coll) = coll {
-            let hash = id.hash();
             let d = coll.look()?;
             cx.run.keys = 1;
-            if let Some(rid) = d.ids.find(&srv.db.log, &id, hash) {
+            if let Some(rid) = d.find_id(&srv.db.log, &id) {
                 o.raw(DOC, b"0", &[]);
                 exec::emit(d.doc(&srv.db.log, rid).unwrap(), &proj, &M::True, o)?;
                 cx.run.docs = 1;
