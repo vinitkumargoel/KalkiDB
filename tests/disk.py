@@ -24,7 +24,7 @@ def start(data, wait=20, wrap=(), **env):
             if p.poll() is not None: break
     p.kill(); p.wait(); return None, None, open(log, errors="replace").read()[at:]
 def stop(p, c, how=signal.SIGKILL):
-    c.close(); p.send_signal(how); assert p.wait(60) in (0, -how, -signal.SIGABRT), p.returncode
+    c.close(); p.send_signal(how); assert p.wait(60) in ((0,) if how == signal.SIGTERM else (-how, -signal.SIGABRT)), p.returncode
 def no_panic(what):
     t = open(log, errors="replace").read(); assert "panicked" not in t, (what, t[t.index("panicked") - 300:][:1200])
 def valid(c, name="c"):
@@ -98,6 +98,7 @@ def fail():
     print("fail: OK", N, "rounds", seen)
 
 def damage():
+    p, c, why = start(root + "/empty"); assert p, why; stop(p, c, signal.SIGTERM); p, c, why = start(root + "/empty"); assert p, why; stop(p, c, signal.SIGTERM)
     base = root + "/base"; p, c, why = start(base); assert p, why; q = random.Random(5); docs = {}
     for i in range(1500): docs[i] = {"_id": i, "k": i % 50, "s": q.randbytes(q.randrange(5000)), "d": {"a": [1, 2, {"b": "x" * (i % 30)}]}}
     c.db.c.create_index("k"); c.db.c.insert_many(docs.values()); c.db.d.insert_one({"a": 1}); stop(p, c, signal.SIGTERM)
