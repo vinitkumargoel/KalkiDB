@@ -66,7 +66,7 @@ def writer(t, c, state, hist, rnd, stop):
             for x in [x for x, v in state.items() if v is None]: del state[x]
             stats["ops"] += 1
     except pymongo.errors.OperationFailure as e:
-        if not stop.is_set(): print("operation failed:", e); os._exit(1)
+        if not stop.is_set(): print("operation failed:", e); server.kill(); os._exit(1)
     except pymongo.errors.PyMongoError: pass
 
 def found(c, t):
@@ -78,7 +78,7 @@ def found(c, t):
 states = [{} for _ in range(THREADS)]
 begin = time.time()
 while time.time() - begin < secs:
-    p, c = start()
+    p, c = start(); server = p
     for t in range(THREADS):  # what the last run settled on, or a prefix after a power cut
         have = found(c, t)
         if stats["kills"] + stats["power"] == 0: continue

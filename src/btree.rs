@@ -402,6 +402,13 @@ impl Tree {
         out.extend_from_slice(n.tail(p.i));
         true
     }
+    /// The record id at the end of the key at p.
+    #[inline]
+    pub fn rid(&self, p: Pos) -> Option<u32> {
+        let n = self.nodes.get(p.node as usize)?;
+        // None when part of the id is in the leaf's common prefix
+        n.tail(p.i).last_chunk().map(|b| u32::from_be_bytes(*b))
+    }
     /// Memory held, roughly.
     pub fn mem(&self) -> usize {
         self.nodes.iter().map(|n| n.data.capacity() + 2 * n.ends.capacity() + n.prefix.capacity()).sum::<usize>() + self.nodes.capacity() * std::mem::size_of::<Node>()

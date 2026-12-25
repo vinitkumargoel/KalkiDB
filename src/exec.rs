@@ -162,6 +162,9 @@ impl Scan {
                             continue;
                         };
                         left -= 1;
+                        if let Some(o) = d.ids.off(if *back { rid.wrapping_sub(8) } else { rid.saturating_add(8) }) {
+                            log.soon(o);
+                        }
                         if off >> 20 != at.n as u64 {
                             // entering another megabyte of the log: have it read ahead
                             at.n = (off >> 20) as usize;
@@ -193,7 +196,31 @@ impl Scan {
                         (true, true) => t.seek_back(&at.key),
                     };
                     at.begun = true;
+                    // documents lie all over memory: have the next few on their way while looking at this one
+                    const AHEAD: usize = 16;
+                    let step = |p| if *back { t.prev(p) } else { t.next(p) };
+                    let (mut ahead, mut coming, mut turn) = (p, [NO_RID; AHEAD], 0);
+                    let mut look = |n: usize| {
+                        for _ in 0..n {
+                            let rid = t.rid(ahead).unwrap_or(NO_RID);
+                            d.ids.soon(rid);
+                            coming[turn % AHEAD] = rid;
+                            turn += 1;
+                            if let Some(off) = d.ids.off(coming[(turn + AHEAD / 2) % AHEAD]) {
+                                log.soon(off);
+                            }
+                            if rid != NO_RID {
+                                ahead = step(ahead);
+                            }
+                        }
+                    };
+                    if !*covered {
+                        look(AHEAD - 1);
+                    }
                     loop {
+                        if !*covered {
+                            look(1);
+                        }
                         if !t.read(p, &mut buf) || (if *back { buf < *lo } else { buf >= *hi }) {
                             at.n += 1;
                             at.begun = false;
@@ -238,7 +265,7 @@ impl Scan {
                             std::mem::swap(&mut at.key, &mut buf);
                             return Ok(go);
                         }
-                        p = if *back { t.prev(p) } else { t.next(p) };
+                        p = step(p);
                     }
                 }
                 Access::Or(_) => unreachable!(),

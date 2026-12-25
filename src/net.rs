@@ -296,6 +296,7 @@ impl Loop {
     /// Sends what is ready, and once all has gone takes up the connection's waiting input.
     fn drain(&mut self, fd: usize) {
         loop {
+            self.srv.db.log.push();
             let Some(c) = &mut self.conns[fd] else { return };
             while c.sent < c.out.len() {
                 match c.sock.write(&c.out[c.sent..]) {
@@ -419,6 +420,9 @@ impl Loop {
                     WAKE => self.woken(),
                     fd => self.event(fd as usize, bits),
                 }
+            }
+            if !self.sends.is_empty() {
+                self.srv.db.log.push(); // one write for the whole round, before anyone is told
             }
             for (fd, a, b) in std::mem::take(&mut self.sends) {
                 let Some(c) = self.conns[fd].as_mut() else { continue };

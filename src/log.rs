@@ -3,6 +3,11 @@
 //! Segment: 64-byte header, then records. Record: u32 length | kind << 28, u32 collection, u32 record id, u32 checksum,
 //! payload padded to 8 bytes. A record is found by its offset: slot * SEG + position in the slot's file. Slots are
 //! reused; the sequence number in the header gives the order segments were written in.
+//!
+//! Files are mapped read-only. The part being written is plain memory (the window) lying over its place in the map, so a
+//! record can be read at its offset at once. push() writes the window to the file, many records per call, and lays the
+//! file back over each full chunk. Writing through the map instead would cost a page fault per page and an interrupt to
+//! every core whenever the kernel writes a page back.
 use crate::bson::{hash_bytes, rd32, rd64};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -19,6 +24,8 @@ const SLOTS: usize = 8192; // 512 GB
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
 const MAGIC: &[u8; 8] = b"SPDBSEG1";
+/// The window grows and shrinks by this much.
+const CHUNK: u64 = SEG / 64;
 pub const PUT: u32 = 1;
 pub const DEL: u32 = 2;
 
@@ -48,9 +55,24 @@ struct Tail {
     file: Arc<File>,
     free: Vec<u32>,
     next_slot: usize,
-    /// Sealed segments not yet on disk: file, slot, and the slot that follows it.
-    sealed: Vec<(Arc<File>, usize)>,
+    /// End of the window; from here on the map shows nothing. In front of it lies what push() has yet to write.
+    window: u64,
+    /// Where in the active segment the next push() starts.
+    pushed: u64,
+    /// Ends of sealed segments that push() has yet to write.
+    left: Vec<Part>,
+    /// Sealed segments not yet on disk, and the file that follows each.
+    sealed: Vec<(Arc<File>, Arc<File>)>,
     dir_dirty: bool,
+}
+
+/// Bytes from..to of a slot, in the window but not in the file.
+struct Part {
+    file: Arc<File>,
+    slot: usize,
+    from: u64,
+    to: u64,
+    last: bool,
 }
 
 pub struct Log {
@@ -58,8 +80,10 @@ pub struct Log {
     base: *mut u8,
     tail: Mutex<Tail>,
     pub segs: Box<[SegInfo]>,
-    /// Total bytes ever appended, and how many of them are on disk.
+    /// Total bytes ever appended, how many of them the files have, and how many are on disk.
     written: AtomicU64,
+    pushed: AtomicU64,
+    push_lock: Mutex<()>,
     synced: AtomicU64,
     sync_lock: Mutex<()>,
     want: Mutex<u64>,
@@ -80,6 +104,17 @@ pub fn rec_size(n: usize) -> u64 {
 fn checksum(a: u32, coll: u32, rid: u32, data: &[u8]) -> u32 {
     let h = hash_bytes((a as u64) << 32 | rid as u64, data) ^ (coll as u64).wrapping_mul(0x9E3779B97F4A7C15);
     (h ^ h >> 32) as u32
+}
+/// Asks the processor to load the memory at p ahead of its use.
+#[inline]
+pub fn prefetch<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a hint; any address will do.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(p.cast(), std::arch::x86_64::_MM_HINT_T0)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
 }
 fn check(r: i32) -> io::Result<()> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -120,9 +155,11 @@ impl Log {
         let mut log = Log {
             dir,
             base: base.cast(),
-            tail: Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, sealed: vec![], dir_dirty: false }),
+            tail: Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false }),
             segs,
             written: AtomicU64::new(0),
+            pushed: AtomicU64::new(0),
+            push_lock: Mutex::new(()),
             synced: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
             want: Mutex::new(0),
@@ -134,7 +171,7 @@ impl Log {
         let mut last = None;
         for (i, seq) in seqs.iter().enumerate() {
             let Some((slot, file, len, _, _)) = found.remove(seq) else { break };
-            log.map(slot, &file)?;
+            log.map(slot, &file, 0, SEG)?;
             log.segs[slot].seq.store(*seq, Relaxed);
             let mut pos = SHDR;
             while let Some(r) = log.valid(slot, pos, len) {
@@ -177,6 +214,14 @@ impl Log {
         if let Some((slot, seq, pos, file)) = last {
             (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, pos, Arc::new(file));
             t.file.sync_all()?;
+            // the window starts at the chunk the next record goes to, with what the file has of it
+            let from = pos / CHUNK * CHUNK;
+            let have = log.bytes(slot, from, pos).to_vec();
+            log.lay(slot, from, SEG.min(from + CHUNK))?;
+            // SAFETY: just laid there, and nobody else has the log yet.
+            unsafe { std::ptr::copy_nonoverlapping(have.as_ptr(), log.addr(slot as u64 * SEG + from), have.len()) };
+            let t = log.tail.get_mut().unwrap();
+            (t.window, t.pushed) = (SEG.min(from + CHUNK), pos);
         }
         Ok(log)
     }
@@ -187,20 +232,30 @@ impl Log {
         // SAFETY: offsets are below SLOTS * SEG, the size of the reservation.
         unsafe { self.base.add(off as usize) }
     }
-    fn map(&self, slot: usize, file: &File) -> io::Result<()> {
-        // SAFETY: replaces this slot's part of our own reservation.
+    /// Lays the file over from..to of its slot. Readers there see the same bytes before and after.
+    fn map(&self, slot: usize, file: &File, from: u64, to: u64) -> io::Result<()> {
+        // SAFETY: replaces a part of our own reservation in one step.
         unsafe {
-            let at = self.addr(slot as u64 * SEG).cast();
-            let r = libc::mmap(at, SEG as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), 0);
+            let (at, n) = (self.addr(slot as u64 * SEG + from).cast(), (to - from) as usize);
+            let r = libc::mmap(at, n, libc::PROT_READ, libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE, file.as_raw_fd(), from as i64);
             if r == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            libc::madvise(at, SEG as usize, libc::MADV_RANDOM);
+            libc::madvise(at, n, libc::MADV_RANDOM);
         }
         Ok(())
     }
+    /// Lays window memory over from..to of a slot that nobody reads yet.
+    fn lay(&self, slot: usize, from: u64, to: u64) -> io::Result<()> {
+        // SAFETY: as in map().
+        let r = unsafe {
+            let at = self.addr(slot as u64 * SEG + from).cast();
+            libc::mmap(at, (to - from) as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_POPULATE, -1, 0)
+        };
+        if r == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
     fn bytes(&self, slot: usize, from: u64, to: u64) -> &[u8] {
-        // SAFETY: callers stay inside the file, and only recovery, which has the log to itself, looks here.
+        // SAFETY: callers stay inside the file or the window, at bytes nobody writes any more.
         unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG + from), (to - from) as usize) }
     }
     /// The record at pos when it is whole and its checksum holds.
@@ -230,6 +285,11 @@ impl Log {
             Rec { kind: a >> 28, coll: rd32(&h[4..]), rid: rd32(&h[8..]), data: std::slice::from_raw_parts(p.add(RHDR), n), size: rec_size(n) }
         }
     }
+    /// Has the processor fetch the start of a record that is needed soon.
+    #[inline]
+    pub fn soon(&self, off: u64) {
+        (0..4).for_each(|i| prefetch(self.addr(off).wrapping_add(i * 64)));
+    }
     pub fn info(&self, off: u64) -> &SegInfo {
         &self.segs[(off / SEG) as usize]
     }
@@ -246,8 +306,13 @@ impl Log {
         if t.pos + size > t.alloc {
             self.extend(&mut t, size)?;
         }
+        if t.pos + size > t.window {
+            let end = (t.pos + size).div_ceil(CHUNK) * CHUNK;
+            self.lay(t.slot, t.window, end)?;
+            t.window = end;
+        }
         let off = t.slot as u64 * SEG + t.pos;
-        // SAFETY: [off, off+size) is allocated file space past everything published, and we hold the tail lock.
+        // SAFETY: [off, off+size) is in the window, past everything published, and we hold the tail lock.
         unsafe {
             let p = self.addr(off);
             std::ptr::copy_nonoverlapping(data.as_ptr(), p.add(RHDR), data.len());
@@ -299,11 +364,15 @@ impl Log {
         let sum = hash_bytes(1, &h[8..32]);
         h[32..40].copy_from_slice(&sum.to_le_bytes());
         std::os::unix::fs::FileExt::write_all_at(&file, &h, 0)?;
-        self.map(slot, &file)?;
+        let file = Arc::new(file);
+        // the last segment that failed to start may have left something here
+        self.lay(slot, 0, CHUNK)?;
         if t.seq > 0 {
             t.file.set_len(t.pos)?;
-            let old = (t.file.clone(), slot);
+            let old = (t.file.clone(), file.clone());
             t.sealed.push(old);
+            let part = Part { file: t.file.clone(), slot: t.slot, from: t.pushed, to: t.pos, last: true };
+            t.left.push(part);
         }
         if t.free.pop().is_none() {
             t.next_slot += 1;
@@ -313,11 +382,47 @@ impl Log {
         i.live.store(0, Relaxed);
         i.tomb.store(0, Relaxed);
         i.seq.store(t.seq + 1, Release);
-        (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, SHDR, Arc::new(file), true);
+        (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, SHDR, file, true);
+        (t.window, t.pushed) = (CHUNK, SHDR);
         Ok(())
     }
     pub fn written(&self) -> u64 {
         self.written.load(Acquire)
+    }
+    /// Hands everything written so far to the files, where it survives this process. Call before telling anyone of a write.
+    pub fn push(&self) {
+        let upto = self.written();
+        if self.pushed.load(Acquire) >= upto {
+            return;
+        }
+        let _one = self.push_lock.lock().unwrap();
+        if self.pushed.load(Acquire) >= upto {
+            return; // the one before took ours along
+        }
+        let (parts, upto) = {
+            let mut t = self.tail.lock().unwrap();
+            let mut p = std::mem::take(&mut t.left);
+            if t.pushed < t.pos {
+                p.push(Part { file: t.file.clone(), slot: t.slot, from: t.pushed, to: t.pos, last: false });
+                t.pushed = t.pos;
+            }
+            (p, self.written())
+        };
+        let run = || -> io::Result<()> {
+            for p in &parts {
+                std::os::unix::fs::FileExt::write_all_at(&*p.file, self.bytes(p.slot, p.from, p.to), p.from)?;
+                let (a, b) = (p.from / CHUNK * CHUNK, if p.last { SEG } else { p.to / CHUNK * CHUNK });
+                if a < b {
+                    self.map(p.slot, &p.file, a, b)?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = run() {
+            eprintln!("fatal: writing the data files failed: {e}");
+            std::process::abort();
+        }
+        self.pushed.store(upto, Release);
     }
     pub fn synced(&self) -> u64 {
         self.synced.load(Acquire)
@@ -325,9 +430,14 @@ impl Log {
     /// Puts everything written so far on disk. A failed flush ends the process: the data's state is unknown after it.
     pub fn sync(&self) {
         let _one = self.sync_lock.lock().unwrap();
-        let (sealed, active, dir, upto) = {
+        let (sealed, active, dir, upto) = loop {
+            self.push();
+            let _still = self.push_lock.lock().unwrap();
             let mut t = self.tail.lock().unwrap();
-            (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.written())
+            if !t.left.is_empty() {
+                continue; // a segment filled up since the push
+            }
+            break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire))
         };
         if self.synced() >= upto && sealed.is_empty() {
             return;
@@ -335,8 +445,8 @@ impl Log {
         let run = || -> io::Result<()> {
             for (f, next) in sealed {
                 f.sync_all()?;
-                // SAFETY: the flag byte in the next segment's header; it reaches the disk with that segment, below.
-                unsafe { self.addr(next as u64 * SEG + 40).write_volatile(1) };
+                // reaches the disk with that segment, below
+                std::os::unix::fs::FileExt::write_all_at(&*next, &[1], 40)?;
             }
             if dir {
                 File::open(&self.dir)?.sync_all()?;

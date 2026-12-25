@@ -35,6 +35,13 @@ fn ctrl(tag: u64) -> u8 {
     0x80 | (tag >> 21) as u8
 }
 impl Ids {
+    /// Has the processor fetch the entry of a record that is needed soon.
+    #[inline]
+    pub fn soon(&self, rid: u32) {
+        if let Some(l) = self.loc.get(rid as usize) {
+            crate::log::prefetch(l);
+        }
+    }
     #[inline]
     pub fn off(&self, rid: u32) -> Option<u64> {
         match self.loc.get(rid as usize) {

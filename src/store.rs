@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+/// Tries at a busy lock before sleeping on it, a few microseconds in all.
+const SPINS: u32 = 100;
 pub const MAX_DOC: usize = 16_777_216;
 
 pub struct Coll {
@@ -50,6 +52,13 @@ impl Coll {
         self.data.read().unwrap_or_else(|e| self.usable(e.into_inner()))
     }
     pub fn write(&self) -> RwLockWriteGuard<'_, Data> {
+        // most changes take less time than putting this thread to sleep and waking it
+        for _ in 0..SPINS {
+            if let Ok(d) = self.data.try_write() {
+                return d;
+            }
+            std::hint::spin_loop();
+        }
         self.data.write().unwrap_or_else(|e| self.usable(e.into_inner()))
     }
     /// After a failure under the lock: carries on if it came before anything had changed.
@@ -305,6 +314,8 @@ impl Db {
         o.end(d);
         let sum = hash_bytes(7, &o[8..]);
         o[..8].copy_from_slice(&sum.to_le_bytes());
+        // The writes before this change first: a renamed collection must not come back from a power cut without its documents.
+        self.log.sync();
         let tmp = self.dir.join("catalog.new");
         let mut f = std::os::unix::fs::OpenOptionsExt::mode(std::fs::File::options().write(true).create(true).truncate(true), 0o600).open(&tmp)?;
         io::Write::write_all(&mut f, &o)?;
