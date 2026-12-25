@@ -84,6 +84,9 @@ impl Hmac {
         self.1.clone().add(&self.0.clone().add(p).done()).done()
     }
 }
+pub fn sha256(p: &[u8]) -> [u8; 32] {
+    Sha::new().add(p).done()
+}
 pub fn hmac(key: &[u8], p: &[u8]) -> [u8; 32] {
     Hmac::new(key).of(p)
 }

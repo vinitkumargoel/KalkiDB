@@ -9,6 +9,7 @@ use crate::expr::json;
 use crate::index::Def;
 use crate::plan::{Access, Plan};
 use crate::query::{self, M};
+use crate::repl;
 use crate::store::{Catalog, Coll, Data, Db, Profile, Role, User, id_key, put_roles};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering::*};
@@ -21,7 +22,7 @@ pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
     Some(match name {
         "hello" | "isMaster" | "ismaster" => Spec(hello, None, false),
-        "ping" | "refreshSessions" | "abortTransaction" | "commitTransaction" => Spec(nothing, None, false),
+        "ping" | "refreshSessions" => Spec(nothing, None, false),
         "startSession" => Spec(start_session, Signed, false),
         "endSessions" | "killSessions" => Spec(end_sessions, None, false),
         "killAllSessions" => Spec(end_all_sessions, Cluster("killAnySession"), false),
@@ -37,7 +38,19 @@ pub fn spec(name: &str) -> Option<Spec> {
         "getLog" => Spec(get_log, Cluster("getLog"), false),
         "hostInfo" => Spec(host_info, Cluster("hostInfo"), false),
         "serverStatus" => Spec(server_status, Cluster("serverStatus"), true),
-        "replSetGetStatus" => Spec(repl_status, Cluster("replSetGetStatus"), false),
+        "replSetGetStatus" => Spec(repl::status, Cluster("replSetGetStatus"), false),
+        "replSetInitiate" => Spec(repl::initiate, Cluster("replSetConfigure"), true),
+        "replSetReconfig" => Spec(repl::reconfig, Cluster("replSetConfigure"), true),
+        "replSetGetConfig" => Spec(repl::get_config, Cluster("replSetGetConfig"), false),
+        "replSetStepDown" => Spec(repl::stepdown, Cluster("replSetStateChange"), true),
+        "replSetStepUp" => Spec(repl::stepup, Cluster("replSetStateChange"), true),
+        "replSetFreeze" => Spec(repl::freeze, Cluster("replSetStateChange"), false),
+        "replSetMaintenance" => Spec(repl::maintenance, Cluster("replSetStateChange"), false),
+        "replSetSyncFrom" => Spec(repl::sync_from, Cluster("replSetStateChange"), false),
+        "replSetAbortPrimaryCatchUp" => Spec(repl::abort_catch_up, Cluster("replSetStateChange"), false),
+        "replSetResizeOplog" => Spec(repl::resize_oplog, Cluster("replSetResizeOplog"), false),
+        "replSetGetRBID" => Spec(repl::rollback_id, Cluster("internal"), false),
+        "_isSelf" => Spec(repl::is_self, None, false),
         "listDatabases" => Spec(list_databases, Signed, true),
         "listCollections" => Spec(list_collections, Signed, false),
         "listIndexes" => Spec(list_indexes, Ns("listIndexes"), false),
@@ -114,10 +127,30 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(a) = get(cx.body, b"client").and_then(|c| get_path(c.v, b"application.name")).and_then(|n| n.as_str()) {
         cx.sess.app = a.chars().take(128).collect();
     }
+    let (seen, most) = (get(cx.body, b"topologyVersion").filter(|e| e.t == DOC), get(cx.body, b"maxAwaitTimeMS").and_then(|e| e.as_i64()));
+    match (seen, most) {
+        (Some(_), None) => return err(31368, "A request with a 'topologyVersion' must include 'maxAwaitTimeMS'"),
+        (None, Some(_)) => return err(31368, "A request with 'maxAwaitTimeMS' must include a 'topologyVersion'"),
+        (Some(_), Some(m)) if m < 0 => return err(31373, "maxAwaitTimeMS must be a non-negative integer"),
+        (Some(v), Some(m)) => {
+            // tells of a change as soon as there is one
+            if let Some(r) = &cx.srv.repl
+                && get(v.v, b"processId").is_some_and(|p| p.v == r.process)
+                && opt_int(v.v, "counter", -1) == r.counter.load(Acquire) as i64
+                && let Some(wait) = cx.later(Duration::from_millis(m as u64))
+            {
+                return Err(wait);
+            }
+        }
+        _ => {}
+    }
     if opt_bool(cx.body, "helloOk", false) {
         o.bool("helloOk", true);
     }
-    o.bool(if old { "ismaster" } else { "isWritablePrimary" }, true);
+    match &cx.srv.repl {
+        Some(r) => r.hello(cx.srv, old, o),
+        None => o.bool(if old { "ismaster" } else { "isWritablePrimary" }, true),
+    }
     o.i32("maxBsonObjectSize", crate::store::MAX_DOC as i32);
     o.i32("maxMessageSizeBytes", crate::cmd::MAX_MSG as i32);
     o.i32("maxWriteBatchSize", 100_000);
@@ -267,7 +300,7 @@ fn get_log(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.raw(ARRAY, b"log", EMPTY);
     Ok(())
 }
-fn host() -> String {
+pub fn host() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map_or("localhost".into(), |s| s.trim().into())
 }
 fn proc_kb(file: &str, key: &str) -> i64 {
@@ -362,9 +395,6 @@ fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn major_faults() -> i64 {
     let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     s.rsplit(") ").next().and_then(|s| s.split(' ').nth(9)?.parse().ok()).unwrap_or(0)
-}
-fn repl_status(_: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    err(76, "not running with --replSet")
 }
 fn shutdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.srv.quit.store(true, Release);
@@ -1641,8 +1671,7 @@ pub fn expire(db: &Db) {
             let mut run = Run::default();
             f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(now_ms() - secs * 1000))));
             let q = Query { filter: M::And(f), ..Default::default() };
-            let c2 = c.clone();
-            if let Err(e) = exec::change_many(db, &c, q, &mut run, &mut |d, rid, _| d.remove(&db.log, &c2, rid))
+            if let Err(e) = exec::change_many(db, &c, q, &mut run, &mut |d, rid, old| d.remove(rid, old))
                 && e.code != exec::MOVED
             {
                 eprintln!("ttl: {}: {}", c.ns, e.msg);

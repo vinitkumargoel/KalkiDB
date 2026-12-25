@@ -24,6 +24,10 @@ pub const DUP: i32 = 11000;
 pub const REGEX_LIMIT: i32 = 51156;
 /// Not an answer: the work is too big for a network thread and starts again on a pool thread.
 pub const OFFLOAD: i32 = -1;
+/// Not an answer either: the command waits for news and is then run again.
+pub const LATER: i32 = -4;
+/// Only the primary of a replica set takes writes.
+pub const NOT_PRIMARY: i32 = 10107;
 /// The operation was stopped by killOp.
 pub const INTERRUPTED: i32 = 11601;
 
@@ -57,7 +61,34 @@ pub fn code_name(code: i32) -> &'static str {
         76 => "NoReplicationEnabled",
         85 => "IndexOptionsConflict",
         86 => "IndexKeySpecsConflict",
+        24 => "LockTimeout",
+        74 => "NodeNotFound",
+        91 => "ShutdownInProgress",
+        93 => "InvalidReplicaSetConfig",
+        94 => "NotYetInitialized",
+        95 => "NotSecondary",
+        98 => "DBPathInUse",
+        100 => "UnsatisfiableWriteConcern",
+        103 => "NewReplicaSetConfigurationIncompatible",
+        109 => "ConfigurationInProgress",
+        112 => "WriteConflict",
         115 => "CommandNotSupported",
+        117 => "ConflictingOperationInProgress",
+        123 => "NotAReplicaSet",
+        125 => "CommandFailed",
+        189 => "PrimarySteppedDown",
+        217 => "IncompleteTransactionHistory",
+        225 => "TransactionTooOld",
+        239 => "SnapshotTooOld",
+        246 => "SnapshotUnavailable",
+        251 => "NoSuchTransaction",
+        256 => "TransactionCommitted",
+        262 => "ExceededTimeLimit",
+        280 => "ChangeStreamFatalError",
+        286 => "ChangeStreamHistoryLost",
+        11602 => "InterruptedDueToReplStateChange",
+        13435 => "NotPrimaryNoSecondaryOk",
+        13436 => "NotPrimaryOrSecondary",
         140 => "InvalidSSLConfiguration",
         146 => "ExceededMemoryLimit",
         168 => "InvalidPipelineOperator",
@@ -68,6 +99,7 @@ pub fn code_name(code: i32) -> &'static str {
         292 => "QueryExceededMemoryLimitNoDiskUseAllowed",
         11000 => "DuplicateKey",
         11601 => "Interrupted",
+        10107 => "NotWritablePrimary",
         10334 => "BSONObjectTooLarge",
         14031 => "OutOfDiskSpace",
         51003 => "Location51003",
