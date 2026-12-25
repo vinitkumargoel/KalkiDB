@@ -618,10 +618,10 @@ class Runner:
         if not ok and self.args.show:
             print(f"{name}\n  {detail}", file=sys.stderr)
 
-    def outcomes(self, side, s, data):
-        """What a server does with each message. One that dies is started again, and the message that killed it is found."""
+    def outcomes(self, side, s, data, end=False):
+        """What a server does with each message. `end`: the client stops writing after it, so that no server waits for more. One that dies is started again, and the message that killed it is found."""
         start = time.time()
-        run = lambda d: probe(s.port, d)
+        run = lambda d: probe(s.port, d, end=end, wait=5 if end else WAIT)
         out = list(self.pool[side].map(run, data))
         if s.proc.poll() is None and probe(s.port, GOOD) == "ok, goes on":
             # silence may be mere slowness of a busy machine: once more, with time
@@ -639,9 +639,9 @@ class Runner:
             self.ready(s)
         return out
 
-    def both(self, pair, data):
+    def both(self, pair, data, end=False):
         with concurrent.futures.ThreadPoolExecutor(2) as two:
-            return list(two.map(lambda x: self.outcomes(x, getattr(pair, x), data), SIDES))
+            return list(two.map(lambda x: self.outcomes(x, getattr(pair, x), data, end), SIDES))
 
     def group(self, title, suffix, probes):
         names = [n for n in probes if self.args.only in f"{title}: {n}{suffix}"]
@@ -683,7 +683,7 @@ class Runner:
                 msg({"findAndModify": "junk", "query": {"_id": 9}, "update": {"$inc": {"a": 1}}, "upsert": True, "new": True, "$db": "t"}), msg({"count": "c", "query": {"a": {"$regex": "^x", "$options": "i"}}, "$db": "t"})]
         while time.time() < end:
             data = [change(r.choice(pool), r) for _ in range(600)]
-            ours, real = self.both(self.pairs[""], data)
+            ours, real = self.both(self.pairs[""], data, end=True)
             n += len(data)
             for d, a, b in zip(data, ours, real):
                 if a != b:
