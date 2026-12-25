@@ -288,6 +288,8 @@ pub struct Index {
     pub seen: Vec<AtomicU8>,
     pub uses: AtomicU64,
     pub since: i64,
+    /// While being built: documents from this record id on are not in it yet.
+    pub upto: u32,
 }
 pub const SEEN_I32: u8 = 1;
 pub const SEEN_I64: u8 = 2;
@@ -306,10 +308,21 @@ pub struct Keys {
 impl Index {
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
-        Index { def, tree: Tree::default(), multikey: false, cut: false, seen, uses: AtomicU64::new(0), since: crate::expr::now() }
+        Index { def, tree: Tree::default(), multikey: false, cut: false, seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
+    }
+    pub fn done(&self) -> bool {
+        self.upto == NO_RID
+    }
+    /// Adds a document's keys to the tree.
+    pub fn put(&mut self, mut k: Keys, rid: u32) {
+        self.note(&k);
+        for key in &mut k.v {
+            key.extend_from_slice(&rid.to_be_bytes());
+            self.tree.insert(key);
+        }
     }
     /// Folds in what a document's keys said about types and shape.
     pub fn note(&mut self, k: &Keys) {

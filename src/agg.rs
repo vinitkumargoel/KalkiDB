@@ -1265,3 +1265,6 @@ pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
     }
     Ok(d)
 }
+pub fn bind(stages: &mut [Stage], vars: &[(String, V<'static>)]) {
+    stages.iter_mut().for_each(|s| s.bind(vars));
+}

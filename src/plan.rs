@@ -394,8 +394,8 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         let found = match (h.t, h.as_str()) {
             (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: opt_int(h.v, "$natural", 1) < 0 }, w.sort.is_empty()),
             (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &crate::store::id_key() }) => "_id_".to_string(),
-            (DOC, _) => d.idx.iter().find(|i| El { t: DOC, key: b"", v: &i.def.key_doc }.same(h) && !i.def.hidden).map_or(String::new(), |i| i.def.name.clone()),
-            (_, Some(s)) if s == "_id_" || d.idx.iter().any(|i| i.def.name == s) => s.to_string(),
+            (DOC, _) => d.ready().find(|i| El { t: DOC, key: b"", v: &i.def.key_doc }.same(h) && !i.def.hidden).map_or(String::new(), |i| i.def.name.clone()),
+            (_, Some(s)) if s == "_id_" || d.ready().any(|i| i.def.name == s) => s.to_string(),
             _ => String::new(),
         };
         if found.is_empty() {
@@ -413,10 +413,10 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         }
     // _id order or ranges use an index built on first need
     let wants_id = hinted.as_deref() == Some("_id_") || ps.iter().any(|p| p.0 == "_id" && bounds(p.1).is_some()) || w.sort.first().is_some_and(|s| s.0.s == "_id");
-    if wants_id && d.by_id.is_none() && (d.ids.count > 200 || hinted.is_some()) {
+    if wants_id && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
         return Ok(Choice::NeedById);
     }
-    let mut c: Vec<Cand> = d.idx.iter().chain(d.by_id.as_deref())
+    let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done()))
         .filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name))
         .filter_map(|i| candidate(i, all, &ps, w.sort))
         .collect();
@@ -428,7 +428,7 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         c.retain(|c| c.bound > 0 || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w));
     } else if c.is_empty() {
         // the hinted index exists but may leave rows out: read all of it, as MongoDB does
-        if let Some(i) = d.idx.iter().find(|i| Some(&i.def.name) == hinted.as_ref()) {
+        if let Some(i) = d.ready().find(|i| Some(&i.def.name) == hinted.as_ref()) {
             c.push(Cand { i, ranges: vec![(vec![], vec![255; 8])], bound: 0, sorted: None });
         }
     }

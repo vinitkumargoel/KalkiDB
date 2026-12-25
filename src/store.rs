@@ -76,6 +76,13 @@ pub struct Catalog {
     pub users: Vec<User>,
     pub roles: Vec<Role>,
     next: u32,
+    secret: std::sync::OnceLock<[u8; 32]>,
+}
+impl Catalog {
+    /// A key made anew in each process, for answers about users that do not exist.
+    pub fn secret(&self) -> [u8; 32] {
+        *self.secret.get_or_init(|| std::array::from_fn(|_| (crate::expr::random_u64() >> 32) as u8))
+    }
 }
 /// Profiler settings of one database.
 #[derive(Clone)]
@@ -238,7 +245,7 @@ impl Db {
                 o.i64("max", m);
             }
             let y = o.begin_el(ARRAY, b"idx");
-            for (j, i) in c.read().idx.iter().enumerate() {
+            for (j, i) in c.read().ready().enumerate() {
                 o.raw(DOC, &idx(j), &i.def.to_doc());
             }
             o.end(y);
@@ -285,7 +292,37 @@ impl Db {
     }
 
     pub fn coll(&self, ns: &str) -> Option<Arc<Coll>> {
-        self.cat.read().unwrap().colls.get(ns).cloned()
+        // each thread keeps the collections it found until the catalog changes
+        thread_local! {
+            static SEEN: std::cell::RefCell<(u64, HashMap<String, Arc<Coll>>)> = std::cell::RefCell::default();
+        }
+        SEEN.with_borrow_mut(|(ver, map)| {
+            let now = self.version.load(Acquire);
+            if *ver != now {
+                map.clear();
+                *ver = now;
+            }
+            if let Some(c) = map.get(ns) {
+                return Some(c.clone());
+            }
+            let c = self.cat.read().unwrap().colls.get(ns).cloned()?;
+            map.insert(ns.into(), c.clone());
+            Some(c)
+        })
+    }
+    /// Bytes used and in all on the disk the data is on.
+    pub fn disk_space(&self) -> (u64, u64) {
+        let Ok(p) = std::ffi::CString::new(self.dir.as_os_str().as_encoded_bytes()) else { return (0, 0) };
+        // SAFETY: plain C struct filled in by the call.
+        let s = unsafe {
+            let mut s: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(p.as_ptr(), &mut s) != 0 {
+                return (0, 0);
+            }
+            s
+        };
+        let b = s.f_frsize as u64;
+        ((s.f_blocks - s.f_bfree) as u64 * b, s.f_blocks as u64 * b)
     }
     pub fn create(&self, ns: &str, capped: Option<(i64, i64)>) -> Res<Arc<Coll>> {
         let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
@@ -488,8 +525,13 @@ pub fn id_key() -> Vec<u8> {
 }
 
 impl Data {
-    fn trees(&mut self) -> impl Iterator<Item = &mut Index> {
-        self.idx.iter_mut().chain(self.by_id.iter_mut().map(|b| &mut **b))
+    /// The indexes that hold (or should hold) this record.
+    fn trees(&mut self, rid: u32) -> impl Iterator<Item = &mut Index> {
+        self.idx.iter_mut().chain(self.by_id.iter_mut().map(|b| &mut **b)).filter(move |i| rid < i.upto)
+    }
+    /// Indexes queries may use.
+    pub fn ready(&self) -> impl Iterator<Item = &Index> {
+        self.idx.iter().filter(|i| i.done())
     }
     pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
         self.ids.off(rid).map(|o| log.rec(o).data)
@@ -523,19 +565,15 @@ impl Data {
             return err(1, "the collection has reached 4 billion documents");
         }
         let mut keys = Vec::with_capacity(self.idx.len() + 1);
-        for i in self.trees() {
+        for i in self.trees(rid) {
             let k = i.keys(doc)?;
             Self::check_unique(i, &k, rid, &c.ns, doc)?;
             keys.push(k);
         }
         let off = log.put(PUT, c.id, rid, doc)?;
         self.ids.add(rid, hash, off);
-        for (i, mut k) in self.trees().zip(keys) {
-            i.note(&k);
-            for key in &mut k.v {
-                key.extend_from_slice(&rid.to_be_bytes());
-                i.tree.insert(key);
-            }
+        for (i, k) in self.trees(rid).zip(keys) {
+            i.put(k, rid);
         }
         self.bytes += doc.len() as u64;
         self.ver += 1;
@@ -554,7 +592,7 @@ impl Data {
         let old_off = self.ids.off(rid).unwrap();
         let old = log.rec(old_off).data;
         let mut change = vec![];
-        for (n, i) in self.trees().enumerate() {
+        for (n, i) in self.trees(rid).enumerate() {
             // untouched fields mean untouched keys
             if i.def.partial.is_none() && i.def.key.iter().all(|(p, _)| {
                 let f = |d| get(d, &p.segs[0]).map(|e| (e.t, e.v));
@@ -573,7 +611,7 @@ impl Data {
         let off = log.put(PUT, c.id, rid, doc)?;
         self.ids.moved(rid, off);
         let mut change = change.into_iter().peekable();
-        for (n, i) in self.trees().enumerate() {
+        for (n, i) in self.trees(rid).enumerate() {
             let Some((_, a, b)) = change.next_if(|x| x.0 == n) else { continue };
             i.note(&b);
             let full = |k: &Vec<u8>| [&k[..], &rid.to_be_bytes()].concat();
@@ -593,7 +631,7 @@ impl Data {
         let off = self.ids.off(rid).unwrap();
         let old = log.rec(off).data;
         log.put(DEL, c.id, rid, &[])?;
-        for i in self.trees() {
+        for i in self.trees(rid) {
             for mut k in i.keys(old)?.v {
                 k.extend_from_slice(&rid.to_be_bytes());
                 i.tree.remove(&k);
@@ -603,10 +641,10 @@ impl Data {
         self.ids.remove(rid, get(old, b"_id").map_or(0, |e| e.hash()));
         if self.ids.count == 0 {
             // an empty index can forget what it once held
-            for i in self.trees() {
+            for i in self.trees(0) {
                 let def = std::mem::replace(&mut i.def, id_def());
-                let (uses, since) = (i.uses.load(Relaxed), i.since);
-                *i = Index { uses: AtomicU64::new(uses), since, ..Index::new(def) };
+                let (uses, since, upto) = (i.uses.load(Relaxed), i.since, i.upto);
+                *i = Index { uses: AtomicU64::new(uses), since, upto, ..Index::new(def) };
             }
         }
         self.ver += 1;
@@ -653,53 +691,118 @@ impl Data {
         ix.tree = Tree::build(&mut at.iter().map(key));
         Ok(ix)
     }
-    pub fn build_by_id(&self, log: &Log, tick: &mut dyn FnMut() -> Res<()>) -> Res<Index> {
-        self.build(log, id_def(), "", tick)
-    }
 }
+/// Finds the index being built again after the lock was let go.
+type Pick = for<'a> fn(&'a mut Data, &str) -> Option<&'a mut Index>;
 impl Coll {
-    /// Builds an index while reads go on; writes wait only if they keep changing the collection.
-    pub fn build_index(&self, log: &Log, def: impl Fn() -> Res<Def>, tick: &mut dyn FnMut() -> Res<()>) -> Res<RwLockWriteGuard<'_, Data>> {
-        for _ in 0..2 {
-            let d = self.read();
-            let ver = d.ver;
-            let ix = d.build(log, def()?, &self.ns, tick)?;
-            drop(d);
+    /// Fills an index that is already in place, a few records per lock, while reads and writes go on.
+    fn fill(&self, log: &Log, name: &str, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+        loop {
             let mut d = self.write();
-            if d.ver == ver {
-                d.idx.push(ix);
-                return Ok(d);
+            let end = d.ids.loc.len() as u32;
+            let gone = || err(27, format!("index {name} was dropped while it was built"));
+            let Some(i) = pick(&mut d, name) else { return gone() };
+            let from = i.upto;
+            let def = std::mem::replace(&mut i.def, id_def());
+            let to = end.min(from + 256);
+            let mut keys = vec![];
+            let mut r = Ok(());
+            for rid in from..to {
+                let Some(doc) = d.doc(log, rid) else { continue };
+                match def.keys(doc) {
+                    Ok(k) => keys.push((rid, k)),
+                    Err(e) => {
+                        r = Err(e);
+                        break;
+                    }
+                }
             }
+            let i = pick(&mut d, "_id_").unwrap(); // under its stand-in name
+            i.def = def;
+            let mut clash = None;
+            for (rid, k) in keys {
+                if i.def.unique && Data::check_unique(i, &k, rid, "", EMPTY).is_err() {
+                    clash = Some(rid);
+                    break;
+                }
+                i.put(k, rid);
+            }
+            i.upto = to;
+            if let Some(rid) = clash {
+                let i = &*i as *const Index;
+                // SAFETY: i points into d, which stays locked and is only read here.
+                r = Err(dup(&self.ns, unsafe { &(*i).def }, d.doc(log, rid).unwrap()));
+            }
+            if r.is_ok() && to == end {
+                pick(&mut d, name).unwrap().upto = NO_RID;
+                return Ok(());
+            }
+            drop(d);
+            r?;
+            tick()?;
         }
-        let mut d = self.write();
-        let ix = d.build(log, def()?, &self.ns, tick)?;
-        d.idx.push(ix);
-        Ok(d)
+    }
+    /// Adds an index. `compare` says whether an existing one is the same (true) or clashes (an error).
+    pub fn build_index(&self, log: &Log, def: Def, compare: fn(&Def, &Def) -> Res<bool>, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+        let name = def.name.clone();
+        loop {
+            let mut d = self.write();
+            if self.drop.load(Acquire) {
+                return err(crate::exec::MOVED, "");
+            }
+            let mut wait = false;
+            for i in &d.idx {
+                if compare(&i.def, &def)? {
+                    if i.done() {
+                        return Ok(());
+                    }
+                    wait = true; // someone else is building it
+                }
+            }
+            if !wait {
+                if d.ids.count <= 2000 {
+                    let i = d.build(log, def, &self.ns, tick)?;
+                    d.idx.push(i);
+                    return Ok(());
+                }
+                d.idx.push(Index { upto: 0, ..Index::new(def) });
+                break;
+            }
+            drop(d);
+            tick()?;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let pick: Pick = |d, n| d.idx.iter_mut().find(|i| i.def.name == n);
+        let r = self.fill(log, &name, pick, tick);
+        if r.is_err() {
+            self.write().idx.retain(|i| i.def.name != name || i.done());
+        }
+        r
     }
     /// Makes sure the ordered _id index exists.
     pub fn need_by_id(&self, log: &Log, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
-        for t in 0..3 {
-            let d = self.read();
-            if d.by_id.is_some() {
-                return Ok(());
-            }
-            if t == 2 {
-                drop(d);
-                let mut d = self.write();
-                if d.by_id.is_none() {
-                    d.by_id = Some(Box::new(d.build_by_id(log, tick)?));
-                }
-                return Ok(());
-            }
-            let ver = d.ver;
-            let ix = d.build_by_id(log, tick)?;
-            drop(d);
+        loop {
             let mut d = self.write();
-            if d.ver == ver && d.by_id.is_none() {
-                d.by_id = Some(Box::new(ix));
-                return Ok(());
+            match &d.by_id {
+                Some(i) if i.done() => return Ok(()),
+                Some(_) => {}
+                None if d.ids.count <= 2000 => {
+                    d.by_id = Some(Box::new(d.build(log, id_def(), "", tick)?));
+                    return Ok(());
+                }
+                None => {
+                    d.by_id = Some(Box::new(Index { upto: 0, ..Index::new(id_def()) }));
+                    drop(d);
+                    let r = self.fill(log, "_id_", |d, _| d.by_id.as_deref_mut(), tick);
+                    if r.is_err() {
+                        self.write().by_id = None;
+                    }
+                    return r;
+                }
             }
+            drop(d);
+            tick()?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        Ok(())
     }
 }
