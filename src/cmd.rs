@@ -151,6 +151,8 @@ pub struct Cur {
     pub ns: String,
     db: String,
     owner: Vec<(String, String)>,
+    /// The id of the session it was opened in.
+    pub session: Option<Vec<u8>>,
     pub used: Instant,
     pub keep: bool,
     light: bool,
@@ -513,10 +515,22 @@ impl<'a> Cx<'a> {
     }
     /// Refuses options that would change results if they were passed over.
     fn common(&mut self) -> Res<()> {
+        known(self.name, self.body)?;
+        if let Some((k, _)) = self.seqs.iter().find(|s| !takes(self.name, s.0.as_bytes())) {
+            return unknown(self.name, k.as_bytes());
+        }
         for e in iter(self.body) {
             match e.key {
-                b"collation" if e.t == DOC && !is_empty(e.v) && opt_str(e.v, "locale") != Some("simple") => return err(115, "collations other than 'simple' are not supported"),
-                b"autocommit" | b"startTransaction" => return err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
+                b"collation" => simple(&e)?,
+                b"readConcern" if e.t == DOC => match opt_str(e.v, "level") {
+                    Some(l @ ("snapshot" | "linearizable")) => return err(123, format!("node needs to be a replica set member to use readConcern: {l}")),
+                    None | Some("local" | "available" | "majority") => {}
+                    Some(l) => return bad(format!("Enumeration value '{l}' for field 'readConcern.level' is not a valid value.")),
+                },
+                b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
+                b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
+                b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1", self.name)),
+                b"txnNumber" | b"autocommit" | b"startTransaction" => return err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
                 b"writeConcern" if e.t == DOC => {
                     if get(e.v, b"w").is_some_and(|w| w.as_i64().is_some_and(|w| w > 1)) {
                         return bad("cannot use 'w' > 1 when a host is not replicated");
@@ -558,6 +572,25 @@ impl<'a> Cx<'a> {
         }
         Ok(d)
     }
+    /// Checks what one statement of an update or delete asks for.
+    fn statement(&self, s: &[u8]) -> Res<()> {
+        let update = self.name == "update";
+        for e in iter(s) {
+            match e.key {
+                b"q" | b"hint" => {}
+                b"u" | b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sampleId" if update => {}
+                b"sort" if update => {
+                    if opt_bool(s, "multi", false) {
+                        return err(PARSE, "Cannot specify sort with multi=true");
+                    }
+                }
+                b"limit" | b"sampleId" if !update => {}
+                b"collation" => simple(&e)?,
+                k => return err(40415, format!("BSON field '{0}.{0}s.{1}' is an unknown field.", self.name, String::from_utf8_lossy(k))),
+            }
+        }
+        Ok(())
+    }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
         get(from, b"let").iter().flat_map(|l| l.items()).map(|e| Ok((query::key_str(e.key)?.to_string(), expr::parse(&e)?.run(EMPTY)?))).collect()
     }
@@ -577,6 +610,76 @@ impl<'a> Cx<'a> {
         Ok(m)
     }
 }
+/// Options every command takes.
+pub fn generic(k: &[u8]) -> bool {
+    matches!(
+        k,
+        b"$db" | b"lsid" | b"$clusterTime" | b"$readPreference" | b"readConcern" | b"writeConcern" | b"maxTimeMS" | b"comment" | b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" | b"txnNumber" | b"autocommit" | b"startTransaction"
+    ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData" | b"includeQueryStatsMetrics")
+}
+/// The options of a command, for those whose options MongoDB checks. None: it takes whatever it is given.
+fn options(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay"],
+        "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
+        "update" => &["updates", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
+        "delete" => &["deletes", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
+        "aggregate" => &["pipeline", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation"],
+        "findAndModify" | "findandmodify" => &["query", "update", "remove", "sort", "new", "fields", "upsert", "arrayFilters", "hint", "collation", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement"],
+        "count" => &["query", "limit", "skip", "hint", "collation", "fields"],
+        "distinct" => &["key", "query", "collation", "hint"],
+        "getMore" => &["collection", "batchSize"],
+        "killCursors" => &["cursors"],
+        "explain" => &["verbosity"],
+        "create" => &["capped", "size", "max", "validator", "validationLevel", "validationAction", "indexOptionDefaults", "viewOn", "pipeline", "collation", "timeseries", "clusteredIndex", "expireAfterSeconds", "changeStreamPreAndPostImages", "storageEngine", "idIndex", "encryptedFields", "temp", "flags", "autoIndexId"],
+        "createIndexes" => &["indexes", "commitQuorum", "ignoreUnknownIndexOptions"],
+        "dropIndexes" | "deleteIndexes" => &["index"],
+        "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun"],
+        "renameCollection" => &["to", "dropTarget"],
+        "listCollections" => &["filter", "nameOnly", "authorizedCollections", "cursor"],
+        "listIndexes" => &["cursor"],
+        "listDatabases" => &["filter", "nameOnly", "authorizedDatabases"],
+        "compact" => &["force", "freeSpaceTargetMB"],
+        "collStats" => &["scale"],
+        "dbStats" => &["scale", "freeStorage"],
+        "dataSize" => &["keyPattern", "min", "max", "estimate"],
+        "profile" => &["slowms", "sampleRate", "filter"],
+        "createUser" | "updateUser" => &["pwd", "customData", "roles", "digestPassword", "mechanisms", "authenticationRestrictions"],
+        "grantRolesToUser" | "revokeRolesFromUser" | "grantRolesToRole" | "revokeRolesFromRole" => &["roles"],
+        "usersInfo" => &["filter", "showCredentials", "showCustomData", "showPrivileges", "showAuthenticationRestrictions"],
+        "createRole" | "updateRole" => &["privileges", "roles", "authenticationRestrictions"],
+        "grantPrivilegesToRole" | "revokePrivilegesFromRole" => &["privileges"],
+        "rolesInfo" => &["showPrivileges", "showBuiltinRoles", "showAuthenticationRestrictions"],
+        "connectionStatus" => &["showPrivileges"],
+        "ping" | "drop" | "dropDatabase" | "endSessions" | "dropUser" | "dropRole" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
+        _ => return None,
+    })
+}
+fn takes(name: &str, k: &[u8]) -> bool {
+    generic(k) || options(name).is_none_or(|o| o.iter().any(|x| x.as_bytes() == k))
+}
+fn unknown<T>(name: &str, k: &[u8]) -> Res<T> {
+    err(40415, format!("BSON field '{name}.{}' is an unknown field.", String::from_utf8_lossy(k)))
+}
+/// A misspelled option must not be passed over: a find whose filter is ignored finds everything.
+pub fn known(name: &str, body: &[u8]) -> Res<()> {
+    let Some(o) = options(name) else { return Ok(()) };
+    match iter(body).skip(1).find(|e| !generic(e.key) && !o.iter().any(|x| x.as_bytes() == e.key)) {
+        Some(e) => unknown(name, e.key),
+        None => Ok(()),
+    }
+}
+pub fn simple(e: &El) -> Res<()> {
+    if e.t == DOC && !is_empty(e.v) && opt_str(e.v, "locale") != Some("simple") {
+        return err(115, "collations other than 'simple' are not supported");
+    }
+    Ok(())
+}
+/// The commands of MongoDB's stable API that exist here.
+const STABLE: &[&str] = &[
+    "abortTransaction", "aggregate", "collMod", "commitTransaction", "count", "create", "createIndexes", "delete", "drop", "dropDatabase", "dropIndexes", "endSessions", "explain", "find", "findAndModify", "getMore", "hello", "insert",
+    "killCursors", "listCollections", "listDatabases", "listIndexes", "ping", "refreshSessions", "renameCollection", "saslContinue", "saslStart", "update",
+];
 pub fn hint(d: &[u8]) -> Option<Vec<u8>> {
     let h = get(d, b"hint").filter(|h| !(h.t == DOC && is_empty(h.v)))?;
     let mut o = Vec::new();
@@ -689,7 +792,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Writes the first batch and keeps the cursor when there may be more.
 pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bool, light: bool, o: &mut Vec<u8>) -> Res<()> {
     let keep = opt_bool(cx.body, "noCursorTimeout", false);
-    let mut cur = Box::new(Cur { kind, ns, db: cx.db.into(), owner: cx.sess.users.clone(), used: Instant::now(), keep, light, plan: String::new(), command: vec![] });
+    let mut cur = Box::new(Cur { kind, ns, db: cx.db.into(), owner: cx.sess.users.clone(), session: get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v.to_vec()), used: Instant::now(), keep, light, plan: String::new(), command: vec![] });
     let c = o.begin_el(DOC, b"cursor");
     let a = o.begin_el(ARRAY, b"firstBatch");
     let more = batch == 0 && !single && !matches!(&cur.kind, Kind::List(v, _) if v.is_empty()) || cur.fill(cx, batch, o)?;
@@ -710,6 +813,9 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     Ok(())
 }
 impl Cur {
+    pub fn owned_by(&self, users: &[(String, String)]) -> bool {
+        self.owner == users
+    }
     /// Adds up to n documents to the array being written. False at the end.
     fn fill(&mut self, cx: &mut Cx, n: usize, o: &mut Vec<u8>) -> Res<bool> {
         let start = o.len();
@@ -963,13 +1069,14 @@ fn check_id(e: &El) -> Res<()> {
         _ => Ok(()),
     }
 }
-/// The document as it is stored: with an _id, first.
-fn ready<'d>(d: &'d [u8], buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
+/// The document as it is stored: with an _id, first, and with the time in place of empty timestamps.
+fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
     if d.len() > MAX_DOC {
         return err(10334, format!("object to insert too large. size in bytes: {}, max size: {MAX_DOC}", d.len()));
     }
+    let empty = |e: &El| stamp && e.t == TS && e.v == [0; 8] && e.key != b"_id";
     match iter(d).next() {
-        Some(e) if e.key == b"_id" => {
+        Some(e) if e.key == b"_id" && !iter(d).any(|e| empty(&e)) => {
             check_id(&e)?;
             Ok(d)
         }
@@ -983,7 +1090,7 @@ fn ready<'d>(d: &'d [u8], buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
                 }
                 None => buf.raw(OID, b"_id", &new_oid()),
             }
-            iter(d).filter(|e| e.key != b"_id").for_each(|e| buf.el(&e));
+            iter(d).filter(|e| e.key != b"_id").for_each(|e| if empty(&e) { buf.raw(TS, e.key, &expr::stamp()) } else { buf.el(&e) });
             buf.end(a);
             Ok(buf)
         }
@@ -997,6 +1104,7 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     writable(cx.arg.as_str().unwrap())?;
     let ordered = opt_bool(cx.body, "ordered", true);
     let mut docs = cx.docs("documents")?.0.enumerate().peekable();
+    let stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
     let mut errs = WriteErrors::default();
     let (mut n, mut buf) = (0, vec![]);
     let db = &cx.srv.db;
@@ -1009,7 +1117,7 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             continue;
         }
         for (i, doc) in docs.by_ref().take(64) {
-            let r = ready(doc, &mut buf).and_then(|x| d.insert(&db.log, &c, x));
+            let r = ready(doc, stamp, &mut buf).and_then(|x| d.insert(&db.log, &c, x));
             match r {
                 Ok(_) => n += 1,
                 Err(e) => {
@@ -1067,6 +1175,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.need(On::Ns(cx.db, name), "insert")?;
     }
     for (i, s) in cx.many("updates")?.enumerate() {
+        cx.statement(s)?;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
@@ -1079,7 +1188,15 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     filter.bind(&vars);
                 }
                 let Some(u) = get(s, b"u") else { return err(40414, "BSON field 'update.updates.u' is missing but a required field") };
-                let u = Update::parse(&u, get(s, b"arrayFilters"))?;
+                let mut u = Update::parse(&u, get(s, b"arrayFilters"))?;
+                let mut vars = vars;
+                if let Some(c) = get(s, b"c") {
+                    if !matches!(u, Update::Pipe(_)) {
+                        return err(51198, "Constant values may only be specified for pipeline updates");
+                    }
+                    vars.extend(c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?);
+                }
+                u.bind(&vars);
                 let many = opt_bool(s, "multi", false);
                 let up = opt_bool(s, "upsert", false);
                 if many && matches!(u, Update::Replace(_)) {
@@ -1160,6 +1277,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut n = 0i64;
     let mut errs = WriteErrors::default();
     for (i, s) in cx.many("deletes")?.enumerate() {
+        cx.statement(s)?;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
@@ -1212,7 +1330,11 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (remove, new, up) = (opt_bool(b, "remove", false), opt_bool(b, "new", false), opt_bool(b, "upsert", false));
     let u = match get(b, b"update") {
         Some(_) if remove => return err(PARSE, "Cannot specify both an update and remove=true"),
-        Some(u) => Some(Update::parse(&u, get(b, b"arrayFilters"))?),
+        Some(u) => {
+            let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
+            u.bind(&cx.vars(b)?);
+            Some(u)
+        }
         None if remove => None,
         None => return err(PARSE, "Either an update or remove=true must be specified"),
     };

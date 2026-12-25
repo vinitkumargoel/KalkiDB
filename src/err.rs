@@ -39,6 +39,8 @@ pub fn code_name(code: i32) -> &'static str {
         18 => "AuthenticationFailed",
         22 => "InvalidBSON",
         20 => "IllegalOperation",
+        322 => "APIVersionError",
+        323 => "APIStrictError",
         26 => "NamespaceNotFound",
         27 => "IndexNotFound",
         31 => "RoleNotFound",

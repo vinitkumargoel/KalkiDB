@@ -26,7 +26,8 @@ pub enum P {
     Regex(Box<Regex>, V<'static>),
     /// $elemMatch: the filter runs on each array item.
     Elem(Box<M>),
-    Bits(u64, bool, bool), // mask, want set, all (else any)
+    /// Bits below 64, higher ones, want set, all (else any).
+    Bits(u64, Vec<u32>, bool, bool),
 }
 #[derive(Debug, Clone)]
 pub enum M {
@@ -271,12 +272,25 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                 P::Elem(Box::new(inner))
             }
             "$bitsAllSet" | "$bitsAllClear" | "$bitsAnySet" | "$bitsAnyClear" => {
-                let mask = if x.t == ARRAY {
-                    iter(x.v).filter_map(|b| b.as_i64()).fold(0u64, |m, b| m | 1u64.checked_shl(b as u32).unwrap_or(0))
-                } else {
-                    x.as_i64().map_or_else(|| bad(format!("{k} takes a number or an array of bit positions")), Ok)? as u64
-                };
-                P::Bits(mask, k.ends_with("Set"), k.starts_with("$bitsAll"))
+                let (mut mask, mut high) = (0u64, vec![]);
+                let mut bit = |b: u32| if b < 64 { mask |= 1 << b } else { high.push(b) };
+                match x.t {
+                    ARRAY => {
+                        for b in iter(x.v) {
+                            match b.as_i64() {
+                                Some(b @ 0..=0x7FFF_FFFF) => bit(b as u32),
+                                _ => return bad(format!("Failed to parse bit position. Expected a non-negative integer in: {}", expr::json(&b))),
+                            }
+                        }
+                    }
+                    BIN => x.v[5..].iter().enumerate().for_each(|(i, b)| (0..8).filter(|k| b >> k & 1 == 1).for_each(|k| bit(i as u32 * 8 + k))),
+                    _ if x.is_num() => match x.as_i64() {
+                        Some(i) if i >= 0 => mask = i as u64,
+                        _ => return err(PARSE, format!("Expected a non-negative integer: {k}: {}", expr::json(&x))),
+                    },
+                    _ => return bad(format!("{k} takes an Array, a number, or a BinData but received: {}", expr::json(&x))),
+                }
+                P::Bits(mask, high, k.ends_with("Set"), k.starts_with("$bitsAll"))
             }
             "$comment" => continue,
             _ => return bad(format!("unknown operator: {k}")),
@@ -386,13 +400,21 @@ impl P {
                 _ => false,
             },
             P::Elem(m) => e.t == ARRAY && iter(e.v).any(|x| work::more(1) && m.test_item(&x)),
-            P::Bits(mask, set, all) => match e.as_i64() {
-                Some(i) if e.is_num() => {
-                    let hit = if *set { i as u64 } else { !(i as u64) } & mask;
-                    if *all { hit == *mask } else { hit != 0 }
-                }
-                _ => false,
-            },
+            P::Bits(mask, high, set, all) => {
+                let is = |b: &u32| match e.t {
+                    BIN => e.v[5..].get(*b as usize / 8).is_some_and(|x| x >> (b % 8) & 1 == 1),
+                    _ => e.as_i64().is_some_and(|i| i < 0), // the sign goes on forever
+                };
+                let low = match e.t {
+                    BIN => e.v[5..].iter().take(8).enumerate().fold(0, |m, (i, b)| m | (*b as u64) << (8 * i)),
+                    _ => match e.as_i64() {
+                        Some(i) if e.is_num() => i as u64,
+                        _ => return false,
+                    },
+                };
+                let hit = if *set { low } else { !low } & mask;
+                if *all { hit == *mask && high.iter().all(|b| is(b) == *set) } else { hit != 0 || high.iter().any(|b| is(b) == *set) }
+            }
         }
     }
     fn expands(&self) -> bool {

@@ -1,6 +1,7 @@
 //! Aggregation expressions: parsing and evaluation.
 use crate::bson::*;
 use crate::date::{self, Zone};
+use crate::dec::{Dec, Round};
 use crate::err::*;
 use crate::query::key_str;
 use crate::regex::Regex;
@@ -59,6 +60,17 @@ thread_local! {
 /// Fixes $$NOW for the command that is starting.
 pub fn set_now(ms: i64) {
     NOW.set(ms);
+}
+/// The bytes of a timestamp for this moment, each one later than the last.
+pub fn stamp() -> [u8; 8] {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let new = |last: u64| (last + 1).max((now() as u64 / 1000) << 32 | 1);
+    let order = std::sync::atomic::Ordering::Relaxed;
+    let mut last = LAST.load(order);
+    while let Err(l) = LAST.compare_exchange_weak(last, new(last), order, order) {
+        last = l;
+    }
+    new(last).to_le_bytes()
 }
 pub fn now() -> i64 {
     NOW.get()
@@ -406,12 +418,15 @@ fn type_err<T>(op: &str, what: &str, e: &El) -> Res<T> {
 }
 /// Adds two numbers, widening int to long to double as needed.
 pub fn add(a: &El, b: &El) -> V<'static> {
-    arith(a, b, i64::checked_add, |x, y| x + y)
+    arith(a, b, i64::checked_add, |x, y| x + y, Dec::add)
 }
 pub fn multiply(a: &El, b: &El) -> V<'static> {
-    arith(a, b, i64::checked_mul, |x, y| x * y)
+    arith(a, b, i64::checked_mul, |x, y| x * y, Dec::mul)
 }
-fn arith(a: &El, b: &El, i: fn(i64, i64) -> Option<i64>, f: fn(f64, f64) -> f64) -> V<'static> {
+fn arith(a: &El, b: &El, i: fn(i64, i64) -> Option<i64>, f: fn(f64, f64) -> f64, d: fn(Dec, Dec) -> Dec) -> V<'static> {
+    if a.t == DEC || b.t == DEC {
+        return V::dec(d(a.as_dec(), b.as_dec()));
+    }
     if a.is_int() && b.is_int() {
         let r = i(a.as_i64().unwrap(), b.as_i64().unwrap());
         return match r {
@@ -430,7 +445,7 @@ fn fmt_f64(d: f64) -> String {
         return if d > 0.0 { "Infinity" } else { "-Infinity" }.into();
     }
     let a = d.abs();
-    if a != 0.0 && !(1e-5..1e21).contains(&a) {
+    if a != 0.0 && !(1e-4..1e16).contains(&a) {
         let s = format!("{d:e}");
         let (m, e) = s.split_once('e').unwrap();
         return if let Some(e) = e.strip_prefix('-') { format!("{m}e-{e:0>2}") } else { format!("{m}e+{e:0>2}") };
@@ -461,25 +476,6 @@ pub fn dec_string(v: &[u8]) -> String {
     let d = format!("{digits:0>w$}", w = p + 1);
     let (a, b) = d.split_at(d.len() - p);
     format!("{sign}{a}.{b}")
-}
-fn dec_parse(s: &str) -> Option<[u8; 16]> {
-    let t = s.trim_start_matches(['+', '-']);
-    let neg = (s.starts_with('-') as u128) << 127;
-    if t.eq_ignore_ascii_case("nan") {
-        return Some((31u128 << 122).to_le_bytes());
-    }
-    if t.eq_ignore_ascii_case("infinity") || t.eq_ignore_ascii_case("inf") {
-        return Some((neg | 30u128 << 122).to_le_bytes());
-    }
-    let (m, e) = t.split_once(['e', 'E']).unwrap_or((t, "0"));
-    let (a, b) = m.split_once('.').unwrap_or((m, ""));
-    let digits = [a, b].concat();
-    let exp = e.parse::<i32>().ok()? - b.len() as i32;
-    let coef: u128 = digits.parse().ok()?;
-    if coef >= 10u128.pow(34) || !(-6176..=6111).contains(&exp) {
-        return None;
-    }
-    Some((neg | ((exp + 6176) as u128) << 113 | coef).to_le_bytes())
 }
 pub fn to_string(e: &El) -> Option<String> {
     Some(match e.t {
@@ -552,6 +548,22 @@ fn write_json(e: &El, o: &mut String) {
 fn trunc_i64(d: f64) -> Option<i64> {
     (d.is_finite() && (-9223372036854775808.0..9223372036854775808.0).contains(&d)).then_some(d as i64)
 }
+/// The whole part of a number.
+fn cut_i64(e: &El) -> Option<i64> {
+    match e.t {
+        I32 | I64 => e.as_i64(),
+        DEC => e.as_dec().to_i64().map(|x| x.0),
+        _ => trunc_i64(e.as_f64()),
+    }
+}
+/// A number of milliseconds, rounded; as far as it goes when there are too many.
+fn whole(e: &El) -> i64 {
+    match e.t {
+        I32 | I64 => e.as_i64().unwrap(),
+        DEC => e.as_dec().round(0, Round::Even).to_i64().map_or(e.as_f64() as i64, |x| x.0),
+        _ => e.as_f64().round() as i64,
+    }
+}
 pub fn convert(e: &El, to: u8) -> Res<V<'static>> {
     let fail = || err(241, format!("Unsupported conversion from {} to {} in $convert with no onError value", type_name(e.t), type_name(to)));
     let parse_fail = || err(241, format!("Failed to parse number '{}' in $convert with no onError value", e.as_str().unwrap_or("")));
@@ -568,7 +580,7 @@ pub fn convert(e: &El, to: u8) -> Res<V<'static>> {
         I32 | I64 => {
             let i = match e.t {
                 I32 | I64 => e.as_i64().unwrap(),
-                DOUBLE | DEC => match trunc_i64(e.as_f64()) {
+                DOUBLE | DEC => match cut_i64(e) {
                     Some(i) => i,
                     None => return over(),
                 },
@@ -596,24 +608,31 @@ pub fn convert(e: &El, to: u8) -> Res<V<'static>> {
             },
             BOOL => V::f64(e.v[0] as f64),
             DATE => V::f64(e.millis() as f64),
+            DEC => {
+                let (d, x) = (e.as_dec(), e.as_f64());
+                if matches!(d, Dec::Num { .. }) && (x.is_infinite() || x == 0.0 && !d.is_zero()) {
+                    return over();
+                }
+                V::f64(x)
+            }
             _ if e.is_num() => V::f64(e.as_f64()),
             _ => return fail(),
         },
         DEC => {
-            let s = match e.t {
-                STR | I32 | I64 | DOUBLE => to_string(e).unwrap(),
-                BOOL => e.v[0].to_string(),
-                DATE => e.millis().to_string(),
+            V::dec(match e.t {
+                STR => match e.as_str().and_then(Dec::parse) {
+                    Some(d) => d,
+                    None => return parse_fail(),
+                },
+                I32 | I64 | DOUBLE => e.as_dec(),
+                BOOL => Dec::int(e.v[0] as i64),
+                DATE => Dec::int(e.millis()),
                 _ => return fail(),
-            };
-            match dec_parse(&s) {
-                Some(b) => V::new(DEC, &b),
-                None => return parse_fail(),
-            }
+            })
         }
         DATE => match e.t {
-            I64 | DOUBLE | DEC => match trunc_i64(e.as_f64()) {
-                Some(i) => V::date(if e.t == I64 { e.as_i64().unwrap() } else { i }),
+            I64 | DOUBLE | DEC => match cut_i64(e) {
+                Some(i) => V::date(i),
                 None => return over(),
             },
             STR => match e.as_str().and_then(|s| date::read(s, None, &Zone::Fixed(0))) {
@@ -651,7 +670,13 @@ fn flat<'x>(a: &'x [V]) -> Vec<El<'x>> {
     if a.len() == 1 && a[0].t == ARRAY { iter(&a[0].b).collect() } else { a.iter().map(V::el).collect() }
 }
 fn sum<'x>(it: impl Iterator<Item = El<'x>>) -> V<'static> {
-    it.filter(|e| e.is_num()).fold(V::i32(0), |s, e| add(&s.el(), &e))
+    let (dec, rest): (Vec<El>, Vec<El>) = it.filter(|e| e.is_num()).partition(|e| e.t == DEC);
+    let s = rest.iter().fold(V::i32(0), |s, e| add(&s.el(), e));
+    if dec.is_empty() {
+        return s;
+    }
+    let s = if s.t == DOUBLE { Dec::from_f64_full(s.el().as_f64()) } else { s.el().as_dec() };
+    V::dec(dec.iter().fold(s, |s, e| s.add(e.as_dec())))
 }
 pub fn std_dev(v: &[f64], sample: bool) -> Option<f64> {
     let n = v.len() as f64;
@@ -698,6 +723,9 @@ fn round(e: &El, places: i64, truncate: bool) -> V<'static> {
             q += i.signum();
         }
         return if e.t == I32 { V::int(q * p) } else { V::i64(q * p) };
+    }
+    if e.t == DEC {
+        return V::dec(e.as_dec().round(places as i32, if truncate { Round::Zero } else { Round::Even }));
     }
     let d = e.as_f64();
     if places == 0 {
@@ -758,15 +786,22 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
     let e = |i: usize| a[i].el();
     let null0 = || a[0].is_nullish();
     let any_null = || a.iter().any(V::is_nullish);
-    let num1 = |f: fn(f64) -> f64| -> Res<V<'static>> {
+    // exact for decimals where `d` is given; the others are worked out as doubles
+    let num1 = |f: fn(f64) -> f64, d: Option<fn(Dec) -> Dec>| -> Res<V<'static>> {
         if a[0].is_nullish() {
             return Ok(V::null());
         }
         if !a[0].el().is_num() {
             return type_err(op, "only supports numeric types", &a[0].el());
         }
-        Ok(V::f64(f(a[0].el().as_f64())))
+        let x = a[0].el();
+        Ok(match d {
+            Some(d) if x.t == DEC => V::dec(d(x.as_dec())),
+            _ if x.t == DEC => V::dec(Dec::from_f64(f(x.as_f64()))),
+            _ => V::f64(f(x.as_f64())),
+        })
     };
+    let float = |x: f64| if a.iter().any(|x| x.t == DEC) { V::dec(Dec::from_f64(x)) } else { V::f64(x) };
     let arr = |i: usize| -> Res<El<'_>> { if a[i].t == ARRAY { Ok(a[i].el()) } else { err(17124, format!("The argument to {op} must be an array, but was of type: {}", type_name(a[i].t))) } };
     let string = |i: usize| -> Res<&str> { a[i].el().as_str().map_or_else(|| err(34471, format!("{op} requires a string argument, found: {}", type_name(a[i].t))), |s| Ok(unsafe { &*(s as *const str) })) };
     Ok(match op {
@@ -797,7 +832,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
                 }
             }
             match date {
-                Some(d) => V::date(d.saturating_add(s.el().as_f64().round() as i64)),
+                Some(d) => V::date(d.saturating_add(whole(&s.el()))),
                 None => s,
             }
         }
@@ -808,8 +843,8 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
             let (x, y) = (e(0), e(1));
             match (x.t, y.t) {
                 (DATE, DATE) => V::i64(x.millis().wrapping_sub(y.millis())),
-                (DATE, _) if y.is_num() => V::date(x.millis() - y.as_f64().round() as i64),
-                _ if x.is_num() && y.is_num() => arith(&x, &y, i64::checked_sub, |x, y| x - y),
+                (DATE, _) if y.is_num() => V::date(x.millis().saturating_sub(whole(&y))),
+                _ if x.is_num() && y.is_num() => arith(&x, &y, i64::checked_sub, |x, y| x - y, Dec::sub),
                 _ => return err(TYPE, format!("can't $subtract {} from {}", type_name(y.t), type_name(x.t))),
             }
         }
@@ -829,10 +864,10 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
             if !e(0).is_num() || !e(1).is_num() {
                 return err(TYPE, format!("$divide only supports numeric types, not {} and {}", type_name(a[0].t), type_name(a[1].t)));
             }
-            if e(1).as_f64() == 0.0 {
+            if e(1).as_f64() == 0.0 && (e(1).t != DEC || e(1).as_dec().is_zero()) {
                 return bad("can't $divide by zero");
             }
-            V::f64(e(0).as_f64() / e(1).as_f64())
+            if a.iter().any(|x| x.t == DEC) { V::dec(e(0).as_dec().div(e(1).as_dec())) } else { V::f64(e(0).as_f64() / e(1).as_f64()) }
         }
         "$mod" => {
             if any_null() {
@@ -841,10 +876,10 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
             if !e(0).is_num() || !e(1).is_num() {
                 return err(TYPE, format!("$mod only supports numeric types, not {} and {}", type_name(a[0].t), type_name(a[1].t)));
             }
-            if e(1).as_f64() == 0.0 {
-                return bad("can't $mod by zero");
+            if e(1).as_f64() == 0.0 && (e(1).t != DEC || e(1).as_dec().is_zero()) {
+                return if a.iter().any(|x| x.t == DEC) { err(5733415, "can't $mod by zero") } else { bad("can't $mod by zero") };
             }
-            arith(&e(0), &e(1), i64::checked_rem, |x, y| x % y)
+            arith(&e(0), &e(1), i64::checked_rem, |x, y| x % y, Dec::rem)
         }
         "$abs" if e(0).is_int() => {
             let i = e(0).as_i64().unwrap();
@@ -853,22 +888,22 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
             }
             if a[0].t == I32 { V::int(i.abs()) } else { V::i64(i.abs()) }
         }
-        "$abs" => num1(f64::abs)?,
+        "$abs" => num1(f64::abs, Some(Dec::abs))?,
         "$ceil" | "$floor" if e(0).is_int() => a.into_iter().next().unwrap().owned(),
-        "$ceil" => num1(f64::ceil)?,
-        "$floor" => num1(f64::floor)?,
+        "$ceil" => num1(f64::ceil, Some(|x| x.round(0, Round::Up)))?,
+        "$floor" => num1(f64::floor, Some(|x| x.round(0, Round::Down)))?,
         "$sqrt" => {
-            if e(0).is_num() && e(0).as_f64() < 0.0 {
+            if e(0).is_num() && (e(0).as_f64() < 0.0 || e(0).t == DEC && e(0).as_dec().is_neg()) {
                 return err(28714, "$sqrt's argument must be greater than or equal to 0");
             }
-            num1(f64::sqrt)?
+            num1(f64::sqrt, Some(Dec::sqrt))?
         }
-        "$exp" => num1(f64::exp)?,
+        "$exp" => num1(f64::exp, None)?,
         "$ln" | "$log10" => {
             if e(0).is_num() && e(0).as_f64() <= 0.0 {
                 return err(28766, format!("{op}'s argument must be a positive number"));
             }
-            num1(if op == "$ln" { f64::ln } else { f64::log10 })?
+            num1(if op == "$ln" { f64::ln } else { f64::log10 }, None)?
         }
         "$log" => {
             if any_null() {
@@ -878,7 +913,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
             if !(x > 0.0 && b > 0.0 && b != 1.0) {
                 return err(28758, "$log's arguments must be positive numbers and the base not 1");
             }
-            V::f64(x.ln() / b.ln())
+            float(x.ln() / b.ln())
         }
         "$pow" => {
             if any_null() {
@@ -896,7 +931,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
                     return Ok(if a[0].t == I32 && a[1].t == I32 { V::int(r) } else { V::i64(r) });
                 }
             }
-            V::f64(x.powf(y))
+            float(x.powf(y))
         }
         "$round" | "$trunc" => {
             if any_null() {
@@ -920,7 +955,12 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
         }
         "$sum" => sum(flat(&a).into_iter()),
         "$avg" => {
-            let v: Vec<f64> = flat(&a).iter().filter(|x| x.is_num()).map(El::as_f64).collect();
+            let v = flat(&a);
+            if v.iter().any(|x| x.t == DEC) {
+                let n = v.iter().filter(|x| x.is_num()).count();
+                return Ok(V::dec(sum(v.into_iter()).el().as_dec().div(Dec::int(n as i64))));
+            }
+            let v: Vec<f64> = v.iter().filter(|x| x.is_num()).map(El::as_f64).collect();
             if v.is_empty() { V::null() } else { V::f64(v.iter().sum::<f64>() / v.len() as f64) }
         }
         "$stdDevPop" | "$stdDevSamp" => {

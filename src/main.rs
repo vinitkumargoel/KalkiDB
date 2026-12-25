@@ -6,6 +6,7 @@ mod bson;
 mod btree;
 mod cmd;
 mod date;
+mod dec;
 mod err;
 mod exec;
 mod expr;

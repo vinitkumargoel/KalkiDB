@@ -443,7 +443,7 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
             (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: opt_int(h.v, "$natural", 1) < 0 }, w.sort.is_empty()),
             (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &crate::store::id_key() }) => "_id_".to_string(),
             (DOC, _) => d.ready().find(|i| El { t: DOC, key: b"", v: &i.def.key_doc }.same(h) && !i.def.hidden).map_or(String::new(), |i| i.def.name.clone()),
-            (_, Some(s)) if s == "_id_" || d.ready().any(|i| i.def.name == s) => s.to_string(),
+            (_, Some(s)) if s == "_id_" || d.ready().any(|i| i.def.name == s && !i.def.hidden) => s.to_string(),
             _ => String::new(),
         };
         if found.is_empty() {

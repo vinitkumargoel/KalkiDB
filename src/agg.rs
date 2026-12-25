@@ -1,5 +1,6 @@
 //! Aggregation pipelines. Documents are pushed through the stages one at a time.
 use crate::bson::*;
+use crate::dec::Dec;
 use crate::err::*;
 use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
@@ -373,7 +374,8 @@ fn window(e: &El, sort: &SortSpec) -> Res<Win> {
 // ---- accumulators ----
 
 enum St {
-    Num { i: i64, f: f64, err: f64, kind: u8, n: u64 },
+    /// Whole numbers, doubles and decimals are summed apart.
+    Num { i: i64, f: f64, err: f64, dec: Option<Dec>, kind: u8, n: u64 },
     One(Option<V<'static>>),
     List(Vec<V<'static>>),
     Set(Vec<V<'static>>, HashMap<u64, u32>),
@@ -384,7 +386,7 @@ enum St {
 impl AccDef {
     fn start(&self) -> St {
         match self.op {
-            "$sum" | "$avg" => St::Num { i: 0, f: 0.0, err: 0.0, kind: I32, n: 0 },
+            "$sum" | "$avg" => St::Num { i: 0, f: 0.0, err: 0.0, dec: None, kind: I32, n: 0 },
             "$min" | "$max" | "$first" | "$last" => St::One(None),
             "$addToSet" => St::Set(vec![], HashMap::new()),
             "$stdDevPop" | "$stdDevSamp" => St::Dev(vec![]),
@@ -416,7 +418,7 @@ impl AccDef {
         let size = |v: &V| v.b.len() as isize + EACH;
         let mut grew = 0;
         match s {
-            St::Num { i, f, err, kind, n } => {
+            St::Num { i, f, err, dec, kind, n } => {
                 let e = v.el();
                 match e.t {
                     I32 | I64 => {
@@ -433,7 +435,8 @@ impl AccDef {
                             *kind = I64;
                         }
                     }
-                    DOUBLE | DEC => {
+                    DEC => *dec = Some(dec.unwrap_or(Dec::int(0)).add(e.as_dec())),
+                    DOUBLE => {
                         // compensated, so that long sums keep their last digits
                         let x = e.as_f64();
                         let t = *f + x;
@@ -562,8 +565,15 @@ impl AccDef {
     }
     fn finish(&self, s: &St) -> V<'static> {
         match s {
-            St::Num { i, f, err, kind, n } => {
+            St::Num { i, f, err, dec, kind, n } => {
                 let total = *f + *err + *i as f64;
+                if let Some(d) = dec {
+                    let mut d = d.add(Dec::int(*i));
+                    if *kind == DOUBLE {
+                        d = d.add(Dec::from_f64_full(*f)).add(Dec::from_f64_full(*err));
+                    }
+                    return V::dec(if self.op == "$avg" { d.div(Dec::int(*n as i64)) } else { d });
+                }
                 match (self.op, *kind) {
                     ("$avg", _) if *n == 0 => V::null(),
                     ("$avg", _) => V::f64(total / *n as f64),

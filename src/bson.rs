@@ -1,4 +1,5 @@
 //! BSON reading, writing, ordering and the byte-comparable key encoding used by indexes and sorts.
+use crate::dec::Dec;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -246,22 +247,6 @@ pub fn type_code(name: &str) -> Option<u8> {
     (0..=0x13u8).chain([MINKEY, MAXKEY]).find(|&t| t != 0 && type_name(t) == name)
 }
 
-/// Decimal128 as the nearest double. Decimals are stored exactly and compared at double precision.
-pub fn dec_to_f64(v: &[u8]) -> f64 {
-    let bits = u128::from_le_bytes(v[..16].try_into().unwrap());
-    let neg = bits >> 127 == 1;
-    let comb = (bits >> 122) as u32 & 31;
-    if comb == 31 {
-        return f64::NAN;
-    }
-    if comb == 30 {
-        return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
-    }
-    let (exp, coef) = if bits >> 125 & 3 == 3 { ((bits >> 111) as i32 & 0x3FFF, 0) } else { ((bits >> 113) as i32 & 0x3FFF, bits & ((1 << 113) - 1)) };
-    let d: f64 = format!("{coef}e{}", exp - 6176).parse().unwrap_or(0.0);
-    if neg { -d } else { d }
-}
-
 fn cmp_f64(a: f64, b: f64) -> Ordering {
     match (a.is_nan(), b.is_nan()) {
         (true, true) => Ordering::Equal,
@@ -300,11 +285,20 @@ impl<'a> El<'a> {
         match self.t {
             I32 => Some(rd32(self.v) as i32 as i64),
             I64 => Some(rd64(self.v) as i64),
-            DOUBLE | DEC => {
+            DOUBLE => {
                 let d = self.as_f64();
-                ((-9.2e18..=9.2e18).contains(&d) && d as i64 as f64 == d).then_some(d as i64)
+                ((-9223372036854775808.0..9223372036854775808.0).contains(&d) && d as i64 as f64 == d).then_some(d as i64)
             }
+            DEC => Dec::read(self.v).to_i64().filter(|x| x.1).map(|x| x.0),
             _ => None,
+        }
+    }
+    /// A number as a decimal; doubles keep their first 15 digits.
+    pub fn as_dec(&self) -> Dec {
+        match self.t {
+            DEC => Dec::read(self.v),
+            I32 | I64 => Dec::int(self.as_i64().unwrap()),
+            _ => Dec::from_f64(self.as_f64()),
         }
     }
     pub fn as_f64(&self) -> f64 {
@@ -312,7 +306,7 @@ impl<'a> El<'a> {
             DOUBLE => f64::from_bits(rd64(self.v)),
             I32 => rd32(self.v) as i32 as f64,
             I64 => rd64(self.v) as i64 as f64,
-            DEC => dec_to_f64(self.v),
+            DEC => Dec::read(self.v).to_f64(),
             _ => 0.0,
         }
     }
@@ -345,6 +339,12 @@ impl<'a> El<'a> {
     /// Orders two values of the same class.
     fn cmp_same(&self, o: &El) -> Ordering {
         match class(self.t) {
+            10 if self.t == DEC || o.t == DEC => {
+                let (mut a, mut b) = (vec![], vec![]);
+                encode(self, &mut a);
+                encode(o, &mut b);
+                a.cmp(&b)
+            }
             10 => match (self.is_int(), o.is_int()) {
                 (true, true) => self.as_i64().cmp(&o.as_i64()),
                 (false, false) => cmp_f64(self.as_f64(), o.as_f64()),
@@ -440,10 +440,36 @@ pub fn encode(e: &El, o: &mut Vec<u8>) {
     o.push(if e.t == MISSING { 5 } else { c });
     match c {
         10 => {
-            let (d, r) = if e.is_int() { split_i64(e.as_i64().unwrap()) } else { (e.as_f64(), 0) };
+            // the largest double not above the number, for whole numbers a double cannot hold the distance to it, and
+            // for decimals between two doubles their digits
+            let (d, r, digits) = match e.t {
+                I32 | I64 => {
+                    let (d, r) = split_i64(e.as_i64().unwrap());
+                    (d, r, None)
+                }
+                DEC => {
+                    let x = Dec::read(e.v);
+                    let (d, digits) = x.split();
+                    match x.to_i64() {
+                        Some((i, exact)) if d.abs() >= TWO53 && digits.is_some() => {
+                            let i = if exact || i > 0 { i } else { i - 1 };
+                            (d, (i as i128 - d as i128) as u16, if exact { None } else { digits })
+                        }
+                        _ => (d, 0, digits),
+                    }
+                }
+                _ => (e.as_f64(), 0, None),
+            };
             enc_f64(d, o);
             if d.abs() >= TWO53 {
                 o.extend_from_slice(&r.to_be_bytes());
+            }
+            match digits {
+                None => o.push(0),
+                Some(x) => {
+                    o.push(1);
+                    o.extend_from_slice(&x);
+                }
             }
         }
         15 | 60 => enc_bytes(e.str_bytes(), o),
@@ -507,7 +533,7 @@ pub fn decode(p: &[u8], desc: bool, num: u8, key: &[u8], o: &mut Vec<u8>) -> Opt
                 DOUBLE => o.raw(DOUBLE, key, &d.to_le_bytes()),
                 _ => return None,
             }
-            if big { 11 } else { 9 }
+            if big { 12 } else { 10 }
         }
         15 => {
             let mut s = Vec::new();
@@ -727,6 +753,9 @@ impl<'a> V<'a> {
     }
     pub fn f64(x: f64) -> V<'static> {
         V::new(DOUBLE, &x.to_le_bytes())
+    }
+    pub fn dec(x: Dec) -> V<'static> {
+        V::new(DEC, &x.bytes())
     }
     pub fn date(ms: i64) -> V<'static> {
         V::new(DATE, &ms.to_le_bytes())

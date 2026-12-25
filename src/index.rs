@@ -227,9 +227,10 @@ impl Def {
         }
         let auto = || iter(k.v).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), crate::expr::to_string(&e).unwrap_or_default())).collect::<Vec<_>>().join("_");
         let name = opt_str(d, "name").map(str::to_string).unwrap_or_else(auto).replace('\0', "");
-        for (o, what) in [("collation", "collation"), ("wildcardProjection", "wildcardProjection")] {
+        for (o, what) in [("collation", "collation"), ("wildcardProjection", "wildcardProjection"), ("prepareUnique", "prepareUnique")] {
             if let Some(c) = get(d, o.as_bytes())
                 && !(c.t == DOC && opt_str(c.v, "locale") == Some("simple"))
+                && c.truthy()
             {
                 return err(67, format!("index option {what} is not supported"));
             }

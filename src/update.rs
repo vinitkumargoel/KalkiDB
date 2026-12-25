@@ -70,6 +70,9 @@ impl Update {
     /// Reads the `u` of an update statement, or a findAndModify's `update`.
     pub fn parse(u: &El, filters: Option<El>) -> Res<Update> {
         if u.t == ARRAY {
+            if filters.is_some_and(|f| !is_empty(f.v)) {
+                return err(PARSE, "arrayFilters may not be specified for pipeline-style updates");
+            }
             return Ok(Update::Pipe(agg::parse_update(u)?));
         }
         if u.t != DOC {
@@ -180,9 +183,21 @@ impl Update {
         for f in filters.iter().flat_map(|f| f.items()) {
             let Some(first) = f.items().next() else { return err(PARSE, "Cannot use an expression without a top-level field name in arrayFilters") };
             let name = key_str(first.key)?.split('.').next().unwrap().to_string();
+            if fs.iter().any(|f: &(String, M)| f.0 == name) {
+                return err(PARSE, format!("Found multiple array filters with the same top-level field name {name}"));
+            }
+            if !items.iter().any(|i| i.segs.iter().any(|s| s.strip_prefix(b"$[").and_then(|s| s.strip_suffix(b"]")) == Some(name.as_bytes()))) {
+                return err(PARSE, format!("The array filter for identifier '{name}' was not used in the update {}", expr::json(u)));
+            }
             fs.push((name, query::parse(f.v)?));
         }
         Ok(Update::Ops { items, positional, filters: fs })
+    }
+    /// Gives a pipeline its variables.
+    pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
+        if let Update::Pipe(p) = self {
+            agg::bind(p, vars);
+        }
     }
     fn push(name: &str, e: &El) -> Res<Op> {
         let each = if e.t == DOC { get(e.v, b"$each") } else { None };
@@ -221,7 +236,7 @@ impl Update {
                     }
                     o.el(&id);
                 }
-                iter(u).filter(|e| e.key != b"_id").for_each(|e| o.el(&e));
+                iter(u).filter(|e| e.key != b"_id").for_each(|e| if e.t == TS && e.v == [0; 8] { o.raw(TS, e.key, &expr::stamp()) } else { o.el(&e) });
                 o.end(d);
                 o
             }
@@ -486,7 +501,7 @@ impl Op {
                 _ => v.clone(),
             },
             Op::Date(false) => V::date(expr::now()),
-            Op::Date(true) => V::new(TS, &((expr::now() as u64 / 1000) << 32 | 1).to_le_bytes()),
+            Op::Date(true) => V::new(TS, &expr::stamp()),
             Op::Bit(ops) => {
                 let (mut i, mut long) = match old {
                     None => (0, false),

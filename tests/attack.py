@@ -171,7 +171,7 @@ def signin():
     free = {"hello", "isMaster", "ping", "connectionStatus", "whatsmyuri"}
     for c in "find insert update delete aggregate count distinct findAndModify getMore killCursors explain drop create createIndexes dropIndexes listCollections listIndexes listDatabases dropDatabase renameCollection collMod collStats dbStats dataSize validate compact fsync profile currentOp killOp createUser updateUser dropUser usersInfo createRole rolesInfo grantRolesToUser serverStatus getParameter setParameter getLog getCmdLineOpts hostInfo buildInfo shutdown replSetGetStatus bulkWrite".split():
         x = ask(s, {c: "x", "$db": "admin", "cursor": {}, "pipeline": [], "documents": [{}], "updates": [{"q": {}, "u": {}}], "deletes": [{"q": {}, "limit": 0}], "indexes": [{"key": {"a": 1}, "name": "a"}]})
-        check(x["ok"] == 0 and x["code"] in (13, 59), f"{c} without signing in: {x}")
+        check(x["ok"] == 0 and x["code"] in (13, 59, 40415), f"{c} without signing in: {x}")
     # guessing: thousands of tries cost the server little and do not lock the real user out
     t = time.time(); n = [0]
     def guess():

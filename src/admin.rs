@@ -21,7 +21,10 @@ pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
     Some(match name {
         "hello" | "isMaster" | "ismaster" => Spec(hello, None, false),
-        "ping" | "endSessions" | "refreshSessions" | "startSession" | "killSessions" | "killAllSessions" | "abortTransaction" | "commitTransaction" => Spec(nothing, None, false),
+        "ping" | "refreshSessions" | "abortTransaction" | "commitTransaction" => Spec(nothing, None, false),
+        "startSession" => Spec(start_session, Signed, false),
+        "endSessions" | "killSessions" => Spec(end_sessions, None, false),
+        "killAllSessions" => Spec(end_all_sessions, Cluster("killAnySession"), false),
         "saslStart" => Spec(sasl_start, None, false),
         "saslContinue" => Spec(sasl_continue, None, false),
         "logout" => Spec(logout, Signed, false),
@@ -67,7 +70,6 @@ pub fn spec(name: &str) -> Option<Spec> {
         "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "grantRolesToRole" | "revokeRolesFromRole" => Spec(role_parts, Signed, true),
         "rolesInfo" => Spec(roles_info, Signed, true),
         "shutdown" => Spec(shutdown, Cluster("shutdown"), true),
-        "listCommands" => Spec(nothing, None, false),
         _ => return Option::None,
     })
 }
@@ -76,6 +78,33 @@ fn nothing(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         "abortTransaction" | "commitTransaction" => err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
         _ => Ok(()),
     }
+}
+
+fn start_session(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let mut id = random_bytes::<16>();
+    id[6] = id[6] & 15 | 0x40;
+    id[8] = id[8] & 63 | 0x80;
+    let d = o.begin_el(DOC, b"id");
+    o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &id].concat());
+    o.end(d);
+    o.i32("timeoutMinutes", 30);
+    Ok(())
+}
+/// Closes the cursors of the sessions named. Users reach only their own.
+fn end_sessions(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    if cx.arg.t != ARRAY {
+        return err(TYPE, format!("BSON field '{0}.{0}' is the wrong type '{1}', expected type 'array'", cx.name, type_name(cx.arg.t)));
+    }
+    let ids: Vec<&[u8]> = cx.arg.items().filter_map(|s| get(s.v, b"id")).map(|e| e.v).collect();
+    if !ids.is_empty() {
+        cx.srv.cursors.lock().unwrap().retain(|_, c| !(c.owned_by(&cx.sess.users) && c.session.as_ref().is_some_and(|s| ids.contains(&&s[..]))));
+    }
+    Ok(())
+}
+fn end_all_sessions(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let who: Vec<(&str, &str)> = cx.arg.items().map(|u| (opt_str(u.v, "user").unwrap_or(""), opt_str(u.v, "db").unwrap_or(""))).collect();
+    cx.srv.cursors.lock().unwrap().retain(|_, c| c.session.is_none() || !who.is_empty() && !who.iter().any(|(u, d)| c.owned_by(&[(u.to_string(), d.to_string())])));
+    Ok(())
 }
 
 // ---- connection and sign-in ----
@@ -415,6 +444,9 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     let (d, c) = ns.split_once('.').unwrap_or((ns, ""));
+    if let Some(k) = ["min", "max", "keyPattern"].iter().find(|k| get(cx.body, k.as_bytes()).is_some_and(|e| !is_empty(e.v))) {
+        return err(115, format!("dataSize option '{k}' is not supported"));
+    }
     cx.need(On::Ns(d, c), "find")?;
     let (size, n) = cx.srv.db.coll(ns)?.map_or((0, 0), |c| {
         let d = c.read();
@@ -651,10 +683,21 @@ fn current_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.need(On::Cluster, "inprog")?;
     }
     let me = format!("{}:{}", host(), cx.srv.port);
+    // everything that is not an option of its own is a test for the operations
+    let mut f = vec![];
+    let d = f.begin();
+    iter(cx.body).skip(1).filter(|e| !crate::cmd::generic(e.key) && !matches!(e.key, b"$ownOps" | b"$all" | b"$truncateOps")).for_each(|e| f.el(&e));
+    f.end(d);
+    let f = query::parse(&f)?;
     let a = o.begin_el(ARRAY, b"inprog");
-    for (n, i) in ops(cx, !own).iter().enumerate() {
-        o.raw(DOC, &idx(n), &[]);
-        op_doc(i, &me, o);
+    let mut n = 0;
+    for i in ops(cx, !own) {
+        let mut x = vec![];
+        op_doc(&i, &me, &mut x);
+        if f.matches(&x) {
+            o.raw(DOC, &idx(n), &x);
+            n += 1;
+        }
     }
     o.end(a);
     Ok(())
@@ -728,8 +771,8 @@ fn compact(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let b = cx.body;
-    for k in ["viewOn", "timeseries", "clusteredIndex", "encryptedFields"] {
-        if get(b, k.as_bytes()).is_some() {
+    for k in ["viewOn", "timeseries", "clusteredIndex", "encryptedFields", "expireAfterSeconds", "changeStreamPreAndPostImages"] {
+        if get(b, k.as_bytes()).is_some_and(|e| !(e.t == DOC && !iter(e.v).any(|x| x.truthy()))) {
             return err(115, format!("create option '{k}' is not supported"));
         }
     }
@@ -751,6 +794,9 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
+    if cx.arg.as_str() == Some("system.profile") && cx.srv.db.profiles.read().unwrap().get(cx.db).is_some_and(|p| p.level > 0) {
+        return err(20, "turn off profiling before dropping system.profile collection");
+    }
     if let Some(n) = cx.srv.db.drop_coll(&ns)? {
         o.int("nIndexesWas", n as i64);
         o.str("ns", &ns);
@@ -769,12 +815,18 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ((fd, fc), (td, tc)) = (split(from), split(to));
     let replace = opt_bool(cx.body, "dropTarget", false);
     if fd == td && cx.may(&On::Db(&fd), "renameCollectionSameDB") {
-        cx.need(On::Ns(&fd, &fc), "find")?;
+        // it must not turn a collection the user cannot read into one that they can
+        if !cx.may(&On::Ns(&fd, &fc), "find") && cx.may(&On::Ns(&td, &tc), "find") {
+            cx.need(On::Ns(&fd, &fc), "find")?;
+        }
     } else {
         cx.need(On::Ns(&fd, &fc), "find")?;
         cx.need(On::Ns(&fd, &fc), "dropCollection")?;
         cx.need(On::Ns(&td, &tc), "insert")?;
         cx.need(On::Ns(&td, &tc), "createIndex")?;
+    }
+    if replace {
+        cx.need(On::Ns(&td, &tc), "dropCollection")?;
     }
     if tc.is_empty() || tc.contains('$') {
         return err(73, format!("Invalid target namespace: {to}"));
@@ -804,6 +856,11 @@ fn compare(have: &Def, new: &Def) -> Res<bool> {
     }
     Ok(false)
 }
+/// What an index specification may hold. Options for kinds of index there are none of here have no effect in MongoDB either.
+const INDEX_OPTIONS: &[&str] = &[
+    "key", "name", "unique", "sparse", "partialFilterExpression", "expireAfterSeconds", "hidden", "v", "ns", "background", "storageEngine", "weights", "default_language", "language_override", "textIndexVersion",
+    "2dsphereIndexVersion", "bits", "min", "max", "bucketSize", "collation", "wildcardProjection", "prepareUnique", "dropDups", "clustered", "originalSpec", "coarsestIndexedLevel", "finestIndexedLevel",
+];
 fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     if cx.arg.as_str().unwrap().starts_with("system.") {
@@ -811,7 +868,11 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let db = &cx.srv.db;
     let specs: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == 16 { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
+    let lax = opt_bool(cx.body, "ignoreUnknownIndexOptions", false);
     for s in &specs {
+        if let Some(e) = iter(s).find(|e| !lax && !INDEX_OPTIONS.contains(&&String::from_utf8_lossy(e.key)[..])) {
+            return err(197, format!("The field '{}' is not valid for an index specification", String::from_utf8_lossy(e.key)));
+        }
         if opt_str(s, "name").is_none() {
             return err(PARSE, "The 'name' field is a required property of an index specification");
         }
@@ -892,12 +953,19 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = need_coll(cx, "ns does not exist: ")?;
-    for k in ["validator", "viewOn", "timeseries", "cappedSize", "cappedMax"] {
-        if get(cx.body, k.as_bytes()).is_some_and(|e| !(e.t == DOC && is_empty(e.v))) {
+    for k in ["validator", "viewOn", "timeseries", "cappedSize", "cappedMax", "expireAfterSeconds", "changeStreamPreAndPostImages", "dryRun"] {
+        if get(cx.body, k.as_bytes()).is_some_and(|e| if e.t == DOC { iter(e.v).any(|x| x.truthy()) } else { e.truthy() }) {
             return err(115, format!("collMod option '{k}' is not supported"));
         }
     }
     let Some(i) = get(cx.body, b"index").filter(|i| i.t == DOC) else { return Ok(()) };
+    for e in iter(i.v) {
+        match e.key {
+            b"name" | b"keyPattern" | b"hidden" | b"expireAfterSeconds" => {}
+            b"unique" | b"prepareUnique" | b"forceNonUnique" => return err(115, format!("changing an index's '{}' is not supported", String::from_utf8_lossy(e.key))),
+            k => return err(40415, format!("BSON field 'collMod.index.{}' is an unknown field.", String::from_utf8_lossy(k))),
+        }
+    }
     {
         let mut d = c.write();
         check_live(&c)?;
@@ -936,6 +1004,13 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 // ---- users and roles ----
 
+/// Refused rather than passed over: whoever sets this relies on it.
+fn no_restrictions(cx: &Cx) -> Res<()> {
+    match get(cx.body, b"authenticationRestrictions") {
+        Some(a) if a.t != ARRAY || !is_empty(a.v) => err(115, "'authenticationRestrictions' is not supported"),
+        _ => Ok(()),
+    }
+}
 fn password(cx: &Cx) -> Res<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>> {
     if let Some(m) = get(cx.body, b"mechanisms")
         && !m.items().any(|m| m.as_str() == Some("SCRAM-SHA-256"))
@@ -987,6 +1062,7 @@ fn named(cx: &Cx) -> Res<String> {
     }
 }
 fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    no_restrictions(cx)?;
     let name = named(cx)?;
     // the first user may be made from this machine without signing in
     let first = cx.srv.auth && cx.sess.users.is_empty() && cx.sess.local && cx.db == "admin" && cx.srv.db.catalog()?.users.is_empty();
@@ -1014,6 +1090,7 @@ fn no_user<T>(name: &str, db: &str) -> Res<T> {
     err(11, format!("User '{name}@{db}' not found"))
 }
 fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    no_restrictions(cx)?;
     let name = named(cx)?;
     let own = cx.sess.users.iter().any(|u| u.0 == name && u.1 == cx.db);
     if get(cx.body, b"pwd").is_some() && !(own && cx.may(&On::Db(cx.db), "changeOwnPassword")) {
@@ -1117,11 +1194,16 @@ fn sub_roles(cx: &mut Cx, act: &str) -> Res<Option<Vec<(String, String)>>> {
     Ok(list)
 }
 fn create_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    no_restrictions(cx)?;
     let name = named(cx)?;
     let Some(privileges) = priv_docs(cx, "grantRole")? else { return bad("\"createRole\" command requires a \"privileges\" array") };
     let roles = sub_roles(cx, "grantRole")?.unwrap_or_default();
     accounts(cx, |cat| {
-        if auth::role_exists(cat, &(name.clone(), cx.db.into())) {
+        let role = (name.clone(), cx.db.to_string());
+        if auth::role_exists(cat, &role) && !cat.roles.iter().any(|r| r.name == role.0 && r.db == role.1) {
+            return bad("Cannot create roles with the same name as a built-in role");
+        }
+        if auth::role_exists(cat, &role) {
             return err(51002, format!("Role \"{name}@{}\" already exists", cx.db));
         }
         known(cat, &roles)?;
@@ -1133,6 +1215,7 @@ fn no_role<T>(name: &str, db: &str) -> Res<T> {
     err(31, format!("Role '{name}@{db}' not found"))
 }
 fn update_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    no_restrictions(cx)?;
     let name = named(cx)?;
     cx.need(On::Db(""), "revokeRole")?;
     let (p, roles) = (priv_docs(cx, "grantRole")?, sub_roles(cx, "grantRole")?);
@@ -1156,10 +1239,19 @@ fn role_parts(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     accounts(cx, |cat| {
         known(cat, &list)?;
         let Some(r) = cat.roles.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_role(&name, cx.db) };
-        if let Some(p) = p {
-            r.privileges.retain(|x| !p.contains(x));
-            if add {
-                r.privileges.extend(p);
+        for p in p.iter().flatten() {
+            let new = auth::parse_priv(p)?;
+            let mut acts = if add { new.acts } else { 0 };
+            // one entry for each resource, with all of its actions
+            r.privileges.retain(|x| match auth::parse_priv(x) {
+                Ok(x) if (&x.db, &x.coll, x.cluster) == (&new.db, &new.coll, new.cluster) => {
+                    acts |= if add { x.acts } else { x.acts & !new.acts };
+                    false
+                }
+                _ => true,
+            });
+            if acts != 0 {
+                r.privileges.push(auth::priv_doc(opt_doc(p, "resource"), acts));
             }
         }
         change_roles(&mut r.roles, list, add);
@@ -1213,6 +1305,11 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if sample.is_some_and(|s| !(0.0..=1.0).contains(&s)) {
             return bad("'sampleRate' must be between 0.0 and 1.0 inclusive");
         }
+        // made here, because a command being recorded may run on a thread that must not make it
+        let ns = format!("{}.system.profile", cx.db);
+        if level > 0 && cx.srv.db.coll(&ns)?.is_none() {
+            cx.srv.db.create(&ns, Some((1 << 20, 0)))?;
+        }
         let mut all = cx.srv.db.profiles.write().unwrap();
         let p = all.entry(cx.db.into()).or_insert(fresh);
         was = p.clone();
@@ -1244,7 +1341,7 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
     let ms = took.as_millis() as i64;
-    if p.level == 0 || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
+    if p.level == 0 || cx.name == "profile" || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
         return;
     }
     let mut o = vec![];
@@ -1282,7 +1379,7 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     let ns = format!("{}.system.profile", cx.db);
     let db = &cx.srv.db;
     // Losing a profile entry must not fail the command it describes.
-    let _ = db.coll(&ns).and_then(|c| c.map_or_else(|| db.create(&ns, Some((1 << 20, 0))), Ok)).and_then(|c| c.write().insert(&db.log, &c, &o));
+    let _ = db.coll(&ns).and_then(|c| c.map_or(Ok(0), |c| c.write().insert(&db.log, &c, &o)));
 }
 
 // ---- explain ----
@@ -1298,6 +1395,8 @@ pub fn explain(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> {
     let Some(first) = iter(b).next() else { return bad("nothing to explain") };
     let name = query::key_str(first.key)?;
+    crate::cmd::known(name, b)?;
+    get(b, b"collation").map_or(Ok(()), |c| crate::cmd::simple(&c))?;
     let coll = first.as_str().unwrap_or("");
     let ns = format!("{}.{coll}", cx.db);
     cx.need(On::Ns(cx.db, coll), "find")?;

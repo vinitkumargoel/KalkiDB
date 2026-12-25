@@ -351,11 +351,13 @@ pub fn allows(p: &[Priv], on: &On, act: u128) -> bool {
 }
 const READ: &str = "find collStats dbStats dbHash killCursors listIndexes listCollections planCacheRead changeStream";
 const WRITE: &str = "insert update remove createIndex dropIndex createCollection dropCollection renameCollectionSameDB convertToCapped";
-const DB_ADMIN: &str = "bypassDocumentValidation collMod collStats compact convertToCapped createCollection createIndex dbStats dropCollection dropDatabase dropIndex enableProfiler indexStats killCursors listCollections listIndexes planCacheIndexFilter planCacheRead planCacheWrite reIndex renameCollectionSameDB storageDetails validate";
+const DB_ADMIN: &str = "bypassDocumentValidation collMod collStats compact convertToCapped createCollection createIndex dbStats dropCollection dropDatabase dropIndex enableProfiler listCollections listIndexes planCacheIndexFilter planCacheRead planCacheWrite reIndex renameCollectionSameDB storageDetails validate";
 const USER_ADMIN: &str = "changeCustomData changePassword createRole createUser dropRole dropUser grantRole revokeRole viewRole viewUser";
 const MONITOR: &str =
-    "serverStatus replSetGetStatus replSetGetConfig inprog getCmdLineOpts getLog getParameter hostInfo listDatabases listSessions top connPoolStats listShards queryStatsRead getDefaultRWConcern netstat";
-const HOST: &str = "fsync killAnyCursor killAnySession killop setParameter shutdown logRotate unlock applyOps compact resync";
+    "serverStatus replSetGetStatus replSetGetConfig inprog getCmdLineOpts getLog getParameter hostInfo listDatabases listSessions top connPoolStats listShards queryStatsRead getDefaultRWConcern netstat useUUID";
+const HOST: &str = "fsync killAnyCursor killAnySession killop setParameter shutdown logRotate unlock compact resync invalidateUserCache";
+const MANAGER: &str = "appendOplogNote getDefaultRWConcern listSessions listShards replSetConfigure replSetGetConfig replSetGetStatus replSetStateChange resync setDefaultRWConcern setFeatureCompatibilityVersion";
+const RESTORE: &str = "bypassDocumentValidation collMod convertToCapped createCollection createIndex dropCollection insert";
 const BUILTIN: &[&str] = &["read", "readWrite", "dbAdmin", "dbOwner", "userAdmin"];
 const BUILTIN_ADMIN: &[&str] =
     &["readAnyDatabase", "readWriteAnyDatabase", "dbAdminAnyDatabase", "userAdminAnyDatabase", "clusterMonitor", "clusterManager", "hostManager", "clusterAdmin", "backup", "restore", "root", "__system"];
@@ -368,7 +370,7 @@ fn builtin(role: &str, db: &str) -> Option<Vec<Priv>> {
     let sys = |d: Option<&str>, c: &str, a: &str| Priv { db: d.map(str::to_string), coll: c.into(), cluster: false, acts: acts(a) };
     let any = |a: u128| Priv { db: None, coll: String::new(), cluster: false, acts: a };
     let cluster = |a: &str| Priv { db: None, coll: String::new(), cluster: true, acts: acts(a) };
-    let admin = |v: &mut Vec<Priv>, d: Option<&str>| v.push(sys(d, "system.profile", "find collStats indexStats listIndexes createIndex dropCollection createCollection remove"));
+    let admin = |v: &mut Vec<Priv>, d: Option<&str>| v.push(sys(d, "system.profile", &format!("{READ} convertToCapped createCollection dropCollection")));
     let mut v;
     match role {
         "read" => v = here(acts(READ)),
@@ -388,14 +390,14 @@ fn builtin(role: &str, db: &str) -> Option<Vec<Priv>> {
             v = vec![any(acts(DB_ADMIN)), cluster("listDatabases")];
             admin(&mut v, None);
         }
-        "userAdminAnyDatabase" => v = vec![any(acts(USER_ADMIN)), cluster("listDatabases")],
-        "clusterMonitor" => v = vec![any(acts("collStats dbStats indexStats listIndexes listCollections")), sys(None, "system.profile", "find"), cluster(MONITOR)],
-        "clusterManager" => v = vec![cluster(MONITOR)],
-        "hostManager" => v = vec![cluster(HOST)],
-        "clusterAdmin" => v = vec![any(acts("dropDatabase collStats dbStats indexStats listIndexes listCollections")), cluster(MONITOR), cluster(HOST)],
+        "userAdminAnyDatabase" => v = vec![any(acts(USER_ADMIN)), cluster("authSchemaUpgrade invalidateUserCache listDatabases viewUser")],
+        "clusterMonitor" => v = vec![any(acts("collStats dbStats indexStats")), sys(None, "system.profile", "find"), cluster(MONITOR)],
+        "clusterManager" => v = vec![cluster(MANAGER)],
+        "hostManager" => v = vec![any(acts("killCursors")), cluster(HOST)],
+        "clusterAdmin" => v = vec![any(acts("dropDatabase collStats dbStats indexStats killCursors")), sys(None, "system.profile", "find"), cluster(MONITOR), cluster(HOST), cluster(MANAGER)],
         "backup" => {
             v = vec![
-                any(acts(READ)),
+                any(acts("find collStats listCollections listIndexes")),
                 sys(None, "system.profile", "find"),
                 sys(Some("admin"), "system.users", "find"),
                 sys(Some("admin"), "system.roles", "find"),
@@ -404,11 +406,11 @@ fn builtin(role: &str, db: &str) -> Option<Vec<Priv>> {
             ]
         }
         "restore" => {
-            v = vec![any(acts(WRITE) | acts(DB_ADMIN) | acts(USER_ADMIN)), sys(None, "system.profile", "find insert createCollection dropCollection"), cluster("listDatabases getParameter bypassWriteBlockingMode")];
-            v.push(sys(Some("admin"), "system.version", "find insert"));
+            v = vec![any(acts(RESTORE) | acts(USER_ADMIN) | acts("listCollections")), cluster("applyOps bypassWriteBlockingMode forceUUID getParameter setUserWriteBlockMode useUUID")];
+            v.push(sys(Some("admin"), "system.version", &format!("{RESTORE} find")));
         }
         "root" => {
-            v = vec![any(acts(READ) | acts(WRITE) | acts(DB_ADMIN) | acts(USER_ADMIN) | acts("validate"))];
+            v = vec![any(acts(READ) | acts(WRITE) | acts(DB_ADMIN) | acts(USER_ADMIN) | acts("validate indexStats"))];
             v.push(Priv { db: None, coll: String::new(), cluster: true, acts: !action("anyAction") });
             admin(&mut v, None);
             v.push(sys(None, "system.profile", "validate"));
@@ -424,6 +426,9 @@ pub fn role_exists(cat: &Catalog, r: &(String, String)) -> bool {
 /// A privilege document as createRole takes it.
 pub fn parse_priv(p: &[u8]) -> Res<Priv> {
     let r = opt_doc(p, "resource");
+    if let Some(e) = iter(p).find(|e| !matches!(e.key, b"resource" | b"actions")).or(iter(r).find(|e| !matches!(e.key, b"db" | b"collection" | b"cluster" | b"anyResource"))) {
+        return bad(format!("a privilege's '{}' is not supported", String::from_utf8_lossy(e.key)));
+    }
     let mut a = 0;
     let Some(list) = get(p, b"actions").filter(|a| a.t == ARRAY) else { return err(PARSE, "a privilege needs an 'actions' array") };
     for x in iter(list.v) {
@@ -439,6 +444,20 @@ pub fn parse_priv(p: &[u8]) -> Res<Priv> {
         return err(PARSE, "a privilege's resource must name 'db' and 'collection', or be {cluster: true}");
     }
     Ok(Priv { db: opt_str(r, "db").filter(|d| !d.is_empty()).map(str::to_string), coll: opt_str(r, "collection").unwrap_or("").into(), cluster, acts: a })
+}
+/// The document parse_priv reads, for this resource and these actions.
+pub fn priv_doc(resource: &[u8], acts: u128) -> Vec<u8> {
+    let mut o = vec![];
+    let d = o.begin();
+    o.doc("resource", resource);
+    put_acts(&mut o, acts);
+    o.end(d);
+    o
+}
+fn put_acts(o: &mut Vec<u8>, acts: u128) {
+    let x = o.begin_el(ARRAY, b"actions");
+    ACTIONS.iter().enumerate().filter(|(i, _)| acts >> i & 1 != 0).enumerate().for_each(|(n, (_, a))| o.str(std::str::from_utf8(&idx(n)).unwrap(), a));
+    o.end(x);
 }
 /// Everything these roles allow, roles inside roles included.
 pub fn privileges(cat: &Catalog, roles: &[(String, String)]) -> Vec<Priv> {
@@ -471,9 +490,7 @@ pub fn put_privs(o: &mut Vec<u8>, key: &str, p: &[Priv]) {
             o.str("collection", &p.coll);
         }
         o.end(r);
-        let x = o.begin_el(ARRAY, b"actions");
-        ACTIONS.iter().enumerate().filter(|(i, _)| p.acts >> i & 1 != 0).enumerate().for_each(|(n, (_, a))| o.str(std::str::from_utf8(&idx(n)).unwrap(), a));
-        o.end(x);
+        put_acts(o, p.acts);
         o.end(d);
     }
     o.end(a);
