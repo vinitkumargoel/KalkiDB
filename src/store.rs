@@ -15,7 +15,7 @@ use crate::work;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
@@ -37,6 +37,12 @@ pub struct Coll {
     pub users: AtomicU32,
     /// Optime at which it was made; a snapshot from before does not know it.
     pub born: AtomicU64,
+    /// Optime of the last change to its indexes or options: older transactions must not write to it.
+    pub altered: AtomicU64,
+    /// Optime at which it was dropped; snapshots from before still read it.
+    pub gone: AtomicU64,
+    /// How many wait to drop or rename it.
+    pub wanted: AtomicUsize,
 }
 #[derive(Default)]
 pub struct Data {
@@ -94,7 +100,7 @@ fn or_move<T>(got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
 }
 impl Coll {
     fn new(id: u32, ns: &str, uuid: [u8; 16], capped: Option<(i64, i64)>, data: Data) -> Coll {
-        let c = Coll { id, ns: ns.into(), uuid, capped, data: Lock::new(data), defs: Mutex::default(), drop: AtomicBool::new(false), users: AtomicU32::new(0), born: AtomicU64::new(0) };
+        let c = Coll { id, ns: ns.into(), uuid, capped, data: Lock::new(data), defs: Mutex::default(), drop: AtomicBool::new(false), users: AtomicU32::new(0), born: AtomicU64::new(0), altered: AtomicU64::new(0), gone: AtomicU64::new(0), wanted: AtomicUsize::new(0) };
         c.note(&c.read());
         c
     }
@@ -283,6 +289,19 @@ impl Stored {
     }
 }
 
+/// Counts one waiting for a collection.
+struct Waits<'a>(&'a AtomicUsize);
+impl<'a> Waits<'a> {
+    fn new(n: &'a AtomicUsize) -> Waits<'a> {
+        n.fetch_add(1, AcqRel);
+        Waits(n)
+    }
+}
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AcqRel);
+    }
+}
 pub struct Db {
     dir: PathBuf,
     pub log: Arc<Log>,
@@ -300,6 +319,8 @@ pub struct Db {
     /// Changes whenever the catalog does; lets threads keep their own collection lookups.
     pub version: AtomicU64,
     dropped: Mutex<Vec<Arc<Coll>>>,
+    /// Names that collections had, and until when, as long as a snapshot may ask for them.
+    moved: Mutex<Vec<(String, u64)>>,
     pub profiles: RwLock<HashMap<String, Profile>>,
     pub profiling: AtomicBool,
     pub started: std::time::Instant,
@@ -458,6 +479,7 @@ impl Db {
             cat: Lock::new(cat),
             version: AtomicU64::new(1),
             dropped: Mutex::default(),
+            moved: Mutex::default(),
             profiles: RwLock::default(),
             profiling: AtomicBool::new(false),
             started: std::time::Instant::now(),
@@ -685,14 +707,29 @@ impl Db {
     }
     /// Locks a collection for a change to the catalog, once no open transaction uses it.
     pub fn take<'c>(&self, c: &'c Coll) -> Res<Changing<'c>> {
+        let mut waits = None;
         loop {
             let d = c.write();
             if c.users.load(Acquire) == 0 {
                 return Ok(d);
             }
             drop(d);
+            waits.get_or_insert_with(|| Waits::new(&c.wanted));
             self.wait()?;
         }
+    }
+    /// The collection that had this name at an optime. One dropped since then is still there, marked as dropped.
+    pub fn coll_at(&self, ns: &str, ts: u64) -> Res<Option<Arc<Coll>>> {
+        if let Some(c) = self.coll(ns)?.filter(|c| c.born.load(Acquire) <= ts) {
+            return Ok(Some(c));
+        }
+        if let Some(c) = self.dropped.lock().unwrap().iter().find(|c| c.ns == ns && c.born.load(Acquire) <= ts && c.gone.load(Acquire) > ts) {
+            return Ok(Some(c.clone()));
+        }
+        if self.moved.lock().unwrap().iter().any(|m| m.0 == ns && m.1 > ts) {
+            return err(246, format!("Unable to read from a snapshot due to pending collection catalog changes to collection '{ns}'; please retry the operation."));
+        }
+        Ok(None)
     }
     /// Waits a moment for some transaction to end. On a network thread the command moves to the pool instead.
     pub fn wait(&self) -> Res<()> {
@@ -791,12 +828,18 @@ impl Db {
             return Err(e);
         }
         c.drop.store(true, Release);
+        if self.log.replicated() {
+            self.moved.lock().unwrap().push((c.ns.clone(), self.log.last().ts));
+        }
         if let Some(o) = old {
             self.discard(o);
         }
         Ok(())
     }
     fn discard(&self, c: Arc<Coll>) {
+        if self.log.replicated() {
+            c.gone.store(self.log.last().ts, Release);
+        }
         c.drop.store(true, Release);
         self.dropped.lock().unwrap().push(c);
     }
@@ -805,7 +848,15 @@ impl Db {
 
     /// Accounts for dropped collections, then rewrites the emptiest segments while a third of the space is dead.
     pub fn tidy(&self) -> Res<()> {
-        for c in std::mem::take(&mut *self.dropped.lock().unwrap()) {
+        let gone: Vec<Arc<Coll>> = {
+            let oldest = self.log.oldest();
+            self.moved.lock().unwrap().retain(|m| m.1 > oldest);
+            let mut d = self.dropped.lock().unwrap();
+            let (gone, keep) = std::mem::take(&mut *d).into_iter().partition(|c| c.gone.load(Acquire) <= oldest);
+            *d = keep;
+            gone
+        };
+        for c in gone {
             let d = std::mem::take(&mut *c.write());
             for rid in 0..d.ids.loc.len() as u32 {
                 if let Some(off) = d.ids.off(rid) {
@@ -1067,10 +1118,10 @@ impl Data {
     pub fn insert_by(&mut self, log: &Log, c: &Coll, doc: &[u8], me: u64, at: Option<u32>, mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<u32> {
         let id = get(doc, b"_id").unwrap();
         let hash = id.hash();
-        Self::key_claimed(&self.extra, me, || id_key_of(&id))?;
         if self.find_id(log, &id).is_some() {
             return Err(duplicate(&c.ns, None, doc));
         }
+        Self::key_claimed(&self.extra, me, || id_key_of(&id))?;
         let rid = at.unwrap_or_else(|| self.ids.next_rid());
         if rid >= crate::mvcc::FIRST_NEW {
             return err(1, "the collection has reached 4 billion documents");
@@ -1079,10 +1130,10 @@ impl Data {
         let extra = std::mem::take(&mut self.extra);
         let r: Res<()> = self.trees(rid).try_for_each(|i| {
             let k = i.keys(doc)?;
+            Self::check_unique(i, &k, rid, &c.ns, doc)?;
             if i.def.unique {
                 k.v.iter().try_for_each(|k| Self::key_claimed(&extra, me, || unique_key(&i.def.name, k)))?;
             }
-            Self::check_unique(i, &k, rid, &c.ns, doc)?;
             keys.push(k);
             Ok(())
         });

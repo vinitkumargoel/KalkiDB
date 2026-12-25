@@ -4,12 +4,12 @@ use crate::auth::{self, On, Scram};
 use crate::bson::*;
 use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, find_query, hint, op_kind, open_agg, open_cursor, shown};
 use crate::err::*;
-use crate::exec::{self, Cursor, Query, Run, check_live, now_ms};
+use crate::exec::{self, find_coll, Cursor, Query, Run, check_live, now_ms};
 use crate::expr::json;
 use crate::index::Def;
 use crate::plan::{Access, Plan};
 use crate::query::{self, M};
-use crate::repl;
+use crate::{repl, session, txn};
 use crate::store::{Catalog, Coll, Data, Db, Profile, Role, User, id_key, put_roles};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering::*};
@@ -22,10 +22,11 @@ pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
     Some(match name {
         "hello" | "isMaster" | "ismaster" => Spec(hello, None, false),
-        "ping" | "refreshSessions" => Spec(nothing, None, false),
+        "ping" => Spec(nothing, None, false),
+        "refreshSessions" => Spec(session::refresh, None, false),
         "startSession" => Spec(start_session, Signed, false),
-        "endSessions" | "killSessions" => Spec(end_sessions, None, false),
-        "killAllSessions" => Spec(end_all_sessions, Cluster("killAnySession"), false),
+        "endSessions" | "killSessions" => Spec(session::end, None, false),
+        "killAllSessions" | "killAllSessionsByPattern" => Spec(session::end_all, Cluster("killAnySession"), false),
         "saslStart" => Spec(sasl_start, None, false),
         "saslContinue" => Spec(sasl_continue, None, false),
         "logout" => Spec(logout, Signed, false),
@@ -103,23 +104,6 @@ fn start_session(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("timeoutMinutes", 30);
     Ok(())
 }
-/// Closes the cursors of the sessions named. Users reach only their own.
-fn end_sessions(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    if cx.arg.t != ARRAY {
-        return err(TYPE, format!("BSON field '{0}.{0}' is the wrong type '{1}', expected type 'array'", cx.name, type_name(cx.arg.t)));
-    }
-    let ids: Vec<&[u8]> = cx.arg.items().filter_map(|s| get(s.v, b"id")).map(|e| e.v).collect();
-    if !ids.is_empty() {
-        cx.srv.cursors.lock().unwrap().retain(|_, c| !(c.owned_by(&cx.sess.users) && c.session.as_ref().is_some_and(|s| ids.contains(&&s[..]))));
-    }
-    Ok(())
-}
-fn end_all_sessions(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let who: Vec<(&str, &str)> = cx.arg.items().map(|u| (opt_str(u.v, "user").unwrap_or(""), opt_str(u.v, "db").unwrap_or(""))).collect();
-    cx.srv.cursors.lock().unwrap().retain(|_, c| c.session.is_none() || !who.is_empty() && !who.iter().any(|(u, d)| c.owned_by(&[(u.to_string(), d.to_string())])));
-    Ok(())
-}
-
 // ---- connection and sign-in ----
 
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -272,12 +256,34 @@ fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if want("ttlMonitorSleepSecs") {
         o.i32("ttlMonitorSleepSecs", cx.srv.ttl_secs.load(Relaxed) as i32);
     }
+    if want("transactionLifetimeLimitSeconds") {
+        o.int("transactionLifetimeLimitSeconds", txn::LIFETIME.load(Relaxed) as i64);
+    }
+    if want("maxTransactionLockRequestTimeoutMillis") {
+        o.int("maxTransactionLockRequestTimeoutMillis", txn::LOCK_WAIT.load(Relaxed));
+    }
+    if want("localLogicalSessionTimeoutMinutes") {
+        o.i32("localLogicalSessionTimeoutMinutes", 30);
+    }
     if want("scramSHA256IterationCount") {
         o.i32("scramSHA256IterationCount", auth::ITERATIONS as i32);
     }
     if o.len() == mark { err(72, "no option found to get") } else { Ok(()) }
 }
 fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if let Some(e) = iter(cx.body).skip(1).find(|e| matches!(e.key, b"transactionLifetimeLimitSeconds" | b"maxTransactionLockRequestTimeoutMillis")) {
+        let name = String::from_utf8_lossy(e.key);
+        let Some(n) = e.as_i64() else { return bad(format!("Failed validating {name}: Unable to coerce value to integral type")) };
+        if name.starts_with("transaction") {
+            if n < 1 {
+                return bad(format!("Invalid value for parameter {name}: {n} is not greater than or equal to 1"));
+            }
+            o.int("was", txn::LIFETIME.swap(n as u64, Relaxed) as i64);
+        } else {
+            o.int("was", txn::LOCK_WAIT.swap(n, Relaxed));
+        }
+        return Ok(());
+    }
     match get(cx.body, b"ttlMonitorSleepSecs").and_then(|t| t.as_i64()) {
         Some(t) if t > 0 => {
             o.i32("was", cx.srv.ttl_secs.swap(t as u64, Relaxed) as i32);
@@ -359,6 +365,24 @@ fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.i64(k, v as i64);
     }
     o.end(d);
+    if let Some(r) = &srv.repl {
+        let s = &srv.db.sessions;
+        let (_, open, idle) = s.count();
+        let d = o.begin_el(DOC, b"transactions");
+        for (k, n) in [("currentActive", open - idle), ("currentInactive", idle), ("currentOpen", open)] {
+            o.i64(k, n as i64);
+        }
+        for (k, n) in [("totalAborted", &s.aborted), ("totalCommitted", &s.committed), ("totalStarted", &s.started)] {
+            o.i64(k, n.load(Relaxed) as i64);
+        }
+        for k in ["totalPrepared", "totalPreparedThenCommitted", "totalPreparedThenAborted", "currentPrepared"] {
+            o.i64(k, 0); // only shards prepare
+        }
+        o.end(d);
+        let d = o.begin_el(DOC, b"repl");
+        r.hello(srv, false, o);
+        o.end(d);
+    }
     let d = o.begin_el(DOC, b"mem");
     o.i32("bits", 64);
     o.int("resident", proc_kb("/proc/self/status", "VmRSS:") >> 10);
@@ -669,6 +693,9 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
             for i in ops(cx, all) {
                 op_doc(&i, &me, &mut o);
             }
+            if opt_bool(e.v, "idleSessions", true) {
+                idle_docs(cx, all, &me, &mut o);
+            }
         }
         _ => {}
     }
@@ -676,6 +703,34 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
 }
 fn ops(cx: &Cx, all: bool) -> Vec<Arc<OpInfo>> {
     cx.srv.ops.lock().unwrap().values().filter(|i| all || !cx.srv.auth || i.users == cx.sess.users).cloned().collect()
+}
+/// The open transactions that wait for their client.
+fn idle_docs(cx: &Cx, all: bool, me: &str, o: &mut Vec<u8>) {
+    let mine = txn::user_of(&cx.sess.users);
+    for (k, num, since) in cx.srv.db.sessions.idle() {
+        if !all && cx.srv.auth && k[16..] != mine[..] {
+            continue;
+        }
+        let d = o.begin();
+        o.str("type", "idleSession");
+        o.str("host", me);
+        o.str("desc", "inactive transaction");
+        let s = o.begin_el(DOC, b"lsid");
+        o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &k[..16]].concat());
+        o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &k[16..]].concat());
+        o.end(s);
+        let t = o.begin_el(DOC, b"transaction");
+        let p = o.begin_el(DOC, b"parameters");
+        o.i64("txnNumber", num);
+        o.i32("txnRetryCounter", 0);
+        o.bool("autocommit", false);
+        o.end(p);
+        o.i64("timeOpenMicros", since.elapsed().as_micros() as i64);
+        o.end(t);
+        o.bool("waitingForLock", false);
+        o.bool("active", false);
+        o.end(d);
+    }
 }
 fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
     let d = o.begin();
@@ -817,6 +872,12 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     } else {
         None
     };
+    if cx.run.view.is_some() {
+        if find_coll(&cx.srv.db, &cx.run, &ns)?.is_some() {
+            return err(48, format!("Collection {ns} already exists."));
+        }
+        return cx.run.view.as_ref().unwrap().txn.as_ref().unwrap().make(&cx.srv.db, &ns, capped).map(|_| ());
+    }
     if cx.srv.db.coll(&ns)?.is_some_and(|c| c.capped != capped) {
         return err(48, format!("namespace {ns} already exists, but with different options"));
     }
@@ -908,8 +969,17 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         Def::parse(s)?;
     }
-    let made = db.coll(&ns)?.is_none();
-    let c = db.create(&ns, None)?;
+    let own = cx.run.view.as_ref().and_then(|v| v.txn.clone());
+    let made = own.is_some() || db.coll(&ns)?.is_none();
+    let c = cx.coll_or_new(&ns)?;
+    if let Some(t) = &own
+        && (!t.made.lock().unwrap().contains_key(&ns) || t.over(c.id).is_some_and(|o| !o.docs.is_empty()))
+    {
+        return err(263, format!("Cannot create new indexes on existing collection {ns} in a multi-document transaction."));
+    }
+    if own.is_none() {
+        drop(db.take(&c)?); // what open transactions have written was not checked against a new index
+    }
     let had: Vec<String> = c.read().ready().map(|i| i.def.name.clone()).collect();
     let before = had.len() + 1;
     for s in specs {
@@ -926,7 +996,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         c.build_index(&db.log, new, compare, &mut || cx.run.tick(0))?;
     }
-    let saved = db.save(&db.change_catalog());
+    let saved = if own.is_some() { Ok(()) } else { db.save(&db.change_catalog()) };
     if let Err(e) = saved {
         let mut d = c.write();
         d.idx.retain(|i| !i.done() || had.contains(&i.def.name));
@@ -934,9 +1004,15 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return Err(e);
     }
     let after = c.read().ready().count() + 1;
+    if own.is_none() && after != before {
+        c.altered.store(db.log.last().ts, Release);
+    }
     o.int("numIndexesBefore", before as i64);
     o.int("numIndexesAfter", after as i64);
     o.bool("createdCollectionAutomatically", made);
+    if before != after && cx.srv.repl.is_some() {
+        o.str("commitQuorum", "votingMembers");
+    }
     if before == after {
         o.str("note", "all indexes already exist");
     }
@@ -978,6 +1054,7 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let cat = cx.srv.db.change_catalog();
     cx.srv.db.save(&cat)?;
+    c.altered.store(cx.srv.db.log.last().ts, Release);
     o.int("nIndexesWas", was as i64);
     Ok(())
 }

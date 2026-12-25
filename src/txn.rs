@@ -5,10 +5,11 @@ use crate::err::*;
 use crate::log::{NOTE, Stamp, rec_size};
 use crate::mvcc::{CONFLICT, Change, Changes, View};
 use crate::oplog::{self, SessionPart, TXN};
+use crate::repl;
 use crate::store::{Changing, Coll, Db};
 use crate::work;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,9 @@ pub const NOT_IN_TXN: i32 = 263;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 /// Longest a transaction may stay open.
 pub static LIFETIME: AtomicU64 = AtomicU64::new(60);
+const LIFE: Duration = Duration::from_secs(3600);
+/// Milliseconds a transaction waits for a collection that is being dropped or renamed; -1: as long as it takes.
+pub static LOCK_WAIT: AtomicI64 = AtomicI64::new(5);
 /// Size at which a transaction's oplog entry ends and another begins.
 const ENTRY: usize = 15 << 20;
 
@@ -52,6 +56,10 @@ struct State {
     kind: Kind,
     /// A command of the session is running and has taken `kind` along.
     busy: bool,
+    /// When its open transaction began.
+    began: Option<Instant>,
+    /// Its transaction is to end as soon as the running command does.
+    doomed: bool,
     used: Instant,
 }
 type Shared = Arc<Mutex<State>>;
@@ -68,7 +76,7 @@ impl Sessions {
         &self.parts[(k[0] ^ k[7]) as usize % 16]
     }
     fn get(&self, k: &Key) -> Shared {
-        self.part(k).lock().unwrap().entry(*k).or_insert_with(|| Arc::new(Mutex::new(State { num: -1, kind: Kind::None, busy: false, used: Instant::now() }))).clone()
+        self.part(k).lock().unwrap().entry(*k).or_insert_with(|| Arc::new(Mutex::new(State { num: -1, kind: Kind::None, busy: false, began: None, doomed: false, used: Instant::now() }))).clone()
     }
     /// Takes note of a write that another member made, or that the log holds from earlier.
     pub fn saw(&self, s: &Stamp, extras: &[u8]) {
@@ -97,7 +105,7 @@ impl Sessions {
     /// Ends transactions that have been open too long and forgets idle sessions.
     pub fn expire(&self, db: &Db) {
         let life = Duration::from_secs(LIFETIME.load(Relaxed));
-        self.end(db, |_, s| matches!(&s.kind, Kind::Open(o) if o.started.elapsed() > life));
+        self.end(db, |_, s| s.began.is_some_and(|t| t.elapsed() > life));
         for p in &self.parts {
             p.lock().unwrap().retain(|_, s| Arc::strong_count(s) > 1 || s.lock().unwrap().used.elapsed() < IDLE);
         }
@@ -109,14 +117,16 @@ impl Sessions {
             let all: Vec<(Key, Shared)> = p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect();
             for (k, s) in all {
                 let mut s = s.lock().unwrap();
-                if !s.busy && which(&k, &s) {
-                    if let Kind::Open(o) = std::mem::replace(&mut s.kind, Kind::Aborted) {
-                        drop(s);
-                        abort(db, &o);
-                        n += 1;
-                    } else {
-                        s.kind = Kind::None;
-                    }
+                if s.began.is_none() || !which(&k, &s) {
+                    continue;
+                }
+                n += 1;
+                if s.busy {
+                    s.doomed = true;
+                } else if let Kind::Open(o) = std::mem::replace(&mut s.kind, Kind::Aborted) {
+                    s.began = None;
+                    drop(s);
+                    abort(db, &o);
                 }
             }
         }
@@ -124,7 +134,7 @@ impl Sessions {
     }
     /// Aborts what the given sessions have open (None: all sessions), when they are killed or this member stops being primary.
     pub fn kill(&self, db: &Db, which: Option<&dyn Fn(&Key) -> bool>) {
-        self.end(db, |k, s| matches!(s.kind, Kind::Open(_)) && which.is_none_or(|w| w(k)));
+        self.end(db, |k, _| which.is_none_or(|w| w(k)));
     }
     /// Forgets sessions their client has ended.
     pub fn forget(&self, db: &Db, k: &Key) {
@@ -135,6 +145,15 @@ impl Sessions {
             p.remove(k);
         }
     }
+    /// The transactions that wait for their next statement: session, number, and since when.
+    pub fn idle(&self) -> Vec<(Key, i64, Instant)> {
+        let all = self.parts.iter().flat_map(|p| p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect::<Vec<_>>());
+        all.filter_map(|(k, s)| {
+            let s = s.lock().unwrap();
+            Some((k, s.num, s.began.filter(|_| !s.busy)?))
+        })
+        .collect()
+    }
     /// Sessions, open transactions, and how many of those wait for their next statement.
     pub fn count(&self) -> (usize, usize, usize) {
         let (mut all, mut open, mut idle) = (0, 0, 0);
@@ -142,8 +161,8 @@ impl Sessions {
             for s in p.lock().unwrap().values() {
                 let s = s.lock().unwrap();
                 all += 1;
-                idle += matches!(s.kind, Kind::Open(_)) as usize;
-                open += (matches!(s.kind, Kind::Open(_)) || s.busy) as usize;
+                idle += (s.began.is_some() && !s.busy) as usize;
+                open += s.began.is_some() as usize;
             }
         }
         (all, open, idle)
@@ -159,9 +178,15 @@ pub fn key(cx: &Cx, lsid: &[u8]) -> Res<Key> {
     let Some(id) = get(lsid, b"id").filter(|e| e.t == BIN && e.v.len() == 21 && e.v[4] == 4) else { return err(PARSE, "BSON field 'lsid.id' is missing or not a UUID") };
     let mut k = [0; 48];
     k[..16].copy_from_slice(&id.v[5..]);
-    let who = cx.sess.users.first().map_or(String::new(), |u| format!("{}@{}", u.0, u.1));
-    k[16..].copy_from_slice(&crate::auth::sha256(who.as_bytes()));
+    k[16..].copy_from_slice(&user_of(&cx.sess.users));
     Ok(k)
+}
+/// How a session's key names its user.
+pub fn user(name: &str, db: &str) -> Vec<u8> {
+    crate::auth::sha256(format!("{name}@{db}").as_bytes()).to_vec()
+}
+pub fn user_of(who: &[(String, String)]) -> Vec<u8> {
+    who.first().map_or_else(|| crate::auth::sha256(b"").to_vec(), |u| user(&u.0, &u.1))
 }
 
 /// What a command with a transaction number holds of its session while it runs.
@@ -182,6 +207,12 @@ impl Drop for Held {
             abort(&self.db, &o);
         }
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::take(&mut s.doomed)
+            && let Kind::Open(o) = std::mem::replace(&mut self.kind, Kind::Aborted)
+        {
+            abort(&self.db, &o);
+        }
+        s.began = if let Kind::Open(o) = &self.kind { Some(o.started) } else { None };
         s.kind = std::mem::take(&mut self.kind);
         s.used = Instant::now();
         s.busy = false;
@@ -224,10 +255,16 @@ pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
     let b = cx.body;
     let num = get(b, b"txnNumber");
     let (auto, start) = (get(b, b"autocommit"), opt_bool(b, "startTransaction", false));
+    if !start && get(b, b"startTransaction").is_some() {
+        return err(72, "Specifying startTransaction=false is not allowed.");
+    }
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
     let Some(num) = num else {
-        if ends || auto.is_some() {
-            return err(72, if ends { format!("{} must be run within a transaction", cx.name) } else { "'autocommit' field requires a transaction number to also be specified".into() });
+        if auto.is_some() {
+            return err(72, "'autocommit' field requires a transaction number to also be specified");
+        }
+        if ends {
+            return err(125, format!("{} must be run within a transaction", cx.name));
         }
         if start {
             return err(72, "'startTransaction' field requires a transaction number to also be specified");
@@ -246,13 +283,10 @@ pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
     if start && !txn {
         return err(72, "'autocommit' field must be false when 'startTransaction' is true"); // it was left out
     }
-    if ends && !txn {
-        return err(72, format!("{} must be run within a transaction", cx.name));
-    }
     if txn {
         allowed(cx, start)?;
     } else if !retryable(cx.name) {
-        return if in_txn(cx.name) || cx.name == "count" { err(50768, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50768, "It is illegal to provide a txnNumber for this command") };
+        return if in_txn(cx.name) || repl::about_data(cx.name) { err(50768, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
     }
     if !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");
@@ -270,6 +304,26 @@ pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
         return take(cx, db, state.clone(), s, k, num, txn, start).map(Some);
     }
 }
+/// Refuses what cannot run inside a transaction, though its command can. The transaction does not survive that.
+pub fn fits(cx: &Cx) -> Res<()> {
+    let b = cx.body;
+    if cx.name == "find" && opt_bool(b, "tailable", false) {
+        return err(72, "It is illegal to open a tailable cursor in a transaction");
+    }
+    for s in get(b, b"pipeline").iter().flat_map(|p| p.items()).filter_map(|s| s.items().next()) {
+        match s.key {
+            b"$out" | b"$merge" => return err(NOT_IN_TXN, format!("{} cannot be used in a transaction", String::from_utf8_lossy(s.key))),
+            b"$changeStream" | b"$currentOp" | b"$listLocalSessions" | b"$listSessions" => {
+                return err(NOT_IN_TXN, format!("Operation not permitted in transaction :: caused by :: Aggregation stage {} cannot run within a multi-document transaction.", String::from_utf8_lossy(s.key)));
+            }
+            b"$collStats" | b"$indexStats" | b"$planCacheStats" | b"$listCatalog" => {
+                return err(NOT_IN_TXN, format!("Stage not supported inside of a multi-document transaction: {}", String::from_utf8_lossy(s.key)));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 /// The checks a statement of a transaction has to pass whatever the state of its session.
 fn allowed(cx: &Cx, start: bool) -> Res<()> {
     let b = cx.body;
@@ -282,7 +336,7 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
         return err(UNAUTHORIZED, format!("{} may only be run against the admin database.", cx.name));
     }
     if !ends {
-        if matches!(cx.db, "config" | "local") || cx.db == "admin" && !matches!(cx.name, "find" | "aggregate" | "getMore" | "killCursors" | "distinct") {
+        if matches!(cx.db, "config" | "local") {
             return no(format!("Cannot run command against the '{}' database in a transaction.", cx.db));
         }
         if get(b, b"writeConcern").is_some() {
@@ -291,6 +345,11 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
         if start && matches!(cx.name, "getMore" | "killCursors") {
             return no(format!("Cannot run {} as the first operation in a multi-document transaction.", cx.name));
         }
+    }
+    if let Some(l) = opt_str(opt_doc(b, "readConcern"), "level")
+        && !matches!(l, "local" | "majority" | "snapshot")
+    {
+        return err(72, "The readConcern level must be either 'local' (default), 'majority' or 'snapshot' in order to run in a transaction");
     }
     if start && ends {
         return err(72, format!("Cannot start a transaction with {}", cx.name));
@@ -311,11 +370,14 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
     part[48..].copy_from_slice(&num.to_le_bytes());
     let held = |s: &mut State, kind: Kind, was| {
         s.busy = true;
+        if let Kind::Open(o) = &kind {
+            s.began = Some(o.started);
+        }
         Held { db: db.clone(), state: state.clone(), was, kind, part }
     };
     if start {
-        if num == s.num && !matches!(s.kind, Kind::None) {
-            return err(50911, format!("Cannot start a transaction at given transaction number {num} a transaction with the same number is in state {}", s.kind.name()));
+        if num == s.num {
+            return err(117, "Only servers in a sharded cluster can start a new transaction at the active transaction number");
         }
         let (ts, level) = snapshot_of(cx)?;
         let Some(snap) = db.log.snapshot(ts) else { return err(SNAPSHOT_GONE, "Read timestamp is older than the oldest available timestamp.") };
@@ -359,16 +421,6 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         }
     }
 }
-impl Kind {
-    fn name(&self) -> &'static str {
-        match self {
-            Kind::None | Kind::Writes(_) => "TxnState::None",
-            Kind::Open(_) => "TxnState::InProgress",
-            Kind::Committed(_) => "TxnState::Committed",
-            Kind::Aborted => "TxnState::AbortedWithoutPrepare",
-        }
-    }
-}
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -377,16 +429,22 @@ pub fn snapshot_of(cx: &Cx) -> Res<(Option<u64>, String)> {
     let rc = crate::bson::opt_doc(cx.body, "readConcern");
     let level = opt_str(rc, "level").unwrap_or("").to_string();
     let at = get(rc, b"atClusterTime").filter(|e| e.t == TS).map(|e| rd64(e.v));
-    if at.is_some() && level != "snapshot" {
-        return err(72, "atClusterTime may not be specified for a readConcern with level other than snapshot");
-    }
-    if at.is_some_and(|t| t > cx.srv.db.log.last().ts) {
-        // others may have it already: a write of nothing brings this member there
-        let t = at.unwrap();
-        cx.srv.db.log.advance(t);
-        cx.srv.db.log.put(NOTE, 0, 0, &oplog::notice("noop write for a read at a later cluster time"))?;
+    if let Some(t) = at {
+        reach(cx.srv, t, "atClusterTime")?;
     }
     Ok((at, level))
+}
+/// Brings the primary's log to a cluster time that another member may have reached first.
+pub fn reach(srv: &crate::cmd::Server, t: u64, what: &str) -> Res<()> {
+    let log = &srv.db.log;
+    if t <= log.last().ts {
+        return Ok(());
+    }
+    if t > log.clock() {
+        let show = |t: u64| format!("{{ ts: Timestamp({}, {}) }}", t >> 32, t as u32);
+        return err(72, format!("readConcern {what} value must not be greater than the current clusterTime. Requested clusterTime: {}; current clusterTime: {}", show(t), show(log.clock())));
+    }
+    log.put(NOTE, 0, 0, &oplog::notice("noop write for a read at a later cluster time")).map(|_| ())
 }
 
 /// Ends a command that held its session: `failed` says it returned an error or write errors. Adds labels to the error.
@@ -429,7 +487,7 @@ pub fn commit(h: &mut Held) -> Res<u64> {
         _ => return err(NO_TXN, "Transaction has been aborted."),
     };
     let c = o.view.txn.as_ref().unwrap();
-    match c.commit(&h.db) {
+    match c.commit(&h.db, o.view.snap.ts) {
         Ok(ts) => {
             h.db.sessions.committed.fetch_add(1, Relaxed);
             // one that only read is done when what it read is safe
@@ -462,8 +520,12 @@ impl Changes {
         if let Some(c) = self.made.lock().unwrap().get(ns) {
             return Ok(Some(c.clone()));
         }
+        let mut patience = None;
         loop {
-            let Some(c) = db.coll(ns)? else { return Ok(None) };
+            let Some(c) = db.coll_at(ns, ts)? else { return Ok(None) };
+            if c.drop.load(Acquire) {
+                return Ok(Some(c)); // as it was
+            }
             if self.used.lock().unwrap().contains_key(&c.id) {
                 return Ok(Some(c));
             }
@@ -471,8 +533,16 @@ impl Changes {
             if c.drop.load(Acquire) {
                 continue;
             }
-            if c.born.load(Acquire) > ts {
-                return err(246, format!("Unable to read from a snapshot due to pending collection catalog changes to collection '{ns}'; please retry the operation. Snapshot timestamp is {}. Collection minimum timestamp is {}", ts >> 32, c.born.load(Acquire) >> 32));
+            if c.wanted.load(Acquire) > 0 {
+                // a drop or rename waits for the transactions that are here already, and new ones would keep it waiting
+                let most = LOCK_WAIT.load(Relaxed);
+                let until = *patience.get_or_insert_with(|| Instant::now() + if most < 0 { LIFE } else { Duration::from_millis(most as u64) });
+                if Instant::now() >= until {
+                    return err(24, format!("Unable to acquire IX lock on '{{Collection : {ns}}}' within {most}ms."));
+                }
+                drop(_still);
+                db.wait()?;
+                continue;
             }
             c.users.fetch_add(1, AcqRel);
             self.used.lock().unwrap().insert(c.id, c.clone());
@@ -511,7 +581,7 @@ impl Changes {
         db.ended.notify_all();
     }
     /// Makes the changes real, all at one optime. Nothing has changed when it fails.
-    fn commit(&self, db: &Db) -> Res<u64> {
+    fn commit(&self, db: &Db, ts: u64) -> Res<u64> {
         let made: Vec<Arc<Coll>> = self.made.lock().unwrap().values().cloned().collect();
         if self.ops.lock().unwrap().is_empty() && made.is_empty() {
             self.settle(db);
@@ -530,6 +600,9 @@ impl Changes {
             if c.drop.load(Acquire) {
                 return err(CONFLICT, format!("collection {} was dropped", c.ns));
             }
+            if c.altered.load(Acquire) > ts && !self.made.lock().unwrap().contains_key(&c.ns) {
+                return err(CONFLICT, format!("Caused by :: the indexes of {} have changed :: Please retry your operation or multi-document transaction.", c.ns));
+            }
         }
         let place: HashMap<u32, usize> = colls.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
         let ops = self.ops.lock().unwrap();
@@ -546,7 +619,7 @@ impl Changes {
         if !made.is_empty() {
             let mut c = db.change_catalog();
             if let Some(m) = made.iter().find(|m| c.colls.contains_key(&m.ns)) {
-                return err(CONFLICT, format!("Collection {} was created by someone else meanwhile", m.ns));
+                return err(CONFLICT, format!("Caused by :: Collection namespace '{}' is already in use. :: Please retry your operation or multi-document transaction.", m.ns));
             }
             for m in &made {
                 c.colls.insert(m.ns.clone(), m.clone());

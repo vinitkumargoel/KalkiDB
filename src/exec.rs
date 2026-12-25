@@ -592,8 +592,9 @@ impl Cursor {
         self.q.sort = asked;
         r
     }
-    fn gone(&self) -> bool {
-        self.c.drop.load(Acquire)
+    fn gone(&self, run: &Run) -> bool {
+        // a snapshot from before the drop goes on
+        self.c.drop.load(Acquire) && run.view.as_ref().is_none_or(|v| v.snap.ts >= self.c.gone.load(Acquire))
     }
     fn sort(&mut self, db: &Db, run: &mut Run) -> Res<()> {
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
@@ -638,7 +639,7 @@ impl Cursor {
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
         let mut go = true;
         while go && !self.done {
-            if self.gone() {
+            if self.gone(run) {
                 return err(KILLED, "query plan killed :: collection dropped");
             }
             let looked = run.docs + run.keys;
@@ -713,10 +714,7 @@ pub fn find_coll(db: &Db, run: &Run, ns: &str) -> Res<Option<Arc<Coll>>> {
     match &run.view {
         None => db.coll(ns),
         Some(View { txn: Some(t), snap }) => t.coll(db, ns, snap.ts),
-        Some(v) => match db.coll(ns)? {
-            Some(c) if c.born.load(Acquire) > v.snap.ts => err(246, format!("Unable to read from a snapshot due to pending collection catalog changes to collection '{ns}'; please retry the operation.")),
-            c => Ok(c),
-        },
+        Some(v) => db.coll_at(ns, v.snap.ts),
     }
 }
 /// How many documents there are.
@@ -737,19 +735,32 @@ impl<'a> Target<'a> {
     pub fn new(d: &'a mut Data, db: &'a Db, c: &'a Coll, view: Option<&'a View>) -> Target<'a> {
         Target { d, db, c, view: view.filter(|v| v.txn.is_some()) }
     }
+    /// May a transaction write here at all?
+    fn open(&self) -> Res<()> {
+        if self.view.is_some() && self.c.capped.is_some() {
+            return err(263, format!("Collection '{}' is a capped collection. Writes in transactions are not allowed on capped collections.", self.c.ns));
+        }
+        if self.view.is_some_and(|v| self.c.drop.load(Acquire) || self.c.altered.load(Acquire) > v.snap.ts) {
+            return err(crate::mvcc::CONFLICT, format!("Caused by :: Unable to write to collection '{}' due to catalog changes; please retry the operation :: Please retry your operation or multi-document transaction.", self.c.ns));
+        }
+        Ok(())
+    }
     pub fn insert(&mut self, doc: &[u8]) -> Res<u32> {
+        self.open()?;
         match self.view {
             None => self.d.insert(&self.db.log, self.c, doc),
             Some(v) => v.txn.as_ref().unwrap().insert(self.d, &self.db.log, self.c, v.snap.ts, doc),
         }
     }
     pub fn replace(&mut self, rid: u32, old: &[u8], doc: &[u8]) -> Res<()> {
+        self.open()?;
         match self.view {
             None => self.d.replace(&self.db.log, self.c, rid, doc),
             Some(v) => v.txn.as_ref().unwrap().replace(self.d, &self.db.log, self.c, v.snap.ts, rid, old, doc),
         }
     }
     pub fn remove(&mut self, rid: u32, old: &[u8]) -> Res<()> {
+        self.open()?;
         match self.view {
             None => self.d.remove(&self.db.log, self.c, rid),
             Some(v) => v.txn.as_ref().unwrap().remove(self.d, &self.db.log, self.c, v.snap.ts, rid, old),
@@ -897,7 +908,9 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn 
     let view = run.view.clone();
     while !left.is_empty() {
         let mut d = c.change()?;
-        check_live(c)?;
+        if view.is_none() {
+            check_live(c)?;
+        }
         let (mut n, start, mut wait) = (0, work::done(), false);
         while n < left.len().min(64) && work::done() - start < 100_000 {
             let rid = left[n];

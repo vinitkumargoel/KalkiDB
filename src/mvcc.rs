@@ -223,12 +223,7 @@ impl Changes {
         let over = self.over(c.id).unwrap_or_default();
         let seen = Seen { d, log, ts, over: Some(&over) };
         let (mut add, mut lose) = (vec![], vec![]);
-        let mut one = |i: Option<&Index>, name: &str, k: Vec<u8>, bare: &[u8]| -> Res<()> {
-            if let Some(x) = &d.extra
-                && (x.keys.get(&k).is_some_and(|t| *t != self.id) || x.freed.get(&k).is_some_and(|t| *t > ts))
-            {
-                return conflict();
-            }
+        let mut one = |i: Option<&Index>, k: Vec<u8>, bare: &[u8]| -> Res<()> {
             let dup = || Err(crate::store::duplicate(&c.ns, i.map(|i| &i.def), doc));
             if over.keys.get(&k).is_some_and(|r| *r != rid) {
                 return dup();
@@ -240,21 +235,30 @@ impl Changes {
             for r in holders.into_iter().filter(|r| *r != rid && !over.docs.contains_key(r)) {
                 return if seen.differs(r) { conflict() } else { dup() };
             }
-            let _ = name;
+            if let Some(x) = &d.extra
+            {
+                // in use when this transaction began
+                if x.freed.get(&k).is_some_and(|t| *t > ts) {
+                    return dup();
+                }
+                if x.keys.get(&k).is_some_and(|t| *t != self.id) {
+                    return conflict();
+                }
+            }
             add.push(k);
             Ok(())
         };
         if old.is_none() {
-            one(None, "_id_", id_key_of(&get(doc, b"_id").unwrap()), &[])?;
+            one(None, id_key_of(&get(doc, b"_id").unwrap()), &[])?;
         }
-        for i in &d.idx {
+        for i in d.idx.iter().filter(|i| i.done()) {
             let new = i.keys(doc)?;
             if !i.def.unique {
                 continue;
             }
             let was = old.map(|o| i.keys(o)).transpose()?.unwrap_or_default();
             for k in new.v.iter().filter(|k| !was.v.contains(k)) {
-                one(Some(i), &i.def.name, unique_key(&i.def.name, k), k)?;
+                one(Some(i), unique_key(&i.def.name, k), k)?;
             }
             lose.extend(was.v.iter().filter(|k| !new.v.contains(k)).map(|k| unique_key(&i.def.name, k)));
         }

@@ -29,6 +29,8 @@ pub const BEFORE: u32 = 1 << 11;
 /// An insert that came from an upsert, and a change made by findAndModify: a repeated command must be answered the same way.
 pub const UPSERT: u32 = 1 << 12;
 pub const MODIFY: u32 = 1 << 13;
+/// The change made by findAndModify answered with the document after it.
+pub const AFTER: u32 = 1 << 15;
 /// Part of a transaction.
 pub const TXN: u32 = 1 << 14;
 

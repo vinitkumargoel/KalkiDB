@@ -24,6 +24,7 @@ mod project;
 mod query;
 mod regex;
 mod repl;
+mod session;
 mod store;
 mod tls;
 mod txn;

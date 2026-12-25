@@ -7,6 +7,7 @@ use crate::exec::now_ms;
 use crate::log::{NOTE, Stamp};
 use crate::oplog;
 use crate::peer::Peer;
+use crate::session::W;
 use crate::store::Db;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -285,6 +286,31 @@ impl Repl {
             o.raw(OID, b"electionId", &election_id(st.kept.term));
         }
     }
+    /// Could a write ever reach as many members as this asks for?
+    pub fn can_meet(&self, w: &W) -> Res<()> {
+        let st = self.lock();
+        let Some(c) = &st.kept.config else { return Ok(()) };
+        let data = c.members.iter().filter(|m| !m.arbiter);
+        let short = || err(100, "Not enough data-bearing nodes");
+        let values = |tag: &str| {
+            let mut v: Vec<&str> = data.clone().flat_map(|m| m.tags.iter().filter(|t| t.0 == tag).map(|t| &t.1[..])).collect();
+            v.sort();
+            v.dedup();
+            v.len() as i64
+        };
+        match w {
+            W::N(n) if *n > data.clone().count() as i64 => short(),
+            W::N(_) => Ok(()),
+            W::Mode(m) if m == "majority" || c.modes.iter().any(|x| x.0 == *m) => Ok(()),
+            W::Mode(m) => err(79, format!("No write concern mode named '{m}' found in replica set configuration")),
+            W::Tags(t) => {
+                if let Some((k, _)) = t.iter().find(|t| values(&t.0) == 0) {
+                    return err(4, format!("No replica set tag key {k} in config"));
+                }
+                if t.iter().any(|(k, n)| values(k) < *n) { short() } else { Ok(()) }
+            }
+        }
+    }
     /// What the answer to a write says about the election and the newest optime.
     pub fn put_last(&self, srv: &Server, o: &mut Vec<u8>) {
         self.put_election(o);
@@ -376,6 +402,9 @@ fn access(name: &str) -> Access {
         | "validate" | "dbHash" | "dbhash" | "planCacheListFilters" => Access::Read,
         _ => Access::Any,
     }
+}
+pub fn about_data(name: &str) -> bool {
+    !matches!(access(name), Access::Any)
 }
 /// May this command run on this member, in the state it is in?
 pub fn readable(cx: &Cx) -> Res<()> {
