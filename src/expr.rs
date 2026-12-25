@@ -503,6 +503,10 @@ pub fn json(e: &El) -> String {
             let i = nul(e.v).unwrap_or(0);
             format!("/{}/{}", String::from_utf8_lossy(&e.v[..i]), String::from_utf8_lossy(&e.v[i + 1..e.v.len() - 1]))
         }
+        BIN if e.v[4] == 4 && e.v.len() == 21 => {
+            let h: String = e.v[5..].iter().map(|b| format!("{b:02x}")).collect();
+            format!("UUID(\"{}-{}-{}-{}-{}\")", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+        }
         BIN => format!("BinData({}, {} bytes)", e.v[4], rd32(e.v)),
         MINKEY => "MinKey".into(),
         MAXKEY => "MaxKey".into(),

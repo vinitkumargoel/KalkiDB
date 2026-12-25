@@ -24,8 +24,8 @@ pub fn spec(name: &str) -> Option<Spec> {
         "ping" | "endSessions" | "refreshSessions" | "startSession" | "killSessions" | "killAllSessions" | "abortTransaction" | "commitTransaction" => Spec(nothing, None, false),
         "saslStart" => Spec(sasl_start, None, false),
         "saslContinue" => Spec(sasl_continue, None, false),
-        "logout" => Spec(logout, None, false),
-        "buildInfo" | "buildinfo" => Spec(build_info, None, false),
+        "logout" => Spec(logout, Signed, false),
+        "buildInfo" | "buildinfo" => Spec(build_info, Signed, false),
         "whatsmyuri" => Spec(whatsmyuri, None, false),
         "connectionStatus" => Spec(connection_status, None, false),
         "getParameter" => Spec(get_parameter, Cluster("getParameter"), false),
@@ -1121,6 +1121,9 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let changes = ["slowms", "sampleRate", "filter"].iter().any(|k| get(cx.body, k.as_bytes()).is_some()) || (0..=2).contains(&level);
     if changes {
         cx.need(On::Db(cx.db), "enableProfiler")?;
+        if ["slowms", "sampleRate"].iter().any(|k| get(cx.body, k.as_bytes()).is_some()) {
+            cx.need(On::Cluster, "enableProfiler")?; // these also steer the server's own slow query log
+        }
         let filter = match get(cx.body, b"filter") {
             Some(f) if f.t == DOC => Some(Some((f.v.to_vec(), query::parse(f.v)?))),
             Some(f) if f.as_str() == Some("unset") => Some(None),
@@ -1147,6 +1150,7 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.srv.db.profiling.store(on, Relaxed);
     o.i32("was", was.level);
     o.int("slowms", was.slow_ms);
+    o.i32("slowinprogms", 5000);
     o.f64("sampleRate", was.sample);
     if let Some((f, _)) = &was.filter {
         o.doc("filter", f);

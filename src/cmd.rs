@@ -992,6 +992,9 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut errs = WriteErrors::default();
     let mut ups: Vec<u8> = vec![];
     let mut nups = 0;
+    if cx.srv.auth && cx.docs("updates")?.any(|s| opt_bool(s, "upsert", false)) {
+        cx.need(On::Ns(cx.db, name), "insert")?;
+    }
     let list = cx.docs("updates")?;
     for (i, s) in list.enumerate() {
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
@@ -1011,9 +1014,6 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 let up = opt_bool(s, "upsert", false);
                 if many && matches!(u, Update::Replace(_)) {
                     return err(PARSE, "multi update is not supported for replacement-style update");
-                }
-                if up && cx.srv.auth {
-                    cx.need(On::Ns(cx.db, name), "insert")?;
                 }
                 let q = Query { filter, hint: hint(s), sort: sort(s, "sort")?, ..Default::default() };
                 loop {
