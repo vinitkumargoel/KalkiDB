@@ -1,0 +1,383 @@
+"""Starts servers and replica sets, ours or MongoDB's, and does to them what machines and networks do: kills, power cuts,
+failing and full disks, pauses and network splits. Needs root on Linux: every server runs under its own group, so
+iptables can cut single links, and gets its own small file system when a test wants to cut its power."""
+import atexit, ctypes, errno, fcntl, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import pymongo
+from pymongo.errors import PyMongoError
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../harness"))
+from wire import Lost, Wire  # noqa: E402
+
+ROOT = tempfile.mkdtemp(prefix="chaos")
+GROUP = 50000 + os.getpid() % 10000 * 10  # a range of group ids and connection marks of this run alone
+CHAIN = f"CHAOS{os.getpid()}"
+SHUTDOWN, NO_FLUSH = 0x8004587D, struct.pack("I", 2)  # EXT4_IOC_SHUTDOWN without writing anything more
+_groups = iter(range(GROUP, GROUP + 100000))
+_servers, _mounts = [], []
+
+
+def sh(*a, ok=False):
+    r = subprocess.run(a, capture_output=True, text=True)
+    if r.returncode and not ok:
+        raise RuntimeError(f"{' '.join(map(str, a))}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def free_port():
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            p = s.getsockname()[1]
+        if p not in free_port.given:
+            free_port.given.add(p)
+            return p
+
+
+free_port.given = set()
+
+
+class Net:
+    """Cuts links between servers. A connection is marked by who opened it and to whom, so both of its directions can be told apart."""
+
+    def __init__(self):
+        self.links, self.on = {}, False
+
+    def start(self):
+        if not self.on:
+            self.on = True
+            for table in ("mangle", "filter"):
+                sh("iptables", "-w", "-t", table, "-N", CHAIN)
+                sh("iptables", "-w", "-t", table, "-I", "OUTPUT", "-j", CHAIN)
+
+    def link(self, a, b):
+        if (a.group, b.group) not in self.links:
+            self.start()
+            mark = GROUP * 1000 + len(self.links) + 1
+            self.links[a.group, b.group] = mark
+            sh("iptables", "-w", "-t", "mangle", "-A", CHAIN, "-p", "tcp", "--syn", "-m", "owner", "--gid-owner", a.group_name, "--dport", str(b.port), "-j", "CONNMARK", "--set-mark", str(mark))
+        return str(self.links[a.group, b.group])
+
+    def join(self, servers):
+        for a in servers:
+            for b in servers:
+                if a is not b:
+                    self.link(a, b)
+
+    def drop(self, a, b, chance=None):
+        """Loses what a sends to b, in connections opened by either side; with chance, only that share of the packets."""
+        some = ["-m", "statistic", "--mode", "random", "--probability", str(chance)] if chance else []
+        for mark, way in ((self.link(a, b), "ORIGINAL"), (self.link(b, a), "REPLY")):
+            sh("iptables", "-w", "-A", CHAIN, "-m", "connmark", "--mark", mark, "-m", "conntrack", "--ctdir", way, *some, "-j", "DROP")
+
+    def split(self, left, right):
+        for a in left:
+            for b in right:
+                self.drop(a, b)
+                self.drop(b, a)
+
+    def heal(self):
+        if self.on:
+            sh("iptables", "-w", "-F", CHAIN)
+
+    def stop(self):
+        if self.on:
+            for table in ("mangle", "filter"):
+                sh("iptables", "-w", "-t", table, "-D", "OUTPUT", "-j", CHAIN, ok=True)
+                sh("iptables", "-w", "-t", table, "-F", CHAIN, ok=True)
+                sh("iptables", "-w", "-t", table, "-X", CHAIN, ok=True)
+            self.on = False
+
+
+class Disk:
+    """A file system of its own. power_cut() drops whatever the server had not flushed, as the machine losing power does."""
+
+    def __init__(self, name, mb=3000):
+        self.image, self.path = f"{ROOT}/{name}.img", f"{ROOT}/{name}"
+        with open(self.image, "wb") as f:
+            f.truncate(mb << 20)
+        sh("mkfs.ext4", "-q", "-E", "lazy_itable_init=0,lazy_journal_init=0", "-m", "0", self.image)
+        os.mkdir(self.path)
+        self.mount()
+
+    def mount(self):
+        sh("mount", "-o", "loop", self.image, self.path)
+        _mounts.append(self.path)
+
+    def fail(self):
+        """From now on every read that isn't cached and every write and flush gives an input/output error."""
+        fd = os.open(self.path, os.O_RDONLY)
+        try:
+            fcntl.ioctl(fd, SHUTDOWN, NO_FLUSH)
+        finally:
+            os.close(fd)
+
+    def remount(self):
+        for _ in range(100):
+            if subprocess.run(["umount", self.path], capture_output=True).returncode == 0:
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError(f"cannot unmount {self.path}")
+        _mounts.remove(self.path)
+        self.mount()
+
+    def write_some_back(self, rnd):
+        """The kernel writes pages of its own accord, in any order: force some, so recovery meets writes that overtook others."""
+        for d, _, files in os.walk(self.path):
+            for f in files:
+                try:
+                    fd = os.open(f"{d}/{f}", os.O_RDONLY)
+                except OSError:
+                    continue
+                try:
+                    size = os.fstat(fd).st_size
+                    for _ in range(rnd.randrange(4)):
+                        at = rnd.randrange(max(size, 1)) & ~4095
+                        _sync_range(fd, at, rnd.choice([4096, 65536, 1 << 22]))
+                finally:
+                    os.close(fd)
+
+
+_libc = ctypes.CDLL(None, use_errno=True)
+
+
+def _sync_range(fd, at, n):
+    _libc.sync_file_range(fd, ctypes.c_int64(at), ctypes.c_int64(n), 7)
+
+
+class Server:
+    """binary is ours, or the folder of an unpacked MongoDB image."""
+
+    def __init__(self, binary, args=(), disk_mb=None, name=None, program="mongod"):
+        self.binary, self.args, self.program = str(binary), list(args), program
+        self.real = os.path.isdir(self.binary)
+        self.group = next(_groups)
+        self.group_name = str(self.group)
+        self.port = free_port()
+        self.name = name or f"s{self.group}"
+        self.address = f"127.0.0.1:{self.port}"
+        self.log = f"{ROOT}/{self.name}.log"
+        self.disk = Disk(self.name, disk_mb) if disk_mb else None
+        self.dir = f"{ROOT}/{self.name}/data"
+        os.makedirs(self.dir, exist_ok=True)
+        self.process = self._client = None
+        _servers.append(self)
+
+    def command(self):
+        net = ["--port", str(self.port), "--bind_ip", "127.0.0.1"]
+        data = [] if self.program == "mongos" else ["--dbpath", self.dir]
+        if not self.real:
+            return [self.binary, *net, *data, *self.args]
+        r = self.binary
+        lib = f"{r}/usr/lib/x86_64-linux-gnu"
+        cache = [] if self.program == "mongos" else ["--wiredTigerCacheSizeGB", "1", "--setParameter", "shutdownTimeoutMillisForSignaledShutdown=300"]
+        return [f"{lib}/ld-linux-x86-64.so.2", "--library-path", lib, f"{r}/usr/bin/{self.program}", *net, *data, *cache, *self.args]
+
+    def start(self, wait=True, env=None):
+        with open(self.log, "ab") as log:
+            self.process = subprocess.Popen(self.command(), stdout=log, stderr=log, stdin=subprocess.DEVNULL, group=self.group, extra_groups=[], start_new_session=True, env={**os.environ, **(env or {})})
+        if wait:
+            self.wait_up()
+        return self
+
+    def wait_up(self, seconds=60):
+        end = time.time() + seconds
+        while time.time() < end:
+            if self.process.poll() is not None:
+                raise RuntimeError(f"{self.name} stopped while starting, code {self.process.returncode}: {self.tail()}")
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), 1):
+                    pass
+                self.client().admin.command("ping")
+                return
+            except (OSError, PyMongoError):
+                time.sleep(0.05)
+        raise RuntimeError(f"{self.name} did not answer within {seconds} s: {self.tail()}")
+
+    def tail(self, n=900):
+        with open(self.log, "rb") as f:
+            return f.read()[-n:].decode("utf8", "replace")
+
+    @property
+    def up(self):
+        return self.process is not None and self.process.poll() is None
+
+    def client(self, **o):
+        """A connection to this very server, whatever its state in the set."""
+        if o:
+            return pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, **{"serverSelectionTimeoutMS": 5000, **o})
+        if self._client is None:
+            self._client = pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, serverSelectionTimeoutMS=3000, socketTimeoutMS=60000)
+        return self._client
+
+    def raw(self, cmd, db="admin"):
+        """Sends a command exactly as given: a driver puts its own session into it. An error is an answer here, a lost connection raises Lost."""
+        w = Wire(self.port, timeout=20)
+        try:
+            return w.run({**cmd, "$db": db})
+        finally:
+            w.close()
+
+    def signal(self, s):
+        if self.up:
+            os.kill(self.process.pid, s)
+
+    def pause(self):
+        self.signal(signal.SIGSTOP)
+
+    def resume(self):
+        self.signal(signal.SIGCONT)
+
+    def kill(self):
+        self.signal(signal.SIGKILL)
+        if self.process:
+            self.process.wait()
+
+    def stop(self, seconds=60):
+        """Asks it to stop. Returns its exit code."""
+        self.resume()
+        self.signal(signal.SIGTERM)
+        try:
+            return self.process.wait(seconds)
+        except subprocess.TimeoutExpired:
+            self.kill()
+            raise RuntimeError(f"{self.name} did not stop within {seconds} s of being asked to")
+
+    def power_cut(self, rnd=None):
+        if rnd and rnd.random() < 0.7:
+            self.disk.write_some_back(rnd)
+        self.pause()
+        self.disk.fail()
+        self.kill()
+        self.disk.remount()
+
+
+class ReplicaSet:
+    """A set whose members notice each other's failure within a second or two instead of ten."""
+
+    def __init__(self, binary, n=3, disk_mb=None, args=(), settings=None, members=None, name="chaos", net=True):
+        self.binary, self.name, self.net = binary, name, Net() if net else None
+        self.args = ["--replSet", name, *args]
+        if "--oplogSize" not in self.args:
+            self.args += ["--oplogSize", "400"]
+        self.servers = [Server(binary, self.args, disk_mb, f"{name}{GROUP}-{len(_servers)}") for _ in range(n)]
+        for s in self.servers:
+            s.start(wait=False)
+        for s in self.servers:
+            s.wait_up()
+        if self.net and n > 1:
+            self.net.join(self.servers)
+        extra = members or [{} for _ in range(n)]
+        self.settings = {"electionTimeoutMillis": 1500, "heartbeatIntervalMillis": 300, "catchUpTimeoutMillis": 5000, **(settings or {})}
+        self.config = {"_id": name, "version": 1, "members": [{"_id": i, "host": s.address, **extra[i]} for i, s in enumerate(self.servers)], "settings": self.settings}
+        self.servers[0].client().admin.command("replSetInitiate", self.config)
+        self.wait_healthy()
+
+    @property
+    def uri(self):
+        return f"mongodb://{','.join(s.address for s in self.servers)}/?replicaSet={self.name}"
+
+    def client(self, **o):
+        return pymongo.MongoClient(self.uri, **{"serverSelectionTimeoutMS": 20000, **o})
+
+    def primary(self, seconds=40, among=None):
+        """The primary with the highest term: a primary that was cut off may still think it is one."""
+        end = time.time() + seconds
+        while time.time() < end:
+            best = None
+            for s in among or self.servers:
+                if s.up:
+                    try:
+                        with s.client(serverSelectionTimeoutMS=500, socketTimeoutMS=800, connectTimeoutMS=500) as c:
+                            h = c.admin.command("hello")
+                    except PyMongoError:
+                        continue
+                    if h.get("isWritablePrimary") and (best is None or h["electionId"] > best[0]):
+                        best = h["electionId"], s
+            if best:
+                return best[1]
+            time.sleep(0.1)
+        raise RuntimeError(f"no primary within {seconds} s; states: {self.states()}")
+
+    def secondaries(self):
+        p = self.primary()
+        return [s for s in self.servers if s is not p]
+
+    def states(self):
+        out = {}
+        for s in self.servers:
+            try:
+                out[s.name] = s.client().admin.command("replSetGetStatus")["myState"] if s.up else "down"
+            except PyMongoError as e:
+                out[s.name] = str(e)[:80]
+        return out
+
+    def wait_healthy(self, seconds=90, lag=0):
+        """One primary, everybody else a secondary (or arbiter) that has applied everything the primary has, or all but the last lag seconds."""
+        end, why = time.time() + seconds, ""
+        while time.time() < end:
+            p = self.primary(max(1, end - time.time()))
+            try:
+                m = p.client().admin.command("replSetGetStatus")["members"]
+                states = [x["state"] for x in m]
+                last = [x["optime"]["ts"] for x in m if x["state"] in (1, 2) and "optime" in x]
+                if states.count(1) == 1 and all(x in (1, 2, 7) for x in states) and max(last).time - min(last).time <= lag and (lag or len(set(last)) == 1):
+                    return p
+                why = str([(x["name"], x["stateStr"], str(x.get("optime", {}).get("ts"))) for x in m])
+            except (PyMongoError, KeyError) as e:
+                why = repr(e)[:300]
+            time.sleep(0.15)
+        raise RuntimeError(f"the set was not healthy again within {seconds} s: {why}")
+
+    def heal(self):
+        """Ends every trouble: links work, everybody runs."""
+        if self.net:
+            self.net.heal()
+        for s in self.servers:
+            s.resume()
+            if not s.up:
+                s.start(wait=False)
+        for s in self.servers:
+            s.wait_up()
+
+    def close(self):
+        for s in self.servers:
+            s.resume()
+            s.kill()
+        if self.net:
+            self.net.stop()
+
+
+def full(path):
+    """Fills a file system to the last byte. Returns the file to delete to make room again."""
+    name = f"{path}/filler"
+    with open(name, "wb", buffering=0) as f:
+        for size in (1 << 20, 4096, 1):
+            try:
+                while True:
+                    f.write(b"\1" * size)
+            except OSError as e:
+                if e.errno != errno.ENOSPC:
+                    raise
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    return name
+
+
+@atexit.register
+def clean():
+    for s in _servers:
+        s.signal(signal.SIGKILL)
+        if s.process:
+            s.process.wait()
+    for t in ("mangle", "filter"):
+        for a in (["-D", "OUTPUT", "-j", CHAIN], ["-F", CHAIN], ["-X", CHAIN]):
+            sh("iptables", "-w", "-t", t, *a, ok=True)
+    for m in list(_mounts):
+        sh("umount", "-l", m, ok=True)
+    if os.environ.get("KEEP"):
+        print(f"files kept in {ROOT}", flush=True)
+    else:
+        shutil.rmtree(ROOT, ignore_errors=True)

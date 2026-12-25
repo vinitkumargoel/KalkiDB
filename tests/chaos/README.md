@@ -1,0 +1,25 @@
+# Chaos tests
+
+Many clients work on a server or a replica set while it is killed, loses power, runs out of disk space, freezes, is cut off
+or loses its primary. Then the tests prove that nothing confirmed was lost and nothing was doubled, half done or seen too early.
+
+```bash
+pip install pymongo
+sudo python3 tests/chaos/run.py                              # every test on target/release/sandpiperdb
+sudo python3 tests/chaos/run.py --only power,split --seed 7 --seconds 60
+sudo python3 tests/chaos/run.py --server mongodb             # on MongoDB 9.0.9, which must pass: this tests the tests
+sudo python3 tests/chaos/run.py > results.jsonl; python3 tests/harness/run.py --include results.jsonl
+```
+
+It needs root on Linux with iptables, ext4 and loop devices. `--list` names the tests, `KEEP=1` keeps files and logs.
+
+| File | What it does |
+| --- | --- |
+| `cluster.py` | Starts servers and does the damage. A power cut shuts the file system down without flushing, so only what was flushed is there afterwards. Splits drop packets per link and direction. |
+| `load.py` | The clients: lists, money transfers, tickets that move between collections, claims under a unique index, causal and snapshot reads. `judge()` checks what is left, that all members hold the same bytes and that indexes agree with documents. |
+| `history.py` | Decides whether a recorded history can have happened under snapshot isolation, and shows the cycle if not. |
+| `streams.py` | Change streams that are interrupted all the time. Replaying their events must rebuild every document. |
+| `tests.py` | The tests. |
+
+A write whose answer was lost may or may not be there, but never half. Reads of a transaction that was never confirmed may come from a
+branch that a failover undid, as in MongoDB. Everything else counts as a failure, also an error code that no failover explains.
