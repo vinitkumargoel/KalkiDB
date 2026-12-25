@@ -521,7 +521,7 @@ impl Log {
             break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire), (t.seq, t.pos))
         };
         let stopping = self.stop.load(Relaxed);
-        if self.synced() >= upto && sealed.is_empty() && !stopping {
+        if at.0 == 0 || self.synced() >= upto && sealed.is_empty() && !stopping {
             return;
         }
         let mark = !sealed.is_empty() || stopping;
