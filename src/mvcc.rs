@@ -232,8 +232,16 @@ impl Changes {
                 None => d.find_id(log, &get(doc, b"_id").unwrap()).into_iter().collect(),
                 Some(i) => i.holders(bare),
             };
-            for r in holders.into_iter().filter(|r| *r != rid && !over.docs.contains_key(r)) {
-                return if seen.differs(r) { conflict() } else { dup() };
+            for r in holders.into_iter().filter(|r| *r != rid) {
+                match over.docs.get(&r) {
+                    None => {
+                        let seen_there = seen.doc(r).map(|d| holds(i, d, bare)).transpose()? == Some(true);
+                        return if seen_there { dup() } else { conflict() };
+                    }
+                    // its own change may have left this key as it was
+                    Some(Some(now)) if holds(i, now, bare)? => return dup(),
+                    Some(_) => {}
+                }
             }
             if let Some(x) = &d.extra
             {
@@ -264,19 +272,26 @@ impl Changes {
         }
         Ok((add, lose))
     }
-    /// Claims a record that is there already.
-    fn claim(&self, d: &mut Data, log: &Log, c: &Coll, ts: u64, rid: u32) -> Res<()> {
+    /// May this transaction change a record that is there already? The claim itself follows once nothing can fail any
+    /// more: one without a change in the overlay would never be given back.
+    fn may_claim(&self, d: &Data, log: &Log, c: &Coll, ts: u64, rid: u32) -> Res<()> {
         if rid >= FIRST_NEW {
             return Ok(()); // its own
         }
         let own = self.over(c.id);
         let seen = Seen { d, log, ts, over: None };
-        let taken = seen.d.extra.as_ref().and_then(|x| x.claims.get(&rid)).copied();
+        let taken = d.extra.as_ref().and_then(|x| x.claims.get(&rid)).copied();
         if taken.is_some_and(|t| t != self.id) || own.is_none_or(|o| !o.docs.contains_key(&rid)) && seen.differs(rid) {
             return conflict();
         }
-        d.extra.get_or_insert_default().claims.insert(rid, self.id);
         Ok(())
+    }
+    fn claim<'k>(&self, d: &mut Data, rid: u32, keys: impl Iterator<Item = &'k Vec<u8>>) {
+        let x = d.extra.get_or_insert_default();
+        x.keys.extend(keys.map(|k| (k.clone(), self.id)));
+        if rid < FIRST_NEW {
+            x.claims.insert(rid, self.id);
+        }
     }
     fn change(&self, c: &Coll, f: impl FnOnce(&mut Overlay)) {
         f(Arc::make_mut(self.over.lock().unwrap().entry(c.id).or_default()))
@@ -293,8 +308,7 @@ impl Changes {
         self.hold(doc.len() * 2)?;
         crate::oplog::describe(None, Some(doc), false);
         let new: Arc<[u8]> = doc.into();
-        let x = d.extra.get_or_insert_default();
-        x.keys.extend(add.iter().map(|k| (k.clone(), self.id)));
+        self.claim(d, rid, add.iter());
         self.change(c, |o| {
             o.made += 1;
             o.count += 1;
@@ -306,14 +320,13 @@ impl Changes {
         Ok(rid)
     }
     pub fn replace(&self, d: &mut Data, log: &Log, c: &Coll, ts: u64, rid: u32, old: &[u8], doc: &[u8]) -> Res<()> {
-        self.claim(d, log, c, ts, rid)?;
+        self.may_claim(d, log, c, ts, rid)?;
         let (add, lose) = self.check(d, log, c, ts, rid, Some(old), doc)?;
         Data::storable(doc)?;
         self.hold(doc.len() * 2)?;
         crate::oplog::describe(Some(old), Some(doc), c.images());
         let new: Arc<[u8]> = doc.into();
-        let x = d.extra.get_or_insert_default();
-        x.keys.extend(add.iter().chain(&lose).map(|k| (k.clone(), self.id)));
+        self.claim(d, rid, add.iter().chain(&lose));
         self.change(c, |o| {
             lose.iter().for_each(|k| _ = o.keys.remove(k));
             o.keys.extend(add.into_iter().map(|k| (k, rid)));
@@ -323,7 +336,7 @@ impl Changes {
         Ok(())
     }
     pub fn remove(&self, d: &mut Data, log: &Log, c: &Coll, ts: u64, rid: u32, old: &[u8]) -> Res<()> {
-        self.claim(d, log, c, ts, rid)?;
+        self.may_claim(d, log, c, ts, rid)?;
         crate::work::pin();
         let id = get(old, b"_id").unwrap();
         self.hold(id.v.len())?;
@@ -332,7 +345,7 @@ impl Changes {
             lose.extend(i.keys(old)?.v.iter().map(|k| unique_key(&i.def.name, k)));
         }
         crate::oplog::describe(Some(old), None, c.images());
-        d.extra.get_or_insert_default().keys.extend(lose.iter().map(|k| (k.clone(), self.id)));
+        self.claim(d, rid, lose.iter());
         self.change(c, |o| {
             o.count -= 1;
             lose.iter().for_each(|k| _ = o.keys.remove(k));
@@ -341,6 +354,12 @@ impl Changes {
         self.note(c, rid, Change::Remove(only_id(&id)));
         Ok(())
     }
+}
+fn holds(i: Option<&Index>, doc: &[u8], key: &[u8]) -> Res<bool> {
+    Ok(match i {
+        None => true, // an _id never changes
+        Some(i) => i.keys(doc)?.v.iter().any(|k| k == key),
+    })
 }
 /// {_id: ...}
 pub fn only_id(id: &El) -> Vec<u8> {

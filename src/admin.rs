@@ -1027,6 +1027,7 @@ fn find_index(d: &Data, e: &El) -> Option<String> {
 fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = need_coll(cx, "ns not found ")?;
     let Some(which) = get(cx.body, b"index") else { return err(40414, "BSON field 'dropIndexes.index' is missing but a required field") };
+    drop(cx.srv.db.take(&c)?); // open transactions that wrote here end first
     let was;
     {
         let mut d = c.write();
