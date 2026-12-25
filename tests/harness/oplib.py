@@ -136,3 +136,10 @@ def missing_features(cases, area, path):
     import json
     have = {c["feature"] for c in cases if c["area"] == area}
     return [f["feature"] for f in json.load(open(path)) if f["area"] == area and f["feature"] not in have]
+def adder(cases):
+    """A function that adds cases, and lists of them however deep, to a module's CASES."""
+    def add(*items):
+        for i in items:
+            if isinstance(i, list): add(*i)
+            else: cases.append(i)
+    return add

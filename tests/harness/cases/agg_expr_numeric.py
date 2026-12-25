@@ -2,8 +2,7 @@
 from oplib import *
 
 CASES = []
-def add(*lists):
-    for l in lists: CASES.extend(l if isinstance(l, list) else [l])
+add = adder(CASES)
 
 ONE = ["$abs", "$ceil", "$floor", "$exp", "$ln", "$log10", "$sqrt", "$sigmoid", "$sin", "$cos", "$tan", "$asin", "$acos", "$atan", "$sinh", "$cosh", "$tanh", "$asinh", "$acosh", "$atanh",
        "$degreesToRadians", "$radiansToDegrees", "$bitNot", "$not"]
