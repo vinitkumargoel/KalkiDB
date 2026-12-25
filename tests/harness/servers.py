@@ -1,7 +1,7 @@
 """Starts the servers that cases run on, ours and MongoDB's, on free ports with empty directories."""
 import itertools, os, resource, shutil, signal, socket, subprocess, tempfile, time
 import mongodb
-from wire import Lost, Wire
+from wire import Lost, Refused, Wire
 
 ADMIN = ("boss", "pw", "admin")
 
@@ -30,12 +30,17 @@ class Process:
         if self.proc.poll() is None: self.proc.send_signal(how)
         try: self.proc.wait(60)
         except subprocess.TimeoutExpired: self.proc.kill(); self.proc.wait()
-    def restart(self, how): self.stop(signal.SIGKILL if how == "kill" else signal.SIGTERM); self.start()
+    def restart(self, how): self.stop(signal.SIGKILL if how == "kill" else signal.SIGTERM); self.start(); self.tune()
     def revive(self):
         """Starts the server again if it has crashed, and remembers how it ended. One that was told to shut down stays down."""
         if not self.proc.poll(): return False
         self.crashes.append(f"exit code {self.proc.returncode}: {self.log(5).strip()}")
-        self.start(); return True
+        self.start(); self.tune(); return True
+    def tune(self, user=None):
+        """Looks for expired documents every second, not every minute. A server that can't is left as it is."""
+        self.user = user or getattr(self, "user", None)
+        try: w = Wire(self.port, self.user); w.run({"setParameter": 1, "ttlMonitorSleepSecs": 1, "$db": "admin"}); w.close()
+        except (Lost, Refused): pass
 
 class Pair:
     """Two servers, or two groups of servers, that a case runs on: ours first."""
@@ -68,10 +73,11 @@ class Lab:
             i += n
         return self.add(name, [self.binary, "--dbpath", "{data}", "--port", "{port}", *known])
     def both(self, name, *more):
-        more = ("--setParameter", "ttlMonitorSleepSecs=1", *more)   # not a minute, so that expiry can be tested quickly
         return self.sandpiper(f"ours-{name}", *more), self.mongod(f"mongodb-{name}", *more)
     def pair(self, on, lane=None):
-        if (on, lane) not in self.pairs: self.pairs[on, lane] = getattr(self, "make_" + on)()
+        if (on, lane) not in self.pairs: 
+            pair = self.pairs[on, lane] = getattr(self, "make_" + on)()
+            for s in (pair.ours, pair.real): s.tune(ADMIN if pair.auth else None)
         return self.pairs[on, lane]
     def make_single(self): return Pair(*self.both("single"))
     def make_replset(self):
