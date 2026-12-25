@@ -1,6 +1,7 @@
 // Closed-loop load generator for any MongoDB-compatible server.
 // usage: load port workload conns threads seconds ndocs [journal]
 // workloads: load ping read insert update mixed scan query group (the last two want an index on group, created)
+// SOCKETS=3,4,... in the environment: connections to use that the caller has opened and signed in, for servers that need a user.
 // Prints one JSON line. Every reply is checked for ok:1 and the expected n.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -58,8 +59,8 @@ static size_t seq(B *b, const char *k) { put(b, "\1", 1); size_t a = b->n; put(b
 static void seqend(B *b, size_t a) { u32 n = b->n - a; memcpy(b->p + a, &n, 4); }
 
 typedef struct { int fd; B out, in; size_t sent; u64 t0; int kind; u64 id; } C;
-typedef struct { pthread_t th; int idx, nc; u64 ops, errs, seed; u32 *hist; } T;
-static _Atomic u64 next_id; static u64 t_end; static int batch = 500;
+typedef struct { pthread_t th; int idx, nc, first; u64 ops, errs, seed; u32 *hist; } T;
+static int *sockets, nsockets; static _Atomic u64 next_id; static u64 t_end; static int batch = 500;
 #define HB 200000 // 1 us buckets up to 200 ms, then 1 overflow bucket
 static void build(T *t, C *c) {
   size_t b, a, s; u64 r = mix(t->seed++);
@@ -105,14 +106,14 @@ static int start_op(T *t, C *c) {
 static void *run(void *arg) {
   T *t = arg; int ep = epoll_create1(0), live = 0; C *cs = calloc(t->nc, sizeof(C)); static __thread u8 rb[1 << 18];
   for (int i = 0; i < t->nc; i++) {
-    C *c = &cs[i]; c->fd = socket(AF_INET, SOCK_STREAM, 0); int one = 1; setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, 4);
-    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    if (connect(c->fd, (void *)&a, sizeof a)) { perror("connect"); exit(1); }
+    C *c = &cs[i]; int one = 1; struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    c->fd = nsockets ? sockets[t->first + i] : socket(AF_INET, SOCK_STREAM, 0); setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, 4);
+    if (!nsockets && connect(c->fd, (void *)&a, sizeof a)) { perror("connect"); exit(1); }
     struct epoll_event e = {.events = EPOLLIN, .data.ptr = c}; epoll_ctl(ep, EPOLL_CTL_ADD, c->fd, &e);
   }
   for (int i = 0; i < t->nc; i++) live += start_op(t, &cs[i]);
   while (live) {
-    struct epoll_event ev[128]; int n = epoll_wait(ep, ev, 128, 5000);
+    struct epoll_event ev[128]; int n = epoll_wait(ep, ev, 128, 60000);
     if (n == 0) { fprintf(stderr, "stalled\n"); exit(1); }
     for (int i = 0; i < n; i++) {
       C *c = ev[i].data.ptr; ssize_t r = recv(c->fd, rb, sizeof rb, 0);
@@ -131,8 +132,9 @@ int main(int c, char **v) {
   if (c < 7) return 1;
   port = atoi(v[1]); for (wl = 0; strcmp(names[wl], v[2]); wl++) ; conns = atoi(v[3]); threads = atoi(v[4]); secs = atof(v[5]); ndocs = strtoull(v[6], 0, 10); journal = c > 7 && atoi(v[7]);
   next_id = wl == LOAD ? 0 : ndocs + (now() & 0xffffffffull) * 64;
+  char *env = getenv("SOCKETS"); if (env) { sockets = calloc(conns, sizeof(int)); for (char *x = strtok(env, ","); x && nsockets < conns; x = strtok(0, ",")) sockets[nsockets++] = atoi(x); if (nsockets < conns) return 1; }
   T *ts = calloc(threads, sizeof *ts); u64 t0 = now(); t_end = t0 + secs * 1e9;
-  for (int i = 0; i < threads; i++) { ts[i] = (T){.idx = i, .nc = conns / threads + (i < conns % threads), .seed = mix(t0 + i), .hist = calloc(HB + 1, 4)}; pthread_create(&ts[i].th, 0, run, &ts[i]); }
+  for (int i = 0, first = 0; i < threads; first += ts[i++].nc) { ts[i] = (T){.idx = i, .first = first, .nc = conns / threads + (i < conns % threads), .seed = mix(t0 + i), .hist = calloc(HB + 1, 4)}; pthread_create(&ts[i].th, 0, run, &ts[i]); }
   u64 ops = 0, errs = 0, tot = 0;
   for (int i = 0; i < threads; i++) { pthread_join(ts[i].th, 0); ops += ts[i].ops; errs += ts[i].errs; if (i) for (int j = 0; j <= HB; j++) ts[0].hist[j] += ts[i].hist[j]; }
   double el = (now() - t0) / 1e9; for (int j = 0; j <= HB; j++) tot += ts[0].hist[j];

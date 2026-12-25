@@ -38,41 +38,50 @@ some options are refused or some answers differ. What isn't supported is refused
 | Large features and tools | 10 | 1 | 10 | 21 |
 | **Total** | **343** | **43** | **168** | **554** |
 
-## Benchmark against MongoDB 9.0.9
+## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 
 One 4-core Linux machine: the server had 2 cores and the load generator the other 2, over loopback, with 1 million
 documents. Figures are medians of three rounds. Each connection sends one request and waits for its answer.
+DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 with DocumentDB's extensions and gateway.
 
-| Work | MongoDB 9.0.9 | SandpiperDB | Ratio |
+| Work | MongoDB | DocumentDB | SandpiperDB | against MongoDB | against DocumentDB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bulk load, documents/s | 293,000 | 174,000 | 1,230,000 | 4.2x | 7.1x |
+| Read by id, 64 connections, /s | 32,500 | 12,700 | 231,500 | 7.1x | 18x |
+| Read by id, 1 connection, /s | 17,200 | 2,900 | 25,000 | 1.5x | 8.7x |
+| Indexed query, /s | 13,400 | 7,600 | 131,600 | 9.8x | 17x |
+| Group by, /s | 733 | 341 | 6,300 | 8.6x | 18x |
+| Full scan of 1M documents, /s | 10 | 0.4 | 45 | 4.3x | 113x |
+| Insert, /s | 25,600 | 12,600 | 224,600 | 8.8x | 18x |
+| Insert confirmed on disk (`j: true`), /s | 20,800 | 10,600 | 75,200 | 3.6x | 7.1x |
+| Update, /s | 21,400 | 11,100 | 164,100 | 7.7x | 15x |
+| Mixed reads and writes, /s | 23,700 | 11,400 | 185,400 | 7.8x | 16x |
+| Build an index on 1M documents | 1.30 s | 6.0 s | 1.02 s | 1.3x | 5.9x |
+| Slowest 1% of reads take at least | 4.0 ms | 9.6 ms | 0.64 ms | 6.2x | 15x |
+
+| Footprint | MongoDB | DocumentDB | SandpiperDB |
 | --- | ---: | ---: | ---: |
-| Bulk load, documents/s | 342,000 | 1,569,000 | 4.6x |
-| Read by id, 64 connections, /s | 34,900 | 302,600 | 8.7x |
-| Read by id, 1 connection, /s | 17,400 | 28,600 | 1.6x |
-| Indexed query, /s | 15,500 | 140,500 | 9.1x |
-| Group by, /s | 743 | 6,799 | 9.2x |
-| Full scan of 1M documents, /s | 12 | 52 | 4.3x |
-| Insert, /s | 31,800 | 259,200 | 8.2x |
-| Insert confirmed on disk (`j: true`), /s | 25,000 | 93,800 | 3.7x |
-| Update, /s | 24,800 | 199,800 | 8.1x |
-| Mixed reads and writes, /s | 29,100 | 220,900 | 7.6x |
-| Build an index on 1M documents | 1.57 s | 1.02 s | 1.5x |
-| Slowest 1% of reads take at least | 2.5 ms | 0.37 ms | 6.7x |
+| Own memory, idle | 78 MB | 34 MB | 0.5 MB |
+| Own memory, 1M documents loaded | 696 MB | 182 MB | 21 MB |
+| Own memory, end of the round | 855 MB | 351 MB | 41 MB |
+| Disk, 1M documents loaded | 453 MB | 1,010 MB | 319 MB |
 
-| Footprint | MongoDB 9.0.9 | SandpiperDB |
-| --- | ---: | ---: |
-| Own memory, idle | 78 MB | 0.4 MB |
-| Own memory, 1M documents loaded | 677 MB | 21 MB |
-| Own memory, end of the round | 938 MB | 41 MB |
-| Resident memory with cached files, end of the round | 1,025 MB | 666 MB |
-| Disk, 1M documents loaded | 434 MB | 319 MB |
-| Disk, end of the round | 646 MB | 1,091 MB |
-
-- The rounds are timed, so SandpiperDB had inserted about 1.4 million more documents by the end and MongoDB about 0.23 million.
-  The rows for the end of the round are therefore not like for like.
+- **Settings:** DocumentDB puts every write on disk before it answers unless told otherwise. That was switched off
+  (`synchronous_commit`) except for `j: true`, so that all three promise the same. The rest are defaults. With a cache of a quarter of
+  the machine's memory (`documentdb-tuned` in `tests/bench/run.py`) it used 563 MB and most speeds changed little, but it made
+  1.7 full scans a second.
+- DocumentDB's connections were signed in before the clock started; the other two ran without users. No connection was encrypted.
+- DocumentDB's own memory is that of all its processes with shared pages counted once. Its disk space includes PostgreSQL's
+  write-ahead log. Its index time includes waiting for the background job that builds indexes.
+- **Features:** in the 1,385 cases of `features.py` and `format.py` at commit e62d1e1, over the 554 features above, DocumentDB gives
+  MongoDB's answers for 310 features, partly for 93 and not for 151. SandpiperDB at aac8f3e: 356, 36 and 162. Leaving out differences
+  in form only, such as the order of fields, DocumentDB has 320, 83 and 151. It has transactions and text and geo queries, which
+  SandpiperDB didn't have yet at that commit. The stricter cases added since then haven't been run on DocumentDB.
+- The rounds are timed, so by the end of a round a faster server has inserted more documents.
 - SandpiperDB leaves documents in the operating system's file cache instead of a cache of its own. That memory counts as
   resident, but the system takes it back whenever another program needs it. Reads are slower until it fills again.
-- Why reads stop short of 10x: about 70% of SandpiperDB's time per read is spent in the kernel's network code. An empty
-  command (`ping`) reaches 412,000 a second, so a database that did no work would be about 12x here.
+- Why reads stop short of 10x MongoDB's: about 70% of SandpiperDB's time per read is spent in the kernel's network code. An empty
+  command (`ping`) reaches 304,000 a second, so a database that did no work would be about 9x here.
 - Through one Node.js process the difference is small (from 11% slower to 75% faster in a benchmark of one application),
   because the driver is the bottleneck.
 
