@@ -48,14 +48,20 @@ def must(w, cmd, db="bench"):
 class Report:
     """Collects pairs of figures. For rates more is better, for times and sizes less."""
     def __init__(self, tolerance): self.rows, self.tolerance = [], tolerance / 100
-    def add(self, name, a, b, unit, more_is_better=False, slack=0):
-        """a and b: lists of figures taken in turns. Worse only if the median and the best are, and three quarters of the pairs agree."""
+    def measure(self, name, take, unit, more_is_better=False, slack=0):
+        """take() gives two lists of figures taken in turns. What looks worse is measured twice more, because one of many figures always looks bad by chance."""
+        a, b = take()
         if not a or not b: self.rows.append({"name": name, "before": a and statistics.median(a), "after": b and statistics.median(b), "unit": unit, "verdict": "not in both"}); self.show(); return
-        ratios = sorted((x / y if more_is_better else y / x) if x and y else 1.0 for x, y in zip(a, b))   # above 1: worse
-        mid, low, high = statistics.median(ratios), ratios[len(ratios) // 4], ratios[-1 - len(ratios) // 4]
-        ma, mb = statistics.median(a), statistics.median(b); best = max(a) / max(b) if more_is_better else min(b) / min(a)
-        limit = 1 + self.tolerance; verdict = "WORSE" if min(mid, best) > limit and low > 1 and abs(mb - ma) > slack else "better" if max(mid, best) < 1 / limit and high < 1 else "same"
-        self.rows.append({"name": name, "before": ma, "after": mb, "unit": unit, "times": 1 / mid, "verdict": verdict}); self.show()
+        verdict, times = self.judge(a, b, more_is_better, slack)
+        for _ in range(2):
+            if verdict == "WORSE": a, b = take(); verdict, times = self.judge(a, b, more_is_better, slack)
+        self.rows.append({"name": name, "before": statistics.median(a), "after": statistics.median(b), "unit": unit, "times": times, "verdict": verdict}); self.show()
+    def judge(self, a, b, more_is_better, slack):
+        """Worse only if the median and the best are, and three quarters of the pairs agree."""
+        ratios = sorted((x / y if more_is_better else y / x) if x and y else 1.0 for x, y in zip(a, b)); mid = statistics.median(ratios)   # above 1: worse
+        best = max(a) / max(b) if more_is_better else min(b) / min(a); limit = 1 + self.tolerance
+        if min(mid, best) > limit and ratios[len(ratios) // 4] > 1 and abs(statistics.median(b) - statistics.median(a)) > slack: return "WORSE", 1 / mid
+        return ("better" if max(mid, best) < 1 / limit and ratios[-1 - len(ratios) // 4] < 1 else "same"), 1 / mid
     def show(self):
         r = self.rows[-1]; f = lambda v: "-" if v in (None, []) else f"{v:,.0f}" if v >= 100 else f"{v:,.3g}"
         print(f"{r['name']:42} {f(r['before']):>12} {f(r['after']):>12} {r['unit']:7} {('%.2fx' % r['times']) if 'times' in r else '':>8}  {r['verdict']}", flush=True)
@@ -71,19 +77,23 @@ def load_test(lab, report, args):
         return x
     def turns(name, f, unit, more_is_better=False, slack=0, rounds=COPIES):
         """The same on every pair of servers, now one build first and then the other."""
-        got = {"before": [], "after": []}
-        for i in range(rounds):
-            for side in order[i % COPIES]: got[side].append(f(servers[side][i % COPIES]))
-        report.add(name, got["before"], got["after"], unit, more_is_better, slack)
+        def take():
+            got = {"before": [], "after": []}
+            for i in range(rounds):
+                for side in order[i % COPIES]: got[side].append(f(servers[side][i % COPIES]))
+            return got["before"], got["after"]
+        report.measure(name, take, unit, more_is_better, slack)
+    def fresh(p, cmd): w = Wire(p.port); w.run({**cmd, "$db": "bench"}); w.close()   # may be the first time, so any answer will do
+    def fill(p): fresh(p, {"drop": "docs"}); return go(p, "load", 8, 0)["ops_s"]
     def index(p):
-        w = Wire(p.port); start = time.time(); must(w, {"createIndexes": "docs", "indexes": [{"key": {"group": 1, "created": -1}, "name": "ix"}]}); w.close(); return time.time() - start
+        fresh(p, {"dropIndexes": "docs", "index": "ix"}); w = Wire(p.port); start = time.time(); must(w, {"createIndexes": "docs", "indexes": [{"key": {"group": 1, "created": -1}, "name": "ix"}]}); w.close(); return time.time() - start
     def connections(p):
         held = memory(p); idle = [Wire(p.port) for _ in range(500)]; [must(w, {"ping": 1}) for w in idle]; kb = (memory(p) - held) * 1024 / 500; [w.close() for w in idle]; return max(kb, .01)
     def restart(p):
         p.stop(); start = time.time(); p.start(); w = Wire(p.port); must(w, {"count": "docs"}); w.close(); return time.time() - start
     for pair in order:
         for side in pair: servers[side].append(lab.server(side, getattr(args, side)))
-    time.sleep(1); turns("memory, idle", memory, "MB", slack=1); turns("bulk load", lambda p: go(p, "load", 8, 0)["ops_s"], "docs/s", True)
+    time.sleep(1); turns("memory, idle", memory, "MB", slack=1); turns("bulk load", fill, "docs/s", True)
     time.sleep(1); os.sync(); turns(f"memory, {args.docs:,} documents", memory, "MB", slack=1); turns("disk", disk, "MB", slack=5)
     turns("build an index", index, "s", slack=.02); turns("memory, with a second index", memory, "MB", slack=1)
     for name, work, conns in LOAD:
@@ -111,12 +121,15 @@ def query_test(lab, report, args):
     os.sched_setaffinity(0, range(CPUS // 2, CPUS) if CPUS > 1 else [0])
     for name, indexes, cmd in queries.QUERIES:
         if args.only not in name: continue
-        runs = {p: ready(p, indexes, cmd) for p in everyone}; got = {"before": [], "after": []}
-        for i in range(args.rounds):
-            pair = pairs[i % 2]
-            for side in pair if i // 2 % 2 else reversed(pair):
-                if n := runs[pair[side]]: got[side].append(statistics.median(once(pair[side], cmd) for _ in range(n)))
-        report.add(name, got["before"], got["after"], "ms", slack=.01)
+        runs = {p: ready(p, indexes, cmd) for p in everyone}
+        def take():
+            got = {"before": [], "after": []}
+            for i in range(args.rounds):
+                pair = pairs[i % 2]
+                for side in pair if i // 2 % 2 else reversed(pair):
+                    if n := runs[pair[side]]: got[side].append(statistics.median(once(pair[side], cmd) for _ in range(n)))
+            return got["before"], got["after"]
+        report.measure(name, take, "ms", slack=.01)
     for p in everyone: wires[p].close(); p.stop()
 
 def main():

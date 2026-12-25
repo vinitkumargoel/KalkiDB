@@ -27,7 +27,7 @@ python3 tests/harness/speed.py mongodb target/release/sandpiperdb --queries     
 
 It needs `cc`, takes about two minutes, and should have the machine to itself. `--load` or `--queries` runs one half, `--only text` a part of it.
 The two builds take turns in short slices, and a figure counts as worse only if it is more than 7% off (`--tolerance`) in the median, in the best
-slice and in three quarters of the pairs. Comparing a build with itself should report nothing; if it does, the machine is too busy.
+slice and in three quarters of the pairs, three times in a row. Comparing a build with itself should report nothing; if it does, the machine is too busy.
 Add a line to `queries.py` for each new feature that does work per document.
 
 ## Writing cases
