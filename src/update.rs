@@ -442,6 +442,9 @@ impl Update {
                     for i in list {
                         if let Op::Rename(to) = &i.op {
                             let Some(v) = moved(old, &i.segs, to)? else { continue };
+                            if to.s == "_id" && !insert {
+                                return err(66, "Performing an update on the path '_id' would modify the immutable field '_id'");
+                            }
                             extra.push(Item { segs: to.segs.clone(), op: Op::Set(v), insert_only: false });
                         }
                         kept.push(i);
@@ -470,7 +473,7 @@ impl Update {
         if let Some(id) = id
             && !was.is_some_and(|w| (w.t, w.v) == (id.t, id.v) && !insert)
         {
-            if insert && id.t == ARRAY && !matches!(self, Update::Ops { .. }) {
+            if insert && id.t == ARRAY && !matches!(self, Update::Ops { .. }) && (new != old || matches!(self, Update::Replace(_))) {
                 return err(54, "After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant.");
             }
             if matches!(id.t, ARRAY | REGEX | UNDEF) {
@@ -489,7 +492,7 @@ impl Update {
             return err(15, "the update makes a document that is nested too deeply");
         }
         if new.len() > MAX_DOC {
-            return err(17419, format!("Resulting document after update is larger than {MAX_DOC}"));
+            return err(10334, format!("Resulting document after update is larger than {MAX_DOC}"));
         }
         Ok((new, forced))
     }
@@ -811,7 +814,7 @@ fn edit(cx: &Cx, way: Option<&Way>, old: &[u8], array: bool, items: &[&Item], d:
         let group = &items[k..end];
         work::spend(1 + (end - k))?;
         if o.len() > 2 * MAX_DOC {
-            return err(17419, format!("Resulting document after update is larger than {MAX_DOC}"));
+            return err(10334, format!("Resulting document after update is larger than {MAX_DOC}"));
         }
         k = end;
         let here = Way { up: way, key: s };

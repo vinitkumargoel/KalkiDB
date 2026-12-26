@@ -579,7 +579,7 @@ pub fn cmp_ok(c: Cmp, have: &El, want: &El) -> bool {
     if have.t == want.t {
         match have.t {
             I32 => return is((rd32(have.v) as i32).cmp(&(rd32(want.v) as i32))),
-            STR if c == Cmp::Eq => return have.v == want.v,
+            STR if c == Cmp::Eq => return have.same(want),
             _ => {}
         }
     }
