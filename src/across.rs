@@ -189,13 +189,13 @@ pub fn undo(shard: &str, code: i32) {
         t.lock().unwrap().shards.retain(|s| s.name != shard);
     }
 }
-/// Where to ask later what became of it.
+/// Where to ask later what became of it: empty when it has only read.
 pub fn put_token(o: &mut Vec<u8>) {
-    if let Some(t) = now()
-        && let Some(s) = t.lock().unwrap().shards.iter().find(|s| s.wrote)
-    {
+    if let Some(t) = now() {
         let d = o.begin_el(DOC, b"recoveryToken");
-        o.str("recoveryShardId", &s.name);
+        if let Some(s) = t.lock().unwrap().shards.iter().find(|s| s.wrote) {
+            o.str("recoveryShardId", &s.name);
+        }
         o.end(d);
     }
 }
@@ -203,8 +203,11 @@ pub fn put_token(o: &mut Vec<u8>) {
 pub fn end(cx: &mut Cx, m: &Mesh, o: &mut Vec<u8>) -> Res<()> {
     let num = opt_int(cx.body, "txnNumber", 0);
     let Some(t) = now() else {
-        let Some(at) = opt_str(opt_doc(cx.body, "recoveryToken"), "recoveryShardId") else {
+        let Some(token) = get(cx.body, b"recoveryToken").filter(|t| t.t == DOC) else {
             return err(50940, "Cannot recover the transaction decision without a recoveryToken");
+        };
+        let Some(at) = opt_str(token.v, "recoveryShardId") else {
+            return err(NO_TXN, "Recovery token is empty, meaning the transaction only performed reads and can be safely retried");
         };
         let at = at.to_string();
         if m.set(&at).is_err() {
