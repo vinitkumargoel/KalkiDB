@@ -32,7 +32,7 @@ Test suites of applications and libraries, on MongoDB 9.0.9 and on SandpiperDB:
 | --- | ---: | ---: | --- |
 | NodeBB | 8,593 | 8,593 | |
 | Parse Server | 6,160 | 6,161 | 5 tests failed only on MongoDB, most by its speed on a busy machine. On SandpiperDB 3 read the plan of a `$group`, 1 the text of an error |
-| Mongoose | 5,018 | 5,018 | |
+| Mongoose | 5,018 | 5,018 | On a replica set 4 tests of change streams fail now and then, one of them always: they write before their stream is open, and count on a slow write |
 | Spring Data MongoDB | 2,677 | 2,677 | |
 | TypeORM | 1,729 | 1,729 | |
 | Laravel MongoDB | 1,730 | 1,729 | 1 expects a collection to take at least 8 kB of disk |

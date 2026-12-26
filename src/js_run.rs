@@ -71,10 +71,13 @@ impl<'a> Js<'a> {
         }
         (0, 0)
     }
-    pub fn trace(&self, code_no: i32) -> Trace {
+    /// Where an error comes from. Scripts can fail and go on for ever, so this counts as work.
+    pub fn trace(&mut self, code_no: i32) -> Trace {
         let mut t = Trace { code: code_no, ..Default::default() };
+        let mut n = 0;
         let last = self.vm.frames.len().wrapping_sub(1);
         for (i, f) in self.vm.frames.iter().enumerate().rev() {
+            n += 1;
             let m = &self.vm.mods[f.module as usize];
             if m.m.hidden {
                 continue;
@@ -84,11 +87,13 @@ impl<'a> Js<'a> {
             if t.stack.is_empty() {
                 (t.line, t.col) = (line, col);
             }
+            n += 100 + m.m.src.len() / 32;
             t.stack.push_str(&format!("{}@wasm:function:{line}:{col}\n", c.path));
             if last - i >= 127 {
                 break;
             }
         }
+        self.vm.ticks = self.vm.ticks.saturating_add(n as u32);
         t
     }
     /// What the current instruction works on, in words.
