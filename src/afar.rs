@@ -127,6 +127,7 @@ pub fn session() -> Session {
         ids: vec![],
         privs: vec![],
         ver: 0,
+        acts: false,
         scram: None,
         gone: Default::default(),
         apis: 0,

@@ -19,6 +19,7 @@ use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::expr;
 use crate::explain;
 use crate::follow::{self, Stream, Tap};
+use crate::guard;
 use crate::hash::crc32c;
 use crate::options::{Options, invalid};
 use crate::params;
@@ -243,6 +244,8 @@ pub struct Session {
     pub ids: Vec<[u8; 16]>,
     pub privs: Vec<Priv>,
     pub ver: u64,
+    /// A router's connection, whose last command counted as one of a user's.
+    pub acts: bool,
     pub scram: Option<Scram>,
     /// Raised when the client leaves while a command of its runs.
     pub gone: Arc<AtomicBool>,
@@ -380,6 +383,8 @@ pub enum Need {
     Ns(&'static str),
     Db(&'static str),
     Cluster(&'static str),
+    /// On what the first field names in full: a collection, or a database as a whole.
+    Of(&'static str),
 }
 pub type Run1 = fn(&mut Cx, &mut Vec<u8>) -> Res<()>;
 /// A command: what runs it, what it takes to be allowed, and whether it always leaves the network thread.
@@ -925,12 +930,13 @@ pub fn op_kind(name: &str) -> &'static str {
 /// A command as others may see it: large parts cut, secrets left out.
 pub fn shown(name: &str, body: &[u8]) -> Vec<u8> {
     let secret = matches!(name, "createUser" | "updateUser" | "saslStart" | "saslContinue" | "hello" | "isMaster" | "ismaster");
-    if body.len() < 10_000 && !secret {
+    let named = mesh::part() == Part::Config && get(body, b"$as").is_some();
+    if body.len() < 10_000 && !secret && !named {
         return body.to_vec();
     }
     let mut o = Vec::new();
     let d = o.begin();
-    for e in iter(body) {
+    for e in iter(body).filter(|e| e.key != b"$as") {
         if secret && matches!(e.key, b"pwd" | b"payload" | b"speculativeAuthenticate" | b"customData") {
             o.raw(STR, e.key, &V::str("xxx").b);
         } else if e.v.len() < 2000 {
@@ -1049,7 +1055,11 @@ impl<'a> Cx<'a> {
         if !self.srv.auth {
             return Ok(());
         }
+        guard::restore(self);
         self.refresh()?;
+        if mesh::part() == Part::Config && self.sess.ids.iter().any(auth::is_member) {
+            guard::act_as(self)?;
+        }
         let c = self.arg.as_str().unwrap_or("");
         match n {
             Need::None => Ok(()),
@@ -1058,6 +1068,7 @@ impl<'a> Cx<'a> {
             Need::Ns(a) => self.need(On::Ns(self.db, c), a),
             Need::Db(a) => self.need(On::Db(self.db), a),
             Need::Cluster(a) => self.need(On::Cluster, a),
+            Need::Of(a) => self.need(c.split_once('.').map_or(On::Db(c), |(d, c)| On::Ns(d, c)), a),
         }
     }
     /// What only members of a replica set look at: the session, cluster times, and which version to read.
@@ -2010,13 +2021,33 @@ fn empty_element() -> Vec<u8> {
     o.end(d);
     o
 }
+pub fn may_upsert(cx: &mut Cx) -> Res<()> {
+    if cx.srv.auth && cx.docs("updates")?.0.any(|s| opt_bool(s, "upsert", false)) {
+        cx.need(On::Ns(cx.db, cx.arg.as_str().unwrap_or("")), "insert")?;
+    }
+    Ok(())
+}
+pub fn may_modify(cx: &mut Cx) -> Res<()> {
+    let (remove, up) = (opt_bool(cx.body, "remove", false), opt_bool(cx.body, "upsert", false));
+    [remove.then_some("remove"), (!remove).then_some("update"), up.then_some("insert")].into_iter().flatten().try_for_each(|a| cx.need(On::Ns(cx.db, cx.arg.as_str().unwrap_or("")), a))
+}
 /// Checks the rights a pipeline needs, and notes them for the batches to come.
-fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
+pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
     match stages.first() {
         Some(Stage::Source(n, e)) if matches!(&n[..], "$listLocalSessions" | "$listSessions") && get(e, b"").is_some_and(|e| opt_bool(e.v, "allUsers", false)) => cx.need(On::Cluster, "listSessions")?,
         Some(Stage::Source(n, _)) if n == "$querySettings" => cx.need(On::Cluster, "querySettings")?,
         Some(Stage::Source(n, _)) if n == "$queryStats" => cx.need(On::Cluster, "queryStatsRead")?,
         Some(Stage::Source(n, _)) if n == "$listCatalog" => cx.need(On::Cluster, "listDatabases")?,
+        Some(Stage::Source(n, e)) if n == "$changeStream" => {
+            let all = get(e, b"").is_some_and(|e| opt_bool(e.v, "allChangesForCluster", false));
+            for a in ["changeStream", "find"] {
+                match at.coll {
+                    Some(c) => cx.needs.push((at.db.into(), c.into(), a)),
+                    None => cx.need(On::Db(if all { "" } else { at.db }), a)?,
+                }
+            }
+        }
+        Some(Stage::Source(n, _)) if let Some(a) = [("$collStats", "collStats"), ("$indexStats", "indexStats"), ("$planCacheStats", "planCacheRead")].iter().find(|x| x.0 == n) => cx.needs.push((at.db.into(), at.coll.unwrap_or("").into(), a.1)),
         _ => {}
     }
     stage::rights(stages, at, &mut cx.needs);
@@ -2703,7 +2734,6 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
 fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     const AT: Names = Names { name: "update.updates", q: b"q", u: b"u", c: b"c" };
     let ns = cx.ns()?;
-    let name = cx.arg.as_str().unwrap();
     if let Some(r) = users::write(cx, o) {
         return r;
     }
@@ -2713,9 +2743,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut errs = WriteErrors::default();
     let mut ups: Vec<u8> = vec![];
     let mut nups = 0;
-    if cx.srv.auth && cx.docs("updates")?.0.any(|s| opt_bool(s, "upsert", false)) {
-        cx.need(On::Ns(cx.db, name), "insert")?;
-    }
+    may_upsert(cx)?;
     for (i, s) in cx.many("updates")?.enumerate() {
         cx.parts += 1;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
@@ -2835,7 +2863,6 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (b, ns) = (cx.body, cx.ns()?);
-    let name = cx.arg.as_str().unwrap();
     writable(cx)?;
     let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
     collate("findAndModify", b, coll.as_deref())?;
@@ -2859,9 +2886,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if remove && (up || new) {
         return err(PARSE, if up { "Cannot specify both 'upsert'=true and 'remove'=true " } else { "Cannot specify both 'new'=true and 'remove'=true; 'remove' always returns the deleted document" });
     }
-    for a in [remove.then_some("remove"), (!remove).then_some("update"), up.then_some("insert")].into_iter().flatten() {
-        cx.need(On::Ns(cx.db, name), a)?;
-    }
+    may_modify(cx)?;
     let proj = match get(b, b"fields") {
         Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
         _ => None,

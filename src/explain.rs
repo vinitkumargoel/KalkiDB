@@ -805,6 +805,20 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
 fn planned(s: &[u8]) -> bool {
     iter(s).next().is_some_and(|e| matches!(e.key, b"$match" | b"$sort" | b"$limit" | b"$skip"))
 }
+/// The rights to have this command explained.
+pub fn may(cx: &mut Cx, db: &str, coll: &str, name: &str, b: &[u8]) -> Res<()> {
+    let acts: &[&str] = match name {
+        "update" => &["update"],
+        "delete" => &["remove"],
+        "findAndModify" | "findandmodify" if opt_bool(b, "remove", false) => &["find", "remove"],
+        "findAndModify" | "findandmodify" => &["find", "update"],
+        _ => &["find"],
+    };
+    for a in acts {
+        cx.need(On::Ns(db, coll), a)?;
+    }
+    Ok(())
+}
 /// The same in any database. `command`: what the client asked to have explained.
 fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> {
     let Some(first) = iter(b).next() else { return err(59, "Explain failed due to unknown command: ") };
@@ -817,16 +831,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
         None => return err(73, format!("Collection name has invalid type {}", type_name(first.t))),
     };
     let mut ns = format!("{db}.{coll}");
-    let acts: &[&str] = match name {
-        "update" => &["update"],
-        "delete" => &["remove"],
-        "findAndModify" | "findandmodify" if opt_bool(b, "remove", false) => &["find", "remove"],
-        "findAndModify" | "findandmodify" => &["find", "update"],
-        _ => &["find"],
-    };
-    for a in acts {
-        cx.need(On::Ns(db, coll), a)?;
-    }
+    may(cx, db, coll, name, b)?;
     cx.run.settings = state::settings_for(name, b, cx.db);
     let start = std::time::Instant::now();
     let mut c = cx.srv.db.any(&ns)?;

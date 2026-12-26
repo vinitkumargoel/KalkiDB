@@ -184,6 +184,10 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     check_live(&c)?;
     d.evict(&db.log, &c)
 }
+pub fn may_clone(cx: &mut Cx) -> Res<()> {
+    let to = opt_str(cx.body, "toCollection").unwrap_or("");
+    ["insert", "createIndex", "convertToCapped"].iter().try_for_each(|a| cx.need(On::Ns(cx.db, to), a))
+}
 fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     for (k, e) in [(cx.name, Some(cx.arg)), ("toCollection", get(cx.body, b"toCollection"))] {
         if e.is_none_or(|e| e.t != STR) {
@@ -191,9 +195,7 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
     }
     let to = opt_str(cx.body, "toCollection").unwrap_or("");
-    for a in ["insert", "createIndex", "convertToCapped"] {
-        cx.need(On::Ns(cx.db, to), a)?;
-    }
+    may_clone(cx)?;
     let size = cap(cx)?;
     let new = format!("{}.{to}", cx.db);
     if !valid_ns(&new) {

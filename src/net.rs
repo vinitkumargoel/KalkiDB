@@ -868,6 +868,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         ids: vec![],
         privs: vec![],
         ver: 0,
+        acts: false,
         scram: None,
         gone: gone.clone(),
         apis: 0,

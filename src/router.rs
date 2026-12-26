@@ -16,7 +16,7 @@ use crate::shard::MOVES;
 use crate::shard::{put_majority, shards_in};
 use crate::stage::{self, At};
 use crate::update::Update;
-use crate::{across, cluster, collation, work};
+use crate::{across, cluster, collation, guard, rights, work};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -76,6 +76,7 @@ pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"autocommit").is_some() {
         cx.run.heavy()?;
     }
+    guard::check(cx)?;
     across::enter(cx)?;
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
     let r = if ends { across::end(cx, cx.srv.mesh.as_ref().unwrap(), o) } else { go(cx, local, o) };
@@ -243,10 +244,15 @@ pub fn let_go(set: &Arc<Set>, host: &str, db: &str, coll: &str, id: i64) {
 }
 /// What a router does by itself, for as long as it runs: it ends cursors that were given up.
 pub fn chores() {
+    let mut n = 0u64;
     while !crate::stopped() {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(m) = mesh::srv().and_then(|s| s.mesh.as_ref()) {
             m.txns.expire();
+            n += 1;
+            if n % 10 == 0 {
+                mesh::srv().iter().for_each(|s| guard::tend(s));
+            }
         }
         for (set, host, db, coll, id) in std::mem::take(&mut *DEAD.lock().unwrap()) {
             work::begin(false, None, vec![]);
@@ -1882,6 +1888,7 @@ impl<'a> R<'a, '_> {
         }
         let body = doc(|o| {
             copy(o, b, &["lsid", "txnNumber", "$readPreference"]);
+            guard::put_user(self.cx, o);
             put_common(o, self.cx.db);
         });
         let set = self.m.config()?;
@@ -1894,6 +1901,9 @@ impl<'a> R<'a, '_> {
                 Err(e) => return Err(e),
             }
         };
+        if self.cx.srv.auth && to_config(self.cx.name) {
+            guard::learn(self.cx.srv)?;
+        }
         // the router has seen what it changed
         if let Some(n) = self.cx.arg.as_str() {
             self.m.forget(n);
@@ -2089,15 +2099,34 @@ impl<'a> R<'a, '_> {
         if r.home.is_none() {
             return cmd::open_cursor(self.cx, Kind::List(vec![], 0), format!("{db}.$cmd.listCollections"), 0, true, false, o);
         }
-        let g = repeat(self.m, &[&db], true, || {
+        let own = self.cx.srv.auth && crate::admin::sees_own(self.cx)?;
+        let mut g = repeat(self.m, &[&db], true, || {
             let r = self.route(&db)?;
             open(self.m, &[(r.seat(), self.body(&r, &[], |_| ()))], vec![], 0, 0, false)
         })?;
         let n = get(opt_doc(self.cx.body, "cursor"), b"batchSize").and_then(|e| e.as_i64()).map_or(usize::MAX, |n| n.max(0) as usize);
-        cmd::open_cursor(self.cx, Kind::Far(Box::new(g), None), format!("{db}.$cmd.listCollections"), n, false, false, o)
+        let kind = if own {
+            let mut v = vec![];
+            g.each(usize::MAX, None, &mut |d| {
+                if rights::any_on(&self.cx.sess.privs, &rights::On::Ns(&db, opt_str(d, "name").unwrap_or(""))) {
+                    v.push(d.to_vec());
+                }
+                Ok(true)
+            })?;
+            Kind::List(v, 0)
+        } else {
+            Kind::Far(Box::new(g), None)
+        };
+        cmd::open_cursor(self.cx, kind, format!("{db}.$cmd.listCollections"), n, false, false, o)
     }
     fn list_databases(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let b = self.cx.body;
+        let asked = get(b, b"authorizedDatabases").filter(|e| e.t != NULL).map(|e| e.truthy());
+        let may = self.cx.may(&rights::On::Cluster, "listDatabases");
+        if asked == Some(false) && !may {
+            return err(UNAUTHORIZED, "Insufficient permissions to list all databases");
+        }
+        let everything = !self.cx.srv.auth || may && asked != Some(true);
         // every shard knows some; the filter is for the whole
         let ask = doc(|o| {
             o.i32("listDatabases", 1);
@@ -2136,7 +2165,7 @@ impl<'a> R<'a, '_> {
                     o.end(s);
                 }
             });
-            if f.matches(&d) {
+            if f.matches(&d) && (everything || rights::any_in(&self.cx.sess.privs, n)) {
                 o.raw(DOC, &idx(i), &d);
                 total += size;
                 i += 1;
@@ -2337,7 +2366,7 @@ pub fn spec(name: &str) -> Option<crate::cmd::Spec> {
         "isdbgrid" | "netstat" => Need::None,
         "flushRouterConfig" => Need::Cluster("flushRouterConfig"),
         "getShardVersion" => Need::Cluster("getShardVersion"),
-        n if cluster::theirs(n) => Need::Cluster("listShards"),
+        n if cluster::theirs(n) => Need::None, // the config servers check
         _ => return None,
     };
     Some(Spec(never, need, true))

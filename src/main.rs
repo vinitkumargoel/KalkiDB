@@ -33,6 +33,7 @@ mod fusion;
 mod geo;
 mod geonear;
 mod graph;
+mod guard;
 mod heap;
 mod index;
 mod info;

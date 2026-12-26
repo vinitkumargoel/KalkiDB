@@ -527,15 +527,17 @@ fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
+/// Checks the right to list collections. True: only those that the user has some right on.
+pub fn sees_own(cx: &mut Cx) -> Res<bool> {
+    if cx.may(&On::Db(cx.db), "listCollections") {
+        return Ok(false);
+    }
+    let own = opt_bool(cx.body, "nameOnly", false) && opt_bool(cx.body, "authorizedCollections", false) && rights::any_in(&cx.sess.privs, cx.db);
+    if own { Ok(true) } else { cx.need(On::Db(cx.db), "listCollections").map(|_| false) }
+}
 fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let name_only = opt_bool(cx.body, "nameOnly", false);
-    let mut own = false;
-    if !cx.may(&On::Db(cx.db), "listCollections") {
-        own = name_only && opt_bool(cx.body, "authorizedCollections", false) && rights::any_in(&cx.sess.privs, cx.db);
-        if !own {
-            cx.need(On::Db(cx.db), "listCollections")?;
-        }
-    }
+    let own = sees_own(cx)?;
     let filter = cx.filter(get(cx.body, b"filter").filter(|f| f.t != NULL))?;
     let mut v = vec![];
     for c in colls(&cx.srv.db, cx.db)? {
@@ -1043,8 +1045,12 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(TYPE, "BSON field 'renameCollection.dropTarget' is the wrong type, expected types '[bool, binData]'");
     }
     let (from, to) = (cx.arg.as_str().unwrap_or(""), opt_str(cx.body, "to").unwrap_or(""));
+    may_rename(cx)?;
+    cx.srv.db.rename(from, to, opt_bool(cx.body, "dropTarget", false))
+}
+pub fn may_rename(cx: &mut Cx) -> Res<()> {
     let split = |n: &str| n.split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
-    let ((fd, fc), (td, tc)) = (split(from), split(to));
+    let ((fd, fc), (td, tc)) = (split(cx.arg.as_str().unwrap_or("")), split(opt_str(cx.body, "to").unwrap_or("")));
     let replace = opt_bool(cx.body, "dropTarget", false);
     if fd == td && cx.may(&On::Db(&fd), "renameCollectionSameDB") {
         // it must not turn a collection the user cannot read into one that they can
@@ -1060,7 +1066,7 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if replace {
         cx.need(On::Ns(&td, &tc), "dropCollection")?;
     }
-    cx.srv.db.rename(from, to, replace)
+    Ok(())
 }
 /// Refuses the kinds of index a time series does not take.
 fn series_index(d: &Def, t: &options::Series) -> Res<()> {

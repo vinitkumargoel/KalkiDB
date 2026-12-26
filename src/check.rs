@@ -18,6 +18,9 @@ pub fn internal(k: &[u8]) -> bool {
     if matches!(k, b"_range" | b"_quiet" | b"_uuid" | b"_there" | b"_moved") {
         return crate::mesh::part() == crate::mesh::Part::Shard;
     }
+    if k == b"$as" {
+        return crate::mesh::part() == crate::mesh::Part::Config;
+    }
     matches!(k, b"$configServerState" | b"$replData" | b"$oplogQueryData" | b"$traceCtx" | b"tracking_info" | b"coordinator" | b"expectPrefix" | b"databaseVersion" | b"shardVersion" | b"requestGossipRoutingCache" | b"versionContext")
 }
 /// How MongoDB reads the value of an option.
