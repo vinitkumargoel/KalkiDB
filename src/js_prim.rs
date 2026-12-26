@@ -18,19 +18,33 @@ pub fn find_text(js: &mut Js, s: Id, t: Id, from: usize, back: bool) -> R<Option
     js.flat(t);
     js.flat(s);
     let t = js.flat(t).clone();
-    let s = js.flat(s);
-    let same = |i: usize| (0..m).all(|j| s.at(i + j) == t.at(j));
-    Ok(match (&s, &t) {
-        _ if from > n - m && !back => None,
-        (Text::A(_), Text::W(_)) => None,
+    match (js.flat(s), &t) {
+        _ if from > n - m && !back => return Ok(None),
+        (Text::A(_), Text::W(_)) => return Ok(None),
         (Text::A(a), Text::A(b)) if !back => {
             // both are ASCII, so searching as text is safe
             let (a, b) = (std::str::from_utf8(&a[from..]).unwrap_or(""), std::str::from_utf8(b).unwrap_or(""));
-            a.find(b).map(|i| i + from)
+            return Ok(a.find(b).map(|i| i + from));
         }
-        _ if back => (0..=from.min(n - m)).rev().find(|i| same(*i)),
-        _ => (from..=n - m).find(|i| same(*i)),
-    })
+        _ => {}
+    }
+    // place by place, telling of the work on the way
+    let (mut i, last) = if back { (from.min(n - m), 0) } else { (from, n - m) };
+    loop {
+        let (text, mut units) = (js.flat(s), 0);
+        while units < 1 << 16 {
+            let same = (0..m).take_while(|j| text.at(i + j) == t.at(*j)).count();
+            if same == m {
+                return Ok(Some(i));
+            }
+            if i == last {
+                return Ok(None);
+            }
+            units += same + 1;
+            i = if back { i - 1 } else { i + 1 };
+        }
+        js.work(units / 8)?;
+    }
 }
 pub(super) fn part(js: &mut Js, this: Val, a: &Args, name: &str) -> R<(Id, usize, usize)> {
     let s = text_of(js, this, name)?;

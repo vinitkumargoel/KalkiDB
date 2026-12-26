@@ -49,9 +49,13 @@ pub struct Parser<'a> {
     end: u32,
     nl: bool,
     pub names: Vec<Box<str>>,
-    find: HashMap<Box<str>, Name>,
+    pub find: HashMap<Box<str>, Name>,
     funs: Vec<Ctx>,
     depth: u32,
+    /// How deep the tree of the expression being read reaches, counted like `depth`.
+    low: u32,
+    /// Part of the library, which is read whatever the command that needs it may still do.
+    hidden: bool,
 }
 #[derive(Default)]
 struct Ctx {
@@ -121,7 +125,10 @@ pub fn space(c: char) -> bool {
 
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Parser<'a>> {
-        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: T::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], depth: 0 };
+        Parser::of(src, false)
+    }
+    pub fn of(src: &'a str, hidden: bool) -> R<Parser<'a>> {
+        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: T::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], depth: 0, low: 0, hidden };
         for n in NAMES {
             p.name(n);
         }
@@ -192,7 +199,13 @@ impl<'a> Parser<'a> {
     }
     fn deeper(&mut self) -> R<()> {
         self.depth += 1;
+        self.low = self.low.max(self.depth);
         if self.depth > MAX_DEPTH { self.fail("too much recursion") } else { Ok(()) }
+    }
+    /// What has been read of an expression goes one level down, below what follows it.
+    fn wrap(&mut self) -> R<()> {
+        self.low += 1;
+        if self.low > MAX_DEPTH { self.fail("too much recursion") } else { Ok(()) }
     }
     fn used(&mut self, n: Name) {
         self.funs.last_mut().unwrap().refs.push(n);
@@ -905,18 +918,20 @@ impl<'a> Parser<'a> {
     }
     fn binary(&mut self, min: u8, allow_in: bool) -> R<Node> {
         let pos = self.at;
+        let low = std::mem::replace(&mut self.low, self.depth);
         let mut a = self.unary()?;
-        let depth = self.depth;
         while let Some((l, k)) = self.operator(allow_in) {
             if l <= min && !(l == 12 && min == 12) {
                 break;
             }
-            self.deeper()?; // the tree gets one level deeper with each of a row of operators
+            self.wrap()?; // the tree gets one level deeper with each of a row of operators
             if l == 12 && matches!(a.e, E::Un(..)) {
                 return self.fail("unparenthesized unary expression can't appear on the left-hand side of '**'");
             }
             self.next()?;
+            self.deeper()?;
             let b = self.binary(if l == 12 { 11 } else { l }, allow_in)?;
+            self.depth -= 1;
             let mixed = |n: &Node| matches!(n.e, E::Logic(Logic::And | Logic::Or, ..));
             if k == Set::Logic(Logic::Nullish) && (mixed(&a) || mixed(&b)) || matches!(k, Set::Logic(Logic::And | Logic::Or)) && matches!(a.e, E::Logic(Logic::Nullish, ..)) {
                 return self.fail("cannot use `??` unparenthesized within `||` and `&&` expressions");
@@ -931,7 +946,7 @@ impl<'a> Parser<'a> {
                 },
             };
         }
-        self.depth = depth;
+        self.low = self.low.max(low);
         Ok(a)
     }
     fn unary(&mut self) -> R<Node> {
@@ -999,10 +1014,11 @@ impl<'a> Parser<'a> {
     }
     fn postfix(&mut self) -> R<Node> {
         let pos = self.at;
+        let low = std::mem::replace(&mut self.low, self.depth);
         let mut e = if self.is_word("new") { self.new_expr()? } else { self.primary()? };
-        let (depth, mut chain) = (self.depth, false);
+        let mut chain = false;
         loop {
-            self.deeper()?;
+            self.wrap()?;
             let mut opt = false;
             if self.is("?.") {
                 self.next()?;
@@ -1031,7 +1047,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.depth = depth;
+        self.low = self.low.max(low);
         Ok(if chain { Node { pos, e: E::Chain(Box::new(e)) } } else { e })
     }
     fn member(&mut self) -> R<Name> {
@@ -1065,10 +1081,10 @@ impl<'a> Parser<'a> {
             return Ok(Node { pos, e: E::NewTarget });
         }
         let at = self.at;
+        let low = std::mem::replace(&mut self.low, self.depth);
         let mut e = if self.is_word("new") { self.new_expr()? } else { self.primary()? };
-        let depth = self.depth;
         loop {
-            self.deeper()?;
+            self.wrap()?;
             if self.is("[") {
                 e = self.index(e, at, false)?;
             } else if self.is(".") {
@@ -1080,7 +1096,8 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.depth = depth - 1;
+        self.low = self.low.max(low);
+        self.depth -= 1;
         let a = if self.is("(") { self.args()? } else { vec![] };
         Ok(Node { pos, e: E::New(Box::new(e), a) })
     }

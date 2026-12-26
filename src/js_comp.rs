@@ -239,16 +239,17 @@ struct Comp<'f> {
     codes: Vec<Code>,
     lits: Vec<Lit>,
     names: Vec<Box<str>>,
+    find: HashMap<Box<str>, Name>,
 }
 type R<X> = Result<X, Bad>;
 
 /// Compiles one function expression, or another expression, that is all of src.
 pub fn compile(src: &str, hidden: bool) -> R<(Module, bool)> {
-    let mut p = Parser::new(src)?;
+    let mut p = Parser::of(src, hidden)?;
     let (e, f) = p.whole()?;
-    let names = std::mem::take(&mut p.names);
+    let (names, find) = (std::mem::take(&mut p.names), std::mem::take(&mut p.find));
     let is_fn = matches!(&e.e, E::Func(_)) || matches!(&e.e, E::Paren(x) if matches!(x.e, E::Func(_)));
-    let mut c = Comp { src, fns: vec![], codes: vec![Code::default()], lits: vec![], names };
+    let mut c = Comp { src, fns: vec![], codes: vec![Code::default()], lits: vec![], names, find };
     c.open(Code::default(), Some(&f.inner));
     c.expr(&e)?;
     c.emit(Op::Ret);
@@ -417,13 +418,13 @@ impl<'f> Comp<'f> {
         self.lits.len() as u32 - 1
     }
     fn name(&mut self, s: &str) -> Name {
-        match self.names.iter().position(|n| **n == *s) {
-            Some(i) => i as u32,
-            None => {
-                self.names.push(s.into());
-                self.names.len() as u32 - 1
-            }
+        if let Some(&n) = self.find.get(s) {
+            return n;
         }
+        let n = self.names.len() as Name;
+        self.names.push(s.into());
+        self.find.insert(s.into(), n);
+        n
     }
 
     // ---- variables ----

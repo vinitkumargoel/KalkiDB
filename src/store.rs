@@ -285,7 +285,7 @@ impl Coll {
     pub fn from_entry(e: &[u8]) -> Res<(Coll, Vec<Def>)> {
         let Some(ns) = opt_str(e, "ns") else { return bad("a collection has no name") };
         let uuid = get(e, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
-        let mut options = Options::parse(opt_doc(e, "options"), ns)?;
+        let mut options = crate::expr::from_store(|| Options::parse(opt_doc(e, "options"), ns))?;
         if let Some(s) = get(e, b"size") {
             options.capped = Some((s.as_i64().unwrap_or(0), opt_int(e, "max", 0))); // as catalogs had it at first
         }
@@ -1423,6 +1423,9 @@ impl Db {
             std::mem::swap(d, &mut new.write());
             return Err(e);
         }
+        // under a new name it is there from now on: who reads at an earlier time must not find it
+        new.born.store(if c.ns == to { c.born.load(Acquire) } else { self.log.last().ts }, Release);
+        new.altered.store(c.altered.load(Acquire), Release);
         c.drop.store(true, Release);
         if self.log.replicated() {
             self.moved.lock().unwrap().push((c.ns.clone(), self.log.last().ts));

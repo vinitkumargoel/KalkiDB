@@ -424,10 +424,11 @@ impl Log {
             let Some((slot, file, len, _, _, inside, start)) = found.remove(seq) else { break };
             log.map(slot, &file, 0, SEG)?;
             log.segs[slot].seq.store(*seq, Relaxed);
-            if start.ts > newest.ts {
-                newest = start;
-            }
             if !inside {
+                // of a group that goes on in here the end may be missing, and then it never happened
+                if start.ts > newest.ts {
+                    newest = start;
+                }
                 // its end was in a segment that has been emptied and deleted
                 group.drain(..).for_each(|off| replay(&log, off, &log.rec(off)));
             }
@@ -1055,7 +1056,7 @@ impl Log {
             if !t.left.is_empty() {
                 continue; // a segment filled up since the push
             }
-            break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire), t.pushed_ts, (t.seq, t.pos))
+            break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire), t.pushed_ts, (t.seq, t.pushed))
         };
         let stopping = self.stop.load(Relaxed);
         if at.0 == 0 || self.synced() >= upto && sealed.is_empty() && !stopping {
@@ -1238,6 +1239,12 @@ impl Log {
         let h = unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG), SHDR as usize) };
         (seq, Stamp { ts: rd64(&h[48..]), term: rd32(&h[56..]), ..NEVER })
     }
+    /// Does a segment begin inside a group of records?
+    pub fn starts_inside(&self, seq: u64) -> bool {
+        let Some(slot) = self.segs.iter().position(|s| s.seq.load(Acquire) == seq) else { return false };
+        // SAFETY: a segment with a number has its file mapped, header included.
+        unsafe { *self.addr(slot as u64 * SEG).add(24) == 1 }
+    }
     /// Where a segment's records begin.
     pub fn first_of(&self, seq: u64) -> (u64, u64) {
         (seq, SHDR)
@@ -1271,6 +1278,7 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bson::Write as _;
     use std::sync::mpsc;
 
     /// A catalog change flushes the log itself. Those who wait for that flush must hear of it all the same.
@@ -1294,6 +1302,44 @@ mod tests {
             }
             log.close();
         });
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A group of records that goes on in a second segment, of which only the beginning has reached the files.
+    #[test]
+    fn half_a_group_never_happened() {
+        let dir = std::env::temp_dir().join(format!("sandpiperdb-half-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |kept: &mut usize| Log::open(dir.to_str().unwrap(), None, |_, _, _| *kept += 1, |_| {}).unwrap();
+        let data = |n: usize| {
+            let mut o = vec![];
+            let d = o.begin();
+            o.raw(crate::bson::BIN, b"b", &[&(n as u32).to_le_bytes()[..], &vec![0; n + 1]].concat());
+            o.end(d);
+            o
+        };
+        let log = open(&mut 0);
+        log.replicate();
+        log.allow(Some(1));
+        log.put_op(NOTE, 0, 0, &data(10), b'n' as u32, &[]).unwrap();
+        log.sync();
+        let before = log.last();
+        let (large, n) = (data(SEG as usize / 64), 66);
+        let mut g = log.group(n as u64 * rec_size(large.len() + 100), 1).unwrap();
+        for i in 0..n {
+            g.put(NOTE, 0, 0, &large, 0, b'n' as u32, &[], i + 1 == n);
+        }
+        drop(g);
+        assert_eq!(log.tail.lock().unwrap().seq, 2, "the group is to reach the second segment");
+        log.push();
+        let second = log.path(log.tail.lock().unwrap().slot);
+        drop(log);
+        File::options().write(true).open(second).unwrap().set_len(SHDR).unwrap();
+        let mut kept = 0;
+        let log = open(&mut kept);
+        // Who copies from another member asks for what comes after this.
+        assert_eq!((kept, log.last().ts), (1, before.ts), "it claims a group that it does not have");
         drop(log);
         std::fs::remove_dir_all(&dir).unwrap();
     }

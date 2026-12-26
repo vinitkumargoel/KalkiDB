@@ -143,9 +143,11 @@ class MongoClient extends EventEmitter {
     const read = DESERIALIZE.some((n) => options?.[n] !== undefined) ? { ...this.read, ...pick(options, DESERIALIZE) } : this.read;
     if (read.raw) read.fieldsAsRaw = { firstBatch: true, nextBatch: true };
     const r = BSON.deserialize(reply, read);
-    if (check && !r.ok) {
-      if (r.code === 91) throw new MongoAPIError(r.errmsg);
-      throw new MongoServerError(r);
+    // without promoteValues numbers are objects, which are never falsy
+    if (check && Number(r.ok) !== 1) {
+      const e = read.promoteValues === false ? BSON.deserialize(reply) : r;
+      if (e.code === 91) throw new MongoAPIError(e.errmsg);
+      throw new MongoServerError(e);
     }
     return r;
   }

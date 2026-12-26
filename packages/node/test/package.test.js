@@ -288,3 +288,15 @@ test("worker threads", async () => {
   await Promise.all(Array.from({ length: 6 }, (_, n) => new Promise((yes, no) => new Worker(code, { eval: true, workerData: { n, path: `${dir}/db`, module: path.join(__dirname, "..") } }).on("exit", yes).on("error", no))));
   assert.equal(await c.countDocuments(), 1200);
 });
+
+test("errors when numbers stay objects", async () => {
+  const other = await MongoClient.connect(`${dir}/other`, { transactions: true, promoteValues: false });
+  try {
+    await assert.rejects(other.db("shore").command({ nosuch: 1 }), (e) => e instanceof MongoServerError && e.code === 59);
+    await other.db("shore").createCollection("log", { capped: true, size: 4096 });
+    await assert.rejects(other.db("shore").createCollection("log", { capped: true, size: 8192 }), { code: 48 });
+    assert.equal(Number((await other.db("admin").command({ ping: 1 })).ok), 1);
+  } finally {
+    await other.close();
+  }
+});

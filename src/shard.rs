@@ -37,7 +37,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "_beShard" => &["config"],
         "_block" => &["id", "tell", "reads", "most"],
         "_unblock" => &["id", "v"],
-        "_take" => &["id", "op", "into", "from", "uuid", "shards", "_range"],
+        "_take" => &["id", "op", "into", "from", "donors", "uuid", "shards", "_range"],
         "_taken" => &["upto", "most", "stop", "into"],
         "_carriedOut" => &["session", "number"],
         "_records" => &["after", "ranges", "key"],
@@ -900,7 +900,8 @@ pub fn no_write_error(d: Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-/// The optime a promise of a change stream stands for: everything before it has come, but nothing is said of what happened at it.
+/// The optime before which everything has come, going by an answer of a change stream that has no events. Without news the
+/// stream goes on giving the token of its last event, and nothing else that happened at that time is still to come.
 pub fn token_time(d: &[u8]) -> u64 {
-    opt_str(opt_doc(opt_doc(d, "cursor"), "postBatchResumeToken"), "_data").and_then(Token::read).map_or(0, |t| t.ts)
+    opt_str(opt_doc(opt_doc(d, "cursor"), "postBatchResumeToken"), "_data").and_then(Token::read).map_or(0, |t| t.past())
 }
