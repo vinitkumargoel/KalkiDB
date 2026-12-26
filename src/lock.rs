@@ -1,9 +1,11 @@
 //! A readers-writer lock whose waiting can have a limit. Network threads serve many clients, so they must not sleep behind
 //! one slow command: they give up after a moment and hand their command to a pool thread, which may wait.
+use crate::fail;
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::{self, LockResult, MutexGuard, TryLockError, TryLockResult};
 use std::time::{Duration, Instant};
 
 /// Tries at a busy lock before sleeping on it, a few microseconds in all.
@@ -208,6 +210,38 @@ impl<T> Drop for Writing<'_, T> {
         HOLDING.set(HOLDING.get() - 1);
         self.0.state.store(0, SeqCst);
         self.0.freed();
+    }
+}
+
+/// The standard mutex, for what belongs to one database. When that has failed, threads left while they had it, and it is no news
+/// that what it holds may be half changed: those who come after must find their way out, and destructors must not panic.
+#[derive(Default)]
+pub struct Mutex<T>(sync::Mutex<T>);
+impl<T> Mutex<T> {
+    pub const fn new(data: T) -> Mutex<T> {
+        Mutex(sync::Mutex::new(data))
+    }
+    #[inline]
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+        match self.0.lock() {
+            Err(e) if fail::failed() => Ok(e.into_inner()),
+            r => r,
+        }
+    }
+    pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
+        match self.0.try_lock() {
+            Err(TryLockError::Poisoned(e)) if fail::failed() => Ok(e.into_inner()),
+            r => r,
+        }
+    }
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        self.0.get_mut()
+    }
+    pub fn into_inner(self) -> LockResult<T> {
+        self.0.into_inner()
+    }
+    pub fn is_poisoned(&self) -> bool {
+        self.0.is_poisoned()
     }
 }
 

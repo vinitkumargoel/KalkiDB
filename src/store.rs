@@ -3,6 +3,8 @@
 //! Lock order: one collection's data, then the catalog, then the log's tail. No thread holds two collections at once, except
 //! to commit a transaction: that locks them in the order of their ids. A collection can be in use for long, so nobody waits
 //! for one with the catalog locked.
+use crate::fail;
+use crate::lock::Mutex;
 use crate::auth::{self, Cred, Mech};
 use crate::bson::*;
 use crate::btree::Tree;
@@ -24,7 +26,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, RwLock};
 use std::time::{Duration, Instant};
 
 /// How long a network thread waits for a lock before the command moves to the pool.
@@ -167,8 +169,7 @@ impl Drop for Changing<'_> {
     fn drop(&mut self) {
         // The log on disk is sound, so a restart puts right what is in memory.
         if self.0.busy && std::thread::panicking() {
-            eprintln!("fatal: a change to a collection failed halfway; stopping, a restart recovers");
-            std::process::abort()
+            fail::mark(format_args!("a change to a collection failed halfway; stopping, a restart recovers"));
         }
     }
 }
@@ -712,7 +713,7 @@ thread_local! {
     pub static NEXT_UUID: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
 }
 /// Replaces a file in one step: after a crash it holds either what it did or all of this. After an error it is unchanged.
-/// When nobody can say which of the two the disk has, the process ends, as it does when the log can't be flushed: going on with
+/// When nobody can say which of the two the disk has, the database has failed, as when the log can't be flushed: going on with
 /// the old one in memory would lose what is written from then on, if the disk has the new one.
 pub fn write_whole(file: &Path, parts: &[&[u8]]) -> io::Result<()> {
     let tmp = file.with_extension("new");
@@ -722,10 +723,11 @@ pub fn write_whole(file: &Path, parts: &[&[u8]]) -> io::Result<()> {
     }
     f.sync_all()?;
     let dir = std::fs::File::open(file.parent().unwrap())?;
+    fail::check()?;
     std::fs::rename(&tmp, file)?;
     if let Err(e) = dir.sync_all() {
-        eprintln!("fatal: flushing {} to disk failed after it was replaced: {e}", file.display());
-        std::process::abort();
+        fail::leave(format_args!("flushing {} to disk failed after it was replaced: {e}", file.display()));
+        return Err(fail::error().into());
     }
     Ok(())
 }
@@ -771,6 +773,9 @@ impl Db {
     pub fn open(dir: &str, repl: bool, cut: Option<u64>) -> io::Result<Arc<Db>> {
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
         let lock = lock_dir(dir)?;
+        if fail::again() {
+            crate::log::settle(Path::new(dir))?;
+        }
         let bad = |m: &str| io::Error::other(format!("catalog: {m}"));
         let file = Path::new(dir).join("catalog");
         // after a cut, the newest catalog from before it
@@ -877,9 +882,11 @@ impl Db {
         // Rebuild lookup tables and indexes, one collection per core at a time.
         let work = Mutex::new(defs);
         let fail = Mutex::new(None);
+        let own = crate::own::own();
         std::thread::scope(|s| {
             for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
                 s.spawn(|| {
+                    crate::own::enter(own);
                     loop {
                         let Some((id, defs)) = work.lock().unwrap().pop() else { return };
                         let mut d = by_id[&id].write();
@@ -1131,6 +1138,7 @@ impl Db {
         o[..8].copy_from_slice(&sum.to_le_bytes());
         // The writes before this change first: a renamed collection must not come back from a power cut without its documents.
         self.log.sync();
+        fail::check()?;
         let file = self.dir.join("catalog");
         if self.log.replicated()
             && let Ok(old) = Stored::read(&file)
@@ -1495,6 +1503,7 @@ impl Db {
     /// Accounts for dropped collections, then rewrites the emptiest segments while a third of the space is dead.
     pub fn tidy(&self) -> Res<()> {
         let _busy = self.tidying.lock().unwrap();
+        fail::check()?;
         if gate::shut() { Ok(()) } else { gate::free(|| self.tidy_up()) }
     }
     fn tidy_up(&self) -> Res<()> {
@@ -1675,6 +1684,7 @@ impl Db {
             return Ok(false); // something was renamed or dropped meanwhile; the next round takes it
         }
         self.log.sync();
+        fail::check()?;
         if self.log.replicated() {
             self.log.retire(slot);
             self.log.drop_retired(self.committed.load(Acquire))?;

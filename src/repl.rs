@@ -1,4 +1,5 @@
 //! Replica sets: who the members are, which state this one is in, and the commands about it.
+use crate::lock::Mutex;
 use crate::bson::*;
 use crate::cmd::{Cx, Server};
 use crate::config::{Config, INCOMPATIBLE, INVALID};
@@ -15,7 +16,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Was this database opened as one of a member of a replica set?

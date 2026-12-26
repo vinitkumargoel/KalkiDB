@@ -1,12 +1,14 @@
 //! What belongs to one open database, for code that reaches it from everywhere. A server has only one, and its threads need do
 //! nothing; an application can have several open, and says on each thread which one it works for.
-use crate::{gate, seen, state};
+use crate::lock::Mutex;
+use crate::{fail, gate, seen, state};
 use std::cell::Cell;
 use std::sync::atomic::AtomicBool;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 #[derive(Default)]
 pub struct Own {
+    pub fail: fail::Own,
     pub state: state::Own,
     pub gate: gate::Own,
     pub seen: seen::Own,

@@ -21,10 +21,7 @@ pub struct Applier {
 }
 /// There is no way back once the log has the record. A restart brings the data in line with the log.
 fn sure<T>(r: Res<T>) -> T {
-    r.unwrap_or_else(|e| {
-        eprintln!("fatal: a change made by another member could not be carried out: {}", e.msg);
-        std::process::abort()
-    })
+    r.unwrap_or_else(|e| crate::fail::stop(format_args!("a change made by another member could not be carried out: {}", e.msg)))
 }
 fn change(db: &Db, c: &Coll, d: &mut Changing, r: &Rec, p: Place) {
     let go = |d: &mut Changing| {

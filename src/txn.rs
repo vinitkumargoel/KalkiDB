@@ -1,4 +1,6 @@
 //! Sessions: retryable writes, and transactions from their first statement to commit or abort. Only on members of a replica set.
+use crate::fail;
+use crate::lock::Mutex;
 use crate::bson::*;
 use crate::cmd::Cx;
 use crate::err::*;
@@ -10,7 +12,7 @@ use crate::store::{Changing, Coll, Db};
 use crate::work;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const NO_TXN: i32 = 251;
@@ -936,10 +938,7 @@ impl Changes {
         let ts = g.last;
         work::begin(false, None, vec![]); // nothing may stop it now
         let sure = |r: Res<u32>| {
-            r.unwrap_or_else(|e| {
-                eprintln!("fatal: a transaction could not be carried out after it was checked: {}", e.msg);
-                std::process::abort()
-            })
+            r.unwrap_or_else(|e| fail::stop(format_args!("a transaction could not be carried out after it was checked: {}", e.msg)))
         };
         if !note.is_empty() {
             g.put(NOTE, 0, 0, &note, 0, oplog::COMMAND as u32 | TXN | oplog::SESSION, who, ops.is_empty());

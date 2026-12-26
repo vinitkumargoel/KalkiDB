@@ -1,4 +1,6 @@
 //! Wire messages in, replies out: command dispatch, reads and writes. Administration is in admin.rs.
+use crate::fail;
+use crate::lock::Mutex;
 use crate::admin;
 use crate::agg::{self, Agg, Env, Stage};
 use crate::analyze;
@@ -51,7 +53,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter::Peekable;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const MAX_MSG: usize = 48_000_000;
@@ -202,6 +204,9 @@ impl Server {
         loop {
             for _ in 0..5 {
                 std::thread::park_timeout(Duration::from_millis(200)); // whoever sets `quit` may wake it
+                if fail::failed() {
+                    return stop();
+                }
                 if self.quit.load(Acquire) || crate::stopped() {
                     if !self.quit.load(Acquire) {
                         self.repl.iter().for_each(|r| r.leave(self));
@@ -602,11 +607,15 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
 fn guarded(srv: &Server, o: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>) -> Ran) -> Ran {
     let mark = o.len();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(o))).unwrap_or_else(|_| {
-        if !srv.db.log.sound() {
-            eprintln!("fatal: a command failed while it changed shared data; stopping, a restart recovers");
-            std::process::abort();
+        if !fail::failed() && !srv.db.log.sound() {
+            fail::mark(format_args!("a command failed while it changed shared data; stopping, a restart recovers"));
         }
+        work::end();
         o.truncate(mark);
+        if fail::failed() {
+            write_error(&fail::error(), o);
+            return Ran::Done(0);
+        }
         write_error(&Err { code: 1, msg: "internal error; the server's log says more".into(), extra: vec![] }, o);
         Ran::Done(0)
     })
