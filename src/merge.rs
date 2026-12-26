@@ -56,6 +56,8 @@ struct Rules {
     named: bool,
     /// At a router: has the collection been looked at?
     seen: bool,
+    /// Was the collection not there at first? Then its rule for comparing text doesn't matter, as on MongoDB.
+    new: bool,
 }
 pub struct Merge {
     r: Rules,
@@ -67,7 +69,7 @@ pub struct Merge {
 
 impl Merge {
     pub fn parse(e: &El, at: &At) -> Res<Merge> {
-        let mut r = Rules { db: at.db.into(), coll: String::new(), on: vec![Path::new("_id")], matched: Matched::Merge, missed: Missed::Insert, lets: vec![], vars: vec![], nulls: None, named: false, seen: false };
+        let mut r = Rules { db: at.db.into(), coll: String::new(), on: vec![Path::new("_id")], matched: Matched::Merge, missed: Missed::Insert, lets: vec![], vars: vec![], nulls: None, named: false, seen: false, new: false };
         match e.t {
             STR => {
                 r.coll = named(NAME, e.as_str().unwrap_or(""), at).map_err(|x| if e.as_str() == Some("") { Err { msg: format!("Invalid {NAME} target namespace: '{}'", at.db), ..x } } else { x })?.into();
@@ -364,7 +366,7 @@ impl Rules {
         let rule = crate::collation::current();
         if let [p] = &self.on[..]
             && p.s == "_id"
-            && c.is_none_or(|c| crate::collation::same(c.rule, rule))
+            && (self.new || c.is_none_or(|c| crate::collation::same(c.rule, rule)))
         {
             return Ok(None);
         }
@@ -534,6 +536,7 @@ impl Step for Merge {
         let none = Data::default();
         let d = c.as_ref().map(|c| c.look()).transpose()?;
         let d = d.as_deref().unwrap_or(&none);
+        self.r.new = c.is_none();
         let i = self.r.index(c.as_ref(), d)?;
         self.r.nulls = self.r.nulls.or(Some(!i.and_then(|i| d.idx.get(i)).is_some_and(|i| i.def.sparse)));
         Ok(())
