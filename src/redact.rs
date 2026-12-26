@@ -1,5 +1,5 @@
 //! $redact: an expression decides for a document, and for those inside it, whether to keep them, drop them or look further.
-use crate::agg::{Env, Sink, Step};
+use crate::agg::{Env, Sink, Step, shown};
 use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ex};
@@ -27,8 +27,7 @@ impl Redact {
                 o.end(start);
             }
             _ => {
-                let got = if v.t == MISSING { "MISSING".into() } else { expr::json(&v.el()) };
-                return err(17053, format!("$redact's expression should not return anything aside from the variables $$KEEP, $$DESCEND, and $$PRUNE, but returned {got}"));
+                return err(17053, format!("$redact's expression should not return anything aside from the variables $$KEEP, $$DESCEND, and $$PRUNE, but returned {}", shown(&v.el())));
             }
         }
         Ok(true)

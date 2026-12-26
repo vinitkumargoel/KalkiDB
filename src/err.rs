@@ -23,7 +23,9 @@ impl Err {
         self.because(|| format!("Plan executor error during {cmd}"))
     }
     fn because(mut self, f: impl Fn() -> String) -> Err {
-        if self.code > 0 && !matches!(self.code, TIMEOUT | INTERRUPTED | crate::exec::KILLED) {
+        // a document that cannot be sent is found only when it is
+        let sending = self.msg.starts_with("cannot convert document to BSON");
+        if self.code > 0 && !sending && !matches!(self.code, TIMEOUT | INTERRUPTED | crate::exec::KILLED) {
             self.msg = format!("{} :: caused by :: {}", f(), self.msg);
         }
         self

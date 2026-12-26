@@ -17,34 +17,29 @@ use std::collections::HashMap;
 #[derive(Clone)]
 pub enum Key {
     Ex(Ex),
-    /// Fields with an expression each. All are in every group: what is missing is null.
-    Doc(Vec<(Box<[u8]>, Ex)>),
+    /// A document of one field, which is null when its value is missing. With more fields it is left out.
+    Field(Box<[u8]>, Ex),
     Bucket(Ex, Vec<V<'static>>, Option<V<'static>>),
 }
 impl Key {
-    fn exprs(&self) -> impl Iterator<Item = &Ex> {
-        let (one, all) = match self {
-            Key::Ex(e) | Key::Bucket(e, ..) => (Some(e), &[][..]),
-            Key::Doc(v) => (None, &v[..]),
-        };
-        one.into_iter().chain(all.iter().map(|x| &x.1))
+    pub fn deps(&self, out: &mut Vec<String>) -> bool {
+        match self {
+            Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e.deps(out),
+        }
     }
     fn bind(&mut self, vars: &[(String, V<'static>)]) {
         match self {
-            Key::Ex(e) | Key::Bucket(e, ..) => e.bind(vars),
-            Key::Doc(v) => v.iter_mut().for_each(|x| x.1.bind(vars)),
+            Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e.bind(vars),
         }
     }
     fn of(&self, c: &Ctx) -> Res<V<'static>> {
         let v = match self {
             Key::Ex(e) => e.eval(c)?.owned(),
-            Key::Doc(parts) => {
-                let mut o = vec![];
+            Key::Field(k, e) => {
+                let v = e.eval(c)?;
+                let mut o = Vec::with_capacity(v.b.len() + k.len() + 8);
                 let d = o.begin();
-                for (k, e) in parts {
-                    let v = e.eval(c)?;
-                    o.raw(if v.t == MISSING { NULL } else { v.t }, k, &v.b);
-                }
+                o.raw(if v.t == MISSING { NULL } else { v.t }, k, &v.b);
                 o.end(d);
                 V::own(DOC, o)
             }
@@ -127,8 +122,9 @@ pub trait Step: Send + Sync {
     }
     /// The rights it needs: database, collection and action.
     fn needs(&self, _at: &At, _out: &mut Vec<Need>) {}
-    fn inner(&self) -> &[Stage] {
-        &[]
+    /// The one path it writes, when it changes nothing else.
+    fn writes(&self) -> Option<&str> {
+        None
     }
 }
 pub type Need = (String, String, &'static str);
@@ -224,13 +220,13 @@ pub fn made(doc: &[u8]) -> Res<()> {
 impl Pipe {
     fn new(stages: Vec<Stage>) -> Pipe {
         let mut ops: Vec<Op> = vec![];
-        let mut it = stages.into_iter().peekable();
+        let mut it = stages.into_iter();
         while let Some(s) = it.next() {
             let w = match &s {
                 Stage::Limit(n) | Stage::Skip(n) => Work::Left(*n),
                 Stage::Count(_) => Work::Left(0),
                 Stage::Group(..) => Work::Groups(Groups::default()),
-                Stage::Sort(_) => Work::Sort { v: vec![], n: 0, top: if let Some(Stage::Limit(n)) = it.peek() { *n as usize } else { 0 } },
+                Stage::Sort(_) => Work::Sort { v: vec![], n: 0, top: most(it.as_slice()) },
                 Stage::Window { .. } | Stage::Sample(_) => Work::Docs(vec![], 0),
                 Stage::Facet(f) => Work::Facet(f.iter().map(|x| Pipe::new(x.1.clone())).collect()),
                 _ => Work::None,
@@ -253,6 +249,14 @@ impl Pipe {
         }
         self.closed = true;
         Ok(())
+    }
+}
+/// How many documents the stages after a $sort want from it; 0 for all.
+fn most(rest: &[Stage]) -> usize {
+    match rest {
+        [Stage::Limit(n), ..] => *n as usize,
+        [Stage::Skip(s), Stage::Limit(n), ..] => s.saturating_add(*n) as usize,
+        _ => 0,
     }
 }
 /// Pushes one document into the stages. False: no more are wanted.
@@ -286,7 +290,10 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Root(e, what), _) => {
             let v = e.eval(&Ctx::new(doc))?;
-            root(&v, what, doc)?;
+            if v.t != DOC {
+                return not_root(&v, what, e, doc);
+            }
+            made(&v.b)?;
             feed(rest, &v.b, out, env)
         }
         (Stage::Skip(_), Work::Left(left)) => {
@@ -322,7 +329,11 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Sort(spec), Work::Sort { v, n, top }) => {
             let mut k = vec![];
-            sort_key(doc, spec, &mut k)?;
+            match &spec[..] {
+                // an _id that is an array counts as a whole
+                [(p, down)] if p.s == "_id" => encode_dir(&get(doc, b"_id").unwrap_or(El { t: NULL, key: b"", v: b"" }), *down, &mut k),
+                _ => sort_key(doc, spec, &mut k)?,
+            }
             *n += 1;
             mem.grow((k.len() + doc.len() + 80) as isize)?;
             v.push((k, *n, doc.to_vec()));
@@ -520,19 +531,44 @@ impl Op {
     }
 }
 /// The value at a path, which arrays end.
-fn under<'a>(doc: &'a [u8], segs: &[Box<[u8]>]) -> Option<El<'a>> {
+pub fn under<'a>(doc: &'a [u8], segs: &[Box<[u8]>]) -> Option<El<'a>> {
     let (last, first) = segs.split_last()?;
     let d = first.iter().try_fold(doc, |d, s| get(d, s).filter(|e| e.t == DOC).map(|e| e.v))?;
     get(d, last)
+}
+/// A value as messages of running stages show it.
+pub fn shown(e: &El) -> String {
+    let list = |names: bool| {
+        let one = |x: El| if names { format!("{}: {}", String::from_utf8_lossy(x.key), shown(&x)) } else { shown(&x) };
+        iter(e.v).take(100).map(one).collect::<Vec<_>>().join(", ")
+    };
+    match e.t {
+        MISSING => "MISSING".into(),
+        DOC => format!("{{{}}}", list(true)),
+        ARRAY => format!("[{}]", list(false)),
+        DATE => crate::date::Zone::get("UTC").and_then(|z| crate::date::format("%Y-%m-%dT%H:%M:%S.%LZ", e.millis(), &z)).unwrap_or_default(),
+        _ => expr::json(e),
+    }
+}
+/// Shows the fields that the expression reads of the document.
+fn not_root(v: &V, what: &str, e: &Ex, doc: &[u8]) -> Res<bool> {
+    let mut reads = vec![];
+    if !e.deps(&mut reads) {
+        return root(v, what, doc).map(|_| true);
+    }
+    let mut o = vec![];
+    let d = o.begin();
+    iter(doc).filter(|x| reads.iter().any(|r| r.split('.').next().is_some_and(|r| r.as_bytes() == x.key))).for_each(|x| o.el(&x));
+    o.end(d);
+    root(v, what, &o).map(|_| true)
 }
 /// Checks what is to take a document's place.
 fn root(v: &V, what: &str, doc: &[u8]) -> Res<()> {
     if v.t == DOC {
         return made(&v.b);
     }
-    let shown = if v.t == MISSING { "MISSING".into() } else { expr::json(&v.el()) };
-    let from = expr::json(&El { t: DOC, key: b"", v: doc });
-    err(40228, format!("{what} must evaluate to an object, but resulting value was: {shown}. Type of resulting value: '{}'. Input document: {from}", type_name(v.t)))
+    let from = shown(&El { t: DOC, key: b"", v: doc });
+    err(40228, format!("{what} must evaluate to an object, but resulting value was: {}. Type of resulting value: '{}'. Input document: {from}", shown(&v.el()), type_name(v.t)))
 }
 pub fn each_doc(mut d: &[u8], mut f: impl FnMut(usize, &[u8])) {
     let mut i = 0;
@@ -618,7 +654,14 @@ impl Stage {
             Stage::Lookup(l) => vec![&l.pipe],
             Stage::Union(_, p) => vec![p],
             Stage::Facet(f) => f.iter().map(|x| &x.1[..]).collect(),
-            Stage::Step(s) => vec![s.inner()],
+            _ => vec![],
+        }
+    }
+    pub fn inner_mut(&mut self) -> Vec<&mut Vec<Stage>> {
+        match self {
+            Stage::Lookup(l) => vec![&mut l.pipe],
+            Stage::Union(_, p) => vec![p],
+            Stage::Facet(f) => f.iter_mut().map(|x| &mut x.1).collect(),
             _ => vec![],
         }
     }
@@ -681,7 +724,7 @@ fn deps(v: &[Stage]) -> Option<Vec<String>> {
             Stage::Sort(s) => o.extend(s.iter().map(|x| x.0.s.clone())),
             Stage::Project(p) => return p.deps(&mut o).then_some(o),
             Stage::Group(k, a) => {
-                let ok = k.exprs().all(|e| e.deps(&mut o));
+                let ok = k.deps(&mut o);
                 return (ok && a.iter().all(|a| a.deps(&mut o))).then_some(o);
             }
             Stage::Step(s) => return s.deps(&mut o).then_some(o),

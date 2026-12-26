@@ -5,10 +5,11 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ex, SortSpec};
 use crate::geonear::{self, GeoNear};
-use crate::project::{Proj, names};
+use crate::optimize::optimize;
+use crate::project::{Proj, USE, names};
 use crate::query::{self, Path, key_str};
 use crate::window::window;
-use crate::{info, redact};
+use crate::{bucket_auto, densify, info, redact};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
 #[derive(Clone, Copy)]
@@ -35,7 +36,7 @@ impl In {
 }
 const MAX_STAGES: usize = 1000;
 /// Stages that make their own documents, and so come first.
-const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog"];
+const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog"];
 /// Those of them that no collection is needed for.
 const ALONE: &[&str] = &["$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog"];
 
@@ -54,11 +55,12 @@ fn shown(name: &str) -> &str {
 }
 
 pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
-    let v = parse_in(p, at, In::Top)?;
+    let mut v = parse_in(p, at, In::Top)?;
     // each stage calls the next, so their number is also a depth
     if count(&v) > MAX_STAGES {
         return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
     }
+    optimize(&mut v);
     Ok(v)
 }
 fn count(v: &[Stage]) -> usize {
@@ -90,7 +92,7 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
         read(name, &e, at, &mut v)?;
     }
     if part != In::Top
-        && let Some(n) = all.iter().find(|n| matches!(**n, "$out" | "$merge") || part == In::Facet && (FIRST.contains(n) || matches!(**n, "$facet" | "$geoNear")))
+        && let Some(n) = all.iter().find(|n| matches!(**n, "$out" | "$merge") || part == In::Facet && (FIRST.contains(n) || matches!(**n, "$facet" | "$geoNear" | "$changeStreamSplitLargeEvent")))
     {
         return part.refuse(if FIRST.contains(n) { shown(n) } else { n });
     }
@@ -102,7 +104,7 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
 fn placed(all: &[&str], at: &At) -> Res<()> {
     match (all.first(), at.coll) {
         (None, None) => return err(73, "{aggregate: 1} is not valid for an empty pipeline."),
-        (Some(n), None) if !ALONE.contains(n) => return err(73, format!("{{aggregate: 1}} is not valid for '{}'; a collection is required.", shown(n))),
+        (Some(n), None) if !ALONE.contains(n) && *n != "$listCatalog" => return err(73, format!("{{aggregate: 1}} is not valid for '{}'; a collection is required.", shown(n))),
         (Some(n), Some(c)) if ALONE.contains(n) && !(*n == "$listSessions" && c == "system.sessions") => {
             return err(73, format!("'{}' can only be run with database or cluster-level aggregation {{aggregate: 1}}", shown(n)));
         }
@@ -119,7 +121,10 @@ fn placed(all: &[&str], at: &At) -> Res<()> {
             return err(40601, format!("{n} can only be the final stage in the pipeline"));
         }
     }
-    Ok(())
+    match all.iter().find(|n| **n == "$changeStreamSplitLargeEvent") {
+        Some(n) => err(20, format!("{n} can only be used in a $changeStream pipeline")),
+        None => Ok(()),
+    }
 }
 impl At<'_> {
     pub fn ns(&self) -> String {
@@ -164,7 +169,7 @@ pub fn fields(at: &str, d: &[u8], want: &[(&str, &str)]) -> Res<()> {
             b'o' => (e.t == DOC, " 'object'"),
             b'a' => (e.t == ARRAY, " 'array'"),
             b'b' => (e.t == BOOL, " 'bool'"),
-            b'n' => (e.is_num(), t.trim_start_matches(['n', '!'])),
+            b'n' => (e.is_num(), t[1..].trim_end_matches('!')),
             _ => continue,
         };
         if !ok {
@@ -173,7 +178,7 @@ pub fn fields(at: &str, d: &[u8], want: &[(&str, &str)]) -> Res<()> {
         }
     }
     let there = |k: &str, t: &str| get(d, k.as_bytes()).is_some_and(|e| t.starts_with('t') || !matches!(e.t, NULL | UNDEF));
-    match want.iter().find(|(k, t)| t[1..].starts_with('!') && !there(k, t)) {
+    match want.iter().find(|(k, t)| t.ends_with('!') && !there(k, t)) {
         Some((k, _)) => err(40414, format!("BSON field '{}' is missing but a required field", name(k))),
         None => Ok(()),
     }
@@ -206,10 +211,17 @@ pub fn sort_spec(e: &El) -> Res<SortSpec> {
             if iter(k.v).count() > 1 {
                 return err(PARSE, "Cannot have additional keys in a $meta sort specification");
             }
-            return err(31138, format!("Illegal $meta sort: {}", expr::json(&m)));
+            let name = match m.as_str() {
+                Some("textScore") => "text score",
+                Some("searchScore") => "$search score",
+                Some("vectorSearchScore") => "$vectorSearch score",
+                Some("geoNearDistance") => "$geoNear distance",
+                _ => return err(31138, format!("Illegal $meta sort: {}", shown_field(&m))),
+            };
+            return err(40218, format!("query requires {name} metadata, but it is not available"));
         }
         if !k.is_num() {
-            return err(15974, format!("Illegal key in $sort specification: {}", expr::json(&k)));
+            return err(15974, format!("Illegal key in $sort specification: {}", shown_field(&k)));
         }
         let down = match k.as_f64().trunc() {
             1.0 => false,
@@ -240,16 +252,13 @@ pub fn variables(e: Option<El>) -> Res<Vec<(String, Ex)>> {
     };
     e.iter().flat_map(|l| l.items()).map(one).collect()
 }
+/// A field as messages show it.
+pub fn shown_field(e: &El) -> String {
+    format!("{}: {}", String::from_utf8_lossy(e.key), expr::json(e))
+}
 /// Reads a stage written with others.
-pub fn written(at: &At, v: &mut Vec<Stage>, name: &str, f: impl FnOnce(&mut Vec<u8>)) -> Res<()> {
-    let mut d = vec![];
-    let a = d.begin();
-    let b = d.begin_el(DOC, name.as_bytes());
-    f(&mut d);
-    d.end(b);
-    d.end(a);
-    let e = iter(&d).next().map_or(El::MISSING, |e| e);
-    read(name, &e, at, v)
+pub fn written(at: &At, v: &mut Vec<Stage>, name: &str, arg: &[u8]) -> Res<()> {
+    read(name, &El { t: DOC, key: name.as_bytes(), v: arg }, at, v)
 }
 
 // ---- the stages ----
@@ -266,6 +275,8 @@ fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
         "$group" => group(e)?,
         "$sort" if e.t != DOC => return err(15973, "the $sort key specification must be an object"),
         "$sort" if is_empty(e.v) => return err(15976, "$sort stage must have at least one sort key"),
+        // by a random number
+        "$sort" if iter(e.v).count() == 1 && iter(e.v).any(|k| k.t == DOC && iter(k.v).count() == 1 && opt_str(k.v, "$meta") == Some("randVal")) => Stage::Sample(usize::MAX),
         "$sort" => Stage::Sort(sort_spec(e)?),
         "$limit" => match amount(e, name, 5107201)? {
             0 => return err(15958, "the limit must be positive"),
@@ -284,7 +295,7 @@ fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
         "$replaceWith" => Stage::Root(expr::parse(e)?, "'replacement document' "),
         "$sortByCount" => {
             match e.as_str() {
-                Some(s) if !s.starts_with('$') => return err(40148, "the sortByCount field must be defined as a $-prefixed path or an expression inside an object"),
+                Some(s) if !s.starts_with('$') || s == "$" => return err(40148, "the sortByCount field must be defined as a $-prefixed path or an expression inside an object"),
                 None if e.t != DOC => return err(40149, "the sortByCount field must be specified as a string or as an object"),
                 None if !iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$")) => return err(40147, "the sortByCount field must be defined as a $-prefixed path or an expression inside an object"),
                 _ => {}
@@ -320,9 +331,9 @@ fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
             })?;
             Stage::Step(Box::new(info::Documents(expr::parse(e)?)))
         }
-//TODO         "$bucketAuto" => Stage::Step(Box::new(bucket_auto::BucketAuto::parse(e)?)),
-//TODO         "$densify" => return densify::parse(e, v),
-//TODO         "$fill" => return densify::fill(e, at, v),
+        "$bucketAuto" => Stage::Step(Box::new(bucket_auto::BucketAuto::parse(e)?)),
+        "$densify" => return densify::parse(e, v),
+        "$fill" => return densify::fill(e, at, v),
 //TODO         "$graphLookup" => Stage::Step(Box::new(graph::Graph::parse(e, at)?)),
         "$redact" => Stage::Step(Box::new(redact::Redact::parse(e)?)),
 //TODO         "$out" | "$merge" => Stage::Step(Box::new(output::parse(name, e, at)?)),
@@ -343,7 +354,7 @@ fn amount(e: &El, name: &str, code: i32) -> Res<i64> {
         None if e.t == DOUBLE && e.as_f64().abs() < 9.2e18 => "Expected an integer",
         None => "Cannot represent as a 64-bit integer",
     };
-    err(code, format!("invalid argument to {name} stage: {why}: {}", expr::json(e)))
+    err(code, format!("invalid argument to {name} stage: {why}: {}", shown_field(e)))
 }
 fn count_name(e: &El) -> Res<String> {
     let Some(s) = e.as_str() else { return err(40156, "the count field must be a non-empty string") };
@@ -412,25 +423,31 @@ fn group(e: &El) -> Res<Stage> {
         None => err(15955, "a group specification must include an _id"),
     }
 }
-/// A document of expressions has all its fields in every group: what is missing counts as null.
 fn group_key(e: &El) -> Res<Key> {
-    if e.t != DOC || iter(e.v).next().is_none_or(|x| x.key.starts_with(b"$")) {
-        return Ok(Key::Ex(expr::parse(e)?));
+    let whole = Key::Ex(expr::parse(e)?);
+    let mut fields = iter(if e.t == DOC { e.v } else { EMPTY });
+    let (Some(x), None) = (fields.next(), fields.next()) else { return check_key(e, whole) };
+    if x.key.starts_with(b"$") {
+        return Ok(whole);
     }
-    if iter(e.v).any(|x| x.is_num() || x.t == BOOL) {
-        return err(17390, "$group does not support inclusion-style expressions");
+    check_key(e, Key::Field(x.key.into(), expr::parse(&x)?))
+}
+/// Checks the names and values in a document that makes the group's _id.
+fn check_key(e: &El, k: Key) -> Res<Key> {
+    if e.t != DOC || iter(e.v).any(|x| x.key.starts_with(b"$")) {
+        return Ok(k);
     }
-    // in the first place it is a document like any other
-    expr::parse(e)?;
-    let parts = iter(e.v).map(|x| {
-        let k = key_str(x.key)?;
-        if k.contains('.') {
-            return err(16412, format!("{} contain '.', given '{k}'.", crate::project::USE));
+    for x in iter(e.v) {
+        if x.is_num() || x.t == BOOL {
+            return err(17390, "$group does not support inclusion-style expressions");
         }
-        names(k)?;
-        Ok((x.key.into(), expr::parse(&x)?))
-    });
-    Ok(Key::Doc(parts.collect::<Res<_>>()?))
+        let name = key_str(x.key)?;
+        if name.contains('.') {
+            return err(16412, format!("{USE} contain '.', given '{name}'."));
+        }
+        names(name)?;
+    }
+    Ok(k)
 }
 fn bucket(e: &El) -> Res<Stage> {
     if e.t != DOC {
@@ -473,7 +490,7 @@ fn bucket(e: &El) -> Res<Stage> {
 }
 /// Is this a path or an operator, and not just a value?
 pub fn computed(e: &El) -> bool {
-    e.as_str().is_some_and(|s| s.starts_with('$')) || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))
+    e.as_str().is_some_and(|s| s.len() > 1 && s.starts_with('$')) || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))
 }
 fn boundaries(e: &El) -> Res<Vec<V<'static>>> {
     if e.t != ARRAY {
@@ -596,7 +613,7 @@ fn union(e: &El, at: &At) -> Res<Stage> {
 }
 fn facet(e: &El, at: &At) -> Res<Stage> {
     if e.t != DOC || is_empty(e.v) {
-        return err(40169, format!("the $facet specification must be a non-empty object, but found: {}", expr::json(e)));
+        return err(40169, format!("the $facet specification must be a non-empty object, but found: {}", shown_field(e)));
     }
     for p in iter(e.v) {
         let name = key_str(p.key)?;
@@ -604,8 +621,8 @@ fn facet(e: &El, at: &At) -> Res<Stage> {
         if p.t != ARRAY {
             return err(40170, format!("arguments to $facet must be arrays, {name} is type {}", type_name(p.t)));
         }
-        if let Some(x) = iter(p.v).find(|x| x.t != DOC || is_empty(x.v)) {
-            return err(40171, format!("elements of arrays in $facet spec must be non-empty objects, {name} argument contained an element of type {}: {}", type_name(x.t), expr::json(&x)));
+        if let Some(x) = iter(p.v).find(|x| x.t != DOC) {
+            return err(40171, format!("elements of arrays in $facet spec must be non-empty objects, {name} argument contained an element of type {}: {}", type_name(x.t), shown_field(&x)));
         }
     }
     let one = |p: El| {

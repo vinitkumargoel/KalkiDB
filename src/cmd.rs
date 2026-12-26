@@ -1158,11 +1158,21 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     Ok((a, ns))
 }
 fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if get(cx.body, b"pipeline").is_none() {
+        return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
+    }
     if opt_bool(cx.body, "explain", false) {
         return admin::explain_of(cx, cx.body, true, o);
     }
-    let Some(c) = get(cx.body, b"cursor").filter(|c| c.t == DOC) else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
-    let batch = opt_int(c.v, "batchSize", 101).max(0);
+    let Some(c) = get(cx.body, b"cursor") else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
+    if c.t != DOC {
+        return err(TYPE, "cursor field must be missing or an object");
+    }
+    stage::fields("cursor", c.v, &[("batchSize", "nint, double, decimal, long")])?;
+    let batch = opt_int(c.v, "batchSize", 101);
+    if batch < 0 {
+        return bad(format!("BSON field 'batchSize' value must be >= 0, actual value '{batch}'"));
+    }
     let (a, ns) = open_agg(cx, cx.body)?;
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
 }

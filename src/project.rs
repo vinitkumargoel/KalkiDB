@@ -230,6 +230,9 @@ impl Spec {
             self.elem = true;
             return self.put(k, p, Child::Elem(query::elem(&f)?));
         }
+        if f.key == b"$elemMatch" {
+            return err(168, "Cannot use $elemMatch in this context");
+        }
         if self.excluding {
             return err(31252, "Cannot use expression other than $meta in exclusion projection");
         }
@@ -495,6 +498,26 @@ impl Proj {
             })
         }
         self.mode == Mode::Include && go(&self.n, "", out)
+    }
+    /// Is the value at a path the same after this projection?
+    pub fn keeps(&self, path: &str) -> bool {
+        let (mut n, mut top) = (&self.n, true);
+        for s in path.split('.') {
+            match n.iter().find(|x| *x.0 == *s.as_bytes()) {
+                None => return self.mode != Mode::Include,
+                Some((_, Child::Keep)) => return self.mode == Mode::Include && top,
+                Some((_, Child::Sub(x))) => (n, top) = (x, false),
+                _ => return false,
+            }
+        }
+        false
+    }
+    /// Leaves out the computed fields of an inclusion that nobody reads.
+    pub fn prune(&mut self, read: &[String]) {
+        if self.mode == Mode::Include {
+            let wanted = |k: &[u8]| read.iter().any(|r| r.split('.').next().is_some_and(|r| r.as_bytes() == k));
+            self.n.retain(|(k, c)| !matches!(c, Child::Expr(_)) || wanted(k));
+        }
     }
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         fn go(n: &mut Node, vars: &[(String, V<'static>)]) {

@@ -1,12 +1,12 @@
 //! Stages that tell about the server and its collections, $documents, and what is said about stages that are not for here.
 use crate::admin;
-use crate::agg::{Env, Need, Sink, Stage, Step, made};
+use crate::agg::{Env, Need, Sink, Stage, Step, made, shown};
 use crate::bson::*;
 use crate::err::*;
 use crate::exec::now_ms;
 use crate::expr::{self, Ex};
 use crate::query::key_str;
-use crate::stage::{At, choice, fields};
+use crate::stage::{At, choice, fields, shown_field};
 use crate::store::Coll;
 use crate::work::Mem;
 use std::sync::Arc;
@@ -53,6 +53,8 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
                 return err(9621301, "The $listClusterCatalog stage must run on a database, not a collection.");
             }
         }
+        "$listLocalSessions" if at.coll.is_some() => return err(73, format!("{name} must be run against the database with {{aggregate: 1}}, not a collection")),
+        "$listSessions" if at.db != "config" || at.coll != Some("system.sessions") => return err(73, format!("{name} may only be run against config.system.sessions")),
         "$listLocalSessions" | "$listSessions" => {}
         _ => return refused(name, at),
     }
@@ -68,7 +70,7 @@ fn refused(name: &str, at: &At) -> Res<Stage> {
         "$search" | "$searchMeta" | "$searchBeta" | "$vectorSearch" => err(31082, format!("Using $search and $vectorSearch aggregation stages {NOT_HERE}{MORE}")),
         "$listSearchIndexes" => err(31082, format!("Using Atlas Search Database Commands and the $listSearchIndexes aggregation stage {NOT_HERE} {MORE}")),
         "$changeStream" => err(40573, "The $changeStream stage is only supported on replica sets or mongos"),
-        "$changeStreamSplitLargeEvent" => err(20, format!("{name} can only be used in a $changeStream pipeline")),
+        "$changeStreamSplitLargeEvent" => Ok(Stage::Step(Box::new(Given(vec![])))), // refused with a look at its place
         "$listSampledQueries" | "$_analyzeShardKeyReadWriteDistribution" => err(20, format!("{name} is not supported on a standalone mongod")),
         "$listMqlEntities" => err(224, format!("{name} is not allowed with the current configuration. You may need to enable the corresponding feature flag")),
         "$listExtensions" => {
@@ -97,7 +99,7 @@ fn all_nodes(name: &str, d: &[u8]) -> Res<()> {
 fn coll_stats(e: &El) -> Res<()> {
     const NAME: &str = "$collStats";
     if e.t != DOC {
-        return err(5447000, format!("$collStats must take a nested object but found: {}", expr::json(e)));
+        return err(5447000, format!("$collStats must take a nested object but found: {}", shown_field(e)));
     }
     fields(NAME, e.v, &[("latencyStats", "o"), ("storageStats", "o"), ("count", "o"), ("queryExecStats", "o"), ("operationStats", "o"), ("targetAllNodes", "b")])?;
     for k in ["count", "queryExecStats", "operationStats"] {
@@ -226,7 +228,7 @@ impl Step for Documents {
         }
         for x in iter(&v.b) {
             if x.t != DOC {
-                let shown = expr::json(&El { key: b"", ..x });
+                let shown = shown(&x);
                 return err(
                     40228,
                     format!("elements within the array passed to $documents must evaluate to an object, but resulting value was: {shown}. Type of resulting value: '{}'. Input document: {{_tempDocumentsField: {shown}}}", type_name(x.t)),
