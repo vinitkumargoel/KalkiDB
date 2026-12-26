@@ -669,6 +669,11 @@ impl Stream {
         if !db.log.replicated() {
             return err(40573, "The $changeStream stage is only supported on replica sets");
         }
+        if let Some(c) = coll
+            && db.coll(&format!("{dbname}.{c}")).ok().flatten().is_some_and(|c| c.series)
+        {
+            return err(115, format!("Cannot run aggregation on timeseries with namespace {dbname}.{c}"));
+        }
         // everything that happens from now on
         let start = from.unwrap_or_else(|| Token::before(db.log.last().ts + 1));
         let r = Reader::after(db, start.ts.saturating_sub(1))?;

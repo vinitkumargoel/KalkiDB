@@ -1011,7 +1011,8 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         let exists = |how: String| err(48, format!("namespace '{ns}' already exists, but {how}"));
         return match (&have.view, &new.view) {
             (Some(_), None) => exists("is a view".into()),
-            (None, Some(_)) => exists("is a collection".into()),
+            (None, Some(_)) => exists(format!("is a collection{}", if have.series.is_some() { " rather than a view" } else { "" })),
+            _ if have.series.is_none() && new.series.is_some() => exists("is not a timeseries collection".into()),
             (Some(a), Some(b)) if a.on != b.on => exists(format!("is a view on {}.{} rather than {}.{}", cx.db, a.on, cx.db, b.on)),
             (Some(a), Some(b)) if a.pipeline != b.pipeline => {
                 let j = |p: &[u8]| json(&El { t: DOC, key: b"", v: p });
@@ -1171,7 +1172,7 @@ pub fn may_rename(cx: &mut Cx) -> Res<()> {
 }
 /// Refuses the kinds of index a time series does not take.
 fn series_index(d: &Def, t: &options::Series) -> Res<()> {
-    if is_id_key(&d.key_doc) {
+    if is_id_key(&d.key_doc) && d.name == "_id_" {
         return bad("The index name '_id_' is reserved for the _id index, which must have key pattern {_id: 1}, found key: { control.min._id: 1, control.max._id: 1 }");
     }
     if matches!(d.kind, crate::spec::Kind::Text(_)) {
@@ -1183,12 +1184,18 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
     if d.unique {
         return invalid("Unique indexes are not supported on time-series collections");
     }
+    if d.sparse && d.key[0].0.s != t.time && d.key.iter().any(|(p, _)| !t.is_meta(&p.s)) {
+        return invalid("Sparse indexes are not supported on time-series measurements");
+    }
     if d.partial.is_some() && d.rule.is_some() {
         return err(85, "On a time-series collection, partialFilterExpression and collation arguments are incompatible");
     }
     let mut f = vec![];
     let on_meta = d.partial.as_ref().is_some_and(|(_, m)| crate::plan::filter_fields(m, &mut f) && f.iter().all(|f| t.is_meta(f)));
-    if d.ttl.is_some() && (!on_meta || d.key[0].0.s != t.time) {
+    if d.ttl.is_some() && on_meta && d.key[0].0.s != t.time {
+        return invalid("TTL indexes on non-time fields are not supported on time-series collections");
+    }
+    if d.ttl.is_some() && !on_meta {
         return invalid("TTL indexes on time-series collections require a partialFilterExpression on the metaField");
     }
     for e in iter(&d.key_doc).filter(|e| matches!(e.as_str(), Some("hashed" | "2d"))) {
@@ -1197,7 +1204,8 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
             return err(
                 67,
                 format!(
-                    "BadValue: Invalid index spec for time-series collection: {k}. Indexes on measurement fields must be ascending or descending (numbers only), or '2dsphere': {}",
+                    "BadValue: Invalid index spec for time-series collection: {k}. Indexes on {}: {}",
+                    if e.key == t.time.as_bytes() { "the time field must be ascending or descending (numbers only)" } else { "measurement fields must be ascending or descending (numbers only), or '2dsphere'" },
                     crate::stage::shown_field(&e)
                 ),
             );
@@ -1359,7 +1367,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         None => db.coll(&ns)?.is_none(),
     };
     let c = cx.coll_or_new(&ns)?;
-    let known = |s: &Vec<u8>| Def::parse(s).is_ok_and(|n| is_id_key(&n.key_doc) || c.read().ready().any(|i| matches!(compare(&i.def, &n), Ok(true))));
+    let known = |s: &Vec<u8>| Def::parse(s).is_ok_and(|n| is_id_key(&n.key_doc) && !c.series || c.read().ready().any(|i| matches!(compare(&i.def, &n), Ok(true))));
     if let Some(t) = &txn
         && !specs.iter().all(known)
         && (!t.made.lock().unwrap().contains_key(&ns) || t.over(c.id).is_some_and(|o| !o.docs.is_empty()))
@@ -1377,7 +1385,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         // those of one command must not clash with each other either
         let new = specs.iter().map(|s| Def::parse(s)).collect::<Res<Vec<_>>>()?;
         let mut fresh: Vec<&Def> = vec![];
-        for n in new.iter().filter(|n| !is_id_key(&n.key_doc)) {
+        for n in new.iter().filter(|n| c.series || !is_id_key(&n.key_doc)) {
             if c.read().ready().map(|i| compare(&i.def, n)).collect::<Res<Vec<bool>>>()?.contains(&true) {
                 continue;
             }
@@ -1397,7 +1405,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut build = || {
         for s in &specs {
             let new = Def::parse(s)?;
-            if is_id_key(&new.key_doc) {
+            if is_id_key(&new.key_doc) && !c.series {
                 continue;
             }
             if new.name == "_id_" {
@@ -1481,7 +1489,7 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 {
                     return err(5979800, "It is illegal to drop the clusteredIndex");
                 }
-                if e.as_str() == Some("_id_") || e.t == DOC && e.same(&El { t: DOC, key: b"", v: &id_key() }) {
+                if e.as_str() == Some("_id_") || !c.series && e.t == DOC && e.same(&El { t: DOC, key: b"", v: &id_key() }) {
                     return err(72, "cannot drop _id index");
                 }
                 let same: Vec<&Def> = d.ready().map(|i| &i.def).filter(|i| if e.t == DOC { e.same(&El { t: DOC, key: b"", v: &i.key_doc }) } else { e.as_str() == Some(&i.name) }).collect();
@@ -1672,7 +1680,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if !changes.iter().any(|k| part(k).is_some()) {
             return err(72, "no expireAfterSeconds, hidden, unique, or prepareUnique field");
         }
-        if by.as_str() == Some("_id_") || by.t == DOC && is_id_key(by.v) {
+        if by.as_str() == Some("_id_") || !c.series && by.t == DOC && is_id_key(by.v) {
             if have.clustered.is_some() {
                 if part("hidden").is_some() {
                     return err(6011800, "The 'hidden' option is not supported for a clusteredIndex");

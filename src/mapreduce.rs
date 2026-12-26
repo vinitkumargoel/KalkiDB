@@ -306,6 +306,9 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     if c.as_ref().is_some_and(|c| c.is_view()) || far.as_ref().is_some_and(|d| opt_str(d, "type") == Some("view")) {
         return err(166, "mapReduce on a view is not supported");
     }
+    if c.as_ref().is_some_and(|c| c.series) {
+        return err(11574100, "mapReduce on a timeseries collection is not supported");
+    }
     let all = cx.stored().map_err(|e| e.during("MapReduce", &ns))?;
     if !is_empty(&all) {
         // what is stored wins over what was given

@@ -147,6 +147,9 @@ impl Series {
             }
         }
         let Some(time) = time else { return missing("create.timeseries.timeField") };
+        if time.is_empty() && meta.is_some() {
+            return err(67, "Failed to create timeseries collection :: caused by :: Index keys cannot contain an empty field.");
+        }
         if [Some(&time), meta.as_ref()].into_iter().flatten().any(|f| f.starts_with('$')) {
             return bad("The 'timeField' or 'metaField' cannot start with '$'");
         }
@@ -263,7 +266,7 @@ impl Series {
         Some(d)
     }
     /// A measurement as it is stored: its time and what it belongs to come first.
-    pub fn arrange(&self, d: &[u8]) -> Res<Vec<u8>> {
+    pub fn arrange(&self, d: &[u8], new: bool) -> Res<Vec<u8>> {
         let Some(t) = get(d, self.time.as_bytes()).filter(|t| t.t == DATE) else {
             return bad(format!("'{}' must be present and contain a valid BSON UTC datetime value", self.time));
         };
@@ -272,7 +275,7 @@ impl Series {
         o.el(&t);
         let meta = self.meta.as_ref().map_or(&b""[..], |m| m.as_bytes());
         if let Some(m) = self.meta.as_ref().and_then(|m| get(d, m.as_bytes())) {
-            sorted(&m, m.key, &mut o);
+            if new { sorted(&m, m.key, &mut o) } else { o.el(&m) }
         }
         iter(d).filter(|e| e.key != t.key && (e.key != meta || self.meta.is_none())).for_each(|e| o.el(&e));
         o.end(a);

@@ -86,7 +86,7 @@ thread_local! {
     /// May the filter being read have a $where? If not, why.
     static WHERE: Cell<Option<&'static str>> = const { Cell::new(Some(NO_WHERE)) };
 }
-const NO_WHERE: &str = "$where is not allowed in this context";
+pub const NO_WHERE: &str = "$where is not allowed in this context";
 fn with_where<T>(why: Option<&'static str>, f: impl FnOnce() -> T) -> T {
     let old = WHERE.replace(why);
     let r = f();
@@ -116,7 +116,7 @@ pub fn parse(f: &[u8]) -> Res<M> {
     let m = unordered(level(f, true)?)?;
     if m.has_text() { bad("$text is not allowed in this context") } else { Ok(m) }
 }
-fn unordered(m: M) -> Res<M> {
+pub fn unordered(m: M) -> Res<M> {
     if m.has_near() {
         return err(
             5626500,
@@ -815,12 +815,7 @@ impl M {
         }
     }
     pub fn has_expr(&self) -> bool {
-        match self {
-            M::Expr(_) | M::Where(_) => true,
-            M::And(v) | M::Or(v) => v.iter().any(M::has_expr),
-            M::Not(m) => m.has_expr(),
-            _ => false,
-        }
+        self.any(&|m| matches!(m, M::Expr(_) | M::Where(_)))
     }
     fn texts(&self) -> usize {
         match self {
@@ -872,12 +867,16 @@ impl M {
         }
     }
     fn has_near(&self) -> bool {
-        match self {
-            M::Near(_) => true,
-            M::And(v) | M::Or(v) => v.iter().any(M::has_near),
-            M::Not(m) | M::Path(_, P::Elem(m)) => m.has_near(),
-            _ => false,
-        }
+        self.any(&|m| matches!(m, M::Near(_)))
+    }
+    /// Is there a condition like this anywhere in it?
+    pub fn any(&self, is: &dyn Fn(&M) -> bool) -> bool {
+        is(self)
+            || match self {
+                M::And(v) | M::Or(v) => v.iter().any(|m| m.any(is)),
+                M::Not(m) | M::Path(_, P::Elem(m)) => m.any(is),
+                _ => false,
+            }
     }
     /// The rest of a query with a $near.
     pub fn without_near(&self) -> M {

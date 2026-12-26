@@ -419,7 +419,9 @@ fn indexes(c: &Coll, host: &str, start: i64, o: &mut Vec<u8>) {
         o.doc("spec", spec);
         o.end(x);
     };
-    one("_id_", &crate::store::id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &admin::id_spec(c.rule));
+    if !c.series {
+        one("_id_", &crate::store::id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &admin::id_spec(c.rule));
+    }
     for i in d.ready() {
         one(&i.def.name, &i.def.key_doc, i.uses.load(Relaxed), i.since, &i.def.to_doc());
     }

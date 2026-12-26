@@ -1592,6 +1592,8 @@ pub struct Near {
     pub legacy: bool,
     pub min: f64,
     pub max: f64,
+    /// Works without an index too.
+    pub free: bool,
 }
 impl Near {
     /// Reads a field's operators, of which one is a $near. `d` is the whole {$near: ..., $maxDistance: ...}.
@@ -1628,7 +1630,7 @@ impl Near {
                 }
             }
             let Some(centre) = n else { return bad("$geometry is required for geo near query") };
-            return Ok(Near { path, centre, spherical: true, legacy: false, min, max });
+            return Ok(Near { path, centre, spherical: true, legacy: false, min, max, free: false });
         }
         let mut n = Near::around(path, &e, sphere_op)?;
         for x in iter(d.v).skip(1) {
@@ -1663,7 +1665,7 @@ impl Near {
         if legacy && spherical && centre.on.is_none() {
             return bad("Legacy point is out of bounds for spherical query");
         }
-        Ok(Near { path, centre, spherical: spherical || !legacy, legacy, min: 0.0, max })
+        Ok(Near { path, centre, spherical: spherical || !legacy, legacy, min: 0.0, max, free: false })
     }
     /// Distance to one shape: metres, or for legacy centres radians on the sphere and plain units in the plane.
     pub fn to(&self, s: &Shape) -> Option<f64> {

@@ -133,6 +133,9 @@ fn re_index(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(20, "reIndex is only allowed on a standalone mongod instance.");
     }
     let c = the(cx, NS_NOT_FOUND, |_| "collection does not exist".into())?;
+    if c.series {
+        return err(115, "reIndex is not supported on timeseries collections");
+    }
     rebuild(cx, &c)?;
     let d = c.read();
     let all = specs(&c, &d);
@@ -188,12 +191,16 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let c = the(cx, NS_NOT_FOUND, |n| format!("source collection {n} does not exist"))?;
     check_live(&c)?;
+    no_series(&c)?;
     crate::oplog::altered(&c, "convertToCapped", EMPTY.to_vec(), |o| o.int("size", size));
     db.limit(&c, (size, 0), false)?;
     let Some(c) = db.coll(&ns)? else { return Ok(()) };
     let mut d = c.write();
     check_live(&c)?;
     d.evict(&db.log, &c)
+}
+fn no_series(c: &Coll) -> Res<()> {
+    if c.series { err(20, "Cannot convert a timeseries collection to a capped collection") } else { Ok(()) }
 }
 pub fn may_clone(cx: &mut Cx) -> Res<()> {
     let to = opt_str(cx.body, "toCollection").unwrap_or("");
@@ -218,6 +225,7 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let db = &cx.srv.db;
     let from = the(cx, NS_NOT_FOUND, |n| format!("source collection {n} does not exist"))?;
+    no_series(&from)?;
     if db.coll(&new)?.is_some() {
         return err(48, format!("cloneCollectionAsCapped failed - destination collection {new} already exists. source collection: {}", from.ns));
     }

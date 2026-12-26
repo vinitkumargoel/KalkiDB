@@ -1911,7 +1911,11 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     find_options(b)?;
     collate("find", b, coll.as_deref())?;
     let oplog = ns == "local.oplog.rs" && srv.db.log.replicated();
-    if coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
+    let series = coll.as_ref().is_some_and(|c| c.series);
+    if series {
+        query::unordered(cx.filter(get(b, b"filter").filter(|f| !f.is_nullish()))?)?;
+    }
+    if series || coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
         for k in ["min", "max", "returnKey", "showRecordId"] {
             if get(b, k.as_bytes()).is_some_and(|e| if e.t == DOC { !is_empty(e.v) } else { e.truthy() }) {
                 return err(168, format!("Option {k} not supported in aggregation."));
@@ -1920,6 +1924,8 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if opt_bool(b, "tailable", false) && !oplog {
             return err(168, "Tailable cursors are not supported in aggregation.");
         }
+    }
+    if !series && (coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some()) {
         let p = users::stages(b)?;
         let mut all = vec![];
         let d = all.begin();
@@ -2742,7 +2748,7 @@ pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> 
     }
     let o = c.options();
     let doc = match &o.series {
-        Some(s) => Cow::Owned(s.arrange(doc)?),
+        Some(s) => Cow::Owned(s.arrange(doc, old.is_none())?),
         None => Cow::Borrowed(doc),
     };
     if !unchecked {
@@ -2768,12 +2774,18 @@ fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, upsert: bool
         return invalid("Cannot perform an update on a time-series collection using a replacement document");
     }
     let Some(meta) = &s.meta else { return invalid(format!("Cannot perform an {name} on a time-series collection that does not have a metaField")) };
+    for op in ["$expr", "$where"] {
+        if m.any(&|m| if op == "$expr" { matches!(m, M::Expr(_)) } else { matches!(m, M::Where(_)) }) {
+            return invalid(format!("Cannot use {op} when performing an update or delete on a time-series collection"));
+        }
+    }
     let mut f = vec![];
     crate::plan::filter_fields(m, &mut f);
-    if m.has_expr() || f.iter().any(|f| !s.is_meta(f)) {
+    if f.iter().any(|f| !s.is_meta(f)) {
         return invalid(format!("Cannot perform an update or delete on a time-series collection when querying on a field that is not the metaField '{meta}'"));
     }
-    if u.items().flat_map(|x| x.items()).any(|x| !s.is_meta(&String::from_utf8_lossy(x.key))) {
+    let to = |x: &El| x.key == b"$rename";
+    if u.items().flat_map(|x| x.items()).any(|x| !s.is_meta(&String::from_utf8_lossy(x.key))) || u.items().filter(to).flat_map(|x| x.items()).any(|x| x.as_str().is_some_and(|t| !s.is_meta(t))) {
         return invalid(format!("Cannot perform an update on a time-series collection which updates a field that is not the metaField '{meta}'"));
     }
     Ok(())
@@ -3228,6 +3240,9 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             let coll = find_coll(db, &cx.run, ns)?;
             absent(&q.filter, coll.as_ref(), ns)?;
             let Some(c) = coll else { return Ok(()) };
+            if c.series && q.filter.any(&|m| matches!(m, M::Where(_))) {
+                return bad(query::NO_WHERE);
+            }
             if c.capped.is_some() && cx.run.view.as_ref().is_some_and(|v| v.txn.is_some()) {
                 return err(20, format!("Cannot remove from a capped collection in a multi-document transaction: {ns}"));
             }
@@ -3327,6 +3342,9 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.vars(b)?;
     let filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
     if let Some(c) = coll.filter(|c| c.series) {
+        if !is_empty(opt_doc(b, "sort")) && !is_empty(opt_doc(b, "query")) {
+            return invalid("Cannot perform a findAndModify with a query and sort on a time-series collection.");
+        }
         series(&c, "update", &filter, get(b, b"update").as_ref(), false, false)?;
     }
     let u = modification(cx, b)?;

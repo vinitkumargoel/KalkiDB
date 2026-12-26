@@ -1051,7 +1051,8 @@ impl Agg {
         q.filter = if f.is_empty() { M::True } else { M::And(f) };
         if let Some(Stage::GeoNear(g)) = stages.first_mut() {
             let d = coll.as_ref().map(|c| c.look()).transpose()?;
-            q.filter = g.open(d.as_deref(), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
+            let o = coll.as_ref().map(|c| c.options());
+            q.filter = g.open(d.as_deref(), o.as_ref().and_then(|o| o.series.as_ref()), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
             if let Some(Stage::Limit(n)) = stages.get(1) {
                 q.limit = *n;
             }

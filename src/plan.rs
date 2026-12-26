@@ -889,7 +889,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         }
         let found = match (h.t, h.as_str()) {
             (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: natural.unwrap_or(opt_int(h.v, "$natural", 1) < 0) }, w.sort.is_empty() || natural.is_some()),
-            (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &id_key() }) => "_id_".to_string(),
+            (DOC, _) if !d.loose && El::same(h, &El { t: DOC, key: b"", v: &id_key() }) => "_id_".to_string(),
             (_, Some(s)) if d.clustered.is_some() => (if d.clustered.as_deref() == Some(s) {
                 "_id_"
             } else if d.ready().any(|i| i.def.name == s && !i.def.hidden) {
@@ -899,7 +899,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             })
             .to_string(),
             (DOC, _) => d.ready().find(|i| El { t: DOC, key: b"", v: &i.def.key_doc }.same(h) && !i.def.hidden).map_or(String::new(), |i| i.def.name.clone()),
-            (_, Some(s)) if s == "_id_" || d.ready().any(|i| i.def.name == s && !i.def.hidden) => s.to_string(),
+            (_, Some(s)) if s == "_id_" && !d.loose || d.ready().any(|i| i.def.name == s && !i.def.hidden) => s.to_string(),
             _ => String::new(),
         };
         if found.is_empty() {
@@ -986,6 +986,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let near = w.filter.near().is_some();
     if near {
         c.retain(|c| c.near.is_some());
+        if c.is_empty() && w.filter.near().is_some_and(|n| n.free) {
+            return ready(Access::Scan { back: false }, false);
+        }
         if c.is_empty() {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
         }

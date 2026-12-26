@@ -6,6 +6,7 @@ use crate::err::*;
 use crate::expr::{self, Ex};
 use crate::geo::Near;
 use crate::meta;
+use crate::options::Series;
 use crate::plan;
 use crate::query::{self, M, Path, key_str};
 use crate::store::Data;
@@ -112,7 +113,7 @@ impl GeoNear {
         Ok(g)
     }
     /// Works out what to look for, once variables have their values, and in which field.
-    pub fn open(&mut self, d: Option<&Data>, ns: &str) -> Res<M> {
+    pub fn open(&mut self, d: Option<&Data>, series: Option<&Series>, ns: &str) -> Res<M> {
         let Some(d) = d else { return err(26, format!("$geoNear needs a collection to run, but {ns} does not exist")) };
         let mut n = centre(&self.near.run(EMPTY)?, self.spherical)?;
         if let Some(x) = &self.min {
@@ -120,6 +121,16 @@ impl GeoNear {
         }
         if let Some(x) = &self.max {
             n.max = n.max.min(bound(x, "maxDistance")?);
+        }
+        if let Some(s) = series {
+            // it need not have an index on what was measured
+            match &self.key {
+                None => return err(5892921, "Failed to optimize pipeline :: caused by :: Must specify 'key' option for $geoNear on a time-series collection"),
+                Some(k) => n.free = !s.is_meta(&k.s),
+            }
+            if !matches!(&self.query, M::True) && !matches!(&self.query, M::And(v) if v.is_empty()) {
+                return err(1938439, "Failed to optimize pipeline :: caused by :: Must not specify 'query' for $geoNear on a time-series collection; use $match instead");
+            }
         }
         n.path = match &self.key {
             Some(k) => k.clone(),
