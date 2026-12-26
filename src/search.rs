@@ -61,9 +61,6 @@ pub fn aim(d: &Data, m: &mut M) -> Res<()> {
     if !m.has_text() {
         return Ok(());
     }
-    if d.loose {
-        return err(12093200, "$text is unsupported for timeseries collections");
-    }
     let mut all = d.ready().filter_map(|i| if let Kind::Text(t) = &i.def.kind { Some((i, t)) } else { None }).peekable();
     if all.peek().is_none() {
         return err(27, "text index required for $text query");

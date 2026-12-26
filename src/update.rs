@@ -88,6 +88,9 @@ fn segments(path: &str) -> Res<Segs> {
     if path.is_empty() {
         return err(56, "An empty update path is not valid.");
     }
+    if path.bytes().filter(|b| *b == b'.').count() > 255 {
+        return err(10396001, "Field paths cannot contain more than 255 '.'");
+    }
     if path.split('.').any(str::is_empty) {
         return err(56, format!("The update path '{path}' contains an empty field name, which is not allowed."));
     }

@@ -1705,6 +1705,10 @@ impl<'a> Cx<'a> {
         Ok(v)
     }
     pub fn filter(&self, e: Option<El>) -> Res<M> {
+        self.filter_with(e, None)
+    }
+    /// `vars`: the variables it may use, if they are not just the command's.
+    fn filter_with(&self, e: Option<El>, vars: Option<&[(String, V<'static>)]>) -> Res<M> {
         let Some(e) = e else { return Ok(shard::narrow(M::True)) };
         if e.t != DOC {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
@@ -1712,7 +1716,7 @@ impl<'a> Cx<'a> {
         // a filter may ask for scores, but it has none
         let mut m = self.stocked(meta::knowing(meta::ANY, || query::parse_filter(e.v))?)?;
         if m.has_expr() {
-            let vars = self.vars(self.body)?;
+            let vars = vars.map_or_else(|| self.vars(self.body), |v| Ok(v.to_vec()))?;
             if !vars.is_empty() {
                 m.bind(&vars);
             }
@@ -2119,7 +2123,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         q.hint = Some(oplog::doc(|o| o.doc("", &oplog::doc(|o| o.i32("$natural", 1)))));
     }
     let batch = opt_int(b, "batchSize", 101);
-    absent(&q.filter, coll.as_ref(), &ns)?;
+    fits(&q.filter, coll.as_deref(), &ns)?;
     let Some(coll) = coll else {
         cx.run.plan.push_str("EOF");
         return open_cursor(cx, Kind::List(vec![], 0), ns, 0, true, false, o);
@@ -2771,7 +2775,7 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     collate("count", cx.body, coll.as_deref())?;
     let filter = cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, ..Default::default() };
-    absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
+    fits(&q.filter, coll.as_deref(), &cx.ns()?)?;
     let n = match coll {
         Some(c) if c.is_view() => {
             let (mut n, most) = (-q.skip, if q.limit > 0 { q.limit } else { i64::MAX });
@@ -2796,7 +2800,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("distinct", cx.body, coll.as_deref())?;
     let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))?, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
-    absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
+    fits(&q.filter, coll.as_deref(), &cx.ns()?)?;
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
     let (mut out, size) = (vec![], std::cell::Cell::new(0));
@@ -2969,6 +2973,13 @@ pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> 
         o.admit(&doc, old, &c.ns)?;
     }
     Ok(doc)
+}
+/// Refuses a `$text` without a collection, and `$where` on time series.
+fn fits(m: &M, c: Option<&Coll>, ns: &str) -> Res<()> {
+    if c.is_some_and(|c| c.series) && m.any(&|m| matches!(m, M::Where(_))) {
+        return bad(query::NO_WHERE);
+    }
+    absent(m, c.as_ref(), ns)
 }
 /// Refuses the changes a time series does not take: it has too many documents to look at each one's measurements.
 fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, upsert: bool) -> Res<()> {
@@ -3279,6 +3290,9 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let by = ("update", opt_bool(cx.body, "bypassDocumentValidation", false));
             let mut vars = cx.vars(cx.body)?;
             let constants = get(s, at.c).filter(|c| c.t != NULL);
+            if constants.is_some() && get(s, at.u).is_some_and(|u| u.t != ARRAY) {
+                return err(51198, "Constant values may only be specified for pipeline updates");
+            }
             let mut filter = match constants {
                 None => cx.filter(get(s, at.q))?,
                 Some(c) => {
@@ -3286,7 +3300,8 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                     let own = c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
                     vars.retain(|v| own.iter().all(|o| o.0 != v.0));
                     vars.extend(own);
-                    cx.stocked(query::parse_filter(get(s, at.q).map_or(EMPTY, |q| q.v))?)?
+                    expr::set_known(&vars);
+                    cx.filter_with(get(s, at.q), Some(&vars))?
                 }
             };
             if !vars.is_empty() {
@@ -3300,9 +3315,6 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             }
             if let Update::Replace(_, stamp) = &mut u {
                 *stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
-            }
-            if constants.is_some() && !matches!(u, Update::Pipe(_)) {
-                return err(51198, "Constant values may only be specified for pipeline updates");
             }
             u.bind(&vars);
             let many = opt_bool(s, "multi", false);

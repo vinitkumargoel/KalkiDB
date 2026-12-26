@@ -1057,6 +1057,9 @@ impl Agg {
                 return err(17313, "$match with $text is only allowed as the first pipeline stage");
             }
             absent(m, coll.as_ref().filter(|c| !c.is_view()), &format!("{}.{n}", env.dbname))?;
+            if m.has_text() && coll.as_ref().is_some_and(|c| c.series) {
+                return err(12093200, "$text is unsupported for timeseries collections");
+            }
         }
         let mut depth = 0;
         while let Some(v) = coll.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {

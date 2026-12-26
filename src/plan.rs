@@ -691,7 +691,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         }
         break;
     }
-    if near.is_none() && key.iter().zip(&fields).find(|(k, f)| Some(&k.0) == around || f.is_none()).is_some_and(|(k, _)| Some(&k.0) == around) {
+    if near.is_none() && key.iter().any(|k| Some(&k.0) == around) && key.first().is_some_and(|k| Some(&k.0) == around || ps.iter().any(|p| p.path == k.0.s)) {
         near = Some(vec![]);
     }
     let mut ranges = ranges.unwrap_or_else(|| {
@@ -976,7 +976,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     let either = wild.is_some() && c.is_empty() && all.iter().any(|m| matches!(m, M::Or(_)));
     if hinted.is_none() || either {
-        c.retain(|c| c.bound > 0 || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w));
+        c.retain(|c| c.bound > 0 || c.near.is_some() || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w));
     } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Text(_) | Kind::Geo(_))) {
         let why = if wild.is_some() { "$hint: refusing to build whole-index solution, because it's a wildcard index" } else { "No query solutions" };
         return err(291, format!("error enumerating plans for query: planner returned error :: caused by :: {why}"));

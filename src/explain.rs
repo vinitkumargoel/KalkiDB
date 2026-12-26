@@ -396,6 +396,8 @@ struct Shape {
     leaps: bool,
     /// It changes a document and answers with it.
     gives: bool,
+    /// What stopped the run, and whether that was in the projection.
+    failed: Option<(Err, bool)>,
 }
 /// What the run came to: documents given, and its counters.
 type Ran<'a> = Option<(i64, &'a Run)>;
@@ -424,9 +426,14 @@ impl Tree<'_> {
             };
             o.int("nReturned", given);
             o.int("executionTimeMillisEstimate", 0);
-            for (k, n) in [("works", works), ("advanced", given), ("needTime", (works - given - 1).max(0)), ("needYield", 0), ("saveState", 0), ("restoreState", 0), ("isEOF", 1)] {
+            for (k, n) in [("works", works), ("advanced", given), ("needTime", (works - given - 1).max(0)), ("needYield", 0), ("saveState", 0), ("restoreState", 0)] {
                 o.int(k, n);
             }
+            let failed = self.s.failed.as_ref().is_some_and(|(_, late)| !late || name.starts_with("PROJECTION"));
+            if failed {
+                o.bool("failed", true);
+            }
+            o.int("isEOF", self.s.failed.is_none() as i64);
         }
         more(&mut o);
         if let Some(i) = input {
@@ -951,7 +958,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
     let mut c = cx.srv.db.any(&ns)?;
     crate::cmd::collate(name, b, c.as_deref())?;
     let doc = |b: &[u8], k: &str| get(b, k.as_bytes()).filter(|e| e.t == DOC).map_or(EMPTY.to_vec(), |e| e.v.to_vec());
-    let mut s = Shape { name: "", filter: NONE, sort: vec![], limit: 0, skip: 0, proj: None, needs: None, keys: false, bounded: false, hinted: false, leaps: false, gives: false };
+    let mut s = Shape { name: "", filter: NONE, sort: vec![], limit: 0, skip: 0, proj: None, needs: None, keys: false, bounded: false, hinted: false, leaps: false, gives: false, failed: None };
     let mut q = Query::default();
     // a query of a view is one of what the view reads
     let view = c.as_ref().is_some_and(|c| c.is_view());
@@ -969,12 +976,14 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         body.end(d);
     }
     let mut filter;
+    let mut shown = None;
     let (mut n, mut rest) = (0, vec![]);
     let mut input = "$cursor";
     match if view { "aggregate" } else { name } {
         "find" => {
             let proj;
             (q, proj) = find_query(cx, b)?;
+            shown = proj.clone();
             filter = doc(b, "filter");
             let given = doc(b, "projection");
             let whole = |e: El| !e.key.contains(&b'.') && matches!(e.t, BOOL | I32 | I64 | DOUBLE | DEC);
@@ -1085,9 +1094,18 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             }
             if run && crate::stage::stores(b).is_none() {
                 let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
-                while a.next(&mut env, 1000).map_err(|e| e.during("aggregate", &ns))?.is_some() {
-                    a.took();
-                    n += 1;
+                loop {
+                    match a.next(&mut env, 1000) {
+                        Ok(None) => break,
+                        Ok(Some(_)) => {
+                            a.took();
+                            n += 1;
+                        }
+                        Err(e) => {
+                            s.failed = Some((e, false));
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1107,21 +1125,33 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             if quick {
                 n = c.look()?.ids.count as i64;
             } else {
+                let filter = q.filter.clone();
                 let mut cu = Cursor::open(&cx.srv.db, c.clone(), q, &mut r)?;
+                let mut late = false;
                 let key = opt_str(b, "key").unwrap_or("");
                 let leap = if name == "distinct" { crate::distinct::leap(c, &cu.plan, &cu.q.filter, key, &mut r)? } else { None };
                 s.leaps = leap.is_some();
-                if let Some((l, _)) = leap.filter(|_| run) {
+                let done = if let Some((l, _)) = leap.filter(|_| run) {
                     l.walk(&cx.srv.db, c, &cu.q.filter, &mut r, &mut |_| {
                         n += 1;
                         Ok(true)
-                    })?;
+                    })
                 } else if run && !s.leaps {
-                    cu.each(&cx.srv.db, &mut r, &mut |_, _| {
+                    let mut room = vec![];
+                    cu.each(&cx.srv.db, &mut r, &mut |_, doc| {
+                        if let Some(p) = &shown {
+                            room.clear();
+                            late = true;
+                            p.apply(doc, &filter, &mut room)?;
+                            late = false;
+                        }
                         n += 1;
                         Ok(true)
-                    })?;
-                }
+                    })
+                } else {
+                    Ok(())
+                };
+                s.failed = done.err().map(|e| (e, late));
                 if let (true, "count", Access::Index { covered: true, ranges, .. }) = (run, name, &cu.plan.access) {
                     r.keys += ranges.len() as u64; // the key after each range
                 }
@@ -1200,12 +1230,19 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             let p = o.begin_el(DOC, b"executionStats");
             let given = if s.name.is_empty() || s.gives { n } else { 0 };
             let took = start.elapsed();
-            o.bool("executionSuccess", true);
+            o.bool("executionSuccess", s.failed.is_none());
+            if let Some((e, _)) = &s.failed {
+                o.str("errorMessage", &e.msg);
+                o.i32("errorCode", e.code);
+            }
             o.int("nReturned", given);
             o.int("executionTimeMillis", took.as_millis() as i64);
             o.int("executionTimeMicros", took.as_micros() as i64);
             o.int("totalKeysExamined", cx.run.keys as i64);
             o.int("totalDocsExamined", cx.run.docs as i64);
+            if s.failed.is_some() {
+                o.bool("failed", true);
+            }
             o.doc("executionStages", &first(&tree(Some((n, &cx.run)))));
             if opt_str(cx.body, "verbosity").is_none_or(|v| v == "allPlansExecution") {
                 o.raw(ARRAY, b"allPlansExecution", EMPTY);

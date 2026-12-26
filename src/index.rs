@@ -346,6 +346,15 @@ impl Def {
         Ok(Def { name, key, key_doc, unique: flag("unique"), prepare: flag("prepareUnique"), sparse, partial, ttl, hidden: flag("hidden"), rule, kind, v: opt_int(d, "v", 2) as i32, extra: spec::extras(d, text) })
     }
     /// Equal for indexes with the same keys: the pattern, whatever type its numbers have, and what the kind adds to it.
+    /// Is this its key pattern? 1 and 1.0 are the same.
+    pub fn keyed(&self, key: &[u8]) -> bool {
+        let flat = |k: &[u8]| {
+            let mut o = vec![];
+            encode(&El { t: DOC, key: b"", v: k }, &mut o);
+            o
+        };
+        self.key_doc == key || flat(&self.key_doc) == flat(key)
+    }
     pub fn shape(&self) -> Vec<u8> {
         let mut o = vec![];
         encode(&El { t: DOC, key: b"", v: &self.key_doc }, &mut o);

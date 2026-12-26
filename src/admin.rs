@@ -1011,6 +1011,9 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let db = &cx.srv.db;
     if let Some(v) = &new.view {
+        if v.on.starts_with("system.buckets.") {
+            return err(73, format!("Cannot create view '{ns}' on an internal system.buckets collection"));
+        }
         check_view(cx, &ns, v, new.rule)?;
     }
     let txn = cx.run.view.as_ref().and_then(|v| v.txn.clone());
@@ -1043,7 +1046,9 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let series = new.series.clone();
     let c = db.create(&ns, new)?;
     if let Some(d) = series.and_then(|s| s.index()) {
-        c.build_index(&db.log, Def::parse(&d)?, compare, &mut || Ok(()))?;
+        let mut def = Def::parse(&d)?;
+        def.rule = c.rule;
+        c.build_index(&db.log, def, compare, &mut || Ok(()))?;
         db.save(&db.change_catalog())?;
     }
     Ok(())
@@ -1371,10 +1376,11 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if have.is_none() && opt_bool(cx.body, "_there", false) {
         return err(NS_NOT_FOUND, format!("ns does not exist: {ns}"));
     }
-    // an index compares strings as its collection does, unless it says otherwise
+    // an index compares strings as its collection does, unless it says otherwise or is of the old version
+    let old = |s: &[u8]| opt_int(s, "v", 2) == 1;
     let specs: Vec<Vec<u8>> = specs
         .into_iter()
-        .map(|s| match have.as_ref().and_then(|c| c.rule).filter(|_| get(s, b"collation").is_none()) {
+        .map(|s| match have.as_ref().and_then(|c| c.rule).filter(|_| get(s, b"collation").is_none() && !old(s)) {
             None => s.to_vec(),
             Some(r) => {
                 let mut o = vec![];
@@ -1388,6 +1394,10 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         .collect();
     for s in &specs {
         crate::spec::in_spec(s, well_formed(s, lax))?;
+        if old(s) && get(s, b"collation").is_some() {
+            let shown = json(&El { t: DOC, key: b"", v: s });
+            return crate::spec::in_spec(s, err(67, format!("Invalid index specification {shown}; cannot create an index with the 'collation' option and v=1")));
+        }
         let d = match Def::parse(s) {
             Err(e) if e.code == 2 && e.msg.starts_with("Field 'locale'") => {
                 return bad(format!("failed to add collation information to index spec for index creation: {} :: caused by :: {}", crate::spec::with_version(s), e.msg));
@@ -1525,7 +1535,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn find_index(d: &Data, e: &El) -> Option<String> {
     match e.t {
-        DOC => d.ready().find(|i| i.def.key_doc == e.v).map(|i| i.def.name.clone()),
+        DOC => d.ready().find(|i| i.def.keyed(e.v)).map(|i| i.def.name.clone()),
         _ => d.ready().find(|i| Some(&i.def.name[..]) == e.as_str()).map(|i| i.def.name.clone()),
     }
 }
@@ -1699,6 +1709,9 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if let Some(v) = &mut new.view {
             if let Some(e) = opt("viewOn") {
                 v.on = options::view_on(C, &e)?;
+                if v.on.starts_with("system.buckets.") {
+                    return err(73, format!("Cannot modify view '{ns}' to point to an internal system.buckets collection"));
+                }
             }
             v.pipeline = opt("pipeline").map_or(Ok(EMPTY.to_vec()), |e| options::pipeline(C, &e, &ns))?;
             check_view(cx, &ns, v, c.rule)?;
@@ -1742,6 +1755,9 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut d = cx.srv.db.take(&c)?;
         check_live(&c)?;
         let part = |k: &str| get(i.v, k.as_bytes()).filter(|e| e.t != NULL);
+        if c.series && part("expireAfterSeconds").is_some() {
+            return err(72, "TTL indexes are not supported for time-series collections. Please refer to the documentation and use the top-level 'expireAfterSeconds' option instead");
+        }
         let by = match (part("name"), part("keyPattern")) {
             (Some(n), None) => n,
             (None, Some(k)) => k,
@@ -1765,7 +1781,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
             return if part("hidden").is_some() { bad("can't hide _id index") } else { Ok(()) };
         }
-        let alike: Vec<String> = d.idx.iter().filter(|x| by.t == DOC && x.def.key_doc == by.v).map(|x| json(&El { t: DOC, key: b"", v: &x.def.to_doc() })).collect();
+        let alike: Vec<String> = d.idx.iter().filter(|x| by.t == DOC && x.def.keyed(by.v)).map(|x| json(&El { t: DOC, key: b"", v: &x.def.to_doc() })).collect();
         if alike.len() > 1 {
             return err(181, format!("index keyPattern {} matches {} indexes, must use index name. Conflicting indexes:{}", json(&by), alike.len(), alike.join(", ")));
         }
@@ -1774,6 +1790,9 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         };
         let ix = d.idx.iter().find(|i| i.def.name == n).unwrap();
         // everything that can be refused comes before the first change
+        if c.series && part("prepareUnique").is_some() {
+            return err(72, "cannot set 'prepareUnique' for indexes of a time-series collection.");
+        }
         if let (crate::spec::Kind::Wild(_), Some(k)) = (&ix.def.kind, ["unique", "expireAfterSeconds"].iter().find(|k| part(k).is_some())) {
             return err(67, format!("Index type 'wildcard' does not support the '{k}' option"));
         }
