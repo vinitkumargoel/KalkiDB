@@ -13,7 +13,7 @@ What to know before you move an application over. [compatibility.md](compatibili
 ## Data and memory
 
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
-  documents with one extra index took 2.1 seconds and 45 MB.
+  documents with one extra index took 2.1 seconds. A million of them with one extra index take 24 MB.
 - **Nothing is spilled to disk.** A stage that sorts or groups may hold 512 MB, and all of them a third of the machine's memory; past that
   the query fails, also with `allowDiskUse`. The memory goes back to the system about a second after the query.
 - No compression of data files.
