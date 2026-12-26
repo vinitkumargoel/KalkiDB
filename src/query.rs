@@ -239,6 +239,33 @@ fn list(e: &El, top: bool) -> Res<Vec<M>> {
     }
     iter(e.v).map(|x| if x.t == DOC { level(x.v, top) } else { bad(format!("{k} argument's entries must be objects")) }).collect()
 }
+/// What a condition on a path can begin with.
+const OPS: [&[u8]; 24] = [
+    b"$eq",
+    b"$lt",
+    b"$lte",
+    b"$gt",
+    b"$gte",
+    b"$ne",
+    b"$in",
+    b"$nin",
+    b"$exists",
+    b"$mod",
+    b"$type",
+    b"$size",
+    b"$all",
+    b"$elemMatch",
+    b"$regex",
+    b"$options",
+    b"$bitsAllSet",
+    b"$bitsAllClear",
+    b"$bitsAnySet",
+    b"$bitsAnyClear",
+    b"$geoWithin",
+    b"$geoIntersects",
+    b"$near",
+    b"$nearSphere",
+];
 /// Whether a document holds operators. One with $ref and $id is a reference, so a value.
 pub fn is_ops(e: &El) -> bool {
     dollar(e) && !(get(e.v, b"$ref").is_some() && get(e.v, b"$id").is_some())
@@ -293,6 +320,8 @@ fn value(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
     let p = if e.t == REGEX {
         let (r, val) = regex_of(e)?;
         P::Regex(Box::new(r), val)
+    } else if e.t == UNDEF {
+        return bad("cannot compare to undefined");
     } else {
         P::Cmp(Cmp::Eq, V::new(e.t, e.v))
     };
@@ -308,6 +337,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
         let cmp = |c| P::Cmp(c, V::new(x.t, x.v));
         let not = |p| M::Not(Box::new(M::Path(path.clone(), p)));
         let p = match k {
+            "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte" if x.t == UNDEF => return bad("cannot compare to undefined"),
             "$eq" => cmp(Cmp::Eq),
             "$gt" | "$gte" | "$lt" | "$lte" => {
                 if x.t == REGEX {
@@ -339,6 +369,8 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                         vals.push(val);
                     } else if is_ops(&i) {
                         return bad("cannot nest $ under $in");
+                    } else if i.t == UNDEF {
+                        return bad("Cannot insert undefined into InListData");
                     } else {
                         vals.push(V::new(i.t, i.v));
                     }
@@ -458,7 +490,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                     if first && !deep(&i) {
                         return bad("$all/$elemMatch has to be consistent");
                     }
-                    if !first && is_ops_loose(&i) && iter(i.v).next().is_some_and(|x| ON_PATHS.contains(&x.key)) {
+                    if !first && is_ops_loose(&i) && iter(i.v).next().is_some_and(|y| OPS.contains(&y.key)) {
                         return bad("no $ expressions in $all");
                     }
                     match iter(i.v).next() {
@@ -646,6 +678,7 @@ fn walk(v: &El, segs: &[Box<[u8]>], at: Option<usize>, f: &mut Visit) -> bool {
     false
 }
 
+#[inline]
 pub fn cmp_ok(c: Cmp, have: &El, want: &El) -> bool {
     let is = |o: Ordering| match c {
         Cmp::Eq => o == Ordering::Equal,
@@ -685,6 +718,7 @@ pub fn cmp_ok(c: Cmp, have: &El, want: &El) -> bool {
 
 impl P {
     /// Tests one value, not looking inside arrays.
+    #[inline]
     fn one(&self, e: &El) -> bool {
         match self {
             P::Cmp(c, v) => cmp_ok(*c, e, &v.el()),
@@ -718,7 +752,16 @@ impl P {
     fn expands(&self) -> bool {
         !matches!(self, P::Exists | P::Size(_) | P::Elem(_))
     }
+    #[inline]
     pub fn test(&self, e: &El) -> bool {
+        // what most filters ask, answered without the calls that follow
+        if let P::Cmp(Cmp::Eq, v) = self
+            && e.t == v.t
+            && matches!(e.t, STR | I32 | OID | DATE)
+            && (e.t != STR || crate::collation::current().is_none())
+        {
+            return *e.v == *v.b;
+        }
         self.one(e) || e.t == ARRAY && self.expands() && iter(e.v).any(|x| work::more(1) && self.one(&x))
     }
 }
@@ -850,11 +893,11 @@ impl M {
     /// Roughly how many tests this makes on a document.
     pub fn weight(&self) -> usize {
         match self {
-            M::And(v) | M::Or(v) => v.iter().map(M::weight).sum::<usize>() + 1,
+            M::And(v) | M::Or(v) => v.iter().fold(1, |n, m| m.weight().saturating_add(n)),
             M::Not(m) => m.weight(),
             M::Schema(s) => s.weight(),
             M::Where(_) => 100,
-            M::Path(_, P::Elem(m)) => m.weight() * 4,
+            M::Path(_, P::Elem(m)) => m.weight().saturating_mul(4),
             M::Path(_, P::In(v, r)) => 1 + v.len().min(8) + r.len(),
             M::Text(_) => 100,
             _ => 1,
@@ -940,9 +983,13 @@ impl M {
 /// What $pull takes: a value, a condition on the items (true: also on the items of those that are arrays), or one on
 /// the fields of those that are documents.
 pub fn item(e: &El) -> Res<(M, bool)> {
-    if e.t == DOC && !iter(e.v).next().is_some_and(|f| ON_PATHS.contains(&f.key)) {
+    if e.t == DOC && !iter(e.v).next().is_some_and(|f| OPS.contains(&f.key)) {
         plain(e)?;
         return Ok((M::And(vec![M::Path(Path::this(), P::Type(vec![DOC])), level(e.v, true)?]), false));
+    }
+    if e.t == UNDEF {
+        // a filter can't look for one
+        return Ok((M::Path(Path::this(), P::Cmp(Cmp::Eq, V::new(e.t, e.v))), false));
     }
     let mut v = vec![];
     field(Path::this(), e, &mut v)?;

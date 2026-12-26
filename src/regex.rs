@@ -198,7 +198,7 @@ pub struct Regex {
     pub prefix: Option<String>,
     /// The pattern is nothing but text to find, or nothing but its prefix.
     literal: Option<String>,
-    only_prefix: bool,
+    pub only_prefix: bool,
     /// Text every match starts with, wherever it is.
     lead: Option<String>,
     /// Starts of alternatives and the group of them each belongs to, for (*THEN).

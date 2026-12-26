@@ -134,10 +134,10 @@ impl GeoNear {
         }
         let Some((d, place)) = self.found.as_ref().and_then(|n| n.closest(doc)) else { return f() };
         let more = |o: &mut Vec<u8>| {
-            o.f64("geoNearDistance", d * self.times);
+            o.f64("geoNearDistance", d);
             o.raw(place.t, b"geoNearPoint", place.v);
             let a = o.begin_el(ARRAY, b"sortKey");
-            o.f64("0", d);
+            o.f64("0", d * self.times);
             o.end(a);
         };
         meta::also(more, f)

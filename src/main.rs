@@ -63,6 +63,7 @@ mod lock;
 mod log;
 mod logic;
 mod many;
+mod mapreduce;
 mod member;
 mod merge;
 mod meta;
@@ -92,6 +93,7 @@ mod replay;
 mod rights;
 mod round;
 mod schema;
+mod seen;
 mod search;
 mod server;
 mod session;
@@ -256,6 +258,8 @@ fn main() {
         }
     }
     let parsed = parsed(&dir, port, &bind, auth, &tls);
+    server::say('I', "CONTROL", &format!("starting: process {}, data in {dir}, {threads} threads, {} MB of memory", std::process::id(), work::machine() >> 20));
+    server::say('I', "CONTROL", &format!("options: {}", expr::json(&bson::El { t: bson::DOC, key: b"", v: &parsed })));
     let tls = tls::Tls::new(tls).unwrap_or_else(|e| fail(e));
     let start = std::time::Instant::now();
     let bad = |e: std::io::Error| -> ! { fail(format!("{dir}: {e}")) };

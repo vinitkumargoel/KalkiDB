@@ -22,21 +22,21 @@ some options are refused or some answers differ. What isn't supported is refused
 
 | Area | Works | Partly | Not yet | Cases passed |
 | --- | ---: | ---: | ---: | ---: |
-| Reading and writing | 10 | 2 | 1 | 342 of 358 |
-| Other commands | 59 | 19 | 0 | 1,559 of 1,609 |
-| Query and projection operators | 29 | 8 | 0 | 611 of 680 |
-| Update operators | 18 | 5 | 0 | 819 of 834 |
-| Aggregation stages | 26 | 17 | 0 | 559 of 589 |
+| Reading and writing | 12 | 1 | 0 | 355 of 359 |
+| Other commands | 67 | 11 | 0 | 1,578 of 1,609 |
+| Query and projection operators | 34 | 3 | 0 | 675 of 680 |
+| Update operators | 22 | 1 | 0 | 831 of 834 |
+| Aggregation stages | 31 | 12 | 0 | 569 of 590 |
 | Accumulators | 12 | 13 | 0 | 341 of 380 |
 | Window functions | 36 | 0 | 0 | 567 of 567 |
-| Expression operators | 1 | 132 | 37 | 2,266 of 4,102 |
+| Expression operators | 1 | 132 | 37 | 2,269 of 4,102 |
 | Aggregation variables | 3 | 2 | 2 | 10 of 16 |
-| Index types and options | 11 | 7 | 0 | 438 of 492 |
-| Collection types, validation and collation | 10 | 8 | 0 | 522 of 540 |
-| BSON types | 11 | 13 | 1 | 415 of 471 |
+| Index types and options | 13 | 5 | 0 | 484 of 492 |
+| Collection types, validation and collation | 15 | 3 | 0 | 533 of 540 |
+| BSON types | 13 | 12 | 0 | 445 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 14 | 6 | 1 | 849 of 930 |
-| **Total** | **283** | **233** | **42** | **10,089 of 12,362** |
+| Large features and tools | 17 | 3 | 1 | 855 of 930 |
+| **Total** | **319** | **199** | **40** | **10,303 of 12,364** |
 
 ## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 
@@ -93,9 +93,10 @@ Run it with `tests/bench/run.py`; its first lines say how.
   [docs/replication.md](docs/replication.md) lists where they differ from MongoDB's. A MongoDB server cannot be a member of one.
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds and 45 MB.
-- **Being added:** `mapReduce`.
 - **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
   MongoDB's own storage engine and locks. The log goes to standard error, so there is no log rotation.
+- **There is no cache of plans**: each query is planned anew. `$planCacheStats` lists the queries that several indexes could
+  serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.
 - No compression of data files.
 - **Nothing is spilled to disk.** A stage that sorts or groups may hold 512 MB, and all of them a third of the machine's memory; past that
   the query fails, also with `allowDiskUse`. The memory goes back to the system about a second after the query.
@@ -117,6 +118,7 @@ Run it with `tests/bench/run.py`; its first lines say how.
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
+| `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |

@@ -234,8 +234,8 @@ impl Geo {
                     };
                     geo::indexed(&e).and_then(one).map_err(|x| Err {
                         code: 510,
+                        extra: failing(&path.s, &x, &e),
                         msg: format!("Could not extract geo keys at path '{}' for document with _id {}: {}", path.s, get(doc, b"_id").and_then(|e| to_string(&e)).unwrap_or_default(), x.msg),
-                        ..x
                     })
                 }
             };
@@ -402,4 +402,22 @@ fn joined(p: &[&Part]) -> (Vec<u8>, bool) {
 fn signed(v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     const HALF: u64 = 1 << 63;
     v.into_iter().flat_map(|(a, b)| if a < HALF && b >= HALF { vec![(a, HALF - 1), (HALF, b)] } else { vec![(a, b)] }).collect()
+}
+/// What is wrong with a shape, for programs to read.
+#[cold]
+fn failing(path: &str, x: &Err, e: &El) -> Vec<u8> {
+    let mut o = vec![];
+    let info = o.begin_el(DOC, b"errInfo");
+    o.str("failingPath", path);
+    o.i32("underlyingCode", x.code);
+    o.str("underlyingReason", &x.msg);
+    if e.t == DOC {
+        o.raw(DOC, b"failingElement", e.v);
+    } else {
+        let d = o.begin_el(DOC, b"failingElement");
+        o.raw(e.t, b"element", e.v);
+        o.end(d);
+    }
+    o.end(info);
+    o
 }

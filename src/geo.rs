@@ -1607,7 +1607,7 @@ impl Near {
                 return bad(format!("geo near accepts just one argument when querying for a GeoJSON point. Extra field found: {}: {}", String::from_utf8_lossy(x.key), show(&x)));
             }
             // two numbers are a point whatever their names are, for which there is no index here
-            if !sphere_op && is_legacy(&e) {
+            if !sphere_op && is_legacy(&e) && iter(e.v).nth(1).is_some() {
                 return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
             }
             let mut n = None;
@@ -1731,10 +1731,14 @@ fn centre(e: &El, more: bool) -> Res<(Pt, bool)> {
     }
     strict(e.v, false)?;
     let c = get(e.v, b"coordinates").unwrap_or(El::MISSING);
-    const OTHERS: [&str; 6] = ["LineString", "Polygon", "MultiPoint", "MultiLineString", "MultiPolygon", "GeometryCollection"];
-    if let Some(t) = get(e.v, b"type").filter(|t| t.as_str() != Some("Point")) {
-        let t = t.as_str().filter(|t| OTHERS.contains(t)).unwrap_or("unknown");
-        return bad(format!("Expected geojson geometry with type Point, but got type {t}"));
+    match opt_str(e.v, "type") {
+        Some("Point") => {}
+        Some(t) => {
+            let t = if ["LineString", "Polygon", "MultiPoint", "MultiLineString", "MultiPolygon", "GeometryCollection"].contains(&t) { t } else { "unknown" };
+            return bad(format!("Expected geojson geometry with type Point, but got type {t}"));
+        }
+        None if get(e.v, b"type").is_some_and(|t| !t.is_num()) => return bad("Expected geojson geometry with type Point, but got type unknown"),
+        None => {}
     }
     let xy = flat_point(&c, true)?;
     Ok((Pt { xy, on: Some(on_sphere(xy)?) }, false))

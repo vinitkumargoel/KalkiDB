@@ -223,12 +223,12 @@ fn write_json(e: &El, o: &mut String) {
         CODE => cut(e.str_bytes(), 79, 70),
         TS => format!("Timestamp({}, {})", rd64(e.v) >> 32, rd64(e.v) as u32),
         CODEWS => {
-            let (code, scope) = e.code();
+            let (code, scope) = code_of(e);
             o.push_str("CodeWScope( ");
             o.push_str(&head(code));
             o.push_str(", ");
             write_json(&scope, o);
-            " )".into()
+            ")".into()
         }
         MINKEY => "MinKey".into(),
         MAXKEY => "MaxKey".into(),

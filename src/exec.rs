@@ -6,6 +6,7 @@ use crate::expr;
 use crate::geo::Near;
 use crate::geokeys::Geo;
 use crate::index::{Index, NO_RID};
+use crate::meta;
 use crate::log::Log;
 use crate::plan::{self, Access, Choice, Plan, Want};
 use crate::project::Proj;
@@ -26,6 +27,8 @@ pub struct Run {
     pub deadline: Option<Instant>,
     /// Documents a network thread may look at before the command moves to the pool.
     pub budget: i64,
+    /// Validators have no say in what this command stores.
+    pub unchecked: bool,
     /// A write has happened: the command can no longer start over elsewhere.
     /// Documents changed so far. Once there are any, the command cannot start over.
     pub changes: u64,
@@ -45,6 +48,8 @@ pub struct Run {
     pub settings: Option<Arc<Setting>>,
     /// Did an index filter decide on the plan?
     pub filtered: bool,
+    /// It is the first of its kind that several indexes could serve.
+    pub new: Option<u64>,
     /// How well the document being given matches a $text.
     pub score: Option<f64>,
     /// Why the command may not write, if it may not.
@@ -52,7 +57,7 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, score: None, blocked: None }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None }
     }
 }
 impl Run {
@@ -368,16 +373,18 @@ impl Scan {
                             return Ok(true);
                         }
                         let rid = ids.at(place);
-                        if !ids.up || ids.off(rid).is_some() {
+                        let off = ids.off(rid);
+                        if !ids.up || off.is_some() {
                             (at.begun, at.rid) = (true, rid);
                         }
-                        let Some(off) = d.ids.off(rid) else {
+                        let Some(off) = off else {
                             left -= (rid % 16 == 0) as i64;
                             continue;
                         };
-                        left -= per + (work::done() - from) / 4000 - paid;
-                        paid = (work::done() - from) / 4000;
-                        if let Some(o) = d.ids.off(if *back { rid.wrapping_sub(8) } else { rid.saturating_add(8) }) {
+                        let units = (work::done() - from) / 4000;
+                        left -= per + units - paid;
+                        paid = units;
+                        if let Some(o) = ids.off(if *back { rid.wrapping_sub(8) } else { rid.saturating_add(8) }) {
                             log.soon(o);
                         }
                         if off >> 20 != at.n as u64 {
@@ -444,8 +451,9 @@ impl Scan {
                         }
                         let rid = u32::from_be_bytes(buf[buf.len() - 4..].try_into().unwrap());
                         run.keys += 1;
-                        left -= per + (work::done() - from) / 4000 - paid;
-                        paid = (work::done() - from) / 4000;
+                        let units = (work::done() - from) / 4000;
+                        left -= per + units - paid;
+                        paid = units;
                         let mut go = true;
                         if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
                             fake.clear();
@@ -647,6 +655,9 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
                 }
                 run.scans += matches!(p.access, Access::Scan { .. }) as u64;
                 run.saw(&p);
+                if p.rivals && run.new.is_none() {
+                    run.new = crate::seen::is_new(c, q);
+                }
                 fn used(d: &Data, a: &Access) {
                     match a {
                         Access::Index { name, .. } => {
@@ -691,17 +702,21 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
     }
     if sort.len() > 1 {
         let (mut one, mut n) = (None, 0);
+        let numbered = sort.iter().any(|(p, _)| p.segs.iter().skip(1).any(|s| crate::query::seg_index(s).is_some()));
         for (p, _) in sort {
             if let Some(a) = first_array(root, &p.segs) {
                 n += 1;
-                if one.replace(a).is_some_and(|b| a != b) {
+                if one.replace(a).is_some_and(|b| a != b) && !numbered {
                     return bad("cannot sort with keys that are parallel arrays");
                 }
             }
         }
-        if n > 1 || n == 1 && sort.iter().any(|(p, _)| p.segs.iter().skip(1).any(|s| crate::query::seg_index(s).is_some())) {
+        if n > 1 || n == 1 && numbered {
             // fields inside one array are compared item by item, together
-            let k = crate::index::sort_keys(doc, sort)?;
+            let k = match crate::index::sort_keys(doc, sort) {
+                Err(e) if e.code == 171 => return bad("cannot sort with keys that are parallel arrays"),
+                k => k?,
+            };
             o.extend_from_slice(k.iter().min().map_or(&[][..], |k| k));
             return Ok(());
         }
@@ -763,14 +778,15 @@ fn first_array(mut e: El, segs: &[Box<[u8]>]) -> Option<*const u8> {
     }
     (e.t == ARRAY).then_some(e.v.as_ptr())
 }
-/// Values at a path the way index keys see them, except that an array found at a position in another is opened as well.
+/// Values at a path the way index keys see them, except that an array found at a position in another is opened as well,
+/// and that an empty one has none.
 pub fn values(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El)) {
     at_path(v, segs, true, f)
 }
 fn at_path(v: &El, segs: &[Box<[u8]>], open: bool, f: &mut dyn FnMut(&El)) {
     match (segs.split_first(), v.t) {
         (None, ARRAY) => {
-            if is_empty(v.v) {
+            if is_empty(v.v) && !open {
                 f(&El { t: UNDEF, key: b"", v: b"" });
             }
             iter(v.v).for_each(|x| f(&x))
@@ -1169,7 +1185,6 @@ impl Cursor {
         Ok(())
     }
 }
-
 /// The projected document (or the whole one) appended to o.
 pub fn emit(doc: &[u8], p: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {
     match p {
@@ -1268,13 +1283,13 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
     if q.filter.has_text() && !q.filter.aimed() {
         let mut filter = q.filter.clone();
         aim(c, &mut filter)?;
-        return change_one(db, c, &Query { filter, sort: q.sort.clone(), skip: q.skip, limit: q.limit, hint: q.hint.clone(), ..Default::default() }, run, f);
+        return change_one(db, c, &Query { filter, sort: q.sort.clone(), skip: q.skip, limit: q.limit, hint: q.hint.clone(), metas: q.metas, ..Default::default() }, run, f);
     }
     if let Some(v) = run.view.clone() {
         return change_seen(db, c, q, run, &v, f);
     }
     // Straight to one document: the common case.
-    while let Some(id) = single_id(&q.filter).filter(|_| q.hint.is_none()) {
+    while let Some(id) = single_id(&q.filter).filter(|_| q.hint.is_none() && q.metas == 0) {
         let mut d = c.change()?;
         if d.loose || !collation::same(d.rule, collation::current()) {
             drop(d);
@@ -1304,11 +1319,11 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
 }
 fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
     loop {
-        let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), ..Default::default() };
+        let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), metas: q.metas, ..Default::default() };
         let mut cu = Cursor::open(db, c.clone(), q2, run)?;
-        let mut hit = NO_RID;
+        let (mut hit, mut what) = (NO_RID, vec![]);
         match cu.each(db, run, &mut |rid, _| {
-            hit = rid;
+            (hit, what) = (rid, meta::now());
             Ok(false)
         }) {
             Err(e) if e.code == KILLED => {
@@ -1333,7 +1348,7 @@ fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn
             continue;
         };
         run.free(&c.ns)?;
-        let r = f(&mut Target::new(&mut d, db, c, None), hit, doc);
+        let r = meta::with(what, || f(&mut Target::new(&mut d, db, c, None), hit, doc));
         if matches!(&r, Err(e) if e.code == WAIT) {
             drop(d);
             db.wait()?;
@@ -1350,10 +1365,10 @@ fn doc_in(db: &Db, c: &Coll, d: &Data, v: &View, rid: u32) -> Option<Vec<u8>> {
 }
 /// change_one() inside a transaction, where nobody else can change what it sees.
 fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
-    let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), ..Default::default() };
-    let mut hit = NO_RID;
+    let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), metas: q.metas, ..Default::default() };
+    let (mut hit, mut what) = (NO_RID, vec![]);
     Cursor::open(db, c.clone(), q2, run)?.each(db, run, &mut |rid, _| {
-        hit = rid;
+        (hit, what) = (rid, meta::now());
         Ok(false)
     })?;
     if hit == NO_RID {
@@ -1362,7 +1377,7 @@ fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f:
     let mut d = c.change()?;
     let Some(doc) = doc_in(db, c, &d, v, hit) else { return Ok(None) };
     run.free(&c.ns)?;
-    let r = f(&mut Target::new(&mut d, db, c, Some(v)), hit, &doc)?;
+    let r = meta::with(what, || f(&mut Target::new(&mut d, db, c, Some(v)), hit, &doc))?;
     run.changes += 1;
     Ok(Some(r))
 }
@@ -1539,7 +1554,7 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
-        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None },
+        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None, rivals: false },
     };
     let mut s = Scan::new(p.access, &Query::default());
     let mut hit = false;

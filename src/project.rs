@@ -362,7 +362,7 @@ impl Proj {
         let at = self.first.then(|| m.position(doc));
         let from = o.len();
         self.node(&self.n, doc, &Ctx::new(doc), at, o)?;
-        if too_deep(&o[from..]) {
+        if runs_deep(&o[from..]) {
             return err(15, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
         }
         work::check()

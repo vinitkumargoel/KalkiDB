@@ -166,8 +166,8 @@ fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("bits", 64);
     o.bool("debug", cfg!(debug_assertions));
     o.i64("maxBsonObjectSize", crate::store::MAX_DOC as i64);
-    o.bool("opentelemetry", false);
     o.raw(ARRAY, b"storageEngines", &V::array([V::str("sandpiperdb")]).b);
+    o.bool("opentelemetry", false);
     Ok(())
 }
 fn features(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -227,6 +227,9 @@ fn host_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.end(d);
     let d = o.begin_el(DOC, b"extra");
     o.str("versionString", &read("/proc/version"));
+    // SAFETY: both are fixed texts, or absent.
+    let (libc, rseq) = unsafe { (std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()), libc::dlsym(libc::RTLD_DEFAULT, c"__rseq_size".as_ptr()) as *const u32) };
+    o.str("libcVersion", &libc.to_string_lossy());
     o.str("kernelVersion", &read("/proc/sys/kernel/osrelease"));
     o.str("cpuString", &of("model name"));
     o.str("cpuFrequencyMHz", &of("cpu MHz"));
@@ -234,7 +237,32 @@ fn host_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i64("pageSize", page);
     o.int("numPages", pages);
     o.int("maxOpenFiles", proc_limit());
+    // which of the values between spaces is in brackets
+    let set = |f: &str| read(&format!("/sys/kernel/mm/transparent_hugepage/{f}")).split(['[', ']']).nth(1).unwrap_or("").to_string();
+    o.str("thp_enabled", &set("enabled"));
+    o.str("thp_defrag", &set("defrag"));
+    o.str("thp_max_ptes_none", &read("/sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none"));
     o.str("overcommit_memory", &read("/proc/sys/vm/overcommit_memory"));
+    // SAFETY: the C library keeps this number for as long as the program runs.
+    o.bool("glibc_rseq_present", !rseq.is_null() && unsafe { *rseq } > 0);
+    o.bool("glibc_pthread_rseq_disabled", std::env::var("GLIBC_TUNABLES").is_ok_and(|t| t.contains("glibc.pthread.rseq=0")));
+    let a = o.begin_el(ARRAY, b"mountInfo");
+    for (i, l) in read("/proc/self/mountinfo").lines().enumerate() {
+        // the number of further fields varies, and a dash ends them
+        let (l, rest) = l.split_once(" - ").unwrap_or((l, ""));
+        let (f, g): (Vec<&str>, Vec<&str>) = (l.splitn(7, ' ').collect(), rest.split(' ').collect());
+        let (f, g) = (|i: usize| f.get(i).copied().unwrap_or(""), |i: usize| g.get(i).copied().unwrap_or(""));
+        let (major, minor) = f(2).split_once(':').unwrap_or_default();
+        let d = o.begin_el(DOC, &idx(i));
+        for (k, v) in [("mountId", f(0)), ("parentId", f(1)), ("major", major), ("minor", minor)] {
+            o.i32(k, v.parse().unwrap_or(0));
+        }
+        for (k, v) in [("root", f(3)), ("mountPoint", f(4)), ("options", f(5)), ("fields", f(6)), ("type", g(0)), ("source", g(1)), ("superOpt", g(2))] {
+            o.str(k, v);
+        }
+        o.end(d);
+    }
+    o.end(a);
     o.end(d);
     Ok(())
 }

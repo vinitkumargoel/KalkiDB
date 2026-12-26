@@ -3,7 +3,7 @@ use crate::agg::{Env, Sink, Stage, Step};
 use crate::bson::*;
 use crate::err::*;
 use crate::expr::{Ex, SortSpec};
-use crate::query::Path;
+use crate::query::{M, Path};
 use crate::work::Mem;
 use std::cell::{Cell, RefCell};
 
@@ -113,6 +113,8 @@ pub fn sort_path(m: &El) -> Res<Path> {
         Some("searchScore") => missing("$search score"),
         Some("vectorSearchScore") => missing("$vectorSearch score"),
         Some("geoNearDistance") => missing("$geoNear distance"),
+        // no document has such a number, so they are all the same
+        Some("randVal") => by("\0randVal"),
         _ => err(31138, format!("Illegal $meta sort: {}", crate::stage::shown_field(m))),
     }
 }
@@ -140,6 +142,14 @@ fn foreign() -> bool {
 pub fn sorted_by(seg: &[u8]) -> Option<V<'static>> {
     let name = seg.strip_prefix(&[MARK])?;
     Some(NOW.with_borrow(|m| get(m, name).map(|e| V::of(e).owned())).unwrap_or(V::new(MISSING, b"")))
+}
+/// What a filter tells the parts after it.
+pub fn of_filter(m: &M) -> u8 {
+    (if m.has_text() { TEXT } else { 0 }) | (if m.near().is_some() { GEO } else { 0 })
+}
+/// What is known of the document now going through.
+pub fn now() -> Vec<u8> {
+    NOW.with_borrow(Vec::clone)
 }
 /// Runs the stages that follow on a document that these things are known of.
 pub fn with<T>(meta: Vec<u8>, f: impl FnOnce() -> T) -> T {

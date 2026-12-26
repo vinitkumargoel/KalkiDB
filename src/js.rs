@@ -29,6 +29,8 @@ struct Inner {
     plain: bool,
     what: &'static str,
     pool: Arc<Pool>,
+    /// Global variables.
+    scope: Box<[u8]>,
 }
 impl std::fmt::Debug for Func {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -77,6 +79,14 @@ impl Func {
     pub fn predicate(src: &str) -> Res<Func> {
         Func::of(src, "predicate")
     }
+    /// The same with global variables, which last for as long as the command runs.
+    pub fn scoped(src: &str, scope: &[u8]) -> Res<Func> {
+        let f = Func::of(src, "function")?;
+        match Arc::try_unwrap(f.0) {
+            Ok(i) => Ok(Func(Arc::new(Inner { scope: scope.into(), ..i }))),
+            Err(f) => Ok(Func(f)),
+        }
+    }
     fn of(src: &str, what: &'static str) -> Res<Func> {
         if src.is_empty() {
             return refused(src, "ok message : 'none'", "file : 'none', line : 0, column : 0");
@@ -111,7 +121,7 @@ impl Func {
                 p
             }
         });
-        Ok(Func(Arc::new(Inner { m: Arc::new(m), plain, what, pool })))
+        Ok(Func(Arc::new(Inner { m: Arc::new(m), plain, what, pool, scope: Box::default() })))
     }
     /// Calls the function. Without `this` it gets an empty object, as in $function.
     pub fn call(&self, this: Option<&El>, args: &[El]) -> Res<V<'static>> {
@@ -189,6 +199,14 @@ impl<'d> Js<'d> {
             let p = self.proto(Class::Object)?;
             self.vm.global = self.lazy_obj(Kind::Plain, p, js_lib::GLOBALS)?;
             self.vm.objs[self.vm.global as usize].flags &= !FIXED;
+        }
+        for e in iter(if self.vm.scoped || f.scope.is_empty() { EMPTY } else { &f.scope }).filter(|e| e.key != b"emit") {
+            self.vm.rooted = true;
+            let k = self.key_from(&String::from_utf8_lossy(e.key));
+            let v = self.value(&e, &Src::Own(e.v.into()), 0, e.v)?;
+            self.vm.temp.push(v);
+            self.define(self.vm.global, k, v, DATA)?;
+            self.vm.scoped = true;
         }
         if self.emit.is_some() {
             let k = self.key_from("emit");

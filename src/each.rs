@@ -134,7 +134,7 @@ fn reduce<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         work::spend(20 + acc.b.len() / 64)?;
         let vars = [V::of(x), acc, V::i32(i as i32)];
         let next = f.args[2].eval(&c.with(&Scope::new(&vars, c)))?.owned();
-        if matches!(next.t, DOC | ARRAY) && too_deep(&next.b) {
+        if matches!(next.t, DOC | ARRAY) && runs_deep(&next.b) {
             return err(15, "$reduce built a value that is nested too deeply");
         }
         acc = next;

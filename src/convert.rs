@@ -122,7 +122,7 @@ pub fn put_text(e: &El, o: &mut Vec<u8>) -> Res<()> {
             }
         }
         CODEWS => {
-            let (code, scope) = e.code();
+            let (code, scope) = code_of(e);
             for part in [b"CodeWScope(\"", code, b"\", ", crate::show::json(&scope).as_bytes(), b")"] {
                 o.extend_from_slice(part);
             }
