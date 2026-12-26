@@ -62,6 +62,8 @@ struct Note {
     /// Set with stmt when the record itself must tell a retry apart: UPSERT or MODIFY.
     marks: u32,
     replacement: bool,
+    /// The change came as a difference and stays one, however large it is.
+    given: bool,
     /// The newest record gives a whole document.
     whole: bool,
     /// The paths an update by operators writes to.
@@ -104,6 +106,10 @@ pub fn marks(marks: u32) -> u32 {
 pub fn by(u: Option<&Update>) {
     NOW.with_borrow_mut(|n| (n.replacement, n.touched) = (matches!(u, Some(Update::Replace(..))), u.map_or(vec![], Update::touched)));
 }
+/// The next changes come from differences, as applyOps gets them.
+pub fn given(yes: bool) {
+    NOW.with_borrow_mut(|n| n.given = yes);
+}
 pub fn hidden(yes: bool) {
     NOW.with_borrow_mut(|n| n.hidden = yes);
 }
@@ -122,7 +128,7 @@ pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) 
             diff(a, b, (!on.is_empty()).then_some((&on[..], 0)), &mut n.diff);
             // a pipeline that gives the same document again counts as one that takes its _id away
             let size = if a == b { 19 } else { n.diff.len() };
-            if on.is_empty() && size + 15 >= b.len() {
+            if on.is_empty() && !n.given && size + 15 >= b.len() {
                 // a pipeline's change that takes more room than the document, by MongoDB's count
                 n.whole = true;
                 n.diff.clear();
@@ -280,7 +286,12 @@ pub fn diff(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
     if on.is_none() {
         // as MongoDB does it: a field that isn't where it was, compared with its neighbours, counts as removed and made again
         let mut news = iter(new).peekable();
+        let mut rest = vec![];
         for w in iter(old) {
+            if news.peek().is_none() {
+                rest.push(w);
+                continue;
+            }
             match news.next_if(|n| n.key == w.key) {
                 Some(n) if w.t == n.t && w.v == n.v => {}
                 Some(n) => match how(&w, &n, on) {
@@ -291,6 +302,10 @@ pub fn diff(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
             }
         }
         made.extend(news);
+        // what is missing behind the last field that stayed comes first, and the others by name
+        gone.sort_by(|a, b| a.key.cmp(b.key));
+        rest.append(&mut gone);
+        gone = rest;
         if !gone.is_empty() {
             let back: std::collections::HashSet<&[u8]> = made.iter().map(|n| n.key).collect();
             gone.retain(|w| !back.contains(w.key));
@@ -325,6 +340,7 @@ pub fn diff(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
     changed.sort_by(|a, b| seg_cmp(a.key, b.key));
     gone.extend(ahead);
     gone.extend(olds);
+    gone.sort_by(|a, b| seg_cmp(a.key, b.key));
     put(gone, changed, made, inner, o)
 }
 fn put(gone: Vec<El>, changed: Vec<El>, made: Vec<El>, inner: Vec<(&[u8], Vec<u8>)>, o: &mut Vec<u8>) {

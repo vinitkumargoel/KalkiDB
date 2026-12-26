@@ -75,7 +75,7 @@ impl Run {
         Ok(())
     }
     /// Is this already a pool thread? Its budget starts at the largest number and never gets near zero.
-    fn pooled(&self) -> bool {
+    pub fn pooled(&self) -> bool {
         self.budget > i64::MAX / 2
     }
     /// For work that is always too long for a network thread.

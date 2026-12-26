@@ -289,7 +289,7 @@ fn whatsmyuri(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("you", &cx.sess.who.addr);
     Ok(())
 }
-fn put_users(o: &mut Vec<u8>, key: &str, users: &[(String, String)]) {
+pub fn put_users(o: &mut Vec<u8>, key: &str, users: &[(String, String)]) {
     let a = o.begin_el(ARRAY, key.as_bytes());
     for (i, (u, d)) in users.iter().enumerate() {
         let x = o.begin_el(DOC, &idx(i));
@@ -697,6 +697,12 @@ pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
             if opt_bool(e.v, "idleSessions", true) {
                 idle_docs(cx, all, &cx.srv.host(), &mut o);
             }
+            if opt_bool(e.v, "idleCursors", false) {
+                let me = cx.srv.host();
+                for (id, c) in cx.srv.cursors.lock().unwrap().iter().filter(|(_, c)| all || !cx.srv.auth || c.owner == cx.sess.users) {
+                    o.extend_from_slice(&c.idle(*id, &me));
+                }
+            }
         }
         "$listLocalSessions" | "$listSessions" => o = seen::list_sessions(cx, e.v),
         "$queryStats" => o = seen::list_queries(e.v),
@@ -845,8 +851,13 @@ fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
     o.str("ns", &i.ns);
     o.bool("redacted", false);
     o.doc("command", &i.command);
+    let cursor = i.cursor.lock().unwrap().clone();
     if matches!(i.kind, "query" | "getmore") || get(&i.command, b"aggregate").is_some() {
         o.str("queryFramework", "classic");
+    }
+    if !cursor.1.is_empty() {
+        o.str("planSummary", &cursor.0);
+        o.doc("cursor", &cursor.1);
     }
     let shape = seen::hash_of(&i.command, &i.ns);
     o.i32("numYields", 0);
@@ -863,7 +874,7 @@ fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
         o.str("queryShapeHash", &s);
     }
     o.doc("locks", EMPTY);
-    o.bool("waitingForLock", false);
+    o.bool("waitingForLock", i.waits.load(Relaxed));
     o.doc("lockStats", EMPTY);
     o.bool("waitingForFlowControl", false);
     o.doc("flowControlStats", EMPTY);

@@ -1260,7 +1260,9 @@ impl Db {
         }
         let n = self.settled.lock().unwrap();
         let was = *n;
+        work::waiting(true);
         drop(self.ended.wait_timeout_while(n, Duration::from_millis(20), |n| *n == was).unwrap());
+        work::waiting(false);
         work::look()
     }
     /// Gives a collection or view other options.

@@ -73,6 +73,10 @@ pub struct OpInfo {
     pub ns: String,
     pub command: Vec<u8>,
     pub killed: Arc<AtomicBool>,
+    /// Does it wait for a transaction to end?
+    pub waits: Arc<AtomicBool>,
+    /// The plan and the description of the cursor it reads on with.
+    pub cursor: Mutex<(String, Vec<u8>)>,
 }
 /// A client, as lists of connections show it.
 pub struct Who {
@@ -288,6 +292,8 @@ pub struct Cur {
     born: Instant,
     /// Batches so far. 0: it was never kept.
     batches: u32,
+    /// How many documents it gave.
+    given: i64,
     pub keep: bool,
     light: bool,
     /// $$NOW, which stays the same for all batches.
@@ -783,10 +789,11 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         cx.run.killed = Some(killed.clone());
         let id = srv.next_op.fetch_add(1, Relaxed);
         let whole = if matches!(name, "aggregate" | "currentOp") { "$cmd.aggregate" } else { "$cmd" };
-        let ns = format!("{db}.{}", arg.as_str().unwrap_or(whole));
+        let coll = if name == "getMore" { opt_str(body, "collection") } else { arg.as_str().filter(|_| name != "drop") };
+        let ns = format!("{db}.{}", coll.unwrap_or(whole));
         let command = shown(name, body);
         cx.run.gone = matches!(name, "find" | "getMore" | "aggregate" | "count" | "distinct" | "explain" | "validate").then(|| cx.sess.gone.clone());
-        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now(), kind: op_kind(name), ns, command, killed };
+        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now(), kind: op_kind(name), ns, command, killed, waits: work::waits(), cursor: Mutex::default() };
         srv.ops.lock().unwrap().insert(id, Arc::new(i));
         Some(Listed(srv, id))
     } else {
@@ -862,7 +869,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             });
             let mut e = in_script(e, name, &cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
             let label = match txn {
-                Some(true) if if op_ends(name) { e.code == CONFLICT || e.code == txn::NO_TXN && short.is_none() } else { txn::transient(e.code) || part == Part::Router && crate::across::transient(e.code) } => "TransientTransactionError",
+                Some(true) if if op_ends(name) { (txn::transient(e.code) && !txn::retriable(e.code)) && (e.code != txn::NO_TXN || short.is_none()) } else { txn::transient(e.code) || part == Part::Router && crate::across::transient(e.code) } => "TransientTransactionError",
                 Some(t) if txn::again(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
                 _ => "",
             };
@@ -2143,6 +2150,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         used: Instant::now(),
         born: Instant::now(),
         batches: 0,
+        given: 0,
         keep,
         light: light || tails,
         now: expr::now(),
@@ -2333,7 +2341,55 @@ impl Cur {
             }
         };
         cx.nret = i as i64;
+        self.given += i as i64;
         Ok(more)
+    }
+    /// What currentOp tells about it. `op`: the operation that reads on with it.
+    fn about(&self, id: i64, op: Option<i64>) -> Vec<u8> {
+        let ago = |t: Instant| exec::now_ms() - t.elapsed().as_millis() as i64;
+        oplog::doc(|o| {
+            o.i64("cursorId", id);
+            o.raw(DATE, b"createdDate", &ago(self.born).to_le_bytes());
+            o.raw(DATE, b"lastAccessDate", &ago(self.used).to_le_bytes());
+            o.i64("nDocsReturned", self.given);
+            o.i64("nBatchesReturned", self.batches as i64);
+            o.bool("noCursorTimeout", self.keep);
+            o.bool("tailable", self.tails);
+            o.bool("awaitData", self.waits);
+            o.doc("originatingCommand", &self.command);
+            if let Some(op) = op {
+                o.i64("operationUsingCursorId", op);
+            }
+            if let Kind::Agg(a) = &self.kind
+                && let Some(t) = a.token()
+            {
+                let x = o.begin_el(DOC, b"changeStreams");
+                o.raw(TS, b"optime", &t.ts.to_le_bytes());
+                o.end(x);
+            }
+        })
+    }
+    fn summary(&self) -> &str {
+        if self.plan.is_empty() { "QUEUED_DATA" } else { &self.plan }
+    }
+    /// The entry of $currentOp for a cursor that nobody uses just now.
+    pub fn idle(&self, id: i64, me: &str) -> Vec<u8> {
+        oplog::doc(|o| {
+            o.str("type", "idleCursor");
+            o.str("host", me);
+            o.str("ns", &self.ns);
+            if let Some(s) = &self.session {
+                let x = o.begin_el(DOC, b"lsid");
+                o.raw(BIN, b"id", s);
+                o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &txn::user_of(&self.owner)].concat());
+                o.end(x);
+            }
+            if !self.owner.is_empty() {
+                crate::admin::put_users(o, "effectiveUsers", &self.owner);
+            }
+            o.str("planSummary", self.summary());
+            o.doc("cursor", &self.about(id, None));
+        })
     }
 }
 fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -2414,6 +2470,11 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.srv.db.any(&cur.ns)?; // counts for top
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
+    if cx.run.pooled()
+        && let Some(i) = cx.srv.ops.lock().unwrap().values().find(|i| i.conn == cx.sess.id)
+    {
+        *i.cursor.lock().unwrap() = (cur.summary().into(), cur.about(id, Some(i.id)));
+    }
     cur.batches += 1;
     if cur.view.is_some() {
         cx.run.view = cur.view.clone();

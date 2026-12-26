@@ -973,6 +973,8 @@ pub struct Agg {
     pub dry: bool,
     /// The point in the change stream that the client has reached.
     token: Option<Token>,
+    /// That of the event which `next` showed and nobody took yet.
+    next: Option<Token>,
     input: Vec<u8>, // documents from a source stage
     pipe: Pipe,
     aside: bool,
@@ -996,7 +998,7 @@ impl Agg {
         if let (Some(t), Some(Stage::Split(n))) = (&token, stages.last_mut()) {
             *n = t.fragment;
         }
-        Agg { cursor: None, token, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Agg { cursor: None, token, next: None, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false }
     }
     /// Runs more stages after its own.
     pub fn then(mut self, more: Vec<Stage>, env: &mut Env) -> Res<Agg> {
@@ -1028,7 +1030,7 @@ impl Agg {
     }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
-        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false };
+        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, next: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false };
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
         }
@@ -1158,7 +1160,7 @@ impl Agg {
     }
     /// Runs stages on these documents.
     pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, tap: None, dry: false, token: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Agg { cursor: None, tap: None, dry: false, token: None, next: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false, lead: false, tells: false }
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
@@ -1276,7 +1278,7 @@ impl Agg {
                     ),
                 );
             };
-            self.token = Some(t);
+            self.next = Some(t);
         }
         Ok(Some(d))
     }
@@ -1289,6 +1291,8 @@ impl Agg {
     }
     /// Moves past what next() gave.
     pub fn took(&mut self) {
+        // not before: a batch that has no room for the event must not tell the driver to go on after it
+        self.token = self.next.take().or(self.token.take());
         self.pos += rd32(&self.pipe.out.buf[self.pos..]) as usize;
         if self.tells {
             self.pos += rd32(&self.pipe.out.buf[self.pos..]) as usize;

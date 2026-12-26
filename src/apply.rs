@@ -217,7 +217,10 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         (_, None) => return trouble(),
         (_, Some(rid)) => {
             let new = changed(d.doc(log, rid).unwrap(), doc)?;
-            ready(&new, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x))
+            crate::oplog::given(get(doc, b"diff").is_some());
+            let r = ready(&new, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x));
+            crate::oplog::given(false);
+            r
         }
     };
     if matches!(&r, Err(e) if e.code == WAIT) {

@@ -23,6 +23,8 @@ thread_local! {
     /// The command is on a network thread and has changed nothing yet.
     static MOVABLE: Cell<bool> = const { Cell::new(false) };
     static ENDS: RefCell<Ends> = const { RefCell::new((None, vec![])) };
+    /// Whether the command waits for a transaction, as currentOp shows it.
+    static WAITS: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
     /// The command makes one change at most.
     static LONE: Cell<bool> = const { Cell::new(false) };
     /// The command asks for MongoDB's stable API only.
@@ -63,6 +65,15 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
     end();
     ENDS.set((deadline, flags));
     SERIAL.set(SERIAL.get() + 1);
+}
+/// Set while the command waits for a transaction to end.
+pub fn waits() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    WAITS.set(Some(flag.clone()));
+    flag
+}
+pub fn waiting(yes: bool) {
+    WAITS.with_borrow(|w| w.iter().for_each(|w| w.store(yes, Relaxed)));
 }
 /// The command is over.
 #[inline]
