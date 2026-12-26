@@ -292,6 +292,8 @@ pub struct Cur {
     born: Instant,
     /// Batches so far. 0: it was never kept.
     batches: u32,
+    /// What is left of the time that its command allowed for all batches together.
+    left: Option<Duration>,
     /// How many documents it gave.
     given: i64,
     pub keep: bool,
@@ -2150,6 +2152,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         used: Instant::now(),
         born: Instant::now(),
         batches: 0,
+        left: None,
         given: 0,
         keep,
         light: light || tails,
@@ -2193,6 +2196,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         cur.command = shown(cx.name, cx.body);
         cx.cursor.0 = id;
         cur.batches = 1;
+        cur.left = cx.run.deadline.filter(|_| !cur.waits).map(|d| d.saturating_duration_since(Instant::now()));
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.stats.add(status::CURSORS, 1);
         cx.open = true;
@@ -2459,6 +2463,10 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cur.waits {
         cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
         cx.run.deadline = None;
+    } else if let Some(left) = cur.left {
+        cx.run.deadline = Some(Instant::now() + left);
+        work::until(cx.run.deadline);
+        failpoint::time()?;
     }
     cx.streaming = matches!(&cur.kind, Kind::Agg(a) if a.token().is_some());
     if failpoint::any() {
@@ -2500,6 +2508,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.end(c);
     if more {
         cur.used = Instant::now();
+        cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
         let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
         let waits = cx.nret == 0 && cur.waits && !tells;
         cx.srv.cursors.lock().unwrap().insert(id, cur);
@@ -2708,6 +2717,13 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if get(cx.body, b"pipeline").is_none() {
         return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
+    }
+    let p = get(cx.body, b"pipeline").unwrap_or(El::MISSING);
+    if p.t != ARRAY {
+        return err(TYPE, "A pipeline must be an array of objects");
+    }
+    if p.items().any(|s| s.t != DOC) {
+        return err(TYPE, "Each element of the 'pipeline' array must be an object");
     }
     let Some(c) = get(cx.body, b"cursor") else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
     if c.t != DOC {

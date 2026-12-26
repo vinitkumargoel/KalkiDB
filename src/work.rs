@@ -66,6 +66,10 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
     ENDS.set((deadline, flags));
     SERIAL.set(SERIAL.get() + 1);
 }
+/// The command may run until then.
+pub fn until(deadline: Option<Instant>) {
+    ENDS.with_borrow_mut(|e| e.0 = deadline);
+}
 /// Set while the command waits for a transaction to end.
 pub fn waits() -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));

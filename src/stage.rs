@@ -310,6 +310,9 @@ pub fn sort_spec(e: &El) -> Res<SortSpec> {
             v.push((meta::sort_path(&m)?, true));
             continue;
         }
+        if k.key.starts_with(b"$_internal") {
+            return err(5491300, format!("{}' is not allowed in user requests", key_str(k.key)?));
+        }
         if !k.is_num() {
             return err(15974, format!("Illegal key in $sort specification: {}", shown_field(&k)));
         }

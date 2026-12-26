@@ -222,7 +222,7 @@ impl Rules {
         let all = crate::afar::indexes(&self.db, &self.coll)?.unwrap_or_default();
         let fits = |d: &&Vec<u8>| {
             let k = opt_doc(d, "key");
-            opt_bool(d, "unique", false) && get(d, b"partialFilterExpression").is_none() && iter(k).count() == self.on.len() && self.on.iter().all(|p| get(k, p.s.as_bytes()).is_some())
+            opt_bool(d, "unique", false) && get(d, b"partialFilterExpression").is_none() && iter(k).count() == self.on.len() && self.on.iter().all(|p| get(k, p.s.as_bytes()).is_some_and(|e| e.is_num()))
         };
         let Some(i) = all.iter().find(fits) else { return err(51183, "Cannot find index to verify that join fields will be unique") };
         self.nulls = self.nulls.or(Some(!opt_bool(i, "sparse", false)));
@@ -368,7 +368,7 @@ impl Rules {
         {
             return Ok(None);
         }
-        let fits = |i: &Index| i.done() && i.def.unique && crate::collation::same(i.def.rule, rule) && i.def.partial.is_none() && i.def.key.len() == self.on.len() && self.on.iter().all(|p| i.def.key.iter().any(|k| k.0 == *p));
+        let fits = |i: &Index| i.done() && i.def.unique && matches!(i.def.kind, crate::spec::Kind::Plain) && crate::collation::same(i.def.rule, rule) && i.def.partial.is_none() && i.def.key.len() == self.on.len() && self.on.iter().all(|p| i.def.key.iter().any(|k| k.0 == *p));
         d.idx.iter().position(fits).map_or_else(|| err(51183, "Cannot find index to verify that join fields will be unique"), |i| Ok(Some(i)))
     }
     /// Can the document be looked for? No value may be an array.
@@ -381,7 +381,8 @@ impl Rules {
                     return err(51185, format!("{NAME} write error: 'on' field '{}' is an array", p.s));
                 }
             }
-            if matches!(e.t, MISSING | UNDEF | NULL) && self.nulls == Some(false) {
+            // a missing _id is made up when the document is inserted
+            if matches!(e.t, MISSING | UNDEF | NULL) && self.nulls == Some(false) && !(e.t == MISSING && p.s == "_id") {
                 return err(51132, format!("{NAME} write error: 'on' field '{}' cannot be missing, null or undefined if supporting index is sparse", p.s));
             }
         }
@@ -391,6 +392,9 @@ impl Rules {
         let Some(i) = which.and_then(|i| d.idx.get(i)) else {
             return Ok(get(doc, b"_id").and_then(|id| d.find_id(&env.db.log, &id)));
         };
+        if get(doc, b"_id").is_none() && self.on.iter().any(|p| p.s == "_id") {
+            return Ok(None);
+        }
         let keys = i.keys(doc)?;
         let Some(k) = keys.v.first() else { return Ok(None) };
         let mut b = vec![];

@@ -367,6 +367,7 @@ impl<'a> Spec<'a> {
             }
             "$count" if self.f.t == DOC && is_empty(self.f.v) => w.acc = AccDef::count(""),
             "$count" => return parse("$count only accepts an empty object as input"),
+            "$accumulator" => return parse("Unrecognized window function, $accumulator"),
             _ => match operator("", &self.f)? {
                 Some(a) if a.op != Op::Js => w.acc = a,
                 _ => return parse(format!("Unrecognized window function, {}", self.name)),

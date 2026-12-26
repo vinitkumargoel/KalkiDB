@@ -154,8 +154,8 @@ fn names(d: &[u8], key: &str, name: &str) -> bool {
 }
 /// failCommand: the errors, delays and lost connections asked for commands like this one.
 pub fn command(cx: &mut Cx) -> Res<()> {
-    if get(cx.body, b"maxTimeMS").is_some_and(|m| m.is_num() && m.as_f64() > 0.0) && meet(TIMEOUT_NOW, |_| true).is_some() {
-        return err(TIMEOUT, "operation exceeded time limit");
+    if get(cx.body, b"maxTimeMS").is_some_and(|m| m.is_num() && m.as_f64() > 0.0) {
+        time()?;
     }
     let ns = cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db));
     let (name, who) = (cx.name, cx.sess.who.clone());
@@ -204,6 +204,11 @@ pub fn cursor() -> Res<()> {
     }
 }
 
+/// For a command with a time limit: maxTimeAlwaysTimeOut says that it is over.
+pub fn time() -> Res<()> {
+    if any() && meet(TIMEOUT_NOW, |_| true).is_some() { err(TIMEOUT, "operation exceeded time limit") } else { Ok(()) }
+}
+
 /// What onPrimaryTransactionalWrite does to a retryable write.
 pub enum Halt {
     /// Nothing.
@@ -226,15 +231,20 @@ pub fn write(name: &str, body: &[u8], seqs: &[(&str, &[u8])], done: impl Fn(usiz
         _ => return Halt::No,
     };
     let n = if list.is_empty() { 1 } else { seqs.iter().find(|s| s.0 == list).map_or_else(|| get(body, list.as_bytes()).map_or(0, |a| iter(a.v).count()), |s| each(s.1).count()) };
+    // the connection ends once the command is over, unless a statement fails
+    let mut ends = Halt::No;
     for i in (0..n).filter(|i| !done(*i)) {
         let Some(d) = meet(WRITES, |_| true) else { continue };
         let code = opt_int(&d, "failBeforeCommitExceptionCode", 0);
         if !opt_bool(&d, "closeConnection", true) {
             return if code != 0 && i == 0 { Halt::Fails(code as i32) } else { Halt::No };
         }
-        return Halt::After(i + (code == 0) as usize);
+        if code != 0 {
+            return Halt::After(i);
+        }
+        ends = Halt::After(n);
     }
-    Halt::No
+    ends
 }
 /// The documents of a sequence, as far as it holds whole ones.
 fn each(mut s: &[u8]) -> impl Iterator<Item = &[u8]> {

@@ -63,6 +63,9 @@ impl Rounder {
     }
     fn round(&self, e: &El, up: bool) -> Res<V<'static>> {
         let x = e.as_f64();
+        if x.is_infinite() && matches!(self, Rounder::Twos) && (e.t != DEC || matches!(e.as_dec(), Dec::Inf(_))) {
+            return err(11785400, "A granularity rounder can only round finite numbers");
+        }
         if x == 0.0 || !x.is_finite() {
             return Ok(V::new(e.t, e.v));
         }
@@ -119,7 +122,12 @@ fn near<T: Number>(x: T, series: &[T], base: T, up: bool) -> T {
     let past = |x: T, b: T| if up { !x.below(b) } else { b.below(x) };
     // find the decade whose numbers have x between them, unless x lies between two decades
     while past(x, high.times(m)) {
-        m = m.times(base);
+        let n = m.times(base);
+        if n.over(base).below(n) {
+            m = n;
+        } else {
+            return if up { n } else { high.times(m) }; // there is no larger number
+        }
     }
     while !past(x, low.times(m)) {
         let end = low.times(m);
