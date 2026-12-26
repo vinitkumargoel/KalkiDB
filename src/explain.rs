@@ -935,9 +935,9 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
                     rest = stages.iter().skip_while(|s| planned(s)).cloned().collect();
                 }
             }
-            if run {
-                let mut env = Env { db: &cx.srv.db, run: &mut cx.run, dbname: cx.db };
-                while a.next(&mut env, 1000)?.is_some() {
+            if run && crate::stage::stores(b).is_none() {
+                let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
+                while a.next(&mut env, 1000).map_err(|e| e.during("aggregate", &ns))?.is_some() {
                     a.took();
                     n += 1;
                 }

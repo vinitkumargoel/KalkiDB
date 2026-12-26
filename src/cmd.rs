@@ -1,7 +1,8 @@
 //! Wire messages in, replies out: command dispatch, reads and writes. Administration is in admin.rs.
 use crate::admin;
-use crate::agg::{self, Agg, Env};
+use crate::agg::{self, Agg, Env, Stage};
 use crate::apply;
+use crate::stage::{self, At};
 use crate::auth::{self, Scram};
 use crate::bson::*;
 use crate::bulk;
@@ -257,7 +258,7 @@ pub struct Cur {
     db: String,
     pub owner: Vec<(String, String)>,
     /// The collections it reads and the right that takes, which every further batch needs again.
-    needs: Vec<(String, &'static str)>,
+    needs: Vec<agg::Need>,
     /// The id of the session it was opened in.
     pub session: Option<Vec<u8>>,
     pub used: Instant,
@@ -266,6 +267,8 @@ pub struct Cur {
     batches: u32,
     pub keep: bool,
     light: bool,
+    /// $$NOW, which stays the same for all batches.
+    now: i64,
     /// It goes on when all has been given; and a getMore waits for more.
     tails: bool,
     waits: bool,
@@ -316,7 +319,7 @@ pub struct Cx<'a> {
     /// The command may wait for news until then; None: this is its first run.
     pub until: Option<Instant>,
     /// What an aggregation reads, for its cursor.
-    needs: Vec<(String, &'static str)>,
+    needs: Vec<agg::Need>,
     /// What serverStatus counts of its options.
     asks: Asks,
 }
@@ -1661,6 +1664,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         batches: 0,
         keep,
         light: light || tails,
+        now: expr::now(),
         tails,
         waits: tails && (cx.name == "aggregate" || opt_bool(cx.body, "awaitData", false)),
         plan: String::new(),
@@ -1689,7 +1693,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     if more && !single {
         id = (expr::random_u64() >> 1) as i64;
         if cx.srv.auth {
-            cur.needs = if cx.name == "find" { vec![(cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
+            cur.needs = if cx.name == "find" { vec![(cx.db.into(), cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
         }
         cur.plan = cx.run.plan.clone();
         if cx.srv.db.profiling.load(Relaxed) {
@@ -1759,15 +1763,13 @@ impl Cur {
                 !c.done
             }
             Kind::Agg(a) => {
-                let mut env = Env { db, run: &mut cx.run, dbname: &self.db };
+                let cmd = if cx.name == "getMore" { "getMore" } else { "aggregate" };
+                let mut env = Env::new(cx.srv, &mut cx.run, &self.db);
                 loop {
                     if i >= n || o.len() - start >= BATCH_BYTES {
                         break !a.finished();
                     }
-                    let Some(d) = a.next(&mut env, n - i)? else { break a.dry };
-                    if d.len() > MAX_DOC + 16384 {
-                        return err(10334, format!("BSONObj size: {} is invalid. Size must be between 0 and 16793600(16MB)", d.len()));
-                    }
+                    let Some(d) = a.next(&mut env, n - i).map_err(|e| e.during(cmd, &self.ns))? else { break a.dry };
                     if i > 0 && o.len() - start + d.len() > BATCH_BYTES {
                         break true;
                     }
@@ -1814,7 +1816,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if c.ns != format!("{}.{}", cx.db, opt_str(cx.body, "collection").unwrap_or("")) {
             return err(UNAUTHORIZED, format!("Requested getMore on namespace '{}.{}', but cursor belongs to a different namespace {}", cx.db, opt_str(cx.body, "collection").unwrap_or(""), c.ns));
         }
-        if cx.srv.auth && !c.needs.iter().all(|(n, act)| cx.may(&On::Ns(cx.db, n), act)) {
+        if cx.srv.auth && !c.needs.iter().all(|(db, n, act)| cx.may(&On::Ns(db, n), act)) {
             return err(UNAUTHORIZED, format!("not authorized for getMore with cursor id {id}"));
         }
         let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
@@ -1850,6 +1852,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     work::pin();
     cx.run.budget = i64::MAX;
+    expr::set_now(cur.now);
     cx.srv.db.any(&cur.ns)?; // counts for top
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
@@ -1923,41 +1926,12 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 
-/// Collections an aggregation reads besides its own, for the rights check.
-pub fn others(p: &El, out: &mut Vec<String>) {
-    for s in p.items() {
-        for e in s.items() {
-            match e.key {
-                b"$lookup" | b"$unionWith" | b"$graphLookup" => {
-                    let n = opt_str(if e.t == DOC { e.v } else { EMPTY }, if e.key == b"$unionWith" { "coll" } else { "from" });
-                    out.extend(n.or(e.as_str()).map(str::to_string));
-                    if e.t == DOC
-                        && let Some(p) = get(e.v, b"pipeline")
-                    {
-                        others(&p, out);
-                    }
-                }
-                b"$facet" if e.t == DOC => iter(e.v).for_each(|p| others(&p, out)),
-                _ => {}
-            }
-        }
-    }
-}
-fn first_stage<'a>(p: &El<'a>) -> &'a [u8] {
-    p.items().next().and_then(|s| s.items().next()).map_or(b"", |e| e.key)
-}
 /// The collections a pipeline on `from` reads, and the right that takes for each.
-pub fn reads(from: &str, p: &El) -> Vec<(String, &'static str)> {
-    let mut more = vec![];
-    others(p, &mut more);
-    let act = match first_stage(p) {
-        b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" | b"$querySettings" => None,
-        b"$changeStream" if from.is_empty() => None,
-        b"$collStats" => Some("collStats"),
-        b"$indexStats" => Some("indexStats"),
-        _ => Some("find"),
-    };
-    act.map(|a| (from.into(), a)).into_iter().chain(more.into_iter().map(|c| (c, "find"))).collect()
+pub fn reads(db: &str, from: &str, p: &El) -> Res<Vec<agg::Need>> {
+    let mut v = vec![];
+    let at = At { db, coll: Some(from) };
+    stage::rights(&stage::parse(p, &at)?, &at, &mut v);
+    Ok(v)
 }
 /// {"": {}}: a stage's argument when there is none.
 fn empty_element() -> Vec<u8> {
@@ -1966,6 +1940,18 @@ fn empty_element() -> Vec<u8> {
     o.doc("", EMPTY);
     o.end(d);
     o
+}
+/// Checks the rights a pipeline needs, and notes them for the batches to come.
+fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
+    match stages.first() {
+        Some(Stage::Source(n, e)) if matches!(&n[..], "$listLocalSessions" | "$listSessions") && get(e, b"").is_some_and(|e| opt_bool(e.v, "allUsers", false)) => cx.need(On::Cluster, "listSessions")?,
+        Some(Stage::Source(n, _)) if n == "$querySettings" => cx.need(On::Cluster, "querySettings")?,
+        Some(Stage::Source(n, _)) if n == "$queryStats" => cx.need(On::Cluster, "queryStatsRead")?,
+        Some(Stage::Source(n, _)) if n == "$listCatalog" => cx.need(On::Cluster, "listDatabases")?,
+        _ => {}
+    }
+    stage::rights(stages, at, &mut cx.needs);
+    cx.needs.clone().iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
 }
 pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let srv = cx.srv;
@@ -1978,30 +1964,11 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         return err(167, "Cannot override a view's default collation");
     }
     collate("aggregate", body, coll.as_deref())?;
-    let mut stages = agg::parse(&p)?;
-    let ns = format!("{}.{}", cx.db, from.unwrap_or("$cmd.aggregate"));
-    if from.is_some() && matches!(stages.first(), Some(agg::Stage::Source(n, _)) if n == "$documents") {
-        return err(73, "'$documents' can only be run with database or cluster-level aggregation {aggregate: 1}");
-    }
+    let at = At { db: cx.db, coll: from };
+    let mut stages = stage::parse(&p, &at)?;
+    let ns = at.ns();
     if srv.auth {
-        let first = first_stage(&p);
-        match first {
-            b"$listLocalSessions" | b"$listSessions" if stages.iter().any(|s| matches!(s, agg::Stage::Source(_, e) if get(e, b"").is_some_and(|e| opt_bool(e.v, "allUsers", false)))) => {
-                cx.need(On::Cluster, "listSessions")?;
-            }
-            b"$changeStream" if from.is_none() => {
-                for act in ["changeStream", "find"] {
-                    cx.need(if cx.db == "admin" { On::Db("") } else { On::Db(cx.db) }, act)?;
-                }
-            }
-            b"$changeStream" => cx.needs.push((from.unwrap().into(), "changeStream")),
-            b"$querySettings" => cx.need(On::Cluster, "querySettings")?,
-            _ => {}
-        }
-        cx.needs.extend(reads(from.unwrap_or(""), &p));
-        for (c, act) in cx.needs.clone() {
-            cx.need(On::Ns(cx.db, &c), act)?;
-        }
+        may_run(cx, &stages, &at)?;
     }
     let vars = cx.vars(body)?;
     if !vars.is_empty() {
@@ -2014,12 +1981,12 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         return err(73, format!("$changeStream may not be opened on the internal {}.{n} collection", cx.db));
     }
     let mut made = None;
-    if let Some(agg::Stage::Source(n, e)) = stages.first()
-        && !matches!(&n[..], "$documents" | "$changeStream")
+    if let Some(Stage::Source(n, e)) = stages.first()
+        && n != "$changeStream"
     {
-        made = Some(admin::source(cx, n, &get(e, b"").unwrap(), from)?);
-    } else if let Some(d) = from.map_or(Ok(None), |n| users::system(cx, n))? {
-        stages.insert(0, agg::Stage::Source("$system".into(), empty_element()));
+        made = Some(admin::source(cx, n, &get(e, b"").unwrap_or(El::MISSING))?);
+    } else if let Some(d) = from.filter(|_| !stages.first().is_some_and(Stage::source)).map_or(Ok(None), |n| users::system(cx, n))? {
+        stages.insert(0, Stage::Source("$system".into(), empty_element()));
         made = Some(d);
     }
     if let Some(agg::Stage::Source(n, e)) = stages.first()
@@ -2042,16 +2009,17 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         let t = follow::Oplog::open(&srv.db, first, opt_int(hint, "$natural", 1) < 0, opt_bool(body, "tailable", false))?;
         return Ok((Agg::follow(Tap::Oplog(t), stages), ns));
     }
-    let mut env = Env { db: &srv.db, run: &mut cx.run, dbname: cx.db };
+    let mut env = Env::new(srv, &mut cx.run, cx.db);
     let a = Agg::open(&mut env, from, stages, hint(body), &mut |_, _| Ok(made.take().unwrap_or_default()))?;
     Ok((a, ns))
 }
 fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if get(cx.body, b"pipeline").is_none() {
+        return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
+    }
     if opt_bool(cx.body, "explain", false) {
         return explain::explain_of(cx, cx.body, true, o);
     }
-    let Some(c) = get(cx.body, b"cursor").filter(|c| c.t == DOC) else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
-    let batch = opt_int(c.v, "batchSize", 101);
     match (cx.arg.as_str(), cx.arg.as_i64()) {
         (Some(_), _) => _ = cx.ns()?,
         (_, Some(1)) => {}
@@ -2060,6 +2028,15 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if get(cx.body, b"pipeline").is_none() {
         return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
+    }
+    let Some(c) = get(cx.body, b"cursor") else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
+    if c.t != DOC {
+        return err(TYPE, "cursor field must be missing or an object");
+    }
+    stage::fields("cursor", c.v, &[("batchSize", "nint, double, decimal, long")])?;
+    let batch = opt_int(c.v, "batchSize", 101);
+    if batch < 0 {
+        return bad(format!("BSON field 'batchSize' value must be >= 0, actual value '{batch}'"));
     }
     let (a, ns) = open_agg(cx, cx.body)?;
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
@@ -2071,7 +2048,7 @@ pub fn list(d: &[u8]) -> Docs<'_> {
 /// Gives f the documents of a view that match, until it says stop.
 fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {
     cx.run.heavy()?;
-    let mut env = Env { db: &cx.srv.db, run: &mut cx.run, dbname: cx.db };
+    let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
     let mut a = Agg::open(&mut env, cx.arg.as_str(), vec![agg::Stage::Match(m)], hint(cx.body), &mut |_, _| Ok(vec![]))?;
     while let Some(d) = a.next(&mut env, 100)? {
         if !f(d)? {
@@ -2263,7 +2240,7 @@ fn writable(cx: &Cx) -> Res<()> {
     if name.starts_with("system.") { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
-fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
+pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
     if !c.choosy.load(Acquire) {
         return Ok(Cow::Borrowed(doc));
     }

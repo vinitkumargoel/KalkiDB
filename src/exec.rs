@@ -569,6 +569,14 @@ fn aim(c: &Coll, m: &mut M) -> Res<()> {
 /// The bytes a sort compares.
 pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
     let root = El { t: DOC, key: b"", v: doc };
+    // an item an array gives by its place is compared whole, as in an index
+    if let [(p, _)] = sort
+        && p.segs.iter().skip(1).any(|s| crate::query::seg_index(s).is_some())
+    {
+        let k = crate::index::sort_keys(doc, sort)?;
+        o.extend_from_slice(k.iter().min().map_or(&[][..], |k| k));
+        return Ok(());
+    }
     if sort.len() > 1 {
         let (mut one, mut n) = (None, 0);
         for (p, _) in sort {
@@ -579,7 +587,7 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
                 }
             }
         }
-        if n > 1 {
+        if n > 1 || n == 1 && sort.iter().any(|(p, _)| p.segs.iter().skip(1).any(|s| crate::query::seg_index(s).is_some())) {
             // fields inside one array are compared item by item, together
             let k = crate::index::sort_keys(doc, sort)?;
             o.extend_from_slice(k.iter().min().map_or(&[][..], |k| k));
@@ -587,6 +595,10 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
         }
     }
     for (p, desc) in sort {
+        if let Some(v) = p.segs.first().and_then(|s| crate::meta::sorted_by(s)) {
+            encode_dir(&v.el(), *desc, o);
+            continue;
+        }
         // arrays sort by their lowest item, or highest when descending
         let mut best: Option<Vec<u8>> = None;
         let mut add = |e: &El| {

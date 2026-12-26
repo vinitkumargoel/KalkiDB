@@ -1,0 +1,268 @@
+//! $graphLookup: follows links from document to document and collects all it reaches.
+use crate::agg::{Env, Need, Sink, Step, made, set_path};
+use crate::bson::*;
+use crate::err::*;
+use crate::exec::{Cursor, Query, values};
+use crate::expr::{self, Ex};
+use crate::plan::Access;
+use crate::query::{self, M, P, Path, key_str};
+use crate::stage::{At, named, path};
+use crate::store::Coll;
+use crate::work::{self, Mem};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+const NAME: &str = "$graphLookup";
+
+pub struct Graph {
+    from: String,
+    start: Ex,
+    /// The field that holds the links, and the one they lead to.
+    out: Path,
+    to: Path,
+    into: Path,
+    depth: Option<Path>,
+    max: i64,
+    only: M,
+    table: Option<Table>,
+}
+/// Where each value of the field links lead to is found, for when no index knows it: half of the value's hash, then the
+/// record, in order. Eight bytes for each, whatever the values are.
+struct Table(Vec<u64>, #[allow(dead_code)] Mem);
+
+/// What one document has reached so far.
+#[derive(Default)]
+struct Walk {
+    found: Vec<u8>,
+    n: usize,
+    mem: Mem,
+    /// Records reached, and values that were looked for.
+    seen: HashSet<u32>,
+    asked: HashSet<Vec<u8>>,
+    next: Vec<V<'static>>,
+}
+
+impl Graph {
+    pub fn parse(e: &El, at: &At) -> Res<Graph> {
+        if e.t != DOC {
+            return err(PARSE, format!("the {NAME} stage specification must be an object, but found {}", type_name(e.t)));
+        }
+        let mut from = None;
+        let (mut start, mut out, mut to, mut into, mut depth) = (None, None, None, None, None);
+        let (mut max, mut only) = (i64::MAX, M::True);
+        for x in iter(e.v) {
+            match key_str(x.key)? {
+                "from" => from = Some(x),
+                "startWith" => start = Some(expr::parse(&x)?),
+                "maxDepth" => max = levels(&x)?,
+                "restrictSearchWithMatch" => only = restrict(&x)?,
+                k @ ("connectFromField" | "connectToField" | "as" | "depthField") => {
+                    let Some(s) = x.as_str() else { return err(12109311, format!("{NAME} '{k}' field must be a string, but found {}", type_name(x.t))) };
+                    let p = Some(path(s)?);
+                    match k {
+                        "connectFromField" => out = p,
+                        "connectToField" => to = p,
+                        "as" => into = p,
+                        _ => depth = p,
+                    }
+                }
+                k => return err(12109312, format!("unknown argument to {NAME}: BSON field '{NAME}.{k}' is an unknown field.")),
+            }
+        }
+        let Some(from) = from else {
+            return err(PARSE, format!("missing 'from' option to {NAME} stage specification: {}", expr::json(e)));
+        };
+        let Some(s) = from.as_str() else { return err(PARSE, format!("{NAME} 'from' field must be a string, but found {}", type_name(from.t))) };
+        let from = named(NAME, s, at)?.to_string();
+        let need = |x: Option<Path>, k| x.map_or_else(|| missing(k), Ok);
+        let Some(start) = start else { return missing("startWith") };
+        let (out, to, into) = (need(out, "connectFromField")?, need(to, "connectToField")?, need(into, "as")?);
+        Ok(Graph { from, start, out, to, into, depth, max, only, table: None })
+    }
+    /// Takes a document that a link leads to.
+    fn reach(&self, w: &mut Walk, rid: u32, doc: &[u8], level: i64) -> Res<()> {
+        if !w.seen.insert(rid) {
+            return Ok(());
+        }
+        let k = idx(w.n);
+        w.n += 1;
+        match &self.depth {
+            None => w.found.raw(DOC, &k, doc),
+            Some(p) => {
+                w.found.raw(DOC, &k, &[]);
+                set_path(doc, &p.segs, Some(&V::i64(level).el()), &mut w.found);
+            }
+        }
+        work::spend(doc.len() / 64 + 4)?;
+        work::room(w.found.len())?;
+        if level < self.max {
+            values(&El { t: DOC, key: b"", v: doc }, &self.out.segs, &mut |x| w.look_for(x));
+        }
+        w.mem.set(w.found.len() + w.seen.len() * 8 + w.asked.len() * 48)
+    }
+    /// Gives every value the field links lead to holds: arrays whole and by item. A field that is not there does not
+    /// hold null here.
+    fn held(&self, doc: &[u8], f: &mut dyn FnMut(&El)) {
+        self.to.visit(doc, &mut |x| {
+            if !matches!(x.t, MISSING | UNDEF) {
+                f(x);
+            }
+            if x.t == ARRAY {
+                iter(x.v).for_each(|x| f(&x));
+            }
+        });
+    }
+    fn holds(&self, doc: &[u8], v: &El) -> bool {
+        let mut hit = false;
+        self.held(doc, &mut |x| hit |= x.same(v));
+        hit
+    }
+    /// Goes one level on through an index. False when there is none, and nothing was done.
+    fn indexed(&self, c: &Arc<Coll>, links: &[V<'static>], w: &mut Walk, level: i64, env: &mut Env) -> Res<bool> {
+        // an expression also leads to the texts it matches
+        let exprs = links.iter().filter(|v| v.t == REGEX).map(|v| Ok(query::regex_of(&v.el())?.0)).collect::<Res<Vec<_>>>()?;
+        let some = exprs.is_empty();
+        let filter = M::Path(self.to.clone(), P::In(links.to_vec(), exprs));
+        let mut cu = Cursor::open(env.db, c.clone(), Query { filter, ..Default::default() }, env.run)?;
+        if some && matches!(cu.plan.access, Access::Scan { .. }) {
+            return Ok(false);
+        }
+        // the query finds documents without the field for null
+        let null = links.iter().any(|v| v.t == NULL);
+        cu.each(env.db, env.run, &mut |rid, doc| {
+            if self.only.check(doc)? && (!null || links.iter().any(|v| self.holds(doc, &v.el()))) {
+                self.reach(w, rid, doc, level)?;
+            }
+            Ok(true)
+        })?;
+        Ok(true)
+    }
+    fn build(&self, c: &Arc<Coll>, env: &mut Env) -> Res<Table> {
+        let mut t = Table(vec![], Mem::default());
+        let q = Query { filter: self.only.clone(), ..Default::default() };
+        Cursor::open(env.db, c.clone(), q, env.run)?.each(env.db, env.run, &mut |rid, doc| {
+            self.held(doc, &mut |x| t.0.push(x.hash() & !0xffff_ffff | rid as u64));
+            t.1.set(t.0.capacity() * 8)?;
+            Ok(true)
+        })?;
+        t.0.sort_unstable();
+        t.0.dedup();
+        Ok(t)
+    }
+    /// Goes one level on through the table. Documents may have changed since it was made, so each is looked at again.
+    fn hashed(&self, c: &Coll, links: &[V<'static>], w: &mut Walk, level: i64, env: &mut Env) -> Res<()> {
+        let Some(Table(t, _)) = &self.table else { return Ok(()) };
+        for v in links {
+            let v = v.el();
+            let h = v.hash() >> 32;
+            let d = c.look()?;
+            let from = t.partition_point(|x| x >> 32 < h);
+            for rid in t[from..].iter().take_while(|x| *x >> 32 == h).map(|x| *x as u32) {
+                work::spend(2)?;
+                if !w.seen.contains(&rid)
+                    && let Some(doc) = d.doc(&env.db.log, rid)
+                    && self.holds(doc, &v)
+                    && self.only.check(doc)?
+                {
+                    env.run.docs += 1;
+                    self.reach(w, rid, doc, level)?;
+                }
+            }
+            drop(d);
+            env.run.tick(1)?;
+        }
+        Ok(())
+    }
+    /// The array of all that a document leads to.
+    fn walk(&mut self, doc: &[u8], env: &mut Env) -> Res<Vec<u8>> {
+        let mut w = Walk::default();
+        let whole = w.found.begin();
+        if let Some(c) = env.db.coll(&format!("{}.{}", env.dbname, self.from))? {
+            let v = self.start.run(doc)?;
+            let v = v.el();
+            if v.t == ARRAY { iter(v.v).for_each(|x| w.look_for(&x)) } else { w.look_for(&v) }
+            let mut level = 0;
+            while !w.next.is_empty() {
+                let links = std::mem::take(&mut w.next);
+                let exprs = links.iter().any(|v| v.t == REGEX);
+                if (self.table.is_none() || exprs) && !self.indexed(&c, &links, &mut w, level, env)? {
+                    self.table = Some(self.build(&c, env)?);
+                }
+                self.hashed(&c, &links, &mut w, level, env)?;
+                level += 1;
+            }
+        }
+        w.found.end(whole);
+        Ok(w.found)
+    }
+}
+impl Walk {
+    /// Notes a link to follow, unless that was done before.
+    fn look_for(&mut self, x: &El) {
+        if matches!(x.t, MISSING | UNDEF) {
+            return;
+        }
+        let mut k = vec![];
+        encode(x, &mut k);
+        if self.asked.insert(k) {
+            self.next.push(V::new(x.t, x.v));
+        }
+    }
+}
+fn missing<T>(field: &str) -> Res<T> {
+    err(12109300, format!("{NAME} is missing required field(s): '{field}'"))
+}
+fn levels(x: &El) -> Res<i64> {
+    if !x.is_num() {
+        return err(12109307, format!("{NAME} 'maxDepth' must be numeric, but found type: {}", type_name(x.t)));
+    }
+    let shown = expr::json(x);
+    match query::whole(x) {
+        Ok(n) if n < 0 => err(12109308, format!("{NAME} 'maxDepth' must be nonnegative, but found: {shown}")),
+        Ok(n) => Ok(n),
+        Err(_) => err(12109309, format!("{NAME} 'maxDepth' must be an integer representable as a long long, but found: {shown}")),
+    }
+}
+fn restrict(x: &El) -> Res<M> {
+    if x.t != DOC {
+        return err(12109310, format!("{NAME} 'restrictSearchWithMatch' must be an object, but found {}", type_name(x.t)));
+    }
+    query::parse(x.v).map_err(|e| e.inside(&format!("Failed to parse 'restrictSearchWithMatch' option to {NAME}")))
+}
+impl Step for Graph {
+    fn copy(&self) -> Box<dyn Step> {
+        Box::new(Graph {
+            from: self.from.clone(),
+            start: self.start.clone(),
+            out: self.out.clone(),
+            to: self.to.clone(),
+            into: self.into.clone(),
+            depth: self.depth.clone(),
+            max: self.max,
+            only: self.only.clone(),
+            table: None,
+        })
+    }
+    fn bind(&mut self, vars: &[(String, V<'static>)]) {
+        self.start.bind(vars);
+        self.only.bind(vars);
+    }
+    fn each(&mut self, doc: &[u8], _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
+        let Some(e) = env else { return Ok(true) };
+        let found = self.walk(doc, e)?;
+        let mut o = Vec::with_capacity(doc.len() + found.len() + 32);
+        set_path(doc, &self.into.segs, Some(&El { t: ARRAY, key: b"", v: &found }), &mut o);
+        drop(found);
+        made(&o)?;
+        sink(&o, env)
+    }
+    fn aside(&self) -> bool {
+        true
+    }
+    fn needs(&self, at: &At, out: &mut Vec<Need>) {
+        out.push((at.db.into(), self.from.clone(), "find"));
+    }
+    fn writes(&self) -> Option<&str> {
+        Some(&self.into.s)
+    }
+}
