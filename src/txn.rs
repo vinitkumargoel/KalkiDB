@@ -146,6 +146,38 @@ impl Sessions {
             p.remove(k);
         }
     }
+    /// The documents of config.transactions: the last write of each session.
+    pub fn docs(&self, log: &crate::log::Log) -> Vec<u8> {
+        let mut o = vec![];
+        for p in &self.parts {
+            let all: Vec<(Key, Shared)> = p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect();
+            for (k, s) in all {
+                let s = s.lock().unwrap();
+                let (ts, state) = match &s.kind {
+                    Kind::Writes(v) if !v.is_empty() => (v[v.len() - 1].ts, None),
+                    Kind::Committed(ts) => (*ts, Some("committed")),
+                    _ => continue,
+                };
+                let (num, term, wall) = oplog::find(log, ts, |r| r.stamp()).map_or((s.num, 1, (ts >> 32) as i64 * 1000), |x| (s.num, x.term, x.wall));
+                let d = o.begin();
+                let i = o.begin_el(DOC, b"_id");
+                o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &k[..16]].concat());
+                o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &k[16..]].concat());
+                o.end(i);
+                o.i64("txnNum", num);
+                let i = o.begin_el(DOC, b"lastWriteOpTime");
+                o.raw(TS, b"ts", &ts.to_le_bytes());
+                o.i64("t", term as i64);
+                o.end(i);
+                o.date("lastWriteDate", wall);
+                if let Some(s) = state {
+                    o.str("state", s);
+                }
+                o.end(d);
+            }
+        }
+        o
+    }
     /// The transactions that wait for their next statement: session, number, and since when.
     pub fn idle(&self) -> Vec<(Key, i64, Instant)> {
         let all = self.parts.iter().flat_map(|p| p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect::<Vec<_>>());
@@ -684,7 +716,7 @@ impl Changes {
         drop(g);
         if let Some(c) = cat {
             made.iter().for_each(|m| m.born.store(ts, Release));
-            db.checkpoint(&c, ts);
+            db.checkpoint(&c, &note, ts);
         }
         drop(ops);
         data.iter_mut().for_each(|(_, d)| self.unclaim(d, db));

@@ -13,6 +13,7 @@ mod dec;
 mod err;
 mod exec;
 mod expr;
+mod follow;
 mod hash;
 mod index;
 mod lock;

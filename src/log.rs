@@ -108,6 +108,8 @@ pub struct SegInfo {
     pub live: AtomicU32,
     /// Bytes of delete markers, which only the oldest segment can drop.
     pub tomb: AtomicU32,
+    /// How many entries of the oplog begin here.
+    pub entries: AtomicU32,
 }
 
 struct Tail {
@@ -201,42 +203,6 @@ impl Group<'_> {
                 eprintln!("fatal: writing a transaction failed: {}", e.msg);
                 std::process::abort();
             }
-        }
-    }
-}
-/// Records that share one optime, such as the documents of one insert. The log stays locked while this lives.
-pub struct Batch<'a> {
-    log: &'a Log,
-    t: MutexGuard<'a, Tail>,
-    stamp: Stamp,
-    /// The newest record's place.
-    last: Option<u64>,
-}
-impl Batch<'_> {
-    pub fn put(&mut self, kind: u32, coll: u32, rid: u32, data: &[u8], flags: u32, extras: &[u8]) -> Res<Place> {
-        let new = New { kind: kind | PART, coll, rid, data, op: Some((extras, Stamp { flags, ..self.stamp })) };
-        let sum = new.sum();
-        self.t.group = self.last.is_some();
-        let p = self.log.append(&mut self.t, &new, sum, false)?;
-        self.last = Some(p.off);
-        Ok(p)
-    }
-}
-impl Drop for Batch<'_> {
-    /// Nobody knew which record would be the last. It is still in the window, since writing it to the file takes the lock
-    /// held here, so its mark that more will follow can be taken off.
-    fn drop(&mut self) {
-        self.t.group = false;
-        let Some(off) = self.last else { return };
-        let r = self.log.rec(off);
-        let s = r.stamp().unwrap();
-        // SAFETY: records start at multiples of 8 bytes in memory that is ours to write; a reader sees the old or the new word.
-        unsafe {
-            let at = self.log.addr(off);
-            let head = rd32(std::slice::from_raw_parts(at, 4)) & !(PART << 28);
-            let sum = checksum(head, r.coll, r.rid, r.data) ^ sum_extras(r.extras()) ^ sum_stamp(&s.bytes());
-            AtomicU32::from_ptr(at.add(12).cast()).store(sum.to_le(), Release);
-            AtomicU32::from_ptr(at.cast()).store(head.to_le(), Release);
         }
     }
 }
@@ -443,6 +409,7 @@ impl Log {
         let mut last = None;
         let mut before: Vec<(usize, u64)> = vec![];
         let mut group: Vec<u64> = vec![];
+        let mut seen = 0;
         let (mut unmarked, mut marks, mut newest) = (0, vec![], NEVER);
         let mut cut_at = None;
         for (i, seq) in seqs.iter().enumerate() {
@@ -463,6 +430,10 @@ impl Log {
                     if cut.is_some_and(|c| s.ts > c) {
                         cut_at = Some(group.first().copied().unwrap_or(off));
                         break;
+                    }
+                    if s.ts != seen {
+                        seen = s.ts;
+                        log.segs[slot].entries.fetch_add(1, Relaxed);
                     }
                     unmarked += r.size;
                     if unmarked >= MARK && group.is_empty() {
@@ -709,12 +680,6 @@ impl Log {
         let first = t.next(entries)?;
         Ok(Group { log: self, last: first.ts + entries as u64 - 1, first, t, open: false })
     }
-    /// Starts a batch of records.
-    pub fn batch(&self) -> Res<Batch<'_>> {
-        let mut t = self.tail.lock().unwrap();
-        let stamp = t.next(1)?;
-        Ok(Batch { log: self, t, stamp, last: None })
-    }
     /// Appends a record as another member wrote it, trailer and all. Its optime must be newer than any here.
     pub fn copy(&self, r: &Rec) -> Res<Place> {
         let Some(stamp) = r.stamp() else { return err(1, "a record from another member has no optime") };
@@ -785,6 +750,9 @@ impl Log {
         if t.unmarked >= MARK && !t.group {
             t.unmarked = 0;
             self.marks.lock().unwrap().push((s.ts, off));
+        }
+        if s.ts != t.last.ts {
+            self.segs[t.slot].entries.fetch_add(1, Relaxed);
         }
         t.last = s;
         self.ts.store(s.ts, Release);
@@ -1094,6 +1062,7 @@ impl Log {
         let _alone = self.reading.write().unwrap();
         self.marks.lock().unwrap().retain(|m| (m.1 / SEG) as usize != slot);
         self.segs[slot].seq.store(0, Release);
+        self.segs[slot].entries.store(0, Relaxed);
         self.write_list(None)?;
         std::fs::remove_file(self.path(slot))?;
         self.unmap(slot)?;
@@ -1165,6 +1134,14 @@ impl Log {
         let h = unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG), SHDR as usize) };
         (seq, rd64(&h[48..]))
     }
+    /// Where a segment's records begin.
+    pub fn first_of(&self, seq: u64) -> (u64, u64) {
+        (seq, SHDR)
+    }
+    /// Optimes with some records between each two of them.
+    pub fn mark_times(&self) -> Vec<u64> {
+        self.marks.lock().unwrap().iter().map(|m| m.0).collect()
+    }
     /// The end of the log, for walking on from there.
     pub fn here(&self) -> (u64, u64) {
         let t = self.tail.lock().unwrap();
@@ -1176,6 +1153,10 @@ impl Log {
         let len = len.min((SEG - a % SEG) as usize);
         // SAFETY: advice only, inside one slot of the reservation.
         unsafe { libc::madvise(self.addr(a).cast(), len, libc::MADV_WILLNEED) };
+    }
+    /// How many entries the oplog has.
+    pub fn entries(&self) -> i64 {
+        self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).map(|s| s.entries.load(Relaxed) as i64).sum()
     }
     /// (bytes in files, bytes of live documents)
     pub fn usage(&self) -> (u64, u64) {

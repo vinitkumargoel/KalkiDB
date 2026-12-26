@@ -8,6 +8,7 @@ use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::expr;
+use crate::follow::{self, Stream, Tap};
 use crate::hash::crc32c;
 use crate::options::{Options, invalid};
 use crate::params;
@@ -228,6 +229,9 @@ pub struct Cur {
     pub used: Instant,
     pub keep: bool,
     light: bool,
+    /// It goes on when all has been given; and a getMore waits for more.
+    tails: bool,
+    waits: bool,
     plan: String,
     command: Vec<u8>,
     /// The snapshot it reads, unless that is its transaction's.
@@ -631,6 +635,11 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if replicated {
         // a replica set's own default is to wait for a majority
         let now = srv.db.log.written();
+        if now != wrote && srv.asleep.load(SeqCst) > 0 {
+            // change streams tell of a write once it is safe
+            srv.db.log.ask_sync(now);
+            srv.repl.iter().for_each(|r| r.commit(srv));
+        }
         if txn != Some(true) && now != wrote && cx.concern.is_none() && op_writes(name) || name == "commitTransaction" && cx.concern.is_none() {
             cx.lsn = now;
         }
@@ -1156,13 +1165,14 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let coll = find_any(&srv.db, &cx.run, &ns)?;
     collate("find", b, coll.as_deref())?;
-    if coll.as_ref().is_some_and(|c| c.is_view()) || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
+    let oplog = ns == "local.oplog.rs" && srv.db.log.replicated();
+    if coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
         for k in ["min", "max", "returnKey", "showRecordId"] {
             if get(b, k.as_bytes()).is_some_and(|e| if e.t == DOC { !is_empty(e.v) } else { e.truthy() }) {
                 return err(168, format!("Option {k} not supported in aggregation."));
             }
         }
-        if opt_bool(b, "tailable", false) {
+        if opt_bool(b, "tailable", false) && !oplog {
             return err(168, "Tailable cursors are not supported in aggregation.");
         }
         let p = users::stages(b)?;
@@ -1170,7 +1180,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let d = all.begin();
         all.str("aggregate", cx.arg.as_str().unwrap());
         all.raw(ARRAY, b"pipeline", &p.b);
-        for k in ["collation", "hint", "let"] {
+        for k in ["collation", "hint", "let", "tailable"] {
             if let Some(e) = get(b, k.as_bytes()) {
                 all.el(&e);
             }
@@ -1228,6 +1238,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Writes the first batch and keeps the cursor when there may be more.
 pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bool, light: bool, o: &mut Vec<u8>) -> Res<()> {
     let keep = opt_bool(cx.body, "noCursorTimeout", false);
+    let tails = matches!(&kind, Kind::Agg(a) if a.tails());
     let mut cur = Box::new(Cur {
         kind,
         ns,
@@ -1237,7 +1248,9 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         session: get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v.to_vec()),
         used: Instant::now(),
         keep,
-        light,
+        light: light || tails,
+        tails,
+        waits: tails && (cx.name == "aggregate" || opt_bool(cx.body, "awaitData", false)),
         plan: String::new(),
         command: vec![],
         view: cx.run.view.clone().filter(|v| v.txn.is_none()),
@@ -1256,6 +1269,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     let a = o.begin_el(ARRAY, b"firstBatch");
     let more = batch == 0 && !single && !matches!(&cur.kind, Kind::List(v, _) if v.is_empty()) || cur.fill(cx, batch, o)?;
     o.end(a);
+    let resume = if let Kind::Agg(a) = &cur.kind { a.token() } else { None };
     let mut id = 0;
     if more && !single {
         id = (expr::random_u64() >> 1) as i64;
@@ -1271,6 +1285,9 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         cx.open = true;
     }
     cx.stats.add(status::CURSORS, 1);
+    if let Some(t) = resume {
+        t.put("postBatchResumeToken", o);
+    }
     if lead {
         o[at..at + 8].copy_from_slice(&id.to_le_bytes());
     } else {
@@ -1316,7 +1333,7 @@ impl Cur {
                     if i >= n || o.len() - start >= BATCH_BYTES {
                         break !a.finished();
                     }
-                    let Some(d) = a.next(&mut env, n - i)? else { break false };
+                    let Some(d) = a.next(&mut env, n - i)? else { break a.dry };
                     if d.len() > MAX_DOC + 16384 {
                         return err(10334, format!("BSONObj size: {} is invalid. Size must be between 0 and 16793600(16MB)", d.len()));
                     }
@@ -1382,6 +1399,15 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         all.remove(&id).unwrap()
     };
+    // for a cursor that waits for more, the time limit is how long
+    let wait = get(cx.body, b"maxTimeMS").and_then(|e| e.as_i64()).filter(|n| *n > 0).map(|n| Duration::from_millis(n as u64));
+    if cur.waits {
+        cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
+        cx.run.deadline = None;
+    } else if wait.is_some() && !cur.tails {
+        cx.srv.cursors.lock().unwrap().insert(id, cur);
+        return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
+    }
     work::pin();
     cx.run.budget = i64::MAX;
     cx.ns = Some(cur.ns.clone());
@@ -1394,6 +1420,14 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let a = o.begin_el(ARRAY, b"nextBatch");
     let more = cur.fill(cx, batch, o)?;
     o.end(a);
+    if let Kind::Agg(a) = &cur.kind {
+        if let Some(t) = a.token() {
+            t.put("postBatchResumeToken", o);
+        }
+        if a.invalidated() && !more {
+            o.bool("invalidated", true);
+        }
+    }
     o.i64("id", if more { id } else { 0 });
     o.str("ns", &cur.ns);
     if let Some(v) = &cur.view {
@@ -1402,8 +1436,12 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.end(c);
     if more {
         cur.used = Instant::now();
+        let waits = cx.nret == 0 && cur.waits;
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.open = true;
+        if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
+            return Err(wait);
+        }
     }
     Ok(())
 }
@@ -1512,12 +1550,26 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     }
     let mut made = None;
     if let Some(agg::Stage::Source(n, e)) = stages.first()
-        && n != "$documents"
+        && !matches!(&n[..], "$documents" | "$changeStream")
     {
         made = Some(admin::source(cx, n, &get(e, b"").unwrap(), from)?);
     } else if let Some(d) = from.map_or(Ok(None), |n| users::system(cx, n))? {
         stages.insert(0, agg::Stage::Source("$system".into(), empty_element()));
         made = Some(d);
+    }
+    if let Some(agg::Stage::Source(n, e)) = stages.first()
+        && n == "$changeStream"
+    {
+        let s = Stream::open(&srv.db, cx.db, from, &get(e, b"").unwrap())?;
+        follow::check_stages(&p)?;
+        stages.remove(0);
+        return Ok((Agg::follow(Tap::Stream(Box::new(s)), stages), ns));
+    }
+    if cx.db == "local" && from == Some("oplog.rs") && srv.db.log.replicated() {
+        let first = p.items().next().and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v);
+        let hint = opt_doc(body, "hint");
+        let t = follow::Oplog::open(&srv.db, first, opt_int(hint, "$natural", 1) < 0, opt_bool(body, "tailable", false))?;
+        return Ok((Agg::follow(Tap::Oplog(t), stages), ns));
     }
     let mut env = Env { db: &srv.db, run: &mut cx.run, dbname: cx.db };
     let a = Agg::open(&mut env, from, stages, hint(body), &mut |_, _| Ok(made.take().unwrap_or_default()))?;
@@ -1684,7 +1736,11 @@ fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
         }
     }
 }
-fn writable(name: &str) -> Res<()> {
+fn writable(cx: &Cx) -> Res<()> {
+    let name = cx.arg.as_str().unwrap();
+    if cx.db == "local" && name == "oplog.rs" && cx.srv.db.log.replicated() {
+        return err(73, "cannot write to local.oplog.rs");
+    }
     if name.starts_with("system.") { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
@@ -1735,7 +1791,7 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(r) = users::write(cx, o) {
         return r;
     }
-    writable(cx.arg.as_str().unwrap())?;
+    writable(cx)?;
     let ordered = cx.ordered();
     let (docs, many) = cx.docs("documents")?;
     cx.check_stmts(many)?;
@@ -1880,7 +1936,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(r) = users::write(cx, o) {
         return r;
     }
-    writable(name)?;
+    writable(cx)?;
     let ordered = cx.ordered();
     let (mut n, mut modified) = (0i64, 0i64);
     let mut errs = WriteErrors::default();
@@ -1949,7 +2005,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 }
                 let q = Query { filter, hint: hint(s), sort: sort(s, "sort")?, ..Default::default() };
                 if cx.srv.db.log.replicated() {
-                    oplog::replacement(matches!(u, Update::Replace(_)));
+                    oplog::by(Some(&u));
                 }
                 loop {
                     let mut hits = 0;
@@ -2023,7 +2079,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return r;
     }
     if name != "system.profile" {
-        writable(name)?;
+        writable(cx)?;
     }
     let ordered = cx.ordered();
     let mut n = 0i64;
@@ -2093,7 +2149,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (b, ns) = (cx.body, cx.ns()?);
     let name = cx.arg.as_str().unwrap();
-    writable(name)?;
+    writable(cx)?;
     let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
     collate("findAndModify", b, coll.as_deref())?;
     let by = ("findAndModify", opt_bool(b, "bypassDocumentValidation", false));
@@ -2124,7 +2180,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let q = Query { filter, sort: sort(b, "sort")?, hint: hint(b), ..Default::default() };
     if cx.srv.db.log.replicated() {
-        oplog::replacement(matches!(u, Some(Update::Replace(_))));
+        oplog::by(u.as_ref());
     }
     if cx.held.is_some() {
         if let Some(was) = cx.done(0) {

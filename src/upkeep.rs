@@ -176,6 +176,7 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let db = &cx.srv.db;
     let c = the(cx, NS_NOT_FOUND, |n| format!("source collection {n} does not exist"))?;
     check_live(&c)?;
+    crate::oplog::altered(&c, "convertToCapped", EMPTY.to_vec(), |o| o.int("size", size));
     db.limit(&c, (size, 0), false)?;
     let Some(c) = db.coll(&ns)? else { return Ok(()) };
     let mut d = c.write();

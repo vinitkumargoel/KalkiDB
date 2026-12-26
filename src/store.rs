@@ -10,7 +10,7 @@ use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::index::*;
 use crate::lock::{Lock, Reading, Writing};
-use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place};
+use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place, rec_size};
 use crate::mvcc::{Extra, WAIT, id_key_of, only_id, unique_key};
 use crate::oplog;
 use crate::options::Options;
@@ -425,6 +425,27 @@ impl Stored {
     }
 }
 
+#[derive(Default)]
+struct Saved {
+    colls: HashMap<u32, (u64, Arc<Named>)>,
+    users: u64,
+    roles: u64,
+}
+/// What the oplog and change streams have to know of a collection that may be gone.
+pub struct Named {
+    pub ns: String,
+    pub uuid: [u8; 16],
+}
+type Past = HashMap<u32, Vec<(u64, Arc<Named>)>>;
+/// Remembers the names that a change of the catalog ended.
+fn ended(past: &mut Past, note: &[u8], ts: u64) {
+    for e in get(note, b"was").iter().flat_map(|e| e.items()) {
+        let uuid = get(e.v, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
+        let n = Named { ns: opt_str(e.v, "ns").unwrap_or("").into(), uuid };
+        past.entry(opt_int(e.v, "id", 0) as u32).or_default().push((ts, Arc::new(n)));
+    }
+}
+
 /// Counts one waiting for a collection.
 struct Waits<'a>(&'a AtomicUsize);
 impl<'a> Waits<'a> {
@@ -442,7 +463,9 @@ pub struct Db {
     dir: PathBuf,
     pub log: Arc<Log>,
     /// The catalog's entries as last saved, by hash: collections by id, then users and roles.
-    saved: Mutex<(HashMap<u32, u64>, u64, u64)>,
+    saved: Mutex<Saved>,
+    /// What collections were called before, and the optime at which that ended, as far back as the log goes.
+    past: Mutex<Past>,
     /// Counts the ends of transactions, for writes that wait for one.
     pub settled: Mutex<u64>,
     pub ended: Condvar,
@@ -525,6 +548,7 @@ impl Db {
         let mut seen: HashMap<u32, (Rule, Ids)> = HashMap::new();
         let mut lost = Lost::new(dir);
         let sessions = crate::txn::Sessions::default();
+        let mut past = Past::new();
         let replay = |seen: &mut HashMap<u32, (Rule, Ids)>, stored: &Stored, log: &Log, off: u64, r: &crate::log::Rec| {
             let (rule, ids) = seen.entry(r.coll).or_insert_with(|| (stored.rule(r.coll), Ids::default()));
             let at = match r.kind {
@@ -547,9 +571,12 @@ impl Db {
             dir,
             cut,
             |log, off, r| match r.stamp().inspect(|s| sessions.saw(s, r.extras())) {
-                Some(s) if r.kind == NOTE && s.ts > base => {
-                    stored.apply(r.data);
-                    stored.ts = s.ts;
+                Some(s) if r.kind == NOTE => {
+                    ended(&mut past, r.data, s.ts);
+                    if s.ts > base {
+                        stored.apply(r.data);
+                        stored.ts = s.ts;
+                    }
                 }
                 _ => replay(&mut seen, &stored, log, off, r),
             },
@@ -611,6 +638,7 @@ impl Db {
             dir: dir.into(),
             log: Arc::new(log),
             saved: Mutex::default(),
+            past: Mutex::new(past),
             settled: Mutex::new(0),
             ended: Condvar::new(),
             sessions,
@@ -647,7 +675,7 @@ impl Db {
         let mut o = vec![];
         let d = o.begin();
         o.i64("next", cat.next as i64);
-        let mut now = HashMap::new();
+        let mut now: HashMap<u32, (u64, Arc<Named>)> = HashMap::new();
         let mut put = |key: &str, entries: &[Vec<u8>]| {
             let a = o.begin_el(ARRAY, key.as_bytes());
             entries.iter().enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), e));
@@ -657,26 +685,37 @@ impl Db {
         for c in cat.colls.values().filter(|c| !c.local()) {
             let e = c.entry();
             let h = hash_bytes(1, &e);
-            now.insert(c.id, h);
-            if last.0.get(&c.id) != Some(&h) {
+            let had = last.colls.get(&c.id);
+            if had.is_none_or(|x| x.0 != h) {
                 set.push(e);
             }
+            let n = had.map(|x| &x.1).filter(|n| n.ns == c.ns).cloned();
+            now.insert(c.id, (h, n.unwrap_or_else(|| Arc::new(Named { ns: c.ns.clone(), uuid: c.uuid }))));
         }
-        let gone: Vec<V> = last.0.keys().filter(|id| !now.contains_key(id)).map(|id| V::i64(*id as i64)).collect();
+        let was = last.colls.iter().filter(|(id, x)| now.get(id).is_none_or(|n| n.1.ns != x.1.ns));
+        let was = V::array(was.map(|(id, x)| {
+            V::own(DOC, oplog::doc(|o| {
+                o.i64("id", *id as i64);
+                o.str("ns", &x.1.ns);
+                oplog::uuid(o, "uuid", &x.1.uuid);
+            }))
+        }));
+        let gone: Vec<V> = last.colls.keys().filter(|id| !now.contains_key(id)).map(|id| V::i64(*id as i64)).collect();
         let mut any = !set.is_empty() || !gone.is_empty();
         put("colls", &set);
         let (users, roles): (Vec<_>, Vec<_>) = (cat.users.iter().map(User::entry).collect(), cat.roles.iter().map(Role::entry).collect());
-        for (k, list, was) in [("users", users, last.1), ("roles", roles, last.2)] {
+        for (k, list, was) in [("users", users, last.users), ("roles", roles, last.roles)] {
             if hash(&list) != was {
                 put(k, &list);
                 any = true;
             }
         }
         o.raw(ARRAY, b"drop", &V::array(gone).b);
+        o.raw(ARRAY, b"was", &was.b);
         o.end(d);
         if all {
             let (users, roles): (Vec<_>, Vec<_>) = (cat.users.iter().map(User::entry).collect(), cat.roles.iter().map(Role::entry).collect());
-            *last = (now, hash(&users), hash(&roles));
+            *last = Saved { colls: now, users: hash(&users), roles: hash(&roles) };
         }
         any.then_some(o)
     }
@@ -685,12 +724,22 @@ impl Db {
     pub fn save(&self, cat: &Catalog) -> Res<()> {
         let mut ts = self.log.last().ts;
         let mut said = oplog::commands();
-        if let Some(note) = self.note_of(cat, &mut said) {
+        // each command is an entry of its own; the last one brings what changed
+        let last = said.split_off(said.len().saturating_sub(1));
+        if let Some(note) = self.note_of(cat, last) {
             if validate(&note, 0).is_err() {
                 return err(15, "these settings are nested too deeply to be stored");
             }
-            ts = self.log.put(NOTE, 0, 0, &note)?.ts;
-            self.changed(cat, true);
+            let mut notes: Vec<Vec<u8>> = said.into_iter().map(|c| oplog::catalog_note(&[c], EMPTY)).collect();
+            notes.push(note);
+            ts = if notes.len() == 1 {
+                self.log.put(NOTE, 0, 0, &notes[0])?.ts
+            } else {
+                let mut g = self.log.group(notes.iter().map(|n| rec_size(n.len() + 24)).sum(), notes.len() as u32)?;
+                notes.iter().enumerate().for_each(|(i, n)| _ = g.put(NOTE, 0, 0, n, i as u32, oplog::COMMAND as u32, &[], i + 1 == notes.len()));
+                g.last
+            };
+            self.noted(cat, &notes[notes.len() - 1], ts);
         }
         match self.store(cat, ts) {
             Err(e) if self.log.replicated() => {
@@ -703,20 +752,35 @@ impl Db {
         }
     }
     /// What the log is to say about the change made to the catalog.
-    fn note_of(&self, cat: &Catalog, said: &mut Vec<oplog::Command>) -> Option<Vec<u8>> {
+    fn note_of(&self, cat: &Catalog, said: Vec<oplog::Command>) -> Option<Vec<u8>> {
         let delta = self.changed(cat, false);
         if delta.is_none() && (said.is_empty() || !self.log.replicated()) {
             return None;
         }
-        Some(oplog::catalog_note(&std::mem::take(said), &delta.unwrap_or(EMPTY.to_vec())))
+        Some(oplog::catalog_note(&said, &delta.unwrap_or(EMPTY.to_vec())))
     }
     /// The same for a transaction, which writes it with its own records and then calls checkpoint().
     pub fn note(&self, cat: &Catalog) -> Option<Vec<u8>> {
-        self.note_of(cat, &mut oplog::commands())
+        self.note_of(cat, oplog::commands())
+    }
+    /// The log has the change now.
+    fn noted(&self, cat: &Catalog, note: &[u8], ts: u64) {
+        ended(&mut self.past.lock().unwrap(), note, ts);
+        self.changed(cat, true);
+    }
+    /// What a collection was called at an optime, and whether it still is. None: it has been gone for too long.
+    pub fn named(&self, id: u32, ts: u64) -> Option<(Arc<Named>, bool)> {
+        let cat = self.cat.read(None).unwrap(); // in this order: names end while the catalog is locked
+        if let Some(n) = self.past.lock().unwrap().get(&id).and_then(|v| v.iter().find(|n| n.0 >= ts)) {
+            return Some((n.1.clone(), false));
+        }
+        let n = self.saved.lock().unwrap().colls.get(&id).map(|c| (c.1.clone(), true));
+        drop(cat);
+        n
     }
     /// Writes the catalog's file after the log has the change.
-    pub fn checkpoint(&self, cat: &Catalog, ts: u64) {
-        self.changed(cat, true);
+    pub fn checkpoint(&self, cat: &Catalog, note: &[u8], ts: u64) {
+        self.noted(cat, note, ts);
         if let Err(e) = self.store(cat, ts) {
             // a restart takes it from the log
             eprintln!("the catalog's file is out of date: {}", e.msg);
@@ -1024,7 +1088,9 @@ impl Db {
         let old = cat.colls.remove(to);
         let new = Arc::new(Coll::new(c.id, to, c.uuid, options, std::mem::take(d)));
         cat.colls.insert(to.into(), new.clone());
-        oplog::renamed(c, to, old.as_deref());
+        if c.ns != to {
+            oplog::renamed(c, to, old.as_deref());
+        }
         if let Err(e) = self.save(&cat) {
             cat.colls.remove(to);
             cat.colls.extend(old.map(|o| (to.to_string(), o)));
@@ -1071,6 +1137,11 @@ impl Db {
         }
         self.log.drop_retired(self.committed.load(Acquire))?;
         if self.log.replicated() {
+            let floor = self.log.floor().1;
+            self.past.lock().unwrap().retain(|_, v| {
+                v.retain(|n| n.0 > floor);
+                !v.is_empty()
+            });
             let all: Vec<Arc<Coll>> = self.cat.read(None).unwrap().colls.values().cloned().collect();
             let mut held = 0;
             for c in all {

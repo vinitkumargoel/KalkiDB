@@ -159,6 +159,9 @@ impl Repl {
         st.kept.rollbacks += 1;
         st.kept.write(&self.path)
     }
+    pub fn config(&self) -> Option<Config> {
+        self.lock().kept.config.clone()
+    }
     fn lock(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap()
     }
