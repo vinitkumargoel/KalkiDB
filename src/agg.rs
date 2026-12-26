@@ -144,10 +144,6 @@ pub trait Step: Send + Sync {
     fn writes(&self) -> Option<&str> {
         None
     }
-    /// Does it put its input in an order of its own?
-    fn sorts(&self) -> bool {
-        false
-    }
     /// Does it only leave out documents and fields?
     fn takes_away(&self) -> bool {
         false

@@ -43,7 +43,6 @@ pub fn optimize(v: &mut Vec<Stage>) {
         let sorts = match &v[i] {
             Stage::Sort(_) => true,
             Stage::Window { by, sort, .. } => !sort.is_empty() || !matches!(by, Ex::Const(_)),
-            Stage::Step(s) => s.sorts(),
             _ => false,
         };
         if sorts && matches!(v[i - 1], Stage::Sort(_)) {

@@ -119,9 +119,6 @@ fn coll_stats(e: &El) -> Res<()> {
     let latency = opt_doc(e.v, "latencyStats");
     get(latency, b"histograms").map_or(Ok(()), |h| flag(&h, "histograms"))?;
     fields("$collStats.latencyStats", latency, &[("histograms", "b")])?;
-    if opt_bool(latency, "histograms", false) {
-        return err(238, "$collStats has no histograms: only how many operations there were and how long they took");
-    }
     let storage = opt_doc(e.v, "storageStats");
     fields("$collStats.storageStats", storage, &[("scale", "ndouble, long, decimal, int"), ("verbose", "b"), ("waitForLock", "b"), ("numericOnly", "b")])?;
     if let Some(n) = get(storage, b"scale").filter(|n| n.is_num() && n.as_f64() < 1.0) {
@@ -364,6 +361,17 @@ fn stats(ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8
         for (k, kinds) in [("commands", &[][..]), ("reads", &[0, 1, 5]), ("writes", &[2, 3, 4, 6]), ("transactions", &[])] {
             let sum = |i: usize| kinds.iter().map(|k| used[2 * k + i]).sum::<u64>() as i64;
             let y = o.begin_el(DOC, k.as_bytes());
+            if opt_bool(opt_doc(want, "latencyStats"), "histograms", false) {
+                let took = c.as_ref().filter(|_| !kinds.is_empty()).map(|c| c.took(k == "writes")).unwrap_or_default();
+                let z = o.begin_el(ARRAY, b"histogram");
+                for (i, (micros, n)) in took.into_iter().enumerate() {
+                    let e = o.begin_el(DOC, &idx(i));
+                    o.i64("micros", micros as i64);
+                    o.i64("count", n as i64);
+                    o.end(e);
+                }
+                o.end(z);
+            }
             o.i64("latency", sum(1));
             o.i64("ops", sum(0));
             o.i64("queryableEncryptionLatencyMicros", 0);
