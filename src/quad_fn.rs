@@ -105,7 +105,7 @@ impl Quad {
         let mut n = (self.f64() * STEPS as f64 / std::f64::consts::LN_2).floor() as i64;
         let mut r = self.sub(ln(n));
         if r.neg {
-            n -= 1;
+            n = n.saturating_sub(1);
             r = self.sub(ln(n));
         }
         let x = ONE.add(r).add(r.mul(r).mul(series(r, FACTORIALS.iter(), false)));
