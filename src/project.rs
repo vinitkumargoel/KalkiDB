@@ -102,6 +102,16 @@ fn added<'a>(d: &'a [u8], pre: &str, whole: &El, out: &mut Vec<(String, El<'a>)>
 }
 /// What is said about names that cannot be in a path.
 pub const USE: &str = "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not";
+/// Refuses a `$` in the middle of a path, which only projections have an answer of their own for.
+fn positional(path: &str) -> Res<()> {
+    if path.contains(".$.") {
+        return err(
+            31394,
+            "As of 4.4, it's illegal to specify positional operator in the middle of a path.Positional projection may only be used at the end, for example: a.b.$. If the query previously used a form like a.b.$.d, remove the parts following the '$' and the results will be equivalent.",
+        );
+    }
+    Ok(())
+}
 /// Checks the names in a path.
 pub fn names(path: &str) -> Res<()> {
     if path.is_empty() {
@@ -112,12 +122,6 @@ pub fn names(path: &str) -> Res<()> {
     }
     if path.len() > 400 && path.split('.').count() > 200 {
         return err(15, "FieldPath is too long");
-    }
-    if path.contains(".$.") {
-        return err(
-            31394,
-            "As of 4.4, it's illegal to specify positional operator in the middle of a path.Positional projection may only be used at the end, for example: a.b.$. If the query previously used a form like a.b.$.d, remove the parts following the '$' and the results will be equivalent.",
-        );
     }
     match path.split('.').find(|s| s.is_empty() || s.starts_with('$') || s.contains('\0')) {
         Some("") => err(15998, format!("{USE} be empty strings.")),
@@ -146,11 +150,8 @@ impl Spec {
         for e in iter(d) {
             let k = key_str(e.key)?;
             let p = format!("{pre}{k}");
-            if self.find && p.contains(".$.") {
-                return err(
-                    31394,
-                    "As of 4.4, it's illegal to specify positional operator in the middle of a path.Positional projection may only be used at the end, for example: a.b.$. If the query previously used a form like a.b.$.d, remove the parts following the '$' and the results will be equivalent.",
-                );
+            if self.find || !p.ends_with(".$") {
+                positional(&p)?;
             }
             if self.find
                 && let Some(path) = p.strip_suffix(".$").filter(|_| k.len() > 1)
@@ -365,7 +366,8 @@ impl Proj {
             return err(9527900, "illegal embedded NUL byte");
         }
         let mut n = vec![];
-        v.iter().try_for_each(|x| put(&mut n, key_str(x.str_bytes())?, Child::Drop)).map_err(|e| invalid("$unset", e))?;
+        let mut drop = |k: &str| positional(k).and_then(|_| put(&mut n, k, Child::Drop));
+        v.iter().try_for_each(|x| drop(key_str(x.str_bytes())?)).map_err(|e| invalid("$unset", e))?;
         Ok(Proj { mode: Mode::Exclude, n, first: false, last: vec![] })
     }
     /// `find` allows $slice, $elemMatch and positional projections.
