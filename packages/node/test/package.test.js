@@ -3,7 +3,7 @@
 "use strict";
 const { test, beforeEach, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtempSync, rmSync } = require("node:fs");
+const { mkdtempSync, readdirSync, readlinkSync, rmSync } = require("node:fs");
 const { execFileSync, spawnSync } = require("node:child_process");
 const { Worker } = require("node:worker_threads");
 const { setTimeout: sleep } = require("node:timers/promises");
@@ -287,6 +287,18 @@ test("worker threads", async () => {
       for (let i = 0; i < 200; i++) await c.insertOne({ _id: workerData.n + "-" + i }); if (workerData.n % 2) await client.close(); parentPort.postMessage(0); })()`;
   await Promise.all(Array.from({ length: 6 }, (_, n) => new Promise((yes, no) => new Worker(code, { eval: true, workerData: { n, path: `${dir}/db`, module: path.join(__dirname, "..") } }).on("exit", yes).on("error", no))));
   assert.equal(await c.countDocuments(), 1200);
+});
+
+test("worker threads that end in the middle of their work", async () => {
+  const code = `const { workerData } = require("node:worker_threads"); const { MongoClient } = require(workerData.module);
+    (async () => { const c = (await MongoClient.connect(workerData.path)).db("shore").collection("ends"); const large = "x".repeat(300000);
+      for (let i = 0; i < 30; i++) c.insertOne({ large }).catch(() => {}); setTimeout(() => process.exit(), workerData.n % 7); })()`;
+  const end = (n) => new Promise((yes, no) => new Worker(code, { eval: true, workerData: { n, path: `${dir}/ends`, module: path.join(__dirname, "..") } }).on("exit", yes).on("error", no));
+  for (let n = 0; n < 60; n += 6) await Promise.all([0, 1, 2, 3, 4, 5].map((i) => end(n + i)));
+  // their databases close when the last command has ended; the directory may only go after that
+  const open = () => readdirSync("/proc/self/fd").some((f) => { try { return readlinkSync(`/proc/self/fd/${f}`).includes("/ends"); } catch { return false; } });
+  for (let i = 0; i < 1000 && open(); i++) await new Promise((yes) => setTimeout(yes, 10));
+  assert.equal(open(), false);
 });
 
 test("errors when numbers stay objects", async () => {
