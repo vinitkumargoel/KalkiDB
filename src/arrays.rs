@@ -3,7 +3,7 @@ use crate::acc::{self, show};
 use crate::acc_parse::few;
 use crate::bson::*;
 use crate::err::*;
-use crate::expr::{Ctx, Ex, failed, general, parse};
+use crate::expr::{Ctx, Ex, Item, failed, general, parse};
 use crate::ops::{Call, List, Op, joined, list};
 use crate::query::key_str;
 use crate::sets::Index;
@@ -12,7 +12,7 @@ use crate::work;
 pub const OPS: &[Op] = &[
     Op::list("$isArray", 1, 1, |_, a| Ok(V::bool(a[0].t == ARRAY))),
     Op::list("$size", 1, 1, size),
-    Op::list("$arrayElemAt", 2, 2, elem_at),
+    Op::turns("$arrayElemAt", 2, 2, elem_at),
     Op::list("$first", 1, 1, first),
     Op::list("$last", 1, 1, last),
     Op::lazy("$firstN", |o, e| read_few(o, e, acc::Op::FirstN), first_n),
@@ -39,8 +39,12 @@ pub fn small(e: &El) -> Option<i64> {
 
 // ---- parts of an array ----
 
-fn elem_at<'a>(_: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
-    let (v, i) = (&a[0], a[1].el());
+/// An array of at least so many bytes is worth remembering where its items are.
+const LONG: usize = 256;
+fn elem_at<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
+    let (v, i) = (f.args[0].eval(c)?, f.args[1].eval(c)?);
+    work::spend(v.b.len() / 16 + i.b.len() / 16 + 2)?;
+    let i = i.el();
     if v.is_nullish() || i.is_nullish() {
         return Ok(V::null());
     }
@@ -53,6 +57,12 @@ fn elem_at<'a>(_: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
     let Some(n) = small(&i) else {
         return err(28691, format!("$arrayElemAt's second argument must be representable as a 32-bit integer: {}", general(i.as_f64(), 6)));
     };
+    if v.b.len() >= LONG
+        && let Some(p) = c.places(&v)
+    {
+        let at = if n >= 0 { Some(n as usize) } else { p.len().checked_sub(-n as usize) };
+        return Ok(at.and_then(|n| p.get(n)).map_or(V::missing(), |x| v.part(&item(&v, x))));
+    }
     let mut it = iter(&v.b);
     let x = if n >= 0 { it.nth(n as usize) } else { it.clone().count().checked_sub(-n as usize).and_then(|n| it.nth(n)) };
     Ok(x.map_or(V::missing(), |x| v.part(&x)))
@@ -71,6 +81,9 @@ fn first<'a>(_: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
 }
 fn last<'a>(_: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
     end("$last", &a[0], |it| it.last())
+}
+fn item<'x>(v: &'x V, (from, n, t): &Item) -> El<'x> {
+    El { t: *t, key: b"", v: &v.b[*from as usize..][..*n as usize] }
 }
 /// The items from one place to another as an array.
 fn span(v: &V, from: usize, n: usize) -> V<'static> {
@@ -113,7 +126,16 @@ fn slice<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         return err(28726, format!("Second argument to $slice can't be represented as a 32-bit integer: {}", far(&at.el())));
     };
     work::spend(4 + v.b.len() / 16)?;
-    let back = |n: i64| iter(&v.b).count().saturating_sub(-n as usize);
+    let known = if v.b.len() >= LONG { c.places(&v) } else { None };
+    let back = |n: i64| known.as_ref().map_or_else(|| iter(&v.b).count(), |p| p.len()).saturating_sub(-n as usize);
+    let span = |v: &V, from: usize, n: usize| {
+        let Some(p) = &known else { return span(v, from, n) };
+        let p = &p[from.min(p.len())..];
+        let p = &p[..n.min(p.len())];
+        let mut o = List::new(p.iter().map(|x| x.1 as usize + 8).sum());
+        p.iter().map(|x| item(v, x)).for_each(|x| o.push(x.t, x.v));
+        o.done()
+    };
     let Some(n) = f.args.get(2) else {
         return Ok(if at >= 0 { span(&v, 0, at as usize) } else { span(&v, back(at), usize::MAX) });
     };

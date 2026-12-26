@@ -110,6 +110,99 @@ impl Set {
     }
 }
 
+/// A large document that $mergeObjects goes on adding to: finding a field and putting another value there takes as long as
+/// in a small one.
+#[derive(Default)]
+pub struct Fields {
+    /// Fields as they are in a document, one after another. The place of a value that was replaced is not used again.
+    b: Vec<u8>,
+    /// Where they are, in the order they have in the document, and when each was last written.
+    list: Vec<(u32, u32, u32)>,
+    find: ByHash,
+    /// How many documents came so far.
+    turn: u32,
+    /// The size of the document.
+    size: usize,
+    /// Some name is there more than once.
+    twins: bool,
+}
+impl Fields {
+    /// What a field costs next to its bytes.
+    const EACH: usize = 40;
+    fn of(d: &[u8]) -> Fields {
+        let mut f = Fields { size: 5, ..Default::default() };
+        f.add(d);
+        f
+    }
+    fn at(&self, i: usize) -> El<'_> {
+        let (from, n, _) = self.list[i];
+        elements(&self.b[from as usize..][..n as usize]).next().unwrap_or(El::MISSING)
+    }
+    fn held(&self) -> usize {
+        self.b.len() + self.list.len() * Self::EACH
+    }
+    /// The same as expr::merge.
+    fn add(&mut self, d: &[u8]) {
+        let had = self.list.len();
+        self.turn += 1;
+        for e in iter(d) {
+            let h = hash_secret(0, e.key);
+            let new = self.list.len() as u32;
+            let i = match self.find.get(&h) {
+                Some(i) if self.at(*i as usize).key == e.key => Some(*i as usize),
+                // two names with one hash are next to impossible, but must not be taken for one
+                Some(_) => (0..self.list.len()).find(|i| self.at(*i).key == e.key),
+                None => {
+                    self.find.insert(h, new);
+                    None
+                }
+            };
+            match i {
+                Some(i) if i < had => {
+                    // of several with one name in the new document the first counts, for all with it in the old one
+                    if self.list[i].2 != self.turn {
+                        let more = if self.twins { had } else { i + 1 };
+                        for i in i..more {
+                            if self.at(i).key == e.key {
+                                self.size -= self.list[i].1 as usize;
+                                self.list[i] = self.write(&e);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    self.twins |= i.is_some();
+                    let at = self.write(&e);
+                    self.list.push(at);
+                }
+            }
+        }
+        if self.b.len() > self.size * 2 {
+            let mut b = Vec::with_capacity(self.size);
+            for x in &mut self.list {
+                let from = b.len() as u32;
+                b.extend_from_slice(&self.b[x.0 as usize..][..x.1 as usize]);
+                x.0 = from;
+            }
+            self.b = b;
+        }
+    }
+    fn write(&mut self, e: &El) -> (u32, u32, u32) {
+        let from = self.b.len();
+        self.b.el(e);
+        let n = self.b.len() - from;
+        self.size += n;
+        (from as u32, n as u32, self.turn)
+    }
+    fn doc(&self) -> V<'static> {
+        let mut o = Vec::with_capacity(self.size);
+        let d = o.begin();
+        self.list.iter().for_each(|x| o.extend_from_slice(&self.b[x.0 as usize..][..x.1 as usize]));
+        o.end(d);
+        V::own(DOC, o)
+    }
+}
+
 /// A value with the key it is ordered by.
 type Keyed = (Vec<u8>, V<'static>);
 /// The state of an accumulator in one group.
@@ -119,7 +212,9 @@ pub enum St {
     List(Items),
     Set(Set, usize),
     Dev(Spread),
-    Doc(Vec<u8>),
+    /// And how many bytes were copied to make it.
+    Doc(Vec<u8>, usize),
+    Fields(Box<Fields>),
     /// The last few: how many, and their bytes.
     Last(VecDeque<V<'static>>, usize, usize),
     /// The first few.
@@ -166,7 +261,7 @@ impl AccDef {
             Op::Push | Op::Concat => St::List(Items::new()),
             Op::AddToSet | Op::SetUnion => St::Set(Set::default(), 0),
             Op::DevPop | Op::DevSamp => St::Dev(Spread::default()),
-            Op::Merge => St::Doc(EMPTY.to_vec()),
+            Op::Merge => St::Doc(EMPTY.to_vec(), 0),
             Op::Js => St::Js(Box::new(RefCell::new(self.js().start(id)))),
             Op::FirstN => St::First(Items::new(), self.limit(id)?),
             Op::LastN => St::Last(VecDeque::new(), self.limit(id)?, 0),
@@ -248,26 +343,42 @@ impl AccDef {
                     return Ok(grew);
                 }
             }
-            St::Doc(d) => return self.merge(d, &v),
+            St::Doc(..) | St::Fields(_) => return self.merge(s, &v),
             St::Js(s) => return self.js().add(s.get_mut(), v),
             St::Bad(e) => return Err(e.as_ref().clone()),
             _ => return self.keep(s, v, doc),
         }
         Ok(0)
     }
-    fn merge(&self, d: &mut Vec<u8>, v: &V) -> Res<isize> {
+    fn merge(&self, s: &mut St, v: &V) -> Res<isize> {
         match v.t {
             NULL | MISSING | UNDEF => return Ok(0),
             DOC => {}
             _ if self.slots => return err(5911200, "$mergeObjects only supports objects"),
             _ => return err(40400, format!("$mergeObjects requires object inputs, but input {} is of type {}", show(&v.el()), type_name(v.t))),
         }
-        work::spend((d.len() + v.b.len()) / 64)?;
-        let new = expr::merge(d, &v.b);
-        work::room(new.len())?;
-        let grew = new.len() as isize - d.len() as isize;
-        *d = new;
-        Ok(grew)
+        let mut grew = 0;
+        if let St::Doc(d, copied) = s {
+            // writing it anew each time is the fastest way only for a small one, or one that is not added to often
+            if d.len() < 4096 || *copied < d.len() * 16 {
+                work::spend((d.len() + v.b.len()) / 64)?;
+                let new = expr::merge(d, &v.b);
+                work::room(new.len())?;
+                grew = new.len() as isize - d.len() as isize;
+                *copied += new.len();
+                *d = new;
+                return Ok(grew);
+            }
+            let f = Fields::of(d);
+            grew -= d.len() as isize;
+            *s = St::Fields(Box::new(f));
+        }
+        let St::Fields(f) = s else { return Ok(0) };
+        let had = if grew < 0 { 0 } else { f.held() };
+        work::spend(v.b.len() / 16)?;
+        f.add(&v.b);
+        work::room(f.size)?;
+        Ok(grew + f.held() as isize - had as isize)
     }
     /// The accumulators that hold several values, whose number is limited.
     fn keep(&self, s: &mut St, v: V, doc: &[u8]) -> Res<isize> {
@@ -409,7 +520,8 @@ impl AccDef {
             St::List(l) | St::First(l, _) => l.array(),
             St::Set(l, _) => V::array(l.list.iter().map(|v| V::of(v.el()))),
             St::Dev(s) => s.deviation(self.op == Op::DevSamp),
-            St::Doc(d) => V::new(DOC, d),
+            St::Doc(d, _) => V::new(DOC, d),
+            St::Fields(f) => f.doc(),
             St::Last(l, ..) => V::array(l.iter().map(|v| V::of(v.el()))),
             St::Digest(d, _) => self.fractions(d.percentiles(&self.ps)),
             St::Heap(l, ..) => {
@@ -472,5 +584,33 @@ pub fn show(e: &El) -> String {
         BIN => format!("BinData({}, \"{}\")", e.v[4], e.v[5..].iter().map(|b| format!("{b:02X}")).collect::<String>()),
         CODE => format!("Code(\"{}\")", String::from_utf8_lossy(e.str_bytes())),
         _ => expr::json(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_kept_apart_merge_as_documents_do() {
+        let mut r = 7u64;
+        let mut next = |n: u64| {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (r >> 33) % n
+        };
+        for names in [3, 40, 400] {
+            // some documents have a name twice, which clients can send
+            let mut doc = |n: u64| crate::oplog::doc(|o| (0..n).for_each(|_| o.str(&format!("f{}", next(names)), &"x".repeat(next(30) as usize))));
+            let mut whole = doc(names / 2);
+            let mut apart = Fields::of(&whole);
+            for i in 0..300 {
+                let d = doc(i % 7);
+                whole = expr::merge(&whole, &d);
+                apart.add(&d);
+                assert_eq!(apart.size, whole.len());
+                assert!(apart.b.len() <= whole.len() * 2);
+                assert!(apart.doc().b[..] == whole[..]);
+            }
+        }
     }
 }
