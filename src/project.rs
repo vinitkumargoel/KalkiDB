@@ -523,7 +523,11 @@ impl Proj {
         let (mut n, mut top) = (&self.n, true);
         for s in path.split('.') {
             match n.iter().find(|x| *x.0 == *s.as_bytes()) {
-                None => return self.mode != Mode::Include,
+                None if top => return self.mode != Mode::Include,
+                // items that are no documents become documents
+                None if self.mode == Mode::Add => return false,
+                // a number may be a place in an array, where the items change
+                None => return self.mode == Mode::Exclude && crate::query::seg_index(s.as_bytes()).is_none(),
                 Some((_, Child::Keep)) => return self.mode == Mode::Include && top,
                 Some((_, Child::Sub(x))) => (n, top) = (x, false),
                 _ => return false,
