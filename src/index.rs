@@ -359,6 +359,10 @@ impl Def {
     }
     /// The values of a document's fields that gave this key, as a document.
     pub fn values_of(&self, doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        // under the index's own rule, whatever the query's is: else no key made here is the one asked for
+        if collation::same(self.rule, collation::current()) { self.source(doc, key) } else { collation::under(self.rule, || self.source(doc, key)) }
+    }
+    fn source(&self, doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
         match &self.kind {
             Kind::Text(t) => return t.values_of(self, doc, key),
             Kind::Wild(w) => return w.values_of(self, doc, key),
