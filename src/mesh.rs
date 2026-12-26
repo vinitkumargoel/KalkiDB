@@ -220,6 +220,9 @@ impl Prefer {
     }
 }
 
+/// The id of the set that a member uses to send itself commands. No shard can be called this.
+pub const OWN: &str = "/self";
+
 impl Set {
     /// `at`: name/host:port,host:port
     pub fn new(id: &str, at: &str) -> Res<Set> {
@@ -383,6 +386,11 @@ impl Set {
     }
     /// Runs a command at the primary, and again when that changes meanwhile: only for commands that may run twice.
     pub fn ask(self: &Arc<Set>, body: &[u8], most: Duration) -> Res<Vec<u8>> {
+        if self.id == OWN {
+            // work that this member began ends when it is not primary any more
+            let h = self.hosts().first().cloned().unwrap_or_default();
+            return self.send(&h, body, &[])?.answer(most).and_then(good);
+        }
         let end = Instant::now() + most;
         loop {
             let r = self.primary(end).and_then(|h| self.send(&h, body, &[])).and_then(|s| s.answer(end.saturating_duration_since(Instant::now()).max(Duration::from_millis(10)))).and_then(good);

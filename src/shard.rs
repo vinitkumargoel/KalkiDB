@@ -827,12 +827,7 @@ pub fn own_set(srv: &Server) -> Res<Arc<Set>> {
         st.kept.config.as_ref().zip(st.me).map(|(c, i)| c.members[i].host.clone())
     });
     let host = host.unwrap_or_else(|| format!("127.0.0.1:{}", srv.port));
-    Ok(Arc::new(Set::new("self", &format!("{}/{host}", srv.repl.as_ref().map_or("none", |r| &r.name)))?))
-}
-/// Sends a command to one member and wants it to succeed.
-pub fn call(set: &Arc<Set>, body: &[u8], most: Duration) -> Res<Vec<u8>> {
-    let h = set.hosts().first().cloned().unwrap_or_default();
-    set.send(&h, body, &[])?.answer(most).and_then(mesh::good)
+    Ok(Arc::new(Set::new(mesh::OWN, &format!("{}/{host}", srv.repl.as_ref().map_or("none", |r| &r.name)))?))
 }
 pub fn put_range(o: &mut Vec<u8>, key: &Key, min: &[u8], max: &[u8]) {
     let r = o.begin_el(DOC, b"_range");
@@ -847,8 +842,7 @@ pub fn put_range(o: &mut Vec<u8>, key: &Key, min: &[u8], max: &[u8]) {
 }
 pub fn delete_range(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8]) -> Res<()> {
     let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
-    call(
-        own,
+    own.ask(
         &doc(|o| {
             o.str("delete", coll);
             let a = o.begin_el(ARRAY, b"deletes");
@@ -876,7 +870,7 @@ pub fn no_write_error(d: Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-/// The optime a promise of a change stream stands for.
+/// The optime a promise of a change stream stands for: everything before it has come, but nothing is said of what happened at it.
 pub fn token_time(d: &[u8]) -> u64 {
     opt_str(opt_doc(opt_doc(d, "cursor"), "postBatchResumeToken"), "_data").and_then(Token::read).map_or(0, |t| t.ts)
 }
