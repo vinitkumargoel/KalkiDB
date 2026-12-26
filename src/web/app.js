@@ -1,0 +1,575 @@
+"use strict";
+// The dashboard's pages. Everything they show comes from the server's commands, see api() and cmd(); src/web.rs answers them.
+const $ = (s, e = document) => e.querySelector(s), $$ = (s, e = document) => [...e.querySelectorAll(s)];
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+// ---- numbers and words ----
+const num = (n, d = 0) => Number(n).toLocaleString("en", { maximumFractionDigits: d, minimumFractionDigits: d });
+const size = b => (b = Number(b), b < 1e3 ? num(b) + " B" : b < 1e6 ? num(b / 1e3) + " KB" : b < 1e9 ? num(b / 1e6, b < 1e7 ? 1 : 0) + " MB" : num(b / 1e9, 1) + " GB");
+const short = n => n < 1e3 ? num(n) : n < 1e6 ? num(n / 1e3) + "K" : num(n / 1e6, 1) + "M";
+const per = n => num(n, n && n < 10 ? 1 : 0);
+const many = (n, w) => `${num(n)} ${Number(n) === 1 ? w : w.endsWith("y") ? w.slice(0, -1) + "ies" : w + "s"}`;
+const span = s => s < 60 ? many(Math.round(s), "second") : s < 3600 ? many(Math.floor(s / 60), "minute") : s < 86400 ? many(Math.floor(s / 3600), "hour") : many(Math.floor(s / 86400), "day");
+const since = t => { const s = Math.max(0, (Date.now() - t) / 1000); return s < 2 ? "just now" : span(s) + " ago" };
+const ICON = { ok: '<path d="M2.5 8.5l3.5 3.5 7.5-8"/>', warn: '<path d="M8 2L1.5 13.5h13zM8 6.5v3.3M8 11.8v.1"/>', bad: '<circle cx="8" cy="8" r="6.3"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"/>', info: '<circle cx="8" cy="8" r="6.3"/><path d="M8 7.3v3.7M8 5v.1"/>' };
+const icon = k => `<svg class="i" viewBox="0 0 16 16" aria-hidden="true">${ICON[k]}</svg>`;
+const state = (k, t) => `<span class="${k}">${icon(k)}${t}</span>`;
+const alert = (t, k = "bad") => `<div class="say ${k}">${icon(k)}<div>${t}</div></div>`;
+
+// ---- the server ----
+class Refused extends Error { constructor(text, code) { super(text); this.code = code } }
+async function api(path, doc = {}, asMaps) {
+  let r, body;
+  try {
+    r = await fetch("/api/" + path, { method: "POST", headers: { "Content-Type": "application/bson" }, body: encode(doc) });
+    body = new Uint8Array(await r.arrayBuffer());
+  } catch { throw new Refused("Can't reach the server. Check that it is running.", "gone") }
+  if (r.ok) return decode(body, asMaps);
+  if (r.status === 401 && ME.user) { ME = await api("state"); draw() }
+  throw new Refused(new TextDecoder().decode(body), r.status);
+}
+const answered = r => { if (r.ok) return r; throw new Refused(r.errmsg, r.code) };
+/** Runs a command that a person asked for. Documents in a cursor's batch come back as Maps. */
+const cmd = async (db, command) => {
+  const r = answered(await api("command", { ...command, $db: db }, ["firstBatch"]));
+  if (r.writeErrors?.length) throw new Refused(r.writeErrors[0].errmsg, r.writeErrors[0].code);
+  if (r.writeConcernError) throw new Refused(r.writeConcernError.errmsg, r.writeConcernError.code);
+  return r;
+};
+/** The same for what the page itself wants to know. The server doesn't count these, so that watching it leaves no trace in the numbers. */
+const look = async (db, command) => answered(await api("look", { ...command, $db: db }));
+const list = async (db, command) => (await look(db, command)).cursor.firstBatch;
+const own = async (path, doc) => answered(await api(path, doc));
+const may = p => p.catch(e => { if (e.code === "gone" || e.code === 401) throw e; return null });
+const READ_TIME = 10000;
+const explained = e => e.code === 13 ? "Your user may not see this. A user with the role root, or clusterMonitor for what the server does, can." : esc(e.message);
+
+// ---- what the page remembers ----
+/** Who is signed in, and what the server says of itself. */
+let ME = {};
+/** What the screens show. */
+const S = { db: "", coll: "", tab: "documents", filter: "", sort: "", page: 0, range: "live", paused: false, pipe: '[\n  { $match: {  } },\n  { $limit: 20 }\n]', log: "" };
+/** What came from the server. */
+const D = { dbs: [], colls: {}, open: new Set(), live: [], past: {}, ops: [], conns: [], hot: null, slow: [], building: new Set() };
+const ns = () => `${S.db}.${S.coll}`;
+const refs = a => { const i = a.indexOf("."); return [a.slice(0, i), a.slice(i + 1)] };
+
+// ---- pieces of a page ----
+const btn = (act, text, cls = "", arg = "") => `<button type="button" class="${cls}" data-act="${act}" data-arg="${esc(arg)}">${text}</button>`;
+const table = (heads, rows, empty = "Nothing here.") => `<div class="scroll" tabindex="0"><table><thead><tr>${heads.map(h => h[0] === ">" ? `<th class="n">${h.slice(1)}</th>` : `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("") || `<tr><td colspan="${heads.length}" class="help">${empty}</td></tr>`}</tbody></table></div>`;
+const copy = t => `<div class="copy"><code>${esc(t)}</code>${btn("copy", "Copy", "small", t)}</div>`;
+const head = (t, sub, right = "") => `<div class="head"><div><h1>${t}</h1>${sub ? `<p>${sub}</p>` : ""}</div><div class="row">${right}</div></div>`;
+const facts = all => `<dl>${all.filter(Boolean).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+/** A bar gets its width in finish(), because the server lets no style attributes through. */
+const bar = share => `<span class="bar" data-width="${Math.max(0, Math.min(100, share))}"></span>`;
+const finish = e => { $$("[data-width]", e).forEach(b => b.style.width = b.dataset.width + "%"); $$(".chart", e).forEach(chart) };
+const put = (id, html) => { const e = $("#" + id); if (e && e.last !== html) { e.innerHTML = e.last = html; finish(e) } };
+
+// ---- charts ----
+// a point: insert, query, update, delete, getmore, command, aggregate; microseconds and number of reads, then of writes;
+// bytes in and out; processor time, all of these per second; connections; kilobytes of own memory
+const POINT = 16, SUMS = 14;
+const points = raw => { const v = new DataView(raw.bytes.buffer, 5), o = []; for (let i = 0; i + 4 * POINT < raw.bytes.length; i += 4 * POINT) o.push(Array.from({ length: POINT }, (_, k) => v.getFloat32(i + 4 * k, true))); return o };
+const reads = v => v[1] + v[4] + v[6], writes = v => v[0] + v[2] + v[3];
+const each = (time, n) => n > 0.01 ? time / n / 1000 : null;
+const CHARTS = {
+  ops: { lines: [reads, writes], fmt: v => per(v) + " per second", least: 3 },
+  time: { lines: [v => each(v[7], v[8]), v => each(v[9], v[10])], fmt: v => num(v, 2) + " ms", least: 0.03 },
+};
+const RANGES = { live: ["Live", 120, 1], hour: ["1 hour", 3600, 5], day: ["24 hours", 86400, 60] };
+const clock = t => new Date(t).toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit", ...S.range === "live" ? { second: "2-digit" } : {}, hour12: false });
+function chart(box) {
+  const c = CHARTS[box.dataset.chart], d = S.range === "live" ? D.live : D.past[S.range] || [], svg = $("svg", box), W = svg.clientWidth;
+  if (!W) return;
+  const H = 220, L = 44, R = W - 58, T = 10, B = H - 26, [, secs, step] = RANGES[S.range];
+  const end = d.at(-1)?.t || Date.now(), start = Math.max(end - secs * 1000, Math.min(d[0]?.t || 0, end - 30000 * Math.min(step, 10)));
+  const seen = d.filter(p => p.t >= start), bin = Math.max(1, Math.ceil(seen.length / 240)), mean = [];
+  for (let i = 0; i < seen.length; i += bin) {
+    const s = seen.slice(i, i + bin), of = f => { const v = s.map(p => f(p.v)).filter(x => x !== null); return v.length ? v.reduce((a, b) => a + b) / v.length : null };
+    mean.push({ t: s.at(-1).t, y: c.lines.map(of) });
+  }
+  const top = Math.max(c.least, ...mean.flatMap(p => p.y)), unit = [1, 2, 2.5, 5, 10].map(m => m * 10 ** Math.floor(Math.log10(top / 3))).find(s => s * 3 >= top * 0.999), max = unit * 3;
+  const x = t => L + (R - L) * (t - start) / (end - start), y = v => B - (B - T) * v / max, digits = (String(+unit.toFixed(4)).split(".")[1] || "").length;
+  let o = [0, 1, 2, 3].map(i => `<path d="M${L} ${y(unit * i)}H${R}" stroke="var(--line)"/><text x="${L - 8}" y="${y(unit * i) + 4}" text-anchor="end">${max >= 10000 ? short(unit * i) : num(unit * i, digits)}</text>`).join("");
+  [0, .5, 1].forEach((f, k) => o += `<text x="${L + (R - L) * f}" y="${H - 4}" text-anchor="${["start", "middle", "end"][k]}">${clock(start + (end - start) * f)}</text>`);
+  const last = mean.at(-1)?.y.map(v => y(v ?? 0)) || [B, B];
+  if (Math.abs(last[0] - last[1]) < 18) { const m = Math.min((last[0] + last[1]) / 2, B - 5), up = last[0] < last[1] ? -9 : 9; last[0] = m + up; last[1] = m - up }
+  ["Reads", "Writes"].forEach((name, n) => {
+    let path = "", before = null; // what is missing stays a gap
+    for (const p of mean) { if (p.y[n] === null) { before = null; continue } const at = `${x(p.t).toFixed(1)} ${y(p.y[n]).toFixed(1)}`; path += before && p.t - before < 4000 * step * bin ? `L${at}` : `M${at}L${at}`; before = p.t }
+    o += `<path d="${path}" fill="none" stroke="var(--${n ? "accent" : "ink"})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><text x="${R + 8}" y="${last[n] + 4}">${name}</text>`;
+  });
+  svg.innerHTML = o + '<path class="x" stroke="var(--muted)"/>';
+  box.plot = { mean, x, L, R, T, B, c };
+  if (box.over != null) hover(box, box.over);
+}
+function hover(box, px) {
+  const { mean, x, L, R, T, B, c } = box.plot, tip = $(".tip", box), off = px == null || !mean.length || px < L - 10 || px > R + 20;
+  box.over = off ? null : px; tip.hidden = off;
+  if (off) return $(".x", box)?.setAttribute("d", "");
+  const p = mean.reduce((a, b) => Math.abs(x(b.t) - px) < Math.abs(x(a.t) - px) ? b : a), at = x(p.t);
+  $(".x", box).setAttribute("d", `M${at} ${T}V${B}`);
+  tip.innerHTML = `<b>${clock(p.t)}</b>${["Reads", "Writes"].map((n, i) => `<br><i class="c${i}"></i>${n} ${p.y[i] === null ? "none" : c.fmt(p.y[i])}`).join("")}`;
+  tip.style.left = Math.max(0, at + 12 + tip.offsetWidth > box.clientWidth ? at - 12 - tip.offsetWidth : at + 12) + "px";
+}
+const plot = (k, title) => `<section><h2>${title}</h2><div class="chart" data-chart="${k}"><svg role="img" aria-label="${title}, reads and writes"></svg><div class="tip" hidden></div></div></section>`;
+
+// ---- what changes while one looks ----
+async function pollNow() {
+  const r = await own("now"), v = new DataView(r.v.bytes.buffer, 5), all = Array.from({ length: POINT }, (_, i) => v.getFloat64(8 * i, true)), before = D.now;
+  D.now = { ...r, all, at: performance.now() };
+  if (!before || r.up < before.up) return;
+  const secs = Number(r.up - before.up) / 1000;
+  if (secs > 0 && secs < 4) D.live.push({ t: Date.now(), v: all.map((x, i) => i < SUMS ? (x - before.all[i]) / secs : x) });
+  while (D.live.length > 150) D.live.shift();
+}
+async function pollPast() {
+  const r = await own("past", { day: S.range === "day" }), all = points(r.v), now = Date.now(), of = all.map((v, i) => ({ t: now - (all.length - 1 - i) * r.step * 1000, v }));
+  if (S.range !== "live") D.past[S.range] = of;
+  else if (!D.live.length) D.live = of.slice(-24);
+}
+const RUNNING = { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true } }, { $match: { active: true, microsecs_running: { $gte: 1000000 } } }, { $sort: { microsecs_running: -1 } }, { $limit: 50 }], cursor: {} };
+const pollOps = async () => D.ops = await list("admin", RUNNING);
+/** Which collections took the most time since the last look. */
+async function pollTop() {
+  const t = (await look("admin", { top: 1 })).totals, now = performance.now(), before = D.top;
+  D.top = { t, now };
+  if (!before) return;
+  const secs = (now - before.now) / 1000, zero = { time: 0, count: 0 }, all = [];
+  for (const [name, x] of Object.entries(t)) {
+    if (name === "note" || /^(local|config)\.|\.system\./.test(name)) continue;
+    const was = before.t[name] || {}, d = (k, f) => Math.max(0, Number(x[k][f]) - Number((was[k] || zero)[f]));
+    if (d("total", "count")) all.push({ name, time: d("total", "time"), r: d("readLock", "count") / secs, w: d("writeLock", "count") / secs });
+  }
+  const sum = all.reduce((s, h) => s + h.time, 0) || 1;
+  D.hot = all.sort((a, b) => b.time - a.time).slice(0, 6).map(h => ({ ...h, share: 100 * h.time / sum }));
+}
+async function pollConns() {
+  D.conns = await list("admin", { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true, idleConnections: true } }, { $match: { client: { $exists: true }, appName: { $ne: "SandpiperDB dashboard" } } },
+    { $group: { _id: { app: "$appName", driver: "$clientMetadata.driver.name", version: "$clientMetadata.driver.version", user: { $first: "$effectiveUsers.user" }, from: { $first: { $getField: { field: "captures", input: { $regexFind: { input: "$client", regex: "^(.*):[0-9]+$" } } } } } }, n: { $sum: 1 } } },
+    { $sort: { n: -1 } }, { $limit: 100 }], cursor: { batchSize: 100 } });
+}
+
+// ---- slow queries ----
+const KIND = { query: "find", remove: "delete" };
+/** A filter without its values: alike ones look the same. */
+const shape = v => Array.isArray(v) ? v.length && typeof v[0] === "object" && v[0]?.constructor === Object ? v.slice(0, 5).map(shape) : "?" : v?.constructor === Object ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shape(x)])) : "?";
+const shapeText = v => show(shape(v)).replaceAll('"?"', "?");
+const direction = v => v === 1 || v === -1 ? v : Number(v) < 0 ? -1 : 1;
+/** What an operation looked for: its filter and its order. */
+function wants(d) {
+  const c = d.command || {}, first = Array.isArray(c.pipeline) ? c.pipeline : [], stages = first.map(s => Object.keys(s)[0]);
+  const filter = c.filter || c.q || c.query || c.updates?.[0]?.q || c.deletes?.[0]?.q || (stages[0] === "$match" ? first[0].$match : null) || {};
+  const sort = c.sort || (stages[stages[0] === "$match" ? 1 : 0] === "$sort" ? first[stages[0] === "$match" ? 1 : 0].$sort : null) || {};
+  return { filter: filter.constructor === Object ? filter : {}, sort: sort.constructor === Object ? sort : {}, stages };
+}
+/** The index that would find these documents: fields with one value, then the order, then ranges. Null: none we can tell. */
+function indexFor(d) {
+  if (!["query", "command", "update", "remove"].includes(d.op) || !(/^COLLSCAN/.test(d.planSummary) || d.hasSortStage) || !(d.docsExamined > 1000)) return null;
+  const { filter, sort } = wants(d), same = [], range = [];
+  for (const [k, v] of Object.entries(filter)) {
+    if (k[0] === "$") return null;
+    const ops = v?.constructor === Object ? Object.keys(v).filter(o => o[0] === "$") : [];
+    if (ops.some(o => !["$eq", "$in", "$gt", "$gte", "$lt", "$lte"].includes(o))) continue;
+    (ops.length && !ops.includes("$eq") ? range : same).push(k);
+  }
+  const key = {}, back = Number(d.nreturned ?? d.nMatched ?? d.ndeleted ?? 0), groups = wants(d).stages.some(s => s === "$group" || s === "$count");
+  for (const k of same) key[k] = 1;
+  for (const [k, v] of Object.entries(sort)) if (!(k in key) && Number.isFinite(Number(v))) key[k] = direction(v);
+  for (const k of range) key[k] ??= 1;
+  if (!Object.keys(key).length || "_id" in key || Object.keys(key).length > 32) return null;
+  // finding half of a collection is no faster through an index
+  return !groups && !Object.keys(sort).length && back * 5 > d.docsExamined ? null : key;
+}
+async function loadSlow() {
+  const r = await own("slow"), all = new Map();
+  D.limit = r.ms;
+  for (const d of r.list) {
+    const w = wants(d), text = w.stages.length ? `[${w.stages.map(s => s === "$match" ? `$match ${shapeText(w.filter)}` : s).join(", ")}]` : Object.keys(w.filter).length ? shapeText(w.filter) : "";
+    const what = d.op === "command" || d.op === "getmore" ? Object.keys(d.command || {})[0] || d.op : KIND[d.op] || d.op, sort = w.stages.length || !Object.keys(w.sort).length ? "" : ` sort ${show(w.sort)}`;
+    const id = [d.ns, what, text, sort].join("\n"), g = all.get(id) || { ns: d.ns, what, text: text + sort, first: d, runs: 0, sum: 0, max: 0, read: 0, back: 0, key: indexFor(d) };
+    g.runs++; g.sum += Number(d.millis); g.max = Math.max(g.max, Number(d.millis)); g.read += Number(d.docsExamined || 0); g.back += Number(d.nreturned ?? d.nMatched ?? d.ndeleted ?? 0);
+    all.set(id, g);
+  }
+  // an index that is there by now needs no suggestion
+  const groups = [...all.values()].sort((a, b) => b.sum - a.sum), places = [...new Set(groups.filter(g => g.key).map(g => g.ns))].slice(0, 20);
+  await Promise.all(places.map(async p => {
+    const [db, coll] = refs(p), have = await may(list(db, { listIndexes: coll, cursor: { batchSize: 200 } }));
+    for (const g of groups.filter(g => g.ns === p && g.key)) {
+      const key = Object.entries(g.key).map(e => e.join()).join();
+      if (!have) g.key = null; else if (have.some(i => (Object.entries(i.key).map(e => e.join()).join() + ",").startsWith(key + ","))) g.made = true;
+    }
+  }));
+  D.slow = groups;
+}
+const missing = () => D.slow.filter(s => s.key && !s.made);
+const building = (place, key) => D.building.has(`${place} ${nameOf(key)}`);
+
+// ---- collections ----
+const HIDDEN = new Set(["admin", "config", "local"]);
+async function loadDbs() {
+  D.dbs = (await look("admin", { listDatabases: 1, authorizedDatabases: true })).databases.map(d => d.name).sort((a, b) => HIDDEN.has(a) - HIDDEN.has(b) || (a < b ? -1 : 1));
+  if (!D.dbs.includes(S.db)) [S.db, S.coll] = [D.dbs.find(d => !HIDDEN.has(d)) || "", ""];
+  if (S.db) D.open.add(S.db);
+  if (D.dbs.length <= 8) D.dbs.filter(d => !HIDDEN.has(d)).forEach(d => D.open.add(d));
+  await Promise.all([...D.open].filter(d => D.dbs.includes(d)).map(loadColls));
+  if (S.db && !D.colls[S.db]?.some(c => c.name === S.coll)) S.coll = D.colls[S.db]?.[0]?.name || "";
+}
+async function loadColls(db) {
+  const all = (await list(db, { listCollections: 1, nameOnly: true, authorizedCollections: true, cursor: { batchSize: 10000 } })).filter(c => !c.name.startsWith("system.") || c.name === "system.profile").sort((a, b) => a.name < b.name ? -1 : 1);
+  D.colls[db] = all;
+  // one question for the sizes of all of them; views have none
+  const plain = all.filter(c => c.type === "collection").slice(0, 100), count = [{ $collStats: { count: {} } }, { $project: { ns: 1, count: 1 } }];
+  if (!plain.length) return;
+  const counts = await may(list(db, { aggregate: plain[0].name, pipeline: [...count, ...plain.slice(1).map(c => ({ $unionWith: { coll: c.name, pipeline: count } }))], cursor: { batchSize: 100 } }));
+  for (const n of counts || []) { const c = all.find(c => c.name === refs(n.ns)[1]); if (c) c.count = n.count }
+}
+const kindOf = () => D.colls[S.db]?.find(c => c.name === S.coll)?.type || "collection";
+const planOf = (p, o = []) => { if (p && typeof p === "object") { if (p.stage) o.push(p); Object.values(p).forEach(x => planOf(x, o)) } return o };
+const LOAD = {
+  documents: async () => {
+    D.rows = null; D.wrong = ""; D.plan = null;
+    let filter, sort;
+    try { filter = parseDoc(S.filter, "A filter"); sort = parseDoc(S.sort, "A sort order") } catch (e) { D.wrong = `Can't read the filter or sort. ${e.message}`; return }
+    const find = { find: S.coll, filter, sort, skip: S.page * 20, limit: 21, singleBatch: true, maxTimeMS: READ_TIME }, asked = filter.size + sort.size;
+    try {
+      const [r, plan] = await Promise.all([cmd(S.db, find), asked ? may(look(S.db, { explain: find, verbosity: "queryPlanner" })) : null]);
+      D.rows = r.cursor.firstBatch; D.plan = planOf(plan?.queryPlanner?.winningPlan);
+    } catch (e) { if (e.code === "gone") throw e; D.wrong = e.code === 50 ? `This took longer than ${READ_TIME / 1000} seconds and was stopped. An index on the fields of the filter makes it faster.` : e.message }
+  },
+  pipeline: async () => {},
+  indexes: async () => {
+    const stats = await may(list(S.db, { aggregate: S.coll, pipeline: [{ $indexStats: {} }], cursor: { batchSize: 200 } }));
+    D.ix = (await list(S.db, { listIndexes: S.coll, cursor: { batchSize: 200 } })).map(i => ({ ...i, uses: stats?.find(s => s.name === i.name)?.accesses.ops, size: D.stats?.indexSizes?.[i.name] }));
+  },
+  details: async () => D.info = (await list(S.db, { listCollections: 1, filter: { name: S.coll }, cursor: {} }))[0],
+};
+async function loadColl() {
+  if (!S.coll) return;
+  const at = ns(), stats = kindOf() === "view" ? null : await may(look(S.db, { collStats: S.coll }));
+  if (at !== ns()) return;
+  D.stats = stats;
+  const c = D.colls[S.db]?.find(c => c.name === S.coll);
+  if (c && stats && c.type === "collection") c.count = stats.count;
+  if (kindOf() === "view" && S.tab === "indexes") S.tab = "documents";
+  await LOAD[S.tab]();
+}
+
+// ---- screens: what each needs, and what it shows ----
+const opsTable = brief => table(["Operation", ...(brief ? [] : ["Collection", "Program"]), ">Running for", ""], D.ops.map(o => { const what = opText(o); return `<tr><td class="cut mono" title="${esc(what)}">${brief ? esc(o.ns) + " " : ""}${esc(what)}</td>${brief ? "" : `<td>${esc(o.ns)}</td><td>${esc(o.appName || "")}</td>`}<td class="n">${num(Number(o.microsecs_running) / 1e6, 1)} s</td><td class="n">${btn("stop", "Stop", "small", o.opid)}</td></tr>` }), "No operation has been running for longer than a second.");
+const opText = o => { const { lsid, $db, $clusterTime, cursor, ...c } = o.command || {}, [name, , ...rest] = Object.entries(c).flatMap(([k, v], i) => i ? [[k, v]] : [k, v]); return `${name || o.op} ${rest.length ? show(Object.fromEntries(rest)) : ""}` };
+const tiles = () => {
+  const p = D.live.at(-1)?.v, n = D.now;
+  if (!n) return "";
+  const each1 = (time, runs) => { const ms = p && each(time, runs); return ms ? `${num(ms, 2)} ms each` : "None right now" };
+  return [["Reads per second", p ? per(reads(p)) : "–", p ? each1(p[7], p[8]) : ""], ["Writes per second", p ? per(writes(p)) : "–", p ? each1(p[9], p[10]) : ""],
+    ["Memory", size(n.all[15] * 1024), `and ${size(Number(n.file) * 1024)} of file cache`], ["Connections", num(n.all[14]), `of ${num(n.most)} allowed`]]
+    .map(t => `<div class="tile"><span>${t[0]}</span><b>${t[1]}</b><span>${t[2]}</span></div>`).join("");
+};
+const up = () => state("ok", `Running for ${span(Number(D.now.up) / 1000)}`);
+const hot = () => D.hot ? table(["Collection", "Share of time", ">Reads/s", ">Writes/s"], D.hot.map(h => `<tr><td>${btn("open", esc(h.name), "link", h.name)}</td><td><div class="share"><span>${num(h.share, 1)}%</span><span>${bar(h.share)}</span></div></td><td class="n">${per(h.r)}</td><td class="n">${per(h.w)}</td></tr>`), "Nothing was read or written in the last seconds.") : '<p class="help">Measuring for a few seconds.</p>';
+const charts = () => `<div class="two">${plot("ops", "Operations per second")}${plot("time", "Average response time, ms")}</div>`;
+const role = () => ME.set ? D.hello?.isWritablePrimary ? ` · primary of ${esc(ME.set)}` : ` · member of ${esc(ME.set)}` : "";
+const V = {
+  overview: {
+    load: async () => { D.hello = await look("admin", { hello: 1 }); await pollPast(); await pollNow(); await Promise.all([pollOps(), pollTop(), may(loadSlow())]) },
+    html: () => head("Overview", `${esc(address())}${role()}${D.now ? ` · <span id="up">${up()}</span>` : ""}`, `<div class="seg" role="group" aria-label="Time range">${Object.entries(RANGES).map(([k, r]) => `<button type="button" data-act="range" data-arg="${k}" aria-pressed="${S.range === k}">${r[0]}</button>`).join("")}</div>${S.range === "live" ? btn("pause", S.paused ? "Resume" : "Pause") : ""}`)
+      + (missing().length ? alert(`<b>${many(missing().length, "slow query")} would be faster with an index.</b> The slowest took ${num(Math.max(...missing().map(s => s.max)))} ms. <a href="#slow-queries">Show slow queries</a>`, "warn") : "")
+      + `<div class="tiles" id="tiles">${tiles()}</div>${charts()}<div class="two"><section><h2>Busiest collections</h2><div id="hot">${hot()}</div></section><section><h2>Running now</h2><div id="ops">${opsTable(true)}</div></section></div>`,
+    tick: n => { const p = S.paused ? [] : [pollNow()]; if (n % 2 === 0) p.push(pollOps()); if (n % 5 === 2) p.push(pollTop()); if (S.range !== "live" && n % (S.range === "hour" ? 5 : 60) === 0) p.push(pollPast()); return p },
+    show: () => { put("up", up()); put("tiles", tiles()); put("hot", hot()); put("ops", opsTable(true)); if (!S.paused || S.range !== "live") $$(".chart").forEach(chart) },
+  },
+  collections: { load: async () => { await loadDbs(); await loadColl() }, html: collections },
+  "slow-queries": {
+    load: loadSlow,
+    html: () => head("Slow queries", `Operations that took ${num(D.limit || 100)} ms or longer, alike ones together. The server keeps the last 200 in memory.`, btn("reload", "Refresh") + btn("threshold", "Change limit"))
+      + table(["Query", "Collection", ">Runs", ">Average", ">Slowest", ">Read per result", "Suggestion"], D.slow.map((s, i) => `<tr data-act="slow" data-arg="${i}" tabindex="0"><td class="mono cut" title="${esc(s.what)} ${esc(s.text)}">${esc(s.what)} ${esc(s.text)}</td><td>${esc(s.ns)}</td><td class="n">${num(s.runs)}</td><td class="n">${num(s.sum / s.runs)} ms</td><td class="n">${num(s.max)} ms</td><td class="n">${s.read ? num(s.read / Math.max(1, s.back)) : ""}</td><td>${!s.key ? '<span class="help">None</span>' : s.made ? state("ok", "Index is there") : building(s.ns, s.key) ? state("info", "Index building") : state("warn", "Add an index")}</td></tr>`), `Nothing has taken ${num(D.limit || 100)} ms since the server started.`),
+  },
+  connections: {
+    load: async () => { D.shy = null; try { await Promise.all([pollNow(), pollConns(), pollOps()]) } catch (e) { if (e.code !== 13) throw e; D.shy = e } },
+    html: () => head("Connections", D.now && !D.shy ? `${num(D.now.all[14])} open of ${num(D.now.most)} allowed. ${num(D.now.made)} since the server started, ${Number(D.now.refused) ? num(D.now.refused) : "none"} refused.` : "")
+      + (D.shy ? alert(explained(D.shy), "info") : `<section><h2>Programs</h2><div id="conns">${connTable()}</div></section><section><h2>Running now</h2><div id="ops">${opsTable()}</div></section>`) + `<section><h2>Connect a program</h2>${copy(uri("<password>"))}${ME.auth ? '<p class="help">Put the password of the user in place of &lt;password&gt;.</p>' : ""}</section>`,
+    tick: n => D.shy ? [] : [...n % 2 ? [] : [pollOps()], ...n % 5 ? [] : [pollConns()]],
+    show: () => { put("conns", connTable()); put("ops", opsTable()) },
+  },
+  users: {
+    load: async () => { D.users = (await look("admin", { usersInfo: { forAllDBs: true } })).users; if (!D.dbs.length) await may(loadDbs()) },
+    html: () => head("Users", "The same users sign in here, in mongosh and in your programs.", btn("adduser", "Add user", "main"))
+      + (ME.auth ? "" : alert("<b>This server doesn't ask for a sign-in,</b> so users make no difference yet. Create one who may do everything, then start the server with --auth.", "warn"))
+      + table(["User", "Database", "May do", ""], (D.users || []).map((u, i) => { const me = u.user === ME.user && u.db === ME.db; return `<tr><td><b>${esc(u.user)}</b>${me ? ' <span class="help">you</span>' : ""}</td><td>${esc(u.db)}</td><td>${u.roles.map(r => esc(r.role === "root" ? "Everything (root)" : `${r.role} on ${r.db}`)).join(", ") || '<span class="help">Nothing</span>'}</td><td class="n">${btn("password", "Change password", "small", i)} ${me ? "" : btn("deluser", "Delete", "small danger", i)}</td></tr>` }), "There are no users yet."),
+  },
+  replication: { load: loadReplication, html: replication },
+  server: {
+    load: async () => {
+      if (!D.dbs.length) await may(loadDbs());
+      const [host, opts, disk, log, tls] = await Promise.all([may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null, may(look("admin", { getLog: "global" })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null]);
+      const sizes = await may(look("admin", { listDatabases: 1 }));
+      Object.assign(D, { host, opts, disk, tls: tls?.security, used: sizes?.totalSize, log: log?.log.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean).reverse() });
+    },
+    html: () => head("Server", `SandpiperDB ${esc(ME.version)}, speaks the MongoDB 9.0 protocol`)
+      + `<div class="two"><section><h2>This server</h2>${facts([["Address", esc(address())], D.opts && ["Data folder", esc(D.opts.parsed.storage?.dbPath || "")], D.disk && ["Disk", `${D.used != null ? `${size(D.used)} used by the database, ` : ""}${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} free of ${size(D.disk.fsTotalSize)}`], D.host && ["Machine", `${many(D.host.system.numCores, "core")}, ${size(Number(D.host.system.memLimitMB) * 1048576)} of memory, ${esc(D.host.os.name)} ${esc(D.host.os.version)}`],
+        ["Sign-in", ME.auth ? state("ok", "Required") : state("warn", "Off: start with --auth to require it")], ["Encryption", ME.tls ? state("ok", D.tls?.SSLServerCertificateExpirationDate ? `On, certificate valid until ${D.tls.SSLServerCertificateExpirationDate.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}` : "On") : '<span class="help">Off</span>']])}${D.host ? "" : `<p class="help">Your user may see no more than this.</p>`}</section>
+<section><h2>Back up and restore</h2><p class="help">Run these on any machine that has MongoDB's tools.${ME.auth ? " They ask for the password." : ""}</p>${copy(`mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}${copy(`mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</section></div>
+${D.log ? `<section><div class="head"><h2>Log</h2><label class="search"><input id="logq" placeholder="Search the log" aria-label="Search the log" value="${esc(S.log)}"></label></div><div id="log">${logRows()}</div></section>` : ""}`,
+  },
+};
+const address = () => D.hello?.me || `${location.hostname}:${ME.port}`;
+const uri = password => { const more = [ME.auth && ME.db && `authSource=${encodeURIComponent(ME.db)}`, ME.set && `replicaSet=${encodeURIComponent(ME.set)}`, ME.tls && "tls=true"].filter(Boolean).join("&"); return `mongodb://${ME.auth ? encodeURIComponent(ME.user) + (password ? ":" + password : "") + "@" : ""}${location.hostname}:${ME.port}/${more ? "?" + more : ""}` };
+const connTable = () => { const most = Math.max(1, ...D.conns.map(c => c.n)); return table(["Program", "Driver", ...ME.auth ? ["User"] : [], "Address", ">Connections", ""], D.conns.map(({ _id: c, n }) => `<tr><td><b>${esc(c.app || "Unnamed")}</b></td><td>${esc([c.driver, c.version].map(s => String(s || "").replace(/\|+[^|]{0,1}$|\|$/, "").replaceAll("|", " ")).join(" ").trim())}</td>${ME.auth ? `<td>${esc(c.user || "")}</td>` : ""}<td>${esc(c.from || "")}</td><td class="n">${num(n)}</td><td class="wide">${bar(100 * n / most)}</td></tr>`), "No program is connected.") };
+const LEVELS = { I: '<span class="help">Info</span>', W: state("warn", "Warning"), E: state("bad", "Error") };
+const logRows = () => `<div class="log">${table(["When", "Level", "Message"], D.log.filter(l => l.msg.toLowerCase().includes(S.log.toLowerCase())).slice(0, 300).map(l => `<tr><td class="nowrap">${since(new Date(l.t.$date))}</td><td>${LEVELS[l.s] || esc(l.s)}</td><td>${esc(l.msg)}</td></tr>`), "No line has that text.")}</div>`;
+
+async function loadReplication() {
+  D.set = null; D.oplog = null;
+  if (!ME.set) return;
+  D.fresh = false;
+  D.set = await look("admin", { replSetGetStatus: 1 }).catch(e => { if (!(D.fresh = e.code === 94)) throw e; return null });
+  if (D.fresh) return;
+  const end = d => may(list("local", { find: "oplog.rs", sort: { $natural: d }, limit: 1, projection: { ts: 1 }, singleBatch: true }));
+  const [first, last, stats] = await Promise.all([end(1), end(-1), may(look("local", { collStats: "oplog.rs" }))]), secs = x => new DataView(x[0].ts.bytes.buffer).getUint32(4, true);
+  if (first?.length && last?.length) D.oplog = { secs: secs(last) - secs(first), stats };
+}
+function replication() {
+  if (!ME.set) return head("Replication", "This server is not in a replica set.") + `<p>A replica set keeps the same data on several servers, so that one can fail. Transactions and change streams need one too, if only of one member.</p><section><h2>Start one</h2>${copy("sandpiperdb --replSet rs0 …")}<p class="help">Add --replSet to the options that this server is started with, then run this once in mongosh:</p>${copy("rs.initiate()")}</section>`;
+  const r = D.set;
+  if (!r) return head("Replication", `Replica set ${esc(ME.set)}`, btn("reload", "Refresh")) + (D.fresh ? `<p>This server knows the set's name, but not yet its members. Run this once in mongosh, on one member:</p>${copy("rs.initiate()")}` : "");
+  const first = r.members.find(m => m.stateStr === "PRIMARY"), ill = r.members.filter(m => m.health !== 1 && !m.self).length;
+  const late = m => m === first || !first || !m.optimeDate ? "" : `${num(Math.max(0, (first.optimeDate - m.optimeDate) / 1000), 0)} s`;
+  const name = s => s === "PRIMARY" ? "Primary" : s === "SECONDARY" ? "Secondary" : s[0] + s.slice(1).toLowerCase();
+  return head("Replication", `Replica set ${esc(r.set)} · ${!first ? state("bad", "No primary: nothing can be written") : ill ? state("warn", `${ill} of ${r.members.length} members can't be reached`) : state("ok", r.members.length === 1 ? "The one member is healthy" : `All ${r.members.length} members are healthy`)}`, btn("reload", "Refresh"))
+    + table(["Member", "Role", "State", ">Behind", ">Last heard", ">Running for"], r.members.map(m => `<tr><td><b>${esc(m.name)}</b></td><td>${m.health === 1 || m.self ? esc(name(m.stateStr)) : ""}</td><td>${m.health === 1 || m.self ? state("ok", "Healthy") : state("bad", "Can't be reached")}</td><td class="n">${m.health === 1 || m.self ? late(m) : ""}</td><td class="n">${m.self ? "this server" : m.lastHeartbeatRecv > 0 ? since(m.lastHeartbeatRecv) : "never"}</td><td class="n">${m.uptime ? span(Number(m.uptime)) : ""}</td></tr>`))
+    + (D.oplog ? `<section><h2>Change log</h2>${facts([["Reaches back", `${span(D.oplog.secs)}. A member that is away for longer has to copy everything again.`], D.oplog.stats && ["Size", `${size(D.oplog.stats.size)}${D.oplog.stats.maxSize ? ` of ${size(D.oplog.stats.maxSize)}` : ""}`], first?.electionDate && ["Last election", `${since(first.electionDate)}, won by ${esc(first.name)}`]])}</section>` : "");
+}
+
+// ---- the collections screen ----
+function collections() {
+  const top = head("Collections", "", btn("newcoll", "New collection"));
+  if (!S.db) return top + `<p>There are no collections yet. Programs create them by adding documents, or add one here.</p>`;
+  const pick = `<label class="pick">Collection<select data-pick>${D.dbs.map(d => `<optgroup label="${esc(d)}">${(D.colls[d] || []).map(c => `<option value="${esc(d + "." + c.name)}" ${d + "." + c.name === ns() ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</optgroup>`).join("")}</select></label>`;
+  const tree = `<nav class="tree" aria-label="Collections">${D.dbs.map(d => `<div><h3><button type="button" data-act="db" data-arg="${esc(d)}" aria-expanded="${D.open.has(d)}"><span>${esc(d)}</span></button></h3>${D.open.has(d) ? (D.colls[d] || []).map(c => `<button type="button" data-act="open" data-arg="${esc(d + "." + c.name)}" title="${esc(c.name)}" ${d + "." + c.name === ns() ? 'aria-current="true"' : ""}><span>${esc(c.name)}</span><span>${c.type === "view" ? "view" : c.count != null ? short(Number(c.count)) : ""}</span></button>`).join("") : ""}</div>`).join("")}</nav>`;
+  if (!S.coll) return `${top}${pick}<div class="browse">${tree}<p class="help">${esc(S.db)} has no collection that your user may see.</p></div>`;
+  const c = D.stats, view = kindOf() === "view", tabs = { documents: "Documents", pipeline: "Pipeline", ...view ? {} : { indexes: c ? `Indexes (${c.nindexes})` : "Indexes" }, details: "Details" };
+  return `${top}${pick}<div class="browse">${tree}<div class="col"><div><h2>${esc(ns())}</h2><p class="help">${view ? "A view: a pipeline over another collection" : c ? `${many(c.count ?? 0, "document")} · ${size(c.size)} of data · ${size(c.totalIndexSize)} of indexes` : ""}</p></div>
+<div class="tabs" role="tablist">${Object.entries(tabs).map(([k, t]) => `<button type="button" role="tab" data-act="tab" data-arg="${k}" aria-selected="${S.tab === k}">${t}</button>`).join("")}</div>${T[S.tab](c)}</div></div>`;
+}
+const T = {
+  documents: c => {
+    const rows = (D.rows || []).slice(0, 20), cols = [...new Set(rows.flatMap(d => [...d.keys()]))].slice(0, 7), number = k => rows.every(d => ["number", "bigint", "undefined"].includes(typeof d.get(k)) || d.get(k) instanceof Double || d.get(k) instanceof Decimal);
+    const plan = D.plan || [], ix = plan.filter(p => p.indexName), key = suggested();
+    const how = !plan.length ? "" : ix.length ? state("ok", `Used index ${esc(ix[0].indexName)}`) : plan.some(p => /^(IDHACK|CLUSTERED|EXPRESS)/.test(p.stage)) ? state("ok", "Found by _id") : plan.some(p => p.stage === "COLLSCAN") ? `${state("warn", c ? `Reads all ${many(c.count, "document")}` : "Reads the whole collection")} ${key ? btn("newindex", `Create an index on ${esc(Object.keys(key).join(", "))}`, "link", show(key)) : ""}` : "";
+    return `<form class="find" data-form="find"><label>Filter<input class="mono" name="filter" spellcheck="false" autocomplete="off" placeholder='{ status: "paid", total: { $gt: 100 } }' value="${esc(S.filter)}"></label><label>Sort<input class="mono" name="sort" spellcheck="false" autocomplete="off" placeholder="{ at: -1 }" value="${esc(S.sort)}"></label><div class="row"><button class="main">Find</button>${S.filter || S.sort ? btn("clear", "Clear") : ""}</div></form>
+${D.wrong ? alert(esc(D.wrong)) : !D.rows ? '<p class="help">Loading.</p>' : `<div class="head"><div class="row">${how || '<span class="help">Select a row to see the whole document.</span>'}</div>${kindOf() === "view" ? "" : btn("insert", "Add document")}</div>
+${table(cols.length ? cols.map(k => (number(k) ? ">" : "") + esc(k)) : ["Documents"], rows.map((d, i) => `<tr data-act="doc" data-arg="${i}" tabindex="0">${cols.map(k => `<td class="cut ${number(k) ? "n" : ""}">${cell(d.get(k))}</td>`).join("")}</tr>`), S.page ? "There are no more documents." : S.filter ? "No document matches this filter." : "There are no documents yet.")}
+<div class="head"><span class="help">${rows.length ? `Documents ${num(S.page * 20 + 1)} to ${num(S.page * 20 + rows.length)}` : ""}</span><div class="row"><button type="button" data-act="page" data-arg="-1" ${S.page ? "" : "disabled"}>Previous</button><button type="button" data-act="page" data-arg="1" ${D.rows.length > 20 ? "" : "disabled"}>Next</button></div></div>`}`;
+  },
+  pipeline: () => `<form class="fields" data-form="pipe"><label>Stages<textarea name="pipe" rows="7" spellcheck="false">${esc(S.pipe)}</textarea></label><div class="row"><button class="main">Run</button><span class="help">Stops after ${READ_TIME / 1000} seconds. Shows the first 20 results.</span></div></form><div id="piped">${piped()}</div>`,
+  indexes: c => `<div class="head"><p class="help">Indexes are kept in memory${c ? `, ${size(c.totalIndexSize)} here` : ""}. One that is never used can go.</p>${btn("newindex", "New index")}</div>` + table(["Name", "Fields", "Options", ">Size", ">Times used", ""], (D.ix || []).map((i, n) => `<tr><td><b>${esc(i.name)}</b></td><td class="mono">${esc(show(i.key))}</td><td>${esc(options(i))}</td><td class="n">${i.size != null ? size(i.size) : ""}</td><td class="n">${i.uses == null ? "" : Number(i.uses) ? num(i.uses) : i.name === "_id_" ? "0" : state("warn", "Never")}</td><td class="n">${i.name === "_id_" ? "" : btn("dropindex", "Delete", "small danger", n)}</td></tr>`).concat([...D.building].filter(b => b.startsWith(ns() + " ")).map(b => `<tr><td><b>${esc(b.slice(ns().length + 1))}</b></td><td colspan="5">${state("info", "Building")}</td></tr>`))),
+  details: c => {
+    const o = D.info?.options || {}, view = kindOf() === "view", rules = o.validator && Object.keys(o.validator).length;
+    return facts([c && ["Documents", num(c.count ?? 0)], c?.avgObjSize && ["Average document", size(c.avgObjSize)], c && ["Data", size(c.size)], c && ["Indexes", `${size(c.totalIndexSize)} of memory`],
+      ["Kind", view ? `View of ${esc(o.viewOn)}` : kindOf() === "timeseries" ? "Time series" : o.capped ? `Capped at ${size(o.size)}` : o.clusteredIndex ? "Clustered by _id" : "Plain collection"], !view && ["Rules for documents", rules ? "" : "None. Any document is accepted."]])
+      + (rules ? `<pre>${esc(show(o.validator, true))}</pre>` : "") + (view ? `<pre>${esc(show(o.pipeline, true))}</pre>` : "")
+      + `<section><h3>Delete this ${view ? "view" : "collection"}</h3><div class="row"><p class="help">${view ? "The documents that it shows stay where they are." : `Deletes ${c ? `all ${many(c.count ?? 0, "document")}` : "all documents"} and the indexes. This can't be undone.`}</p>${btn("dropcoll", view ? "Delete view" : "Delete collection", "danger")}</div></section>`;
+  },
+};
+const options = i => [i.unique && "Unique", i.sparse && "Sparse", i.partialFilterExpression && "Partial", i.expireAfterSeconds != null && `Expires after ${span(Number(i.expireAfterSeconds))}`, i.hidden && "Hidden", i.collation && `Collation ${i.collation.locale}`].filter(Boolean).join(", ");
+const piped = () => !D.piped ? "" : D.piped.err ? alert(esc(D.piped.err)) : `<pre>${esc(D.piped.docs.map(d => show(d)).join("\n") || "No results.")}</pre>`;
+/** The index that this filter and order would need. */
+const suggested = () => { try { const o = x => Object.fromEntries([...x].map(([k, v]) => [k, v instanceof Map ? o(v) : v])); return indexFor({ op: "query", planSummary: "COLLSCAN", docsExamined: 1e9, command: { filter: o(parseDoc(S.filter)), sort: o(parseDoc(S.sort)) } }) } catch { return null } };
+const cell = v => {
+  if (v === undefined) return "";
+  if (v instanceof Id) return `<span class="mono" title="${v.hex}">…${v.hex.slice(-8)}</span>`;
+  if (v instanceof Date) return `<span title="${v.toISOString()}">${v.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>`;
+  if (Array.isArray(v)) return `<span class="help">${many(v.length, "item")}</span>`;
+  if (typeof v === "string") return esc(v.slice(0, 200));
+  if (v instanceof Double || v instanceof Decimal) return esc(v.text ?? show(v));
+  return typeof v === "object" && v ? `<span class="mono">${esc(show(v).slice(0, 200))}</span>` : esc(String(v));
+};
+
+// ---- the door ----
+const here = () => /^(localhost|127\..*|\[::1\])$/.test(location.hostname);
+const door = () => { const first = ME.first; return `<div class="door"><div class="brand"><img src="logo.svg" alt="SandpiperDB"></div><div><form data-form="${first ? "first" : "signin"}"><div><h1>${first ? "Create the first user" : "Sign in"}</h1><p class="help">${first ? "This database has no users yet. The first one may do everything, here and in mongosh." : esc(location.host)}</p></div>
+${location.protocol === "http:" && !here() ? alert("<b>This connection isn't encrypted.</b> Others on the network could read your password. Start the server with --tlsMode, or come through an SSH tunnel.", "warn") : ""}
+<label>Username<input name="user" autocomplete="username" ${first ? 'value="admin"' : ""} required autofocus></label><label>Password<input name="pwd" type="password" autocomplete="${first ? "new-password" : "current-password"}" ${first ? 'minlength="12"' : ""} required>${first ? '<span class="help">At least 12 characters.</span>' : ""}</label><p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button><p class="help">${first ? "Only a browser on the server's own machine sees this page." : "Use the name and password of any database user. You see what that user may see."}</p></form></div></div>` };
+
+// ---- drawing ----
+const NAV = { overview: "Overview", collections: "Collections", "slow-queries": "Slow queries", connections: "Connections", users: "Users", replication: "Replication", server: "Server" };
+const inside = () => ME.auth === false || !!ME.user;
+const where = () => V[location.hash.slice(1)] ? location.hash.slice(1) : "overview";
+let turn = 0;
+function draw(keep = true) {
+  const app = $("#app"), y = scrollY, w = where();
+  closeSide();
+  if (!inside()) { document.title = "Sign in · SandpiperDB"; app.innerHTML = ME.auth ? door() : `<main>${alert(esc(ME.failed || "Loading."), ME.failed ? "bad" : "info")}</main>`; return }
+  document.title = `${NAV[w]} · SandpiperDB`;
+  const body = D.fail ? head(NAV[w]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : head(NAV[w], "Loading.");
+  app.innerHTML = `<div class="shell"><header class="nav"><div><img src="logo.svg" alt="SandpiperDB"><button type="button" id="menu" data-act="menu" aria-expanded="false">Menu</button><nav class="links" aria-label="Main">${Object.entries(NAV).map(([k, t]) => `<a href="#${k}" ${k === w ? 'aria-current="page"' : ""}>${t}${k === "slow-queries" && missing().length ? `<span>${missing().length}</span>` : ""}</a>`).join("")}</nav><div class="who">${ME.auth ? `<span>Signed in as <b>${esc(ME.user)}</b></span>${btn("signout", "Sign out", "link")}` : "<span>No sign-in required</span>"}</div></div></header><main>${body}</main></div>`;
+  finish(app);
+  scrollTo(0, keep ? y : 0);
+}
+/** Gets what the screen needs, then draws it, unless the person has gone on meanwhile. */
+async function load(keep = true, what = V[where()].load) {
+  const mine = ++turn, w = where();
+  if (!inside()) return draw();
+  try { await what(); if (mine !== turn) return; D.fail = null } catch (e) { if (mine !== turn || !inside()) return; if (!(e instanceof Refused)) console.error(e); if (e.code === 13 && !location.hash) return void (location.hash = "collections"); D.fail = e }
+  D.shown = w;
+  draw(keep);
+}
+const go = () => { D.fail = null; D.shown = null; draw(false); return load(false) };
+const again = () => load(true, V[where()].load), part = () => load(true, loadColl);
+
+// ---- dialogs, the side panel, messages ----
+const dlg = $("#dlg"), side = $("#side");
+let back = null, timer = 0;
+dlg.addEventListener("close", () => { if (!dlg.open) dlg.innerHTML = "" }); // it may hold a password
+const say = t => { const e = $("#toast"); e.textContent = t; e.classList.add("on"); clearTimeout(timer); timer = setTimeout(() => e.classList.remove("on"), 5000) };
+function ask(title, body, yes, done, cls = "main") {
+  dlg.innerHTML = `<form method="dialog"><h2>${title}</h2>${body}<p class="err" role="alert" hidden></p><div class="end">${btn("cancel", "Cancel")}<button class="${cls}">${yes}</button></div></form>`;
+  dlg.done = done; dlg.showModal(); $("input,textarea,select", dlg)?.focus();
+}
+const sure = (title, text, name, yes, done) => ask(title, `<p>${text}</p><label>Type <b>${esc(name)}</b> to confirm<input name="name" autocomplete="off"></label>`, yes, f => { if (f.get("name") !== name) throw Error(`That is not ${name}.`); return done() }, "danger");
+function openSide(title, body, from) { back = document.activeElement; $("tr.on")?.classList.remove("on"); from?.classList.add("on"); side.innerHTML = `<div class="head"><h2>${title}</h2>${btn("close", "Close", "small")}</div>${body}`; side.hidden = false; side.scrollTop = 0; $("button", side).focus() }
+function closeSide() { if (!side.hidden) { side.hidden = true; $("tr.on")?.classList.remove("on"); if (back?.isConnected) back.focus() } }
+/** Waits for something a form started, and says below its fields what went wrong. */
+async function submit(form, work) {
+  const button = $("button:not([type=button])", form), err = $(".err", form);
+  button.disabled = true; err.hidden = true;
+  try { await work(); return true } catch (e) { err.textContent = e.message; err.hidden = false } finally { button.disabled = false }
+}
+const nameOf = k => (k instanceof Map ? [...k] : Object.entries(k)).map(([f, v]) => `${f}_${v?.valueOf()}`).join("_");
+/** Starts building an index. That can take minutes, so nobody waits for it. */
+function addIndex(place, key, more = {}) {
+  const [db, coll] = refs(place), name = nameOf(key), id = `${place} ${name}`;
+  D.building.add(id);
+  say(`Building index ${name}.`);
+  cmd(db, { createIndexes: coll, indexes: [{ key, name, ...more }] }).then(() => say(`Index ${name} is ready.`), e => ask("The index was not created", `<p>${esc(e.message)}</p>`, "Close", () => {})).finally(() => { D.building.delete(id); if (!dlg.open && side.hidden && ["collections", "slow-queries"].includes(where())) again() });
+}
+
+// ---- what buttons do ----
+const same = d => ({ _id: { $eq: d.get("_id") } });
+const ACT = {
+  menu: (_, b) => b.setAttribute("aria-expanded", b.parentNode.classList.toggle("open")),
+  signout: async () => { await api("signout"); location.reload() },
+  reload: () => again(),
+  range: a => { S.range = a; S.paused = false; draw(); if (a !== "live") load(true, pollPast) },
+  pause: () => { S.paused = !S.paused; draw() },
+  db: async a => { if (!D.open.delete(a)) { D.open.add(a); if (!D.colls[a]) await loadColls(a) } draw() },
+  open: a => { [S.db, S.coll] = refs(a); Object.assign(S, { tab: "documents", filter: "", sort: "", page: 0 }); D.piped = D.stats = D.rows = null; D.open.add(S.db); if (where() === "collections") part(); else location.hash = "collections" },
+  tab: async a => { S.tab = a; await part(); $("[role=tab][aria-selected=true]")?.focus() },
+  page: a => { S.page += +a; part() },
+  clear: () => { S.filter = S.sort = ""; S.page = 0; part() },
+  copy: a => navigator.clipboard?.writeText(a).then(() => say("Copied."), () => say("Your browser didn't allow copying. Select the text instead.")) ?? say("Browsers only copy over an encrypted connection. Select the text instead."),
+  cancel: () => dlg.close(),
+  close: closeSide,
+  stop: a => {
+    const o = D.ops.find(o => o.opid == a);
+    if (o) ask("Stop this operation?", `<pre>${esc(opText(o).slice(0, 2000))}</pre><p>${esc(o.appName || "The program")} gets an error for it. Nothing it has already written is undone.</p>`, "Stop operation", async () => { await cmd("admin", { killOp: 1, op: o.opid }); await pollOps(); draw(); say("Operation stopped.") });
+  },
+
+  doc: (a, tr) => {
+    const d = D.rows[a], fixed = kindOf() !== "collection" || d.twice || !d.has("_id");
+    openSide("Document", `<label>${esc(ns())}<textarea id="doc" rows="18" spellcheck="false" ${fixed ? "readonly" : ""}>${esc(show(d, true))}</textarea></label><p class="err" role="alert" hidden></p><div class="row">${fixed ? "" : btn("save", "Save changes", "main", a)}${btn("copydoc", "Copy")}${fixed ? "" : btn("deldoc", "Delete document", "danger", a)}</div>${fixed ? `<p class="help">${d.twice ? "Two fields of this document have the same name, so it can't be changed here." : "Documents can't be changed here."}</p>` : ""}`, tr);
+  },
+  copydoc: () => ACT.copy($("#doc").value),
+  save: async (a, b) => {
+    const old = D.rows[a], err = $(".err", side);
+    b.disabled = true;
+    try {
+      const d = parseDoc($("#doc").value);
+      if (!d.has("_id")) d.set("_id", old.get("_id")); else if (show(d.get("_id")) !== show(old.get("_id"))) throw Error("The _id of a document can't be changed.");
+      // only if it is still what the person has seen
+      const r = await cmd(S.db, { update: S.coll, updates: [{ q: { ...same(old), $expr: { $eq: ["$$ROOT", { $literal: old }] } }, u: d }] });
+      if (!r.n) throw Error("Someone else has changed or deleted this document meanwhile. Copy your text, close this and look again.");
+      await part(); say("Document saved.");
+    } catch (e) { err.textContent = e.message; err.hidden = false } finally { b.disabled = false }
+  },
+  deldoc: a => ask("Delete this document?", `<pre>${esc(show(D.rows[a].get("_id")))}</pre><p>This can't be undone.</p>`, "Delete document", async () => { const r = await cmd(S.db, { delete: S.coll, deletes: [{ q: same(D.rows[a]), limit: 1 }] }); await part(); say(r.n ? "Document deleted." : "It had been deleted already.") }, "danger"),
+  insert: () => ask(`Add a document to ${esc(S.coll)}`, `<label>Document<textarea name="doc" rows="8" spellcheck="false">{\n  \n}</textarea></label><p class="help">Leave out _id to get a new one.</p>`, "Add document", async f => { const d = parseDoc(f.get("doc")); if (!d.has("_id")) d.set("_id", newId()); await cmd(S.db, { insert: S.coll, documents: [new Map([["_id", d.get("_id")], ...d])] }); await part(); say("Document added.") }),
+  newcoll: () => ask("New collection", `<label>Database<input name="db" list="dbs" value="${esc(S.db)}" autocomplete="off" required><datalist id="dbs">${D.dbs.map(d => `<option>${esc(d)}</option>`).join("")}</datalist></label><label>Collection<input name="coll" autocomplete="off" required></label><p class="help">A new database appears with its first collection.</p>`, "Create collection", async f => {
+    const db = f.get("db").trim(), coll = f.get("coll").trim();
+    if (!db || /[\s./\\$"]/.test(db)) throw Error('A database name can\'t be empty or have spaces or . / \\ $ " in it.');
+    if (!coll || /[$\0]/.test(coll) || coll.startsWith("system.")) throw Error("A collection name can't be empty, have $ in it or start with system.");
+    await cmd(db, { create: coll }); [S.db, S.coll] = [db, coll]; Object.assign(S, { tab: "documents", filter: "", sort: "", page: 0 }); await again(); say("Collection created.");
+  }),
+  dropcoll: () => sure(`Delete ${esc(ns())}?`, kindOf() === "view" ? "The documents that it shows stay where they are." : "All its documents are deleted. This can't be undone.", S.coll, "Delete", async () => { await cmd(S.db, { drop: S.coll }); S.coll = ""; S.tab = "documents"; delete D.colls[S.db]; await again(); say("Deleted.") }),
+  newindex: a => ask("New index", `<label>Fields<input class="mono" name="key" value="${esc(a || "{ field: 1 }")}" spellcheck="false" autocomplete="off"></label><p class="help">1 sorts upwards, -1 downwards. Also "text", "2dsphere" and "hashed".${D.stats?.count ? ` It will take about ${size(Number(D.stats.count) * 17)} of memory or more.` : ""}</p><label class="check"><input type="checkbox" name="unique">Unique: refuse two documents with the same value</label><label>Delete documents after, in seconds<input name="ttl" inputmode="numeric" placeholder="Never" autocomplete="off"></label>`, "Create index", async f => {
+    const ttl = f.get("ttl").trim(), key = parseDoc(f.get("key"), "The list of fields"), more = {};
+    if (!key.size) throw Error("Name at least one field.");
+    if (ttl && !/^\d{1,9}$/.test(ttl)) throw Error("Give the time as a whole number of seconds.");
+    if (ttl && key.size > 1) throw Error("Documents can only expire by an index on one field.");
+    if (f.get("unique")) more.unique = true;
+    if (ttl) more.expireAfterSeconds = +ttl;
+    addIndex(ns(), key, more); S.tab = "indexes"; await part();
+  }),
+  dropindex: a => { const i = D.ix[a]; ask("Delete this index?", `<pre>${esc(i.name)}</pre><p>${Number(i.uses) ? `It was used ${many(i.uses, "time")} since the server started. Queries that need it will get slower.` : "Nothing has used it since the server started."}</p>`, "Delete index", async () => { await cmd(S.db, { dropIndexes: S.coll, index: i.name }); await part(); say("Index deleted.") }, "danger") },
+
+  slow: (a, tr) => {
+    const s = D.slow[a], d = s.first, plan = d.planSummary || "";
+    const how = [/^COLLSCAN/.test(plan) ? "Reads the whole collection" : /^IXSCAN/.test(plan) ? `Uses the index ${plan.slice(7)}` : plan, d.hasSortStage && "sorts in memory"].filter(Boolean).join(", ");
+    openSide("Slow query", `<pre>${esc(show(d.command || {}, true))}</pre>${facts([["Collection", esc(s.ns)], ["Program", esc([d.appName, d.user, d.client].filter(Boolean).join(", "))], ["Runs", `${num(s.runs)}, the last ${since(d.ts)}`], ["Time", `${num(s.sum / s.runs)} ms on average, ${num(s.max)} ms at most`], how && ["How it ran", esc(how)], s.read && ["Documents", `${num(s.read / s.runs)} read, ${num(s.back / s.runs)} found, on average`], d.errMsg && ["Error", esc(d.errMsg)]])}
+${!s.key ? /^COLLSCAN/.test(plan) ? '<p class="help">There is no index that would surely make this faster.</p>' : "" : s.made ? state("ok", "An index for this is there now.") : building(s.ns, s.key) ? state("info", "The index is being built") : `<section><h3>This index would help</h3><pre>${esc(show(s.key))}</pre><p class="help">Then it finds its documents directly instead of reading all of ${esc(s.ns)}. The index costs memory and a little time on every write.</p><div>${btn("suggest", "Create index", "main", a)}</div></section>`}`, tr);
+  },
+  suggest: a => { const s = D.slow[a]; addIndex(s.ns, s.key); draw() },
+  threshold: () => ask("Which operations are slow?", `<label>Slower than, in ms<input name="ms" inputmode="numeric" value="${D.limit}" autocomplete="off"></label><p class="help">Holds until the server restarts. A lower limit fills the list faster.</p>`, "Save", async f => { if (!/^\d{1,7}$/.test(f.get("ms"))) throw Error("Give a whole number of milliseconds."); await own("limit", { ms: +f.get("ms") }); await again(); say("Limit saved.") }),
+
+  adduser: () => ask("Add user", `<label>Username<input name="user" autocomplete="off" required></label><label>Password<input name="pwd" type="password" autocomplete="new-password" minlength="12" required><span class="help">At least 12 characters.</span></label><label>May do<select name="role"><option value="read">Read</option><option value="readWrite" selected>Read and write</option><option value="dbOwner">Read, write, and manage collections and users</option><option value="clusterMonitor">See what the server does</option><option value="root">Everything, in every database</option></select></label><label>In database<input name="db" list="dbs" value="${esc(D.dbs.find(d => !HIDDEN.has(d)) || "")}" autocomplete="off"><datalist id="dbs">${D.dbs.map(d => `<option>${esc(d)}</option>`).join("")}</datalist></label>`, "Add user", async f => {
+    const user = f.get("user").trim(), role = f.get("role"), whole = role === "root" || role === "clusterMonitor", db = f.get("db").trim();
+    if (!whole && !db) throw Error("Name the database.");
+    await cmd("admin", { createUser: user, pwd: f.get("pwd"), roles: [{ role, db: whole ? "admin" : db }] }); await again(); say(`User ${user} added.`);
+  }),
+  password: a => { const u = D.users[a]; ask(`New password for ${esc(u.user)}`, `<label>Password<input name="pwd" type="password" autocomplete="new-password" minlength="12" required><span class="help">At least 12 characters.</span></label><p class="help">Programs that sign in as this user need the new password for their next connection.</p>`, "Change password", async f => {
+    await cmd(u.db, { updateUser: u.user, pwd: f.get("pwd") });
+    if (u.user === ME.user && u.db === ME.db) await api("signin", { user: u.user, db: u.db, pwd: f.get("pwd") }); // the change has ended this sign-in
+    say("Password changed.");
+  }) },
+  deluser: a => { const u = D.users[a]; sure(`Delete user ${esc(u.user)}?`, "Programs that sign in as this user lose access at once.", u.user, "Delete user", async () => { await cmd(u.db, { dropUser: u.user }); await again(); say("User deleted.") }) },
+};
+const newId = () => { const b = crypto.getRandomValues(new Uint8Array(12)); new DataView(b.buffer).setUint32(0, Date.now() / 1000); return new Id(hex(b)) };
+const FORMS = {
+  find: f => { Object.assign(S, { filter: f.get("filter"), sort: f.get("sort"), page: 0 }); return part().then(() => $("[name=filter]")?.focus({ preventScroll: true })) },
+  pipe: async f => {
+    S.pipe = f.get("pipe");
+    try {
+      const pipeline = parse(S.pipe);
+      if (!Array.isArray(pipeline)) throw Error("A pipeline starts with [.");
+      put("piped", '<p class="help">Running.</p>');
+      const { cursor } = await cmd(S.db, { aggregate: S.coll, pipeline, cursor: { batchSize: 20 }, maxTimeMS: READ_TIME });
+      D.piped = { docs: cursor.firstBatch };
+      if (Number(cursor.id)) may(cmd(S.db, { killCursors: S.coll, cursors: [cursor.id] }));
+    } catch (e) { D.piped = { err: e.code === 50 ? `This took longer than ${READ_TIME / 1000} seconds and was stopped.` : e.message } }
+    put("piped", piped());
+  },
+  signin: f => enter("signin", f),
+  first: f => enter("first", f),
+};
+/** Starts the page afresh, so that nothing is left of what another user saw. */
+async function enter(path, f) { await api(path, { user: f.get("user"), pwd: f.get("pwd") }); location.reload() }
+const act = async (name, arg, b) => { try { await ACT[name](arg, b) } catch (e) { say(e.message); if (!(e instanceof Refused)) console.error(e) } };
+
+document.addEventListener("click", e => { const b = e.target.closest("[data-act]"); if (b && !b.disabled) act(b.dataset.act, b.dataset.arg, b) });
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !dlg.open) closeSide(); if ((e.key === "Enter" || e.key === " ") && e.target.matches("tr[data-act]")) { e.preventDefault(); e.target.click() } });
+document.addEventListener("submit", async e => {
+  e.preventDefault();
+  const form = e.target, f = new FormData(form);
+  if (form.closest("dialog")) { const done = dlg.done; if (await submit(form, () => done(f)) && form.isConnected) dlg.close() }
+  else if ($(".err", form)) submit(form, () => FORMS[form.dataset.form](f));
+  else FORMS[form.dataset.form](f);
+});
+document.addEventListener("change", e => { if (e.target.matches("[data-pick]")) act("open", e.target.value) });
+document.addEventListener("input", e => { if (e.target.id === "logq") { S.log = e.target.value; put("log", logRows()) } });
+for (const t of ["pointermove", "pointerdown"]) document.addEventListener(t, e => { const b = e.target.closest?.(".chart"); $$(".chart").forEach(c => c.plot && hover(c, c === b ? e.clientX - c.getBoundingClientRect().left : null)) });
+addEventListener("hashchange", go);
+let wide = innerWidth;
+addEventListener("resize", () => { if (wide !== innerWidth) { wide = innerWidth; $$(".chart").forEach(chart) } });
+
+// once a second, not before the last answers are here, and not at all in a hidden tab
+let n = 0, busy = false;
+setInterval(async () => {
+  const v = V[where()];
+  if (document.hidden || busy || !v.tick || D.shown !== where() || D.fail && D.fail.code !== "gone") return;
+  busy = true;
+  try { await Promise.all(v.tick(++n)); if (D.fail) { D.fail = null; draw() } else if (v === V[where()]) v.show() }
+  catch (e) { if (e.code === "gone" && !D.fail) { D.fail = e; draw() } }
+  busy = false;
+}, 1000);
+api("state").then(r => { ME = r; go() }, e => { ME = { failed: e.message }; draw() });
