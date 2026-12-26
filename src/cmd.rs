@@ -1,6 +1,7 @@
 //! Wire messages in, replies out: command dispatch, reads and writes. Administration is in admin.rs.
 use crate::admin;
 use crate::agg::{self, Agg, Env};
+use crate::apply;
 use crate::auth::{self, Scram};
 use crate::bson::*;
 use crate::err::*;
@@ -13,7 +14,7 @@ use crate::rights::{self, On, Priv};
 use crate::server;
 use crate::state;
 use crate::status::{self, Event, Stats};
-use crate::store::{Catalog, Coll, Data, Db, MAX_DOC};
+use crate::store::{Catalog, Coll, Data, Db, MAX_DOC, USED};
 use crate::tls::Tls;
 use crate::update::{Update, new_oid};
 use crate::upkeep;
@@ -284,7 +285,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "distinct" => Spec(distinct, Ns("find"), false),
         "killCursors" => Spec(kill_cursors, Signed, false),
         "explain" => Spec(admin::explain, Signed, true),
-        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| admin::spec(name)),
+        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
     })
 }
 
@@ -445,6 +446,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         cx.run.budget = BUDGET;
         None
     };
+    USED.with_borrow_mut(|u| *u = None);
     exec::begin(&mut cx.run, body);
     let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| state::start(&mut cx)).and_then(|_| {
         loop {
@@ -495,6 +497,19 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     if let Some(t) = start.filter(|_| weight > 0) {
         stats.add(status::TIME + sort, t.elapsed().as_micros() as u64 * weight);
+    }
+    if sort > 0 || k == 5 && matches!(name, "count" | "distinct") {
+        // for top; k numbers the kinds as USES does for the first five
+        let kind = [2, 0, 3, 4, 1, 5 + (sort == 2) as usize, 5][k];
+        USED.with_borrow(|u| {
+            let Some(u) = u else { return };
+            // only this thread writes here
+            let add = |i: usize, n: u64| u[i].store(u[i].load(Relaxed) + n, Relaxed);
+            add(2 * kind, 1);
+            if let Some(t) = start.filter(|_| weight > 0) {
+                add(2 * kind + 1, t.elapsed().as_micros() as u64 * weight);
+            }
+        });
     }
     if failed.as_ref().is_some_and(|e| e.code == TIMEOUT) {
         stats.add(status::TIMEOUTS, 1);
@@ -550,6 +565,15 @@ fn roles_of(cat: &Catalog, s: &Session) -> Vec<(String, String)> {
     cat.users.iter().filter(|u| s.ids.contains(&u.id)).flat_map(|u| u.roles.clone()).collect()
 }
 impl<'a> Cx<'a> {
+    /// Runs a command that this one consists of, for the same user and with the same limits.
+    pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
+        let run = std::mem::take(&mut self.run);
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, stats: self.stats, needs: vec![] };
+        let r = f(&mut x);
+        let run = x.run;
+        self.run = run;
+        r
+    }
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
             Some(c) if c.contains('\0') => err(73, "namespaces cannot have embedded null characters"),
@@ -613,7 +637,7 @@ impl<'a> Cx<'a> {
         }
         err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, expr::json(&El { t: DOC, key: b"", v: &shown(self.name, self.body) })))
     }
-    fn allowed(&mut self, n: Need) -> Res<()> {
+    pub fn allowed(&mut self, n: Need) -> Res<()> {
         if !self.srv.auth {
             return Ok(());
         }
@@ -1048,6 +1072,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     work::pin();
     cx.run.budget = i64::MAX;
+    cx.srv.db.coll(&cur.ns)?; // counts for top
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
     let c = o.begin_el(DOC, b"cursor");
@@ -1268,7 +1293,7 @@ fn check_id(e: &El) -> Res<()> {
     }
 }
 /// The document as it is stored: with an _id, first, and with the time in place of empty timestamps.
-fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
+pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
     if d.len() > MAX_DOC {
         return err(10334, format!("object to insert too large. size in bytes: {}, max size: {MAX_DOC}", d.len()));
     }
@@ -1321,7 +1346,14 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         errs.finish(o);
         return Ok(());
     }
-    let mut c = db.coll(&ns)?.map_or_else(|| db.create(&ns, None), Ok)?;
+    let mut c = match db.coll(&ns)? {
+        Some(c) => c,
+        None => {
+            let c = db.create(&ns, None)?;
+            db.coll(&ns)?; // counts for top
+            c
+        }
+    };
     'all: while docs.peek().is_some() {
         let mut d = c.change()?;
         if c.drop.load(Acquire) {

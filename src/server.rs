@@ -4,6 +4,7 @@ use crate::bson::*;
 use crate::cmd::{self, Cx, Need, Spec};
 use crate::err::*;
 use crate::exec::now_ms;
+use crate::store::USES;
 use crate::{params, status};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::*;
@@ -20,6 +21,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "serverStatus" => Spec(status::server_status, Cluster("serverStatus"), true),
         "connPoolStats" => Spec(status::conn_pool_stats, Cluster("connPoolStats"), false),
         "dropConnections" => Spec(drop_connections, Cluster("dropConnections"), false),
+        "top" => Spec(top, Cluster("top"), false),
         "lockInfo" => Spec(lock_info, Cluster("serverStatus"), false),
         "getLog" => Spec(get_log, Cluster("getLog"), false),
         "logRotate" => Spec(log_rotate, Cluster("logRotate"), false),
@@ -297,5 +299,26 @@ fn shutdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("force", "f"), ("timeoutSecs", "n")])?;
     say('I', "COMMAND", "asked to stop");
     cx.srv.quit.store(true, Release);
+    Ok(())
+}
+
+/// How often and for how long commands used each collection.
+fn top(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let all: Vec<_> = cx.srv.db.catalog()?.colls.values().map(|c| (c.ns.clone(), c.used())).filter(|c| c.1.iter().any(|n| *n > 0)).collect();
+    let t = o.begin_el(DOC, b"totals");
+    o.str("note", "all times in microseconds");
+    for (ns, n) in all {
+        let kinds = |pick: &[usize]| [0, 1].map(|i| pick.iter().map(|k| n[2 * k + i]).sum::<u64>());
+        let c = o.begin_el(DOC, ns.as_bytes());
+        for (name, pick) in [("total", &[0, 1, 2, 3, 4, 5, 6][..]), ("readLock", &[0, 1, 5]), ("writeLock", &[2, 3, 4, 6]), (USES[0], &[0]), (USES[1], &[1]), (USES[2], &[2]), (USES[3], &[3]), (USES[4], &[4]), (USES[5], &[5, 6])] {
+            let [count, time] = kinds(pick);
+            let x = o.begin_el(DOC, name.as_bytes());
+            o.int("time", time as i64);
+            o.int("count", count as i64);
+            o.end(x);
+        }
+        o.end(c);
+    }
+    o.end(t);
     Ok(())
 }

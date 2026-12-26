@@ -139,6 +139,17 @@ fn without_values(e: &Ex, types: bool) -> String {
     o
 }
 
+/// A value in full, where numbers of different types are the same. Unlike in messages nothing is cut off.
+fn whole(e: &El) -> String {
+    match e.t {
+        DOC | ARRAY => iter(e.v).fold(String::from(if e.t == DOC { "{" } else { "[" }), |o, x| o + &format!("{:?}:{},", String::from_utf8_lossy(x.key), whole(&x))) + "}",
+        BOOL => format!("{}", e.truthy() as u8),
+        I32 | I64 | DOUBLE => format!("{}", e.as_f64()),
+        STR => format!("{:?}", String::from_utf8_lossy(e.str_bytes())),
+        t => format!("{t} {}", crate::hash::hex(e.v)),
+    }
+}
+
 // Index filters
 
 /// An index filter: for one shape of query, the indexes that may answer it.
@@ -152,7 +163,7 @@ struct Filter {
 static FILTER_LIST: RwLock<BTreeMap<u32, Vec<Filter>>> = RwLock::new(BTreeMap::new());
 
 fn query_shape(filter: &M, sort: &[(crate::query::Path, bool)], proj: Option<&[u8]>, collation: &[u8]) -> String {
-    let text = |d: &[u8]| if is_empty(d) { String::new() } else { json(&El { t: DOC, key: b"", v: d }) };
+    let text = |d: &[u8]| if is_empty(d) { String::new() } else { whole(&El { t: DOC, key: b"", v: d }) };
     let mut o = filter_shape(filter, false);
     for (p, down) in sort {
         let _ = write!(o, "|{}{:?}", if *down { '-' } else { '+' }, p.s);
@@ -405,7 +416,7 @@ pub fn count_settings() -> [i64; 3] {
 /// The shape of a whole query. Values in stages other than $match count, because some of them say what a stage does.
 fn command_shape(name: &str, b: &[u8], db: &str) -> Res<String> {
     let filter = |k: &str| crate::query::parse(opt_doc(b, k)).map(|m| filter_shape(&m, true));
-    let mut o = format!("{name} {db}.{}", get(b, name.as_bytes()).map_or(String::new(), |e| json(&e)));
+    let mut o = format!("{name} {db}.{}", get(b, name.as_bytes()).map_or(String::new(), |e| whole(&e)));
     match name {
         "find" => o += &filter("filter")?,
         "distinct" => o = format!("{o} {} {}", opt_str(b, "key").unwrap_or(""), filter("query")?),
@@ -416,14 +427,14 @@ fn command_shape(name: &str, b: &[u8], db: &str) -> Res<String> {
                 match e.key {
                     b"$match" if e.t == DOC => o += &filter_shape(&crate::query::parse(e.v)?, true),
                     b"$limit" | b"$skip" | b"$sample" => {}
-                    _ => o += &json(&e),
+                    _ => o += &whole(&e),
                 }
             }
         }
     }
     for k in ["sort", "projection", "collation", "min", "max", "let"] {
         if let Some(e) = get(b, k.as_bytes()).filter(|e| e.t == DOC && !is_empty(e.v)) {
-            let _ = write!(o, "|{k}{}", json(&e));
+            let _ = write!(o, "|{k}{}", whole(&e));
         }
     }
     for k in ["skip", "limit", "singleBatch", "returnKey", "showRecordId", "tailable"] {

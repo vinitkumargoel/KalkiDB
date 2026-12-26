@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 mod admin;
 mod agg;
+mod apply;
 mod auth;
 mod bson;
 mod btree;
