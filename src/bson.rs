@@ -192,7 +192,8 @@ pub fn opt_bool(doc: &[u8], key: &str, default: bool) -> bool {
     get(doc, key.as_bytes()).map_or(default, |e| e.truthy())
 }
 pub fn opt_int(doc: &[u8], key: &str, default: i64) -> i64 {
-    get(doc, key.as_bytes()).and_then(|e| e.as_i64()).unwrap_or(default)
+    // a fraction is cut off
+    get(doc, key.as_bytes()).and_then(|e| e.as_i64().or_else(|| e.is_num().then(|| e.as_f64() as i64))).unwrap_or(default)
 }
 pub fn opt_str<'a>(doc: &'a [u8], key: &str) -> Option<&'a str> {
     get(doc, key.as_bytes()).and_then(|e| e.as_str())

@@ -1,13 +1,17 @@
 //! Wire messages in, replies out: command dispatch, reads and writes. Administration is in admin.rs.
 use crate::admin;
 use crate::agg::{self, Agg, Env};
+use crate::apply;
 use crate::auth::{self, Scram};
 use crate::bson::*;
+use crate::bulk;
+use crate::check;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::expr;
+use crate::follow::{self, Stream, Tap};
 use crate::hash::crc32c;
 use crate::options::{Options, invalid};
 use crate::params;
@@ -20,7 +24,7 @@ use crate::server;
 use crate::session::{self, Concern, W};
 use crate::state;
 use crate::status::{self, Event, Stats};
-use crate::store::{Catalog, Coll, Db, MAX_DOC};
+use crate::store::{Catalog, Coll, Db, MAX_DOC, USED};
 use crate::tls::Tls;
 use crate::txn::{self, Held};
 use crate::update::{Update, new_oid};
@@ -29,6 +33,7 @@ use crate::users;
 use crate::work;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::iter::Peekable;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -76,6 +81,8 @@ pub struct Server {
     pub auth: bool,
     pub port: u16,
     pub tls: Option<Tls>,
+    /// There is or was a user since the start: the first one can no longer be made without signing in.
+    pub settled: AtomicBool,
     pub cursors: Mutex<HashMap<i64, Box<Cur>>>,
     pub ops: Mutex<BTreeMap<i64, Arc<OpInfo>>>,
     pub next_op: AtomicI64,
@@ -99,7 +106,9 @@ impl Server {
         format!("{}:{}", admin::host(), self.port)
     }
     pub fn new(db: Arc<Db>, repl: Option<Arc<Repl>>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64) -> Server {
+        let settled = AtomicBool::new(db.catalog().is_ok_and(|c| !c.users.is_empty()));
         Server {
+            settled,
             db,
             repl,
             asleep: AtomicUsize::new(0),
@@ -198,10 +207,11 @@ pub struct Session {
     pub client: IpAddr,
     pub server: IpAddr,
     pub local: bool,
-    /// The name in the client's certificate, once that has been checked.
-    pub cert: Option<String>,
+    /// The client's certificate, once that has been checked.
+    pub cert: Option<Box<crate::tls::Cert>>,
     pub users: Vec<(String, String)>,
-    /// The ids of those users: one that was dropped and made again is someone else.
+    /// The ids of those users: one that was dropped and made again is someone else. BY_CERT: the certificate itself gives
+    /// the rights, and there is no such user.
     pub ids: Vec<[u8; 16]>,
     pub privs: Vec<Priv>,
     pub ver: u64,
@@ -228,6 +238,9 @@ pub struct Cur {
     pub used: Instant,
     pub keep: bool,
     light: bool,
+    /// It goes on when all has been given; and a getMore waits for more.
+    tails: bool,
+    waits: bool,
     plan: String,
     command: Vec<u8>,
     /// The snapshot it reads, unless that is its transaction's.
@@ -327,14 +340,15 @@ pub fn spec(name: &str) -> Option<Spec> {
         "update" => Spec(update, Ns("update"), false),
         "delete" => Spec(delete, Ns("remove"), false),
         "getMore" => Spec(get_more, Signed, false),
+        "bulkWrite" => Spec(bulk::bulk_write, Signed, false),
         "aggregate" => Spec(aggregate, Signed, false),
         "findAndModify" | "findandmodify" => Spec(find_and_modify, Ns("find"), false),
         "count" => Spec(count, Ns("find"), false),
         "distinct" => Spec(distinct, Ns("find"), false),
         "killCursors" => Spec(kill_cursors, Signed, false),
-        "commitTransaction" | "abortTransaction" => Spec(end_txn, None, false),
+        "commitTransaction" | "abortTransaction" => Spec(end_txn, Signed, false),
         "explain" => Spec(admin::explain, Signed, true),
-        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| admin::spec(name)),
+        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
     })
 }
 
@@ -377,7 +391,7 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     // A bug in one command must not take the others down: it fails alone, unless it was changing data, when the
     // collection's lock refuses to go on (see Coll::write).
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &parsed {
-        Ok((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, until, o),
+        Ok((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, op == 2013, until, o),
         Err(f) => {
             let (code, msg) = if *f == Fault::Deep { (15, format!("BSONObj exceeds maximum nested object depth: {MAX_DEPTH}")) } else { (238, "Code with scope is not supported".into()) };
             write_error(&Err { code, msg, extra: vec![] }, o);
@@ -489,8 +503,9 @@ enum Ran {
     Waits(Instant),
 }
 /// Runs a command into the reply document being built.
+/// `strict`: it came as MongoDB's present kind of message.
 #[allow(clippy::too_many_arguments)]
-fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &[(&str, &[u8])], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Ran {
+fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &[(&str, &[u8])], pooled: bool, strict: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Ran {
     let mark = o.len();
     let fail = |e: &Err, o: &mut Vec<u8>| {
         o.truncate(mark);
@@ -501,7 +516,15 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     // the old form wraps the command: {$query: {...}}
     let Some(arg) = first else { return fail(&Err { code: PARSE, msg: "no command given".into(), extra: vec![] }, o) };
     let name = std::str::from_utf8(arg.key).unwrap_or("?");
-    let db = opt_str(body, "$db").unwrap_or("admin");
+    let named = get(body, b"$db");
+    // the old message has no such field
+    if strict && named.is_none() {
+        return fail(&Err { code: 40414, msg: format!("BSON field '{name}.$db' is missing but a required field"), extra: vec![] }, o);
+    }
+    if let Some(Err(e)) = named.map(|e| check::option(name, &e, body)) {
+        return fail(&e, o);
+    }
+    let db = named.and_then(|e| e.as_str()).unwrap_or("admin");
     // a dot here would name another database's collections, past the rights check
     if !crate::store::valid_db(db) {
         return fail(&Err { code: 73, msg: format!("Invalid database name: '{}'", &db[..(0..=db.len().min(80)).rev().find(|&i| db.is_char_boundary(i)).unwrap()]), extra: vec![] }, o);
@@ -535,6 +558,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         cx.run.budget = BUDGET;
         None
     };
+    USED.with_borrow_mut(|u| *u = None);
     exec::begin(&mut cx.run, body);
     let replicated = srv.db.log.replicated();
     let wrote = if replicated { srv.db.log.written() } else { 0 };
@@ -565,6 +589,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
                 Some(t) if txn::again(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
                 _ => "",
             };
+            let label = if label.is_empty() && matches!(e.code, 280 | 286) { "NonResumableChangeStreamError" } else { label };
             if !label.is_empty() {
                 e.extra.raw(ARRAY, b"errorLabels", &V::array([V::str(label)]).b);
             }
@@ -598,7 +623,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         "getMore" => (4, 1),
         "aggregate" => (6, 1),
         "count" | "distinct" => (5, 1),
-        "findAndModify" | "findandmodify" => (5, 2),
+        "findAndModify" | "findandmodify" | "bulkWrite" => (5, 2),
         _ => (5, 0),
     };
     stats.add(status::OPS + k, cx.parts.max(1));
@@ -616,6 +641,19 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if let Some(t) = start.filter(|_| weight > 0) {
         stats.add(status::TIME + sort, t.elapsed().as_micros() as u64 * weight);
     }
+    if sort > 0 || k == 5 && matches!(name, "count" | "distinct") {
+        // for top; k numbers the kinds as USES does for the first five
+        let kind = [2, 0, 3, 4, 1, 5 + (sort == 2) as usize, 5][k];
+        USED.with_borrow(|u| {
+            let Some(u) = u else { return };
+            // only this thread writes here
+            let add = |i: usize, n: u64| u[i].store(u[i].load(Relaxed) + n, Relaxed);
+            add(2 * kind, 1);
+            if let Some(t) = start.filter(|_| weight > 0) {
+                add(2 * kind + 1, t.elapsed().as_micros() as u64 * weight);
+            }
+        });
+    }
     if failed.as_ref().is_some_and(|e| e.code == TIMEOUT) {
         stats.add(status::TIMEOUTS, 1);
     }
@@ -631,6 +669,11 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if replicated {
         // a replica set's own default is to wait for a majority
         let now = srv.db.log.written();
+        if now != wrote && srv.asleep.load(SeqCst) > 0 {
+            // change streams tell of a write once it is safe
+            srv.db.log.ask_sync(now);
+            srv.repl.iter().for_each(|r| r.commit(srv));
+        }
         if txn != Some(true) && now != wrote && cx.concern.is_none() && op_writes(name) || name == "commitTransaction" && cx.concern.is_none() {
             cx.lsn = now;
         }
@@ -694,13 +737,29 @@ pub fn shown(name: &str, body: &[u8]) -> Vec<u8> {
 }
 
 fn roles_of(cat: &Catalog, s: &Session) -> Vec<(String, String)> {
+    if s.ids == [auth::BY_CERT] {
+        return s.cert.as_ref().map_or(vec![], |c| c.roles.clone());
+    }
     cat.users.iter().filter(|u| s.ids.contains(&u.id)).flat_map(|u| u.roles.clone()).collect()
 }
 impl<'a> Cx<'a> {
+    /// Runs a command that this one consists of, for the same user and with the same limits.
+    pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
+        let run = std::mem::take(&mut self.run);
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![] };
+        let r = f(&mut x);
+        self.run = x.run;
+        r
+    }
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
             Some(c) if c.contains('\0') => err(73, "namespaces cannot have embedded null characters"),
             Some(c) if c.starts_with('.') => err(73, format!("Collection names cannot start with '.': {c}")),
+            Some(c) if c.contains('$') => match self.name {
+                "find" | "distinct" => err(73, format!("Invalid collection name specified '{}.{c}'", self.db)),
+                "update" | "delete" | "findAndModify" | "findandmodify" => err(73, format!("Invalid collection name: {c}")),
+                _ => Ok(format!("{}.{c}", self.db)),
+            },
             Some(c) if !c.is_empty() => Ok(format!("{}.{c}", self.db)),
             Some(_) => err(73, format!("Invalid namespace specified '{}.'", self.db)),
             None => err(73, format!("collection name has invalid type {}", type_name(self.arg.t))),
@@ -737,15 +796,17 @@ impl<'a> Cx<'a> {
         if self.sess.ver != v {
             let cat = self.srv.db.catalog()?;
             let s = &mut *self.sess;
-            s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
-            s.users = s.ids.iter().filter_map(|id| cat.users.iter().find(|u| u.id == *id)).map(|u| (u.name.clone(), u.db.clone())).collect();
+            if s.ids != [auth::BY_CERT] {
+                s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
+                s.users = s.ids.iter().filter_map(|id| cat.users.iter().find(|u| u.id == *id)).map(|u| (u.name.clone(), u.db.clone())).collect();
+            }
             s.privs = rights::privileges(&cat, &roles_of(&cat, s));
             self.sess.ver = v;
         }
         Ok(())
     }
     pub fn may(&self, on: &On, act: &str) -> bool {
-        !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a))
+        !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a)) || users::nobody(self) && matches!(act, "grantRole" | "listDatabases" | "replSetGetStatus")
     }
     /// The roles given to the signed-in users.
     pub fn roles(&self) -> Res<Vec<(String, String)>> {
@@ -760,7 +821,7 @@ impl<'a> Cx<'a> {
         }
         err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, expr::json(&El { t: DOC, key: b"", v: &shown(self.name, self.body) })))
     }
-    fn allowed(&mut self, n: Need) -> Res<()> {
+    pub fn allowed(&mut self, n: Need) -> Res<()> {
         if !self.srv.auth {
             return Ok(());
         }
@@ -768,7 +829,7 @@ impl<'a> Cx<'a> {
         let c = self.arg.as_str().unwrap_or("");
         match n {
             Need::None => Ok(()),
-            Need::Signed if self.sess.users.is_empty() => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),
+            Need::Signed if self.sess.users.is_empty() && !users::nobody(self) => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),
             Need::Signed => Ok(()),
             Need::Ns(a) => self.need(On::Ns(self.db, c), a),
             Need::Db(a) => self.need(On::Db(self.db), a),
@@ -849,30 +910,42 @@ impl<'a> Cx<'a> {
     /// How an answer to a write begins.
     fn put_n(&mut self, n: i64, errs: WriteErrors, o: &mut Vec<u8>) {
         o.int("n", if self.silent() { 0 } else { n });
+        self.put_last(o);
+        errs.finish(self, o);
+        self.put_retried(o);
+    }
+    /// The same for bulkWrite, after its own counts.
+    pub fn end_write(&mut self, failed: bool, o: &mut Vec<u8>) {
+        self.failed |= failed;
+        self.put_last(o);
+        self.put_retried(o);
+    }
+    fn put_last(&self, o: &mut Vec<u8>) {
         if self.held.as_ref().is_none_or(|h| !h.in_txn())
             && !self.silent()
             && let Some(r) = &self.srv.repl
         {
             r.put_last(self.srv, o);
         }
-        errs.finish(self, o);
+    }
+    fn put_retried(&self, o: &mut Vec<u8>) {
         if !self.retried.is_empty() {
             o.raw(ARRAY, b"retriedStmtIds", &V::array(self.retried.iter().map(|n| V::i32(*n))).b);
         }
     }
     /// The client does not want to know how it went.
-    fn silent(&self) -> bool {
+    pub fn silent(&self) -> bool {
         self.concern.as_ref().is_some_and(|c| c.w == W::N(0) && !c.j)
     }
     fn in_txn(&self) -> bool {
         self.held.as_ref().is_some_and(|h| h.in_txn())
     }
     /// Does a write stop at the first statement that fails?
-    fn ordered(&self) -> bool {
+    pub fn ordered(&self) -> bool {
         self.in_txn() || opt_bool(self.body, "ordered", true)
     }
     /// The numbers of a retryable write's statements have to be as many as those.
-    fn check_stmts(&self, n: usize) -> Res<()> {
+    pub fn check_stmts(&self, n: usize) -> Res<()> {
         match get(self.body, b"stmtIds").filter(|a| a.t == ARRAY).map(|a| iter(a.v).count()) {
             Some(k) if k != n => err(16, format!("Number of statement ids must match the number of batch entries. Got {k} statement ids but {n} operations.")),
             _ => Ok(()),
@@ -891,12 +964,15 @@ impl<'a> Cx<'a> {
     }
     /// Refuses options that would change results if they were passed over.
     fn common(&mut self) -> Res<()> {
-        known(self.name, self.body)?;
+        names(self.name, self.body)?;
         if let Some((k, _)) = self.seqs.iter().find(|s| !takes(self.name, s.0.as_bytes())) {
             return unknown(self.name, k.as_bytes());
         }
+        check::once(self.name, self.body)?;
         for e in iter(self.body) {
+            check::option(self.name, &e, self.body)?;
             match e.key {
+                b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" if e.t == NULL => {}
                 b"readConcern" => session::read_concern(self, &e)?,
                 b"lsid" => session::check_own(self, &e)?,
                 b"$clusterTime" => session::cluster_time(self.name, &e)?,
@@ -904,7 +980,7 @@ impl<'a> Cx<'a> {
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
                 b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1", self.name)),
                 b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() => return err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
-                b"bypassDocumentValidation" if e.truthy() => {
+                b"bypassDocumentValidation" if e.truthy() && self.name != "bulkWrite" => {
                     let c = self.arg.as_str().unwrap_or("");
                     self.need(On::Ns(self.db, c), "bypassDocumentValidation")?;
                 }
@@ -922,21 +998,29 @@ impl<'a> Cx<'a> {
     }
     /// The documents of a write, and how many there are.
     pub fn docs(&self, name: &str) -> Res<(Docs<'a>, usize)> {
-        let some = |d: Docs<'a>, n: usize| {
-            if n == 0 || n > MAX_WRITES {
-                return err(16, format!("Write batch sizes must be between 1 and {MAX_WRITES}. Got {n} operations."));
-            }
-            Ok((d, n))
-        };
+        match self.list(name)? {
+            (_, n) if n == 0 || n > MAX_WRITES => err(16, format!("Write batch sizes must be between 1 and {MAX_WRITES}. Got {n} operations.")),
+            r => Ok(r),
+        }
+    }
+    /// A field that holds a list of documents, or comes as a section of the message.
+    pub fn list(&self, name: &str) -> Res<(Docs<'a>, usize)> {
         if let Some((_, s)) = self.seqs.iter().find(|s| s.0 == name) {
-            return some(Docs::Seq(s), Docs::Seq(s).count());
+            return Ok((Docs::Seq(s), Docs::Seq(s).count()));
         }
         match get(self.body, name.as_bytes()) {
             Some(e) if e.t == ARRAY => {
-                if let Some(x) = iter(e.v).find(|x| x.t != DOC) {
-                    return err(TYPE, format!("BSON field '{}.{name}.{}' is the wrong type '{}', expected type 'object'", self.name, String::from_utf8_lossy(x.key), type_name(x.t)));
+                let mut n = 0;
+                for x in iter(e.v) {
+                    if *x.key != *idx(n) {
+                        return bad(format!("BSON array field '{}.{name}' has an invalid index field name: '{}', expected '{n}'", self.name, String::from_utf8_lossy(x.key)));
+                    }
+                    if x.t != DOC {
+                        return err(TYPE, format!("BSON field '{}.{name}.{}' is the wrong type '{}', expected type 'object'", self.name, String::from_utf8_lossy(x.key), type_name(x.t)));
+                    }
+                    n += 1;
                 }
-                some(Docs::Array(iter(e.v)), iter(e.v).count())
+                Ok((Docs::Array(iter(e.v)), n))
             }
             _ => err(40414, format!("BSON field '{}.{name}' is missing but a required field", self.name)),
         }
@@ -944,10 +1028,12 @@ impl<'a> Cx<'a> {
     /// The statements of an update or delete. After the first change a command has to stay on its thread, so a list
     /// that may take long moves to the pool before it starts.
     fn many(&mut self, name: &str) -> Res<Docs<'a>> {
-        let (d, n) = self.docs(name)?;
+        let (mut d, n) = self.docs(name)?;
         self.check_stmts(n)?;
-        let by_id = |s: &[u8]| iter(opt_doc(s, "q")).any(|e| e.key == b"_id" && !query::is_ops(&e) && e.t != REGEX);
-        if n > 1000 || n > 1 && !self.docs(name)?.0.all(by_id) {
+        // all of them before the first one changes anything
+        d.try_for_each(|s| self.statement(s))?;
+        let (d, _) = self.docs(name)?;
+        if n > 1000 || n > 1 && !self.docs(name)?.0.all(|s| by_id(opt_doc(s, "q"))) {
             self.run.heavy()?;
         }
         Ok(d)
@@ -969,10 +1055,25 @@ impl<'a> Cx<'a> {
                 k => return err(40415, format!("BSON field '{0}.{0}s.{1}' is an unknown field.", self.name, String::from_utf8_lossy(k))),
             }
         }
-        Ok(())
+        if update && opt_bool(s, "upsertSupplied", false) && !opt_bool(s, "upsert", false) {
+            return err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation");
+        }
+        check::statement(self.name, s)
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
-        get(from, b"let").iter().flat_map(|l| l.items()).map(|e| Ok((query::key_str(e.key)?.to_string(), expr::parse(&e)?.run(EMPTY)?))).collect()
+        let one = |e: El| {
+            let k = query::key_str(e.key)?;
+            if !k.starts_with(|c: char| c.is_ascii_lowercase() || !c.is_ascii()) {
+                return err(PARSE, format!("Invalid 'let' parameter :: caused by :: '{k}' starts with an invalid character for a user variable name"));
+            }
+            let x = expr::parse(&e)?;
+            let mut read = vec![];
+            if !x.deps(&mut read) || !read.is_empty() {
+                return err(4890500, "Command let Expression tried to access a field, but this is not allowed because Command let Expressions run before the query examines any documents.");
+            }
+            Ok((k.to_string(), x.run(EMPTY)?))
+        };
+        get(from, b"let").iter().flat_map(|l| l.items()).map(one).collect()
     }
     pub fn filter(&self, e: Option<El>) -> Res<M> {
         let Some(e) = e else { return Ok(M::True) };
@@ -990,25 +1091,30 @@ impl<'a> Cx<'a> {
         Ok(m)
     }
 }
+/// Does this filter name one document's _id?
+pub fn by_id(filter: &[u8]) -> bool {
+    iter(filter).any(|e| e.key == b"_id" && !query::is_ops(&e) && e.t != REGEX)
+}
 /// Options every command takes.
 pub fn generic(k: &[u8]) -> bool {
     matches!(
         k,
         b"$db" | b"lsid" | b"$clusterTime" | b"$readPreference" | b"readConcern" | b"writeConcern" | b"maxTimeMS" | b"comment" | b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" | b"txnNumber" | b"autocommit" | b"startTransaction"
-    ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData" | b"includeQueryStatsMetrics")
+    ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData") || check::internal(k)
 }
 /// The options of a command, for those whose options MongoDB checks. None: it takes whatever it is given.
 fn options(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay"],
+        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay", "includeQueryStatsMetrics"],
         "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
         "update" => &["updates", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
         "delete" => &["deletes", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
-        "aggregate" => &["pipeline", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation"],
+        "aggregate" => &["pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation"],
         "findAndModify" | "findandmodify" => &["query", "update", "remove", "sort", "new", "fields", "upsert", "arrayFilters", "hint", "collation", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement"],
-        "count" => &["query", "limit", "skip", "hint", "collation", "fields"],
-        "distinct" => &["key", "query", "collation", "hint"],
-        "getMore" => &["collection", "batchSize"],
+        "count" => &["query", "includeQueryStatsMetrics", "limit", "skip", "hint", "collation", "fields"],
+        "distinct" => &["key", "includeQueryStatsMetrics", "query", "collation", "hint"],
+        "getMore" => &["collection", "batchSize", "includeQueryStatsMetrics"],
+        "bulkWrite" => &["ops", "nsInfo", "ordered", "errorsOnly", "cursor", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
         "killCursors" => &["cursors"],
         "commitTransaction" | "abortTransaction" => &["txnRetryCounter", "recoveryToken"],
         "explain" => &["verbosity"],
@@ -1038,7 +1144,7 @@ fn options(name: &str) -> Option<&'static [&'static str]> {
         "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun"],
         "renameCollection" => &["to", "dropTarget", "stayTemp"],
         "listCollections" => &["filter", "nameOnly", "authorizedCollections", "cursor"],
-        "listIndexes" => &["cursor"],
+        "listIndexes" => &["cursor", "includeBuildUUIDs", "includeIndexBuildInfo"],
         "listDatabases" => &["filter", "nameOnly", "authorizedDatabases"],
         "compact" => &["force", "freeSpaceTargetMB", "dryRun"],
         "collStats" => &["scale"],
@@ -1062,6 +1168,11 @@ fn unknown<T>(name: &str, k: &[u8]) -> Res<T> {
 }
 /// A misspelled option must not be passed over: a find whose filter is ignored finds everything.
 pub fn known(name: &str, body: &[u8]) -> Res<()> {
+    names(name, body)?;
+    iter(body).skip(1).try_for_each(|e| check::option(name, &e, body))
+}
+/// The same, but looks only at the names.
+fn names(name: &str, body: &[u8]) -> Res<()> {
     let Some(o) = options(name) else { return Ok(()) };
     match iter(body).skip(1).find(|e| !generic(e.key) && !o.iter().any(|x| x.as_bytes() == e.key)) {
         Some(e) => unknown(name, e.key),
@@ -1072,7 +1183,7 @@ pub fn known(name: &str, body: &[u8]) -> Res<()> {
 pub fn collation(name: &str, d: &[u8]) -> Res<Option<Rule>> {
     match get(d, b"collation") {
         None => Ok(None),
-        Some(e) if e.t == DOC && is_empty(e.v) => Ok(None),
+        Some(e) if e.t == NULL || e.t == DOC && is_empty(e.v) => Ok(None),
         Some(e) if e.t == DOC => collation::read(e.v).map(Some),
         Some(e) => err(TYPE, format!("BSON field '{name}.collation' is the wrong type '{}', expected type 'object'", type_name(e.t))),
     }
@@ -1087,7 +1198,7 @@ pub fn collate(name: &str, d: &[u8], c: Option<&Coll>) -> Res<()> {
 }
 /// The commands of MongoDB's stable API that exist here.
 const STABLE: &[&str] = &[
-    "abortTransaction", "aggregate", "collMod", "commitTransaction", "count", "create", "createIndexes", "delete", "drop", "dropDatabase", "dropIndexes", "endSessions", "explain", "find", "findAndModify", "getMore", "hello", "insert",
+    "abortTransaction", "aggregate", "bulkWrite", "collMod", "commitTransaction", "count", "create", "createIndexes", "delete", "drop", "dropDatabase", "dropIndexes", "endSessions", "explain", "find", "findAndModify", "getMore", "hello", "insert",
     "killCursors", "listCollections", "listDatabases", "listIndexes", "ping", "refreshSessions", "renameCollection", "saslContinue", "saslStart", "update",
 ];
 pub fn hint(d: &[u8]) -> Option<Vec<u8>> {
@@ -1100,7 +1211,31 @@ pub fn hint(d: &[u8]) -> Option<Vec<u8>> {
 }
 pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
     match get(d, key.as_bytes()) {
-        Some(s) if s.t == DOC => expr::parse_sort(&s).or_else(|e| bad(e.msg.replace("$sort key ordering", "Failed to parse sort: sort key ordering"))),
+        Some(s) if s.t == DOC && iter(s.v).any(|e| e.key == b"$natural") => {
+            let mut it = iter(s.v);
+            let back = match (it.next().unwrap(), it.next()) {
+                (e, None) if e.is_num() && e.as_f64().abs() == 1.0 => e.as_f64() < 0.0,
+                _ => return bad("$natural sort cannot be set to a value other than -1 or 1."),
+            };
+            Ok(vec![(query::Path::new("$natural"), back)])
+        }
+        Some(s) if s.t == DOC => {
+            iter(s.v).try_for_each(|e| field_path(&String::from_utf8_lossy(e.key)))?;
+            if iter(s.v).count() > 32 {
+                return err(13103, "too many compound keys");
+            }
+            let dir = |e: &El| match (e.as_i64(), e.t) {
+                (Some(1), _) => Ok(false),
+                (Some(-1), _) => Ok(true),
+                _ if e.is_num() => err(15975, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"),
+                (_, DOC) => match get(e.v, b"$meta") {
+                    Some(m) if iter(e.v).count() == 1 => err(31138, format!("Illegal $meta sort: $meta: {}", expr::json(&m))),
+                    _ => err(17312, "$meta is the only expression supported by $sort right now"),
+                },
+                _ => err(15974, format!("Illegal key in $sort specification: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))),
+            };
+            iter(s.v).map(|e| Ok((query::Path::new(query::key_str(e.key)?), dir(&e)?))).collect()
+        }
         None => Ok(vec![]),
         Some(s) if s.t == NULL => Ok(vec![]),
         Some(s) => err(TYPE, format!("BSON field 'sort' is the wrong type '{}', expected type 'object'", type_name(s.t))),
@@ -1109,12 +1244,41 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
 
 // ---- reading ----
 
+/// Checks what the types of find's options do not say.
+fn find_options(b: &[u8]) -> Res<()> {
+    if get(b, b"writeConcern").is_some_and(|e| e.t == DOC) {
+        return err(72, "Command does not support writeConcern");
+    }
+    if opt_bool(b, "awaitData", false) && !opt_bool(b, "tailable", false) {
+        return err(PARSE, "Cannot set 'awaitData' without also setting 'tailable'");
+    }
+    Ok(())
+}
+/// The name of a field to sort by, as MongoDB takes them.
+fn field_path(s: &str) -> Res<()> {
+    if s.is_empty() {
+        return err(40352, "FieldPath cannot be constructed with empty string");
+    }
+    if s.ends_with('.') {
+        return err(40353, "FieldPath must not end with a '.'.");
+    }
+    for part in s.split('.') {
+        if part.is_empty() {
+            return err(15998, "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not be empty strings.");
+        }
+        if part.starts_with('$') && !matches!(part, "$id" | "$ref" | "$db") {
+            return err(16410, format!("Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not start with '$', given '{part}'."));
+        }
+    }
+    Ok(())
+}
 pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
+    find_options(b)?;
+    let vars = cx.vars(b)?;
     let filter = cx.filter(get(b, b"filter"))?;
     let proj = match get(b, b"projection") {
         Some(p) if p.t == DOC && !is_empty(p.v) => {
             let mut p = Proj::parse(p.v, true)?;
-            let vars = cx.vars(b)?;
             if !vars.is_empty() {
                 p.bind(&vars);
             }
@@ -1123,14 +1287,19 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
         _ => None,
     };
     let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0));
-    if skip < 0 {
-        return err(51024, format!("BSON field 'skip' value must be >= 0, actual value '{skip}'"));
-    }
-    if limit < 0 {
-        return err(51024, format!("BSON field 'limit' value must be >= 0, actual value '{limit}'"));
-    }
-    let fields = proj.as_ref().and_then(|p| p.covered_fields());
-    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b), fields, proj: state::projection(b) }, proj))
+    let keys = opt_bool(b, "returnKey", false);
+    let fields = proj.as_ref().filter(|_| !keys).and_then(|p| p.covered_fields());
+    let bounds = match ["min", "max"].map(|k| opt_doc(b, k)) {
+        [a, z] if is_empty(a) && is_empty(z) => None,
+        [a, z] => {
+            let names = |d| iter(d).map(|e| e.key.to_vec()).collect::<Vec<_>>();
+            if !is_empty(a) && !is_empty(z) && names(a) != names(z) {
+                return err(51176, "min and max must have the same field names");
+            }
+            Some(Box::new([a.to_vec(), z.to_vec()]))
+        }
+    };
+    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b), fields, proj: state::projection(b), nulls: true, keys, bounds }, proj.filter(|_| !keys)))
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -1155,14 +1324,16 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (srv, b) = (cx.srv, cx.body);
     let ns = cx.ns()?;
     let coll = find_any(&srv.db, &cx.run, &ns)?;
+    find_options(b)?;
     collate("find", b, coll.as_deref())?;
-    if coll.as_ref().is_some_and(|c| c.is_view()) || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
+    let oplog = ns == "local.oplog.rs" && srv.db.log.replicated();
+    if coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
         for k in ["min", "max", "returnKey", "showRecordId"] {
             if get(b, k.as_bytes()).is_some_and(|e| if e.t == DOC { !is_empty(e.v) } else { e.truthy() }) {
                 return err(168, format!("Option {k} not supported in aggregation."));
             }
         }
-        if opt_bool(b, "tailable", false) {
+        if opt_bool(b, "tailable", false) && !oplog {
             return err(168, "Tailable cursors are not supported in aggregation.");
         }
         let p = users::stages(b)?;
@@ -1170,7 +1341,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let d = all.begin();
         all.str("aggregate", cx.arg.as_str().unwrap());
         all.raw(ARRAY, b"pipeline", &p.b);
-        for k in ["collation", "hint", "let"] {
+        for k in ["collation", "hint", "let", "tailable"] {
             if let Some(e) = get(b, k.as_bytes()) {
                 all.el(&e);
             }
@@ -1206,28 +1377,40 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.end(c);
         return Ok(());
     }
-    for k in ["min", "max", "returnKey", "showRecordId", "tailable"] {
-        if get(b, k.as_bytes()).is_some_and(|e| if e.t == DOC { !is_empty(e.v) } else { e.truthy() }) {
-            return err(115, format!("find option '{k}' is not supported"));
-        }
-    }
-    let (q, proj) = find_query(cx, b)?;
+    let (mut q, proj) = find_query(cx, b)?;
     let single = opt_bool(b, "singleBatch", false);
-    let batch = opt_int(b, "batchSize", 101);
-    if batch < 0 {
-        return err(51024, format!("BSON field 'batchSize' value must be >= 0, actual value '{batch}'"));
+    let tail = opt_bool(b, "tailable", false);
+    if tail {
+        if single {
+            return bad("cannot use tailable option with the 'singleBatch' option");
+        }
+        if !q.sort.is_empty() && (q.sort[0].0.s != "$natural" || q.sort[0].1) {
+            return bad("cannot use tailable option with a sort other than {$natural: 1}");
+        }
+        q.hint = Some(oplog::doc(|o| o.doc("", &oplog::doc(|o| o.i32("$natural", 1)))));
     }
+    let batch = opt_int(b, "batchSize", 101);
     let Some(coll) = coll else {
         cx.run.plan.push_str("EOF");
         return open_cursor(cx, Kind::List(vec![], 0), ns, 0, true, false, o);
     };
-    let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none();
-    let cu = Cursor::open(&srv.db, coll, q, &mut cx.run)?;
+    let rids = opt_bool(b, "showRecordId", false) && !q.keys && !get(opt_doc(b, "projection"), b"$recordId").is_some_and(|e| !e.truthy());
+    let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none() && !q.keys;
+    let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run)?;
+    cu.rids = rids;
+    if tail {
+        cu.follow()?;
+    }
     open_cursor(cx, Kind::Find(Box::new(cu), proj), ns, batch as usize, single, light, o)
 }
 /// Writes the first batch and keeps the cursor when there may be more.
 pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bool, light: bool, o: &mut Vec<u8>) -> Res<()> {
     let keep = opt_bool(cx.body, "noCursorTimeout", false);
+    let tails = match &kind {
+        Kind::Agg(a) => a.tails(),
+        Kind::Find(c, _) => c.follows(),
+        _ => false,
+    };
     let mut cur = Box::new(Cur {
         kind,
         ns,
@@ -1237,7 +1420,9 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         session: get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v.to_vec()),
         used: Instant::now(),
         keep,
-        light,
+        light: light || tails,
+        tails,
+        waits: tails && (cx.name == "aggregate" || opt_bool(cx.body, "awaitData", false)),
         plan: String::new(),
         command: vec![],
         view: cx.run.view.clone().filter(|v| v.txn.is_none()),
@@ -1246,16 +1431,20 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     });
     let c = o.begin_el(DOC, b"cursor");
     let ns = cur.ns.clone();
-    let lead = cx.name.starts_with("list"); // these name the cursor before its documents, as in MongoDB
+    let bulk = cx.name == "bulkWrite";
+    let lead = cx.name.starts_with("list") || bulk; // these name the cursor before its documents, as in MongoDB
     let mut at = 0;
     if lead {
         o.i64("id", 0);
         at = o.len() - 8;
-        o.str("ns", &ns);
+        if !bulk {
+            o.str("ns", &ns);
+        }
     }
     let a = o.begin_el(ARRAY, b"firstBatch");
     let more = batch == 0 && !single && !matches!(&cur.kind, Kind::List(v, _) if v.is_empty()) || cur.fill(cx, batch, o)?;
     o.end(a);
+    let resume = if let Kind::Agg(a) = &cur.kind { a.token() } else { None };
     let mut id = 0;
     if more && !single {
         id = (expr::random_u64() >> 1) as i64;
@@ -1271,10 +1460,15 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         cx.open = true;
     }
     cx.stats.add(status::CURSORS, 1);
+    if let Some(t) = resume {
+        t.put("postBatchResumeToken", o);
+    }
     if lead {
         o[at..at + 8].copy_from_slice(&id.to_le_bytes());
     } else {
         o.i64("id", id);
+    }
+    if !lead || bulk {
         o.str("ns", &ns);
     }
     if let Some(v) = cx.run.view.as_ref().filter(|v| v.txn.is_none() && cx.run.plan != "EOF") {
@@ -1302,9 +1496,16 @@ impl Cur {
         let more = match &mut self.kind {
             Kind::Find(c, p) => {
                 let m = if p.is_some() { c.q.filter.clone() } else { M::True };
-                c.each(db, &mut cx.run, &mut |_, d| {
+                let rids = c.rids;
+                c.each(db, &mut cx.run, &mut |rid, d| {
                     o.raw(DOC, &idx(i), &[]);
+                    let at = o.len();
                     exec::emit(d, p, &m, o)?;
+                    if rids {
+                        o.pop();
+                        o.i64("$recordId", rid as i64 + 1);
+                        o.end(at);
+                    }
                     i += 1;
                     Ok(i < n && o.len() - start < BATCH_BYTES)
                 })?;
@@ -1316,7 +1517,7 @@ impl Cur {
                     if i >= n || o.len() - start >= BATCH_BYTES {
                         break !a.finished();
                     }
-                    let Some(d) = a.next(&mut env, n - i)? else { break false };
+                    let Some(d) = a.next(&mut env, n - i)? else { break a.dry };
                     if d.len() > MAX_DOC + 16384 {
                         return err(10334, format!("BSONObj size: {} is invalid. Size must be between 0 and 16793600(16MB)", d.len()));
                     }
@@ -1342,7 +1543,16 @@ impl Cur {
     }
 }
 fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let Some(id) = cx.arg.as_i64() else { return err(TYPE, "BSON field 'getMore.getMore' is the wrong type, expected type 'long'") };
+    let id = match cx.arg {
+        e if e.t == I64 => e.as_i64().unwrap(),
+        e if e.t == NULL => return err(40414, "BSON field 'getMore.getMore' is missing but a required field"),
+        e => return err(TYPE, format!("BSON field 'getMore.getMore' is the wrong type '{}', expected type 'long'", type_name(e.t))),
+    };
+    match opt_str(cx.body, "collection") {
+        Some("") => return err(73, "Collection names cannot be empty"),
+        Some(_) => {}
+        None => return err(40414, "BSON field 'getMore.collection' is missing but a required field"),
+    }
     let batch = match opt_int(cx.body, "batchSize", 0) {
         0 => usize::MAX,
         n if n < 0 => return bad("Batch size for getMore must be nonnegative"),
@@ -1377,13 +1587,26 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 (Some(t), Some(m)) => err(50741, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
             };
         }
+        if get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
+            return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
+        }
         if !c.light {
             cx.run.heavy()?; // before the cursor moves: a batch cannot start over
         }
         all.remove(&id).unwrap()
     };
+    // for a cursor that waits for more, the time limit is how long
+    let wait = get(cx.body, b"maxTimeMS").and_then(|e| e.as_i64()).filter(|n| *n > 0).map(|n| Duration::from_millis(n as u64));
+    if cur.waits {
+        cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
+        cx.run.deadline = None;
+    } else if wait.is_some() && !cur.tails {
+        cx.srv.cursors.lock().unwrap().insert(id, cur);
+        return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
+    }
     work::pin();
     cx.run.budget = i64::MAX;
+    cx.srv.db.any(&cur.ns)?; // counts for top
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
     if cur.view.is_some() {
@@ -1394,6 +1617,14 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let a = o.begin_el(ARRAY, b"nextBatch");
     let more = cur.fill(cx, batch, o)?;
     o.end(a);
+    if let Kind::Agg(a) = &cur.kind {
+        if let Some(t) = a.token() {
+            t.put("postBatchResumeToken", o);
+        }
+        if a.invalidated() && !more {
+            o.bool("invalidated", true);
+        }
+    }
     o.i64("id", if more { id } else { 0 });
     o.str("ns", &cur.ns);
     if let Some(v) = &cur.view {
@@ -1402,8 +1633,12 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.end(c);
     if more {
         cur.used = Instant::now();
+        let waits = cx.nret == 0 && cur.waits;
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.open = true;
+        if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
+            return Err(wait);
+        }
     }
     Ok(())
 }
@@ -1414,7 +1649,11 @@ fn end_txn(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (mut gone, mut none) = (vec![], vec![]);
     let ns = cx.ns()?;
-    let ids = get(cx.body, b"cursors");
+    let ids = get(cx.body, b"cursors").filter(|e| e.t != NULL);
+    let Some(all) = &ids else { return err(40414, "BSON field 'killCursors.cursors' is missing but a required field") };
+    if let Some(e) = all.items().find(|e| e.t != I64) {
+        return err(TYPE, format!("BSON field 'killCursors.cursors.{}' is the wrong type '{}', expected type 'long'", String::from_utf8_lossy(e.key), type_name(e.t)));
+    }
     if cx.srv.auth {
         let foreign = |id: i64| cx.srv.cursors.lock().unwrap().get(&id).is_some_and(|c| c.owner != cx.sess.users);
         if ids.iter().flat_map(|e| e.items()).any(|e| foreign(e.as_i64().unwrap_or(0))) {
@@ -1459,6 +1698,22 @@ pub fn others(p: &El, out: &mut Vec<String>) {
         }
     }
 }
+fn first_stage<'a>(p: &El<'a>) -> &'a [u8] {
+    p.items().next().and_then(|s| s.items().next()).map_or(b"", |e| e.key)
+}
+/// The collections a pipeline on `from` reads, and the right that takes for each.
+pub fn reads(from: &str, p: &El) -> Vec<(String, &'static str)> {
+    let mut more = vec![];
+    others(p, &mut more);
+    let act = match first_stage(p) {
+        b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" | b"$querySettings" => None,
+        b"$changeStream" if from.is_empty() => None,
+        b"$collStats" => Some("collStats"),
+        b"$indexStats" => Some("indexStats"),
+        _ => Some("find"),
+    };
+    act.map(|a| (from.into(), a)).into_iter().chain(more.into_iter().map(|c| (c, "find"))).collect()
+}
 /// {"": {}}: a stage's argument when there is none.
 fn empty_element() -> Vec<u8> {
     let mut o = vec![];
@@ -1480,28 +1735,25 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     collate("aggregate", body, coll.as_deref())?;
     let mut stages = agg::parse(&p)?;
     let ns = format!("{}.{}", cx.db, from.unwrap_or("$cmd.aggregate"));
+    if from.is_some() && matches!(stages.first(), Some(agg::Stage::Source(n, _)) if n == "$documents") {
+        return err(73, "'$documents' can only be run with database or cluster-level aggregation {aggregate: 1}");
+    }
     if srv.auth {
-        let first = p.items().next().and_then(|s| s.items().next().map(|e| e.key.to_vec())).unwrap_or_default();
-        match &first[..] {
+        let first = first_stage(&p);
+        match first {
             b"$listLocalSessions" | b"$listSessions" if stages.iter().any(|s| matches!(s, agg::Stage::Source(_, e) if get(e, b"").is_some_and(|e| opt_bool(e.v, "allUsers", false)))) => {
                 cx.need(On::Cluster, "listSessions")?;
             }
-            b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" => {}
-            b"$querySettings" => cx.need(On::Cluster, "querySettings")?,
-            s => {
-                let act = if s == b"$collStats" {
-                    "collStats"
-                } else if s == b"$indexStats" {
-                    "indexStats"
-                } else {
-                    "find"
-                };
-                cx.needs.push((from.unwrap_or("").into(), act));
+            b"$changeStream" if from.is_none() => {
+                for act in ["changeStream", "find"] {
+                    cx.need(if cx.db == "admin" { On::Db("") } else { On::Db(cx.db) }, act)?;
+                }
             }
+            b"$changeStream" => cx.needs.push((from.unwrap().into(), "changeStream")),
+            b"$querySettings" => cx.need(On::Cluster, "querySettings")?,
+            _ => {}
         }
-        let mut more = vec![];
-        others(&p, &mut more);
-        cx.needs.extend(more.into_iter().map(|c| (c, "find")));
+        cx.needs.extend(reads(from.unwrap_or(""), &p));
         for (c, act) in cx.needs.clone() {
             cx.need(On::Ns(cx.db, &c), act)?;
         }
@@ -1510,14 +1762,40 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     if !vars.is_empty() {
         agg::bind(&mut stages, &vars);
     }
+    if let Some(agg::Stage::Source(n, _)) = stages.first()
+        && n == "$changeStream"
+        && let Some(n) = from.filter(|n| n.starts_with("system."))
+    {
+        return err(73, format!("$changeStream may not be opened on the internal {}.{n} collection", cx.db));
+    }
     let mut made = None;
     if let Some(agg::Stage::Source(n, e)) = stages.first()
-        && n != "$documents"
+        && !matches!(&n[..], "$documents" | "$changeStream")
     {
         made = Some(admin::source(cx, n, &get(e, b"").unwrap(), from)?);
     } else if let Some(d) = from.map_or(Ok(None), |n| users::system(cx, n))? {
         stages.insert(0, agg::Stage::Source("$system".into(), empty_element()));
         made = Some(d);
+    }
+    if let Some(agg::Stage::Source(n, e)) = stages.first()
+        && n == "$changeStream"
+    {
+        if coll.as_deref().is_some_and(Coll::is_view) {
+            return err(166, format!("Namespace {ns} is a view, not a collection"));
+        }
+        if let Some(l) = opt_str(opt_doc(body, "readConcern"), "level").filter(|l| *l != "majority") {
+            return err(72, format!("Command aggregate does not support {{ readConcern: {{ level: \"{l}\", provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage $changeStream cannot run with a readConcern other than 'majority'. Current readConcern: {l}"));
+        }
+        let s = Stream::open(&srv.db, cx.db, from, &get(e, b"").unwrap())?;
+        follow::check_stages(&p)?;
+        stages.remove(0);
+        return Ok((Agg::follow(Tap::Stream(Box::new(s)), stages), ns));
+    }
+    if cx.db == "local" && from == Some("oplog.rs") && srv.db.log.replicated() {
+        let first = p.items().next().and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v);
+        let hint = opt_doc(body, "hint");
+        let t = follow::Oplog::open(&srv.db, first, opt_int(hint, "$natural", 1) < 0, opt_bool(body, "tailable", false))?;
+        return Ok((Agg::follow(Tap::Oplog(t), stages), ns));
     }
     let mut env = Env { db: &srv.db, run: &mut cx.run, dbname: cx.db };
     let a = Agg::open(&mut env, from, stages, hint(body), &mut |_, _| Ok(made.take().unwrap_or_default()))?;
@@ -1528,7 +1806,16 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return admin::explain_of(cx, cx.body, true, o);
     }
     let Some(c) = get(cx.body, b"cursor").filter(|c| c.t == DOC) else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
-    let batch = opt_int(c.v, "batchSize", 101).max(0);
+    let batch = opt_int(c.v, "batchSize", 101);
+    match (cx.arg.as_str(), cx.arg.as_i64()) {
+        (Some(_), _) => _ = cx.ns()?,
+        (_, Some(1)) => {}
+        _ if !cx.arg.is_num() => return err(73, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
+        _ => return bad("Invalid command format: the 'aggregate' field must specify a collection name or 1"),
+    }
+    if get(cx.body, b"pipeline").is_none() {
+        return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
+    }
     let (a, ns) = open_agg(cx, cx.body)?;
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
 }
@@ -1550,6 +1837,14 @@ fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> 
     Ok(())
 }
 fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if let Some(l) = get(cx.body, b"limit") {
+        if !l.is_num() {
+            return bad("limit value is not a valid number");
+        }
+        if l.as_i64().is_none() {
+            return err(PARSE, format!("Expected an integer: limit: {}", expr::json(&l)));
+        }
+    }
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("count", cx.body, coll.as_deref())?;
     let filter = cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?;
@@ -1572,6 +1867,9 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(key) = opt_str(cx.body, "key") else { return err(40414, "BSON field 'distinct.key' is missing but a required field") };
+    if key.contains('\0') {
+        return err(9527900, "illegal embedded NUL byte");
+    }
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("distinct", cx.body, coll.as_deref())?;
     let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body), fields: Some(vec![key.into()]), ..Default::default() };
@@ -1618,6 +1916,10 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 // ---- writing ----
 
+/// Does this error end a whole command, and not just one of its statements?
+pub fn ends_all(e: &Err) -> bool {
+    matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED | CONFLICT | NOT_PRIMARY | 246)
+}
 #[derive(Default)]
 struct WriteErrors {
     buf: Vec<u8>,
@@ -1626,7 +1928,7 @@ struct WriteErrors {
 impl WriteErrors {
     /// Notes a statement's failure; errors that end the whole command are passed on.
     fn add(&mut self, index: usize, e: Err) -> Res<()> {
-        if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED | CONFLICT | NOT_PRIMARY | 246) {
+        if ends_all(&e) {
             return Err(e);
         }
         if e.code == 11000 {
@@ -1650,15 +1952,27 @@ impl WriteErrors {
         }
     }
 }
+/// The first name in this value that starts with a dollar.
+fn dollar(e: &El) -> Option<String> {
+    e.items().find_map(|x| {
+        if e.t == DOC && x.key.starts_with(b"$") {
+            return Some(String::from_utf8_lossy(x.key).into());
+        }
+        if matches!(x.t, DOC | ARRAY) { dollar(&x) } else { None }
+    })
+}
 fn check_id(e: &El) -> Res<()> {
     match e.t {
         ARRAY | REGEX | UNDEF => err(53, format!("The '_id' value cannot be of type {}", type_name(e.t))),
-        DOC if iter(e.v).any(|x| x.key.starts_with(b"$")) => err(52, "_id fields may not contain '$'-prefixed fields"),
+        DOC => match dollar(e) {
+            Some(k) => err(52, format!("_id fields may not contain '$'-prefixed fields: {k} is not valid for storage.")),
+            None => Ok(()),
+        },
         _ => Ok(()),
     }
 }
 /// The document as it is stored: with an _id, first, and with the time in place of empty timestamps.
-fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
+pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
     if d.len() > MAX_DOC {
         return err(10334, format!("object to insert too large. size in bytes: {}, max size: {MAX_DOC}", d.len()));
     }
@@ -1684,7 +1998,11 @@ fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
         }
     }
 }
-fn writable(name: &str) -> Res<()> {
+fn writable(cx: &Cx) -> Res<()> {
+    let name = cx.arg.as_str().unwrap();
+    if cx.db == "local" && name == "oplog.rs" && cx.srv.db.log.replicated() {
+        return err(73, "cannot write to local.oplog.rs");
+    }
     if name.starts_with("system.") { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
@@ -1730,40 +2048,24 @@ fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, upsert: bool
     }
     Ok(())
 }
-fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let ns = cx.ns()?;
-    if let Some(r) = users::write(cx, o) {
-        return r;
-    }
-    writable(cx.arg.as_str().unwrap())?;
-    let ordered = cx.ordered();
-    let (docs, many) = cx.docs("documents")?;
-    cx.check_stmts(many)?;
-    let mut docs = docs.enumerate().peekable();
-    let stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
-    let mut errs = WriteErrors::default();
-    let (mut n, mut buf) = (0, vec![]);
+/// Inserts documents, each with its place in the command, and reports how every one of them fared.
+pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<Item = (usize, &'d [u8])>>, ordered: bool, report: &mut impl FnMut(usize, Res<()>) -> Res<()>) -> Res<()> {
     let db = &cx.srv.db;
-    if let Err(e) = cx.run.free(&ns) {
-        for (i, _) in docs {
-            errs.add(i, Err { extra: vec![], msg: e.msg.clone(), ..e })?;
-            if ordered {
-                break;
-            }
-        }
-        cx.parts = errs.n as u64;
-        cx.put_n(0, errs, o);
-        return Ok(());
-    }
+    let stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
+    let mut buf = vec![];
     let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);
-    let mut c = match find_any(db, &cx.run, &ns)? {
+    let mut c = match find_any(db, &cx.run, ns)? {
         Some(c) => c,
-        None => cx.coll_or_new(&ns)?,
+        None => {
+            let c = cx.coll_or_new(ns)?;
+            find_any(db, &cx.run, ns)?; // counts for top
+            c
+        }
     };
     let view = cx.run.view.clone();
     if c.is_view() {
         for (i, _) in docs.by_ref().take(if ordered { 1 } else { usize::MAX }) {
-            errs.add(i, db.coll(&ns).err().unwrap())?;
+            report(i, Err(db.coll(ns).err().unwrap()))?;
         }
         while docs.next().is_some() {}
     }
@@ -1771,21 +2073,21 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut d = c.change()?;
         if c.drop.load(Acquire) && view.is_none() {
             drop(d);
-            c = cx.coll_or_new(&ns)?;
+            c = cx.coll_or_new(ns)?;
             continue;
         }
         let mut wait = false;
         for _ in 0..64 {
             let Some(&(i, doc)) = docs.peek() else { break };
             if cx.held.is_some() && cx.done(i).is_some() {
-                n += 1;
                 docs.next();
+                report(i, Ok(()))?;
                 continue;
             }
             let r = ready(doc, stamp, &mut buf).and_then(|x| fit(&c, x, None, unchecked)).and_then(|x| Target::new(&mut d, db, &c, view.as_ref()).insert(&x));
             match r {
                 Ok(_) => {
-                    n += 1;
+                    report(i, Ok(()))?;
                     cx.did(i);
                 }
                 Err(e) if e.code == WAIT => {
@@ -1793,7 +2095,7 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     break;
                 }
                 Err(e) => {
-                    errs.add(i, e)?;
+                    report(i, Err(e))?;
                     if ordered {
                         break 'all;
                     }
@@ -1807,6 +2109,38 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     cx.run.changes += 1;
+    Ok(())
+}
+fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let ns = cx.ns()?;
+    if let Some(r) = users::write(cx, o) {
+        return r;
+    }
+    writable(cx)?;
+    let ordered = cx.ordered();
+    let (docs, many) = cx.docs("documents")?;
+    cx.check_stmts(many)?;
+    let mut docs = docs.enumerate().peekable();
+    let mut errs = WriteErrors::default();
+    let mut n = 0;
+    if let Err(e) = cx.run.free(&ns) {
+        for (i, _) in docs {
+            errs.add(i, Err { extra: vec![], msg: e.msg.clone(), ..e })?;
+            if ordered {
+                break;
+            }
+        }
+        cx.parts = errs.n as u64;
+        cx.put_n(0, errs, o);
+        return Ok(());
+    }
+    insert_all(cx, &ns, &mut docs, ordered, &mut |i, r| match r {
+        Ok(()) => {
+            n += 1;
+            Ok(())
+        }
+        Err(e) => errs.add(i, e),
+    })?;
     cx.did[0] = n;
     cx.parts = n as u64 + errs.n as u64;
     cx.put_n(n, errs, o);
@@ -1826,8 +2160,9 @@ fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], by: (&str, bool)) -> Re
     d.replace(rid, old, &new)?;
     Ok(Changed { modified: true })
 }
+/// An error that carrying out a change met, in MongoDB's words.
 fn refused(e: Err, by: &str) -> Err {
-    if e.code != 121 {
+    if !matches!(e.code, 2 | 14 | 28 | 40 | 52..=55 | 66 | 121 | 10334) {
         return e;
     }
     Err { msg: format!("Plan executor error during {by} :: caused by :: {}", e.msg), ..e }
@@ -1835,14 +2170,18 @@ fn refused(e: Err, by: &str) -> Err {
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
 fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
     let db = &cx.srv.db;
-    let new = u.upsert(&q.filter)?;
-    check_id(&get(&new, b"_id").unwrap())?;
+    let by = if cx.name.starts_with("find") { "findAndModify" } else { "update" };
+    let new = u.upsert(&q.filter).map_err(|e| refused(e, by))?;
+    let id = get(&new, b"_id").unwrap();
+    if id.t == ARRAY && matches!(u, Update::Replace(_)) {
+        return err(54, format!("Plan executor error during {by} :: caused by :: After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant."));
+    }
+    check_id(&id).map_err(|e| refused(e, by))?;
     cx.run.free(ns)?;
     if cx.held.is_some() {
         oplog::marks(oplog::UPSERT);
     }
     let c = cx.coll_or_new(ns)?;
-    let by = if cx.name == "update" { "update" } else { "findAndModify" };
     let new = fit(&c, &new, None, opt_bool(cx.body, "bypassDocumentValidation", false)).map_err(|e| refused(e, by))?.into_owned();
     let view = cx.run.view.clone();
     if view.is_some() {
@@ -1874,13 +2213,122 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
     cx.run.changes += 1;
     Ok(Some(new))
 }
+/// What one statement of an update did.
+#[derive(Default)]
+pub struct Wrote {
+    pub n: i64,
+    pub modified: i64,
+    /// The _id of the document an upsert made.
+    pub made: Option<V<'static>>,
+}
+/// What a command calls the parts of an update or delete.
+pub struct Names {
+    pub name: &'static str,
+    pub q: &'static [u8],
+    pub u: &'static [u8],
+    pub c: &'static [u8],
+}
+/// Carries out statement `i` of a command, unless an earlier copy of the command has.
+pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<Wrote> {
+    if let Some(h) = &cx.held {
+        if !h.in_txn() && opt_bool(s, "multi", false) {
+            return err(72, "Cannot use retryable writes with multi=true");
+        }
+        if let Some(was) = cx.done(i) {
+            if was.flags as u8 != oplog::INSERT {
+                return Ok(Wrote { n: 1, modified: 1, made: None });
+            }
+            let id = oplog::find(&cx.srv.db.log, was.ts, |r| get(r.data, b"_id").map(|e| V::new(e.t, e.v)))?;
+            return Ok(Wrote { n: 1, modified: 0, made: Some(id) });
+        }
+    }
+    let r = loop {
+        let before = cx.run.changes;
+        let mut one = || -> Res<Wrote> {
+            let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
+            collate(at.name, s, coll.as_deref())?;
+            let by = ("update", opt_bool(cx.body, "bypassDocumentValidation", false));
+            let vars = cx.vars(cx.body)?;
+            let mut filter = cx.filter(get(s, at.q))?;
+            if !vars.is_empty() {
+                filter.bind(&vars);
+            }
+            let Some(u) = get(s, at.u) else { return err(40414, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
+            let mut u = Update::parse(&u, get(s, b"arrayFilters"))?;
+            let mut vars = vars;
+            if let Some(c) = get(s, at.c).filter(|c| c.t != NULL) {
+                if !matches!(u, Update::Pipe(_)) {
+                    return err(51198, "Constant values may only be specified for pipeline updates");
+                }
+                vars.extend(c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?);
+            }
+            u.bind(&vars);
+            let many = opt_bool(s, "multi", false);
+            let up = opt_bool(s, "upsert", false);
+            if let Some(c) = coll.filter(|c| c.series) {
+                series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;
+            }
+            if many && matches!(u, Update::Replace(_)) {
+                return err(PARSE, "multi update is not supported for replacement-style update");
+            }
+            let q = Query { filter, hint: hint(s), sort: sort(s, "sort")?, ..Default::default() };
+            if many && !q.sort.is_empty() {
+                return err(PARSE, "Cannot specify sort with multi=true");
+            }
+            if cx.srv.db.log.replicated() {
+                oplog::by(Some(&u));
+            }
+            loop {
+                let (mut hits, mut modified) = (0, 0);
+                if let Some(c) = find_coll(&cx.srv.db, &cx.run, ns)? {
+                    let db = &cx.srv.db;
+                    if many {
+                        if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
+                            cx.run.heavy()?;
+                        }
+                        let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
+                        let mut changed = 0;
+                        exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
+                            let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
+                            changed += (put(d, rid, old, &new, by)?.modified | wrote) as i64;
+                            hits += 1;
+                            Ok(())
+                        })?;
+                        modified = changed;
+                    } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
+                        let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
+                        Ok(put(d, rid, old, &new, by)?.modified | wrote)
+                    })? {
+                        hits = 1;
+                        modified = x as i64;
+                    }
+                }
+                if hits > 0 || !up {
+                    return Ok(Wrote { n: hits, modified, made: None });
+                }
+                if let Some(new) = upsert(cx, ns, &u, &q)? {
+                    let id = get(&new, b"_id").unwrap();
+                    return Ok(Wrote { n: 1, modified: 0, made: Some(V::new(id.t, id.v)) });
+                }
+            }
+        };
+        match one() {
+            Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
+            Err(e) if e.code == MOVED => break err(KILLED, "query plan killed :: collection dropped"),
+            r => break r,
+        }
+    };
+    cx.did(i);
+    r
+}
 fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    const AT: Names = Names { name: "update.updates", q: b"q", u: b"u", c: b"c" };
     let ns = cx.ns()?;
     let name = cx.arg.as_str().unwrap();
     if let Some(r) = users::write(cx, o) {
         return r;
     }
-    writable(name)?;
+    writable(cx)?;
     let ordered = cx.ordered();
     let (mut n, mut modified) = (0i64, 0i64);
     let mut errs = WriteErrors::default();
@@ -1890,119 +2338,29 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.need(On::Ns(cx.db, name), "insert")?;
     }
     for (i, s) in cx.many("updates")?.enumerate() {
-        cx.statement(s)?;
         cx.parts += 1;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
-        if cx.held.is_some() {
-            if !cx.held.as_ref().unwrap().in_txn() && opt_bool(s, "multi", false) {
-                errs.add(i, Err { code: 72, msg: "Cannot use retryable writes with multi=true".into(), extra: vec![] })?;
-                if ordered {
-                    break;
-                }
-                continue;
-            }
-            if let Some(was) = cx.done(i) {
-                n += 1;
-                if was.flags as u8 == oplog::INSERT {
-                    let id = oplog::find(&cx.srv.db.log, was.ts, |r| get(r.data, b"_id").map(|e| V::new(e.t, e.v)))?;
+        match update_one(cx, &ns, s, &AT, i) {
+            Ok(w) => {
+                n += w.n;
+                modified += w.modified;
+                if let Some(id) = w.made {
                     let d = ups.begin_el(DOC, &idx(nups));
                     ups.i32("index", i as i32);
                     ups.raw(id.t, b"_id", &id.b);
                     ups.end(d);
                     nups += 1;
-                } else {
-                    modified += 1;
                 }
-                continue;
             }
-        }
-        let r = loop {
-            let before = cx.run.changes;
-            let mut one = || -> Res<()> {
-                let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
-                collate("update.updates", s, coll.as_deref())?;
-                let by = ("update", opt_bool(cx.body, "bypassDocumentValidation", false));
-                let vars = cx.vars(cx.body)?;
-                let mut filter = cx.filter(get(s, b"q"))?;
-                if !vars.is_empty() {
-                    filter.bind(&vars);
+            // MongoDB ends the whole command here, and keeps what came before
+            Err(e) if matches!(e.code, 40323 | 40324) => return Err(e),
+            Err(e) => {
+                errs.add(i, e)?;
+                if ordered {
+                    break;
                 }
-                let Some(u) = get(s, b"u") else { return err(40414, "BSON field 'update.updates.u' is missing but a required field") };
-                let mut u = Update::parse(&u, get(s, b"arrayFilters"))?;
-                let mut vars = vars;
-                if let Some(c) = get(s, b"c") {
-                    if !matches!(u, Update::Pipe(_)) {
-                        return err(51198, "Constant values may only be specified for pipeline updates");
-                    }
-                    vars.extend(c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?);
-                }
-                u.bind(&vars);
-                let many = opt_bool(s, "multi", false);
-                let up = opt_bool(s, "upsert", false);
-                if let Some(c) = coll.filter(|c| c.series) {
-                    series(&c, "update", &filter, get(s, b"u").as_ref(), many, up)?;
-                }
-                if many && matches!(u, Update::Replace(_)) {
-                    return err(PARSE, "multi update is not supported for replacement-style update");
-                }
-                let q = Query { filter, hint: hint(s), sort: sort(s, "sort")?, ..Default::default() };
-                if cx.srv.db.log.replicated() {
-                    oplog::replacement(matches!(u, Update::Replace(_)));
-                }
-                loop {
-                    let mut hits = 0;
-                    if let Some(c) = find_coll(&cx.srv.db, &cx.run, &ns)? {
-                        let db = &cx.srv.db;
-                        if many {
-                            if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
-                                cx.run.heavy()?;
-                            }
-                            let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
-                            let mut changed = 0;
-                            exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
-                                let (new, wrote) = u.apply(old, &q.filter, false)?;
-                                changed += (put(d, rid, old, &new, by)?.modified | wrote) as i64;
-                                hits += 1;
-                                Ok(())
-                            })?;
-                            modified += changed;
-                        } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
-                            let (new, wrote) = u.apply(old, &q.filter, false)?;
-                            Ok(put(d, rid, old, &new, by)?.modified | wrote)
-                        })? {
-                            hits = 1;
-                            modified += x as i64;
-                        }
-                    }
-                    if hits > 0 || !up {
-                        n += hits;
-                        return Ok(());
-                    }
-                    if let Some(new) = upsert(cx, &ns, &u, &q)? {
-                        n += 1;
-                        let id = get(&new, b"_id").unwrap();
-                        let d = ups.begin_el(DOC, &idx(nups));
-                        ups.i32("index", i as i32);
-                        ups.el(&id);
-                        ups.end(d);
-                        nups += 1;
-                        return Ok(());
-                    }
-                }
-            };
-            match one() {
-                Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
-                Err(e) if e.code == MOVED => break err(KILLED, "query plan killed :: collection dropped"),
-                r => break r,
-            }
-        };
-        cx.did(i);
-        if let Err(e) = r {
-            errs.add(i, e)?;
-            if ordered {
-                break;
             }
         }
     }
@@ -2016,6 +2374,48 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.int("nModified", if cx.silent() { 0 } else { modified });
     Ok(())
 }
+/// Carries out statement `i` of a command, unless an earlier copy of the command has. `n` counts the documents removed, also
+/// when it fails half way. `named`: the statement's name, and that of its filter.
+pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: bool, i: usize, n: &mut i64) -> Res<()> {
+    let (name, q) = named;
+    if let Some(h) = &cx.held {
+        if !h.in_txn() && many {
+            return err(72, format!("Cannot use retryable writes with {}", if cx.name == "delete" { "limit=0" } else { "multi=true" }));
+        }
+        if cx.done(i).is_some() {
+            *n += 1;
+            return Ok(());
+        }
+    }
+    let r = loop {
+        let before = cx.run.changes;
+        let mut one = || -> Res<()> {
+            collate(name, s, find_coll(&cx.srv.db, &cx.run, ns)?.as_deref())?;
+            let q = Query { filter: cx.filter(get(s, q))?, hint: hint(s), ..Default::default() };
+            let db = &cx.srv.db;
+            let Some(c) = find_coll(db, &cx.run, ns)? else { return Ok(()) };
+            if !many {
+                *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old))?.is_some() as i64;
+                return Ok(());
+            }
+            if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
+                cx.run.heavy()?;
+            }
+            exec::change_many(db, &c, q, &mut cx.run, &mut |d, rid, old| {
+                d.remove(rid, old)?;
+                *n += 1;
+                Ok(())
+            })
+        };
+        match one() {
+            Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
+            Err(e) if e.code == MOVED => break err(KILLED, "query plan killed :: collection dropped"),
+            r => break r,
+        }
+    };
+    cx.did(i);
+    r
+}
 fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let name = cx.arg.as_str().unwrap();
@@ -2023,63 +2423,18 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return r;
     }
     if name != "system.profile" {
-        writable(name)?;
+        writable(cx)?;
     }
     let ordered = cx.ordered();
     let mut n = 0i64;
     let mut errs = WriteErrors::default();
     for (i, s) in cx.many("deletes")?.enumerate() {
-        cx.statement(s)?;
         cx.parts += 1;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
-        if cx.held.is_some() {
-            if !cx.held.as_ref().unwrap().in_txn() && opt_int(s, "limit", 1) == 0 {
-                errs.add(i, Err { code: 72, msg: "Cannot use retryable writes with limit=0".into(), extra: vec![] })?;
-                if ordered {
-                    break;
-                }
-                continue;
-            }
-            if cx.done(i).is_some() {
-                n += 1;
-                continue;
-            }
-        }
-        let r = loop {
-            let before = cx.run.changes;
-            let mut one = || -> Res<()> {
-                collate("delete.deletes", s, find_coll(&cx.srv.db, &cx.run, &ns)?.as_deref())?;
-                let q = Query { filter: cx.filter(get(s, b"q"))?, hint: hint(s), ..Default::default() };
-                let limit = match get(s, b"limit").and_then(|l| l.as_i64()) {
-                    Some(l @ (0 | 1)) => l,
-                    Some(l) => return err(PARSE, format!("The limit field in delete objects must be 0 or 1. Got {l}")),
-                    None => return err(40414, "BSON field 'delete.deletes.limit' is missing but a required field"),
-                };
-                let db = &cx.srv.db;
-                let Some(c) = find_coll(db, &cx.run, &ns)? else { return Ok(()) };
-                if limit == 1 {
-                    n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old))?.is_some() as i64;
-                    return Ok(());
-                }
-                if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
-                    cx.run.heavy()?;
-                }
-                exec::change_many(db, &c, q, &mut cx.run, &mut |d, rid, old| {
-                    d.remove(rid, old)?;
-                    n += 1;
-                    Ok(())
-                })
-            };
-            match one() {
-                Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
-                Err(e) if e.code == MOVED => break err(KILLED, "query plan killed :: collection dropped"),
-                r => break r,
-            }
-        };
-        cx.did(i);
-        if let Err(e) = r {
+        let many = opt_int(s, "limit", 0) != 1; // MongoDB takes what isn't a number for 0
+        if let Err(e) = delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n) {
             errs.add(i, e)?;
             if ordered {
                 break;
@@ -2093,7 +2448,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (b, ns) = (cx.body, cx.ns()?);
     let name = cx.arg.as_str().unwrap();
-    writable(name)?;
+    writable(cx)?;
     let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
     collate("findAndModify", b, coll.as_deref())?;
     let by = ("findAndModify", opt_bool(b, "bypassDocumentValidation", false));
@@ -2124,7 +2479,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let q = Query { filter, sort: sort(b, "sort")?, hint: hint(b), ..Default::default() };
     if cx.srv.db.log.replicated() {
-        oplog::replacement(matches!(u, Some(Update::Replace(_))));
+        oplog::by(u.as_ref());
     }
     if cx.held.is_some() {
         if let Some(was) = cx.done(0) {
@@ -2151,7 +2506,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     exec::emit(old, &proj, &q.filter, o)?;
                     return d.remove(rid, old);
                 };
-                let (doc, _) = u.apply(old, &q.filter, false)?;
+                let (doc, _) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                 o.raw(DOC, b"value", &[]);
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
                 put(d, rid, old, &doc, by)?;

@@ -4,6 +4,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::log::{DEL, Log, NOTE, Rec};
 use crate::store::Coll;
+use crate::update::{Touched, Update, seg_cmp};
 use std::cell::{Cell, RefCell};
 
 // The low byte of a trailer's flags is the operation, as the letter the oplog uses.
@@ -31,14 +32,23 @@ pub const UPSERT: u32 = 1 << 12;
 pub const MODIFY: u32 = 1 << 13;
 /// The change made by findAndModify answered with the document after it.
 pub const AFTER: u32 = 1 << 15;
+/// The record holds the document before the change, or is the one after it, for change streams.
+pub const IMAGES: u32 = 1 << 16;
 /// Part of a transaction.
 pub const TXN: u32 = 1 << 14;
 
 /// Session id, hash of its user, transaction number.
 pub type SessionPart = [u8; 56];
 
-/// A command as the oplog shows it: database, command, collection's uuid.
-pub type Command = (String, Vec<u8>, Option<[u8; 16]>);
+/// A command as the oplog shows it.
+pub struct Command {
+    db: String,
+    cmd: Vec<u8>,
+    /// The collection's uuid.
+    uuid: Option<[u8; 16]>,
+    /// What there was before.
+    old: Option<Vec<u8>>,
+}
 
 /// What the running command wants its next records to say.
 #[derive(Default)]
@@ -48,10 +58,15 @@ struct Note {
     /// Set with stmt when the record itself must tell a retry apart: UPSERT or MODIFY.
     marks: u32,
     replacement: bool,
+    /// The newest record gives a whole document.
+    whole: bool,
+    /// The paths an update by operators writes to.
+    touched: Vec<Touched>,
     hidden: bool,
     update: bool,
     diff: Vec<u8>,
     before: Vec<u8>,
+    images: bool,
     /// Commands the next change of the catalog stands for.
     commands: Vec<Command>,
 }
@@ -78,29 +93,48 @@ pub fn last() -> (u64, u32) {
 pub fn marks(marks: u32) {
     NOW.with_borrow_mut(|n| n.marks = marks);
 }
-/// The next updates give whole documents (or not).
-pub fn replacement(yes: bool) {
-    NOW.with_borrow_mut(|n| n.replacement = yes);
+/// The next changes come from this update.
+pub fn by(u: Option<&Update>) {
+    NOW.with_borrow_mut(|n| (n.replacement, n.touched) = (matches!(u, Some(Update::Replace(_))), u.map_or(vec![], Update::touched)));
 }
 pub fn hidden(yes: bool) {
     NOW.with_borrow_mut(|n| n.hidden = yes);
 }
-/// Describes the change about to be written.
-pub fn describe(old: Option<&[u8]>, new: Option<&[u8]>, keep_old: bool) {
+/// Describes the change about to be written. `images`: change streams may ask how the document was before and after it.
+pub fn describe(old: Option<&[u8]>, new: Option<&[u8]>, images: bool) {
     NOW.with_borrow_mut(|n| {
         n.diff.clear();
         n.before.clear();
+        n.images = images;
         n.update = old.is_some() && new.is_some();
+        n.whole = n.replacement;
         if let (Some(a), Some(b), false) = (old, new, n.replacement) {
-            diff(a, b, &mut n.diff);
+            let on: Vec<&Touched> = n.touched.iter().collect();
+            diff(a, b, (!on.is_empty()).then_some((&on[..], 0)), &mut n.diff);
+            if on.is_empty() && n.diff.len() + 15 > b.len() {
+                // a pipeline's change that takes more room than the document, by MongoDB's count
+                n.whole = true;
+                n.diff.clear();
+            }
         }
-        if let Some(a) = old.filter(|_| keep_old || n.marks & MODIFY != 0) {
+        if let Some(a) = old.filter(|_| images || n.marks & MODIFY != 0) {
             n.before.extend_from_slice(a);
         }
     });
 }
-pub fn command(db: &str, cmd: Vec<u8>, uuid: Option<[u8; 16]>) {
-    NOW.with_borrow_mut(|n| n.commands.push((db.into(), cmd, uuid)));
+fn command(db: &str, cmd: Vec<u8>, uuid: Option<[u8; 16]>, old: Option<Vec<u8>>) {
+    NOW.with_borrow_mut(|n| n.commands.push(Command { db: db.into(), cmd, uuid, old }));
+}
+/// A command about one collection: {name: collection, ...}.
+fn about(c: &Coll, name: &str, old: Option<Vec<u8>>, rest: impl FnOnce(&mut Vec<u8>)) {
+    if c.local() {
+        return;
+    }
+    let cmd = doc(|o| {
+        o.str(name, c.name());
+        rest(o);
+    });
+    command(c.db_name(), cmd, Some(c.uuid), old);
 }
 pub fn commands() -> Vec<Command> {
     NOW.with_borrow_mut(|n| std::mem::take(&mut n.commands))
@@ -113,9 +147,12 @@ pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
             DEL => DELETE,
             NOTE => COMMAND,
             _ if !n.update => INSERT,
-            _ if n.replacement => REPLACE,
+            _ if n.whole => REPLACE,
             _ => UPDATE,
         } as u32;
+        if n.images && kind != NOTE {
+            flags |= IMAGES;
+        }
         if n.session.is_none() && n.diff.is_empty() && n.before.is_empty() {
             return f(flags, &[]);
         }
@@ -171,9 +208,40 @@ pub fn parts(flags: u32, mut p: &[u8]) -> Parts<'_> {
 
 // ---- what an update changed ----
 
+/// Which of the paths written to lead through here, and how deep this is. None: compare everything.
+type On<'a> = Option<(&'a [&'a Touched], usize)>;
+/// What an update did to one field that is not as before.
+enum How {
+    /// It gave a new value.
+    Whole,
+    /// It changed something inside.
+    Inside(Vec<u8>),
+}
+fn how(w: &El, n: &El, on: On) -> How {
+    if w.t != n.t || !matches!(n.t, DOC | ARRAY) {
+        return How::Whole;
+    }
+    let mut b = vec![];
+    let Some((list, d)) = on else {
+        if n.t == DOC { diff(w.v, n.v, None, &mut b) } else { diff_array(w.v, n.v, None, &mut b) }
+        return if b.len() < n.v.len() { How::Inside(b) } else { How::Whole };
+    };
+    let part: Vec<&Touched> = list.iter().filter(|t| t.0.get(d).is_some_and(|s| **s == *n.key || s.first() == Some(&b'$') && n.key.iter().all(u8::is_ascii_digit))).copied().collect();
+    if let Some(t) = part.iter().find(|t| t.0.len() == d + 1) {
+        // elements added at the end are told one by one
+        let grown = t.1 && n.t == ARRAY && n.v[4..].starts_with(&w.v[4..w.v.len() - 1]);
+        if !grown {
+            return How::Whole;
+        }
+        diff_array(w.v, n.v, None, &mut b);
+        return How::Inside(b);
+    }
+    if n.t == DOC { diff(w.v, n.v, Some((&part, d + 1)), &mut b) } else { diff_array(w.v, n.v, Some((&part, d + 1)), &mut b) }
+    How::Inside(b)
+}
 /// The difference between two versions of a document in the oplog's own form: d (removed), u (changed), i (new) and s<field>
 /// for a difference inside a field.
-pub fn diff(old: &[u8], new: &[u8], o: &mut Vec<u8>) {
+pub fn diff(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
     let d = o.begin();
     let (mut gone, mut changed, mut made, mut inner) = (vec![], vec![], vec![], vec![]);
     // both versions mostly have the same fields in the same order
@@ -193,13 +261,16 @@ pub fn diff(old: &[u8], new: &[u8], o: &mut Vec<u8>) {
         match was {
             None => made.push(n),
             Some(w) if w.t == n.t && w.v == n.v => {}
-            Some(w) if w.t == n.t && matches!(n.t, DOC | ARRAY) => {
-                let mut b = vec![];
-                if n.t == DOC { diff(w.v, n.v, &mut b) } else { diff_array(w.v, n.v, &mut b) }
-                if b.len() < n.v.len() { inner.push((n.key, b)) } else { changed.push(n) }
-            }
-            Some(_) => changed.push(n),
+            Some(w) => match how(&w, &n, on) {
+                How::Inside(b) => inner.push((n.key, b)),
+                How::Whole => changed.push(n),
+            },
         }
+    }
+    if on.is_some() {
+        // operators go through their paths in order
+        inner.sort_by(|a, b| seg_cmp(a.0, b.0));
+        changed.sort_by(|a, b| seg_cmp(a.key, b.key));
     }
     gone.extend(ahead);
     gone.extend(olds);
@@ -219,7 +290,7 @@ pub fn diff(old: &[u8], new: &[u8], o: &mut Vec<u8>) {
     o.end(d);
 }
 /// The same for arrays: a: true, l (new length, when shorter), u<index> and s<index>.
-fn diff_array(old: &[u8], new: &[u8], o: &mut Vec<u8>) {
+fn diff_array(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
     let d = o.begin();
     o.bool("a", true);
     let n = iter(new).count();
@@ -227,14 +298,12 @@ fn diff_array(old: &[u8], new: &[u8], o: &mut Vec<u8>) {
         o.i32("l", n as i32);
     }
     let mut olds = iter(old);
+    let written = |i: usize| on.is_none_or(|(list, d)| list.iter().any(|t| t.0.get(d).is_none_or(|s| *s.as_ref() == *idx(i) || s.first() == Some(&b'$'))));
     for (i, e) in iter(new).enumerate() {
         match olds.next() {
             Some(w) if w.t == e.t && w.v == e.v => {}
-            Some(w) if w.t == e.t && matches!(e.t, DOC | ARRAY) => {
-                let mut b = vec![];
-                if e.t == DOC { diff(w.v, e.v, &mut b) } else { diff_array(w.v, e.v, &mut b) }
-                if b.len() < e.v.len() { o.raw(DOC, &[b"s", &idx(i)[..]].concat(), &b) } else { o.raw(e.t, &[b"u", &idx(i)[..]].concat(), e.v) }
-            }
+            Some(w) if let How::Inside(b) = how(&w, &e, on) => o.raw(DOC, &[b"s", &idx(i)[..]].concat(), &b),
+            None if e.t == NULL && !written(i) => {} // filled up to the place that was written
             _ => o.raw(e.t, &[b"u", &idx(i)[..]].concat(), e.v),
         }
     }
@@ -254,56 +323,59 @@ pub fn uuid(o: &mut Vec<u8>, key: &str, u: &[u8; 16]) {
     o.raw(BIN, key.as_bytes(), &[&[16, 0, 0, 0, 4][..], u].concat());
 }
 pub fn created(c: &Coll) {
-    let cmd = doc(|o| {
-        o.str("create", c.name());
-        if let Some((size, max)) = c.capped {
-            o.bool("capped", true);
-            o.int("size", size);
-            if max > 0 {
-                o.int("max", max);
-            }
+    about(c, "create", None, |o| {
+        let x = c.options();
+        x.put(o);
+        if x.view.is_none() && x.clustered.is_none() && x.series.is_none() {
+            o.doc("idIndex", &crate::admin::id_spec(c.rule));
         }
-        o.doc(
-            "idIndex",
-            &doc(|o| {
-                o.i32("v", 2);
-                o.doc("key", &crate::store::id_key());
-                o.str("name", "_id_");
-            }),
-        );
     });
-    command(c.db_name(), cmd, Some(c.uuid));
 }
 pub fn dropped(c: &Coll, count: usize) {
-    let _ = count;
-    command(c.db_name(), doc(|o| o.str("drop", c.name())), Some(c.uuid));
+    if c.is_view() {
+        return about(c, "drop", Some(doc(|o| o.bool("view", true))), |_| ());
+    }
+    about(c, "drop", Some(doc(|o| o.int("numRecords", count as i64))), |_| ());
 }
 pub fn dropped_db(db: &str) {
-    command(db, doc(|o| o.i32("dropDatabase", 1)), None);
+    if db != "local" {
+        command(db, doc(|o| o.i32("dropDatabase", 1)), None, None);
+    }
+}
+/// collMod and other commands that change a collection. `old`: what it was before.
+pub fn altered(c: &Coll, name: &str, old: Vec<u8>, rest: impl FnOnce(&mut Vec<u8>)) {
+    about(c, name, Some(old), rest);
 }
 pub fn renamed(c: &Coll, to: &str, over: Option<&Coll>) {
+    if c.local() {
+        return;
+    }
     let cmd = doc(|o| {
         o.str("renameCollection", &c.ns);
         o.str("to", to);
         match over {
             Some(old) => uuid(o, "dropTarget", &old.uuid),
-            None => o.bool("dropTarget", false),
+            None => {}
         }
         o.bool("stayTemp", false);
     });
-    command(c.db_name(), cmd, Some(c.uuid));
+    let old = over.map(|c| doc(|o| o.int("numRecords", c.read().ids.count as i64)));
+    command(c.db_name(), cmd, Some(c.uuid), old);
 }
 /// The record of a change to the catalog: `cmds` for the oplog, and beside them the entries that changed.
 pub fn catalog_note(cmds: &[Command], delta: &[u8]) -> Vec<u8> {
     doc(|o| {
         let a = o.begin_el(ARRAY, b"cmds");
-        for (i, (db, cmd, u)) in cmds.iter().enumerate() {
+        for (i, c) in cmds.iter().enumerate() {
             let d = o.begin_el(DOC, &idx(i));
-            o.str("ns", &format!("{db}.$cmd"));
-            if let Some(u) = u {
+            o.str("ns", &format!("{}.$cmd", c.db));
+            if let Some(u) = &c.uuid {
                 uuid(o, "ui", u);
             }
-            o.doc("o", cmd);
+            o.doc("o", &c.cmd);
+            if let Some(old) = &c.old {
+                o.doc("o2", old);
+            }
             o.end(d);
         }
         o.end(a);
@@ -318,11 +390,16 @@ pub fn noop(d: &[u8]) -> Vec<u8> {
     doc(|o| o.doc("n", d))
 }
 pub fn indexed(c: &Coll, def: &[u8]) {
-    let cmd = doc(|o| {
-        o.str("createIndexes", c.name());
-        iter(def).for_each(|e| o.el(&e));
+    about(c, "createIndexes", None, |o| {
+        // MongoDB has the options between the version and the key
+        let last = |e: &El| matches!(e.key, b"key" | b"name");
+        iter(def).filter(|e| e.key == b"v").for_each(|e| o.el(&e));
+        iter(def).filter(|e| e.key != b"v" && !last(e)).for_each(|e| o.el(&e));
+        iter(def).filter(last).for_each(|e| o.el(&e));
     });
-    command(c.db_name(), cmd, Some(c.uuid));
+}
+pub fn unindexed(c: &Coll, def: &[u8]) {
+    about(c, "dropIndexes", Some(def.to_vec()), |o| o.str("index", opt_str(def, "name").unwrap_or("")));
 }
 /// Finds the record with this optime.
 pub fn find<T>(log: &Log, ts: u64, f: impl Fn(&Rec) -> Option<T>) -> Res<T> {

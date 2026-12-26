@@ -133,14 +133,14 @@ class Client:
         self.maybe = None
     def settle(self):
         """After a lost connection: each document is as before or as the change would have left it."""
-        maybe, self.maybe = self.maybe, None
-        if maybe:
+        if maybe := self.maybe:
             have = {d["_id"]: d for d in self.t.find({"_id": {"$in": list(maybe)}})}
             for i, d in maybe.items():
                 got = have.get(i)
                 if got != d and got != self.m.get(i): wrong(f"after a restart {i} is {str(got)[:200]}, not {str(d)[:200]} or {str(self.m.get(i))[:200]}")
                 if got is None: self.m.pop(i, None)
                 else: self.m[i] = got
+        self.maybe = None   # not before: the server can go away during the check too
         self.same(list(self.t.find({"o": self.k})), self.m.values(), "all of a client's documents after a restart")
     def same(self, got, want, what, ordered=False):
         want = list(want)

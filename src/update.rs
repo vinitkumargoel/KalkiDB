@@ -38,7 +38,7 @@ pub enum Update {
     Pipe(Vec<agg::Stage>),
 }
 
-fn seg_cmp(a: &[u8], b: &[u8]) -> Ordering {
+pub fn seg_cmp(a: &[u8], b: &[u8]) -> Ordering {
     match (seg_index(a), seg_index(b)) {
         (Some(x), Some(y)) => x.cmp(&y),
         (Some(_), None) => Ordering::Less,
@@ -67,7 +67,19 @@ fn segments(path: &str) -> Res<Vec<Box<[u8]>>> {
     Ok(v)
 }
 
+const OPERATORS: [&str; 15] = ["$set", "$setOnInsert", "$unset", "$inc", "$mul", "$min", "$max", "$currentDate", "$rename", "$push", "$addToSet", "$pull", "$pullAll", "$pop", "$bit"];
+fn altered<T>(id: &El) -> Res<T> {
+    err(66, format!("After applying the update, the (immutable) field '_id' was found to have been altered to _id: {}", expr::json(id)))
+}
+/// A path that an update by operators writes to, and whether it only adds to an array there.
+pub type Touched = (Vec<Box<[u8]>>, bool);
 impl Update {
+    /// The paths it writes to, as written: with $ and $[] in them.
+    pub fn touched(&self) -> Vec<Touched> {
+        let Update::Ops { items, .. } = self else { return vec![] };
+        let to = |i: &Item| if let Op::Rename(to) = &i.op { Some((to.split('.').map(|s| s.as_bytes().into()).collect(), false)) } else { None };
+        items.iter().flat_map(|i| [Some((i.segs.clone(), matches!(i.op, Op::Push { .. } | Op::AddToSet(_)))), to(i)]).flatten().collect()
+    }
     /// Reads the `u` of an update statement, or a findAndModify's `update`.
     pub fn parse(u: &El, filters: Option<El>) -> Res<Update> {
         if u.t == ARRAY {
@@ -91,7 +103,7 @@ impl Update {
         let mut items: Vec<Item> = vec![];
         for op in iter(u.v) {
             let name = key_str(op.key)?;
-            if !name.starts_with('$') {
+            if !OPERATORS.contains(&name) {
                 return err(PARSE, format!("Unknown modifier: {name}. Expected a valid update modifier or pipeline-style update specified as an array"));
             }
             if op.t != DOC {
@@ -100,6 +112,9 @@ impl Update {
             for e in iter(op.v) {
                 let path = key_str(e.key)?;
                 let segs = segments(path)?;
+                if &*segs[0] == b"$" {
+                    return bad(format!("Cannot have positional (i.e. '$') element in the first position in path '{path}'"));
+                }
                 let own = || V::new(e.t, e.v);
                 let num = |w: &str| if e.is_num() { Ok(own()) } else { err(TYPE, format!("Cannot {w} with non-numeric argument: {{{path}: {}}}", expr::json(&e))) };
                 let o = match name {
@@ -117,7 +132,7 @@ impl Update {
                     },
                     "$rename" => match e.as_str() {
                         Some(to) => {
-                            if segments(to)?.iter().chain(&segs).any(|s| s.starts_with(b"$")) {
+                            if segments(to)?.iter().chain(&segs).any(|s| &**s == b"$" || s.starts_with(b"$[")) {
                                 return bad(format!("The source and destination fields for $rename may not be dynamic: {path}: {}", expr::json(&e)));
                             }
                             Op::Rename(to.into())
@@ -153,7 +168,7 @@ impl Update {
                         }
                         Op::Bit(b)
                     }
-                    _ => return err(PARSE, format!("Unknown modifier: {name}. Expected a valid update modifier or pipeline-style update specified as an array")),
+                    _ => unreachable!("not in OPERATORS"),
                 };
                 items.push(Item { path: path.into(), segs, op: o, insert_only: name == "$setOnInsert" });
             }
@@ -187,9 +202,6 @@ impl Update {
             if fs.iter().any(|f: &(String, M)| f.0 == name) {
                 return err(PARSE, format!("Found multiple array filters with the same top-level field name {name}"));
             }
-            if !items.iter().any(|i| i.segs.iter().any(|s| s.strip_prefix(b"$[").and_then(|s| s.strip_suffix(b"]")) == Some(name.as_bytes()))) {
-                return err(PARSE, format!("The array filter for identifier '{name}' was not used in the update {}", expr::json(u)));
-            }
             fs.push((name, query::parse(f.v)?));
         }
         for i in &items {
@@ -198,6 +210,10 @@ impl Update {
                     return bad(format!("No array filter found for identifier '{}' in path '{}'", String::from_utf8_lossy(n), i.path));
                 }
             }
+        }
+        let used = |n: &str| items.iter().any(|i| i.segs.iter().any(|s| s.strip_prefix(b"$[").and_then(|s| s.strip_suffix(b"]")) == Some(n.as_bytes())));
+        if let Some((name, _)) = fs.iter().find(|f| !used(&f.0)) {
+            return err(PARSE, format!("The array filter for identifier '{name}' was not used in the update {}", expr::json(u)));
         }
         Ok(Update::Ops { items, positional, filters: fs })
     }
@@ -242,15 +258,21 @@ impl Update {
                 let d = o.begin();
                 if let Some(id) = id.or(get(u, b"_id")) {
                     if get(u, b"_id").is_some_and(|x| !x.same(&id)) {
-                        return err(66, "After applying the update, the (immutable) field '_id' was found to have been altered");
+                        return altered(&get(u, b"_id").unwrap());
                     }
-                    o.el(&id);
+                    o.el(&get(u, b"_id").unwrap_or(id));
                 }
                 iter(u).filter(|e| e.key != b"_id").for_each(|e| if e.t == TS && e.v == [0; 8] { o.raw(TS, e.key, &expr::stamp()) } else { o.el(&e) });
                 o.end(d);
                 o
             }
-            Update::Pipe(p) => agg::apply_update(p, old)?,
+            Update::Pipe(p) => {
+                let new = agg::apply_update(p, old, &mut wrote)?;
+                if let Some((a, b)) = get(old, b"_id").zip(get(&new, b"_id")).filter(|(a, b)| !a.same(b)) {
+                    return if a.t == ARRAY || b.t == ARRAY && !insert { err(53, "The '_id' value cannot be of type array") } else { altered(&b) };
+                }
+                new
+            }
             Update::Ops { items, positional, filters } => {
                 let fixed: Vec<Item>;
                 let mut list: Vec<&Item> = items.iter().filter(|i| insert || !i.insert_only).collect();
@@ -276,18 +298,33 @@ impl Update {
                     if let Op::Rename(to) = &i.op {
                         check_rename(old, i, to)?;
                         if let Some(v) = get_path(old, i.path.as_bytes()) {
+                            if to == "_id" && !insert {
+                                return err(66, "Performing an update on the path '_id' would modify the immutable field '_id'");
+                            }
                             extra.push(Item { path: to.clone(), segs: to.split('.').map(|s| s.as_bytes().into()).collect(), op: Op::Set(V::new(v.t, v.v)), insert_only: false });
                         }
                     }
                 }
                 list.extend(&extra);
+                for i in &list {
+                    match &*i.segs[0] {
+                        b"$id" if !matches!(i.op, Op::Unset) => return err(55, "Found $id field without a $ref before it, which is invalid."),
+                        s if s.starts_with(b"$") && !matches!(i.op, Op::Unset | Op::Rename(_)) => {
+                            let s = String::from_utf8_lossy(s);
+                            return err(52, format!("The dollar ($) prefixed field '{s}' in '{s}' is not allowed in the context of an update's replacement document. Consider using an aggregation pipeline with $replaceWith."));
+                        }
+                        _ => {}
+                    }
+                }
                 let mut o = Vec::with_capacity(old.len() + 64);
                 edit(old, false, &list, 0, filters, &mut o, &mut wrote)?;
                 o
             }
         };
+        // operators may not even change the type of a number
+        let kept = |a: El, b: El| a.t == b.t && a.v == b.v || !matches!(self, Update::Ops { .. }) && a.same(&b);
         let id = get(old, b"_id");
-        if !insert && !id.zip(get(&new, b"_id")).is_some_and(|(a, b)| a.t == b.t && a.v == b.v || a.same(&b)) {
+        if !(insert && id.is_none()) && !id.zip(get(&new, b"_id")).is_some_and(|(a, b)| kept(a, b)) {
             return err(66, "Performing an update on the path '_id' would modify the immutable field '_id'");
         }
         work::check()?;
@@ -295,7 +332,7 @@ impl Update {
             return err(15, "the update makes a document that is nested too deeply");
         }
         if new.len() > MAX_DOC {
-            return err(17419, format!("Resulting document after update is larger than {MAX_DOC}"));
+            return err(10334, format!("Resulting document after update is larger than {MAX_DOC}"));
         }
         Ok((new, wrote))
     }
@@ -313,8 +350,11 @@ impl Update {
         if let Some(w) = order.windows(2).find(|w| w[1].segs.starts_with(&w[0].segs)) {
             return err(54, format!("cannot infer query fields to set, path '{}' is matched twice", w[1].path));
         }
+        // fields in the order they were met, with those of one parent together
+        let place = |i: &Item| (1..=i.segs.len()).map(|n| items.iter().position(|x| x.segs.starts_with(&i.segs[..n]))).collect::<Vec<_>>();
+        order.sort_by_cached_key(|i| place(i));
         let mut start = Vec::new();
-        edit(EMPTY, false, &items.iter().collect::<Vec<_>>(), 0, &[], &mut start, &mut false)?;
+        edit(EMPTY, false, &order, 0, &[], &mut start, &mut false)?;
         let (new, _) = self.apply(&start, filter, true)?;
         // _id first, made here when nothing gave one
         let mut o = Vec::with_capacity(new.len() + 20);
@@ -411,7 +451,7 @@ fn edit(old: &[u8], array: bool, items: &[&Item], d: usize, filters: &[(String, 
         let group = &items[k..end];
         work::spend(1 + (end - k))?;
         if o.len() > 2 * MAX_DOC {
-            return err(17419, format!("Resulting document after update is larger than {MAX_DOC}"));
+            return err(10334, format!("Resulting document after update is larger than {MAX_DOC}"));
         }
         let skip = used[k];
         k = end;

@@ -289,7 +289,7 @@ def run_case(case, pair, db):
     if getattr(real[0], "broken", False): mistakes = [f"the function itself fails on MongoDB: {real[0].value}"]   # it would on both, and seem to pass
     diffs, missing = [], False
     for (name, step), a, b in zip(steps, ours, real):
-        if not b or a == b: continue
+        if not b or a == b or case.get("any_fields") and only_order(a, b): continue
         diffs.append({"step": name, "ours": shown(a), "mongodb": shown(b), "silent": a.kind == "ok" and not a.told and not missing, "lost": a.kind == "lost", "order": only_order(a, b)})
         missing |= a.kind != "ok" and b.kind == "ok" and changes_something(step)   # what differs after this is only its consequence
     if case.get("fails") is True and not refused: mistakes.append("marked as fails, but MongoDB refuses nothing")
