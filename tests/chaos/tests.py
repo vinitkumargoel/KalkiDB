@@ -1,5 +1,5 @@
 """The tests. Each is a function (cx) that returns a list of problems; cx.sets makes replica sets that are removed afterwards."""
-import os, random, time, uuid
+import os, random, threading, time, uuid
 from datetime import datetime, timezone
 import pymongo
 from bson import Binary, Int64, Timestamp
@@ -822,12 +822,115 @@ def streams_with_every_kind_of_change(cx):
                 c.app2.x.insert_one({"n": R.randrange(9)})
             n += 1
         except OperationFailure as e:
-            if e.code not in (2, 28, 14, 56, 40, 16837, 26, 112, 28689, 28724, 17053, 10065):
+            if e.code not in (2, 28, 14, 56, 40, 16837, 26, 112, 28689, 28724, 17124, 17053, 10065):  # which code an update is refused with is for the harness
                 raise
     # drop and rename end a stream on that collection, which is another case
     w.watchers = [x for x in w.watchers if not x.scope or "." not in x.scope or (setattr(x, "stopping", True), False)[1]]
     bad = w.judge()
     cx.note.append(f"{n} changes, {getattr(w, 'summary', '')}")
+    return bad
+
+
+@test("Change streams")
+def readers_that_the_log_overtakes(cx):
+    """The log and a capped collection run past slow readers. They must be told, never skip in silence; one that keeps up gets everything."""
+    rs, bad = cx.set(1, args=["--oplogSize", "16"]), []
+    s = rs.primary()
+    c = s.client()
+    s.raw({"setParameter": 1, "syncdelay": 1})  # MongoDB cuts its log only behind a checkpoint, once a minute
+    c.app.create_collection("cap", capped=True, size=1 << 20)
+    c.app.cap.insert_many([{"_id": -i, "n": -i} for i in range(10, 0, -1)])
+    c.app.c.insert_many([{"_id": -i, "n": -i} for i in range(10, 0, -1)])
+    log = c.local.oplog.rs
+    mark = log.find_one({"ns": "app.c"}, sort=[("$natural", 1)]) or log.find_one(sort=[("$natural", -1)])
+    mark = mark["ts"]
+
+    def begin(db, cmd):
+        r = s.raw(cmd, db)
+        if not r.get("ok"):
+            raise RuntimeError(f"{cmd}: {r}")
+        return r["cursor"]
+
+    slow = {
+        "change stream": ("app", "c", begin("app", {"aggregate": "c", "pipeline": [{"$changeStream": {"startAtOperationTime": mark}}], "cursor": {"batchSize": 1}})),
+        "tailable cursor on the log": ("local", "oplog.rs", begin("local", {"find": "oplog.rs", "filter": {"ts": {"$gte": mark}}, "tailable": True, "awaitData": True, "batchSize": 1})),
+        "cursor on the log": ("local", "oplog.rs", begin("local", {"find": "oplog.rs", "filter": {}, "batchSize": 1})),
+        "tailable cursor on a capped collection": ("app", "cap", begin("app", {"find": "cap", "tailable": True, "awaitData": True, "batchSize": 1})),
+        "cursor on a capped collection": ("app", "cap", begin("app", {"find": "cap", "batchSize": 1})),
+    }
+    token = slow["change stream"][2]["postBatchResumeToken"]
+
+    got, stop, last = {"stream": [], "capped": []}, threading.Event(), [None]
+
+    def follow(kind):
+        k = s.client()
+        try:
+            if kind == "stream":
+                with k.app.c.watch([{"$match": {"operationType": "insert"}}], start_at_operation_time=mark, max_await_time_ms=100) as w:
+                    while last[0] is None or not got[kind] or got[kind][-1] < last[0]:
+                        e = w.try_next()
+                        if e:
+                            got[kind].append(e["fullDocument"]["n"])
+                        elif stop.is_set():
+                            break
+            else:
+                q = k.app.cap.find({}, cursor_type=pymongo.CursorType.TAILABLE_AWAIT).max_await_time_ms(100)
+                while q.alive and (last[0] is None or not got[kind] or got[kind][-1] < last[0]):
+                    for x in q:
+                        got[kind].append(x["n"])
+                    if stop.is_set():
+                        break
+        except PyMongoError as e:
+            got[kind].append(f"{getattr(e, 'code', '')} {str(e)[:200]}")
+
+    readers = [threading.Thread(target=follow, args=(k,), daemon=True) for k in got]
+    for t in readers:
+        t.start()
+    n, end = 0, time.time() + 60
+    while time.time() < end and (log.find_one(sort=[("$natural", 1)])["ts"] <= mark or n < 400):
+        for _ in range(10):
+            c.app.c.insert_one({"n": n, "p": "z" * 100_000})
+            c.app.cap.insert_one({"n": n, "p": "z" * 1000})
+            n += 1
+        c.app.c.delete_many({"n": {"$lt": n - 50}})
+    for _ in range(3000):  # small ones, to run past everything in the capped collection
+        c.app.cap.insert_one({"n": n, "p": "z" * 1000})
+        n += 1
+    c.app.c.insert_one({"n": n})
+    c.app.cap.insert_one({"n": n})
+    last[0] = n
+    if log.find_one(sort=[("$natural", 1)])["ts"] <= mark:
+        return ["the log grows past its size and never forgets"]
+    for t in readers:
+        t.join(15)
+    stop.set()
+    for kind, have in got.items():
+        wrong = [x for x in have if not isinstance(x, int)]
+        have = [x for x in have if isinstance(x, int)]
+        if kind == "stream" and (wrong or have[-1:] != [n] or any(b <= a for a, b in zip(have, have[1:])) or set(range(400)) - set(have)):
+            bad.append(f"the stream that kept up: {len(have)} events, last {have[-1:]}, of {n}: {wrong}, {sorted(set(range(400)) - set(have))[:5]} missing")
+        if kind == "capped" and not wrong and have != sorted({*range(-10, n + 1)}):
+            bad.append(f"the tailable cursor skipped without a word: {sorted({*range(-10, n + 1)} - set(have))[:8]} missing, {len(have)} read")
+
+    said = {}
+    for name, (db, coll, cur) in slow.items():
+        r, seen = s.raw({"getMore": cur["id"], "collection": coll, "batchSize": 1000}, db), "-"
+        if r.get("ok"):
+            seen = [str(x.get("n", x.get("ts", (x.get("fullDocument") or {}).get("n"))))[:40] for x in r["cursor"]["nextBatch"][:3]]
+        said[name] = (r.get("code"), r.get("codeName"), sorted(r.get("errorLabels", [])), seen)
+    for how in {"resumeAfter": token}, {"startAfter": token}, {"startAtOperationTime": mark}:
+        r, seen = s.raw({"aggregate": "c", "pipeline": [{"$changeStream": how}], "cursor": {}}, "app"), "-"
+        for _ in range(5):  # it may only find out when it reads
+            if r.get("ok"):
+                seen = [(x["operationType"], str(x["documentKey"]["_id"])[-6:]) for x in r["cursor"].get("firstBatch", r["cursor"].get("nextBatch"))[:3]]
+                if seen:
+                    break
+                r = s.raw({"getMore": r["cursor"]["id"], "collection": "c", "maxTimeMS": 500}, "app")
+        said[f"a stream opened with {next(iter(how))}"] = (r.get("code"), r.get("codeName"), sorted(r.get("errorLabels", [])), seen)
+    for name, (code, *_, labels, seen) in said.items():
+        want = 286 if "opened" in name else 136
+        if code != want or labels != (["NonResumableChangeStreamError"] if want == 286 else []):
+            bad.append(f"{name}: " + (f"no error, goes on with {seen}" if code is None else f"error {code} {labels}") + f", where MongoDB says {want}")
     return bad
 
 
