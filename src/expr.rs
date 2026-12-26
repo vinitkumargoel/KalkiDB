@@ -57,7 +57,7 @@ impl<'a> Ctx<'a> {
 thread_local! {
     static NOW: Cell<i64> = const { Cell::new(0) };
     static RND: Cell<u64> = const { Cell::new(0) };
-    /// Is $$ROOT another document than $$CURRENT in what is being parsed?
+    /// Is this for $redact, where $$ROOT is another document than $$CURRENT, and which has variables of its own?
     static APART: Cell<bool> = const { Cell::new(false) };
 }
 /// Parses expressions for `run_within`.
@@ -246,9 +246,12 @@ pub fn parse(e: &El) -> Res<Ex> {
                 return Ok(match name {
                     "ROOT" if APART.get() => Ex::Path(Some(name.into()), segs),
                     "ROOT" | "CURRENT" => Ex::Path(None, segs),
-                    "NOW" => Ex::Now,
+                    "NOW" if segs.is_empty() => Ex::Now,
+                    "NOW" => Ex::Const(V::missing()),
+                    "CLUSTER_TIME" => return err(10071200, "system variable $$CLUSTER_TIME is not available in standalone mode"),
+                    "SEARCH_META" => return err(6347902, "Can't access $$SEARCH_META without a $search stage earlier in the pipeline"),
                     "REMOVE" => Ex::Const(V::missing()),
-                    "DESCEND" | "PRUNE" | "KEEP" => Ex::Const(resolve_v(V::str(&name.to_lowercase()), &segs)),
+                    "DESCEND" | "PRUNE" | "KEEP" if APART.get() => Ex::Const(resolve_v(V::str(&name.to_lowercase()), &segs)),
                     "" => return err(PARSE, "empty variable names are not allowed"),
                     _ => Ex::Path(Some(name.into()), segs),
                 });
