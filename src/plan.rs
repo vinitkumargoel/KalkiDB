@@ -899,6 +899,23 @@ fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choi
     let access = Access::Index { name: name.into(), ranges: vec![(lo, hi)], back: sorted == Some(true) && !w.sort.is_empty(), dedup: i.multikey, covered: covers(i, w), on_key: None, key_doc: i.def.key_doc.clone() };
     Ok(Choice::Ready(Plan { access, sorted: w.sort.is_empty() || sorted.is_some() }))
 }
+fn mentions(m: &M, path: &str) -> bool {
+    match m {
+        M::And(v) | M::Or(v) => v.iter().any(|m| mentions(m, path)),
+        M::Not(m) => mentions(m, path),
+        M::Path(p, _) => p.s == path,
+        _ => false,
+    }
+}
+/// Does a filter look for null? The documents have to tell that from a missing field.
+fn null(m: &M) -> bool {
+    match m {
+        M::And(v) | M::Or(v) => v.iter().any(null),
+        M::Path(_, P::Cmp(_, v)) => v.t == NULL,
+        M::Path(_, P::In(v, _)) => v.iter().any(|v| v.t == NULL),
+        _ => false,
+    }
+}
 fn covers(i: &Index, w: &Want) -> bool {
     let Some(f) = w.fields else { return false };
     if i.multikey || i.cut || !matches!(i.def.kind, Kind::Plain | Kind::Hashed) {
@@ -909,6 +926,13 @@ fn covers(i: &Index, w: &Want) -> bool {
         return false;
     }
     need.extend(w.sort.iter().map(|s| s.0.s.clone()));
+    // For find it is the plan alone that decides, as a missing field then shows as null.
+    // What a key can't give back is taken from its document.
+    if w.nulls && matches!(i.def.kind, Kind::Plain) {
+        // without a condition on the first field the filter is left to the documents
+        let bound = matches!(w.filter, M::True) || i.def.key.first().is_some_and(|(p, _)| mentions(w.filter, &p.s));
+        return bound && i.def.rule.is_none() && !null(w.filter) && need.iter().all(|f| i.def.key.iter().any(|(p, _)| p.s == *f));
+    }
     need.iter().all(|f| i.def.key.iter().enumerate().any(|(n, (p, _))| p.s == *f && p.segs.len() == 1 && i.readable(n, w.nulls).is_some())) && (0..i.def.key.len()).all(|n| i.readable(n, w.nulls).is_some())
 }
 

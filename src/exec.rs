@@ -442,7 +442,17 @@ impl Scan {
                         left -= per + (work::done() - from) / 4000 - paid;
                         paid = (work::done() - from) / 4000;
                         let mut go = true;
-                        if *covered || on_key.is_some() {
+                        if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
+                            fake.clear();
+                            let mut doc = || {
+                                run.docs += 1;
+                                d.doc(log, rid).unwrap()
+                            };
+                            if !from_key(ix, &buf[..buf.len() - 4], &mut doc, &mut fake) {
+                                return err(KILLED, "query plan killed :: the index no longer covers the query");
+                            }
+                            go = give(rid, &fake, run, &mut self.seen, None)?;
+                        } else if *covered || on_key.is_some() {
                             fake.clear();
                             let s = fake.begin();
                             let mut o = 0;
@@ -486,6 +496,63 @@ impl Scan {
     }
 }
 
+/// The document that a key makes up, where missing fields are null and paths are put back into documents.
+fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> bool {
+    let s = o.begin();
+    let (mut at, mut id, mut nested) = (0, None, false);
+    for (n, (path, desc)) in ix.def.key.iter().enumerate() {
+        let from = o.len();
+        nested |= path.segs.len() > 1;
+        match ix.readable(n, true).and_then(|(num, _)| decode(&key[at..], *desc, num, path.s.as_bytes(), o)) {
+            Some(used) => at += used,
+            None => {
+                // not all values can be had from keys
+                let Some(v) = ix.def.values_of(doc(), key) else { return false };
+                o.truncate(s + 4);
+                for (e, (path, _)) in iter(&v).zip(&ix.def.key) {
+                    let from = o.len();
+                    if matches!(e.t, MISSING | UNDEF) { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
+                    if path.s == "_id" {
+                        id = Some(from..o.len());
+                    }
+                }
+                nested |= ix.def.key.iter().any(|(p, _)| p.segs.len() > 1);
+                break;
+            }
+        }
+        if path.s == "_id" {
+            id = Some(from..o.len());
+        }
+    }
+    if let Some(r) = id.filter(|r| r.start > s + 4) {
+        o[s + 4..r.end].rotate_right(r.len()); // first, as in documents
+    }
+    o.end(s);
+    if nested {
+        let flat = o.split_off(s);
+        let paths: Vec<(Vec<&[u8]>, El)> = iter(&flat).map(|e| (e.key.split(|b| *b == b'.').collect(), e)).collect();
+        gather(&paths, 0, o);
+    }
+    true
+}
+/// A document of the values at these paths, of which the first `depth` names are the same.
+fn gather(paths: &[(Vec<&[u8]>, El)], depth: usize, o: &mut Vec<u8>) {
+    let d = o.begin();
+    for (n, (p, e)) in paths.iter().enumerate() {
+        if paths[..n].iter().any(|(q, _)| q[depth] == p[depth]) {
+            continue;
+        }
+        if p.len() == depth + 1 {
+            o.raw(e.t, p[depth], e.v);
+        } else {
+            let sub: Vec<_> = paths[n..].iter().filter(|(q, _)| q[depth] == p[depth] && q.len() > depth + 1).cloned().collect();
+            let mut inner = vec![];
+            gather(&sub, depth + 1, &mut inner);
+            o.raw(DOC, p[depth], &inner);
+        }
+    }
+    o.end(d);
+}
 /// {_id: ..} of a document.
 fn only_id(doc: &[u8]) -> Vec<u8> {
     let mut o = vec![];
