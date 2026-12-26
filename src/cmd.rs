@@ -203,6 +203,7 @@ impl Server {
                     return stop();
                 }
             }
+            crate::recent::tick(self);
             if crate::gate::shut() {
                 continue;
             }
@@ -711,6 +712,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
     let start = (profiling || weight > 0).then(Instant::now);
+    let about = crate::recent::clock();
     let op = if pooled {
         let killed = Arc::new(AtomicBool::new(false));
         cx.run.killed = Some(killed.clone());
@@ -899,6 +901,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if profiling && !crate::gate::shut() {
         admin::profile(&mut cx, start.unwrap().elapsed(), o.len() - mark, failed.as_ref());
     }
+    if let Some(took) = crate::recent::slow_since(about, start) {
+        crate::recent::keep(&mut cx, took, o.len() - mark, failed.as_ref());
+    }
     let exact = opt_str(opt_doc(body, "readConcern"), "level") == Some("linearizable");
     if !several && (exact || cx.concern.as_ref().is_some_and(|c| c.j || c.majority())) {
         cx.lsn = srv.db.log.written();
@@ -1071,7 +1076,7 @@ impl<'a> Cx<'a> {
         Ok(())
     }
     /// Works the signed-in users' rights out again after any change to users or roles.
-    fn refresh(&mut self) -> Res<()> {
+    pub fn refresh(&mut self) -> Res<()> {
         let v = self.srv.db.version.load(Acquire);
         if self.sess.ver != v {
             if self.sess.ids.iter().any(auth::is_member) {

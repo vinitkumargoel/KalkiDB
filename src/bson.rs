@@ -8,7 +8,7 @@ pub const MAX_DEPTH: usize = 180;
 const DEEPEST: usize = 200;
 /// The deepest nesting of what a query makes and sends back. Clients differ in what they take, so it is a bit above
 /// that of messages, and low enough for every walk through a document to be safe.
-const MADE: usize = 250;
+pub const MADE: usize = 250;
 pub const MISSING: u8 = 0x00; // never on the wire: "no such field"
 pub const DOUBLE: u8 = 0x01;
 pub const STR: u8 = 0x02;
@@ -274,7 +274,7 @@ pub fn too_deep(doc: &[u8]) -> bool {
 pub fn runs_deep(doc: &[u8]) -> bool {
     deeper(doc, MADE)
 }
-fn deeper(doc: &[u8], most: usize) -> bool {
+pub fn deeper(doc: &[u8], most: usize) -> bool {
     fn go(d: &[u8], left: usize) -> bool {
         // a level takes 7 bytes at least, so small documents need no look inside
         d.len() / 7 >= left && (left == 0 || iter(d).any(|e| matches!(e.t, DOC | ARRAY) && go(e.v, left - 1)))
@@ -496,6 +496,9 @@ impl<'a> El<'a> {
     pub fn cmp(&self, o: &El) -> Ordering {
         if self.t == I32 && o.t == I32 {
             return (rd32(self.v) as i32).cmp(&(rd32(o.v) as i32));
+        }
+        if self.t == DATE && o.t == DATE {
+            return (rd64(self.v) as i64).cmp(&(rd64(o.v) as i64));
         }
         class(self.t).cmp(&class(o.t)).then_with(|| self.cmp_same(o))
     }

@@ -18,6 +18,8 @@ pub enum Ex {
     Path(Option<String>, Vec<Box<[u8]>>),
     /// A path from a variable of an operator around this: how many operators up, and its position there.
     Var(u32, u32, Vec<Box<[u8]>>),
+    /// A path from a value that is held in place of a field, see `held`: how many steps up, and its position there.
+    Held(u32, u32, Vec<Box<[u8]>>),
     Now,
     Obj(Vec<(Box<[u8]>, Ex)>),
     Arr(Vec<Ex>),
@@ -42,15 +44,28 @@ impl<'a> Scope<'a> {
         Scope { vars, up: c.vars }
     }
 }
+/// Values that stand for the fields of a document, computed one step after the other.
+pub struct Held<'a> {
+    pub v: &'a [V<'a>],
+    pub up: Option<&'a Held<'a>>,
+}
 #[derive(Clone, Copy)]
 pub struct Ctx<'a> {
     root: &'a [u8],
     vars: Option<&'a Scope<'a>>,
     given: &'a [(&'a str, V<'a>)],
+    held: Option<&'a Held<'a>>,
 }
 impl<'a> Ctx<'a> {
     pub fn new(root: &'a [u8]) -> Ctx<'a> {
-        Ctx { root, vars: None, given: &[] }
+        Ctx { root, vars: None, given: &[], held: None }
+    }
+    /// For expressions that `Ex::hold` has changed.
+    pub fn holding(h: &'a Held<'a>) -> Ctx<'a> {
+        Ctx { held: Some(h), ..Ctx::new(EMPTY) }
+    }
+    pub fn held(&self) -> Option<&'a Held<'a>> {
+        self.held
     }
     pub fn with(&self, s: &'a Scope<'a>) -> Ctx<'a> {
         Ctx { vars: Some(s), ..*self }
@@ -483,7 +498,7 @@ impl Ex {
         Ok(match self {
             Ex::Const(v) => V { t: v.t, b: Bytes::Borrowed(&v.b) },
             Ex::Call(f) => return f.eval(c),
-            Ex::Path(_, segs) | Ex::Var(_, _, segs) => resolve(self.base(c)?, segs),
+            Ex::Path(_, segs) | Ex::Var(_, _, segs) | Ex::Held(_, _, segs) => resolve(self.base(c)?, segs),
             _ => return self.build(c),
         })
     }
@@ -502,6 +517,13 @@ impl Ex {
                     None => err(17276, "Use of undefined variable"),
                 }
             }
+            Ex::Held(up, at, _) => {
+                let mut h = c.held;
+                for _ in 0..*up {
+                    h = h.and_then(|h| h.up);
+                }
+                Ok(h.and_then(|h| h.v.get(*at as usize)).map_or(El::MISSING, |v| v.el()))
+            }
             Ex::Path(Some(name), _) => match c.given.iter().rev().find(|v| v.0 == name) {
                 Some((_, v)) => Ok(v.el()),
                 None => err(17276, format!("Use of undefined variable: {name}")),
@@ -514,7 +536,7 @@ impl Ex {
     pub fn seen<'a, 't>(&'a self, c: &Ctx<'a>, hold: &'t mut V<'a>) -> Res<El<'t>> {
         match self {
             Ex::Const(v) => return Ok(v.el()),
-            Ex::Path(_, segs) | Ex::Var(_, _, segs) => {
+            Ex::Path(_, segs) | Ex::Var(_, _, segs) | Ex::Held(_, _, segs) => {
                 let mut e = self.base(c)?;
                 let mut left = &segs[..];
                 while let Some((s, rest)) = left.split_first().filter(|_| e.t != ARRAY) {
@@ -619,11 +641,11 @@ impl Ex {
     }
     /// Runs with variables that have these values.
     pub fn run_with(&self, doc: &[u8], vars: &[(&str, V)]) -> Res<V<'static>> {
-        Ok(self.eval(&Ctx { root: doc, vars: None, given: vars })?.owned())
+        Ok(self.eval(&Ctx { given: vars, ..Ctx::new(doc) })?.owned())
     }
     fn parts(&self) -> Vec<&Ex> {
         match self {
-            Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Now | Ex::Meta(_) => vec![],
+            Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Held(..) | Ex::Now | Ex::Meta(_) => vec![],
             Ex::Obj(f) => f.iter().map(|x| &x.1).collect(),
             Ex::Arr(v) | Ex::And(v) | Ex::Or(v) => v.iter().collect(),
             Ex::Compare(_, a) => a.iter().collect(),
@@ -640,12 +662,30 @@ impl Ex {
                     *self = Ex::Const(resolve_v(v.clone(), segs));
                 }
             }
-            Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Now | Ex::Meta(_) => {}
+            Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Held(..) | Ex::Now | Ex::Meta(_) => {}
             Ex::Obj(f) => f.iter_mut().for_each(|x| x.1.bind(vars)),
             Ex::Arr(v) | Ex::And(v) | Ex::Or(v) => each(v),
             Ex::Compare(_, a) => each(&mut a[..]),
             Ex::Call(f) => each(&mut f.args),
             Ex::Js(f) => f.bind(vars),
+        }
+    }
+    /// Reads held values in place of the document's fields. `at` tells how many steps up a field is, and its position there.
+    /// None if it reads anything else of the document.
+    pub fn hold(&mut self, at: &mut dyn FnMut(&[u8]) -> Option<(usize, usize)>) -> Option<()> {
+        let mut each = |v: &mut [Ex]| v.iter_mut().try_for_each(|x| x.hold(at));
+        match self {
+            Ex::Path(None, segs) => {
+                let (up, i) = at(segs.first()?)?;
+                *self = Ex::Held(up as u32, i as u32, segs.split_off(1));
+                Some(())
+            }
+            Ex::Const(_) | Ex::Var(..) | Ex::Now => Some(()),
+            Ex::Path(..) | Ex::Held(..) | Ex::Meta(_) | Ex::Js(_) => None,
+            Ex::Obj(f) => f.iter_mut().try_for_each(|x| x.1.hold(at)),
+            Ex::Arr(v) | Ex::And(v) | Ex::Or(v) => each(v),
+            Ex::Compare(_, a) => each(&mut a[..]),
+            Ex::Call(f) => each(&mut f.args),
         }
     }
     /// The same with other names for the fields it reads; None if one of them has none.
@@ -654,7 +694,7 @@ impl Ex {
         Some(match self {
             Ex::Path(None, p) => Ex::Path(None, f(&p.iter().map(|x| String::from_utf8_lossy(x)).collect::<Vec<_>>().join("."))?.split('.').map(|s| s.as_bytes().into()).collect()),
             Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Now => self.clone(),
-            Ex::Meta(_) | Ex::Js(_) => return None,
+            Ex::Held(..) | Ex::Meta(_) | Ex::Js(_) => return None,
             Ex::Obj(v) => Ex::Obj(v.iter().map(|(k, x)| Some((k.clone(), x.renamed(f)?))).collect::<Option<_>>()?),
             Ex::Arr(v) => Ex::Arr(each(v)?),
             Ex::And(v) => Ex::And(each(v)?),
@@ -675,7 +715,7 @@ impl Ex {
                 out.push(s.iter().map(|x| String::from_utf8_lossy(x)).collect::<Vec<_>>().join("."));
                 true
             }
-            Ex::Meta(_) => false,
+            Ex::Held(..) | Ex::Meta(_) => false,
             Ex::Js(f) => f.deps(out),
             x => x.parts().into_iter().all(|x| x.deps(out)),
         }

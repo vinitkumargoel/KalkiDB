@@ -7,6 +7,7 @@ use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::follow::{Tap, Token};
 use crate::geonear::GeoNear;
+use crate::held::Fast;
 use crate::meta;
 use crate::project::Proj;
 use crate::query::{Cmp, M, P, Path};
@@ -31,12 +32,16 @@ impl Key {
             Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e.deps(out),
         }
     }
-    fn bind(&mut self, vars: &[(String, V<'static>)]) {
+    pub fn ex_mut(&mut self) -> &mut Ex {
         match self {
-            Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e.bind(vars),
+            Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e,
         }
     }
-    fn of<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
+    fn bind(&mut self, vars: &[(String, V<'static>)]) {
+        self.ex_mut().bind(vars);
+    }
+    #[inline(always)]
+    pub fn of<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
         let v = match self {
             Key::Ex(e) => e.eval(c)?,
             Key::Field(k, e) => {
@@ -211,6 +216,8 @@ struct Op {
     w: Work,
     buf: Vec<u8>,
     mem: Mem,
+    /// How to get from here through the next $group or $facet without making documents.
+    fast: Option<Box<Fast>>,
 }
 /// Finished documents.
 #[derive(Default)]
@@ -261,6 +268,7 @@ impl Pipe {
     fn new(stages: Vec<Stage>) -> Pipe {
         let mut ops: Vec<Op> = vec![];
         let mut it = stages.into_iter();
+        let mut fast = Fast::new(it.as_slice());
         while let Some(s) = it.next() {
             let w = match &s {
                 Stage::Limit(n) | Stage::Skip(n) => Work::Left(*n),
@@ -276,7 +284,9 @@ impl Pipe {
                 },
                 _ => Work::None,
             };
-            ops.push(Op { s, w, buf: vec![], mem: Mem::default() });
+            let next = if matches!(s, Stage::Project(_)) { None } else { Fast::new(it.as_slice()) };
+            let fast = std::mem::replace(&mut fast, next).map(Box::new);
+            ops.push(Op { s, w, buf: vec![], mem: Mem::default(), fast });
         }
         Pipe { ops, ..Default::default() }
     }
@@ -312,6 +322,9 @@ fn most(rest: &[Stage]) -> usize {
 }
 /// Pushes one document into the stages. False: no more are wanted.
 fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res<bool> {
+    if ops.first().is_some_and(|o| o.fast.is_some()) && fed(ops, doc)? {
+        return Ok(true);
+    }
     let Some((op, rest)) = ops.split_first_mut() else {
         fits(doc)?;
         out.mem.grow(doc.len() as isize)?;
@@ -322,7 +335,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         out.n += 1;
         return Ok(true);
     };
-    let Op { s, w, buf, mem } = op;
+    let Op { s, w, buf, mem, .. } = op;
     work::spend(1)?;
     match (s, w) {
         (Stage::Match(m), _) => {
@@ -380,20 +393,9 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Group(key, accs), Work::Groups(g)) => {
             let c = Ctx::new(doc);
-            let (mut i, mut grew) = (0, 0);
             // a constant puts every document in the first group
-            if g.list.is_empty() || !matches!(key, Key::Ex(Ex::Const(_))) {
-                let id = key.of(&c)?;
-                let (had, size) = (g.list.len(), id.b.len());
-                i = g.slot(id, accs);
-                if g.list.len() > had {
-                    grew = (size + 100 + accs.len() * std::mem::size_of::<St>()) as isize;
-                }
-            }
-            for (a, s) in accs.iter().zip(&mut g.list[i].2) {
-                grew += a.add(s, &c, doc)?;
-            }
-            mem.grow(grew)?;
+            let id = if g.list.is_empty() || !matches!(key, Key::Ex(Ex::Const(_))) { Some(key.of(&c)?) } else { None };
+            mem.grow(g.add(id, accs, &c, doc)?)?;
             Ok(true)
         }
         (Stage::Sort(spec), Work::Sort { v, n, top }) => {
@@ -514,7 +516,41 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         _ => feed(rest, doc, out, env),
     }
 }
+/// Takes a document through the projections and the $group or $facet that come first. False: that has to be done one by one.
+fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
+    let Some(f) = ops[0].fast.take() else { return Ok(false) };
+    work::spend(1)?;
+    let done = match ops.iter_mut().find(|o| !matches!(o.s, Stage::Project(_))) {
+        Some(to) => f.each(doc, &mut |i, id, c| {
+            let to = if let Work::Facet(p) = &mut to.w { &mut p[i].ops[0] } else { &mut *to };
+            let Op { w: Work::Groups(g), mem, .. } = to else { return Ok(()) };
+            let (key, accs) = &f.groups[i];
+            // a constant puts every document in the first group
+            let id = if !g.list.is_empty() && matches!(key, Key::Ex(Ex::Const(_))) { None } else { Some(id) };
+            mem.grow(g.add(id, accs, c, EMPTY)?)
+        }),
+        None => Ok(false),
+    };
+    ops[0].fast = Some(f);
+    done
+}
 impl Groups {
+    /// Adds a document to the group with this id, or to the first one. Gives the bytes it took.
+    #[inline(always)]
+    fn add<'a>(&mut self, id: Option<V>, accs: &'a [AccDef], c: &Ctx<'a>, doc: &[u8]) -> Res<isize> {
+        let (mut i, mut grew) = (0, 0);
+        if let Some(id) = id {
+            let (had, size) = (self.list.len(), id.b.len());
+            i = self.slot(id, accs);
+            if self.list.len() > had {
+                grew = (size + 100 + accs.len() * std::mem::size_of::<St>()) as isize;
+            }
+        }
+        for (a, s) in accs.iter().zip(&mut self.list[i].2) {
+            grew += a.add(s, c, doc)?;
+        }
+        Ok(grew)
+    }
     fn slot(&mut self, id: V, accs: &[AccDef]) -> usize {
         let h = id.el().hash();
         let new = self.list.len() as u32;

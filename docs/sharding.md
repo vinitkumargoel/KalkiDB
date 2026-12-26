@@ -1,9 +1,8 @@
 # Sharding: how it works
 
-**Switched off for now: it is not safe.** A write that was confirmed just before its chunk moves to another shard can be lost, without any server
-failing, and chunks stop moving after a shard has changed its primary. The server refuses `--shardsvr`, `--configsvr` and `--configdb` until this is fixed.
-Only for tests on data that you can lose, set the environment variable `SANDPIPERDB_UNSAFE_SHARDING=1`. Single servers and replica sets
-don't move chunks and are not affected.
+Sharding is the newest part of SandpiperDB. Earlier builds could lose a confirmed write when a chunk moved; those faults are fixed, and
+the tests in `tests/chaos` now move thousands of chunks, under load and while servers are killed, without losing one. It has had no
+real use yet, so try it beside your data before you rely on it.
 
 A sharded cluster is one program in three parts, as in MongoDB: shards (`--shardsvr --replSet <name>`), config servers
 (`--configsvr --replSet <name>`) and routers (`--configdb <name>/<host>`). A router keeps no data and needs no `--dbpath`. Shards and
@@ -87,4 +86,5 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 - Unknown options of sharding commands are refused. MongoDB ignores some of them.
 - Commands about one replica set (`replSetGetStatus`, `fsync`, `compact`, `profile`) are refused at a router: send them to the shard.
 - The events of sharding commands that `showExpandedEvents` adds (`shardCollection`, `refineCollectionShardKey`, `reshardCollection`) are not in change streams.
-- A cursor that a killed router left behind stays open for ten minutes, as in MongoDB, and until then a move back of the same chunk waits.
+- A cursor that a killed router left behind stays open for ten minutes, as in MongoDB. Until then a move back of the same chunk gives up after
+  10 seconds (error 262) and has to be tried again.
