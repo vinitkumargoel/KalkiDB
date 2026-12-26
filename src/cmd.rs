@@ -1711,7 +1711,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let rids = opt_bool(b, "showRecordId", false) && !q.keys && !get(opt_doc(b, "projection"), b"$recordId").is_some_and(|e| !e.truthy());
     let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none() && !q.keys;
-    let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run)?;
+    let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run).map_err(|e| e.sorting("find", &ns))?;
     cu.rids = rids;
     if tail {
         cu.follow()?;
@@ -2116,7 +2116,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         return Ok((Agg::follow(Tap::Oplog(t), stages), ns));
     }
     let mut env = Env::new(srv, &mut cx.run, cx.db);
-    let a = Agg::open(&mut env, from, stages, hint(body)?, &mut |_, _| Ok(made.take().unwrap_or_default()))?;
+    let a = Agg::open(&mut env, from, stages, hint(body)?, &mut |_, _| Ok(made.take().unwrap_or_default())).map_err(|e| e.sorting("aggregate", &ns))?;
     Ok((a, ns))
 }
 fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

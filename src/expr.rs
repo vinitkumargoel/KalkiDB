@@ -626,6 +626,25 @@ impl Ex {
             Ex::Js(f) => f.bind(vars),
         }
     }
+    /// The same with other names for the fields it reads; None if one of them has none.
+    pub fn renamed(&self, f: &dyn Fn(&str) -> Option<String>) -> Option<Ex> {
+        let each = |v: &[Ex]| v.iter().map(|x| x.renamed(f)).collect::<Option<Vec<_>>>();
+        Some(match self {
+            Ex::Path(None, p) => Ex::Path(None, f(&p.iter().map(|x| String::from_utf8_lossy(x)).collect::<Vec<_>>().join("."))?.split('.').map(|s| s.as_bytes().into()).collect()),
+            Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Now => self.clone(),
+            Ex::Meta(_) | Ex::Js(_) => return None,
+            Ex::Obj(v) => Ex::Obj(v.iter().map(|(k, x)| Some((k.clone(), x.renamed(f)?))).collect::<Option<_>>()?),
+            Ex::Arr(v) => Ex::Arr(each(v)?),
+            Ex::And(v) => Ex::And(each(v)?),
+            Ex::Or(v) => Ex::Or(each(v)?),
+            Ex::Compare(r, a) => Ex::Compare(*r, Box::new([a[0].renamed(f)?, a[1].renamed(f)?])),
+            Ex::Call(c) => {
+                let mut c = c.clone();
+                c.args = each(&c.args)?;
+                Ex::Call(c)
+            }
+        })
+    }
     /// Fields of the document this reads; None when it needs the whole document.
     pub fn deps(&self, out: &mut Vec<String>) -> bool {
         match self {

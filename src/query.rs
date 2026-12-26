@@ -863,6 +863,20 @@ impl M {
             _ => None,
         }
     }
+    /// The same with other names for the fields it reads; None if one of them has none.
+    pub fn renamed(&self, f: &dyn Fn(&str) -> Option<String>) -> Option<M> {
+        let each = |v: &[M]| v.iter().map(|m| m.renamed(f)).collect::<Option<Vec<_>>>();
+        Some(match self {
+            M::True => M::True,
+            M::False => M::False,
+            M::And(v) => M::And(each(v)?),
+            M::Or(v) => M::Or(each(v)?),
+            M::Not(m) => M::Not(Box::new(m.renamed(f)?)),
+            M::Path(p, x) => M::Path(Path::new(&f(&p.s)?), x.clone()),
+            M::Expr(e) => M::Expr(Box::new(e.renamed(f)?)),
+            _ => return None,
+        })
+    }
     /// Roughly how many tests this makes on a document.
     pub fn weight(&self) -> usize {
         match self {

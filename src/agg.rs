@@ -140,9 +140,17 @@ pub trait Step: Send + Sync {
     }
     /// The rights it needs: database, collection and action.
     fn needs(&self, _at: &At, _out: &mut Vec<Need>) {}
-    /// The one path it writes, when it changes nothing else.
+    /// The one path it writes, when it gives every document it gets and changes nothing else.
     fn writes(&self) -> Option<&str> {
         None
+    }
+    /// Does it put its input in an order of its own?
+    fn sorts(&self) -> bool {
+        false
+    }
+    /// Does it only leave out documents and fields?
+    fn takes_away(&self) -> bool {
+        false
     }
 }
 pub type Need = (String, String, &'static str);
@@ -931,6 +939,7 @@ impl Agg {
             let mut all = parse(&El { t: ARRAY, key: b"", v: &v.pipeline }, &At { db: env.dbname, coll: Some(&v.on) })?;
             all.append(&mut stages);
             stages = all;
+            crate::optimize::optimize(&mut stages);
             a.aside = stages.iter().any(Stage::aside);
             coll = find(env, &v.on)?;
         }

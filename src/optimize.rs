@@ -1,35 +1,110 @@
 //! Moves and drops stages before a pipeline runs, so that less has to be done. What MongoDB leaves out makes no errors
 //! either, so this also decides whether some mistakes in the data are noticed.
-use crate::agg::{Key, Stage};
-use crate::query::M;
+use crate::agg::{Key, Lookup, Stage};
+use crate::bson::*;
+use crate::expr::{self, Ex};
+use crate::logic::Rel;
+use crate::project::Proj;
+use crate::query::{M, P};
 
 pub fn optimize(v: &mut Vec<Stage>) {
     for s in v.iter_mut() {
         s.inner_mut().into_iter().for_each(optimize);
+        if let Stage::Match(m) = s
+            && matches!(m, M::Expr(e) if matches!(&**e, Ex::Const(v) if !v.el().truthy()))
+        {
+            *m = M::False;
+        }
     }
     // each filter moves as far to the front as it can; the parts that cannot stay behind
     for i in 1..v.len() {
+        advance(v, i);
+    }
+    ahead_of_redact(v);
+    v.retain(|s| !matches!(s, Stage::Match(M::True) | Stage::Skip(0)));
+    let mut moved = false;
+    for i in 1..v.len() {
         let mut i = i;
-        while i > 0 && matches!(v[i], Stage::Match(_)) && forward(v, i) {
+        while i > 0 && swaps(&v[i - 1], &v[i]) {
+            v.swap(i - 1, i);
             i -= 1;
+            moved = true;
         }
     }
-    v.retain(|s| !matches!(s, Stage::Match(M::True)));
+    if moved {
+        // what they stood in the way of
+        for i in 1..v.len() {
+            advance(v, i);
+        }
+        v.retain(|s| !matches!(s, Stage::Match(M::True)));
+    }
+    // an order that another one follows
+    for i in (1..v.len()).rev() {
+        let sorts = match &v[i] {
+            Stage::Sort(_) => true,
+            Stage::Window { by, sort, .. } => !sort.is_empty() || !matches!(by, Ex::Const(_)),
+            Stage::Step(s) => s.sorts(),
+            _ => false,
+        };
+        if sorts && matches!(v[i - 1], Stage::Sort(_)) {
+            v.remove(i - 1);
+        }
+    }
     unneeded(v);
+    narrow(v);
+}
+fn advance(v: &mut Vec<Stage>, mut i: usize) {
+    while i > 0 && matches!(v[i], Stage::Match(_)) && forward(v, i) {
+        i -= 1;
+    }
+}
+/// Does it give one document for each it gets?
+fn one_each(s: &Stage) -> bool {
+    match s {
+        Stage::Project(_) | Stage::Root(..) | Stage::Lookup(_) => true,
+        Stage::Step(s) => s.writes().is_some(),
+        _ => false,
+    }
+}
+/// May the second of two stages go first? With an order, a skip or a limit in front there is less for the other to do.
+fn swaps(first: &Stage, s: &Stage) -> bool {
+    let to = match first {
+        Stage::Lookup(l) => Some(&l.to.s[..]),
+        Stage::Step(s) => s.writes(),
+        _ => None,
+    };
+    match s {
+        Stage::Skip(_) | Stage::Limit(_) => one_each(first),
+        Stage::Sort(by) => to.is_some_and(|to| !by.iter().any(|(p, _)| p.s.starts_with('\0') || meet(&p.s, to))),
+        _ => false,
+    }
 }
 /// Swaps the filter at i, or a part of it, with the stage before it. False when all of it has to stay.
 fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
+    if joins(v, i) {
+        return false;
+    }
     let Stage::Match(m) = &v[i] else { return false };
-    let (go, stay): (Vec<M>, Vec<M>) = parts(m).into_iter().partition(|m| passes(m, &v[i - 1]));
+    // MongoDB leaves the whole filter behind the $group then
+    if matches!(&v[i - 1], Stage::Group(k, _) if !matches!(k, Key::Ex(Ex::Obj(_)))) && !typeless(m) {
+        return false;
+    }
+    let (mut go, mut stay) = (vec![], vec![]);
+    for m in parts(m) {
+        match before(&m, &v[i - 1]) {
+            Some(m) => go.push(m),
+            None => stay.push(m),
+        }
+    }
     if go.is_empty() {
         return false;
     }
-    let m = if go.len() == 1 { go.into_iter().next().unwrap_or(M::True) } else { M::And(go) };
+    let m = all(go);
     if let Stage::Union(_, p) = &mut v[i - 1] {
         p.push(Stage::Match(m.clone()));
         optimize(p);
     }
-    v[i] = Stage::Match(if stay.is_empty() { M::True } else { M::And(stay) });
+    v[i] = Stage::Match(all(stay));
     v.insert(i - 1, Stage::Match(m));
     // what is left of the filter is where the old one was; the stage in between has moved back
     if matches!(v[i + 1], Stage::Match(M::True)) {
@@ -37,27 +112,171 @@ fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
     }
     true
 }
+/// A filter on documents that a $lookup and an $unwind have just added goes into the pipeline of the $lookup.
+fn joins(v: &mut Vec<Stage>, i: usize) -> bool {
+    let [.., Stage::Lookup(l), Stage::Unwind { path, index: None, keep: false }, Stage::Match(m)] = &mut v[..=i] else { return false };
+    if *path != l.to || matches!(m, M::True) {
+        return false;
+    }
+    let below = |p: &str| p.strip_prefix(&path.s).and_then(|p| p.strip_prefix('.')).map(str::to_string);
+    let (mut go, mut stay) = (vec![], vec![]);
+    for m in parts(m) {
+        match m.renamed(&below).filter(|_| !m.has_expr()) {
+            Some(m) => go.push(m),
+            None => stay.push(m),
+        }
+    }
+    if go.is_empty() {
+        return false;
+    }
+    inside(l, all(go));
+    v[i] = Stage::Match(all(stay));
+    // the rest may go on, as nothing is left to move here
+    forward(v, i)
+}
+fn inside(l: &mut Lookup, m: M) {
+    l.pipe.push(Stage::Match(m));
+    optimize(&mut l.pipe);
+}
+fn all(mut v: Vec<M>) -> M {
+    match v.len() {
+        0 => M::True,
+        1 => v.remove(0),
+        _ => M::And(v),
+    }
+}
 fn parts(m: &M) -> Vec<M> {
     match m {
         M::And(v) => v.iter().flat_map(parts).collect(),
         m => vec![m.clone()],
     }
 }
-/// Is the filter's answer the same before the stage?
-fn passes(m: &M, s: &Stage) -> bool {
+/// The filter to put before the stage in place of this one after it, if there is one.
+fn before(m: &M, s: &Stage) -> Option<M> {
     let mut paths = vec![];
     if !reads(m, &mut paths) {
-        return matches!(s, Stage::Sort(_)) && !matches!(m, M::Near(_) | M::Sample(_));
+        return (matches!(s, Stage::Sort(_)) && !matches!(m, M::Near(_) | M::Sample(_))).then(|| m.clone());
     }
     // what is written below a field may replace an array or a value there, and with it all of its other fields
     let free = |written: &str| !paths.iter().any(|p| p.split('.').next() == written.split('.').next());
-    match s {
+    let passes = match s {
         Stage::Sort(_) | Stage::Union(..) => true,
-        Stage::Project(p) => paths.iter().all(|x| p.keeps(x)),
+        Stage::Project(p) => return m.renamed(&|x| p.origin(x)),
         Stage::Unwind { path, index, .. } => !paths.iter().any(|p| meet(p, &path.s)) && index.as_ref().is_none_or(|p| free(&p.s)),
         Stage::Lookup(l) => free(&l.to.s),
         Stage::Step(s) => s.writes().is_some_and(free),
+        Stage::Group(k, _) if by_value(m, !matches!(k, Key::Ex(Ex::Obj(_)))) => return m.renamed(&|x| key_path(k, x)),
+        Stage::Root(e, _) if !m.has_expr() => {
+            // documents without such a field have to come through, for they are an error
+            let k = field(e)?;
+            let m = m.renamed(&|x| Some(format!("{k}.{x}")))?;
+            let mut o = vec![];
+            let d = o.begin();
+            let a = o.begin_el(ARRAY, b"$ne");
+            let t = o.begin_el(DOC, b"0");
+            o.str("$type", &format!("${k}"));
+            o.end(t);
+            o.str("1", "object");
+            o.end(a);
+            o.end(d);
+            let other = expr::parse(&El { t: DOC, key: b"", v: &o }).ok()?;
+            return Some(M::Or(vec![m, M::Expr(Box::new(other))]));
+        }
         _ => false,
+    };
+    passes.then(|| m.clone())
+}
+/// The name in an expression that is nothing but a field of the document.
+fn field(e: &Ex) -> Option<&str> {
+    let Ex::Path(None, p) = e else { return None };
+    if let [k] = &p[..] { std::str::from_utf8(k).ok() } else { None }
+}
+/// Where a path into what a $group makes comes from.
+fn key_path(k: &Key, path: &str) -> Option<String> {
+    let mut rest = path.strip_prefix("_id")?;
+    let mut next = || {
+        let (name, left) = rest.strip_prefix('.').map(|r| r.split_at(r.find('.').unwrap_or(r.len())))?;
+        rest = left;
+        Some(name.as_bytes())
+    };
+    let mut e = match k {
+        Key::Field(n, e) => Some(e).filter(|_| next() == Some(&**n))?,
+        Key::Ex(e) => e,
+        Key::Bucket(..) => return None,
+    };
+    while let Ex::Obj(f) = e {
+        let name = next()?;
+        e = &f.iter().find(|x| *x.0 == *name)?.1;
+    }
+    let from = field(e)?;
+    (rest.is_empty() || rest.starts_with('.')).then(|| format!("{from}{rest}"))
+}
+/// Is the answer the same for all values that a $group takes for one? `whole`: null and a missing field are one to it.
+fn by_value(m: &M, whole: bool) -> bool {
+    let scalar = |x: &Ex| matches!(x, Ex::Const(v) if !matches!(v.t, NULL | UNDEF | MISSING | ARRAY | DOC));
+    match m {
+        M::False => true,
+        M::And(v) | M::Or(v) => v.iter().all(|m| by_value(m, whole)),
+        M::Not(m) => by_value(m, whole),
+        M::Path(_, P::Elem(m)) => by_value(m, whole),
+        M::Path(_, P::Exists | P::Type(_)) => !whole,
+        M::Path(_, P::Geo(..)) => false,
+        M::Path(..) => true,
+        M::Expr(e) => match &**e {
+            Ex::Compare(Rel::Eq | Rel::Gt | Rel::Gte | Rel::Lt | Rel::Lte, x) => matches!((&x[0], &x[1]), (Ex::Path(None, _), c) | (c, Ex::Path(None, _)) if scalar(c)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+/// Is there no test in it for the type of a field or for having it?
+fn typeless(m: &M) -> bool {
+    match m {
+        M::And(v) | M::Or(v) => v.iter().all(typeless),
+        M::Not(m) | M::Path(_, P::Elem(m)) => typeless(m),
+        M::Path(_, P::Exists | P::Type(_)) => false,
+        _ => true,
+    }
+}
+/// A $redact can only take away. So whatever a filter after it wants to find has to be there before it as well, and most
+/// documents may not even get to it.
+fn ahead_of_redact(v: &mut Vec<Stage>) {
+    let mut i = 1;
+    while i < v.len() {
+        if let (Stage::Step(s), Stage::Match(m)) = (&v[i - 1], &v[i])
+            && s.takes_away()
+            && let Some(m) = there(m)
+        {
+            v.insert(i - 1, Stage::Match(m));
+            i += 1;
+            let n = v.len();
+            advance(v, i - 2);
+            // a part may have stayed behind
+            i += v.len() - n;
+        }
+        i += 1;
+    }
+}
+/// The part of a filter that only holds for documents with certain values in them.
+fn there(m: &M) -> Option<M> {
+    let sure = |v: &V| !matches!(v.t, DOC | ARRAY | NULL | UNDEF | MISSING);
+    let one = |m: &M| match m {
+        M::Path(_, p) => match p {
+            P::Cmp(_, v) => sure(v).then(|| m.clone()),
+            P::In(v, _) => v.iter().all(sure).then(|| m.clone()),
+            P::Type(_) | P::Mod(..) | P::Regex(..) | P::Bits(_) => Some(m.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    match m {
+        M::And(v) => {
+            let v: Vec<M> = v.iter().filter_map(there).collect();
+            (!v.is_empty()).then(|| all(v))
+        }
+        M::Or(v) => v.iter().map(there).collect::<Option<Vec<M>>>().map(M::Or),
+        M::Path(p, P::Elem(x)) => there(x).map(|x| M::Path(p.clone(), P::Elem(Box::new(x)))),
+        m => one(m),
     }
 }
 /// Is one path the other or below it?
@@ -98,6 +317,79 @@ fn unneeded(v: &mut Vec<Stage>) {
             if let Some(Stage::Project(p)) = end.checked_sub(1).map(|i| &mut v[i]) {
                 p.prune(&need);
             }
+        }
+    }
+}
+/// Fields of the documents given to these stages that they read, as far as MongoDB finds that out: None for all of them.
+fn wanted(v: &[Stage]) -> Option<Vec<String>> {
+    let (mut o, mut made): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    let top = |p: &str| p.split('.').next().unwrap_or_default().to_string();
+    for s in v {
+        let (mut r, mut new, mut last) = (vec![], vec![], false);
+        let known = match s {
+            Stage::Limit(_) | Stage::Skip(_) => true,
+            Stage::Match(m) => reads(m, &mut r),
+            Stage::Sort(s) => {
+                r.extend(s.iter().map(|x| x.0.s.clone()));
+                !r.iter().any(|p| p.starts_with('\0'))
+            }
+            Stage::Unwind { path, index, .. } => {
+                r.push(path.s.clone());
+                new.extend(index.iter().map(|p| p.s.clone()));
+                true
+            }
+            Stage::Project(p) => {
+                last = p.includes();
+                p.computed(&mut new) && if last { p.deps(&mut r) } else { p.reads(&mut r) }
+            }
+            Stage::Window { by, sort, out } => {
+                r.extend(sort.iter().map(|x| x.0.s.clone()));
+                new.extend(out.iter().map(|w| w.to.s.clone()));
+                by.deps(&mut r) && out.iter().all(|w| w.acc.deps(&mut r) && w.key.deps(&mut r))
+            }
+            Stage::Group(k, a) => {
+                last = true;
+                k.deps(&mut r) && a.iter().all(|a| a.deps(&mut r))
+            }
+            Stage::Count(_) => {
+                last = true;
+                true
+            }
+            _ => false,
+        };
+        if !known {
+            return None;
+        }
+        // of a dotted path the rest is still that of the document
+        r.extend(new.iter().filter(|p| p.contains('.')).cloned());
+        for p in r.into_iter().map(|p| top(&p)) {
+            if !made.contains(&p) && !o.contains(&p) {
+                o.push(p);
+            }
+        }
+        if last {
+            return Some(o);
+        }
+        made.extend(new);
+    }
+    None
+}
+/// Tells computed fields that take the place of others nobody reads, for MongoDB doesn't get those out of the collection:
+/// the new ones then come last. Before windows, which hold all documents, the fields that nobody reads are dropped.
+fn narrow(v: &mut Vec<Stage>) {
+    let Some(want) = wanted(v) else { return };
+    for i in 0..v.len() {
+        match &mut v[i] {
+            Stage::Project(p) => {
+                p.move_last(&want);
+                return;
+            }
+            Stage::Window { .. } => {
+                v.insert(i, Stage::Project(Proj::only(&want)));
+                return;
+            }
+            Stage::Match(_) | Stage::Sort(_) | Stage::Limit(_) | Stage::Skip(_) => {}
+            _ => return,
         }
     }
 }

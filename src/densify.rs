@@ -179,6 +179,9 @@ impl Densify {
     }
 }
 impl Step for Densify {
+    fn sorts(&self) -> bool {
+        true
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }
