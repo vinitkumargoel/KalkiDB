@@ -18,9 +18,9 @@ pub struct Own {
     opened: Condvar,
     /// Held while someone takes the lock.
     taking: Mutex<()>,
+    /// A counter of each network thread, and of each seat of an application: odd while it works, even while it waits for clients.
+    loops: Mutex<Vec<Arc<AtomicU64>>>,
 }
-/// A counter of each network thread: odd while it works, even while it waits for clients.
-static LOOPS: Mutex<Vec<Arc<AtomicU64>>> = Mutex::new(vec![]);
 const STEP: Duration = Duration::from_millis(100);
 
 thread_local! {
@@ -30,9 +30,23 @@ thread_local! {
 /// Makes the caller a network thread, which must never wait here: the unlock may have to come through it.
 pub fn join() -> Arc<AtomicU64> {
     FREE.set(true);
+    counter()
+}
+/// A counter for `swift`, which is forgotten once the caller drops it.
+pub fn counter() -> Arc<AtomicU64> {
     let n = Arc::new(AtomicU64::new(0));
-    LOOPS.lock().unwrap().push(n.clone());
+    let mut all = own().gate.loops.lock().unwrap();
+    all.retain(|l| Arc::strong_count(l) > 1);
+    all.push(n.clone());
     n
+}
+/// Runs a command that is not in the pool as a network thread does. It must not wait here either: the program that is to
+/// open the gate may wait for this thread, and so may a transaction that begins.
+pub fn swift<T>(busy: &AtomicU64, f: impl FnOnce() -> T) -> T {
+    busy.fetch_add(1, SeqCst);
+    let r = free(f);
+    busy.fetch_add(1, SeqCst);
+    r
 }
 /// Runs f on a thread that the one who shuts the gate waits for in another way.
 pub fn free<T>(f: impl FnOnce() -> T) -> T {
@@ -85,7 +99,7 @@ pub fn close(db: &Db, most: Option<Duration>) -> Res<u32> {
         work::look()?;
         if until.is_some_and(|u| Instant::now() >= u) { err(24, "Timed out waiting for the writes under way to end") } else { Ok(()) }
     };
-    let loops = LOOPS.lock().unwrap().clone();
+    let loops = own().gate.loops.lock().unwrap().clone();
     let r = loops.iter().try_for_each(|l| {
         let seen = l.load(SeqCst);
         while seen % 2 == 1 && l.load(SeqCst) == seen {

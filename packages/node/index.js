@@ -12,6 +12,8 @@ const TRANSACTIONS = 1;
 // what one command takes: documents or statements, and bytes
 const MOST = 100_000;
 const MUCH = 47_000_000;
+// documents of each getMore of toArray, unless the user says: all that 16 MB hold would be decoded in one go
+const BATCH = 2000;
 const SERIALIZE = ["ignoreUndefined", "serializeFunctions", "checkKeys"];
 const DESERIALIZE = ["promoteLongs", "promoteValues", "promoteBuffers", "useBigInt64", "bsonRegExp", "raw"];
 
@@ -516,13 +518,15 @@ class Cursor {
     // 0 comes as a number, unless longs are not promoted
     this.id = Number(cursor.id) === 0 ? undefined : cursor.id;
   }
-  /** Fetches more. False: there is no more. */
-  async more(extra) {
+  /** Fetches more, `size` documents where the user gave no batchSize. False: there is no more. */
+  async more(extra, size) {
     if (!this.started) await this.begin();
     else if (this.id !== undefined && !this.closed) {
       const dot = this.ns.indexOf(".");
       const c = { getMore: typeof this.id === "bigint" ? this.id : Long.fromValue(this.id), collection: this.ns.slice(dot + 1), ...extra };
-      if (this.batch) c.batchSize = this.batch;
+      // a cursor that waits for more documents stays as it is
+      const batch = this.batch === undefined && !this.command.tailable && !this.command.pipeline?.[0]?.$changeStream ? size : this.batch;
+      if (batch) c.batchSize = batch;
       try {
         this.take(await this.client.run(this.ns.slice(0, dot), c, this.options), "nextBatch");
       } catch (e) {
@@ -534,8 +538,8 @@ class Cursor {
     return !this.closed;
   }
   value(d) { return this.maps.reduce((d, f) => f(d), d); }
-  async hasNext() {
-    while (!this.started || this.at === this.docs.length) if (!(await this.more())) return false;
+  async hasNext(size) {
+    while (!this.started || this.at === this.docs.length) if (!(await this.more(undefined, size))) return false;
     return true;
   }
   async next() { return (await this.hasNext()) ? this.value(this.docs[this.at++]) : null; }
@@ -545,7 +549,8 @@ class Cursor {
   }
   async toArray() {
     let all = [], copied = false;
-    while (await this.hasNext()) {
+    // only here: between the batches of for await the program may write, and the cursor would come to that too
+    while (await this.hasNext(BATCH)) {
       const some = this.at ? this.docs.slice(this.at) : this.docs;
       this.at = this.docs.length;
       if (!all.length) all = some;
