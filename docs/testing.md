@@ -16,6 +16,8 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/fuzz.py` | sends damaged messages |
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
+| `tests/dashboard.mjs` | uses the dashboard in a browser: every screen, both themes, desktop to phone, values that try to become part of the page |
+| `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |

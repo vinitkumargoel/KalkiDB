@@ -1,0 +1,670 @@
+//! The dashboard: a small web server. The pages come out of the program itself, and ask for everything with the commands that
+//! drivers use too, so that the roles of whoever has signed in decide what they get. Commands and answers are BSON: no type
+//! gets lost on the way, and a form on another website can't send it.
+use crate::auth::{self, Check};
+use crate::bson::*;
+use crate::cmd::{Cx, MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle};
+use crate::err::*;
+use crate::rights::On;
+use crate::store::User;
+use crate::tls::Secure;
+use crate::{recent, server, status};
+use aws_lc_rs::constant_time;
+use std::collections::HashMap;
+use std::io::{self, ErrorKind, Read, Write as _};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Path, kind and content of every file, packed with zlib. tools/pack_web.py makes them from src/web.
+type File = (&'static str, &'static str, &'static [u8]);
+const FILES: &[File] = &[
+    ("/", "text/html; charset=utf-8", include_bytes!("web/packed/index.html.z")),
+    ("/app.css", "text/css; charset=utf-8", include_bytes!("web/packed/app.css.z")),
+    ("/bson.js", "text/javascript; charset=utf-8", include_bytes!("web/packed/bson.js.z")),
+    ("/app.js", "text/javascript; charset=utf-8", include_bytes!("web/packed/app.js.z")),
+    ("/logo.svg", "image/svg+xml", include_bytes!("web/packed/logo.svg.z")),
+    ("/icon.svg", "image/svg+xml", include_bytes!("web/packed/icon.svg.z")),
+    // a font of this kind is packed already
+    ("/inter.woff2", "font/woff2", include_bytes!("web/inter.woff2")),
+];
+const BSON: &str = "application/bson";
+/// The pages can load and do nothing but what comes from here, and no other page can show them inside itself.
+const ALWAYS: &str = "Connection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\
+    Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
+
+/// Requests at a time. A few are left for browsers at the machine itself.
+const MOST: usize = 32;
+const MOST_FAR: usize = 24;
+/// For a request to arrive: its head, then the rest.
+const HEAD_TIME: Duration = Duration::from_secs(10);
+const BODY_TIME: Duration = Duration::from_secs(60);
+const MAX_HEAD: usize = 16 << 10;
+/// Regular expressions and nested documents recurse, as in the threads of the pool.
+const STACK: usize = 16 << 20;
+
+/// How long a sign-in lasts, and how many there are at a time.
+const STAYS: Duration = Duration::from_secs(12 * 3600);
+const MAX_LOGINS: usize = 1000;
+/// So many wrong passwords, and the address has to wait this long.
+const TRIES: u32 = 5;
+const PAUSE: Duration = Duration::from_secs(60);
+
+struct Login {
+    token: [u8; 32],
+    user: (String, String),
+    id: [u8; 16],
+    /// What was kept of the password then: a new one ends what the old one had opened.
+    key: Vec<u8>,
+    since: Instant,
+}
+struct Web {
+    srv: Arc<Server>,
+    port: u16,
+    logins: Mutex<Vec<Login>>,
+    /// Wrong passwords of each address, and when the last one came.
+    wrong: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    busy: AtomicUsize,
+}
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes the addresses. `at`: an address with a port, or a port alone.
+pub fn listen(at: &str, auth: bool) -> io::Result<Vec<TcpListener>> {
+    let at = if at.parse::<u16>().is_ok() { format!("127.0.0.1:{at}") } else { at.into() };
+    let all: Vec<SocketAddr> = at.to_socket_addrs()?.collect();
+    if !auth && all.iter().any(|a| !a.ip().is_loopback()) {
+        return Err(io::Error::other("without --auth, the dashboard can only be opened on this machine: anyone could change everything"));
+    }
+    let mut o = vec![];
+    for a in all {
+        match TcpListener::bind(a) {
+            Ok(l) => o.push(l),
+            // "localhost" may name an address this machine does not have
+            Err(e) if e.kind() == ErrorKind::AddrNotAvailable && at.starts_with("localhost:") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if o.is_empty() { Err(io::Error::other("no address to listen on")) } else { Ok(o) }
+}
+/// Serves in threads of its own from now on.
+pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>) -> io::Result<()> {
+    recent::start(srv);
+    let port = all[0].local_addr()?.port();
+    let web = Arc::new(Web { srv: srv.clone(), port, logins: Mutex::default(), wrong: Mutex::default(), busy: AtomicUsize::new(0) });
+    for l in all {
+        let at = l.local_addr()?;
+        let web = web.clone();
+        std::thread::Builder::new().name("dashboard".into()).stack_size(64 << 10).spawn(move || {
+            loop {
+                match l.accept() {
+                    Ok((sock, from)) => web.meet(sock, from),
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)), // out of descriptors, most likely
+                }
+            }
+        })?;
+        let name = if at.ip().is_loopback() { "localhost".into() } else { at.ip().to_string() };
+        server::say('I', "CONTROL", &format!("dashboard on http{}://{name}:{}", if srv.tls.is_some() { "s" } else { "" }, at.port()));
+    }
+    Ok(())
+}
+
+// ---- requests ----
+
+enum Line {
+    Plain,
+    Tls(Box<Secure>),
+}
+/// A connection, which has one request and ends with its answer.
+struct Visit {
+    web: Arc<Web>,
+    sock: TcpStream,
+    from: IpAddr,
+    line: Line,
+    input: Vec<u8>,
+}
+impl Drop for Visit {
+    fn drop(&mut self) {
+        if let Line::Tls(s) = &mut self.line {
+            s.bye(&self.sock);
+        }
+        self.web.busy.fetch_sub(1, SeqCst);
+    }
+}
+#[derive(Default)]
+struct Request {
+    post: bool,
+    path: String,
+    host: String,
+    origin: Option<String>,
+    site: String,
+    kind: String,
+    cookie: String,
+    tag: String,
+    len: usize,
+    /// Another web server has passed it on, so that its sender may be anywhere.
+    passed: bool,
+}
+struct Answer {
+    code: &'static str,
+    kind: &'static str,
+    more: String,
+    body: Vec<u8>,
+}
+fn answer(kind: &'static str, body: Vec<u8>) -> Answer {
+    Answer { code: "200 OK", kind, more: String::new(), body }
+}
+/// An answer in words, which the page shows.
+fn refuse(code: &'static str, why: &str) -> Answer {
+    Answer { code, kind: "text/plain; charset=utf-8", more: String::new(), body: why.as_bytes().to_vec() }
+}
+fn reply(f: impl FnOnce(&mut Vec<u8>)) -> Answer {
+    answer(BSON, crate::oplog::doc(f))
+}
+
+impl Web {
+    fn meet(self: &Arc<Web>, sock: TcpStream, from: SocketAddr) {
+        let from = from.ip().to_canonical();
+        let most = if from.is_loopback() { MOST } else { MOST_FAR };
+        if self.busy.fetch_add(1, SeqCst) >= most || self.srv.quit.load(Acquire) {
+            self.busy.fetch_sub(1, SeqCst);
+            return;
+        }
+        let v = Visit { web: self.clone(), sock, from, line: Line::Plain, input: vec![] };
+        // when there is no thread to be had, the visit is dropped and the browser tries again
+        let _ = std::thread::Builder::new().name("dashboard".into()).stack_size(STACK).spawn(move || {
+            let mut v = v;
+            if let Ok(Some(a)) = v.serve() {
+                let _ = v.send(a);
+            }
+            if crate::work::was_big() {
+                drop(v);
+                crate::net::trim();
+            }
+        });
+    }
+}
+fn late() -> io::Error {
+    ErrorKind::TimedOut.into()
+}
+impl Visit {
+    /// Reads until there are more bytes than before.
+    fn more(&mut self, until: Instant) -> io::Result<()> {
+        let was = self.input.len();
+        let mut buf = [0; 16 << 10];
+        while self.input.len() == was {
+            let left = until.checked_duration_since(Instant::now()).filter(|d| d.as_millis() > 0).ok_or_else(late)?;
+            self.sock.set_read_timeout(Some(left))?;
+            let n = match self.sock.read(&mut buf) {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            match &mut self.line {
+                Line::Tls(s) => _ = s.take(&self.sock, &buf[..n], self.web.srv.tls.as_ref().unwrap(), &mut self.input)?,
+                Line::Plain => self.input.extend_from_slice(&buf[..n]),
+            }
+        }
+        Ok(())
+    }
+    fn send(&mut self, a: Answer) -> io::Result<()> {
+        let mut o = format!("HTTP/1.1 {}\r\n{ALWAYS}Content-Type: {}\r\nContent-Length: {}\r\n{}\r\n", a.code, a.kind, a.body.len(), a.more).into_bytes();
+        o.extend_from_slice(&a.body);
+        drop(a.body);
+        match &mut self.line {
+            Line::Plain => self.sock.write_all(&o),
+            Line::Tls(s) => {
+                let mut at = 0;
+                while at < o.len() {
+                    match s.send(&self.sock, &o[at..])? {
+                        0 => return Err(ErrorKind::WriteZero.into()),
+                        n => at += n,
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+    /// None: whoever is there doesn't speak HTTP.
+    fn serve(&mut self) -> io::Result<Option<Answer>> {
+        let web = self.web.clone();
+        let srv = &web.srv;
+        self.sock.set_nodelay(true)?;
+        self.sock.set_write_timeout(Some(BODY_TIME))?;
+        let until = Instant::now() + HEAD_TIME;
+        if let Some(t) = &srv.tls {
+            self.sock.set_read_timeout(Some(HEAD_TIME))?;
+            let mut first = [0];
+            if self.sock.peek(&mut first)? == 1 && first[0] == 0x16 {
+                self.line = Line::Tls(Box::new(Secure::web(t)?));
+            }
+        }
+        let end = loop {
+            if let Some(i) = self.input.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+            if self.input.len() > MAX_HEAD {
+                return Ok(Some(refuse("431 Request Header Fields Too Large", "The request has too long a head.")));
+            }
+            self.more(until)?;
+        };
+        let r = match std::str::from_utf8(&self.input[..end]).ok().and_then(read) {
+            Some(r) => r,
+            None => return Ok(Some(refuse("400 Bad Request", "This is no request that the dashboard understands."))),
+        };
+        self.input.drain(..end + 4);
+        let secret = matches!(self.line, Line::Tls(_));
+        if !secret && srv.tls.as_ref().is_some_and(|t| t.mode() == 3) {
+            let mut a = refuse("308 Permanent Redirect", "This server takes encrypted connections only.");
+            if r.post {
+                a.code = "403 Forbidden";
+            } else {
+                a.more = format!("Location: https://{}{}\r\n", r.host, r.path);
+            }
+            return Ok(Some(a));
+        }
+        // A website can give its own name the address of this machine. Only the name in the request tells the difference, and
+        // where nobody signs in, all depends on it.
+        let local = self.from.is_loopback() && here(&r.host) && !r.passed;
+        if !srv.auth && !local {
+            return Ok(Some(refuse("403 Forbidden", "This server doesn't ask for a sign-in, so its dashboard only opens on the machine itself, as http://localhost.")));
+        }
+        if !r.post {
+            return Ok(Some(file(&r)));
+        }
+        // the browser says which page sends this: it has to be one of ours
+        let own = r.origin.as_ref().is_none_or(|o| o.split_once("://").is_some_and(|(_, h)| h.eq_ignore_ascii_case(&r.host))) && matches!(&r.site[..], "" | "same-origin");
+        if !own || r.kind != BSON {
+            return Ok(Some(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this.")));
+        }
+        let user = web.who(&r.cookie);
+        let most = if srv.auth && user.is_none() { MAX_STRANGER } else { MAX_MSG };
+        if r.len > most {
+            return Ok(Some(refuse("413 Content Too Large", "This is larger than the server takes.")));
+        }
+        let until = Instant::now() + BODY_TIME;
+        while self.input.len() < r.len {
+            self.more(until)?;
+        }
+        let body = std::mem::take(&mut self.input);
+        let body = if r.len == 0 { EMPTY } else { &body[..r.len] };
+        if validate_sent(body).map_or(true, |d| d.len() != body.len()) {
+            return Ok(Some(refuse("400 Bad Request", "This is no BSON document.")));
+        }
+        let ask = Ask { web: &web, from: self.from, server: self.sock.local_addr()?.ip().to_canonical(), addr: self.sock.peer_addr()?.to_string(), local, secret, user };
+        Ok(Some(ask.answer(&r, body)))
+    }
+}
+/// Takes the head of a request apart. None: something in it is wrong, or means more than we know.
+fn read(head: &str) -> Option<Request> {
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let (method, path, version) = (first.next()?, first.next()?, first.next()?);
+    if first.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") || !path.starts_with('/') || path.bytes().any(|c| c <= b' ' || c > b'~') {
+        return None;
+    }
+    let mut r = Request { path: path.split('?').next()?.into(), post: method == "POST", ..Default::default() };
+    if !matches!(method, "GET" | "POST") {
+        return None;
+    }
+    let (mut hosts, mut lens) = (0, 0);
+    for l in lines {
+        let (name, v) = l.split_once(':')?;
+        let v = v.trim();
+        // a stray line break or NUL would let one request pass for two
+        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)) || v.bytes().any(|c| c < b' ' && c != b'\t') {
+            return None;
+        }
+        match &name.to_ascii_lowercase()[..] {
+            "host" => {
+                hosts += 1;
+                r.host = v.into();
+            }
+            "content-length" => {
+                lens += 1;
+                r.len = v.parse().ok().filter(|_| v.bytes().all(|c| c.is_ascii_digit()))?;
+            }
+            "transfer-encoding" => return None,
+            "origin" => r.origin = Some(v.into()),
+            "sec-fetch-site" => r.site = v.into(),
+            "content-type" => r.kind = v.into(),
+            "cookie" => r.cookie = v.into(),
+            "if-none-match" => r.tag = v.into(),
+            "forwarded" | "x-forwarded-for" | "x-real-ip" | "x-forwarded-host" | "via" => r.passed = true,
+            _ => {}
+        }
+    }
+    let named = hosts == 1 && r.host.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_:[]".contains(&c));
+    (named && lens <= 1).then_some(r)
+}
+/// Does this name, with or without a port, mean the machine itself?
+fn here(host: &str) -> bool {
+    match host.strip_prefix('[') {
+        Some(h) => h.split_once(']').is_some_and(|(ip, _)| ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())),
+        None => {
+            let name = host.split(':').next().unwrap_or("");
+            name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        }
+    }
+}
+fn file(r: &Request) -> Answer {
+    let Some((path, kind, body)) = FILES.iter().find(|f| f.0 == r.path) else { return refuse("404 Not Found", "There is no such page.") };
+    let tag = format!("\"{:x}\"", hash_bytes(0, body));
+    let more = format!("Cache-Control: no-cache\r\nETag: {tag}\r\n{}", if path.ends_with("woff2") { "" } else { "Content-Encoding: deflate\r\n" });
+    if r.tag == tag { Answer { code: "304 Not Modified", kind, more, body: vec![] } } else { Answer { code: "200 OK", kind, more, body: body.to_vec() } }
+}
+
+// ---- who is there ----
+
+/// What tells a user's password from the next one.
+fn key(u: &User) -> Vec<u8> {
+    auth::Mech::ALL.into_iter().filter_map(|m| u.cred(m)).flat_map(|c| c.stored.clone()).collect()
+}
+type Known = ((String, String), [u8; 16]);
+impl Web {
+    /// Browsers send cookies to every port of a machine, so each server needs a name of its own.
+    fn cookie(&self) -> String {
+        format!("sandpiperdb_{}", self.port)
+    }
+    /// The user whom this cookie belongs to.
+    fn who(&self, cookies: &str) -> Option<Known> {
+        let name = self.cookie();
+        let text = cookies.split(';').find_map(|c| c.trim().strip_prefix(&name[..])?.strip_prefix('='))?;
+        let mut token = [0; 32];
+        crate::convert_bin::unhex(text.as_bytes(), &mut token).ok().filter(|_| text.len() == 64)?;
+        let mut all = lock(&self.logins);
+        all.retain(|l| l.since.elapsed() < STAYS);
+        let i = all.iter().position(|l| constant_time::verify_slices_are_equal(&l.token, &token).is_ok())?;
+        let cat = self.srv.db.catalog().ok()?;
+        let l = &all[i];
+        if !cat.users.iter().any(|u| u.id == l.id && key(u) == l.key) {
+            all.remove(i);
+            return None;
+        }
+        Some((l.user.clone(), l.id))
+    }
+    /// Counts one more try of this address. The seconds it has to wait instead, if it has used them up.
+    fn may_try(&self, from: IpAddr) -> Result<(), u64> {
+        // who has one address of the newer kind as a rule has 2^64 of them
+        let from = match from {
+            IpAddr::V6(a) => IpAddr::V6((u128::from(a) >> 64 << 64).into()),
+            a => a,
+        };
+        let mut all = lock(&self.wrong);
+        if all.len() >= 10_000 {
+            all.retain(|_, w| w.1.elapsed() < PAUSE);
+        }
+        let w = all.entry(from).or_insert((0, Instant::now()));
+        if w.1.elapsed() >= PAUSE {
+            w.0 = 0;
+        }
+        if w.0 >= TRIES {
+            return Err((PAUSE.saturating_sub(w.1.elapsed())).as_secs() + 1);
+        }
+        *w = (w.0 + 1, Instant::now());
+        if w.0 == TRIES {
+            server::say('W', "ACCESS", &format!("dashboard: {TRIES} tries to sign in from {from}; it has to wait for a minute if this one fails too"));
+        }
+        Ok(())
+    }
+    fn forgive(&self, from: IpAddr) {
+        lock(&self.wrong).retain(|a, _| match (a, from) {
+            (IpAddr::V6(a), IpAddr::V6(b)) => u128::from(*a) >> 64 != u128::from(b) >> 64,
+            (a, b) => *a != b,
+        });
+    }
+}
+
+// ---- answers ----
+
+/// A request for data, and who sent it.
+struct Ask<'a> {
+    web: &'a Web,
+    from: IpAddr,
+    server: IpAddr,
+    addr: String,
+    local: bool,
+    secret: bool,
+    user: Option<Known>,
+}
+impl Ask<'_> {
+    fn answer(&self, r: &Request, body: &[u8]) -> Answer {
+        let srv = &self.web.srv;
+        // someone at the machine itself may make the first user
+        let first = || srv.auth && self.local && !srv.settled.load(Relaxed) && crate::params::on("enableLocalhostAuthBypass");
+        match &r.path[..] {
+            "/api/state" => {
+                return reply(|o| {
+                    o.bool("auth", srv.auth);
+                    o.bool("first", first());
+                    if let Some(((user, db), _)) = &self.user {
+                        o.str("user", user);
+                        o.str("db", db);
+                    }
+                    if !srv.auth || self.user.is_some() {
+                        o.str("version", env!("CARGO_PKG_VERSION"));
+                        o.i32("port", srv.port as i32);
+                        o.bool("tls", srv.tls.is_some());
+                        if let Some(r) = &srv.repl {
+                            o.str("set", &r.name);
+                        }
+                    }
+                });
+            }
+            "/api/signin" => return self.sign_in(body),
+            "/api/first" if !first() => return refuse("403 Forbidden", "The first user has been made already, or this browser is not on the server's own machine."),
+            "/api/first" => {
+                let (name, pw) = (opt_str(body, "user").unwrap_or(""), opt_str(body, "pwd").unwrap_or(""));
+                return match make_root(srv, name, pw) {
+                    Ok(()) => self.sign_in(body),
+                    Err(e) => refuse("400 Bad Request", &e.msg),
+                };
+            }
+            _ if srv.auth && self.user.is_none() => return refuse("401 Unauthorized", "Sign in first."),
+            _ => {}
+        }
+        let own = |right: &str, f: fn(&mut Cx, &mut Vec<u8>) -> Res<()>| {
+            reply(|o| {
+                let at = o.len();
+                let r = Cx::own(srv, &mut self.session(), &srv.retired, body, "admin", |cx| {
+                    cx.refresh()?;
+                    cx.need(On::Cluster, right)?;
+                    f(cx, o)
+                });
+                match r {
+                    Ok(()) => o.f64("ok", 1.0),
+                    Err(e) => {
+                        o.truncate(at);
+                        crate::cmd::write_error(&e, o);
+                    }
+                }
+            })
+        };
+        match &r.path[..] {
+            "/api/command" | "/api/look" => {
+                // what the page asks for by itself is not counted: who watches the numbers wants to see those of others
+                let stats = if r.path == "/api/look" { Default::default() } else { srv.thread_stats() };
+                let o = run(srv, &mut self.session(), &stats, body);
+                if r.path != "/api/look" {
+                    srv.retire(&stats);
+                }
+                o.map_or_else(|| refuse("400 Bad Request", "The server can't read this command."), |o| answer(BSON, o))
+            }
+            "/api/now" => own("serverStatus", recent::now),
+            "/api/past" => own("serverStatus", recent::past),
+            // what others ran shows the values they looked for, as the list of running operations does
+            "/api/slow" => own("inprog", recent::slow),
+            "/api/limit" => own("setParameter", recent::set_limit),
+            "/api/signout" => {
+                if let Some(t) = r.cookie.split(';').find_map(|c| c.trim().strip_prefix(&self.web.cookie()[..])?.strip_prefix('=')) {
+                    lock(&self.web.logins).retain(|l| crate::hash::hex(&l.token) != t);
+                }
+                let mut a = reply(|_| {});
+                a.more = format!("Set-Cookie: {}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n", self.web.cookie());
+                a
+            }
+            _ => refuse("404 Not Found", "There is no such page."),
+        }
+    }
+    fn session(&self) -> Session {
+        session(&self.web.srv, &self.addr, self.from, self.server, self.user.as_ref())
+    }
+    fn sign_in(&self, body: &[u8]) -> Answer {
+        let srv = &self.web.srv;
+        if let Err(secs) = self.web.may_try(self.from) {
+            let mut a = refuse("429 Too Many Requests", &format!("Too many wrong passwords. Try again in {secs} seconds."));
+            a.more = format!("Retry-After: {secs}\r\n");
+            return a;
+        }
+        let (user, db, pw) = (opt_str(body, "user").unwrap_or(""), opt_str(body, "db").unwrap_or("admin"), opt_str(body, "pwd").unwrap_or(""));
+        let wrong = || refuse("403 Forbidden", "The username or password is wrong.");
+        let Ok(check) = srv.db.catalog().map(|c| Check::of(&c, db, user)) else { return wrong() };
+        status::signed_in(check.mech.name(), false, None);
+        // (this takes some milliseconds, and nothing may be locked meanwhile)
+        let holds = check.holds(pw);
+        let Ok(cat) = srv.db.catalog() else { return wrong() };
+        let mut sess = session(srv, &self.addr, self.from, self.server, None);
+        let known = holds && auth::signed_in(&cat, &mut sess, (user.into(), db.into())).is_ok();
+        status::signed_in(check.mech.name(), false, Some(known));
+        let Some(u) = cat.users.iter().find(|u| known && sess.ids == [u.id]) else { return wrong() };
+        let l = Login { token: random_bytes(), user: (user.into(), db.into()), id: u.id, key: key(u), since: Instant::now() };
+        drop(cat);
+        self.web.forgive(self.from);
+        let mut a = reply(|_| {});
+        let secure = if self.secret { "; Secure" } else { "" };
+        a.more = format!("Set-Cookie: {}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}\r\n", self.web.cookie(), crate::hash::hex(&l.token), STAYS.as_secs());
+        let mut all = lock(&self.web.logins);
+        if all.len() >= MAX_LOGINS {
+            all.remove(0);
+        }
+        all.push(l);
+        a
+    }
+}
+fn session(srv: &Server, addr: &str, client: IpAddr, server: IpAddr, user: Option<&Known>) -> Session {
+    static ABOUT: OnceLock<Vec<u8>> = OnceLock::new();
+    let about = ABOUT.get_or_init(|| {
+        crate::oplog::doc(|o| {
+            let a = o.begin_el(DOC, b"application");
+            o.str("name", "SandpiperDB dashboard");
+            o.end(a);
+        })
+    });
+    let who = Arc::new(Who { addr: addr.into(), about: Default::default() });
+    srv.introduce(&who, about);
+    Session {
+        id: 0,
+        who,
+        client,
+        server,
+        // the first user is made by make_root alone
+        local: false,
+        cert: None,
+        users: user.iter().map(|u| u.0.clone()).collect(),
+        ids: user.iter().map(|u| u.1).collect(),
+        privs: vec![],
+        roles: None,
+        ver: 0,
+        acts: false,
+        scram: None,
+        gone: Default::default(),
+        apis: 0,
+        met: true,
+        last: Default::default(),
+    }
+}
+/// Runs a command to its end, as an event loop and the pool would together. None: it breaks the protocol.
+fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> Option<Vec<u8>> {
+    const HEAD: usize = 21;
+    let mut m = vec![0; HEAD];
+    m[..4].copy_from_slice(&((HEAD + body.len()) as u32).to_le_bytes());
+    m[12..16].copy_from_slice(&2013u32.to_le_bytes());
+    m.extend_from_slice(body);
+    let mut until = None;
+    loop {
+        let mut o = vec![];
+        let (lsn, owes) = match handle(srv, sess, stats, &m, true, until, &mut o) {
+            Outcome::Done(l) => (l, None),
+            Outcome::Owes(l, w) => (l, Some(w)),
+            Outcome::Later(t, _) => {
+                std::thread::sleep(Duration::from_millis(20).min(t.saturating_duration_since(Instant::now())));
+                until = Some(t);
+                continue;
+            }
+            Outcome::Offload | Outcome::Close => return None,
+        };
+        // nobody may hear of a write before it is safe
+        srv.db.log.push();
+        if lsn > srv.db.log.synced() {
+            srv.db.log.sync();
+        }
+        if let (Some(w), Some(r)) = (owes, &srv.repl) {
+            let done = loop {
+                match r.settled(srv, &w) {
+                    Some(r) => break r,
+                    None if w.until.is_some_and(|t| t <= Instant::now()) || srv.quit.load(Acquire) => break err(64, "waiting for replication timed out"),
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            };
+            if let Err(e) = done {
+                w.fail(&e, &mut o);
+            }
+        }
+        return Some(o.split_off(HEAD));
+    }
+}
+/// Makes the first user, who may do everything.
+pub fn make_root(srv: &Server, name: &str, pw: &str) -> Res<()> {
+    let body = crate::oplog::doc(|o| {
+        o.str("createUser", name);
+        o.str("pwd", pw);
+        o.raw(ARRAY, b"roles", &V::array([V::str("root")]).b);
+        o.str("$db", "admin");
+    });
+    let here = IpAddr::from([127, 0, 0, 1]);
+    let mut sess = session(srv, "127.0.0.1:0", here, here, None);
+    sess.local = true;
+    let stats = srv.thread_stats();
+    let o = run(srv, &mut sess, &stats, &body);
+    srv.retire(&stats);
+    match o {
+        Some(o) if get(&o, b"ok").is_some_and(|x| x.truthy()) => Ok(()),
+        Some(o) => err(opt_int(&o, "code", 1) as i32, opt_str(&o, "errmsg").unwrap_or("")),
+        None => bad("The name or password can't be read"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn packed_files_are_the_newest() {
+        for (path, _, packed) in FILES.iter().filter(|f| !f.0.ends_with("woff2")) {
+            let name = if *path == "/" { "index.html" } else { &path[1..] };
+            let plain = std::fs::read(format!("{}/src/web/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let mut o = vec![];
+            assert!(crate::compress::expand(crate::compress::ZLIB, packed, plain.len(), &mut o) && o == plain, "{name} has changed: run tools/pack_web.py");
+        }
+    }
+    #[test]
+    fn names_of_this_machine() {
+        assert!(["localhost", "LOCALHOST:28017", "127.0.0.1:1", "127.9.9.9", "[::1]:28017", "[::1]"].iter().all(|h| here(h)));
+        assert!(!["", "localhost.evil.com", "evil.com:127", "127.0.0.1.nip.io", "0.0.0.0", "10.0.0.1", "[::2]:1", "2130706433", "[localhost"].iter().any(|h| here(h)));
+    }
+    #[test]
+    fn heads() {
+        let head = |more: &str| read(&format!("POST /api/state?x HTTP/1.1\r\nHost: a:1\r\n{more}"));
+        let r = head("Content-LENGTH: 12\r\nOrigin: http://a:1").unwrap();
+        assert!(r.post && r.path == "/api/state" && r.host == "a:1" && r.len == 12 && !r.passed);
+        for bad in ["Host: b", "Content-Length: +1", "Content-Length: 1\r\nContent-Length: 1", "Transfer-Encoding: chunked", "No colon", "Space : x", " folded: x", "X: a\nb", "X: a\0"] {
+            assert!(head(bad).is_none(), "{bad:?}");
+        }
+        assert!(head("X-Forwarded-For: 1.2.3.4").unwrap().passed);
+        for bad in ["GET / HTTP/1.1", "GET http://a/ HTTP/1.1\r\nHost: a", "PUT / HTTP/1.1\r\nHost: a", "GET /  HTTP/1.1\r\nHost: a", "GET / HTTP/2\r\nHost: a", "GET / HTTP/1.1\r\nHost: a/b"] {
+            assert!(read(bad).is_none(), "{bad:?}");
+        }
+    }
+}

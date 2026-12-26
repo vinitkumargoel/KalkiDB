@@ -1699,6 +1699,18 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     if p.level == 0 || cx.name == "profile" || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
         return;
     }
+    let o = record(cx, took, len, failed);
+    if p.filter.as_ref().is_some_and(|(_, m)| !m.matches(&o)) {
+        return;
+    }
+    let ns = format!("{}.system.profile", cx.db);
+    let db = &cx.srv.db;
+    // Losing a profile entry must not fail the command it describes.
+    let _ = db.coll(&ns).and_then(|c| c.map_or(Ok(0), |c| c.write().insert(&db.log, &c, &o)));
+}
+/// What the profiler says of a finished command.
+pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> Vec<u8> {
+    let ms = took.as_millis() as i64;
     let mut o = vec![];
     let d = o.begin();
     o.raw(OID, b"_id", &crate::update::new_oid());
@@ -1765,13 +1777,7 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     put_users(&mut o, "allUsers", &cx.sess.users);
     o.str("user", &cx.sess.users.first().map_or(String::new(), |u| format!("{}@{}", u.0, u.1)));
     o.end(d);
-    if p.filter.as_ref().is_some_and(|(_, m)| !m.matches(&o)) {
-        return;
-    }
-    let ns = format!("{}.system.profile", cx.db);
-    let db = &cx.srv.db;
-    // Losing a profile entry must not fail the command it describes.
-    let _ = db.coll(&ns).and_then(|c| c.map_or(Ok(0), |c| c.write().insert(&db.log, &c, &o)));
+    o
 }
 
 // ---- in the background ----
