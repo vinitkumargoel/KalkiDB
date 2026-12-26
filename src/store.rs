@@ -768,7 +768,8 @@ impl Db {
         }
         db.window.go_on(kept.into_iter().map(|(at, ts)| (at, db.log.snapshot_again(ts))));
         db.changed(&db.cat.read(None).unwrap(), true);
-        if stored.ts > base || cut.is_some() {
+        // (a new set writes to the log before there is a first collection)
+        if stored.ts > base || cut.is_some() || repl && !file.exists() {
             // the log was ahead of the file, or is no longer
             db.log.sync();
             db.store(&db.cat.read(None).unwrap(), stored.ts).map_err(|e| io::Error::other(e.msg))?;

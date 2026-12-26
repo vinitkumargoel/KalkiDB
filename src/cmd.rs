@@ -599,7 +599,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let replicated = srv.db.log.replicated();
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
-    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if replicated { cx.member() } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
+    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
         loop {
             // a collection that was dropped or renamed in between is looked up again
             match sp.0(&mut cx, o) {
@@ -918,6 +918,13 @@ impl<'a> Cx<'a> {
             return err(UNAUTHORIZED, format!("Command {} requires authentication", self.name));
         }
         err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, expr::json(&El { t: DOC, key: b"", v: &shown(self.name, self.body) })))
+    }
+    /// Who has not signed in learns that first, and not whether this member would do it.
+    fn unsigned(&self, e: Err) -> Err {
+        if self.srv.auth && self.sess.users.is_empty() && matches!(e.code, NOT_PRIMARY | 13435 | 13436) && !users::nobody(self) {
+            return Err { code: UNAUTHORIZED, msg: format!("Command {} requires authentication", self.name), extra: vec![] };
+        }
+        e
     }
     pub fn allowed(&mut self, n: Need) -> Res<()> {
         if !self.srv.auth {
