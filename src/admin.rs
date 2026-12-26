@@ -503,10 +503,10 @@ pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
             if all || cx.srv.auth && cx.sess.users.is_empty() {
                 cx.need(On::Cluster, "inprog")?;
             }
-            let me = cx.srv.host();
-            for i in ops(cx, all) {
-                op_doc(&i, &me, &mut o);
+            if crate::work::movable() {
+                return err(OFFLOAD, ""); // only what runs in the pool is listed, and this is to be
             }
+            running(cx, all, opt_bool(e.v, "idleConnections", false)).iter().for_each(|d| o.extend_from_slice(d));
         }
         "$listClusterCatalog" => cluster_catalog(cx, e.v, &mut o)?,
         "$listCatalog" => {
@@ -659,34 +659,39 @@ fn current_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if !own {
         cx.need(On::Cluster, "inprog")?;
     }
-    let me = cx.srv.host();
     // everything that is not an option of its own is a test for the operations
     let mut f = vec![];
     let d = f.begin();
     iter(cx.body).skip(1).filter(|e| !crate::cmd::generic(e.key) && !matches!(e.key, b"$ownOps" | b"$all" | b"$truncateOps")).for_each(|e| f.el(&e));
     f.end(d);
     let f = query::parse(&f)?;
-    let ops = ops(cx, !own);
-    let mut all = vec![];
+    let all = running(cx, !own, !own && get(cx.body, b"$all").is_some_and(|a| a.truthy()));
+    let a = o.begin_el(ARRAY, b"inprog");
+    all.iter().filter(|x| f.matches(x)).enumerate().for_each(|(n, x)| o.raw(DOC, &idx(n), x));
+    o.end(a);
+    Ok(())
+}
+/// Descriptions of what runs, and of connections that do nothing.
+fn running(cx: &Cx, all: bool, idle: bool) -> Vec<Vec<u8>> {
+    let me = cx.srv.host();
+    let ops = ops(cx, all);
+    let mut v = vec![];
     for i in &ops {
         let mut x = vec![];
         op_doc(i, &me, &mut x);
-        all.push(x);
+        v.push(x);
     }
-    if !own && get(cx.body, b"$all").is_some_and(|a| a.truthy()) {
+    if idle {
         let clients: Vec<_> = cx.srv.clients.lock().unwrap().iter().filter(|(id, _)| !ops.iter().any(|i| i.conn == **id)).map(|(id, w)| (*id, w.clone())).collect();
         for (id, who) in clients {
             let mut x = vec![];
             let d = x.begin();
             who_doc(id, &who, false, now_ms(), &me, &mut x);
             x.end(d);
-            all.push(x);
+            v.push(x);
         }
     }
-    let a = o.begin_el(ARRAY, b"inprog");
-    all.iter().filter(|x| f.matches(x)).enumerate().for_each(|(n, x)| o.raw(DOC, &idx(n), x));
-    o.end(a);
-    Ok(())
+    v
 }
 fn kill_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let e = get(cx.body, b"op");

@@ -320,6 +320,9 @@ impl Proj {
         if v.iter().any(|x| x.t != STR) {
             return err(31120, format!("{WANT} containing only string values"));
         }
+        if v.iter().any(|x| x.str_bytes().contains(&0)) {
+            return err(9527900, "illegal embedded NUL byte");
+        }
         let mut n = vec![];
         v.iter().try_for_each(|x| put(&mut n, key_str(x.str_bytes())?, Child::Drop)).map_err(|e| invalid("$unset", e))?;
         Ok(Proj { mode: Mode::Exclude, n, first: false })

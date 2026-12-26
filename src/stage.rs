@@ -193,10 +193,10 @@ pub fn fields(at: &str, d: &[u8], want: &[(&str, &str)]) -> Res<()> {
         None => Ok(()),
     }
 }
-/// A list of texts.
+/// A list of texts. Nulls in it count as not there.
 pub fn texts<'a>(at: &str, e: &El<'a>) -> Res<Vec<&'a str>> {
     let one = |x: El<'a>| x.as_str().map_or_else(|| err(TYPE, format!("BSON field '{at}.{}' is the wrong type '{}', expected type 'string'", String::from_utf8_lossy(x.key), type_name(x.t))), Ok);
-    e.items().map(one).collect()
+    e.items().filter(|x| !matches!(x.t, NULL | UNDEF)).map(one).collect()
 }
 pub fn choice<'a>(at: &str, s: &'a str, all: &[&str]) -> Res<&'a str> {
     if all.contains(&s) { Ok(s) } else { bad(format!("Enumeration value '{s}' for field '{at}' is not a valid value.")) }
@@ -212,8 +212,9 @@ pub fn constant(e: &El) -> Res<Option<V<'static>>> {
     let mut reads = vec![];
     if x.deps(&mut reads) && reads.is_empty() { x.run(EMPTY).map(Some) } else { Ok(None) }
 }
+/// The fields to sort by, up to one that asks for a random order, after which nothing matters.
 pub fn sort_spec(e: &El) -> Res<SortSpec> {
-    let mut v = vec![];
+    let (mut v, mut random) = (vec![], None);
     for k in iter(e.v) {
         if k.t == DOC {
             let m = iter(k.v).next();
@@ -222,6 +223,10 @@ pub fn sort_spec(e: &El) -> Res<SortSpec> {
                 return err(PARSE, "Cannot have additional keys in a $meta sort specification");
             }
             let name = match m.as_str() {
+                Some("randVal") => {
+                    random = random.or(Some(v.len()));
+                    continue;
+                }
                 Some("textScore") => "text score",
                 Some("searchScore") => "$search score",
                 Some("vectorSearchScore") => "$vectorSearch score",
@@ -243,6 +248,7 @@ pub fn sort_spec(e: &El) -> Res<SortSpec> {
     if v.len() > 32 {
         return err(13103, "too many compound keys");
     }
+    v.truncate(random.unwrap_or(v.len()));
     Ok(v)
 }
 /// The variables a stage hands to a pipeline.
@@ -285,9 +291,10 @@ fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
         "$group" => group(e)?,
         "$sort" if e.t != DOC => return err(15973, "the $sort key specification must be an object"),
         "$sort" if is_empty(e.v) => return err(15976, "$sort stage must have at least one sort key"),
-        // by a random number
-        "$sort" if iter(e.v).count() == 1 && iter(e.v).any(|k| k.t == DOC && iter(k.v).count() == 1 && opt_str(k.v, "$meta") == Some("randVal")) => Stage::Sample(usize::MAX),
-        "$sort" => Stage::Sort(sort_spec(e)?),
+        "$sort" => match sort_spec(e)? {
+            s if s.is_empty() => Stage::Sample(usize::MAX), // by a random number
+            s => Stage::Sort(s),
+        },
         "$limit" => match amount(e, name, 5107201)? {
             0 => return err(15958, "the limit must be positive"),
             n => Stage::Limit(n),

@@ -119,9 +119,12 @@ impl Graph {
     }
     /// Goes one level on through an index. False when there is none, and nothing was done.
     fn indexed(&self, c: &Arc<Coll>, links: &[V<'static>], w: &mut Walk, level: i64, env: &mut Env) -> Res<bool> {
-        let filter = M::Path(self.to.clone(), P::In(links.to_vec(), vec![]));
+        // an expression also leads to the texts it matches
+        let exprs = links.iter().filter(|v| v.t == REGEX).map(|v| Ok(query::regex_of(&v.el())?.0)).collect::<Res<Vec<_>>>()?;
+        let some = exprs.is_empty();
+        let filter = M::Path(self.to.clone(), P::In(links.to_vec(), exprs));
         let mut cu = Cursor::open(env.db, c.clone(), Query { filter, ..Default::default() }, env.run)?;
-        if matches!(cu.plan.access, Access::Scan { .. }) {
+        if some && matches!(cu.plan.access, Access::Scan { .. }) {
             return Ok(false);
         }
         // the query finds documents without the field for null
@@ -181,7 +184,8 @@ impl Graph {
             let mut level = 0;
             while !w.next.is_empty() {
                 let links = std::mem::take(&mut w.next);
-                if self.table.is_none() && !self.indexed(&c, &links, &mut w, level, env)? {
+                let exprs = links.iter().any(|v| v.t == REGEX);
+                if (self.table.is_none() || exprs) && !self.indexed(&c, &links, &mut w, level, env)? {
                     self.table = Some(self.build(&c, env)?);
                 }
                 self.hashed(&c, &links, &mut w, level, env)?;

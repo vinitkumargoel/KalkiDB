@@ -390,6 +390,27 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             }
         }
         (Stage::Step(s), _) => s.each(doc, mem, &mut |d, env| feed(rest, d, out, env), env),
+        (Stage::Lookup(l), _) if matches!(rest.first(), Some(Op { s: Stage::Unwind { path, index: None, .. }, .. }) if *path == l.to) => {
+            // one after another, for the array would only be taken apart again
+            let mut a = l.open(doc, env.as_mut().unwrap())?;
+            let mut any = false;
+            while let Some(d) = a.next(env.as_mut().unwrap(), 100)? {
+                any = true;
+                buf.clear();
+                set_path(doc, &l.to.segs, Some(&El { t: DOC, key: b"", v: d }), buf);
+                a.took();
+                made(buf)?;
+                if !feed(rest, buf, out, env)? {
+                    return Ok(false);
+                }
+            }
+            if any {
+                return Ok(true);
+            }
+            buf.clear();
+            set_path(doc, &l.to.segs, Some(&El { t: ARRAY, key: b"", v: EMPTY }), buf);
+            feed(rest, buf, out, env)
+        }
         (Stage::Lookup(l), _) => {
             let found = l.find(doc, env.as_mut().unwrap())?;
             buf.clear();
@@ -628,7 +649,8 @@ pub fn set_path(doc: &[u8], segs: &[Box<[u8]>], v: Option<&El>, o: &mut Vec<u8>)
 
 
 impl Lookup {
-    fn find(&self, doc: &[u8], env: &mut Env) -> Res<V<'static>> {
+    /// The pipeline that finds the documents for this one.
+    fn open(&self, doc: &[u8], env: &mut Env) -> Res<Agg> {
         work::spend(200)?;
         let mut pipe = self.pipe.clone();
         if !self.lets.is_empty() {
@@ -645,18 +667,21 @@ impl Lookup {
                 v.push(V::null()); // nothing there finds what has nothing or null
             }
             let p = if v.len() == 1 && v[0].t != REGEX { P::Cmp(Cmp::Eq, v.pop().unwrap()) } else { P::In(v, vec![]) };
-            pipe.insert(0, Stage::Match(M::Path(f.clone(), p)));
+            // documents of the pipeline's own are there only after its first stage
+            let at = pipe.first().is_some_and(Stage::source) as usize;
+            pipe.insert(at, Stage::Match(M::Path(f.clone(), p)));
         }
-        let mut a = Agg::open(env, Some(&self.from), pipe, None, &mut nothing)?;
+        Agg::open(env, Some(&self.from), pipe, None, &mut nothing)
+    }
+    fn find(&self, doc: &[u8], env: &mut Env) -> Res<V<'static>> {
+        let mut a = self.open(doc, env)?;
         let mut o = vec![];
         a.all(env, &mut o)?;
         let mut arr = Vec::with_capacity(o.len() + 16);
         let d = arr.begin();
         each_doc(&o, |i, x| arr.raw(DOC, &idx(i), x));
         arr.end(d);
-        if arr.len() > 16 << 20 {
-            return err(4568, format!("Total size of documents in {} matching pipeline's $lookup stage exceeds 16777216 bytes", self.from));
-        }
+        work::room(arr.len())?;
         Ok(V::own(ARRAY, arr))
     }
 }

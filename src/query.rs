@@ -197,7 +197,8 @@ fn dollar(e: &El) -> bool {
 fn is_ops_loose(e: &El) -> bool {
     dollar(e) && !iter(e.v).any(|x| matches!(x.key, b"$ref" | b"$id" | b"$db"))
 }
-fn regex_of(e: &El) -> Res<(Regex, V<'static>)> {
+/// A regular expression, and the value itself.
+pub fn regex_of(e: &El) -> Res<(Regex, V<'static>)> {
     let i = nul(e.v).unwrap();
     let (p, o) = (&e.v[..i], &e.v[i + 1..e.v.len() - 1]);
     let (p, o) = (key_str(p)?, key_str(o)?);

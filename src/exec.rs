@@ -359,6 +359,14 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
 /// The bytes a sort compares.
 pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
     let root = El { t: DOC, key: b"", v: doc };
+    // an item an array gives by its place is compared whole, as in an index
+    if let [(p, _)] = sort
+        && p.segs.iter().skip(1).any(|s| crate::query::seg_index(s).is_some())
+    {
+        let k = crate::index::sort_keys(doc, sort)?;
+        o.extend_from_slice(k.iter().min().map_or(&[][..], |k| k));
+        return Ok(());
+    }
     if sort.len() > 1 {
         let (mut one, mut n) = (None, 0);
         for (p, _) in sort {
@@ -369,7 +377,7 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
                 }
             }
         }
-        if n > 1 {
+        if n > 1 || n == 1 && sort.iter().any(|(p, _)| p.segs.iter().skip(1).any(|s| crate::query::seg_index(s).is_some())) {
             // fields inside one array are compared item by item, together
             let k = crate::index::sort_keys(doc, sort)?;
             o.extend_from_slice(k.iter().min().map_or(&[][..], |k| k));
