@@ -270,14 +270,16 @@ pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Starts this process over: what is on disk is all that counts. The clients connect again.
 pub fn start_over(srv: &Server, why: &str) -> ! {
     use std::os::unix::process::CommandExt;
+    if crate::server::is_inside() {
+        crate::fail::stop(format_args!("replication has to start over: {why}")); // the process is not ours
+    }
     eprintln!("replication: starting over: {why}");
     srv.db.log.sync();
     let mut args = std::env::args_os();
     let name = args.next().unwrap_or_default();
     let exe = std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or("/proc/self/exe".into());
     let e = std::process::Command::new(exe).arg0(name).args(args).exec();
-    eprintln!("fatal: cannot start over: {e}");
-    std::process::abort()
+    crate::fail::stop(format_args!("cannot start over: {e}"))
 }
 struct Source {
     id: i64,

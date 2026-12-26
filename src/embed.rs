@@ -7,9 +7,9 @@ use crate::own::{self, Own};
 use crate::repl::Repl;
 use crate::status::Stats;
 use crate::store::{self, Db};
-use crate::{ejson, gate, out, server, state, work};
+use crate::{ejson, fail, gate, out, server, state, work};
 use std::cell::{Cell, UnsafeCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr};
@@ -112,6 +112,11 @@ impl News {
 static OPEN: Mutex<Open> = Mutex::new(None);
 type Open = Option<HashMap<PathBuf, Weak<Engine>>>;
 static CHANGED: Condvar = Condvar::new();
+/// Directories whose database has failed in this process and has not been opened since.
+static FAILED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+fn failures<T>(f: impl FnOnce(&mut HashSet<PathBuf>) -> T) -> T {
+    f(FAILED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+}
 /// Counts the forks that lead to this process. Threads and locks do not survive one, so what was open before cannot be used.
 static FORKS: AtomicUsize = AtomicUsize::new(0);
 /// Kept over a fork, so that no other thread is at the list meanwhile, whose lock would then stay closed in the new process.
@@ -158,6 +163,10 @@ impl Database {
         while let Some(e) = open.get_or_insert_default().get(&path) {
             if let Some(e) = e.upgrade() {
                 drop(open); // this may turn out to be the last handle, which wants to close it
+                if e.own.fail.failed() {
+                    own::enter(e.own);
+                    return Err(fail::error().into());
+                }
                 if options.transactions && e.srv.repl.is_none() {
                     return Err(io::Error::other("the database is open without transactions; close it first"));
                 }
@@ -167,7 +176,8 @@ impl Database {
         }
         open.get_or_insert_default().insert(path.clone(), Weak::new());
         drop(open);
-        let e = Engine::start(path.clone(), options).map(Arc::new);
+        // it must come off the list however this ends, or others would wait for it forever
+        let e = std::panic::catch_unwind(|| Engine::start(path.clone(), options)).unwrap_or_else(|_| Err(io::Error::other("internal error while opening the database"))).map(Arc::new);
         match &e {
             Ok(e) => _ = all().get_or_insert_default().insert(path, Arc::downgrade(e)),
             Err(_) => _ = all().get_or_insert_default().remove(&path),
@@ -177,6 +187,11 @@ impl Database {
     }
     fn new(e: Arc<Engine>) -> Database {
         Database { forks: e.forks, engine: RwLock::new(Some(e)), gone: Arc::default() }
+    }
+    /// Has the disk failed, or something else that only opening it again can put right? Then all commands get an error, whose
+    /// code is 39 (FileStreamFailed). Whoever has the directory open has to close it before it can be opened again.
+    pub fn failed(&self) -> bool {
+        self.engine(Pace::Any).is_ok_and(|e| e.as_ref().unwrap().own.fail.failed())
     }
     /// Runs a command: a document as MongoDB's drivers send it, with the database's name in `$db`. The reply is appended to
     /// `reply`, also when the command fails: then its `ok` is 0.
@@ -195,7 +210,7 @@ impl Database {
             if e.code == OFFLOAD {
                 return Ran::Later;
             }
-            fail(&e, reply);
+            refuse(&e, reply);
             Ran::Done
         })
     }
@@ -211,7 +226,7 @@ impl Database {
         });
         if let Err(e) = r {
             reply.clear();
-            fail(&e, &mut reply);
+            refuse(&e, &mut reply);
             text.clear();
             _ = ejson::write_document(&reply, &mut text); // two levels at most
         }
@@ -221,8 +236,8 @@ impl Database {
     pub fn flush(&self) -> Result<(), String> {
         let e = self.engine(Pace::Any).map_err(|e| e.msg)?;
         let e = e.as_ref().unwrap();
-        e.flush(e.srv.db.log.written());
-        Ok(())
+        own::enter(e.own);
+        fail::caught(|| e.flush(e.srv.db.log.written())).map_err(|e| e.msg)
     }
     /// Has it transactions?
     pub fn transactions(&self) -> bool {
@@ -269,7 +284,7 @@ impl Drop for Database {
 /// ClientDisconnect would say that a network failed: MongoDB's number for something that is being shut down.
 const CLOSED_CODE: i32 = 91;
 /// The reply to a command that could not be run.
-fn fail(e: &Err, reply: &mut Vec<u8>) {
+fn refuse(e: &Err, reply: &mut Vec<u8>) {
     let at = reply.begin();
     cmd::write_error(e, reply);
     reply.end(at);
@@ -290,9 +305,22 @@ fn refused(name: &str) -> bool {
 
 impl Engine {
     fn start(path: PathBuf, options: Options) -> io::Result<Engine> {
-        let dir = path.to_str().ok_or_else(|| io::Error::other("the directory's name is not UTF-8"))?;
         let own: &'static Own = Box::leak(Box::default()); // threads may point to it for as long as they live
         own::enter(own);
+        if failures(|f| f.contains(&path)) {
+            fail::set_again();
+        }
+        work::begin(false, None, vec![]); // this thread's last command may have been stopped
+        let r = fail::caught(|| Engine::begin(path.clone(), options, own));
+        if fail::failed() {
+            failures(|f| f.insert(path));
+        } else if let Ok(Ok(_)) = &r {
+            failures(|f| f.remove(&path));
+        }
+        r?
+    }
+    fn begin(path: PathBuf, options: Options, own: &'static Own) -> io::Result<Engine> {
+        let dir = path.to_str().ok_or_else(|| io::Error::other("the directory's name is not UTF-8"))?;
         let known = Repl::known(dir)?;
         let set = known.or(options.transactions.then(|| SET.to_string()));
         let (repl, cut) = match set.map(|s| Repl::load(dir, &s)).transpose()? {
@@ -316,6 +344,10 @@ impl Engine {
             let news = news.clone();
             _ = srv.bell.set(Box::new(move |_| news.ring()));
         }
+        {
+            let news = Arc::downgrade(&news);
+            fail::on_failure(move || news.upgrade().iter().for_each(|n| n.ring()));
+        }
         match &srv.repl {
             Some(r) => r.alone(&srv).map_err(told)?,
             None => out::sweep(&srv.db),
@@ -334,9 +366,12 @@ impl Engine {
             libc::sigfillset(&mut all);
             libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut was);
             let t = std::thread::Builder::new().name(name.into()).stack_size(stack).spawn(move || {
-                let _vital = crate::net::Vital(name);
                 own::enter(own);
-                f(&srv)
+                // when the database fails, the thread just ends
+                _ = fail::caught(|| {
+                    let _vital = crate::net::Vital(name);
+                    f(&srv)
+                });
             });
             libc::pthread_sigmask(libc::SIG_SETMASK, &was, std::ptr::null_mut());
             t
@@ -347,6 +382,17 @@ impl Engine {
             return err(10334, format!("a command can have {} bytes at most", cmd::MAX_MSG));
         }
         own::enter(self.own);
+        fail::check()?;
+        // Asked again at the end: what has been read may rest on something that was lost meanwhile, and what has been written
+        // may not be where the reply says.
+        let begin = reply.len();
+        let r = fail::caught(|| self.run(gone, body, list, quick, reply)).flatten();
+        if r.is_err() {
+            reply.truncate(begin);
+        }
+        r
+    }
+    fn run(&self, gone: &Arc<AtomicBool>, body: &[u8], list: Option<(&str, &[u8])>, quick: bool, reply: &mut Vec<u8>) -> Res<Ran> {
         self.seated(|s| {
             let name = s.stack.run(|| cmd::sent(body, list))?;
             if refused(name) {
@@ -409,6 +455,7 @@ impl Engine {
                 _ if quick => return Ok(Ran::Later),
                 Outcome::Offload if !listed => listed = true,
                 Outcome::Later(t, _) => {
+                    fail::check()?;
                     if sess.gone.load(SeqCst) {
                         return err(INTERRUPTED, "operation was interrupted");
                     }
@@ -454,7 +501,8 @@ impl Drop for Engine {
             t.thread().unpark();
             _ = t.join();
         }
-        log.close();
+        // A failure in here has nobody to be told but the log. The rest must be done all the same.
+        _ = fail::caught(|| log.close());
         if let Some(t) = self.sync.take() {
             log.ask_sync(u64::MAX); // it looks up from its wait, and finds that it is over
             _ = t.join();
@@ -463,6 +511,9 @@ impl Drop for Engine {
         while gate::open().is_some() {}
         self.srv.db.clear();
         self.own.seen.clear();
+        if fail::failed() {
+            failures(|f| f.insert(self.path.clone()));
+        }
         // the files are free once the last part of the server is gone, which is this one
         let path = std::mem::take(&mut self.path);
         let lock = self.srv.db.lock.try_clone();

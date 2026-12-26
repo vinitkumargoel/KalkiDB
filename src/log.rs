@@ -29,6 +29,8 @@
 //! every core whenever the kernel writes a page back.
 use crate::bson::{hash_bytes, rd32, rd64};
 use crate::err::{Res, err};
+use crate::fail;
+use crate::lock::Mutex;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -36,7 +38,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 mod salvage;
@@ -233,8 +235,7 @@ impl Group<'_> {
             }
             Err(e) => {
                 // half a group cannot be taken back once parts of it may be in the files
-                eprintln!("fatal: writing a transaction failed: {}", e.msg);
-                std::process::abort();
+                fail::stop(format_args!("writing a transaction failed: {}", e.msg))
             }
         }
     }
@@ -324,6 +325,8 @@ unsafe impl Send for Log {}
 unsafe impl Sync for Log {}
 impl Drop for Log {
     fn drop(&mut self) {
+        #[cfg(feature = "embed")]
+        fail::unwatch(self.base);
         // SAFETY: the mapping that open() made. What was read from it was borrowed from this log.
         unsafe { libc::munmap(self.base.cast(), SEG as usize * SLOTS) };
     }
@@ -435,6 +438,49 @@ fn copy_start(from: &File, mut to: &File, len: u64) -> io::Result<()> {
 fn check(r: i32) -> io::Result<()> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
+/// How far the log in a directory had got, and the sequence numbers of the segments there must be.
+fn read_list(dir: &std::path::Path) -> io::Result<((u64, u64), Vec<u64>)> {
+    let b = match std::fs::read(dir.join("list")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(((0, 0), vec![])),
+        b => b?,
+    };
+    let n = b.len().saturating_sub(8);
+    if n < 16 || n % 8 != 0 || hash_bytes(2, &b[..n]) != rd64(&b[n..]) {
+        return Err(io::Error::other(format!("the file \"list\" is damaged, and others may be too. {RESTORE}")));
+    }
+    Ok(((rd64(&b), rd64(&b[8..])), b[16..n].chunks(8).map(rd64).collect()))
+}
+/// Puts on disk what the files hold, after a flush has failed. The kernel may take what it could not write for written: it shows it
+/// to readers, but no later flush would try again, and what is confirmed after it would be lost together with it. So everything
+/// behind the place up to which the log was certainly on disk is written once more.
+pub fn settle(dir: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let sure = read_list(dir)?.0.0;
+    let mut b = vec![0; 1 << 20];
+    for e in std::fs::read_dir(dir)? {
+        let path = e?.path();
+        if path.extension().is_none_or(|x| x != "seg") {
+            continue;
+        }
+        let file = File::options().read(true).write(true).open(&path)?;
+        let len = file.metadata()?.len();
+        let mut h = [0; 16];
+        if len < SHDR || file.read_exact_at(&mut h, 0).is_ok() && [MAGIC, MAGIC_1].iter().any(|m| h[..8] == m[..]) && rd64(&h[8..]) < sure {
+            continue;
+        }
+        let mut at = 0;
+        while at < len {
+            let part = &mut b[..(len - at).min(1 << 20) as usize];
+            file.read_exact_at(part, at)?;
+            if part.iter().any(|&x| x != 0) {
+                file.write_all_at(part, at)?;
+            }
+            at += part.len() as u64;
+        }
+        file.sync_all()?;
+    }
+    File::open(dir)?.sync_all()
+}
 
 /// What a segment's header says.
 struct Head {
@@ -545,7 +591,9 @@ impl Log {
             found.insert(head.seq, (slot, file, len, head));
         }
         let mut log = Log::blank(dir)?;
-        let (end, listed) = log.read_list()?;
+        #[cfg(feature = "embed")]
+        fail::watch(log.base, SEG as usize * SLOTS);
+        let (end, listed) = read_list(&log.dir)?;
         *log.listed.get_mut().unwrap() = end;
         if let Some(seq) = listed.iter().find(|&s| !found.contains_key(s)) {
             return Err(io::Error::other(format!("a data file, segment number {seq}, is missing or cut short. {RESTORE}")));
@@ -928,8 +976,7 @@ impl Log {
                 Err(e) if i == 0 => return Err(e),
                 Err(e) => {
                     // half a group cannot be taken back once parts of it may be in the files
-                    eprintln!("fatal: copying a transaction failed: {}", e.msg);
-                    std::process::abort();
+                    fail::stop(format_args!("copying a transaction failed: {}", e.msg))
                 }
             }
         }
@@ -952,6 +999,7 @@ impl Log {
         Ok(p)
     }
     fn append(&self, t: &mut Tail, new: &New, sum: u32, spare: bool) -> Res<Place> {
+        fail::check()?;
         let (extras, stamp) = new.op.map_or((&[][..], None), |(e, s)| (e, Some(s)));
         let n = new.data.len() + stamp.map_or(0, |_| extras.len() + STAMP);
         let size = rec_size(n);
@@ -1235,6 +1283,10 @@ impl Log {
             t.pushed_ts = t.last.ts;
             (p, self.written())
         };
+        // Asked only now: whoever failed while it had the log, or wrote what it could not read, did so before this.
+        if fail::over() {
+            return;
+        }
         let run = || -> io::Result<()> {
             for p in &parts {
                 std::os::unix::fs::FileExt::write_all_at(&*p.file, self.bytes(p.slot, p.from, p.to), p.from)?;
@@ -1246,15 +1298,14 @@ impl Log {
             Ok(())
         };
         if let Err(e) = run() {
-            eprintln!("fatal: writing the data files failed: {e}");
-            std::process::abort();
+            return fail::leave(format_args!("writing the data files failed: {e}"));
         }
         self.pushed.store(upto, Release);
     }
     pub fn synced(&self) -> u64 {
         self.synced.load(Acquire)
     }
-    /// Puts everything written so far on disk. A failed flush ends the process: the data's state is unknown after it.
+    /// Puts everything written so far on disk. After a failed flush the data's state is unknown: see fail.rs.
     pub fn sync(&self) {
         self.sync_to();
     }
@@ -1271,6 +1322,9 @@ impl Log {
             }
             break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire), t.pushed_ts, (t.seq, t.pushed))
         };
+        if fail::over() {
+            return at;
+        }
         let stopping = self.stop.load(Relaxed);
         if at.0 == 0 || self.synced() >= upto && sealed.is_empty() && !stopping {
             return at;
@@ -1292,8 +1346,8 @@ impl Log {
             Ok(())
         };
         if let Err(e) = run() {
-            eprintln!("fatal: flushing to disk failed: {e}");
-            std::process::abort();
+            fail::leave(format_args!("flushing to disk failed: {e}"));
+            return at;
         }
         self.fsyncs.fetch_add(1, Relaxed);
         self.safe_ts.fetch_max(ts, Release);
@@ -1308,6 +1362,7 @@ impl Log {
     /// that goes with exactly these records. `still` is a lock on `reading`. Returns the bytes in all, and how many were copied.
     pub fn copy_to_dir(&self, to: &Path, still: RwLockReadGuard<()>, catalog: impl FnOnce() -> io::Result<()>) -> io::Result<(u64, u64)> {
         let end = self.sync_to();
+        fail::check()?;
         catalog()?;
         if end.0 == 0 {
             return Ok((0, 0)); // nothing was ever written
@@ -1345,21 +1400,10 @@ impl Log {
         let mut listed = self.listed.lock().unwrap();
         let end = end.map_or(*listed, |e| e.max(*listed));
         let seqs = self.segs.iter().map(|s| s.seq.load(Acquire)).filter(|&s| s != 0 && s <= end.0);
+        fail::check()?;
         write_list_to(&self.dir, end, seqs)?;
         *listed = end;
         Ok(())
-    }
-    /// How far the log had got, and the sequence numbers of the segments there must be.
-    fn read_list(&self) -> io::Result<((u64, u64), Vec<u64>)> {
-        let b = match std::fs::read(self.dir.join("list")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(((0, 0), vec![])),
-            b => b?,
-        };
-        let n = b.len().saturating_sub(8);
-        if n < 16 || n % 8 != 0 || hash_bytes(2, &b[..n]) != rd64(&b[n..]) {
-            return Err(io::Error::other(format!("the file \"list\" is damaged, and others may be too. {RESTORE}")));
-        }
-        Ok(((rd64(&b), rd64(&b[8..])), b[16..n].chunks(8).map(rd64).collect()))
     }
     /// Asks the sync thread to flush up to `upto` soon.
     pub fn ask_sync(&self, upto: u64) {
@@ -1373,6 +1417,9 @@ impl Log {
     pub fn sync_loop(&self, done: impl Fn()) {
         let mut told = 0; // a flush before the loop began has to be told too
         while !self.stop.load(Relaxed) {
+            if fail::failed() {
+                return fail::tell(); // a file that could not be read has been noted only
+            }
             let g = self.want.lock().unwrap();
             drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), |w| *w <= self.synced() && self.synced() == told).unwrap());
             if self.synced() < self.written() {
@@ -1399,6 +1446,7 @@ impl Log {
     }
     /// Deletes a sealed segment nothing points into any more.
     pub fn release(&self, slot: usize) -> io::Result<()> {
+        fail::check()?;
         let _alone = self.reading.write().unwrap();
         let seq = self.segs[slot].seq.swap(0, AcqRel);
         if let Err(e) = self.write_list(None).and_then(|_| std::fs::remove_file(self.path(slot))) {

@@ -12,6 +12,8 @@ from ctypes import POINTER, byref, c_char_p, c_int, c_size_t, c_void_p, string_a
 
 TRANSACTIONS = 1
 LATER, UNFLUSHED = 2, 3
+# {ping: 1, $db: "admin"}
+PING = b"\x1e\0\0\0\x10ping\0\1\0\0\0\x02$db\0\6\0\0\0admin\0\0"
 BRIEF = 2
 # more bytes than this are not worth trying with the lock held
 LARGE = 64 << 10
@@ -87,14 +89,16 @@ class Handle:
         if did == LATER:
             did = _call(self._db, command, len(command), name, items, size, 0, self._local.ref)
         if did == UNFLUSHED:
-            self.flush()
+            if _flush(self._db):
+                # what the reply promises is not true; the next one says why
+                _call(self._db, PING, len(PING), None, None, 0, 0, self._local.ref)
         elif did:
             raise RuntimeError("the library failed; this is a bug in SandpiperDB")
         return string_at(reply.data, reply.length)
 
     def flush(self) -> None:
         if _flush(self._db):
-            raise OSError("the database is closed")
+            raise OSError("the database is closed, or has failed")
 
     def close(self) -> None:
         _close(self._db)

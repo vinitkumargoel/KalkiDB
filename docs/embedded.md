@@ -52,7 +52,13 @@ you need users, replicas or shards. You can change your mind: close the one, and
   backupDir="/data/backup-monday")` in Python. [How it works and how to restore](backups.md)
 - **Opening reads the data once** to rebuild the indexes: 0.4 seconds for a million small documents. Indexes stay in memory, 11 MB in that case.
 - **After a fork**, only the parent can go on. Open the directory in the child, once the parent has closed it.
-- **A failing disk ends the program**, as it ends the server: going on could lose what was confirmed. A full disk does not; writes are refused until there is room.
+- **When the disk fails, the program goes on** and only that database stops: every command on it gets the error with code 39 (`FileStreamFailed`), also those
+  that wait or only read, because going on could lose what was confirmed. Close it and open the directory again to see what is saved. A command that got
+  the error may have been carried out or not; everything that was confirmed before is there, unless the disk lost it. A server ends in the same place.
+  A full disk is no such failure: writes are refused until there is room.
+- **Three things still end the program:** no memory left, more recursion than a command has room for, and a Rust program that is built with `panic = "abort"`, because
+  the way out of a failure is to unwind. The library also handles the signal `SIGBUS`, with which the kernel says that a mapped file cannot be read. It passes on
+  what is not about its own files to the handler that was there before. A program that sets another handler later has to do the same, or such a page ends it.
 - **Not there:** users and passwords, replication to other machines, sharding, the dashboard, and the commands `shutdown` and `replSet...`. Whoever can read the
   directory can read the data.
 
@@ -60,7 +66,7 @@ you need users, replicas or shards. You can change your mind: close the one, and
 
 `src/embed.rs` runs a command on the thread that calls, on a stack of its own, since recursion may need more than the caller has. What waits, such as a change
 stream, sleeps on a condition that writes wake. Threads that ask for the disk at the same time share one flush. Two threads of the library's own put
-the log on disk ten times a second and tidy up. A large `$group` or `$count` starts others for as long as it runs, for at most half of the cores. `src/own.rs` keeps apart what belongs to each open database.
+the log on disk ten times a second and tidy up. A large `$group` or `$count` starts others for as long as it runs, for at most half of the cores. `src/own.rs` keeps apart what belongs to each open database. `src/fail.rs` ends one of them when it fails, where a server would stop.
 
 `src/c.rs` is the C interface, with which Python and Node.js work. The library is built from the server's source as one crate: split in two, the
 compiler made grouping up to 25% slower. The Rust package has that disadvantage.

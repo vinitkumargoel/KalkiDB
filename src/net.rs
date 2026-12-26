@@ -121,13 +121,13 @@ impl Conn {
         !self.busy() && self.input.is_empty() && self.wait == 0 && !self.muted && !self.dead
     }
 }
-/// Ends the process when a thread it cannot do without ends in a panic. A restart recovers; half a server would not.
+/// Ends the process when a thread it cannot do without ends in a panic. A restart recovers; half a server would not. In an
+/// application the database fails.
 pub struct Vital(pub &'static str);
 impl Drop for Vital {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            eprintln!("fatal: the {} thread failed; stopping", self.0);
-            std::process::abort();
+            crate::fail::mark(format_args!("the {} thread failed; stopping", self.0));
         }
     }
 }

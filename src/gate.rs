@@ -3,10 +3,11 @@
 use crate::err::*;
 use crate::own::own;
 use crate::store::Db;
-use crate::{lock, work};
+use crate::lock::Mutex;
+use crate::{fail, lock, work};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
 
 /// The lock of one database.
@@ -63,7 +64,7 @@ pub fn shut() -> bool {
 /// `command`: it can do as `wait` says.
 #[inline]
 pub fn pass(command: bool) -> bool {
-    !shut() || lock::holding() > 1 || FREE.get() && !(command && work::movable())
+    !shut() || fail::failed() || lock::holding() > 1 || FREE.get() && !(command && work::movable())
 }
 /// Waits for the gate to open. A command stops waiting when it is given up, and leaves a network thread at once.
 #[cold]
@@ -74,7 +75,7 @@ pub fn wait(command: bool) -> Res<()> {
     let mut n = own().gate.count.lock().unwrap();
     work::waiting(true);
     let mut r = Ok(());
-    while r.is_ok() && shut() && !crate::stopped() {
+    while r.is_ok() && shut() && !crate::stopped() && !fail::failed() {
         n = own().gate.opened.wait_timeout(n, STEP).unwrap().0;
         if command {
             r = work::look();

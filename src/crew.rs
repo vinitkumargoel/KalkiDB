@@ -122,7 +122,8 @@ pub fn run<'h, P: Send>(crew: &mut Crew, stop: &AtomicBool, helper: &(dyn Fn() -
                 let _place = place;
                 let mut f = helper();
                 while let Some(n) = shared.next() {
-                    shared.put(n, f(n));
+                    let mut owed = Owed(shared, n, Some(Slice::Odd));
+                    owed.2 = Some(f(n));
                 }
             });
         }
@@ -150,6 +151,15 @@ pub fn run<'h, P: Send>(crew: &mut Crew, stop: &AtomicBool, helper: &(dyn Fn() -
             d = shared.desk.lock().unwrap();
         }
     })
+}
+/// A slice that a helper has begun. The command waits for it, so it gets one also when the helper fails.
+struct Owed<'a, 'b, P>(&'a Shared<'b, P>, usize, Option<Slice<P>>);
+impl<P> Drop for Owed<'_, '_, P> {
+    fn drop(&mut self) {
+        if let Some(s) = self.2.take() {
+            self.0.put(self.1, s);
+        }
+    }
 }
 /// A helper's place among the busy.
 struct Place;

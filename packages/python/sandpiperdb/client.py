@@ -127,7 +127,11 @@ class Client:
 
     def flush(self) -> None:
         """Waits until everything written so far is on disk."""
-        self._handle.flush()
+        try:
+            self._handle.flush()
+        except OSError:
+            self.admin.command("ping")  # its error says why
+            raise
 
     def close(self) -> None:
         """Ends the use of the database. Without it, nothing is lost either."""

@@ -10,6 +10,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* When the disk fails, or something else goes wrong that only reading the data again can put right, the program goes on, but this
+   database is of no more use: all commands, also those that were running, waiting or only read, get the error with "code" 39,
+   and nothing more is written. Its message says why. A command that gets it may have changed something or not. Close the database, free all
+   handles for the directory and open it again: everything that was confirmed is there, unless the disk lost it. If it cannot be opened, the
+   error says what is wrong. Other databases of the program are not touched by this. */
+#define SANDPIPERDB_FAILED 39 /* the "code" */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -29,7 +36,7 @@ typedef struct {
 
 /* What the functions return. */
 #define SANDPIPERDB_OK 0
-/* The database could not be opened or flushed. A command that fails is not this: its reply says so, with "ok" 0. */
+/* The database could not be opened or flushed. Why a flush failed is what the next command says. A command that fails is not this: its reply says so, with "ok" 0. */
 #define SANDPIPERDB_ERROR 1
 /* Only with SANDPIPERDB_QUICK or SANDPIPERDB_BRIEF: nothing has happened and there is no reply, because the command takes longer or has to wait.
    Run it again without that flag, on a thread that may take its time. */
@@ -70,7 +77,7 @@ int sandpiperdb_run_json(sandpiperdb *db, const char *command, sandpiperdb_reply
 int sandpiperdb_flush(sandpiperdb *db);
 
 /* Closes the database once running commands have ended; those that only read or wait are interrupted. `db` stays valid: commands
-   that come later get an error. When a program ends without closing, what it wrote is still there: only a power cut can take the last
+   that come later get an error. A failure in here is only told to sandpiperdb_log(): call sandpiperdb_flush() first to know. When a program ends without closing, what it wrote is still there: only a power cut can take the last
    tenth of a second, unless the command asked for "j": true or sandpiperdb_flush() came after it. */
 void sandpiperdb_close(sandpiperdb *db);
 

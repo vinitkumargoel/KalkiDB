@@ -96,9 +96,11 @@ pub fn all(log: &Log, colls: Vec<(Arc<Coll>, Vec<Def>)>, last: impl Fn(&Coll, &m
     }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len());
     let (jobs, room, fail) = (Mutex::new(jobs), Room::default(), Mutex::new(None));
+    let own = crate::own::own();
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
+                crate::own::enter(own);
                 while fail.lock().unwrap().is_none() {
                     let Some((i, job)) = jobs.lock().unwrap().pop_front() else { return };
                     let part = &all[i];

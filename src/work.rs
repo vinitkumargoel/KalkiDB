@@ -2,6 +2,7 @@
 //! move off a network thread, run out of time, be killed, or end when its client has left. Memory has a limit per stage
 //! and one for all commands together.
 use crate::err::*;
+use crate::fail;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -222,7 +223,9 @@ fn ask() -> bool {
     LEFT.set(n);
     GIVEN.set(spent + n);
     let why = ENDS.with_borrow(|(deadline, flags)| {
-        if spent > most {
+        if fail::failed() {
+            fail::FAILED
+        } else if spent > most {
             OFFLOAD
         } else if deadline.is_some_and(|d| Instant::now() >= d) {
             TIMEOUT
@@ -248,6 +251,9 @@ pub fn check() -> Res<()> {
 #[cold]
 fn stopped() -> Res<()> {
     let c = STOP.get();
+    if c == fail::FAILED {
+        return fail::check();
+    }
     err(
         c,
         match c {
