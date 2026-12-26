@@ -87,9 +87,20 @@ pub struct Search {
     ranges: Vec<Range>,
     /// What else a document has to meet.
     pub rest: M,
+    /// Does anyone want to know the scores?
+    pub scored: bool,
+}
+impl Search {
+    /// The index, which must still be the one that was planned with.
+    fn index<'a>(&self, d: &'a Data) -> Res<&'a Index> {
+        match d.idx.iter().find(|i| i.def.name == self.name && matches!(&i.def.kind, Kind::Text(t) if self.find.on.as_ref().is_some_and(|x| Arc::ptr_eq(&x.0, &t.spec)))) {
+            Some(i) => Ok(i),
+            None => err(crate::exec::KILLED, format!("query plan killed :: index '{}' dropped", self.name)),
+        }
+    }
 }
 /// The plan for the conjuncts of a filter, one of which is `find`.
-pub fn plan(d: &Data, find: &Arc<Find>, all: &[M]) -> Option<Search> {
+pub fn plan(d: &Data, find: &Arc<Find>, all: &[M], scored: bool) -> Option<Search> {
     let spec = &find.on.as_ref()?.0;
     let (i, t): (&Index, &Text) = d.ready().find_map(|i| match &i.def.kind {
         Kind::Text(t) if Arc::ptr_eq(&t.spec, spec) => Some((i, &**t)),
@@ -121,10 +132,11 @@ pub fn plan(d: &Data, find: &Arc<Find>, all: &[M]) -> Option<Search> {
         (k, end)
     });
     let rest: Vec<M> = all.iter().filter(|m| !matches!(m, M::Text(_))).cloned().collect();
-    Some(Search { name: i.def.name.clone(), key_doc: i.def.key_doc.clone(), prefix, find: find.clone(), ranges: ranges.collect(), rest: if rest.is_empty() { M::True } else { M::And(rest) } })
+    Some(Search { name: i.def.name.clone(), key_doc: i.def.key_doc.clone(), prefix, find: find.clone(), ranges: ranges.collect(), rest: if rest.is_empty() { M::True } else { M::And(rest) }, scored })
 }
 
-/// The documents a search has found. First the index is read to its end, then the documents are looked at.
+/// The documents a search has found. Scores of several terms are added up, for which the index is read to its end first.
+/// Otherwise the documents come one term after the other, as the index is read.
 #[derive(Default)]
 pub struct Hits {
     /// The collection's count of changes when reading began.
@@ -132,13 +144,15 @@ pub struct Hits {
     /// The term being read, and the last key read of it.
     term: usize,
     key: Vec<u8>,
-    /// Records and their scores: by record, or for a single term in the order of the index.
+    /// Records and their scores: all of them by record, or the next ones in the order of the index.
     list: Vec<(u32, f64)>,
     held: work::Mem,
     at: usize,
     /// Scores of documents that changed in the meantime.
     fresh: HashMap<u32, f64>,
     read: bool,
+    /// The records given, a bit for each, while the index is still being read.
+    given: Vec<u64>,
     pub done: bool,
 }
 /// Keys read under one lock, and documents.
@@ -149,14 +163,18 @@ impl Hits {
     /// Goes on under one lock. False: `f` has enough.
     pub fn step(&mut self, s: &Search, d: &Data, log: &Log, by_rid: bool, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
         let ver = *self.ver.get_or_insert(d.ver);
-        if !self.read {
-            self.gather(s, d, by_rid, run)?;
+        let ahead = !by_rid && !(s.scored && s.ranges.len() > 1);
+        if !ahead && !self.read {
+            self.gather(s, d, run)?;
             return Ok(true);
         }
         let Some((_, q)) = &s.find.on else { return Ok(true) };
         let (same, exact, sure) = (ver == d.ver, s.rest.has_expr(), q.index_only());
         let from = work::done();
         for _ in 0..DOCS {
+            if ahead && self.at == self.list.len() {
+                self.ahead(s, d)?;
+            }
             let Some(&(rid, mut score)) = self.list.get(self.at) else {
                 self.done = true;
                 break;
@@ -164,6 +182,12 @@ impl Hits {
             self.at += 1;
             if let Some(off) = self.list.get(self.at + 8).and_then(|x| d.ids.off(x.0)) {
                 log.soon(off);
+            }
+            if ahead {
+                run.keys += 1;
+                if !self.first(rid) {
+                    continue;
+                }
             }
             let Some(doc) = d.doc(log, rid) else { continue };
             run.docs += 1;
@@ -178,7 +202,7 @@ impl Hits {
                 continue;
             }
             work::check()?;
-            run.score = Some(score);
+            run.score = s.scored.then_some(score);
             if !f(rid, doc, run)? {
                 return Ok(false);
             }
@@ -188,10 +212,53 @@ impl Hits {
         }
         Ok(true)
     }
-    fn gather(&mut self, s: &Search, d: &Data, by_rid: bool, run: &mut Run) -> Res<()> {
-        let Some(i) = d.idx.iter().find(|i| i.def.name == s.name && matches!(&i.def.kind, Kind::Text(t) if s.find.on.as_ref().is_some_and(|x| Arc::ptr_eq(&x.0, &t.spec)))) else {
-            return err(crate::exec::KILLED, format!("query plan killed :: index '{}' dropped", s.name));
-        };
+    /// Has the record not been given before?
+    fn first(&mut self, rid: u32) -> bool {
+        let (at, bit) = (rid as usize / 64, 1 << (rid % 64));
+        if at >= self.given.len() {
+            self.given.resize(at + 1, 0);
+        }
+        let new = self.given[at] & bit == 0;
+        self.given[at] |= bit;
+        new
+    }
+    fn hold(&mut self) -> Res<()> {
+        self.held.set(self.list.capacity() * size_of::<(u32, f64)>() + self.given.capacity() * 8)
+    }
+    /// Reads the next records of the index, more each time: a term's best first, and among equals the last.
+    fn ahead(&mut self, s: &Search, d: &Data) -> Res<()> {
+        let i = s.index(d)?;
+        let want = (self.list.len() * 2).clamp(16, DOCS);
+        self.list.clear();
+        self.at = 0;
+        let mut buf = vec![];
+        'terms: while let Some((lo, hi)) = s.ranges.get(self.term) {
+            // a term and a score
+            let group = lo.len() + size_of::<f64>();
+            let mut p = i.tree.seek_back(if self.key.is_empty() { lo } else { &self.key });
+            while self.list.len() < want {
+                let more = !self.key.is_empty() && i.tree.read(p, &mut buf) && buf.get(..group) == self.key.get(..group);
+                if !more {
+                    let from = if self.key.is_empty() { lo.clone() } else { after(&self.key[..group]) };
+                    if !i.tree.read(i.tree.seek(&from), &mut buf) || buf >= *hi {
+                        self.key.clear();
+                        self.term += 1;
+                        continue 'terms;
+                    }
+                    p = i.tree.seek_back(&after(&buf[..group]));
+                    i.tree.read(p, &mut buf);
+                }
+                let rid = buf.last_chunk().map_or(NO_RID, |b| u32::from_be_bytes(*b));
+                self.list.push((rid, text_score(&buf[lo.len()..])));
+                std::mem::swap(&mut self.key, &mut buf);
+                p = i.tree.prev(p);
+            }
+            break;
+        }
+        self.hold()
+    }
+    fn gather(&mut self, s: &Search, d: &Data, run: &mut Run) -> Res<()> {
+        let i = s.index(d)?;
         let mut left = KEYS;
         let mut buf = vec![];
         while let Some((lo, hi)) = s.ranges.get(self.term) {
@@ -211,7 +278,7 @@ impl Hits {
                 left -= 1;
                 if left == 0 {
                     std::mem::swap(&mut self.key, &mut buf);
-                    return self.held.set(self.list.capacity() * size_of::<(u32, f64)>());
+                    return self.hold();
                 }
                 p = i.tree.next(p);
             }
@@ -219,21 +286,16 @@ impl Hits {
             self.term += 1;
         }
         self.read = true;
-        if by_rid || s.ranges.len() > 1 {
-            // stable, so that a document's terms are added up in order
-            self.list.sort_by_key(|x| x.0);
-            self.list.dedup_by(|b, a| {
-                let same = a.0 == b.0;
-                if same {
-                    a.1 += b.1;
-                }
-                same
-            });
-        } else {
-            // the best first, and among equals the last
-            self.list.chunk_by_mut(|a, b| a.1 == b.1).for_each(<[_]>::reverse);
-        }
-        self.held.set(self.list.capacity() * size_of::<(u32, f64)>())
+        // stable, so that a document's terms are added up in order
+        self.list.sort_by_key(|x| x.0);
+        self.list.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            if same {
+                a.1 += b.1;
+            }
+            same
+        });
+        self.hold()
     }
     /// Notes the score of a document that was found some other way.
     pub fn note(&mut self, rid: u32, score: Option<f64>) {
