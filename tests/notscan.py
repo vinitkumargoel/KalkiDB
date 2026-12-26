@@ -5,6 +5,7 @@ its options are.
 Usage: notscan.py <port> [seconds] [seed]
 """
 import datetime
+import decimal
 import random
 import re
 import sys
@@ -22,6 +23,16 @@ NUMBERS = [0, -0.0, 1, 2, 2.5, 3, Int64(2), Decimal128("2.5"), Decimal128("1.0")
 OTHERS = [None, True, False, "", "a", "A", "ab", "b", "é", "a\0b", "x" * 1500, {}, {"x": 1}, {"x": None}, [], [None], [[]], [1, 2], [2, 3], ["a", 1], [[1]], [{"x": 1}], ObjectId("0" * 24), ObjectId("f" * 24),
           datetime.datetime(2024, 1, 1), datetime.datetime(1960, 1, 1), Timestamp(1, 1), Binary(b"a"), Binary(b"ab", 5), Regex("a"), Code("f"), MinKey(), MaxKey()]
 SCALARS = [v for v in OTHERS if not isinstance(v, list)]
+
+
+def plain(v):
+    """Without what makes no difference to a sort, such as the types of numbers."""
+    if isinstance(v, (list, tuple)): return [plain(x) for x in v]
+    if isinstance(v, dict): return {k: plain(x) for k, x in v.items()}
+    if isinstance(v, Decimal128): v = v.to_decimal()
+    if isinstance(v, str): return v.lower().replace("\0", "")  # the same to some collations
+    if isinstance(v, bool) or not isinstance(v, (int, float, decimal.Decimal)): return repr(v)
+    return "nan" if v != v else decimal.Decimal(v)
 
 
 def value(arrays):
@@ -61,7 +72,7 @@ def filter_():
     return f
 
 
-db = MongoClient("127.0.0.1", port, directConnection=True).notscan
+db = MongoClient("127.0.0.1", port, directConnection=True, unicode_decode_error_handler="replace")[f"notscan{seed}"]
 end, tried, used, wrong, refused = time.time() + seconds, 0, 0, 0, 0
 while time.time() < end:
     db.drop_collection("c")
@@ -84,9 +95,18 @@ while time.time() < end:
         o = {"collation": rule} if rule and R.random() < .6 else {}
         try: want = {d["_id"] for d in c.find(f, hint=[("$natural", 1)], **o)}
         except OperationFailure: refused += 1; continue
-        tries = {"alone": lambda: [d["_id"] for d in c.find(f, **o)], "sorted": lambda: [d["_id"] for d in c.find(f, sort=[(R.choice("abc"), 1)], **o)], "count": lambda: [c.count_documents(f, **o)],
+        tries = {"alone": lambda: [d["_id"] for d in c.find(f, **o)], "count": lambda: [c.count_documents(f, **o)],
                  "limit": lambda: [d["_id"] for d in c.find(f, limit=5, **o)], "removes": lambda: [c.update_many(f, {"$set": {"z": 1}}, **o).matched_count]}
         for n in names: tries[f"with {n}"] = lambda n=n: [d["_id"] for d in c.find(f, hint=n, **o)]
+        by, most = [(R.choice("abc"), R.choice([1, -1]))], R.choice([0, 0, 3, 30])
+        try:
+            keys = {d["_id"]: plain(d["k"]) for d in c.find(f, {"k": {"$meta": "sortKey"}}, sort=by, hint=[("$natural", 1)], **o)}
+            order = list(keys.values())[:most or None]
+            got = [keys.get(d["_id"], "not one of them") for d in c.find(f, sort=by, limit=most, **o)]
+            if got != order:
+                wrong += 1
+                if wrong < 6: print(f"sorted by {by} limit {most}: {next(((n, a, b) for n, (a, b) in enumerate(zip(got, order)) if a != b), (len(got), len(order)))} {f} {o} indexes {[(i['key'], [k for k in i if k not in ('v', 'key')]) for i in c.index_information().values()]}"[:900])
+        except OperationFailure: refused += 1
         for name, run in tries.items():
             tried += 1
             try: got = run()
