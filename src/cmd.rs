@@ -1,7 +1,8 @@
 //! Wire messages in, replies out: command dispatch, reads and writes. Administration is in admin.rs.
 use crate::admin;
-use crate::agg::{self, Agg, Env};
+use crate::agg::{self, Agg, Env, Stage};
 use crate::apply;
+use crate::stage::{self, At};
 use crate::auth::{self, Scram};
 use crate::bson::*;
 use crate::bulk;
@@ -265,7 +266,7 @@ pub struct Cur {
     db: String,
     pub owner: Vec<(String, String)>,
     /// The collections it reads and the right that takes, which every further batch needs again.
-    needs: Vec<(String, &'static str)>,
+    needs: Vec<agg::Need>,
     /// The id of the session it was opened in.
     pub session: Option<Vec<u8>>,
     pub used: Instant,
@@ -274,6 +275,8 @@ pub struct Cur {
     batches: u32,
     pub keep: bool,
     light: bool,
+    /// $$NOW, which stays the same for all batches.
+    now: i64,
     /// It goes on when all has been given; and a getMore waits for more.
     tails: bool,
     waits: bool,
@@ -324,7 +327,7 @@ pub struct Cx<'a> {
     /// The command may wait for news until then; None: this is its first run.
     pub until: Option<Instant>,
     /// What an aggregation reads, for its cursor.
-    needs: Vec<(String, &'static str)>,
+    needs: Vec<agg::Need>,
     /// What serverStatus counts of its options.
     asks: Asks,
 }
@@ -605,6 +608,19 @@ fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
     }
 }
 
+/// Errors of scripts say which command ran them.
+fn in_script(e: Err, name: &str, ns: &str) -> Err {
+    if !crate::js::has_failed() || e.msg.contains("xecutor error during ") {
+        return e;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "getmore" => Err { msg: format!("Executor error during getMore :: caused by :: {}", e.msg), ..e },
+        "find" => e.during("find", ns),
+        "update" | "delete" => e.writing(name),
+        "findandmodify" => e.writing("findAndModify"),
+        _ => Err { msg: format!("Executor error during {name} command on namespace: {ns} :: caused by :: {}", e.msg), ..e },
+    }
+}
 enum Ran {
     Done(u64),
     Owes(u64, Box<Owed>),
@@ -709,7 +725,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let failed = match r {
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster")),
-        Err(mut e) => {
+        Err(e) => {
+            let mut e = in_script(e, name, &cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
             let label = match txn {
                 Some(true) if if op_ends(name) { matches!(e.code, txn::NO_TXN | CONFLICT) } else { txn::transient(e.code) } => "TransientTransactionError",
                 Some(t) if txn::again(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
@@ -1328,7 +1345,7 @@ impl<'a> Cx<'a> {
         if e.t != DOC {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }
-        let mut m = query::parse_find(e.v)?;
+        let mut m = query::parse_filter(e.v)?;
         if m.has_expr() {
             let vars = self.vars(self.body)?;
             if !vars.is_empty() {
@@ -1535,6 +1552,9 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
         }
         _ => None,
     };
+    if filter.computes() && proj.as_ref().is_some_and(Proj::positional) {
+        return err(224, "$expr is not allowed in this context");
+    }
     let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0));
     let keys = opt_bool(b, "returnKey", false);
     let fields = proj.as_ref().filter(|_| !keys).and_then(|p| p.covered_fields());
@@ -1615,7 +1635,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             cx.run.keys = 1;
             if let Some(rid) = d.find_id(&srv.db.log, &id) {
                 o.raw(DOC, b"0", &[]);
-                exec::emit(d.doc(&srv.db.log, rid).unwrap(), &proj, &M::True, o)?;
+                exec::emit(d.doc(&srv.db.log, rid).unwrap(), &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
                 cx.run.docs = 1;
                 cx.nret = 1;
             }
@@ -1674,6 +1694,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         batches: 0,
         keep,
         light: light || tails,
+        now: expr::now(),
         tails,
         waits: tails && (cx.name == "aggregate" || opt_bool(cx.body, "awaitData", false)),
         plan: String::new(),
@@ -1702,7 +1723,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     if more && !single {
         id = (expr::random_u64() >> 1) as i64;
         if cx.srv.auth {
-            cur.needs = if cx.name == "find" { vec![(cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
+            cur.needs = if cx.name == "find" { vec![(cx.db.into(), cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
         }
         cur.plan = cx.run.plan.clone();
         if cx.srv.db.profiling.load(Relaxed) {
@@ -1760,7 +1781,7 @@ impl Cur {
                 c.each(db, &mut cx.run, &mut |rid, d| {
                     o.raw(DOC, &idx(i), &[]);
                     let at = o.len();
-                    exec::emit(d, p, &m, o)?;
+                    exec::emit(d, p, &m, o).map_err(|e| e.during("find", &self.ns))?;
                     if rids {
                         o.pop();
                         o.i64("$recordId", rid as i64 + 1);
@@ -1772,15 +1793,13 @@ impl Cur {
                 !c.done
             }
             Kind::Agg(a) => {
-                let mut env = Env { db, run: &mut cx.run, dbname: &self.db };
+                let cmd = if cx.name == "getMore" { "getMore" } else { "aggregate" };
+                let mut env = Env::new(cx.srv, &mut cx.run, &self.db);
                 loop {
                     if i >= n || o.len() - start >= BATCH_BYTES {
                         break !a.finished();
                     }
-                    let Some(d) = a.next(&mut env, n - i)? else { break a.dry };
-                    if d.len() > MAX_DOC + 16384 {
-                        return err(10334, format!("BSONObj size: {} is invalid. Size must be between 0 and 16793600(16MB)", d.len()));
-                    }
+                    let Some(d) = a.next(&mut env, n - i).map_err(|e| e.during(cmd, &self.ns))? else { break a.dry };
                     if i > 0 && o.len() - start + d.len() > BATCH_BYTES {
                         break true;
                     }
@@ -1833,7 +1852,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if c.ns != format!("{}.{}", cx.db, opt_str(cx.body, "collection").unwrap_or("")) {
             return err(UNAUTHORIZED, format!("Requested getMore on namespace '{}.{}', but cursor belongs to a different namespace {}", cx.db, opt_str(cx.body, "collection").unwrap_or(""), c.ns));
         }
-        if cx.srv.auth && !c.needs.iter().all(|(n, act)| cx.may(&On::Ns(cx.db, n), act)) {
+        if cx.srv.auth && !c.needs.iter().all(|(db, n, act)| cx.may(&On::Ns(db, n), act)) {
             return err(UNAUTHORIZED, format!("not authorized for getMore with cursor id {id}"));
         }
         let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
@@ -1869,6 +1888,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     work::pin();
     cx.run.budget = i64::MAX;
+    expr::set_now(cur.now);
     cx.srv.db.any(&cur.ns)?; // counts for top
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
@@ -1942,41 +1962,12 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 
-/// Collections an aggregation reads besides its own, for the rights check.
-pub fn others(p: &El, out: &mut Vec<String>) {
-    for s in p.items() {
-        for e in s.items() {
-            match e.key {
-                b"$lookup" | b"$unionWith" | b"$graphLookup" => {
-                    let n = opt_str(if e.t == DOC { e.v } else { EMPTY }, if e.key == b"$unionWith" { "coll" } else { "from" });
-                    out.extend(n.or(e.as_str()).map(str::to_string));
-                    if e.t == DOC
-                        && let Some(p) = get(e.v, b"pipeline")
-                    {
-                        others(&p, out);
-                    }
-                }
-                b"$facet" if e.t == DOC => iter(e.v).for_each(|p| others(&p, out)),
-                _ => {}
-            }
-        }
-    }
-}
-fn first_stage<'a>(p: &El<'a>) -> &'a [u8] {
-    p.items().next().and_then(|s| s.items().next()).map_or(b"", |e| e.key)
-}
 /// The collections a pipeline on `from` reads, and the right that takes for each.
-pub fn reads(from: &str, p: &El) -> Vec<(String, &'static str)> {
-    let mut more = vec![];
-    others(p, &mut more);
-    let act = match first_stage(p) {
-        b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" | b"$querySettings" => None,
-        b"$changeStream" if from.is_empty() => None,
-        b"$collStats" => Some("collStats"),
-        b"$indexStats" => Some("indexStats"),
-        _ => Some("find"),
-    };
-    act.map(|a| (from.into(), a)).into_iter().chain(more.into_iter().map(|c| (c, "find"))).collect()
+pub fn reads(db: &str, from: &str, p: &El) -> Res<Vec<agg::Need>> {
+    let mut v = vec![];
+    let at = At { db, coll: Some(from) };
+    stage::rights(&stage::parse(p, &at)?, &at, &mut v);
+    Ok(v)
 }
 /// {"": {}}: a stage's argument when there is none.
 fn empty_element() -> Vec<u8> {
@@ -1985,6 +1976,18 @@ fn empty_element() -> Vec<u8> {
     o.doc("", EMPTY);
     o.end(d);
     o
+}
+/// Checks the rights a pipeline needs, and notes them for the batches to come.
+fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
+    match stages.first() {
+        Some(Stage::Source(n, e)) if matches!(&n[..], "$listLocalSessions" | "$listSessions") && get(e, b"").is_some_and(|e| opt_bool(e.v, "allUsers", false)) => cx.need(On::Cluster, "listSessions")?,
+        Some(Stage::Source(n, _)) if n == "$querySettings" => cx.need(On::Cluster, "querySettings")?,
+        Some(Stage::Source(n, _)) if n == "$queryStats" => cx.need(On::Cluster, "queryStatsRead")?,
+        Some(Stage::Source(n, _)) if n == "$listCatalog" => cx.need(On::Cluster, "listDatabases")?,
+        _ => {}
+    }
+    stage::rights(stages, at, &mut cx.needs);
+    cx.needs.clone().iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
 }
 pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let srv = cx.srv;
@@ -1997,30 +2000,11 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         return err(167, "Cannot override a view's default collation");
     }
     collate("aggregate", body, coll.as_deref())?;
-    let mut stages = agg::parse(&p)?;
-    let ns = format!("{}.{}", cx.db, from.unwrap_or("$cmd.aggregate"));
-    if from.is_some() && matches!(stages.first(), Some(agg::Stage::Source(n, _)) if n == "$documents") {
-        return err(73, "'$documents' can only be run with database or cluster-level aggregation {aggregate: 1}");
-    }
+    let at = At { db: cx.db, coll: from };
+    let mut stages = stage::parse(&p, &at)?;
+    let ns = at.ns();
     if srv.auth {
-        let first = first_stage(&p);
-        match first {
-            b"$listLocalSessions" | b"$listSessions" if stages.iter().any(|s| matches!(s, agg::Stage::Source(_, e) if get(e, b"").is_some_and(|e| opt_bool(e.v, "allUsers", false)))) => {
-                cx.need(On::Cluster, "listSessions")?;
-            }
-            b"$changeStream" if from.is_none() => {
-                for act in ["changeStream", "find"] {
-                    cx.need(if cx.db == "admin" { On::Db("") } else { On::Db(cx.db) }, act)?;
-                }
-            }
-            b"$changeStream" => cx.needs.push((from.unwrap().into(), "changeStream")),
-            b"$querySettings" => cx.need(On::Cluster, "querySettings")?,
-            _ => {}
-        }
-        cx.needs.extend(reads(from.unwrap_or(""), &p));
-        for (c, act) in cx.needs.clone() {
-            cx.need(On::Ns(cx.db, &c), act)?;
-        }
+        may_run(cx, &stages, &at)?;
     }
     let vars = cx.vars(body)?;
     if !vars.is_empty() {
@@ -2033,12 +2017,12 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         return err(73, format!("$changeStream may not be opened on the internal {}.{n} collection", cx.db));
     }
     let mut made = None;
-    if let Some(agg::Stage::Source(n, e)) = stages.first()
-        && !matches!(&n[..], "$documents" | "$changeStream")
+    if let Some(Stage::Source(n, e)) = stages.first()
+        && n != "$changeStream"
     {
-        made = Some(admin::source(cx, n, &get(e, b"").unwrap(), from)?);
-    } else if let Some(d) = from.map_or(Ok(None), |n| users::system(cx, n))? {
-        stages.insert(0, agg::Stage::Source("$system".into(), empty_element()));
+        made = Some(admin::source(cx, n, &get(e, b"").unwrap_or(El::MISSING))?);
+    } else if let Some(d) = from.filter(|_| !stages.first().is_some_and(Stage::source)).map_or(Ok(None), |n| users::system(cx, n))? {
+        stages.insert(0, Stage::Source("$system".into(), empty_element()));
         made = Some(d);
     }
     if let Some(agg::Stage::Source(n, e)) = stages.first()
@@ -2065,16 +2049,17 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     if made.is_none() && shard::narrowed() {
         stages.insert(0, agg::Stage::Match(shard::narrow(M::True)));
     }
-    let mut env = Env { db: &srv.db, run: &mut cx.run, dbname: cx.db };
+    let mut env = Env::new(srv, &mut cx.run, cx.db);
     let a = Agg::open(&mut env, from, stages, hint(body), &mut |_, _| Ok(made.take().unwrap_or_default()))?;
     Ok((a, ns))
 }
 fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if get(cx.body, b"pipeline").is_none() {
+        return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
+    }
     if opt_bool(cx.body, "explain", false) {
         return explain::explain_of(cx, cx.body, true, o);
     }
-    let Some(c) = get(cx.body, b"cursor").filter(|c| c.t == DOC) else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
-    let batch = opt_int(c.v, "batchSize", 101);
     match (cx.arg.as_str(), cx.arg.as_i64()) {
         (Some(_), _) => _ = cx.ns()?,
         (_, Some(1)) => {}
@@ -2083,6 +2068,15 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if get(cx.body, b"pipeline").is_none() {
         return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
+    }
+    let Some(c) = get(cx.body, b"cursor") else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
+    if c.t != DOC {
+        return err(TYPE, "cursor field must be missing or an object");
+    }
+    stage::fields("cursor", c.v, &[("batchSize", "nint, double, decimal, long")])?;
+    let batch = opt_int(c.v, "batchSize", 101);
+    if batch < 0 {
+        return bad(format!("BSON field 'batchSize' value must be >= 0, actual value '{batch}'"));
     }
     let (a, ns) = open_agg(cx, cx.body)?;
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
@@ -2094,7 +2088,7 @@ pub fn list(d: &[u8]) -> Docs<'_> {
 /// Gives f the documents of a view that match, until it says stop.
 fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {
     cx.run.heavy()?;
-    let mut env = Env { db: &cx.srv.db, run: &mut cx.run, dbname: cx.db };
+    let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
     let mut a = Agg::open(&mut env, cx.arg.as_str(), vec![agg::Stage::Match(m)], hint(cx.body), &mut |_, _| Ok(vec![]))?;
     while let Some(d) = a.next(&mut env, 100)? {
         if !f(d)? {
@@ -2286,7 +2280,7 @@ fn writable(cx: &Cx) -> Res<()> {
     if name.starts_with("system.") { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
-fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
+pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
     if !c.choosy.load(Acquire) {
         return Ok(Cow::Borrowed(doc));
     }
@@ -2490,10 +2484,17 @@ fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], by: (&str, bool)) -> Re
 }
 /// An error that carrying out a change met, in MongoDB's words.
 fn refused(e: Err, by: &str) -> Err {
-    if !matches!(e.code, 2 | 14 | 28 | 40 | 52..=55 | 66 | 121 | 10334) {
-        return e;
+    if e.code == CONFLICT || e.msg.starts_with("Plan executor error") { e } else { e.writing(by) }
+}
+fn no_expr(filter: &M) -> Res<()> {
+    if filter.computes() { err(224, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
+}
+/// The sort of a statement that changes one document.
+fn first_by(d: &[u8]) -> Res<expr::SortSpec> {
+    match get(d, b"sort") {
+        Some(s) if s.t == DOC => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
+        _ => sort(d, "sort"),
     }
-    Err { msg: format!("Plan executor error during {by} :: caused by :: {}", e.msg), ..e }
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
 fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
@@ -2532,7 +2533,7 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
                 db.wait()?;
             }
             r => {
-                r?;
+                r.map_err(|e| refused(e, by))?;
                 break;
             }
         };
@@ -2598,7 +2599,10 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             if many && matches!(u, Update::Replace(_)) {
                 return err(PARSE, "multi update is not supported for replacement-style update");
             }
-            let q = Query { filter, hint: hint(s), sort: sort(s, "sort")?, ..Default::default() };
+            if up {
+                no_expr(&filter)?;
+            }
+            let q = Query { filter, hint: hint(s), sort: first_by(s)?, ..Default::default() };
             if many && !q.sort.is_empty() {
                 return err(PARSE, "Cannot specify sort with multi=true");
             }
@@ -2622,12 +2626,15 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                             changed += (put(d, rid, old, &new, by)?.modified | wrote) as i64;
                             hits += 1;
                             Ok(())
-                        })?;
+                        })
+                        .map_err(|e| refused(e, by.0))?;
                         modified = changed;
                     } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                         let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                         Ok(put(d, rid, old, &new, by)?.modified | wrote)
-                    })? {
+                    })
+                    .map_err(|e| refused(e, by.0))?
+                    {
                         hits = 1;
                         modified = x as i64;
                     }
@@ -2726,7 +2733,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             absent(&q.filter, coll.as_ref(), ns)?;
             let Some(c) = coll else { return Ok(()) };
             if !many {
-                *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old))?.is_some() as i64;
+                *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old)).map_err(|e| refused(e, "delete"))?.is_some() as i64;
                 return Ok(());
             }
             if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
@@ -2740,6 +2747,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
                 *n += 1;
                 Ok(())
             })
+            .map_err(|e| refused(e, "delete"))
         };
         match one() {
             Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
@@ -2792,7 +2800,8 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let (remove, new, up) = (opt_bool(b, "remove", false), opt_bool(b, "new", false), opt_bool(b, "upsert", false));
     let u = match get(b, b"update") {
-        Some(_) if remove => return err(PARSE, "Cannot specify both an update and remove=true"),
+        Some(_) if remove => return err(PARSE, "Cannot specify both an 'update' and 'remove'=true"),
+        _ if remove && get(b, b"arrayFilters").is_some() => return err(PARSE, "Cannot specify 'arrayFilters' and 'remove'=true"),
         Some(u) => {
             let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
             u.bind(&cx.vars(b)?);
@@ -2802,7 +2811,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         None => return err(PARSE, "Either an update or remove=true must be specified"),
     };
     if remove && (up || new) {
-        return err(PARSE, if up { "Cannot specify both upsert=true and remove=true" } else { "Cannot specify both new=true and remove=true; 'remove' always returns the deleted document" });
+        return err(PARSE, if up { "Cannot specify both 'upsert'=true and 'remove'=true " } else { "Cannot specify both 'new'=true and 'remove'=true; 'remove' always returns the deleted document" });
     }
     for a in [remove.then_some("remove"), (!remove).then_some("update"), up.then_some("insert")].into_iter().flatten() {
         cx.need(On::Ns(cx.db, name), a)?;
@@ -2811,7 +2820,13 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
         _ => None,
     };
-    let q = Query { filter, sort: sort(b, "sort")?, hint: hint(b), ..Default::default() };
+    if new && proj.as_ref().is_some_and(|p| p.first) {
+        return bad("cannot use a positional projection and return the new document");
+    }
+    if up {
+        no_expr(&filter)?;
+    }
+    let q = Query { filter, sort: first_by(b)?, hint: hint(b), ..Default::default() };
     if cx.srv.db.log.replicated() {
         oplog::by(u.as_ref());
     }
@@ -2847,7 +2862,8 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
                 put(d, rid, old, &doc, by)?;
                 Ok(())
-            })?
+            })
+            .map_err(|e| refused(e, by.0))?
             .is_some();
         }
         if hit {

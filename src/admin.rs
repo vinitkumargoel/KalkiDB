@@ -367,7 +367,7 @@ fn index_sizes(d: &Data) -> Vec<(String, i64)> {
 fn put_num(o: &mut Vec<u8>, k: &str, n: i64, scale: i64) {
     o.int(k, n / scale.max(1));
 }
-fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
+pub fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
     let d = c.read();
     o.str("ns", &c.ns);
     put_num(o, "size", d.bytes as i64, scale);
@@ -548,16 +548,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let kept = c.options();
         x.str("type", kept.kind());
         if !name_only {
-            x.doc("options", &kept.to_doc());
-            let i = x.begin_el(DOC, b"info");
-            x.bool("readOnly", c.is_view());
-            if !c.is_view() {
-                x.raw(BIN, b"uuid", &[&[16, 0, 0, 0, 4][..], &c.uuid].concat());
-            }
-            x.end(i);
-            if kept.kind() == "collection" && kept.clustered.is_none() {
-                x.doc("idIndex", &id_spec(c.rule));
-            }
+            about_coll(&c, &mut x);
         }
         x.end(d);
         if filter.matches(&x) {
@@ -660,67 +651,99 @@ fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     open_cursor(cx, Kind::List(v, 0), c.ns.clone(), batch, false, true, o)
 }
 /// The documents of $collStats, $indexStats and $currentOp.
-pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8>> {
+pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
     let mut o = vec![];
-    let me = cx.srv.host();
-    let coll = || -> Res<Arc<Coll>> {
-        let ns = format!("{}.{}", cx.db, from.unwrap_or(""));
-        cx.srv.db.coll(&ns)?.map_or_else(|| err(NS_NOT_FOUND, format!("Collection [{ns}] not found.")), Ok)
-    };
     match name {
-        "$collStats" => {
-            let c = coll()?;
-            let d = o.begin();
-            o.str("ns", &c.ns);
-            o.str("host", &me);
-            o.date("localTime", now_ms());
-            if get(e.v, b"storageStats").is_some() {
-                let x = o.begin_el(DOC, b"storageStats");
-                stats_of(&c, opt_int(opt_doc(e.v, "storageStats"), "scale", 1), &mut o);
-                o.end(x);
-            }
-            if get(e.v, b"count").is_some() {
-                o.int("count", c.look()?.ids.count as i64);
-            }
-            o.end(d);
-        }
-        "$indexStats" => {
-            let Ok(c) = coll() else { return Ok(o) };
-            let d = c.read();
-            let mut one = |name: &str, key: &[u8], ops: u64, since: i64, spec: &[u8]| {
-                let x = o.begin();
-                o.str("name", name);
-                o.doc("key", key);
-                o.str("host", &me);
-                let a = o.begin_el(DOC, b"accesses");
-                o.i64("ops", ops as i64);
-                o.date("since", since);
-                o.end(a);
-                o.doc("spec", spec);
-                o.end(x);
-            };
-            let start = now_ms() - cx.srv.db.started.elapsed().as_millis() as i64;
-            one("_id_", &id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &id_spec(c.rule));
-            for i in d.ready() {
-                one(&i.def.name, &i.def.key_doc, i.uses.load(Relaxed), i.since, &i.def.to_doc());
-            }
-        }
         "$querySettings" => state::list_settings(&mut o),
         "$currentOp" => {
             let all = opt_bool(e.v, "allUsers", false);
             if all || cx.srv.auth && cx.sess.users.is_empty() && !users::nobody(cx) {
                 cx.need(On::Cluster, "inprog")?;
             }
-            for i in ops(cx, all) {
-                op_doc(&i, &me, &mut o);
+            if crate::work::movable() {
+                return err(OFFLOAD, ""); // only what runs in the pool is listed, and this is to be
             }
+            running(cx, all, opt_bool(e.v, "idleConnections", false)).iter().for_each(|d| o.extend_from_slice(d));
             if opt_bool(e.v, "idleSessions", true) {
-                idle_docs(cx, all, &me, &mut o);
+                idle_docs(cx, all, &cx.srv.host(), &mut o);
+            }
+        }
+        "$listClusterCatalog" => cluster_catalog(cx, e.v, &mut o)?,
+        "$listCatalog" => {
+            for c in cx.srv.db.catalog()?.colls.values() {
+                catalog_doc(c, &mut o);
             }
         }
         _ => {}
     }
     Ok(o)
+}
+/// The collections of this database, or of all when it is asked from admin.
+fn cluster_catalog(cx: &mut Cx, want: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    let all = cx.db == "admin";
+    cx.need(if all { On::Cluster } else { On::Db(cx.db) }, if all { "listDatabases" } else { "listCollections" })?;
+    let list: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().filter(|c| all || c.db_name() == cx.db).cloned().collect();
+    for c in list {
+        let d = o.begin();
+        o.str("ns", &c.ns);
+        o.str("db", c.db_name());
+        o.str("type", c.options().kind());
+        about_coll(&c, o);
+        o.bool("sharded", false);
+        for k in ["balancingConfiguration", "tracked", "shards"] {
+            match k {
+                _ if !opt_bool(want, k, false) => {}
+                "shards" => o.raw(ARRAY, b"shards", EMPTY),
+                "tracked" => o.bool(k, false),
+                _ => {} // only sharded collections have one
+            }
+        }
+        o.end(d);
+    }
+    Ok(())
+}
+/// The options, properties and _id index of a collection.
+fn about_coll(c: &Coll, x: &mut Vec<u8>) {
+    let kept = c.options();
+    x.doc("options", &kept.to_doc());
+    let i = x.begin_el(DOC, b"info");
+    x.bool("readOnly", c.is_view());
+    if !c.is_view() {
+        x.raw(BIN, b"uuid", &uuid(c));
+    }
+    x.end(i);
+    if kept.kind() == "collection" && kept.clustered.is_none() {
+        x.doc("idIndex", &id_spec(c.rule));
+    }
+}
+fn uuid(c: &Coll) -> Vec<u8> {
+    [&[16, 0, 0, 0, 4][..], &c.uuid].concat()
+}
+/// What the stage $listCatalog says about a collection.
+pub fn catalog_doc(c: &Coll, o: &mut Vec<u8>) {
+    let d = o.begin();
+    o.str("db", c.db_name());
+    o.str("name", c.name());
+    o.str("type", c.options().kind());
+    let md = o.begin_el(DOC, b"md");
+    o.str("ns", &c.ns);
+    let p = o.begin_el(DOC, b"options");
+    o.raw(BIN, b"uuid", &uuid(c));
+    c.options().put(o);
+    o.end(p);
+    let list = o.begin_el(ARRAY, b"indexes");
+    let data = c.read();
+    let all = std::iter::once((id_spec(c.rule), true)).chain(data.idx.iter().map(|i| (i.def.to_doc(), i.done())));
+    for (n, (spec, ready)) in all.enumerate() {
+        let x = o.begin_el(DOC, &idx(n));
+        o.doc("spec", &spec);
+        o.bool("ready", ready);
+        o.end(x);
+    }
+    o.end(list);
+    o.end(md);
+    o.str("ns", &c.ns);
+    o.end(d);
 }
 fn ops(cx: &Cx, all: bool) -> Vec<Arc<OpInfo>> {
     cx.srv.ops.lock().unwrap().values().filter(|i| all || !cx.srv.auth || i.users == cx.sess.users).cloned().collect()
@@ -818,30 +841,13 @@ fn current_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if !own {
         cx.need(On::Cluster, "inprog")?;
     }
-    let me = cx.srv.host();
     // everything that is not an option of its own is a test for the operations
     let mut f = vec![];
     let d = f.begin();
     iter(cx.body).skip(1).filter(|e| !crate::cmd::generic(e.key) && !matches!(e.key, b"$ownOps" | b"$all" | b"$truncateOps")).for_each(|e| f.el(&e));
     f.end(d);
     let f = query::parse(&f)?;
-    let ops = ops(cx, !own);
-    let mut all = vec![];
-    for i in &ops {
-        let mut x = vec![];
-        op_doc(i, &me, &mut x);
-        all.push(x);
-    }
-    if !own && get(cx.body, b"$all").is_some_and(|a| a.truthy()) {
-        let clients: Vec<_> = cx.srv.clients.lock().unwrap().iter().filter(|(id, _)| !ops.iter().any(|i| i.conn == **id)).map(|(id, w)| (*id, w.clone())).collect();
-        for (id, who) in clients {
-            let mut x = vec![];
-            let d = x.begin();
-            who_doc(id, &who, false, now_ms(), &me, &mut x);
-            x.end(d);
-            all.push(x);
-        }
-    }
+    let all = running(cx, !own, !own && get(cx.body, b"$all").is_some_and(|a| a.truthy()));
     let a = o.begin_el(ARRAY, b"inprog");
     all.iter().filter(|x| f.matches(x)).enumerate().for_each(|(n, x)| o.raw(DOC, &idx(n), x));
     o.end(a);
@@ -850,6 +856,28 @@ fn current_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.str("info", "use db.fsyncUnlock() to terminate the fsync write/snapshot lock");
     }
     Ok(())
+}
+/// Descriptions of what runs, and of connections that do nothing.
+fn running(cx: &Cx, all: bool, idle: bool) -> Vec<Vec<u8>> {
+    let me = cx.srv.host();
+    let ops = ops(cx, all);
+    let mut v = vec![];
+    for i in &ops {
+        let mut x = vec![];
+        op_doc(i, &me, &mut x);
+        v.push(x);
+    }
+    if idle {
+        let clients: Vec<_> = cx.srv.clients.lock().unwrap().iter().filter(|(id, _)| !ops.iter().any(|i| i.conn == **id)).map(|(id, w)| (*id, w.clone())).collect();
+        for (id, who) in clients {
+            let mut x = vec![];
+            let d = x.begin();
+            who_doc(id, &who, false, now_ms(), &me, &mut x);
+            x.end(d);
+            v.push(x);
+        }
+    }
+    v
 }
 fn kill_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let e = get(cx.body, b"op");
@@ -953,8 +981,8 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn check_view(cx: &Cx, ns: &str, v: &View, rule: collation::Rule) -> Res<()> {
     /// Follows everything a view reads, depth first.
     fn follow(cx: &Cx, ns: &str, v: &View, rule: collation::Rule, path: &mut Vec<String>, seen: &mut Vec<String>) -> Res<()> {
-        let mut on = vec![v.on.clone()];
-        crate::cmd::others(&El { t: ARRAY, key: b"", v: &v.pipeline }, &mut on);
+        let read = crate::cmd::reads(cx.db, &v.on, &El { t: ARRAY, key: b"", v: &v.pipeline })?;
+        let on = std::iter::once(v.on.clone()).chain(read.into_iter().map(|r| r.1).filter(|c| *c != v.on));
         for n in on {
             let next = format!("{}.{n}", cx.db);
             path.push(next.clone());

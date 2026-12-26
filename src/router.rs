@@ -12,6 +12,7 @@ use crate::oplog::doc;
 use crate::query::M;
 use crate::route::{Key, Route, STALE, Table};
 use crate::shard::{put_majority, shards_in};
+use crate::stage::{self, At};
 use crate::update::Update;
 use crate::{cluster, collation, work};
 use std::cell::RefCell;
@@ -621,7 +622,7 @@ impl<'a> R<'a, '_> {
         let (Some(coll), Some(p)) = (self.cx.arg.as_str(), get(b, b"pipeline").filter(|p| p.t == ARRAY)) else { return local(self.cx, o) };
         let ns = self.cx.ns()?;
         // what is wrong with it is said here
-        let stages = agg::parse(&p)?;
+        let stages = stage::parse(&p, &At { db: self.cx.db, coll: Some(coll) })?;
         collation::set(self.rule(b)?);
         if matches!(stages.first(), Some(Stage::Source(n, _)) if !matches!(&n[..], "$changeStream" | "$collStats" | "$indexStats")) {
             return local(self.cx, o);
@@ -649,7 +650,7 @@ fn all_of(cx: &mut Cx, coll: &str, p: Vec<Vec<u8>>, body: &[u8]) -> Res<Vec<Vec<
     });
     let mut a = far(cx.srv, cx.db, coll, p, &rest, &[])?;
     let mut o = vec![];
-    a.all(&mut Env { db: &cx.srv.db, run: &mut cx.run, dbname: cx.db }, &mut o)?;
+    a.all(&mut Env::new(cx.srv, &mut cx.run, cx.db), &mut o)?;
     let mut v = vec![];
     agg::each_doc(&o, |_, d| v.push(d.to_vec()));
     Ok(v)
@@ -661,7 +662,7 @@ fn stage_of(s: &[u8]) -> (&str, El<'_>) {
     iter(s).next().map_or(("", El::MISSING), |e| (std::str::from_utf8(e.key).unwrap_or(""), e))
 }
 fn parsed(all: &[Vec<u8>]) -> Res<Vec<Stage>> {
-    agg::parse(&V::array(all.iter().map(|s| V::new(DOC, s))).el())
+    stage::parse(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db: "", coll: Some("") })
 }
 /// Stages that look at one document at a time and read nothing else.
 fn alone(name: &str) -> bool {
@@ -694,7 +695,7 @@ fn split(p: &[Vec<u8>]) -> Res<Split> {
         "$sort" => {
             there.push(s.clone());
             there.extend(most(i + 1).map(limit));
-            let Some(Stage::Sort(sort)) = agg::parse(&V::array([V::new(DOC, s)]).el())?.pop() else { return Ok((there, vec![], vec![])) };
+            let Some(Stage::Sort(sort)) = parsed(&p[i..=i])?.pop() else { return Ok((there, vec![], vec![])) };
             if sort.iter().any(|s| s.0.s.starts_with('$')) {
                 there.truncate(i);
                 return Ok((there, vec![], parsed(&p[i..])?));
@@ -842,7 +843,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
         let ns = format!("{db}.{coll}");
         let raw = V::array(p.iter().map(|s| V::new(DOC, s)));
         let mut names = vec![];
-        cmd::others(&raw.el(), &mut names);
+        crate::shard::others(&raw.el(), &mut names);
         let others: Vec<String> = names.iter().map(|n| format!("{db}.{n}")).collect();
         let mut all: Vec<&str> = others.iter().map(|s| &s[..]).collect();
         all.push(&ns);

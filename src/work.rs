@@ -5,7 +5,7 @@ use crate::err::*;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Instant;
 
 /// Units of work (a few nanoseconds each) between looks at the clock.
@@ -21,7 +21,10 @@ thread_local! {
     /// The command is on a network thread and has changed nothing yet.
     static MOVABLE: Cell<bool> = const { Cell::new(false) };
     static ENDS: RefCell<Ends> = const { RefCell::new((None, vec![])) };
+    /// Counts the commands this thread has started, from a number of the thread's own.
+    static SERIAL: Cell<u64> = Cell::new(THREADS.fetch_add(1 << 40, Relaxed));
 }
+static THREADS: AtomicU64 = AtomicU64::new(0);
 type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
 /// Starts the account of a command. Any of the flags ends it early.
@@ -31,6 +34,11 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
     STOP.set(0);
     MOVABLE.set(movable);
     ENDS.set((deadline, flags));
+    SERIAL.set(SERIAL.get() + 1);
+}
+/// Tells commands apart.
+pub fn serial() -> u64 {
+    SERIAL.get()
 }
 /// The time the running command has left, if there is a limit.
 pub fn left() -> Option<std::time::Duration> {

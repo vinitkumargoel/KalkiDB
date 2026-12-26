@@ -78,7 +78,7 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let cleaning = m.shard.cleaning.clone();
     let run = move || {
         work::begin(false, None, vec![]);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run(&db, &own, &cleaning))).unwrap_or_else(|_| err(1, "internal error while a chunk was copied"));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.run(&own, &cleaning))).unwrap_or_else(|_| err(1, "internal error while a chunk was copied"));
         let mut s = t.st.lock().unwrap();
         match r {
             Ok(()) => s.done = true,
@@ -129,7 +129,7 @@ impl Take {
     fn here(&self) -> (&str, &str) {
         self.into.split_once('.').unwrap_or((&self.into, ""))
     }
-    fn run(&self, db: &crate::store::Db, own: &Arc<Set>, cleaning: &Mutex<()>) -> Res<()> {
+    fn run(&self, own: &Arc<Set>, cleaning: &Mutex<()>) -> Res<()> {
         make(&self.from, own, &self.ns, &self.into, &self.uuid)?;
         if self.into == self.ns {
             let _one = cleaning.lock().unwrap();
@@ -149,7 +149,7 @@ impl Take {
             put(own, "config", RANGES.split_once('.').unwrap().1, &mark, true)?;
             shard::delete_range(own, &self.ns, &key, min, max)?;
             let (lo, hi) = (key.bound(min), key.bound(max));
-            for d in state::rows(db, RANGES, vec![])? {
+            for d in state::rows(mesh::srv().unwrap(), RANGES, vec![])? {
                 let within = key.bound(opt_doc(&d, "min")) >= lo && key.bound(opt_doc(&d, "max")) <= hi;
                 if opt_str(&d, "nss") == Some(&self.ns) && within && opt_str(&d, "_id") != Some(&self.id) {
                     remove(own, opt_str(&d, "_id").unwrap_or(""))?;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Attacks a server the way a hostile client would, and checks that it keeps its secrets, its limits and its other clients.
-usage: attack.py <server binary> <free port> [section]...      sections: rights signin wire heavy crowd leave
+usage: attack.py <server binary> <free port> [section]...      sections: rights signin wire heavy script crowd leave
        attack.py --other <port> rights                         the same rights on an empty MongoDB started with --auth"""
 import base64, hashlib, hmac, os, random, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 import bson, pymongo
@@ -253,7 +253,37 @@ def wire():
 def nest(n, leaf=1, k="a"):
     for _ in range(n): leaf = {k: leaf}
     return leaf
-def heavy():
+def scripts(d):
+    """JavaScript, JSON schemas, patterns and shapes that try to run for ever, to fill the memory or to break the engine."""
+    js = lambda body, *a: lambda: list(d.one.aggregate([{"$project": {"r": {"$function": {"body": body, "args": list(a), "lang": "js"}}}}]))
+    where = lambda f, c="c": lambda: list(d[c].find({"$where": f}))
+    acc = lambda **k: lambda: list(d.c.aggregate([{"$group": {"_id": "$a", "r": {"$accumulator": {"init": "function(){return []}", "accumulate": "function(s,x){s.push(x);return s}", "accumulateArgs": ["$s"], "merge": "function(a,b){return a.concat(b)}", "lang": "js", **k}}}}]))
+    rx = lambda p, o="", c="one": lambda: list(d[c].find({"s": {"$regex": p, "$options": o}}))
+    ring = [[100 * __import__("math").cos(i / 5000 * 6.283), 50 * __import__("math").sin(i / 5000 * 6.283)] for i in range(5000)]; ring.append(ring[0])
+    geo = lambda g, op="$geoWithin": lambda: list(d.p.find({"g": {op: {"$geometry": g}}}))
+    d.p.insert_many([{"g": {"type": "Polygon", "coordinates": [ring]}} for _ in range(5)] + [{"g": {"type": "Point", "coordinates": [i / 10, i / 20]}} for i in range(1000)])
+    deep = lambda n, a, b: a * n + "1" + b * n
+    schema = {"bsonType": "object"}
+    for _ in range(35): schema = {"anyOf": [schema, schema], "properties": {"l": {"items": {"minimum": 0}}}} if len(bson.encode(schema)) < 200_000 else {"not": schema}
+    A = {
+        "for ever": js("function(){for(;;);}"), "for ever in where": where("while(true){}"), "caught for ever": js("function(){for(;;){try{for(;;);}catch(e){}finally{continue}}}"), "calls itself": js("function f(){return f()}"), "calls itself, caught": js("function f(){try{return f()}catch(e){return f()}}"),
+        "toString of itself": js("function(){var o={};o.toString=function(){return ''+o};return ''+o}"), "getter of itself": js("function(){var o={get a(){return this.a}};return o.a}"), "valueOf of itself": js("function(){var o={valueOf(){return +this}};return +o}"),
+        "string doubles": js("function(){var s='x';for(;;)s+=s}"), "strings kept": js("function(){var a=[];for(;;)a.push('x'.repeat(1e6)+a.length)}"), "array grows": js("function(){var a=[];for(;;)a.push({a:[1,2,3]})}"), "repeat": js("function(){return 'x'.repeat(2**30)}"), "padStart": js("function(){return ''.padStart(2**31,'ab')}"),
+        "array of 4e9": js("function(){return new Array(4294967295).fill(0)}"), "length set": js("function(){var a=[];a.length=4294967295;return a.map(x=>1).join()}"), "join": js("function(){return new Array(1e8).join('abcdefgh')}"), "concat": js("function(){var a=[1];for(;;)a=a.concat(a)}"), "flat of itself": js("function(){var a=[];a.push(a);return a.flat(Infinity)}"), "holds itself": js("function(){var a={};a.a=a;return a}"), "array in itself": js("function(){var a=[];a[0]=a;return a.toString()+a}"),
+        "stringify itself": js("function(){var a={};a.a=a;return JSON.stringify(a)}"), "deep result": js("function(){var a={};for(var i=0;i<1e6;i++)a={a:a};return a}"), "deep stringify": js("function(){var a=[];for(var i=0;i<1e6;i++)a=[a];return JSON.stringify(a)}"), "deep parse": js("function(){return JSON.parse('['.repeat(1e6))}"), "deep parse of objects": js("function(){return JSON.parse('{\"a\":'.repeat(1e6)+'1'+'}'.repeat(1e6))}"), "deep and dropped": js("function(){var a=null;for(var i=0;i<3e6;i++)a={n:a};return 1}"),
+        "chain of prototypes": js("function(){var a={};for(var i=0;i<1e6;i++)a=Object.create(a);return a.zz}"), "bound a million times": js("function(){var f=()=>1;for(var i=0;i<1e6;i++)f=f.bind(1);return f()}"), "closures": js("function(){var f=()=>1;for(let i=0;i<1e6;i++){let g=f;f=()=>g()}return f()}"),
+        "sort that lies": js("function(){var a=[];for(var i=0;i<5000;i++)a.push(i*7919%5000);a.sort(()=>Math.random()-.5);a.sort(()=>1);a.sort(()=>-1);a.sort(()=>NaN);return a.length}"), "sort that changes": js("function(){var a=[];for(var i=0;i<1000;i++)a.push(i);a.sort((x,y)=>{a.length=0;a.push(1);return y-x});return a.length}"), "sort that throws": js("function(){[3,2,1].sort(()=>{throw 1})}"),
+        "splice in forEach": js("function(){var a=[1,2,3];a.forEach(()=>{a.splice(0,1);a.push(1,2)});return a.length}"), "replace grows": js("function(){return 'a'.repeat(1e5).replace(/a/g,()=>'b'.repeat(1e5))}"), "replace by $&": js("function(){return 'a'.repeat(1e6).replace(/a/g,\"$`\")}"), "pattern in script": js("function(){return /^(a+)+$/.test('a'.repeat(50)+'!')}"), "pattern made in script": js("function(){return new RegExp('('.repeat(1e5)+')'.repeat(1e5)).test('a')}"),
+        "deep brackets": js("function(){return " + deep(100_000, "(", ")") + "}"), "deep arrays": js("function(){return " + deep(100_000, "[", "]") + "}"), "deep blocks": js("function(){" + deep(100_000, "{", "}") + "}"), "deep functions": js("function(){return " + "()=>" * 100_000 + "1}"), "long sum": js("function(){return 1" + "+1" * 300_000 + "}"), "many nots": js("function(){return " + "!" * 300_000 + "1}"), "many powers": js("function(){return " + "2**" * 100_000 + "1}"), "many conditions": js("function(){return " + "1?1:" * 100_000 + "1}"), "many dots": js("function(){return a" + ".a" * 300_000 + "}"), "many elses": js("function(){" + "if(0);else " * 100_000 + ";}"), "deep templates": js("function(){return " + "`${" * 20_000 + "1" + "}`" * 20_000 + "}"), "deep patterns": js("function(){var " + "[" * 50_000 + "a" + "]" * 50_000 + "=1}"), "broken": js("function(){\x00\ud7ff`${"),
+        "eval for ever": js("function(){var s='eval(s)';return eval(s)}"), "Function": js("function(){return Function('for(;;);')()}"), "spread": js("function(){return Math.max(...new Array(1e7).fill(1))}"), "apply": js("function(){return Math.max.apply(null,{length:4e9})}"), "generator for ever": js("function(){function*g(){for(;;)yield 1}return [...g()]}"), "generator in itself": js("function(){function*g(){yield* g()}return [...g()]}"), "iterator lies": js("function(){return Array.from({[Symbol.iterator]:()=>({next:()=>({})})})}"), "map grows while read": js("function(){var m=new Map([[1,1]]);for(var [k] of m)m.set(k+1,1);return 1}"), "numbers": js("function(){return [1e21.toString(36),(0.1).toFixed(100),(1e300).toFixed(100),(123.456).toPrecision(100),(5e-324).toString(2)]}"), "wrong digits": js("function(){return (1).toFixed(1e9)}"), "date": js("function(){return new Date(8.64e15+1).toISOString()}"), "prototype broken": js("function(){Object.prototype.a=1;Array.prototype.push=null;Function.prototype.call=null;return {b:[1]}}"), "global broken": js("function(){Object=null;Array=null;JSON=null;return [{}]}"), "after it": js("function(){return Object.keys({a:1})}"),
+        "accumulator grows": acc(accumulate="function(s,x){s.push(x+x+x+x);return s.concat(s)}"), "accumulator for ever": acc(merge="function(a,b){for(;;);}", accumulate="function(){for(;;);}"), "where over all": where("function(){for(var i=0;i<1e5;i++);return this.a==3}"), "reads what is not there": js("function(){return db.x.find()}"), "large argument": js("function(x){return x.length}", "$big"), "changes its argument": js("function(x){for(;;)x.push(x.length)}", "$l"),
+        "deep pattern": rx("(" * 100_000 + ")" * 100_000), "deep open pattern": rx("(" * 100_000), "counts of counts": rx("((((a{1000}){1000}){1000}){1000})"), "classes": rx("[" + "a-z" * 100_000 + "]"), "backward": rx("(?<=(a+)+)b"), "ahead": rx("(?=(a+)+$)(?=(a*)*b)"), "again and again": rx(r"(a*)*\1*\1*\1*b"), "itself": rx("(?R)*a|(?1)(a)"), "itself for ever": rx("(?R)"), "atomic": rx("(?>(a+)+)+b"), "letters": rx(r"(\p{L}+)+\d", "i"), "many choices": rx("|".join(str(i) + "a*" for i in range(30_000)), "", "c"),
+        "schema of schemas": lambda: list(d.one.find({"$jsonSchema": schema})), "schema of patterns": lambda: list(d.one.find({"$jsonSchema": {"patternProperties": {"^(a+)+$" + str(i): {} for i in range(1000)}}})), "unique items": lambda: list(d.one.find({"$jsonSchema": {"properties": {"l": {"uniqueItems": True}, "m": {"uniqueItems": True}, "strs": {"uniqueItems": True}}}})), "enum": lambda: list(d.c.find({"$jsonSchema": {"properties": {"a": {"enum": list(range(200_000))}}}})), "multiple of": lambda: list(d.c.find({"$jsonSchema": {"properties": {"a": {"multipleOf": 5e-324}}}})),
+        "large ring": geo({"type": "Polygon", "coordinates": [ring]}), "large rings meet": geo({"type": "Polygon", "coordinates": [ring]}, "$geoIntersects"), "crossing ring": geo({"type": "Polygon", "coordinates": [[[(i * 7919 % 170), (i * 6007 % 80)] for i in range(3000)] + [[0, 0]]]}), "wrong numbers": geo({"type": "Polygon", "coordinates": [[[float("nan"), 1], [float("inf"), 2], [1, float("-inf")], [float("nan"), 1]]]}), "flat ring": geo({"type": "Polygon", "coordinates": [[[0, 0], [0, 0], [0, 0], [0, 0]]]}), "poles": geo({"type": "Polygon", "coordinates": [[[0, 90], [180, 90], [-180, -90], [0, 90]]]}), "circle": lambda: list(d.p.find({"g": {"$geoWithin": {"$centerSphere": [[0, 0], 1e308]}}})), "no circle": lambda: list(d.p.find({"g": {"$geoWithin": {"$center": [[0, 0], float("nan")]}}})), "deep coordinates": geo({"type": "Polygon", "coordinates": nest(80)}), "many shapes": geo({"type": "GeometryCollection", "geometries": [{"type": "Polygon", "coordinates": [ring]}] * 20}, "$geoIntersects"),
+    }
+    return A
+def script(): heavy(scripts)
+def heavy(kinds=None):
     client().admin.command("createUser", "root", pwd="pw", roles=["root"]); c = client("root", "pw", socketTimeoutMS=60000)
     d = c.h
     d.c.insert_many([{"_id": i, "a": i % 7, "s": "a" * 200 + str(i), "arr": list(range(30))} for i in range(3000)])
@@ -279,6 +309,7 @@ def heavy():
         "sample": agg([{"$sample": {"size": 2**62}}], "c"), "skip": agg([{"$skip": 2**62}, {"$limit": 2**62}], "c"), "dates": expr({"$dateToString": {"date": {"$toDate": 2**62}, "format": "%Y" * 10000}}), "time zones": expr({"$map": {"input": {"$range": [0, 20000]}, "as": "i", "in": {"$dateToString": {"date": {"$toDate": 0}, "timezone": {"$concat": ["Europe", {"$reduce": {"input": {"$range": [0, "$$i"]}, "initialValue": "/", "in": {"$concat": ["$$value", "/"]}}}, "Paris"]}, "onNull": 1}}}}),
         "pow": expr({"$pow": [10, 1e308]}), "deep nested documents": lambda: list(d.one.find({"q": nest(150)})), "comment": lambda: list(d.one.find({}, comment="x" * 5_000_000).limit(1)), "projection": lambda: list(d.one.find({}, {f"a{i}.b": 1 for i in range(100000)})), "let": lambda: list(d.one.find({"$expr": __import__("functools").reduce(lambda q, i: {"$let": {"vars": {f"v{i}": q}, "in": {"$add": [f"$$v{i}", f"$$v{i}"]}}}, range(28), 1)})), "let many": expr({"$let": {"vars": {f"v{i}": "$big" for i in range(5000)}, "in": 1}}),
     }
+    if kinds: A = kinds(d)
     n = []
     for _ in range(90): n = [n, n] if len(bson.encode({"a": n})) < 100_000 else [n]
     d.n.insert_one({"0": n})
@@ -310,10 +341,10 @@ def heavy():
             except Exception: pass
     ths = [threading.Thread(target=some) for _ in range(24)]; [x.start() for x in ths]; [x.join() for x in ths]
     stop[0] = True; th.join(); w = sorted(lat, reverse=True)
-    print(f"heavy: {len(A)} kinds; another client did {len(lat)} writes and reads meanwhile, slowest {w[0][0]*1000:.0f} ms ({w[0][1]}), 99% under {w[len(w)//100][0]*1000:.0f} ms; memory at most {peak[0]} MB, {server.rss()} MB after")
+    print(f"{'script' if kinds else 'heavy'}: {len(A)} kinds; another client did {len(lat)} writes and reads meanwhile, slowest {w[0][0]*1000:.0f} ms ({w[0][1]}), 99% under {w[len(w)//100][0]*1000:.0f} ms; memory at most {peak[0]} MB, {server.rss()} MB after")
     check(w[len(w) // 100][0] < .1 and w[0][0] < 3, "others wait too long"); t = time.time(); busy = lambda: [o for o in c.admin.command("currentOp")["inprog"] if "currentOp" not in str(o.get("command"))]
     while (ops := busy()) and time.time() - t < 15: time.sleep(.2)
-    check(not ops, f"still running: {[str(o['command'])[:80] for o in ops]}"); check(d.command("validate", "c")["valid"] and d.command("validate", "one")["valid"] and d.command("validate", "k")["valid"], "damaged collections")
+    check(not ops, f"still running: {[str(o['command'])[:80] for o in ops]}"); check(d.command("validate", "c")["valid"] and d.command("validate", "one")["valid"] and d.command("validate", "p" if kinds else "k")["valid"], "damaged collections")
 def deep_bytes(n):
     b = b"\5\0\0\0\0"
     for _ in range(n): b = struct.pack("<i", len(b) + 8) + b"\3a\0" + b + b"\0"
@@ -359,14 +390,14 @@ def leave():
     t = time.time(); check(code(lambda: c.t.command({**{k: v for k, v in slow.items() if k != "$db"}, "maxTimeMS": 200})) == 50 and time.time() - t < 1, "maxTimeMS")
     check(c.t.c.count_documents({}) == 20000, "data")
 
-S = {"rights": (rights, ["--auth"], None), "signin": (signin, ["--auth"], None), "wire": (wire, ["--auth"], None), "heavy": (heavy, ["--auth"], None), "crowd": (crowd, [], 300), "leave": (leave, [], None)}
+S = {"rights": (rights, ["--auth"], None), "signin": (signin, ["--auth"], None), "wire": (wire, ["--auth"], None), "heavy": (heavy, ["--auth"], None), "script": (script, ["--auth"], None), "crowd": (crowd, [], 300), "leave": (leave, [], None)}
 for name, (f, flags, limit) in S.items():
     if wanted and name not in wanted: continue
     before = bad, done; t = time.time()
     server = None if other else Server(*flags, limit=limit)
     try: f()
     except Exception as e:
-        import traceback; check(False, f"{name}: " + traceback.format_exc()[-900:])
+        import traceback; check(False, f"{name}: {e!r:.200} " + traceback.format_exc()[-400:])
     if server: server.stop()
     print(f"{name}: {done - before[1]} checks, {bad - before[0]} failed, {time.time() - t:.0f} s", flush=True)
 sys.exit(bad > 0)

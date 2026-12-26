@@ -28,3 +28,5 @@ strip = "none"
 
 [features]
 tiny-segments = []
+# tests only: takes "2d" and "2dsphere" keys as plain indexes
+geo-scan = []

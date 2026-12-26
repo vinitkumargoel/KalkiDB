@@ -267,7 +267,7 @@ impl Edit {
     }
 }
 fn rows(srv: &Server, coll: &str, filter: &[u8]) -> Res<Vec<Vec<u8>>> {
-    state::rows(&srv.db, &format!("config.{coll}"), vec![agg::Stage::Match(query::parse(filter)?)])
+    state::rows(srv, &format!("config.{coll}"), vec![agg::Stage::Match(query::parse(filter)?)])
 }
 
 /// A change of a namespace that is going on.

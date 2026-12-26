@@ -137,6 +137,9 @@ fn shape(m: &M, types: bool, o: &mut String) {
         M::Sample(_) => write!(o, "sample"),
         M::Text(_) | M::Part(_) => write!(o, "text"),
         M::Expr(e) => write!(o, "expr({})", without_values(e, types)),
+        M::Where(_) => write!(o, "where"),
+        M::Schema(_) => write!(o, "schema"),
+        M::Near(n) => write!(o, "{:?}:near {} {}", n.path.s, n.spherical, n.legacy),
         M::Path(p, x) => {
             let _ = write!(o, "{:?}:", p.s);
             match x {
@@ -148,7 +151,8 @@ fn shape(m: &M, types: bool, o: &mut String) {
                 P::Mod(..) => write!(o, "mod"),
                 P::Regex(..) => write!(o, "regex"),
                 P::Elem(m) => write!(o, "elem({})", filter_shape(m, types)),
-                P::Bits(_, _, set, all) => write!(o, "bits {set} {all}"),
+                P::Bits(b) => write!(o, "bits {} {}", b.set, b.all),
+                P::Geo(s, within) => write!(o, "geo {within} {}", s.flat()),
             }
         }
     };
@@ -337,10 +341,10 @@ const PARAMETERS: &str = "config.clusterParameters";
 const SECTIONS: &str = "config.user_writes_critical_sections";
 
 /// The documents of a collection of the server's own that come out of a pipeline.
-pub fn rows(db: &Db, ns: &str, stages: Vec<crate::agg::Stage>) -> Res<Vec<Vec<u8>>> {
+pub fn rows(srv: &crate::cmd::Server, ns: &str, stages: Vec<crate::agg::Stage>) -> Res<Vec<Vec<u8>>> {
     let (dbname, coll) = ns.split_once('.').unwrap_or((ns, ""));
     let (mut run, mut o, mut v) = (Run::default(), vec![], vec![]);
-    let mut env = crate::agg::Env { db, run: &mut run, dbname };
+    let mut env = crate::agg::Env::new(srv, &mut run, dbname);
     crate::agg::Agg::open(&mut env, Some(coll), stages, None, &mut |_, _| Ok(vec![]))?.all(&mut env, &mut o)?;
     crate::agg::each_doc(&o, |_, d| v.push(d.to_vec()));
     Ok(v)
@@ -619,7 +623,7 @@ pub fn count_settings() -> [i64; 3] {
 }
 /// The shape of a whole query. Values in stages other than $match count, because some of them say what a stage does.
 fn command_shape(name: &str, b: &[u8], db: &str) -> Res<String> {
-    let filter = |k: &str| crate::query::parse_find(opt_doc(b, k)).map(|m| filter_shape(&m, true));
+    let filter = |k: &str| crate::query::parse_filter(opt_doc(b, k)).map(|m| filter_shape(&m, true));
     let mut o = format!("{name} {db}.{}", get(b, name.as_bytes()).map_or(String::new(), |e| whole(&e)));
     match name {
         "find" => o += &filter("filter")?,
@@ -629,7 +633,7 @@ fn command_shape(name: &str, b: &[u8], db: &str) -> Res<String> {
                 let Some(e) = s.items().next() else { continue };
                 let _ = write!(o, "|{}", String::from_utf8_lossy(e.key));
                 match e.key {
-                    b"$match" if e.t == DOC => o += &filter_shape(&crate::query::parse_find(e.v)?, true),
+                    b"$match" if e.t == DOC => o += &filter_shape(&crate::query::parse_match(e.v)?, true),
                     b"$limit" | b"$skip" | b"$sample" => {}
                     _ => o += &whole(&e),
                 }

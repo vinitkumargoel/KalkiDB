@@ -576,17 +576,17 @@ impl Def {
                     }
                     (ARRAY, Some((s, rest))) if seg_index(s).is_some_and(|i| iter(p.e.v).nth(i).is_some()) => {
                         if iter(p.e.v).any(|x| x.t == DOC && get(x.v, s).is_some()) {
-                            let (name, mut d) = (String::from_utf8_lossy(s), p.e.v.to_vec());
-                            let items = crate::expr::json(&El { t: DOC, key: b"", v: std::mem::take(&mut d).as_slice() });
+                            let (name, items) = (String::from_utf8_lossy(s), crate::expr::json(&El { t: DOC, ..p.e }));
                             return err(16746, format!("Ambiguous field name found in array (do not use numeric field names in embedded elements in an array), field: '{name}' for array: {items}"));
                         }
-                        p.e = iter(p.e.v).nth(seg_index(s).unwrap()).unwrap();
+                        // key b"\0": taken by its place, and so not expanded again
+                        p.e = El { key: b"\0", ..iter(p.e.v).nth(seg_index(s).unwrap()).unwrap() };
                         p.rest = rest;
-                        if rest.is_empty() {
-                            p.e.key = b"\0"; // an array in an array counts as one value
+                        if rest.is_empty() && p.e.t == ARRAY && is_empty(p.e.v) {
+                            p.e = El { t: UNDEF, key: b"", v: b"" };
                         }
                     }
-                    // key b"\0" marks an array's own item: not expanded again
+                    // key b"\0" marks an array's own item, or one taken by its place: not expanded again
                     (ARRAY, _) if p.e.key != b"\0" || !p.rest.is_empty() => {
                         if array.is_some_and(|a| a.v.as_ptr() != p.e.v.as_ptr()) {
                             return err(171, format!("cannot index parallel arrays [{}] [{}]", String::from_utf8_lossy(p.e.key), String::from_utf8_lossy(array.unwrap().key)));

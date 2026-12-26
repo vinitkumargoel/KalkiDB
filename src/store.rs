@@ -608,7 +608,18 @@ pub fn valid_db(db: &str) -> bool {
 pub fn valid_ns(ns: &str) -> bool {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
     let system = name.starts_with("system.") && name != "system.profile" && !(name.starts_with("system.resharding.") && crate::mesh::part() == crate::mesh::Part::Shard);
-    valid_db(db) && !db.contains('$') && !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
+    valid_db(db) && !db.contains('$') && !name.is_empty() && !name.starts_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
+}
+/// Refuses names no collection may have.
+fn check_ns(ns: &str) -> Result<(), String> {
+    let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
+    match () {
+        _ if valid_ns(ns) => Ok(()),
+        _ if !valid_db(db) || name.is_empty() => Err(format!("Invalid namespace specified '{ns}'")),
+        _ if ns.len() > 255 => Err(format!("Fully qualified namespace is too long. Namespace: {ns} Max: 255")),
+        _ if name.starts_with("system.") => Err(format!("Invalid system namespace: {ns}")),
+        _ => Err(format!("Invalid collection name: {name}")),
+    }
 }
 pub fn put_roles(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
     let a = o.begin_el(ARRAY, key.as_bytes());
@@ -714,6 +725,9 @@ impl Db {
         let mut defs: Vec<(u32, Vec<Def>)> = vec![];
         for e in stored.colls.values() {
             let (c, v) = Coll::from_entry(e).map_err(|e| bad(&e.msg))?;
+            if c.name().starts_with(crate::out::TEMP) {
+                continue; // the server stopped while an $out was filling it
+            }
             let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
             c.write().ids = seen.remove(&id).unwrap_or_default().1;
             defs.push((id, v));
@@ -1076,9 +1090,7 @@ impl Db {
         ((s.f_blocks - s.f_bfree) as u64 * b, s.f_blocks as u64 * b)
     }
     pub fn create(&self, ns: &str, options: Options) -> Res<Arc<Coll>> {
-        if !valid_ns(ns) {
-            return err(73, format!("Invalid namespace specified '{ns}'"));
-        }
+        check_ns(ns).or_else(|e| err(73, e))?;
         if work::movable() {
             return err(OFFLOAD, ""); // this waits for the disk
         }
@@ -1250,9 +1262,7 @@ impl Db {
             if n.split_once('.').is_none_or(|(_, c)| c.is_empty() || c.starts_with('.')) {
                 return err(73, format!("Invalid {what} namespace: {n}"));
             }
-            if !valid_ns(n) {
-                return err(20, format!("error with {what} namespace: Invalid namespace: {n}"));
-            }
+            check_ns(n).or_else(|e| err(20, format!("error with {what} namespace: {e}")))?;
         }
         if from == to {
             return err(20, "Can't rename a collection to itself");

@@ -194,13 +194,33 @@ pub fn all_here(ns: &str) -> Res<()> {
     let r = m.shard.known(srv, ns)?;
     if r.table.is_none() && r.home.as_ref().is_none_or(|h| h.primary == me) { Ok(()) } else { err(ELSEWHERE, format!("{ns} is not all on this shard")) }
 }
+/// Collections an aggregation reads besides its own.
+pub fn others(p: &El, out: &mut Vec<String>) {
+    for s in p.items() {
+        for e in s.items() {
+            match e.key {
+                b"$lookup" | b"$unionWith" | b"$graphLookup" => {
+                    let n = opt_str(if e.t == DOC { e.v } else { EMPTY }, if e.key == b"$unionWith" { "coll" } else { "from" });
+                    out.extend(n.or(e.as_str()).map(str::to_string));
+                    if e.t == DOC
+                        && let Some(p) = get(e.v, b"pipeline")
+                    {
+                        others(&p, out);
+                    }
+                }
+                b"$facet" if e.t == DOC => iter(e.v).for_each(|p| others(&p, out)),
+                _ => {}
+            }
+        }
+    }
+}
 /// The same for all that a pipeline reads.
 pub fn reads(db: &str, p: &El) -> Res<()> {
     if !ON.get() {
         return Ok(());
     }
     let mut all = vec![];
-    crate::cmd::others(p, &mut all);
+    others(p, &mut all);
     all.iter().filter(|n| !n.is_empty()).try_for_each(|n| all_here(&format!("{db}.{n}")))
 }
 /// Tells the router what the view stands for that it asked for.
@@ -324,7 +344,7 @@ impl Shard {
 /// The ranges of a collection that wait to be cleaned, or are being filled.
 pub fn ranges<'a>(srv: &Server, ns: &'a str) -> Res<impl Iterator<Item = Vec<u8>> + use<'a>> {
     let some = srv.db.coll(RANGES)?.is_some_and(|c| c.look().is_ok_and(|d| d.ids.count > 0));
-    let v = if some { state::rows(&srv.db, RANGES, vec![])? } else { vec![] };
+    let v = if some { state::rows(srv, RANGES, vec![])? } else { vec![] };
     Ok(v.into_iter().filter(move |x| ns.is_empty() || opt_str(x, "nss") == Some(ns)))
 }
 pub fn put_majority(o: &mut Vec<u8>) {

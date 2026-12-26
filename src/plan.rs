@@ -206,7 +206,7 @@ pub fn implies(all: &[M], want: &M) -> bool {
                     (P::In(h, r), _) if r.is_empty() && !h.is_empty() => h.iter().all(|h| plain(h) && wp.test(&h.el())),
                     (P::Exists, P::Exists) => true,
                     (P::Cmp(_, h), P::Exists) => plain(h) && !matches!(h.t, MINKEY | MAXKEY),
-                    (P::Regex(..) | P::Size(_) | P::Elem(_) | P::Mod(..) | P::Type(_), P::Exists) => true,
+                    (P::Regex(..) | P::Size(_) | P::Elem(_) | P::Mod(..) | P::Type(_) | P::Geo(..), P::Exists) => true,
                     (P::Type(a), P::Type(b)) => a.iter().all(|t| b.contains(t)),
                     (P::Cmp(_, h), P::Type(b)) => plain(h) && class(h.t) != 10 && b.contains(&h.t),
                     (P::Regex(..), P::Type(b)) => b.contains(&STR),
@@ -280,9 +280,9 @@ pub fn filter_fields(m: &M, out: &mut Vec<String>) -> bool {
         M::Not(m) => filter_fields(m, out),
         M::Path(p, x) => {
             out.push(p.s.clone());
-            !matches!(x, P::Exists | P::Elem(_) | P::Size(_)) && !matches!(x, P::Type(t) if t.contains(&NULL))
+            !matches!(x, P::Exists | P::Elem(_) | P::Size(_) | P::Geo(..)) && !matches!(x, P::Type(t) if t.contains(&NULL))
         }
-        M::Expr(_) | M::Sample(_) | M::Text(_) | M::Part(_) => false,
+        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Near(_) | M::Schema(_) | M::Text(_) | M::Part(_) => false,
     }
 }
 
@@ -416,7 +416,12 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         };
         let mut iv: Option<(Vec<Iv>, _)> = None;
         let numbered = path.segs.iter().any(|s| crate::query::seg_index(s).is_some());
+        // a list that is itself an item, taken by its place, is one key as a whole
+        let whole = path.segs.len() > 1 && path.segs.last().is_some_and(|s| crate::query::seg_index(s).is_some());
         for p in ps.iter().filter(|p| p.path == path.s) {
+            if whole && p.elem.is_some_and(|e| e.1 == path.segs.len()) {
+                continue;
+            }
             // "0" may be an item's place or a field that the items lack, and an index has only one of the two
             if numbered && p.p.test(&El::MISSING) {
                 continue;
@@ -616,7 +621,51 @@ pub struct Want<'a> {
     pub bounds: Option<&'a [Vec<u8>; 2]>,
 }
 
+/// GEO INDEX HOOK: the one place that asks for the index a $near needs. Documents are still read one by one and sorted;
+/// a plan through the index can replace that in `choose`.
+///
+/// Names the index that can answer it: a "2dsphere" on the path for distances on the sphere, a "2d" whose first field is
+/// the path for legacy centres.
+pub fn geo_index<'a>(d: &'a Data, n: &crate::geo::Near) -> Option<&'a Index> {
+    let is = |i: &&Index, kind: &str, first: bool| iter(&i.def.key_doc).take(if first { 1 } else { usize::MAX }).any(|e| e.key == n.path.s.as_bytes() && e.as_str() == Some(kind));
+    d.ready().filter(|i| !i.def.hidden).find(|i| n.spherical && is(i, "2dsphere", false) || n.legacy && is(i, "2d", true))
+}
+/// GEO INDEX HOOK: the field a $geoNear without a key means, that of the only 2d index, or else of the only 2dsphere one.
+pub fn geo_field(d: &Data, ns: &str) -> Res<Path> {
+    for kind in ["2d", "2dsphere"] {
+        let mut v = d.ready().filter(|i| !i.def.hidden).filter_map(|i| iter(&i.def.key_doc).find(|e| e.as_str() == Some(kind)));
+        if let Some(e) = v.next() {
+            if v.next().is_some() {
+                return err(27, format!("There is more than one {kind} index on {ns}; unsure which to use for $geoNear"));
+            }
+            return Ok(Path::new(&String::from_utf8_lossy(e.key)));
+        }
+    }
+    err(27, "$geoNear requires a 2d or 2dsphere index, but none were found")
+}
+fn need_geo_index(d: &Data, n: &crate::geo::Near, w: &Want) -> Res<()> {
+    let natural = |e: &El| e.t == DOC && get(e.v, b"$natural").is_some();
+    if w.hint.is_some_and(natural) {
+        return bad("geoNear expression not allowed with $natural hint");
+    }
+    if w.sort.first().is_some_and(|s| s.0.s == "$natural") {
+        return bad("geoNear expression not allowed with $natural sort order");
+    }
+    let found = geo_index(d, n);
+    if found.is_none() || w.hint.is_some_and(|h| found.is_some_and(|i| !names(h, i))) {
+        return err(291, "error processing query: planner returned error :: caused by :: unable to find index for $geoNear query");
+    }
+    Ok(())
+}
+/// Does the hint mean this index?
+fn names(h: &El, i: &Index) -> bool {
+    h.as_str() == Some(&i.def.name) || h.t == DOC && El { t: DOC, key: b"", v: &i.def.key_doc }.same(h)
+}
+
 pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
+    if let Some(n) = w.filter.near() {
+        need_geo_index(d, n, w)?;
+    }
     let c = pick(d, w)?;
     // a clustered collection is read along its _ids
     if d.clustered.is_some()

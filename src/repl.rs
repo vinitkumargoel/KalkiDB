@@ -17,6 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+static IN_A_SET: AtomicBool = AtomicBool::new(false);
+/// Was this server started as a member of a replica set?
+pub fn in_a_set() -> bool {
+    IN_A_SET.load(Relaxed)
+}
 const NOT_READY: i32 = 13436;
 const NOT_SECONDARY: i32 = 95;
 
@@ -201,6 +206,7 @@ fn election_id(term: i64) -> [u8; 12] {
 impl Repl {
     /// Reads what this member knew when it stopped. The second part is what Db::open has to undo.
     pub fn load(dir: &str, name: &str) -> io::Result<(Repl, Option<u64>)> {
+        IN_A_SET.store(true, Relaxed);
         let path = Path::new(dir).join("replset");
         let kept = Kept::read(&path)?;
         if let Some(c) = kept.config.as_ref().filter(|c| c.name != name) {

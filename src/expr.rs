@@ -30,6 +30,7 @@ pub enum Ex {
     /// Operators whose arguments have names.
     Named(&'static str, Vec<(&'static str, Ex)>),
     SortArray(Box<Ex>, SortSpec),
+    Js(Box<crate::js_use::Call>),
 }
 /// Sort keys: path, descending. An empty path sorts whole values.
 pub type SortSpec = Vec<(crate::query::Path, bool)>;
@@ -56,6 +57,15 @@ impl<'a> Ctx<'a> {
 thread_local! {
     static NOW: Cell<i64> = const { Cell::new(0) };
     static RND: Cell<u64> = const { Cell::new(0) };
+    /// Is this for $redact, where $$ROOT is another document than $$CURRENT, and which has variables of its own?
+    static APART: Cell<bool> = const { Cell::new(false) };
+}
+/// Parses expressions for `run_within`.
+pub fn apart<T>(f: impl FnOnce() -> T) -> T {
+    let was = APART.replace(true);
+    let t = f();
+    APART.set(was);
+    t
 }
 /// Fixes $$NOW for the command that is starting.
 pub fn set_now(ms: i64) {
@@ -234,10 +244,14 @@ pub fn parse(e: &El) -> Res<Ex> {
                 let (name, rest) = v.split_once('.').unwrap_or((v, ""));
                 let segs = if rest.is_empty() { vec![] } else { path_segs(rest)? };
                 return Ok(match name {
+                    "ROOT" if APART.get() => Ex::Path(Some(name.into()), segs),
                     "ROOT" | "CURRENT" => Ex::Path(None, segs),
-                    "NOW" => Ex::Now,
+                    "NOW" if segs.is_empty() => Ex::Now,
+                    "NOW" => Ex::Const(V::missing()),
+                    "CLUSTER_TIME" => return err(10071200, "system variable $$CLUSTER_TIME is not available in standalone mode"),
+                    "SEARCH_META" => return err(6347902, "Can't access $$SEARCH_META without a $search stage earlier in the pipeline"),
                     "REMOVE" => Ex::Const(V::missing()),
-                    "DESCEND" | "PRUNE" | "KEEP" => Ex::Const(V::str(name)),
+                    "DESCEND" | "PRUNE" | "KEEP" if APART.get() => Ex::Const(resolve_v(V::str(&name.to_lowercase()), &segs)),
                     "" => return err(PARSE, "empty variable names are not allowed"),
                     _ => Ex::Path(Some(name.into()), segs),
                 });
@@ -249,7 +263,8 @@ pub fn parse(e: &El) -> Res<Ex> {
         }
         ARRAY => {
             let v = iter(e.v).map(|x| parse(&x)).collect::<Res<Vec<_>>>()?;
-            Ok(if v.iter().all(|x| matches!(x, Ex::Const(c) if c.t != MISSING)) { Ex::Const(V::new(e.t, e.v)) } else { Ex::Arr(v) })
+            // taken as it is only if the parts mean themselves: {$literal: ..} does not
+            Ok(if v.iter().zip(iter(e.v)).all(|(x, e)| matches!(x, Ex::Const(c) if c.t == e.t && *c.b == *e.v)) { Ex::Const(V::new(e.t, e.v)) } else { Ex::Arr(v) })
         }
         DOC => {
             let mut it = iter(e.v);
@@ -388,7 +403,8 @@ fn parse_op(op: &str, e: &El) -> Res<Ex> {
             Some(s) if e.t == DOC => Ex::SortArray(Box::new(need(op, e, "input")?), parse_sort(&s)?),
             _ => return err(2942502, "$sortArray requires 'sortBy' to be specified"),
         },
-        "$meta" => return err(17308, "$meta is not supported"),
+        "$function" => Ex::Js(Box::new(crate::js_use::Call::function(e)?)),
+        "$meta" => return crate::meta::parse(e),
         _ => return err(168, format!("Unrecognized expression '{op}'")),
     })
 }
@@ -416,9 +432,12 @@ fn resolve_v<'a>(v: V<'a>, segs: &[Box<[u8]>]) -> V<'a> {
 fn type_err<T>(op: &str, what: &str, e: &El) -> Res<T> {
     err(TYPE, format!("{op} {what}, not {}", type_name(e.t)))
 }
-/// Adds two numbers, widening int to long to double as needed.
+/// Adds two numbers, widening int to long to double to decimal as needed.
 pub fn add(a: &El, b: &El) -> V<'static> {
     arith(a, b, i64::checked_add, |x, y| x + y, Dec::add)
+}
+pub fn subtract(a: &El, b: &El) -> V<'static> {
+    arith(a, b, i64::checked_sub, |x, y| x - y, Dec::sub)
 }
 pub fn multiply(a: &El, b: &El) -> V<'static> {
     arith(a, b, i64::checked_mul, |x, y| x * y, Dec::mul)
@@ -501,6 +520,32 @@ pub fn json(e: &El) -> String {
     o
 }
 const MAX_TEXT: usize = 2000;
+fn short_f64(d: f64) -> String {
+    let s = general(d, 16);
+    if s.bytes().all(|b| b.is_ascii_digit() || b == b'-') { s + ".0" } else { s }
+}
+/// A double as C's "%.*g" writes it.
+pub fn general(d: f64, digits: usize) -> String {
+    if !d.is_finite() {
+        return if d.is_nan() {
+            "nan"
+        } else if d > 0.0 {
+            "inf"
+        } else {
+            "-inf"
+        }
+        .into();
+    }
+    let s = format!("{d:.*e}", digits - 1);
+    let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
+    let e: i32 = e.parse().unwrap_or(0);
+    let trim = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() };
+    if !(-4..digits as i32).contains(&e) {
+        return format!("{}e{}{:02}", trim(m), if e < 0 { '-' } else { '+' }, e.abs());
+    }
+    let s = format!("{d:.*}", (digits as i32 - 1 - e) as usize);
+    trim(&s)
+}
 fn write_json(e: &El, o: &mut String) {
     let head = |p: &[u8]| String::from_utf8_lossy(&p[..p.len().min(MAX_TEXT)]).into_owned();
     let list = |open: &str, close: &str, names: bool, o: &mut String| {
@@ -519,16 +564,21 @@ fn write_json(e: &El, o: &mut String) {
         o.push_str(if is_empty(e.v) { "" } else { " " });
         o.push_str(close);
     };
+    // like BSONElement::toString, which shortens long values
+    let cut = |p: &[u8], max: usize, n: usize| {
+        if p.len() <= max {
+            return head(p);
+        }
+        let n = (0..=n).rev().find(|&i| p[i] & 0xC0 != 0x80).unwrap_or(0);
+        head(&p[..n]) + "..."
+    };
     let s = match e.t {
-        STR => format!("{:?}", head(e.str_bytes())),
+        STR => format!("\"{}\"", cut(e.str_bytes(), 159, 150)),
         DOC => return list("{", "}", true, o),
         ARRAY => return list("[", "]", false, o),
         OID => format!("ObjectId('{}')", to_string(e).unwrap()),
         DATE => format!("new Date({})", e.millis()),
-        DOUBLE => {
-            let s = fmt_f64(e.as_f64());
-            if s.bytes().all(|b| b.is_ascii_digit() || b == b'-') { s + ".0" } else { s }
-        }
+        DOUBLE => short_f64(e.as_f64()),
         NULL | MISSING => "null".into(),
         REGEX => {
             let i = nul(e.v).unwrap_or(0);
@@ -538,8 +588,20 @@ fn write_json(e: &El, o: &mut String) {
             let h: String = e.v[5..].iter().map(|b| format!("{b:02x}")).collect();
             format!("UUID(\"{}-{}-{}-{}-{}\")", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
         }
-        BIN => format!("BinData({}, {} bytes)", e.v[4], rd32(e.v)),
+        BIN => {
+            let (n, dots) = if e.v.len() > 5 + 80 { (70, "...") } else { (80, "") };
+            format!("BinData({}, {}{dots})", e.v[4], e.v[5..].iter().take(n).map(|b| format!("{b:02X}")).collect::<String>())
+        }
+        CODE => cut(e.str_bytes(), 79, 70),
         TS => format!("Timestamp({}, {})", rd64(e.v) >> 32, rd64(e.v) as u32),
+        CODEWS => {
+            let n = 8 + rd32(&e.v[4..]) as usize;
+            o.push_str("CodeWScope( ");
+            o.push_str(&head(&e.v[8..n - 1]));
+            o.push_str(", ");
+            write_json(&El { t: DOC, key: b"", v: &e.v[n..] }, o);
+            " )".into()
+        }
         MINKEY => "MinKey".into(),
         MAXKEY => "MaxKey".into(),
         _ => to_string(e).unwrap_or_else(|| type_name(e.t).into()),
@@ -1268,6 +1330,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
             t => return err(31393, format!("$bsonSize requires a document input, found: {}", type_name(t))),
         },
         "$rand" => V::f64(random()),
+        "$meta" => crate::meta::value(a[0].el().as_str().unwrap_or(""))?,
         "$bitAnd" | "$bitOr" | "$bitXor" | "$bitNot" => {
             if any_null() {
                 return Ok(V::null());
@@ -1834,11 +1897,21 @@ impl Ex {
                 call(op, eval_all(a, c)?)?
             }
             Ex::Named(op, a) => call_named(op, a, c)?,
+            Ex::Js(f) => f.eval(c)?,
         })
     }
     /// Evaluates against a document, with variables from outside (a $lookup's let).
     pub fn run(&self, doc: &[u8]) -> Res<V<'static>> {
         Ok(self.eval(&Ctx::new(doc))?.owned())
+    }
+    /// Runs on a document inside another one, which is $$ROOT.
+    pub fn run_within(&self, doc: &[u8], root: &[u8]) -> Res<V<'static>> {
+        self.run_with(doc, &[("ROOT", V::of(El { t: DOC, key: b"", v: root }))])
+    }
+    /// Runs with variables that have these values.
+    pub fn run_with(&self, doc: &[u8], vars: &[(&str, V)]) -> Res<V<'static>> {
+        let within = Scope { vars, up: None };
+        Ok(self.eval(&Ctx { root: doc, vars: Some(&within) })?.owned())
     }
     /// Replaces variables with fixed values, before a sub-pipeline runs.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
@@ -1879,6 +1952,7 @@ impl Ex {
             }
             Ex::Named(_, v) => v.iter_mut().for_each(|x| x.1.bind(vars)),
             Ex::SortArray(a, _) => a.bind(vars),
+            Ex::Js(f) => f.bind(vars),
         }
     }
     /// Fields of the document this reads; None when it needs the whole document.
@@ -1889,6 +1963,7 @@ impl Ex {
                 out.push(s.iter().map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join("."));
                 true
             }
+            Ex::Fn("$meta", _) => false,
             Ex::Const(_) | Ex::Path(..) | Ex::Now => true,
             Ex::Obj(f) => f.iter().all(|x| x.1.deps(out)),
             Ex::Arr(v) | Ex::And(v) | Ex::Or(v) | Ex::IfNull(v) | Ex::Fn(_, v) => v.iter().all(|x| x.deps(out)),
@@ -1900,6 +1975,7 @@ impl Ex {
             Ex::Named("$getField", _) => false,
             Ex::Named(_, v) => v.iter().all(|x| x.1.deps(out)),
             Ex::SortArray(a, _) => a.deps(out),
+            Ex::Js(f) => f.deps(out),
         }
     }
 }

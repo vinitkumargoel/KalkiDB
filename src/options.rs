@@ -313,7 +313,8 @@ pub fn pipeline(cmd: &str, e: &El, ns: &str) -> Res<Vec<u8>> {
         Ok(())
     }
     writes(ns, e)?;
-    crate::agg::parse(e)?;
+    let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
+    crate::stage::parse(e, &crate::stage::At { db, coll: Some(name) })?;
     Ok(e.v.to_vec())
 }
 impl Options {
@@ -519,6 +520,7 @@ impl Options {
         if let Some(id) = get(doc, b"_id") {
             extra.raw(id.t, b"failingDocumentId", id.v);
         }
+        extra.doc("details", &crate::schema::details(&c.doc, doc));
         extra.end(d);
         Err(Err { code: 121, msg: "Document failed validation".into(), extra })
     }

@@ -6,6 +6,36 @@ pub struct Err {
     /// Extra fields for the reply: a duplicate key's keyPattern and keyValue.
     pub extra: Vec<u8>,
 }
+impl Err {
+    /// Says which command met the error while it ran.
+    pub fn during(self, cmd: &str, ns: &str) -> Err {
+        self.because(|| match cmd {
+            "getMore" => "Executor error during getMore".into(),
+            "find" => format!("Executor error during find command: {ns}"),
+            _ => format!("Executor error during {cmd} command on namespace: {ns}"),
+        })
+    }
+    /// The same for a command that writes.
+    pub fn writing(self, cmd: &str) -> Err {
+        if self.msg.starts_with("error processing query") {
+            return self; // before it ran
+        }
+        self.because(|| format!("Plan executor error during {cmd}"))
+    }
+    /// Says what was being read when the error was met.
+    pub fn inside(mut self, what: &str) -> Err {
+        self.msg = format!("{what} :: caused by :: {}", self.msg);
+        self
+    }
+    fn because(mut self, f: impl Fn() -> String) -> Err {
+        // a document that cannot be sent is found only when it is
+        let sending = self.msg.starts_with("cannot convert document to BSON");
+        if self.code > 0 && !sending && !matches!(self.code, TIMEOUT | INTERRUPTED | crate::exec::KILLED) {
+            self.msg = format!("{} :: caused by :: {}", f(), self.msg);
+        }
+        self
+    }
+}
 pub type Res<T> = Result<T, Err>;
 pub fn err<T>(code: i32, msg: impl Into<String>) -> Res<T> {
     Err(Err { code, msg: msg.into(), extra: vec![] })
