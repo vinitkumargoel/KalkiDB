@@ -37,20 +37,26 @@ pub fn name(op: Op) -> &'static str {
 }
 
 /// Reads {field: {$accumulator: argument}, ...} of a $group.
-pub fn accs(d: &[u8], skip: &[u8]) -> Res<Vec<AccDef>> {
-    let mut v = fields(d, skip, true)?;
+pub fn accs(d: &[u8]) -> Res<Vec<AccDef>> {
+    let mut v = fields(d, true)?;
     together(&mut v);
     Ok(v)
 }
 /// The same for a stage that MongoDB doesn't optimize like a $group.
 pub fn plain_accs(d: &[u8]) -> Res<Vec<AccDef>> {
-    fields(d, b"", false)
+    fields(d, false)
 }
-fn fields(d: &[u8], skip: &[u8], early: bool) -> Res<Vec<AccDef>> {
+fn fields(d: &[u8], early: bool) -> Res<Vec<AccDef>> {
     iter(d)
-        .filter(|e| e.key != skip)
         .map(|e| {
             let n = key_str(e.key)?;
+            if n.is_empty() {
+                return err(12116300, "The field name '' cannot be an empty string");
+            }
+            let named = |x: El| x.key.starts_with(b"$");
+            if e.t != DOC || iter(e.v).next().is_some_and(|x| !named(x)) {
+                return err(40234, format!("The field '{n}' must be an accumulator object"));
+            }
             if n.contains('.') {
                 return err(40235, format!("The field name '{n}' cannot contain '.'"));
             }
@@ -88,7 +94,7 @@ fn of_group(field: &str, e: &El, early: bool) -> Res<AccDef> {
     let one = if e.t == DOC { iter(e.v).next() } else { None };
     let Some(a) = one else { return err(40234, format!("The field '{field}' must be an accumulator object")) };
     if iter(e.v).count() != 1 {
-        return err(40238, format!("The field '{field}' must specify one accumulator"));
+        return err(40238, format!("The field '{field}' must specify one accumulator: {field}: {}", expr::json(e)));
     }
     let k = key_str(a.key)?;
     if (k == "$count" || OPS.iter().any(|x| x.0 == k)) && a.t == ARRAY {
@@ -112,9 +118,8 @@ fn of_group(field: &str, e: &El, early: bool) -> Res<AccDef> {
 }
 /// MongoDB looks early whether 'n' of these is one, and takes 1.5 for one as well.
 fn just_one(d: &mut AccDef) -> Res<()> {
-    let n = d.n.as_ref().filter(|n| fixed(n) && matches!(d.op, Op::FirstN | Op::LastN | Op::TopN | Op::BottomN));
-    let Some(v) = n.map(|n| n.run(EMPTY)).transpose()? else { return Ok(()) };
-    let e = v.el();
+    let n = d.n.as_ref().filter(|_| matches!(d.op, Op::FirstN | Op::LastN | Op::TopN | Op::BottomN));
+    let Some(e) = n.and_then(Ex::constant) else { return Ok(()) };
     if let Err(x) = crate::acc::in_range(&e) {
         return Err(Err { msg: format!("Failed to optimize pipeline :: caused by :: {}", x.msg), ..x });
     }
@@ -136,7 +141,7 @@ pub fn operator(field: &str, a: &El) -> Res<Option<AccDef>> {
     }
     .map(Some)
 }
-fn few(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
+pub fn few(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
     if a.t != DOC {
         return err(if matches!(op, Op::MinN | Op::MaxN) { 5787900 } else { 5787801 }, format!("specification must be an object; found {name}: {}", json(a)));
     }
@@ -201,9 +206,9 @@ fn fractions(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
     }
     let gone = |k: &str| Err { code: 40414, extra: vec![], msg: format!("BSON field '{name}.{k}' is missing but a required field") };
     let input = input.ok_or_else(|| gone("input"))?;
+    let method = method.ok_or_else(|| gone("method"))?;
     let half = V::array([V::f64(0.5)]);
     let p = if op == Op::Median { half.el() } else { p.ok_or_else(|| gone("p"))? };
-    let method = method.ok_or_else(|| gone("method"))?;
     let mut d = AccDef::new(field, op, expr::parse(&input)?);
     d.ps = match constant(&p)? {
         Some(v) => ranks(&v)?,
@@ -222,6 +227,9 @@ fn fractions(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
 /// The value of an expression that reads neither documents nor variables.
 pub fn constant(e: &El) -> Res<Option<V<'static>>> {
     let x = expr::parse(e)?;
+    if let Ex::Const(v) = x {
+        return Ok(Some(v));
+    }
     if fixed(&x) && !json(e).contains("$$") { x.run(EMPTY).map(Some) } else { Ok(None) }
 }
 /// Does an expression need no document?

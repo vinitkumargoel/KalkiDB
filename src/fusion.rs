@@ -4,6 +4,7 @@ use crate::agg::{Agg, Env, Need, Sink, Stage, Step, docs};
 use crate::bson::*;
 use crate::err::*;
 use crate::exec::sort_key;
+use crate::ops::{self, Call};
 use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::meta;
 use crate::stage::{self, At, In, choice, fields, plain_name};
@@ -202,8 +203,11 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
     let custom = if rank { None } else { custom(&comb_at, &comb)? };
     weights(name, &sub(&comb, "weights"), &mut inputs)?;
     let combine = match &custom {
-        Some(e) => expr::parse(&e.el())?,
-        None => Ex::Fn("$avg", inputs.iter().map(|i| Ex::Path(Some(i.name.clone()), vec![])).collect()),
+        Some(e) => expr::giving(inputs.iter().map(|i| &i.name[..]), || expr::parse(&e.el()))?,
+        None => {
+            let all = inputs.iter().map(|i| Ex::Path(Some(i.name.clone()), vec![])).collect();
+            Ex::Call(Box::new(Call::new(ops::find("$avg").expect("an operator"), all)))
+        }
     };
     let detail = get(e.v, b"scoreDetails").is_some_and(|x| x.truthy());
     meta::set_known(meta::SCORE | if detail { meta::DETAILS } else { 0 });
@@ -383,7 +387,7 @@ impl Fusion {
             } else {
                 got.raw = number(&meta::value("score")?)?;
                 got.value = self.scale.one(got.raw) * p.weight;
-                got.details = if self.detail { meta::value("scoreDetails").ok() } else { None };
+                got.details = if self.detail { meta::value("scoreDetails").ok().filter(|v| v.t != MISSING) } else { None };
                 mem.grow(got.details.as_ref().map_or(0, |d| d.b.len()) as isize)?;
             }
             all.slot(doc, n, mem)?.got[i] = Some(got);

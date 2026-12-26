@@ -4,7 +4,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, SortSpec};
 use crate::query::{self, M, Path, key_str, seg_index};
-use crate::stdsort;
+use crate::sorting;
 use crate::work;
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -371,33 +371,8 @@ impl Update {
             Some(x) => query::whole(&x).map(Some).or_else(|_| bad(format!("The value for {k} must be an integer value{text} type: {}", type_name(x.t)))),
         };
         let slice = int("$slice", " but was given")?;
-        let sort = get(e.v, b"$sort").map(|s| Self::order(&s)).transpose()?;
+        let sort = get(e.v, b"$sort").map(|s| sorting::read(&s)).transpose()?;
         Ok(Op::Push { each: vals(), slice, sort, pos: int("$position", ", not of")? })
-    }
-    fn order(s: &El) -> Res<SortSpec> {
-        let unit = |x: &El| x.is_num() && x.as_f64().abs() == 1.0;
-        if s.is_num() {
-            return if unit(s) { expr::parse_sort(s) } else { bad("The $sort element value must be either 1 or -1") };
-        }
-        if s.t != DOC {
-            return bad("The $sort is invalid: use 1/-1 to sort the whole element, or {field:1/-1} to sort embedded fields");
-        }
-        if is_empty(s.v) {
-            return bad("The sort pattern is empty when it should be a set of fields.");
-        }
-        for x in iter(s.v) {
-            let k = key_str(x.key)?;
-            if !unit(&x) {
-                return bad("The sort element value must be either 1 or -1");
-            }
-            if k.is_empty() {
-                return bad("The sort field cannot be empty");
-            }
-            if k.split('.').any(str::is_empty) {
-                return bad(format!("The sort field is a dotted field but has an empty part: {k}"));
-            }
-        }
-        expr::parse_sort(s)
     }
 
     /// The document after the update, and whether that counts as a change even if it is the same. `insert` is set
@@ -538,28 +513,6 @@ impl Update {
         o.end(d);
         Ok(o)
     }
-}
-/// Sorts an array's items as $push does: by fields that an item lacks as by null, and equal ones in the order MongoDB leaves them in.
-fn sorted(v: &mut Vec<El>, by: &SortSpec) {
-    fn at<'a>(d: &'a [u8], path: &str) -> Option<El<'a>> {
-        get(d, path.as_bytes()).or_else(|| {
-            let (first, rest) = path.split_once('.')?;
-            get(d, first.as_bytes()).filter(|e| matches!(e.t, DOC | ARRAY)).and_then(|e| at(e.v, rest))
-        })
-    }
-    const NONE: El = El { t: NULL, key: b"", v: b"" };
-    if by[0].0.segs.is_empty() {
-        let down = by[0].1;
-        return stdsort::sort(v, |a, b| if down { b.cmp(a) } else { a.cmp(b) });
-    }
-    let keys: Vec<El> = v.iter().flat_map(|e| by.iter().map(|(p, _)| if e.t == DOC { at(e.v, &p.s).unwrap_or(NONE) } else { NONE })).collect();
-    let of = |i: usize| &keys[i * by.len()..][..by.len()];
-    let mut order: Vec<usize> = (0..v.len()).collect();
-    stdsort::sort(&mut order, |a, b| {
-        let each = of(*a).iter().zip(of(*b)).zip(by).map(|((x, y), (_, down))| if *down { y.cmp(x) } else { x.cmp(y) });
-        each.into_iter().find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
-    });
-    *v = order.into_iter().map(|i| v[i]).collect();
 }
 /// The replacement with an _id first, the old one if it brings none, and the time in empty timestamps.
 fn replaced(old: &[u8], u: &[u8]) -> Vec<u8> {
@@ -994,7 +947,7 @@ impl Op {
                 };
                 v.splice(at..at, each.iter().map(V::el));
                 if let Some(s) = sort {
-                    sorted(&mut v, s);
+                    v = sorting::sorted(v, s);
                 }
                 match slice {
                     Some(n) if *n >= 0 => v.truncate(*n as usize),

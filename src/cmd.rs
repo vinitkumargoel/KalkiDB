@@ -2,7 +2,6 @@
 use crate::admin;
 use crate::agg::{self, Agg, Env, Stage};
 use crate::apply;
-use crate::stage::{self, At};
 use crate::auth::{self, Scram};
 use crate::bson::*;
 use crate::bulk;
@@ -11,25 +10,26 @@ use crate::compress;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
-use crate::meta;
-use crate::log::PUT;
-use crate::member::Owed;
-use crate::mvcc::{CONFLICT, View, WAIT};
-use crate::expr;
 use crate::explain;
+use crate::expr;
 use crate::follow::{self, Stream, Tap};
 use crate::hash::crc32c;
+use crate::log::PUT;
+use crate::member::Owed;
+use crate::meta;
+use crate::mvcc::{CONFLICT, View, WAIT};
+use crate::oplog;
 use crate::options::{Options, invalid};
 use crate::params;
 use crate::project::Proj;
 use crate::query::{self, M};
-use crate::oplog;
 use crate::repl::{self, Repl};
 use crate::rights::{self, On, Priv};
 use crate::search::absent;
 use crate::seen;
 use crate::server;
 use crate::session::{self, Concern, W};
+use crate::stage::{self, At};
 use crate::state;
 use crate::status::{self, Event, Stats};
 use crate::store::{Catalog, Coll, Db, MAX_DOC, Made, USED};
@@ -238,6 +238,8 @@ pub struct Session {
     /// the rights, and there is no such user.
     pub ids: Vec<[u8; 16]>,
     pub privs: Vec<Priv>,
+    /// The roles of the users, those they inherit too, as $$USER_ROLES has them.
+    pub roles: Option<Arc<V<'static>>>,
     pub ver: u64,
     pub scram: Option<Scram>,
     /// Raised when the client leaves while a command of its runs.
@@ -676,7 +678,6 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    meta::set_asked(0);
     let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
@@ -1015,9 +1016,12 @@ impl<'a> Cx<'a> {
                 s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
                 s.users = s.ids.iter().filter_map(|id| cat.users.iter().find(|u| u.id == *id)).map(|u| (u.name.clone(), u.db.clone())).collect();
             }
-            s.privs = rights::privileges(&cat, &roles_of(&cat, s));
+            let roles = roles_of(&cat, s);
+            s.privs = rights::privileges(&cat, &roles);
+            s.roles = Some(Arc::new(users::listed(&rights::closure(&cat, &roles))));
             self.sess.ver = v;
         }
+        expr::set_roles(self.sess.roles.clone());
         Ok(())
     }
     pub fn may(&self, on: &On, act: &str) -> bool {
@@ -1238,9 +1242,11 @@ impl<'a> Cx<'a> {
             return unknown(self.name, k.as_bytes());
         }
         check::once(self.name, self.body)?;
+        expr::set_given(vec![]);
         for e in iter(self.body) {
             check::option(self.name, &e, self.body)?;
             match e.key {
+                b"let" => expr::set_given(e.items().map(|e| String::from_utf8_lossy(e.key).into_owned()).collect()),
                 b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" if e.t == NULL => {}
                 b"readConcern" => {
                     session::read_concern(self, &e)?;
@@ -1341,11 +1347,8 @@ impl<'a> Cx<'a> {
         check::statement(self.name, s)
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
-        let one = |e: El| {
-            let k = query::key_str(e.key)?;
-            if !k.starts_with(|c: char| c.is_ascii_lowercase() || !c.is_ascii()) {
-                return err(PARSE, format!("Invalid 'let' parameter :: caused by :: '{k}' starts with an invalid character for a user variable name"));
-            }
+        let one = |e: El| -> Res<(String, V<'static>)> {
+            let k = expr::var_name(query::key_str(e.key)?).map_err(|e| e.inside("Invalid 'let' parameter"))?;
             let x = expr::parse(&e)?;
             let mut read = vec![];
             if !x.deps(&mut read) || !read.is_empty() {
@@ -1353,14 +1356,22 @@ impl<'a> Cx<'a> {
             }
             Ok((k.to_string(), x.run(EMPTY)?))
         };
-        get(from, b"let").iter().flat_map(|l| l.items()).map(one).collect()
+        // each may use the ones before it
+        let mut v: Vec<(String, V<'static>)> = vec![];
+        for e in get(from, b"let").iter().flat_map(|l| l.items()) {
+            expr::set_known(&v);
+            v.push(one(e)?);
+        }
+        expr::set_known(&v);
+        Ok(v)
     }
     pub fn filter(&self, e: Option<El>) -> Res<M> {
         let Some(e) = e else { return Ok(M::True) };
         if e.t != DOC {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }
-        let mut m = query::parse_filter(e.v)?;
+        // a filter may ask for scores, but it has none
+        let mut m = meta::knowing(meta::ANY, || query::parse_filter(e.v))?;
         if m.has_expr() {
             let vars = self.vars(self.body)?;
             if !vars.is_empty() {
@@ -1561,22 +1572,26 @@ fn field_path(s: &str) -> Res<()> {
     }
     Ok(())
 }
+fn projection(b: &[u8], vars: &[(String, V<'static>)]) -> Res<Option<Proj>> {
+    match get(b, b"projection") {
+        Some(p) if p.t == DOC && !is_empty(p.v) => {
+            let mut p = expr::folding("", || Proj::parse(p.v, true))?;
+            if !vars.is_empty() {
+                p.bind(vars);
+            }
+            Ok(Some(p))
+        }
+        _ => Ok(None),
+    }
+}
 pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     find_options(b)?;
     let vars = cx.vars(b)?;
     let filter = cx.filter(get(b, b"filter"))?;
-    let proj = match get(b, b"projection") {
-        Some(p) if p.t == DOC && !is_empty(p.v) => {
-            let sort = opt_doc(b, "sort");
-            let sorted = if is_empty(sort) || get(sort, b"$natural").is_some() { meta::UNSORTED } else { meta::SORT };
-            let mut p = meta::knowing(meta::of_filter(&filter) | sorted, || Proj::parse(p.v, true))?;
-            if !vars.is_empty() {
-                p.bind(&vars);
-            }
-            Some(p)
-        }
-        _ => None,
-    };
+    let known = meta::of_filter(&filter);
+    let (sort, by) = meta::knowing(known, || meta::asking(|| sort(b, "sort")))?;
+    let sorted = if sort.is_empty() { 0 } else { meta::SORT };
+    let (proj, asks) = meta::knowing(known | sorted | meta::FIND, || meta::asking(|| projection(b, &vars)))?;
     if filter.computes() && proj.as_ref().is_some_and(Proj::positional) {
         return err(224, "$expr is not allowed in this context");
     }
@@ -1593,8 +1608,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    let sort = meta::knowing(meta::of_filter(&filter), || sort(b, "sort"))?;
-    Ok((Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, asks: meta::asked(), bounds }, proj.filter(|_| !keys)))
+    Ok((Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by }, proj.filter(|_| !keys)))
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -1648,9 +1662,9 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let (a, ns) = open_agg(cx, &all)?;
         return open_cursor(cx, Kind::Agg(Box::new(a)), ns, opt_int(b, "batchSize", 101).max(0) as usize, opt_bool(b, "singleBatch", false), false, o);
     }
-    if let Some(id) = plain_id(b).filter(|_| cx.run.view.is_none() && !coll.as_ref().is_some_and(|c| c.series)) {
+    if let Some(id) = plain_id(b).filter(|_| !opt_doc(b, "projection").windows(5).any(|w| w == b"$meta")).filter(|_| cx.run.view.is_none() && !coll.as_ref().is_some_and(|c| c.series)) {
         let proj = match get(b, b"projection") {
-            Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
+            Some(p) if p.t == DOC && !is_empty(p.v) => Some(expr::folding("", || Proj::parse(p.v, true))?),
             _ => None,
         };
         let c = o.begin_el(DOC, b"cursor");
@@ -1662,8 +1676,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if let Some(rid) = d.find_id(&srv.db.log, &id) {
                 o.raw(DOC, b"0", &[]);
                 let doc = d.doc(&srv.db.log, rid).unwrap();
-                let what = if meta::asked() & meta::RECORD != 0 { oplog::doc(|o| o.i64("recordId", rid as i64 + 1)) } else { vec![] };
-                meta::with(what, || exec::emit(doc, &proj, &M::True, o)).map_err(|e| e.during("find", &ns))?;
+                exec::emit(doc, &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
                 cx.run.docs = 1;
                 cx.nret = 1;
             }
@@ -1823,11 +1836,12 @@ impl Cur {
                     }
                 }
                 let mut left = vec![];
+                let cmd = if cx.name == "getMore" { "getMore" } else { "find" };
                 c.each(db, &mut cx.run, &mut |rid, d| {
                     let before = o.len();
                     o.raw(DOC, &idx(i), &[]);
                     let at = o.len();
-                    exec::emit(d, p, &m, o).map_err(|e| e.during("find", &self.ns))?;
+                    exec::emit(d, p, &m, o)?;
                     if rids {
                         o.pop();
                         o.i64("$recordId", rid as i64 + 1);
@@ -1840,7 +1854,8 @@ impl Cur {
                     }
                     i += 1;
                     Ok(i < n)
-                })?;
+                })
+                .map_err(|e| e.during(cmd, &self.ns))?;
                 self.held = left;
                 !c.done || !self.held.is_empty()
             }
@@ -2047,14 +2062,16 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     }
     collate("aggregate", body, coll.as_deref())?;
     let at = At { db: cx.db, coll: from };
-    let mut stages = stage::parse(&p, &at)?;
+    // MongoDB looks at the names of the stages first
+    let vars = cx.vars(body);
+    let read = stage::parse(&p, &at);
+    if !matches!(&read, Err(e) if matches!(e.code, 40323 | 40324)) {
+        vars?;
+    }
+    let mut stages = read?;
     let ns = at.ns();
     if srv.auth {
         may_run(cx, &stages, &at)?;
-    }
-    let vars = cx.vars(body)?;
-    if !vars.is_empty() {
-        agg::bind(&mut stages, &vars);
     }
     if let Some(agg::Stage::Source(n, _)) = stages.first()
         && n == "$changeStream"
@@ -2646,7 +2663,8 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                 filter.bind(&vars);
             }
             let Some(u) = get(s, at.u) else { return err(40414, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
-            let mut u = Update::parse(&u, get(s, b"arrayFilters"))?;
+            let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
+            let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
             if constants.is_some() && !matches!(u, Update::Pipe(_)) {
                 return err(51198, "Constant values may only be specified for pipeline updates");
             }
@@ -2662,8 +2680,8 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             if up {
                 no_expr(&filter)?;
             }
-            let sort = meta::knowing(meta::of_filter(&filter), || first_by(s))?;
-            let q = Query { filter, hint: hint(s)?, sort, asks: meta::asked(), ..Default::default() };
+            let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(s)))?;
+            let q = Query { filter, hint: hint(s)?, sort, asks, ..Default::default() };
             if many && !q.sort.is_empty() {
                 return err(PARSE, "Cannot specify sort with multi=true");
             }
@@ -2864,8 +2882,9 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(_) if remove => return err(PARSE, "Cannot specify both an 'update' and 'remove'=true"),
         _ if remove && get(b, b"arrayFilters").is_some() => return err(PARSE, "Cannot specify 'arrayFilters' and 'remove'=true"),
         Some(u) => {
+            let vars = cx.vars(b)?;
             let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
-            u.bind(&cx.vars(b)?);
+            u.bind(&vars);
             Some(u)
         }
         None if remove => None,
@@ -2877,11 +2896,12 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for a in [remove.then_some("remove"), (!remove).then_some("update"), up.then_some("insert")].into_iter().flatten() {
         cx.need(On::Ns(cx.db, name), a)?;
     }
-    let proj = match get(b, b"fields") {
-        Some(p) if p.t == DOC && !is_empty(p.v) => Some(meta::knowing(meta::of_filter(&filter) | meta::SORT | meta::GEO, || Proj::parse(p.v, true))?),
-        _ => None,
+    let read = || match get(b, b"fields") {
+        Some(p) if p.t == DOC && !is_empty(p.v) => expr::folding("", || Proj::parse(p.v, true)).map(Some),
+        _ => Ok(None),
     };
-    if meta::asked() & meta::SORT != 0 {
+    let (proj, asked) = meta::knowing(meta::of_filter(&filter) | meta::SORT | meta::GEO, || meta::asking(read))?;
+    if asked & meta::SORT != 0 {
         return bad("Cannot use a $meta sortKey projection in findAndModify commands.");
     }
     if new && proj.as_ref().is_some_and(|p| p.first) {
@@ -2890,8 +2910,8 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if up {
         no_expr(&filter)?;
     }
-    let sort = meta::knowing(meta::of_filter(&filter), || first_by(b))?;
-    let q = Query { filter, sort, hint: hint(b)?, asks: meta::asked(), ..Default::default() };
+    let (sort, more) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(b)))?;
+    let q = Query { filter, sort, hint: hint(b)?, asks: asked | more, ..Default::default() };
     if cx.srv.db.log.replicated() {
         oplog::by(u.as_ref());
     }

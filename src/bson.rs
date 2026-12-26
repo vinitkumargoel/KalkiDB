@@ -1,7 +1,6 @@
 //! BSON reading, writing, ordering and the byte-comparable key encoding used by indexes and sorts.
 use crate::collation;
 use crate::dec::Dec;
-use std::borrow::Cow;
 use std::cmp::Ordering;
 
 pub const MAX_DEPTH: usize = 180;
@@ -48,8 +47,28 @@ pub fn nul(p: &[u8]) -> Option<usize> {
     if let Some(i) = p[..head].iter().position(|&b| b == 0) {
         return Some(i);
     }
-    // SAFETY: the pointer and length describe p.
-    let r = unsafe { libc::memchr(p.as_ptr().cast(), 0, p.len()) };
+    memchr(0, p)
+}
+/// Position of the first byte b.
+#[inline]
+pub fn memchr(b: u8, p: &[u8]) -> Option<usize> {
+    // It is often near, as after field names and words, and then eight bytes at once beat a call. The lowest bit set in
+    // zeros() is that of the first zero byte.
+    let zeros = |w: u64| w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+    let mut at = 0;
+    while let Some(w) = p.get(at..at + 8).filter(|_| at < 16) {
+        let z = zeros(rd64(w) ^ u64::from_le_bytes([b; 8]));
+        if z != 0 {
+            return Some(at + z.trailing_zeros() as usize / 8);
+        }
+        at += 8;
+    }
+    let rest = &p[at..];
+    if rest.len() < 8 {
+        return rest.iter().position(|&x| x == b).map(|i| at + i);
+    }
+    // SAFETY: the pointer and length describe rest.
+    let r = unsafe { libc::memchr(rest.as_ptr().cast(), b as i32, rest.len()) };
     (!r.is_null()).then(|| r as usize - p.as_ptr() as usize)
 }
 
@@ -192,6 +211,11 @@ pub fn scope(v: &[u8]) -> Option<(&[u8], &[u8])> {
     let n = val_size(STR, v)?;
     Some(v.split_at(n))
 }
+/// The text and the scope of a value of that kind, which has been checked.
+pub fn code_of<'a>(e: &El<'a>) -> (&'a [u8], El<'a>) {
+    let (code, inner) = scope(e.v).unwrap_or((b"\x01\0\0\0\0", EMPTY));
+    (&code[4..code.len() - 1], El { t: DOC, key: b"", v: inner })
+}
 /// Is this a column of values, in the compressed form that time series buckets have?
 #[cold]
 fn column(mut p: &[u8]) -> bool {
@@ -301,7 +325,20 @@ pub fn is_empty(doc: &[u8]) -> bool {
 }
 
 /// Canonical type order, as MongoDB sorts values of different types.
+#[inline]
 pub fn class(t: u8) -> u8 {
+    static OF: [u8; 256] = {
+        let mut a = [0; 256];
+        let mut t = 0;
+        while t < 256 {
+            a[t] = class_of(t as u8);
+            t += 1;
+        }
+        a
+    };
+    OF[t as usize]
+}
+const fn class_of(t: u8) -> u8 {
     match t {
         MINKEY => 1,
         MISSING | UNDEF => 3,
@@ -443,7 +480,11 @@ impl<'a> El<'a> {
     pub fn items(&self) -> Iter<'a> {
         if self.t == ARRAY || self.t == DOC { iter(self.v) } else { Iter { rest: &[] } }
     }
+    #[inline]
     pub fn cmp(&self, o: &El) -> Ordering {
+        if self.t == I32 && o.t == I32 {
+            return (rd32(self.v) as i32).cmp(&(rd32(o.v) as i32));
+        }
         class(self.t).cmp(&class(o.t)).then_with(|| self.cmp_same(o))
     }
     /// Orders two values of the same class.
@@ -477,6 +518,8 @@ impl<'a> El<'a> {
             30 => rd32(self.v).cmp(&rd32(o.v)).then_with(|| self.v[4..].cmp(&o.v[4..])),
             45 => (rd64(self.v) as i64).cmp(&(rd64(o.v) as i64)),
             47 => rd64(self.v).cmp(&rd64(o.v)),
+            // null and the like: comparing no bytes at no address is slow on some processors (100 ns)
+            _ if self.v.is_empty() || o.v.is_empty() => self.v.len().cmp(&o.v.len()),
             _ => self.v.cmp(o.v),
         }
     }
@@ -854,48 +897,124 @@ impl std::ops::Deref for Idx {
     }
 }
 
+/// The bytes of a value: another's, or its own. Numbers and dates keep theirs in place, so that computing them allocates nothing.
+#[derive(Clone)]
+pub enum Bytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+    B4([u8; 4]),
+    B8([u8; 8]),
+    B16([u8; 16]),
+}
+impl std::ops::Deref for Bytes<'_> {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Borrowed(b) => b,
+            Bytes::Owned(b) => b,
+            Bytes::B4(b) => b,
+            Bytes::B8(b) => b,
+            Bytes::B16(b) => b,
+        }
+    }
+}
+impl std::fmt::Debug for Bytes<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+impl PartialEq for Bytes<'_> {
+    fn eq(&self, o: &Bytes) -> bool {
+        **self == **o
+    }
+}
+impl<'a> From<&'a [u8]> for Bytes<'a> {
+    fn from(b: &'a [u8]) -> Self {
+        Bytes::Borrowed(b)
+    }
+}
+impl From<Vec<u8>> for Bytes<'_> {
+    fn from(b: Vec<u8>) -> Self {
+        Bytes::Owned(b)
+    }
+}
+impl Bytes<'_> {
+    pub fn copy(b: &[u8]) -> Bytes<'static> {
+        if let Ok(b) = b.try_into() {
+            Bytes::B8(b)
+        } else if let Ok(b) = b.try_into() {
+            Bytes::B4(b)
+        } else {
+            Bytes::Owned(b.to_vec())
+        }
+    }
+    pub fn owned(self) -> Bytes<'static> {
+        match self {
+            Bytes::Borrowed(b) => Bytes::copy(b),
+            Bytes::Owned(b) => Bytes::Owned(b),
+            Bytes::B4(b) => Bytes::B4(b),
+            Bytes::B8(b) => Bytes::B8(b),
+            Bytes::B16(b) => Bytes::B16(b),
+        }
+    }
+    pub fn into_owned(self) -> Vec<u8> {
+        if let Bytes::Owned(b) = self { b } else { self.to_vec() }
+    }
+}
+
 /// An owned or borrowed value: a type and its BSON bytes.
 #[derive(Clone, Debug)]
 pub struct V<'a> {
     pub t: u8,
-    pub b: Cow<'a, [u8]>,
+    pub b: Bytes<'a>,
 }
 impl<'a> V<'a> {
     pub fn new(t: u8, b: &[u8]) -> V<'static> {
-        V { t, b: Cow::Owned(b.to_vec()) }
+        V { t, b: Bytes::copy(b) }
     }
     pub fn own(t: u8, b: Vec<u8>) -> V<'static> {
-        V { t, b: Cow::Owned(b) }
+        V { t, b: Bytes::Owned(b) }
     }
     pub fn of(e: El<'a>) -> V<'a> {
-        V { t: e.t, b: Cow::Borrowed(e.v) }
+        V { t: e.t, b: Bytes::Borrowed(e.v) }
+    }
+    /// A part of this value, which borrows what this one does.
+    pub fn part(&self, e: &El) -> V<'a> {
+        if let Bytes::Borrowed(b) = self.b {
+            let at = (e.v.as_ptr() as usize).wrapping_sub(b.as_ptr() as usize);
+            if let Some(v) = at.checked_add(e.v.len()).and_then(|end| b.get(at..end)) {
+                return V { t: e.t, b: Bytes::Borrowed(v) };
+            }
+        }
+        V::new(e.t, e.v)
     }
     pub const fn missing() -> V<'static> {
-        V { t: MISSING, b: Cow::Borrowed(&[]) }
+        V { t: MISSING, b: Bytes::Borrowed(&[]) }
     }
     pub const fn null() -> V<'static> {
-        V { t: NULL, b: Cow::Borrowed(&[]) }
+        V { t: NULL, b: Bytes::Borrowed(&[]) }
     }
     pub fn bool(x: bool) -> V<'static> {
-        V { t: BOOL, b: Cow::Borrowed(if x { &[1] } else { &[0] }) }
+        V { t: BOOL, b: Bytes::Borrowed(if x { &[1] } else { &[0] }) }
     }
     pub fn i32(x: i32) -> V<'static> {
-        V::new(I32, &x.to_le_bytes())
+        V { t: I32, b: Bytes::B4(x.to_le_bytes()) }
     }
     pub fn i64(x: i64) -> V<'static> {
-        V::new(I64, &x.to_le_bytes())
+        V { t: I64, b: Bytes::B8(x.to_le_bytes()) }
     }
     pub fn int(x: i64) -> V<'static> {
         i32::try_from(x).map_or_else(|_| V::i64(x), V::i32)
     }
     pub fn f64(x: f64) -> V<'static> {
-        V::new(DOUBLE, &x.to_le_bytes())
+        V { t: DOUBLE, b: Bytes::B8(x.to_le_bytes()) }
     }
     pub fn dec(x: Dec) -> V<'static> {
-        V::new(DEC, &x.bytes())
+        V { t: DEC, b: Bytes::B16(x.bytes()) }
     }
     pub fn date(ms: i64) -> V<'static> {
-        V::new(DATE, &ms.to_le_bytes())
+        V { t: DATE, b: Bytes::B8(ms.to_le_bytes()) }
     }
     pub fn str(s: &str) -> V<'static> {
         V::str_bytes(s.as_bytes())
@@ -921,7 +1040,7 @@ impl<'a> V<'a> {
         El { t: self.t, key: b"", v: &self.b }
     }
     pub fn owned(self) -> V<'static> {
-        V { t: self.t, b: Cow::Owned(self.b.into_owned()) }
+        V { t: self.t, b: self.b.owned() }
     }
     pub fn is_nullish(&self) -> bool {
         self.el().is_nullish()

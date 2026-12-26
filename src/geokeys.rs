@@ -262,7 +262,7 @@ impl Geo {
             if place {
                 any |= !v.is_empty();
                 if v.is_empty() {
-                    v.push((vec![class(NULL)], V { t: NULL, b: b"".into() }));
+                    v.push((vec![class(NULL)], V { t: NULL, b: Bytes::Borrowed(b"") }));
                 }
             }
             fields.push(v);

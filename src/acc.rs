@@ -196,12 +196,7 @@ impl AccDef {
                 _ => err(if fixed(n) { 7548606 } else { 7548607 }, "parameter 'n' must be coercible to a positive 64-bit integer"),
             };
         }
-        in_range(&e)?;
-        match e.as_i64() {
-            Some(n) if n > 0 => Ok(n as usize),
-            Some(n) => err(5787908, format!("'n' must be greater than 0, found {n}")),
-            None => err(if e.is_num() { 5787903 } else { 5787902 }, format!("Value for 'n' must be of integral type, but found {}", show(&e))),
-        }
+        many(&e)
     }
     /// Takes in one document. Gives how much more memory that holds.
     #[inline]
@@ -440,6 +435,15 @@ impl AccDef {
         }
     }
 }
+/// The 'n' of $firstN and others like it.
+pub fn many(e: &El) -> Res<usize> {
+    in_range(e)?;
+    match e.as_i64() {
+        Some(n) if n > 0 => Ok(n as usize),
+        Some(n) => err(5787908, format!("'n' must be greater than 0, found {n}")),
+        None => err(if e.is_num() { 5787903 } else { 5787902 }, format!("Value for 'n' must be of integral type, but found {}", show(e))),
+    }
+}
 /// Refuses numbers that are too large for a long.
 pub fn in_range(e: &El) -> Res<()> {
     if matches!(e.t, DOUBLE | DEC) && !(-9223372036854775808.0..9223372036854775808.0).contains(&e.as_f64()) {
@@ -460,7 +464,7 @@ pub fn show(e: &El) -> String {
         ARRAY => list(false, "[", "]"),
         STR => format!("\"{}\"", String::from_utf8_lossy(e.str_bytes())),
         DOUBLE => expr::general(e.as_f64(), 6),
-        DATE | OID => expr::to_string(e).unwrap_or_default(),
+        DATE | OID => expr::to_string(e).unwrap_or("illegal date".into()),
         BIN => format!("BinData({}, \"{}\")", e.v[4], e.v[5..].iter().map(|b| format!("{b:02X}")).collect::<String>()),
         CODE => format!("Code(\"{}\")", String::from_utf8_lossy(e.str_bytes())),
         _ => expr::json(e),

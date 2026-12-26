@@ -12,6 +12,7 @@ use crate::heap;
 use crate::slide::{Pair, Slide, pair};
 use crate::window_parse::{Bound, Fun, Rows, Win, array_partition};
 use crate::work::{self, Mem};
+use crate::zone::Zone;
 use std::cell::Cell;
 use std::cmp::Ordering;
 
@@ -23,14 +24,15 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
     let mut rows: Vec<Row> = Vec::with_capacity(docs.len());
     for (i, d) in docs.iter().enumerate() {
         let (mut p, mut k) = (vec![], vec![]);
-        let (d, meta) = apart(d);
-        let v = meta::with(meta.to_vec(), || by.eval(&Ctx::new(d)))?;
-        match v.t {
-            ARRAY => return array_partition(),
-            MISSING => encode(&V::null().el(), &mut p),
-            _ => encode(&v.el(), &mut p),
-        }
-        meta::with(meta.to_vec(), || sort_key(d, sort, &mut k))?;
+        meta::give(d, |d| {
+            let v = by.eval(&Ctx::new(d))?;
+            match v.t {
+                ARRAY => return array_partition(),
+                MISSING => encode(&V::null().el(), &mut p),
+                _ => encode(&v.el(), &mut p),
+            }
+            sort_key(d, sort, &mut k)
+        })?;
         work::spend(d.len() / 64 + 1)?;
         mem.grow((p.len() + k.len() + 80) as isize)?;
         rows.push((p, k, i));
@@ -42,8 +44,7 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
         let p = Part { docs: &docs, rows };
         let mut runs = out.iter().zip(&decs).map(|(w, d)| Run::new(w, &p, d)).collect::<Res<Vec<_>>>()?;
         for i in 0..rows.len() {
-            let (d, meta) = p.doc(i);
-            let mut d = d.to_vec();
+            let mut d = p.doc(i).to_vec();
             for r in &mut runs {
                 work::spend(1)?;
                 let v = r.next(i)?;
@@ -53,16 +54,12 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
                 d = o;
             }
             made(&d)?;
-            if !meta::with(meta.to_vec(), || sink(&d, env))? {
+            if !meta::give(p.held(i), |_| sink(&d, env))? {
                 return Ok(());
             }
         }
     }
     Ok(())
-}
-/// A document and what is known of it, which follows it.
-fn apart(held: &[u8]) -> (&[u8], &[u8]) {
-    held.split_at(rd32(held) as usize)
 }
 /// Writes a document or array with a value set at a path, in all documents of an array on the way.
 fn put(e: &El, segs: &[Box<[u8]>], v: &El, o: &mut Vec<u8>) {
@@ -109,12 +106,16 @@ struct Part<'d> {
     rows: &'d [Row],
 }
 impl<'d> Part<'d> {
-    fn doc(&self, i: usize) -> (&'d [u8], &'d [u8]) {
-        apart(&self.docs[self.rows[i].2])
+    fn doc(&self, i: usize) -> &'d [u8] {
+        let d = self.held(i);
+        &d[..rd32(d) as usize]
+    }
+    /// The same with what is known of it.
+    fn held(&self, i: usize) -> &'d [u8] {
+        &self.docs[self.rows[i].2]
     }
     fn eval(&self, e: &'d Ex, i: usize) -> Res<V<'d>> {
-        let (doc, meta) = self.doc(i);
-        meta::with(meta.to_vec(), || e.eval(&Ctx::new(doc)))
+        meta::give(self.held(i), |_| e.eval(&Ctx::new(self.doc(i))))
     }
 }
 /// What a function remembers between rows.
@@ -141,7 +142,6 @@ struct Run<'d> {
     hi: usize,
     mem: Mem,
 }
-static UTC: std::sync::LazyLock<std::sync::Arc<date::Zone>> = std::sync::LazyLock::new(|| date::Zone::get("UTC").expect("UTC is always known"));
 /// Finds what $minMaxScaler needs.
 static LOW: std::sync::LazyLock<[AccDef; 2]> = std::sync::LazyLock::new(|| [Op::Min, Op::Max].map(|op| AccDef::new("", op, Ex::Const(V::null()))));
 
@@ -209,7 +209,7 @@ impl<'d> Run<'d> {
             _ => {}
         }
         let end = |by: &V| match r.unit {
-            Some(u) => Res::Ok(V::date(date::add(x.el().millis(), u, by.el().as_i64().unwrap_or(0), &UTC)?)),
+            Some(u) => Res::Ok(V::date(date::add(x.el().millis(), u, by.el().as_i64().unwrap_or(0), &Zone::Utc)?)),
             None => Ok(add(&x.el(), &by.el())),
         };
         // both ends only move on
@@ -256,10 +256,9 @@ impl<'d> Run<'d> {
             let grew = match &mut self.s {
                 State::Grow(st, last) => {
                     *last = None;
-                    let (d, _) = p.doc(i);
-                    w.acc.add(st, &Ctx::new(d), d)?
+                    meta::give(p.held(i), |d| w.acc.add(st, &Ctx::new(d), d))?
                 }
-                State::Slide(s) => s.add(arg(i)?, p.doc(i).0)?,
+                State::Slide(s) => s.add(arg(i)?, p.doc(i))?,
                 State::Ends(e) => {
                     let v = arg(i)?;
                     e.0.add(v.clone(), EMPTY)? + e.1.add(v, EMPTY)?
@@ -316,11 +315,13 @@ impl<'d> Run<'d> {
     fn fill(&mut self, i: usize) -> Res<V<'d>> {
         let (w, p) = (self.w, self.p);
         let State::Line(left, right) = &mut self.s else { return Ok(V::null()) };
-        let x = p.eval(&w.key, i)?;
-        if !x.el().is_num() && x.t != DATE {
-            return err(TYPE, format!("Value of the sortBy field must be numeric or a date, but found {}", type_name(x.t)));
-        }
         let y = p.eval(&w.acc.arg, i)?;
+        let place = |i| {
+            let x = p.eval(&w.key, i)?;
+            let ok = x.el().is_num() || x.t == DATE;
+            if ok { Ok(x) } else { err(TYPE, format!("Value of the sortBy field must be numeric or a date, but found {}", type_name(x.t))) }
+        };
+        let x = place(i)?;
         if !y.is_nullish() && !y.el().is_num() {
             return err(TYPE, format!("Value to be filled must be numeric or nullish, but found {}", type_name(y.t)));
         }
@@ -344,7 +345,7 @@ impl<'d> Run<'d> {
                 work::spend(1)?;
                 let y = p.eval(&w.acc.arg, j)?;
                 if !y.is_nullish() {
-                    next = (j, [p.eval(&w.key, j)?, y]);
+                    next = (j, [place(j)?, y]);
                     break;
                 }
             }

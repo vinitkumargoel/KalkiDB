@@ -60,7 +60,7 @@ fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
 /// Says that an error is about a stage's argument.
 fn invalid(stage: &str, mut e: Err) -> Err {
     // what documents carry is looked at when the whole pipeline is known
-    if e.code != 40218 {
+    if !matches!(e.code, 40218 | 6347902 | 10071200) && !e.msg.ends_with(crate::meta::UNSORTED) {
         e.msg.insert_str(0, &format!("Invalid {stage} :: caused by :: "));
     }
     e
@@ -124,6 +124,7 @@ struct Spec {
     first: bool,
     elem: bool,
     slice: bool,
+    /// $meta goes with either kind.
     meta: bool,
 }
 impl Spec {
@@ -238,14 +239,14 @@ impl Spec {
         if f.key == b"$elemMatch" {
             return err(168, "Cannot use $elemMatch in this context");
         }
-        // says nothing about which fields to keep
-        let meta = f.key == b"$meta";
-        if self.excluding && !meta {
-            return err(31252, "Cannot use expression other than $meta in exclusion projection");
-        }
-        self.including |= !meta;
-        self.meta |= meta;
         let name = key_str(f.key)?;
+        if name == "$meta" {
+            self.meta = true;
+        } else if self.excluding {
+            return err(31252, "Cannot use expression other than $meta in exclusion projection");
+        } else {
+            self.including = true;
+        }
         let x = expr::parse(e).or_else(|e| if e.code == 168 && e.msg == format!("Unrecognized expression '{name}'") { err(31325, format!("Unknown expression {name}")) } else { Err(e) })?;
         self.put(k, p, Child::Expr(x))
     }
@@ -368,15 +369,17 @@ impl Proj {
     }
     fn node(&self, n: &Node, doc: &[u8], c: &Ctx, at: At, o: &mut Vec<u8>) -> Res<()> {
         let start = o.begin();
-        let mut left = n.len();
-        for e in iter(doc) {
-            if left == 0 && self.mode == Mode::Include {
-                break;
-            }
+        // fields that are only computed come after the others, wherever the document has them
+        let computed = |x: &(Box<[u8]>, Child)| self.mode == Mode::Include && matches!(x.1, Child::Expr(_) | Child::Elem(_));
+        let mut left = n.iter().filter(|x| !computed(x)).count();
+        let mut fields = iter(doc);
+        while (left > 0 || self.mode != Mode::Include)
+            && let Some(e) = fields.next()
+        {
             if n.len() > 16 {
                 work::spend(n.len() / 8)?;
             }
-            let Some((_, ch)) = n.iter().find(|x| *x.0 == *e.key) else {
+            let Some((_, ch)) = n.iter().find(|x| *x.0 == *e.key && !computed(x)) else {
                 if self.mode != Mode::Include {
                     o.el(&e);
                 }
@@ -387,11 +390,8 @@ impl Proj {
                 Child::Keep => o.el(&e),
                 Child::Drop => {}
                 Child::Expr(x) => {
-                    if self.mode != Mode::Include || &*e.key == b"_id" {
-                        let v = x.eval(c)?;
-                        if v.t != MISSING {
-                            o.raw(v.t, e.key, &v.b);
-                        }
+                    if self.mode != Mode::Include {
+                        x.put(c, e.key, o)?;
                     }
                 }
                 Child::Sub(s) => {
@@ -431,11 +431,8 @@ impl Proj {
                 work::spend(4 + doc.len() / 256)?;
             }
             match ch {
-                Child::Expr(x) if &**k != b"_id" && self.mode == Mode::Include || matches!(ch, Child::Expr(_)) && get(doc, k).is_none() => {
-                    let v = x.eval(c)?;
-                    if v.t != MISSING {
-                        o.raw(v.t, k, &v.b);
-                    }
+                Child::Expr(x) if self.mode == Mode::Include || matches!(ch, Child::Expr(_)) && get(doc, k).is_none() => {
+                    x.put(c, k, o)?;
                 }
                 Child::Elem(m) if self.mode == Mode::Include => {
                     if let Some(e) = get(doc, k) {
