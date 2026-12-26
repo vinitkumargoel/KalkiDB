@@ -94,11 +94,20 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
         all.push(name);
         if name == "$match" {
             meta::knowing(0, || read(name, &e, at, &mut v))?;
+            if let Some(Stage::Match(m)) = v.last() {
+                meta::set_known(meta::known() | meta::of_filter(m));
+            }
         } else {
             read(name, &e, at, &mut v)?;
         }
+        match name {
+            "$geoNear" => meta::set_known(meta::known() | meta::GEO),
+            "$sort" => meta::set_known(meta::known() | meta::SORT),
+            _ => {}
+        }
         if matches!(name, "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet") {
-            meta::set_known(0);
+            // these are only missing now, not refused
+            meta::set_known(meta::known() & (meta::TEXT | meta::GEO));
         }
     }
     if part == In::Fusion {

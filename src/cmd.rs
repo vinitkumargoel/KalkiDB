@@ -10,6 +10,7 @@ use crate::check;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
+use crate::meta;
 use crate::log::PUT;
 use crate::member::Owed;
 use crate::mvcc::{CONFLICT, View, WAIT};
@@ -593,6 +594,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
+    meta::set_asked(0);
     let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
@@ -1401,17 +1403,18 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
             if iter(s.v).count() > 32 {
                 return err(13103, "too many compound keys");
             }
-            let dir = |e: &El| match (e.as_i64(), e.t) {
-                (Some(1), _) => Ok(false),
-                (Some(-1), _) => Ok(true),
+            let one = |e: &El| match (e.as_i64(), e.t) {
+                (Some(1), _) => Ok((query::Path::new(query::key_str(e.key)?), false)),
+                (Some(-1), _) => Ok((query::Path::new(query::key_str(e.key)?), true)),
                 _ if e.is_num() => err(15975, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"),
                 (_, DOC) => match get(e.v, b"$meta") {
-                    Some(m) if iter(e.v).count() == 1 => err(31138, format!("Illegal $meta sort: $meta: {}", expr::json(&m))),
+                    Some(m) if iter(e.v).count() == 1 => meta::sort_path(&m).map(|p| (p, true)),
+                    Some(_) => err(PARSE, "Cannot have additional keys in a $meta sort specification"),
                     _ => err(17312, "$meta is the only expression supported by $sort right now"),
                 },
                 _ => err(15974, format!("Illegal key in $sort specification: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))),
             };
-            iter(s.v).map(|e| Ok((query::Path::new(query::key_str(e.key)?), dir(&e)?))).collect()
+            iter(s.v).map(|e| one(&e)).collect()
         }
         None => Ok(vec![]),
         Some(s) if s.t == NULL => Ok(vec![]),
@@ -1455,7 +1458,9 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     let filter = cx.filter(get(b, b"filter"))?;
     let proj = match get(b, b"projection") {
         Some(p) if p.t == DOC && !is_empty(p.v) => {
-            let mut p = Proj::parse(p.v, true)?;
+            let sort = opt_doc(b, "sort");
+            let sorted = if is_empty(sort) || get(sort, b"$natural").is_some() { meta::UNSORTED } else { meta::SORT };
+            let mut p = meta::knowing(meta::of_filter(&filter) | sorted, || Proj::parse(p.v, true))?;
             if !vars.is_empty() {
                 p.bind(&vars);
             }
@@ -1479,7 +1484,8 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds }, proj.filter(|_| !keys)))
+    let sort = meta::knowing(meta::of_filter(&filter), || sort(b, "sort"))?;
+    Ok((Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, asks: meta::asked(), bounds }, proj.filter(|_| !keys)))
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -1546,7 +1552,9 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             cx.run.keys = 1;
             if let Some(rid) = d.find_id(&srv.db.log, &id) {
                 o.raw(DOC, b"0", &[]);
-                exec::emit(d.doc(&srv.db.log, rid).unwrap(), &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
+                let doc = d.doc(&srv.db.log, rid).unwrap();
+                let what = if meta::asked() & meta::RECORD != 0 { oplog::doc(|o| o.i64("recordId", rid as i64 + 1)) } else { vec![] };
+                meta::with(what, || exec::emit(doc, &proj, &M::True, o)).map_err(|e| e.during("find", &ns))?;
                 cx.run.docs = 1;
                 cx.nret = 1;
             }
@@ -2398,7 +2406,7 @@ fn no_expr(filter: &M) -> Res<()> {
 /// The sort of a statement that changes one document.
 fn first_by(d: &[u8]) -> Res<expr::SortSpec> {
     match get(d, b"sort") {
-        Some(s) if s.t == DOC => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
+        Some(s) if s.t == DOC && !iter(s.v).any(|e| e.t == DOC && get(e.v, b"$meta").is_some()) => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
         _ => sort(d, "sort"),
     }
 }
@@ -2509,7 +2517,8 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             if up {
                 no_expr(&filter)?;
             }
-            let q = Query { filter, hint: hint(s)?, sort: first_by(s)?, ..Default::default() };
+            let sort = meta::knowing(meta::of_filter(&filter), || first_by(s))?;
+            let q = Query { filter, hint: hint(s)?, sort, asks: meta::asked(), ..Default::default() };
             if many && !q.sort.is_empty() {
                 return err(PARSE, "Cannot specify sort with multi=true");
             }
@@ -2724,16 +2733,20 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.need(On::Ns(cx.db, name), a)?;
     }
     let proj = match get(b, b"fields") {
-        Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
+        Some(p) if p.t == DOC && !is_empty(p.v) => Some(meta::knowing(meta::of_filter(&filter) | meta::SORT | meta::GEO, || Proj::parse(p.v, true))?),
         _ => None,
     };
+    if meta::asked() & meta::SORT != 0 {
+        return bad("Cannot use a $meta sortKey projection in findAndModify commands.");
+    }
     if new && proj.as_ref().is_some_and(|p| p.first) {
         return bad("cannot use a positional projection and return the new document");
     }
     if up {
         no_expr(&filter)?;
     }
-    let q = Query { filter, sort: first_by(b)?, hint: hint(b)?, ..Default::default() };
+    let sort = meta::knowing(meta::of_filter(&filter), || first_by(b))?;
+    let q = Query { filter, sort, hint: hint(b)?, asks: meta::asked(), ..Default::default() };
     if cx.srv.db.log.replicated() {
         oplog::by(u.as_ref());
     }

@@ -6,6 +6,7 @@ use crate::expr;
 use crate::geo::Near;
 use crate::geokeys::Geo;
 use crate::index::{Index, NO_RID};
+use crate::meta;
 use crate::log::Log;
 use crate::plan::{self, Access, Choice, Plan, Want};
 use crate::project::Proj;
@@ -108,12 +109,14 @@ pub struct Query {
     pub nulls: bool,
     /// Gives the index keys that were met in place of the documents.
     pub keys: bool,
+    /// What `$meta` asks of each document, from meta::asked().
+    pub asks: u8,
     /// find's min and max; either may be empty.
     pub bounds: Option<Box<[Vec<u8>; 2]>>,
 }
 impl Default for Query {
     fn default() -> Query {
-        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None }
+        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, asks: 0, bounds: None }
     }
 }
 
@@ -651,17 +654,21 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
     }
     if sort.len() > 1 {
         let (mut one, mut n) = (None, 0);
+        let numbered = sort.iter().any(|(p, _)| p.segs.iter().skip(1).any(|s| crate::query::seg_index(s).is_some()));
         for (p, _) in sort {
             if let Some(a) = first_array(root, &p.segs) {
                 n += 1;
-                if one.replace(a).is_some_and(|b| a != b) {
+                if one.replace(a).is_some_and(|b| a != b) && !numbered {
                     return bad("cannot sort with keys that are parallel arrays");
                 }
             }
         }
-        if n > 1 || n == 1 && sort.iter().any(|(p, _)| p.segs.iter().skip(1).any(|s| crate::query::seg_index(s).is_some())) {
+        if n > 1 || n == 1 && numbered {
             // fields inside one array are compared item by item, together
-            let k = crate::index::sort_keys(doc, sort)?;
+            let k = match crate::index::sort_keys(doc, sort) {
+                Err(e) if e.code == 171 => return bad("cannot sort with keys that are parallel arrays"),
+                k => k?,
+            };
             o.extend_from_slice(k.iter().min().map_or(&[][..], |k| k));
             return Ok(());
         }
@@ -988,15 +995,17 @@ impl Cursor {
         let mut worst: Option<Box<[u8]>> = None;
         let Cursor { scan, q, c, ver, .. } = self;
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
+        let asks = q.asks & (meta::TEXT | meta::GEO) != 0;
         let mut same = true;
         while !scan.done {
             let d = c.look()?;
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
-            scan.step(c, &d, &db.log, &q.filter, run, &mut |rid, doc, _| {
+            scan.step(c, &d, &db.log, &q.filter, run, &mut |rid, doc, run| {
                 k.clear();
                 match near {
                     Some(n) => n.sort_key(doc, &mut k),
+                    None if asks => meta::with(found(q, doc, run), || sort_key(doc, &q.sort, &mut k))?,
                     None => sort_key(doc, &q.sort, &mut k)?,
                 }
                 if worst.as_ref().is_some_and(|w| k[..] > w[..]) {
@@ -1042,13 +1051,18 @@ impl Cursor {
             let d = c.look()?;
             let Cursor { skip, left, q, scan, list, ver, .. } = self;
             let same = *ver == Some(d.ver);
-            let mut take = |rid: u32, doc: &[u8], _: &mut Run| -> Res<bool> {
+            let access = if q.asks & meta::INDEX != 0 { scan.access.clone() } else { vec![] };
+            let mut take = |rid: u32, doc: &[u8], run: &mut Run| -> Res<bool> {
                 if *skip > 0 {
                     *skip -= 1;
                     return Ok(true);
                 }
                 if *left > 0 {
                     *left -= 1;
+                }
+                if q.asks != 0 {
+                    let what = facts(&d, q, &access, rid, doc, run)?;
+                    return Ok(meta::with(what, || f(rid, doc))? && *left != 0);
                 }
                 Ok(f(rid, doc)? && *left != 0)
             };
@@ -1109,6 +1123,42 @@ impl Cursor {
     }
 }
 
+/// What a $text or $near knows of the document it just found.
+fn found(q: &Query, doc: &[u8], run: &Run) -> Vec<u8> {
+    let mut o = vec![];
+    let at = o.begin();
+    if let Some(s) = run.score {
+        o.f64("textScore", s);
+    }
+    if q.asks & meta::GEO != 0
+        && let Some((d, shape)) = q.filter.near().and_then(|n| n.closest(doc))
+    {
+        o.f64("geoNearDistance", d);
+        o.raw(shape.t, b"geoNearPoint", shape.v);
+    }
+    o.end(at);
+    o
+}
+/// All that `$meta` can ask of a document that was just found.
+fn facts(d: &Data, q: &Query, access: &[Access], rid: u32, doc: &[u8], run: &Run) -> Res<Vec<u8>> {
+    let mut o = found(q, doc, run);
+    o.pop();
+    if q.asks & meta::RECORD != 0 {
+        o.i64("recordId", rid as i64 + 1);
+    }
+    if q.asks & meta::INDEX != 0 {
+        let k = key_met(d, access, doc);
+        if !is_empty(&k) {
+            o.doc("indexKey", &k);
+        }
+    }
+    if q.asks & meta::SORT != 0 {
+        let found = found(q, doc, run);
+        meta::with(found, || meta::sorted(doc, &q.sort, &mut o))?;
+    }
+    o.end(0);
+    Ok(o)
+}
 /// The projected document (or the whole one) appended to o.
 pub fn emit(doc: &[u8], p: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {
     match p {
@@ -1207,13 +1257,13 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
     if q.filter.has_text() && !q.filter.aimed() {
         let mut filter = q.filter.clone();
         aim(c, &mut filter)?;
-        return change_one(db, c, &Query { filter, sort: q.sort.clone(), skip: q.skip, limit: q.limit, hint: q.hint.clone(), ..Default::default() }, run, f);
+        return change_one(db, c, &Query { filter, sort: q.sort.clone(), skip: q.skip, limit: q.limit, hint: q.hint.clone(), asks: q.asks, ..Default::default() }, run, f);
     }
     if let Some(v) = run.view.clone() {
         return change_seen(db, c, q, run, &v, f);
     }
     // Straight to one document: the common case.
-    while let Some(id) = single_id(&q.filter).filter(|_| q.hint.is_none()) {
+    while let Some(id) = single_id(&q.filter).filter(|_| q.hint.is_none() && q.asks == 0) {
         let mut d = c.change()?;
         if d.loose || !collation::same(d.rule, collation::current()) {
             drop(d);
@@ -1243,11 +1293,11 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
 }
 fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
     loop {
-        let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), ..Default::default() };
+        let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), asks: q.asks, ..Default::default() };
         let mut cu = Cursor::open(db, c.clone(), q2, run)?;
-        let mut hit = NO_RID;
+        let (mut hit, mut what) = (NO_RID, vec![]);
         match cu.each(db, run, &mut |rid, _| {
-            hit = rid;
+            (hit, what) = (rid, meta::now());
             Ok(false)
         }) {
             Err(e) if e.code == KILLED => {
@@ -1272,7 +1322,7 @@ fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn
             continue;
         };
         run.free(&c.ns)?;
-        let r = f(&mut Target::new(&mut d, db, c, None), hit, doc);
+        let r = meta::with(what, || f(&mut Target::new(&mut d, db, c, None), hit, doc));
         if matches!(&r, Err(e) if e.code == WAIT) {
             drop(d);
             db.wait()?;
@@ -1289,10 +1339,10 @@ fn doc_in(db: &Db, c: &Coll, d: &Data, v: &View, rid: u32) -> Option<Vec<u8>> {
 }
 /// change_one() inside a transaction, where nobody else can change what it sees.
 fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
-    let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), ..Default::default() };
-    let mut hit = NO_RID;
+    let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), asks: q.asks, ..Default::default() };
+    let (mut hit, mut what) = (NO_RID, vec![]);
     Cursor::open(db, c.clone(), q2, run)?.each(db, run, &mut |rid, _| {
-        hit = rid;
+        (hit, what) = (rid, meta::now());
         Ok(false)
     })?;
     if hit == NO_RID {
@@ -1301,7 +1351,7 @@ fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f:
     let mut d = c.change()?;
     let Some(doc) = doc_in(db, c, &d, v, hit) else { return Ok(None) };
     run.free(&c.ns)?;
-    let r = f(&mut Target::new(&mut d, db, c, Some(v)), hit, &doc)?;
+    let r = meta::with(what, || f(&mut Target::new(&mut d, db, c, Some(v)), hit, &doc))?;
     run.changes += 1;
     Ok(Some(r))
 }

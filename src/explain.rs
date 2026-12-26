@@ -1,4 +1,5 @@
 //! explain: how a command would be carried out, in the words MongoDB uses.
+use crate::meta;
 use crate::admin::{VERSION, host};
 use crate::agg::Env;
 use crate::bson::*;
@@ -919,7 +920,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
         }
         "findAndModify" | "findandmodify" => {
             q.filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
-            (q.sort, q.hint) = (crate::cmd::sort(b, "sort")?, hint(b)?);
+            (q.sort, q.hint) = (meta::knowing(meta::of_filter(&q.filter), || crate::cmd::sort(b, "sort"))?, hint(b)?);
             filter = doc(b, "query");
             s.name = if opt_bool(b, "remove", false) { "DELETE" } else { "UPDATE" };
             let fields = doc(b, "fields");
@@ -935,7 +936,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
             let one = one.unwrap_or(EMPTY.to_vec());
             crate::cmd::collate(name, &one, c.as_deref())?;
             q.filter = cx.filter(get(&one, b"q"))?;
-            (q.sort, q.hint) = (crate::cmd::sort(&one, "sort")?, hint(&one)?);
+            (q.sort, q.hint) = (meta::knowing(meta::of_filter(&q.filter), || crate::cmd::sort(&one, "sort"))?, hint(&one)?);
             filter = doc(&one, "q");
             let many = if name == "update" { opt_bool(&one, "multi", false) } else { opt_int(&one, "limit", 0) == 0 };
             q.limit = !many as i64;
