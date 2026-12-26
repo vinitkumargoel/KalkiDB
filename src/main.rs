@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 mod admin;
 mod agg;
+mod apply;
 mod auth;
 mod bson;
 mod btree;
@@ -18,6 +19,7 @@ mod hash;
 mod index;
 mod lock;
 mod log;
+mod member;
 mod mvcc;
 mod net;
 mod oplog;
@@ -26,6 +28,7 @@ mod params;
 mod peer;
 mod plan;
 mod project;
+mod pull;
 mod query;
 mod regex;
 mod repl;

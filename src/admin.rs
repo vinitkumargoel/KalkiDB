@@ -18,7 +18,7 @@ use crate::state;
 use crate::status::{self, Event};
 use crate::store::{Coll, Data, Db, Profile, id_key, put_roles};
 use crate::users;
-use crate::{repl, session, txn};
+use crate::{member, pull, repl, session, txn};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering::*};
 use std::time::Duration;
@@ -54,6 +54,12 @@ pub fn spec(name: &str) -> Option<Spec> {
         "replSetAbortPrimaryCatchUp" => Spec(repl::abort_catch_up, Cluster("replSetStateChange"), false),
         "replSetResizeOplog" => Spec(repl::resize_oplog, Cluster("replSetResizeOplog"), false),
         "replSetGetRBID" => Spec(repl::rollback_id, Cluster("internal"), false),
+        "replSetHeartbeat" => Spec(member::heartbeat, Cluster("internal"), false),
+        "replSetRequestVotes" => Spec(member::request_votes, Cluster("internal"), false),
+        "replSetUpdatePosition" => Spec(member::update_position, Cluster("internal"), false),
+        "_pullRecords" => Spec(pull::pull, Cluster("internal"), false),
+        "_commonRecord" => Spec(pull::common, Cluster("internal"), true),
+        "_copyData" => Spec(pull::copy, Cluster("internal"), true),
         "_isSelf" => Spec(repl::is_self, None, false),
         "listDatabases" => Spec(list_databases, Signed, true),
         "listCollections" => Spec(list_collections, Signed, false),

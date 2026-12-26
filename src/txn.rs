@@ -103,6 +103,53 @@ impl Sessions {
             if let Kind::Writes(v) = &mut st.kind { v.push(d) } else { st.kind = Kind::Writes(vec![d]) }
         }
     }
+    /// What is known of the sessions, for a member that begins with a copy of this one's data. Without it, that member would
+    /// carry out a repeated write a second time.
+    pub fn export(&self) -> Vec<u8> {
+        let mut o = vec![];
+        for p in &self.parts {
+            let all: Vec<(Key, Shared)> = p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect();
+            for (k, s) in all {
+                let s = s.lock().unwrap();
+                let mut one = |done: &[Done]| {
+                    for d in done {
+                        o.extend_from_slice(&k);
+                        o.extend_from_slice(&s.num.to_le_bytes());
+                        o.extend_from_slice(&d.ts.to_le_bytes());
+                        o.extend_from_slice(&d.flags.to_le_bytes());
+                        o.extend_from_slice(&d.stmt.to_le_bytes());
+                    }
+                };
+                match &s.kind {
+                    Kind::Writes(v) => one(v),
+                    Kind::Committed(ts) => one(&[Done { stmt: 0, ts: *ts, flags: TXN }]),
+                    _ => {}
+                }
+            }
+        }
+        oplog::doc(|d| d.raw(BIN, b"sessions", &[&(o.len() as u32).to_le_bytes()[..], &[0], &o].concat()))
+    }
+    /// Reads back what export() wrote.
+    pub fn take_in(&self, d: &[u8]) {
+        for r in get(d, b"sessions").and_then(|s| s.v.get(5..)).unwrap_or(&[]).chunks_exact(72) {
+            let st = self.get(r.first_chunk().unwrap());
+            let mut st = st.lock().unwrap();
+            let num = rd64(&r[48..]) as i64;
+            if num > st.num {
+                (st.num, st.kind) = (num, Kind::None);
+            }
+            let d = Done { ts: rd64(&r[56..]), flags: rd32(&r[64..]), stmt: rd32(&r[68..]) as i32 };
+            match &mut st.kind {
+                _ if d.flags & TXN != 0 => st.kind = Kind::Committed(d.ts),
+                Kind::Writes(v) => v.push(d),
+                k => *k = Kind::Writes(vec![d]),
+            }
+        }
+    }
+    /// Is some transaction open?
+    pub fn open(&self) -> bool {
+        self.parts.iter().any(|p| p.lock().unwrap().values().any(|s| s.lock().unwrap().began.is_some()))
+    }
     /// Ends transactions that have been open too long and forgets idle sessions.
     pub fn expire(&self, db: &Db) {
         let life = Duration::from_secs(LIFETIME.load(Relaxed));

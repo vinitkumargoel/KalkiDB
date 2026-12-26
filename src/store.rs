@@ -116,7 +116,7 @@ fn or_move<T>(got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
     }
 }
 impl Coll {
-    fn new(id: u32, ns: &str, uuid: [u8; 16], options: Arc<Options>, data: Data) -> Coll {
+    pub fn new(id: u32, ns: &str, uuid: [u8; 16], options: Arc<Options>, data: Data) -> Coll {
         let choosy = AtomicBool::new(options.check.is_some() || options.series.is_some() || options.images);
         let data = Data { rule: options.rule, loose: options.series.is_some(), clustered: options.clustered.clone(), ..data };
         let c = Coll {
@@ -143,6 +143,9 @@ impl Coll {
     }
     pub fn options(&self) -> Arc<Options> {
         self.options.read().unwrap().clone()
+    }
+    pub fn set_options(&self, o: Arc<Options>) {
+        *self.options.write().unwrap() = o;
     }
     pub fn is_view(&self) -> bool {
         self.view
@@ -362,7 +365,7 @@ pub struct Catalog {
     pub colls: BTreeMap<String, Arc<Coll>>,
     pub users: Vec<User>,
     pub roles: Vec<Role>,
-    next: u32,
+    pub next: u32,
     /// The next id for a collection that is not replicated.
     next_local: u32,
     secret: std::sync::OnceLock<[u8; 32]>,
@@ -482,7 +485,7 @@ pub struct Db {
     pub window: crate::mvcc::Window,
     dropped: Mutex<Vec<Arc<Coll>>>,
     /// Names that collections had, and until when, as long as a snapshot may ask for them.
-    moved: Mutex<Vec<(String, u64)>>,
+    pub moved: Mutex<Vec<(String, u64)>>,
     pub profiles: RwLock<HashMap<String, Profile>>,
     pub profiling: AtomicBool,
     pub started: std::time::Instant,
@@ -580,6 +583,7 @@ impl Db {
                         stored.ts = s.ts;
                     }
                 }
+                None if r.kind == NOTE => sessions.take_in(r.data),
                 _ => replay(&mut seen, &stored, log, off, r),
             },
             |r| lost.add(r),
@@ -780,6 +784,34 @@ impl Db {
         let n = self.saved.lock().unwrap().colls.get(&id).map(|c| (c.1.clone(), true));
         drop(cat);
         n
+    }
+    /// The whole catalog for a member that begins with a copy of this one's data, and the optime of the newest change in it.
+    pub fn export(&self) -> Res<(Vec<u8>, crate::log::Stamp)> {
+        let cat = self.catalog()?; // whoever changes it writes to the log with it locked
+        let mut o = vec![];
+        let d = o.begin();
+        o.i64("next", cat.next as i64);
+        let mut list = |key: &str, entries: &mut dyn Iterator<Item = Vec<u8>>| {
+            let a = o.begin_el(ARRAY, key.as_bytes());
+            entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
+            o.end(a);
+        };
+        list("colls", &mut cat.colls.values().filter(|c| !c.local()).map(|c| c.entry()));
+        list("users", &mut cat.users.iter().map(User::entry));
+        list("roles", &mut cat.roles.iter().map(Role::entry));
+        o.end(d);
+        Ok((o, self.log.last()))
+    }
+    /// Makes a catalog from export() the one that the next start begins with.
+    pub fn import(&self, d: &[u8], ts: u64) -> io::Result<()> {
+        let mut o = vec![0; 8];
+        let x = o.begin();
+        iter(d).for_each(|e| o.el(&e));
+        o.i64("ts", ts as i64);
+        o.end(x);
+        let sum = hash_bytes(7, &o[8..]);
+        o[..8].copy_from_slice(&sum.to_le_bytes());
+        write_whole(&self.dir.join("catalog"), &[&o])
     }
     /// Writes the catalog's file after the log has the change.
     pub fn checkpoint(&self, cat: &Catalog, note: &[u8], ts: u64) {
@@ -1110,7 +1142,7 @@ impl Db {
         }
         Ok(())
     }
-    fn discard(&self, c: Arc<Coll>) {
+    pub fn discard(&self, c: Arc<Coll>) {
         if self.log.replicated() {
             c.gone.store(self.log.last().ts, Release);
         }
@@ -1377,6 +1409,11 @@ impl Data {
     /// The document with this _id.
     pub fn find_id(&self, log: &Log, id: &El) -> Option<u32> {
         self.by_rule(|| self.ids.find(log, id, id.hash()))
+    }
+    /// Drops the indexes that cannot take this document. Another member wrote it after it had dropped them, and only the record
+    /// that says so is still to come.
+    pub fn yield_to(&mut self, rid: u32, doc: &[u8]) {
+        self.idx.retain(|i| i.keys(doc).is_ok_and(|k| Self::check_unique(i, &k, rid, "", EMPTY).is_ok()));
     }
     /// Refuses keys another document already has in a unique index.
     fn check_unique(i: &Index, k: &Keys, me: u32, ns: &str, doc: &[u8]) -> Res<()> {

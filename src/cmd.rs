@@ -6,6 +6,7 @@ use crate::bson::*;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
+use crate::member::Owed;
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::expr;
 use crate::follow::{self, Stream, Tap};
@@ -162,6 +163,9 @@ impl Server {
             for _ in 0..5 {
                 std::thread::sleep(Duration::from_millis(200));
                 if self.quit.load(Acquire) || crate::stopped() {
+                    if !self.quit.load(Acquire) {
+                        self.repl.iter().for_each(|r| r.leave(self));
+                    }
                     self.quit.store(true, Release);
                     return stop();
                 }
@@ -287,6 +291,8 @@ pub enum Outcome {
     Done(u64),
     /// Needs a pool thread. Nothing was changed or written.
     Offload,
+    /// The reply is written, but waits until other members have the write.
+    Owes(u64, Box<Owed>),
     /// Has nothing to say yet: run it again when there is news, or at this time at the latest.
     Later(Instant),
     Close,
@@ -397,8 +403,13 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
         write_error(&Err { code: 1, msg: "internal error; the server's log says more".into(), extra: vec![] }, o);
         Ran::Done(0)
     });
+    let mut owes = None;
     let lsn = match r {
         Ran::Done(lsn) => lsn,
+        Ran::Owes(lsn, w) => {
+            owes = Some(w);
+            lsn
+        }
         Ran::Moves => {
             o.truncate(start);
             return Outcome::Offload;
@@ -413,12 +424,19 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     stats.add(status::BYTES_IN, m.len() as u64);
     if quiet {
         o.truncate(start);
+        owes = None;
     } else {
         let n = (o.len() - start) as u32;
         o[start..start + 4].copy_from_slice(&n.to_le_bytes());
         stats.add(status::BYTES_OUT, n as u64);
     }
-    Outcome::Done(lsn)
+    match owes {
+        Some(mut w) => {
+            (w.at, w.doc) = (start, at);
+            Outcome::Owes(lsn, w)
+        }
+        None => Outcome::Done(lsn),
+    }
 }
 type Parsed<'a> = (&'a [u8], Vec<(&'a str, &'a [u8])>);
 const CHECKSUM: u32 = 1;
@@ -489,6 +507,7 @@ fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
 
 enum Ran {
     Done(u64),
+    Owes(u64, Box<Owed>),
     Moves,
     Waits(Instant),
 }
@@ -541,6 +560,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     };
     exec::begin(&mut cx.run, body);
     let replicated = srv.db.log.replicated();
+    let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
     let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if replicated { cx.member() } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
         loop {
@@ -560,6 +580,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if let Some(h) = cx.held.take() {
         txn::leave(h, name, r.as_ref().err().map(|e| e.code).or(cx.failed.then_some(1)), moved);
     }
+    let mut unmet = false;
     let failed = match r {
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => return Ran::Waits(cx.until.unwrap()),
@@ -586,6 +607,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
                 && let Some(r) = &srv.repl
                 && let Err(e) = r.can_meet(&c.w).and_then(|_| if c.most < 0 && c.majority() { err(64, "waiting for replication timed out") } else { Ok(()) })
             {
+                unmet = true;
                 c.put_error(&e, o);
             }
             if !cx.ok {
@@ -627,21 +649,47 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if profiling {
         admin::profile(&mut cx, start.unwrap().elapsed(), o.len() - mark, failed.as_ref());
     }
-    if cx.concern.as_ref().is_some_and(|c| c.j || c.majority()) {
+    if !several && cx.concern.as_ref().is_some_and(|c| c.j || c.majority()) {
         cx.lsn = srv.db.log.written();
     }
     if op_writes(name) {
         srv.ring();
     }
+    let mut owes = None;
+    if several {
+        let r = srv.repl.as_ref().unwrap();
+        let now = srv.db.log.written();
+        let ends = op_ends(name);
+        let exact = opt_str(opt_doc(body, "readConcern"), "level") == Some("linearizable");
+        let waits = if exact { true } else { (cx.concern.is_some() || now != wrote && session::writes(name)) && (ends || txn != Some(true)) || name == "commitTransaction" };
+        if waits && failed.is_none() && !unmet {
+            let mut concern = if exact { None } else { cx.concern.take() }.unwrap_or_else(|| r.usual());
+            if exact {
+                // what was read is the newest if this member is still primary: a write that reaches a majority proves it
+                concern.w = session::W::Mode("majority".into());
+                concern.most = work::left().map_or(0, |d| d.as_millis().max(1) as i64);
+                if let Err(e) = srv.db.log.put(crate::log::NOTE, 0, 0, &oplog::notice("linearizable read")) {
+                    return fail(&e, o);
+                }
+            }
+            let until = (concern.most > 0).then(|| Instant::now() + Duration::from_millis(concern.most as u64));
+            cx.lsn = if concern.j && !concern.majority() { now } else { 0 };
+            let w = Owed { ts: srv.db.log.last().ts, term: r.term(), concern, until, at: 0, doc: 0, whole: exact, retry: txn == Some(false) || ends };
+            if !matches!(r.settled(srv, &w), Some(Ok(()))) {
+                srv.db.log.ask_sync(srv.db.log.written());
+                owes = Some(Box::new(w));
+            }
+        }
+    }
     if replicated {
         // a replica set's own default is to wait for a majority
         let now = srv.db.log.written();
-        if now != wrote && srv.asleep.load(SeqCst) > 0 {
+        if !several && now != wrote && srv.asleep.load(SeqCst) > 0 {
             // change streams tell of a write once it is safe
             srv.db.log.ask_sync(now);
             srv.repl.iter().for_each(|r| r.commit(srv));
         }
-        if txn != Some(true) && now != wrote && cx.concern.is_none() && op_writes(name) || name == "commitTransaction" && cx.concern.is_none() {
+        if !several && (txn != Some(true) && now != wrote && cx.concern.is_none() && op_writes(name) || name == "commitTransaction" && cx.concern.is_none()) {
             cx.lsn = now;
         }
         let ts = srv.db.log.ts.load(Acquire);
@@ -656,14 +704,17 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             o.raw(TS, b"operationTime", &ts.to_le_bytes());
         }
     }
-    Ran::Done(cx.lsn)
+    match owes {
+        Some(w) => Ran::Owes(cx.lsn, w),
+        None => Ran::Done(cx.lsn),
+    }
 }
 fn op_ends(name: &str) -> bool {
     matches!(name, "commitTransaction" | "abortTransaction")
 }
 /// Commands that change data others see.
 fn op_writes(name: &str) -> bool {
-    !matches!(name, "find" | "aggregate" | "getMore" | "count" | "distinct" | "hello" | "isMaster" | "ping" | "killCursors")
+    !matches!(name, "find" | "aggregate" | "getMore" | "count" | "distinct" | "hello" | "isMaster" | "ping" | "killCursors" | "replSetHeartbeat" | "replSetUpdatePosition" | "_pullRecords" | "_copyData")
 }
 /// Takes a command off the list of running ones, however it ends.
 struct Listed<'a>(&'a Server, i64);
@@ -808,6 +859,18 @@ impl<'a> Cx<'a> {
         repl::readable(self)?;
         let rc = opt_doc(self.body, "readConcern");
         if self.held.is_none() && !is_empty(rc) {
+            let level = opt_str(rc, "level").unwrap_or("");
+            let after = get(rc, b"afterClusterTime").filter(|e| e.t == TS).map_or(0, |e| rd64(e.v));
+            let several = self.srv.repl.as_ref().is_some_and(|r| r.several());
+            if level == "linearizable" && !log.can_write() {
+                return err(NOT_PRIMARY, "cannot satisfy linearizable read concern on non-primary node");
+            }
+            if several && level == "majority" && !get(self.body, b"pipeline").and_then(|p| p.items().next()).is_some_and(|s| get(s.v, b"$changeStream").is_some()) {
+                if after > log.last().ts && log.can_write() {
+                    txn::reach(self.srv, after, "afterClusterTime")?;
+                }
+                return self.common_view(after);
+            }
             if let Some(t) = get(rc, b"afterClusterTime").filter(|e| e.t == TS).map(|e| rd64(e.v))
                 && t > log.ts.load(Acquire)
             {
@@ -821,12 +884,30 @@ impl<'a> Cx<'a> {
                     return err(72, format!("{} command does not support read concern snapshot outside of a transaction", self.name));
                 }
                 let (at, _) = txn::snapshot_of(self)?;
+                if several && at.is_none() {
+                    return self.common_view(after);
+                }
                 let Some(snap) = log.snapshot(at) else { return err(txn::SNAPSHOT_GONE, "Read timestamp is older than the oldest available timestamp.") };
                 self.srv.db.window.keep(&snap);
                 self.run.view = Some(View { snap, txn: None });
             }
         }
         Ok(())
+    }
+    /// Reads what a majority of the members has, once that includes `after`.
+    fn common_view(&mut self, after: u64) -> Res<()> {
+        let db = &self.srv.db;
+        let safe = db.committed.load(Acquire);
+        if safe >= after
+            && safe > 0
+            && let Some(snap) = db.log.snapshot(Some(safe))
+        {
+            db.window.keep(&snap);
+            self.run.view = Some(View { snap, txn: None });
+            return Ok(());
+        }
+        db.log.ask_sync(db.log.written());
+        Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
     }
     /// The error that makes a command wait for news, for `most` or maxTimeMS at the longest. None: it has waited long enough.
     pub fn later(&mut self, most: Duration) -> Option<Err> {

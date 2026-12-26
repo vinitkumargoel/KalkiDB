@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 pub const UNREACHABLE: i32 = 6;
 /// The largest answer taken from another member.
+/// How often a wait looks whether it still makes sense.
+const LOOK: Duration = Duration::from_millis(50);
 const MOST: usize = 128 << 20;
 
 pub struct Peer {
@@ -33,6 +35,10 @@ impl Peer {
     }
     /// Sends a command and waits for its answer. After an error other than the command's own, the connection is of no more use.
     pub fn call(&mut self, body: &[u8], most: Duration) -> Res<Vec<u8>> {
+        self.call_while(body, most, &|| true)
+    }
+    /// The same, for as long as `go` says so.
+    pub fn call_while(&mut self, body: &[u8], most: Duration, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
         let end = Instant::now() + most;
         let mut m = Vec::with_capacity(body.len() + 21);
         m.extend_from_slice(&(body.len() as u32 + 21).to_le_bytes());
@@ -44,13 +50,13 @@ impl Peer {
         self.sock.set_write_timeout(Some(most)).or_else(lost)?;
         self.sock.write_all(&m).or_else(lost)?;
         let mut head = [0; 21];
-        self.fill(&mut head, end)?;
+        self.fill(&mut head, end, go)?;
         let len = rd32(&head) as usize;
         if !(26..=MOST).contains(&len) || rd32(&head[12..]) != 2013 {
             return err(UNREACHABLE, "the other side answered something else than a message");
         }
         let mut d = vec![0; len - 21];
-        self.fill(&mut d, end)?;
+        self.fill(&mut d, end, go)?;
         if validate(&d, 0).map_or(0, <[u8]>::len) != d.len() {
             return err(UNREACHABLE, "the answer is damaged");
         }
@@ -59,13 +65,16 @@ impl Peer {
         }
         err(opt_int(&d, "code", 8) as i32, opt_str(&d, "errmsg").unwrap_or("failed"))
     }
-    fn fill(&mut self, mut b: &mut [u8], end: Instant) -> Res<()> {
+    fn fill(&mut self, mut b: &mut [u8], end: Instant, go: &dyn Fn() -> bool) -> Res<()> {
         while !b.is_empty() {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return err(UNREACHABLE, "no answer in time");
             }
-            self.sock.set_read_timeout(Some(left)).or_else(lost)?;
+            if !go() {
+                return err(UNREACHABLE, "no longer needed");
+            }
+            self.sock.set_read_timeout(Some(left.min(LOOK))).or_else(lost)?;
             match self.sock.read(b) {
                 Ok(0) => return err(UNREACHABLE, "connection closed"),
                 Ok(n) => b = &mut b[n..],
