@@ -619,8 +619,8 @@ impl Ids {
         }
         old
     }
-    /// Recovery: builds the lookup tables once every record has been read.
-    pub fn recovered(&mut self, log: &Log, capped: bool) {
+    /// Recovery: every record has been read. From here on documents are found by their record ids, but not yet by _id.
+    pub fn recovered(&mut self, capped: bool) {
         self.up = capped;
         let mut n = self.len();
         while n > 0 && self.loc.get(n - 1).is_none() {
@@ -632,16 +632,31 @@ impl Ids {
         } else {
             self.loc.shift(std::mem::take(&mut self.base) as usize);
         }
+        self.count = (0..self.len()).filter(|&p| self.loc.get(p).is_some()).count();
+    }
+    /// Recovery: the lookup table of _ids, for join(), and the size of all documents.
+    pub fn table(&self, log: &Log) -> (Ids, u64) {
+        let (mut t, mut bytes) = (Ids::default(), 0);
         for rid in self.all() {
             if let Some(o) = self.off(rid.saturating_add(8)) {
                 log.soon(o);
             }
             match self.off(rid) {
-                Some(off) => self.link(rid, get(log.rec(off).data, b"_id").map_or(0, |e| e.hash())),
-                None if capped => {}
-                None => self.free.push(rid),
+                Some(off) => {
+                    let doc = log.rec(off).data;
+                    bytes += doc.len() as u64;
+                    t.link(rid, get(doc, b"_id").map_or(0, |e| e.hash()));
+                }
+                None if self.up => {}
+                None => t.free.push(rid),
             }
         }
+        (t, bytes)
+    }
+    /// Recovery: takes over what table() made.
+    pub fn join(&mut self, t: Ids) {
+        debug_assert_eq!(self.count, t.count);
+        (self.free, self.dir, self.depth, self.pages, self.pool, self.count) = (t.free, t.dir, t.depth, t.pages, t.pool, t.count);
     }
     pub fn mem(&self) -> usize {
         let pages = self.pages.capacity() * size_of::<Page>() + self.pages.iter().map(|p| p.rest.as_ref().map_or(0, |r| size_of::<Vec<u32>>() + r.capacity() * 4)).sum::<usize>() + self.pool.mem();

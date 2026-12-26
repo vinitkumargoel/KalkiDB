@@ -288,6 +288,37 @@ pub fn machine() -> u64 {
         group.iter().filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok()).fold(all, u64::min)
     })
 }
+/// Memory that is left for this process now: what the system can hand out, and what machine() has beside what is in use here.
+pub fn free() -> u64 {
+    // without the pages of files, which the system takes back when it needs them
+    let own = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| {
+        let mut v = s.split(' ').skip(1).map_while(|x| x.parse::<u64>().ok());
+        Some(v.next()?.saturating_sub(v.next()?))
+    });
+    // SAFETY: a plain query.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 };
+    let all = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()));
+    machine().min(limit()).saturating_sub(own.unwrap_or(0) * page).min(all.map_or(u64::MAX, |k| k << 10))
+}
+/// The least that this process's control group or one above it allows, such as a systemd service's. machine() sees only a container's.
+fn limit() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        groups.lines().flat_map(limits_of).filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse().ok()).min().unwrap_or(u64::MAX)
+    })
+}
+/// The files with the memory limits for a line of /proc/self/cgroup: number, kinds, path.
+fn limits_of(line: &str) -> Vec<String> {
+    let mut f = line.splitn(3, ':').skip(1);
+    let (Some(kinds), Some(path)) = (f.next(), f.next()) else { return vec![] };
+    let (root, file) = match kinds {
+        "" => ("/sys/fs/cgroup", "memory.max"),
+        k if k.split(',').any(|k| k == "memory") => ("/sys/fs/cgroup/memory", "memory.limit_in_bytes"),
+        _ => return vec![],
+    };
+    std::path::Path::new(path).ancestors().map(|p| format!("{root}{}/{file}", p.display().to_string().trim_end_matches('/'))).collect()
+}
 /// Memory held by a part of a command, given back when it goes.
 #[derive(Default)]
 pub struct Mem(usize, isize);
@@ -325,5 +356,17 @@ impl Mem {
 impl Drop for Mem {
     fn drop(&mut self) {
         HELD.fetch_sub(self.0, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn finds_the_limits_of_its_groups() {
+        assert_eq!(limits_of("0::/a.slice/b.service"), ["/sys/fs/cgroup/a.slice/b.service/memory.max", "/sys/fs/cgroup/a.slice/memory.max", "/sys/fs/cgroup/memory.max"]);
+        assert_eq!(limits_of("4:cpu,memory:/x"), ["/sys/fs/cgroup/memory/x/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]);
+        assert!(limits_of("3:cpuset:/x").is_empty() && limits_of("").is_empty());
+        assert!(free() > 0);
     }
 }
