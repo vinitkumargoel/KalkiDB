@@ -22,6 +22,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
+| `tests/spill.py` | sorts too large for memory must answer what Python's sort does, and leave nothing on disk |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |

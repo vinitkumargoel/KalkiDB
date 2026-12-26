@@ -105,7 +105,7 @@ A single server passes all our tests that kill it, cut its power, fill its disk 
 
 - **Sharding is the newest part.** Its known faults are fixed and it passes our tests, but use a single server or a replica set where you can.
 - **Indexes must fit in memory.** They are rebuilt at every start, so big collections start more slowly.
-- **Big sorts and groups must fit in memory too.** One may use 512 MB; past that the query fails, even with `allowDiskUse`.
+- **Big groups must fit in memory too.** One may use 512 MB; past that the query fails, even with `allowDiskUse`. Big sorts go to disk.
 - **A power cut can lose the last 100 ms of writes**, as with MongoDB's defaults. Write with `j: true` for what must not be lost.
 
 [All limits and differences](docs/limits.md)

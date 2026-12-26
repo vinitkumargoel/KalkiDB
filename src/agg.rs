@@ -10,6 +10,7 @@ use crate::geonear::GeoNear;
 use crate::meta;
 use crate::project::Proj;
 use crate::query::{Cmp, M, P, Path};
+use crate::runs::{self, Runs};
 use crate::search::absent;
 use crate::stage::{self, At, parse};
 use crate::store::{Db, MAX_DOC};
@@ -200,6 +201,9 @@ enum Work {
         v: Vec<(Vec<u8>, u64, Vec<u8>)>,
         n: u64,
         top: usize,
+        /// Bytes in v, and what was sorted before and is on disk now.
+        size: usize,
+        runs: Option<Runs>,
     },
     Docs(Vec<Vec<u8>>, u64),
     Facet(Vec<Pipe>),
@@ -266,7 +270,7 @@ impl Pipe {
                 Stage::Limit(n) | Stage::Skip(n) => Work::Left(*n),
                 Stage::Count(_) => Work::Left(0),
                 Stage::Group(..) => Work::Groups(Groups::default()),
-                Stage::Sort(_) => Work::Sort { v: vec![], n: 0, top: most(it.as_slice()) },
+                Stage::Sort(_) => Work::Sort { v: vec![], n: 0, top: most(it.as_slice()), size: 0, runs: None },
                 Stage::Window { .. } | Stage::Sample(_) => Work::Docs(vec![], 0),
                 Stage::Facet(f) => Work::Facet(f.iter().map(|x| Pipe::new(x.1.clone())).collect()),
                 Stage::Unwind { .. } => match deps(it.as_slice(), true) {
@@ -301,6 +305,13 @@ fn held(doc: &[u8]) -> Vec<u8> {
     let mut o = doc.to_vec();
     meta::keep(&mut o);
     o
+}
+/// Writes the documents of a $sort to disk, in order.
+fn spill(runs: &mut Option<Runs>, db: &Db, v: &mut Vec<(Vec<u8>, u64, Vec<u8>)>, size: usize) -> Res<()> {
+    v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    Runs::add(runs, &db.log, size, v.iter().map(|x| (&x.0[..], x.1, &x.2[..])))?;
+    v.clear();
+    Ok(())
 }
 /// How many documents the stages after a $sort want from it; 0 for all.
 fn most(rest: &[Stage]) -> usize {
@@ -396,16 +407,28 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             mem.grow(grew)?;
             Ok(true)
         }
-        (Stage::Sort(spec), Work::Sort { v, n, top }) => {
+        (Stage::Sort(spec), Work::Sort { v, n, top, size, runs }) => {
             let mut k = vec![];
             order_key(doc, spec, &mut k)?;
             *n += 1;
-            mem.grow((k.len() + doc.len() + 80) as isize)?;
+            let more = k.len() + doc.len() + 80;
+            *size += more;
             v.push((k, *n, held(doc)));
+            mem.grow(more as isize)?;
             if *top > 0 && v.len() >= top.saturating_mul(2).saturating_add(64) {
                 v.select_nth_unstable(*top - 1);
                 v.truncate(*top);
-                mem.set(v.iter().map(|x| x.0.len() + x.2.len() + 80).sum())?;
+                *size = v.iter().map(|x| x.0.len() + x.2.len() + 80).sum();
+                mem.set(*size)?;
+            }
+            if *size > runs::share()
+                && let Some(e) = env.as_mut().filter(|e| e.run.on_disk && !crate::router::on())
+            {
+                e.run.heavy()?;
+                spill(runs, e.db, v, *size)?;
+                *size = 0;
+                // the list keeps its room
+                mem.set(v.capacity() * std::mem::size_of::<(Vec<u8>, u64, Vec<u8>)>())?;
             }
             Ok(true)
         }
@@ -570,9 +593,21 @@ impl Op {
                     }
                 }
             }
-            (Stage::Sort(_), Work::Sort { mut v, top, .. }) => {
+            (Stage::Sort(_), Work::Sort { mut v, top, size, mut runs, .. }) => {
                 if let Some(e) = env {
                     e.run.sorts += 1;
+                    if runs.is_some() {
+                        spill(&mut runs, e.db, &mut v, size)?;
+                        e.run.spills += runs.as_ref().map_or(0, Runs::count);
+                    }
+                }
+                if let Some(r) = runs {
+                    drop(v);
+                    let mut given = 0;
+                    return r.merge(&mut |_, doc| {
+                        given += 1;
+                        Ok(meta::give(doc, |d| sink(d, env))? && given != top)
+                    });
                 }
                 v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
                 if top > 0 {
@@ -879,6 +914,12 @@ impl Stage {
         self.needs_db() || matches!(self, Stage::Unwind { .. } | Stage::Facet(_))
     }
 }
+/// Does a $sort take the documents straight from the collection? It may write what it has to disk, with no lock held.
+fn sorts(stages: &[Stage]) -> bool {
+    // stages that take everything before they give anything give it when no lock is held any more
+    let takes = |s: &Stage| matches!(s, Stage::Sort(_) | Stage::Group(..) | Stage::Count(_) | Stage::Window { .. } | Stage::Sample(_));
+    stages.iter().position(takes).is_some_and(|i| matches!(stages[i], Stage::Sort(_)) && !(1..10_000).contains(&most(&stages[i + 1..])))
+}
 /// The key a document has among others in a sort.
 pub fn order_key(doc: &[u8], by: &[(Path, bool)], k: &mut Vec<u8>) -> Res<()> {
     match by {
@@ -1110,6 +1151,7 @@ impl Agg {
             // what an index alone answers has null for missing fields, as in MongoDB
             q.nulls = true;
         }
+        a.aside |= sorts(&stages);
         a.pipe = Pipe::new(stages);
         let cu = Cursor::open(env.db, c, q, env.run)?;
         a.covered = matches!(cu.plan.access, crate::plan::Access::Index { covered: true, .. });
