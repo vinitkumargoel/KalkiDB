@@ -44,8 +44,21 @@ fn refuse<T>(msg: impl Into<String>) -> Res<T> {
 fn shown(d: &[u8]) -> String {
     json(&El { t: DOC, key: b"", v: d })
 }
-fn in_spec<T>(d: &[u8], r: Res<T>) -> Res<T> {
-    r.map_err(|e| Err { msg: format!("Error in specification {} :: caused by :: {}", shown(d), e.msg), ..e })
+/// The specification with the version it gets.
+pub fn with_version(d: &[u8]) -> String {
+    let s = shown(d);
+    if get(d, b"v").is_some() { s } else { format!("{}, v: 2 }}", s[..s.len() - 1].trim_end()) }
+}
+/// Names the specification in an error, unless it does so already.
+pub fn in_spec<T>(d: &[u8], r: Res<T>) -> Res<T> {
+    r.map_err(|e| {
+        if e.msg.starts_with("Error in specification") || e.msg.starts_with(". Index spec") {
+            return e;
+        }
+        // MongoDB has filled in the version when it gets to these
+        let d = if e.code == 67 { with_version(d) } else { shown(d) };
+        Err { msg: format!("Error in specification {d} :: caused by :: {}", e.msg), ..e }
+    })
 }
 
 /// The wildcard of a field name: "" for "$**", "a.b" for "a.b.$**".
@@ -54,7 +67,7 @@ fn wild(name: &str) -> Option<&str> {
 }
 /// Reads the key pattern of an index specification.
 pub fn fields(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
-    in_spec(d, pattern(d, k))
+    pattern(d, k).map_err(|e| Err { msg: format!("Error in specification {} :: caused by :: {}", shown(d), e.msg), ..e })
 }
 fn pattern(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
     let mut plugin: Option<&str> = None;
@@ -246,8 +259,8 @@ impl Wild {
 /// Refuses what MongoDB refuses in a new index. Def::parse is laxer, as it also reads what is stored.
 pub fn check(d: &[u8], def: &Def) -> Res<()> {
     match refused(d, def) {
-        // these two are only met when the index is made
-        Err(e) if !matches!(e.code, 197 | 16764 | 31303 | 13103) && !e.msg.starts_with("Error in specification") => in_spec(d, Err(e)),
+        // these are only met when the index is made
+        Err(e) if !matches!(e.code, 197 | 16764 | 31303 | 13103) && !e.msg.starts_with("The index name") => in_spec(d, Err(e)),
         r => r,
     }
 }
@@ -256,7 +269,7 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
     let on_id = iter(k).count() == 1 && iter(k).next().is_some_and(|e| e.key == b"_id" && e.is_num() && e.as_f64().abs() == 1.0);
     if on_id {
         if let Some(e) = iter(d).find(|e| !matches!(e.key, b"key" | b"name" | b"v" | b"ns" | b"collation" | b"clustered" | b"originalSpec")) {
-            return err(197, format!("The field '{}' is not valid for an _id index specification. Specification: {}", String::from_utf8_lossy(e.key), shown(d)));
+            return err(197, format!("The field '{}' is not valid for an _id index specification. Specification: {}", String::from_utf8_lossy(e.key), with_version(d)));
         }
         if def.key[0].1 {
             return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {}", shown(k)));
@@ -655,6 +668,9 @@ pub fn filter(d: &[u8], rule: collation::Rule) -> Res<Option<(Vec<u8>, M)>> {
     }
 }
 pub fn ttl(d: &[u8], fields: usize) -> Res<Option<i64>> {
+    ttl_of(d, fields).map_err(|e| if e.msg.contains("Index spec") { e } else { Err { msg: format!(". Index spec: {} :: caused by :: {}", shown(d), e.msg), ..e } })
+}
+fn ttl_of(d: &[u8], fields: usize) -> Res<Option<i64>> {
     let Some(t) = get(d, b"expireAfterSeconds") else { return Ok(None) };
     if !t.is_num() {
         return refuse(format!("TTL index 'expireAfterSeconds' option must be numeric, but received a type of '{}", type_name(t.t)));
