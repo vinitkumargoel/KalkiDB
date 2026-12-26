@@ -8,7 +8,7 @@ MongoDB's own drivers, `mongosh`, `mongodump` and `mongorestore` work with it.
 ## Build and run
 
 ```bash
-cargo build --release                          # about 35 seconds on 4 cores
+cargo build --release                          # about 3 minutes
 ./target/release/sandpiperdb --dbpath ./data --port 27017
 ```
 
@@ -23,20 +23,20 @@ some options are refused or some answers differ. What isn't supported is refused
 | Area | Works | Partly | Not yet | Cases passed |
 | --- | ---: | ---: | ---: | ---: |
 | Reading and writing | 9 | 3 | 1 | 341 of 358 |
-| Other commands | 48 | 27 | 3 | 1,489 of 1,609 |
-| Query and projection operators | 27 | 9 | 1 | 575 of 680 |
-| Update operators | 18 | 5 | 0 | 818 of 834 |
-| Aggregation stages | 2 | 27 | 14 | 172 of 589 |
-| Accumulators | 0 | 21 | 4 | 175 of 380 |
-| Window functions | 0 | 24 | 12 | 133 of 567 |
-| Expression operators | 1 | 131 | 38 | 2,265 of 4,102 |
-| Aggregation variables | 1 | 3 | 3 | 6 of 16 |
-| Index types and options | 9 | 7 | 2 | 386 of 492 |
-| Collection types, validation and collation | 10 | 8 | 0 | 513 of 540 |
-| BSON types | 10 | 14 | 1 | 414 of 471 |
+| Other commands | 58 | 20 | 0 | 1,557 of 1,609 |
+| Query and projection operators | 28 | 9 | 0 | 577 of 680 |
+| Update operators | 18 | 5 | 0 | 819 of 834 |
+| Aggregation stages | 26 | 16 | 1 | 540 of 589 |
+| Accumulators | 12 | 13 | 0 | 341 of 380 |
+| Window functions | 36 | 0 | 0 | 567 of 567 |
+| Expression operators | 1 | 132 | 37 | 2,266 of 4,102 |
+| Aggregation variables | 3 | 2 | 2 | 10 of 16 |
+| Index types and options | 10 | 6 | 2 | 388 of 492 |
+| Collection types, validation and collation | 10 | 8 | 0 | 522 of 540 |
+| BSON types | 11 | 13 | 1 | 415 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 10 | 7 | 4 | 838 of 930 |
-| **Total** | **188** | **287** | **83** | **8,916 of 12,362** |
+| Large features and tools | 13 | 7 | 1 | 848 of 930 |
+| **Total** | **278** | **235** | **45** | **9,982 of 12,362** |
 
 ## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 
