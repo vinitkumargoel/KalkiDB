@@ -284,6 +284,10 @@ pub fn was_big() -> bool {
 pub fn room(n: usize) -> Res<()> {
     if n > MAX_VALUE { err(13548, format!("BufBuilder attempted to grow() to {n} bytes, past the 64MB limit.")) } else { Ok(()) }
 }
+/// May one stage hold this much?
+pub fn holds(n: usize) -> Res<()> {
+    if n > MAX_STAGE { err(292, format!("Exceeded memory limit of {MAX_STAGE} bytes, and writing to disk is not supported.")) } else { Ok(()) }
+}
 /// Memory this process can count on: the machine's, or its container's when that is less.
 pub fn machine() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
@@ -340,6 +344,11 @@ impl Mem {
         self.1 = 0;
         self.set(n)
     }
+    /// Memory counted so far, but for the last small changes.
+    #[inline]
+    pub fn held(&self) -> usize {
+        self.0
+    }
     pub fn add(&mut self, n: usize) -> Res<()> {
         self.set(self.0 + n)
     }
@@ -350,8 +359,8 @@ impl Mem {
         if grew && n > MUCH {
             WAS_BIG.store(true, Relaxed);
         }
-        if grew && n > MAX_STAGE {
-            return err(292, format!("Exceeded memory limit of {MAX_STAGE} bytes, and writing to disk is not supported."));
+        if grew {
+            holds(n)?;
         }
         if grew && n > 1 << 20 && all as u64 > machine() / 3 {
             return err(292, "The server has too little memory left for this operation; try again when fewer large ones are running.");

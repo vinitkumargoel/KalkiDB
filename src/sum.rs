@@ -2,6 +2,7 @@
 use crate::bson::*;
 use crate::dec::{Dec, Round};
 use crate::expr::multiply;
+use crate::pack::{self, Unpack};
 
 const TWO32: i64 = 1 << 32;
 const TWO53: u64 = 1 << 53;
@@ -122,6 +123,19 @@ impl Sum {
     /// Memory next to the value itself.
     pub fn held(&self) -> usize {
         self.dec.is_some() as usize * std::mem::size_of::<Dec>()
+    }
+    pub fn save(&self, o: &mut Vec<u8>) {
+        o.extend_from_slice(&[self.kind, self.wide as u8]);
+        pack::num(o, self.int as u64);
+        pack::num(o, self.n);
+        [self.all.sum, self.all.rest, self.all.plain].iter().for_each(|x| pack::float(o, *x));
+        pack::bytes(o, self.dec.as_ref().map(|d| d.bytes()).as_ref().map_or(&[], |b| &b[..]));
+    }
+    pub fn load(r: &mut Unpack) -> Sum {
+        let (kind, wide, int, n) = (r.byte(), r.byte() != 0, r.num() as i64, r.num());
+        let all = Double { sum: r.float(), rest: r.float(), plain: r.float() };
+        let dec = Some(r.bytes()).filter(|b| !b.is_empty()).map(|b| Box::new(Dec::read(b)));
+        Sum { int, all, dec, n, kind, wide }
     }
     fn dec(&self) -> Dec {
         self.dec.as_deref().copied().unwrap_or(Dec::int(0)).add(if self.wide { self.all.dec() } else { Dec::int(self.int) })
@@ -248,6 +262,14 @@ pub struct Spread {
     sq: f64,
 }
 impl Spread {
+    pub fn save(&self, o: &mut Vec<u8>) {
+        pack::num(o, self.n);
+        pack::float(o, self.mean);
+        pack::float(o, self.sq);
+    }
+    pub fn load(r: &mut Unpack) -> Spread {
+        Spread { n: r.num(), mean: r.float(), sq: r.float() }
+    }
     pub fn add(&mut self, x: f64) {
         self.n += 1;
         let d = x - self.mean;

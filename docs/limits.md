@@ -18,9 +18,10 @@ What to know before you move an application over. [compatibility.md](compatibili
   documents with one extra index took 2.1 seconds. A million of them with one extra index take 23 MB.
   All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
   documents with 3 extra indexes took up to 390 MB instead of 209 MB on 4 cores. When too little is left, large indexes are built one after the other.
-- **Only sorts go to disk.** A sort that needs more than 100 MB, or more than an eighth of a small machine's memory, goes on in a file without a
-  name in the data folder, unless `allowDiskUse` is false. On a `mongos` router it can't. Every other stage, such as `$group`, and the results of a pipeline
-  that ends in one of these stages may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
+- **Only sorts and groups go to disk.** A sort that needs more than 100 MB and a `$group` that needs more than 400 MB, or either one more than an eighth
+  of a small machine's memory, goes on in a file without a name in the data folder, unless `allowDiskUse` is false. On a `mongos` router they can't.
+  The file can grow larger than the data that is read. One group still has to fit in memory. Every other stage, and the results of a pipeline
+  that ends in one of these stages, may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
   The memory goes back to the system about a second after the query.
 - **A `$lookup` without an index** on the foreign field makes a temporary table once it has gone through the other collection about 16 times. The table takes 8 bytes for each value of
   the field, more for arrays, as long as the query runs; if that is too much, it goes through the collection each time. What others add or change there may be missed for 50 ms, or for ten times as long as making the
