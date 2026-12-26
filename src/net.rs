@@ -6,7 +6,7 @@ use crate::member::Owed;
 use crate::mesh::Part;
 use crate::status::Stats;
 use crate::tls::Secure;
-use crate::work::Mem;
+use crate::unread::Unread;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -34,6 +34,8 @@ enum Line {
     Tls(Box<Secure>),
 }
 struct Conn {
+    /// Accounts for `out` while the client does not take it. Before `sock`, so that it goes first.
+    held: Unread,
     sock: TcpStream,
     line: Line,
     /// Away while a pool thread runs the connection's command.
@@ -46,8 +48,6 @@ struct Conn {
     /// Events are switched off, because more input came while a command was running.
     muted: bool,
     dead: bool,
-    /// Accounts for `out`.
-    held: Mem,
     /// A command that waits for news, and until when.
     sleeps: Option<Box<Sleep>>,
     /// The last reply in `out` waits until other members have its write.
@@ -337,6 +337,8 @@ impl Loop {
             // its command is still running: the descriptor must stay ours until that is over
             c.dead = true;
             c.gone.store(true, Relaxed);
+            (c.out, c.sent) = (Vec::new(), 0);
+            c.held.done();
             let _ = self.me.ep.ctl(libc::EPOLL_CTL_DEL, fd as RawFd, 0, 0);
             return;
         }
@@ -580,9 +582,7 @@ impl Loop {
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) if would_block(&e) => {
                         c.muted = true; // wants its reading switched on again afterwards
-                        if c.held.set(c.out.len()).is_err() {
-                            return self.close(fd);
-                        }
+                        c.held.keep(&c.sock, c.out.capacity());
                         return self.events(fd, libc::EPOLLOUT);
                     }
                     Err(_) => return self.close(fd),
@@ -590,7 +590,7 @@ impl Loop {
             }
             c.out = Vec::new();
             c.sent = 0;
-            let _ = c.held.set(0);
+            c.held.done();
             if c.muted {
                 c.muted = false;
                 self.events(fd, libc::EPOLLIN);
@@ -827,10 +827,7 @@ impl Loop {
                     c.out.extend_from_slice(&self.out[a + w..b]);
                     c.muted = true;
                     // many clients that do not read must not fill the memory
-                    if c.held.set(c.out.len()).is_err() {
-                        self.close(fd);
-                        continue;
-                    }
+                    c.held.keep(&c.sock, c.out.capacity());
                     self.events(fd, libc::EPOLLOUT);
                 } else if b - a > BACKLOG {
                     self.drain(fd); // messages held back for this reply can go on
@@ -952,7 +949,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         next: None,
         last: Default::default(),
     };
-    let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, sleeps: None, owes: None, dead: false, held: Mem::default(), gone };
+    let c = Conn { held: Unread::default(), sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, sleeps: None, owes: None, dead: false, gone };
     let w = all.iter().min_by_key(|w| w.conns.load(Relaxed)).unwrap();
     w.conns.fetch_add(1, Relaxed);
     w.moved.lock().unwrap().push((c.sock.as_raw_fd() as usize, Box::new(c)));

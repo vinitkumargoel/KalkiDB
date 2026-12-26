@@ -288,6 +288,12 @@ pub fn machine() -> u64 {
         group.iter().filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok()).fold(all, u64::min)
     })
 }
+/// This much was in use and no longer is.
+pub fn freed(n: usize) {
+    if n > MUCH {
+        WAS_BIG.store(true, Relaxed);
+    }
+}
 /// Memory held by a part of a command, given back when it goes.
 #[derive(Default)]
 pub struct Mem(usize, isize);

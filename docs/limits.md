@@ -20,6 +20,9 @@ What to know before you move an application over. [compatibility.md](compatibili
   name in the data folder, unless `allowDiskUse` is false. On a `mongos` router it can't. Every other stage, such as `$group`, and the results of a pipeline
   that ends in one of these stages may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
   The memory goes back to the system about a second after the query.
+- **Replies that clients read too slowly** wait in memory, at most a sixth of the machine's (and at least 64 MB) for all clients together. Past that the
+  connections of the slowest readers are closed, and the log names them: first who has kept the most memory for the longest time, where all
+  that have waited for ten seconds count as equally slow. One client alone is never closed for this. `--replyMemory` sets another limit, in megabytes.
 - No compression of data files.
 - At most 512 GB of data files.
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the

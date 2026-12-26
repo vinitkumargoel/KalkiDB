@@ -210,6 +210,7 @@ impl Server {
                 }
             }
             crate::recent::tick(self);
+            crate::unread::tidy();
             if crate::gate::shut() {
                 continue;
             }
