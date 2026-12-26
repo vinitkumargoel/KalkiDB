@@ -11,7 +11,7 @@ use crate::held::Fast;
 use crate::meta;
 use crate::project::Proj;
 use crate::query::{Cmp, M, P, Path};
-use crate::runs::{self, Runs};
+use crate::runs::{self, Items, Runs};
 use crate::search::absent;
 use crate::stage::{self, At, parse};
 use crate::store::{Db, MAX_DOC};
@@ -201,13 +201,11 @@ enum Work {
     None,
     Left(i64),
     Groups(Groups),
-    /// Sort: key, number, document; `top` to keep, 0 for all.
+    /// Sort: `top` to keep, 0 for all, and what was sorted before and is on disk now.
     Sort {
-        v: Vec<(Vec<u8>, u64, Vec<u8>)>,
+        v: Items,
         n: u64,
         top: usize,
-        /// Bytes in v, and what was sorted before and is on disk now.
-        size: usize,
         runs: Option<Runs>,
     },
     Docs(Vec<Vec<u8>>, u64),
@@ -278,7 +276,7 @@ impl Pipe {
                 Stage::Limit(n) | Stage::Skip(n) => Work::Left(*n),
                 Stage::Count(_) => Work::Left(0),
                 Stage::Group(..) => Work::Groups(Groups::default()),
-                Stage::Sort(_) => Work::Sort { v: vec![], n: 0, top: most(it.as_slice()), size: 0, runs: None },
+                Stage::Sort(_) => Work::Sort { v: Items::default(), n: 0, top: most(it.as_slice()), runs: None },
                 Stage::Window { .. } | Stage::Sample(_) => Work::Docs(vec![], 0),
                 Stage::Facet(f) => Work::Facet(f.iter().map(|x| Pipe::new(x.1.clone())).collect()),
                 Stage::Unwind { .. } => match deps(it.as_slice(), true) {
@@ -315,13 +313,6 @@ fn held(doc: &[u8]) -> Vec<u8> {
     let mut o = doc.to_vec();
     meta::keep(&mut o);
     o
-}
-/// Writes the documents of a $sort to disk, in order.
-fn spill(runs: &mut Option<Runs>, db: &Db, v: &mut Vec<(Vec<u8>, u64, Vec<u8>)>, size: usize) -> Res<()> {
-    v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    Runs::add(runs, &db.log, size, v.iter().map(|x| (&x.0[..], x.1, &x.2[..])))?;
-    v.clear();
-    Ok(())
 }
 /// How many documents the stages after a $sort want from it; 0 for all.
 fn most(rest: &[Stage]) -> usize {
@@ -409,28 +400,23 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             mem.grow(g.add(id, accs, &c, doc)?)?;
             Ok(true)
         }
-        (Stage::Sort(spec), Work::Sort { v, n, top, size, runs }) => {
+        (Stage::Sort(spec), Work::Sort { v, n, top, runs }) => {
             let mut k = vec![];
             order_key(doc, spec, &mut k)?;
             *n += 1;
-            let more = k.len() + doc.len() + 80;
-            *size += more;
-            v.push((k, *n, held(doc)));
-            mem.grow(more as isize)?;
+            let had = v.size();
+            v.push(&k, *n, doc, meta::keep);
+            mem.grow((v.size() - had) as isize)?;
             if *top > 0 && v.len() >= top.saturating_mul(2).saturating_add(64) {
-                v.select_nth_unstable(*top - 1);
-                v.truncate(*top);
-                *size = v.iter().map(|x| x.0.len() + x.2.len() + 80).sum();
-                mem.set(*size)?;
+                v.keep(*top);
+                mem.set(v.size())?;
             }
-            if *size > runs::share()
+            if v.size() > runs::share()
                 && let Some(e) = env.as_mut().filter(|e| e.run.on_disk && !crate::router::on())
             {
                 e.run.heavy()?;
-                spill(runs, e.db, v, *size)?;
-                *size = 0;
-                // the list keeps its room
-                mem.set(v.capacity() * std::mem::size_of::<(Vec<u8>, u64, Vec<u8>)>())?;
+                v.spill(runs, &e.db.log)?;
+                mem.set(0)?;
             }
             Ok(true)
         }
@@ -629,11 +615,11 @@ impl Op {
                     }
                 }
             }
-            (Stage::Sort(_), Work::Sort { mut v, top, size, mut runs, .. }) => {
+            (Stage::Sort(_), Work::Sort { mut v, top, mut runs, .. }) => {
                 if let Some(e) = env {
                     e.run.sorts += 1;
                     if runs.is_some() {
-                        spill(&mut runs, e.db, &mut v, size)?;
+                        v.spill(&mut runs, &e.db.log)?;
                         e.run.spills += runs.as_ref().map_or(0, Runs::count);
                     }
                 }
@@ -645,12 +631,9 @@ impl Op {
                         Ok(meta::give(doc, |d| sink(d, env))? && given != top)
                     });
                 }
-                v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-                if top > 0 {
-                    v.truncate(top);
-                }
-                for x in v {
-                    if !meta::give(&x.2, |d| sink(d, env))? {
+                v.sort();
+                for x in v.docs().take(if top > 0 { top } else { usize::MAX }) {
+                    if !meta::give(x, |d| sink(d, env))? {
                         break;
                     }
                 }

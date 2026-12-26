@@ -21,6 +21,94 @@ const READ: usize = 16 << 20;
 /// In front of each item: the length of its key, the length of its document, its number.
 const HEAD: usize = 16;
 
+/// What a $sort holds in memory. Keys and documents share a few large blocks: millions of small ones take more room, and
+/// the allocator puts them together again in one go some time after they are freed, which may be while a lock is held.
+#[derive(Default)]
+pub struct Items {
+    blocks: Vec<Vec<u8>>,
+    list: Vec<Item>,
+    bytes: usize,
+}
+#[derive(Clone, Copy)]
+struct Item {
+    /// The first bytes of the key, which decide most comparisons.
+    first: u64,
+    n: u64,
+    block: u32,
+    at: u32,
+    key: u32,
+    doc: u32,
+}
+impl Item {
+    fn key<'a>(&self, blocks: &'a [Vec<u8>]) -> &'a [u8] {
+        &blocks[self.block as usize][self.at as usize..][..self.key as usize]
+    }
+    fn doc<'a>(&self, blocks: &'a [Vec<u8>]) -> &'a [u8] {
+        &blocks[self.block as usize][(self.at + self.key) as usize..][..self.doc as usize]
+    }
+    fn cmp(&self, o: &Item, blocks: &[Vec<u8>]) -> std::cmp::Ordering {
+        self.first.cmp(&o.first).then_with(|| self.key(blocks).cmp(o.key(blocks))).then(self.n.cmp(&o.n))
+    }
+}
+/// What an item takes besides its bytes while the list has twice the room it needs.
+const LISTED: usize = 2 * std::mem::size_of::<Item>();
+const BLOCK: usize = 1 << 20;
+impl Items {
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+    /// Memory in use.
+    pub fn size(&self) -> usize {
+        self.bytes + self.list.len() * LISTED
+    }
+    /// Adds an item. `more` may write something after the document.
+    pub fn push(&mut self, key: &[u8], n: u64, doc: &[u8], more: impl FnOnce(&mut Vec<u8>)) {
+        let need = key.len() + doc.len();
+        if self.blocks.last().is_none_or(|b| b.capacity() - b.len() < need) {
+            let room = self.blocks.last().map_or(4096, |b| (b.capacity() * 2).min(BLOCK));
+            self.blocks.push(Vec::with_capacity(room.max(need)));
+        }
+        let block = self.blocks.len() - 1;
+        let b = &mut self.blocks[block];
+        let at = b.len();
+        b.extend_from_slice(key);
+        b.extend_from_slice(doc);
+        more(b);
+        let all = b.len() - at;
+        let mut first = [0; 8];
+        let k = key.len().min(8);
+        first[..k].copy_from_slice(&key[..k]);
+        self.bytes += all;
+        self.list.push(Item { first: u64::from_be_bytes(first), n, block: block as u32, at: at as u32, key: key.len() as u32, doc: (all - key.len()) as u32 });
+    }
+    /// Keeps the first `top` items in order.
+    pub fn keep(&mut self, top: usize) {
+        if self.list.len() <= top {
+            return;
+        }
+        let Items { blocks, mut list, .. } = std::mem::take(self);
+        list.select_nth_unstable_by(top, |a, b| a.cmp(b, &blocks));
+        for i in &list[..top] {
+            self.push(i.key(&blocks), i.n, i.doc(&blocks), |_| {});
+        }
+    }
+    pub fn sort(&mut self) {
+        let blocks = &self.blocks;
+        self.list.sort_unstable_by(|a, b| a.cmp(b, blocks));
+    }
+    /// The documents, with what was written after them.
+    pub fn docs(&self) -> impl Iterator<Item = &[u8]> {
+        self.list.iter().map(|i| i.doc(&self.blocks))
+    }
+    /// Moves everything to disk as a run.
+    pub fn spill(&mut self, runs: &mut Option<Runs>, log: &Log) -> Res<()> {
+        self.sort();
+        Runs::add(runs, log, self.size(), self.list.iter().map(|i| (i.key(&self.blocks), i.n, i.doc(&self.blocks))))?;
+        *self = Items::default();
+        Ok(())
+    }
+}
+
 pub struct Runs {
     file: File,
     /// Where each run ends in the file.
