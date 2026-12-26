@@ -1462,12 +1462,17 @@ impl Data {
     /// insert() on behalf of transaction `me` (0: none), with its own way into the log. `at`: the record id another member chose.
     pub fn insert_by(&mut self, log: &Log, c: &Coll, doc: &[u8], me: u64, at: Option<u32>, mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<u32> {
         let id = get(doc, b"_id").unwrap();
-        let hash = self.by_rule(|| id.hash());
-        Self::key_claimed(&self.extra, me, true, || self.by_rule(|| id_key_of(&id)))?;
-        if !self.loose && self.find_id(log, &id).is_some() {
+        let find = || {
+            let hash = id.hash();
+            (hash, if self.loose { None } else { self.ids.find(log, &id, hash) })
+        };
+        let (hash, there) = self.by_rule(find);
+        if self.extra.is_some() {
+            Self::key_claimed(&self.extra, me, there.is_some(), || self.by_rule(|| id_key_of(&id)))?;
+        }
+        if there.is_some() {
             return Err(self.taken(&c.ns, doc));
         }
-        Self::key_claimed(&self.extra, me, false, || self.by_rule(|| id_key_of(&id)))?;
         self.ids.up = c.capped.is_some();
         let Some(rid) = at.or_else(|| self.ids.next_rid()) else { return err(1, "the collection has reached 4 billion documents") };
         let mut keys = Vec::with_capacity(self.idx.len() + 1);

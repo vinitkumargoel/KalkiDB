@@ -851,9 +851,9 @@ impl<'a> Cx<'a> {
         d
     }
     fn did(&mut self, i: usize) {
-        let n = self.stmt(i);
-        if let Some(h) = &mut self.held {
-            h.did(n);
+        if self.held.is_some() {
+            let n = self.stmt(i);
+            self.held.as_mut().unwrap().did(n);
         }
     }
     /// How an answer to a write begins.
@@ -943,10 +943,18 @@ impl<'a> Cx<'a> {
         }
         match get(self.body, name.as_bytes()) {
             Some(e) if e.t == ARRAY => {
-                if let Some(x) = iter(e.v).find(|x| x.t != DOC) {
+                let (mut n, mut odd) = (0, None);
+                for x in iter(e.v) {
+                    n += 1;
+                    if x.t != DOC {
+                        odd = Some(x);
+                        break;
+                    }
+                }
+                if let Some(x) = odd {
                     return err(TYPE, format!("BSON field '{}.{name}.{}' is the wrong type '{}', expected type 'object'", self.name, String::from_utf8_lossy(x.key), type_name(x.t)));
                 }
-                some(Docs::Array(iter(e.v)), iter(e.v).count())
+                some(Docs::Array(iter(e.v)), n)
             }
             _ => err(40414, format!("BSON field '{}.{name}' is missing but a required field", self.name)),
         }

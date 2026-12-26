@@ -190,21 +190,13 @@ impl Ids {
         if self.parts.is_empty() {
             self.parts.resize_with(PARTS, Part::default);
         }
-        let mut p = std::mem::take(&mut self.parts[part]);
-        if (p.used + 1) as usize * 5 > p.ctrl.len() * 4 {
-            let mut cap = 8usize;
-            while (p.count + 1) as usize * 8 > cap * 5 {
-                cap *= 2;
-            }
-            let old = std::mem::replace(&mut p, Part { ctrl: vec![0; cap].into(), rids: vec![0; cap].into(), used: 0, count: 0 });
-            for (i, &c) in old.ctrl.iter().enumerate() {
-                if c & 0x80 != 0 {
-                    p.put(self.loc[self.place(old.rids[i])] >> OFF_BITS, old.rids[i]);
-                }
-            }
+        if self.parts[part].tight() {
+            let mut p = std::mem::take(&mut self.parts[part]);
+            p.grow(|rid| self.loc[self.place(rid)] >> OFF_BITS);
+            self.parts[part] = p;
         }
-        p.put(self.loc[self.place(rid)] >> OFF_BITS, rid);
-        self.parts[part] = p;
+        let tag = self.loc[self.place(rid)] >> OFF_BITS;
+        self.parts[part].put(tag, rid);
         self.count += 1;
     }
     /// The document moved to a new place in the log.
@@ -276,6 +268,21 @@ impl Ids {
     }
 }
 impl Part {
+    fn tight(&self) -> bool {
+        (self.used + 1) as usize * 5 > self.ctrl.len() * 4
+    }
+    fn grow(&mut self, tag: impl Fn(u32) -> u64) {
+        let mut cap = 8usize;
+        while (self.count + 1) as usize * 8 > cap * 5 {
+            cap *= 2;
+        }
+        let old = std::mem::replace(self, Part { ctrl: vec![0; cap].into(), rids: vec![0; cap].into(), used: 0, count: 0 });
+        for (i, &c) in old.ctrl.iter().enumerate() {
+            if c & 0x80 != 0 {
+                self.put(tag(old.rids[i]), old.rids[i]);
+            }
+        }
+    }
     fn put(&mut self, tag: u64, rid: u32) {
         let mask = self.ctrl.len() - 1;
         let mut i = tag as usize & mask;
