@@ -147,6 +147,9 @@ class Pieces:
                 bad.append(f"{n}: {len(wrong)} documents differ from what was confirmed, like {wrong[0]}"[:900])
             if len([i for i in there if i >= KEYS]) != KEYS:
                 bad.append(f"{n}: still documents are gone")
+        # a cursor that a killed router left behind keeps what it may still read, for ten minutes
+        for s in self.rs.sets[:2] if self.dying else []:
+            s.primary().client().admin.command("killAllSessions", [])
         # each document lies on one shard only, once what moved away is cleaned up
         for n in NAMES:
             end = time.time() + 40

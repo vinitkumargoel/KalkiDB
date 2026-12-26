@@ -1,0 +1,81 @@
+# Sharding: how it works
+
+A sharded cluster is one program in three parts, as in MongoDB: shards (`--shardsvr --replSet <name>`), config servers
+(`--configsvr --replSet <name>`) and routers (`--configdb <name>/<host>`). A router keeps no data and needs no `--dbpath`. Shards and
+config servers are ordinary replica sets, so everything in [replication.md](replication.md) holds for each of them.
+
+    sandpiperdb --configsvr --replSet config --port 27019 --dbpath /data/config
+    sandpiperdb --shardsvr --replSet a --port 27018 --dbpath /data/a
+    sandpiperdb --configdb config/localhost:27019 --port 27017
+
+Run `replSetInitiate` on the first two, then `sh.addShard("a/localhost:27018")` on the router. A server without these options takes
+one branch per command for all of this and no memory.
+
+## Who knows what
+
+- **The config servers** keep the truth in the collections that MongoDB uses: `config.shards`, `databases`, `collections`, `chunks`, `tags` and
+  `settings`. Only their primary changes them, one change at a time for each namespace.
+- **A router** learns where a collection is when it is first asked about it, and keeps that. It says in each command which version it went by.
+- **A shard** compares that version with its own idea and asks the config servers when they differ. A router that is behind gets
+  `StaleConfig` and learns anew. So nobody reads or writes a document where it no longer, or not yet, belongs, and nobody has to be told of a
+  change in time for it to be safe.
+
+## Commands at a router
+
+- A filter on the shard key goes to the shards that can have matches, everything else to all of them. Sorted answers are merged as they
+  come in; `skip` and `limit` are done at the router, which asks each shard for no more than it needs.
+- **Pipelines** are cut in two: stages that look at one document at a time, `$sort`, `$limit`, `$geoNear` and the first half of `$group` run on the
+  shards, the rest at the router. If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`,
+  `$graphLookup` and `$unionWith` reach any collection, sharded or not.
+- A **write** without the shard key that is for one document looks for it first and then changes it where it was found. When a change of its shard key gives
+  a document to another shard, it is deleted here and inserted there in one transaction.
+- **Rights** are checked at the router, with the users and roles that the config servers keep. Shards trust the router, which signs in with the key file.
+
+## Moving a chunk
+
+1. The config servers note the change and tell both shards.
+2. The new shard copies the documents, then follows the changes: it asks for each document that changed again. What it has is nobody's yet, so it
+   leaves it out of every answer.
+3. When little is left, writes to the chunk are held back at the old shard, the last changes and the records of retryable writes come over, and then reads
+   are held back as well.
+4. The config servers commit, and everyone goes on with the new version.
+5. The old shard deletes its copy after `orphanCleanupDelaySecs`, and not before the queries that began earlier have ended.
+
+If anyone in this fails, the change is undone simply because it was not committed: who takes over asks, and clears away what was copied. A shard key is
+changed in the same way (`reshardCollection`), with the copies going to a new collection that then takes the name.
+
+The **balancer** is a thread at the primary of the config servers. It empties shards that are to be removed, brings chunks to the shards of their zones,
+and evens out sizes. `balancerStart`, `balancerStop`, the active window and the chunk size work as in MongoDB.
+
+## One moment on all shards
+
+- Every message carries the newest cluster time its sender knows, clients included. So all clocks are at least as far as what anyone has seen.
+- **Transactions** open on a shard with the first statement that goes there. A `snapshot` transaction reads at one time everywhere.
+- When a transaction wrote on several shards, one of them sees it through (two-phase commit). The others promise, which their majority has on disk. Then the
+  one in charge writes down that it is committed, and at which time. That note alone decides. A shard that promised and hears nothing asks; without a note
+  the answer is no, for good.
+- A read at a time for which there is a promise waits until it is known what came of it, so a transaction appears on all shards at once.
+- **Snapshot reads** of a chunk that has moved since go to the shard that had it at that time.
+- **Change streams** follow every shard and the list of shards, and give events in the order of their times. An event waits until no shard can have an earlier
+  one; a shard where nothing happens is asked to let its clock go on.
+
+## What must always hold
+
+1. A document that a write was confirmed for is found by every later read, through any router, whatever moves.
+2. A document is counted once, also while its chunk moves and while copies wait to be deleted.
+3. A copy is deleted only when the config servers have confirmed that the chunk belongs to another shard.
+4. A transaction over several shards is committed on all of them or on none, through crashes and changes of primary.
+5. A repeated retryable write is done once, also when its document has moved in between.
+
+`tests/chaos/run.py --only pieces,shards,after-their-piece` checks these while shards, config servers and routers are killed and lose power.
+
+## Not the same as MongoDB
+
+- A cluster cannot mix `mongod` or `mongos` with sandpiperdb.
+- `configureQueryAnalyzer` is refused: no samples of queries are kept, so that they cost nothing. `analyzeShardKey` judges a key by the documents, and says
+  nothing about reads and writes.
+- `defragmentCollection` in `configureCollectionBalancing` is refused: chunks cost nothing here, so there is nothing to gain.
+- Unknown options of sharding commands are refused. MongoDB ignores some of them.
+- Commands about one replica set (`replSetGetStatus`, `fsync`, `compact`, `profile`) are refused at a router: send them to the shard.
+- The events of sharding commands that `showExpandedEvents` adds (`shardCollection`, `refineCollectionShardKey`, `reshardCollection`) are not in change streams.
+- A cursor that a killed router left behind stays open for ten minutes, as in MongoDB, and until then a move back of the same chunk waits.
