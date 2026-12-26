@@ -31,6 +31,7 @@ mod gate;
 mod hash;
 mod fusion;
 mod geo;
+mod geokeys;
 mod geonear;
 mod graph;
 mod guard;

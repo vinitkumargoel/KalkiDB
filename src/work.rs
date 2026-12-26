@@ -137,6 +137,13 @@ pub const MAX_VALUE: usize = 64 << 20;
 /// What one stage of a pipeline may hold.
 const MAX_STAGE: usize = 512 << 20;
 static HELD: AtomicUsize = AtomicUsize::new(0);
+/// Memory of one stage that is worth handing back to the system.
+const MUCH: usize = 16 << 20;
+static WAS_BIG: AtomicBool = AtomicBool::new(false);
+/// Has a command used much memory since this was last asked?
+pub fn was_big() -> bool {
+    WAS_BIG.swap(false, Relaxed)
+}
 
 pub fn room(n: usize) -> Res<()> {
     if n > MAX_VALUE { err(13548, format!("BufBuilder attempted to grow() to {n} bytes, past the 64MB limit.")) } else { Ok(()) }
@@ -173,6 +180,9 @@ impl Mem {
         let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };
         let grew = n > self.0;
         self.0 = n;
+        if grew && n > MUCH {
+            WAS_BIG.store(true, Relaxed);
+        }
         if grew && n > MAX_STAGE {
             return err(292, format!("Exceeded memory limit of {MAX_STAGE} bytes, and writing to disk is not supported."));
         }

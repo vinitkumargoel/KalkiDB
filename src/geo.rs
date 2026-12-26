@@ -1494,6 +1494,29 @@ pub fn stored(e: &El, round: bool) -> Option<Shape> {
     let xy = flat_point(e, true).ok()?;
     Some(Point(Pt { xy, on: if round { sphere(xy) } else { None } }))
 }
+/// Reads a place for a 2dsphere index, which takes no other value.
+pub fn indexed(e: &El) -> Res<Shape> {
+    if !is_obj(e) {
+        return bad(format!("geo element must be an array or object, got {}", kind(e)));
+    }
+    if e.t == DOC {
+        if let Some(t) = known(e.v) {
+            return geojson(e.v, t);
+        }
+        let mut it = iter(e.v);
+        if !(0..2).all(|_| it.next().is_some_and(|x| x.is_num())) {
+            return match get(e.v, b"type").as_ref().and_then(|t| t.as_str()) {
+                Some(t) => bad(format!("unknown GeoJSON type '{t}'")),
+                None => bad("unknown GeoJSON type (type field missing or not a string)"),
+            };
+        }
+    }
+    let xy = flat_point(e, true)?;
+    match sphere(xy) {
+        Some(p) => Ok(Point(Pt { xy, on: Some(p) })),
+        None => bad("can't project geometry from FLAT CRS into spherical CRS"),
+    }
+}
 
 // ---- queries ----
 
@@ -1666,6 +1689,16 @@ impl Near {
     pub fn distance(&self, doc: &[u8]) -> Option<f64> {
         self.closest(doc).map(|x| x.0)
     }
+    /// The places at most `far` away, or None when that is all of them.
+    pub fn circle(&self, far: f64) -> Option<Shape> {
+        // distances are rounded in other ways than circles are
+        let far = far * (1.0 + 1e-9);
+        if !self.spherical {
+            return (far < f64::MAX / 4.0).then(|| Circle(self.centre.xy, far + 1e-12));
+        }
+        let far = if self.legacy { far } else { far / EARTH };
+        (far < PI).then(|| Some(Cap(Round::new(self.centre.on?, far + 1e-12))))?
+    }
     /// The distance, when it is within the bounds.
     pub fn wanted(&self, doc: &[u8]) -> Option<f64> {
         self.distance(doc).filter(|d| (self.min..=self.max).contains(d))
@@ -1708,7 +1741,7 @@ fn far(e: &El, codes: [i32; 2]) -> Res<f64> {
     if e.as_f64() >= 0.0 { Ok(e.as_f64()) } else { err(codes[1], format!("{k} must be non-negative")) }
 }
 /// Calls f with each value a path reaches, as a geo index sees them: a shape or an array of shapes.
-fn reach<'a>(v: El<'a>, segs: &[Box<[u8]>], f: &mut dyn FnMut(El<'a>)) {
+pub fn reach<'a>(v: El<'a>, segs: &[Box<[u8]>], f: &mut dyn FnMut(El<'a>)) {
     if !work::more(1) {
         return;
     }

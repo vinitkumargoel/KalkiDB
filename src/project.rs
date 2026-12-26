@@ -481,12 +481,24 @@ impl Proj {
         }
         Ok(true)
     }
-    /// The top-level-or-dotted fields this reads, when an index could supply them all; None otherwise.
+    /// The fields and dotted paths this reads, when an index could supply them all; None otherwise.
     pub fn covered_fields(&self) -> Option<Vec<String>> {
         if self.mode != Mode::Include {
             return None;
         }
-        self.n.iter().map(|(k, c)| if matches!(c, Child::Keep) { String::from_utf8(k.to_vec()).ok() } else { None }).collect()
+        fn go(n: &Node, pre: &str, out: &mut Vec<String>) -> Option<()> {
+            n.iter().try_for_each(|(k, c)| {
+                let p = format!("{pre}{}", std::str::from_utf8(k).ok()?);
+                match c {
+                    Child::Keep => out.push(p),
+                    Child::Sub(s) => go(s, &format!("{p}."), out)?,
+                    _ => return None,
+                }
+                Some(())
+            })
+        }
+        let mut v = vec![];
+        go(&self.n, "", &mut v).map(|()| v)
     }
     /// Fields an inclusion (computed fields included) reads.
     pub fn deps(&self, out: &mut Vec<String>) -> bool {
@@ -511,7 +523,11 @@ impl Proj {
         let (mut n, mut top) = (&self.n, true);
         for s in path.split('.') {
             match n.iter().find(|x| *x.0 == *s.as_bytes()) {
-                None => return self.mode != Mode::Include,
+                None if top => return self.mode != Mode::Include,
+                // items that are no documents become documents
+                None if self.mode == Mode::Add => return false,
+                // a number may be a place in an array, where the items change
+                None => return self.mode == Mode::Exclude && crate::query::seg_index(s.as_bytes()).is_none(),
                 Some((_, Child::Keep)) => return self.mode == Mode::Include && top,
                 Some((_, Child::Sub(x))) => (n, top) = (x, false),
                 _ => return false,

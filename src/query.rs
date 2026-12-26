@@ -802,6 +802,15 @@ impl M {
             _ => false,
         }
     }
+    /// The rest of a query with a $near.
+    pub fn without_near(&self) -> M {
+        match self {
+            M::Near(_) => M::True,
+            M::And(v) => M::And(v.iter().filter(|m| !matches!(m, M::Near(_))).map(M::without_near).collect()),
+            M::Or(v) if v.len() == 1 => v[0].without_near(),
+            m => m.clone(),
+        }
+    }
     /// The $near of a query, which orders its results.
     pub fn near(&self) -> Option<&Near> {
         match self {

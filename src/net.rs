@@ -213,7 +213,18 @@ impl Pool {
             let job = {
                 let mut g = self.jobs.lock().unwrap();
                 g.1 += 1;
-                let (mut g, _) = self.more.wait_timeout_while(g, Duration::from_secs(10), |g| g.0.is_empty()).unwrap();
+                let wait = |g, s| self.more.wait_timeout_while(g, Duration::from_secs(s), |g: &mut (VecDeque<Job>, usize, usize)| g.0.is_empty()).unwrap().0;
+                let mut g = wait(g, 1);
+                if g.0.is_empty() {
+                    if crate::work::was_big() {
+                        g.1 -= 1;
+                        drop(g);
+                        trim();
+                        g = self.jobs.lock().unwrap();
+                        g.1 += 1;
+                    }
+                    g = wait(g, 9);
+                }
                 g.1 -= 1;
                 match g.0.pop_front() {
                     Some(j) => j,
@@ -237,9 +248,13 @@ impl Pool {
             worker.ring();
         }
         srv.retire(&stats);
-        // SAFETY: gives memory a long query used back to the system.
-        unsafe { libc::malloc_trim(0) };
+        trim();
     }
+}
+/// Gives memory that big queries used back to the system.
+fn trim() {
+    // SAFETY: a plain call.
+    unsafe { libc::malloc_trim(0) };
 }
 
 fn would_block(e: &io::Error) -> bool {

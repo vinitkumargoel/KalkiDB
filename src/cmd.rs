@@ -1510,13 +1510,19 @@ const STABLE: &[&str] = &[
     "abortTransaction", "aggregate", "bulkWrite", "collMod", "commitTransaction", "count", "create", "createIndexes", "delete", "drop", "dropDatabase", "dropIndexes", "endSessions", "explain", "find", "findAndModify", "getMore", "hello", "insert",
     "killCursors", "listCollections", "listDatabases", "listIndexes", "ping", "refreshSessions", "renameCollection", "saslContinue", "saslStart", "update",
 ];
-pub fn hint(d: &[u8]) -> Option<Vec<u8>> {
-    let h = get(d, b"hint").filter(|h| !(h.t == DOC && is_empty(h.v)))?;
+pub fn hint(d: &[u8]) -> Res<Option<Vec<u8>>> {
+    let Some(h) = get(d, b"hint").filter(|h| !(h.t == DOC && is_empty(h.v))) else { return Ok(None) };
+    if h.t == DOC
+        && let Some(n) = get(h.v, b"$natural")
+        && !(iter(h.v).count() == 1 && n.is_num() && n.as_f64().abs() == 1.0)
+    {
+        return bad("$natural hint cannot be set to a value other than -1 or 1.");
+    }
     let mut o = Vec::new();
     let a = o.begin();
     o.raw(h.t, b"", h.v);
     o.end(a);
-    Some(o)
+    Ok(Some(o))
 }
 pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
     match get(d, key.as_bytes()) {
@@ -1611,7 +1617,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b), fields, proj: state::projection(b), nulls: true, keys, bounds }, proj.filter(|_| !keys)))
+    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds }, proj.filter(|_| !keys)))
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -2115,7 +2121,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         stages.insert(0, agg::Stage::Match(ours));
     }
     let mut env = Env::new(srv, &mut cx.run, cx.db);
-    let a = Agg::open(&mut env, from, stages, hint(body), &mut |_, _| Ok(made.take().unwrap_or_default()))?;
+    let a = Agg::open(&mut env, from, stages, hint(body)?, &mut |_, _| Ok(made.take().unwrap_or_default()))?;
     Ok((a, ns))
 }
 fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -2154,7 +2160,7 @@ pub fn list(d: &[u8]) -> Docs<'_> {
 fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {
     cx.run.heavy()?;
     let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
-    let mut a = Agg::open(&mut env, cx.arg.as_str(), vec![agg::Stage::Match(m)], hint(cx.body), &mut |_, _| Ok(vec![]))?;
+    let mut a = Agg::open(&mut env, cx.arg.as_str(), vec![agg::Stage::Match(m)], hint(cx.body)?, &mut |_, _| Ok(vec![]))?;
     while let Some(d) = a.next(&mut env, 100)? {
         if !f(d)? {
             break;
@@ -2175,7 +2181,7 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("count", cx.body, coll.as_deref())?;
     let filter = cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?;
-    let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body), ..Default::default() };
+    let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, ..Default::default() };
     absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     let n = match coll {
         Some(c) if c.is_view() => {
@@ -2200,7 +2206,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("distinct", cx.body, coll.as_deref())?;
-    let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body), fields: Some(vec![key.into()]), ..Default::default() };
+    let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
     absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
@@ -2278,8 +2284,15 @@ impl WriteErrors {
         let d = self.buf.begin_el(DOC, &idx(self.n));
         self.buf.i32("index", index as i32);
         self.buf.i32("code", e.code);
-        self.buf.extend_from_slice(&e.extra);
+        // MongoDB tells the details of a duplicate key last, and others first
+        let last = e.code == 11000;
+        if !last {
+            self.buf.extend_from_slice(&e.extra);
+        }
         self.buf.str("errmsg", &e.msg);
+        if last {
+            self.buf.extend_from_slice(&e.extra);
+        }
         self.buf.end(d);
         self.n += 1;
         self.moves += (e.code == shard::MOVES) as usize;
@@ -2676,7 +2689,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             if up {
                 no_expr(&filter)?;
             }
-            let q = Query { filter, hint: hint(s), sort: first_by(s)?, ..Default::default() };
+            let q = Query { filter, hint: hint(s)?, sort: first_by(s)?, ..Default::default() };
             if many && !q.sort.is_empty() {
                 return err(PARSE, "Cannot specify sort with multi=true");
             }
@@ -2798,7 +2811,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
         let before = cx.run.changes;
         let mut one = || -> Res<()> {
             collate(name, s, find_coll(&cx.srv.db, &cx.run, ns)?.as_deref())?;
-            let q = Query { filter: cx.filter(get(s, q))?, hint: hint(s), ..Default::default() };
+            let q = Query { filter: cx.filter(get(s, q))?, hint: hint(s)?, ..Default::default() };
             let db = &cx.srv.db;
             let coll = find_coll(db, &cx.run, ns)?;
             absent(&q.filter, coll.as_ref(), ns)?;
@@ -2897,7 +2910,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if up {
         no_expr(&filter)?;
     }
-    let q = Query { filter, sort: first_by(b)?, hint: hint(b), ..Default::default() };
+    let q = Query { filter, sort: first_by(b)?, hint: hint(b)?, ..Default::default() };
     if cx.srv.db.log.replicated() {
         oplog::by(u.as_ref());
     }
