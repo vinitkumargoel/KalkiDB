@@ -321,6 +321,8 @@ pub struct Cx<'a> {
     pub did: [i64; 3],
     /// Documents that updates changed.
     pub nmod: i64,
+    /// The profiler has been told of each part.
+    pub told: bool,
     /// Is a cursor left open?
     pub open: bool,
     /// The primary did its writes, and waited for the others.
@@ -703,7 +705,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, told: false, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
@@ -893,7 +895,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if failed.as_ref().is_some_and(|e| e.code == TIMEOUT) {
         stats.add(status::TIMEOUTS, 1);
     }
-    if profiling && !crate::gate::shut() {
+    if profiling && !cx.told && !crate::gate::shut() {
         admin::profile(&mut cx, start.unwrap().elapsed(), o.len() - mark, failed.as_ref());
     }
     let exact = opt_str(opt_doc(body, "readConcern"), "level") == Some("linearizable");
@@ -1015,7 +1017,7 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() };
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, told: false, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() };
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -1024,7 +1026,7 @@ impl<'a> Cx<'a> {
     pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let arg = iter(body).next().unwrap_or(El::MISSING);
         let name = std::str::from_utf8(arg.key).unwrap_or("");
-        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() })
+        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, told: false, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() })
     }
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
@@ -1698,7 +1700,7 @@ fn field_path(s: &str) -> Res<()> {
         if part.is_empty() {
             return err(15998, "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not be empty strings.");
         }
-        if part.starts_with('$') && !matches!(part, "$id" | "$ref" | "$db") {
+        if expr::bad_dollar(part) {
             return err(16410, format!("Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not start with '$', given '{part}'."));
         }
     }
@@ -2415,6 +2417,9 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     collate("distinct", cx.body, coll.as_deref())?;
     let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
     absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
+    if coll.is_some() && !matches!(q.filter, M::True) {
+        field_path(key)?;
+    }
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
     let (mut out, size) = (vec![], std::cell::Cell::new(0));
@@ -2562,7 +2567,11 @@ fn writable(cx: &Cx) -> Res<()> {
     }
     // what a collection with a new shard key is called while it is filled
     let filling = mesh::part() == Part::Shard && name.starts_with("system.resharding.");
-    if name.starts_with("system.") && name != "system.js" && !filling { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
+    match name {
+        "system.profile" | "system.views" => err(73, format!("cannot write to {}.{name}", cx.db)),
+        _ if name.starts_with("system.") && !crate::store::plain_system(cx.db, name) && !filling => err(73, format!("Invalid system namespace: {}.{name}", cx.db)),
+        _ => Ok(()),
+    }
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
 pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
@@ -2986,10 +2995,8 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             work::lone();
         }
         cx.parts += 1;
-        if i == 0 && cx.srv.db.profiling.load(Relaxed) {
-            cx.command = Some(s.to_vec());
-        }
-        match update_one(cx, &ns, s, &AT, i) {
+        let did = |r: &Res<Wrote>| r.as_ref().map_or(([0; 3], 0), |w| ([w.made.is_some() as i64, w.n - w.made.is_some() as i64, 0], w.modified));
+        match admin::each(cx, s, |cx| update_one(cx, &ns, s, &AT, i), did) {
             Ok(w) => {
                 n += w.n;
                 modified += w.modified;
@@ -3084,14 +3091,14 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut all = cx.many("deletes")?.enumerate().peekable();
     while let Some((i, s)) = all.next() {
         cx.parts += 1;
-        if i == 0 && cx.srv.db.profiling.load(Relaxed) {
-            cx.command = Some(s.to_vec());
-        }
         let many = opt_int(s, "limit", 0) != 1; // MongoDB takes what isn't a number for 0
         if i == 0 && all.peek().is_none() && !many {
             work::lone();
         }
-        if let Err(e) = delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n) {
+        let mut one = 0;
+        let r = admin::each(cx, s, |cx| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut one).map(|_| one), |r| ([0, 0, *r.as_ref().unwrap_or(&0)], 0));
+        n += one;
+        if let Err(e) = r {
             errs.add(i, e)?;
             if ordered {
                 break;

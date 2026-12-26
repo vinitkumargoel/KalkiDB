@@ -169,6 +169,16 @@ fn level(f: &[u8], top: bool) -> Res<M> {
                 }
                 v.push(M::Not(Box::new(all)));
             }
+            // exactly one of them; Mongoose passes it on
+            "$_internalSchemaXor" => {
+                let n = list(&e, top)?.len();
+                let only = |i: usize| -> Res<M> {
+                    let mut all = list(&e, top)?;
+                    let this = all.remove(i);
+                    Ok(M::And(vec![this, M::Not(Box::new(M::Or(all)))]))
+                };
+                v.push(if n == 1 { list(&e, top)?.remove(0) } else { M::Or((0..n).map(only).collect::<Res<_>>()?) });
+            }
             "$expr" => v.push(M::Expr(Box::new(expr::folding("Failed to optimize expression", || expr::parse(&e))?))),
             "$comment" => {}
             "$sampleRate" => match e.as_f64() {

@@ -1026,7 +1026,7 @@ fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if ns == "local.oplog.rs" && cx.srv.db.log.replicated() {
         return err(5255000, "can't drop live oplog while replicating");
     }
-    if cx.db == "admin" && users::SYSTEM.contains(&cx.arg.as_str().unwrap()) {
+    if users::SYSTEM.contains(&cx.arg.as_str().unwrap()) && (cx.db == "admin" || cx.srv.db.coll(&ns)?.is_some()) {
         return err(20, format!("cannot drop system collection {ns}"));
     }
     if cx.arg.as_str() == Some("system.profile") && cx.srv.db.profiles.read().unwrap().get(cx.db).is_some_and(|p| p.level > 0) {
@@ -1692,18 +1692,57 @@ fn summary(cx: &Cx) -> String {
     };
     format!("EXPRESS_IXSCAN {{ _id: 1 }}{does}")
 }
+/// One statement of an update or delete as the profiler shows it.
+fn stated(cx: &Cx, s: &[u8]) -> Vec<u8> {
+    let mut o = vec![];
+    let d = o.begin();
+    let mut some = |names: &[&str]| names.iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
+    if cx.name == "update" {
+        some(&["q", "u", "c", "arrayFilters", "hint"]);
+        o.bool("multi", opt_bool(s, "multi", false));
+        o.bool("upsert", opt_bool(s, "upsert", false));
+        ["collation", "sort"].iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
+    } else {
+        some(&["q", "limit", "hint", "collation"]);
+    }
+    if let Some(e) = get(cx.body, b"comment") {
+        o.el(&e);
+    }
+    o.end(d);
+    o
+}
+/// Runs one statement of an update or delete, which the profiler counts as an operation of its own. `did`: what it did, as in `Cx`.
+pub fn each<T>(cx: &mut Cx, s: &[u8], run: impl FnOnce(&mut Cx) -> Res<T>, did: impl FnOnce(&Res<T>) -> ([i64; 3], i64)) -> Res<T> {
+    if !cx.srv.db.profiling.load(Relaxed) {
+        return run(cx);
+    }
+    let start = std::time::Instant::now();
+    let before = (std::mem::take(&mut cx.run.keys), std::mem::take(&mut cx.run.docs));
+    cx.run.plan.clear();
+    let r = run(cx);
+    (cx.did, cx.nmod) = did(&r);
+    cx.command = Some(stated(cx, s));
+    profile(cx, start.elapsed(), 0, r.as_ref().err());
+    cx.told = true;
+    cx.run.keys += before.0;
+    cx.run.docs += before.1;
+    r
+}
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
     let ms = took.as_millis() as i64;
-    if p.level == 0 || cx.name == "profile" || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
+    // MongoDB leaves out what is about no collection
+    let whole = cx.ns.is_none() && cx.arg.as_str().is_none();
+    let known = cx.name == "dbStats" || cx.name == "aggregate";
+    if p.level == 0 || matches!(cx.name, "profile" | "getMore") && cx.ns.is_none() || whole && !known || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
         return;
     }
     let mut o = vec![];
     let d = o.begin();
     o.raw(OID, b"_id", &crate::update::new_oid());
     o.str("op", op_kind(cx.name));
-    o.str("ns", &cx.ns.clone().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db))));
+    o.str("ns", &cx.ns.clone().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| if known { format!("{}{}", cx.db, if cx.name == "aggregate" { ".$cmd.aggregate" } else { "" }) } else { format!("{}.$cmd", cx.db) }, |c| format!("{}.{c}", cx.db))));
     o.bool("isFromPriorityPortConnection", false);
     let c = cx.command.as_deref().unwrap_or(cx.body);
     o.doc("command", &shown(cx.name, c));
@@ -1741,8 +1780,10 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     if matches!(cx.name, "find" | "aggregate" | "count" | "distinct") {
         o.str("queryShapeHash", &seen::shape_hash(cx));
     }
-    o.int("responseLength", len as i64);
-    o.str("protocol", "op_msg");
+    if len > 0 {
+        o.int("responseLength", len as i64);
+        o.str("protocol", "op_msg");
+    }
     o.int("millis", ms);
     o.int("micros", took.as_micros() as i64);
     let plan = summary(cx);
@@ -1788,7 +1829,11 @@ pub fn expire(db: &Db) {
         let own = kept.expire.map(|t| (kept.series.as_ref().map_or("_id".to_string(), |s| s.time.clone()), t, vec![]));
         for (field, secs, mut f) in due.into_iter().chain(own) {
             let mut run = Run::default();
-            f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(now_ms() - secs * 1000))));
+            let due = match &kept.series {
+                Some(s) if s.time == field => s.due(secs),
+                _ => now_ms() - secs * 1000,
+            };
+            f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(due))));
             let q = Query { filter: M::And(f), ..Default::default() };
             let gone = exec::change_many(db, &c, q, &mut run, &mut |d, rid, old| {
                 let keys = |d: &exec::Target| d.d.ready().map(|i| i.tree.len).sum::<usize>();
