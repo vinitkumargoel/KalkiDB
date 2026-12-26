@@ -25,7 +25,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   so this costs a few bytes, and it is dropped when the last snapshot that needs it closes.
 - Snapshot reads keep a snapshot open for `minSnapshotHistoryWindowInSeconds`, so that later reads can ask for the same moment. A file lists
   these; a start finds the versions replaced since in the log again. Members tell each other that there are such reads, and then all keep
-  snapshots, so a session can go on at the next primary. Without such reads nothing is kept.
+  snapshots, so a session can go on at the next primary. The first such read in a while waits until the others have heard, and only then chooses its
+  time. Without such reads nothing is kept.
 - A read inside a snapshot uses the ordinary plan for records that have not changed since, then looks at the changed ones one by one.
 - A record a transaction has written is claimed. Another transaction that wants it, or that finds it changed since its snapshot, fails at once
   with `WriteConflict`; a write outside any transaction waits until the claim is gone. Keys of unique indexes are claimed as well.
