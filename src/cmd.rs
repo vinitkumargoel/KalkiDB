@@ -1618,6 +1618,9 @@ impl<'a> Cx<'a> {
         if get(self.body, b"stmtId").is_some_and(|e| !e.is_nullish()) {
             return err(72, "May not specify both stmtId and stmtIds in write command.");
         }
+        if let Some(i) = ids.items().filter_map(|e| e.as_i64()).find(|i| *i < -1) {
+            return err(72, format!("Statement id must be non-negative. Got {i}"));
+        }
         let mut seen = std::collections::HashSet::new();
         // -1 stands for none
         if let Some(twice) = ids.items().filter_map(|e| e.as_i64()).find(|&i| i != -1 && !seen.insert(i)) {
@@ -3101,15 +3104,18 @@ pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]
     }
 }
 fn writable(cx: &Cx) -> Res<()> {
-    let name = cx.arg.as_str().unwrap();
-    if cx.db == "local" && name == "oplog.rs" && cx.srv.db.log.replicated() {
+    may_write(cx, cx.db, cx.arg.as_str().unwrap())
+}
+/// Can clients write to this collection at all?
+pub fn may_write(cx: &Cx, db: &str, name: &str) -> Res<()> {
+    if db == "local" && name == "oplog.rs" && cx.srv.db.log.replicated() {
         return err(73, "cannot write to local.oplog.rs");
     }
     // what a collection with a new shard key is called while it is filled
     let filling = mesh::part() == Part::Shard && name.starts_with("system.resharding.");
     match name {
-        "system.profile" | "system.views" => err(73, format!("cannot write to {}.{name}", cx.db)),
-        _ if name.starts_with("system.") && !crate::store::plain_system(cx.db, name) && !filling => err(73, format!("Invalid system namespace: {}.{name}", cx.db)),
+        "system.profile" | "system.views" => err(73, format!("cannot write to {db}.{name}")),
+        _ if name.starts_with("system.") && !crate::store::plain_system(db, name) && !filling => err(73, format!("Invalid system namespace: {db}.{name}")),
         _ => Ok(()),
     }
 }
@@ -3677,13 +3683,10 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
 }
 fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
-    let name = cx.arg.as_str().unwrap();
     if let Some(r) = users::write(cx, o) {
         return r;
     }
-    if name != "system.profile" {
-        writable(cx)?;
-    }
+    writable(cx)?;
     let ordered = cx.ordered();
     let mut n = 0i64;
     let mut errs = WriteErrors::default();

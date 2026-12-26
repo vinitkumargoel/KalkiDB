@@ -63,7 +63,7 @@ fn check_name(ns: &str) -> Res<()> {
     if coll.contains('$') || coll.starts_with('.') {
         return err(73, format!("Invalid collection name: {coll}"));
     }
-    if coll.starts_with("system.") {
+    if db == "admin" && coll.starts_with("system.") {
         return err(73, format!("Invalid system namespace: {ns}"));
     }
     Ok(())
@@ -164,6 +164,14 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         };
         let info = cx.docs("nsInfo")?.0.nth(at).unwrap_or(EMPTY);
         if let Err(e) = cx.meant_in(info, "collectionUUID", ns) {
+            all.add(does, i, 0, 0, None, Err(e))?;
+            i += 1;
+            continue;
+        }
+        if let Err(e) = ns.split_once('.').map_or(Ok(()), |(db, name)| cmd::may_write(cx, db, name)) {
+            if does == Does::Insert {
+                return Err(e);
+            }
             all.add(does, i, 0, 0, None, Err(e))?;
             i += 1;
             continue;

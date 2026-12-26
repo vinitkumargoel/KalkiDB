@@ -618,7 +618,11 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
                 return err(347, format!("API parameter mismatch: {} used params {}, the transaction's first command used {}", cx.name, braced(&cx.api()), braced(&o.api)));
             }
             Kind::Open(o) => {
-                makes(cx, &o.level)?;
+                if let Err(e) = makes(cx, &o.level) {
+                    abort(&db, o);
+                    s.kind = Kind::Aborted;
+                    return Err(e);
+                }
                 cx.run.view = Some(o.view.clone());
             }
             Kind::Committed(_) if cx.name == "commitTransaction" => {}

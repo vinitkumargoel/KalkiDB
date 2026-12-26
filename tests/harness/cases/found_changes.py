@@ -5,6 +5,7 @@ import re
 import uuid
 from bson import Binary, Int64, SON, Timestamp
 from bson.code import Code
+from bson.raw_bson import RawBSONDocument
 from cases._make import maker, no
 from lib import Ref
 
@@ -413,5 +414,38 @@ others("profile", {f"filter {v!r}": {"profile": 0, "filter": v} for v in (None, 
 W = {"c": [{"_id": 1, "a": 1, "b": {"x": 1}}, {"_id": 2, "a": None}, {"_id": 3, "b": 2}]}
 writes("find", {f"a hint on a wildcard index: {q}": {"find": "c", "filter": q, "hint": "w"} for q in ({"a": {"$in": []}}, {"a": {"$ne": None}}, {"a": None}, {"a": {"$in": [None]}}, {"a": {"$nin": []}}, {"a": {"$nin": [None]}}, {"a": {"$nin": [None, 1]}}, {"a": {"$ne": 1}}, {"a": {"$exists": True}},
        {"a": {"$exists": False}}, {"a": {"$gt": None}}, {"$and": [{"a": {"$in": []}}, {"b": 2}]}, {"a": {"$elemMatch": {"$in": []}}}, {"a": {"$ne": None}, "b": 2}, {"b": {"$ne": {"x": 1}}}, {})}, setup=W, before=[{"createIndexes": "c", "indexes": [{"key": {"$**": 1}, "name": "w"}]}], fails="maybe", unordered=True)
+
+# ---------------------------------------------------------------- what a second look at MongoDB's own tests found
+
+UNDEF = {"insert": "u", "documents": [{"_id": i, **d} for i, d in enumerate(({"a": None}, {}, {"a": {}}, {"a": 4}, {"a": {"b": None}}))]}
+
+
+def undefined(x):
+    """An answer from an index alone must hold the documents whose field has the old type undefined, which only raw BSON can say."""
+    x.db.client[x.name].command("create", "u")
+    raw = lambda i: RawBSONDocument(b"\x11\x00\x00\x00\x10_id\x00" + i.to_bytes(4, "little") + b"\x06a\x00\x00")
+    x.db.u.insert_many([raw(10), raw(11)])
+    x.run(UNDEF)
+    x.run(mk({"a": 1}, c="u"))
+    return [[x.db.command({"count": "u", "query": q}), len(list(x.db.u.find(q, {"_id": 0, "a": 1}))), len(list(x.db.u.find(q)))] for q in ({"a": {"$ne": None}}, {"a": {"$nin": [None, 4]}}, {"a": {"$type": "undefined"}}, {"a": {"$exists": True}}, {"a": None}, {"a": {"$gte": None}})]
+
+
+write("find", "undefined in an answer from an index alone", undefined)
+SL = {"s": [{"_id": 1, "a": [{"b": {"c": [1, 2, 3], "d": 1}}, [{"b": {"c": [1, 2, 3], "d": 1}}], {"b": [{"c": [1, 2, 3], "d": 1}]}, {"b": [[{"c": [1, 2, 3], "d": 1}]]}]}]}
+writes("find", {f"$slice in arrays in arrays: {p}": {"find": "s", "projection": p} for p in ({"a.b.c": {"$slice": 1}}, {"a.b.c": {"$slice": 1}, "a.b.d": 1}, {"a.b.c": {"$slice": 1}, "a.b.d": 0}, {"a.b.c": {"$slice": 1}, "a.b.d": {"$add": [1, 1]}}, {"a.b.c": {"$slice": [1, 1]}, "x": "$_id"})}, setup=SL)
+for name, cmd in {"insert": ins({"a": 1}, {"a": 2}), "update": {"update": "c", "updates": [{"q": {"_id": i}, "u": {"$set": {"b": 1}}} for i in (0, 1)]}, "delete": {"delete": "c", "deletes": [{"q": {"_id": i}, "limit": 1} for i in (0, 1)]}}.items():
+    larges("Retryable writes", {f"numbers of statements, {name}: {ids}": {**cmd, **LSID, "txnNumber": Int64(1), "stmtIds": ids} for ids in ([0, 1], [0, 0], [-2, 1], [-1, -1], [0, -1], [5])}, setup=C, fails="maybe", ignore=["electionId", "opTime"], state=False)
+for level in ("local", "majority", "snapshot"):
+    large("Transactions", f"a new collection with read concern {level}, and what comes after it", *within({"find": "c", "limit": 1, "singleBatch": True}, {"create": "n"}, ins({"_id": 9}), start={"readConcern": {"level": level}}), setup=C, fails="maybe")
+SYS = ("system.profile", "system.views", "system.foo", "system.js")
+writes("bulkWrite", {f"into {n}: {next(iter(op))}": adm({"bulkWrite": 1, "ops": [op], "nsInfo": [{"ns": f"@db.{n}"}]}) for n in SYS for op in ({"update": 0, "filter": {"_id": 1}, "updateMods": {"$set": {"s": 1}}}, {"insert": 0, "document": {"_id": 1}}, {"delete": 0, "filter": {"_id": 1}})}, fails="maybe", state=False)
+writes("delete", {f"from {n}": {"delete": n, "deletes": [{"q": {}, "limit": 0}]} for n in SYS}, fails="maybe", state=False)
+for t, more in {"": {}, ", told to check": {"bypassDocumentValidation": False}, ", told not to": {"bypassDocumentValidation": True}}.items():
+    other("applyOps", f"a validator{t}", {"create": "v"}, ins({"_id": 1, "a": 1}, c="v"), {"collMod": "v", "validator": {"a": 1}}, adm({"applyOps": [{"op": "i", "ns": "@db.v", "o": {"_id": 2}}], **more}),
+          adm({"applyOps": [{"op": "u", "ns": "@db.v", "o2": {"_id": 1}, "o": {"$v": 2, "diff": {"u": {"a": 3}}}}], **more}), {"find": "v"}, fails="maybe")
+others("filemd5", {f"a state that is {t}": {"filemd5": 1, "root": "fs", "partialOk": True, "md5state": v} for t, v in {"a number": 5, "a text": "x", "null": None, "too short": b"abc"}.items()}, fails="maybe")
+area("Users and security")[1]("rolesInfo", {f"built-in roles of {d}": {"rolesInfo": 1, "showBuiltinRoles": True, "$db": d} for d in ("$external",)}, fails="maybe")
+others("createIndexes", {f"a text index again, with {t}": {"createIndexes": "f", "indexes": [{"key": {"a": 1, "b": "text"}, "name": "t", **o}]} for t, o in {"version 2": {"textIndexVersion": 2}, "version 3": {"textIndexVersion": 3}, "the usual language": {"default_language": "english"}, "another language": {"default_language": "french"}, "another name": {"name": "z", "textIndexVersion": 2}}.items()},
+       before=[{"createIndexes": "f", "indexes": [{"key": {"a": 1, "b": "text"}, "name": "t"}]}], fails="maybe", ignore=["commitQuorum"])
 
 CASES = [c for cases in LISTS for c in cases]

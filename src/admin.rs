@@ -1347,10 +1347,14 @@ fn compare(have: &Def, new: &Def) -> Res<bool> {
     let words = |d: &Def| {
         let mut o = vec![];
         if let crate::spec::Kind::Text(t) = &d.kind {
-            t.spec.write(&mut o);
+            // the version makes no difference here
+            let mut all = vec![];
+            let at = all.begin();
+            t.spec.write(&mut all);
+            all.end(at);
+            iter(&all).filter(|e| e.key != b"textIndexVersion").for_each(|e| o.el(&e));
         }
         if let crate::spec::Kind::Geo(g) = &d.kind {
-            // the version makes no difference here
             let mut all = vec![];
             let at = all.begin();
             crate::geokeys::write(g, &mut all);

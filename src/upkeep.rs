@@ -224,7 +224,8 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(73, format!("Invalid target collection name: {to}"));
     }
     let db = &cx.srv.db;
-    let from = the(cx, NS_NOT_FOUND, |n| format!("source collection {n} does not exist"))?;
+    let there = cx.srv.db.catalog()?.colls.values().any(|c| c.db_name() == cx.db);
+    let from = the(cx, NS_NOT_FOUND, |n| if there { format!("source collection {n} does not exist") } else { format!("database {} not found", cx.db) })?;
     no_series(&from)?;
     if db.coll(&new)?.is_some() {
         return err(48, format!("cloneCollectionAsCapped failed - destination collection {new} already exists. source collection: {}", from.ns));
@@ -328,8 +329,10 @@ fn file_md5(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.need(On::Ns(cx.db, &name), "find")?;
     let (mut m, mut n) = (Md5::new(), 0);
     if let Some(s) = get(cx.body, b"md5state") {
-        let raw = if s.t == BIN { s.v.get(5..).unwrap_or(b"") } else { b"" };
-        m = Md5::resume(raw).map_or_else(|| err(16247, "md5 state not correct size"), Ok)?;
+        if s.t != BIN {
+            return err(50847, format!("The element that calls binDataClean() must be type of BinData, but type of {} found.", type_name(s.t)));
+        }
+        m = Md5::resume(s.v.get(5..).unwrap_or(b"")).map_or_else(|| err(16247, "md5 state not correct size"), Ok)?;
         n = opt_int(cx.body, "startAt", 0);
     }
     let db = &cx.srv.db;

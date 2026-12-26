@@ -1,6 +1,6 @@
 //! applyOps: runs the entries of a replication log, which mongorestore uses to give collections back their UUIDs.
 use crate::bson::*;
-use crate::cmd::{Cx, Need, Spec, ready, spec as command};
+use crate::cmd::{Cx, Need, Spec, fit, ready, spec as command};
 use crate::err::*;
 use crate::exec::MOVED;
 use crate::expr::json;
@@ -219,6 +219,7 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     };
     cx.run.free(&c.ns)?;
     let log = &cx.srv.db.log;
+    let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);
     let mut d = c.change()?;
     if c.drop.load(std::sync::atomic::Ordering::Acquire) {
         return err(MOVED, "");
@@ -226,6 +227,7 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     let rid = d.find_id(log, &id);
     let mut buf = vec![];
     let r = match (op, rid) {
+        ("i", _) if fit(&c, doc, None, unchecked).is_err() => return trouble(),
         ("i", None) => ready(doc, false, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ()),
         ("i", Some(rid)) => ready(doc, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x)),
         ("d", Some(rid)) => d.remove(log, &c, rid),
@@ -234,11 +236,13 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         (_, None) if opt_bool(e, "b", false) => {
             let old = if get(doc, b"_id").is_some() { EMPTY.to_vec() } else { crate::oplog::doc(|o| o.el(&id)) };
             let new = changed(&old, doc)?;
+            fit(&c, &new, None, unchecked)?;
             ready(&new, false, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ())
         }
         (_, None) => return trouble(),
         (_, Some(rid)) => {
             let new = changed(d.doc(log, rid).unwrap(), doc)?;
+            fit(&c, &new, d.doc(log, rid), unchecked)?;
             crate::oplog::given(get(doc, b"diff").is_some());
             let r = ready(&new, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x));
             crate::oplog::given(false);

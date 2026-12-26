@@ -505,14 +505,9 @@ impl Proj {
                     _ => (None, at),
                 };
                 let still = slices(s);
-                let uncut = if still { whole(s) } else { vec![] };
+                let uncut = if still { whole(s, self.mode) } else { vec![] };
                 for x in iter(e.v) {
                     let len = o.len();
-                    if still && x.t == ARRAY && self.mode == Mode::Exclude {
-                        o.raw(x.t, &idx(i), x.v);
-                        i += 1;
-                        continue;
-                    }
                     o.raw(x.t, &idx(i), &[]);
                     if self.sub(if still && x.t == ARRAY { &uncut } else { s }, &x, c, at, len, o)? {
                         i += 1;
@@ -697,17 +692,22 @@ fn firsts(n: &Node) -> bool {
         _ => false,
     })
 }
-/// Is a $slice all there is below? It does not look into arrays that stand in arrays.
+/// Is there a $slice below? It does not look into arrays that stand in arrays.
 fn slices(n: &Node) -> bool {
-    n.iter().all(|(_, c)| match c {
+    n.iter().any(|(_, c)| match c {
         Child::Slice(..) => true,
         Child::Sub(s) => slices(s),
         _ => false,
     })
 }
 /// The same fields, but not cut.
-fn whole(n: &Node) -> Node {
-    n.iter().map(|(k, c)| (k.clone(), if let Child::Sub(s) = c { Child::Sub(whole(s)) } else { Child::Keep })).collect()
+fn whole(n: &Node, mode: Mode) -> Node {
+    let uncut = |c: &Child| match c {
+        Child::Sub(s) => Some(Child::Sub(whole(s, mode))),
+        Child::Slice(..) => (mode == Mode::Include).then_some(Child::Keep),
+        c => Some(c.clone()),
+    };
+    n.iter().filter_map(|(k, c)| Some((k.clone(), uncut(c)?))).collect()
 }
 fn computes(n: &Node) -> bool {
     n.iter().any(|(_, c)| match c {

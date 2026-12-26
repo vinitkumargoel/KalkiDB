@@ -651,7 +651,7 @@ fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &m
                 let Some(v) = ix.def.values_of(doc(), key) else { return false };
                 o.truncate(s + 4);
                 for (e, (path, _)) in iter(&v).zip(&ix.def.key) {
-                    if matches!(e.t, MISSING | UNDEF) { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
+                    if e.t == MISSING { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
                 }
                 nested |= ix.def.key.iter().any(|(p, _)| p.segs.len() > 1);
                 break;
@@ -769,8 +769,9 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
             // settings that no plan can follow are passed over
             Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.1 && !o.0.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
             Choice::Ready(p) => {
-                if crate::params::NO_SCAN.load(Relaxed) && matches!(p.access, Access::Scan { .. }) && hint.is_none() && !matches!(&q.filter, M::True) && !by_id(&q.filter) && !ours(&c.ns) {
-                    return err(291, format!("error processing query: ns={} planner returned error :: caused by :: No indexed plans available, and running with 'notablescan' 2", c.ns));
+                if crate::params::NO_SCAN.load(Relaxed) && matches!(p.access, Access::Scan { .. }) && !matches!(&q.filter, M::True) && !by_id(&q.filter) && !ours(&c.ns) {
+                    let why = if hint.is_some() { "could not force a collection scan :: caused by :: not allowed to output a collection scan because 'notablescan' is enabled" } else { "No indexed plans available, and running with 'notablescan' 2" };
+                    return err(291, format!("error processing query: ns={} planner returned error :: caused by :: {why}", c.ns));
                 }
                 run.scans += matches!(p.access, Access::Scan { .. }) as u64;
                 run.saw(&p);
