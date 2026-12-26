@@ -1230,6 +1230,7 @@ impl Cursor {
         Ok(cu)
     }
     /// Looks for the first documents along the index that gives the order, and takes the other way if they do not come soon.
+    #[cold]
     fn attempt(&mut self, db: &Db, run: &mut Run, (other, most, lead): plan::Other) -> Res<()> {
         let c = self.c.clone();
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) } else { plan::FIRST } as usize;

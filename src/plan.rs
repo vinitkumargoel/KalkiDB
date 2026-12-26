@@ -1182,7 +1182,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 let keys = c[a].1;
                 let (_, n, x) = c.swap_remove(b);
                 // it takes at least twice as long to read a document and sort it as to pass one by on the way
-                other = Some((x, if walk(keys, hits, limit) < n { n * 2 } else { n }));
+                let way = walk(keys, hits, limit);
+                let most = if way < n * 2 { (n * 2).max(way * 3 / 2) } else { n };
+                other = Some((x, most.max(64))); // so few cost nothing
                 c.into_iter().filter(|c| c.2.sorted.is_some()).min_by(|a, b| a.0.cmp(&b.0)).map(|c| c.2)
             } else {
                 c.into_iter().next().map(|c| c.2)
