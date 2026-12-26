@@ -616,19 +616,19 @@ impl Scan {
                         } else if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
                             fake.clear();
                             // MongoDB can take all of it from the key, so this does not count as looking at the document
-                            if !from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake) {
-                                return err(KILLED, "query plan killed :: the index no longer covers the query");
-                            }
-                            go = give(rid, &fake, run, &mut self.seen, None)?;
+                            let made = from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake);
+                            go = give(rid, if made { &fake } else { d.doc(log, rid).unwrap() }, run, &mut self.seen, None)?;
                         } else if *covered || on_key.is_some() {
                             fake.clear();
                             let s = fake.begin();
                             let mut o = 0;
+                            let mut made = true;
                             for (n, (path, desc)) in ix.def.key.iter().enumerate() {
                                 let from = fake.len();
                                 let Some((used, missing)) = ix.readable(n, nulls).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
-                                    // a value keys cannot give back arrived after planning
-                                    return err(KILLED, "query plan killed :: the index no longer covers the query");
+                                    // a value keys cannot give back arrived after planning: the document has it
+                                    made = false;
+                                    break;
                                 };
                                 o += used;
                                 if missing && !nulls && fake[from] == NULL {
@@ -636,6 +636,10 @@ impl Scan {
                                 }
                             }
                             fake.end(s);
+                            if !made {
+                                fake.clear();
+                                fake.extend_from_slice(d.doc(log, rid).unwrap());
+                            }
                             if *covered {
                                 go = give(rid, &fake, run, &mut self.seen, None)?;
                             }

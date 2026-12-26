@@ -7,7 +7,7 @@ use crate::mesh::Part;
 use crate::status::Stats;
 use crate::tls::Secure;
 use crate::work::Mem;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -25,6 +25,8 @@ const MAX_POOL: usize = 128;
 /// The same in a sharded cluster, where most of them only wait for other servers, and while there are transactions: when all
 /// threads waited for one of these to end, the command that ends it would need another.
 const MAX_WAITERS: usize = 4096;
+/// Threads that commands for one busy collection may take.
+const AT_ONE: usize = 32;
 /// Threads beyond these for commands such as currentOp, by which someone finds and ends what keeps the others busy.
 const MAX_EXTRA: usize = 4;
 /// How much a pool thread gives way to the others, as nice(1) counts it.
@@ -58,6 +60,8 @@ struct Conn {
     held: Mem,
     /// The same for `input`: a long message that never gets complete.
     taken: Mem,
+    /// It waits in `ready`.
+    turned: bool,
     /// A command that waits for news, and until when.
     sleeps: Option<Box<Sleep>>,
     /// The last reply in `out` waits until other members have its write.
@@ -191,6 +195,8 @@ struct Job {
     until: Option<Instant>,
     /// Its time limit counts from here, however long it waits for a thread.
     since: Instant,
+    /// The collection that is too busy for a network thread, if it moved for that.
+    at: u32,
     /// Accounts for `msg`.
     _held: Mem,
 }
@@ -198,7 +204,7 @@ impl Job {
     fn new(worker: &Arc<Worker>, fd: usize, sess: Box<Session>, msg: Vec<u8>, until: Option<Instant>) -> Job {
         let mut held = Mem::default();
         held.input(msg.len());
-        Job { worker: worker.clone(), fd, sess, msg, until, since: Instant::now(), _held: held }
+        Job { worker: worker.clone(), fd, sess, msg, until, since: Instant::now(), at: crate::work::held_up_at(), _held: held }
     }
     /// Closes the connection instead of running its command.
     fn refuse(self) {
@@ -239,6 +245,57 @@ struct Queue {
     urgent: VecDeque<Job>,
     /// Threads for these alone.
     extra: usize,
+    /// A new thread is on its way. When it has its first command it starts the next one, if that is needed: with many busy
+    /// threads this can take long, and a network thread should not have to do it for a hundred commands in a row.
+    starting: bool,
+    /// How many commands threads have, or will get next, that wait for the same collection; and those beyond AT_ONE.
+    /// They would only wait there too, and nobody could do anything else.
+    at: HashMap<u32, usize>,
+    later: VecDeque<Job>,
+}
+impl Queue {
+    /// Takes in a command. False: it has to wait for others at the same collection.
+    fn add(&mut self, j: Job, first: bool) -> bool {
+        if crate::work::claims() {
+            // they may wait for a transaction, whose next command may be among those
+            for j in std::mem::take(&mut self.later) {
+                *self.at.entry(j.at).or_default() += 1;
+                self.jobs.push_back(j);
+            }
+        } else if j.at != 0 && self.at.get(&j.at).is_some_and(|n| *n >= AT_ONE) {
+            self.later.push_back(j);
+            return false;
+        }
+        if j.at != 0 {
+            *self.at.entry(j.at).or_default() += 1;
+        }
+        if first { self.jobs.push_front(j) } else { self.jobs.push_back(j) }
+        true
+    }
+    /// One at that collection is done. Returns the next for the same thread.
+    fn next(&mut self, at: u32) -> Option<Job> {
+        if at == 0 {
+            return None;
+        }
+        let j = self.later.iter().position(|j| j.at == at).and_then(|i| self.later.remove(i));
+        if j.is_none()
+            && let Some(n) = self.at.get_mut(&at)
+        {
+            *n -= 1;
+            if *n == 0 {
+                self.at.remove(&at);
+            }
+        }
+        j
+    }
+    /// Is another thread to be started?
+    fn short(&self) -> bool {
+        !self.starting && self.jobs.len() > self.idle && self.threads < Pool::most()
+    }
+    fn starts(&mut self) {
+        self.starting = true;
+        self.threads += 1;
+    }
 }
 #[derive(Default)]
 struct Pool {
@@ -246,26 +303,36 @@ struct Pool {
     more: Condvar,
 }
 impl Pool {
+    /// How many threads there may be.
+    fn most() -> usize {
+        if crate::mesh::part() == Part::None && !crate::work::claims() { MAX_POOL } else { MAX_WAITERS }
+    }
     fn give(self: &Arc<Pool>, srv: &Arc<Server>, j: Job) {
         let urgent = crate::work::is_urgent();
         let mut g = self.queue.lock().unwrap();
-        let full = g.threads >= if crate::mesh::part() == Part::None && !crate::work::claims() { MAX_POOL } else { MAX_WAITERS };
-        let extra = urgent && full && g.idle == 0;
+        let extra = urgent && g.idle == 0 && g.threads >= Pool::most();
         if extra {
             g.urgent.push_back(j);
             if g.extra >= MAX_EXTRA {
                 return; // they take it next
             }
             g.extra += 1;
-        } else {
-            if urgent { g.jobs.push_front(j) } else { g.jobs.push_back(j) }
-            if g.jobs.len() <= g.idle || full {
-                self.more.notify_one();
-                return;
-            }
-            g.threads += 1;
+            drop(g);
+            return self.start(srv, true);
         }
+        if !g.add(j, urgent) {
+            return;
+        }
+        if !g.short() {
+            self.more.notify_one();
+            return;
+        }
+        g.starts();
         drop(g);
+        self.start(srv, false);
+    }
+    /// Starts a thread that the queue has counted already.
+    fn start(self: &Arc<Pool>, srv: &Arc<Server>, extra: bool) {
         let (p, s) = (self.clone(), srv.clone());
         let t = std::thread::Builder::new().name("pool".into()).stack_size(STACK).spawn(move || if extra { p.run_urgent(&s) } else { p.run(&s) });
         let Err(e) = t else { return };
@@ -276,7 +343,15 @@ impl Pool {
             if g.extra == 0 { std::mem::take(&mut g.urgent) } else { VecDeque::new() }
         } else {
             g.threads -= 1;
-            if g.threads == 0 { std::mem::take(&mut g.jobs) } else { VecDeque::new() }
+            g.starting = false;
+            if g.threads == 0 {
+                g.at.clear();
+                let mut all = std::mem::take(&mut g.jobs);
+                all.append(&mut g.later);
+                all
+            } else {
+                VecDeque::new()
+            }
         };
         drop(g);
         if !left.is_empty() {
@@ -298,13 +373,15 @@ impl Pool {
         }
         srv.retire(&stats);
     }
-    fn run(&self, srv: &Server) {
+    fn run(self: &Arc<Pool>, srv: &Arc<Server>) {
         let _vital = Vital("pool");
         // The network threads answer everyone else meanwhile, so they come first when there are too few processors.
         // SAFETY: a plain call; 0 is this thread.
         unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, NICE) };
         let stats = srv.thread_stats();
+        self.queue.lock().unwrap().starting = false;
         loop {
+            let short;
             let job = {
                 let mut g = self.queue.lock().unwrap();
                 g.idle += 1;
@@ -322,20 +399,34 @@ impl Pool {
                 }
                 g.idle -= 1;
                 match g.jobs.pop_front() {
-                    Some(j) => j,
+                    Some(j) => {
+                        short = g.short();
+                        if short {
+                            g.starts();
+                        }
+                        j
+                    }
                     None => {
                         g.threads -= 1;
                         break;
                     }
                 }
             };
-            Pool::work(srv, &stats, job);
+            if short {
+                self.start(srv, false);
+            }
+            let mut next = Some(job);
+            while let Some(job) = next {
+                let at = job.at;
+                Pool::work(srv, &stats, job);
+                next = if at == 0 { None } else { self.queue.lock().unwrap().next(at) };
+            }
         }
         srv.retire(&stats);
         trim();
     }
     fn work(srv: &Server, stats: &Stats, job: Job) {
-        let Job { worker, fd, mut sess, msg, until, since, _held } = job;
+        let Job { worker, fd, mut sess, msg, until, since, at: _, _held } = job;
         crate::work::since(Some(since));
         _ = crate::work::has_written();
         let mut out = vec![];
@@ -378,6 +469,8 @@ fn read_spare(sock: &TcpStream, v: &mut Vec<u8>, want: usize) -> io::Result<usiz
 /// Connections a loop may have to look out for messages instead of sleeping, and for how long it does.
 const FEW: usize = 4;
 const LINGER: Duration = Duration::from_micros(50);
+/// How long the commands of one client may take in a row.
+const TURN: Duration = Duration::from_millis(1);
 /// A flush that takes longer is not for a network thread, for a while.
 const SLOW: Duration = Duration::from_millis(2);
 const REST: Duration = Duration::from_secs(1);
@@ -402,6 +495,8 @@ struct Loop {
     first: Instant,
     /// Connections whose reply waits for other members.
     owed: Vec<usize>,
+    /// Those with more to do that have had their turn.
+    ready: Vec<usize>,
     all: Vec<Arc<Worker>>,
     rounds: u32,
     /// Times in a row that looking for the next message before sleeping was in vain.
@@ -507,6 +602,7 @@ impl Loop {
         _ = crate::work::has_written();
         let alone = self.me.conns.load(Relaxed) <= 1;
         let c = self.conns[fd].as_mut().unwrap();
+        let (mut n, mut began) = (0, None);
         while p.len() - used >= 16 {
             let len = rd32(&p[used..]) as usize;
             if !(16..=c.most(&self.srv)).contains(&len) {
@@ -515,6 +611,13 @@ impl Loop {
             let Some(m) = p.get(used..used + len) else { break };
             if self.out.len() - start > BACKLOG {
                 break; // the rest waits in c.input until these replies are gone
+            }
+            // a client that sends many commands in one go must not keep the others waiting
+            n += 1;
+            if n % 8 == 2 && !alone && began.get_or_insert_with(Instant::now).elapsed() > TURN {
+                c.turned = true;
+                self.ready.push(fd);
+                break;
             }
             used += len;
             let mut sess = c.sess.take().unwrap();
@@ -582,7 +685,7 @@ impl Loop {
     /// Few clients that wait for each answer send the next message at once. Seeing it without having slept saves much of
     /// its time, but costs that of a processor: it is only done while it helps.
     fn linger(&mut self, evs: &mut [libc::epoll_event]) -> usize {
-        if self.me.conns.load(Relaxed) > FEW || self.rounds == 0 || self.vain >= 3 && self.rounds % 64 != 0 {
+        if !self.ready.is_empty() || self.me.conns.load(Relaxed) > FEW || self.rounds == 0 || self.vain >= 3 && self.rounds % 64 != 0 {
             return 0;
         }
         let t = Instant::now();
@@ -720,7 +823,7 @@ impl Loop {
                 self.events(fd, libc::EPOLLIN);
             }
             let Some(c) = &self.conns[fd] else { return };
-            if c.input.len() < 16 || c.sess.is_none() || c.sleeps.is_some() || c.input.len() < rd32(&c.input) as usize {
+            if c.turned || c.input.len() < 16 || c.sess.is_none() || c.sleeps.is_some() || c.input.len() < rd32(&c.input) as usize {
                 return;
             }
             let mark = self.out.len();
@@ -752,6 +855,9 @@ impl Loop {
         }
         if ev & libc::EPOLLOUT != 0 {
             return self.drain(fd);
+        }
+        if c.turned {
+            return; // first what it has sent before
         }
         if c.busy() {
             let runs = c.sess.is_none() || c.sleeps.is_some();
@@ -987,7 +1093,7 @@ impl Loop {
         let me = self.me.clone();
         loop {
             let ready = match self.linger(&mut evs) {
-                0 => match me.ep.wait(&mut evs, self.patience()) {
+                0 => match me.ep.wait(&mut evs, if self.ready.is_empty() { self.patience() } else { 0 }) {
                     Ok(r) => r,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
@@ -1008,6 +1114,19 @@ impl Loop {
                         _ = (0..ACCEPTS).all(|_| accept(l, &self.all, &self.srv));
                     }
                     fd => self.event(fd as usize, bits),
+                }
+                if self.out.len() > BACKLOG {
+                    self.flush();
+                }
+            }
+            for fd in std::mem::take(&mut self.ready) {
+                let Some(c) = &mut self.conns[fd] else { continue };
+                if !std::mem::take(&mut c.turned) {
+                    continue;
+                }
+                // one that is busy goes on when its reply has gone
+                if !c.busy() && c.wait == 0 && let Next::Close = self.again(fd) {
+                    self.close(fd);
                 }
                 if self.out.len() > BACKLOG {
                     self.flush();
@@ -1094,7 +1213,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) -> bool {
         next: None,
         last: Default::default(),
     };
-    let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, wrote: false, sleeps: None, owes: None, dead: false, held: Mem::default(), taken: Mem::default(), gone };
+    let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, wrote: false, sleeps: None, owes: None, dead: false, held: Mem::default(), taken: Mem::default(), turned: false, gone };
     let stands = srv.db.log.stands();
     let w = all.iter().min_by_key(|w| (stands && w.pushes.load(Relaxed), w.conns.load(Relaxed))).unwrap();
     w.conns.fetch_add(1, Relaxed);
@@ -1203,7 +1322,7 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
     }
     let mut hands = vec![];
     for (i, me) in all.iter().enumerate() {
-        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], asleep: vec![], calm: vec![], turn: 0, first: Instant::now(), owed: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None };
+        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], asleep: vec![], calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None };
         let listeners = listeners.clone();
         hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listeners))?);
     }

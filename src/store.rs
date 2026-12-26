@@ -166,12 +166,11 @@ impl Drop for Changing<'_> {
 }
 /// Takes a lock for a command. A network thread may not wait long: there the command starts over in the pool. A pool thread
 /// waits until the command is given up.
-fn or_move<T>(got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
+fn or_move<T>(at: u32, got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
     if work::movable() {
-        let most = work::patience(PATIENCE);
-        return got(Some(most)).map_or_else(
+        return got(Some(if work::brief() { PATIENCE / 40 } else { PATIENCE })).map_or_else(
             || {
-                work::waited(most);
+                work::held_up(at);
                 err(OFFLOAD, "")
             },
             Ok,
@@ -263,11 +262,11 @@ impl Coll {
     }
     /// For commands, wherever they run.
     pub fn look(&self) -> Res<Reading<'_, Data>> {
-        or_move(|t| self.data.read(t))
+        or_move(self.id, |t| self.data.read(t))
     }
     pub fn change(&self) -> Res<Changing<'_>> {
         loop {
-            let d = or_move(|t| self.data.write(t))?;
+            let d = or_move(self.id, |t| self.data.write(t))?;
             if gate::pass(true) {
                 return Ok(Changing(d));
             }
@@ -1143,7 +1142,7 @@ impl Db {
 
     /// The catalog, for commands.
     pub fn catalog(&self) -> Res<Reading<'_, Catalog>> {
-        or_move(|t| self.cat.read(t))
+        or_move(u32::MAX, |t| self.cat.read(t))
     }
     pub fn change_catalog(&self) -> Writing<'_, Catalog> {
         loop {

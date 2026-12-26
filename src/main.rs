@@ -348,6 +348,8 @@ fn main() {
         libc::signal(libc::SIGBUS, on_bus as *const () as libc::sighandler_t);
         // few arenas: idle memory in each would add up
         libc::mallopt(libc::M_ARENA_MAX, 4);
+        // each time one grows, every thread that needs a new page waits
+        libc::mallopt(libc::M_TOP_PAD, 1 << 20);
         let mut r: libc::rlimit = std::mem::zeroed();
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
             r.rlim_cur = r.rlim_max;

@@ -401,6 +401,7 @@ impl Update {
     /// The document after the update, and whether that counts as a change even if it is the same. `insert` is set
     /// when an upsert is making a new one.
     pub fn apply(&self, old: &[u8], filter: &M, insert: bool) -> Res<(Vec<u8>, bool)> {
+        work::spend(old.len() / 8)?; // it is copied several times
         let mut forced;
         let new = match self {
             Update::Replace(u, stamp) => {

@@ -3,13 +3,16 @@
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
 use std::ptr::null;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 /// Tries at a busy lock before sleeping on it, a few microseconds in all.
 const SPINS: u32 = 100;
 /// Waits shorter than this are those of network threads.
 const LONG: Duration = Duration::from_millis(50);
+/// For so many milliseconds a lock counts as jammed.
+const JAM: u64 = 20;
 const WRITER: u32 = 1 << 31;
 
 #[derive(Default)]
@@ -22,8 +25,9 @@ pub struct Lock<T> {
     /// What the two kinds sleep on: changes with each wake-up call.
     write_call: AtomicU32,
     read_call: AtomicU32,
-    /// Someone waited here for longer than a network thread may. Others need not try that again until the lock is free.
-    jammed: AtomicBool,
+    /// Someone waited here for longer than a network thread may. Until this moment others need not try that again: with many
+    /// clients at one collection the waits would add up, for everyone else on that thread too.
+    jammed: AtomicU64,
     data: UnsafeCell<T>,
 }
 // SAFETY: the state lets in one writer or any number of readers.
@@ -41,6 +45,11 @@ pub fn holding() -> u32 {
     HOLDING.get()
 }
 
+/// Milliseconds since the first call.
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 /// Sleeps until `word` is no longer `seen`, or a wake-up, or the time is over.
 fn sleep(word: &AtomicU32, seen: u32, until: Option<Instant>) {
     let t = until.map(|u| u.saturating_duration_since(Instant::now())).map(|d| libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ });
@@ -55,7 +64,7 @@ fn wake(word: &AtomicU32, n: i32) {
 
 impl<T> Lock<T> {
     pub fn new(data: T) -> Lock<T> {
-        Lock { state: AtomicU32::new(0), writers: AtomicU32::new(0), readers: AtomicU32::new(0), write_call: AtomicU32::new(0), read_call: AtomicU32::new(0), jammed: AtomicBool::new(false), data: UnsafeCell::new(data) }
+        Lock { state: AtomicU32::new(0), writers: AtomicU32::new(0), readers: AtomicU32::new(0), write_call: AtomicU32::new(0), read_call: AtomicU32::new(0), jammed: AtomicU64::new(0), data: UnsafeCell::new(data) }
     }
     #[inline]
     fn enter(&self) -> bool {
@@ -81,7 +90,7 @@ impl<T> Lock<T> {
                 return true;
             }
         }
-        if limit.is_some_and(|l| l < LONG) && self.jammed.load(Relaxed) {
+        if limit.is_some_and(|l| l < LONG) && self.jammed.load(Relaxed) > now() {
             return false;
         }
         let until = limit.map(|l| Instant::now() + l);
@@ -99,7 +108,7 @@ impl<T> Lock<T> {
         count.fetch_sub(1, SeqCst);
         if !got {
             // (set for longer waits too, which come here again and again)
-            self.jammed.store(true, Relaxed);
+            self.jammed.store(now() + JAM, Relaxed);
             // a wake-up meant for this thread, or readers kept out by it, must not be forgotten
             if self.state.load(SeqCst) != WRITER {
                 self.call();
@@ -127,9 +136,6 @@ impl<T> Lock<T> {
         })
     }
     fn freed(&self) {
-        if self.jammed.load(Relaxed) {
-            self.jammed.store(false, Relaxed);
-        }
         self.call();
     }
 }

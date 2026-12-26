@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Units of work (a few nanoseconds each) between looks at the clock.
 const SLICE: i64 = 200_000;
@@ -33,6 +33,8 @@ thread_local! {
     static MOVABLE: Cell<bool> = const { Cell::new(false) };
     /// What commands may spend here while they can move.
     static MOST: Cell<i64> = const { Cell::new(QUICK) };
+    /// The number of the collection whose lock the command could not wait for.
+    static HELD_UP: Cell<u32> = const { Cell::new(0) };
     /// What this network thread has saved up, and when that was last worked out.
     static SAVINGS: Cell<(i64, Option<Instant>)> = const { Cell::new((SAVED, None)) };
     static ENDS: RefCell<Ends> = const { RefCell::new((None, vec![])) };
@@ -149,6 +151,7 @@ pub fn briefly<T>(f: impl FnOnce() -> T) -> T {
 /// Settles what the next command may spend on this network thread. `alone`: it has only one client, whom nobody waits for.
 #[inline]
 pub fn allow(alone: bool) {
+    HELD_UP.set(0);
     let (mut have, at) = SAVINGS.get();
     if alone || have >= SAVED {
         return MOST.set(QUICK);
@@ -168,13 +171,12 @@ pub fn paid(moved: bool) {
         SAVINGS.set((have.saturating_sub(cost).max(-SAVED), Some(at.unwrap_or_else(Instant::now))));
     }
 }
-/// How long a command that can move may wait for a lock of which it could wait `most`.
-pub fn patience(most: Duration) -> Duration {
-    if brief() { most / 40 } else { most * MOST.get().min(QUICK) as u32 / QUICK as u32 }
+/// The command moves because too many others are at that collection.
+pub fn held_up(at: u32) {
+    HELD_UP.set(at);
 }
-/// It did so in vain.
-pub fn waited(d: Duration) {
-    LEFT.set(LEFT.get() - d.as_micros() as i64 * REFILL * 2);
+pub fn held_up_at() -> u32 {
+    HELD_UP.get()
 }
 /// Is the command one of those, and may it still move?
 pub fn brief() -> bool {
