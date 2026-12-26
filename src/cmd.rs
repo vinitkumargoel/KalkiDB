@@ -731,6 +731,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     exec::begin(&mut cx.run, body);
     let replicated = srv.db.log.replicated();
+    expr::set_cluster_time(if replicated { srv.db.log.ts.load(Acquire) } else { 0 });
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
     let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
@@ -873,10 +874,19 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         USED.with_borrow(|u| {
             let Some(u) = u else { return };
             // only this thread writes here
-            let add = |i: usize, n: u64| u[i].store(u[i].load(Relaxed) + n, Relaxed);
+            let add = |i: usize, n: u64| u.n[i].store(u.n[i].load(Relaxed) + n, Relaxed);
             add(2 * kind, 1);
+            if cx.run.scans > 0 {
+                add(14, cx.run.scans);
+            }
             if let Some(t) = start.filter(|_| weight > 0) {
-                add(2 * kind + 1, t.elapsed().as_micros() as u64 * weight);
+                let took = t.elapsed().as_micros() as u64;
+                add(2 * kind + 1, took * weight);
+                let (step, writes, mut all) = (crate::store::step(took), matches!(kind, 2 | 3 | 4 | 6), u.took.lock().unwrap());
+                match all.iter_mut().find(|t| t.0 == step && t.1 == writes) {
+                    Some(t) => t.2 += weight,
+                    None => all.push((step, writes, weight)),
+                }
             }
         });
     }
@@ -1830,7 +1840,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let rids = opt_bool(b, "showRecordId", false) && !q.keys && !get(opt_doc(b, "projection"), b"$recordId").is_some_and(|e| !e.truthy());
     let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none() && !q.keys && q.asks == 0;
-    let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run)?;
+    let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run).map_err(|e| e.sorting("find", &ns))?;
     cu.rids = rids;
     if tail {
         cu.follow()?;
@@ -2298,7 +2308,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         stages.insert(0, agg::Stage::Match(ours));
     }
     let mut env = Env::new(srv, &mut cx.run, cx.db);
-    let a = Agg::open(&mut env, from, stages, hint(body)?, &mut |_, _| Ok(made.take().unwrap_or_default()))?;
+    let a = Agg::open(&mut env, from, stages, hint(body)?, &mut |_, _| Ok(made.take().unwrap_or_default())).map_err(|e| e.sorting("aggregate", &ns))?;
     Ok((a, ns))
 }
 /// $out and $merge can't go with a linearizable read.

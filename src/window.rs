@@ -6,7 +6,7 @@ use crate::meta;
 use crate::date;
 use crate::dec::Dec;
 use crate::err::*;
-use crate::exec::sort_key;
+use crate::agg::order_key;
 use crate::expr::{Ctx, Ex, SortSpec, add, multiply, subtract};
 use crate::heap;
 use crate::slide::{Pair, Slide, pair};
@@ -31,7 +31,7 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
                 MISSING => encode(&V::null().el(), &mut p),
                 _ => encode(&v.el(), &mut p),
             }
-            sort_key(d, sort, &mut k)
+            order_key(d, sort, &mut k)
         })?;
         work::spend(d.len() / 64 + 1)?;
         mem.grow((p.len() + k.len() + 80) as isize)?;

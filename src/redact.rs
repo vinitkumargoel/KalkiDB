@@ -57,6 +57,9 @@ impl Redact {
     }
 }
 impl Step for Redact {
+    fn takes_away(&self) -> bool {
+        true
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }

@@ -71,7 +71,10 @@ impl GeoNear {
         if !matches!(d.t, DOC | ARRAY) {
             return err(10065, "invalid parameter: expected an object ($geoNear)");
         }
-        let mut near = None;
+        if get(d.v, b"near").is_none() && ![&b"limit"[..], b"num", b"start"].iter().any(|k| get(d.v, k).is_some()) {
+            return err(5860400, "$geoNear requires a 'near' argument");
+        }
+        let (mut near, mut least, mut most) = (None, None, None);
         let mut g = GeoNear { near: Ex::Now, min: None, max: None, query: M::True, distance: None, shape: None, times: 1.0, key: None, spherical: false, tell: false, found: None };
         for e in iter(d.v) {
             match key_str(e.key)? {
@@ -81,8 +84,8 @@ impl GeoNear {
                 }
                 "distanceField" => g.distance = Some(place(&e, 16606)?),
                 "includeLocs" => g.shape = Some(place(&e, 16607)?),
-                "minDistance" => g.min = Some(number(&e)?),
-                "maxDistance" => g.max = Some(number(&e)?),
+                "minDistance" => least = Some(e),
+                "maxDistance" => most = Some(e),
                 "spherical" => g.spherical = expr::truthy(&e),
                 "query" if e.t == DOC => g.query = query::parse(e.v)?,
                 "query" => return err(TYPE, "query must be an object"),
@@ -100,7 +103,9 @@ impl GeoNear {
                 k => return bad(format!("Unknown argument to $geoNear: {k}")),
             }
         }
-        g.near = near.map_or_else(|| err(5860400, "$geoNear requires a 'near' argument"), Ok)?;
+        g.near = near.unwrap_or(Ex::Now);
+        g.min = least.map(|e| number(&e)).transpose()?;
+        g.max = most.map(|e| number(&e)).transpose()?;
         if let Ex::Const(v) = &g.near {
             centre(v, g.spherical)?;
         }

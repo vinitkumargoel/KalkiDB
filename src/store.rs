@@ -63,8 +63,23 @@ pub struct Coll {
     /// Transactions with changes to it that have promised to commit. It gets no index until then: they could not keep to that.
     pub promised: AtomicU32,
 }
-/// Commands that used a collection and the microseconds they took, two numbers for each of the kinds in USES.
-pub type Uses = [AtomicU64; 14];
+#[derive(Default)]
+pub struct Uses {
+    /// Commands that used a collection and the microseconds they took, two numbers for each of the kinds in USES,
+    /// and how often they read all of it.
+    pub n: [AtomicU64; 15],
+    /// How many took how long: the shortest time of a step, see step(), whether they are writes, and their number.
+    pub took: Mutex<Vec<(u64, bool, u64)>>,
+}
+/// Where the step of a histogram that this many microseconds are in begins: powers of two, and halfway between them from
+/// 2048 to 2 seconds.
+pub fn step(micros: u64) -> u64 {
+    if micros < 2 {
+        return 0;
+    }
+    let low = 1 << micros.ilog2().min(40);
+    if (1 << 11..1 << 21).contains(&low) && micros >= low + low / 2 { low + low / 2 } else { low }
+}
 /// Kinds of use as the command top names them. The last is for other commands that write.
 pub const USES: [&str; 7] = ["queries", "getmore", "insert", "update", "remove", "commands", "commands"];
 #[derive(Default)]
@@ -167,10 +182,20 @@ impl Coll {
         all.push((me, u.clone()));
         u
     }
-    /// Commands and microseconds for each kind in USES, over all threads.
-    pub fn used(&self) -> [u64; 14] {
+    /// Commands and microseconds for each kind in USES, over all threads, and reads of the whole collection.
+    pub fn used(&self) -> [u64; 15] {
         let all = self.uses.lock().unwrap();
-        std::array::from_fn(|i| all.iter().map(|u| u.1[i].load(Relaxed)).sum())
+        std::array::from_fn(|i| all.iter().map(|u| u.1.n[i].load(Relaxed)).sum())
+    }
+    /// How many reads or writes took how long, for each step that has any.
+    pub fn took(&self, writes: bool) -> std::collections::BTreeMap<u64, u64> {
+        let mut all = std::collections::BTreeMap::new();
+        for u in self.uses.lock().unwrap().iter() {
+            for t in u.1.took.lock().unwrap().iter().filter(|t| t.1 == writes) {
+                *all.entry(t.0).or_insert(0) += t.2;
+            }
+        }
+        all
     }
     pub fn options(&self) -> Arc<Options> {
         self.options.read().unwrap().clone()
