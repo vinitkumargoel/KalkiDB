@@ -61,7 +61,9 @@ The sidebar is steel `#16191d` in both themes, with white text and `#ff4d5e` for
 
 ## 4. Type
 
-- **Mukta** for everything (Google Fonts, SIL Open Font License; it covers Latin and Devanagari). Weights 400, 600 and 700. Fallback: `system-ui, sans-serif`.
+- **Exo 2, extra bold italic,** for the name in the logo and nothing else. It is already drawn as shapes in the logo files, so no font has to load.
+- **Inter** for everything in the dashboard and on the website: titles, labels, tables and numbers. Weights 400, 500, 600 and 700. Fallback: `system-ui, sans-serif`.
+- Both are under the SIL Open Font License, so they can be bundled with the server.
 - **The system's monospace** for documents, queries, ids and shell commands: `ui-monospace, Menlo, Consolas, monospace`.
 - Sizes: 28 page title, 20 section title, 16 body, 14 tables and labels. Nothing smaller than 13.
 - Line height 1.5 for text and 1.2 for titles. Numbers in tables and tiles use `font-variant-numeric: tabular-nums`.
