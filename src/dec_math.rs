@@ -45,6 +45,12 @@ fn order(x: Dec, y: Dec) -> Ordering {
         if (px - py).abs() > 1 {
             return if a { py.cmp(&px) } else { px.cmp(&py) };
         }
+        // or the same exponent for both
+        let same = |c: u128, up: i32| if (0..38).contains(&up) { c.checked_mul(10u128.pow(up as u32)) } else { None };
+        let two = if ex > ey { same(cx, ex - ey).map(|c| (c, cy)) } else { same(cy, ey - ex).map(|c| (cx, c)) };
+        if let Some((x, y)) = two {
+            return if a { y.cmp(&x) } else { x.cmp(&y) };
+        }
     }
     x.order(y)
 }
@@ -243,13 +249,14 @@ impl Big {
         }
         self
     }
-    fn digits(mut self) -> u32 {
-        let mut n = 0;
-        while self.0[2..] != [0; 4] {
-            over(&mut self.0, 10u64.pow(19));
-            n += 19;
-        }
-        n + ((self.0[1] as u128) << 64 | self.0[0] as u128).checked_ilog10().map_or(0, |d| d + 1)
+    fn digits(&self) -> u32 {
+        /// All powers of ten that fit.
+        static TENS: LazyLock<[Big; 116]> = LazyLock::new(|| std::array::from_fn(|n| Big::of(1).ten(n as u32)));
+        let Some(top) = self.0.iter().rposition(|w| *w != 0) else { return 0 };
+        // as many as the bits stand for, or one more
+        let bits = 64 * (top as u32 + 1) - self.0[top].leading_zeros();
+        let n = bits * 1233 >> 12;
+        n + self.cmp(&TENS[n as usize]).is_ge() as u32
     }
     /// All but the last n digits, the first of those, and whether the others are more than zeros.
     fn without(mut self, n: u32) -> (u128, u64, bool) {
@@ -777,6 +784,19 @@ pub fn atanh(x: Dec) -> Dec {
 mod tests {
     use super::*;
 
+    #[test]
+    fn lengths_of_large_numbers() {
+        for n in 1..115 {
+            let x = Big::of(1).ten(n);
+            assert_eq!((x.digits(), x.minus(&Big::of(1)).digits()), (n + 1, n));
+        }
+        for bits in 0..384 {
+            let mut x = Big([0; 6]);
+            x.0[bits / 64] = 1 << (bits % 64);
+            assert_eq!(x.digits(), (bits as f64 * 2f64.log10()) as u32 + 1);
+        }
+    }
+
     fn d(s: &str) -> Dec {
         Dec::parse(s).unwrap()
     }
@@ -828,31 +848,5 @@ mod tests {
                 atan2(d(x), d(y));
             }
         }
-    }
-}
-#[cfg(test)]
-mod timing {
-    use super::*;
-    #[test]
-    fn timing() {
-        let v: Vec<Dec> = (0..1000u128).map(|i| num(1_000_000_000_123 + i * 48_123_456_777, -12)).collect();
-        let small: Vec<Dec> = (0..1000u128).map(|i| num(1_123 + i * 998_456_777, -12)).collect();
-        let q: Vec<Quad> = v.iter().map(|x| near(*x)).collect();
-        let s: Vec<Quad> = small.iter().map(|x| near(*x)).collect();
-        fn t<T: Copy, R>(name: &str, v: &[T], f: impl Fn(T) -> R) {
-            for x in v { std::hint::black_box(f(*x)); }
-            let t = std::time::Instant::now();
-            for _ in 0..50 { for x in v { std::hint::black_box(f(std::hint::black_box(*x))); } }
-            println!("{name:10} {:6.0} ns", t.elapsed().as_nanos() as f64 / 50.0 / v.len() as f64);
-        }
-        t("near", &v, near); t("exact", &v, exact);
-        t("order far", &v, |x| x.order(num(1, 4464))); t("order", &v, |x| x.order(num(15000, 0))); t("cmp_f64", &small, |x| x.cmp_f64(1.0)); t("two_parts", &v, two_parts); t("ln_quad", &v, ln_quad); t("fma", &small, |x| fma(x, x, num(1, 0).neg())); t("dmul", &v, |x| x.mul(num(1234567, -5))); t("dadd", &v, |x| x.add(num(1234567, -5))); t("ddiv", &v, |x| num(1, 0).div(x)); t("beside", &small, beside); t("ln_two", &v, ln_two); t("quarters", &small, |x| { let Num { neg, coef, exp } = x else { panic!() }; quarters(neg, coef, exp) });
-        for x in [1.5, 3.0] { let y = num((x * 10.0) as u128, -1); t("pow", &v, |x| pow(x, y)); }
-        let r: Vec<Quad> = q.iter().map(|x| x.ln().near()).collect();
-        t("dec", &r, dec);
-        t("mul", &q, |x| x.mul(LN2)); t("add", &q, |x| x.add(LN2)); t("sub", &q, |x| x.sub(LN2)); t("div", &q, |x| LN2.div(x)); t("round", &q, |x| x.round(113)); t("sqrt", &q, |x| x.sqrt());t("size", &q, |x| x.size(&LN2));
-        t("Qexp", &s, |x| x.exp()); t("Qln", &q, |x| x.ln()); t("Qpair", &s, |x| x.sin());  t("Qatan", &s, |x| x.atan()); t("Qasin", &s, |x| x.asin()); t("Qtanh", &s, |x| x.tanh());
-        for (n, f) in [("exp", exp as fn(Dec) -> Dec), ("sin", sin), ("cosh", cosh), ("tanh", tanh), ("tan", tan), ("atan", atan), ("asin", asin), ("acos", acos), ("asinh", asinh), ("atanh", atanh)] { t(n, &small, f); }
-        for (n, f) in [("ln", ln as fn(Dec) -> Dec), ("log10", log10), ("sqrt", sqrt), ("acosh", acosh)] { t(n, &v, f); }
     }
 }
