@@ -26,6 +26,8 @@ pub struct Run {
     pub deadline: Option<Instant>,
     /// Documents a network thread may look at before the command moves to the pool.
     pub budget: i64,
+    /// Validators have no say in what this command stores.
+    pub unchecked: bool,
     /// A write has happened: the command can no longer start over elsewhere.
     /// Documents changed so far. Once there are any, the command cannot start over.
     pub changes: u64,
@@ -52,7 +54,7 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, score: None, blocked: None }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, score: None, blocked: None }
     }
 }
 impl Run {

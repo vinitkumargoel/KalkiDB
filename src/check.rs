@@ -10,7 +10,7 @@ fn wrong<T>(at: &str, t: u8, want: &str) -> Res<T> {
 fn is(at: &str, e: &El, t: u8) -> Res<()> {
     if e.t == t { Ok(()) } else { wrong(at, e.t, &format!(" '{}'", type_name(t))) }
 }
-fn absent<T>(at: &str) -> Res<T> {
+pub fn absent<T>(at: &str) -> Res<T> {
     err(40414, format!("BSON field '{at}' is missing but a required field"))
 }
 /// Options that clients have no use for, because members of a cluster send them to each other.
@@ -25,6 +25,9 @@ enum Kind {
     Bool,
     /// Also numbers. The types that the error lists, in its order.
     Lax(&'static str),
+    Number(&'static str),
+    /// true, false or null, by the message of other fields
+    Yes,
     /// A number from 0
     Count(&'static str),
     Doc,
@@ -53,7 +56,10 @@ fn kind(cmd: &str, e: &El) -> Option<Kind> {
         (_, b"let" | b"collation") => Doc,
         ("aggregate", b"allowDiskUse") => Strict,
         ("aggregate", b"bypassDocumentValidation") => Lax("[decimal, long, int, bool, double]"),
+        ("mapReduce" | "mapreduce", b"jsMode" | b"verbose" | b"bypassDocumentValidation") => Yes,
         (_, b"bypassDocumentValidation") => Lax(NUMS),
+        ("mapReduce" | "mapreduce", b"query" | b"sort") => Doc,
+        ("mapReduce" | "mapreduce", b"limit") => Number("[decimal, int, long, double]"),
         ("count", b"skip") => Count("[long, int, decimal, double]"),
         ("distinct", b"key") => Must(STR),
         ("insert" | "update" | "delete", b"ordered") => Bool,
@@ -80,13 +86,15 @@ fn value(at: &str, name: &str, k: Kind, e: &El) -> Res<()> {
     let none = matches!(e.t, NULL | UNDEF);
     match k {
         Strict if e.t != BOOL => err(TYPE, format!("Field '{name}' should be a boolean value, but found: {}", type_name(e.t))),
+        Yes => is(at, e, BOOL),
         Old(t) if e.t != t => err(TYPE, format!("Expected field {name} to be of type {}", type_name(t))),
         Hint if !matches!(e.t, STR | DOC) => err(PARSE, "Hint must be a string or an object"),
         Must(_) if none => absent(at),
         _ if none => Ok(()),
         Bool => is(at, e, BOOL),
         Lax(_) if e.t == BOOL || e.is_num() => Ok(()),
-        Count(types) | Lax(types) if !e.is_num() => wrong(at, e.t, &format!("s '{types}'")),
+        Count(types) | Number(types) if !e.is_num() => wrong(at, e.t, &format!("s '{types}'")),
+        Lax(types) if !e.is_num() => wrong(at, e.t, &format!("s '{types}'")),
         Count(_) => match e.as_i64() {
             Some(n) if n < 0 => bad(format!("BSON field '{name}' value must be >= 0, actual value '{n}'")),
             _ => Ok(()),
@@ -132,11 +140,12 @@ fn own(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
 }
 fn fits(k: &Kind, e: &El) -> bool {
     match k {
-        Kind::Strict | Kind::Bool | Kind::Lax(_) => e.t == BOOL,
+        Kind::Strict | Kind::Bool | Kind::Yes | Kind::Lax(_) => e.t == BOOL,
         Kind::Doc => e.t == DOC,
         Kind::List => e.t == ARRAY,
         Kind::Must(t) | Kind::Old(t) => e.t == *t,
         Kind::Hint => matches!(e.t, DOC | STR),
+        Kind::Number(_) => e.is_num(),
         Kind::Count(_) => e.t == I32 && e.as_i64().is_some_and(|n| n >= 0),
         Kind::Of(_) | Kind::Batch => false,
     }

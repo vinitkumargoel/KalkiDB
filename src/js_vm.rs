@@ -335,6 +335,8 @@ pub struct Vm {
     /// What library functions hold on to while scripts run below them.
     pub temp: Vec<Val>,
     pub global: Id,
+    /// Have the global variables of a command been made?
+    pub scoped: bool,
     pub bytes: usize,
     pub gc_at: usize,
     pub mem: Mem,

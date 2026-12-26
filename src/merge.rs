@@ -262,12 +262,12 @@ impl Rules {
                 return Ok(false);
             }
             let mut buf = vec![];
-            return store(c, d, log, None, ready(doc, true, &mut buf)?).map_err(|e| self.failed(e));
+            return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e));
         };
         let u = match (&self.matched, pipe) {
             (Matched::Fail, _) => {
                 let mut buf = vec![];
-                return store(c, d, log, None, ready(doc, true, &mut buf)?).map_err(|e| self.failed(e));
+                return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e));
             }
             (Matched::Keep, _) => return Ok(true),
             (Matched::Replace, _) => Update::Replace(doc.to_vec()),
@@ -289,7 +289,7 @@ impl Rules {
         let Some(old) = d.doc(log, rid) else { return Ok(false) };
         let (new, _) = u.apply(old, &M::True, false).map_err(|e| self.failed(e))?;
         if new != old {
-            store(c, d, log, Some((rid, old)), &new).map_err(|e| self.failed(e))?;
+            store(c, d, log, Some((rid, old)), &new, env.run.unchecked).map_err(|e| self.failed(e))?;
         }
         Ok(true)
     }
@@ -303,13 +303,14 @@ impl Rules {
             66 => "$merge failed to update the matching document, did you attempt to modify the _id or the shard key?",
             _ => "",
         };
-        let e = if fails { e } else { e.writing("update") };
+        let whole = e.code == 121 && self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge);
+        let e = if fails || whole { e } else { e.writing("update") };
         if what.is_empty() { e } else { e.inside(what) }
     }
 }
 /// Stores a document the way its collection wants it, in place of an old one or as a new one.
-fn store(c: &Coll, d: &mut Data, log: &Log, old: Option<(u32, &[u8])>, doc: &[u8]) -> Res<bool> {
-    let new = crate::cmd::fit(c, doc, old.map(|o| o.1), false)?;
+fn store(c: &Coll, d: &mut Data, log: &Log, old: Option<(u32, &[u8])>, doc: &[u8], unchecked: bool) -> Res<bool> {
+    let new = crate::cmd::fit(c, doc, old.map(|o| o.1), unchecked)?;
     match old {
         Some((rid, _)) => d.replace(log, c, rid, &new)?,
         None => _ = d.insert(log, c, &new)?,

@@ -807,7 +807,7 @@ pub fn explain(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let b = cx.arg.v;
     let name = iter(b).next().map_or(b"" as &[u8], |e| e.key);
-    if !matches!(name, b"find" | b"count" | b"distinct" | b"aggregate" | b"update" | b"delete" | b"findAndModify" | b"findandmodify" | b"mapReduce" | b"bulkWrite") {
+    if !matches!(name, b"find" | b"count" | b"distinct" | b"aggregate" | b"update" | b"delete" | b"findAndModify" | b"findandmodify" | b"mapReduce" | b"mapreduce" | b"bulkWrite") {
         let name = String::from_utf8_lossy(name);
         if crate::cmd::options(&name).is_none() {
             return err(59, format!("Explain failed due to unknown command: {name}"));
@@ -945,9 +945,13 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
                 _ => "DELETE",
             };
         }
-        "aggregate" => {
-            let (mut a, _) = open_agg(cx, &body)?;
-            let mut stages: Vec<Vec<u8>> = get(&body, b"pipeline").iter().flat_map(|p| p.items()).map(|s| s.v.to_vec()).collect();
+        "aggregate" | "mapReduce" | "mapreduce" => {
+            let (mut a, mut stages) = if name == "aggregate" {
+                (open_agg(cx, &body)?.0, get(&body, b"pipeline").iter().flat_map(|p| p.items()).map(|s| s.v.to_vec()).collect::<Vec<_>>())
+            } else {
+                let job = crate::mapreduce::open(cx, &body, &iter(&body).next().unwrap_or(El::MISSING), true)?;
+                (job.agg, job.stages)
+            };
             while let Some(v) = c.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {
                 stages.splice(..0, iter(&v.pipeline).map(|s| s.v.to_vec()));
                 ns = format!("{db}.{}", v.on);
@@ -977,6 +981,9 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
                     input = "$geoNearCursor";
                 } else if stages.iter().any(|s| !planned(s)) {
                     rest = stages.iter().skip_while(|s| planned(s)).cloned().collect();
+                    if name != "aggregate" {
+                        s.proj = Some((iter(&rest.remove(0)).next().map_or(vec![], |p| p.v.to_vec()), false));
+                    }
                 }
             }
             if run && crate::stage::stores(b).is_none() {
@@ -990,7 +997,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
         _ => return err(59, format!("Explain failed due to unknown command: {name}")),
     }
     let quick = s.name == "COUNT" && matches!(q.filter, M::True) && q.hint.is_none();
-    if name != "aggregate" && !view {
+    if !matches!(name, "aggregate" | "mapReduce" | "mapreduce") && !view {
         s.filter = Part::read(&filter);
         (s.sort, s.keys, s.bounded) = (q.sort.clone(), q.keys, q.bounds.is_some());
         s.hinted |= q.hint.is_some();

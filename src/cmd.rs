@@ -370,6 +370,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "getMore" => Spec(get_more, Signed, false),
         "bulkWrite" => Spec(bulk::bulk_write, Signed, false),
         "aggregate" => Spec(aggregate, Signed, false),
+        "mapReduce" | "mapreduce" => Spec(crate::mapreduce::run, Signed, true),
         "findAndModify" | "findandmodify" => Spec(find_and_modify, Ns("find"), false),
         "count" => Spec(count, Ns("find"), false),
         "distinct" => Spec(distinct, Ns("find"), false),
@@ -594,6 +595,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
     let profiling = srv.db.profiling.load(Relaxed);
+    cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
     let start = (profiling || weight > 0).then(Instant::now);
@@ -1280,6 +1282,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "aggregate" => &["pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation"],
         "findAndModify" | "findandmodify" => &["query", "update", "remove", "sort", "new", "fields", "upsert", "arrayFilters", "hint", "collation", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement"],
         "count" => &["query", "includeQueryStatsMetrics", "limit", "skip", "hint", "collation", "fields"],
+        "mapReduce" | "mapreduce" => &["map", "reduce", "out", "query", "sort", "collation", "limit", "finalize", "scope", "jsMode", "verbose", "bypassDocumentValidation"],
         "distinct" => &["key", "includeQueryStatsMetrics", "query", "collation", "hint"],
         "getMore" => &["collection", "batchSize", "includeQueryStatsMetrics"],
         "bulkWrite" => &["ops", "nsInfo", "ordered", "errorsOnly", "cursor", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],

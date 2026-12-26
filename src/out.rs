@@ -106,7 +106,7 @@ impl Out {
             let mut buf = vec![];
             for doc in docs(&self.waiting) {
                 let doc = ready(doc, true, &mut buf)?;
-                d.insert(&t.db.log, &t.c, &crate::cmd::fit(&t.c, doc, None, false)?)?;
+                d.insert(&t.db.log, &t.c, &crate::cmd::fit(&t.c, doc, None, env.run.unchecked)?)?;
             }
         }
         env.run.changes += self.n as u64;

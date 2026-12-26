@@ -256,7 +256,7 @@ impl Concern {
 
 /// Commands that read, and so take a read concern other than "local".
 fn reads(name: &str) -> bool {
-    matches!(name, "find" | "count" | "distinct" | "aggregate" | "explain" | "getMore" | "dbHash" | "mapReduce")
+    matches!(name, "find" | "count" | "distinct" | "aggregate" | "explain" | "getMore" | "dbHash")
 }
 /// Checks a readConcern as far as that needs nothing but the command.
 pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {

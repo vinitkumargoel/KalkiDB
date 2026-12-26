@@ -45,6 +45,7 @@ mod js_vm;
 mod lock;
 mod log;
 mod merge;
+mod mapreduce;
 mod member;
 mod mvcc;
 mod net;
