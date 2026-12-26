@@ -209,10 +209,11 @@ const building = (place, key) => D.building.has(`${place} ${nameOf(key)}`);
 
 // ---- collections ----
 const HIDDEN = new Set(["admin", "config", "local"]);
-/** The names that listDatabases answered, admin, config and local last. */
-const inOrder = r => r.databases.map(d => d.name).sort((a, b) => HIDDEN.has(a) - HIDDEN.has(b) || (a < b ? -1 : 1));
-/** D.stale: a pipeline may have made a database since these were read. */
-const loadNames = async () => { D.dbs = inOrder(await look("admin", { listDatabases: 1, nameOnly: true, authorizedDatabases: true })); D.stale = false };
+/** The databases' names, admin, config and local last. D.stale: a pipeline may have made a database since these were read. */
+async function loadNames() {
+  D.dbs = (await look("admin", { listDatabases: 1, nameOnly: true, authorizedDatabases: true })).databases.map(d => d.name).sort((a, b) => HIDDEN.has(a) - HIDDEN.has(b) || (a < b ? -1 : 1));
+  D.stale = false;
+}
 async function loadDbs() {
   await loadNames();
   if (!D.dbs.includes(S.db)) [S.db, S.coll] = [D.dbs.find(d => !HIDDEN.has(d)) || "", ""];
@@ -307,9 +308,9 @@ const V = {
   replication: { load: loadReplication, html: replication },
   server: {
     load: async () => {
-      // one answer for the names and the size; dbStats tells of the disk, and needs a name to be asked
-      const sizes = may(look("admin", { listDatabases: 1 })), onDisk = sizes.then(r => { const db = r && inOrder(r)[0]; return db ? may(look(db, { dbStats: 1 })) : null });
-      const [all, host, opts, disk, log, tls] = await Promise.all([sizes, may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, may(look("admin", { getLog: "global" })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null]);
+      // dbStats tells of the disk, and needs the name of a database that this user may read
+      const known = !D.dbs.length || D.stale ? may(loadNames()) : null, onDisk = Promise.resolve(known).then(() => D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null);
+      const [all, host, opts, disk, log, tls] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, may(look("admin", { getLog: "global" })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null]);
       Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, log: log?.log.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean).reverse() });
     },
     html: () => head("Server", `SandpiperDB ${esc(ME.version)}, speaks the MongoDB 9.0 protocol`)
