@@ -50,16 +50,21 @@ fn correlation(v: &[V]) -> f64 {
     }
     both / one
 }
+fn listed<T>(field: &str) -> Res<T> {
+    bad(format!("The shard key contains an array field '{field}'"))
+}
 pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let b = cx.body;
     let Some(ns) = cx.arg.as_str() else { return err(TYPE, format!("BSON field 'analyzeShardKey.analyzeShardKey' is the wrong type '{}', expected type 'string'", type_name(cx.arg.t))) };
     let Some((db, coll)) = ns.split_once('.').filter(|n| !n.0.is_empty() && !n.1.is_empty()) else { return err(73, "The namespace is invalid") };
+    if let Some(k) = get(b, b"key").filter(|k| k.t == DOC) {
+        crate::cluster::check_key(k.v)?;
+    }
     cx.fields(&[("key", "o!"), ("keyCharacteristics", "b"), ("readWriteDistribution", "b"), ("sampleRate", "n"), ("sampleSize", "n")])?;
     if !router::on() && !repl::in_a_set() {
         return err(20, "Not supported on a standalone mongod");
     }
     let key = opt_doc(b, "key");
-    crate::cluster::check_key(key)?;
     let hashed = |e: &El| e.as_str() == Some("hashed");
     let (rate, size) = (get(b, b"sampleRate"), get(b, b"sampleSize"));
     if rate.is_some() && size.is_some() {
@@ -99,7 +104,14 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if about && total == 0 {
         return err(20, "Cannot analyze a shard key for an empty collection: CollectionIsEmptyLocally: Cannot analyze the characteristics of a shard key for an empty collection");
     }
+    let names: Vec<&str> = iter(key).map(|e| std::str::from_utf8(e.key).unwrap_or("")).collect();
     if about && !queries && fit.is_none() {
+        for n in names {
+            let any = stage("$match", |o| o.doc(n, &doc(|o| o.str("$type", "array"))));
+            if !ask(cx, db, coll, vec![any, doc(|o| o.i32("$limit", 1))], false)?.is_empty() {
+                return listed(n);
+            }
+        }
         return err(20, "Cannot analyze the characteristics of a shard key that does not have a supporting index");
     }
     let sample = match (rate, size) {
@@ -107,7 +119,6 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         (_, Some(s)) => s.as_i64().unwrap_or(i64::MAX),
         _ => 10_000_000,
     };
-    let names: Vec<&str> = iter(key).map(|e| std::str::from_utf8(e.key).unwrap_or("")).collect();
     let values = stage("$group", |o| {
         let d = o.begin_el(DOC, b"_id");
         names.iter().enumerate().for_each(|(i, n)| o.str(&format!("k{i}"), &format!("${n}")));
@@ -124,8 +135,14 @@ pub fn run(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.raw(NULL, b"_id", &[]);
         o.doc("d", &doc(|o| o.i32("$sum", 1)));
         o.doc("s", &doc(|o| o.str("$sum", "$n")));
+        for i in 0..names.len() {
+            o.doc(&format!("a{i}"), &doc(|o| o.doc("$max", &doc(|o| o.raw(ARRAY, b"$isArray", &V::array([V::str(&format!("$_id.k{i}"))]).b)))));
+        }
     }));
     let counts = ask(cx, db, coll, p, false)?.pop().unwrap_or_default();
+    if let Some((_, n)) = names.iter().enumerate().find(|(i, _)| opt_bool(&counts, &format!("a{i}"), false)) {
+        return listed(n);
+    }
     let distinct = opt_int(&counts, "d", 0);
     if queries && distinct < 99 {
         return err(4952606, format!("Failed to find split points that partition the data into 100 chunks with roughly equal number of documents using the shard key being analyzed :: caused by :: The shard key provided does not have enough cardinality to make the required number of chunks of 100, it can only make {} chunks", distinct + 1));

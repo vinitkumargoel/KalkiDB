@@ -1148,7 +1148,9 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
         let others: Vec<String> = names.iter().map(|n| format!("{db}.{n}")).collect();
         let mut all: Vec<&str> = others.iter().map(|s| &s[..]).collect();
         all.push(&ns);
-        let r = repeat(m, &all, safe, || once(m, db, &coll, &named, &ns, &others, &p, rest, vars, asks, apart));
+        let go = || once(m, db, &coll, &named, &ns, &others, &p, rest, vars, asks, apart);
+        // the stages are read here once more, and may use the variables of a $lookup
+        let r = repeat(m, &all, safe, || crate::expr::giving(vars.iter().map(|v| &v.0[..]), go));
         match r {
             Err(e) if e.code == ELSEWHERE => {
                 depth += 1;
@@ -1253,6 +1255,10 @@ fn copy_rest(o: &mut Vec<u8>, rest: &[u8], vars: &[(String, V<'static>)]) {
             o.el(&e);
         }
         for (n, v) in vars {
+            if v.t == MISSING {
+                o.str(n, "$$REMOVE");
+                continue;
+            }
             let d = o.begin_el(DOC, n.as_bytes());
             o.raw(v.t, b"$literal", &v.b);
             o.end(d);
@@ -1629,8 +1635,40 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
         }
     }
     out.errors.sort_by_key(|e| e.0);
+    for mut same in std::mem::take(&mut out.errors).into_iter().fold(vec![], |mut v: Vec<Vec<(usize, Err)>>, e| {
+        match v.last_mut() {
+            Some(l) if l[0].0 == e.0 => l.push(e),
+            _ => v.push(vec![e]),
+        }
+        v
+    }) {
+        out.errors.push(if same.iter().all(|e| e.1.code == same[0].1.code) { same.swap_remove(0) } else { together(same) });
+    }
     out.made.sort_by_key(|e| e.0);
     Ok(out)
+}
+/// The errors of several shards about one statement, as one.
+fn together(all: Vec<(usize, Err)>) -> (usize, Err) {
+    let why: Vec<V> = all
+        .iter()
+        .map(|(i, e)| {
+            V::own(
+                DOC,
+                doc(|o| {
+                    o.i32("index", *i as i32);
+                    o.i32("code", e.code);
+                    o.str("errmsg", &e.msg);
+                    o.extend_from_slice(&e.extra);
+                }),
+            )
+        })
+        .collect();
+    let mut extra = vec![];
+    let i = extra.begin_el(DOC, b"errInfo");
+    extra.raw(ARRAY, b"causedBy", &V::array(why).b);
+    extra.end(i);
+    let msg = all.iter().map(|e| &e.1.msg[..]).collect::<Vec<_>>().join(" :: and :: ");
+    (all[0].0, Err { code: 65, msg, extra })
 }
 /// Gives a document that an update moves out of its shard its new place. In a transaction, that removes it on one shard and
 /// adds it on the other. A retryable write gets a transaction of its own. Gives that one's answer.
@@ -1974,8 +2012,24 @@ impl<'a> R<'a, '_> {
                 work::look()?;
                 let Some((at, d)) = seek(self.cx, self.m, &r, &ns, &to, q, b)? else {
                     if !up {
-                        // it says so in the usual words
-                        return self.one(&to[0], self.body(&r, &[], |_| ()), false);
+                        // it says so in the usual words, but where several were asked, a remove speaks of updates too
+                        let a = self.one(&to[0], self.body(&r, &[], |_| ()), false)?;
+                        let last = opt_doc(&a, "lastErrorObject");
+                        if opt_int(last, "n", 1) > 0 || get(last, b"updatedExisting").is_some() {
+                            return Ok(a);
+                        }
+                        return Ok(doc(|o| {
+                            for e in iter(&a) {
+                                if e.key != b"lastErrorObject" {
+                                    o.el(&e);
+                                    continue;
+                                }
+                                let l = o.begin_el(DOC, e.key);
+                                iter(last).for_each(|x| o.el(&x));
+                                o.bool("updatedExisting", false);
+                                o.end(l);
+                            }
+                        }));
                     }
                     let new = made_of(self.cx, b)?;
                     let at = t.at(&t.key.of(&new)?).shard.to_string();

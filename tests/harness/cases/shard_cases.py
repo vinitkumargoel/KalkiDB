@@ -188,6 +188,32 @@ def case(name, seed):
 CASES += [case(f"many questions to two shards, {n}", n) for n in range(6)]
 
 
+
+def few(x):
+    """What the random questions found once."""
+    a, n = x.client().admin, x.name
+    x.db.s.insert_many([{"_id": i, "k": i, "g": i % 3, "l": [i, 1], "v": {3: "a", 40: "b"}.get(i, i)} for i in range(60)])
+    a.command("shardCollection", f"{n}.s", key={"_id": 1})
+    a.command("split", f"{n}.s", middle={"_id": 30})
+    a.command("moveChunk", f"{n}.s", find={"_id": 40}, to="shard1")
+    out = []
+    for g in ("$g", "$nothing", "$$REMOVE", {"$literal": None}):
+        look = {"$lookup": {"from": "s", "let": {"g": g}, "pipeline": [{"$match": {"$expr": {"$eq": ["$k", "$$g"]}}}, {"$project": {"v": 1}}], "as": "j"}}
+        out.append(ask(x, {"aggregate": "s", "pipeline": [{"$project": {"k": 1, "g": 1}}, look, {"$sort": {"_id": 1}}], "cursor": {"batchSize": 5}}))
+    for _ in range(2):
+        out.append(ask(x, {"mapReduce": "s", "map": Code("function() { emit(this.g, this.k) }"), "reduce": Code("function(k, v) { return Array.sum(v) }"), "finalize": Code("function(k, v) { return v + by }"), "scope": {"by": 3}, "out": {"reduce": "o"}}))
+    both = {"_id": {"$in": [3, 40]}}
+    out.append(ask(x, {"update": "s", "updates": [{"q": both, "u": {"$inc": {"v": 1}}, "multi": True}, {"q": {}, "u": {"$inc": {"g": 1}}, "multi": True}], "ordered": False})["n"])
+    # which shard's error comes first is chance
+    e = ask(x, {"update": "s", "updates": [{"q": both, "u": [{"$set": {"g": {"$cond": [{"$eq": ["$_id", 3]}, {"$add": ["$v", 1]}, {"$divide": [1, 0]}]}}}], "multi": True}]})["writeErrors"]
+    out.append([(d["index"], d["code"], sorted(c["code"] for c in d["errInfo"]["causedBy"])) for d in e])
+    out.append(ask(x, {"analyzeShardKey": "@s", "key": {"l": 1}, "readWriteDistribution": False}))
+    return out + [ask(x, {"findAndModify": "s", "query": q, "remove": True}) for q in ({"k": -1}, {"_id": -1})]
+
+
+CASES.append({"area": "Large features and tools", "feature": "Sharding", "name": "variables, scopes and errors over two shards", "on": "sharded", "alone": True, "timeout": 60, "call": few})
+
+
 def generate(seed):
     """The number in the name repeats a case: spread(x, number)."""
     R = random.Random(seed)

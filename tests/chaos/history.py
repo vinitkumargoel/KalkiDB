@@ -90,6 +90,9 @@ def check(history, final, most=8):
                     break
                 problem("read what never was", f"{k} from position {at}: read {l[at:at + 4]}, in the end {final.get(k, [])[at:at + 4]}; written by {w}; read by {t}")
                 continue
+            if t.ok is not True and not any((a, b) in place for o_, a, b in t.ops if o_ == "a") and any(writer[v].ended >= t.ended for v in l if v in writer):
+                view.clear()  # the same, only that the second try got the same place in the list: when it came there is not known from this
+                break
             if view.setdefault(k, len(l)) != len(l):
                 problem("read changed inside a transaction", f"{k}: {view[k]} then {len(l)} values, {t}")
             if l and l[-1] in writer and last_of[writer[l[-1]], k] != l[-1]:
@@ -249,6 +252,8 @@ def self_test():
         "aborted kept": ([t(1, [A("x", 1)], ok=False)], {"x": [1]}, "aborted write kept"),
         "undone, and saw a first try": ([t(1, [A("x", 1)]), t(2, [A("x", 2)], 0, 50), t(3, [R("x", 2), A("x", 3)], 0, 40, ok=None)], {"x": [1, 2]}, None),
         "aborted, and saw a first try": ([t(1, [A("x", 1)]), t(2, [A("x", 2)], 0, 50), t(3, [R("x", 2), A("x", 3)], 0, 40, ok=False)], {"x": [1, 2]}, None),
+        "aborted, and saw a first try whose second got the same place": ([t(2, [A("x", 2)], 0, 50), t(3, [R("x", 2), A("x", 3)], 0, 20, ok=False), t(1, [R("x"), A("y", 1)], 30, 60)], {"x": [2], "y": [1]}, None),
+        "aborted, but saw what was confirmed": ([t(2, [A("x", 2)], 0, 10), t(3, [R("x", 2), A("x", 3)], 0, 20, ok=False), t(1, [R("x"), A("y", 1)], 30, 60)], {"x": [2], "y": [1]}, "impossible order"),
         "undone, but the write was long confirmed": ([t(1, [A("x", 1)]), t(2, [A("x", 2)], 0, 5), t(3, [R("x", 2), A("x", 3)], 10, 40, ok=None)], {"x": [1, 2]}, "read what never was"),
         "confirmed, and saw a first try": ([t(1, [A("x", 1)]), t(2, [A("x", 2)], 0, 50), t(3, [R("x", 2)], 0, 40)], {"x": [1, 2]}, "read what never was"),
         "aborted read": ([t(1, [A("x", 1)], ok=False), t(2, [R("x", 1)])], {"x": []}, "read what never was"),
