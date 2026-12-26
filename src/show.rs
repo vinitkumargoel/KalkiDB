@@ -1,6 +1,6 @@
 //! Values as text: for $toString, for messages and for explain.
 use crate::bson::*;
-use crate::date::{self, Zone};
+use crate::date_format::iso;
 
 pub fn fmt_f64(d: f64) -> String {
     if d.is_nan() {
@@ -50,7 +50,7 @@ pub fn to_string(e: &El) -> Option<String> {
         DEC => dec_string(e.v),
         BOOL => (e.v[0] != 0).to_string(),
         OID => e.v.iter().map(|b| format!("{b:02x}")).collect(),
-        DATE => date::format("%Y-%m-%dT%H:%M:%S.%LZ", e.millis(), &Zone::Fixed(0)).ok()?,
+        DATE => iso(e.millis(), "Z")?,
         _ => return None,
     })
 }

@@ -104,7 +104,7 @@ pub fn say(severity: char, part: &str, msg: &str) {
             c => text.push(c),
         }
     }
-    let at = crate::date::Zone::get("UTC").and_then(|z| crate::date::format("%Y-%m-%dT%H:%M:%S.%L+00:00", now_ms(), &z)).unwrap_or_default();
+    let at = crate::date_format::iso(now_ms(), "+00:00").unwrap_or_default();
     let ctx = std::thread::current().name().unwrap_or("main").to_string();
     let line = format!(r#"{{"t":{{"$date":"{at}"}},"s":"{severity}","c":"{part}","id":0,"ctx":"{ctx}","msg":"{text}"}}"#);
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());

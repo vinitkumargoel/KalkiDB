@@ -601,7 +601,7 @@ pub fn shown(e: &El) -> String {
         MISSING => "MISSING".into(),
         DOC => format!("{{{}}}", list(true)),
         ARRAY => format!("[{}]", list(false)),
-        DATE => crate::date::Zone::get("UTC").and_then(|z| crate::date::format("%Y-%m-%dT%H:%M:%S.%LZ", e.millis(), &z)).unwrap_or_default(),
+        DATE => crate::date_format::iso(e.millis(), "Z").unwrap_or_default(),
         _ => expr::json(e),
     }
 }

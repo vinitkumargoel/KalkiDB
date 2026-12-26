@@ -3,6 +3,7 @@ use crate::acc::{AccDef, Op};
 use crate::acc_parse::{constant, operator};
 use crate::agg::{Stage, place};
 use crate::bson::*;
+use crate::date::Unit;
 use crate::dec::Dec;
 use crate::err::*;
 use crate::expr::{self, Ex, SortSpec, json};
@@ -37,7 +38,7 @@ impl Bound {
 pub struct Range {
     pub lo: Bound,
     pub hi: Bound,
-    pub unit: Option<&'static str>,
+    pub unit: Option<Unit>,
 }
 /// What is made of the rows; `Win::acc` has the argument.
 #[derive(Clone)]
@@ -410,7 +411,7 @@ impl<'a> Spec<'a> {
         let u = match u {
             None => None,
             Some(u) => match u.as_str() {
-                Some(s) => Some(unit(s)?.0),
+                Some(s) => Some(Unit::parse(unit(s)?.0)?),
                 None => return parse("'unit' must be a string"),
             },
         };

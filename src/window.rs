@@ -11,6 +11,7 @@ use crate::heap;
 use crate::slide::{Pair, Slide, pair};
 use crate::window_parse::{Bound, Fun, Rows, Win, array_partition};
 use crate::work::{self, Mem};
+use crate::zone::Zone;
 use std::cell::Cell;
 use std::cmp::Ordering;
 
@@ -133,7 +134,6 @@ struct Run<'d> {
     hi: usize,
     mem: Mem,
 }
-static UTC: std::sync::LazyLock<std::sync::Arc<date::Zone>> = std::sync::LazyLock::new(|| date::Zone::get("UTC").expect("UTC is always known"));
 /// Finds what $minMaxScaler needs.
 static LOW: std::sync::LazyLock<[AccDef; 2]> = std::sync::LazyLock::new(|| [Op::Min, Op::Max].map(|op| AccDef::new("", op, Ex::Const(V::null()))));
 
@@ -201,7 +201,7 @@ impl<'d> Run<'d> {
             _ => {}
         }
         let end = |by: &V| match r.unit {
-            Some(u) => Res::Ok(V::date(date::add(x.el().millis(), u, by.el().as_i64().unwrap_or(0), &UTC)?)),
+            Some(u) => Res::Ok(V::date(date::add(x.el().millis(), u, by.el().as_i64().unwrap_or(0), &Zone::Utc)?)),
             None => Ok(add(&x.el(), &by.el())),
         };
         // both ends only move on

@@ -8,6 +8,7 @@ use crate::js_num;
 use crate::js_parse::Text;
 use crate::js_text::{Buf, quote, trimmed};
 use crate::js_vm::{Val::*, *};
+use crate::zone::Zone;
 
 // ---- dates ----
 
@@ -29,8 +30,13 @@ fn time(p: [f64; 7]) -> f64 {
     day * DAY + p[3] * 3_600_000.0 + p[4] * 60_000.0 + p[5] * 1000.0 + p[6]
 }
 fn parts(t: f64) -> [f64; 7] {
-    let p = date::parts(t as i64);
-    [p.y, p.mo - 1, p.d, p.h, p.mi, p.s, p.ms].map(|x| x as f64)
+    let p = date::Local::new(t as i64, &Zone::Utc);
+    let (y, m, d) = date::civil(p.day);
+    [y, m - 1, d, p.hour(), p.minute(), p.second(), p.ms as i64].map(|x| x as f64)
+}
+/// 0 is Sunday.
+fn day_of_week(t: f64) -> i64 {
+    date::Local::new(t as i64, &Zone::Utc).weekday()
 }
 fn date_of(js: &mut Js, this: Val, name: &str) -> R<f64> {
     if let Obj(o) = this
@@ -268,7 +274,7 @@ fn year_text(y: f64) -> String {
 }
 fn day_text(t: f64) -> String {
     let p = parts(t);
-    let w = date::parts(t as i64).wd as usize;
+    let w = day_of_week(t) as usize;
     format!("{} {} {:02} {}", DAYS[w], MONTHS[p[1] as usize], p[2], year_text(p[0]))
 }
 fn clock(t: f64) -> String {
@@ -322,7 +328,7 @@ macro_rules! text {
 }
 fn weekday(js: &mut Js, this: Val) -> R<Val> {
     let t = date_of(js, this, "getDay")?;
-    Ok(Num(if t.is_nan() { t } else { date::parts(t as i64).wd as f64 }))
+    Ok(Num(if t.is_nan() { t } else { day_of_week(t) as f64 }))
 }
 pub static DATE_PROTO: &[Spec] = &[
     f("getTime", 0, |js, this, _| date_of(js, this, "getTime").map(Num)),
@@ -380,7 +386,7 @@ pub static DATE_PROTO: &[Spec] = &[
     text!("toGMTString", utc_text),
     text!("toLocaleString", |t| {
         let p = parts(t);
-        format!("{} {} {:2} {} {}", DAYS[date::parts(t as i64).wd as usize], MONTHS[p[1] as usize], p[2], clock(t), p[0])
+        format!("{} {} {:2} {} {}", DAYS[day_of_week(t) as usize], MONTHS[p[1] as usize], p[2], clock(t), p[0])
     }),
     text!("toLocaleDateString", |t| {
         let p = parts(t);
@@ -402,7 +408,7 @@ pub static DATE_PROTO: &[Spec] = &[
 ];
 fn utc_text(t: f64) -> String {
     let p = parts(t);
-    format!("{}, {:02} {} {} {} GMT", DAYS[date::parts(t as i64).wd as usize], p[2], MONTHS[p[1] as usize], year_text(p[0]), clock(t))
+    format!("{}, {:02} {} {} {} GMT", DAYS[day_of_week(t) as usize], p[2], MONTHS[p[1] as usize], year_text(p[0]), clock(t))
 }
 fn shell_date(t: f64) -> String {
     if t.is_nan() { "ISODate(\"0NaN-NaN-NaNTNaN:NaN:NaNZ\")".into() } else { format!("ISODate(\"{}\")", iso_text(t).replace(".000", "")) }

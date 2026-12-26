@@ -15,6 +15,10 @@ mod collation;
 mod compress;
 mod config;
 mod date;
+mod date_format;
+mod date_grammar;
+mod date_ops;
+mod date_text;
 mod dec;
 mod densify;
 mod distinct;
@@ -95,6 +99,7 @@ mod users;
 mod window;
 mod window_parse;
 mod work;
+mod zone;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};

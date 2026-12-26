@@ -1,11 +1,11 @@
 //! Operators that still have to move to the files of their kind.
 use crate::bson::*;
-use crate::date::{self, Zone};
+use crate::zone::Zone;
 use crate::dec::{Dec, Round};
 use crate::err::*;
 use crate::expr::{Ctx, Ex, merge};
 use crate::num::{add, arith, multiply};
-use crate::ops::{Call, EMPTY_ARRAY, MANY, Op, Wrong, array, fault, list, named};
+use crate::ops::{Call, EMPTY_ARRAY, MANY, Op, Wrong, array, fault, named};
 use crate::regex::Regex;
 use crate::show::{json, to_string};
 use crate::work;
@@ -86,27 +86,6 @@ pub const OPS: &[Op] = &[
     Op::list("$tsSecond", 1, 1, plain),
     Op::list("$tsIncrement", 1, 1, plain),
     Op::own("$rand", |o, _| Ok(Ex::Call(Box::new(Call::new(o, vec![])))), plain).impure(),
-    Op::lazy("$year", read_part, call_named),
-    Op::lazy("$month", read_part, call_named),
-    Op::lazy("$dayOfMonth", read_part, call_named),
-    Op::lazy("$hour", read_part, call_named),
-    Op::lazy("$minute", read_part, call_named),
-    Op::lazy("$second", read_part, call_named),
-    Op::lazy("$millisecond", read_part, call_named),
-    Op::lazy("$dayOfWeek", read_part, call_named),
-    Op::lazy("$dayOfYear", read_part, call_named),
-    Op::lazy("$week", read_part, call_named),
-    Op::lazy("$isoWeek", read_part, call_named),
-    Op::lazy("$isoWeekYear", read_part, call_named),
-    Op::lazy("$isoDayOfWeek", read_part, call_named),
-    Op::lazy("$dateToString", read_named, call_named),
-    Op::lazy("$dateFromString", read_named, call_named),
-    Op::lazy("$dateTrunc", read_named, call_named),
-    Op::lazy("$dateAdd", read_named, call_named),
-    Op::lazy("$dateSubtract", read_named, call_named),
-    Op::lazy("$dateDiff", read_named, call_named),
-    Op::lazy("$dateToParts", read_named, call_named),
-    Op::lazy("$dateFromParts", read_named, call_named),
     Op::lazy("$regexMatch", read_named, call_named),
     Op::lazy("$regexFind", read_named, call_named),
     Op::lazy("$regexFindAll", read_named, call_named),
@@ -139,14 +118,6 @@ fn wrong(name: &'static str, w: Wrong) -> Err {
         },
     )
 }
-fn read_part(op: &'static Op, e: &El) -> Res<Ex> {
-    let one = if e.t == ARRAY { iter(e.v).next().unwrap_or(El::MISSING) } else { *e };
-    if one.t == DOC && get(one.v, b"date").is_some() {
-        return Ok(named(op, &one, PART, wrong)?.fold());
-    }
-    Ok(Call::new(op, list(op.name, e, 1, 1)?).fold())
-}
-const PART: &[&str] = &["date", "|", "timezone"];
 fn read_named(op: &'static Op, e: &El) -> Res<Ex> {
     if op.name == "$getField" && !(e.t == DOC && get(e.v, b"field").is_some()) {
         return Ok(Ex::Call(Box::new(Call::new(op, vec![crate::expr::parse(e)?, Ex::Path(None, vec![])]))));
@@ -158,21 +129,13 @@ fn read_named(op: &'static Op, e: &El) -> Res<Ex> {
     Ok(c.fold())
 }
 fn names(op: &str) -> &'static [&'static str] {
-    NAMED.iter().find(|n| n.0 == op).map_or(PART, |n| n.1)
+    NAMED.iter().find(|n| n.0 == op).map_or(&[], |n| n.1)
 }
 fn position(op: &str, name: &str) -> Option<usize> {
     names(op).iter().filter(|n| **n != "|").position(|n| *n == name)
 }
 /// name, argument names; those after "|" are optional
 const NAMED: &[(&str, &[&str])] = &[
-    ("$dateToString", &["date", "|", "format", "timezone", "onNull"]),
-    ("$dateFromString", &["dateString", "|", "format", "timezone", "onError", "onNull"]),
-    ("$dateTrunc", &["date", "unit", "|", "binSize", "timezone", "startOfWeek"]),
-    ("$dateAdd", &["startDate", "unit", "amount", "|", "timezone"]),
-    ("$dateSubtract", &["startDate", "unit", "amount", "|", "timezone"]),
-    ("$dateDiff", &["startDate", "endDate", "unit", "|", "timezone", "startOfWeek"]),
-    ("$dateToParts", &["date", "|", "timezone", "iso8601"]),
-    ("$dateFromParts", &["|", "year", "month", "day", "hour", "minute", "second", "millisecond", "timezone", "isoWeekYear", "isoWeek", "isoDayOfWeek"]),
     ("$regexMatch", &["input", "regex", "|", "options"]),
     ("$regexFind", &["input", "regex", "|", "options"]),
     ("$regexFindAll", &["input", "regex", "|", "options"]),
@@ -283,7 +246,7 @@ pub fn convert(e: &El, to: u8) -> Res<V<'static>> {
                 Some(i) => V::date(i),
                 None => return over(),
             },
-            STR => match e.as_str().and_then(|s| date::read(s, None, &Zone::Fixed(0))) {
+            STR => match e.as_str().and_then(|s| crate::date_text::read(s.as_bytes(), None, &Zone::Utc).ok()) {
                 Some(d) => V::date(d),
                 None => return err(241, format!("Error parsing date string '{}'", e.as_str().unwrap_or(""))),
             },
@@ -304,14 +267,6 @@ pub fn convert(e: &El, to: u8) -> Res<V<'static>> {
         }
         _ => return fail(),
     })
-}
-fn as_date(e: &El) -> Option<i64> {
-    match e.t {
-        DATE => Some(e.millis()),
-        OID => Some(u32::from_be_bytes(e.v[..4].try_into().unwrap()) as i64 * 1000),
-        TS => Some((rd64(e.v) >> 32) as i64 * 1000),
-        _ => None,
-    }
 }
 /// The values themselves, or the items when there is a single array argument.
 fn flat<'x>(a: &'x [V]) -> Vec<El<'x>> {
@@ -904,9 +859,6 @@ impl<'x, 'a: 'x> Args<'x, 'a> {
             Some(v) => v.el().as_str().map_or_else(|| err(40517, format!("{} requires '{n}' to be a string, found: {}", self.0, type_name(v.t))), |s| Ok(Some(s.into()))),
         }
     }
-    fn zone(&self) -> Res<Option<std::sync::Arc<Zone>>> {
-        self.text("timezone", "UTC")?.map(|z| Zone::get(&z)).transpose()
-    }
     fn int(&self, n: &str, default: i64) -> Res<Option<i64>> {
         match self.opt(n)? {
             None => Ok(Some(default)),
@@ -914,111 +866,12 @@ impl<'x, 'a: 'x> Args<'x, 'a> {
             Some(v) => v.el().as_i64().map_or_else(|| err(5166400, format!("{} requires '{n}' to be an integer", self.0)), |i| Ok(Some(i))),
         }
     }
-    fn date(&self, n: &str) -> Res<Option<i64>> {
-        let v = self.get(n)?;
-        if v.is_nullish() {
-            return Ok(None);
-        }
-        as_date(&v.el()).map_or_else(|| err(16006, format!("can't convert from BSON type {} to Date", type_name(v.t))), |d| Ok(Some(d)))
-    }
 }
 fn call_named<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let op = f.name();
     let a = Args(op, f, c);
     const NULL: V<'static> = V::null();
-    if f.op.name != "$dateToParts" && names(op).len() == PART.len() && names(op) == PART {
-        let (Some(d), Some(z)) = (a.date("date")?, a.zone()?) else { return Ok(NULL) };
-        let p = date::parts(d + z.offset(d));
-        return Ok(match op {
-            "$isoWeekYear" => V::i64(p.iso_week().0),
-            _ => V::i32(match op {
-                "$year" => p.y,
-                "$month" => p.mo,
-                "$dayOfMonth" => p.d,
-                "$hour" => p.h,
-                "$minute" => p.mi,
-                "$second" => p.s,
-                "$millisecond" => p.ms,
-                "$dayOfWeek" => p.wd + 1,
-                "$dayOfYear" => p.yd,
-                "$week" => p.week(),
-                "$isoWeek" => p.iso_week().1,
-                _ => (p.wd + 6) % 7 + 1,
-            } as i32),
-        });
-    }
     Ok(match op {
-        "$dateToString" => {
-            let Some(d) = a.date("date")? else { return Ok(a.opt("onNull")?.unwrap_or(NULL).owned()) };
-            let Some(z) = a.zone()? else { return Ok(NULL) };
-            let default = if matches!(*z, Zone::Fixed(0)) { "%Y-%m-%dT%H:%M:%S.%LZ" } else { "%Y-%m-%dT%H:%M:%S.%L" };
-            let Some(f) = a.text("format", default)? else { return Ok(NULL) };
-            V::str(&date::format(&f, d, &z)?)
-        }
-        "$dateFromString" => {
-            let v = a.get("dateString")?;
-            if v.is_nullish() {
-                return Ok(a.opt("onNull")?.unwrap_or(NULL).owned());
-            }
-            let Some(z) = a.zone()? else { return Ok(NULL) };
-            let f = a.text("format", "")?.filter(|f| !f.is_empty());
-            match v.el().as_str().and_then(|s| date::read(s, f.as_deref(), &z)) {
-                Some(d) => V::date(d),
-                None => match a.opt("onError")? {
-                    Some(v) => v.owned(),
-                    None => return err(241, format!("Error parsing date string {}", json(&v.el()))),
-                },
-            }
-        }
-        "$dateTrunc" => {
-            let (Some(d), Some(u), Some(z), Some(b), Some(w)) = (a.date("date")?, a.text("unit", "")?, a.zone()?, a.int("binSize", 1)?, a.text("startOfWeek", "sunday")?) else { return Ok(NULL) };
-            if b <= 0 {
-                return err(5439018, "$dateTrunc requires 'binSize' to be greater than 0");
-            }
-            V::date(date::trunc(d, &u, b, &z, &w)?)
-        }
-        "$dateAdd" | "$dateSubtract" => {
-            let (Some(d), Some(u), Some(z), Some(n)) = (a.date("startDate")?, a.text("unit", "")?, a.zone()?, a.int("amount", 0)?) else { return Ok(NULL) };
-            V::date(date::add(d, &u, if op == "$dateAdd" { n } else { n.saturating_neg() }, &z)?)
-        }
-        "$dateDiff" => {
-            let (Some(x), Some(y), Some(u), Some(z), Some(w)) = (a.date("startDate")?, a.date("endDate")?, a.text("unit", "")?, a.zone()?, a.text("startOfWeek", "sunday")?) else { return Ok(NULL) };
-            V::i64(date::diff(x, y, &u, &z, &w)?)
-        }
-        "$dateToParts" => {
-            let (Some(d), Some(z)) = (a.date("date")?, a.zone()?) else { return Ok(NULL) };
-            let p = date::parts(d + z.offset(d));
-            let mut o = Vec::new();
-            let at = o.begin();
-            if El::truthy(&a.get("iso8601")?.el()) {
-                o.i32("isoWeekYear", p.iso_week().0 as i32);
-                o.i32("isoWeek", p.iso_week().1 as i32);
-                o.i32("isoDayOfWeek", ((p.wd + 6) % 7 + 1) as i32);
-            } else {
-                o.i32("year", p.y as i32);
-                o.i32("month", p.mo as i32);
-                o.i32("day", p.d as i32);
-            }
-            for (k, v) in [("hour", p.h), ("minute", p.mi), ("second", p.s), ("millisecond", p.ms)] {
-                o.i32(k, v as i32);
-            }
-            o.end(at);
-            V::own(DOC, o)
-        }
-        "$dateFromParts" => {
-            let Some(z) = a.zone()? else { return Ok(NULL) };
-            let g = |n, d| a.int(n, d);
-            let (Some(h), Some(mi), Some(s), Some(ms)) = (g("hour", 0)?, g("minute", 0)?, g("second", 0)?, g("millisecond", 0)?) else { return Ok(NULL) };
-            let day = if a.opt("isoWeekYear")?.is_some() {
-                let (Some(y), Some(w), Some(d)) = (g("isoWeekYear", 1970)?, g("isoWeek", 1)?, g("isoDayOfWeek", 1)?) else { return Ok(NULL) };
-                let jan4 = date::days(y, 1, 4);
-                jan4 - (jan4 + 3).rem_euclid(7) + (w - 1) * 7 + d - 1
-            } else {
-                let (Some(y), Some(m), Some(d)) = (g("year", 1970)?, g("month", 1)?, g("day", 1)?) else { return Ok(NULL) };
-                date::days(y, m, 1) + d - 1
-            };
-            V::date(z.to_utc(day * date::DAY + h * 3_600_000 + mi * 60_000 + s * 1000 + ms))
-        }
         "$regexMatch" | "$regexFind" | "$regexFindAll" => {
             let (input, re) = (a.get("input")?, a.get("regex")?);
             let none = || match op {
