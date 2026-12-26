@@ -95,14 +95,14 @@ while time.time() < end:
         a, b = answer(t, first + last, o), answer(t, first + BARRIER + last, o)
         runs += 1
         refused += isinstance(b, int)
-        # a filter that comes first may leave out the document that is an error
-        if a != b and not isinstance(b, int):
+        # a filter that comes first may leave out the document that is an error, and a sort that does may meet one that $unwind drops
+        if a != b and a != 16746 and not isinstance(b, int):
             bad += 1
             if bad <= 5: print("DIFFERS", first, "|", last, o, "\n  as written", a if isinstance(a, int) else [decode(x) for x in a][:6], "\n  with barrier", [decode(x) for x in b][:6])
         if them and not ties:
             m = answer(them[name].t, first + last, o)
             if type(m) != type(a) and m != 16746 or isinstance(m, list) and isinstance(a, list) and sorted(encode(shuffled(decode(x))) for x in a) != sorted(encode(shuffled(decode(x))) for x in m):
-                m2 = answer(them[name].t, first + BARRIER + last, o)
+                m2 = answer(them[name].t, [x for s in first for x in [s] + BARRIER] + last, o)   # it filters on old values in some orders
                 if m2 != b or m == m2:
                     odd += 1
                     if odd <= 5: print("MONGODB", first, "|", last, o, "\n  ours   ", a if isinstance(a, int) else [decode(x) for x in a][:6], "\n  mongodb", m if isinstance(m, int) else [decode(x) for x in m][:6])

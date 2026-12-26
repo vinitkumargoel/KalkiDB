@@ -22,7 +22,7 @@ pub fn optimize(v: &mut Vec<Stage>) {
         let mut i = i;
         while let [rest @ .., Stage::Unwind { path, index, .. }, Stage::Sort(by)] = &v[..=i]
             && !matches!(rest, [.., Stage::Lookup(l)] if l.to == *path) // those two are one stage in MongoDB
-            && !by.iter().any(|(p, _)| p.s.starts_with('\0') || meet(&p.s, &path.s) || index.as_ref().is_some_and(|x| head(&p.s) == head(&x.s)))
+            && !by.iter().any(|(p, _)| p.s.starts_with('\0') || placed(p) || meet(&p.s, &path.s) || index.as_ref().is_some_and(|x| head(&p.s) == head(&x.s)))
         {
             v.swap(i - 1, i);
             i -= 1;
@@ -273,10 +273,8 @@ fn ahead_of_redact(v: &mut Vec<Stage>) {
 /// The part of a filter that only holds for documents with certain values in them.
 fn there(m: &M) -> Option<M> {
     let sure = |v: &V| !matches!(v.t, DOC | ARRAY | NULL | UNDEF | MISSING);
-    // items of arrays move to other places when some before them are taken away
-    let place = |p: &Path| p.segs.iter().skip(1).any(|s| seg_index(s).is_some());
     let one = |m: &M| match m {
-        M::Path(at, p) if !place(at) => match p {
+        M::Path(at, p) if !placed(at) => match p {
             P::Cmp(_, v) => sure(v).then(|| m.clone()),
             P::In(v, _) => v.iter().all(sure).then(|| m.clone()),
             P::Type(_) | P::Mod(..) | P::Regex(..) | P::Bits(_) => Some(m.clone()),
@@ -290,12 +288,17 @@ fn there(m: &M) -> Option<M> {
             (!v.is_empty()).then(|| all(v))
         }
         M::Or(v) => v.iter().map(there).collect::<Option<Vec<M>>>().map(M::Or),
-        M::Path(p, P::Elem(x)) if !place(p) => there(x).map(|x| M::Path(p.clone(), P::Elem(Box::new(x)))),
+        M::Path(p, P::Elem(x)) if !placed(p) => there(x).map(|x| M::Path(p.clone(), P::Elem(Box::new(x)))),
         m => one(m),
     }
 }
 fn head(path: &str) -> &str {
     path.split('.').next().unwrap_or_default()
+}
+/// May a path name an item of an array by its place? Items move when some before them are taken away, and a document that has
+/// both such an item and a field of that name is an error to a sort.
+fn placed(p: &Path) -> bool {
+    p.segs.iter().skip(1).any(|s| seg_index(s).is_some())
 }
 /// Is one path the other or below it?
 pub fn meet(a: &str, b: &str) -> bool {
