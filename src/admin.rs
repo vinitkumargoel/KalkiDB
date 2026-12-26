@@ -1251,7 +1251,9 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     {
         return err(263, format!("Cannot create new indexes on existing collection {ns} in a multi-document transaction."));
     }
-    if txn.is_none() {
+    // all there already: nothing to wait for
+    let known = |s: &Vec<u8>| Def::parse(s).is_ok_and(|n| n.key_doc == id_key() || c.read().ready().any(|i| matches!(compare(&i.def, &n), Ok(true))));
+    if txn.is_none() && !specs.iter().all(known) {
         drop(db.take(&c)?); // what open transactions have written was not checked against a new index
     }
     let kept = c.options();

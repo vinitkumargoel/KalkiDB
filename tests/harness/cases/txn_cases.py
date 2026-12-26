@@ -160,6 +160,7 @@ case(TX, "reads outside don't wait", B(upd({}, INC, multi=True)), find(), {**fin
 for name, cmd in {"drop": {"drop": "c"}, "createIndexes": {"createIndexes": "c", "indexes": [{"key": {"a": 1}, "name": "a"}]}, "renameCollection": {"renameCollection": "@db.c", "to": "@db.x", "$db": "admin"}, "dropDatabase": {"dropDatabase": 1}, "collMod": {"collMod": "c", "validator": {"a": {"$lt": 100}}}}.items():
     case(TX, f"{name} waits for a transaction", B(upd({"_id": 1}, INC)), {"run": cmd, "client": "w", "background": True, "as": "x", "only": ["ok"]}, {"sleep": 0.3}, *([] if name == "renameCollection" else [T(upd({"_id": 2}, INC))]), commit(), {"join": "x"}, fails="maybe")
 case(TX, "a collection dropped after the first read", B(find({"_id": 1}, limit=1)), {"drop": "d"}, T({"find": "d"}, fails="maybe"), T(ins({"_id": 1}, c="d"), fails="maybe"), commit(fails="maybe"), setup={"c": C, "d": [{"_id": 5}]})
+case(TX, "createIndexes for what is there waits for nobody", {"createIndexes": "c", "indexes": [{"key": {"a": 1}, "name": "a"}]}, B(upd({"_id": 1}, INC)), {"createIndexes": "c", "indexes": [{"key": {"a": 1}, "name": "a"}, {"key": {"_id": 1}, "name": "_id_"}], "maxTimeMS": 5000}, commit(), find())
 case(TX, "an index made after the first read", B(find({"_id": 1})), {"createIndexes": "d", "indexes": [{"key": {"a": 1}, "name": "a"}]}, T(ins({"_id": 1, "a": 1}, c="d"), fails="maybe"), commit(fails="maybe"), setup={"c": C, "d": [{"_id": 5}]})
 
 # ---- errors inside
