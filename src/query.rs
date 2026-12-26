@@ -670,7 +670,10 @@ impl P {
             P::Exists => e.t != MISSING,
             P::Type(ts) => ts.contains(&e.t) && e.t != MISSING,
             P::Size(n) => e.t == ARRAY && iter(e.v).count() as i64 == *n,
-            P::Mod(d, r) => e.is_num() && truncated(e).is_ok_and(|i| i.checked_rem(*d).unwrap_or(0) == *r),
+            P::Mod(d, r) => {
+                let i = if e.t == DEC { e.as_dec().to_i64().map(|x| x.0) } else { truncated(e).ok().filter(|_| e.is_num()) };
+                i.is_some_and(|i| i.checked_rem(*d).unwrap_or(0) == *r)
+            }
             P::Regex(r, val) => match e.t {
                 STR | SYMBOL => e.as_str().is_some_and(|s| r.is_match(s)),
                 REGEX => e.v == &val.b[..],
