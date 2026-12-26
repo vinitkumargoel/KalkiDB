@@ -12,7 +12,7 @@ SandpiperDB is one program, written in Rust, that speaks the MongoDB 9.0 protoco
 - **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load.
 - **Light:** 22 MB of its own memory with a million documents loaded, where MongoDB uses 611 MB.
 - **Compatible:** MongoDB's drivers, `mongosh`, `mongodump` and `mongorestore` work with it, and
-  12,269 of 12,408 test cases give the same answer as a real MongoDB.
+  12,351 of 12,409 test cases give the same answer as a real MongoDB.
 
 > **Beta.** A single server is ready for a trial beside MongoDB, not yet to replace it: nobody has run it in production.
 > Use data you have a copy of. [What to know first](#before-you-rely-on-it)
@@ -94,16 +94,16 @@ MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the sam
 | **Replica sets** | elections, failover, rollback, read and write concerns | a set can't include MongoDB servers |
 | **Security** | users, roles, passwords, certificates, TLS | no FIPS mode |
 | **Tools** | `mongosh`, `mongodump`, `mongorestore`, `mongoexport`, `mongoimport`, GridFS | |
-| **Sharding** | | switched off, because it could lose writes |
+| **Sharding** | shards, config servers, routers, chunk moves, resharding, zones | new, so try it on a copy first; a cluster can't include MongoDB servers |
 
-Of the 558 features we test, 535 give MongoDB's answer in every case, 22 differ in part and sharding is missing.
+Of the 558 features we test, 535 give MongoDB's answer in every case and 23 differ in part. None is missing.
 [Every feature, what differs, and DocumentDB beside it](docs/compatibility.md)
 
 ## Before you rely on it
 
 A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so keep backups and check these:
 
-- **Don't shard.** The server refuses the options for it until confirmed writes are safe while data moves between shards.
+- **Sharding is the newest part.** Its known faults are fixed and it passes our tests, but use a single server or a replica set where you can.
 - **Indexes must fit in memory.** They are rebuilt at every start, so big collections start more slowly.
 - **Big sorts and groups must fit in memory too.** One may use 512 MB; past that the query fails, even with `allowDiskUse`.
 - **A power cut can lose the last 100 ms of writes**, as with MongoDB's defaults. Write with `j: true` for what must not be lost.
