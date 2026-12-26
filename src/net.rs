@@ -62,6 +62,13 @@ struct Sleep {
     calm: bool,
 }
 impl Conn {
+    /// Has the session back after a command, and maybe with a message to go on with.
+    fn has(&mut self, mut sess: Box<Session>) {
+        if let Some(m) = sess.next.take() {
+            self.input.splice(..0, m);
+        }
+        self.sess = Some(sess);
+    }
     /// Longest message taken from this client.
     fn most(&self, srv: &Server) -> usize {
         if srv.auth && self.sess.as_ref().is_some_and(|s| s.users.is_empty()) { MAX_STRANGER } else { MAX_MSG }
@@ -397,7 +404,14 @@ impl Loop {
             }
             used += len;
             let mut sess = c.sess.take().unwrap();
-            match handle(&self.srv, &mut sess, &self.stats, m, false, None, &mut self.out) {
+            let mut r = handle(&self.srv, &mut sess, &self.stats, m, false, None, &mut self.out);
+            let mut more = None;
+            while let (Outcome::Done(_), Some(m)) = (&r, sess.next.take()) {
+                r = handle(&self.srv, &mut sess, &self.stats, &m, false, None, &mut self.out);
+                more = Some(m);
+            }
+            let m = more.as_deref().unwrap_or(m);
+            match r {
                 Outcome::Done(lsn) => {
                     c.sess = Some(sess);
                     wait = wait.max(lsn);
@@ -606,7 +620,7 @@ impl Loop {
         let back = std::mem::take(&mut *self.me.inbox.lock().unwrap());
         for b in back {
             let c = self.conns[b.fd].as_mut().unwrap();
-            c.sess = Some(b.sess);
+            c.has(b.sess);
             if b.close || c.dead {
                 self.close(b.fd);
                 continue;
@@ -681,7 +695,7 @@ impl Loop {
                     self.owe(fd, w, by);
                 }
                 Outcome::Done(lsn) => {
-                    c.sess = Some(sess);
+                    c.has(sess);
                     c.out.extend_from_slice(&out);
                     if lsn > self.srv.db.log.synced() {
                         c.wait = lsn;
@@ -890,6 +904,8 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         gone: gone.clone(),
         apis: 0,
         met: false,
+        exhaust: false,
+        next: None,
         last: Default::default(),
     };
     let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, sleeps: None, owes: None, dead: false, held: Mem::default(), gone };

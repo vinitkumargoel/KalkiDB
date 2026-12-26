@@ -211,6 +211,8 @@ pub fn session() -> Session {
         gone: Default::default(),
         apis: 0,
         met: true,
+        exhaust: false,
+        next: None,
         last: Default::default(),
     }
 }

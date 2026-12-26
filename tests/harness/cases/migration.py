@@ -1,6 +1,7 @@
 """What breaks when an application moves to a database that speaks MongoDB's protocol: differences that other such databases
 document or that their users report, wrong answers that MongoDB itself once gave, and what real applications send."""
-import datetime, threading, time
+import datetime, struct, threading, time
+import bson
 from bson import Binary, DBRef, Decimal128, Int64, ObjectId, Regex, SON
 from lib import Ref
 from wire import Wire
@@ -92,7 +93,7 @@ case(REPORTED, "change streams with updateLookup, images, a filter and resuming"
 # --- Found by MongoDB's own users and fixed since; numbers are the reports in MongoDB's tracker
 
 T1 = [{"_id": 1, "a": None}, {"_id": 2}, {"_id": 3, "a": 5}, {"_id": 4, "a": Int64(5)}, {"_id": 5, "a": [None]}]
-case(FIXED, "SERVER-112772 $expr behind $group is not moved before it", {"c": T1}, *(agg({"$group": {"_id": "$a", "n": {"$sum": 1}}}, {"$match": {"$expr": e}}, {"$sort": {"n": 1}}, {"$project": {"n": 1}}) for e in ({"$eq": ["$_id", None]}, {"$eq": [{"$type": "$_id"}, "int"]}, {"$ne": ["$_id", None]}, {"$lte": ["$_id", 5]})))
+case(FIXED, "SERVER-112772 $expr behind $group is not moved before it", {"c": T1}, *(agg({"$group": {"_id": "$a", "n": {"$sum": 1}}}, {"$match": {"$expr": e}}, {"$sort": {"n": 1, "_id": 1}}, {"$project": {"n": 1}}) for e in ({"$eq": ["$_id", None]}, {"$eq": [{"$type": "$_id"}, "int"]}, {"$ne": ["$_id", None]}, {"$lte": ["$_id", 5]})))
 case(FIXED, "SERVER-106023 $or over partial indexes does not reuse a plan for other values", {"c": [{"_id": 1, "a": 0, "b": 0, "m": 0}, *({"_id": i, "a": "x", "b": i, "m": 1} for i in range(2, 9))]},
      make(*({**index(k), "partialFilterExpression": {"$or": [{"a": {"$lt": ""}}, {"$and": [{"_id": {"$eq": 0}}, {"a": {"$eq": 0}}]}]}} for k in ({"a": 1}, {"a": 1, "m": 1}, {"b": 1, "a": 1}))),
      *(s for i, z in ((0, 1), (1, 0), (0, 0), (1, "x")) for s in group([agg({"$match": {"$or": [{"a": z, "m": 0}, {"_id": i, "a": z}, {"b": 0, "a": {"$gte": z}}]}}, {"$sort": {"b": 1}}, **h) for h in ({}, {}, {"hint": {"$natural": 1}})], f"{i} {z}")))
@@ -180,3 +181,17 @@ def meet(x):
     for t in makers: t.join()
     return bad[:1]
 case(SENT, "connecting while databases are made and dropped", {}); CASES[-1].update(call=meet, state=False); del CASES[-1]["steps"]
+
+def monitor(x):
+    """A driver's monitor asks once and is then told again and again (exhaustAllowed). Node.js drops its whole pool if that ends."""
+    w = Wire(x.port); hello = {"hello": 1, "$db": "admin"}; now = w.run(hello)["topologyVersion"]
+    def ask(cmd): body = b"\0\0\1\0\0" + bson.encode(cmd); w.id += 1; w.sock.sendall(struct.pack("<iiii", 16 + len(body), w.id, 0, 2013) + body); return w.id
+    def told(last):
+        size, id_, to, _ = struct.unpack("<iiii", w.read(16)); r = w.read(size - 16); d = bson.decode(r[5:])
+        return id_, [r[0], to == last, d["ok"], d.get("isWritablePrimary"), d.get("topologyVersion") == now]
+    out = []
+    for cmd, n in ((hello, 1), ({**hello, "topologyVersion": {**now, "counter": Int64(99)}, "maxAwaitTimeMS": 100}, 1), ({**hello, "topologyVersion": {**now, "processId": ObjectId()}, "maxAwaitTimeMS": 200}, 4)):
+        last, start = ask(cmd), time.time()
+        for _ in range(n): last, r = told(last); out.append(r)
+    return [*out, .5 < time.time() - start < 2]
+case(SENT, "a driver's monitor is told of the topology without asking again", {}); CASES[-1].update(call=monitor, state=False); del CASES[-1]["steps"]

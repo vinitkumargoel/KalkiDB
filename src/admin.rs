@@ -120,6 +120,9 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     cx.sess.met = true;
     let (seen, most) = (get(cx.body, b"topologyVersion").filter(|e| e.t == DOC), get(cx.body, b"maxAwaitTimeMS").and_then(|e| e.as_i64()));
+    if cx.sess.exhaust && most.is_none() {
+        return err(51756, "An isMaster or hello request with exhaust must specify 'maxAwaitTimeMS'");
+    }
     match (seen, most) {
         (Some(_), None) => return err(31368, "A request with a 'topologyVersion' must include 'maxAwaitTimeMS'"),
         (None, Some(_)) => return err(31368, "A request with 'maxAwaitTimeMS' must include a 'topologyVersion'"),
@@ -1775,7 +1778,9 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
     let ms = took.as_millis() as i64;
     // MongoDB leaves out what is about no collection
-    let whole = cx.ns.is_none() && cx.arg.as_str().is_none();
+    let explained = if cx.name == "explain" { iter(cx.arg.v).next().and_then(|e| e.as_str()) } else { None };
+    let of = cx.arg.as_str().or(explained);
+    let whole = cx.ns.is_none() && of.is_none();
     let known = cx.name == "dbStats" || cx.name == "aggregate";
     if p.level == 0 || matches!(cx.name, "profile" | "getMore") && cx.ns.is_none() || whole && !known || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
         return;
@@ -1784,10 +1789,14 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     let d = o.begin();
     o.raw(OID, b"_id", &crate::update::new_oid());
     o.str("op", op_kind(cx.name));
-    o.str("ns", &cx.ns.clone().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| if known { format!("{}{}", cx.db, if cx.name == "aggregate" { ".$cmd.aggregate" } else { "" }) } else { format!("{}.$cmd", cx.db) }, |c| format!("{}.{c}", cx.db))));
+    o.str("ns", &cx.ns.clone().unwrap_or_else(|| of.map_or_else(|| if known { format!("{}{}", cx.db, if cx.name == "aggregate" { ".$cmd.aggregate" } else { "" }) } else { format!("{}.$cmd", cx.db) }, |c| format!("{}.{c}", cx.db))));
     o.bool("isFromPriorityPortConnection", false);
-    let c = cx.command.as_deref().unwrap_or(cx.body);
-    o.doc("command", &shown(cx.name, c));
+    let mut c = shown(cx.name, cx.command.as_deref().unwrap_or(cx.body)).to_vec();
+    // the comment of what is explained is told as that of the command too
+    if let Some(e) = get(cx.arg.v, b"comment").filter(|_| explained.is_some() && get(cx.body, b"comment").is_none()) {
+        c = crate::oplog::doc(|o| iter(&c).chain([e]).for_each(|e| o.el(&e)));
+    }
+    o.doc("command", &c);
     o.int("opid", cx.srv.next_op.load(Relaxed));
     if cx.name != "insert" {
         o.int("keysExamined", cx.run.keys as i64);

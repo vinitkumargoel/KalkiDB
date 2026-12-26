@@ -361,6 +361,8 @@ impl Def {
         o.i32("v", self.v.max(1));
         o.doc("key", &self.key_doc);
         o.str("name", &self.name);
+        let (first, rest): (Vec<_>, Vec<_>) = iter(&self.extra).partition(|e| e.key == b"background");
+        first.iter().for_each(|e| o.el(e));
         if self.unique && self.name != "_id_" {
             o.bool("unique", true);
         }
@@ -385,9 +387,7 @@ impl Def {
         if let Some(c) = self.rule {
             o.doc("collation", &c.to_doc());
         }
-        if !self.extra.is_empty() {
-            iter(&self.extra).for_each(|e| o.el(&e));
-        }
+        rest.iter().for_each(|e| o.el(e));
         match &self.kind {
             Kind::Text(t) => t.spec.write(&mut o),
             Kind::Wild(w) => {

@@ -258,6 +258,10 @@ pub struct Session {
     pub apis: u8,
     /// It has said hello. Only then may a client say what it is.
     pub met: bool,
+    /// The sender of its message takes any number of replies.
+    pub exhaust: bool,
+    /// The message that is taken as sent once the reply before it is out.
+    pub next: Option<Vec<u8>>,
     /// The session of its newest command, and when that was noted.
     pub last: ([u8; 16], i64),
 }
@@ -503,6 +507,7 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
     };
     // the sender wants no reply
     let quiet = op == 2013 && rd32(&m[16..]) & MORE_TO_COME != 0;
+    sess.exhaust = op == 2013 && !quiet && rd32(&m[16..]) & EXHAUST != 0;
     o.extend_from_slice(&[0; 4]);
     o.extend_from_slice(&(srv.next_op.load(Relaxed) as u32).to_le_bytes());
     o.extend_from_slice(&m[4..8]);
@@ -549,6 +554,10 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
         }
     };
     o.end(at);
+    if let (true, Ok((body, _))) = (sess.exhaust, &parsed) {
+        sess.next = once_more(body, &o[start..]);
+        o[start + 16] |= (MORE_TO_COME * sess.next.is_some() as u32) as u8;
+    }
     stats.add(status::REQUESTS, 1);
     stats.add(status::BYTES_IN, m.len() as u64);
     if quiet {
@@ -570,9 +579,23 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
 type Parsed<'a> = (&'a [u8], Vec<(&'a str, &'a [u8])>);
 const CHECKSUM: u32 = 1;
 const MORE_TO_COME: u32 = 2;
+const EXHAUST: u32 = 1 << 16;
 /// Flags in the lower half change what a message means, so one we don't know can't be passed over.
 const REQUIRED: u32 = 0xFFFF;
 
+/// The hello that a client would send after this reply to one that waits for news: it knows the reply's topology version, and
+/// the reply is what it answers. MongoDB sends other commands on in this way too, but a client must not count on that.
+fn once_more(body: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
+    let seen = get(&reply[21..], b"topologyVersion").filter(|_| opt_int(body, "maxAwaitTimeMS", 0) > 0)?;
+    let mut m = [&[0; 4], &reply[4..8], &[0; 4], &2013u32.to_le_bytes(), &EXHAUST.to_le_bytes()].concat();
+    m.push(0);
+    let d = m.begin();
+    iter(body).for_each(|e| m.el(if e.key == seen.key { &seen } else { &e }));
+    m.end(d);
+    let n = m.len() as u32;
+    m[..4].copy_from_slice(&n.to_le_bytes());
+    Some(m)
+}
 /// Checks a document in a message.
 fn taken(p: &[u8]) -> Result<&[u8], Option<Err>> {
     validate_sent(p).map_err(|f| {
