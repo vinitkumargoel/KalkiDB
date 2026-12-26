@@ -258,3 +258,32 @@ impl Spread {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sum(l: &[V]) -> V<'static> {
+        let mut s = Sum::ZERO;
+        l.iter().for_each(|v| _ = s.add(&v.el()));
+        s.total()
+    }
+    #[test]
+    fn nothing_is_lost_in_a_sum() {
+        assert_eq!(sum(&[V::f64(0.1), V::f64(0.2), V::f64(0.3)]).el().as_f64(), 0.6);
+        assert_eq!(sum(&[V::f64(1e16), V::f64(1.0), V::f64(1.0), V::f64(-1e16)]).el().as_f64(), 2.0);
+        let v = sum(&[V::i64(1 << 62), V::i32(1), V::i64(-(1 << 62))]);
+        assert_eq!((v.t, v.el().as_i64()), (I64, Some(1)));
+        assert_eq!(sum(&[V::i64(i64::MAX), V::i32(1)]).t, DOUBLE);
+    }
+    #[test]
+    fn what_leaves_a_sum_leaves_no_trace() {
+        let mut s = Moving::ZERO;
+        for (v, add) in [(V::i32(4), true), (V::f64(f64::NAN), true), (V::f64(0.1), true), (V::f64(0.1), false)] {
+            s.change(&v.el(), add);
+        }
+        assert!(s.total().el().as_f64().is_nan());
+        s.change(&V::f64(f64::NAN).el(), false);
+        assert_eq!((s.total().t, s.f64()), (I32, 4.0));
+    }
+}

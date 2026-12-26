@@ -129,7 +129,13 @@ impl Digest {
         let one = |p: f64| {
             let r = rank(n, p);
             match p {
-                _ if p >= 1.0 => if self.high > 0 { f64::INFINITY } else { self.max },
+                _ if p >= 1.0 => {
+                    if self.high > 0 {
+                        f64::INFINITY
+                    } else {
+                        self.max
+                    }
+                }
                 _ if r < self.low => f64::NEG_INFINITY,
                 _ if p <= 0.0 => self.min,
                 _ if r >= n - self.high => f64::INFINITY,
@@ -137,5 +143,27 @@ impl Digest {
             }
         };
         (n > 0).then(|| ps.iter().map(|&p| one(p)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_percentile_is_one_of_the_numbers() {
+        let v: Vec<f64> = (1..=10).rev().map(f64::from).collect();
+        assert_eq!(percentile(v, &[0.0, 0.1, 0.5, 0.91, 1.0]), Some(vec![1.0, 1.0, 5.0, 10.0, 10.0]));
+        assert_eq!(percentile(vec![], &[0.5]), None);
+    }
+    #[test]
+    fn a_digest_is_near_the_exact_answer() {
+        let mut d = Digest::default();
+        (0..100_000).for_each(|i| _ = d.add((i * 7919 % 100_000) as f64));
+        let got = d.percentiles(&[0.01, 0.5, 0.99]).unwrap_or_default();
+        for (g, w) in got.iter().zip([1_000.0, 50_000.0, 99_000.0]) {
+            assert!((g - w).abs() < 1_000.0, "{g} is far from {w}");
+        }
+        assert_eq!(got.len(), 3);
     }
 }

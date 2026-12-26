@@ -206,7 +206,7 @@ fn fractions(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
         None => return err(7750300, format!("The $percentile 'p' field must be an array of constant values, but found value: {}.", json(&p))),
     };
     if method.as_str() != Some("approximate") {
-        return bad( "Currently only 'approximate' can be used as a percentile 'method'.");
+        return bad("Currently only 'approximate' can be used as a percentile 'method'.");
     }
     Ok(d)
 }

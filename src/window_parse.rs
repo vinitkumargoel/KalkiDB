@@ -44,7 +44,9 @@ pub struct Range {
 pub enum Fun {
     Acc,
     Pair(Pair),
-    Edge { last: bool },
+    Edge {
+        last: bool,
+    },
     Rank,
     DenseRank,
     Number,

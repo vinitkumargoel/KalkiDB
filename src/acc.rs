@@ -129,9 +129,9 @@ pub enum St {
     /// The best few in order. A new one goes after those with the same key.
     Tree(BTreeMap<(Vec<u8>, u64), V<'static>>, usize, usize),
     Digest(Box<Digest>, usize),
-    Js(RefCell<js_use::State>),
+    Js(Box<RefCell<js_use::State>>),
     /// The arguments were wrong for this group.
-    Bad(Err),
+    Bad(Box<Err>),
 }
 impl AccDef {
     pub fn new(name: &str, op: Op, arg: Ex) -> AccDef {
@@ -157,7 +157,7 @@ impl AccDef {
         self.arg.deps(o)
     }
     pub fn start(&self, id: &V) -> St {
-        self.begin(id).unwrap_or_else(St::Bad)
+        self.begin(id).unwrap_or_else(|e| St::Bad(Box::new(e)))
     }
     fn begin(&self, id: &V) -> Res<St> {
         Ok(match self.op {
@@ -167,7 +167,7 @@ impl AccDef {
             Op::AddToSet | Op::SetUnion => St::Set(Set::default(), 0),
             Op::DevPop | Op::DevSamp => St::Dev(Spread::default()),
             Op::Merge => St::Doc(EMPTY.to_vec()),
-            Op::Js => St::Js(RefCell::new(self.js().start(id))),
+            Op::Js => St::Js(Box::new(RefCell::new(self.js().start(id)))),
             Op::FirstN => St::First(Items::new(), self.limit(id)?),
             Op::LastN => St::Last(VecDeque::new(), self.limit(id)?, 0),
             Op::Median | Op::Percentile if self.ps.is_empty() => {
@@ -251,7 +251,7 @@ impl AccDef {
             }
             St::Doc(d) => return self.merge(d, &v),
             St::Js(s) => return self.js().add(s.get_mut(), v),
-            St::Bad(e) => return Err(e.clone()),
+            St::Bad(e) => return Err(e.as_ref().clone()),
             _ => return self.keep(s, v, doc),
         }
         Ok(0)
@@ -309,9 +309,23 @@ impl AccDef {
                 *held = held.saturating_add_signed(grew);
                 (*held, grew)
             }
+            St::Heap(..) | St::Tree(..) => match self.rank(s, v, doc)? {
+                Some(x) => x,
+                None => return Ok(0),
+            },
+            _ => return Ok(0),
+        };
+        if held > MAX_HELD && grew > 0 {
+            return self.full(held);
+        }
+        Ok(grew)
+    }
+    /// Keeps a value that is among the best few: what is held now, and how much more that is. None when it is not.
+    fn rank(&self, s: &mut St, v: V, doc: &[u8]) -> Res<Option<(usize, isize)>> {
+        Ok(match s {
             St::Heap(l, n, held) => {
-                let Some(k) = self.key(&v, doc)? else { return Ok(0) };
-                let (up, mut grew) = (self.up(), new + k.len() as isize);
+                let Some(k) = self.key(&v, doc)? else { return Ok(None) };
+                let (up, mut grew) = (self.up(), (size(&v) + k.len()) as isize);
                 let less = |a: &Keyed, b: &Keyed| if up { a.0 < b.0 } else { a.0 > b.0 };
                 if l.len() < *n {
                     heap::push(l, (k, self.output(v)), &less);
@@ -319,31 +333,27 @@ impl AccDef {
                     let old = heap::replace(l, (k, self.output(v)), &less);
                     grew -= (old.0.len() + size(&old.1)) as isize;
                 } else {
-                    return Ok(0);
+                    return Ok(None);
                 }
                 *held = held.saturating_add_signed(grew);
-                (*held, grew)
+                Some((*held, grew))
             }
             St::Tree(l, n, held) => {
-                let Some(k) = self.key(&v, doc)? else { return Ok(0) };
-                let (up, mut grew) = (self.up(), new + k.len() as isize);
+                let Some(k) = self.key(&v, doc)? else { return Ok(None) };
+                let (up, mut grew) = (self.up(), (size(&v) + k.len()) as isize);
                 if l.len() == *n {
                     let worst = if up { l.last_entry() } else { l.first_entry() };
-                    let Some(worst) = worst.filter(|w| if up { k < w.key().0 } else { k > w.key().0 }) else { return Ok(0) };
+                    let Some(worst) = worst.filter(|w| if up { k < w.key().0 } else { k > w.key().0 }) else { return Ok(None) };
                     let ((k, _), v) = worst.remove_entry();
                     grew -= (k.len() + size(&v)) as isize;
                 }
                 let next = l.range((k.clone(), 0)..=(k.clone(), u64::MAX)).next_back().map_or(0, |x| x.0.1 + 1);
                 l.insert((k, next), self.output(v));
                 *held = held.saturating_add_signed(grew);
-                (*held, grew)
+                Some((*held, grew))
             }
-            _ => return Ok(0),
-        };
-        if held > MAX_HELD && grew > 0 {
-            return self.full(held);
-        }
-        Ok(grew)
+            _ => None,
+        })
     }
     #[cold]
     fn full<T>(&self, held: usize) -> Res<T> {
@@ -388,8 +398,14 @@ impl AccDef {
     pub fn finish(&self, s: &mut St) -> Res<V<'static>> {
         Ok(match s {
             St::Js(s) => self.js().finish(&mut s.borrow_mut())?,
-            St::Bad(e) => return Err(e.clone()),
-            St::Sum(s) => if self.op == Op::Avg { s.mean(self.slots) } else { s.total() },
+            St::Bad(e) => return Err(e.as_ref().clone()),
+            St::Sum(s) => {
+                if self.op == Op::Avg {
+                    s.mean(self.slots)
+                } else {
+                    s.total()
+                }
+            }
             St::One(v) => v.clone().filter(|v| v.t != MISSING).unwrap_or(V::null()),
             St::List(l) | St::First(l, _) => l.array(),
             St::Set(l, _) => V::array(l.list.iter().map(|v| V::of(v.el()))),

@@ -17,9 +17,13 @@ fn size(v: &V) -> isize {
 /// The functions that only windows have, and that work like accumulators.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Pair {
-    Covariance { sample: bool },
+    Covariance {
+        sample: bool,
+    },
     /// The area under the line through [x, y]; x is a date when there is a unit, whose length is given.
-    Integral { unit: Option<i64> },
+    Integral {
+        unit: Option<i64>,
+    },
 }
 
 /// Numbers in order, in parts of limited length.
@@ -359,7 +363,13 @@ impl<'d> Slide<'d> {
             return s.value(acc.op == Op::DevSamp);
         }
         match &self.s {
-            State::Sum(s, n) => if acc.op == Op::Avg { s.mean(*n) } else { s.total() },
+            State::Sum(s, n) => {
+                if acc.op == Op::Avg {
+                    s.mean(*n)
+                } else {
+                    s.total()
+                }
+            }
             State::Dev(_) => V::null(),
             State::Together(s) => {
                 let sample = self.pair == Some(Pair::Covariance { sample: true });

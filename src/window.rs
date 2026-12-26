@@ -61,7 +61,17 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
 fn put(e: &El, segs: &[Box<[u8]>], v: &El, o: &mut Vec<u8>) {
     let Some((s, rest)) = segs.split_first() else { return o.extend_from_slice(v.v) };
     let below = |x: &El, key: &[u8], o: &mut Vec<u8>| {
-        o.raw(if rest.is_empty() { v.t } else if x.t == ARRAY { ARRAY } else { DOC }, key, &[]);
+        o.raw(
+            if rest.is_empty() {
+                v.t
+            } else if x.t == ARRAY {
+                ARRAY
+            } else {
+                DOC
+            },
+            key,
+            &[],
+        );
         put(x, rest, v, o);
     };
     let a = o.begin();
@@ -348,7 +358,9 @@ impl Win {
             Fun::Pair(Pair::Integral { unit }) => {
                 let Some((x, y)) = pair(v) else { return Ok(()) };
                 match (x.t, unit) {
-                    (DATE, _) | (I32 | I64 | DOUBLE | DEC, _) if !y.is_num() => err(5423900, "The input value of $integral window function must be a vector of 2 value, the first value must be numeric or date type and the second must be numeric."),
+                    (DATE, _) | (I32 | I64 | DOUBLE | DEC, _) if !y.is_num() => {
+                        err(5423900, "The input value of $integral window function must be a vector of 2 value, the first value must be numeric or date type and the second must be numeric.")
+                    }
                     (DATE, None) => err(5423902, "$integral (with no 'unit') expects the sortBy field to be numeric"),
                     (I32 | I64 | DOUBLE | DEC, Some(_)) => err(5423901, "$integral with 'unit' expects the sortBy field to be a Date"),
                     (DATE | I32 | I64 | DOUBLE | DEC, _) => Ok(()),
