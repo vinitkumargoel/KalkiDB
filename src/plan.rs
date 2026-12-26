@@ -378,6 +378,10 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
             if numbered && p.p.test(&El::MISSING) {
                 continue;
             }
+            // an array found at a place in another has one key, not one for each item
+            if numbered && p.elem.is_some_and(|(_, at)| at == path.segs.len()) {
+                continue;
+            }
             let Some(b) = bounds(p.p, i.def.rule) else { continue };
             if shared(p.elem) {
                 continue;
