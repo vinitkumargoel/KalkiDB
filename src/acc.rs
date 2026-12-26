@@ -426,7 +426,7 @@ impl AccDef {
 }
 /// Refuses numbers that are too large for a long.
 pub fn in_range(e: &El) -> Res<()> {
-    if e.is_num() && !(-9223372036854775808.0..9223372036854775808.0).contains(&e.as_f64()) {
+    if matches!(e.t, DOUBLE | DEC) && !(-9223372036854775808.0..9223372036854775808.0).contains(&e.as_f64()) {
         return err(31109, format!("Can't coerce out of range {} {} to long", if e.t == DEC { "decimal value" } else { "value" }, show(e)));
     }
     Ok(())

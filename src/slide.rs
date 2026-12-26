@@ -126,13 +126,23 @@ struct Together {
     odd: Moving,
 }
 impl Together {
+    const ZERO: Together = Together { n: 0, x: Moving::ZERO, y: Moving::ZERO, both: Moving::ZERO, odd: Moving::ZERO };
     fn means(&self) -> (V<'static>, V<'static>) {
         (self.x.mean(self.n), self.y.mean(self.n))
     }
     fn change(&mut self, x: &El, y: &El, add: bool) {
+        let nan = V::f64(f64::NAN);
+        let nan = nan.el();
         if !finite(x) || !finite(y) {
-            self.odd.change(x, add);
-            self.odd.change(y, add);
+            for e in [x, y] {
+                // a NaN does not make the answer a decimal
+                self.odd.change(if e.as_f64().is_nan() { &nan } else { e }, add);
+            }
+            return;
+        }
+        if !add && self.n <= 1 {
+            // like the deviation, this forgets everything with the last finite pair
+            *self = Together::ZERO;
             return;
         }
         let old = self.means();
@@ -141,9 +151,6 @@ impl Together {
         self.n = if add { self.n + 1 } else { self.n.saturating_sub(1) };
         let new = self.means();
         let (with, without) = if add { (new, old) } else { (old, new) };
-        if self.n == 0 {
-            self.both = Moving::ZERO;
-        }
         if without.0.t != NULL {
             let part = multiply(&subtract(x, &without.0.el()).el(), &subtract(y, &with.1.el()).el());
             self.both.change(&part.el(), add);
@@ -200,6 +207,8 @@ pub struct Slide<'d> {
     acc: &'d AccDef,
     pair: Option<Pair>,
     n: usize,
+    /// No value will leave.
+    grows: bool,
     s: State,
     /// The values in the window that have to be known when they leave.
     all: VecDeque<V<'static>>,
@@ -207,9 +216,9 @@ pub struct Slide<'d> {
     gone: u64,
 }
 impl<'d> Slide<'d> {
-    pub fn new(acc: &'d AccDef, pair: Option<Pair>) -> Res<Slide<'d>> {
+    pub fn new(acc: &'d AccDef, pair: Option<Pair>, grows: bool) -> Res<Slide<'d>> {
         let s = match (pair, acc.op) {
-            (Some(Pair::Covariance { .. }), _) => State::Together(Box::new(Together { n: 0, x: Moving::ZERO, y: Moving::ZERO, both: Moving::ZERO, odd: Moving::ZERO })),
+            (Some(Pair::Covariance { .. }), _) => State::Together(Box::new(Together::ZERO)),
             (Some(Pair::Integral { .. }), _) => State::Area(Moving::ZERO, 0),
             (_, Op::Sum | Op::Avg) => State::Sum(Moving::ZERO, 0),
             (_, Op::DevPop | Op::DevSamp) => State::Dev(Dev::ZERO),
@@ -219,7 +228,7 @@ impl<'d> Slide<'d> {
             (_, Op::Median | Op::Percentile) => State::Sorted(Sorted::default()),
             _ => State::All,
         };
-        Ok(Slide { acc, pair, n: acc.limit(&V::null())?, s, all: VecDeque::new(), came: 0, gone: 0 })
+        Ok(Slide { acc, pair, grows, n: acc.limit(&V::null())?, s, all: VecDeque::new(), came: 0, gone: 0 })
     }
     /// Takes in the next value. Gives how much more memory that holds.
     pub fn add(&mut self, v: V, doc: &[u8]) -> Res<isize> {
@@ -231,11 +240,11 @@ impl<'d> Slide<'d> {
                 let mut grew = 0;
                 if !v.is_nullish() {
                     let min = acc.op == Op::Min;
-                    // of equal ones the first is the lowest and the last the highest
+                    // of equal ones the first is the lowest and the last the highest, unless the window only grows
                     while q.back().is_some_and(|x| match v.el().cmp(&x.0.el()) {
                         Ordering::Less => min,
                         Ordering::Greater => !min,
-                        Ordering::Equal => !min,
+                        Ordering::Equal => !min && !self.grows,
                     }) {
                         grew -= q.pop_back().map_or(0, |x| size(&x.0));
                     }
@@ -382,6 +391,7 @@ impl<'d> Slide<'d> {
         }
         let v = s.total();
         match self.pair {
+            Some(Pair::Integral { unit: Some(ms) }) if v.t == DEC => V::dec(v.el().as_dec().div(Dec::int(ms))),
             Some(Pair::Integral { unit: Some(ms) }) => ratio(&v, ms as f64),
             _ => v,
         }

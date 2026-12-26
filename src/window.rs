@@ -131,9 +131,9 @@ impl<'d> Run<'d> {
     fn new(w: &'d Win, p: &'d Part<'d>, decs: &'d Cell<bool>) -> Res<Run<'d>> {
         let s = match w.fun {
             Fun::Acc if w.grows() => State::Grow(w.acc.start(&V::null()), None),
-            Fun::Acc => State::Slide(Box::new(Slide::new(&w.acc, None)?)),
-            Fun::Pair(k) => State::Slide(Box::new(Slide::new(&w.acc, Some(k))?)),
-            Fun::Scale(..) => State::Ends(Box::new((Slide::new(&LOW[0], None)?, Slide::new(&LOW[1], None)?))),
+            Fun::Acc => State::Slide(Box::new(Slide::new(&w.acc, None, false)?)),
+            Fun::Pair(k) => State::Slide(Box::new(Slide::new(&w.acc, Some(k), w.grows())?)),
+            Fun::Scale(..) => State::Ends(Box::new((Slide::new(&LOW[0], None, w.grows())?, Slide::new(&LOW[1], None, w.grows())?))),
             Fun::Rank | Fun::DenseRank => State::Rank(0, 0),
             Fun::Moving(_) => State::Moving(None, decs),
             Fun::Keep => State::Last(V::null()),
@@ -277,11 +277,15 @@ impl<'d> Run<'d> {
             },
             (_, State::Slide(s)) => s.value(),
             (Fun::Scale(min, max), State::Ends(e)) => {
-                let (lo, hi) = (e.0.value(), e.1.value());
+                let (lo, hi, v) = (e.0.value(), e.1.value(), p.eval(&w.acc.arg, i)?);
+                scalable(&v, 10487000)?;
+                if !lo.el().is_num() || !hi.el().is_num() {
+                    return err(9522903, "min_max_scaler::MinAndMax must be provided with numeric Value types upon construction");
+                }
                 if lo.el().cmp(&hi.el()).is_eq() {
                     return Ok(min.clone());
                 }
-                let part = divide(&subtract(&p.eval(&w.acc.arg, i)?.el(), &lo.el()), &subtract(&hi.el(), &lo.el()));
+                let part = divide(&subtract(&v.el(), &lo.el()), &subtract(&hi.el(), &lo.el()));
                 add(&multiply(&part.el(), &subtract(&max.el(), &min.el()).el()).el(), &min.el())
             }
             _ => V::null(),
@@ -298,6 +302,10 @@ impl<'d> Run<'d> {
         if !x.el().is_num() && x.t != DATE {
             return err(TYPE, format!("Value of the sortBy field must be numeric or a date, but found {}", type_name(x.t)));
         }
+        let y = p.eval(&w.acc.arg, i)?;
+        if !y.is_nullish() && !y.el().is_num() {
+            return err(TYPE, format!("Value to be filled must be numeric or nullish, but found {}", type_name(y.t)));
+        }
         if i > 0 {
             let before = p.eval(&w.key, i - 1)?;
             if before.el().cmp(&x.el()).is_eq() {
@@ -307,11 +315,7 @@ impl<'d> Run<'d> {
                 return err(TYPE, format!("Conflicting sort value types, previously received type {}, but found {}", type_name(before.t), type_name(x.t)));
             }
         }
-        let y = p.eval(&w.acc.arg, i)?;
         if !y.is_nullish() {
-            if !y.el().is_num() {
-                return err(TYPE, format!("Value to be filled must be numeric or nullish, but found {}", type_name(y.t)));
-            }
             *left = Some([x, y.clone()]);
             return Ok(y);
         }
@@ -340,14 +344,7 @@ impl Win {
     /// Refuses values that a function does not take.
     fn check(&self, v: &V) -> Res<()> {
         match self.fun {
-            Fun::Scale(..) if !v.el().is_num() => {
-                let code = match self.rows {
-                    Rows::Docs(None, _) => 10487001,
-                    _ if self.grows() => 10487004,
-                    _ => 10487000,
-                };
-                err(code, format!("'input' argument to $minMaxScaler must evaluate to a numeric type, got: {}", type_name(v.t)))
-            }
+            Fun::Scale(..) if self.grows() => scalable(v, if self.range.is_some() { 10487004 } else { 10487001 }),
             Fun::Pair(Pair::Integral { unit }) => {
                 let Some((x, y)) = pair(v) else { return Ok(()) };
                 match (x.t, unit) {
@@ -361,6 +358,10 @@ impl Win {
             _ => Ok(()),
         }
     }
+}
+/// $minMaxScaler takes only numbers.
+fn scalable(v: &V, code: i32) -> Res<()> {
+    if v.el().is_num() { Ok(()) } else { err(code, format!("'input' argument to $minMaxScaler must evaluate to a numeric type, got: {}", type_name(v.t))) }
 }
 /// One step of $expMovingAvg, which counts in decimals. The answer is a double until a decimal comes.
 fn moving(v: &V, a: Dec, cur: &mut Option<Dec>, dec: &Cell<bool>) -> Res<V<'static>> {

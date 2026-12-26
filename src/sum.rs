@@ -160,9 +160,10 @@ impl Sum {
 pub struct Moving {
     sum: Sum,
     /// How many of the numbers are not finite: NaN, infinity and minus infinity.
-    odd: [u64; 3],
-    doubles: u64,
-    decs: u64,
+    odd: [i64; 3],
+    /// How many there are by type. $covariance adds and removes different values, so that these can be below zero.
+    doubles: i64,
+    decs: i64,
 }
 impl Moving {
     pub const ZERO: Moving = Moving { sum: Sum::ZERO, odd: [0; 3], doubles: 0, decs: 0 };
@@ -171,7 +172,7 @@ impl Moving {
         if !e.is_num() {
             return false;
         }
-        let count = |n: &mut u64| if add { *n += 1 } else { *n = n.saturating_sub(1) };
+        let count = |n: &mut i64| *n += if add { 1 } else { -1 };
         match e.t {
             DOUBLE => count(&mut self.doubles),
             DEC => count(&mut self.decs),
@@ -190,12 +191,12 @@ impl Moving {
     }
     /// Is there a number that is not finite?
     pub fn odd(&self) -> bool {
-        self.odd != [0; 3]
+        self.odd.iter().any(|n| *n > 0)
     }
     /// The sum, in the narrowest type its numbers allow.
     pub fn total(&self) -> V<'static> {
         let [nan, high, low] = self.odd;
-        if nan + high + low > 0 {
+        if self.odd() {
             let d = if nan > 0 || high > 0 && low > 0 {
                 f64::NAN
             } else if high > 0 {
@@ -203,18 +204,18 @@ impl Moving {
             } else {
                 f64::NEG_INFINITY
             };
-            return if self.decs > 0 { V::dec(Dec::from_f64(d)) } else { V::f64(d) };
+            return if self.decs != 0 { V::dec(Dec::from_f64(d)) } else { V::f64(d) };
         }
         let mut v = self.any();
         let d = v.el().as_f64();
-        if self.decs + self.doubles == 0 && v.t == DOUBLE && (-9223372036854775808.0..9223372036854775808.0).contains(&d) {
+        if self.decs == 0 && self.doubles == 0 && v.t == DOUBLE && (-9223372036854775808.0..9223372036854775808.0).contains(&d) {
             v = V::i64(d as i64); // only whole numbers are left
         }
         if v.t == I64 { V::int(v.el().as_i64().unwrap_or(0)) } else { v }
     }
     /// The sum in the widest type there ever was, but not in decimals when they are gone.
     fn any(&self) -> V<'static> {
-        if self.decs > 0 || self.sum.kind != DEC {
+        if self.decs != 0 || self.sum.kind != DEC {
             return self.sum.total();
         }
         let d = self.sum.dec();

@@ -19,7 +19,7 @@ pub fn rank(n: usize, p: f64) -> usize {
 /// The exact percentiles, each one of the values; None without any. NaN counts for nothing.
 pub fn percentile(mut v: Vec<f64>, ps: &[f64]) -> Option<Vec<f64>> {
     v.retain(|x| !x.is_nan());
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    crate::heap::sort(&mut v, &|a: &f64, b: &f64| a < b);
     (!v.is_empty()).then(|| ps.iter().map(|&p| v[rank(v.len(), p)]).collect())
 }
 
@@ -76,9 +76,11 @@ impl Digest {
         0
     }
     fn merge(&mut self) {
-        self.waiting.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        crate::heap::sort(&mut self.waiting, &|a: &f64, b: &f64| a < b);
         let (Some(&min), Some(&max)) = (self.waiting.first(), self.waiting.last()) else { return };
-        (self.min, self.max) = (self.min.min(min), self.max.max(max));
+        // of two zeros the first stays
+        self.min = if min < self.min { min } else { self.min };
+        self.max = if max > self.max { max } else { self.max };
         self.n += self.waiting.len();
         let all = self.n as f64;
         let (mut old, mut new) = (std::mem::take(&mut self.groups).into_iter().peekable(), self.waiting.drain(..).peekable());
