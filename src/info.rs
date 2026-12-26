@@ -7,7 +7,7 @@ use crate::exec::now_ms;
 use crate::expr::{self, Ex};
 use crate::query::key_str;
 use crate::stage::{At, NEEDS_ATLAS, choice, fields, shown_field};
-use crate::store::Coll;
+use crate::store::{Coll, USES, Way};
 use crate::work::Mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
@@ -311,7 +311,9 @@ impl Step for OfColl {
     }
     fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
         let Some(e) = env.as_mut() else { return Ok(()) };
-        let (c, host) = (e.db.coll(&self.ns)?, e.srv.host());
+        // of a view there are only the times that commands took
+        let timed = matches!(&self.what, What::Coll(want) if !["storageStats", "count", "queryExecStats"].iter().any(|k| get(want, k.as_bytes()).is_some()));
+        let (c, host) = (if timed { e.db.any(&self.ns)? } else { e.db.coll(&self.ns)? }, e.srv.host());
         let mut o = vec![];
         match (&self.what, c) {
             (What::Coll(want), None) if self.ns == "local.oplog.rs" && e.db.log.replicated() => log_stats(e.db, &host, want, &mut o),
@@ -355,14 +357,14 @@ fn stats(ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8
     o.str("host", host);
     o.date("localTime", now_ms());
     if has("latencyStats") {
-        let used = c.as_ref().map_or([0; 15], |c| c.used());
+        let used = c.as_ref().map_or([0; 2 * USES.len() + 1], |c| c.used());
         let x = o.begin_el(DOC, b"latencyStats");
         // the kinds of crate::store::USES
-        for (k, kinds) in [("commands", &[][..]), ("reads", &[0, 1, 5]), ("writes", &[2, 3, 4, 6]), ("transactions", &[])] {
+        for (k, kinds, way) in [("commands", &[7, 8, 9][..], Way::Other), ("reads", &[0, 1, 5], Way::Reads), ("writes", &[2, 3, 4, 6], Way::Writes), ("transactions", &[], Way::Other)] {
             let sum = |i: usize| kinds.iter().map(|k| used[2 * k + i]).sum::<u64>() as i64;
             let y = o.begin_el(DOC, k.as_bytes());
             if opt_bool(opt_doc(want, "latencyStats"), "histograms", false) {
-                let took = c.as_ref().filter(|_| !kinds.is_empty()).map(|c| c.took(k == "writes")).unwrap_or_default();
+                let took = c.as_ref().filter(|_| !kinds.is_empty()).map(|c| c.took(way)).unwrap_or_default();
                 let z = o.begin_el(ARRAY, b"histogram");
                 for (i, (micros, n)) in took.into_iter().enumerate() {
                     let e = o.begin_el(DOC, &idx(i));
@@ -395,7 +397,7 @@ fn stats(ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8
         if has("queryExecStats") {
             let x = o.begin_el(DOC, b"queryExecStats");
             let y = o.begin_el(DOC, b"collectionScans");
-            let n = c.used()[14] as i64;
+            let n = c.used()[2 * USES.len()] as i64;
             o.i64("total", n);
             o.i64("nonTailable", n);
             o.end(y);

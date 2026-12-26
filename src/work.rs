@@ -15,6 +15,8 @@ const QUICK: i64 = 1_000_000;
 
 thread_local! {
     static LEFT: Cell<i64> = const { Cell::new(0) };
+    /// Index keys the command has added and removed.
+    static KEYED: Cell<[i64; 2]> = const { Cell::new([0; 2]) };
     static SPENT: Cell<i64> = const { Cell::new(0) };
     /// Why the command has to stop; 0 while it may go on.
     static STOP: Cell<i32> = const { Cell::new(0) };
@@ -52,6 +54,7 @@ type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 /// Starts the account of a command. Any of the flags ends it early.
 pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool>>) {
     LEFT.set(SLICE);
+    KEYED.set([0; 2]);
     SPENT.set(0);
     STOP.set(0);
     MOVABLE.set(movable);
@@ -67,6 +70,16 @@ pub fn end() {
     if ROUNDS.replace(false) {
         ROUND.fetch_sub(1, SeqCst);
     }
+}
+/// Counts index keys that came and went.
+#[inline]
+pub fn keyed(new: usize, gone: usize) {
+    let [a, b] = KEYED.get();
+    KEYED.set([a + new as i64, b + gone as i64]);
+}
+/// How many keys came and went since the last call.
+pub fn keys() -> [i64; 2] {
+    KEYED.replace([0; 2])
 }
 /// The command will make one change at most, so that it waits before that or not at all.
 pub fn lone() {

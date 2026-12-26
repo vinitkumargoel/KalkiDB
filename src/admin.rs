@@ -1098,7 +1098,9 @@ fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if cx.db == "admin" {
         return err(20, "Dropping the 'admin' database is prohibited.");
     }
-    cx.srv.db.drop_db(cx.db).map(|_| ())
+    cx.srv.db.drop_db(cx.db)?;
+    cx.srv.db.profiles.write().unwrap().remove(cx.db);
+    Ok(())
 }
 fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[(cx.name, "s!"), ("to", "s!"), ("stayTemp", "b")])?;
@@ -1905,7 +1907,22 @@ const SEEKS: [&str; 11] = ["find", "aggregate", "getMore", "count", "distinct", 
 const PASSED: [&str; 14] = ["profile", "ping", "listCollections", "listDatabases", "hello", "isMaster", "ismaster", "buildInfo", "buildinfo", "serverStatus", "endSessions", "killOp", "currentOp", "whatsmyuri"];
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
+    record(cx, op_kind(cx.name), took, len, failed);
+}
+/// Records one operation of a bulkWrite, given as it was sent: `s` is the statement of the command it stands for.
+pub fn profile_bulk(cx: &mut Cx, ns: &str, name: &str, op: &[u8], s: &[u8], took: Duration, failed: Option<&Err>, did: [i64; 3], nmod: i64, seen: [u64; 2]) {
+    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
+    let coll = V::str(coll);
+    let _ = cx.within(db, name, coll.el(), s, |x| {
+        (x.did, x.nmod, x.told) = (did, nmod, Some([seen[0] as i64, seen[1] as i64, 0, 0, 0, 0]));
+        x.command = Some(op.to_vec());
+        record(x, "bulkWrite", took, 0, failed);
+        Ok(())
+    });
+}
+fn record(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>) {
     let part = matches!(cx.name, "update" | "delete");
+    let keyed = crate::work::keys();
     if PASSED.contains(&cx.name) || part && cx.command.is_none() {
         return;
     }
@@ -1920,7 +1937,7 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     let mut o = vec![];
     let d = o.begin();
     o.raw(OID, b"_id", &crate::update::new_oid());
-    o.str("op", op_kind(cx.name));
+    o.str("op", op);
     o.str("ns", &cx.ns.clone().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db))));
     o.bool("isFromPriorityPortConnection", false);
     let c = cx.command.as_deref().unwrap_or(cx.body);
@@ -1952,9 +1969,9 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     }
     if seeks && matches!(cx.name, "find" | "getMore") {
         o.i32("nBatches", 1);
-        if !cx.open {
-            o.bool("cursorExhausted", true);
-        }
+    }
+    if seeks && matches!(cx.name, "find" | "getMore" | "aggregate") && !cx.open {
+        o.bool("cursorExhausted", true);
     }
     let given = !matches!(cx.name, "insert" | "delete" | "update");
     if given {
@@ -1972,18 +1989,28 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
         }
         _ => {}
     }
+    let new = matches!(cx.name, "insert" | "update") || modifies && !removes;
+    if new && did[0] + nmod > 0 {
+        o.int("keysInserted", keyed[0]);
+    }
+    if new && nmod > 0 || did[2] > 0 {
+        o.int("keysDeleted", keyed[1]);
+    }
     if seeks && given {
         o.int("nreturned", cx.nret);
     }
-    if seeks && !cx.run.plan.is_empty() && cx.name != "getMore" {
-        let filter = match cx.name {
-            "find" => opt_doc(cx.body, "filter"),
-            "aggregate" => get(cx.body, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v),
+    if seeks && !matches!(&cx.run.plan[..], "" | "IDHACK" | "EOF") {
+        // getMore goes by the command that opened its cursor
+        let body = origin.unwrap_or(cx.body);
+        let name = if origin.is_some() { iter(body).next().map_or("", |e| std::str::from_utf8(e.key).unwrap_or("")) } else { cx.name };
+        let filter = match name {
+            "find" => opt_doc(body, "filter"),
+            "aggregate" => get(body, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v),
             "update" | "delete" => opt_doc(&c, "q"),
-            _ => opt_doc(cx.body, "query"),
+            _ => opt_doc(body, "query"),
         };
-        let sort = get(cx.body, b"sort").filter(|e| e.t == DOC).and_then(|e| crate::expr::parse_sort(&e).ok()).unwrap_or_default();
-        let coll = cx.arg.as_str().and_then(|n| cx.srv.db.coll(&format!("{}.{n}", cx.db)).ok().flatten());
+        let sort = get(body, b"sort").filter(|e| e.t == DOC).and_then(|e| crate::expr::parse_sort(&e).ok()).unwrap_or_default();
+        let coll = iter(body).next().and_then(|e| e.as_str().map(str::to_string)).and_then(|n| cx.srv.db.coll(&format!("{}.{n}", cx.db)).ok().flatten());
         if let Ok(m) = query::parse_filter(filter) {
             let (shape, key) = crate::explain::hashes(&m, &sort, None, coll.as_deref());
             o.str("planCacheShapeHash", &shape);
@@ -1998,7 +2025,10 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
         o.str("queryShapeHash", &seen::shape_hash(cx));
     }
     o.str("planRanker", "none");
-    if !part {
+    if seeks && matches!(cx.name, "find" | "getMore" | "aggregate" | "distinct" | "mapReduce" | "mapreduce") {
+        o.str("queryFramework", "classic");
+    }
+    if len > 0 {
         o.int("responseLength", len as i64);
         o.str("protocol", "op_msg");
     }
@@ -2030,6 +2060,7 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     // Losing a profile entry must not fail the command it describes.
     crate::work::pin(); // the command is over: it cannot move to the pool any more
     let _ = db.coll(&ns).and_then(|c| c.map_or(Ok(0), |c| c.write().insert(&db.log, &c, &o)));
+    crate::work::keys(); // the entry's own don't count for the next statement
 }
 
 // ---- in the background ----

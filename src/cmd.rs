@@ -38,7 +38,7 @@ use crate::session::{self, Concern, W};
 use crate::stage::{self, At};
 use crate::state;
 use crate::status::{self, Event, Stats};
-use crate::store::{Catalog, Coll, Db, MAX_DOC, Made, USED};
+use crate::store::{Catalog, Coll, Db, MAX_DOC, Made, USED, USES};
 use crate::tls::Tls;
 use crate::txn::{self, Held};
 use crate::update::{Update, new_oid};
@@ -921,25 +921,28 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if let Some(t) = start.filter(|_| weight > 0) {
         stats.add(status::TIME + sort, t.elapsed().as_micros() as u64 * weight);
     }
-    if sort > 0 || k == 5 && matches!(name, "count" | "distinct") {
-        // for top; k numbers the kinds as USES does for the first five
-        let kind = [2, 0, 3, 4, 1, 5 + (sort == 2) as usize, 5][k];
+    // for top; k numbers the kinds as USES does for the first five
+    let kind = match name {
+        "bulkWrite" => None, // counts each of its operations
+        "create" | "collMod" | "compact" | "killCursors" => Some(7),
+        "listIndexes" | "collStats" | "explain" | "planCacheClear" => Some(8),
+        "createIndexes" | "dropIndexes" | "deleteIndexes" | "reIndex" => Some(9),
+        "mapReduce" | "mapreduce" => Some(5),
+        _ => (sort > 0).then(|| [2, 0, 3, 4, 1, 5 + (sort == 2) as usize, 5][k]),
+    };
+    if let Some(kind) = kind {
+        if kind == 7
+            && failed.is_none()
+            && let Ok(ns) = cx.ns()
+        {
+            _ = srv.db.any(&ns); // it may be new
+        }
+        let each = if matches!(kind, 3 | 4) { cx.parts.max(1) } else { 1 };
         USED.with_borrow(|u| {
             let Some(u) = u else { return };
-            // only this thread writes here
-            let add = |i: usize, n: u64| u.n[i].store(u.n[i].load(Relaxed) + n, Relaxed);
-            add(2 * kind, 1);
+            u.count(kind, each, start.filter(|_| weight > 0).map(|t| (t.elapsed().as_micros() as u64, weight)));
             if cx.run.scans > 0 {
-                add(14, cx.run.scans);
-            }
-            if let Some(t) = start.filter(|_| weight > 0) {
-                let took = t.elapsed().as_micros() as u64;
-                add(2 * kind + 1, took * weight);
-                let (step, writes, mut all) = (crate::store::step(took), matches!(kind, 2 | 3 | 4 | 6), u.took.lock().unwrap());
-                match all.iter_mut().find(|t| t.0 == step && t.1 == writes) {
-                    Some(t) => t.2 += weight,
-                    None => all.push((step, writes, weight)),
-                }
+                u.add(2 * USES.len(), cx.run.scans);
             }
         });
     }

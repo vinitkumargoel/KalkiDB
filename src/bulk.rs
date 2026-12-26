@@ -7,7 +7,9 @@ use crate::rights::On;
 use crate::router;
 use crate::shape;
 use crate::status::{self, Event};
-use crate::store::valid_db;
+use crate::store::{USED, valid_db};
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Instant;
 
 const AT: Names = Names { name: "bulkWrite.ops", q: b"filter", u: b"updateMods", c: b"constants" };
 
@@ -146,14 +148,31 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ordered = cx.ordered();
     let mut all = Results { list: vec![], errors_only: opt_bool(cx.body, "errorsOnly", false), silent: cx.silent(), failed: 0, inserted: 0, matched: 0, modified: 0, upserted: 0, deleted: 0, concern: None };
     let mut i = 0;
+    let profiled = cx.srv.db.profiling.load(Relaxed) && !router::on();
     while i < many && !(ordered && all.failed > 0) {
         let Op(does, at, s) = ops[i];
         let ns = names[at];
         let from = i;
+        let (start, seen) = (profiled.then(Instant::now), [cx.run.keys, cx.run.docs]);
+        let told = |cx: &mut Cx, name, e: Option<&Err>, did, nmod| {
+            if let Some(t) = start {
+                crate::admin::profile_bulk(cx, ns, name, s, &statement(does, s), t.elapsed(), e, did, nmod, seen);
+            }
+        };
         match does {
             Does::Insert => {
+                let was = all.inserted;
                 let run = ops[i..].iter().take_while(|x| x.0 == Does::Insert && x.1 == at).count();
                 if router::on() { spread(cx, ns, i, &ops[i..i + run], ordered, &mut all)? } else { insert(cx, ns, i, &ops[i..i + run], ordered, &mut all)? }
+                if profiled {
+                    let doc = V::array(ops[i..i + run].iter().map(|x| V::new(DOC, x.2)));
+                    let mut o = vec![];
+                    let d = o.begin();
+                    o.str("insert", ns.split_once('.').map_or(ns, |x| x.1));
+                    o.raw(ARRAY, b"documents", &doc.b);
+                    o.end(d);
+                    crate::admin::profile_bulk(cx, ns, "insert", &o, &o, start.unwrap().elapsed(), None, [all.inserted - was, 0, 0], 0, seen);
+                }
                 i += run;
             }
             Does::Update => {
@@ -161,6 +180,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     Ok(w) => (w, Ok(())),
                     Err(e) => (Default::default(), Err(e)),
                 };
+                told(cx, "update", r.as_ref().err(), if w.made.is_some() { [1, 0, 0] } else { [0, w.n, 0] }, w.modified);
                 all.add(does, i, w.n, w.modified, w.made, r)?;
                 i += 1;
             }
@@ -171,11 +191,13 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 } else {
                     cmd::delete_one(cx, ns, s, (AT.name, AT.q), opt_bool(s, "multi", false), i, &mut n)
                 };
+                told(cx, "delete", r.as_ref().err(), [0, 0, n], 0);
                 all.add(does, i, n, 0, None, r)?;
                 i += 1;
             }
         }
         cx.stats.add(status::OPS + [0, 2, 3][does as usize], (i - from) as u64);
+        USED.with_borrow_mut(|u| u.take()).inspect(|u| u.count(2 + does as usize, 1, None));
     }
     (cx.did, cx.nmod) = ([all.inserted + all.upserted, all.matched, all.deleted], all.modified);
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
