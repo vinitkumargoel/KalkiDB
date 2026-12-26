@@ -1003,7 +1003,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     // _id order or ranges use an index built on first need
     let wants_id = hinted.as_deref() == Some("_id_") || ps.iter().any(|p| p.path == "_id" && bounds(p.p, d.rule).is_some()) || w.sort.first().is_some_and(|s| s.0.s == "_id");
-    if wants_id && (w.only.is_none() || may("_id_", &crate::store::id_key())) && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
+    if wants_id && (w.only.is_none() || may("_id_", &crate::store::id_key())) && !crate::work::crowded() && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
         return Ok(Choice::NeedById);
     }
     let wild = d.ready().find_map(|i| match &i.def.kind {
@@ -1101,10 +1101,18 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         0 => None,
         1 => c.pop(),
         _ => {
-            const MAX: usize = 1000;
+            // Ranges longer than this count as equal, unless that leaves several to choose from: then it is worth looking further.
+            // Not when a few documents are all that is wanted.
+            let mut max = 1000;
+            let mut keys: Vec<usize> = c.iter().map(|c| if c.bound == 0 { max } else { count(c.i, &c.ranges, max) }).collect();
+            while (sorts || !(1..=100).contains(&w.limit)) && max < 64_000 && c.iter().zip(&keys).filter(|(c, n)| c.bound > 0 && **n >= max).count() > 1 {
+                let was = max;
+                max *= 8;
+                c.iter().zip(&mut keys).filter(|(_, n)| **n >= was).for_each(|(c, n)| *n = if c.bound == 0 { max } else { count(c.i, &c.ranges, max) });
+            }
             c.into_iter()
-                .map(|c| {
-                    let mut est = if c.bound == 0 { MAX } else { count(c.i, &c.ranges, MAX) };
+                .zip(keys)
+                .map(|(c, mut est)| {
                     if w.limit > 0 && c.sorted.is_some() && est as i64 / 4 > w.limit && sorts {
                         est = w.limit.saturating_mul(4).max(8) as usize; // stops early
                     }

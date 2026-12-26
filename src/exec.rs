@@ -17,7 +17,7 @@ use crate::search::{self, Hits};
 use crate::mvcc::{Overlay, Seen, View, WAIT};
 use crate::spec::Kind;
 use crate::state::{self, Setting};
-use crate::store::{Coll, Data, Db};
+use crate::store::{Coll, Data, Db, Step};
 use crate::work;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1513,6 +1513,9 @@ impl<'a> Target<'a> {
     }
     pub fn insert(&mut self, doc: &[u8]) -> Res<u32> {
         self.open()?;
+        if self.view.is_some() {
+            work::grow()?; // nothing can be refused any more when it commits
+        }
         match self.view {
             None => self.d.insert(&self.db.log, self.c, doc),
             Some(v) => v.txn.as_ref().unwrap().insert(self.d, &self.db.log, self.c, v.snap.ts, doc),
@@ -1700,18 +1703,20 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut 
         if view.is_none() {
             check_live(c)?;
         }
-        let (mut n, start, mut wait) = (0, work::done(), false);
-        while n < left.len().min(64) && work::done() - start < 100_000 {
+        let (mut n, start, mut wait, mut step, mut size) = (0, work::done(), false, Step::new(), 0);
+        while n < left.len().min(64) && work::done() - start < 100_000 && !step.over(size) {
             let rid = left[n];
             n += 1;
             if let Some(v) = &view {
                 let Some(doc) = doc_in(db, c, &d, v, rid) else { continue };
+                size = doc.len();
                 run.free(&c.ns)?;
                 f(&mut Target::new(&mut d, db, c, Some(v)), rid, &doc)?;
                 run.changes += 1;
                 continue;
             }
             let Some(doc) = d.doc(&db.log, rid) else { continue };
+            size = doc.len();
             if !matches(&filter, doc)? {
                 continue;
             }
@@ -1731,6 +1736,9 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut 
             db.wait()?;
         }
         run.tick(0)?;
+        if !left.is_empty() {
+            c.give_way();
+        }
     }
     Ok(())
 }
@@ -1772,7 +1780,7 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
     while !left.is_empty() {
         let mut d = c.change()?;
         check_live(c)?;
-        let (start, mut wait) = (work::done(), false);
+        let (start, mut wait, mut step) = (work::done(), false, Step::new());
         for _ in 0..8 {
             let (mut at, mut some) = (0, vec![]);
             while at < left.len() && some.len() < 10 {
@@ -1798,7 +1806,7 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
                 run.changes += some.len() as u64;
             }
             left = &left[at..];
-            if work::done() - start > 100_000 {
+            if work::done() - start > 100_000 || step.over(usize::MAX) {
                 break;
             }
         }
@@ -1807,6 +1815,9 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
             db.wait()?;
         }
         run.tick(0)?;
+        if !left.is_empty() {
+            c.give_way();
+        }
     }
     Ok(())
 }

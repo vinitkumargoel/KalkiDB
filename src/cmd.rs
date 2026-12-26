@@ -198,6 +198,7 @@ impl Server {
     pub fn chores(&self, stop: impl Fn()) {
         let mut ttl = Instant::now();
         let mut said = (String::new(), Instant::now());
+        let mut full: Option<Instant> = None;
         loop {
             for _ in 0..5 {
                 std::thread::park_timeout(Duration::from_millis(200)); // whoever sets `quit` may wake it
@@ -210,6 +211,12 @@ impl Server {
                 }
             }
             crate::recent::tick(self);
+            let (n, most) = work::indexed();
+            if n > most / 10 * 9 && full.is_none_or(|t| t.elapsed().as_secs() >= 600) {
+                full = Some(Instant::now());
+                let then = if n < most { "at the limit, new documents will be refused" } else { "new documents are refused" };
+                server::say('W', "STORAGE", &format!("the indexes take {} MB of memory, and the limit (--memoryLimit) is {} MB: {then}", n >> 20, most >> 20));
+            }
             if crate::gate::shut() {
                 continue;
             }

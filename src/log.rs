@@ -21,7 +21,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
@@ -336,6 +336,14 @@ fn check(r: i32) -> io::Result<()> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// Where the newest log's files are mapped, for place_of().
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
+/// The slot and the position in its file that an address belongs to. Fit for a signal handler: it takes no lock and no memory.
+pub fn place_of(addr: usize) -> Option<(usize, usize)> {
+    let at = addr.checked_sub(Some(MAPPED.load(Relaxed)).filter(|&b| b != 0)?)?;
+    (at < SEG as usize * SLOTS).then_some((at / SEG as usize, at % SEG as usize))
+}
+
 impl Log {
     /// Opens the directory and hands every intact record, oldest first, to `replay`. With `cut`, everything from the first
     /// record newer than that optime on is taken out of the log and given to `gone` instead.
@@ -346,6 +354,7 @@ impl Log {
         if base == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
+        MAPPED.store(base as usize, Relaxed);
         let mut found = BTreeMap::new();
         let mut taken = vec![false; SLOTS];
         for e in std::fs::read_dir(&dir)? {
@@ -609,8 +618,8 @@ impl Log {
         // SAFETY: callers stay inside the file or the window, at bytes nobody writes any more.
         unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG + from), (to - from) as usize) }
     }
-    /// The record at pos when it is whole and its checksum holds.
-    fn valid(&self, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
+    /// The record at pos when its sizes make sense. What it holds has not been looked at.
+    fn shaped(&self, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
         if pos + RHDR as u64 > len {
             return None;
         }
@@ -622,14 +631,37 @@ impl Log {
             return None;
         }
         let r = self.rec(slot as u64 * SEG + pos);
-        if a >> 28 & OP != 0 && r.tail.len() < STAMP {
-            return None;
-        }
+        (a >> 28 & OP == 0 || r.tail.len() >= STAMP).then_some(r)
+    }
+    /// The record at pos when it is whole and its checksum holds.
+    fn valid(&self, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
+        let r = self.shaped(slot, pos, len)?;
+        // SAFETY: inside the file, as shaped() found.
+        let h = unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG + pos), RHDR) };
+        let a = rd32(h);
         let mut sum = checksum(a, r.coll, r.rid, r.data);
         if let Some(s) = r.stamp() {
             sum ^= sum_extras(r.extras()) ^ sum_stamp(&s.bytes());
         }
         (sum == rd32(&h[12..])).then_some(r)
+    }
+    /// Is the record at off as it was written? For whoever makes a copy, which gets a checksum of its own.
+    pub fn intact(&self, off: u64) -> bool {
+        let slot = (off / SEG) as usize;
+        self.valid(slot, off % SEG, self.segs[slot].used.load(Acquire) as u64).is_some()
+    }
+    /// rec() for walking through a segment that may be damaged. None: there is no telling where the next record begins.
+    pub fn step(&self, off: u64) -> Option<Rec<'_>> {
+        let slot = (off / SEG) as usize;
+        self.shaped(slot, off % SEG, self.segs[slot].used.load(Acquire) as u64)
+    }
+    /// The first damaged record of a segment.
+    pub fn damage(&self, slot: usize) -> Option<u64> {
+        let (mut off, end) = (Log::first(slot), self.end(slot));
+        while off < end && self.intact(off) {
+            off += self.rec(off).size;
+        }
+        (off < end).then_some(off)
     }
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
