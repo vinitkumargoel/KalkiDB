@@ -76,6 +76,15 @@ int main(int n, char **v) {
   sandpiperdb_free(a); if (!(p = fork())) { alarm(20); sandpiperdb *d = opened("a", 0); if (!says(d, "{\"insert\":\"c\",\"documents\":[{\"_id\":3}],\"$db\":\"t\"}", "\"n\":1")) _exit(1); kill(getpid(), SIGKILL); }
   waitpid(p, &s, 0); CHECK(WIFSIGNALED(s)); a = opened("a", 0); CHECK(says(a, "{\"count\":\"c\",\"$db\":\"t\"}", "\"n\":3")); sandpiperdb_free(a); sandpiperdb_free(b);
 
+  // a change stream tells of all that was written before it was asked, also if only a part is on disk by then
+  a = opened("b", SANDPIPERDB_TRANSACTIONS); const char *watch = "{\"aggregate\":\"c\",\"pipeline\":[{\"$changeStream\":{}}],\"cursor\":{},\"$db\":\"t\"}"; CHECK(!sandpiperdb_run_json(a, watch, &r));
+  char *id = strstr((char *)r.data, "\"id\":"), more[200], add[200], last[40]; CHECK(id); long long cursor = atoll(id + 5); CHECK(cursor); snprintf(more, sizeof more, "{\"getMore\":{\"$numberLong\":\"%lld\"},\"collection\":\"c\",\"$db\":\"t\"}", cursor);
+  for (int i = 0; i < 30; i++) {
+    for (int j = 0; j < 3; j++) { snprintf(add, sizeof add, "{\"insert\":\"c\",\"documents\":[{\"_id\":\"%d-%d\"}],\"writeConcern\":{\"j\":%s},\"$db\":\"t\"}", i, j, j ? "false" : "true"); OK(a, add); }
+    snprintf(last, sizeof last, "\"%d-2\"", i); CHECK(says(a, more, last));
+  }
+  sandpiperdb_free(a);
+
   // closing while others write, wait and compute
   for (double end = now() + secs / 2; now() < end;) {
     shared = opened("busy", 0); OK(shared, "{\"dropDatabase\":1,\"$db\":\"t\"}"); memset(added, 0, sizeof added); pthread_t t[9]; for (long i = 0; i < 8; i++) pthread_create(&t[i], NULL, adds, (void *)i); pthread_create(&t[8], NULL, waits, NULL);

@@ -77,7 +77,7 @@ impl Check {
                 b"$near" => Some("$near"),
                 b"$nearSphere" => Some("$nearSphere"),
                 b"$geoNear" => Some("$geoNear"),
-                b"$and" | b"$or" | b"$nor" => e.items().filter(|x| x.t == DOC).find_map(|x| banned(x.v)),
+                b"$and" | b"$or" | b"$nor" | b"$_internalSchemaXor" => e.items().filter(|x| x.t == DOC).find_map(|x| banned(x.v)),
                 _ => None,
             })
         }

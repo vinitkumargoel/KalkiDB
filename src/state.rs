@@ -144,6 +144,7 @@ fn shape(m: &M, types: bool, o: &mut String) {
         M::True | M::And(_) => write!(o, "{}", list(m.conjuncts())),
         M::False => write!(o, "false"),
         M::Or(v) => write!(o, "or({})", list(v)),
+        M::Xor(v) => write!(o, "xor({})", list(v)),
         M::Not(m) => write!(o, "not({})", filter_shape(m, types)),
         M::Sample(_) => write!(o, "sample"),
         M::Text(_) | M::Part(_) => write!(o, "text"),

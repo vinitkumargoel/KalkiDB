@@ -193,7 +193,7 @@ impl Sessions {
                 s.num = num;
                 s.done();
             }
-            if !matches!(&s.kind, Kind::None | Kind::Writes(_)) || matches!(&s.kind, Kind::Writes(v) if v.iter().any(|d| d.stmt == stmt)) {
+            if !matches!(&s.kind, Kind::None | Kind::Writes(_)) || matches!(&s.kind, Kind::Writes(v) if stmt >= 0 && v.iter().any(|d| d.stmt == stmt)) {
                 return Ok(());
             }
             let d = Done { stmt, ts: db.log.put_as(data, flags, extras)?.ts, flags };
@@ -205,7 +205,7 @@ impl Sessions {
     pub fn has(&self, k: &Key, num: i64, stmt: i32) -> bool {
         let Some(s) = self.part(k).lock().unwrap().get(k).cloned() else { return false };
         let s = s.lock().unwrap();
-        s.num == num && matches!(&s.kind, Kind::Writes(v) if v.iter().any(|d| d.stmt == stmt))
+        s.num == num && matches!(&s.kind, Kind::Writes(v) if stmt >= 0 && v.iter().any(|d| d.stmt == stmt))
     }
     /// May the session's transaction write to this place already?
     pub fn passed(&self, k: &Key, num: i64, slot: &Arc<crate::shard::Slot>) -> bool {
@@ -401,7 +401,7 @@ impl Held {
     }
     /// What this statement did, when it has been carried out before.
     pub fn done(&self, stmt: i32) -> Option<Done> {
-        if let Kind::Writes(v) = &self.kind { v.iter().find(|d| d.stmt == stmt).copied() } else { None }
+        if let Kind::Writes(v) = &self.kind { v.iter().find(|d| stmt >= 0 && d.stmt == stmt).copied() } else { None }
     }
     /// Remembers a statement that has just been carried out.
     pub fn did(&mut self, stmt: i32) {

@@ -971,6 +971,24 @@ fn part(p: &Part, d: &[u8], fits: bool, o: &mut Vec<u8>) {
             let holds = |i: usize| query::parse(v[i]).is_ok_and(|m| m.matches(d));
             clauses(p.op, v.len(), |i| holds(i) == want, |i, o| all(&parts(v[i]), d, want, o), want, o);
         }
+        "$_internalSchemaXor" => {
+            let v: Vec<&[u8]> = iter(p.arg.v).map(|x| x.v).collect();
+            let hits: Vec<usize> = (0..v.len()).filter(|&i| query::parse(v[i]).is_ok_and(|m| m.matches(d))).collect();
+            o.str("operatorName", p.op);
+            match hits.len() {
+                0 => array(o, "schemasNotSatisfied", |o, k| v.iter().for_each(|x| item(o, k, |o| all(&parts(x), d, false, o)))),
+                1 => o.str("reason", "exactly one subschema matched"),
+                _ => {
+                    o.str("reason", "more than one subschema matched");
+                    array(o, "matchingSchemaIndexes", |o, n| {
+                        for i in hits {
+                            o.raw(I32, &idx(*n), &(i as i32).to_le_bytes());
+                            *n += 1;
+                        }
+                    });
+                }
+            }
+        }
         "$not" => {
             let mut v = vec![];
             field_parts(p.path, &p.arg, &mut v);

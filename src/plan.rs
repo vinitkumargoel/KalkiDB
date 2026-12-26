@@ -264,7 +264,7 @@ fn both(a: Vec<Iv>, b: &[Iv]) -> Vec<Iv> {
 /// Does a filter compare strings?
 fn wordy(m: &M) -> bool {
     match m {
-        M::And(v) | M::Or(v) => v.iter().any(wordy),
+        M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(wordy),
         M::Not(m) => wordy(m),
         M::Path(_, P::Cmp(_, v)) => worded(v),
         M::Path(_, P::In(v, _)) => v.iter().any(worded),
@@ -361,7 +361,7 @@ fn preds<'a>(m: &'a [M], out: &mut Vec<Pred<'a>>) {
 pub fn filter_fields(m: &M, out: &mut Vec<String>) -> bool {
     match m {
         M::True | M::False => true,
-        M::And(v) | M::Or(v) => v.iter().fold(true, |all, m| filter_fields(m, out) && all),
+        M::And(v) | M::Or(v) | M::Xor(v) => v.iter().fold(true, |all, m| filter_fields(m, out) && all),
         M::Not(m) => filter_fields(m, out),
         M::Path(p, x) => {
             out.push(p.s.clone());
@@ -1167,7 +1167,7 @@ fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choi
 }
 fn mentions(m: &M, path: &str) -> bool {
     match m {
-        M::And(v) | M::Or(v) => v.iter().any(|m| mentions(m, path)),
+        M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(|m| mentions(m, path)),
         M::Not(m) => mentions(m, path),
         M::Path(p, _) => p.s == path,
         _ => false,
@@ -1176,7 +1176,7 @@ fn mentions(m: &M, path: &str) -> bool {
 /// Does a filter look for null? The documents have to tell that from a missing field.
 fn null(m: &M) -> bool {
     match m {
-        M::And(v) | M::Or(v) => v.iter().any(null),
+        M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(null),
         M::Path(_, P::Cmp(_, v)) => v.t == NULL,
         M::Path(_, P::In(v, _)) => v.iter().any(|v| v.t == NULL),
         _ => false,
@@ -1225,7 +1225,7 @@ pub fn shown(i: &Index, filter: &M, key_doc: &[u8]) -> Shown {
             }
         };
         match m {
-            M::And(v) | M::Or(v) => v.iter().for_each(|m| values(m, rule, out)),
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter().for_each(|m| values(m, rule, out)),
             M::Not(m) | M::Path(_, P::Elem(m)) => values(m, rule, out),
             M::Path(_, P::Cmp(_, v)) => add(v),
             M::Path(_, P::In(v, r)) => {

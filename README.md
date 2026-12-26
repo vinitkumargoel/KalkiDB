@@ -12,7 +12,7 @@ SandpiperDB is one program, written in Rust, that speaks the MongoDB 9.0 protoco
 - **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load.
 - **Light:** about 10 MB of its own memory with a million documents loaded, where MongoDB uses 611 MB.
 - **Compatible:** MongoDB's drivers, `mongosh`, `mongodump` and `mongorestore` work with it, and
-  12,401 of 12,457 test cases give the same answer as a real MongoDB.
+  12,465 of 12,520 test cases give the same answer as a real MongoDB.
 
 > **Beta.** A single server is ready for a trial beside MongoDB, not yet to replace it: nobody has run it in production.
 > Use data you have a copy of. [What to know first](#before-you-rely-on-it)
@@ -111,12 +111,12 @@ As a library, SandpiperDB does the same job as SQLite. On one machine with 1 mil
 
 | Compared with SQLite 3.54.1 | SandpiperDB is |
 | --- | --- |
-| Inserts and updates, one thread | **4 times as fast** |
-| Inserts and updates, four threads | **9 times as fast** |
-| Reads by id | about as fast with one thread, 1.4 times with four |
+| Inserts and updates, one thread | **3 to 4 times as fast** |
+| Inserts and updates, four threads | **8 times as fast** |
+| Reads by id | 1.1 times as fast with one thread, 1.5 times with four |
 | Reads by id from Python or Node.js | 30 to 60% as fast |
-| Own memory | 22 MB, where SQLite uses 2.4 MB |
-| Opening the data | 254 ms, where SQLite takes 1 ms |
+| Own memory | 11 MB, where SQLite uses 2.5 MB |
+| Opening the data | 293 ms, where SQLite takes 1 ms |
 
 SQLite also runs on phones, Windows and Macs, and has two decades of use behind it. [The full comparison](docs/sqlite.md)
 
