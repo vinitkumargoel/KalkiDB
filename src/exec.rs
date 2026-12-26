@@ -400,7 +400,7 @@ impl Scan {
                             }
                             let off = offs[i];
                             if i + AHEAD < known && offs[i + AHEAD] != 0 {
-                                log.near(offs[i + AHEAD], 2);
+                                log.near(offs[i + AHEAD], 4);
                             }
                             (at.begun, at.rid) = (true, rid);
                             rid = rid.wrapping_add_signed(step as i32);

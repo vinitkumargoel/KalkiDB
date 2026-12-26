@@ -744,7 +744,7 @@ impl P {
 fn cheap_first(v: &[M]) -> impl Iterator<Item = &M> {
     v.iter().filter(|m| !m.has_expr()).chain(v.iter().filter(|m| m.has_expr()))
 }
-/// A filter for one value of one field, the kind that is worth a shortcut in long scans.
+/// A filter for one value of one field, the kind that is worth a shortcut in long scans: a number, string, id or date.
 #[derive(Clone, Copy)]
 pub struct Just<'a> {
     key: &'a [u8],
@@ -758,7 +758,13 @@ impl Just<'_> {
         match get(doc, self.key) {
             Some(e) if e.t == self.t => Some(same_bytes(e.v, self.v)),
             None => Some(false),
-            _ => None,
+            Some(e) if self.t == I32 => match e.t {
+                DOUBLE => Some(f64::from_le_bytes(e.v.try_into().ok()?) == i32::from_le_bytes(self.v.try_into().ok()?) as f64),
+                I64 => Some(i64::from_le_bytes(e.v.try_into().ok()?) == i32::from_le_bytes(self.v.try_into().ok()?) as i64),
+                STR | OID | DATE | BOOL | DOC | NULL => Some(false),
+                _ => None,
+            },
+            Some(e) => matches!(e.t, I32 | I64 | DOUBLE | STR | OID | DATE | BOOL | DOC | NULL).then_some(false),
         }
     }
 }

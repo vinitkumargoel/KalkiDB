@@ -93,32 +93,23 @@ pub struct El<'a> {
     pub v: &'a [u8],
 }
 
-/// Sizes of the values that always have the same, by type; VARIES for the others.
-static SIZES: [u8; 256] = {
-    let mut a = [VARIES; 256];
-    let known: [(u8, u8); 13] =
-        [(DOUBLE, 8), (DATE, 8), (TS, 8), (I64, 8), (I32, 4), (OID, 12), (BOOL, 1), (DEC, 16), (UNDEF, 0), (NULL, 0), (MINKEY, 0), (MAXKEY, 0), (STR, VARIES)];
-    let mut i = 0;
-    while i < known.len() {
-        a[known[i].0 as usize] = known[i].1;
-        i += 1;
-    }
-    a
-};
-const VARIES: u8 = 0xFF;
 /// Size of a value of the given type, or None when it does not fit in v.
 #[inline(always)]
 fn val_size(t: u8, v: &[u8]) -> Option<usize> {
-    let n = match SIZES[t as usize] {
-        VARIES if t == STR && v.len() >= 5 => {
+    let n = match t {
+        DOUBLE | DATE | TS | I64 => 8,
+        I32 => 4,
+        OID => 12,
+        BOOL => 1,
+        STR if v.len() >= 5 => {
             let s = rd32(v) as usize;
             if s < 1 || s > v.len() - 4 || v[4 + s - 1] != 0 {
                 return None;
             }
             4 + s
         }
-        VARIES => own_size(t, v)?,
-        n => n as usize,
+        DOC | ARRAY if v.len() >= 5 && rd32(v) >= 5 => rd32(v) as usize,
+        _ => own_size(t, v)?,
     };
     (n <= v.len()).then_some(n)
 }
@@ -136,6 +127,8 @@ fn own_size(t: u8, v: &[u8]) -> Option<usize> {
             }
             4 + s + if t == DBPTR { 12 } else { 0 }
         }
+        UNDEF | NULL | MINKEY | MAXKEY => 0,
+        DEC => 16,
         DOC | ARRAY | CODEWS => {
             if v.len() < 5 {
                 return None;
@@ -329,10 +322,15 @@ pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
     let mut i = 0;
     while let Some(w) = d.get(i + 1..i + 9) {
         let w = rd64(w);
-        let name = match zeros(w) {
-            0 => 8 + nul(&d[i + 9..])?,
-            z => z.trailing_zeros() as usize / 8,
-        };
+        // Byte by byte and not with zeros(): documents of one kind have names of the same lengths, and where the processor
+        // guesses the way through a loop it need not wait for the length to go on.
+        let mut name = 0;
+        while name < 8 && w >> (8 * name) & 0xFF != 0 {
+            name += 1;
+        }
+        if name == 8 {
+            name += nul(&d[i + 9..])?;
+        }
         let v = &d[i + name + 2..];
         let n = val_size(d[i], v)?;
         if w & mask == want && name == key.len() && (name <= 8 || d[i + 1..].starts_with(key)) {
