@@ -747,6 +747,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         return fail(&Err { code: 73, msg: format!("Invalid database name: '{}'", &db[..(0..=db.len().min(80)).rev().find(|&i| db.is_char_boundary(i)).unwrap()]), extra: vec![] }, o);
     }
     let Some(sp) = spec(name) else {
+        status::note(Event::UnknownCommand, 1);
         return fail(&Err { code: 59, msg: format!("no such command: '{name}'"), extra: vec![] }, o);
     };
     if sp.2 && !pooled {
@@ -868,7 +869,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         "findAndModify" | "findandmodify" | "bulkWrite" => (5, 2),
         _ => (5, 0),
     };
-    stats.add(status::OPS + k, cx.parts.max(1));
+    if name != "bulkWrite" {
+        stats.add(status::OPS + k, cx.parts.max(1));
+    }
     // what isn't well formed was never the command it names
     match &failed {
         Some(e) if matches!(e.code, TYPE | 40413..=40415) => stats.add(status::FAILED, 1),
@@ -3103,6 +3106,9 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let Some(u) = get(s, at.u) else { return err(40414, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
             let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
             let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
+            if matches!(u, Update::Pipe(_)) || get(s, b"arrayFilters").is_some() {
+                status::note_update(cx.name, matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
+            }
             if let Update::Replace(_, stamp) = &mut u {
                 *stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
             }
@@ -3384,6 +3390,7 @@ pub fn modification(cx: &Cx, b: &[u8]) -> Res<Option<Update>> {
         Some(u) => {
             let vars = cx.vars(b)?;
             let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
+            status::note_update(cx.name, matches!(u, Update::Pipe(_)), get(b, b"arrayFilters").is_some());
             if let Update::Replace(_, stamp) = &mut u {
                 *stamp = !opt_bool(b, "bypassEmptyTsReplacement", false);
             }

@@ -133,8 +133,21 @@ pub enum Event {
     MechsAsked,
     /// Six for each way to sign in, X509 first: speculative ones and others, each with all, then those that succeeded.
     SignIn = Event::CursorLife as isize + 7,
+    /// Two for each command of CHANGERS: updates given as a pipeline, and those with arrayFilters.
+    Updates = Event::SignIn as isize + 12,
+    UnknownCommand = Event::Updates as isize + 6,
+    Events,
 }
-static EVENTS: [AtomicU64; 48] = [const { AtomicU64::new(0) }; 48];
+static EVENTS: [AtomicU64; Event::Events as usize] = [const { AtomicU64::new(0) }; Event::Events as usize];
+/// The commands with updates.
+const CHANGERS: [&str; 3] = ["update", "findAndModify", "bulkWrite"];
+/// Notes an update of a command by its kind.
+pub fn note_update(command: &str, pipeline: bool, filters: bool) {
+    let i = CHANGERS.iter().position(|c| c.eq_ignore_ascii_case(command)).unwrap_or(0);
+    for (k, _) in [pipeline, filters].iter().enumerate().filter(|x| *x.1) {
+        EVENTS[Event::Updates as usize + 2 * i + k].fetch_add(1, Relaxed);
+    }
+}
 /// How long cursors were open: up to how many seconds, and the name of the counter.
 const LIVES: [(u64, &str); 7] = [
     (1, "metrics/cursor/lifespan/lessThan1Second"),
@@ -525,10 +538,18 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let d = x.begin();
     for (i, name) in server::names().iter().enumerate().filter(|(_, n)| crate::cmd::spec(n).is_some()) {
         let c = x.begin_el(DOC, name.as_bytes());
+        let updates = CHANGERS.iter().position(|c| *c == &name[..]).map(|k| [0, 1].map(|j| EVENTS[Event::Updates as usize + 2 * k + j].load(Relaxed) as i64));
+        if let Some([_, filters]) = updates {
+            x.i64("arrayFilters", filters);
+        }
         x.i64("failed", n(EACH + 2 * i + 1) as i64);
+        if let Some([pipelines, _]) = updates {
+            x.i64("pipeline", pipelines);
+        }
         x.i64("total", n(EACH + 2 * i) as i64);
         x.end(c);
     }
+    x.i64("<UNKNOWN>", EVENTS[Event::UnknownCommand as usize].load(Relaxed) as i64);
     x.end(d);
     v.insert("metrics/commands", V::new(DOC, &x));
     for l in SHAPE.lines() {
