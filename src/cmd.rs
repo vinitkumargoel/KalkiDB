@@ -601,7 +601,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let replicated = srv.db.log.replicated();
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
-    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if replicated { cx.member() } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
+    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
         loop {
             // a collection that was dropped or renamed in between is looked up again
             match sp.0(&mut cx, o) {
@@ -921,6 +921,13 @@ impl<'a> Cx<'a> {
         }
         err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, expr::json(&El { t: DOC, key: b"", v: &shown(self.name, self.body) })))
     }
+    /// Who has not signed in learns that first, and not whether this member would do it.
+    fn unsigned(&self, e: Err) -> Err {
+        if self.srv.auth && self.sess.users.is_empty() && matches!(e.code, NOT_PRIMARY | 13435 | 13436) && !users::nobody(self) {
+            return Err { code: UNAUTHORIZED, msg: format!("Command {} requires authentication", self.name), extra: vec![] };
+        }
+        e
+    }
     pub fn allowed(&mut self, n: Need) -> Res<()> {
         if !self.srv.auth {
             return Ok(());
@@ -988,11 +995,19 @@ impl<'a> Cx<'a> {
                     return self.common_view(after);
                 }
                 let Some(snap) = log.snapshot(at) else { return err(txn::SNAPSHOT_GONE, "Read timestamp is older than the oldest available timestamp.") };
-                self.srv.db.window.keep(&snap);
+                self.keep(&snap);
                 self.run.view = Some(View { snap, txn: None });
             }
         }
         Ok(())
+    }
+    /// Later commands may ask for the same moment again, also at another member.
+    fn keep(&self, snap: &crate::log::Snap) {
+        if self.srv.db.window.keep(snap)
+            && let Some(r) = self.srv.repl.as_ref().filter(|r| r.several())
+        {
+            r.beat_now(&mut r.lock());
+        }
     }
     /// Reads what a majority of the members has, once that includes `after`.
     fn common_view(&mut self, after: u64) -> Res<()> {
@@ -1002,7 +1017,7 @@ impl<'a> Cx<'a> {
             && safe > 0
             && let Some(snap) = db.log.snapshot(Some(safe))
         {
-            db.window.keep(&snap);
+            self.keep(&snap);
             self.run.view = Some(View { snap, txn: None });
             return Ok(());
         }

@@ -48,6 +48,8 @@ pub struct Command {
     uuid: Option<[u8; 16]>,
     /// What there was before.
     old: Option<Vec<u8>>,
+    /// In a transaction: how many of its writes came earlier.
+    at: usize,
 }
 
 /// What the running command wants its next records to say.
@@ -69,6 +71,7 @@ struct Note {
     images: bool,
     /// Commands the next change of the catalog stands for.
     commands: Vec<Command>,
+    at: usize,
 }
 thread_local! {
     static NOW: RefCell<Note> = RefCell::default();
@@ -123,7 +126,11 @@ pub fn describe(old: Option<&[u8]>, new: Option<&[u8]>, images: bool) {
     });
 }
 fn command(db: &str, cmd: Vec<u8>, uuid: Option<[u8; 16]>, old: Option<Vec<u8>>) {
-    NOW.with_borrow_mut(|n| n.commands.push(Command { db: db.into(), cmd, uuid, old }));
+    NOW.with_borrow_mut(|n| n.commands.push(Command { db: db.into(), cmd, uuid, old, at: n.at }));
+}
+/// The next commands followed this many writes of their transaction.
+pub fn after_writes(n: usize) {
+    NOW.with_borrow_mut(|x| x.at = n);
 }
 /// A command about one collection: {name: collection, ...}.
 fn about(c: &Coll, name: &str, old: Option<Vec<u8>>, rest: impl FnOnce(&mut Vec<u8>)) {
@@ -235,6 +242,10 @@ fn how(w: &El, n: &El, on: On) -> How {
         }
         diff_array(w.v, n.v, None, &mut b);
         return How::Inside(b);
+    }
+    // several elements that one path changed are told as the whole array
+    if n.t == ARRAY && part.iter().any(|t| t.0[d + 1].starts_with(b"$")) && iter(w.v).zip(iter(n.v)).filter(|(a, b)| a.t != b.t || a.v != b.v).nth(1).is_some() {
+        return How::Whole;
     }
     if n.t == DOC { diff(w.v, n.v, Some((&part, d + 1)), &mut b) } else { diff_array(w.v, n.v, Some((&part, d + 1)), &mut b) }
     How::Inside(b)
@@ -375,6 +386,9 @@ pub fn catalog_note(cmds: &[Command], delta: &[u8]) -> Vec<u8> {
             o.doc("o", &c.cmd);
             if let Some(old) = &c.old {
                 o.doc("o2", old);
+            }
+            if c.at > 0 {
+                o.i32("at", c.at as i32);
             }
             o.end(d);
         }

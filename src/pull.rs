@@ -649,7 +649,7 @@ pub fn make_way(dir: &std::path::Path, copying: i64) -> std::io::Result<()> {
     for f in std::fs::read_dir(dir)?.flatten() {
         let name = f.file_name();
         let name = name.to_string_lossy();
-        if !(name.ends_with(".seg") || name == "list" || name.starts_with("catalog")) {
+        if !(name.ends_with(".seg") || name == "list" || name == "snapshots" || name.starts_with("catalog")) {
             continue;
         }
         if copying == 2 {

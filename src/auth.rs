@@ -37,14 +37,19 @@ pub fn unbase64(s: &str) -> Option<Vec<u8>> {
 
 // ---- passwords ----
 
-/// What the members of a replica set prove to each other that they know: the content of --keyFile.
+/// What the members of a replica set prove to each other that they know: a key of --keyFile.
 struct Key {
     text: String,
-    /// The same on every member, as the salt comes from the key: a key is random already.
     salted: Vec<u8>,
     cred: Cred,
 }
-static KEY: std::sync::OnceLock<Key> = std::sync::OnceLock::new();
+/// Members offer the first, then the others, and take any of them. So the keys of a set can change while it runs.
+static KEYS: std::sync::OnceLock<Vec<Key>> = std::sync::OnceLock::new();
+fn keys() -> &'static [Key] {
+    KEYS.get().map_or(&[], |k| k)
+}
+/// Every member uses the same salt for all keys: when it is sent, the key is not known yet. Keys are random already.
+const KEY_SALT: &[u8; 28] = b"sandpiperdb: members' keys  ";
 /// The user that members sign in as.
 const MEMBER: (&str, &str) = ("__system", "local");
 const MEMBER_ID: [u8; 16] = [0xFF; 16];
@@ -56,7 +61,19 @@ pub fn read_key(path: &str) -> Result<(), String> {
     if std::fs::metadata(path).map_err(e)?.permissions().mode() & 0o077 != 0 {
         return Err(format!("permissions on {path} are too open"));
     }
-    let text: String = std::fs::read_to_string(path).map_err(e)?.chars().filter(|c| !c.is_whitespace()).collect();
+    let text = std::fs::read_to_string(path).map_err(e)?;
+    // one key, over any number of lines, or a YAML list of keys
+    let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty() && *l != "---" && !l.starts_with('#'));
+    let list: Vec<String> = if lines().next().is_some_and(|l| l.starts_with("- ")) {
+        lines().map(|l| l.strip_prefix("- ").map(|k| k.trim().trim_matches(['"', '\'']).to_string()).ok_or(format!("{path}: every line of a list of keys has to start with '- '"))).collect::<Result<_, _>>()?
+    } else {
+        vec![text.chars().filter(|c| !c.is_whitespace()).collect()]
+    };
+    let all = list.into_iter().map(|k| key(path, k)).collect::<Result<_, _>>()?;
+    _ = KEYS.set(all);
+    Ok(())
+}
+fn key(path: &str, text: String) -> Result<Key, String> {
     if text.bytes().any(|b| b != b'=' && !B64.contains(&b)) {
         return Err(format!("invalid char in key file {path}: it may hold letters, digits, +, / and ="));
     }
@@ -64,15 +81,24 @@ pub fn read_key(path: &str) -> Result<(), String> {
         return Err(format!("security key in {path} has length {}, must be between 6 and 1024 chars", text.len()));
     }
     let m = Mech::Sha256;
-    let salt = m.hmac(text.as_bytes(), b"salt")[..28].to_vec();
+    let salt = KEY_SALT.to_vec();
     let salted = m.stretch(text.as_bytes(), &salt, KEY_ROUNDS);
     let cred = Cred { rounds: KEY_ROUNDS, stored: m.hash(&m.hmac(&salted, b"Client Key")), server: m.hmac(&salted, b"Server Key"), salt };
-    _ = KEY.set(Key { text, salted, cred });
-    Ok(())
+    Ok(Key { text, salted, cred })
 }
 /// Signs in to another member. `ask` sends it a command and returns the answer.
 pub fn join(ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
-    let Some(k) = KEY.get() else { return Ok(()) };
+    let mut last = Ok(());
+    for k in keys() {
+        last = join_with(k, ask);
+        // another member may know one of the others
+        if last.as_ref().is_ok() || last.as_ref().is_err_and(|e| e.code != 18) {
+            break;
+        }
+    }
+    last
+}
+fn join_with(k: &Key, ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
     let m = Mech::Sha256;
     let mut send = |name: &str, msg: &str| -> Res<String> {
         let d = ask(&crate::oplog::doc(|o| {
@@ -228,6 +254,8 @@ pub struct Scram {
     nonce: String,
     said: String, // client-first-bare,server-first
     cred: Cred,
+    /// Any of these will do as well.
+    more: Vec<Cred>,
     real: bool,
     /// The client does without the empty message that otherwise ends the exchange.
     short: bool,
@@ -275,11 +303,11 @@ impl Scram {
             return auth_failed();
         }
         let user = user.replace('\0', "=");
-        let own = KEY.get().filter(|_| (&user[..], db) == MEMBER && mech == Mech::Sha256);
+        let own = if (&user[..], db) == MEMBER && mech == Mech::Sha256 { keys() } else { &[] };
         let cred = match cat.users.iter().find(|u| u.db == db && u.name == user) {
             Some(u) if u.db == "$external" => return auth_failed(),
             Some(u) if u.cred(mech).is_none() => return err(334, format!("Unable to use {0} based authentication for user without any {0} credentials registered", mech.name())),
-            u => u.and_then(|u| u.cred(mech)).or(own.map(|k| &k.cred)).cloned(),
+            u => u.and_then(|u| u.cred(mech)).or(own.first().map(|k| &k.cred)).cloned(),
         };
         let real = cred.is_some();
         // An unknown user gets the same answer with a made-up but steady salt, so names cannot be tried out.
@@ -289,7 +317,7 @@ impl Scram {
         });
         let nonce = format!("{nonce}{}", base64(&random_bytes::<24>()));
         let first = format!("r={nonce},s={},i={}", base64(&cred.salt), cred.rounds);
-        let s = Scram { mech, early: false, db: db.into(), nonce, said: format!("{bare},{first}"), cred, real, user, short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false), ok: false };
+        let s = Scram { mech, early: false, db: db.into(), nonce, said: format!("{bare},{first}"), cred, more: own.iter().skip(1).map(|k| k.cred.clone()).collect(), real, user, short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false), ok: false };
         o.i32("conversationId", 1);
         o.bool("done", false);
         o.raw(BIN, b"payload", &payload(first.as_bytes()));
@@ -318,15 +346,18 @@ impl Scram {
         let proof = unbase64(proof).filter(|p| p.len() == self.mech.len());
         let (Some(nonce), Some(proof)) = (nonce, proof) else { return auth_failed() };
         let all = format!("{},{rest}", self.said);
-        let sig = self.mech.hmac(&self.cred.stored, all.as_bytes());
-        let key: Vec<u8> = proof.iter().zip(sig).map(|(a, b)| a ^ b).collect();
-        let same = constant_time::verify_slices_are_equal(&self.mech.hash(&key), &self.cred.stored).is_ok();
-        if !same || nonce != self.nonce || !self.real {
+        let fits = |c: &&Cred| {
+            let sig = self.mech.hmac(&c.stored, all.as_bytes());
+            let key: Vec<u8> = proof.iter().zip(sig).map(|(a, b)| a ^ b).collect();
+            constant_time::verify_slices_are_equal(&self.mech.hash(&key), &c.stored).is_ok()
+        };
+        let Some(cred) = [&self.cred].into_iter().chain(&self.more).find(fits) else { return auth_failed() };
+        if nonce != self.nonce || !self.real {
             return auth_failed();
         }
         self.ok = true;
         o.bool("done", self.short);
-        o.raw(BIN, b"payload", &payload(format!("v={}", base64(&self.mech.hmac(&self.cred.server, all.as_bytes()))).as_bytes()));
+        o.raw(BIN, b"payload", &payload(format!("v={}", base64(&self.mech.hmac(&cred.server, all.as_bytes()))).as_bytes()));
         Ok(self.short)
     }
     pub fn who(&self) -> (String, String) {
@@ -401,7 +432,7 @@ pub fn admits(cat: &Catalog, u: &User, client: IpAddr, server: IpAddr) -> bool {
 }
 /// Records that a user has proved who they are.
 pub fn signed_in(cat: &Catalog, sess: &mut Session, who: (String, String)) -> Res<()> {
-    if (&who.0[..], &who.1[..]) == MEMBER && KEY.get().is_some() && sess.ids.iter().all(is_member) {
+    if (&who.0[..], &who.1[..]) == MEMBER && !keys().is_empty() && sess.ids.iter().all(is_member) {
         (sess.users, sess.ids, sess.ver) = (vec![who], vec![MEMBER_ID], 0);
         return Ok(());
     }

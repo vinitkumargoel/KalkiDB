@@ -241,6 +241,12 @@ struct Pred<'a> {
 }
 static NOTHING: P = P::Cmp(Cmp::Eq, V::null());
 /// Every simple path condition, looking into nested $and and $elemMatch.
+/// Would an index on _id be used for this, if there were one?
+pub fn along_id(m: &M) -> bool {
+    let mut ps = vec![];
+    preds(m.conjuncts(), &mut ps);
+    ps.iter().any(|p| p.path == "_id" && bounds(p.p, None).is_some())
+}
 fn preds<'a>(m: &'a [M], out: &mut Vec<Pred<'a>>) {
     for m in m {
         match m {

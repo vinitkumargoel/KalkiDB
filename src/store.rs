@@ -12,13 +12,13 @@ use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
 use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place, rec_size};
-use crate::mvcc::{Extra, WAIT, id_key_of, only_id, unique_key};
+use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::oplog;
 use crate::options::Options;
 use crate::status::{Event, note};
 use crate::work;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -468,11 +468,58 @@ pub struct Named {
 }
 type Past = HashMap<u32, Vec<(u64, Arc<Named>)>>;
 /// Remembers the names that a change of the catalog ended.
-fn ended(past: &mut Past, note: &[u8], ts: u64) {
+fn ended(past: &mut Past, note: &[u8], ts: u64) -> bool {
+    let mut any = false;
     for e in get(note, b"was").iter().flat_map(|e| e.items()) {
         let uuid = get(e.v, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
         let n = Named { ns: opt_str(e.v, "ns").unwrap_or("").into(), uuid };
         past.entry(opt_int(e.v, "id", 0) as u32).or_default().push((ts, Arc::new(n)));
+        any = true;
+    }
+    any
+}
+/// A version that the log says was replaced: what was at the record until then, and what came. 0: nothing.
+struct Was {
+    coll: u32,
+    rid: u32,
+    until: u64,
+    old: u64,
+    new: u64,
+}
+/// What was replaced since the oldest snapshot that is to be readable after a start.
+#[derive(Default)]
+struct History {
+    from: u64,
+    list: VecDeque<Was>,
+    /// So many at the end belong to a group whose last record has not come yet.
+    open: usize,
+}
+impl History {
+    fn add(&mut self, w: Was, part: bool) {
+        // a group takes effect as a whole with its last record
+        let ts = w.until;
+        if part || ts > self.from {
+            self.list.push_back(w);
+            self.open += 1;
+        }
+        if part {
+            return;
+        }
+        let n = self.list.len() - std::mem::take(&mut self.open);
+        if ts <= self.from {
+            self.list.truncate(n);
+        }
+        self.list.range_mut(n..).for_each(|x| x.until = ts);
+        while self.list.len() > HISTORY_READ {
+            self.from = self.from.max(self.list.pop_front().unwrap().until);
+        }
+    }
+    /// Sorted by collection, without what is too old after all.
+    fn finish(self) -> HashMap<u32, Vec<Was>> {
+        let mut m: HashMap<u32, Vec<Was>> = HashMap::new();
+        let from = self.from;
+        self.list.into_iter().filter(|w| w.until > from).for_each(|w| m.entry(w.coll).or_default().push(w));
+        m
     }
 }
 
@@ -517,6 +564,8 @@ pub struct Db {
     pub profiling: AtomicBool,
     pub started: std::time::Instant,
     pub cleaned: AtomicU64,
+    /// Databases whose last collection was dropped, on members of a replica set.
+    pub emptied: Mutex<HashSet<String>>,
 }
 
 thread_local! {
@@ -587,7 +636,12 @@ impl Db {
         let mut lost = Lost::new(dir);
         let sessions = crate::txn::Sessions::default();
         let mut past = Past::new();
-        let replay = |seen: &mut HashMap<u32, (Rule, Ids)>, stored: &Stored, log: &Log, off: u64, r: &crate::log::Rec| {
+        let mut kept = kept_before(Path::new(dir));
+        if !repl {
+            kept.clear();
+        }
+        let mut history = History { from: kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX), ..Default::default() };
+        let mut replay = |seen: &mut HashMap<u32, (Rule, Ids)>, stored: &Stored, log: &Log, off: u64, r: &crate::log::Rec| {
             let (rule, ids) = seen.entry(r.coll).or_insert_with(|| (stored.rule(r.coll), Ids::default()));
             let at = match r.kind {
                 PUT => {
@@ -601,16 +655,24 @@ impl Db {
                 }
                 _ => return,
             };
-            if let Some(old) = ids.recover(r.rid, at) {
+            let old = ids.recover(r.rid, at);
+            if let Some(old) = old {
                 log.dead(old);
             }
+            if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
+                history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.map_or(0, |x| x.1) }, r.part);
+            }
         };
+        // the newest end of a collection or its name
+        let mut gone = 0;
         let log = Log::open(
             dir,
             cut,
             |log, off, r| match r.stamp().inspect(|s| sessions.saw(s, r.extras())) {
                 Some(s) if r.kind == NOTE => {
-                    ended(&mut past, r.data, s.ts);
+                    if ended(&mut past, r.data, s.ts) {
+                        gone = s.ts;
+                    }
                     if s.ts > base {
                         stored.apply(r.data);
                         stored.ts = s.ts;
@@ -647,6 +709,10 @@ impl Db {
         for (_, d) in seen.into_values() {
             d.all().filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
         }
+        // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
+        history.from = history.from.max(gone);
+        kept.retain(|k| k.1 >= history.from && k.1 <= log.last().ts);
+        let history = Mutex::new(if kept.is_empty() { HashMap::new() } else { history.finish() });
         // Rebuild lookup tables and indexes, one collection per core at a time.
         let work = Mutex::new(defs);
         let fail = Mutex::new(None);
@@ -666,6 +732,8 @@ impl Db {
                             }
                         }
                         by_id[&id].note(&d);
+                        let was = history.lock().unwrap().remove(&id);
+                        d.recall(&log, was.unwrap_or_default());
                     }
                 });
             }
@@ -693,9 +761,15 @@ impl Db {
             profiling: AtomicBool::new(false),
             started: std::time::Instant::now(),
             cleaned: AtomicU64::new(0),
+            emptied: Mutex::default(),
         };
+        if kept.is_empty() && let Err(e) = std::fs::remove_file(db.dir.join("snapshots")) && e.kind() != io::ErrorKind::NotFound {
+            return Err(e); // it would name snapshots nobody looks after from here on
+        }
+        db.window.go_on(kept.into_iter().map(|(at, ts)| (at, db.log.snapshot_again(ts))));
         db.changed(&db.cat.read(None).unwrap(), true);
-        if stored.ts > base || cut.is_some() {
+        // (a new set writes to the log before there is a first collection)
+        if stored.ts > base || cut.is_some() || repl && !file.exists() {
             // the log was ahead of the file, or is no longer
             db.log.sync();
             db.store(&db.cat.read(None).unwrap(), stored.ts).map_err(|e| io::Error::other(e.msg))?;
@@ -1092,6 +1166,9 @@ impl Db {
             }
             let n = c.defs.lock().unwrap().len() + !(c.is_view() || c.series || c.options().clustered.is_some()) as usize;
             self.discard(c.clone());
+            if self.log.replicated() && !cat.colls.values().any(|x| x.db_name() == c.db_name()) {
+                self.emptied.lock().unwrap().insert(c.db_name().into());
+            }
             return Ok(Some(n));
         }
     }
@@ -1104,11 +1181,13 @@ impl Db {
             for n in &names {
                 self.drop_coll(n)?;
             }
-            if !names.is_empty() {
+            // MongoDB knows a database until it is dropped, also when it has no collections any more
+            let known = self.emptied.lock().unwrap().remove(db);
+            if known || !names.is_empty() {
                 oplog::dropped_db(db);
                 self.save(&self.change_catalog())?;
             }
-            return Ok(!names.is_empty());
+            return Ok(known || !names.is_empty());
         }
         let mut cat = self.change_catalog();
         let names = list(&cat);
@@ -1233,7 +1312,7 @@ impl Db {
                     held += d.extra.as_ref().map_or(0, |x| x.mem());
                 }
             }
-            self.window.trim(held);
+            self.window.trim(held, &self.dir);
             // catalogs no rollback can need: all but the newest from before the commit point
             let old = older_catalogs(&self.dir)?;
             let n = old.partition_point(|x| x.0 <= self.committed.load(Acquire));
@@ -1516,6 +1595,33 @@ impl Data {
             e.extra.doc("foundValue", EMPTY);
         }
         e
+    }
+    /// After a start: remembers again what was replaced while snapshots that are still wanted were open.
+    fn recall(&mut self, log: &Log, was: Vec<Was>) {
+        if was.is_empty() {
+            return;
+        }
+        let mut x = Box::<Extra>::default();
+        for w in was {
+            x.replaced(w.rid, w.until, w.old);
+            if w.old == 0 {
+                continue;
+            }
+            let old = log.rec(w.old).data;
+            let new = (w.new != 0).then(|| log.rec(w.new).data);
+            for i in self.idx.iter().filter(|i| i.def.unique) {
+                let now = new.and_then(|d| i.keys(d).ok()).unwrap_or_default();
+                let lost = i.keys(old).unwrap_or_default().v.into_iter().filter(|k| !now.v.contains(k));
+                lost.for_each(|k| x.freed(unique_key(&i.def.name, &k), w.until));
+            }
+            if new.is_none() {
+                let id = get(old, b"_id").unwrap_or(El::MISSING);
+                let (hash, key) = self.by_rule(|| (id.hash(), id_key_of(&id)));
+                x.removed(hash, w.rid, w.until);
+                x.freed(key, w.until);
+            }
+        }
+        self.extra = Some(x);
     }
     /// Forgets versions no snapshot needs any more.
     pub fn trim(&mut self, log: &Log) {

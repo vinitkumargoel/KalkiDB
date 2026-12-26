@@ -130,6 +130,9 @@ impl Repl {
             o.str("syncSource", s);
         }
         o.bool("data", !log.empty());
+        if srv.db.window.used() {
+            o.bool("snapshots", true);
+        }
         if let (Some(c), Some((v, t))) = (c, theirs) {
             let old = Config { version: v, term: t, ..c.clone() };
             if v == -2 || c.newer(&old) {
@@ -149,6 +152,9 @@ impl Repl {
             self.news.notify_all();
         }
         let Some(i) = get(d, b"fromId").and_then(|e| e.as_i64()).and_then(|id| st.others.iter().position(|x| x.id == id)) else { return };
+        if opt_bool(d, "snapshots", false) && !srv.db.log.empty() {
+            srv.db.window.follow(&srv.db.log);
+        }
         let term = st.kept.term;
         let x = &mut st.others[i];
         let now = Instant::now();
