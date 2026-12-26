@@ -9,7 +9,7 @@ use crate::geonear::{self, GeoNear};
 use crate::optimize::optimize;
 use crate::project::{Proj, USE, names};
 use crate::query::{self, Path, key_str};
-use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact};
+use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact, slots};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
 #[derive(Clone, Copy)]
@@ -63,7 +63,7 @@ pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
     if count(&v) > MAX_STAGES {
         return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
     }
-    crate::slots::mark(p, &mut v)?;
+    slots::mark(p, &mut v)?;
     optimize(&mut v);
     Ok(v)
 }
@@ -89,17 +89,19 @@ fn items<'a>(p: &El<'a>) -> Res<Vec<El<'a>>> {
 }
 pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
     let (mut v, mut all) = (vec![], vec![]);
+    let mut slots = matches!(part, In::Top | In::Union) && slots::reaches(p);
     for e in items(p)? {
         let name = key_str(e.key)?;
         crate::status::stage(name);
         all.push(name);
         if name == "$match" {
-            meta::knowing(0, || read(name, &e, at, &mut v))?;
+            meta::knowing(0, || slots::stage(slots, || read(name, &e, at, &mut v)))?;
         } else {
-            read(name, &e, at, &mut v)?;
+            slots::stage(slots, || read(name, &e, at, &mut v))?;
         }
         if matches!(name, "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet") {
             meta::set_known(0);
+            slots = false;
         }
     }
     if part == In::Fusion {
@@ -634,7 +636,7 @@ fn union(e: &El, at: &At) -> Res<Stage> {
     let from = from.map(|s| named(NAME, s, at)).transpose()?;
     let mut stages = pipe.map_or(Ok(vec![]), |p| nested(NAME, &p, from, at, In::Union))?;
     if let Some(p) = &pipe {
-        crate::slots::mark(p, &mut stages)?;
+        slots::mark(p, &mut stages)?;
     }
     Ok(Stage::Union(from.unwrap_or("").into(), stages))
 }

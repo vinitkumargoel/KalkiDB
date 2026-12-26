@@ -3,7 +3,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::logic::Rel;
 pub use crate::num::{add, multiply, subtract};
-use crate::ops::{self, Call, array};
+use crate::ops::{self, Call, Run, array};
 use crate::query::key_str;
 pub use crate::show::{dec_string, general, json, to_string};
 use crate::work;
@@ -132,6 +132,14 @@ pub fn folding<T>(part: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
         }
         (_, t) => t,
     }
+}
+/// Notes an error in a constant part.
+pub fn failed(e: Err) {
+    FAULT.with_borrow_mut(|f| {
+        if matches!(f, Fold::Fine) {
+            *f = Fold::Failed(e);
+        }
+    });
 }
 /// Reads expressions that may never be worked out, so that an error in a constant part does not matter yet.
 pub fn ignored<T>(f: impl FnOnce() -> T) -> T {
@@ -400,11 +408,7 @@ impl Ex {
         match self.run(EMPTY) {
             Ok(v) => Ex::Const(v),
             Err(e) => {
-                FAULT.with_borrow_mut(|f| {
-                    if matches!(f, Fold::Fine) {
-                        *f = Fold::Failed(e);
-                    }
-                });
+                failed(e);
                 self
             }
         }
@@ -469,6 +473,19 @@ impl Ex {
                 x.put(c, k, o)?;
             }
             o.end(d);
+            return Ok(());
+        }
+        if let Ex::Call(f) = self
+            && let Run::Text(w) = f.op.run
+        {
+            let head = o.len();
+            let at = o.begin_el(STR, key);
+            if f.write(w, c, o)? {
+                ops::end_text(at, o);
+                return work::room(o.len());
+            }
+            o.truncate(head);
+            o.raw(NULL, key, &[]);
             return Ok(());
         }
         let v = self.eval(c)?;

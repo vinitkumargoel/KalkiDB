@@ -81,6 +81,42 @@ pub fn md5(p: &[u8]) -> [u8; 16] {
 pub fn hex(p: &[u8]) -> String {
     p.iter().map(|b| format!("{b:02x}")).collect()
 }
+/// xxHash of 64 bits with seed 0.
+pub fn xxh64(p: &[u8]) -> u64 {
+    const A: u64 = 0x9E3779B185EBCA87;
+    const B: u64 = 0xC2B2AE3D27D4EB4F;
+    const C: u64 = 0x165667B19E3779F9;
+    const D: u64 = 0x85EBCA77C2B2AE63;
+    const E: u64 = 0x27D4EB2F165667C5;
+    let word = |p: &[u8]| u64::from_le_bytes(p[..8].try_into().unwrap());
+    let round = |h: u64, w: u64| h.wrapping_add(w.wrapping_mul(B)).rotate_left(31).wrapping_mul(A);
+    let mut h = E;
+    let mut blocks = p.chunks_exact(32);
+    if p.len() >= 32 {
+        let mut v = [A.wrapping_add(B), B, 0, A.wrapping_neg()];
+        for b in &mut blocks {
+            v.iter_mut().zip(b.chunks_exact(8)).for_each(|(v, w)| *v = round(*v, word(w)));
+        }
+        h = [1, 7, 12, 18].iter().zip(v).fold(0, |h: u64, (r, v)| h.wrapping_add(v.rotate_left(*r)));
+        h = v.iter().fold(h, |h, v| (h ^ round(0, *v)).wrapping_mul(A).wrapping_add(D));
+    }
+    h = h.wrapping_add(p.len() as u64);
+    let mut words = blocks.remainder().chunks_exact(8);
+    for w in &mut words {
+        h = (h ^ round(0, word(w))).rotate_left(27).wrapping_mul(A).wrapping_add(D);
+    }
+    let mut rest = words.remainder();
+    if let Some((w, r)) = rest.split_first_chunk::<4>() {
+        h = (h ^ (u32::from_le_bytes(*w) as u64).wrapping_mul(A)).rotate_left(23).wrapping_mul(B).wrapping_add(C);
+        rest = r;
+    }
+    for b in rest {
+        h = (h ^ (*b as u64).wrapping_mul(E)).rotate_left(11).wrapping_mul(A);
+    }
+    h = (h ^ h >> 33).wrapping_mul(B);
+    h = (h ^ h >> 29).wrapping_mul(C);
+    h ^ h >> 32
+}
 /// The checksum a message may carry.
 pub fn crc32c(p: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
@@ -111,6 +147,8 @@ mod tests {
     }
     #[test]
     fn known() {
+        assert_eq!([xxh64(b""), xxh64(b"abc"), xxh64(&[b'x'; 31])], [0xEF46DB3751D8E999, 0x44BC2CF5AD770999, 0x60DD0D01083B99F0]);
+        assert_eq!([xxh64(&[b'x'; 32]), xxh64(&[b'x'; 100])], [0xE2DF261FC2EC30EB, 0x92F0DE5A88A3C094]);
         assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
         let long = b"12345678901234567890123456789012345678901234567890123456789012345678901234567890";

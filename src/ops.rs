@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{Ctx, Ex, parse};
 use crate::query::key_str;
+use crate::slots;
 use crate::work;
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
@@ -26,11 +27,15 @@ pub enum Run {
     Values(for<'a> fn(&Call, &mut [V<'a>]) -> Res<V<'a>>),
     /// Works out itself which arguments it needs, and with which variables.
     Lazy(for<'a> fn(&'a Call, &Ctx<'a>) -> Res<V<'a>>),
+    /// Writes the bytes of a text where they are needed, so that operators inside each other share one buffer.
+    /// False: the value is null, and what was written does not count.
+    Text(Text),
 }
 /// Any number of arguments.
 pub const MANY: usize = usize::MAX;
 
 type Values = for<'a> fn(&Call, &mut [V<'a>]) -> Res<V<'a>>;
+type Text = for<'a> fn(&'a Call, &Ctx<'a>, &mut Vec<u8>) -> Res<bool>;
 type Lazy = for<'a> fn(&'a Call, &Ctx<'a>) -> Res<V<'a>>;
 impl Op {
     pub const fn list(name: &'static str, min: usize, max: usize, run: Values) -> Op {
@@ -41,6 +46,9 @@ impl Op {
     }
     pub const fn lazy(name: &'static str, read: fn(&'static Op, &El) -> Res<Ex>, run: Lazy) -> Op {
         Op { name, read: Read::Own(read), run: Run::Lazy(run), pure: true }
+    }
+    pub const fn text(name: &'static str, read: Read, run: Text) -> Op {
+        Op { name, read, run: Run::Text(run), pure: true }
     }
     /// The same operator, which gives something else each time.
     pub const fn impure(self) -> Op {
@@ -54,8 +62,8 @@ impl Op {
     }
 }
 
-fn tables() -> [&'static [Op]; 3] {
-    [crate::logic::OPS, crate::each::OPS, crate::old::OPS]
+fn tables() -> [&'static [Op]; 6] {
+    [crate::logic::OPS, crate::each::OPS, crate::string::OPS, crate::pattern::OPS, crate::digest::OPS, crate::old::OPS]
 }
 pub fn find(name: &str) -> Option<&'static Op> {
     tables().into_iter().flatten().find(|o| o.name == name)
@@ -67,12 +75,14 @@ pub struct Call {
     pub args: Vec<Ex>,
     /// Which arguments with names were given, by position. The others are there as a missing value.
     given: u32,
+    /// Does MongoDB's newer engine run this? It words its errors differently.
+    slots: bool,
     /// What the operator worked out from its constant arguments.
     kept: OnceLock<Arc<dyn Any + Send + Sync>>,
 }
 impl Clone for Call {
     fn clone(&self) -> Call {
-        Call { op: self.op, args: self.args.clone(), given: self.given, kept: self.kept.clone() }
+        Call { op: self.op, args: self.args.clone(), given: self.given, slots: self.slots, kept: self.kept.clone() }
     }
 }
 impl std::fmt::Debug for Call {
@@ -82,7 +92,7 @@ impl std::fmt::Debug for Call {
 }
 impl Call {
     pub fn new(op: &'static Op, args: Vec<Ex>) -> Call {
-        Call { op, args, given: u32::MAX, kept: OnceLock::new() }
+        Call { op, args, given: u32::MAX, slots: slots::reading(), kept: OnceLock::new() }
     }
     /// A call that already has what `keep` would make.
     pub fn with<T: Any + Send + Sync>(op: &'static Op, args: Vec<Ex>, made: T) -> Call {
@@ -104,14 +114,34 @@ impl Call {
         self.args.get(i)?.constant()
     }
     /// The expression, already worked out if the arguments are constant.
-    pub fn fold(self) -> Ex {
+    pub fn fold(mut self) -> Ex {
         let fixed = self.op.pure && self.args.iter().all(|a| matches!(a, Ex::Const(_)));
+        self.slots &= !fixed;
         let x = Ex::Call(Box::new(self));
         if fixed { x.settled() } else { x }
     }
     pub fn eval<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
+        let r = self.value(c);
+        if self.slots { r.map_err(|e| slots::reworded(self.op.name, e)) } else { r }
+    }
+    /// Writes the text that an operator of that kind gives.
+    pub fn write<'a>(&'a self, f: Text, c: &Ctx<'a>, o: &mut Vec<u8>) -> Res<bool> {
+        let r = f(self, c, o);
+        if self.slots { r.map_err(|e| slots::reworded(self.op.name, e)) } else { r }
+    }
+    #[inline]
+    fn value<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
         let f = match self.op.run {
             Run::Lazy(f) => return f(self, c),
+            Run::Text(f) => {
+                let mut o = Vec::with_capacity(64);
+                o.extend_from_slice(&[0; 4]);
+                if !f(self, c, &mut o)? {
+                    return Ok(V::null());
+                }
+                end_text(0, &mut o);
+                return Ok(V::own(STR, o));
+            }
             Run::Values(f) => f,
         };
         match &self.args[..] {
@@ -128,6 +158,12 @@ impl Call {
         work::spend(v.iter().map(|x| x.b.len() / 16 + 1).sum())?;
         f(self, v)
     }
+}
+/// Completes a text that begins at `at` with room for its length.
+pub fn end_text(at: usize, o: &mut Vec<u8>) {
+    o.push(0);
+    let n = (o.len() - at - 4) as u32;
+    o[at..at + 4].copy_from_slice(&n.to_le_bytes());
 }
 /// The values of a list, with an eye on the size of all of it.
 pub fn values<'a>(v: &'a [Ex], c: &Ctx<'a>) -> Res<Vec<V<'a>>> {

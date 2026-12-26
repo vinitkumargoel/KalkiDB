@@ -6,7 +6,6 @@ use crate::err::*;
 use crate::expr::{Ctx, Ex, merge};
 use crate::num::{add, arith, multiply};
 use crate::ops::{Call, EMPTY_ARRAY, MANY, Op, Wrong, array, fault, list, named};
-use crate::regex::Regex;
 use crate::show::{json, to_string};
 use crate::work;
 use std::cmp::Ordering;
@@ -34,18 +33,6 @@ pub const OPS: &[Op] = &[
     Op::list("$sum", 0, MANY, plain),
     Op::list("$stdDevPop", 0, MANY, plain),
     Op::list("$stdDevSamp", 0, MANY, plain),
-    Op::list("$concat", 0, MANY, plain),
-    Op::list("$toLower", 1, 1, plain),
-    Op::list("$toUpper", 1, 1, plain),
-    Op::list("$substr", 3, 3, plain),
-    Op::list("$substrBytes", 3, 3, plain),
-    Op::list("$substrCP", 3, 3, plain),
-    Op::list("$strLenCP", 1, 1, plain),
-    Op::list("$strLenBytes", 1, 1, plain),
-    Op::list("$split", 2, 2, plain),
-    Op::list("$indexOfCP", 2, 4, plain),
-    Op::list("$indexOfBytes", 2, 4, plain),
-    Op::list("$strcasecmp", 2, 2, plain),
     Op::list("$toString", 1, 1, plain),
     Op::list("$toInt", 1, 1, plain),
     Op::list("$toLong", 1, 1, plain),
@@ -77,8 +64,6 @@ pub const OPS: &[Op] = &[
     Op::list("$anyElementTrue", 1, 1, plain),
     Op::list("$allElementsTrue", 1, 1, plain),
     Op::list("$mergeObjects", 0, MANY, plain),
-    Op::list("$binarySize", 1, 1, plain),
-    Op::list("$bsonSize", 1, 1, plain),
     Op::list("$bitAnd", 0, MANY, plain),
     Op::list("$bitOr", 0, MANY, plain),
     Op::list("$bitXor", 0, MANY, plain),
@@ -107,14 +92,6 @@ pub const OPS: &[Op] = &[
     Op::lazy("$dateDiff", read_named, call_named),
     Op::lazy("$dateToParts", read_named, call_named),
     Op::lazy("$dateFromParts", read_named, call_named),
-    Op::lazy("$regexMatch", read_named, call_named),
-    Op::lazy("$regexFind", read_named, call_named),
-    Op::lazy("$regexFindAll", read_named, call_named),
-    Op::lazy("$trim", read_named, call_named),
-    Op::lazy("$ltrim", read_named, call_named),
-    Op::lazy("$rtrim", read_named, call_named),
-    Op::lazy("$replaceOne", read_named, call_named),
-    Op::lazy("$replaceAll", read_named, call_named),
     Op::lazy("$convert", read_named, call_named),
     Op::lazy("$zip", read_named, call_named),
     Op::lazy("$firstN", read_named, call_named),
@@ -173,14 +150,6 @@ const NAMED: &[(&str, &[&str])] = &[
     ("$dateDiff", &["startDate", "endDate", "unit", "|", "timezone", "startOfWeek"]),
     ("$dateToParts", &["date", "|", "timezone", "iso8601"]),
     ("$dateFromParts", &["|", "year", "month", "day", "hour", "minute", "second", "millisecond", "timezone", "isoWeekYear", "isoWeek", "isoDayOfWeek"]),
-    ("$regexMatch", &["input", "regex", "|", "options"]),
-    ("$regexFind", &["input", "regex", "|", "options"]),
-    ("$regexFindAll", &["input", "regex", "|", "options"]),
-    ("$trim", &["input", "|", "chars"]),
-    ("$ltrim", &["input", "|", "chars"]),
-    ("$rtrim", &["input", "|", "chars"]),
-    ("$replaceOne", &["input", "find", "replacement"]),
-    ("$replaceAll", &["input", "find", "replacement"]),
     ("$convert", &["input", "to", "|", "onError", "onNull", "format", "base", "byteOrder"]),
     ("$zip", &["inputs", "|", "useLongestLength", "defaults"]),
     ("$firstN", &["input", "n"]),
@@ -406,7 +375,6 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
     };
     let float = |x: f64| if a.iter().any(|x| x.t == DEC) { V::dec(Dec::from_f64(x)) } else { V::f64(x) };
     let arr = |i: usize| -> Res<El<'_>> { if a[i].t == ARRAY { Ok(a[i].el()) } else { err(17124, format!("The argument to {op} must be an array, but was of type: {}", type_name(a[i].t))) } };
-    let string = |i: usize| -> Res<&str> { a[i].el().as_str().map_or_else(|| err(34471, format!("{op} requires a string argument, found: {}", type_name(a[i].t))), |s| Ok(unsafe { &*(s as *const str) })) };
     Ok(match op {
         "$add" => {
             let mut s = V::i32(0);
@@ -561,81 +529,6 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
         "$stdDevPop" | "$stdDevSamp" => {
             let v: Vec<f64> = flat(a).iter().filter(|x| x.is_num()).map(El::as_f64).collect();
             std_dev(&v, op == "$stdDevSamp").map_or(V::null(), V::f64)
-        }
-        "$concat" => {
-            let mut s = Vec::new();
-            for x in a {
-                if x.is_nullish() {
-                    return Ok(V::null());
-                }
-                if x.t != STR {
-                    return err(16702, format!("$concat only supports strings, not {}", type_name(x.t)));
-                }
-                work::room(s.len() + x.b.len())?;
-                work::spend(x.b.len() / 64)?;
-                s.extend_from_slice(x.el().str_bytes());
-            }
-            V::str_bytes(&s)
-        }
-        "$toLower" | "$toUpper" => {
-            let s = if null0() { String::new() } else { to_string(&e(0)).map_or_else(|| err(16007, format!("can't convert from BSON type {} to String", type_name(a[0].t))), Ok)? };
-            V::str(&if op == "$toLower" { s.to_ascii_lowercase() } else { s.to_ascii_uppercase() })
-        }
-        "$strcasecmp" => {
-            let s = |i: usize| to_string(&e(i)).unwrap_or_default().to_ascii_uppercase();
-            V::i32(s(0).cmp(&s(1)) as i32)
-        }
-        "$substr" | "$substrBytes" | "$substrCP" => {
-            let s = if null0() { String::new() } else { to_string(&e(0)).unwrap_or_default() };
-            let (Some(st), Some(n)) = (e(1).as_i64(), e(2).as_i64()) else {
-                return err(34450, format!("{op}: starting index and length must be integers"));
-            };
-            if op == "$substrCP" {
-                if st < 0 || n < 0 {
-                    return err(34455, "$substrCP: indexes must be non-negative");
-                }
-                V::str(&s.chars().skip(st as usize).take(n as usize).collect::<String>())
-            } else {
-                if st < 0 {
-                    return err(50752, format!("{op}: starting index must be non-negative (got: {st})"));
-                }
-                let st = (st as usize).min(s.len());
-                let end = if n < 0 { s.len() } else { (st + n as usize).min(s.len()) };
-                match s.get(st..end) {
-                    Some(x) => V::str(x),
-                    None => return err(28656, format!("{op}: Invalid range, starting index is in the middle of a UTF-8 character.")),
-                }
-            }
-        }
-        "$strLenCP" => V::i32(string(0)?.chars().count() as i32),
-        "$strLenBytes" => V::i32(string(0)?.len() as i32),
-        "$split" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            let (s, by) = (string(0)?, string(1)?);
-            if by.is_empty() {
-                return err(40087, "$split requires a non-empty separator");
-            }
-            array(s.split(by).map(V::str))?
-        }
-        "$indexOfCP" | "$indexOfBytes" => {
-            if null0() {
-                return Ok(V::null());
-            }
-            let (s, t) = (string(0)?, string(1)?);
-            let cp = op == "$indexOfCP";
-            let len = if cp { s.chars().count() } else { s.len() };
-            let (from, to) = (index_arg(op, a, 2, 0)?, index_arg(op, a, 3, usize::MAX)?.min(len));
-            if from > to {
-                return Ok(V::i32(-1));
-            }
-            let byte = |i: usize| if cp { s.char_indices().nth(i).map_or(s.len(), |x| x.0) } else { i };
-            let (b0, b1) = (byte(from), byte(to));
-            match s.get(b0..b1).and_then(|x| x.find(t)) {
-                Some(p) => V::i32(if cp { s[..b0 + p].chars().count() } else { b0 + p } as i32),
-                None => V::i32(-1),
-            }
         }
         "$toString" | "$toInt" | "$toLong" | "$toDouble" | "$toBool" | "$toDate" | "$toObjectId" | "$toDecimal" => {
             if null0() {
@@ -850,17 +743,6 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
             }
             V::bool(if op == "$anyElementTrue" { iter(&a[0].b).any(|x| El::truthy(&x)) } else { iter(&a[0].b).all(|x| El::truthy(&x)) })
         }
-        "$binarySize" => match a[0].t {
-            BIN => V::i32(rd32(&a[0].b) as i32),
-            STR => V::i32(a[0].b.len() as i32 - 5),
-            _ if null0() => V::null(),
-            t => return err(51276, format!("$binarySize requires a string or BinData argument, found: {}", type_name(t))),
-        },
-        "$bsonSize" => match a[0].t {
-            DOC => V::i32(a[0].b.len() as i32),
-            _ if null0() => V::null(),
-            t => return err(31393, format!("$bsonSize requires a document input, found: {}", type_name(t))),
-        },
         "$rand" => V::f64(crate::expr::random()),
         "$bitAnd" | "$bitOr" | "$bitXor" | "$bitNot" => {
             if any_null() {
@@ -1019,90 +901,6 @@ fn call_named<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
             };
             V::date(z.to_utc(day * date::DAY + h * 3_600_000 + mi * 60_000 + s * 1000 + ms))
         }
-        "$regexMatch" | "$regexFind" | "$regexFindAll" => {
-            let (input, re) = (a.get("input")?, a.get("regex")?);
-            let none = || match op {
-                "$regexMatch" => V::bool(false),
-                "$regexFind" => NULL,
-                _ => EMPTY_ARRAY,
-            };
-            if input.is_nullish() || re.is_nullish() {
-                return Ok(none());
-            }
-            let Some(s) = input.el().as_str() else { return err(51104, format!("{op} needs 'input' to be of type string")) };
-            let mut opts = a.text("options", "")?.unwrap_or_default();
-            let pat = if re.t == REGEX {
-                let i = nul(&re.b).unwrap();
-                opts += std::str::from_utf8(&re.b[i + 1..re.b.len() - 1]).unwrap_or("");
-                String::from_utf8_lossy(&re.b[..i]).into_owned()
-            } else {
-                re.el().as_str().map_or_else(|| err(51105, format!("{op} needs 'regex' to be of type string or regex")), |s| Ok(s.to_string()))?
-            };
-            let r = compiled(&pat, &opts)?;
-            if op == "$regexMatch" {
-                return Ok(V::bool(r.is_match(s)));
-            }
-            let mut counted = (0, 0); // bytes, and the characters in them
-            let mut doc = |m: &[Option<(usize, usize)>]| -> Res<V<'static>> {
-                let (st, en) = m[0].unwrap();
-                counted = (st, counted.1 + s[counted.0..st].chars().count());
-                let mut o = Vec::new();
-                let d = o.begin();
-                o.str("match", &s[st..en]);
-                o.i32("idx", counted.1 as i32);
-                o.raw(ARRAY, b"captures", &array(m[1..].iter().map(|c| c.map_or(V::null(), |(x, y)| V::str(&s[x..y]))))?.b);
-                o.end(d);
-                Ok(V::own(DOC, o))
-            };
-            if op == "$regexFind" {
-                return r.find(s, 0).map_or(Ok(NULL), |m| doc(&m));
-            }
-            let (mut v, mut at, mut size) = (vec![], 0, 0);
-            while at <= s.len()
-                && let Some(m) = r.find(s, at)
-            {
-                let (st, en) = m[0].unwrap();
-                let d = doc(&m)?;
-                size += d.b.len();
-                work::room(size)?;
-                v.push(d);
-                at = if en > st { en } else { en + s[en..].chars().next().map_or(1, char::len_utf8) };
-            }
-            work::check()?;
-            array(v)?
-        }
-        "$trim" | "$ltrim" | "$rtrim" => {
-            let v = a.get("input")?;
-            let Some(ch) = a.text("chars", " \t\n\r\x0B\x0C\0\u{A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}")? else { return Ok(NULL) };
-            if v.is_nullish() {
-                return Ok(NULL);
-            }
-            work::spend(v.b.len() * ch.len() / 64)?;
-            let Some(mut s) = v.el().as_str() else { return err(50699, format!("{op} requires its input to be a string, got {}", type_name(v.t))) };
-            if op != "$rtrim" {
-                s = s.trim_start_matches(|c| ch.contains(c));
-            }
-            if op != "$ltrim" {
-                s = s.trim_end_matches(|c| ch.contains(c));
-            }
-            V::str(s)
-        }
-        "$replaceOne" | "$replaceAll" => {
-            let v = [a.get("input")?, a.get("find")?, a.get("replacement")?];
-            for x in &v {
-                if !x.is_nullish() && x.t != STR {
-                    return err(51746, format!("{op} requires that its arguments be strings, found: {}", type_name(x.t)));
-                }
-            }
-            if v.iter().any(V::is_nullish) {
-                return Ok(NULL);
-            }
-            let s: Vec<&str> = v.iter().map(|x| x.el().as_str().unwrap_or("")).map(|s| unsafe { &*(s as *const str) }).collect();
-            let hits = if s[2].len() <= s[1].len() { 0 } else { s[0].matches(s[1]).count() };
-            work::room(s[0].len() + if op == "$replaceOne" { s[2].len() } else { hits.saturating_mul(s[2].len()) })?;
-            work::spend(s[0].len() / 16)?;
-            V::str(&if op == "$replaceOne" { s[0].replacen(s[1], s[2], 1) } else { s[0].replace(s[1], s[2]) })
-        }
         "$convert" => {
             let (v, to) = (a.get("input")?, a.get("to")?);
             if v.is_nullish() {
@@ -1208,22 +1006,5 @@ fn call_named<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
             V::own(DOC, o)
         }
         _ => return err(1, format!("{op} has no implementation")),
-    })
-}
-/// The last few patterns, so that an expression over many documents compiles its pattern once.
-fn compiled(pat: &str, opts: &str) -> Res<std::rc::Rc<Regex>> {
-    use std::rc::Rc;
-    type Kept = (String, String, Rc<Regex>);
-    thread_local!(static LAST: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(vec![]) });
-    LAST.with_borrow_mut(|l| {
-        if let Some(x) = l.iter().find(|x| x.0 == pat && x.1 == opts) {
-            return Ok(x.2.clone());
-        }
-        let r = Rc::new(Regex::new(pat, opts).or_else(|m| err(51111, format!("Invalid Regex: {m}")))?);
-        if l.len() >= 8 {
-            l.remove(0);
-        }
-        l.push((pat.into(), opts.into(), r.clone()));
-        Ok(r)
     })
 }
