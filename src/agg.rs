@@ -1,5 +1,5 @@
 //! Aggregation pipelines. Documents are pushed through the stages one at a time.
-use crate::acc::{AccDef, St};
+use crate::acc::AccDef;
 use crate::bson::*;
 use crate::cmd::Server;
 use crate::err::*;
@@ -7,6 +7,7 @@ use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::follow::{Tap, Token};
 use crate::geonear::GeoNear;
+use crate::groups::Groups;
 use crate::held::Fast;
 use crate::meta;
 use crate::project::Proj;
@@ -192,11 +193,6 @@ impl std::hash::Hasher for Hash64 {
     }
 }
 pub type ByHash = HashMap<u64, u32, std::hash::BuildHasherDefault<Hash64>>;
-#[derive(Default)]
-struct Groups {
-    find: ByHash,
-    list: Vec<(V<'static>, u32, Vec<St>)>, // id, next with the same hash, accumulators
-}
 enum Work {
     None,
     Left(i64),
@@ -227,6 +223,8 @@ struct Out {
     buf: Vec<u8>,
     n: usize,
     mem: Mem,
+    /// A $group has to write to disk, which it can't as long as a lock is held.
+    full: bool,
     /// Is what `$meta` knows of each document to follow it?
     meta: bool,
 }
@@ -275,7 +273,7 @@ impl Pipe {
             let w = match &s {
                 Stage::Limit(n) | Stage::Skip(n) => Work::Left(*n),
                 Stage::Count(_) => Work::Left(0),
-                Stage::Group(..) => Work::Groups(Groups::default()),
+                Stage::Group(..) => Work::Groups(Groups::new()),
                 Stage::Sort(_) => Work::Sort { v: Items::default(), n: 0, top: most(it.as_slice()), runs: None },
                 Stage::Window { .. } | Stage::Sample(_) => Work::Docs(vec![], 0),
                 Stage::Facet(f) => Work::Facet(f.iter().map(|x| Pipe::new(x.1.clone())).collect()),
@@ -325,6 +323,18 @@ fn most(rest: &[Stage]) -> usize {
 /// Pushes one document into the stages. False: no more are wanted.
 fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res<bool> {
     if ops.first().is_some_and(|o| o.fast.is_some()) && fed(ops, doc)? {
+        match ops.iter_mut().find(|o| !matches!(o.s, Stage::Project(_))) {
+            Some(Op { s: Stage::Group(key, _), w: Work::Groups(g), mem, .. }) => out.full |= settle(key, g, mem, env)?,
+            // no lock is held while there is a $facet
+            Some(Op { w: Work::Facet(p), .. }) => {
+                for p in p {
+                    if let Some(Op { s: Stage::Group(key, _), w: Work::Groups(g), mem, .. }) = p.ops.first_mut() {
+                        settle(key, g, mem, env)?;
+                    }
+                }
+            }
+            _ => {}
+        }
         return Ok(true);
     }
     let Some((op, rest)) = ops.split_first_mut() else {
@@ -401,6 +411,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             // a constant puts every document in the first group
             let id = if g.list.is_empty() || !matches!(key, Key::Ex(Ex::Const(_))) { Some(key.of(&c)?) } else { None };
             mem.grow(g.add(id, accs, &c, doc)?)?;
+            out.full |= settle(key, g, mem, env)?;
             Ok(true)
         }
         (Stage::Sort(spec), Work::Sort { v, n, top, runs }) => {
@@ -415,7 +426,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                 mem.set(v.size())?;
             }
             if v.size() > runs::share()
-                && let Some(e) = env.as_mut().filter(|e| e.run.on_disk && !crate::router::on())
+                && let Some(e) = env.as_mut().filter(|e| may_spill(e.run))
             {
                 e.run.heavy()?;
                 v.spill(runs, &e.db.log)?;
@@ -532,6 +543,22 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         _ => feed(rest, doc, out, env),
     }
 }
+/// Lets a $group write to disk if its groups have become too large. True: it has to, but a lock is held.
+#[inline(always)]
+fn settle(key: &Key, g: &mut Groups, mem: &mut Mem, env: &mut Option<Env>) -> Res<bool> {
+    // a single group would have to be read back whole
+    if !g.full(mem) || matches!(key, Key::Ex(Ex::Const(_))) {
+        return Ok(false);
+    }
+    let Some(e) = env else { return Ok(true) };
+    if may_spill(e.run) {
+        g.spill(mem, e)?;
+    }
+    Ok(false)
+}
+fn may_spill(run: &Run) -> bool {
+    run.on_disk && !crate::router::on()
+}
 /// Takes a document through the projections and the $group or $facet that come first. False: that has to be done one by one.
 fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
     let Some(f) = ops[0].fast.take() else { return Ok(false) };
@@ -556,11 +583,7 @@ fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
                     i,
                     &mut |g, key, accs| {
                         let id = if first(g, key) { None } else { Some(value(0)).map(|v| if v.t == MISSING { V::null() } else { v }) };
-                        let (at, mut grew) = g.place(id, accs);
-                        for (n, (a, s)) in accs.iter().zip(&mut g.list[at].2).enumerate() {
-                            grew += a.take(s, || Ok(value(n + 1)), EMPTY)?;
-                        }
-                        Ok(grew)
+                        g.add_values(id, accs, &|n| value(n + 1))
                     },
                     &f.groups,
                 )
@@ -570,48 +593,6 @@ fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
     };
     ops[0].fast = Some(f);
     done
-}
-impl Groups {
-    /// Adds a document to the group with this id, or to the first one. Gives the bytes it took.
-    #[inline(always)]
-    fn add<'a>(&mut self, id: Option<V>, accs: &'a [AccDef], c: &Ctx<'a>, doc: &[u8]) -> Res<isize> {
-        let (i, mut grew) = self.place(id, accs);
-        for (a, s) in accs.iter().zip(&mut self.list[i].2) {
-            grew += a.add(s, c, doc)?;
-        }
-        Ok(grew)
-    }
-    /// Where the group with this id is, or the first one, and the bytes it took if it is new.
-    #[inline(always)]
-    fn place(&mut self, id: Option<V>, accs: &[AccDef]) -> (usize, isize) {
-        let Some(id) = id else { return (0, 0) };
-        let (had, size) = (self.list.len(), id.b.len());
-        let i = self.slot(id, accs);
-        (i, if self.list.len() > had { (size + 100 + accs.len() * std::mem::size_of::<St>()) as isize } else { 0 })
-    }
-    fn slot(&mut self, id: V, accs: &[AccDef]) -> usize {
-        let h = id.el().hash();
-        let new = self.list.len() as u32;
-        let next = match self.find.entry(h) {
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(new);
-                u32::MAX
-            }
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                let mut i = *e.get();
-                while i != u32::MAX {
-                    if self.list[i as usize].0.el().same(&id.el()) {
-                        return i as usize;
-                    }
-                    i = self.list[i as usize].1;
-                }
-                e.insert(new)
-            }
-        };
-        let st = accs.iter().map(|a| a.start(&id)).collect();
-        self.list.push((id.owned(), next, st));
-        new as usize
-    }
 }
 pub type Sink<'s> = dyn FnMut(&[u8], &mut Option<Env>) -> Res<bool> + 's;
 impl Op {
@@ -628,21 +609,24 @@ impl Op {
                 sink(buf, env)?;
             }
             (Stage::Group(_, accs), Work::Groups(g)) => {
-                for (id, _, mut st) in g.list {
-                    buf.clear();
-                    let d = buf.begin();
-                    buf.raw(id.t, b"_id", &id.b);
-                    for (a, s) in accs.iter().zip(&mut st) {
-                        let v = a.finish(s)?;
-                        buf.raw(v.t, a.name.as_bytes(), &v.b);
-                        work::room(buf.len())?;
+                g.give(accs, &mut self.mem, env, &mut |list, env| {
+                    for mut g in list {
+                        buf.clear();
+                        let d = buf.begin();
+                        buf.raw(g.id.t, b"_id", &g.id.b);
+                        for (a, s) in accs.iter().zip(&mut g.st) {
+                            let v = a.finish(s)?;
+                            buf.raw(v.t, a.name.as_bytes(), &v.b);
+                            work::room(buf.len())?;
+                        }
+                        buf.end(d);
+                        made(buf)?;
+                        if !sink(buf, env)? {
+                            return Ok(false);
+                        }
                     }
-                    buf.end(d);
-                    made(buf)?;
-                    if !sink(buf, env)? {
-                        break;
-                    }
-                }
+                    Ok(true)
+                })?;
             }
             (Stage::Sort(_), Work::Sort { mut v, top, mut runs, .. }) => {
                 if let Some(e) = env {
@@ -1275,6 +1259,11 @@ impl Agg {
             }
         }
         if let Some(cu) = cursor {
+            if !*aside {
+                let spills = may_spill(env.run);
+                cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out) && !(spills && pipe.out.full)))?;
+                *aside = spills && pipe.out.full;
+            }
             if *aside {
                 // other collections are read with no lock held on this one
                 while !cu.done && !pipe.closed && more(&pipe.out) {
@@ -1303,8 +1292,6 @@ impl Agg {
                         o += n;
                     }
                 }
-            } else {
-                cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out)))?;
             }
             end = cu.done || pipe.closed;
         }
