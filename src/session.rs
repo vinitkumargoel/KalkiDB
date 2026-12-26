@@ -3,7 +3,6 @@ use crate::bson::*;
 use crate::cmd::Cx;
 use crate::err::*;
 use crate::expr;
-use crate::store::Db;
 use crate::txn::{self, Key};
 
 const NUMBERS: &str = "[long, decimal, double, bool, int]";
@@ -375,10 +374,9 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return Ok(());
     }
     let me = cx.sess.users.clone();
-    stop(cx, &|who, id| *who == me[..] && all.iter().any(|s| raw_id(s) == id), &|k| keys.contains(k));
+    stop(cx, &|who, id| *who == me[..] && all.iter().any(|s| raw_id(s) == id), &|k| cx.name != "endSessions" && keys.contains(k));
     if cx.name == "endSessions" {
-        let db: &Db = &cx.srv.db;
-        keys.iter().for_each(|k| db.sessions.forget(db, k));
+        keys.iter().for_each(|k| cx.srv.db.sessions.forget(k));
     }
     Ok(())
 }

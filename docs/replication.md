@@ -29,6 +29,15 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - So commit cannot fail on data. It locks the collections in the order of their ids and appends all records in one go.
   Each segment header says whether it starts inside such a group, so recovery can tell a group that was cut short and drops it whole.
 
+## Change streams and the readable oplog
+
+- `local.oplog.rs` is not stored. A read of it walks the log and writes each record or group as the entry MongoDB would show.
+- A change stream walks the same log up to the commit point. A resume token holds the optime and the place within its transaction, so it stays
+  good across restarts and on other members, for as long as the log goes back.
+- An update records which paths its operators wrote to, so that `updateDescription` names them as MongoDB does.
+- A reader that waits costs nothing until a write arrives: its connection sleeps, and the write that makes something safe rings it.
+- Record numbers in capped collections only go up (and begin again at 0 after 4 billion), so a tailable cursor's place is the last number it saw.
+
 ## Replication
 
 - One member is primary. The others ask it (or each other) for records after their own last optime, and append them with the same collection and record
@@ -50,4 +59,6 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 
 ## Not the same as MongoDB
 
+- Each document of an insert or a delete of many has its own entry and `clusterTime`. MongoDB puts them into one `applyOps` entry.
+- An index is one `createIndexes` entry, without the `startIndexBuild` and `commitIndexBuild` around it.
 - Members talk to each other in their own way. A set cannot mix `mongod` and sandpiperdb.

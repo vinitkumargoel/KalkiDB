@@ -685,6 +685,13 @@ fn drop_roles(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 /// The documents of a system collection that is really a view of the catalog. None: an ordinary collection.
 pub fn system(cx: &Cx, name: &str) -> Res<Option<Vec<u8>>> {
+    if let Some(r) = &cx.srv.repl {
+        match (cx.db, name) {
+            ("local", "system.replset") => return Ok(Some(r.config().map_or(vec![], |c| c.to_doc()))),
+            ("config", "transactions") => return Ok(Some(cx.srv.db.sessions.docs(&cx.srv.db.log))),
+            _ => {}
+        }
+    }
     if !name.starts_with("system.") {
         return Ok(None);
     }
@@ -750,7 +757,13 @@ pub fn views(cat: &Catalog, db: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 /// The names of those that hold something, for listCollections.
-pub fn system_names(cat: &Catalog) -> Vec<&'static str> {
+pub fn system_names(cx: &Cx, cat: &Catalog) -> Vec<&'static str> {
+    match cx.db {
+        "admin" => {}
+        "local" if cx.srv.db.log.replicated() => return vec!["oplog.rs", "system.replset"],
+        "config" if cx.srv.db.log.replicated() => return vec!["transactions"],
+        _ => return vec![],
+    }
     let mut v = vec!["system.version"];
     if !cat.roles.is_empty() {
         v.push("system.roles");
@@ -771,7 +784,7 @@ fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         let Some(ns) = opt_str(cx.body, k).filter(|n| !n.is_empty()) else { return Ok(None) };
         let Some(c) = cx.srv.db.coll(ns)? else { return Ok(Some(vec![])) };
         let d = c.read();
-        let all = (0..d.ids.loc.len() as u32).filter_map(|r| d.doc(&cx.srv.db.log, r));
+        let all = d.ids.all().filter_map(|r| d.doc(&cx.srv.db.log, r));
         Ok(Some(all.filter(|x| db.is_empty() || opt_str(x, "db") == Some(&db)).map(<[u8]>::to_vec).collect()))
     };
     let (users, roles) = (docs("tempUsersCollection")?, docs("tempRolesCollection")?);

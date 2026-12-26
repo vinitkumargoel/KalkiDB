@@ -131,6 +131,9 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return bad(format!("BulkWrite ops entry {} has an invalid nsInfo index.", crate::expr::json(&El { t: DOC, key: b"", v: s })));
     }
     names.iter().try_for_each(|n| check_name(n))?;
+    if names.contains(&"local.oplog.rs") && cx.srv.db.log.replicated() {
+        return err(73, "cannot write to local.oplog.rs");
+    }
     cx.check_stmts(many)?;
     rights(cx, &ops, &names)?;
     // after the first change a command has to stay on its thread

@@ -8,6 +8,7 @@ use crate::err::*;
 use crate::exec::{self, find_any, Cursor, Query, Run, check_live, now_ms};
 use crate::expr::json;
 use crate::index::Def;
+use crate::oplog;
 use crate::options::{self, Check, Options, View, invalid};
 use crate::plan::{Access, Plan};
 use crate::query::{self, M};
@@ -96,6 +97,9 @@ fn start_session(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
+    if let Some(t) = get(cx.body, b"topologyVersion").filter(|t| t.t != DOC) {
+        return err(TYPE, format!("BSON field '{}.topologyVersion' is the wrong type '{}', expected type 'object'", cx.name, type_name(t.t)));
+    }
     if let Some(c) = get(cx.body, b"client").filter(|c| c.t == DOC && c.v.len() <= 512) {
         cx.srv.introduce(&cx.sess.who, c.v);
     }
@@ -333,6 +337,26 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     match cx.srv.db.coll(&ns)? {
         Some(c) => stats_of(&c, scale, o),
+        None if ns == "local.oplog.rs" && cx.srv.db.log.replicated() => {
+            let db = &cx.srv.db;
+            let ((used, _), n) = (db.log.usage(), db.log.entries());
+            o.str("ns", &ns);
+            o.int("size", used as i64 / scale);
+            o.int("count", n);
+            o.int("avgObjSize", used as i64 / n.max(1));
+            o.i32("numOrphanDocs", 0);
+            o.int("storageSize", used as i64 / scale);
+            o.i32("freeStorageSize", 0);
+            o.bool("capped", true);
+            o.i32("max", 0);
+            o.int("maxSize", db.oplog.load(Relaxed) as i64 / scale);
+            o.i32("nindexes", 0);
+            o.doc("indexDetails", EMPTY);
+            o.i32("totalIndexSize", 0);
+            o.int("totalSize", used as i64 / scale);
+            o.doc("indexSizes", EMPTY);
+            o.int("scaleFactor", scale);
+        }
         None => {
             o.str("ns", &ns);
             for k in ["size", "count", "numOrphanDocs", "storageSize", "totalSize", "nindexes", "totalIndexSize"] {
@@ -473,18 +497,27 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     {
         let cat = cx.srv.db.catalog()?;
-        let names = if cx.db == "admin" { users::system_names(&cat) } else { vec![] };
+        let names = users::system_names(cx, &cat);
         for n in names.into_iter().filter(|n| !own || rights::any_on(&cx.sess.privs, &On::Ns(cx.db, n))) {
             let mut x = vec![];
             let d = x.begin();
             x.str("name", n);
             x.str("type", "collection");
             if !name_only {
-                x.doc("options", EMPTY);
+                let log = n == "oplog.rs";
+                let kept = Options { capped: log.then(|| (cx.srv.db.oplog.load(Relaxed) as i64, 0)), ..Default::default() };
+                let d = x.begin_el(DOC, b"options");
+                kept.put(&mut x);
+                if log {
+                    x.bool("autoIndexId", false);
+                }
+                x.end(d);
                 let i = x.begin_el(DOC, b"info");
                 x.bool("readOnly", false);
                 x.end(i);
-                x.doc("idIndex", &id_spec(None));
+                if !log {
+                    x.doc("idIndex", &id_spec(None));
+                }
             }
             x.end(d);
             if filter.matches(&x) {
@@ -862,6 +895,9 @@ fn check_view(cx: &Cx, ns: &str, v: &View, rule: collation::Rule) -> Res<()> {
 }
 fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
+    if ns == "local.oplog.rs" && cx.srv.db.log.replicated() {
+        return err(5255000, "can't drop live oplog while replicating");
+    }
     if cx.db == "admin" && users::SYSTEM.contains(&cx.arg.as_str().unwrap()) {
         return err(20, format!("cannot drop system collection {ns}"));
     }
@@ -1067,6 +1103,10 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 mine.push(name);
             }
         }
+        if txn.is_none() {
+            let defs = c.read_defs();
+            defs.iter().filter(|d| opt_str(d, "name").is_some_and(|n| mine.iter().any(|m| m == n))).for_each(|d| oplog::indexed(&c, d));
+        }
         if txn.is_some() { Ok(()) } else { db.save(&db.change_catalog()) }
     };
     if let Err(e) = build() {
@@ -1108,12 +1148,11 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(TYPE, format!("BSON field 'dropIndexes.index' is the wrong type '{}', expected types '[string, object]'", type_name(which.t)));
     }
     drop(cx.srv.db.take(&c)?); // open transactions that wrote here end first
-    let was;
+    let (was, before) = (c.read().ready().count() + 1, c.read_defs());
     let all = which.as_str() == Some("*") || which.t == ARRAY && iter(which.v).any(|e| e.as_str() == Some("*"));
     {
         let mut d = c.write();
         check_live(&c)?;
-        was = d.ready().count() + 1;
         let one = [which];
         let list: Vec<El> = if which.t == ARRAY { iter(which.v).collect() } else { one.to_vec() };
         if all {
@@ -1140,6 +1179,12 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         c.note(&d);
     }
+    let after = c.read_defs();
+    before.iter().filter(|d| !after.contains(d)).for_each(|d| oplog::unindexed(&c, d));
+    if before.len() == after.len() {
+        o.int("nIndexesWas", was as i64);
+        return Ok(());
+    }
     let cat = cx.srv.db.change_catalog();
     cx.srv.db.save(&cat)?;
     c.altered.store(cx.srv.db.log.last().ts, Release);
@@ -1150,6 +1195,15 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 /// collMod's cappedSize and cappedMax.
+/// What a collection's options were, as the oplog has it.
+fn old_options(c: &Coll) -> Vec<u8> {
+    oplog::doc(|o| {
+        let d = o.begin_el(DOC, b"collectionOptions_old");
+        oplog::uuid(o, "uuid", &c.uuid);
+        c.options().put(o);
+        o.end(d);
+    })
+}
 fn relimit(cx: &Cx, c: &Coll) -> Res<()> {
     let [size, max] = ["cappedSize", "cappedMax"].map(|k| get(cx.body, k.as_bytes()).filter(|e| e.is_num()).map(|e| e.as_f64() as i64));
     if size.or(max).is_none() {
@@ -1160,6 +1214,11 @@ fn relimit(cx: &Cx, c: &Coll) -> Res<()> {
     }
     let Some((s, m)) = c.capped else { return err(72, "Collection must be capped.") };
     let m = max.map_or(m, |m| if m <= 0 { i32::MAX as i64 } else { m });
+    let asked = |o: &mut Vec<u8>| {
+        o.int("cappedSize", size.unwrap_or(s));
+        o.int("cappedMax", m);
+    };
+    oplog::altered(c, "collMod", old_options(c), asked);
     cx.srv.db.limit(c, (size.unwrap_or(s), m), true)
 }
 fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -1188,7 +1247,8 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     const C: &str = "collMod";
     let opt = |k: &str| get(b, k.as_bytes()).filter(|e| e.t != NULL);
-    if ["validator", "validationLevel", "validationAction", "changeStreamPreAndPostImages", "timeseries", "expireAfterSeconds", "viewOn", "pipeline"].iter().any(|k| opt(k).is_some()) {
+    const OPTIONS: [&str; 8] = ["validator", "validationLevel", "validationAction", "changeStreamPreAndPostImages", "timeseries", "expireAfterSeconds", "viewOn", "pipeline"];
+    if OPTIONS.iter().any(|k| opt(k).is_some()) {
         let mut new = (*have).clone();
         if let Some(e) = opt("validator") {
             if e.t != DOC {
@@ -1226,6 +1286,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             check_view(cx, &ns, v, c.rule)?;
         }
         drop(cx.srv.db.take(&c)?); // what open transactions have written followed the old options
+        oplog::altered(&c, "collMod", old_options(&c), |o| iter(b).skip(1).filter(|e| OPTIONS.iter().any(|k| k.as_bytes() == e.key)).for_each(|e| o.el(&e)));
         cx.srv.db.alter(&c, |o| {
             *o = new;
             Ok(())
@@ -1248,6 +1309,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             k => return err(40415, format!("BSON field 'collMod.index.{}' is an unknown field.", String::from_utf8_lossy(k))),
         }
     }
+    let mark;
     {
         let mut d = c.write();
         check_live(&c)?;
@@ -1257,6 +1319,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             (Some(_), _) => return err(72, "Cannot specify both key pattern and name."),
             _ => return err(72, "Must specify either index name or key pattern"),
         };
+        mark = o.len();
         let changes = ["expireAfterSeconds", "hidden", "unique", "prepareUnique", "forceNonUnique"];
         if !changes.iter().any(|k| get(i.v, k.as_bytes()).is_some()) {
             return err(72, "no expireAfterSeconds, hidden, unique, or prepareUnique field");
@@ -1320,6 +1383,15 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         c.note(&d);
     }
+    let mut old = old_options(&c);
+    old.truncate(old.len() - 1);
+    let x = old.begin_el(DOC, b"indexOptions_old");
+    for e in iter(&oplog::doc(|x| x.extend_from_slice(&o[mark..]))).filter(|e| e.key.ends_with(b"_old")) {
+        old.raw(e.t, e.key.strip_suffix(b"_old").unwrap(), e.v);
+    }
+    old.end(x);
+    old.end(0);
+    oplog::altered(&c, "collMod", old, |o| o.el(&i));
     let cat = cx.srv.db.change_catalog();
     cx.srv.db.save(&cat)?;
     c.altered.store(cx.srv.db.log.last().ts, Release);

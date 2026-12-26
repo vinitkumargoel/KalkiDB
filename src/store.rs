@@ -11,7 +11,7 @@ use crate::err::*;
 use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
-use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place};
+use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place, rec_size};
 use crate::mvcc::{Extra, WAIT, id_key_of, only_id, unique_key};
 use crate::oplog;
 use crate::options::Options;
@@ -72,7 +72,6 @@ pub struct Data {
     pub clustered: Option<String>,
     /// Counts changes, so work done under a read lock can tell whether it is stale.
     pub ver: u64,
-    first: u32,
     /// What open snapshots and transactions need to know. None on a server that has none.
     pub extra: Option<Box<Extra>>,
     /// Set while records and indexes disagree.
@@ -426,6 +425,27 @@ impl Stored {
     }
 }
 
+#[derive(Default)]
+struct Saved {
+    colls: HashMap<u32, (u64, Arc<Named>)>,
+    users: u64,
+    roles: u64,
+}
+/// What the oplog and change streams have to know of a collection that may be gone.
+pub struct Named {
+    pub ns: String,
+    pub uuid: [u8; 16],
+}
+type Past = HashMap<u32, Vec<(u64, Arc<Named>)>>;
+/// Remembers the names that a change of the catalog ended.
+fn ended(past: &mut Past, note: &[u8], ts: u64) {
+    for e in get(note, b"was").iter().flat_map(|e| e.items()) {
+        let uuid = get(e.v, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
+        let n = Named { ns: opt_str(e.v, "ns").unwrap_or("").into(), uuid };
+        past.entry(opt_int(e.v, "id", 0) as u32).or_default().push((ts, Arc::new(n)));
+    }
+}
+
 /// Counts one waiting for a collection.
 struct Waits<'a>(&'a AtomicUsize);
 impl<'a> Waits<'a> {
@@ -443,7 +463,9 @@ pub struct Db {
     dir: PathBuf,
     pub log: Arc<Log>,
     /// The catalog's entries as last saved, by hash: collections by id, then users and roles.
-    saved: Mutex<(HashMap<u32, u64>, u64, u64)>,
+    saved: Mutex<Saved>,
+    /// What collections were called before, and the optime at which that ended, as far back as the log goes.
+    past: Mutex<Past>,
     /// Counts the ends of transactions, for writes that wait for one.
     pub settled: Mutex<u64>,
     pub ended: Condvar,
@@ -452,6 +474,8 @@ pub struct Db {
     pub committed: AtomicU64,
     /// Bytes of log to keep as the oplog.
     pub oplog: AtomicU64,
+    /// Changes newer than this many seconds are kept too, however many there are.
+    pub hours: AtomicU64,
     cat: Lock<Catalog>,
     /// Changes whenever the catalog does; lets threads keep their own collection lookups.
     pub version: AtomicU64,
@@ -526,6 +550,7 @@ impl Db {
         let mut seen: HashMap<u32, (Rule, Ids)> = HashMap::new();
         let mut lost = Lost::new(dir);
         let sessions = crate::txn::Sessions::default();
+        let mut past = Past::new();
         let replay = |seen: &mut HashMap<u32, (Rule, Ids)>, stored: &Stored, log: &Log, off: u64, r: &crate::log::Rec| {
             let (rule, ids) = seen.entry(r.coll).or_insert_with(|| (stored.rule(r.coll), Ids::default()));
             let at = match r.kind {
@@ -548,9 +573,12 @@ impl Db {
             dir,
             cut,
             |log, off, r| match r.stamp().inspect(|s| sessions.saw(s, r.extras())) {
-                Some(s) if r.kind == NOTE && s.ts > base => {
-                    stored.apply(r.data);
-                    stored.ts = s.ts;
+                Some(s) if r.kind == NOTE => {
+                    ended(&mut past, r.data, s.ts);
+                    if s.ts > base {
+                        stored.apply(r.data);
+                        stored.ts = s.ts;
+                    }
                 }
                 _ => replay(&mut seen, &stored, log, off, r),
             },
@@ -580,7 +608,7 @@ impl Db {
         cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         // what is left belongs to dropped collections
         for (_, d) in seen.into_values() {
-            (0..d.loc.len() as u32).filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
+            d.all().filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
         }
         // Rebuild lookup tables and indexes, one collection per core at a time.
         let work = Mutex::new(defs);
@@ -592,8 +620,8 @@ impl Db {
                         let Some((id, defs)) = work.lock().unwrap().pop() else { return };
                         let mut d = by_id[&id].write();
                         let rule = d.rule;
-                        collation::under(rule, || d.ids.recovered(&log));
-                        d.bytes = d.ids.loc.iter().filter(|&&l| l != 0).map(|&l| log.rec((l & ((1 << 36) - 1)) << 3).data.len() as u64).sum();
+                        collation::under(rule, || d.ids.recovered(&log, by_id[&id].capped.is_some()));
+                        d.bytes = d.ids.all().filter_map(|r| d.ids.off(r)).map(|o| log.rec(o).data.len() as u64).sum();
                         for def in defs {
                             match d.build(&log, def, &by_id[&id].ns, &mut || Ok(())) {
                                 Ok(i) => d.idx.push(i),
@@ -612,11 +640,13 @@ impl Db {
             dir: dir.into(),
             log: Arc::new(log),
             saved: Mutex::default(),
+            past: Mutex::new(past),
             settled: Mutex::new(0),
             ended: Condvar::new(),
             sessions,
             committed: AtomicU64::new(0),
             oplog: AtomicU64::new(1 << 30),
+            hours: AtomicU64::new(0),
             cat: Lock::new(cat),
             version: AtomicU64::new(1),
             window: Default::default(),
@@ -648,7 +678,7 @@ impl Db {
         let mut o = vec![];
         let d = o.begin();
         o.i64("next", cat.next as i64);
-        let mut now = HashMap::new();
+        let mut now: HashMap<u32, (u64, Arc<Named>)> = HashMap::new();
         let mut put = |key: &str, entries: &[Vec<u8>]| {
             let a = o.begin_el(ARRAY, key.as_bytes());
             entries.iter().enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), e));
@@ -658,26 +688,37 @@ impl Db {
         for c in cat.colls.values().filter(|c| !c.local()) {
             let e = c.entry();
             let h = hash_bytes(1, &e);
-            now.insert(c.id, h);
-            if last.0.get(&c.id) != Some(&h) {
+            let had = last.colls.get(&c.id);
+            if had.is_none_or(|x| x.0 != h) {
                 set.push(e);
             }
+            let n = had.map(|x| &x.1).filter(|n| n.ns == c.ns).cloned();
+            now.insert(c.id, (h, n.unwrap_or_else(|| Arc::new(Named { ns: c.ns.clone(), uuid: c.uuid }))));
         }
-        let gone: Vec<V> = last.0.keys().filter(|id| !now.contains_key(id)).map(|id| V::i64(*id as i64)).collect();
+        let was = last.colls.iter().filter(|(id, x)| now.get(id).is_none_or(|n| n.1.ns != x.1.ns));
+        let was = V::array(was.map(|(id, x)| {
+            V::own(DOC, oplog::doc(|o| {
+                o.i64("id", *id as i64);
+                o.str("ns", &x.1.ns);
+                oplog::uuid(o, "uuid", &x.1.uuid);
+            }))
+        }));
+        let gone: Vec<V> = last.colls.keys().filter(|id| !now.contains_key(id)).map(|id| V::i64(*id as i64)).collect();
         let mut any = !set.is_empty() || !gone.is_empty();
         put("colls", &set);
         let (users, roles): (Vec<_>, Vec<_>) = (cat.users.iter().map(User::entry).collect(), cat.roles.iter().map(Role::entry).collect());
-        for (k, list, was) in [("users", users, last.1), ("roles", roles, last.2)] {
+        for (k, list, was) in [("users", users, last.users), ("roles", roles, last.roles)] {
             if hash(&list) != was {
                 put(k, &list);
                 any = true;
             }
         }
         o.raw(ARRAY, b"drop", &V::array(gone).b);
+        o.raw(ARRAY, b"was", &was.b);
         o.end(d);
         if all {
             let (users, roles): (Vec<_>, Vec<_>) = (cat.users.iter().map(User::entry).collect(), cat.roles.iter().map(Role::entry).collect());
-            *last = (now, hash(&users), hash(&roles));
+            *last = Saved { colls: now, users: hash(&users), roles: hash(&roles) };
         }
         any.then_some(o)
     }
@@ -686,12 +727,22 @@ impl Db {
     pub fn save(&self, cat: &Catalog) -> Res<()> {
         let mut ts = self.log.last().ts;
         let mut said = oplog::commands();
-        if let Some(note) = self.note_of(cat, &mut said) {
+        // each command is an entry of its own; the last one brings what changed
+        let last = said.split_off(said.len().saturating_sub(1));
+        if let Some(note) = self.note_of(cat, last) {
             if validate(&note, 0).is_err() {
                 return err(15, "these settings are nested too deeply to be stored");
             }
-            ts = self.log.put(NOTE, 0, 0, &note)?.ts;
-            self.changed(cat, true);
+            let mut notes: Vec<Vec<u8>> = said.into_iter().map(|c| oplog::catalog_note(&[c], EMPTY)).collect();
+            notes.push(note);
+            ts = if notes.len() == 1 {
+                self.log.put(NOTE, 0, 0, &notes[0])?.ts
+            } else {
+                let mut g = self.log.group(notes.iter().map(|n| rec_size(n.len() + 24)).sum(), notes.len() as u32)?;
+                notes.iter().enumerate().for_each(|(i, n)| _ = g.put(NOTE, 0, 0, n, i as u32, oplog::COMMAND as u32, &[], i + 1 == notes.len()));
+                g.last
+            };
+            self.noted(cat, &notes[notes.len() - 1], ts);
         }
         match self.store(cat, ts) {
             Err(e) if self.log.replicated() => {
@@ -704,20 +755,35 @@ impl Db {
         }
     }
     /// What the log is to say about the change made to the catalog.
-    fn note_of(&self, cat: &Catalog, said: &mut Vec<oplog::Command>) -> Option<Vec<u8>> {
+    fn note_of(&self, cat: &Catalog, said: Vec<oplog::Command>) -> Option<Vec<u8>> {
         let delta = self.changed(cat, false);
         if delta.is_none() && (said.is_empty() || !self.log.replicated()) {
             return None;
         }
-        Some(oplog::catalog_note(&std::mem::take(said), &delta.unwrap_or(EMPTY.to_vec())))
+        Some(oplog::catalog_note(&said, &delta.unwrap_or(EMPTY.to_vec())))
     }
     /// The same for a transaction, which writes it with its own records and then calls checkpoint().
     pub fn note(&self, cat: &Catalog) -> Option<Vec<u8>> {
-        self.note_of(cat, &mut oplog::commands())
+        self.note_of(cat, oplog::commands())
+    }
+    /// The log has the change now.
+    fn noted(&self, cat: &Catalog, note: &[u8], ts: u64) {
+        ended(&mut self.past.lock().unwrap(), note, ts);
+        self.changed(cat, true);
+    }
+    /// What a collection was called at an optime, and whether it still is. None: it has been gone for too long.
+    pub fn named(&self, id: u32, ts: u64) -> Option<(Arc<Named>, bool)> {
+        let cat = self.cat.read(None).unwrap(); // in this order: names end while the catalog is locked
+        if let Some(n) = self.past.lock().unwrap().get(&id).and_then(|v| v.iter().find(|n| n.0 >= ts)) {
+            return Some((n.1.clone(), false));
+        }
+        let n = self.saved.lock().unwrap().colls.get(&id).map(|c| (c.1.clone(), true));
+        drop(cat);
+        n
     }
     /// Writes the catalog's file after the log has the change.
-    pub fn checkpoint(&self, cat: &Catalog, ts: u64) {
-        self.changed(cat, true);
+    pub fn checkpoint(&self, cat: &Catalog, note: &[u8], ts: u64) {
+        self.noted(cat, note, ts);
         if let Err(e) = self.store(cat, ts) {
             // a restart takes it from the log
             eprintln!("the catalog's file is out of date: {}", e.msg);
@@ -1031,7 +1097,9 @@ impl Db {
         let old = cat.colls.remove(to);
         let new = Arc::new(Coll::new(c.id, to, c.uuid, options, std::mem::take(d)));
         cat.colls.insert(to.into(), new.clone());
-        oplog::renamed(c, to, old.as_deref());
+        if c.ns != to {
+            oplog::renamed(c, to, old.as_deref());
+        }
         if let Err(e) = self.save(&cat) {
             cat.colls.remove(to);
             cat.colls.extend(old.map(|o| (to.to_string(), o)));
@@ -1070,14 +1138,15 @@ impl Db {
         };
         for c in gone {
             let d = std::mem::take(&mut *c.write());
-            for rid in 0..d.ids.loc.len() as u32 {
-                if let Some(off) = d.ids.off(rid) {
-                    self.log.dead(off);
-                }
-            }
+            d.ids.all().filter_map(|r| d.ids.off(r)).for_each(|off| self.log.dead(off));
         }
         self.log.drop_retired(self.committed.load(Acquire))?;
         if self.log.replicated() {
+            let floor = self.log.floor().1;
+            self.past.lock().unwrap().retain(|_, v| {
+                v.retain(|n| n.0 > floor);
+                !v.is_empty()
+            });
             let all: Vec<Arc<Coll>> = self.cat.read(None).unwrap().colls.values().cloned().collect();
             let mut held = 0;
             for c in all {
@@ -1100,10 +1169,17 @@ impl Db {
         }
         Ok(())
     }
+    /// The segment with the oldest changes that are kept for their age.
+    fn recent(&self) -> u64 {
+        match self.hours.load(Relaxed) {
+            0 => u64::MAX,
+            h => self.log.seek(((crate::exec::now_ms() / 1000).max(0) as u64).saturating_sub(h) << 32).0.saturating_sub(1),
+        }
+    }
     fn victim(&self) -> Option<usize> {
         let active = self.log.active_slot();
         // the newest segments are the oplog
-        let kept = if self.log.replicated() { self.log.segs[active].seq.load(Relaxed).saturating_sub(self.oplog.load(Relaxed) / crate::log::SEG) } else { u64::MAX };
+        let kept = if self.log.replicated() { self.log.segs[active].seq.load(Relaxed).saturating_sub(self.oplog.load(Relaxed) / crate::log::SEG).min(self.recent()) } else { u64::MAX };
         let (used, live) = self.log.usage();
         let mut best: Option<(f64, usize)> = None;
         let mut oldest = (u64::MAX, 0);
@@ -1375,9 +1451,10 @@ impl Data {
             _ => Ok(()),
         }
     }
-    fn key_claimed(x: &Option<Box<Extra>>, me: u64, k: impl FnOnce() -> Vec<u8>) -> Res<()> {
+    /// Has another transaction given this key to a document (`added`), or changed it in any way?
+    fn key_claimed(x: &Option<Box<Extra>>, me: u64, added: bool, k: impl FnOnce() -> Vec<u8>) -> Res<()> {
         match x {
-            Some(x) if !x.keys.is_empty() && x.keys.get(&k()).is_some_and(|t| *t != me) => err(WAIT, ""),
+            Some(x) if !x.keys.is_empty() && x.keys.get(&k()).is_some_and(|t| t.0 != me && (t.1 || !added)) => err(WAIT, ""),
             _ => Ok(()),
         }
     }
@@ -1391,23 +1468,27 @@ impl Data {
     /// insert() on behalf of transaction `me` (0: none), with its own way into the log. `at`: the record id another member chose.
     pub fn insert_by(&mut self, log: &Log, c: &Coll, doc: &[u8], me: u64, at: Option<u32>, mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<u32> {
         let id = get(doc, b"_id").unwrap();
-        let hash = self.by_rule(|| id.hash());
-        if !self.loose && self.find_id(log, &id).is_some() {
+        let find = || {
+            let hash = id.hash();
+            (hash, if self.loose { None } else { self.ids.find(log, &id, hash) })
+        };
+        let (hash, there) = self.by_rule(find);
+        if self.extra.is_some() {
+            Self::key_claimed(&self.extra, me, there.is_some(), || self.by_rule(|| id_key_of(&id)))?;
+        }
+        if there.is_some() {
             return Err(self.taken(&c.ns, doc));
         }
-        Self::key_claimed(&self.extra, me, || self.by_rule(|| id_key_of(&id)))?;
-        let rid = at.unwrap_or_else(|| self.ids.next_rid());
-        if rid >= crate::mvcc::FIRST_NEW {
-            return err(1, "the collection has reached 4 billion documents");
-        }
+        self.ids.up = c.capped.is_some();
+        let Some(rid) = at.or_else(|| self.ids.next_rid()) else { return err(1, "the collection has reached 4 billion documents") };
         let mut keys = Vec::with_capacity(self.idx.len() + 1);
         let extra = std::mem::take(&mut self.extra);
         let r: Res<()> = self.trees(rid).try_for_each(|i| {
             let k = i.keys(doc)?;
+            let claimed = |added| if i.def.unique && extra.is_some() { k.v.iter().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
+            claimed(true)?;
             Self::check_unique(i, &k, rid, &c.ns, doc)?;
-            if i.def.unique {
-                k.v.iter().try_for_each(|k| Self::key_claimed(&extra, me, || unique_key(&i.def.name, k)))?;
-            }
+            claimed(false)?;
             keys.push(k);
             Ok(())
         });
@@ -1437,11 +1518,9 @@ impl Data {
     pub fn evict(&mut self, log: &Log, c: &Coll) -> Res<()> {
         if let Some((size, max)) = c.capped {
             while self.ids.count > 1 && (self.bytes as i64 > size || max > 0 && self.ids.count as i64 > max) {
-                while self.ids.off(self.first).is_none() {
-                    self.first = if self.first as usize >= self.ids.loc.len() { 0 } else { self.first + 1 };
-                }
+                let oldest = self.ids.oldest().unwrap();
                 oplog::hidden(true);
-                let r = self.remove(log, c, self.first);
+                let r = self.remove(log, c, oldest);
                 oplog::hidden(false);
                 r?;
             }
@@ -1477,10 +1556,11 @@ impl Data {
                 i.note(&b);
                 return Ok(());
             }
-            if i.def.unique {
-                b.v.iter().filter(|k| a.v.binary_search(k).is_err()).try_for_each(|k| Self::key_claimed(&extra, me, || unique_key(&i.def.name, k)))?;
-            }
+            let fresh = || b.v.iter().filter(|k| a.v.binary_search(k).is_err());
+            let claimed = |added| if i.def.unique && extra.is_some() { fresh().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
+            claimed(true)?;
             Self::check_unique(i, &b, rid, &c.ns, doc)?;
+            claimed(false)?;
             change.push((n, a, b));
             Ok(())
         });
@@ -1577,7 +1657,7 @@ impl Data {
         // keys back to back in one buffer, then an order over them
         let mut buf: Vec<u8> = Vec::new();
         let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count); // first 8 bytes, start / 4, length
-        for rid in 0..self.ids.loc.len() as u32 {
+        for rid in self.ids.all() {
             if rid % 4096 == 0 {
                 tick()?;
             }
@@ -1619,15 +1699,16 @@ impl Coll {
     fn fill(&self, log: &Log, name: &str, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
         loop {
             let mut d = self.write();
-            let end = d.ids.loc.len() as u32;
+            let end = d.ids.len() as u32;
             let gone = || err(27, format!("index {name} was dropped while it was built"));
             let Some(i) = pick(&mut d, name) else { return gone() };
             let from = i.upto;
             let def = std::mem::replace(&mut i.def, id_def());
-            let to = end.min(from + 1024);
+            // the front of a capped collection may go between two rounds, so that takes one
+            let to = if d.ids.up { end } else { end.min(from + 1024) };
             let mut keys = vec![];
             let mut r = Ok(());
-            for rid in from..to {
+            for rid in (from..to).map(|p| d.ids.at(p as i64)) {
                 if let Some(off) = d.ids.off(rid + 8) {
                     log.soon(off);
                 }

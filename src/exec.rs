@@ -111,7 +111,7 @@ impl Default for Query {
 struct At {
     n: usize,     // range, id or branch
     key: Vec<u8>, // last key read in it
-    rid: u32,     // next record of a scan
+    rid: u32,     // record of a scan: the next one in a snapshot, else the last one
     begun: bool,
 }
 /// Reading a snapshot: records given so far, and at the end those whose newest version is not the one to see.
@@ -140,6 +140,9 @@ pub struct Scan {
     /// Documents already given, when a plan can meet one twice.
     seen: Option<HashSet<u32>>,
     done: bool,
+    /// At the end, wait there for more; dry says that it does.
+    tail: bool,
+    dry: bool,
     nulls: bool,
     keys: bool,
 }
@@ -152,7 +155,7 @@ impl Scan {
             _ => None,
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
-        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, nulls: q.nulls, keys: q.keys }
+        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys }
     }
     /// Looks at up to CHUNK entries under one lock, passing each match on until f says stop.
     fn step(&mut self, c: &Coll, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
@@ -202,7 +205,8 @@ impl Scan {
     /// step() for documents by _id and whole collections, where each record's version can be picked on the way.
     fn walk_seen(&mut self, seen: &Seen, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
         let at = &mut self.at;
-        let end = seen.end();
+        let ids = &seen.d.ids;
+        let (start, end) = seen.span();
         // the transaction's own new documents come after all others
         let own: Vec<u32> = seen.over.iter().flat_map(|o| o.docs.range(crate::mvcc::FIRST_NEW..)).map(|(r, _)| *r).collect();
         for _ in 0..CHUNK {
@@ -218,13 +222,14 @@ impl Scan {
                 }
                 Access::Scan { back } => {
                     if !at.begun {
-                        (at.begun, at.rid) = (true, if *back { u32::MAX } else { 0 });
+                        (at.begun, at.rid) = (true, if *back { u32::MAX } else { ids.at(start) });
                     }
                     // rid is where to go on: the next one, or going back one past it
+                    let place = ids.from_start(at.rid);
                     let next = if *back {
-                        own.iter().rev().find(|r| **r < at.rid).copied().or_else(|| at.rid.min(end).checked_sub(1))
-                    } else if at.rid < end {
-                        Some(at.rid)
+                        own.iter().rev().find(|r| **r < at.rid).copied().or_else(|| (place > start).then(|| ids.at(place.min(end) - 1)))
+                    } else if place < end {
+                        Some(ids.at(place.max(start)))
                     } else {
                         own.iter().find(|r| **r >= at.rid).copied()
                     };
@@ -232,7 +237,14 @@ impl Scan {
                         self.done = true;
                         return Ok(true);
                     };
-                    at.rid = if *back { rid } else { rid + 1 };
+                    at.rid = if *back {
+                        rid
+                    } else if rid >= crate::mvcc::FIRST_NEW || ids.from_start(rid) + 1 == end {
+                        // after the last of the others come its own
+                        (rid + 1).max(crate::mvcc::FIRST_NEW)
+                    } else {
+                        ids.at(ids.from_start(rid) + 1)
+                    };
                     Some(rid)
                 }
                 _ => unreachable!(),
@@ -299,12 +311,19 @@ impl Scan {
                     }
                 }
                 Access::Scan { back } => {
-                    if !at.begun {
-                        at.begun = true;
-                        at.rid = if *back { d.ids.loc.len() as u32 } else { 0 };
+                    // at.rid is the record looked at last
+                    let ids = &d.ids;
+                    if at.begun && ids.up && ids.off(at.rid).is_none() {
+                        return err(136, format!("CollectionScan died due to position in capped collection being deleted. Last seen record id: RecordId({})", at.rid as i64 + 1));
                     }
+                    let (mut place, end) = (if at.begun { ids.place(at.rid) as i64 } else if *back { ids.len() as i64 } else { -1 }, ids.len() as i64);
                     loop {
-                        if *back && at.rid == 0 || !*back && at.rid as usize >= d.ids.loc.len() {
+                        place += if *back { -1 } else { 1 };
+                        if place < 0 || place >= end {
+                            if self.tail {
+                                self.dry = true;
+                                return Ok(true);
+                            }
                             self.branch += 1;
                             *at = At::default();
                             break;
@@ -312,12 +331,9 @@ impl Scan {
                         if left <= 0 {
                             return Ok(true);
                         }
-                        if *back {
-                            at.rid -= 1;
-                        }
-                        let rid = at.rid;
-                        if !*back {
-                            at.rid += 1;
+                        let rid = ids.at(place);
+                        if !ids.up || ids.off(rid).is_some() {
+                            (at.begun, at.rid) = (true, rid);
                         }
                         let Some(off) = d.ids.off(rid) else {
                             left -= (rid % 16 == 0) as i64;
@@ -635,6 +651,18 @@ impl Cursor {
         }
         Ok(cu)
     }
+    /// Stays open at the end, for the documents that come later. An empty collection has no end to wait at.
+    pub fn follow(&mut self) -> Res<()> {
+        let ids = &self.c.look()?.ids;
+        if self.c.capped.is_none() {
+            return bad(format!("error processing query: ns={} tailable cursor requested on non capped collection", self.c.ns));
+        }
+        self.scan.tail = ids.count > 0;
+        Ok(())
+    }
+    pub fn follows(&self) -> bool {
+        self.scan.tail
+    }
     /// An index gives a snapshot in order only as long as no record differs from its newest version.
     fn order_seen(&mut self, db: &Db, v: &View, run: &mut Run) -> Res<()> {
         let c = self.c.clone();
@@ -766,7 +794,8 @@ impl Cursor {
                     }
                 }
             } else {
-                go = scan.step(&c, &d, &db.log, &q.filter, run, &mut take)?;
+                scan.dry = false;
+                go = scan.step(&c, &d, &db.log, &q.filter, run, &mut take)? && !scan.dry;
                 if go && scan.done {
                     self.done = true;
                 }

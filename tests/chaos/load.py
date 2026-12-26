@@ -67,7 +67,10 @@ class Worker:
         if isinstance(e, ConnectionFailure) and code is None:
             code = 6
         fine = e.has_error_label("TransientTransactionError") or (self.opts["trouble"] and (code in TROUBLE or self.opts["disk"] and code in DISK))
-        self.errors[("" if fine else "UNEXPECTED ") + f"{where}: {code} {type(e).__name__}" + ("" if fine else f" {str(e)[:260]}")] += 1
+        if code == 239 and self.opts["trouble"]:  # MongoDB still has them after a restart: a result of its own, so that it can't hide another
+            self.errors["OLD SNAPSHOT"] += 1
+            return
+        self.errors[("" if fine else "UNEXPECTED ") + f"{where}: {code} {type(e).__name__}" + ("" if fine else f" {str(e).split(', full error')[0][:260]}")] += 1
         if code == 6 or isinstance(e, ConnectionFailure):
             time.sleep(0.05)
 
@@ -363,9 +366,14 @@ def prepare(rs):
     c.close()
 
 
+OLD = "old snapshots: "
+
+
 def judge(rs, load, need=1):
     """Everything that must hold once the trouble is over. Returns the problems found."""
     bad = [f"{n} times {e}" for e, n in load.errors.items() if e.startswith(("WRONG", "UNEXPECTED"))][:6]
+    if n := load.errors["OLD SNAPSHOT"]:
+        bad.append(f"{OLD}{n} reads of a session's snapshot were refused with SnapshotTooOld (239); MongoDB keeps them, also over a restart")
     c = rs.client(readConcernLevel="majority")
     final = {}
     for n in LISTS:

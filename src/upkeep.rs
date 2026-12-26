@@ -64,7 +64,7 @@ fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             (size, n) = (d.bytes as i64, d.ids.count as i64);
         } else if is_empty(min) {
             let d = c.read();
-            let _ = (0..d.ids.loc.len() as u32).filter_map(|r| d.doc(&cx.srv.db.log, r)).all(|x| one(x.len()));
+            let _ = d.ids.all().filter_map(|r| d.doc(&cx.srv.db.log, r)).all(|x| one(x.len()));
         } else {
             range(cx, c, min, max, &mut one)?;
         }
@@ -176,6 +176,7 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let db = &cx.srv.db;
     let c = the(cx, NS_NOT_FOUND, |n| format!("source collection {n} does not exist"))?;
     check_live(&c)?;
+    crate::oplog::altered(&c, "convertToCapped", EMPTY.to_vec(), |o| o.int("size", size));
     db.limit(&c, (size, 0), false)?;
     let Some(c) = db.coll(&ns)? else { return Ok(()) };
     let mut d = c.write();
@@ -205,25 +206,27 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     // only the newest documents have room in the new collection
     let (mut rid, end) = {
         let d = from.read();
-        let (mut left, mut at) = (size, d.ids.loc.len() as u32);
+        let (mut left, mut at) = (size, d.ids.len() as i64);
         while at > 0 && left >= 0 {
             at -= 1;
-            left -= d.doc(&db.log, at).map_or(0, |x| x.len() as i64);
+            left -= d.doc(&db.log, d.ids.at(at)).map_or(0, |x| x.len() as i64);
         }
-        (if left < 0 { at + 1 } else { at }, d.ids.loc.len() as u32)
+        (d.ids.at(if left < 0 { at + 1 } else { at }), d.ids.at(d.ids.len() as i64))
     };
     let c = db.create(&new, Options { capped: Some((size, 0)), ..Options::default() })?;
-    while rid < end {
+    while rid != end {
         cx.run.tick(0)?;
         let mut part: Vec<Vec<u8>> = vec![];
         {
             let d = from.read();
-            let mut n = 0;
-            while rid < end && n < 1 << 20 {
-                part.extend(d.doc(&db.log, rid).map(<[u8]>::to_vec));
+            let (mut n, last) = (0, d.ids.from_start(end));
+            let mut at = d.ids.from_start(rid).max(0); // the first ones may have gone meanwhile
+            while at < last && n < 1 << 20 {
+                part.extend(d.doc(&db.log, d.ids.at(at)).map(<[u8]>::to_vec));
                 n += part.last().map_or(0, |x| x.len() + 24);
-                rid += 1;
+                at += 1;
             }
+            rid = if at < last { d.ids.at(at) } else { end };
         }
         let mut d = c.write();
         check_live(&c)?;
@@ -266,7 +269,7 @@ fn db_hash(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     p = i.tree.next(p);
                 }
             }
-            None => (0..d.ids.loc.len() as u32).try_for_each(add)?,
+            None => d.ids.all().try_for_each(add)?,
         }
         let h = hex(&m.done());
         all.add(h.as_bytes());
@@ -428,7 +431,7 @@ fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
     let log = &cx.srv.db.log;
     let mut errors = vec![];
-    for rid in 0..d.ids.loc.len() as u32 {
+    for rid in d.ids.all() {
         let Some(doc) = d.doc(log, rid) else { continue };
         cx.run.tick(1)?;
         let ok = validate(doc, 0).is_ok_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
@@ -440,7 +443,7 @@ pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
     for i in d.ready() {
         // every key an index should have, and no others
         let (mut n, mut b) = (0, vec![]);
-        for rid in 0..d.ids.loc.len() as u32 {
+        for rid in d.ids.all() {
             let Some(doc) = d.doc(log, rid) else { continue };
             cx.run.tick(1)?;
             for mut k in i.keys(doc)?.v {

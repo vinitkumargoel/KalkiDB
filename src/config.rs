@@ -157,7 +157,7 @@ impl Member {
         let t = o.begin_el(DOC, b"tags");
         self.tags.iter().for_each(|(k, v)| o.str(k, v));
         o.end(t);
-        o.int("secondaryDelaySecs", self.delay);
+        o.i64("secondaryDelaySecs", self.delay);
         o.int("votes", self.votes);
     }
     pub fn electable(&self) -> bool {
@@ -165,8 +165,14 @@ impl Member {
     }
 }
 impl Config {
-    /// Reads and checks a configuration, for the set with this name.
+    /// Reads and checks a configuration.
     pub fn parse(d: &[u8]) -> Res<Config> {
+        let c = Config::read(d)?;
+        c.check()?;
+        Ok(c)
+    }
+    /// Reads a configuration whose members may not make sense together.
+    pub fn read(d: &[u8]) -> Res<Config> {
         let mut c = Config {
             name: String::new(),
             version: 1,
@@ -220,7 +226,16 @@ impl Config {
                 k => return no(format!("BSON field 'ReplSetConfig.{}' is an unknown field.", String::from_utf8_lossy(k))),
             }
         }
-        c.check()?;
+        for (name, need) in &c.modes {
+            for (tag, n) in need {
+                let mut have: Vec<&str> = c.members.iter().flat_map(|m| m.tags.iter().filter(|t| t.0 == *tag).map(|t| &t.1[..])).collect();
+                have.sort();
+                have.dedup();
+                if have.len() < *n as usize {
+                    return no(format!("Tag set {name} cannot be satisfied: {n} values of the tag '{tag}' are needed, but the members have {}", have.len()));
+                }
+            }
+        }
         Ok(c)
     }
     fn settings(&mut self, d: &[u8]) -> Res<()> {
@@ -260,12 +275,13 @@ impl Config {
                     Ok(id) if e.t == OID => self.id = Some(id),
                     _ => return no(format!("BSON field 'ReplSetConfigSettings.replicaSetId' is the wrong type '{}', expected type 'objectId'", type_name(e.t))),
                 },
-                k => return no(format!("BSON field 'ReplSetConfigSettings.{}' is an unknown field.", String::from_utf8_lossy(k))),
+                _ => {} // MongoDB doesn't mind
             }
         }
         Ok(())
     }
-    fn check(&self) -> Res<()> {
+    /// Do the members make sense together?
+    pub fn check(&self) -> Res<()> {
         let n = self.members.len();
         if n == 0 || n > MAX_MEMBERS {
             return no(format!("Replica set configuration contains {n} members, but must have at least 1 and no more than  {MAX_MEMBERS}"));
@@ -300,16 +316,6 @@ impl Config {
         }
         if !self.members.iter().any(|m| m.electable()) {
             return no("Replica set configuration must contain at least one non-arbiter member with priority > 0");
-        }
-        for (name, need) in &self.modes {
-            for (tag, n) in need {
-                let mut have: Vec<&str> = self.members.iter().flat_map(|m| m.tags.iter().filter(|t| t.0 == *tag).map(|t| &t.1[..])).collect();
-                have.sort();
-                have.dedup();
-                if have.len() < *n as usize {
-                    return no(format!("Tag set {name} cannot be satisfied: {n} values of the tag '{tag}' are needed, but the members have {}", have.len()));
-                }
-            }
         }
         Ok(())
     }
