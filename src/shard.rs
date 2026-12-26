@@ -88,6 +88,8 @@ struct State {
     /// The change this shard has been told of. Until then the primary's questions end it, as it may be one that the primary of
     /// an earlier term had agreed to.
     told: Option<String>,
+    /// Counts the changes this shard has heard of.
+    news: u64,
     writers: usize,
 }
 struct Block {
@@ -297,16 +299,16 @@ impl Shard {
     pub fn known(&self, srv: &Server, ns: &str) -> Res<Arc<Route>> {
         let term = srv.repl.as_ref().map_or(0, |r| r.term());
         let slot = self.slot(ns);
-        let known = {
+        let (known, news) = {
             let s = slot.st.lock().unwrap();
             if let Some(r) = s.route.as_ref().filter(|_| s.term == term) {
                 return Ok(r.clone());
             }
-            s.told.clone()
+            (s.told.clone(), s.news)
         };
         work::pool()?;
         let r = Arc::new(self.ask(srv, ns, known.as_deref(), true)?.0);
-        let since = r.table.as_ref().map_or(0, |t| self.name(srv).map_or(0, |me| t.since(&me)));
+        let since = self.name(srv).map_or(0, |me| r.since(&me));
         if since > srv.db.log.last().ts && srv.db.log.can_write() {
             // a transaction that begins now reads at a time when the chunks are here
             srv.db.log.advance(since);
@@ -314,7 +316,7 @@ impl Shard {
         }
         let mut s = slot.st.lock().unwrap();
         // a change of place that began or ended meanwhile makes this old
-        if s.told == known {
+        if s.news == news {
             (s.route, s.term) = (Some(r.clone()), term);
         }
         Ok(r)
@@ -326,7 +328,10 @@ impl Shard {
         Pass(slot)
     }
     fn stale(&self, ns: &str) {
-        self.slot(ns).st.lock().unwrap().route = None;
+        let slot = self.slot(ns);
+        let mut s = slot.st.lock().unwrap();
+        s.route = None;
+        s.news += 1;
     }
     /// Lets a command into a namespace, once nothing holds it back.
     fn pass(&self, srv: &Server, ns: &str, writes: bool) -> Res<Option<Pass>> {
@@ -396,7 +401,12 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         let k = Key::parse(opt_doc(r.v, "key"));
         let all = get(r.v, b"ranges").iter().flat_map(|a| a.items()).map(|x| (k.bound(opt_doc(x.v, "min")), k.bound(opt_doc(x.v, "max")))).collect();
         let m = &cx.srv.mesh.as_ref().unwrap().shard;
-        let own = if opt_bool(r.v, "own", false) && m.mixed(cx.srv, &ns)? { Some(Box::new(Piece::Own(m.known(cx.srv, &ns)?, m.name(cx.srv)?))) } else { None };
+        let own = if opt_bool(r.v, "own", false) && m.mixed(cx.srv, &ns)? {
+            // what came here last may not have been noticed yet, so what is known will not do
+            Some(Box::new(Piece::Own(Arc::new(m.ask(cx.srv, &ns, None, false)?.0), m.name(cx.srv)?)))
+        } else {
+            None
+        };
         ON.set(true);
         NOW.set(Now { ns: ns.clone(), only: Some(Piece::Ranges(k, all, own)), ..Default::default() });
     }
@@ -463,7 +473,7 @@ pub fn entered(cx: &mut Cx) -> Res<()> {
         h.keep(NOW.with_borrow_mut(|n| std::mem::take(&mut n.passes)));
     }
     let Some(v) = &cx.run.view else { return Ok(()) };
-    if NOW.with_borrow(|n| n.route.as_ref().and_then(|r| r.table.as_ref()).is_some_and(|t| t.since(&n.me) > v.snap.ts)) && (cx.held.is_some() || get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_some()) {
+    if NOW.with_borrow(|n| n.route.as_ref().is_some_and(|r| r.since(&n.me) > v.snap.ts)) && (cx.held.is_some() || get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_some()) {
         return err(246, "Unable to read from a snapshot due to pending collection catalog changes: some of the data came to this shard after that time");
     }
     Ok(())
@@ -503,6 +513,7 @@ fn block(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let mut s = slot.st.lock().unwrap();
     if opt_bool(cx.body, "tell", false) {
         (s.told, s.block) = (Some(id.into()), None);
+        s.news += 1;
         slot.cv.notify_all();
         return Ok(());
     }
@@ -543,6 +554,7 @@ fn unblock(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let slot = cx.srv.mesh.as_ref().unwrap().shard.slot(ns);
     let mut s = slot.st.lock().unwrap();
     s.route = None;
+    s.news += 1;
     if s.told.as_deref() == Some(id) {
         (s.block, s.told) = (None, None);
     }
@@ -608,7 +620,8 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
     }
     work::begin(false, None, vec![]);
     let (r, pending) = m.shard.ask(srv, ns, None, false)?;
-    if pending.is_some() && pending.as_deref() == opt_str(d, "op") {
+    // documents that are on their way here belong to nobody yet
+    if pending.is_some() {
         return Ok(());
     }
     let me = m.shard.name(srv)?;

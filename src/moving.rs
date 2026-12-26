@@ -25,8 +25,9 @@ pub struct Take {
     /// What it is called here until all of it has come: another name while a collection gets a new shard key.
     into: String,
     from: Arc<Set>,
-    /// The ranges to fetch, as the value of _range.
+    /// The ranges to fetch, as the value of _range, for the shard that has them, and here, where they are nobody's yet.
     range: Vec<u8>,
+    range_here: Vec<u8>,
     uuid: Vec<u8>,
     st: Mutex<Phase>,
     cv: Condvar,
@@ -58,6 +59,7 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         into: opt_str(b, "into").or(cx.arg.as_str()).unwrap_or("").into(),
         from: m.set(&text("from")?)?,
         range: opt_doc(b, "_range").to_vec(),
+        range_here: doc(|o| iter(opt_doc(b, "_range")).filter(|e| e.key != b"own").for_each(|e| o.el(&e))),
         uuid: get(b, b"uuid").map_or(vec![], |u| u.v.to_vec()),
         st: Mutex::default(),
         cv: Condvar::new(),
@@ -182,7 +184,7 @@ impl Take {
         )?;
         let stream = opt_int(opt_doc(&first, "cursor"), "id", 0);
         let mut next = Some(first);
-        self.copy(&ask, own)?;
+        self.copy(&ask, own).map_err(|e| e.inside("copy"))?;
         loop {
             self.stopped()?;
             let d = match next.take() {
@@ -345,7 +347,7 @@ impl Take {
                 o.i32("limit", 0);
                 o.end(x);
                 o.end(a);
-                o.doc("_range", &self.range);
+                o.doc("_range", &self.range_here);
                 o.bool("_quiet", true);
                 let w = o.begin_el(DOC, b"writeConcern");
                 o.i32("w", 1);

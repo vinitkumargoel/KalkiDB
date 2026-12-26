@@ -17,6 +17,8 @@ pub struct Home {
     pub primary: String,
     pub uuid: Vec<u8>,
     pub ver: i64,
+    /// When it came to its shard; 0: it has always been there.
+    pub since: u64,
 }
 pub struct Chunk {
     /// Its lower bound as a key; the next chunk's is its upper one.
@@ -220,11 +222,18 @@ impl Table {
     }
 }
 impl Route {
+    /// When the last of what this shard has of it came there.
+    pub fn since(&self, shard: &str) -> u64 {
+        match &self.table {
+            Some(t) => t.since(shard),
+            None => self.home.as_ref().filter(|h| h.primary == shard).map_or(0, |h| h.since),
+        }
+    }
     /// Reads the answer to _routing.
     pub fn read(ns: &str, d: &[u8]) -> Res<Route> {
         let home = get(d, b"db").filter(|e| e.t == DOC).map(|e| {
             let v = opt_doc(e.v, "version");
-            Home { name: opt_str(e.v, "_id").unwrap_or("").into(), primary: opt_str(e.v, "primary").unwrap_or("").into(), uuid: get(v, b"uuid").map_or(vec![], |u| u.v.to_vec()), ver: opt_int(v, "lastMod", 1) }
+            Home { name: opt_str(e.v, "_id").unwrap_or("").into(), primary: opt_str(e.v, "primary").unwrap_or("").into(), uuid: get(v, b"uuid").map_or(vec![], |u| u.v.to_vec()), ver: opt_int(v, "lastMod", 1), since: get(v, b"timestamp").filter(|t| t.t == TS && opt_int(v, "lastMod", 1) > 1).map_or(0, |t| rd64(t.v)) }
         });
         let table = match get(d, b"coll").filter(|e| e.t == DOC) {
             None => None,

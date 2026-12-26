@@ -155,7 +155,7 @@ fn name_of(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 fn now_ts(srv: &Server) -> u64 {
-    srv.db.log.ts.load(std::sync::atomic::Ordering::Acquire).max(1 << 32)
+    srv.db.log.clock().max(1 << 32)
 }
 
 /// The primary of the config servers at work.
@@ -295,10 +295,15 @@ impl Op<'_> {
     fn stop_writes(&self) -> Res<Vec<u64>> {
         Ok(self.tell(|_| ())?.iter().map(|d| get(d, b"operationTime").map_or(1, |t| rd64(t.v))).collect())
     }
+    /// Lets nobody read or write until the change is through. A time taken after this is later than any that somebody may be
+    /// reading at where the data was.
+    fn still(&self) -> Res<()> {
+        self.stop_writes()?;
+        self.tell(|o| o.bool("reads", true)).map(|_| ())
+    }
     /// Commits, with nobody reading or writing meanwhile. `v`: the version that the shards which gave something away had last.
     fn commit(mut self, writes: &[Edit], v: Option<u64>) -> Res<()> {
-        self.stop_writes()?;
-        self.tell(|o| o.bool("reads", true))?;
+        self.still()?;
         self.boss.commit(Some((&self.ns, &self.id)), writes)?;
         self.committed = true;
         self.end(v);
@@ -1297,6 +1302,7 @@ fn give(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, to: &str) -> 
     let f = Fetch { ns: ns.into(), into: None, from: from.clone(), to: to.into(), uuid: t.uuid.clone(), range: range(&t.key.doc, &[(&c.min, &c.max)], true) };
     op.fetch(&[f])?;
     let v = t.version + 1;
+    op.still()?;
     let now = now_ts(boss.srv).to_le_bytes();
     let new = cut(boss, t, c, |e, o| {
         match e.key {
@@ -1560,6 +1566,7 @@ fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         )?;
     }
     op.fetch(&fetch)?;
+    op.still()?;
     let v = opt_doc(&db, "version");
     let new = database(cx.srv, name, to, opt_int(v, "lastMod", 1) + 1, get(v, b"uuid").map_or(&[], |u| u.v));
     op.commit(&[set("databases", &with_id(name), &new)], None)?;
@@ -1609,6 +1616,7 @@ fn redo(boss: &Boss, ns: &str, k: &[u8], unique: bool, whole: bool, places: &dyn
         let _ = carry_out(boss, &undo);
         return Err(e);
     }
+    op.still()?;
     let mut w = vec![];
     if let Some(t) = &r.table {
         w.extend(forget(t, ns));
