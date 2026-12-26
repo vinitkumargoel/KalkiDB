@@ -10,21 +10,19 @@ use std::cell::{Cell, RefCell};
 pub const SCORE: u8 = 1;
 pub const DETAILS: u8 = 2;
 pub const TEXT: u8 = 4;
+/// The distance and the place that $geoNear and $near found.
 pub const GEO: u8 = 8;
-/// There is a `$sort` before.
-pub const SORTED: u8 = 16;
+/// The documents come out of a sort.
+pub const SORT: u8 = 16;
 /// Nothing but a `$match` came before.
 pub const FRESH: u8 = 32;
 /// This is a find.
 pub const FIND: u8 = 64;
 /// Everything that has a value only in some places.
-pub const ANY: u8 = SCORE | DETAILS | TEXT | GEO | SORTED;
-/// What a query is asked to say of each document it finds, besides scores of `$text`.
-pub const RECORD: u8 = 1;
-pub const INDEX_KEY: u8 = 2;
-pub const SORT_KEY: u8 = 4;
-pub const DISTANCE: u8 = 8;
-pub const TEXT_SCORE: u8 = 16;
+pub const ANY: u8 = SCORE | DETAILS | TEXT | GEO | SORT;
+/// Never known beforehand, only asked for: the record's number and the index key it was found by.
+pub const RECORD: u8 = 32;
+pub const INDEX: u8 = 64;
 pub const UNSORTED: &str = "cannot use sortKey $meta projection without a sort";
 /// Starts the name of a sort key that is not a field. No field name has it.
 const MARK: u8 = 0;
@@ -79,18 +77,18 @@ pub fn parse(e: &El) -> Res<Ex> {
         "vectorSearchScore" => return missing("$vectorSearch score"),
         "geoNearDistance" if known() & GEO == 0 => return missing("$geoNear distance"),
         "geoNearPoint" if known() & GEO == 0 => return missing("$geoNear point"),
-        "geoNearDistance" | "geoNearPoint" => ask(DISTANCE),
-        "textScore" | "score" | "scoreDetails" => ask(TEXT_SCORE),
+        "geoNearDistance" | "geoNearPoint" => ask(GEO),
+        "textScore" | "score" | "scoreDetails" => ask(TEXT),
         "searchRootDocumentId" => return missing("$search root document id"),
         "stream" => return err(9692105, "Unsupported $meta field: stream"),
-        "sortKey" if known() & SORTED == 0 && known() & (FIND | FRESH) != 0 => {
+        "sortKey" if known() & SORT == 0 && known() & (FIND | FRESH) != 0 => {
             let place = if known() & FIND != 0 { "" } else { "Failed to determine whether query system can provide a DISTINCT_SCAN grouping :: caused by :: " };
             return err(2, format!("{place}{UNSORTED}"));
         }
-        "sortKey" if known() & SORTED == 0 => return Ok(Ex::Const(V::own(ARRAY, EMPTY.to_vec()))),
-        "sortKey" => ask(SORT_KEY),
+        "sortKey" if known() & SORT == 0 => return Ok(Ex::Const(V::own(ARRAY, EMPTY.to_vec()))),
+        "sortKey" => ask(SORT),
         "recordId" => ask(RECORD),
-        "indexKey" => ask(INDEX_KEY),
+        "indexKey" => ask(INDEX),
         _ => {}
     }
     match NAMES.iter().find(|n| **n == name) {
@@ -105,7 +103,7 @@ pub fn sort_path(m: &El) -> Res<Path> {
         Some("score") if known() & (SCORE | TEXT) != 0 => by("\0score"),
         Some("textScore") if known() & TEXT != 0 => by("\0textScore"),
         Some("geoNearDistance") if known() & GEO != 0 => {
-            ask(DISTANCE);
+            ask(GEO);
             by("\0geoNearDistance")
         }
         Some("score") => missing("score"),
@@ -259,13 +257,13 @@ pub fn place(v: &mut Vec<Stage>, asked: u8) {
     let near = matches!(v.first(), Some(Stage::GeoNear(_)));
     for s in v.iter_mut() {
         let Stage::Union(_, pipe) = s else { continue };
-        place(pipe, asked & (RECORD | INDEX_KEY));
-        if asked & (DISTANCE | TEXT_SCORE) != 0 {
+        place(pipe, asked & (RECORD | INDEX));
+        if asked & (GEO | TEXT) != 0 {
             pipe.push(Stage::Step(Box::new(Foreign)));
         }
     }
     // the first sort that MongoDB's query engine makes stays, and that of $geoNear is one
-    if asked & SORT_KEY != 0 && !near {
+    if asked & SORT != 0 && !near {
         let mut i = 0;
         while i < v.len() {
             if let Stage::Sort(s) | Stage::Window { by: Ex::Const(_), sort: s, .. } = &v[i] {
@@ -279,12 +277,12 @@ pub fn place(v: &mut Vec<Stage>, asked: u8) {
             i += 1;
         }
     }
-    if asked & (DISTANCE | SORT_KEY) != 0
+    if asked & (GEO | SORT) != 0
         && let Some(Stage::GeoNear(g)) = v.first_mut()
     {
         g.tell = true;
     }
-    if asked & (RECORD | INDEX_KEY) != 0 && !v.first().is_some_and(Stage::source) {
-        v.insert(0, Stage::Step(Box::new(Asks(asked & (RECORD | INDEX_KEY)))));
+    if asked & (RECORD | INDEX | TEXT) != 0 && !v.first().is_some_and(Stage::source) {
+        v.insert(0, Stage::Step(Box::new(Asks(asked & (RECORD | INDEX | TEXT)))));
     }
 }

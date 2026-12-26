@@ -934,9 +934,9 @@ impl Agg {
             coll = find(env, &v.on)?;
         }
         // What the query engine can do itself: filter, order, skip and limit.
-        let metas = stages.iter().map(|s| if let Stage::Step(s) = s { s.asks() } else { 0 }).fold(0, |a, b| a | b);
+        let asks = stages.iter().map(|s| if let Stage::Step(s) = s { s.asks() } else { 0 }).fold(0, |a, b| a | b);
         stages.retain(|s| !matches!(s, Stage::Step(s) if s.asks() != 0));
-        let mut q = Query { hint, metas, ..Default::default() };
+        let mut q = Query { hint, asks, ..Default::default() };
         let mut f = vec![];
         while let Some(Stage::Match(_)) = stages.first() {
             let Stage::Match(m) = stages.remove(0) else { unreachable!() };

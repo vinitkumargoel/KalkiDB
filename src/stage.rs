@@ -119,10 +119,10 @@ fn know(name: &str, s: Option<&Stage>) {
         "$match" if matches!(s, Some(Stage::Match(m)) if m.has_text()) => was | TEXT,
         "$match" => was,
         "$unionWith" => was,
-        "$sort" | "$setWindowFields" => (was | SORTED) & !FRESH,
-        "$geoNear" => (was | GEO | SORTED) & !FRESH,
+        "$sort" | "$setWindowFields" => (was | SORT) & !FRESH,
+        "$geoNear" => (was | GEO | SORT) & !FRESH,
         // the new documents have none of these, but asking is no error
-        "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet" => was & (TEXT | GEO) | SORTED,
+        "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet" => was & (TEXT | GEO) | SORT,
         _ => was & !FRESH,
     });
 }
@@ -700,8 +700,8 @@ fn facet(e: &El, at: &At) -> Res<Stage> {
         let of = At { db: at.db, coll: at.coll.or(Some("")) };
         let read = || meta::knowing(meta::known() & !meta::FRESH, || parse_in(&p, &of, In::Facet));
         let (mut v, asked) = expr::folding("Failed to optimize pipeline", || meta::asking(read))?;
-        meta::place(&mut v, asked & meta::SORT_KEY);
-        meta::ask(asked & !meta::SORT_KEY);
+        meta::place(&mut v, asked & meta::SORT);
+        meta::ask(asked & !meta::SORT);
         Ok((key_str(p.key)?.to_string(), v))
     };
     Ok(Stage::Facet(iter(e.v).map(one).collect::<Res<_>>()?))

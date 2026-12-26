@@ -1586,8 +1586,8 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     let filter = cx.filter(get(b, b"filter"))?;
     let known = meta::of_filter(&filter);
     let (sort, by) = meta::knowing(known, || meta::asking(|| sort(b, "sort")))?;
-    let sorted = if sort.is_empty() { 0 } else { meta::SORTED };
-    let (proj, metas) = meta::knowing(known | sorted | meta::FIND, || meta::asking(|| projection(b, &vars)))?;
+    let sorted = if sort.is_empty() { 0 } else { meta::SORT };
+    let (proj, asks) = meta::knowing(known | sorted | meta::FIND, || meta::asking(|| projection(b, &vars)))?;
     if filter.computes() && proj.as_ref().is_some_and(Proj::positional) {
         return err(224, "$expr is not allowed in this context");
     }
@@ -1604,7 +1604,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    Ok((Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, metas: metas | by }, proj.filter(|_| !keys)))
+    Ok((Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by }, proj.filter(|_| !keys)))
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -2676,8 +2676,8 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             if up {
                 no_expr(&filter)?;
             }
-            let (sort, metas) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(s)))?;
-            let q = Query { filter, hint: hint(s)?, sort, metas, ..Default::default() };
+            let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(s)))?;
+            let q = Query { filter, hint: hint(s)?, sort, asks, ..Default::default() };
             if many && !q.sort.is_empty() {
                 return err(PARSE, "Cannot specify sort with multi=true");
             }
@@ -2896,8 +2896,8 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(p) if p.t == DOC && !is_empty(p.v) => expr::folding("", || Proj::parse(p.v, true)).map(Some),
         _ => Ok(None),
     };
-    let (proj, asked) = meta::knowing(meta::of_filter(&filter) | meta::SORTED | meta::GEO, || meta::asking(read))?;
-    if asked & meta::SORT_KEY != 0 {
+    let (proj, asked) = meta::knowing(meta::of_filter(&filter) | meta::SORT | meta::GEO, || meta::asking(read))?;
+    if asked & meta::SORT != 0 {
         return bad("Cannot use a $meta sortKey projection in findAndModify commands.");
     }
     if new && proj.as_ref().is_some_and(|p| p.first) {
@@ -2907,7 +2907,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         no_expr(&filter)?;
     }
     let (sort, more) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(b)))?;
-    let q = Query { filter, sort, hint: hint(b)?, metas: asked | more, ..Default::default() };
+    let q = Query { filter, sort, hint: hint(b)?, asks: asked | more, ..Default::default() };
     if cx.srv.db.log.replicated() {
         oplog::by(u.as_ref());
     }
