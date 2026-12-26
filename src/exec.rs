@@ -918,6 +918,7 @@ fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f:
     }
     let mut d = c.change()?;
     let Some(doc) = doc_in(db, c, &d, v, hit) else { return Ok(None) };
+    run.free(&c.ns)?;
     let r = f(&mut Target::new(&mut d, db, c, Some(v)), hit, &doc)?;
     run.changes += 1;
     Ok(Some(r))
@@ -972,6 +973,7 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn 
             n += 1;
             if let Some(v) = &view {
                 let Some(doc) = doc_in(db, c, &d, v, rid) else { continue };
+                run.free(&c.ns)?;
                 f(&mut Target::new(&mut d, db, c, Some(v)), rid, &doc)?;
                 run.changes += 1;
                 continue;

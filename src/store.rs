@@ -396,7 +396,7 @@ struct Stored {
 impl Stored {
     fn read(path: &Path) -> io::Result<Stored> {
         let b = std::fs::read(path)?;
-        if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..], 0).is_none() {
+        if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..], 0).is_err() {
             return Err(io::Error::other("catalog: the catalog file is damaged"));
         }
         let mut s = Stored { next: 1, next_local: LOCAL | 1, ..Default::default() };
@@ -686,7 +686,7 @@ impl Db {
         let mut ts = self.log.last().ts;
         let mut said = oplog::commands();
         if let Some(note) = self.note_of(cat, &mut said) {
-            if validate(&note, 0).is_none() {
+            if validate(&note, 0).is_err() {
                 return err(15, "these settings are nested too deeply to be stored");
             }
             ts = self.log.put(NOTE, 0, 0, &note)?.ts;
@@ -742,7 +742,7 @@ impl Db {
         list("roles", &mut cat.roles.iter().map(Role::entry));
         o.end(d);
         // what cannot be read back must not replace what can
-        if validate(&o[8..], 0).is_none() {
+        if validate(&o[8..], 0).is_err() {
             return err(15, "these settings are nested too deeply to be stored");
         }
         let sum = hash_bytes(7, &o[8..]);
@@ -1416,12 +1416,12 @@ impl Data {
         }
         // another member says itself what it lets go of
         if at.is_none() {
-            self.trim_capped(log, c)?;
+            self.evict(log, c)?;
         }
         Ok(rid)
     }
     /// Takes the oldest documents out of a capped collection until it is within its limits.
-    pub fn trim_capped(&mut self, log: &Log, c: &Coll) -> Res<()> {
+    pub fn evict(&mut self, log: &Log, c: &Coll) -> Res<()> {
         if let Some((size, max)) = c.capped {
             while self.ids.count > 1 && (self.bytes as i64 > size || max > 0 && self.ids.count as i64 > max) {
                 while self.ids.off(self.first).is_none() {

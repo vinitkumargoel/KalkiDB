@@ -8,6 +8,7 @@ use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::expr;
+use crate::hash::crc32c;
 use crate::options::{Options, invalid};
 use crate::params;
 use crate::project::Proj;
@@ -357,11 +358,11 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     let op = rd32(&m[12..]);
     let start = o.len();
     let parsed = parse_message(op, m);
-    if parsed.is_none() && op != 2013 {
+    if parsed == Err(Fault::Broken) {
         return Outcome::Close;
     }
-    // moreToCome: the sender wants no reply
-    let quiet = op == 2013 && m.get(16).is_some_and(|f| f & 2 != 0);
+    // the sender wants no reply
+    let quiet = op == 2013 && rd32(&m[16..]) & MORE_TO_COME != 0;
     o.extend_from_slice(&[0; 4]);
     o.extend_from_slice(&(srv.next_op.load(Relaxed) as u32).to_le_bytes());
     o.extend_from_slice(&m[4..8]);
@@ -376,9 +377,10 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     // A bug in one command must not take the others down: it fails alone, unless it was changing data, when the
     // collection's lock refuses to go on (see Coll::write).
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &parsed {
-        Some((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, until, o),
-        None => {
-            write_error(&Err { code: 22, msg: "the message holds a document that is damaged or nested too deeply".into(), extra: vec![] }, o);
+        Ok((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, until, o),
+        Err(f) => {
+            let (code, msg) = if *f == Fault::Deep { (15, format!("BSONObj exceeds maximum nested object depth: {MAX_DEPTH}")) } else { (238, "Code with scope is not supported".into()) };
+            write_error(&Err { code, msg, extra: vec![] }, o);
             Ran::Done(0)
         }
     }));
@@ -415,44 +417,69 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     Outcome::Done(lsn)
 }
 type Parsed<'a> = (&'a [u8], Vec<(&'a str, &'a [u8])>);
-fn parse_message(op: u32, m: &[u8]) -> Option<Parsed<'_>> {
+const CHECKSUM: u32 = 1;
+const MORE_TO_COME: u32 = 2;
+/// Flags in the lower half change what a message means, so one we don't know can't be passed over.
+const REQUIRED: u32 = 0xFFFF;
+
+/// Takes a message apart. Broken: it breaks the protocol, and nothing after it on the connection can be trusted.
+fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
+    use Fault::Broken;
+    // only a server answers something, and it doesn't do so to another
+    if rd32(&m[8..]) != 0 {
+        return Err(Broken);
+    }
     match op {
         2013 => {
-            let flags = rd32(m.get(16..20)?);
-            let end = m.len() - if flags & 1 != 0 { 4 } else { 0 };
-            let mut p = m.get(20..end)?;
+            let flags = m.get(16..20).map(rd32).ok_or(Broken)?;
+            if flags & REQUIRED & !(CHECKSUM | MORE_TO_COME) != 0 {
+                return Err(Broken);
+            }
+            let mut end = m.len();
+            if flags & CHECKSUM != 0 {
+                end = end.checked_sub(4).filter(|&e| e >= 20 && crc32c(&m[..e]) == rd32(&m[e..])).ok_or(Broken)?;
+            }
+            let mut p = &m[20..end];
             let (mut body, mut seqs) = (None, vec![]);
             while let Some((&k, rest)) = p.split_first() {
                 if k == 0 {
                     let d = validate(rest, 0)?;
                     if body.replace(d).is_some() {
-                        return None;
+                        return Err(Broken);
                     }
                     p = &rest[d.len()..];
                 } else if k == 1 {
-                    let n = rest.get(..4).map(rd32)? as usize;
-                    let s = rest.get(4..n)?;
-                    let z = nul(s)?;
+                    let n = rest.get(..4).map(rd32).ok_or(Broken)? as usize;
+                    let s = rest.get(4..n).ok_or(Broken)?;
+                    let z = nul(s).ok_or(Broken)?;
+                    let name = std::str::from_utf8(&s[..z]).map_err(|_| Broken)?;
                     let docs = &s[z + 1..];
                     let mut d = docs;
                     while !d.is_empty() {
                         d = &d[validate(d, 0)?.len()..];
                     }
-                    seqs.push((std::str::from_utf8(&s[..z]).ok()?, docs));
+                    if seqs.iter().any(|s: &(&str, _)| s.0 == name) {
+                        return Err(Broken);
+                    }
+                    seqs.push((name, docs));
                     p = &rest[n..];
                 } else {
-                    return None;
+                    return Err(Broken);
                 }
             }
-            Some((body?, seqs))
+            let body = body.ok_or(Broken)?;
+            if seqs.iter().any(|s| get(body, s.0.as_bytes()).is_some()) {
+                return Err(Broken); // given twice, and which one counts?
+            }
+            Ok((body, seqs))
         }
         2004 => {
             // the old query message, which clients still open with
-            let p = m.get(20..)?;
-            let z = nul(p)?;
-            Some((validate(p.get(z + 9..)?, 0)?, vec![]))
+            let p = m.get(20..).ok_or(Broken)?;
+            let z = nul(p).ok_or(Broken)?;
+            Ok((validate(p.get(z + 9..).ok_or(Broken)?, 0)?, vec![]))
         }
-        _ => None,
+        _ => Err(Broken),
     }
 }
 
@@ -871,7 +898,8 @@ impl<'a> Cx<'a> {
         for e in iter(self.body) {
             match e.key {
                 b"readConcern" => session::read_concern(self, &e)?,
-                b"lsid" => session::check_id(&e, &format!("{}.lsid", self.name))?,
+                b"lsid" => session::check_own(self, &e)?,
+                b"$clusterTime" => session::cluster_time(self.name, &e)?,
                 b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
                 b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1", self.name)),

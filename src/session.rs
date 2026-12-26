@@ -2,9 +2,118 @@
 use crate::bson::*;
 use crate::cmd::Cx;
 use crate::err::*;
+use crate::expr;
 use crate::store::Db;
 use crate::txn::{self, Key};
 
+const NUMBERS: &str = "[long, decimal, double, bool, int]";
+fn wrong<T>(field: &str, e: &El, want: &str) -> Res<T> {
+    let s = if want.starts_with('[') { "s" } else { "" };
+    err(TYPE, format!("BSON field '{field}' is the wrong type '{}', expected type{s} '{want}'", type_name(e.t)))
+}
+fn stray<T>(of: &str, e: &El) -> Res<T> {
+    err(40415, format!("BSON field '{of}.{}' is an unknown field.", String::from_utf8_lossy(e.key)))
+}
+fn missing<T>(field: &str) -> Res<T> {
+    err(40414, format!("BSON field '{field}' is missing but a required field"))
+}
+fn document(name: &str, e: &El) -> Res<()> {
+    if e.t != DOC { wrong(&format!("{name}.{}", String::from_utf8_lossy(e.key)), e, "object") } else { Ok(()) }
+}
+fn provenance(of: &str, e: &El) -> Res<()> {
+    match e.as_str() {
+        Some("clientSupplied" | "implicitDefault" | "customDefault" | "getLastErrorDefaults" | "internalWriteDefault") => Ok(()),
+        Some(p) => bad(format!("Enumeration value '{p}' for field '{of}.provenance' is not a valid value.")),
+        None => wrong(&format!("{of}.provenance"), e, "string"),
+    }
+}
+
+/// Commands that write, and so take a write concern.
+fn writes(name: &str) -> bool {
+    matches!(
+        name,
+        "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "aggregate" | "applyOps" | "appendOplogNote"
+            | "create" | "createIndexes" | "drop" | "dropDatabase" | "dropIndexes" | "deleteIndexes" | "collMod" | "renameCollection"
+            | "cloneCollectionAsCapped" | "convertToCapped" | "createSearchIndexes" | "updateSearchIndex" | "analyze"
+            | "createUser" | "updateUser" | "dropUser" | "dropAllUsersFromDatabase" | "grantRolesToUser" | "revokeRolesFromUser"
+            | "createRole" | "updateRole" | "dropRole" | "dropAllRolesFromDatabase" | "grantRolesToRole" | "revokeRolesFromRole"
+            | "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "_mergeAuthzCollections" | "commitTransaction" | "abortTransaction"
+            | "setDefaultRWConcern" | "setFeatureCompatibilityVersion" | "setClusterParameter" | "setUserWriteBlockMode"
+            | "setQuerySettings" | "removeQuerySettings" | "configureQueryAnalyzer" | "setIndexCommitQuorum" | "cleanupOrphaned"
+    )
+}
+
+/// Checks the session a command belongs to.
+pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
+    // what every driver sends: one id, 16 bytes
+    const PLAIN: &[u8] = b"\x1e\0\0\0\x05id\0\x10\0\0\0\x04";
+    if e.t == DOC && e.v.len() == 30 && e.v.starts_with(PLAIN) || e.is_nullish() {
+        return Ok(());
+    }
+    let name = cx.name;
+    document(name, e)?;
+    let field = |k: &str| format!("{name}.lsid.{k}");
+    let (mut id, mut inner) = (false, false);
+    for x in iter(e.v).filter(|x| !x.is_nullish()) {
+        let key = String::from_utf8_lossy(x.key);
+        match x.key {
+            b"id" | b"txnUUID" | b"uid" if x.t != BIN => return wrong(&field(&key), &x, "binData"),
+            b"id" | b"txnUUID" => {
+                if x.v[4] != 4 {
+                    return err(TYPE, format!("BSON field '{}' is the wrong binData type '{}', expected type 'UUID'", field(&key), subtype(x.v[4])));
+                }
+                if x.v.len() != 21 {
+                    return err(207, "uuid must be a 16-byte binary field with UUID (4) subtype");
+                }
+                *(if x.key == b"id" { &mut id } else { &mut inner }) = true;
+            }
+            b"uid" if x.v.len() != 37 => return err(12, format!("Unsupported SHA256Block hash length: {}", x.v.len() - 5)),
+            b"uid" => {}
+            b"txnNumber" if x.t != I64 => return wrong(&field("txnNumber"), &x, "long"),
+            b"txnNumber" => inner = true,
+            _ => return stray(&format!("{name}.lsid"), &x),
+        }
+    }
+    if !id {
+        return missing(&field("id"));
+    }
+    if inner && (cx.srv.repl.is_none() || get(cx.body, b"autocommit").is_none()) {
+        return err(72, "Internal sessions are not supported outside of transactions");
+    }
+    Ok(())
+}
+fn subtype(t: u8) -> &'static str {
+    match t {
+        0 => "general",
+        1 => "function",
+        2 => "binary(deprecated)",
+        3 => "UUID(deprecated)",
+        5 => "MD5",
+        6 => "encrypt",
+        7 => "column",
+        8 => "sensitive",
+        9 => "vector",
+        _ => "user",
+    }
+}
+
+/// Checks the cluster time a client passes along. 
+pub fn cluster_time(name: &str, e: &El) -> Res<()> {
+    if e.is_nullish() {
+        return Ok(());
+    }
+    document(name, e)?;
+    let field = |k: &str| format!("{name}.$clusterTime.{k}");
+    match get(e.v, b"clusterTime").filter(|t| !t.is_nullish()) {
+        None => return missing(&field("clusterTime")),
+        Some(t) if t.t != TS => return wrong(&field("clusterTime"), &t, "timestamp"),
+        _ => {}
+    }
+    match get(e.v, b"signature").filter(|s| !s.is_nullish()) {
+        Some(s) if s.t != DOC => wrong(&field("signature"), &s, "object"),
+        _ => Ok(()),
+    }
+}
 /// Checks a session's id. `at` is how an error calls it.
 pub fn check_id(e: &El, at: &str) -> Res<()> {
     if e.t != DOC {
@@ -50,14 +159,15 @@ pub struct Concern {
 impl Concern {
     pub fn parse(e: &El, cmd: &str) -> Res<Concern> {
         let mut c = Concern { w: W::Mode("majority".into()), j: false, most: 0, implicit: true };
-        if e.t != DOC {
-            return err(TYPE, format!("BSON field '{cmd}.writeConcern' is the wrong type '{}', expected type 'object'", type_name(e.t)));
+        if e.is_nullish() {
+            return Ok(c);
         }
+        document(cmd, e)?;
         let flag = |x: &El| {
-            if x.t == BOOL || x.is_num() {
+            if x.t == BOOL || x.is_num() || x.is_nullish() {
                 return Ok(x.truthy());
             }
-            err(TYPE, format!("BSON field 'WriteConcernOptions.{}' is the wrong type '{}', expected types '[long, decimal, double, bool, int]'", String::from_utf8_lossy(x.key), type_name(x.t)))
+            wrong(&format!("WriteConcernOptions.{}", String::from_utf8_lossy(x.key)), x, NUMBERS)
         };
         let mut fsync = false;
         for x in iter(e.v) {
@@ -71,6 +181,7 @@ impl Concern {
                         },
                         STR => W::Mode(x.as_str().unwrap_or("?").into()),
                         NULL => W::Mode(String::new()),
+                        DOC if is_empty(x.v) => return err(PARSE, "tagged write concern requires tags"),
                         DOC => W::Tags(
                             x.items()
                                 .map(|t| match t.as_i64() {
@@ -84,18 +195,18 @@ impl Concern {
                 }
                 b"j" => c.j = flag(&x)?,
                 b"fsync" => fsync = flag(&x)?,
+                b"wtimeout" if x.is_num() && x.as_f64().abs() > i32::MAX as f64 => return err(PARSE, "wtimeout must be a 32-bit integer"),
                 b"wtimeout" => c.most = x.as_i64().unwrap_or(0).clamp(-1, i32::MAX as i64),
-                b"provenance" => {
-                    if !matches!(x.as_str(), Some("clientSupplied" | "implicitDefault" | "customDefault" | "getLastErrorDefaults" | "internalWriteDefault")) {
-                        return bad(format!("Enumeration value '{}' for field 'WriteConcernOptions.provenance' is not a valid value.", x.as_str().unwrap_or("?")));
-                    }
-                }
+                b"provenance" => provenance("WriteConcernOptions", &x)?,
                 b"getLastError" | b"wOpTime" | b"wElectionId" => {}
-                k => return err(40415, format!("BSON field 'WriteConcernOptions.{}' is an unknown field.", String::from_utf8_lossy(k))),
+                _ => return stray("WriteConcernOptions", &x),
             }
         }
         if fsync && c.j {
             return err(PARSE, "fsync and j options cannot be used together");
+        }
+        if !writes(cmd) {
+            return err(72, "Command does not support writeConcern");
         }
         c.j |= fsync;
         Ok(c)
@@ -144,43 +255,47 @@ impl Concern {
 
 // ---- read concerns ----
 
+/// Commands that read, and so take a read concern other than "local".
+fn reads(name: &str) -> bool {
+    matches!(name, "find" | "count" | "distinct" | "aggregate" | "explain" | "getMore" | "dbHash" | "mapReduce")
+}
 /// Checks a readConcern as far as that needs nothing but the command.
 pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
-    if e.t != DOC {
-        return err(TYPE, format!("BSON field '{}.readConcern' is the wrong type '{}', expected type 'object'", cx.name, type_name(e.t)));
+    if e.is_nullish() {
+        return Ok(());
     }
-    let time = |x: &El, name: &str| {
-        if x.t != TS {
-            return err(TYPE, format!("\"{name}\" had the wrong type. Expected 17, found {}", type_name(x.t)));
-        }
-        if x.v == [0; 8] { err(72, format!("{name} cannot be a null timestamp")) } else { Ok(()) }
-    };
-    let (mut level, mut at, mut after) = ("", false, false);
-    for x in iter(e.v) {
+    document(cx.name, e)?;
+    let of = "readConcern";
+    let (mut level, mut after, mut at) = ("local", false, false);
+    for x in iter(e.v).filter(|x| !x.is_nullish()) {
         match x.key {
-            b"level" => {
-                let Some(l) = x.as_str() else { return err(TYPE, format!("BSON field 'readConcern.level' is the wrong type '{}', expected type 'string'", type_name(x.t))) };
-                if !matches!(l, "local" | "available" | "majority" | "linearizable" | "snapshot") {
-                    return bad(format!("Enumeration value '{l}' for field 'readConcern.level' is not a valid value."));
+            b"level" => match x.as_str() {
+                Some(l @ ("local" | "available" | "majority" | "linearizable" | "snapshot")) => level = l,
+                Some(l) => return bad(format!("Enumeration value '{l}' for field 'readConcern.level' is not a valid value.")),
+                None => return wrong("readConcern.level", &x, "string"),
+            },
+            b"afterClusterTime" | b"atClusterTime" => {
+                let key = String::from_utf8_lossy(x.key);
+                if x.t != TS {
+                    return err(TYPE, format!("\"{key}\" had the wrong type. Expected 17, found {}", type_name(x.t)));
                 }
-                level = l;
+                if rd64(x.v) == 0 {
+                    return err(72, format!("{key} cannot be a null timestamp"));
+                }
+                *(if x.key[1] == b'f' { &mut after } else { &mut at }) = true;
             }
-            b"afterClusterTime" => {
-                time(&x, "afterClusterTime")?;
-                after = true;
-            }
-            b"atClusterTime" => {
-                time(&x, "atClusterTime")?;
-                at = true;
-            }
-            b"afterOpTime" | b"provenance" | b"waitLastStableRecoveryTimestamp" => {}
-            k => return err(40415, format!("BSON field 'readConcern.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            b"afterOpTime" if x.t != DOC => return err(10065, "invalid parameter: expected an object (afterOpTime)"),
+            b"afterOpTime" if get(x.v, b"ts").is_none() => return missing("OpTimeBase.ts"),
+            b"afterOpTime" | b"waitLastStableRecoveryTimestamp" => {}
+            b"provenance" => provenance(of, &x)?,
+            _ => return stray(of, &x),
         }
     }
     if after && matches!(level, "linearizable" | "available") {
         return err(72, "afterClusterTime field can be set only if level is equal to majority, local, or snapshot");
     }
-    if at && level != "snapshot" {
+    let snapshot = level == "snapshot";
+    if at && !snapshot {
         return err(72, "atClusterTime field can be set only if level is equal to snapshot");
     }
     if at && after {
@@ -189,16 +304,32 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
             "Specifying a timestamp for readConcern snapshot in a causally consistent session is not allowed. See https://docs.mongodb.com/manual/core/read-isolation-consistency-recency/#causal-consistency",
         );
     }
-    let set = cx.srv.repl.is_some();
-    if !set && matches!(level, "snapshot" | "linearizable") {
-        return err(123, format!("node needs to be a replica set member to use readConcern: {level}"));
+    let (name, set) = (cx.name, cx.srv.repl.is_some());
+    // a transaction reads by the concern its first command brings, whichever that is
+    let free = get(cx.body, b"autocommit").is_some();
+    if !free && (level != "local" && !reads(name) || snapshot && name == "count") {
+        let mut shown = expr::json(&El { t: DOC, key: b"", v: e.v });
+        if get(e.v, b"provenance").is_none() {
+            shown.truncate(shown.len() - 2);
+            shown += ", provenance: \"clientSupplied\" }";
+        }
+        let what = if reads(name) { "read concern snapshot not supported" } else { "read concern not supported" };
+        return err(72, format!("Command {name} does not support {{ readConcern: {shown} }} :: caused by :: {what}"));
     }
-    if !set && (at || after) {
-        return err(72, format!("Cannot specify {} readConcern without replication enabled", if at { "atClusterTime" } else { "afterClusterTime" }));
+    if set {
+        return Ok(());
     }
-    let reads = matches!(cx.name, "find" | "aggregate" | "distinct" | "count" | "getMore" | "dbHash" | "explain" | "mapReduce" | "listCollections" | "listIndexes");
-    if !reads && !matches!(level, "" | "local") && get(cx.body, b"autocommit").is_none() {
-        return err(72, format!("Command {} does not support {{ readConcern: {{ level: \"{level}\", provenance: \"clientSupplied\" }} }} :: caused by :: read concern not supported", cx.name));
+    if snapshot {
+        return err(123, "node needs to be a replica set member to use readConcern: snapshot");
+    }
+    if after && matches!(name, "ping" | "getMore" | "serverStatus" | "validate") {
+        return err(72, "afterClusterTime is not allowed for this command");
+    }
+    if after {
+        return err(20, "Cannot specify afterClusterTime readConcern without replication enabled");
+    }
+    if level == "linearizable" {
+        return err(123, "node needs to be a replica set member to use read concern");
     }
     Ok(())
 }

@@ -9,7 +9,7 @@ use crate::repl;
 use crate::store::{Changing, Coll, Db};
 use crate::work;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,10 @@ pub const SNAPSHOT_GONE: i32 = 239;
 pub const NOT_IN_TXN: i32 = 263;
 /// A session nobody has used for this long is forgotten.
 const IDLE: Duration = Duration::from_secs(30 * 60);
+/// Longest a transaction may stay open.
+pub static LIFETIME: AtomicU64 = AtomicU64::new(60);
+/// Milliseconds a transaction waits for a collection that is being dropped or renamed; -1: as long as it takes.
+pub static LOCK_WAIT: AtomicI64 = AtomicI64::new(5);
 const LIFE: Duration = Duration::from_secs(3600);
 
 /// Size at which a transaction's oplog entry ends and another begins.
@@ -101,7 +105,7 @@ impl Sessions {
     }
     /// Ends transactions that have been open too long and forgets idle sessions.
     pub fn expire(&self, db: &Db) {
-        let life = Duration::from_secs(crate::params::int("transactionLifetimeLimitSeconds") as u64);
+        let life = Duration::from_secs(LIFETIME.load(Relaxed));
         self.end(db, |_, s| s.began.is_some_and(|t| t.elapsed() > life));
         for p in &self.parts {
             p.lock().unwrap().retain(|_, s| Arc::strong_count(s) > 1 || s.lock().unwrap().used.elapsed() < IDLE);
@@ -532,7 +536,7 @@ impl Changes {
             }
             if c.wanted.load(Acquire) > 0 {
                 // a drop or rename waits for the transactions that are here already, and new ones would keep it waiting
-                let most = crate::params::int("maxTransactionLockRequestTimeoutMillis");
+                let most = LOCK_WAIT.load(Relaxed);
                 let until = *patience.get_or_insert_with(|| Instant::now() + if most < 0 { LIFE } else { Duration::from_millis(most as u64) });
                 if Instant::now() >= until {
                     return err(24, format!("Unable to acquire IX lock on '{{Collection : {ns}}}' within {most}ms."));

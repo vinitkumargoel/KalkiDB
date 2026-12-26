@@ -51,7 +51,7 @@ impl Peer {
         }
         let mut d = vec![0; len - 21];
         self.fill(&mut d, end)?;
-        if validate(&d, 0).is_none_or(|x| x.len() != d.len()) {
+        if validate(&d, 0).map_or(0, <[u8]>::len) != d.len() {
             return err(UNREACHABLE, "the answer is damaged");
         }
         if get(&d, b"ok").is_some_and(|k| k.truthy()) {
