@@ -150,6 +150,7 @@ mod update;
 mod upkeep;
 mod users;
 mod vector;
+mod waits;
 mod web;
 mod whole;
 mod window;
@@ -384,6 +385,7 @@ fn main() {
         if auth { "" } else { ", no sign-in required" }
     );
     server::say('I', "CONTROL", &msg);
+    recent::watch();
     let given = dash.is_some();
     // (a server in a sharded cluster has none unless it is asked for)
     let at = dash.or_else(|| port.checked_add(1000).filter(|_| role == mesh::Part::None).map(|p| format!("127.0.0.1:{p}"))).filter(|a| a != "off");

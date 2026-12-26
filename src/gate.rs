@@ -3,7 +3,7 @@
 use crate::err::*;
 use crate::own::own;
 use crate::store::Db;
-use crate::{lock, work};
+use crate::{lock, waits, work};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
@@ -72,7 +72,7 @@ pub fn wait(command: bool) -> Res<()> {
         return err(OFFLOAD, "");
     }
     let mut n = own().gate.count.lock().unwrap();
-    work::waiting(true);
+    let _wait = waits::wait(waits::Why::Fsync, 0, false);
     let mut r = Ok(());
     while r.is_ok() && shut() && !crate::stopped() {
         n = own().gate.opened.wait_timeout(n, STEP).unwrap().0;
@@ -80,7 +80,6 @@ pub fn wait(command: bool) -> Res<()> {
             r = work::look();
         }
     }
-    work::waiting(false);
     r
 }
 /// Shuts the gate, or counts one more who wants it shut, and waits until no write is under way.

@@ -7,7 +7,7 @@ use crate::own::{self, Own};
 use crate::repl::Repl;
 use crate::status::Stats;
 use crate::store::{self, Db};
-use crate::{ejson, gate, out, server, state, work};
+use crate::{ejson, gate, out, server, state, waits, work};
 use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::io;
@@ -437,10 +437,12 @@ impl Engine {
     fn flush(&self, lsn: u64) {
         let log = &self.srv.db.log;
         if log.synced() < lsn {
+            let start = Instant::now();
             let _one = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
             if log.synced() < lsn {
                 log.sync();
             }
+            waits::waited(waits::Why::Disk, start, None, false);
         }
         self.srv.repl.iter().for_each(|r| r.commit(&self.srv));
     }

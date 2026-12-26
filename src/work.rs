@@ -28,8 +28,6 @@ thread_local! {
     /// What commands may spend here while they can move.
     static MOST: Cell<i64> = const { Cell::new(QUICK) };
     static ENDS: RefCell<Ends> = const { RefCell::new((None, vec![])) };
-    /// Whether the command waits for a transaction, as currentOp shows it.
-    static WAITS: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
     /// The command makes one change at most.
     static LONE: Cell<bool> = const { Cell::new(false) };
     /// The command asks for MongoDB's stable API only.
@@ -75,15 +73,6 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
 /// The command may run until then.
 pub fn until(deadline: Option<Instant>) {
     ENDS.with_borrow_mut(|e| e.0 = deadline);
-}
-/// Set while the command waits for a transaction to end.
-pub fn waits() -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    WAITS.set(Some(flag.clone()));
-    flag
-}
-pub fn waiting(yes: bool) {
-    WAITS.with_borrow(|w| w.iter().for_each(|w| w.store(yes, Relaxed)));
 }
 /// The command is over.
 #[inline]

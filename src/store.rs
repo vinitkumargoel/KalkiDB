@@ -18,6 +18,7 @@ use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, un
 use crate::oplog;
 use crate::options::Options;
 use crate::status::{Event, note};
+use crate::waits::{self, Why};
 use crate::work;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -189,7 +190,7 @@ impl Coll {
             view: options.view.is_some(),
             options: RwLock::new(options),
             choosy,
-            data: Lock::new(data),
+            data: Lock::new(Why::Collection, data),
             defs: Mutex::default(),
             drop: AtomicBool::new(false),
             users: AtomicU32::new(0),
@@ -869,7 +870,7 @@ impl Db {
             committed: AtomicU64::new(0),
             oplog: AtomicU64::new(1 << 30),
             hours: AtomicU64::new(0),
-            cat: Lock::new(cat),
+            cat: Lock::new(Why::Catalog, cat),
             version: AtomicU64::new((new_counter() << 32) + 1), // different for each database, because threads remember it
             window: Default::default(),
             dropped: Mutex::default(),
@@ -1060,6 +1061,7 @@ impl Db {
     }
     /// Writes the catalog's file, replacing the old one in one step. It holds every change up to `ts`.
     pub fn store(&self, cat: &Catalog, ts: u64) -> Res<()> {
+        let _work = waits::work(waits::Work::Catalog);
         let mut o = vec![0; 8];
         let d = o.begin();
         o.i64("next", cat.next as i64);
@@ -1278,9 +1280,8 @@ impl Db {
         }
         let n = self.settled.lock().unwrap();
         let was = *n;
-        work::waiting(true);
+        let _wait = waits::wait(Why::Transaction, 0, false);
         drop(self.ended.wait_timeout_while(n, Duration::from_millis(20), |n| *n == was).unwrap());
-        work::waiting(false);
         work::look()
     }
     /// Gives a collection or view other options.
@@ -1529,6 +1530,7 @@ impl Db {
     }
     /// Copies what is still in use to the end of the log and deletes the segment.
     fn clean(&self, slot: usize) -> Res<bool> {
+        let _work = waits::work(waits::Work::Clean);
         let by_id: HashMap<u32, Arc<Coll>> = self.cat.read(None).unwrap().colls.values().map(|c| (c.id, c.clone())).collect();
         let my_seq = self.log.segs[slot].seq.load(Relaxed);
         let oldest = self.log.segs.iter().all(|s| s.seq.load(Relaxed) == 0 || s.seq.load(Relaxed) >= my_seq);
@@ -2214,6 +2216,7 @@ impl Coll {
             note(Event::BuildFailed, (e.code == DUP) as u64);
             e
         };
+        let _work;
         loop {
             let mut d = self.write();
             if self.drop.load(Acquire) {
@@ -2230,6 +2233,7 @@ impl Coll {
             }
             if !wait {
                 note(Event::Build, 1);
+                _work = waits::work(waits::Work::Index);
                 if d.ids.count <= 2000 {
                     let i = d.build(log, def, &self.ns, tick).map_err(failed)?;
                     note(Event::KeysSorted, i.tree.len as u64);

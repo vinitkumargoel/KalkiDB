@@ -19,6 +19,7 @@ use crate::state;
 use crate::status::{self, Event};
 use crate::store::{Coll, Data, Db, Profile, id_key, is_id_key, put_roles};
 use crate::users;
+use crate::waits;
 use crate::{member, pull, repl, session, txn};
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicI64, Ordering::*};
@@ -934,7 +935,8 @@ fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
         o.str("queryShapeHash", &s);
     }
     o.doc("locks", EMPTY);
-    o.bool("waitingForLock", i.waits.load(Relaxed));
+    let locked = waits::put_now(&i.waits, o);
+    o.bool("waitingForLock", locked);
     o.doc("lockStats", EMPTY);
     o.bool("waitingForFlowControl", false);
     o.doc("flowControlStats", EMPTY);
@@ -2074,7 +2076,8 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("profile", "n!"), ("slowms", "n"), ("sampleRate", "n")])?;
     let level = cx.arg.whole();
     let asked = |k: &str| cx.has(k);
-    let steers = asked("slowms") || asked("sampleRate");
+    let slow = asked("slowms");
+    let steers = slow || asked("sampleRate");
     let fresh = Profile { level: 0, slow_ms: 100, sample: 1.0, filter: None };
     let was;
     if steers || asked("filter") || (0..=2).contains(&level) {
@@ -2102,6 +2105,9 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         was = p.clone();
         p.filter = filter.unwrap_or(p.filter.take());
         p.slow_ms = opt_int(cx.body, "slowms", p.slow_ms);
+        if slow {
+            crate::recent::limit(p.slow_ms.clamp(0, 3_600_000)); // as in MongoDB, this one is for all databases
+        }
         p.sample = sample.unwrap_or(p.sample);
         if (0..=2).contains(&level) {
             p.level = level as i32;
@@ -2225,7 +2231,7 @@ fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<
     if p.level == 0 || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
         return;
     }
-    let o = entry(cx, op, took, len, failed);
+    let o = entry(cx, op, took, len, failed, true);
     if p.filter.as_ref().is_some_and(|(_, m)| !m.matches(&o)) {
         return;
     }
@@ -2238,9 +2244,10 @@ fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<
 }
 /// What the profiler says of a finished command.
 pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> Vec<u8> {
-    entry(cx, op_kind(cx.name), took, len, failed)
+    entry(cx, op_kind(cx.name), took, len, failed, false)
 }
-fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>) -> Vec<u8> {
+/// `part`: it may be one statement of several, which tells of its own waits only.
+fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>, part: bool) -> Vec<u8> {
     let keyed = crate::work::keys();
     let was = cx.told.unwrap_or_default();
     let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.nmod - was[5]);
@@ -2361,6 +2368,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     }
     o.int("millis", ms);
     o.int("micros", took.as_micros() as i64);
+    waits::put(&mut o, part);
     let plan = summary(cx);
     if !plan.is_empty() {
         o.str("planSummary", &plan);
@@ -2387,6 +2395,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
 /// Deletes documents whose TTL index says they are over.
 pub fn expire(db: &Db) {
     status::note(Event::TtlPass, 1);
+    let _work = waits::work(waits::Work::Expire);
     let start = std::time::Instant::now();
     crate::expr::set_now(now_ms());
     let Ok(cat) = db.catalog() else { return };

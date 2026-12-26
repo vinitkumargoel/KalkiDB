@@ -10,6 +10,7 @@ use crate::expr::{Ex, json};
 use crate::query::{M, P};
 use crate::own::own;
 use crate::rights::On;
+use crate::waits;
 use crate::session::{self, CUSTOM, Concern, IMPLICIT, W};
 use crate::store::{Coll, Db};
 use std::collections::BTreeMap;
@@ -91,6 +92,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
     }
     if in_use(HELD | WRITE) && session::writes(cx.name) && (cx.name != "aggregate" || puts_out(cx.body)) {
         if in_use(HELD) {
+            waits::sleeps(waits::Why::Fsync);
             return Err(cx.later(Duration::from_secs(1 << 30)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
         }
         let inside = get(cx.body, b"autocommit").is_some() && !matches!(cx.name, "commitTransaction" | "abortTransaction");

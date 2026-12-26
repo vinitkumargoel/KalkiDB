@@ -6,6 +6,7 @@ use crate::member::Owed;
 use crate::mesh::Part;
 use crate::status::Stats;
 use crate::tls::Secure;
+use crate::waits::{self, Tail, Why};
 use crate::work::Mem;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
@@ -43,6 +44,8 @@ struct Conn {
     sent: usize,
     /// The reply in `out` waits for the log to be on disk up to here.
     wait: u64,
+    /// Since when it does, and for which command.
+    since: Option<Box<(Instant, Option<Tail>)>>,
     /// Events are switched off, because more input came while a command was running.
     muted: bool,
     dead: bool,
@@ -60,8 +63,14 @@ struct Sleep {
     msg: Vec<u8>,
     until: Instant,
     calm: bool,
+    /// Why it can't go on and since when, if that is no more than having nothing to tell.
+    held: waits::Held,
 }
 impl Conn {
+    /// Its reply waits for the disk from now on, if it doesn't already.
+    fn park(&mut self, t: Option<Tail>) {
+        self.since.get_or_insert_with(|| Box::new((Instant::now(), t)));
+    }
     /// Has the session back after a command, and maybe with a message to go on with.
     fn has(&mut self, mut sess: Box<Session>) {
         if let Some(m) = sess.next.take() {
@@ -163,6 +172,7 @@ struct Back {
     /// It waits for news instead.
     sleeps: Option<Box<Sleep>>,
     owes: Option<Box<Owed>>,
+    tail: Option<Tail>,
 }
 struct Job {
     worker: Arc<Worker>,
@@ -170,6 +180,7 @@ struct Job {
     sess: Box<Session>,
     msg: Vec<u8>,
     until: Option<Instant>,
+    moving: waits::Moving,
 }
 /// What other threads see of an event loop.
 struct Worker {
@@ -242,17 +253,18 @@ impl Pool {
                     }
                 }
             };
-            let Job { worker, fd, mut sess, msg, until } = job;
+            let Job { worker, fd, mut sess, msg, until, moving } = job;
+            moving.arrive();
             let mut out = vec![];
             let r = handle(srv, &mut sess, &stats, &msg, true, until, &mut out);
             let (mut lsn, mut close, mut sleeps, mut owes) = (0, false, None, None);
             match r {
                 Outcome::Done(l) => lsn = l,
                 Outcome::Owes(l, w) => (lsn, owes) = (l, Some(w)),
-                Outcome::Later(until, calm) => sleeps = Some(Box::new(Sleep { msg, until, calm })),
+                Outcome::Later(until, calm) => sleeps = Some(Box::new(Sleep { msg, until, calm, held: waits::held() })),
                 _ => close = true,
             }
-            worker.inbox.lock().unwrap().push(Back { fd, sess, out, lsn, close, sleeps, owes });
+            worker.inbox.lock().unwrap().push(Back { fd, sess, out, lsn, close, sleeps, owes, tail: waits::tail() });
             worker.ring();
         }
         srv.retire(&stats);
@@ -261,6 +273,7 @@ impl Pool {
 }
 /// Gives memory that big queries used back to the system.
 pub fn trim() {
+    let _work = waits::work(waits::Work::Trim);
     // SAFETY: a plain call.
     unsafe { libc::malloc_trim(0) };
 }
@@ -322,6 +335,7 @@ fn sync_alone(log: &crate::log::Log, slow: &mut Option<Instant>) {
     let t = Instant::now();
     if slow.is_none_or(|s| s <= t) {
         log.sync();
+        waits::waited(Why::Disk, t, waits::tail().as_ref(), true);
         *slow = (t.elapsed() > SLOW).then(|| t + REST);
     }
 }
@@ -399,6 +413,7 @@ impl Loop {
                 Some(Err(e)) => w.fail(&e, &mut c.out),
                 Some(Ok(())) => {}
             }
+            waits::waited(Why::Members, w.since, w.tail.as_ref(), true);
             self.srv.asleep.fetch_sub(1, SeqCst);
             if c.wait == 0 {
                 self.drain(fd);
@@ -442,12 +457,12 @@ impl Loop {
                     break;
                 }
                 Outcome::Offload => {
-                    self.pool.give(&self.srv, Job { worker: self.me.clone(), fd, sess, msg: m.to_vec(), until: None });
+                    self.pool.give(&self.srv, Job { worker: self.me.clone(), fd, sess, msg: m.to_vec(), until: None, moving: waits::leave() });
                     break;
                 }
                 Outcome::Later(until, calm) => {
                     c.sess = Some(sess);
-                    sleeps = Some(Box::new(Sleep { msg: m.to_vec(), until, calm }));
+                    sleeps = Some(Box::new(Sleep { msg: m.to_vec(), until, calm, held: waits::held() }));
                     break;
                 }
                 Outcome::Close => {
@@ -467,6 +482,7 @@ impl Loop {
                 self.out.truncate(start);
                 if late {
                     c.wait = wait;
+                    c.park(waits::tail());
                     self.parked.push(fd);
                     self.srv.db.log.ask_sync(wait);
                 }
@@ -673,6 +689,7 @@ impl Loop {
             c.out.extend_from_slice(&b.out);
             if c.wait == 0 && b.lsn > self.srv.db.log.synced() {
                 self.parked.push(b.fd);
+                c.park(b.tail);
                 self.srv.db.log.ask_sync(b.lsn);
             }
             c.wait = c.wait.max(if b.lsn > self.srv.db.log.synced() { b.lsn } else { 0 });
@@ -701,13 +718,20 @@ impl Loop {
                 }
                 continue;
             };
-            let Sleep { msg: m, until, .. } = *s;
+            let Sleep { msg: m, until, held, .. } = *s;
+            waits::resume(&held);
             let mut sess = c.sess.take().unwrap();
             let mut out = vec![];
-            match handle(&self.srv, &mut sess, &self.stats, &m, false, Some(until), &mut out) {
+            let r = handle(&self.srv, &mut sess, &self.stats, &m, false, Some(until), &mut out);
+            if !matches!(r, Outcome::Later(..)) {
+                waits::released(&held);
+            }
+            match r {
                 Outcome::Later(until, calm) => {
+                    let now = waits::held();
+                    let held = if held.is_some() { held } else { now };
                     c.sess = Some(sess);
-                    c.sleeps = Some(Box::new(Sleep { msg: m, until, calm }));
+                    c.sleeps = Some(Box::new(Sleep { msg: m, until, calm, held }));
                     if calm {
                         self.first = if self.calm.is_empty() { until } else { self.first.min(until) };
                         self.calm.push(fd);
@@ -716,7 +740,7 @@ impl Loop {
                     }
                     continue;
                 }
-                Outcome::Offload => self.pool.give(&self.srv, Job { worker: self.me.clone(), fd, sess, msg: m, until: Some(until) }),
+                Outcome::Offload => self.pool.give(&self.srv, Job { worker: self.me.clone(), fd, sess, msg: m, until: Some(until), moving: waits::leave() }),
                 Outcome::Close => {
                     c.sess = Some(sess);
                     self.srv.asleep.fetch_sub(!calm as usize, SeqCst);
@@ -729,6 +753,7 @@ impl Loop {
                     c.out.extend_from_slice(&out);
                     if lsn > self.srv.db.log.synced() {
                         c.wait = lsn;
+                        c.park(waits::tail());
                         self.parked.push(fd);
                         self.srv.db.log.ask_sync(lsn);
                     }
@@ -739,6 +764,7 @@ impl Loop {
                     c.out.extend_from_slice(&out);
                     if lsn > self.srv.db.log.synced() {
                         c.wait = lsn;
+                        c.park(waits::tail());
                         self.parked.push(fd);
                         self.srv.db.log.ask_sync(lsn);
                     }
@@ -801,7 +827,11 @@ impl Loop {
             c => c.is_some(),
         });
         for fd in go {
-            self.conns[fd].as_mut().unwrap().wait = 0;
+            let c = self.conns[fd].as_mut().unwrap();
+            c.wait = 0;
+            if let Some(s) = c.since.take() {
+                waits::waited(Why::Disk, s.0, s.1.as_ref(), c.owes.is_none());
+            }
             self.drain(fd);
         }
     }
@@ -952,7 +982,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         next: None,
         last: Default::default(),
     };
-    let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, sleeps: None, owes: None, dead: false, held: Mem::default(), gone };
+    let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, since: None, muted: false, sleeps: None, owes: None, dead: false, held: Mem::default(), gone };
     let w = all.iter().min_by_key(|w| w.conns.load(Relaxed)).unwrap();
     w.conns.fetch_add(1, Relaxed);
     w.moved.lock().unwrap().push((c.sock.as_raw_fd() as usize, Box::new(c)));
