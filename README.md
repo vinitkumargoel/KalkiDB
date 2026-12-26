@@ -23,20 +23,20 @@ some options are refused or some answers differ. What isn't supported is refused
 | Area | Works | Partly | Not yet | Cases passed |
 | --- | ---: | ---: | ---: | ---: |
 | Reading and writing | 12 | 1 | 0 | 355 of 359 |
-| Other commands | 67 | 11 | 0 | 1,578 of 1,609 |
-| Query and projection operators | 34 | 3 | 0 | 675 of 680 |
+| Other commands | 68 | 10 | 0 | 1,579 of 1,609 |
+| Query and projection operators | 37 | 0 | 0 | 680 of 680 |
 | Update operators | 22 | 1 | 0 | 831 of 834 |
-| Aggregation stages | 30 | 13 | 0 | 568 of 590 |
-| Accumulators | 12 | 13 | 0 | 341 of 380 |
+| Aggregation stages | 38 | 5 | 0 | 585 of 590 |
+| Accumulators | 25 | 0 | 0 | 380 of 380 |
 | Window functions | 36 | 0 | 0 | 567 of 567 |
-| Expression operators | 1 | 132 | 37 | 2,269 of 4,102 |
-| Aggregation variables | 3 | 2 | 2 | 10 of 16 |
+| Expression operators | 166 | 4 | 0 | 4,096 of 4,102 |
+| Aggregation variables | 6 | 0 | 1 | 14 of 16 |
 | Index types and options | 13 | 5 | 0 | 486 of 494 |
 | Collection types, validation and collation | 16 | 2 | 0 | 535 of 540 |
-| BSON types | 13 | 12 | 0 | 445 of 471 |
+| BSON types | 25 | 0 | 0 | 471 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 16 | 4 | 1 | 854 of 930 |
-| **Total** | **318** | **200** | **40** | **10,305 of 12,366** |
+| Large features and tools | 17 | 3 | 1 | 855 of 930 |
+| **Total** | **524** | **32** | **2** | **12,225 of 12,366** |
 
 ## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 

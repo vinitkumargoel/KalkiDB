@@ -768,6 +768,10 @@ pub fn sort_value(doc: &[u8], (p, desc): &(Path, bool)) -> V<'static> {
     });
     best.unwrap_or_else(V::null)
 }
+/// Does any of these paths run into an array?
+pub fn over_array(doc: &[u8], sort: &[(Path, bool)]) -> bool {
+    sort.iter().any(|(p, _)| first_array(El { t: DOC, key: b"", v: doc }, &p.segs).is_some())
+}
 /// The array a path runs into first, by address.
 fn first_array(mut e: El, segs: &[Box<[u8]>]) -> Option<*const u8> {
     for s in segs {
