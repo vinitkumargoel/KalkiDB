@@ -13,6 +13,7 @@ use crate::log::PUT;
 use crate::member::Owed;
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::expr;
+use crate::explain;
 use crate::follow::{self, Stream, Tap};
 use crate::hash::crc32c;
 use crate::options::{Options, invalid};
@@ -22,6 +23,7 @@ use crate::query::{self, M};
 use crate::oplog;
 use crate::repl::{self, Repl};
 use crate::rights::{self, On, Priv};
+use crate::search::absent;
 use crate::server;
 use crate::session::{self, Concern, W};
 use crate::state;
@@ -370,7 +372,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "distinct" => Spec(distinct, Ns("find"), false),
         "killCursors" => Spec(kill_cursors, Signed, false),
         "commitTransaction" | "abortTransaction" => Spec(end_txn, Signed, false),
-        "explain" => Spec(admin::explain, Signed, true),
+        "explain" => Spec(explain::explain, Signed, true),
         _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
     })
 }
@@ -1214,7 +1216,7 @@ impl<'a> Cx<'a> {
         if e.t != DOC {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }
-        let mut m = query::parse(e.v)?;
+        let mut m = query::parse_find(e.v)?;
         if m.has_expr() {
             let vars = self.vars(self.body)?;
             if !vars.is_empty() {
@@ -1237,7 +1239,7 @@ pub fn generic(k: &[u8]) -> bool {
     ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData") || check::internal(k)
 }
 /// The options of a command, for those whose options MongoDB checks. None: it takes whatever it is given.
-fn options(name: &str) -> Option<&'static [&'static str]> {
+pub fn options(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay", "includeQueryStatsMetrics"],
         "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
@@ -1524,6 +1526,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         q.hint = Some(oplog::doc(|o| o.doc("", &oplog::doc(|o| o.i32("$natural", 1)))));
     }
     let batch = opt_int(b, "batchSize", 101);
+    absent(&q.filter, coll.as_ref(), &ns)?;
     let Some(coll) = coll else {
         cx.run.plan.push_str("EOF");
         return open_cursor(cx, Kind::List(vec![], 0), ns, 0, true, false, o);
@@ -1944,7 +1947,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
 }
 fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if opt_bool(cx.body, "explain", false) {
-        return admin::explain_of(cx, cx.body, true, o);
+        return explain::explain_of(cx, cx.body, true, o);
     }
     let Some(c) = get(cx.body, b"cursor").filter(|c| c.t == DOC) else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
     let batch = opt_int(c.v, "batchSize", 101);
@@ -1990,6 +1993,7 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     collate("count", cx.body, coll.as_deref())?;
     let filter = cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body), ..Default::default() };
+    absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     let n = match coll {
         Some(c) if c.is_view() => {
             let (mut n, most) = (-q.skip, if q.limit > 0 { q.limit } else { i64::MAX });
@@ -2014,28 +2018,39 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("distinct", cx.body, coll.as_deref())?;
     let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body), fields: Some(vec![key.into()]), ..Default::default() };
+    absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
-    let (mut out, mut size) = (vec![], 0);
+    let (mut out, size) = (vec![], std::cell::Cell::new(0));
+    let mut add = |v: &El| {
+        let l = set.entry(v.hash()).or_default();
+        if !l.iter().any(|x| x.el().same(v)) {
+            l.push(V::new(v.t, v.v));
+            out.push(V::new(v.t, v.v));
+            size.set(size.get() + v.v.len() + 3);
+        }
+    };
+    let fits = || if size.get() > MAX_DOC { err(17217, "distinct too big, 16mb cap") } else { Ok(true) };
     let mut take = |d: &[u8]| {
         exec::values(&El { t: DOC, key: b"", v: d }, &path.segs, &mut |v| {
-            if v.t == MISSING || v.t == UNDEF {
-                return;
-            }
-            let l = set.entry(v.hash()).or_default();
-            if !l.iter().any(|x| x.el().same(v)) {
-                l.push(V::new(v.t, v.v));
-                out.push(V::new(v.t, v.v));
-                size += v.v.len() + 3;
+            if v.t != MISSING && v.t != UNDEF {
+                add(v);
             }
         });
-        if size > MAX_DOC { err(17217, "distinct too big, 16mb cap") } else { Ok(true) }
+        fits()
     };
     let view = coll.as_ref().is_some_and(|c| c.is_view());
     if view {
         through(cx, q.filter, &mut |d| take(d))?;
     } else if let Some(c) = coll {
-        Cursor::open(&cx.srv.db, c, q, &mut cx.run)?.each(&cx.srv.db, &mut cx.run, &mut |_, d| take(d))?;
+        let mut cu = Cursor::open(&cx.srv.db, c.clone(), q, &mut cx.run)?;
+        match crate::distinct::leap(&c, &cu.plan, &cu.q.filter, key, &mut cx.run)? {
+            Some((l, _)) => l.walk(&cx.srv.db, &c, &cu.q.filter, &mut cx.run, &mut |v| {
+                add(v);
+                fits()
+            })?,
+            None => cu.each(&cx.srv.db, &mut cx.run, &mut |_, d| take(d))?,
+        }
     } else if let Some(all) = users::system(cx, cx.arg.as_str().unwrap())? {
         list(&all).filter(|d| q.filter.matches(d)).try_for_each(|d| take(d).map(|_| ()))?;
     }
@@ -2468,7 +2483,9 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             }
             loop {
                 let (mut hits, mut modified) = (0, 0);
-                if let Some(c) = find_coll(&cx.srv.db, &cx.run, ns)? {
+                let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
+                absent(&q.filter, coll.as_ref(), ns)?;
+                if let Some(c) = coll {
                     let db = &cx.srv.db;
                     if many {
                         if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
@@ -2581,7 +2598,9 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             collate(name, s, find_coll(&cx.srv.db, &cx.run, ns)?.as_deref())?;
             let q = Query { filter: cx.filter(get(s, q))?, hint: hint(s), ..Default::default() };
             let db = &cx.srv.db;
-            let Some(c) = find_coll(db, &cx.run, ns)? else { return Ok(()) };
+            let coll = find_coll(db, &cx.run, ns)?;
+            absent(&q.filter, coll.as_ref(), ns)?;
+            let Some(c) = coll else { return Ok(()) };
             if !many {
                 *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old))?.is_some() as i64;
                 return Ok(());
@@ -2682,7 +2701,9 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     loop {
         let mark = o.len();
         let mut hit = false;
-        if let Some(c) = find_coll(&cx.srv.db, &cx.run, &ns)? {
+        let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
+        absent(&q.filter, coll.as_ref(), &ns)?;
+        if let Some(c) = coll {
             let db = &cx.srv.db;
             hit = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                 o.truncate(mark); // it may have had to wait and start over

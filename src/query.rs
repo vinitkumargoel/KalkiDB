@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ex};
 use crate::regex::Regex;
+use crate::search::Find;
 use crate::work;
 use std::cmp::Ordering;
 
@@ -39,6 +40,8 @@ pub enum M {
     Path(Path, P),
     Expr(Box<Ex>),
     Sample(f64),
+    /// $text, answered through the collection's text index.
+    Text(std::sync::Arc<Find>),
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Path {
@@ -58,7 +61,17 @@ pub fn key_str(k: &[u8]) -> Res<&str> {
     std::str::from_utf8(k).or_else(|_| bad("field names must be valid UTF-8"))
 }
 
+/// Reads a filter that chooses documents of a collection, where $text may stand.
+pub fn parse_find(f: &[u8]) -> Res<M> {
+    let m = tree(f)?;
+    if m.texts() > 1 { bad("Too many text expressions") } else { Ok(m) }
+}
+/// Reads any other filter.
 pub fn parse(f: &[u8]) -> Res<M> {
+    let m = tree(f)?;
+    if m.has_text() { bad("$text is not allowed in this context") } else { Ok(m) }
+}
+fn tree(f: &[u8]) -> Res<M> {
     let mut v = vec![];
     for e in iter(f) {
         let k = key_str(e.key)?;
@@ -68,14 +81,21 @@ pub fn parse(f: &[u8]) -> Res<M> {
         }
         match k {
             "$and" => v.extend(list(&e)?),
-            "$or" => v.push(M::Or(list(&e)?)),
-            "$nor" => v.push(M::Not(Box::new(M::Or(list(&e)?)))),
+            "$or" => v.push(one_of(list(&e)?)),
+            "$nor" => {
+                let all = M::Or(list(&e)?);
+                if all.has_text() {
+                    return bad("text expression not allowed in nor");
+                }
+                v.push(M::Not(Box::new(all)));
+            }
+            "$text" => v.push(M::Text(std::sync::Arc::new(Find::parse(&e)?))),
             "$expr" => v.push(M::Expr(Box::new(expr::parse(&e)?))),
             "$comment" => {}
             "$sampleRate" if e.is_num() => v.push(M::Sample(e.as_f64())),
             "$alwaysTrue" => {}
             "$alwaysFalse" => v.push(M::False),
-            "$where" | "$text" | "$jsonSchema" => return bad(format!("{k} is not supported")),
+            "$where" | "$jsonSchema" => return bad(format!("{k} is not supported")),
             _ => return bad(format!("unknown top level operator: {k}. If you have a field name that starts with a '$' symbol, consider using $getField or $setField.")),
         }
     }
@@ -85,6 +105,39 @@ pub fn parse(f: &[u8]) -> Res<M> {
         _ => M::And(v),
     })
 }
+/// An $or, which is an $in when it only lists values of one field.
+fn one_of(v: Vec<M>) -> M {
+    let value = |m: &M| match m {
+        M::Path(_, P::Cmp(Cmp::Eq, v)) => v.t != ARRAY,
+        M::Path(_, P::Regex(..)) => true,
+        _ => false,
+    };
+    let same = |m: &M| matches!((m, &v[0]), (M::Path(p, _), M::Path(q, _)) if p == q);
+    if v.len() < 2 || !v.iter().all(|m| value(m) && same(m)) {
+        return M::Or(v);
+    }
+    let (mut vals, mut res, mut path) = (vec![], vec![], None);
+    for m in v {
+        match m {
+            M::Path(p, P::Cmp(_, v)) => {
+                vals.push(v);
+                path = Some(p);
+            }
+            M::Path(p, P::Regex(r, v)) => {
+                res.push(*r);
+                vals.push(v);
+                path = Some(p);
+            }
+            _ => {}
+        }
+    }
+    M::Path(path.unwrap(), among(vals, res))
+}
+fn among(mut vals: Vec<V<'static>>, res: Vec<Regex>) -> P {
+    vals.sort_by(|a, b| a.el().cmp(&b.el()));
+    vals.dedup_by(|a, b| a.el().same(&b.el()));
+    P::In(vals, res)
+}
 fn list(e: &El) -> Res<Vec<M>> {
     let k = key_str(e.key)?;
     if e.t != ARRAY {
@@ -93,7 +146,7 @@ fn list(e: &El) -> Res<Vec<M>> {
     if is_empty(e.v) {
         return bad("$and/$or/$nor must be a nonempty array");
     }
-    iter(e.v).map(|x| if x.t == DOC { parse(x.v) } else { bad("$or/$and/$nor entries need to be full objects") }).collect()
+    iter(e.v).map(|x| if x.t == DOC { tree(x.v) } else { bad("$or/$and/$nor entries need to be full objects") }).collect()
 }
 pub fn is_ops(e: &El) -> bool {
     e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$") && !matches!(x.key, b"$ref" | b"$id" | b"$db"))
@@ -157,9 +210,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                         vals.push(V::new(i.t, i.v));
                     }
                 }
-                vals.sort_by(|a, b| a.el().cmp(&b.el()));
-                vals.dedup_by(|a, b| a.el().same(&b.el()));
-                let p = P::In(vals, res);
+                let p = among(vals, res);
                 if k == "$nin" {
                     v.push(not(p));
                     continue;
@@ -270,8 +321,11 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                         field(Path::this(), &x, &mut inner)?;
                         M::And(inner)
                     }
-                    _ => M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), parse(x.v)?]),
+                    _ => M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), tree(x.v)?]),
                 };
+                if inner.has_text() {
+                    return bad("$text can only be applied to the top-level document");
+                }
                 P::Elem(Box::new(inner))
             }
             "$bitsAllSet" | "$bitsAllClear" | "$bitsAnySet" | "$bitsAnyClear" => {
@@ -459,6 +513,7 @@ impl M {
             },
             M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| expr::truthy(&v.el())),
             M::Sample(r) => expr::random() < *r,
+            M::Text(f) => root.t == DOC && f.score(root.v).is_some(),
         }
     }
     /// Tests an array's item. A filter on fields reads an item that is an array as if it were a document.
@@ -498,6 +553,28 @@ impl M {
             _ => false,
         }
     }
+    fn texts(&self) -> usize {
+        match self {
+            M::Text(_) => 1,
+            M::And(v) | M::Or(v) => v.iter().map(M::texts).sum(),
+            _ => 0,
+        }
+    }
+    /// Has its $text been read for an index?
+    pub fn aimed(&self) -> bool {
+        match self {
+            M::Text(f) => f.query().is_some(),
+            M::And(v) | M::Or(v) => v.iter().any(M::aimed),
+            _ => false,
+        }
+    }
+    pub fn has_text(&self) -> bool {
+        match self {
+            M::Text(_) => true,
+            M::And(v) | M::Or(v) => v.iter().any(M::has_text),
+            _ => false,
+        }
+    }
     /// Roughly how many tests this makes on a document.
     pub fn weight(&self) -> usize {
         match self {
@@ -505,6 +582,7 @@ impl M {
             M::Not(m) => m.weight(),
             M::Path(_, P::Elem(m)) => m.weight() * 4,
             M::Path(_, P::In(v, r)) => 1 + v.len().min(8) + r.len(),
+            M::Text(_) => 100,
             _ => 1,
         }
     }

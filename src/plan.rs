@@ -4,9 +4,12 @@ use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::index::*;
 use crate::query::{Cmp, M, P, Path};
+use crate::regex::Regex;
+use crate::search::{self, Search};
 use crate::spec::{Cover, Kind, Wild, wild_path};
 use crate::store::{Data, id_key};
 use crate::work;
+use std::collections::HashMap;
 
 /// Half-open range of index keys.
 pub type Range = (Vec<u8>, Vec<u8>);
@@ -30,6 +33,8 @@ pub enum Access {
         on_key: Option<Box<M>>,
         key_doc: Vec<u8>,
     },
+    /// The documents a $text finds.
+    Text(Box<Search>),
     /// One plan per $or branch.
     Or(Vec<Access>),
 }
@@ -51,7 +56,7 @@ struct Iv {
     lo: (Vec<u8>, bool),
     hi: (Vec<u8>, bool),
 }
-fn after(p: &[u8]) -> Vec<u8> {
+pub fn after(p: &[u8]) -> Vec<u8> {
     let mut v = p.to_vec();
     while let Some(b) = v.pop() {
         if b < 255 {
@@ -90,11 +95,14 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
     Some(match p {
         P::Cmp(c, v) => {
             let e = v.el();
-            if matches!(v.t, ARRAY | MINKEY | MAXKEY | UNDEF | REGEX) || !same && worded(v) {
+            if matches!(v.t, MINKEY | MAXKEY | UNDEF | REGEX) || !same && worded(v) {
                 return None;
             }
             if *c == Cmp::Eq {
-                return Some(vec![Iv::point(&e)]);
+                return Some(equal(v));
+            }
+            if v.t == ARRAY {
+                return None;
             }
             if v.t == NULL {
                 return if matches!(c, Cmp::Gte | Cmp::Lte) { Some(vec![Iv::class(5)]) } else { Some(vec![]) };
@@ -108,19 +116,16 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
             }]
         }
         P::In(v, r) => {
-            if !r.is_empty() || v.iter().any(|v| matches!(v.t, ARRAY | MINKEY | MAXKEY | UNDEF | REGEX) || !same && worded(v)) {
+            if v.iter().any(|v| matches!(v.t, MINKEY | MAXKEY | UNDEF) || !same && worded(v)) {
                 return None;
             }
-            v.iter().map(|v| Iv::point(&v.el())).collect()
+            v.iter().flat_map(equal).chain(r.iter().map(|r| begins(r, rule))).collect()
         }
-        P::Regex(r, _) => match &r.prefix {
-            Some(s) if rule.is_none() => {
-                let mut k = collation::under(None, || Iv::point(&V::str(s).el())).lo.0;
-                k.truncate(k.len() - 2);
-                vec![Iv { lo: (k.clone(), true), hi: (k, true) }]
-            }
-            _ => vec![Iv::class(15)],
-        },
+        // strings, and expressions stored as values, which match themselves
+        P::Regex(r, v) => vec![
+            begins(r, rule),
+            Iv::point(&v.el()),
+        ],
         P::Type(t) => {
             if t.iter().any(|t| matches!(*t, ARRAY | NULL | UNDEF)) {
                 return None;
@@ -132,6 +137,30 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
         }
         _ => return None,
     })
+}
+/// The keys of a value. Those of an array are of its items, of which the first will do, or of the whole when it is in another.
+fn equal(v: &V) -> Vec<Iv> {
+    let mut o = vec![Iv::point(&v.el())];
+    if v.t == ARRAY {
+        o.push(Iv::point(&iter(&v.b).next().unwrap_or(El { t: UNDEF, key: b"", v: b"" })));
+    }
+    o
+}
+/// The strings an expression can match.
+fn begins(r: &Regex, rule: Rule) -> Iv {
+    match &r.prefix {
+        Some(s) if rule.is_none() => {
+            let k = prefix(s);
+            Iv { hi: (after(&k), false), lo: (k, true) }
+        }
+        _ => Iv::class(15),
+    }
+}
+/// What the keys of the strings that begin with `s` begin with.
+fn prefix(s: &str) -> Vec<u8> {
+    let mut k = collation::under(None, || Iv::point(&V::str(s).el())).lo.0;
+    k.truncate(k.len() - 2);
+    k
 }
 fn both(a: Vec<Iv>, b: &[Iv]) -> Vec<Iv> {
     // as half-open byte ranges, which compare exactly
@@ -162,7 +191,7 @@ fn wordy(m: &M) -> bool {
     }
 }
 /// Does `m` (a condition every result meets) guarantee `want`?
-fn implies(all: &[M], want: &M) -> bool {
+pub fn implies(all: &[M], want: &M) -> bool {
     match want {
         M::True => true,
         M::And(v) => v.iter().all(|w| implies(all, w)),
@@ -210,16 +239,20 @@ struct Pred<'a> {
     /// The $elemMatch it stands in, if any, and how many steps lead to that one's array.
     elem: Option<(*const M, usize)>,
 }
+static NOTHING: P = P::Cmp(Cmp::Eq, V::null());
 /// Every simple path condition, looking into nested $and and $elemMatch.
 fn preds<'a>(m: &'a [M], out: &mut Vec<Pred<'a>>) {
     for m in m {
         match m {
             M::And(v) => preds(v, out),
             M::Or(v) if v.len() == 1 => preds(&v[..1], out),
+            // a place in an array gives the item there as one value, so its own items have no keys
+            M::Path(p, P::Elem(_)) if p.segs.last().is_some_and(|s| crate::query::seg_index(s).is_some()) => {}
             M::Path(p, P::Elem(inner)) => {
                 let mut sub = vec![];
                 preds(inner.conjuncts(), &mut sub);
-                for x in sub {
+                // nor have those of an array in an array
+                for x in sub.into_iter().filter(|x| !x.path.is_empty() || x.elem.is_none()) {
                     let path = if x.path.is_empty() { p.s.clone() } else { format!("{}.{}", p.s, x.path) };
                     if !(x.path.is_empty() && matches!(x.p, P::Type(_))) {
                         out.push(Pred { path, p: x.p, elem: Some(x.elem.map_or((m, p.segs.len()), |(m, d)| (m, d + p.segs.len()))) });
@@ -227,6 +260,8 @@ fn preds<'a>(m: &'a [M], out: &mut Vec<Pred<'a>>) {
                 }
             }
             M::Path(p, x) => out.push(Pred { path: p.s.clone(), p: x, elem: None }),
+            // the key of a missing field is that of null
+            M::Not(m) if let M::Path(p, P::Exists) = &**m => out.push(Pred { path: p.s.clone(), p: &NOTHING, elem: None }),
             _ => {}
         }
     }
@@ -241,7 +276,7 @@ pub fn filter_fields(m: &M, out: &mut Vec<String>) -> bool {
             out.push(p.s.clone());
             !matches!(x, P::Exists | P::Elem(_) | P::Size(_)) && !matches!(x, P::Type(t) if t.contains(&NULL))
         }
-        M::Expr(_) | M::Sample(_) => false,
+        M::Expr(_) | M::Sample(_) | M::Text(_) => false,
     }
 }
 
@@ -253,6 +288,8 @@ struct Cand<'a> {
     ranges: Vec<Range>,
     bound: usize,
     sorted: Option<bool>, // Some(backwards)
+    /// What the filter says about each field of the keys.
+    fields: Vec<Option<Vec<Iv>>>,
 }
 const MAX_RANGES: usize = 5000;
 
@@ -432,7 +469,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         }
         bound += 1;
         if iv.is_empty() {
-            return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false) });
+            return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), fields });
         }
         if iv.iter().all(Iv::is_point) && pre.len() * iv.len() <= MAX_RANGES {
             single.push(iv.len() == 1);
@@ -525,7 +562,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
             sorted = Some(back.unwrap_or(false));
         }
     }
-    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted })
+    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, fields })
 }
 fn points(v: &[Iv]) -> usize {
     v.iter()
@@ -591,6 +628,21 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let ready = |access, sorted| Ok(Choice::Ready(Plan { access, sorted }));
     let all = w.filter.conjuncts();
     let natural = w.sort.first().filter(|s| s.0.s == "$natural").map(|s| s.1);
+    let text = w.filter.has_text();
+    if text {
+        if natural.is_some() {
+            return bad("text expression not allowed with $natural sort order");
+        }
+        if w.hint.is_some() {
+            return bad("text and hint not allowed in same query");
+        }
+        if let Some(M::Text(f)) = all.iter().find(|m| matches!(m, M::Text(_))) {
+            return match search::plan(d, f, all) {
+                Some(s) => ready(Access::Text(Box::new(s)), w.sort.is_empty()),
+                None => err(291, "error enumerating plans for query: planner returned error :: caused by :: failed to use text index to satisfy $text query (if text index is compound, are equality predicates given for all prefix fields?)"),
+            };
+        }
+    }
     let mut ps = vec![];
     preds(all, &mut ps);
     let by_id = |ps: &[Pred]| -> Option<Access> {
@@ -638,6 +690,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         return ready(Access::Scan { back }, true);
     }
     if hinted.as_deref().is_none_or(|h| h == "_id_")
+        && !text
         && (w.only.is_none() || all.len() == 1 || may("_id_", &crate::store::id_key()))
         && let Some(Access::Ids(mut v)) = by_id(&ps)
     {
@@ -667,15 +720,16 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let sorts = !w.sort.is_empty();
     if hinted.is_none() {
         c.retain(|c| c.bound > 0 || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w));
-    } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed)) {
+    } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Text(_))) {
         return err(291, "error enumerating plans for query: planner returned error :: caused by :: No query solutions");
     } else if c.is_empty() {
         // the hinted index exists but may leave rows out: read all of it, as MongoDB does
         if let Some(i) = d.ready().find(|i| Some(&i.def.name) == hinted.as_ref()) {
-            c.push(Cand { i, key_doc: None, dedup: true, ranges: vec![(vec![], vec![255; 8])], bound: 0, sorted: None });
+            c.push(Cand { i, key_doc: None, dedup: true, ranges: vec![(vec![], vec![255; 8])], bound: 0, sorted: None, fields: vec![] });
         }
     }
     let best = match c.len() {
+        _ if text => None,
         0 => None,
         1 => c.pop(),
         _ => {
@@ -700,6 +754,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if best.as_ref().is_none_or(|b| b.bound == 0) && hinted.is_none() {
         for m in all {
             let M::Or(v) = m else { continue };
+            if text && !m.has_text() {
+                continue;
+            }
             if v.len() > 1000 || w.filter.weight() > 5000 {
                 continue; // planning would cost more than it saves
             }
@@ -709,6 +766,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 Access::Ids(v) => v.len(),
                 _ => 0,
             };
+            let rest = || all.iter().filter(|x| matches!(x, M::Or(_)) && !std::ptr::eq(*x, m)).cloned();
             for b in v {
                 work::spend(1000)?;
                 if subs.iter().map(size).sum::<usize>() > 4 * MAX_RANGES {
@@ -724,6 +782,11 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                         subs.extend(v);
                         found += 1;
                     }
+                    Choice::Ready(Plan { access: Access::Text(mut s), .. }) => {
+                        s.rest = M::And(std::iter::once(s.rest).chain(rest()).collect());
+                        subs.push(Access::Text(s));
+                        found += 1;
+                    }
                     Choice::Ready(p) => {
                         subs.push(p.access);
                         found += 1;
@@ -734,6 +797,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 return ready(Access::Or(subs), !sorts);
             }
         }
+    }
+    if text {
+        return err(291, "error processing query: planner returned error :: caused by :: Failed to produce a solution for TEXT under OR - other non-TEXT clauses under OR have to be indexed as well.");
     }
     let Some(b) = best else { return ready(Access::Scan { back: false }, !sorts) };
     let covered = covers(b.i, w);
@@ -791,6 +857,196 @@ fn covers(i: &Index, w: &Want) -> bool {
     need.iter().all(|f| i.def.key.iter().enumerate().any(|(n, (p, _))| p.s == *f && p.segs.len() == 1 && i.readable(n, w.nulls).is_some())) && (0..i.def.key.len()).all(|n| i.readable(n, w.nulls).is_some())
 }
 
+/// The bounds of an index scan, for explain.
+pub struct Shown {
+    fields: Vec<(String, bool, Option<Vec<Iv>>)>,
+    /// The values the bounds were made of.
+    values: HashMap<Vec<u8>, V<'static>>,
+    rule: Rule,
+    pub ranges: Vec<Range>,
+}
+/// Works out again how `filter` narrows the keys that `key_doc` describes.
+pub fn shown(i: &Index, filter: &M, key_doc: &[u8]) -> Shown {
+    fn values(m: &M, rule: Rule, out: &mut HashMap<Vec<u8>, V<'static>>) {
+        let mut add = |v: &V| {
+            let mut one = |e: &El| collation::under(rule, || out.insert(Iv::point(e).lo.0, V::new(e.t, e.v)));
+            one(&v.el());
+            if v.t == ARRAY {
+                one(&iter(&v.b).next().unwrap_or(El { t: UNDEF, key: b"", v: b"" }));
+            }
+        };
+        match m {
+            M::And(v) | M::Or(v) => v.iter().for_each(|m| values(m, rule, out)),
+            M::Not(m) | M::Path(_, P::Elem(m)) => values(m, rule, out),
+            M::Path(_, P::Cmp(_, v)) => add(v),
+            M::Path(_, P::In(v, r)) => {
+                v.iter().for_each(add);
+                r.iter().for_each(|r| begin(r, out));
+            }
+            M::Path(_, P::Regex(r, v)) => {
+                add(v);
+                begin(r, out);
+            }
+            _ => {}
+        }
+    }
+    fn begin(r: &Regex, out: &mut HashMap<Vec<u8>, V<'static>>) {
+        if let Some(s) = &r.prefix {
+            let last = String::from_utf8_lossy(&after(s.as_bytes())).into_owned();
+            out.insert(after(&prefix(s)), V::str(&last));
+            out.insert(prefix(s), V::str(s));
+        }
+    }
+    let mut out = Shown { fields: vec![], values: HashMap::new(), rule: i.def.rule, ranges: vec![] };
+    values(filter, i.def.rule, &mut out.values);
+    let mut ps = vec![];
+    preds(filter.conjuncts(), &mut ps);
+    let mut c = candidates(i, filter.conjuncts(), &ps, &[]).into_iter().find(|c| c.key_doc.as_deref().unwrap_or(&i.def.key_doc) == key_doc);
+    // without a condition on the first field the whole index is read
+    let mut fields = c.as_mut().map_or(vec![], |c| std::mem::take(&mut c.fields));
+    fields = if fields.first().is_some_and(Option::is_some) { fields } else { vec![] };
+    let mut fields = fields.into_iter();
+    out.ranges = c.map_or(vec![], |c| c.ranges);
+    out.fields = iter(key_doc).map(|e| (String::from_utf8_lossy(e.key).into_owned(), e.is_num() && e.as_f64() < 0.0, fields.next().flatten())).collect();
+    out
+}
+/// The ends of an interval, and whether they belong to it.
+type Ends = (V<'static>, bool, V<'static>, bool);
+impl Shown {
+    /// The paths under which a wildcard index is read, which stand there as they are.
+    fn path(iv: &Iv) -> Ends {
+        let k = iv.lo.0.get(1..).unwrap_or(&[]);
+        let text = |k: &[u8]| V::str(&String::from_utf8_lossy(k));
+        match k.strip_suffix(b"\0") {
+            Some(k) => (text(k), true, text(k), true),
+            None => (text(k), true, text(&after(k)), false),
+        }
+    }
+    fn ends(&self, iv: &Iv) -> Option<Ends> {
+        let oid = |b: u8| V::new(OID, &[b; 12]);
+        let of = |c: u8| match c {
+            1 => (V::new(MINKEY, &[]), V::new(MINKEY, &[]), true),
+            5 => (V::null(), V::null(), true),
+            10 => (V::f64(f64::NEG_INFINITY), V::f64(f64::INFINITY), true),
+            15 => (V::str(""), V::new(DOC, EMPTY), false),
+            20 => (V::new(DOC, EMPTY), V::new(ARRAY, EMPTY), false),
+            25 => (V::new(ARRAY, EMPTY), V::new(BIN, &[0; 5]), false),
+            30 => (V::new(BIN, &[0; 5]), oid(0), false),
+            35 => (oid(0), oid(255), true),
+            40 => (V::bool(false), V::bool(true), true),
+            45 => (V::date(i64::MIN), V::date(i64::MAX), true),
+            47 => (V::new(TS, &[0; 8]), V::new(TS, &[255; 8]), true),
+            _ => (V::new(MINKEY, &[]), V::new(MAXKEY, &[]), true),
+        };
+        let known = |k: &[u8]| self.values.get(k).map_or(V::missing(), |v| V::new(v.t, &v.b));
+        let (mut lo, lo_in) = if iv.lo.0.len() == 1 { (of(iv.lo.0[0]).0, true) } else { (known(&iv.lo.0), iv.lo.1) };
+        let (hi, hi_in) = if iv.hi.0.len() == 1 {
+            let (_, hi, whole) = of(iv.hi.0[0]);
+            (hi, whole)
+        } else {
+            (known(&iv.hi.0), iv.hi.1)
+        };
+        if iv.lo.0 == [10] && iv.hi.0 == [10] {
+            lo = V::f64(f64::NAN);
+        }
+        let nan = |v: &V| v.t == DOUBLE && v.el().as_f64().is_nan();
+        if nan(&hi) || nan(&lo) && lo_in && iv.lo.0.len() > 1 {
+            return (if nan(&hi) { hi_in } else { lo_in }).then(|| (V::f64(f64::NAN), true, V::f64(f64::NAN), true));
+        }
+        if nan(&lo) && !lo_in || lo.el().same(&hi.el()) && !(lo_in && hi_in) {
+            return None;
+        }
+        Some((lo, lo_in, hi, hi_in))
+    }
+    /// The intervals of each field, in the order of the scan.
+    fn intervals(&self, back: bool) -> Vec<(&str, Vec<Ends>)> {
+        let one = |(name, desc, iv): &(String, bool, Option<Vec<Iv>>)| {
+            let mut v: Vec<Ends> = match iv {
+                None => vec![(V::new(MINKEY, &[]), true, V::new(MAXKEY, &[]), true)],
+                Some(iv) => {
+                    let mut iv = iv.clone();
+                    iv.sort_by(|a, b| a.range(false).cmp(&b.range(false)));
+                    iv.dedup_by(|a, b| a.range(false) == b.range(false));
+                    iv.iter().filter_map(|x| if name == "$_path" { Some(Shown::path(x)) } else { self.ends(x) }).collect()
+                }
+            };
+            if *desc != back {
+                v.reverse();
+                v = v.into_iter().map(|(a, x, b, y)| (b, y, a, x)).collect();
+            }
+            v
+        };
+        self.fields.iter().map(|f| (&f.0[..], one(f))).collect()
+    }
+    pub fn bounds(&self, back: bool) -> Vec<u8> {
+        let text = |v: &V| match v.t {
+            STR if self.rule.is_some() => {
+                let mut k = vec![];
+                self.rule.unwrap().key(&v.el().text(), &mut k);
+                format!("CollationKey(0x{})", crate::hash::hex(&k))
+            }
+            STR | SYMBOL => format!("\"{}\"", v.el().text()),
+            DOUBLE if !v.el().as_f64().is_finite() => format!("{}", v.el().as_f64()).to_lowercase(),
+            TS => format!("Timestamp({}, {})", rd32(&v.b[4..]), rd32(&v.b)),
+            CODE => String::from_utf8_lossy(v.el().str_bytes()).into_owned(),
+            BIN => format!("BinData({}, {})", v.b[4], crate::hash::hex(&v.b[5..]).to_uppercase()),
+            _ => crate::expr::json(&v.el()),
+        };
+        let mut o = vec![];
+        let d = o.begin();
+        for (path, v) in self.intervals(back) {
+            let all = v.iter().map(|(a, x, b, y)| V::str(&format!("{}{}, {}{}", if *x { '[' } else { '(' }, text(a), text(b), if *y { ']' } else { ')' })));
+            o.raw(ARRAY, path.as_bytes(), &V::array(all).b);
+        }
+        o.end(d);
+        o
+    }
+    /// The first and last key, when all keys between them count.
+    pub fn ends_of_all(&self) -> Option<[(Vec<u8>, bool); 2]> {
+        let mut out = [(vec![], true), (vec![], true)];
+        let at = [out[0].0.begin(), out[1].0.begin()];
+        let mut open = false;
+        for (path, v) in self.intervals(false) {
+            let [(a, x, b, y)] = &v[..] else { return None };
+            let full = matches!((a.t, b.t), (MINKEY, MAXKEY) | (MAXKEY, MINKEY));
+            if open && !full {
+                return None;
+            }
+            open |= !a.el().same(&b.el());
+            out[0].0.raw(a.t, path.as_bytes(), &a.b);
+            out[1].0.raw(b.t, path.as_bytes(), &b.b);
+            out[0].1 &= x;
+            out[1].1 &= y;
+        }
+        for (o, at) in out.iter_mut().zip(at) {
+            o.0.end(at);
+        }
+        Some(out)
+    }
+    /// Do the bounds alone see to this condition?
+    pub fn sure(&self, m: &M) -> bool {
+        let M::Path(p, x) = m else { return false };
+        let plain = |v: &V| !matches!(v.t, NULL | ARRAY);
+        if !match x {
+            P::Cmp(_, v) => plain(v),
+            P::In(v, r) => r.is_empty() && v.iter().all(plain),
+            _ => false,
+        } {
+            return false;
+        }
+        let Some(Some(iv)) = self.fields.iter().find(|f| f.0 == p.s).map(|f| &f.2) else { return false };
+        let Some(b) = bounds(x, self.rule) else { return false };
+        let within = |v: &Iv| {
+            let (lo, hi) = v.range(false);
+            b.iter().any(|w| {
+                let (a, z) = w.range(false);
+                a <= lo && hi <= z
+            })
+        };
+        iv.iter().all(within)
+    }
+}
+
 impl Access {
     /// "IXSCAN { a: 1 }", as the profiler and logs name plans.
     pub fn summary(&self) -> String {
@@ -799,6 +1055,7 @@ impl Access {
             Access::Ids(_) => "IXSCAN { _id: 1 }".into(),
             Access::Scan { .. } => "COLLSCAN".into(),
             Access::Index { key_doc, .. } => format!("IXSCAN {}", crate::expr::json(&El { t: DOC, key: b"", v: key_doc })),
+            Access::Text(s) => format!("IXSCAN {}", crate::expr::json(&El { t: DOC, key: b"", v: &s.key_doc })),
             Access::Or(v) => v.iter().map(Access::summary).collect::<Vec<_>>().join(", "),
         }
     }

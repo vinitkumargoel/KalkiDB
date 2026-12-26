@@ -7,6 +7,7 @@ use crate::follow::{Tap, Token};
 use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::project::Proj;
 use crate::query::{self, Cmp, M, P, Path, key_str};
+use crate::search::absent;
 use crate::store::{Db, MAX_DOC};
 use crate::work::{self, Mem};
 use std::cmp::Ordering;
@@ -187,7 +188,13 @@ fn sub(e: Option<El>, inside: &str) -> Res<Vec<Stage>> {
 fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
     crate::status::stage(name);
     let s = match name {
-        "$match" => Stage::Match(query::parse(if e.t == DOC { e.v } else { return err(15959, "the match filter must be an expression in an object") })?),
+        "$match" => {
+            let m = query::parse_find(if e.t == DOC { e.v } else { return err(15959, "the match filter must be an expression in an object") })?;
+            if at > 0 && m.has_text() {
+                return err(17313, "$match with $text is only allowed as the first pipeline stage");
+            }
+            Stage::Match(m)
+        }
         "$project" => Stage::Project(Proj::parse(if e.t == DOC { e.v } else { return err(15969, "$project specification must be an object") }, false)?),
         "$addFields" | "$set" => Stage::Project(Proj::add_fields(e)?),
         "$unset" => Stage::Project(Proj::unset(e)?),
@@ -272,7 +279,11 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
             if is_empty(d) {
                 return err(40169, "the $facet specification must be a non-empty object");
             }
-            Stage::Facet(iter(d).map(|x| Ok((key_str(x.key)?.to_string(), sub(Some(x), name)?))).collect::<Res<_>>()?)
+            let parts = iter(d).map(|x| Ok((key_str(x.key)?.to_string(), sub(Some(x), name)?))).collect::<Res<Vec<_>>>()?;
+            if parts.iter().any(|(_, p)| matches!(p.first(), Some(Stage::Match(m)) if m.has_text())) {
+                return err(40218, "query requires text score metadata, but it is not available");
+            }
+            Stage::Facet(parts)
         }
         "$setWindowFields" => {
             let d = want_doc(name, e)?;
@@ -1310,6 +1321,9 @@ impl Agg {
         }
         let find = |env: &Env, n: &str| crate::exec::find_any(env.db, env.run, &format!("{}.{n}", env.dbname));
         let mut coll = from.map(|n| find(env, n)).transpose()?.flatten();
+        if let (Some(Stage::Match(m)), Some(n)) = (stages.first(), from) {
+            absent(m, coll.as_ref().filter(|c| !c.is_view()), &format!("{}.{n}", env.dbname))?;
+        }
         let mut depth = 0;
         while let Some(v) = coll.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {
             // what the view shows, then what is asked of it

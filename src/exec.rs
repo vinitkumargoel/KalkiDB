@@ -8,6 +8,7 @@ use crate::log::Log;
 use crate::plan::{self, Access, Choice, Plan, Want};
 use crate::project::Proj;
 use crate::query::{M, Path};
+use crate::search::{self, Hits};
 use crate::mvcc::{Overlay, Seen, View, WAIT};
 use crate::state::{self, Setting};
 use crate::store::{Coll, Data, Db};
@@ -41,12 +42,14 @@ pub struct Run {
     pub settings: Option<Arc<Setting>>,
     /// Did an index filter decide on the plan?
     pub filtered: bool,
+    /// How well the document being given matches a $text.
+    pub score: Option<f64>,
     /// Why the command may not write, if it may not.
     pub blocked: Option<Box<str>>,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, blocked: None }
+        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, score: None, blocked: None }
     }
 }
 impl Run {
@@ -148,6 +151,10 @@ pub struct Scan {
     dry: bool,
     nulls: bool,
     keys: bool,
+    /// Will the documents be put in another order?
+    sorts: bool,
+    /// What a $text has found.
+    hits: Option<Box<Hits>>,
 }
 const CHUNK: i64 = 512;
 
@@ -158,7 +165,14 @@ impl Scan {
             _ => None,
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
-        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys }
+        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, sorts: !q.sort.is_empty(), hits: None }
+    }
+    /// The filter for documents found before: a $text need not be evaluated again as long as nothing has changed.
+    fn again<'a>(&'a self, d: &Data, run: &Run, m: &'a M) -> &'a M {
+        match (&self.access[..], &self.hits) {
+            ([Access::Text(s)], Some(h)) if run.view.is_none() && h.current(d) => &s.rest,
+            _ => m,
+        }
     }
     /// Looks at up to CHUNK entries under one lock, passing each match on until f says stop.
     fn step(&mut self, c: &Coll, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
@@ -197,8 +211,14 @@ impl Scan {
             }
             if let Some(doc) = seen.doc(rid) {
                 run.docs += 1;
-                if m.check(doc)? && !f(rid, doc, run)? {
-                    return Ok(false);
+                if m.check(doc)? {
+                    run.score = self.access.iter().find_map(|a| if let Access::Text(s) = a { s.find.score(doc) } else { None });
+                    if let Some(h) = &mut self.hits {
+                        h.note(rid, run.score);
+                    }
+                    if !f(rid, doc, run)? {
+                        return Ok(false);
+                    }
                 }
                 work::check()?;
             }
@@ -275,6 +295,14 @@ impl Scan {
                 self.done = true;
                 return Ok(true);
             };
+            if let Access::Text(s) = a {
+                let hits = self.hits.get_or_insert_default();
+                let (seen, sorts) = (&mut self.seen, self.sorts || self.access.len() > 1);
+                let go = hits.step(s, d, log, sorts, run, &mut |rid, doc, run| if seen.as_mut().is_some_and(|s| !s.insert(rid)) { Ok(true) } else { f(rid, if keys { EMPTY } else { doc }, run) })?;
+                run.score = None;
+                self.branch += hits.done as usize;
+                return Ok(go);
+            }
             let at = &mut self.at;
             let mut give = |rid: u32, doc: &[u8], run: &mut Run, seen: &mut Option<HashSet<u32>>, by: Option<(&Index, &[u8])>| -> Res<bool> {
                 let hit = if exact { m.check(doc)? } else { m.matches(doc) };
@@ -451,7 +479,7 @@ impl Scan {
                         p = step(p);
                     }
                 }
-                Access::Or(_) => unreachable!(),
+                Access::Text(_) | Access::Or(_) => unreachable!(),
             }
         }
         Ok(true)
@@ -514,6 +542,11 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
                                 i.uses.fetch_add(1, Relaxed);
                             }
                         }
+                        Access::Text(s) => {
+                            if let Some(i) = d.idx.iter().find(|i| i.def.name == s.name) {
+                                i.uses.fetch_add(1, Relaxed);
+                            }
+                        }
                         Access::Or(v) => v.iter().for_each(|a| used(d, a)),
                         _ => {}
                     }
@@ -528,6 +561,10 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
             }
         }
     }
+}
+/// Reads a $text for the text index the collection has.
+fn aim(c: &Coll, m: &mut M) -> Res<()> {
+    if m.has_text() { search::aim(&*c.look()?, m) } else { Ok(()) }
 }
 /// The bytes a sort compares.
 pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
@@ -645,7 +682,8 @@ pub struct Cursor {
 const SORT_MEM: usize = 100 << 20;
 
 impl Cursor {
-    pub fn open(db: &Db, c: Arc<Coll>, q: Query, run: &mut Run) -> Res<Cursor> {
+    pub fn open(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run) -> Res<Cursor> {
+        aim(&c, &mut q.filter)?;
         let plan = make_plan(db, &c, &q, run)?;
         let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, done: false };
         if let Some(v) = &run.view {
@@ -788,7 +826,8 @@ impl Cursor {
                         work::spend(1)?;
                         run.docs += scan.access.iter().any(|a| matches!(a, Access::Index { covered: true, .. })) as u64;
                         let met = if q.keys { key_met(&d, &scan.access, doc) } else { vec![] };
-                        if q.filter.matches(doc) && !take(rid, if q.keys { &met } else { doc }, run)? {
+                        run.score = scan.hits.as_ref().and_then(|h| h.score(rid));
+                        if scan.again(&d, run, &q.filter).matches(doc) && !take(rid, if q.keys { &met } else { doc }, run)? {
                             go = false;
                             break;
                         }
@@ -912,6 +951,11 @@ pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
 /// Finds the first match in order and changes it, all under one write lock.
 /// `f` gets the locked data, the record and its document.
 pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
+    if q.filter.has_text() && !q.filter.aimed() {
+        let mut filter = q.filter.clone();
+        aim(c, &mut filter)?;
+        return change_one(db, c, &Query { filter, sort: q.sort.clone(), skip: q.skip, limit: q.limit, hint: q.hint.clone(), ..Default::default() }, run, f);
+    }
     if let Some(v) = run.view.clone() {
         return change_seen(db, c, q, run, &v, f);
     }
@@ -953,7 +997,10 @@ fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn
             hit = rid;
             Ok(false)
         }) {
-            Err(e) if e.code == KILLED => continue, // its index was dropped: plan again
+            Err(e) if e.code == KILLED => {
+                plan_again(c, run, e)?;
+                continue;
+            }
             r => r?,
         };
         if hit == NO_RID {
@@ -1013,6 +1060,14 @@ fn matches(m: &M, doc: &[u8]) -> Res<bool> {
 pub fn check_live(c: &Coll) -> Res<()> {
     if c.drop.load(Acquire) { err(MOVED, "the collection was dropped") } else { Ok(()) }
 }
+/// After a plan has lost its index a write makes another one, unless the collection itself is gone.
+fn plan_again(c: &Coll, run: &Run, e: Err) -> Res<()> {
+    match c.drop.load(Acquire) {
+        true if run.view.is_none() => check_live(c),
+        true => Err(e),
+        false => Ok(()),
+    }
+}
 /// The command should look its collection up again.
 pub const MOVED: i32 = -2;
 /// An index or collection a query was using is gone.
@@ -1021,13 +1076,17 @@ pub const KILLED: i32 = 175;
 /// The one _id a filter asks for.
 pub fn single_id(m: &M) -> Option<El<'_>> {
     use crate::query::{Cmp, P};
+    if m.has_text() {
+        return None;
+    }
     m.conjuncts().iter().find_map(|m| match m {
         M::Path(p, P::Cmp(Cmp::Eq, v)) if p.s == "_id" && !matches!(v.t, ARRAY | REGEX) => Some(v.el()),
         _ => None,
     })
 }
 /// Changes every match, a group of records per lock.
-pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
+pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
+    aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
     // the full list first, so that documents an update moves in an index are not met again
     let rids = list(db, c, &q, run)?;
@@ -1082,13 +1141,17 @@ fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
             rids.push(rid);
             Ok(true)
         }) {
-            Err(e) if e.code == KILLED => rids.clear(), // its index was dropped: plan again
+            Err(e) if e.code == KILLED => {
+                plan_again(c, run, e)?;
+                rids.clear();
+            }
             r => return r.map(|_| rids),
         };
     }
 }
 /// Removes every match, on a member of a replica set. The oplog shows ten at a time as one entry, the last of them first, as in MongoDB.
-pub fn remove_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, n: &mut i64) -> Res<()> {
+pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut i64) -> Res<()> {
+    aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
     let rids = list(db, c, &q, run)?;
     let mut left = &rids[..];
@@ -1135,7 +1198,13 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, n: &mut i64)
 }
 /// Is there a match? Asked with the write lock held, before an upsert inserts.
 pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> Res<bool> {
-    let m = &q.filter;
+    let mut own;
+    let mut m = &q.filter;
+    if m.has_text() {
+        own = m.clone();
+        search::aim(d, &mut own)?;
+        m = &own;
+    }
     // through the same index: one with gaps would otherwise see less than this does, and the upsert would never end
     let hint = q.hint.as_ref().and_then(|h| get(h, b""));
     let only = state::allowed(c, q, run);

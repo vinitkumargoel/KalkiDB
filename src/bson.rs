@@ -325,7 +325,7 @@ impl<'a> El<'a> {
     pub fn str_bytes(&self) -> &'a [u8] {
         &self.v[4..self.v.len() - 1]
     }
-    fn text(&self) -> std::borrow::Cow<'a, str> {
+    pub fn text(&self) -> std::borrow::Cow<'a, str> {
         String::from_utf8_lossy(self.str_bytes())
     }
     pub fn as_str(&self) -> Option<&'a str> {
