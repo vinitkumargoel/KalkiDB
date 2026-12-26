@@ -335,6 +335,8 @@ pub struct Vm {
     /// What library functions hold on to while scripts run below them.
     pub temp: Vec<Val>,
     pub global: Id,
+    /// Have the global variables of a command been made?
+    pub scoped: bool,
     pub bytes: usize,
     pub gc_at: usize,
     pub mem: Mem,
@@ -1002,8 +1004,10 @@ impl<'a> Js<'a> {
                 let f = String::from_utf8_lossy(&e.v[i + 1..e.v.len() - 1]).into_owned();
                 crate::js_text::new_regex(self, &s, &f)?
             }
-            CODE => {
-                let s = String::from_utf8_lossy(e.str_bytes()).into_owned();
+            CODE | CODEWS => {
+                // a scope is dropped, as the shell does
+                let v = if e.t == CODE { e.v } else { scope(e.v).map_or(e.v, |s| s.0) };
+                let s = String::from_utf8_lossy(&v[4..v.len() - 1]).into_owned();
                 crate::js::code_value(self, &s)?
             }
             t => {

@@ -52,6 +52,7 @@ mod js_use;
 mod js_vm;
 mod lock;
 mod log;
+mod mapreduce;
 mod member;
 mod merge;
 mod mesh;

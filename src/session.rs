@@ -269,7 +269,7 @@ impl Concern {
 
 /// Commands that read, and so take a read concern other than "local".
 pub fn reads(name: &str) -> bool {
-    matches!(name, "find" | "count" | "distinct" | "aggregate" | "explain" | "getMore" | "dbHash" | "mapReduce")
+    matches!(name, "find" | "count" | "distinct" | "aggregate" | "explain" | "getMore" | "dbHash")
 }
 /// Checks a readConcern as far as that needs nothing but the command.
 pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
@@ -327,7 +327,7 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
         }
         shown
     };
-    if !free && name != "setDefaultRWConcern" && (level != "local" && !reads(name) || snapshot && name == "count") {
+    if !free && name != "setDefaultRWConcern" && (level != "local" && !(name == "mapReduce" && level == "available") && !reads(name) || snapshot && name == "count") {
         let what = if reads(name) { "read concern snapshot not supported" } else { "read concern not supported" };
         return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {what}", shown()));
     }

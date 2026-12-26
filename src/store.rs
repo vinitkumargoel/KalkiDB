@@ -444,7 +444,7 @@ struct Stored {
 impl Stored {
     fn read(path: &Path) -> io::Result<Stored> {
         let b = std::fs::read(path)?;
-        if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..], 0).is_err() {
+        if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..]).is_err() {
             return Err(io::Error::other("catalog: the catalog file is damaged"));
         }
         let mut s = Stored { next: 1, next_local: LOCAL | 1, ..Default::default() };
@@ -876,7 +876,7 @@ impl Db {
         // each command is an entry of its own; the last one brings what changed
         let last = said.split_off(said.len().saturating_sub(1));
         if let Some(note) = self.note_of(cat, last) {
-            if validate(&note, 0).is_err() {
+            if validate(&note).is_err() {
                 return err(15, "these settings are nested too deeply to be stored");
             }
             let mut notes: Vec<Vec<u8>> = said.into_iter().map(|c| oplog::catalog_note(&[c], EMPTY)).collect();
@@ -983,7 +983,7 @@ impl Db {
         list("roles", &mut cat.roles.iter().map(Role::entry));
         o.end(d);
         // what cannot be read back must not replace what can
-        if validate(&o[8..], 0).is_err() {
+        if validate(&o[8..]).is_err() {
             return err(15, "these settings are nested too deeply to be stored");
         }
         let sum = hash_bytes(7, &o[8..]);
@@ -1628,14 +1628,19 @@ impl Data {
         }
         Ok(())
     }
-    /// The last look at a document before it is stored.
-    pub fn storable(doc: &[u8]) -> Res<()> {
+    /// Can any collection store this document?
+    pub fn acceptable(doc: &[u8]) -> Res<()> {
         if doc.len() > MAX_DOC + 16384 {
             return err(10334, format!("BSONObj size: {} is invalid. Size must be between 0 and 16793600(16MB)", doc.len()));
         }
         if too_deep(doc) {
-            return err(15, "the document is nested too deeply to be stored");
+            return err(15, format!("cannot insert document :: caused by :: object exceeds {MAX_DEPTH} levels of nesting"));
         }
+        Ok(())
+    }
+    /// The last look at a document before it is stored.
+    pub fn storable(doc: &[u8]) -> Res<()> {
+        Self::acceptable(doc)?;
         work::check()?; // a filter that gave up may have led here
         work::pin();
         Ok(())

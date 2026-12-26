@@ -816,7 +816,7 @@ impl Rule {
                 Rule::List(v) => array(o, "details", |o, n| {
                     for (i, (x, s)) in iter(e.v).zip(v).enumerate().filter(|(_, (x, s))| !s.test(x)) {
                         item(o, n, |o| {
-                            o.i32("itemIndex", i as i32);
+                            o.i64("itemIndex", i as i64);
                             s.explain(nth("items", i), &x, "details", o);
                         });
                     }

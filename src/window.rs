@@ -2,6 +2,7 @@
 use crate::acc::{AccDef, Op, St};
 use crate::agg::{Env, Sink, made};
 use crate::bson::*;
+use crate::meta;
 use crate::date;
 use crate::dec::Dec;
 use crate::err::*;
@@ -22,13 +23,14 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
     let mut rows: Vec<Row> = Vec::with_capacity(docs.len());
     for (i, d) in docs.iter().enumerate() {
         let (mut p, mut k) = (vec![], vec![]);
-        let v = by.eval(&Ctx::new(d))?;
+        let (d, meta) = apart(d);
+        let v = meta::with(meta.to_vec(), || by.eval(&Ctx::new(d)))?;
         match v.t {
             ARRAY => return array_partition(),
             MISSING => encode(&V::null().el(), &mut p),
             _ => encode(&v.el(), &mut p),
         }
-        sort_key(d, sort, &mut k)?;
+        meta::with(meta.to_vec(), || sort_key(d, sort, &mut k))?;
         work::spend(d.len() / 64 + 1)?;
         mem.grow((p.len() + k.len() + 80) as isize)?;
         rows.push((p, k, i));
@@ -40,7 +42,8 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
         let p = Part { docs: &docs, rows };
         let mut runs = out.iter().zip(&decs).map(|(w, d)| Run::new(w, &p, d)).collect::<Res<Vec<_>>>()?;
         for i in 0..rows.len() {
-            let mut d = p.doc(i).to_vec();
+            let (d, meta) = p.doc(i);
+            let mut d = d.to_vec();
             for r in &mut runs {
                 work::spend(1)?;
                 let v = r.next(i)?;
@@ -50,12 +53,16 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
                 d = o;
             }
             made(&d)?;
-            if !sink(&d, env)? {
+            if !meta::with(meta.to_vec(), || sink(&d, env))? {
                 return Ok(());
             }
         }
     }
     Ok(())
+}
+/// A document and what is known of it, which follows it.
+fn apart(held: &[u8]) -> (&[u8], &[u8]) {
+    held.split_at(rd32(held) as usize)
 }
 /// Writes a document or array with a value set at a path, in all documents of an array on the way.
 fn put(e: &El, segs: &[Box<[u8]>], v: &El, o: &mut Vec<u8>) {
@@ -102,11 +109,12 @@ struct Part<'d> {
     rows: &'d [Row],
 }
 impl<'d> Part<'d> {
-    fn doc(&self, i: usize) -> &'d [u8] {
-        &self.docs[self.rows[i].2]
+    fn doc(&self, i: usize) -> (&'d [u8], &'d [u8]) {
+        apart(&self.docs[self.rows[i].2])
     }
     fn eval(&self, e: &'d Ex, i: usize) -> Res<V<'d>> {
-        e.eval(&Ctx::new(self.doc(i)))
+        let (doc, meta) = self.doc(i);
+        meta::with(meta.to_vec(), || e.eval(&Ctx::new(doc)))
     }
 }
 /// What a function remembers between rows.
@@ -248,10 +256,10 @@ impl<'d> Run<'d> {
             let grew = match &mut self.s {
                 State::Grow(st, last) => {
                     *last = None;
-                    let d = p.doc(i);
+                    let (d, _) = p.doc(i);
                     w.acc.add(st, &Ctx::new(d), d)?
                 }
-                State::Slide(s) => s.add(arg(i)?, p.doc(i))?,
+                State::Slide(s) => s.add(arg(i)?, p.doc(i).0)?,
                 State::Ends(e) => {
                     let v = arg(i)?;
                     e.0.add(v.clone(), EMPTY)? + e.1.add(v, EMPTY)?
