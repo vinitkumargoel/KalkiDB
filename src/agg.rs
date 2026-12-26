@@ -10,6 +10,7 @@ use crate::geonear::GeoNear;
 use crate::meta;
 use crate::project::Proj;
 use crate::query::{Cmp, M, P, Path};
+use crate::search::absent;
 use crate::stage::{At, parse};
 use crate::store::{Db, MAX_DOC};
 use crate::window::windows;
@@ -880,6 +881,9 @@ impl Agg {
         }
         let find = |env: &Env, n: &str| crate::exec::find_any(env.db, env.run, &format!("{}.{n}", env.dbname));
         let mut coll = from.map(|n| find(env, n)).transpose()?.flatten();
+        if let (Some(Stage::Match(m)), Some(n)) = (stages.first(), from) {
+            absent(m, coll.as_ref().filter(|c| !c.is_view()), &format!("{}.{n}", env.dbname))?;
+        }
         let mut depth = 0;
         while let Some(v) = coll.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {
             // what the view shows, then what is asked of it

@@ -28,7 +28,7 @@ fn provenance(of: &str, e: &El) -> Res<()> {
 }
 
 /// Commands that write, and so take a write concern.
-fn writes(name: &str) -> bool {
+pub fn writes(name: &str) -> bool {
     matches!(
         name,
         "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "aggregate" | "applyOps" | "appendOplogNote"

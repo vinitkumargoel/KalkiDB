@@ -1,9 +1,9 @@
 //! Users and roles: the commands that make, change and list them, and the system collections they show up in.
+use crate::params;
 use crate::auth::{self, Mech};
 use crate::bson::*;
 use crate::cmd::{Cx, Need, Spec};
 use crate::err::*;
-use crate::params;
 use crate::query;
 use crate::rights::{self, On};
 use crate::store::{Catalog, Role, User, put_roles};
@@ -918,7 +918,7 @@ pub fn stages(b: &[u8]) -> Res<V<'static>> {
         v.push(V::own(DOC, o));
     };
     if let Some(f) = get(b, b"filter").filter(|f| f.t == DOC) {
-        query::parse(f.v)?;
+        query::parse_filter(f.v)?;
         add("$match", DOC, f.v);
     }
     if let Some(s) = get(b, b"sort").filter(|s| s.t == DOC && !is_empty(s.v) && get(s.v, b"$natural").is_none()) {

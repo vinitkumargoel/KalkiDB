@@ -1,0 +1,669 @@
+//! How a member gets the records it lacks from another: the thread that asks for them, the commands that hand them out, going back
+//! to the last common record after a failover, and the copy of everything a new member begins with.
+use crate::replay::Applier;
+use crate::bson::*;
+use crate::cmd::{Cx, Server};
+use crate::err::*;
+use crate::exec::now_ms;
+use crate::log::{Log, NOTE, PUT, Rec, Stamp};
+use crate::member::{get_stamp, order, put_stamp};
+use crate::oplog;
+use crate::peer::Peer;
+use crate::repl::{Repl, Role, State};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
+
+/// Bytes of records in one answer, about.
+const BATCH: usize = 4 << 20;
+/// Records at the end of the log that are compared at once to find the last common one.
+const COMPARE: usize = 100_000;
+/// Behind records on their way: kind (and whether more of its group follow), collection, record id, sizes of document and trailer.
+const HEAD: usize = 20;
+
+fn put_rec(o: &mut Vec<u8>, r: &Rec) {
+    for n in [r.kind | (r.part as u32) << 8, r.coll, r.rid, r.data.len() as u32, r.tail.len() as u32] {
+        o.extend_from_slice(&n.to_le_bytes());
+    }
+    o.extend_from_slice(r.data);
+    o.extend_from_slice(r.tail);
+}
+fn get_recs(mut b: &[u8]) -> Res<Vec<Rec<'_>>> {
+    let mut v = vec![];
+    while !b.is_empty() {
+        let cut = || Err { code: 1, msg: "records from another member are damaged".into(), extra: vec![] };
+        let h = b.get(..HEAD).ok_or_else(cut)?;
+        let (k, n, t) = (rd32(h), rd32(&h[12..]) as usize, rd32(&h[16..]) as usize);
+        let data = b.get(HEAD..HEAD + n).ok_or_else(cut)?;
+        let tail = b.get(HEAD + n..HEAD + n + t).ok_or_else(cut)?;
+        v.push(Rec { kind: k & 3, coll: rd32(&h[4..]), rid: rd32(&h[8..]), data, tail, part: k >> 8 != 0, size: crate::log::rec_size(n + if t > 0 { t + 4 } else { 0 }) });
+        b = &b[HEAD + n + t..];
+    }
+    Ok(v)
+}
+fn put_recs(o: &mut Vec<u8>, b: &[u8]) {
+    o.raw(BIN, b"recs", &[&(b.len() as u32).to_le_bytes()[..], &[0], b].concat());
+    o.i64("sum", hash_bytes(9, b) as i64);
+}
+fn recs_of(d: &[u8]) -> Res<&[u8]> {
+    let b = get(d, b"recs").filter(|e| e.t == BIN).and_then(|e| e.v.get(5..)).unwrap_or(&[]);
+    if hash_bytes(9, b) != opt_int(d, "sum", 0) as u64 {
+        return err(1, "records from another member were damaged on the way");
+    }
+    Ok(b)
+}
+
+// ---- the member that hands them out ----
+
+/// Where a member that asks again and again will go on: behind this optime and so many records, at this place in the log.
+#[derive(Clone, Copy)]
+pub struct Mark {
+    after: (u32, u64),
+    skip: usize,
+    at: (u64, u64),
+}
+fn repl<'a>(cx: &Cx<'a>) -> Res<&'a Arc<Repl>> {
+    cx.srv.repl.as_ref().map_or_else(|| err(76, crate::repl::NONE), Ok)
+}
+enum Place {
+    Here((u64, u64)),
+    /// The log no longer goes back that far.
+    Gone,
+    /// There is no such record here.
+    Differs,
+}
+/// Finds the end of the record with this optime.
+fn place(log: &Log, after: &Stamp) -> Place {
+    let (seq, before) = log.bottom();
+    let mut at = log.seek(after.ts.saturating_sub(1));
+    if at.0 <= seq {
+        if before.ts > after.ts {
+            return Place::Gone;
+        }
+        if at.0 < seq {
+            at = log.first_of(seq);
+        }
+        if order(&before) == order(after) {
+            return Place::Here(log.first_of(seq));
+        }
+    }
+    let mut found = None;
+    let there = log.walk(&mut at, &mut |off, r| match r.stamp() {
+        Some(s) if s.ts == after.ts => {
+            if s.term == after.term && !r.part {
+                found = Some((log.info(off).seq.load(Acquire), off % crate::log::SEG + r.size));
+            }
+            true
+        }
+        Some(s) => s.ts < after.ts,
+        None => true,
+    });
+    match found {
+        Some(p) => Place::Here(p),
+        None if !there => Place::Gone,
+        None => Place::Differs,
+    }
+}
+/// Hands out the records after an optime, and waits for new ones if there are none.
+pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let r = repl(cx)?;
+    let (srv, b) = (cx.srv, cx.body);
+    let log = &srv.db.log;
+    let (who, after, skip, known) = (opt_int(b, "id", -1), get_stamp(b, "after"), opt_int(b, "skip", 0) as usize, opt_int(b, "known", 0) as u64);
+    {
+        let mut st = r.lock();
+        st.see_term(r, srv, opt_int(b, "term", -1));
+        if !matches!(st.role, Role::Primary | Role::Secondary | Role::Recovering) || log.last().ts == 0 {
+            return err(13436, format!("this member has nothing to copy: it is in state {}", st.role.name()));
+        }
+    }
+    let _still = log.reading.read().unwrap();
+    let mark = r.marks.lock().unwrap().get(&who).copied().filter(|m| m.after == order(&after) && m.skip == skip);
+    let mut out = vec![];
+    let mut verdict = "";
+    let mut next = Mark { after: order(&after), skip, at: (0, 0) };
+    if order(&log.last()) < order(&after) {
+        verdict = "behind";
+    } else {
+        let (at, mut pass) = match mark {
+            Some(m) => (Some(m.at), 0),
+            None => match place(log, &after) {
+                Place::Here(p) => (Some(p), skip),
+                Place::Gone => (verdict = "gone", (None, 0)).1,
+                Place::Differs => (verdict = "differs", (None, 0)).1,
+            },
+        };
+        if let Some(mut at) = at {
+            let there = log.walk(&mut at, &mut |_, r| {
+                let Some(s) = r.stamp() else { return true }; // copies the cleaner has made
+                if pass > 0 {
+                    pass -= 1;
+                    return true;
+                }
+                if out.len() >= BATCH {
+                    return false;
+                }
+                put_rec(&mut out, r);
+                if r.part { next.skip += 1 } else { (next.after, next.skip) = (order(&s), 0) }
+                true
+            });
+            next.at = at;
+            if !there {
+                r.marks.lock().unwrap().remove(&who);
+                verdict = "again";
+            }
+        }
+    }
+    drop(_still);
+    let safe = srv.db.committed.load(Acquire);
+    let most = Duration::from_millis(opt_int(b, "wait", 0).max(0) as u64);
+    if verdict.is_empty() {
+        r.marks.lock().unwrap().insert(who, next);
+        if out.is_empty()
+            && safe <= known
+            && !most.is_zero()
+            && let Some(e) = cx.later(most)
+        {
+            return Err(e);
+        }
+    }
+    let st = r.lock();
+    if !verdict.is_empty() {
+        o.str("verdict", verdict);
+    }
+    put_recs(o, &out);
+    o.i64("safe", safe as i64);
+    put_stamp(o, "last", &log.last());
+    o.i64("term", st.kept.term);
+    if let (true, Some(p), Some(c)) = (st.primary_up(), st.primary, &st.kept.config) {
+        o.i64("primaryId", c.members[p].id);
+    }
+    Ok(())
+}
+/// Finds the newest of the given records that is here too.
+pub fn common(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    repl(cx)?;
+    let log = &cx.srv.db.log;
+    // oldest first: optime and term
+    let list: Vec<(u64, u32)> = get(cx.body, b"at").and_then(|e| e.v.get(5..)).unwrap_or(&[]).chunks_exact(12).map(|b| (rd64(b), rd32(&b[8..]))).collect();
+    let Some(first) = list.first() else { return Ok(()) };
+    let (_, before) = log.bottom();
+    let mut found = list.iter().rev().find(|x| **x == (before.ts, before.term)).copied();
+    let _still = log.reading.read().unwrap();
+    let mut n = 0;
+    let mut at = log.seek(first.0.saturating_sub(1));
+    log.walk(&mut at, &mut |_, r| {
+        let Some(s) = r.stamp() else { return true };
+        while n < list.len() && list[n].0 < s.ts {
+            n += 1;
+        }
+        if n < list.len() && list[n] == (s.ts, s.term) {
+            found = found.max(Some(list[n]));
+        }
+        n < list.len()
+    });
+    if let Some((ts, term)) = found {
+        put_stamp(o, "last", &Stamp { ts, term, wall: 0, flags: 0 });
+    }
+    Ok(())
+}
+/// Hands out everything there is, for a new member: first the catalog, then the documents of one collection after the other.
+pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let r = repl(cx)?;
+    let db = &cx.srv.db;
+    if !r.lock().whole() || db.log.last().ts == 0 {
+        return err(13436, "this member has nothing to copy");
+    }
+    let Some(id) = cx.arg.as_i64().filter(|n| *n > 0) else {
+        let sessions = db.sessions.export(); // before the optime: what they do after it is in the log
+        let (cat, at) = db.export()?;
+        o.doc("catalog", &cat);
+        put_stamp(o, "at", &at);
+        o.doc("sessions", &sessions);
+        return Ok(());
+    };
+    let c = db.catalog()?.colls.values().find(|c| c.id as i64 == id).cloned();
+    let mut out = vec![];
+    let mut next = -1;
+    if let Some(c) = c {
+        let d = c.look()?;
+        let from = opt_int(cx.body, "from", -1);
+        let start = if from < 0 { 0 } else { (d.ids.from_start(from as u32) + 1).max(0) as usize };
+        for p in start..d.ids.len() {
+            let rid = d.ids.at(p as i64);
+            let Some(doc) = d.doc(&db.log, rid) else { continue };
+            put_rec(&mut out, &Rec { kind: PUT, coll: c.id, rid, data: doc, size: 0, tail: &[], part: false });
+            if out.len() >= BATCH {
+                next = rid as i64;
+                break;
+            }
+        }
+    }
+    put_recs(o, &out);
+    o.i64("next", next);
+    put_stamp(o, "last", &db.log.last());
+    Ok(())
+}
+
+// ---- the member that asks ----
+
+/// Starts this process over: what is on disk is all that counts. The clients connect again.
+pub fn start_over(srv: &Server, why: &str) -> ! {
+    use std::os::unix::process::CommandExt;
+    eprintln!("replication: starting over: {why}");
+    srv.db.log.sync();
+    let mut args = std::env::args_os();
+    let name = args.next().unwrap_or_default();
+    let exe = std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or("/proc/self/exe".into());
+    let e = std::process::Command::new(exe).arg0(name).args(args).exec();
+    eprintln!("fatal: cannot start over: {e}");
+    std::process::abort()
+}
+struct Source {
+    id: i64,
+    host: String,
+    moves: u64,
+}
+impl Repl {
+    /// Picks the member to copy from. None: there is nobody, or no need.
+    fn source(&self, srv: &Server, st: &mut State) -> Option<Source> {
+        let (c, me) = (st.kept.config.as_ref()?, st.me?);
+        let catching = st.role == Role::Primary && st.catching.is_some();
+        if c.members[me].arbiter || !(catching || matches!(st.role, Role::Secondary | Role::Startup2 | Role::Recovering)) {
+            return None;
+        }
+        let (mine, limit, now) = (order(&srv.db.log.last()), st.timeout(), Instant::now());
+        let own = &c.members[me].host;
+        let good = |i: usize, strict: bool| {
+            let x = &st.others[i];
+            let m = &c.members[i];
+            i != me && !m.arbiter && x.up(limit) && matches!(x.role, Role::Primary | Role::Secondary) && x.avoid.is_none_or(|t| t <= now) && (x.role == Role::Primary && !catching || order(&x.applied) > mine && x.source != *own) && !(strict && (m.hidden && !c.members[me].hidden || m.delay > c.members[me].delay))
+        };
+        let far = |strict: bool| (0..c.members.len()).filter(|&i| good(i, strict)).max_by_key(|&i| (order(&st.others[i].applied), -st.others[i].ping));
+        let i = if catching {
+            Some(st.catching.as_ref().unwrap().from).filter(|&i| good(i, false)).or_else(|| far(false))
+        } else {
+            let asked = st.asked.as_ref().and_then(|h| c.members.iter().position(|m| m.host == *h)).filter(|&i| good(i, false));
+            let first = st.primary.filter(|&p| p != me && good(p, false));
+            asked.or(first).or_else(|| if c.chaining || st.primary.is_none() { far(true).or_else(|| far(false)) } else { None })
+        }?;
+        Some(Source { id: c.members[me].id, host: c.members[i].host.clone(), moves: self.moves.load(Acquire) })
+    }
+    /// Copies from others for as long as the server runs.
+    pub fn follow(&self, srv: &Arc<Server>) {
+        let mut said = String::new();
+        while !srv.quit.load(Acquire) {
+            let src = {
+                let mut st = self.lock();
+                let s = self.source(srv, &mut st);
+                let host = s.as_ref().map(|s| s.host.clone());
+                if st.source != host {
+                    st.source = host;
+                    self.tell(&mut st);
+                }
+                let Some(s) = s else {
+                    drop(self.news.wait_timeout(st, Duration::from_millis(100)).unwrap());
+                    continue;
+                };
+                s
+            };
+            let limit = self.lock().timeout();
+            let r = Peer::dial(&src.host, limit).and_then(|mut p| self.stream(srv, &src, &mut p));
+            if let Err(e) = r {
+                let msg = format!("copying from {}: {}", src.host, e.msg);
+                if said != msg {
+                    eprintln!("replication: {msg}");
+                    said = msg;
+                }
+                let mut st = self.lock();
+                if self.moves.load(Acquire) == src.moves
+                    && let Some(x) = st.others.iter_mut().find(|x| x.host == src.host)
+                {
+                    x.avoid = Some(Instant::now() + Duration::from_millis(500));
+                }
+                drop(st);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    /// Asks for the records after a place. While it waits it looks whether it should stop: `moves` has changed since.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_for(&self, srv: &Server, moves: Option<u64>, me: i64, p: &mut Peer, after: &Stamp, skip: usize, wait: Duration) -> Res<Vec<u8>> {
+        let (term, limit) = {
+            let st = self.lock();
+            (st.kept.term, st.timeout())
+        };
+        let body = oplog::doc(|o| {
+            o.i32("_pullRecords", 1);
+            o.i64("id", me);
+            o.i64("term", term);
+            put_stamp(o, "after", after);
+            o.i64("skip", skip as i64);
+            o.i64("known", srv.db.committed.load(Acquire) as i64);
+            o.i64("wait", wait.as_millis() as i64);
+            o.str("$db", "admin");
+        });
+        let d = p.call_while(&body, wait + limit, &|| moves.is_none_or(|m| self.moves.load(Acquire) == m) && !srv.quit.load(Acquire))?;
+        let mut st = self.lock();
+        st.see_term(self, srv, opt_int(&d, "term", -1));
+        // a member that sees the primary is as good as the primary
+        if opt_int(&d, "term", -1) == st.kept.term
+            && let Some(id) = get(&d, b"primaryId").and_then(|e| e.as_i64())
+            && let Some(i) = st.others.iter().position(|x| x.id == id).filter(|i| Some(*i) != st.me)
+        {
+            if st.primary != Some(i) {
+                st.primary = Some(i);
+                self.changed(srv);
+            }
+            st.hear_primary();
+        }
+        Ok(d)
+    }
+    fn stream(&self, srv: &Arc<Server>, src: &Source, p: &mut Peer) -> Res<()> {
+        let db = &srv.db;
+        if db.log.last().ts == 0 || self.lock().role == Role::Startup2 {
+            return self.first_copy(srv, src, p);
+        }
+        // what a former primary has open ends now, or its claims would be in the way
+        while db.sessions.open() {
+            db.sessions.kill(db, None);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut to = Applier::default();
+        // records of a group whose end has yet to come
+        let mut pending: Vec<u8> = vec![];
+        let mut skip = 0;
+        while self.moves.load(Acquire) == src.moves && !srv.quit.load(Acquire) {
+            let after = db.log.last();
+            let wait = Duration::from_millis((self.lock().timeout().as_millis() as u64 / 2).min(2000));
+            let d = self.ask_for(srv, Some(src.moves), src.id, p, &after, skip, wait)?;
+            match opt_str(&d, "verdict") {
+                None => {}
+                Some("differs") => return self.go_back(srv, p),
+                Some("behind") => {
+                    // the primary always knows better, whatever it has
+                    let last = get_stamp(&d, "last");
+                    if order(&last) < order(&after) {
+                        return err(1, format!("it is behind this member, at {:?}", order(&last)));
+                    }
+                }
+                Some("gone") => {
+                    let mut st = self.lock();
+                    if st.role == Role::Secondary {
+                        st.role = Role::Recovering;
+                        self.changed(srv);
+                    }
+                    return err(1, "its log does not go back as far as this member's end: it has to start again with an empty directory, or a member with a longer log has to come back");
+                }
+                Some(_) => continue,
+            }
+            {
+                let mut st = self.lock();
+                if st.role == Role::Recovering {
+                    st.role = Role::Secondary;
+                    self.changed(srv);
+                }
+            }
+            let more = recs_of(&d)?;
+            pending.extend_from_slice(more);
+            let recs = get_recs(&pending)?;
+            let mut whole = recs.iter().rposition(|r| !r.part).map_or(0, |i| i + 1);
+            skip = recs.len() - whole;
+            let bytes = recs[..whole].iter().map(|r| HEAD + r.data.len() + r.tail.len()).sum::<usize>();
+            let mut done = 0;
+            while done < whole {
+                let n = self.due(&recs[done..whole]);
+                if n == 0 {
+                    // a member that is to stay behind
+                    if self.moves.load(Acquire) != src.moves || srv.quit.load(Acquire) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                to.run(db, &recs[done..done + n])?;
+                done += n;
+                self.applied(srv);
+            }
+            if std::mem::take(&mut to.settings) {
+                crate::state::load(db)?;
+            }
+            // (once there is a user, nobody gets in without one any more)
+            if srv.auth && !srv.settled.load(Relaxed) && !db.catalog()?.users.is_empty() {
+                srv.settled.store(true, Relaxed);
+            }
+            whole = bytes;
+            drop(recs);
+            pending.drain(..whole);
+            if pending.is_empty() {
+                pending = vec![]; // a large transaction leaves no large buffer
+            }
+            // up to its own end this member now has the same records as the other
+            self.committed(srv, (opt_int(&d, "safe", 0) as u64).min(db.log.last().ts));
+        }
+        Ok(())
+    }
+    /// How many of these records this member may have by now. Whole groups only.
+    fn due(&self, recs: &[Rec]) -> usize {
+        let st = self.lock();
+        let delay = match (&st.kept.config, st.me) {
+            (Some(c), Some(me)) => c.members[me].delay,
+            _ => 0,
+        };
+        if delay == 0 {
+            return recs.len();
+        }
+        let upto = now_ms() - delay * 1000;
+        let n = recs.iter().position(|r| r.stamp().unwrap().wall > upto).unwrap_or(recs.len());
+        recs[..n].iter().rposition(|r| !r.part).map_or(0, |i| i + 1)
+    }
+    /// New records are in the log: has them put on disk, and tells everyone who waits.
+    fn applied(&self, srv: &Server) {
+        let log = &srv.db.log;
+        log.ask_sync(log.written());
+        let mut st = self.lock();
+        self.tell(&mut st);
+        if st.catching.is_some() {
+            self.news.notify_all();
+        }
+        drop(st);
+        srv.ring();
+    }
+
+    // ---- going back ----
+
+    /// The newest records here were never on a majority, and another primary has gone on without them. Finds the last common
+    /// one and starts over from there.
+    fn go_back(&self, srv: &Arc<Server>, p: &mut Peer) -> Res<()> {
+        let db = &srv.db;
+        {
+            let mut st = self.lock();
+            if st.role == Role::Primary {
+                return err(1, "its records differ from those of this primary");
+            }
+            st.role = Role::Rollback;
+            self.changed(srv);
+        }
+        let r = self.find_common(srv, p);
+        let mut st = self.lock();
+        match r {
+            Ok(cut) => {
+                if st.role != Role::Rollback {
+                    return Ok(());
+                }
+                let mut next = st.kept.clone();
+                next.cut = Some(cut);
+                self.keep(&next)?;
+                st.kept = next;
+                // nothing that depends on the records that go may leave any more
+                start_over(srv, &format!("undoing changes after {}:{} that never reached a majority; now at {}:{}", cut >> 32, cut as u32, db.log.last().ts >> 32, db.log.last().ts as u32))
+            }
+            Err(e) => {
+                st.role = Role::Recovering;
+                self.changed(srv);
+                Err(e)
+            }
+        }
+    }
+    fn find_common(&self, srv: &Server, p: &mut Peer) -> Res<u64> {
+        let log = &srv.db.log;
+        let safe = srv.db.committed.load(Acquire);
+        let mut own: Vec<(u64, u32)> = vec![];
+        {
+            let _still = log.reading.read().unwrap();
+            let (seq, before) = log.bottom();
+            let mut at = log.seek(safe.saturating_sub(1));
+            if at.0 <= seq {
+                at = log.first_of(seq);
+                own.push((before.ts, before.term));
+            }
+            log.walk(&mut at, &mut |_, r| {
+                if let Some(s) = r.stamp().filter(|s| s.ts >= safe && !r.part) {
+                    own.push((s.ts, s.term));
+                }
+                true
+            });
+        }
+        while !own.is_empty() {
+            let part = own.split_off(own.len().saturating_sub(COMPARE));
+            let b: Vec<u8> = part.iter().flat_map(|(ts, t)| ts.to_le_bytes().into_iter().chain(t.to_le_bytes())).collect();
+            let d = p.call(
+                &oplog::doc(|o| {
+                    o.i32("_commonRecord", 1);
+                    o.raw(BIN, b"at", &[&(b.len() as u32).to_le_bytes()[..], &[0], &b].concat());
+                    o.str("$db", "admin");
+                }),
+                Duration::from_secs(30),
+            )?;
+            let s = get_stamp(&d, "last");
+            if s.ts != 0 {
+                return Ok(s.ts);
+            }
+        }
+        err(1, "there is no common record left in the logs, so this member cannot go back; it has to start again with an empty directory")
+    }
+
+    // ---- the first copy ----
+
+    /// Copies everything: the documents as they are met, and the log from where that began. Whatever changed in between, the
+    /// newest record of each document wins when the files are read, which is what happens in the end.
+    fn first_copy(&self, srv: &Arc<Server>, src: &Source, p: &mut Peer) -> Res<()> {
+        let db = &srv.db;
+        let set = |n: i64| -> Res<()> {
+            let mut st = self.lock();
+            let mut next = st.kept.clone();
+            next.copying = n;
+            self.keep(&next)?;
+            st.kept = next;
+            Ok(())
+        };
+        if !db.log.empty() || !db.catalog()?.colls.is_empty() {
+            // data from before this server was a member, or half a copy
+            set(if self.lock().kept.copying == 2 { 2 } else { 1 })?;
+            start_over(srv, "making way for a copy of the set's data");
+        }
+        set(2)?;
+        let ask = |p: &mut Peer, id: i64, from: i64| {
+            let b = oplog::doc(|o| {
+                o.i64("_copyData", id);
+                o.i64("from", from);
+                o.str("$db", "admin");
+            });
+            p.call_while(&b, Duration::from_secs(60), &|| !srv.quit.load(Acquire))
+        };
+        eprintln!("replication: copying everything from {}", src.host);
+        let d = ask(p, 0, 0)?;
+        let begin = get_stamp(&d, "at");
+        let cat = opt_doc(&d, "catalog");
+        db.log.begin_after(begin)?;
+        db.import(cat, begin.ts)?;
+        db.log.keep(NOTE, 0, 0, opt_doc(&d, "sessions"))?;
+        let (mut upto, mut after, mut skip) = (begin, begin, 0);
+        let mut half: Vec<u8> = vec![];
+        // the log goes along, so that the other's does not move on too far
+        let mut drain = |p: &mut Peer, upto: &Stamp| -> Res<()> {
+            loop {
+                let d = self.ask_for(srv, None, src.id, p, &after, skip, Duration::ZERO)?;
+                match opt_str(&d, "verdict") {
+                    Some("again") => continue,
+                    Some(v) => return err(1, format!("the log moved on meanwhile ({v})")),
+                    None => {}
+                }
+                let b = recs_of(&d)?;
+                half.extend_from_slice(b);
+                let recs = get_recs(&half)?;
+                let whole = recs.iter().rposition(|r| !r.part).map_or(0, |i| i + 1);
+                let mut i = 0;
+                while i < whole {
+                    let n = recs[i..].iter().position(|r| !r.part).unwrap() + 1;
+                    db.log.copy_all(&recs[i..i + n])?;
+                    i += n;
+                }
+                if whole > 0 {
+                    after = recs[whole - 1].stamp().unwrap();
+                }
+                skip = recs.len() - whole;
+                let bytes = recs[..whole].iter().map(|r| HEAD + r.data.len() + r.tail.len()).sum::<usize>();
+                drop(recs);
+                half.drain(..bytes);
+                if order(&after) >= order(upto) {
+                    return Ok(());
+                }
+                if b.is_empty() {
+                    std::thread::sleep(Duration::from_millis(5)); // the end of a transaction is being written
+                }
+            }
+        };
+        let mut n = 0;
+        let r = (|| {
+            for e in get(cat, b"colls").iter().flat_map(|a| a.items()) {
+                let (id, mut from) = (opt_int(e.v, "id", 0), -1);
+                loop {
+                    let d = ask(p, id, from)?;
+                    for r in get_recs(recs_of(&d)?)? {
+                        db.log.keep(PUT, r.coll, r.rid, r.data)?;
+                        n += 1;
+                    }
+                    upto = get_stamp(&d, "last");
+                    drain(p, &upto)?;
+                    from = opt_int(&d, "next", -1);
+                    if from < 0 {
+                        break;
+                    }
+                }
+            }
+            drain(p, &upto)
+        })();
+        if let Err(e) = r {
+            start_over(srv, &format!("the first copy from {} failed: {}", src.host, e.msg));
+        }
+        db.log.sync();
+        set(0)?;
+        start_over(srv, &format!("copied {n} documents"))
+    }
+}
+/// Before the data is opened: moves away what the first copy is to replace.
+pub fn make_way(dir: &std::path::Path, copying: i64) -> std::io::Result<()> {
+    let to = dir.join(format!("before-first-copy-{}", now_ms()));
+    let mut moved = false;
+    for f in std::fs::read_dir(dir)?.flatten() {
+        let name = f.file_name();
+        let name = name.to_string_lossy();
+        if !(name.ends_with(".seg") || name == "list" || name == "snapshots" || name.starts_with("catalog")) {
+            continue;
+        }
+        if copying == 2 {
+            std::fs::remove_file(f.path())?; // half a copy
+            continue;
+        }
+        if !moved {
+            std::fs::create_dir(&to)?;
+            moved = true;
+        }
+        std::fs::rename(f.path(), to.join(&*name))?;
+    }
+    if moved {
+        eprintln!("replication: the data this server had before it joined the set is in {}", to.display());
+    }
+    Ok(())
+}
