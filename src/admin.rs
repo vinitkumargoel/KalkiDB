@@ -1438,10 +1438,9 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let c = cx.coll_or_new(&ns)?;
     let known = |s: &Vec<u8>| Def::parse(s).is_ok_and(|n| is_id_key(&n.key_doc) && !c.series || c.read().ready().any(|i| matches!(compare(&i.def, &n), Ok(true))));
-    if txn.is_some() {
-        for n in specs.iter().filter_map(|s| Def::parse(s).ok()) {
-            c.read().ready().try_for_each(|i| compare(&i.def, &n).map(|_| ()))?;
-        }
+    // a clash with what is there needs no waiting either
+    for n in specs.iter().filter_map(|s| Def::parse(s).ok()) {
+        c.read().ready().try_for_each(|i| compare(&i.def, &n).map(|_| ()))?;
     }
     if let Some(t) = &txn
         && !specs.iter().all(known)
