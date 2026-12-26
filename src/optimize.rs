@@ -2,10 +2,10 @@
 //! either, so this also decides whether some mistakes in the data are noticed.
 use crate::agg::{Key, Lookup, Stage};
 use crate::bson::*;
-use crate::expr::{self, Ex};
+use crate::expr::Ex;
 use crate::logic::Rel;
 use crate::project::Proj;
-use crate::query::{M, P};
+use crate::query::{M, P, Path};
 
 pub fn optimize(v: &mut Vec<Stage>) {
     for s in v.iter_mut() {
@@ -84,6 +84,10 @@ fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
         return false;
     }
     let Stage::Match(m) = &v[i] else { return false };
+    // no work to save before it, and no index has the documents that are an error
+    if matches!(v[i - 1], Stage::Root(..)) && v[..i - 1].iter().all(|s| matches!(s, Stage::Match(_))) {
+        return false;
+    }
     // MongoDB leaves the whole filter behind the $group then
     if matches!(&v[i - 1], Stage::Group(k, _) if !matches!(k, Key::Ex(Ex::Obj(_)))) && !typeless(m) {
         return false;
@@ -169,17 +173,8 @@ fn before(m: &M, s: &Stage) -> Option<M> {
             // documents without such a field have to come through, for they are an error
             let k = field(e)?;
             let m = m.renamed(&|x| Some(format!("{k}.{x}")))?;
-            let mut o = vec![];
-            let d = o.begin();
-            let a = o.begin_el(ARRAY, b"$ne");
-            let t = o.begin_el(DOC, b"0");
-            o.str("$type", &format!("${k}"));
-            o.end(t);
-            o.str("1", "object");
-            o.end(a);
-            o.end(d);
-            let other = expr::parse(&El { t: DOC, key: b"", v: &o }).ok()?;
-            return Some(M::Or(vec![m, M::Expr(Box::new(other))]));
+            let is = |t: u8| M::Path(Path::new(k), P::Type(vec![t]));
+            return Some(M::Or(vec![m, M::Not(Box::new(is(DOC))), is(ARRAY)]));
         }
         _ => false,
     };

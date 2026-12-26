@@ -100,3 +100,20 @@ add(case(ST, "$fill", "values and methods", GAPS, [maybe(agg([f, S1])) for f in 
 PLACES = {"c": [{"_id": 1, "a": [{"x": 1}, {"x": 2}], "t": "z"}, {"_id": 2, "a": [1, 2]}, {"_id": 3, "a": 5}, {"_id": 4}]}
 WRITERS = [{"$addFields": {"a.q": "$t"}}, {"$addFields": {"a.0": 1}}, {"$project": {"a.x": 0}}, {"$lookup": {"from": "c", "localField": "_id", "foreignField": "_id", "pipeline": [{"$project": {"_id": 1}}], "as": "a.q"}}]
 add(case(ST, "$match", "by a place in an array, after a stage that changes its items", PLACES, [maybe(agg([w, {"$match": m}, S1])) for w in WRITERS[:3] for m in ({"a.0": {"$lte": 3}}, {"a.0": {"$exists": False}}, {"a.1.x": 2}, {"a.0.q": "z"}, {"a.x": 2}, {"a.x": None}, {"a.0": {"$type": "object"}})] + [maybe(agg([WRITERS[3], {"$match": {"a.0": {"$exists": True}}}, S1]))], state=False))
+
+# ------------------------------------------------------------ which stages move ahead of which
+# a division by zero for some documents shows whether they were dropped before it
+FAILS = {"$divide": [1, "$z"]}
+ROWS = {"c": [{"_id": i, "k": i % 3, "z": i % 3, "o": {"p": i % 3}, "l": [1, 2], "w": ["a", "b"], "u": [{"v": 1}, {"v": 2}]} for i in range(6)], "d": [{"_id": i, "k": i % 3} for i in range(4)]}
+BAD = {"$sort": {"l": 1, "w": 1}}  # two arrays: refused if it is carried out
+K1, X = {"$match": {"k": 1}}, {"$addFields": {"x": FAILS}}
+JOIN = {"$lookup": {"from": "d", "localField": "k", "foreignField": "k", "as": "j"}}
+INNER = {"$lookup": {"from": "d", "pipeline": [{"$project": {"k": 1, "x": {"$divide": [1, "$k"]}}}], "as": "j"}}
+def moves(name, *p): return case(ST, "$match", "moves: " + name, ROWS, [maybe(agg([*x, S1])) for x in p], state=False)
+def group(k, f): return [{"$group": {"_id": k, "n": {"$sum": FAILS}}}, {"$match": f}]
+add(moves("a sort that another one follows", [BAD], [BAD, K1], [BAD, {"$skip": 0}], [BAD, {"$project": {"k": 1}}], [BAD, {"$limit": 9}], [BAD, JOIN], [BAD, {"$setWindowFields": {"partitionBy": "$k", "output": {"n": {"$sum": 1}}}}], [BAD, {"$setWindowFields": {"output": {"n": {"$sum": 1}}}}], [BAD, {"$densify": {"field": "_id", "range": {"step": 1, "bounds": "full"}}}]),
+    moves("ahead of a renamed field", [{"$project": {"x": FAILS, "q": "$k"}}, {"$match": {"q": 1}}], [{"$project": {"x": FAILS, "q": "$o"}}, {"$match": {"q.p": 1}}], [{"$project": {"x": FAILS, "q": "$o.p"}}, {"$match": {"q": 1}}], [{"$addFields": {"x": FAILS, "q": "$u"}}, {"$match": {"q": {"$elemMatch": {"v": 9}}}}], [{"$addFields": {"x": FAILS, "q": "$k"}}, {"$match": {"$expr": {"$eq": ["$q", 1]}}}]),
+    moves("ahead of $group", *[group(*x) for x in (("$k", {"_id": 1}), ({"a": "$k"}, {"_id.a": 1}), ({"a": {"b": "$k"}}, {"_id.a.b": 1}), ({"a": "$k", "b": "$z"}, {"_id.a": 1, "_id.b": {"$exists": True}}), ("$k", {"_id": 1, "n": 2}), ("$k", {"_id": {"$exists": False}}), ("$k", {"$or": [{"_id": 1}, {"n": 5}]}), ("$k", {"$expr": {"$eq": ["$_id", 1]}}), ("$o.p", {"_id": 1}), ("$k", {"$expr": False}))]),
+    moves("ahead of $replaceRoot and $redact", [X, {"$replaceRoot": {"newRoot": "$o"}}, {"$match": {"p": 1}}], [X, {"$replaceRoot": {"newRoot": "$k"}}, {"$match": {"p": 1}}], *[[{"$redact": {"$cond": [{"$gt": [FAILS, 0]}, "$$KEEP", "$$KEEP"]}}, {"$match": m}] for m in ({"k": 1}, {"k": {"$ne": 0}}, {"k": {"$in": [1, 2]}}, {"k": {"$gt": 0}, "none": None}, {"k": {"$exists": True}}, {"$or": [{"k": 1}, {"k": None}]})]),
+    moves("into $lookup", [INNER, {"$unwind": "$j"}, {"$match": {"j.k": 1}}, {"$sort": {"_id": 1, "j._id": 1}}, {"$limit": 2}], [JOIN, {"$unwind": "$j"}, {"$match": {"j._id": {"$gt": 1}, "k": 1}}], [JOIN, {"$unwind": {"path": "$j", "preserveNullAndEmptyArrays": True}}, {"$match": {"j._id": 3}}], [JOIN, {"$unwind": {"path": "$j", "includeArrayIndex": "i"}}, {"$match": {"j._id": 3}}]),
+    moves("skips and limits", [{"$sort": {"_id": -1}}, X, {"$limit": 2}], [S1, X, {"$skip": 4}], [S1, X, {"$skip": 1}, {"$limit": 2}], [S1, {"$unwind": "$l"}, {"$limit": 3}, {"$project": {"l": 1}}], [S1, JOIN, {"$skip": 1}, {"$limit": 1}]))
