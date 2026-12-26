@@ -115,16 +115,23 @@ pub fn iter(doc: &[u8]) -> Iter<'_> {
     let n = doc.first_chunk().map_or(0, |n| u32::from_le_bytes(*n) as usize);
     Iter { rest: doc.get(4..n.wrapping_sub(1)).unwrap_or(&[]) }
 }
-impl<'a> Iterator for Iter<'a> {
-    type Item = El<'a>;
-    #[inline]
-    fn next(&mut self) -> Option<El<'a>> {
+impl<'a> Iter<'a> {
+    /// next(), for the loops that must not pay for a call for each element.
+    #[inline(always)]
+    fn step(&mut self) -> Option<El<'a>> {
         let (&t, p) = self.rest.split_first()?;
         let k = nul(p)?;
         let (key, v) = (&p[..k], &p[k + 1..]);
         let n = val_size(t, v)?;
         self.rest = &v[n..];
         Some(El { t, key, v: &v[..n] })
+    }
+}
+impl<'a> Iterator for Iter<'a> {
+    type Item = El<'a>;
+    #[inline]
+    fn next(&mut self) -> Option<El<'a>> {
+        self.step()
     }
 }
 
@@ -249,7 +256,13 @@ fn deeper(doc: &[u8], most: usize) -> bool {
 
 #[inline]
 pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
-    iter(doc).find(|e| e.key == key)
+    let mut it = iter(doc);
+    while let Some(e) = it.step() {
+        if e.key == key {
+            return Some(e);
+        }
+    }
+    None
 }
 /// Follows a dotted path through documents only (no arrays).
 pub fn get_path<'a>(doc: &'a [u8], path: &[u8]) -> Option<El<'a>> {

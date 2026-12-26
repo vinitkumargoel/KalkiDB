@@ -648,6 +648,7 @@ fn walk(v: &El, segs: &[Box<[u8]>], at: Option<usize>, f: &mut Visit) -> bool {
     false
 }
 
+#[inline]
 pub fn cmp_ok(c: Cmp, have: &El, want: &El) -> bool {
     let is = |o: Ordering| match c {
         Cmp::Eq => o == Ordering::Equal,
@@ -687,6 +688,7 @@ pub fn cmp_ok(c: Cmp, have: &El, want: &El) -> bool {
 
 impl P {
     /// Tests one value, not looking inside arrays.
+    #[inline]
     fn one(&self, e: &El) -> bool {
         match self {
             P::Cmp(c, v) => cmp_ok(*c, e, &v.el()),
@@ -720,7 +722,16 @@ impl P {
     fn expands(&self) -> bool {
         !matches!(self, P::Exists | P::Size(_) | P::Elem(_))
     }
+    #[inline]
     pub fn test(&self, e: &El) -> bool {
+        // what most filters ask, answered without the calls that follow
+        if let P::Cmp(Cmp::Eq, v) = self
+            && e.t == v.t
+            && matches!(e.t, STR | I32 | OID | DATE)
+            && (e.t != STR || crate::collation::current().is_none())
+        {
+            return *e.v == *v.b;
+        }
         self.one(e) || e.t == ARRAY && self.expands() && iter(e.v).any(|x| work::more(1) && self.one(&x))
     }
 }

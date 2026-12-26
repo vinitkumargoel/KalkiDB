@@ -371,16 +371,18 @@ impl Scan {
                             return Ok(true);
                         }
                         let rid = ids.at(place);
-                        if !ids.up || ids.off(rid).is_some() {
+                        let off = ids.off(rid);
+                        if !ids.up || off.is_some() {
                             (at.begun, at.rid) = (true, rid);
                         }
-                        let Some(off) = d.ids.off(rid) else {
+                        let Some(off) = off else {
                             left -= (rid % 16 == 0) as i64;
                             continue;
                         };
-                        left -= per + (work::done() - from) / 4000 - paid;
-                        paid = (work::done() - from) / 4000;
-                        if let Some(o) = d.ids.off(if *back { rid.wrapping_sub(8) } else { rid.saturating_add(8) }) {
+                        let units = (work::done() - from) / 4000;
+                        left -= per + units - paid;
+                        paid = units;
+                        if let Some(o) = ids.off(if *back { rid.wrapping_sub(8) } else { rid.saturating_add(8) }) {
                             log.soon(o);
                         }
                         if off >> 20 != at.n as u64 {
@@ -447,8 +449,9 @@ impl Scan {
                         }
                         let rid = u32::from_be_bytes(buf[buf.len() - 4..].try_into().unwrap());
                         run.keys += 1;
-                        left -= per + (work::done() - from) / 4000 - paid;
-                        paid = (work::done() - from) / 4000;
+                        let units = (work::done() - from) / 4000;
+                        left -= per + units - paid;
+                        paid = units;
                         let mut go = true;
                         if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
                             fake.clear();
