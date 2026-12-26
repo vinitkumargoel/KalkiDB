@@ -194,6 +194,88 @@ def documents_change_their_shard(cx):
     return bad
 
 
+@test("Sharding")
+def last_write_before_a_piece_changes_hands(cx):
+    """A piece moves to and fro. Again and again the secondaries stand still for a moment, with exactly one confirmed write that they
+    don't have yet: it may well be the last one before the piece changes hands, and has to come along."""
+    rs = cx.sharded(members=3)
+    c, count, bad, want = rs.client(w=1), collections.Counter(), [], {}
+    rs.admin({"shardCollection": "app.h", "key": {"k": 1}})
+    # enough to copy that the move is still at it when the write comes
+    c.app.h.insert_many([{"_id": -i, "k": -i, "x": "x" * 500} for i in range(1, 6000)])
+    end, n = time.time() + cx.seconds, 0
+    while time.time() < end and not bad:
+        n += 1
+        at = rs.sets[int(c.config.chunks.find_one()["shard"][-1])]
+        first = at.primary()
+        others = [s for s in at.servers if s is not first]
+        t = threading.Thread(target=moving, args=(cx, rs, count, "app.h", 0, {11000}), daemon=True)
+        t.start()
+        time.sleep(cx.R.uniform(0.02, 0.2))
+        try:
+            c.app.h.with_options(write_concern=load.MAJORITY).update_one({"k": 0}, {"$inc": {"n": 1}}, upsert=True)
+            [s.pause() for s in others]
+            if n % 3 == 0 and n - 2 in want:
+                c.app.h.delete_one({"_id": n - 2, "k": n - 2})
+                del want[n - 2]
+            else:
+                c.app.h.insert_one({"_id": n, "k": n})
+                want[n] = n
+            t.join(0.6)  # less than an election takes
+        except PyMongoError as e:
+            if e.code != 133:  # the router did not know a primary, so nothing was written
+                raise
+            count["no primary"] += 1
+        finally:
+            [s.resume() for s in others]
+        t.join(60)
+        there = {d["_id"]: d["k"] for d in c.app.h.find({"k": {"$gt": 0}})}
+        if there != want:
+            bad.append(f"no server failed, and after {count['move']} moves: gone {sorted(want.keys() - there.keys())}, came back {sorted(there.keys() - want.keys())}")
+        time.sleep(1.2)  # the old copy is cleaned up
+    if not count["move"]:
+        bad.append("not a single move")
+    cx.note.append(f"{dict(count)}, {n} writes")
+    return bad
+
+
+@test("Sharding")
+def pieces_move_after_a_primary_steps_down(cx):
+    """The primary of a shard gives its place up, and stays there as a secondary: nobody's connection breaks. All that needs the new
+    primary finds it by itself, also what the config server does with the shards."""
+    rs = cx.sharded(members=3)
+    c, bad = rs.client(w="majority"), []
+    rs.admin({"shardCollection": "app.h", "key": {"k": 1}})
+    c.app.h.insert_many([{"_id": i, "k": i} for i in range(100)])
+
+    def still_works(when):
+        for _ in range(2):  # to the shard and away from it
+            to = "shard1" if c.config.chunks.find_one()["shard"] == "shard0" else "shard0"
+            for cmd in ({"moveChunk": "app.h", "find": {"k": 1}, "to": to}, {"collMod": "app.h", "validationLevel": "strict"}, {"createIndexes": "h", "indexes": [{"key": {"k": 1, "z": 1}, "name": "z"}]}):
+                end = time.time() + 15
+                while True:
+                    try:
+                        c[("admin" if "moveChunk" in cmd else "app")].command(cmd if "moveChunk" in cmd else {**cmd, next(iter(cmd)): "h"})
+                        break
+                    except PyMongoError as e:
+                        if time.time() > end:
+                            bad.append(f"{when}, {next(iter(cmd))} to {to} still fails after 15 s: {e}"[:300])
+                            return
+                        time.sleep(0.5)
+            time.sleep(1.2)
+        c.app.h.update_many({}, {"$inc": {"n": 1}})
+        if (n := c.app.h.count_documents({})) != 100:
+            bad.append(f"{when} there are {n} documents, not 100")
+
+    still_works("at first")
+    for i in (0, 1):
+        old = rs.sets[i].primary()
+        old.client().admin.command({"replSetStepDown": 10, "secondaryCatchUpPeriodSecs": 5})
+        rs.wait_healthy()
+        still_works(f"after shard{i} changed its primary")
+    return bad
+
+
 def resharding(cx, trouble=None, **o):
     rs = cx.sharded(**o)
     n, writers = 1200, 6
