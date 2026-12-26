@@ -693,11 +693,19 @@ pub fn leave(mut h: Held, name: &str, failed: Option<i32>, moved: bool) {
 }
 /// The label that tells a driver to run the whole transaction again.
 pub fn transient(code: i32) -> bool {
-    matches!(code, CONFLICT | NO_TXN | 24 | 246 | 272 | SNAPSHOT_GONE | 91 | 189 | 11600 | 11602 | NOT_PRIMARY | 13436 | 13435)
+    matches!(code, CONFLICT | NO_TXN | 24 | 246 | 267 | 272 | SNAPSHOT_GONE | 13388 | 150) || retriable(code) && code != 358
+}
+/// Errors of a moment, after which the same may well succeed.
+pub fn retriable(code: i32) -> bool {
+    matches!(code, 6 | 7 | 89 | 91 | 134 | 189 | 262 | 317 | 358 | 384 | 402 | 406 | 407 | 412 | 453 | 462 | 471 | 485 | 488 | 506 | 512 | 521 | 9001 | NOT_PRIMARY | 11600 | 11602 | 13435 | 13436 | 50915 | 91331 | 10045600)
+}
+/// The server had too much to do.
+pub fn overloaded(code: i32) -> bool {
+    matches!(code, 433 | 449 | 450 | 462 | 473 | 489 | 512 | 521 | 530)
 }
 /// The label that tells a driver to send the same write again.
 pub fn again(code: i32) -> bool {
-    matches!(code, 91 | 189 | 11600 | 11602 | NOT_PRIMARY | 13436 | 13435 | 6 | 7 | 89 | 9001 | 134 | 262)
+    retriable(code)
 }
 
 /// commitTransaction. Returns the optime to wait for.

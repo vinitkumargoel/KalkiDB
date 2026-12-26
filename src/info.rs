@@ -75,11 +75,14 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
     o.end(d);
     Ok(Stage::Source(name.into(), o))
 }
+pub fn no_search_indexes() -> String {
+    format!("Using Atlas Search Database Commands and the $listSearchIndexes aggregation stage {NOT_HERE} {MORE}")
+}
 /// What a server on its own says to stages it does not have.
 fn refused(name: &str, at: &At) -> Res<Stage> {
     match name {
         "$search" | "$searchMeta" | "$searchBeta" | "$vectorSearch" => err(NEEDS_ATLAS, format!("Using $search and $vectorSearch aggregation stages {NOT_HERE}{MORE}")),
-        "$listSearchIndexes" => err(NEEDS_ATLAS, format!("Using Atlas Search Database Commands and the $listSearchIndexes aggregation stage {NOT_HERE} {MORE}")),
+        "$listSearchIndexes" => err(NEEDS_ATLAS, no_search_indexes()),
         "$listSampledQueries" | "$_analyzeShardKeyReadWriteDistribution" => err(20, format!("{name} is not supported on a standalone mongod")),
         "$listMqlEntities" => err(224, format!("{name} is not allowed with the current configuration. You may need to enable the corresponding feature flag")),
         "$listExtensions" => {

@@ -302,6 +302,13 @@ pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.bool("settableAtStartup", p.has('s'));
         o.end(d);
     }
+    if on("enableTestCommands") {
+        for e in iter(cx.body).skip(1) {
+            if let Some(v) = std::str::from_utf8(e.key).ok().and_then(crate::failpoint::parameter) {
+                o.raw(DOC, e.key, &v);
+            }
+        }
+    }
     if o.len() == mark { err(72, "no option found to get") } else { Ok(()) }
 }
 pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

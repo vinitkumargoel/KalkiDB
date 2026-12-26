@@ -41,6 +41,7 @@ mod ejson;
 mod err;
 mod exec;
 mod explain;
+mod failpoint;
 mod expr;
 mod flow;
 mod follow;

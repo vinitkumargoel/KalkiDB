@@ -14,6 +14,7 @@ use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
 use crate::mesh::{self, Mesh, Part};
 use crate::explain;
+use crate::failpoint::{self, Failure, Halt};
 use crate::expr;
 use crate::follow::{self, Stream, Tap};
 use crate::guard;
@@ -358,6 +359,10 @@ pub struct Cx<'a> {
     needs: Vec<agg::Need>,
     /// What serverStatus counts of its options.
     asks: Asks,
+    /// What a fail point does to it.
+    pub fault: Failure,
+    /// A getMore of a change stream.
+    streaming: bool,
 }
 #[derive(Default)]
 struct Asks {
@@ -434,7 +439,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "killCursors" => Spec(kill_cursors, Signed, false),
         "commitTransaction" | "abortTransaction" => Spec(end_txn, Signed, false),
         "explain" => Spec(explain::explain, Signed, true),
-        _ => return cluster::spec(name).or_else(|| shard::spec(name)).or_else(|| router::spec(name)).or_else(|| users::spec(name)).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
+        _ => return cluster::spec(name).or_else(|| shard::spec(name)).or_else(|| router::spec(name)).or_else(|| users::spec(name)).or_else(|| server::spec(name)).or_else(|| failpoint::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
     })
 }
 
@@ -554,6 +559,10 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
         Ran::Waits(t, calm) => {
             o.truncate(start);
             return Outcome::Later(t, calm);
+        }
+        Ran::Closes => {
+            o.truncate(start);
+            return Outcome::Close;
         }
     };
     o.end(at);
@@ -676,6 +685,8 @@ enum Ran {
     Owes(u64, Box<Owed>),
     Moves,
     Waits(Instant, bool),
+    /// The connection ends without an answer.
+    Closes,
 }
 /// Runs a command into the reply document being built.
 /// A command with null for each option that is `undefined`.
@@ -751,13 +762,25 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         status::note(Event::UnknownCommand, 1);
         return fail(&Err { code: 59, msg: format!("no such command: '{name}'"), extra: vec![] }, o);
     };
-    if sp.2 && !pooled {
+    // a command that a fail point meets may have to sleep
+    let test = failpoint::any();
+    if (sp.2 || test) && !pooled {
         return Ran::Moves;
     }
+    let some;
+    let halt = if test { failpoint::write(name, body, seqs) } else { Halt::No };
+    let seqs = match halt {
+        Halt::After(0) => return Ran::Closes,
+        Halt::After(n) => {
+            some = failpoint::cut(seqs, n);
+            &some
+        }
+        _ => seqs,
+    };
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
@@ -790,7 +813,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
     let right = |cx: &mut Cx| if matches!(name, "find" | "aggregate" | "createIndexes" | "dropIndexes" | "collMod" | "drop") && arg.t == STR { cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns)) } else { Ok(()) };
-    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
+    let r = cx.allowed(sp.1).and_then(|_| if test && until.is_none() { failpoint::command(&mut cx) } else { Ok(()) }).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
+        if let Halt::Fails(code) = halt {
+            return cx.halted(code, o);
+        }
         match part {
             Part::None | Part::Config => {}
             Part::Router => return router::run(&mut cx, sp.0, o),
@@ -827,16 +853,44 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster")),
         Err(e) => {
+            // a command that got as far as running waits for its concern even so
+            let short = match (&cx.concern, &srv.repl) {
+                (Some(c), Some(r)) if !crate::check::unread(e.code, name) => r.can_meet(&c.w).err().map(|w| (c, w)),
+                _ => None,
+            };
+            let short = short.map(|(c, w)| {
+                let mut o = vec![];
+                c.put_error(&w, &mut o);
+                o
+            });
             let mut e = in_script(e, name, &cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
             let label = match txn {
-                Some(true) if if op_ends(name) { matches!(e.code, txn::NO_TXN | CONFLICT) } else { txn::transient(e.code) || part == Part::Router && crate::across::transient(e.code) } => "TransientTransactionError",
+                Some(true) if if op_ends(name) { e.code == CONFLICT || e.code == txn::NO_TXN && short.is_none() } else { txn::transient(e.code) || part == Part::Router && crate::across::transient(e.code) } => "TransientTransactionError",
                 Some(t) if txn::again(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
                 _ => "",
             };
-            let label = if label.is_empty() && matches!(e.code, 280 | 286) { "NonResumableChangeStreamError" } else { label };
-            if !label.is_empty() && !(part == Part::Router && get(&oplog::doc(|o| o.extend_from_slice(&e.extra)), b"errorLabels").is_some()) {
-                e.extra.raw(ARRAY, b"errorLabels", &V::array([V::str(label)]).b);
+            let mut labels = vec![];
+            if !label.is_empty() {
+                labels.push(label);
+                if label == "RetryableWriteError" && replicated && srv.db.log.written() == wrote && !cx.fault.hit {
+                    labels.push("NoWritesPerformed");
+                }
+            } else if matches!(e.code, 280 | 286 | 464) {
+                labels.push("NonResumableChangeStreamError");
+            } else if (txn::retriable(e.code) || matches!(e.code, 13388 | 150 | 234 | 133 | 175)) && cx.streams() {
+                labels.push("ResumableChangeStreamError");
             }
+            if txn::overloaded(e.code) {
+                labels.push("SystemOverloadedError");
+            }
+            if let Some(l) = &cx.fault.labels {
+                if l.len() > EMPTY.len() {
+                    e.extra.raw(ARRAY, b"errorLabels", l);
+                }
+            } else if !labels.is_empty() && !(part == Part::Router && get(&oplog::doc(|o| o.extend_from_slice(&e.extra)), b"errorLabels").is_some()) {
+                e.extra.raw(ARRAY, b"errorLabels", &V::array(labels.into_iter().map(V::str)).b);
+            }
+            e.extra.extend(short.into_iter().flatten());
             if matches!(e.code, NOT_PRIMARY | 13435 | 13436 | 11602 | 189)
                 && let Some(r) = &srv.repl
             {
@@ -846,12 +900,22 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             Some(e)
         }
         Ok(()) => {
-            if let Some(c) = &cx.concern
+            if let Some(c) = cx.concern.as_ref().filter(|_| name != "aggregate" || agg_writes(body))
                 && let Some(r) = &srv.repl
                 && let Err(e) = r.can_meet(&c.w).and_then(|_| if c.most < 0 && c.majority() { err(64, "waiting for replication timed out") } else { Ok(()) })
             {
                 unmet = true;
                 c.put_error(&e, o);
+            }
+            if let Some(w) = cx.fault.concern.take().filter(|_| session::writes(name) && (name != "aggregate" || agg_writes(body))) {
+                o.doc("writeConcernError", &w);
+                if let Some(l) = &cx.fault.labels {
+                    if l.len() > EMPTY.len() {
+                        o.raw(ARRAY, b"errorLabels", l);
+                    }
+                } else if (txn == Some(false) || op_ends(name)) && txn::again(opt_int(&w, "code", 0) as i32) {
+                    o.raw(ARRAY, b"errorLabels", &V::array([V::str("RetryableWriteError")]).b);
+                }
             }
             if !cx.ok {
                 o.f64("ok", 1.0);
@@ -967,6 +1031,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if op_writes(name) {
         srv.ring();
     }
+    if cx.fault.close || matches!(halt, Halt::After(_)) {
+        return Ran::Closes;
+    }
     let mut owes = None;
     if several {
         let r = srv.repl.as_ref().unwrap();
@@ -1022,6 +1089,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Some(w) => Ran::Owes(cx.lsn, w),
         None => Ran::Done(cx.lsn),
     }
+}
+/// Does this aggregation end in a stage that writes?
+fn agg_writes(body: &[u8]) -> bool {
+    get(body, b"pipeline").is_some_and(|p| p.t == ARRAY && iter(p.v).last().is_some_and(|s| s.t == DOC && iter(s.v).next().is_some_and(|k| matches!(k.key, b"$out" | b"$merge"))))
 }
 fn op_ends(name: &str) -> bool {
     matches!(name, "commitTransaction" | "abortTransaction")
@@ -1079,7 +1150,7 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() };
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -1088,7 +1159,7 @@ impl<'a> Cx<'a> {
     pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let arg = iter(body).next().unwrap_or(El::MISSING);
         let name = std::str::from_utf8(arg.key).unwrap_or("");
-        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() })
+        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false })
     }
     /// The API parameters as errors show them. Shards don't hear of them.
     pub fn api(&self) -> String {
@@ -1248,6 +1319,10 @@ impl<'a> Cx<'a> {
         }
         repl::readable(self)?;
         let rc = opt_doc(self.body, "readConcern");
+        if self.name == "getMore" {
+            // a cursor goes on as it began
+            return if get(rc, b"afterClusterTime").is_some() && self.held.is_none() { err(72, "afterClusterTime is not allowed for this command") } else { Ok(()) };
+        }
         let usual = if state::has_read_default() && self.held.is_none() && session::reads(self.name) && opt_str(rc, "level").is_none() { state::read_default() } else { "" };
         if self.held.is_none() && (!is_empty(rc) || !usual.is_empty()) {
             let level = opt_str(rc, "level").unwrap_or(usual);
@@ -1330,6 +1405,25 @@ impl<'a> Cx<'a> {
         }
         db.log.ask_sync(db.log.written());
         Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
+    }
+    /// Does it read a change stream?
+    fn streams(&self) -> bool {
+        self.streaming || self.name == "aggregate" && get(self.body, b"pipeline").is_some_and(|p| p.t == ARRAY && iter(p.v).next().is_some_and(|s| s.t == DOC && get(s.v, b"$changeStream").is_some()))
+    }
+    /// The answer of a write whose first statement a fail point stopped.
+    fn halted(&mut self, code: i32, o: &mut Vec<u8>) -> Res<()> {
+        let msg = "Failing write due to failpoint. The write must not be reflected.";
+        if self.name.eq_ignore_ascii_case("findAndModify") {
+            return err(code, msg);
+        }
+        self.failed = true;
+        o.i32("n", 0);
+        o.raw(ARRAY, b"writeErrors", &V::array([V::new(DOC, &oplog::doc(|o| {
+            o.i32("index", 0);
+            o.i32("code", code);
+            o.str("errmsg", msg);
+        }))]).b);
+        Ok(())
     }
     /// Has the command waited already, and now runs again?
     pub fn waited(&self) -> bool {
@@ -2301,6 +2395,10 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cur.waits {
         cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
         cx.run.deadline = None;
+    }
+    cx.streaming = matches!(&cur.kind, Kind::Agg(a) if a.token().is_some());
+    if failpoint::any() {
+        failpoint::cursor()?;
     }
     work::pin();
     cx.run.budget = i64::MAX;

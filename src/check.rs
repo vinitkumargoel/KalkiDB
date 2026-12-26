@@ -422,6 +422,11 @@ pub fn once(cmd: &str, body: &[u8]) -> Res<()> {
     Ok(())
 }
 
+/// Is this what a command says that was not understood, and so never ran?
+pub fn unread(code: i32, name: &str) -> bool {
+    matches!(code, 40413..=40415 | 40324 | 16990 | UNAUTHORIZED) || code == TYPE && name != "applyOps"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

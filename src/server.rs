@@ -29,6 +29,10 @@ pub fn spec(name: &str) -> Option<Spec> {
         "setParameter" => Spec(params::set_parameter, Cluster("setParameter"), false),
         "setFeatureCompatibilityVersion" => Spec(set_version, Cluster("setFeatureCompatibilityVersion"), false),
         "shutdown" => Spec(shutdown, Cluster("shutdown"), true),
+        "createSearchIndexes" => Spec(search_indexes, Ns("createSearchIndexes"), false),
+        "updateSearchIndex" => Spec(search_indexes, Ns("updateSearchIndex"), false),
+        "dropSearchIndex" => Spec(search_indexes, Ns("dropSearchIndex"), false),
+        "listSearchIndexes" => Spec(search_indexes, Ns("listSearchIndexes"), false),
         _ => return Option::None,
     })
 }
@@ -40,6 +44,9 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "dropConnections" => &["hostAndPort"],
         "setFeatureCompatibilityVersion" => &["confirm", "fromConfigServer", "dryRun", "downgradeOnDiskChanges", "phase", "timestamp"],
         "shutdown" => &["force", "timeoutSecs"],
+        "createSearchIndexes" => &["indexes"],
+        "updateSearchIndex" => &["id", "name", "definition"],
+        "dropSearchIndex" | "listSearchIndexes" => &["id", "name"],
         _ => return None,
     })
 }
@@ -62,6 +69,26 @@ pub fn place(name: &str) -> Option<usize> {
 pub fn admin_only(name: &str) -> bool {
     static NAMES: LazyLock<Vec<bool>> = LazyLock::new(|| TABLE.lines().map(|l| l.split_once(' ').is_some_and(|(_, r)| r.starts_with('a'))).collect());
     place(name).is_some_and(|i| NAMES[i])
+}
+/// The commands about Atlas Search, which only Atlas has.
+fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.ns()?;
+    let name = cx.name;
+    let missing = |f: &str| err(40414, format!("BSON field '{name}.{f}' is missing but a required field"));
+    match name {
+        "createSearchIndexes" => {
+            let Some(l) = get(cx.body, b"indexes") else { return missing("indexes") };
+            if l.t != ARRAY {
+                return err(TYPE, format!("BSON field '{name}.indexes' is the wrong type '{}', expected type 'array'", type_name(l.t)));
+            }
+            if iter(l.v).any(|i| i.t == DOC && get(i.v, b"definition").is_none()) {
+                return missing("indexes.definition");
+            }
+        }
+        "updateSearchIndex" if get(cx.body, b"definition").is_none() => return missing("definition"),
+        _ => {}
+    }
+    err(crate::stage::NEEDS_ATLAS, crate::info::no_search_indexes())
 }
 fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let d = o.begin_el(DOC, b"commands");
