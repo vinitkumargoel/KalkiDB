@@ -139,7 +139,7 @@ Of the 561 features we test, 538 give MongoDB's answer in every case and 23 diff
 
 ## Before you rely on it
 
-A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so keep backups and check these:
+A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so keep [backups](docs/backups.md) and check these:
 
 - **Sharding is the newest part.** Its known faults are fixed and it passes our tests, but use a single server or a replica set where you can.
 - **Indexes must fit in memory.** They are rebuilt at every start, so big collections start more slowly.
@@ -155,6 +155,7 @@ A single server passes all our tests that kill it, cut its power, fill its disk 
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
+- [Backups](docs/backups.md): copying the data while it is in use, and restoring it
 - [Limits](docs/limits.md): what differs from MongoDB
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests
 - How it works inside: [transactions and replication](docs/replication.md), [sharding](docs/sharding.md)

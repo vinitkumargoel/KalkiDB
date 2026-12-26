@@ -160,6 +160,7 @@ class Churn(threading.Thread):
         db = self.c.churn
         while not self.stop:
             i = self.n = self.n + 1
+            time.sleep(0.1)  # backups keep what the cleaner deletes, and the disk is small
             try:
                 for j in range(5):
                     db.large.replace_one({"_id": (i * 5 + j) % 40}, {"n": i, "x": os.urandom(1000) * 300}, upsert=True)
@@ -184,7 +185,7 @@ class Churn(threading.Thread):
 def backups_under_load(cx):
     """createBackup while clients write. It holds what was confirmed before, writes go on, and nothing that happens to the server later shows in it."""
     bad, kept, slow, n, end = [], [], 0, 0, time.time() + cx.seconds
-    s = cx.alone().servers[0]
+    s = cx.alone(disk_mb=3000).servers[0]
     w, churn = Counting(s), Churn(s)
 
     def look(other, least, most, files):
@@ -202,8 +203,9 @@ def backups_under_load(cx):
         n += 1
         time.sleep(cx.R.uniform(0.2, 1.5))
         other = Server(cx.binary)
+        other.dir = f"{s.disk.path}/backup{n}"
         if cx.R.random() < 0.5:
-            os.rmdir(other.dir)  # an empty directory will do as well as none
+            os.mkdir(other.dir)  # an empty directory will do as well as none
         least, begin = list(w.confirmed), time.time()
         r = s.raw({"createBackup": 1, "backupDir": other.dir})
         slow = max(slow, time.time() - begin)
@@ -213,7 +215,7 @@ def backups_under_load(cx):
         if len(kept) > 4:
             bad += look(*kept.pop(cx.R.randrange(len(kept))))
     bad += w.end() + churn.end()
-    s.kill()  # the start after it must not touch what backups share
+    s.power_cut(cx.R)  # a backup is on disk once it is confirmed, and the start after the cut must not touch what it shares
     s.start()
     for k in kept:
         bad += look(*k)
