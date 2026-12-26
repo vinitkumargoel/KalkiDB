@@ -172,6 +172,24 @@ pub struct Scan {
     sorts: bool,
     /// What a $text has found.
     hits: Option<Box<Hits>>,
+    asked: Asked,
+}
+/// The megabytes of the log that a scan has had read ahead. After updates, documents next to each other lie far apart, and
+/// asking again at every jump would cost more than reading them.
+#[derive(Default)]
+struct Asked(Vec<u64>);
+impl Asked {
+    #[inline]
+    fn ask(&mut self, log: &Log, off: u64) {
+        let (word, bit) = ((off >> 26) as usize, 1 << (off >> 20 & 63));
+        if self.0.get(word).is_none_or(|w| w & bit == 0) {
+            if word >= self.0.len() {
+                self.0.resize(word + 1, 0);
+            }
+            self.0[word] |= bit;
+            log.prefetch(off >> 20 << 20, 1 << 20);
+        }
+    }
 }
 const CHUNK: i64 = 512;
 
@@ -182,7 +200,7 @@ impl Scan {
             _ => None,
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
-        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, sorts: !q.sort.is_empty(), hits: None }
+        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, sorts: !q.sort.is_empty(), hits: None, asked: Asked::default() }
     }
     /// The filter for documents found before: a $text need not be evaluated again as long as nothing has changed.
     fn again<'a>(&'a self, d: &Data, run: &Run, m: &'a M) -> &'a M {
@@ -391,11 +409,7 @@ impl Scan {
                                 continue;
                             }
                             left -= per;
-                            if off >> 20 != at.n as u64 {
-                                // entering another megabyte of the log: have it read ahead
-                                at.n = (off >> 20) as usize;
-                                log.prefetch(off, 1 << 20);
-                            }
+                            self.asked.ask(log, off);
                             run.docs += 1;
                             let doc = log.rec(off).data;
                             if just.is_some_and(|j| j.test(doc) == Some(false)) {
@@ -447,11 +461,7 @@ impl Scan {
                         if let Some(o) = ids.off(if *back { rid.wrapping_sub(8) } else { rid.saturating_add(8) }) {
                             log.soon(o);
                         }
-                        if off >> 20 != at.n as u64 {
-                            // entering another megabyte of the log: have it read ahead
-                            at.n = (off >> 20) as usize;
-                            log.prefetch(off, 1 << 20);
-                        }
+                        self.asked.ask(log, off);
                         run.docs += 1;
                         if !give(rid, log.rec(off).data, run, &mut self.seen, None)? {
                             return Ok(false);
