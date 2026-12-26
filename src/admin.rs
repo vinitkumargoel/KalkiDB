@@ -145,6 +145,9 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(r) => r.hello(cx.srv, old, o),
         None => {
             o.bool(if old { "ismaster" } else { "isWritablePrimary" }, true);
+            if crate::router::on() {
+                o.str("msg", "isdbgrid");
+            }
             let d = o.begin_el(DOC, b"topologyVersion");
             o.raw(OID, b"processId", &*ALONE);
             o.i64("counter", 0);
@@ -1092,7 +1095,7 @@ const INDEX_OPTIONS: &[&str] = &[
 ];
 fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
-    if cx.arg.as_str().unwrap().starts_with("system.") {
+    if cx.arg.as_str().unwrap().starts_with("system.") && !crate::store::valid_ns(&ns) {
         return err(73, format!("cannot create an index on {ns}"));
     }
     let db = &cx.srv.db;

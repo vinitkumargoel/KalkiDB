@@ -405,6 +405,9 @@ pub fn spec(name: &str) -> Option<Spec> {
 pub fn write_error(e: &Err, o: &mut Vec<u8>) {
     o.f64("ok", 0.0);
     o.str("errmsg", &e.msg);
+    if e.code == 0 {
+        return; // MongoDB has none for a few
+    }
     o.i32("code", e.code);
     let n = code_name(e.code);
     o.str("codeName", if n.is_empty() { "Location" } else { n });
@@ -1321,7 +1324,7 @@ impl<'a> Cx<'a> {
         get(from, b"let").iter().flat_map(|l| l.items()).map(one).collect()
     }
     pub fn filter(&self, e: Option<El>) -> Res<M> {
-        let Some(e) = e else { return Ok(M::True) };
+        let Some(e) = e else { return Ok(shard::narrow(M::True)) };
         if e.t != DOC {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }

@@ -633,7 +633,13 @@ fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(id) = cx.arg.as_str() else { return err(TYPE, "removeShard needs the name of a shard") };
     let boss = Boss::new(cx.srv)?;
     let _one = Hold::new("config.shards")?;
-    let d = shard_doc(&boss, id)?;
+    let Ok(d) = shard_doc(&boss, id) else {
+        // as if it had been removed already
+        o.str("msg", "removeshard completed successfully");
+        o.str("state", "completed");
+        o.str("shard", id);
+        return Ok(());
+    };
     let shards = boss.shards()?;
     let chunks = boss.rows("chunks", &doc(|o| o.str("shard", id)))?.len() as i64;
     let dbs = boss.rows("databases", &doc(|o| o.str("primary", id)))?;
@@ -835,7 +841,7 @@ fn collection(srv: &Server, ns: &str, uuid: &[u8], key: &[u8], unique: bool, who
 fn chunk(srv: &Server, uuid: &[u8], min: &[u8], max: &[u8], at: &str, ver: (u64, u64)) -> Vec<u8> {
     let now = now_ts(srv).to_le_bytes();
     doc(|o| {
-        o.raw(OID, b"_id", &random_bytes::<12>());
+        o.raw(OID, b"_id", &crate::update::new_oid());
         o.raw(BIN, b"uuid", uuid);
         o.doc("min", min);
         o.doc("max", max);
@@ -1816,7 +1822,7 @@ fn zone_range(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if let Some(d) = have.iter().find(|d| key.bound(opt_doc(d, "min")) < hi && key.bound(opt_doc(d, "max")) > lo) {
         return err(178, format!("Zone range: {} on  {zone} is overlapping with existing: {} on  {}", j(&min, &max), j(opt_doc(d, "min"), opt_doc(d, "max")), opt_str(d, "tag").unwrap_or("")));
     }
-    let id = random_bytes::<12>();
+    let id = crate::update::new_oid();
     boss.write(&set(
         "tags",
         &doc(|o| o.raw(OID, b"_id", &id)),

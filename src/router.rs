@@ -60,7 +60,7 @@ pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         "dropDatabase" => r.drop_database(o),
         "createIndexes" => r.create_indexes(o),
         "dropIndexes" | "deleteIndexes" => r.drop_indexes(o),
-        "collMod" => r.everywhere(o, true),
+        "collMod" => r.everywhere(o, false),
         "listIndexes" | "dataSize" | "planCacheListFilters" => r.at_seat(o),
         "validate" => r.validate(o),
         "collStats" | "collstats" => r.coll_stats(o),
@@ -82,7 +82,7 @@ pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         }
         "netstat" => Ok(()),
         "getShardVersion" => r.version(o),
-        "replSetGetStatus" => err(6, "replSetGetStatus is not supported through mongos"),
+        "replSetGetStatus" => err(0, "replSetGetStatus is not supported through mongos"),
         "replSetGetConfig" | "replSetInitiate" | "replSetReconfig" | "replSetStepDown" | "applyOps" | "top" | "profile" | "fsync" | "fsyncUnlock" | "compact" | "reIndex" => err(115, format!("{} is not supported through a router: send it to the shard", r.cx.name)),
         n if cluster::theirs(n) || to_config(n) => r.ask_config(o),
         n => err(59, format!("no such cmd: {n}")),
@@ -1621,7 +1621,7 @@ impl<'a> R<'a, '_> {
             if r.table.is_some() {
                 self.config(|o| o.str("_drop", &ns))?;
                 self.m.forget(&ns);
-                return Ok(doc(|o| o.str("ns", &ns)));
+                return Ok(EMPTY.to_vec());
             }
             self.one(r.seat(), self.body(&r, &[], |_| ()), false)
         })?;
@@ -1659,7 +1659,7 @@ impl<'a> R<'a, '_> {
         Ok(())
     }
     /// Sends the command to every shard that has the collection. `raw`: and shows what each of them said.
-    fn everywhere(&mut self, o: &mut Vec<u8>, show: bool) -> Res<()> {
+    fn everywhere(&mut self, o: &mut Vec<u8>, whole: bool) -> Res<()> {
         let ns = self.cx.ns()?;
         let d = repeat(self.m, &[&ns], true, || {
             let r = self.route(&ns)?;
@@ -1682,10 +1682,12 @@ impl<'a> R<'a, '_> {
             }
             Ok(all)
         })?;
-        let _ = show;
         if d.len() == 1 && self.route(&ns)?.table.is_none() {
             pass_on(&d[0].1, o);
             return Ok(());
+        }
+        if whole && let Some((_, d)) = d.first() {
+            pass_on(d, o);
         }
         let x = o.begin_el(DOC, b"raw");
         for (s, d) in &d {
@@ -1736,7 +1738,7 @@ impl<'a> R<'a, '_> {
                 return err(370, "Cannot drop the only compatible index for this collection's shard key");
             }
         }
-        self.everywhere(o, true)
+        self.everywhere(o, false)
     }
     fn list_collections(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let db = self.cx.db.to_string();

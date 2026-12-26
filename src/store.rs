@@ -607,7 +607,7 @@ pub fn valid_db(db: &str) -> bool {
 }
 pub fn valid_ns(ns: &str) -> bool {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    let system = name.starts_with("system.") && name != "system.profile";
+    let system = name.starts_with("system.") && name != "system.profile" && !(name.starts_with("system.resharding.") && crate::mesh::part() == crate::mesh::Part::Shard);
     valid_db(db) && !db.contains('$') && !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
 }
 pub fn put_roles(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
