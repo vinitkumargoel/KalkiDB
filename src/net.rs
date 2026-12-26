@@ -1086,7 +1086,7 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
     }
     {
         let s = srv.clone();
-        let expiry = std::thread::Builder::new().name("expiry".into()).stack_size(STACK).spawn(move || {
+        let expiry = std::thread::Builder::new().name("expiry".into()).stack_size(crate::expire::STACK).spawn(move || {
             let _vital = Vital("expiry");
             crate::expire::run(&s.db, &s.expired)
         })?;

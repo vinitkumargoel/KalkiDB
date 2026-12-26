@@ -15,6 +15,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::time::{Duration, Instant};
 
+/// Neither filters of TTL indexes nor documents recurse as deep as what clients can ask for. A stack counts as memory in use where
+/// a limit is set for the process.
+pub const STACK: usize = 4 << 20;
+
 /// Makes a pass every ttlMonitorSleepSecs, until `over` is raised. Whoever raises it may wake the thread.
 pub fn run(db: &Db, over: &Arc<AtomicBool>) {
     let mut last = Instant::now();

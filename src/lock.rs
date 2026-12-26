@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn a_long_job_lets_those_who_wait_go_first() {
         for round in 0..200 {
-            let l = Lock::new(vec![]);
+            let l = Lock::new(Why::Collection, vec![]);
             std::thread::scope(|s| {
                 let d = l.write(None).unwrap();
                 (0..4).for_each(|i| waiter(s, &l, i, (i + round) % 3 == 0));
@@ -329,7 +329,7 @@ mod tests {
     }
     #[test]
     fn giving_way_ends_though_others_keep_coming() {
-        let (l, stop) = (Lock::new(0u64), AtomicBool::new(false));
+        let (l, stop) = (Lock::new(Why::Collection, 0u64), AtomicBool::new(false));
         std::thread::scope(|s| {
             for t in 0..4 {
                 let (l, stop) = (&l, &stop);
@@ -352,7 +352,7 @@ mod tests {
     }
     #[test]
     fn nobody_gives_way_with_another_lock_in_hand() {
-        let (l, other) = (Lock::new(vec![]), Lock::new(0));
+        let (l, other) = (Lock::new(Why::Collection, vec![]), Lock::new(Why::Collection, 0));
         std::thread::scope(|s| {
             let (d, o) = (l.write(None).unwrap(), other.write(None).unwrap());
             waiter(s, &l, 1, false);
