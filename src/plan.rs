@@ -46,10 +46,12 @@ pub struct Plan {
     pub sorted: bool,
     /// For a $near: what the keys begin with before the place, when it can look at the index ring by ring; else empty.
     pub near: Option<Vec<Vec<u8>>>,
+    /// Several indexes could have served.
+    pub rivals: bool,
 }
 impl Plan {
     fn new(access: Access, sorted: bool) -> Plan {
-        Plan { access, sorted, near: None }
+        Plan { access, sorted, near: None, rivals: false }
     }
 }
 pub enum Choice {
@@ -967,6 +969,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
         }
     }
+    let rivals = hinted.is_none() && c.len() > 1;
     let best = match c.len() {
         _ if text => None,
         _ if near => c.into_iter().max_by_key(|c| c.bound),
@@ -1060,7 +1063,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let sorted = !sorts || b.sorted.is_some();
     let near = b.near.clone().filter(|_| near && !sorts);
     let access = Access::Index { name: b.i.def.name.clone(), dedup: b.dedup, ranges: b.ranges, back: sorts && b.sorted == Some(true), covered, on_key, key_doc: b.key_doc.unwrap_or_else(|| b.i.def.key_doc.clone()) };
-    Ok(Choice::Ready(Plan { access, sorted, near }))
+    Ok(Choice::Ready(Plan { access, sorted, near, rivals }))
 }
 /// The part of an index between find's min and max.
 fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choice> {

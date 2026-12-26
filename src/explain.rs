@@ -849,21 +849,30 @@ pub fn explain(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         crate::cmd::known("bulkWrite", b)?;
         let (db, one) = crate::bulk::to_explain(b)?;
-        return explain_in(cx, &db, &one, b, run, o);
+        return explain_in(cx, &db, &one, b, run, false, o);
     }
     explain_of(cx, b, run, o)
+}
+/// A filter as MongoDB writes it down.
+pub fn normal(f: &[u8]) -> Vec<u8> {
+    Part::read(f).doc()
 }
 /// Explains `b`, running it when `run` is set (writes are never carried out).
 pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> {
     let db = cx.db;
-    explain_in(cx, db, b, b, run, o)
+    explain_in(cx, db, b, b, run, false, o)
+}
+/// The plan of a query, for a command that has checked the rights.
+pub fn plan_of(cx: &mut Cx, b: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    let db = cx.db;
+    explain_in(cx, db, b, b, false, true, o)
 }
 /// The stages that a plan can take over from the start of a pipeline.
 fn planned(s: &[u8]) -> bool {
     iter(s).next().is_some_and(|e| matches!(e.key, b"$match" | b"$sort" | b"$limit" | b"$skip"))
 }
 /// The same in any database. `command`: what the client asked to have explained.
-fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> {
+fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowed: bool, o: &mut Vec<u8>) -> Res<()> {
     let Some(first) = iter(b).next() else { return err(59, "Explain failed due to unknown command: ") };
     let name = query::key_str(first.key)?;
     crate::cmd::known(name, b)?;
@@ -881,8 +890,10 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
         "findAndModify" | "findandmodify" => &["find", "update"],
         _ => &["find"],
     };
-    for a in acts {
-        cx.need(On::Ns(db, coll), a)?;
+    if !allowed {
+        for a in acts {
+            cx.need(On::Ns(db, coll), a)?;
+        }
     }
     cx.run.settings = state::settings_for(name, b, cx.db);
     let start = std::time::Instant::now();

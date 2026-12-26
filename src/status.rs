@@ -119,6 +119,7 @@ pub enum Event {
     Build,
     BuildFailed,
     KeysSorted,
+    BytesSorted,
     /// Cursors that ended after more than one batch.
     LongCursor,
     /// Reads that took the default the administrator set, outside of transactions and inside.
@@ -373,6 +374,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         ("indexBuilds/phases/scanCollection", Event::Build),
         ("indexBulkBuilder/count", Event::Build),
         ("indexBulkBuilder/numSorted", Event::KeysSorted),
+        ("indexBulkBuilder/bytesSorted", Event::BytesSorted),
     ] {
         put(k, event(e) as i64);
     }
@@ -459,6 +461,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("sandpiperdb/flushes", srv.db.log.fsyncs.load(Relaxed) as i64);
     put("sandpiperdb/openCursors", open.len() as i64);
     let (sessions, open, idle) = srv.db.sessions.count();
+    put("logicalSessionRecordCache/activeSessionsCount", crate::seen::sessions() as i64);
     put("logicalSessionRecordCache/sessionCatalogSize", sessions as i64);
     if srv.repl.is_some() {
         let s = &srv.db.sessions;

@@ -26,6 +26,7 @@ use crate::oplog;
 use crate::repl::{self, Repl};
 use crate::rights::{self, On, Priv};
 use crate::search::absent;
+use crate::seen;
 use crate::server;
 use crate::session::{self, Concern, W};
 use crate::state;
@@ -244,6 +245,8 @@ pub struct Session {
     pub apis: u8,
     /// It has said hello. Only then may a client say what it is.
     pub met: bool,
+    /// The session of its newest command, and when that was noted.
+    pub last: ([u8; 16], i64),
 }
 
 pub enum Kind {
@@ -752,6 +755,15 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Some(e) if matches!(e.code, TYPE | 40413..=40415) => stats.add(status::FAILED, 1),
         _ => stats.command(name, failed.is_some()),
     }
+    if cx.run.new.is_some() && failed.is_none() {
+        seen::plan(&cx);
+    }
+    if sort == 1 || matches!(name, "count" | "distinct") {
+        let sampled = if pooled { expr::random_u64() % seen::ONE_IN == 0 } else { weight > 0 && stats.get(status::REQUESTS) % (seen::ONE_IN / 16 * 16) == 0 };
+        if let Some(t) = start.filter(|_| sampled && failed.is_none()) {
+            seen::query(&cx, t.elapsed().as_micros() as i64);
+        }
+    }
     if name != "explain" {
         stats.add(status::SCANS, cx.run.scans);
         stats.add(status::SORTS, cx.run.sorts);
@@ -1209,7 +1221,12 @@ impl<'a> Cx<'a> {
                     session::read_concern(self, &e)?;
                     self.asks.concern = status::read_level(e.v);
                 }
-                b"lsid" => session::check_own(self, &e)?,
+                b"lsid" => {
+                    session::check_own(self, &e)?;
+                    if let Some(i) = get(e.v, b"id").filter(|_| e.t == DOC) {
+                        seen::session(self, &i.v[5..]);
+                    }
+                }
                 b"$clusterTime" => session::cluster_time(self.name, &e)?,
                 b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
@@ -2021,6 +2038,9 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     } else if let Some(d) = from.filter(|_| !stages.first().is_some_and(Stage::source)).map_or(Ok(None), |n| users::system(cx, n))? {
         stages.insert(0, Stage::Source("$system".into(), empty_element()));
         made = Some(d);
+    } else if let Some(c) = coll.as_deref().filter(|c| !c.is_view() && p.items().next().is_some_and(|s| get(s.v, b"$planCacheStats").is_some())) {
+        made = Some(seen::list_plans(cx, c)?);
+        stages[0] = Stage::Source("$planCacheStats".into(), empty_element());
     }
     if let Some(agg::Stage::Source(n, e)) = stages.first()
         && n == "$changeStream"
@@ -2036,7 +2056,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         stages.remove(0);
         return Ok((Agg::follow(Tap::Stream(Box::new(s)), stages), ns));
     }
-    if cx.db == "local" && from == Some("oplog.rs") && srv.db.log.replicated() {
+    if cx.db == "local" && from == Some("oplog.rs") && srv.db.log.replicated() && !stages.first().is_some_and(Stage::source) {
         let first = p.items().next().and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v);
         let hint = opt_doc(body, "hint");
         let t = follow::Oplog::open(&srv.db, first, opt_int(hint, "$natural", 1) < 0, opt_bool(body, "tailable", false))?;
@@ -2166,6 +2186,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         list(&all).filter(|d| q.filter.matches(d)).try_for_each(|d| take(d).map(|_| ()))?;
     }
     out.sort_by(|a, b| a.el().cmp(&b.el()));
+    cx.nret = out.len() as i64;
     let v = V::array(out);
     if v.b.len() > MAX_DOC {
         return err(17217, "distinct too big, 16mb cap");
@@ -2277,7 +2298,7 @@ fn writable(cx: &Cx) -> Res<()> {
     if cx.db == "local" && name == "oplog.rs" && cx.srv.db.log.replicated() {
         return err(73, "cannot write to local.oplog.rs");
     }
-    if name.starts_with("system.") { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
+    if name.starts_with("system.") && name != "system.js" { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
 pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {

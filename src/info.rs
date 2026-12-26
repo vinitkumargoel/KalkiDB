@@ -314,6 +314,7 @@ impl Step for OfColl {
         let (c, host) = (e.db.coll(&self.ns)?, e.srv.host());
         let mut o = vec![];
         match (&self.what, c) {
+            (What::Coll(want), None) if self.ns == "local.oplog.rs" && e.db.log.replicated() => log_stats(e.db, &host, want, &mut o),
             (What::Coll(want), c) => stats(&self.ns, &host, want, c, &mut o)?,
             (What::Indexes, Some(c)) => {
                 let start = now_ms() - e.db.started.elapsed().as_millis() as i64;
@@ -321,10 +322,25 @@ impl Step for OfColl {
             }
             (What::Catalog, Some(c)) => admin::catalog_doc(&c, &mut o),
             (What::Plans, None) => return err(50933, format!("collection '{}' does not exist", self.ns)),
-            _ => {} // plans are made anew for each query
+            _ => {} // plans of a collection that is there were listed before
         }
         Given(o).end(&mut Mem::default(), sink, env)
     }
+}
+fn log_stats(db: &crate::store::Db, host: &str, want: &[u8], o: &mut Vec<u8>) {
+    let d = o.begin();
+    o.str("ns", "local.oplog.rs");
+    o.str("host", host);
+    o.date("localTime", now_ms());
+    if get(want, b"storageStats").is_some() {
+        let x = o.begin_el(DOC, b"storageStats");
+        admin::log_stats(db, opt_int(opt_doc(want, "storageStats"), "scale", 1), o);
+        o.end(x);
+    }
+    if get(want, b"count").is_some() {
+        o.int("count", db.log.entries());
+    }
+    o.end(d);
 }
 fn stats(ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8>) -> Res<()> {
     let has = |k: &str| get(want, k.as_bytes()).is_some_and(|e| e.t == DOC);
