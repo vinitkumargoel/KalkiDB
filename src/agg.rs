@@ -186,6 +186,8 @@ enum Work {
     },
     Docs(Vec<Vec<u8>>, u64),
     Facet(Vec<Pipe>),
+    /// $unwind: the only fields later stages read, and room for a document with just those.
+    Few(Vec<String>, Vec<u8>),
 }
 struct Op {
     s: Stage,
@@ -250,6 +252,11 @@ impl Pipe {
                 Stage::Sort(_) => Work::Sort { v: vec![], n: 0, top: most(it.as_slice()) },
                 Stage::Window { .. } | Stage::Sample(_) => Work::Docs(vec![], 0),
                 Stage::Facet(f) => Work::Facet(f.iter().map(|x| Pipe::new(x.1.clone())).collect()),
+                Stage::Unwind { .. } => match deps(it.as_slice(), true) {
+                    // without the other fields there is less to copy for each item
+                    Some(v) => Work::Few(v.iter().map(|p| p.split('.').next().unwrap_or("").to_string()).collect(), vec![]),
+                    None => Work::None,
+                },
                 _ => Work::None,
             };
             ops.push(Op { s, w, buf: vec![], mem: Mem::default() });
@@ -389,7 +396,17 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             }
             Ok(true)
         }
-        (Stage::Unwind { path, index, keep }, _) => {
+        (Stage::Unwind { path, index, keep }, w) => {
+            let doc = match w {
+                Work::Few(names, small) => {
+                    small.clear();
+                    let a = small.begin();
+                    iter(doc).filter(|e| names.iter().any(|n| n.as_bytes() == e.key) || path.s.as_bytes().starts_with(e.key)).for_each(|e| small.raw(e.t, e.key, e.v));
+                    small.end(a);
+                    &small[..]
+                }
+                _ => doc,
+            };
             let v = under(doc, &path.segs);
             // the document with the item in place of the array, or without the field, or as it was
             let mut give = |x: Option<Option<&El>>, i: Option<i64>| {
@@ -803,8 +820,9 @@ impl Stage {
         self.needs_db() || matches!(self, Stage::Unwind { .. } | Stage::Facet(_))
     }
 }
-/// Fields the pipeline reads from the documents it is given; None when it may need them whole.
-fn deps(v: &[Stage]) -> Option<Vec<String>> {
+/// Fields the pipeline reads from the documents it is given; None when it may need them whole. With `unwind` it looks past
+/// that stage too, which an index can't stand in for.
+fn deps(v: &[Stage], unwind: bool) -> Option<Vec<String>> {
     let mut o = vec![];
     for s in v {
         match s {
@@ -816,6 +834,7 @@ fn deps(v: &[Stage]) -> Option<Vec<String>> {
                 }
             }
             Stage::Sort(s) => o.extend(s.iter().map(|x| x.0.s.clone())),
+            Stage::Unwind { path, .. } if unwind => o.push(path.s.clone()),
             Stage::Project(p) => return p.deps(&mut o).then_some(o),
             Stage::Group(k, a) => {
                 let ok = k.deps(&mut o);
@@ -968,7 +987,7 @@ impl Agg {
         }
         // Equalities on computed constants inside $expr can use an index too.
         q.filter = q.filter.with_expr_hints();
-        q.fields = deps(&stages);
+        q.fields = deps(&stages, false);
         a.pipe = Pipe::new(stages);
         let cu = Cursor::open(env.db, c, q, env.run)?;
         a.covered = matches!(cu.plan.access, crate::plan::Access::Index { covered: true, .. });
