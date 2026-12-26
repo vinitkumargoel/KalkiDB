@@ -11,7 +11,8 @@ use crate::project::Proj;
 use crate::query::{Cmp, M, P, Path};
 use crate::stage::{At, parse};
 use crate::store::{Db, MAX_DOC};
-use crate::window::{Win, windows};
+use crate::window::windows;
+use crate::window_parse::Win;
 use crate::work::{self, Mem};
 use std::collections::HashMap;
 
@@ -153,7 +154,7 @@ pub fn want_doc<'a>(name: &str, e: &El<'a>) -> Res<&'a [u8]> {
 // ---- running ----
 
 #[derive(Default)]
-struct Hash64(u64);
+pub struct Hash64(u64);
 impl std::hash::Hasher for Hash64 {
     fn write(&mut self, _: &[u8]) {}
     fn write_u64(&mut self, x: u64) {
@@ -163,7 +164,7 @@ impl std::hash::Hasher for Hash64 {
         self.0
     }
 }
-type ByHash = HashMap<u64, u32, std::hash::BuildHasherDefault<Hash64>>;
+pub type ByHash = HashMap<u64, u32, std::hash::BuildHasherDefault<Hash64>>;
 #[derive(Default)]
 struct Groups {
     find: ByHash,
@@ -502,11 +503,11 @@ impl Op {
                 sink(buf, env)?;
             }
             (Stage::Group(_, accs), Work::Groups(g)) => {
-                for (id, _, st) in g.list {
+                for (id, _, mut st) in g.list {
                     buf.clear();
                     let d = buf.begin();
                     buf.raw(id.t, b"_id", &id.b);
-                    for (a, s) in accs.iter().zip(&st) {
+                    for (a, s) in accs.iter().zip(&mut st) {
                         let v = a.finish(s)?;
                         buf.raw(v.t, a.name.as_bytes(), &v.b);
                         work::room(buf.len())?;
@@ -846,7 +847,7 @@ impl Agg {
         if matches!(q.filter, M::True)
             && q.hint.is_none()
             && let Some(Stage::Group(Key::Ex(Ex::Const(id)), acc)) = stages.first()
-            && acc.iter().all(|a| a.op == "$sum" && matches!(&a.arg, Ex::Const(v) if v.el().is_int()))
+            && acc.iter().all(|a| a.op == crate::acc::Op::Sum && matches!(&a.arg, Ex::Const(v) if v.el().is_int()))
         {
             let n = c.look()?.ids.count as i64;
             let id = id.clone();

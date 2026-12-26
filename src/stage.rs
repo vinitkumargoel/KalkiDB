@@ -1,5 +1,6 @@
 //! Reads pipelines: what each stage takes, and where it may stand.
-use crate::acc::{AccDef, accs};
+use crate::acc::AccDef;
+use crate::acc_parse::accs;
 use crate::agg::{Key, Lookup, Need, Stage};
 use crate::bson::*;
 use crate::err::*;
@@ -8,7 +9,6 @@ use crate::geonear::{self, GeoNear};
 use crate::optimize::optimize;
 use crate::project::{Proj, USE, names};
 use crate::query::{self, Path, key_str};
-use crate::window::window;
 use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
@@ -62,6 +62,7 @@ pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
     if count(&v) > MAX_STAGES {
         return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
     }
+    crate::slots::mark(p, &mut v)?;
     optimize(&mut v);
     Ok(v)
 }
@@ -327,14 +328,7 @@ fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
         }
         "$lookup" => lookup(e, at)?,
         "$facet" => facet(e, at)?,
-        "$setWindowFields" => {
-            let d = crate::agg::want_doc(name, e)?;
-            let sort = get(d, b"sortBy").map_or(Ok(vec![]), |s| expr::parse_sort(&s))?;
-            let by = get(d, b"partitionBy").map_or(Ok(Ex::Const(V::null())), |x| expr::parse(&x))?;
-            let Some(o) = get(d, b"output").filter(|o| o.t == DOC) else { return err(PARSE, "$setWindowFields requires an 'output' object") };
-            let out = iter(o.v).map(|x| window(&x, &sort)).collect::<Res<_>>()?;
-            Stage::Window { by, sort, out }
-        }
+        "$setWindowFields" => crate::window_parse::stage(e)?,
         "$sample" => sample(e)?,
         "$geoNear" => Stage::GeoNear(Box::new(GeoNear::parse(e)?)),
         "$unionWith" => union(e, at)?,
@@ -628,8 +622,11 @@ fn union(e: &El, at: &At) -> Res<Stage> {
         return err(PARSE, format!("{NAME} stage without explicit collection must have a pipeline with $documents as first stage"));
     }
     let from = from.map(|s| named(NAME, s, at)).transpose()?;
-    let pipe = pipe.map_or(Ok(vec![]), |p| nested(NAME, &p, from, at, In::Union))?;
-    Ok(Stage::Union(from.unwrap_or("").into(), pipe))
+    let mut stages = pipe.map_or(Ok(vec![]), |p| nested(NAME, &p, from, at, In::Union))?;
+    if let Some(p) = &pipe {
+        crate::slots::mark(p, &mut stages)?;
+    }
+    Ok(Stage::Union(from.unwrap_or("").into(), stages))
 }
 fn facet(e: &El, at: &At) -> Res<Stage> {
     if e.t != DOC || is_empty(e.v) {

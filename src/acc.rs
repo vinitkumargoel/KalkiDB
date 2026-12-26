@@ -1,129 +1,154 @@
 //! Accumulators: what $group, $bucket and the windows of $setWindowFields make of many values.
+//!
+//! MongoDB has two engines for them, which agree except for the order among equal values, which of several equal numbers
+//! $min and $max give, the last digit of a few averages, and the text of errors. `AccDef::slots` tells which one it uses.
+use crate::acc_parse::{fixed, ranks};
+use crate::agg::ByHash;
 use crate::bson::*;
-use crate::dec::Dec;
 use crate::err::*;
 use crate::exec::sort_key;
 use crate::expr::{self, Ctx, Ex, SortSpec};
+use crate::heap;
 use crate::js_use;
-use crate::query::key_str;
+use crate::percentile::Digest;
+use crate::sum::{Spread, Sum};
 use crate::work;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, VecDeque};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    Sum,
+    Avg,
+    Min,
+    Max,
+    First,
+    Last,
+    Push,
+    AddToSet,
+    SetUnion,
+    Concat,
+    DevPop,
+    DevSamp,
+    Merge,
+    Js,
+    FirstN,
+    LastN,
+    MinN,
+    MaxN,
+    Top,
+    TopN,
+    Bottom,
+    BottomN,
+    Median,
+    Percentile,
+}
 #[derive(Clone)]
 pub struct AccDef {
     pub name: String,
-    pub op: &'static str,
+    pub op: Op,
     pub arg: Ex,
+    /// How many values to keep, for $firstN and others like it.
     pub n: Option<Ex>,
     pub sort: SortSpec,
-}
-const ACCS: &[&str] = &[
-    "$sum",
-    "$avg",
-    "$min",
-    "$max",
-    "$first",
-    "$last",
-    "$push",
-    "$addToSet",
-    "$stdDevPop",
-    "$stdDevSamp",
-    "$mergeObjects",
-    "$count",
-    "$firstN",
-    "$lastN",
-    "$minN",
-    "$maxN",
-    "$top",
-    "$bottom",
-    "$topN",
-    "$bottomN",
-    "$accumulator",
-];
-
-pub fn acc(name: &str, e: &El) -> Res<AccDef> {
-    let one = if e.t == DOC { iter(e.v).next() } else { None };
-    let Some(a) = one else { return err(40234, format!("The field '{name}' must be an accumulator object")) };
-    if iter(e.v).count() != 1 {
-        return err(40238, format!("The field '{name}' must specify one accumulator"));
-    }
-    let k = key_str(a.key)?;
-    let Some(op) = ACCS.iter().find(|x| **x == k) else { return err(15952, format!("unknown group operator '{k}'")) };
-    let mut d = AccDef { name: name.into(), op, arg: Ex::Const(V::null()), n: None, sort: vec![] };
-    let part = |f: &str| match get(a.v, f.as_bytes()) {
-        Some(x) if a.t == DOC => expr::parse(&x),
-        _ => err(5787900, format!("Missing value for '{f}' in {k}")),
-    };
-    match *op {
-        "$count" => {
-            if a.t != DOC || !is_empty(a.v) {
-                return err(15955, "$count takes no arguments, i.e. $count:{}");
-            }
-            d.op = "$sum";
-            d.arg = Ex::Const(V::i32(1));
-        }
-        "$accumulator" => d.arg = Ex::Js(Box::new(js_use::Call::accumulator(&a)?)),
-        "$firstN" | "$lastN" | "$minN" | "$maxN" => {
-            d.arg = part("input")?;
-            d.n = Some(part("n")?);
-        }
-        "$top" | "$bottom" | "$topN" | "$bottomN" => {
-            d.arg = part("output")?;
-            if op.ends_with('N') {
-                d.n = Some(part("n")?);
-            }
-            d.sort = match get(a.v, b"sortBy") {
-                Some(s) => expr::parse_sort(&s)?,
-                None => return err(5788005, format!("Missing value for 'sortBy' in {k}")),
-            };
-        }
-        _ => {
-            if a.t == ARRAY && iter(a.v).count() != 1 {
-                return err(40237, format!("The {k} accumulator is a unary operator"));
-            }
-            d.arg = expr::parse(&if a.t == ARRAY { iter(a.v).next().unwrap() } else { a })?;
-        }
-    }
-    Ok(d)
-}
-pub fn accs(d: &[u8], skip: &[u8]) -> Res<Vec<AccDef>> {
-    iter(d)
-        .filter(|e| e.key != skip)
-        .map(|e| {
-            let n = key_str(e.key)?;
-            if n.contains('.') {
-                return err(40235, format!("The field name '{n}' cannot contain '.'"));
-            }
-            if n.starts_with('$') {
-                return err(40236, format!("The field name '{n}' cannot be an operator name"));
-            }
-            acc(n, &e)
-        })
-        .collect()
+    /// Fractions for $percentile; `late` when they come from a variable with no value yet.
+    pub ps: Vec<f64>,
+    pub late: Option<Ex>,
+    pub slots: bool,
 }
 
+/// What one accumulator may hold for one group.
+const MAX_HELD: usize = 100 << 20;
+/// What each value costs next to its bytes.
+const EACH: usize = 64;
+fn size(v: &V) -> usize {
+    v.b.len() + EACH
+}
+
+/// An array being made.
+pub struct Items {
+    b: Vec<u8>,
+    n: usize,
+}
+impl Items {
+    fn new() -> Items {
+        Items { b: vec![0; 4], n: 0 }
+    }
+    fn push(&mut self, e: &El) {
+        self.b.raw(if e.t == MISSING { NULL } else { e.t }, &idx(self.n), e.v);
+        self.n += 1;
+    }
+    fn array(&self) -> V<'static> {
+        let mut b = Vec::with_capacity(self.b.len() + 1);
+        b.extend_from_slice(&self.b);
+        b.end(0);
+        V::own(ARRAY, b)
+    }
+}
+/// Different values, in the order they came.
+#[derive(Default)]
+pub struct Set {
+    list: Vec<V<'static>>,
+    find: ByHash,
+}
+impl Set {
+    /// Gives the bytes it grew by.
+    fn add(&mut self, e: &El) -> usize {
+        let new = self.list.len() as u32;
+        match self.find.entry(e.hash()) {
+            std::collections::hash_map::Entry::Vacant(x) => drop(x.insert(new)),
+            // two values with one hash are next to impossible, but must not be taken for one
+            std::collections::hash_map::Entry::Occupied(x) => {
+                if self.list[*x.get() as usize].el().same(e) || self.list.iter().any(|v| v.el().same(e)) {
+                    return 0;
+                }
+            }
+        }
+        self.list.push(V::new(e.t, e.v));
+        e.v.len() + EACH
+    }
+}
+
+/// A value with the key it is ordered by.
+type Keyed = (Vec<u8>, V<'static>);
+/// The state of an accumulator in one group.
 pub enum St {
-    /// Whole numbers, doubles and decimals are summed apart.
-    Num { i: i64, f: f64, err: f64, dec: Option<Dec>, kind: u8, n: u64 },
+    Sum(Sum),
     One(Option<V<'static>>),
-    List(Vec<V<'static>>),
-    Set(Vec<V<'static>>, HashMap<u64, u32>),
-    Dev(Vec<f64>),
+    List(Items),
+    Set(Set, usize),
+    Dev(Spread),
     Doc(Vec<u8>),
-    Top(Vec<(Vec<u8>, V<'static>)>, u64),
-    Js(RefCell<js_use::State>),
+    /// The last few: how many, and their bytes.
+    Last(VecDeque<V<'static>>, usize, usize),
+    /// The first few.
+    First(Items, usize),
+    /// The best few as a heap, the worst of them first.
+    Heap(Vec<Keyed>, usize, usize),
+    /// The best few in order. A new one goes after those with the same key.
+    Tree(BTreeMap<(Vec<u8>, u64), V<'static>>, usize, usize),
+    Digest(Box<Digest>, usize),
+    Js(Box<RefCell<js_use::State>>),
+    /// The arguments were wrong for this group.
+    Bad(Box<Err>),
 }
 impl AccDef {
+    pub fn new(name: &str, op: Op, arg: Ex) -> AccDef {
+        AccDef { name: name.into(), op, arg, n: None, sort: vec![], ps: vec![], late: None, slots: false }
+    }
     /// The accumulator that counts documents.
     pub fn count(name: &str) -> AccDef {
-        AccDef { name: name.into(), op: "$sum", arg: Ex::Const(V::i32(1)), n: None, sort: vec![] }
+        AccDef::new(name, Op::Sum, Ex::Const(V::i32(1)))
     }
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         self.arg.bind(vars);
         if let Some(n) = &mut self.n {
             n.bind(vars);
+        }
+        if let Some(p) = &mut self.late {
+            p.bind(vars);
+            self.ps = p.run(EMPTY).and_then(|v| ranks(&v)).unwrap_or_default();
         }
     }
     /// Adds the fields it reads; false when it may need whole documents.
@@ -132,216 +157,312 @@ impl AccDef {
         self.arg.deps(o)
     }
     pub fn start(&self, id: &V) -> St {
-        match self.op {
-            "$sum" | "$avg" => St::Num { i: 0, f: 0.0, err: 0.0, dec: None, kind: I32, n: 0 },
-            "$accumulator" => St::Js(RefCell::new(self.js().start(id))),
-            "$min" | "$max" | "$first" | "$last" => St::One(None),
-            "$addToSet" => St::Set(vec![], HashMap::new()),
-            "$stdDevPop" | "$stdDevSamp" => St::Dev(vec![]),
-            "$mergeObjects" => St::Doc(EMPTY.to_vec()),
-            "$top" | "$bottom" | "$topN" | "$bottomN" => St::Top(vec![], 0),
-            _ => St::List(vec![]),
-        }
+        self.begin(id).unwrap_or_else(|e| St::Bad(Box::new(e)))
+    }
+    fn begin(&self, id: &V) -> Res<St> {
+        Ok(match self.op {
+            Op::Sum | Op::Avg => St::Sum(Sum::ZERO),
+            Op::Min | Op::Max | Op::First | Op::Last => St::One(None),
+            Op::Push | Op::Concat => St::List(Items::new()),
+            Op::AddToSet | Op::SetUnion => St::Set(Set::default(), 0),
+            Op::DevPop | Op::DevSamp => St::Dev(Spread::default()),
+            Op::Merge => St::Doc(EMPTY.to_vec()),
+            Op::Js => St::Js(Box::new(RefCell::new(self.js().start(id)))),
+            Op::FirstN => St::First(Items::new(), self.limit(id)?),
+            Op::LastN => St::Last(VecDeque::new(), self.limit(id)?, 0),
+            Op::Median | Op::Percentile if self.ps.is_empty() => {
+                ranks(&self.late.as_ref().map_or(Ok(V::null()), |p| p.run(EMPTY))?)?;
+                St::Digest(Box::default(), 0)
+            }
+            Op::Median | Op::Percentile => St::Digest(Box::default(), 0),
+            Op::MinN | Op::MaxN => St::Heap(vec![], self.limit(id)?, 0),
+            Op::Top | Op::TopN | Op::Bottom | Op::BottomN if self.slots => St::Heap(vec![], self.limit(id)?, 0),
+            Op::Top | Op::TopN | Op::Bottom | Op::BottomN => St::Tree(BTreeMap::new(), self.limit(id)?, 0),
+        })
     }
     fn js(&self) -> &js_use::Call {
         let Ex::Js(f) = &self.arg else { unreachable!() };
         f
     }
-    fn limit(&self) -> Res<usize> {
+    /// How many values to keep in the group with this id.
+    pub fn limit(&self, id: &V) -> Res<usize> {
         let Some(n) = &self.n else { return Ok(1) };
-        let v = n.run(EMPTY)?;
-        match v.el().as_i64() {
+        // the fields of the id can be used, but not those of documents
+        let v = n.run(if id.t == DOC { &id.b } else { EMPTY })?;
+        let e = v.el();
+        if self.slots {
+            return match e.as_i64() {
+                Some(n) if n > 0 => Ok(n as usize),
+                _ => err(if fixed(n) { 7548606 } else { 7548607 }, "parameter 'n' must be coercible to a positive 64-bit integer"),
+            };
+        }
+        in_range(&e)?;
+        match e.as_i64() {
             Some(n) if n > 0 => Ok(n as usize),
-            _ => err(5787908, format!("'n' must be greater than 0, found {}", expr::json(&v.el()))),
+            Some(n) => err(5787908, format!("'n' must be greater than 0, found {n}")),
+            None => err(if e.is_num() { 5787903 } else { 5787902 }, format!("Value for 'n' must be of integral type, but found {}", show(&e))),
         }
     }
     /// Takes in one document. Gives how much more memory that holds.
+    #[inline]
     pub fn add(&self, s: &mut St, c: &Ctx, doc: &[u8]) -> Res<isize> {
-        if let St::One(Some(_)) = s
-            && self.op == "$first"
+        if self.op == Op::First
+            && let St::One(Some(_)) = s
         {
             return Ok(0);
         }
         let v = self.arg.eval(c)?;
         self.value(s, v, doc)
     }
-    fn value(&self, s: &mut St, v: V, doc: &[u8]) -> Res<isize> {
-        const EACH: isize = 64;
-        let size = |v: &V| v.b.len() as isize + EACH;
-        let mut grew = 0;
+    pub fn value(&self, s: &mut St, v: V, doc: &[u8]) -> Res<isize> {
         match s {
-            St::Num { i, f, err, dec, kind, n } => {
-                let e = v.el();
-                match e.t {
-                    I32 | I64 => {
-                        let x = e.as_i64().unwrap();
-                        match i.checked_add(x) {
-                            Some(r) => *i = r,
-                            None => {
-                                *f += *i as f64 + x as f64;
-                                *i = 0;
-                                *kind = DOUBLE;
-                            }
-                        }
-                        if e.t == I64 && *kind == I32 {
-                            *kind = I64;
-                        }
-                    }
-                    DEC => *dec = Some(dec.unwrap_or(Dec::int(0)).add(e.as_dec())),
-                    DOUBLE => {
-                        // compensated, so that long sums keep their last digits
-                        let x = e.as_f64();
-                        let t = *f + x;
-                        if t.is_finite() {
-                            *err += if f.abs() >= x.abs() { (*f - t) + x } else { (x - t) + *f };
-                        }
-                        *f = t;
-                        *kind = DOUBLE;
-                    }
-                    _ => return Ok(0),
-                }
-                *n += 1;
+            St::Sum(s) => {
+                let had = s.held();
+                s.add(&v.el());
+                return Ok(s.held() as isize - had as isize);
             }
             St::One(o) => {
                 let better = match (self.op, &*o) {
-                    ("$min" | "$max", _) if v.is_nullish() => false,
-                    ("$min", Some(x)) => v.el().cmp(&x.el()) == Ordering::Less,
-                    ("$max", Some(x)) => v.el().cmp(&x.el()) == Ordering::Greater,
-                    ("$first", Some(_)) => false,
+                    (Op::Min | Op::Max, _) if v.is_nullish() => false,
+                    (Op::Min | Op::Max, Some(x)) => match v.el().cmp(&x.el()) {
+                        Ordering::Less => self.op == Op::Min,
+                        Ordering::Greater => self.op == Op::Max,
+                        Ordering::Equal => self.slots && (v.t != x.t || v.b != x.b),
+                    },
                     _ => true,
                 };
                 if better {
-                    grew = size(&v) - o.as_ref().map_or(0, size);
+                    let grew = size(&v) as isize - o.as_ref().map_or(0, |x| size(x) as isize);
                     *o = Some(v.owned());
+                    return Ok(grew);
                 }
             }
-            St::Set(l, h) => {
-                if v.t != MISSING {
-                    let k = v.el().hash();
-                    let seen = match h.get(&k) {
-                        // two values with one hash are next to impossible, but must not be taken for one
-                        Some(&i) => l[i as usize].el().same(&v.el()) || l.iter().any(|x| x.el().same(&v.el())),
-                        None => false,
-                    };
-                    if !seen {
-                        h.insert(k, l.len() as u32);
-                        grew = size(&v);
-                        l.push(v.owned());
-                    }
-                }
-            }
-            St::Dev(l) => {
+            St::Dev(s) => {
                 if v.el().is_num() {
-                    l.push(v.el().as_f64());
-                    grew = 8;
+                    s.add(v.el().as_f64());
                 }
             }
-            St::Doc(d) => match v.t {
-                DOC => {
-                    work::spend((d.len() + v.b.len()) / 64)?;
-                    let new = expr::merge(d, &v.b);
-                    work::room(new.len())?;
-                    grew = new.len() as isize - d.len() as isize;
-                    *d = new;
-                }
-                NULL | MISSING | UNDEF => {}
-                _ => return err(40400, format!("$mergeObjects requires object inputs, but input {} is of type {}", expr::json(&v.el()), type_name(v.t))),
-            },
-            St::Top(l, seq) => {
-                let mut k = vec![];
-                sort_key(doc, &self.sort, &mut k)?;
-                *seq += 1;
-                k.extend_from_slice(&seq.to_be_bytes());
-                let n = self.limit()?;
-                let at = l.partition_point(|x| x.0 < k);
-                work::spend(l.len() / 8)?;
-                let held = |x: &(Vec<u8>, V)| x.0.len() as isize + size(&x.1);
-                let v = if v.t == MISSING { V::null() } else { v.owned() };
-                if self.op.starts_with("$top") {
-                    if at < n {
-                        l.insert(at, (k, v));
-                        grew = held(&l[at]) - l.get(n).map_or(0, held);
-                        l.truncate(n);
-                    }
-                } else if at > 0 || l.len() < n {
-                    l.insert(at, (k, v));
-                    grew = held(&l[at]);
-                    if l.len() > n {
-                        grew -= held(&l[0]);
-                        l.remove(0);
-                    }
+            St::Digest(d, held) => {
+                if v.el().is_num() {
+                    let grew = d.add(v.el().as_f64());
+                    *held = held.saturating_add_signed(grew);
+                    return Ok(grew);
                 }
             }
-            St::Js(s) => grew = self.js().add(s.get_mut(), v)?,
+            St::Doc(d) => return self.merge(d, &v),
+            St::Js(s) => return self.js().add(s.get_mut(), v),
+            St::Bad(e) => return Err(e.as_ref().clone()),
+            _ => return self.keep(s, v, doc),
+        }
+        Ok(0)
+    }
+    fn merge(&self, d: &mut Vec<u8>, v: &V) -> Res<isize> {
+        match v.t {
+            NULL | MISSING | UNDEF => return Ok(0),
+            DOC => {}
+            _ if self.slots => return err(5911200, "$mergeObjects only supports objects"),
+            _ => return err(40400, format!("$mergeObjects requires object inputs, but input {} is of type {}", show(&v.el()), type_name(v.t))),
+        }
+        work::spend((d.len() + v.b.len()) / 64)?;
+        let new = expr::merge(d, &v.b);
+        work::room(new.len())?;
+        let grew = new.len() as isize - d.len() as isize;
+        *d = new;
+        Ok(grew)
+    }
+    /// The accumulators that hold several values, whose number is limited.
+    fn keep(&self, s: &mut St, v: V, doc: &[u8]) -> Res<isize> {
+        let new = size(&v) as isize;
+        let (held, grew) = match s {
             St::List(l) => {
-                let v = if v.t != MISSING {
-                    v.owned()
-                } else if self.op == "$push" {
-                    return Ok(0);
-                } else {
-                    V::null()
-                };
-                grew = size(&v);
+                let had = l.b.len();
                 match self.op {
-                    "$push" => l.push(v),
-                    "$firstN" => {
-                        if l.len() < self.limit()? {
-                            l.push(v);
-                        } else {
-                            grew = 0;
-                        }
-                    }
-                    "$lastN" => {
-                        if l.len() == self.limit()? {
-                            work::spend(l.len() / 8)?;
-                            grew -= size(&l[0]);
-                            l.remove(0);
-                        }
-                        l.push(v);
-                    }
-                    _ => {
-                        if v.is_nullish() {
-                            return Ok(0);
-                        }
-                        work::spend(l.len() / 8)?;
-                        let min = self.op == "$minN";
-                        let at = l.partition_point(|x| (x.el().cmp(&v.el()) == Ordering::Greater) != min || x.el().same(&v.el()));
-                        l.insert(at, v);
-                        let n = self.limit()?;
-                        grew -= l.get(n).map_or(0, size);
-                        l.truncate(n);
-                    }
+                    Op::Concat => self.items(&v)?.for_each(|x| l.push(&x)),
+                    _ if v.t == MISSING => {}
+                    _ => l.push(&v.el()),
                 }
+                (l.b.len(), (l.b.len() - had) as isize)
             }
+            St::Set(l, held) => {
+                let mut grew = 0;
+                match self.op {
+                    Op::SetUnion => self.items(&v)?.for_each(|x| grew += l.add(&x)),
+                    _ if v.t == MISSING => {}
+                    _ => grew = l.add(&v.el()),
+                }
+                *held += grew;
+                (*held, grew as isize)
+            }
+            St::First(l, n) => {
+                let had = l.b.len();
+                if l.n < *n {
+                    l.push(&v.el());
+                }
+                (l.b.len(), (l.b.len() - had) as isize)
+            }
+            St::Last(l, n, held) => {
+                let mut grew = new;
+                if l.len() == *n {
+                    grew -= l.pop_front().map_or(0, |x| size(&x) as isize);
+                }
+                l.push_back(if v.t == MISSING { V::null() } else { v.owned() });
+                *held = held.saturating_add_signed(grew);
+                (*held, grew)
+            }
+            St::Heap(..) | St::Tree(..) => match self.rank(s, v, doc)? {
+                Some(x) => x,
+                None => return Ok(0),
+            },
+            _ => return Ok(0),
+        };
+        if held > MAX_HELD && grew > 0 {
+            return self.full(held);
         }
         Ok(grew)
     }
-    pub fn finish(&self, s: &St) -> Res<V<'static>> {
+    /// Keeps a value that is among the best few: what is held now, and how much more that is. None when it is not.
+    fn rank(&self, s: &mut St, v: V, doc: &[u8]) -> Res<Option<(usize, isize)>> {
+        Ok(match s {
+            St::Heap(l, n, held) => {
+                let Some(k) = self.key(&v, doc)? else { return Ok(None) };
+                let (up, mut grew) = (self.up(), (size(&v) + k.len()) as isize);
+                let less = |a: &Keyed, b: &Keyed| if up { a.0 < b.0 } else { a.0 > b.0 };
+                if l.len() < *n {
+                    heap::push(l, (k, self.output(v)), &less);
+                } else if if up { k < l[0].0 } else { k > l[0].0 } {
+                    let old = heap::replace(l, (k, self.output(v)), &less);
+                    grew -= (old.0.len() + size(&old.1)) as isize;
+                } else {
+                    return Ok(None);
+                }
+                *held = held.saturating_add_signed(grew);
+                Some((*held, grew))
+            }
+            St::Tree(l, n, held) => {
+                let Some(k) = self.key(&v, doc)? else { return Ok(None) };
+                let (up, mut grew) = (self.up(), (size(&v) + k.len()) as isize);
+                if l.len() == *n {
+                    let worst = if up { l.last_entry() } else { l.first_entry() };
+                    let Some(worst) = worst.filter(|w| if up { k < w.key().0 } else { k > w.key().0 }) else { return Ok(None) };
+                    let ((k, _), v) = worst.remove_entry();
+                    grew -= (k.len() + size(&v)) as isize;
+                }
+                let next = l.range((k.clone(), 0)..=(k.clone(), u64::MAX)).next_back().map_or(0, |x| x.0.1 + 1);
+                l.insert((k, next), self.output(v));
+                *held = held.saturating_add_signed(grew);
+                Some((*held, grew))
+            }
+            _ => None,
+        })
+    }
+    #[cold]
+    fn full<T>(&self, held: usize) -> Res<T> {
+        let what = match self.op {
+            _ if !self.slots => return err(146, format!("{} needs too much memory. Needs: {held} bytes. Local memory limit: {MAX_HELD} bytes.", crate::acc_parse::name(self.op))),
+            Op::Push | Op::Concat | Op::SetUnion => "Used too much memory for a single array.",
+            Op::AddToSet => "Used too much memory for a single set.",
+            _ => "Accumulator used too much memory and spilling to disk cannot reduce memory consumption any further.",
+        };
+        err(146, format!("{what} Memory limit: {MAX_HELD} bytes"))
+    }
+    /// Are the values with the lowest keys the ones to keep?
+    fn up(&self) -> bool {
+        matches!(self.op, Op::MinN | Op::Top | Op::TopN)
+    }
+    /// What a value is ordered by; None when it does not count.
+    pub fn key(&self, v: &V, doc: &[u8]) -> Res<Option<Vec<u8>>> {
+        let mut k = vec![];
+        if matches!(self.op, Op::MinN | Op::MaxN) {
+            if v.is_nullish() {
+                return Ok(None);
+            }
+            encode(&v.el(), &mut k);
+        } else {
+            sort_key(doc, &self.sort, &mut k)?;
+        }
+        Ok(Some(k))
+    }
+    pub fn output(&self, v: V) -> V<'static> {
+        if v.t == MISSING { V::null() } else { v.owned() }
+    }
+    /// The items of an array argument.
+    pub fn items<'x>(&self, v: &'x V) -> Res<Iter<'x>> {
+        let name = if self.op == Op::Concat { "$concatArrays" } else { "$setUnion" };
+        match v.t {
+            ARRAY => Ok(iter(&v.b)),
+            MISSING => Ok(iter(EMPTY)),
+            _ if self.slots => err(TYPE, format!("Expected new value for {name} to be an array")),
+            _ => err(TYPE, format!("{name} requires array inputs, but input {} is of type {}", show(&v.el()), type_name(v.t))),
+        }
+    }
+    pub fn finish(&self, s: &mut St) -> Res<V<'static>> {
         Ok(match s {
             St::Js(s) => self.js().finish(&mut s.borrow_mut())?,
-            St::Num { i, f, err, dec, kind, n } => {
-                let total = *f + *err + *i as f64;
-                if let Some(d) = dec {
-                    let mut d = d.add(Dec::int(*i));
-                    if *kind == DOUBLE {
-                        d = d.add(Dec::from_f64_full(*f)).add(Dec::from_f64_full(*err));
-                    }
-                    return Ok(V::dec(if self.op == "$avg" { d.div(Dec::int(*n as i64)) } else { d }));
-                }
-                match (self.op, *kind) {
-                    ("$avg", _) if *n == 0 => V::null(),
-                    ("$avg", _) => V::f64(total / *n as f64),
-                    (_, DOUBLE) => V::f64(total),
-                    (_, I64) => V::i64(*i),
-                    _ => V::int(*i),
+            St::Bad(e) => return Err(e.as_ref().clone()),
+            St::Sum(s) => {
+                if self.op == Op::Avg {
+                    s.mean(self.slots)
+                } else {
+                    s.total()
                 }
             }
             St::One(v) => v.clone().filter(|v| v.t != MISSING).unwrap_or(V::null()),
-            St::List(l) | St::Set(l, _) => V::array(l.iter().map(|v| V::of(v.el()))),
-            St::Dev(l) => expr::std_dev(l, self.op == "$stdDevSamp").map_or(V::null(), V::f64),
+            St::List(l) | St::First(l, _) => l.array(),
+            St::Set(l, _) => V::array(l.list.iter().map(|v| V::of(v.el()))),
+            St::Dev(s) => s.deviation(self.op == Op::DevSamp),
             St::Doc(d) => V::new(DOC, d),
-            St::Top(l, _) if self.n.is_some() => V::array(l.iter().map(|v| V::of(v.1.el()))),
-            St::Top(l, _) => l.first().map_or(V::null(), |v| v.1.clone()),
+            St::Last(l, ..) => V::array(l.iter().map(|v| V::of(v.el()))),
+            St::Digest(d, _) => self.fractions(d.percentiles(&self.ps)),
+            St::Heap(l, ..) => {
+                let up = self.up();
+                let less = |a: &&Keyed, b: &&Keyed| if up { a.0 < b.0 } else { a.0 > b.0 };
+                let mut all: Vec<&Keyed> = l.iter().collect();
+                match self.op {
+                    Op::MinN | Op::MaxN if !self.slots => heap::unheap(&mut all, &less),
+                    Op::MinN | Op::MaxN => heap::sort(&mut all, &less),
+                    _ => heap::sort(&mut all, &|a: &&Keyed, b: &&Keyed| a.0 < b.0),
+                }
+                self.some(all.into_iter().map(|x| &x.1))
+            }
+            St::Tree(l, ..) => self.some(l.values()),
         })
+    }
+    /// A list, or the only value when there is no 'n'.
+    pub fn some<'x>(&self, mut l: impl Iterator<Item = &'x V<'static>>) -> V<'static> {
+        if self.n.is_some() { V::array(l.map(|v| V::of(v.el()))) } else { l.next().map_or(V::null(), V::clone) }
+    }
+    /// The answer of $median or $percentile; there are no percentiles without a number.
+    pub fn fractions(&self, v: Option<Vec<f64>>) -> V<'static> {
+        match (self.op, v) {
+            (Op::Median, v) => v.map_or(V::null(), |v| V::f64(v[0])),
+            (_, Some(v)) => V::array(v.into_iter().map(V::f64)),
+            (_, None) => V::array(self.ps.iter().map(|_| V::null())),
+        }
+    }
+}
+/// Refuses numbers that are too large for a long.
+pub fn in_range(e: &El) -> Res<()> {
+    if matches!(e.t, DOUBLE | DEC) && !(-9223372036854775808.0..9223372036854775808.0).contains(&e.as_f64()) {
+        return err(31109, format!("Can't coerce out of range {} {} to long", if e.t == DEC { "decimal value" } else { "value" }, show(e)));
+    }
+    Ok(())
+}
+
+/// A computed value as errors show it.
+pub fn show(e: &El) -> String {
+    let list = |names: bool, open: &str, close: &str| {
+        let one = |x: El| if names { format!("{}: {}", String::from_utf8_lossy(x.key), show(&x)) } else { show(&x) };
+        format!("{open}{}{close}", e.items().map(one).collect::<Vec<_>>().join(", "))
+    };
+    match e.t {
+        MISSING => "MISSING".into(),
+        DOC => list(true, "{", "}"),
+        ARRAY => list(false, "[", "]"),
+        STR => format!("\"{}\"", String::from_utf8_lossy(e.str_bytes())),
+        DOUBLE => expr::general(e.as_f64(), 6),
+        DATE | OID => expr::to_string(e).unwrap_or_default(),
+        BIN => format!("BinData({}, \"{}\")", e.v[4], e.v[5..].iter().map(|b| format!("{b:02X}")).collect::<String>()),
+        CODE => format!("Code(\"{}\")", String::from_utf8_lossy(e.str_bytes())),
+        _ => expr::json(e),
     }
 }

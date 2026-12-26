@@ -1,5 +1,6 @@
 //! $bucketAuto: as many groups of about the same size as asked for, by the order of a value.
-use crate::acc::{AccDef, accs};
+use crate::acc::AccDef;
+use crate::acc_parse::plain_accs;
 use crate::agg::{Env, Sink, Step, made};
 use crate::bson::*;
 use crate::err::*;
@@ -41,7 +42,7 @@ impl BucketAuto {
                 },
                 "output" if x.t != DOC => return err(40244, format!("The $bucketAuto 'output' field must be an object, but found type: {}", type_name(x.t))),
                 "output" if is_empty(x.v) => {}
-                "output" => out = accs(x.v, b"")?,
+                "output" => out = plain_accs(x.v)?,
                 "granularity" => match x.as_str() {
                     Some(s) => round = Some(Rounder::named(s)?),
                     None => return err(40261, format!("The $bucketAuto 'granularity' field must be a string, but found type: {}", type_name(x.t))),
@@ -104,7 +105,7 @@ impl BucketAuto {
                 let doc = self.doc(*r);
                 a.add(&mut s, &Ctx::new(doc), doc)?;
             }
-            let v = a.finish(&s)?;
+            let v = a.finish(&mut s)?;
             o.raw(v.t, a.name.as_bytes(), &v.b);
         }
         o.end(d);
