@@ -25,6 +25,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
 | `tests/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |
+| `tests/faults.py` | faults that once hid damage, lost confirmed writes or kept a server from starting: damaged records, a catalog or a segment that was not flushed, unreadable pages, memory running out, a first copy that never ended |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
