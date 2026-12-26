@@ -4,6 +4,7 @@ mod agg;
 mod auth;
 mod bson;
 mod btree;
+mod bulk;
 mod cmd;
 mod collation;
 mod compress;

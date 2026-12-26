@@ -98,7 +98,7 @@ pub fn signed_in(mech: &str, early: bool, ok: Option<bool>) {
 }
 
 /// The stages of pipelines, counted by use.
-const STAGES: &[&str] = &[
+pub const STAGES: &[&str] = &[
     "$addFields", "$bucket", "$bucketAuto", "$changeStream", "$changeStreamSplitLargeEvent", "$collStats", "$count", "$currentOp", "$densify", "$documents", "$facet", "$fill", "$geoNear", "$graphLookup", "$group", "$indexStats", "$limit", "$listCachedAndActiveUsers",
     "$listCatalog", "$listClusterCatalog", "$listLocalSessions", "$listSampledQueries", "$listSearchIndexes", "$listSessions", "$lookup", "$match", "$merge", "$out", "$planCacheStats", "$project", "$querySettings", "$queryStats", "$redact", "$replaceRoot", "$replaceWith",
     "$sample", "$search", "$searchMeta", "$set", "$setWindowFields", "$shardedDataDistribution", "$skip", "$sort", "$sortByCount", "$unionWith", "$unset", "$unwind", "$vectorSearch",
@@ -369,7 +369,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 pub const READS: &[&str] = &["find", "getMore", "aggregate", "count", "distinct"];
-pub const WRITES: &[&str] = &["insert", "update", "delete", "findAndModify", "findandmodify"];
+pub const WRITES: &[&str] = &["insert", "update", "delete", "findAndModify", "findandmodify", "bulkWrite"];
 
 /// The connections to other servers, of which there are none.
 pub fn conn_pool_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

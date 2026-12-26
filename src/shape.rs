@@ -34,11 +34,17 @@ fn wants(name: &str, key: &[u8]) -> Is {
         (_, b"ordered") => Bool,
         ("update.updates", b"multi" | b"upsert") => Bool,
         ("listCollections", b"nameOnly" | b"authorizedCollections") => Bool,
-        ("insert" | "update" | "delete" | "findAndModify", b"bypassEmptyTsReplacement") => Strict,
+        ("bulkWrite", b"errorsOnly") | ("bulkWrite.ops", b"multi" | b"upsert") => Bool,
+        ("bulkWrite.ops", b"filter" | b"document" | b"constants" | b"sort") | ("bulkWrite", b"let") => Doc,
+        ("bulkWrite.ops", b"arrayFilters") => Docs,
+        ("bulkWrite.ops", b"hint") => Hint,
+        ("bulkWrite", b"ops" | b"nsInfo") => List,
+        ("bulkWrite", b"cursor") => Batch,
+        ("insert" | "update" | "delete" | "findAndModify" | "bulkWrite", b"bypassEmptyTsReplacement") => Strict,
         ("find", b"singleBatch" | b"allowDiskUse" | b"noCursorTimeout" | b"tailable" | b"awaitData" | b"allowPartialResults" | b"returnKey" | b"showRecordId" | b"oplogReplay") => Strict,
         ("aggregate", b"allowDiskUse" | b"explain") | ("update.updates", b"upsertSupplied") => Strict,
         ("findAndModify", b"remove" | b"new" | b"upsert") | ("createIndexes", b"ignoreUnknownIndexOptions") => Flag,
-        ("insert" | "update" | "delete" | "findAndModify" | "aggregate", b"bypassDocumentValidation") => Flag,
+        ("insert" | "update" | "delete" | "findAndModify" | "aggregate" | "bulkWrite", b"bypassDocumentValidation") => Flag,
         ("find", b"limit" | b"skip" | b"batchSize") | ("count", b"skip") | ("getMore", b"batchSize") => Count,
         ("distinct", b"key") | ("getMore", b"collection") | ("collMod", b"viewOn") => Text,
         ("find", b"filter" | b"sort" | b"projection" | b"min" | b"max" | b"collation") => Object,
@@ -126,6 +132,54 @@ pub fn time_limit(name: &str, e: &El) -> Res<()> {
         _ => Ok(()),
     }
 }
+/// What an update does to a document: operators, a replacement or a pipeline.
+fn change(e: &El) -> Res<()> {
+    match e.t {
+        DOC => Ok(()),
+        ARRAY if e.items().any(|x| x.t != DOC) => err(TYPE, "Each element of the 'pipeline' array must be an object"),
+        ARRAY => Ok(()),
+        _ => err(PARSE, "Update argument must be either an object or an array"),
+    }
+}
+/// Checks an operation of bulkWrite, and returns the number of its collection.
+pub fn operation(s: &[u8]) -> Res<i64> {
+    const OF: &str = "bulkWrite.ops";
+    let first = iter(s).next().unwrap();
+    let needed: &[&str] = match first.key {
+        b"insert" => &["document"],
+        b"update" => &["filter", "updateMods"],
+        _ => &["filter"],
+    };
+    let extra: &[&[u8]] = match first.key {
+        b"insert" => &[],
+        b"update" => &[b"multi", b"upsert", b"arrayFilters", b"hint", b"collation", b"constants", b"sort", b"upsertSupplied"],
+        _ => &[b"multi", b"hint", b"collation"],
+    };
+    let missing = |k: &str| err(40414, format!("BSON field '{OF}.{k}' is missing but a required field"));
+    if first.t == NULL {
+        return missing(&String::from_utf8_lossy(first.key));
+    }
+    if !first.is_num() {
+        return wrong(&format!("{OF}.{}", String::from_utf8_lossy(first.key)), &first, "s '[int, decimal, long, double]'");
+    }
+    for e in iter(s).skip(1) {
+        if e.key == b"updateMods" && needed.len() == 2 {
+            change(&e)?;
+        } else if needed.iter().any(|k| k.as_bytes() == e.key) || extra.contains(&e.key) {
+            field(OF, &e)?;
+        } else {
+            return err(40415, format!("BSON field '{OF}.{}' is an unknown field.", String::from_utf8_lossy(e.key)));
+        }
+    }
+    if let Some(k) = needed.iter().find(|k| get(s, k.as_bytes()).is_none_or(|e| e.t == NULL)) {
+        return missing(k);
+    }
+    let at = first.as_f64() as i64;
+    if at < 0 {
+        return bad(format!("BSON field '{}' value must be >= 0, actual value '{at}'", String::from_utf8_lossy(first.key)));
+    }
+    Ok(at)
+}
 /// The statements of one update or delete, each checked before the first is carried out.
 pub fn statement(name: &str, s: &[u8]) -> Res<()> {
     let update = name == "update";
@@ -136,12 +190,7 @@ pub fn statement(name: &str, s: &[u8]) -> Res<()> {
             b"q" => q = e.t != NULL,
             b"u" if update => {
                 second = true;
-                match e.t {
-                    DOC => {}
-                    ARRAY if e.items().any(|x| x.t != DOC) => return err(TYPE, "Each element of the 'pipeline' array must be an object"),
-                    ARRAY => {}
-                    _ => return err(PARSE, "Update argument must be either an object or an array"),
-                }
+                change(&e)?;
             }
             b"limit" if !update => {
                 second = true;
