@@ -201,13 +201,17 @@ impl AccDef {
     /// Takes in one document. Gives how much more memory that holds.
     #[inline]
     pub fn add(&self, s: &mut St, c: &Ctx, doc: &[u8]) -> Res<isize> {
+        self.take(s, || self.arg.eval(c), doc)
+    }
+    /// The same with a value that is only asked for when it matters.
+    #[inline(always)]
+    pub fn take<'v>(&self, s: &mut St, v: impl FnOnce() -> Res<V<'v>>, doc: &[u8]) -> Res<isize> {
         if self.op == Op::First
             && let St::One(Some(_)) = s
         {
             return Ok(0);
         }
-        let v = self.arg.eval(c)?;
-        self.value(s, v, doc)
+        self.value(s, v()?, doc)
     }
     pub fn value(&self, s: &mut St, v: V, doc: &[u8]) -> Res<isize> {
         match s {
