@@ -26,6 +26,7 @@ use crate::oplog;
 use crate::repl::{self, Repl};
 use crate::rights::{self, On, Priv};
 use crate::search::absent;
+use crate::seen;
 use crate::server;
 use crate::session::{self, Concern, W};
 use crate::state;
@@ -244,6 +245,8 @@ pub struct Session {
     pub apis: u8,
     /// It has said hello. Only then may a client say what it is.
     pub met: bool,
+    /// The session of its newest command, and when that was noted.
+    pub last: ([u8; 16], i64),
 }
 
 pub enum Kind {
@@ -280,6 +283,8 @@ pub struct Cur {
     txn: Option<i64>,
     /// The collation it compares with.
     rule: Rule,
+    /// A document that didn't fit into the last batch.
+    held: Vec<u8>,
 }
 
 /// One command on its way through.
@@ -750,6 +755,15 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Some(e) if matches!(e.code, TYPE | 40413..=40415) => stats.add(status::FAILED, 1),
         _ => stats.command(name, failed.is_some()),
     }
+    if cx.run.new.is_some() && failed.is_none() {
+        seen::plan(&cx);
+    }
+    if sort == 1 || matches!(name, "count" | "distinct") {
+        let sampled = if pooled { expr::random_u64() % seen::ONE_IN == 0 } else { weight > 0 && stats.get(status::REQUESTS) % (seen::ONE_IN / 16 * 16) == 0 };
+        if let Some(t) = start.filter(|_| sampled && failed.is_none()) {
+            seen::query(&cx, t.elapsed().as_micros() as i64);
+        }
+    }
     if name != "explain" {
         stats.add(status::SCANS, cx.run.scans);
         stats.add(status::SORTS, cx.run.sorts);
@@ -1207,7 +1221,12 @@ impl<'a> Cx<'a> {
                     session::read_concern(self, &e)?;
                     self.asks.concern = status::read_level(e.v);
                 }
-                b"lsid" => session::check_own(self, &e)?,
+                b"lsid" => {
+                    session::check_own(self, &e)?;
+                    if let Some(i) = get(e.v, b"id").filter(|_| e.t == DOC) {
+                        seen::session(self, &i.v[5..]);
+                    }
+                }
                 b"$clusterTime" => session::cluster_time(self.name, &e)?,
                 b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
@@ -1678,6 +1697,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         view: cx.run.view.clone().filter(|v| v.txn.is_none()),
         txn: txn_number(cx.body),
         rule: collation::current(),
+        held: vec![],
     });
     let c = o.begin_el(DOC, b"cursor");
     let ns = cur.ns.clone();
@@ -1744,7 +1764,14 @@ impl Cur {
     }
     /// Adds up to n documents to the array being written. False at the end.
     fn fill(&mut self, cx: &mut Cx, n: usize, o: &mut Vec<u8>) -> Res<bool> {
+        // MongoDB counts what comes before the documents too
+        let head = match (&self.kind, self.batches) {
+            (_, 1..) => 57,
+            (Kind::Find(..), _) => 58,
+            _ => 53,
+        };
         let start = o.len();
+        let full = |o: &[u8], doc: usize| o.len() - start + doc + head > BATCH_BYTES;
         let mut i = 0;
         if n == 0 {
             return Ok(!matches!(&self.kind, Kind::List(v, _) if v.is_empty()));
@@ -1754,7 +1781,18 @@ impl Cur {
             Kind::Find(c, p) => {
                 let m = if p.is_some() { c.q.filter.clone() } else { M::True };
                 let rids = c.rids;
+                if !self.held.is_empty() {
+                    o.raw(DOC, &idx(i), &self.held);
+                    i += 1;
+                    if i == n {
+                        self.held.clear();
+                        cx.nret = 1;
+                        return Ok(!c.done);
+                    }
+                }
+                let mut left = vec![];
                 c.each(db, &mut cx.run, &mut |rid, d| {
+                    let before = o.len();
                     o.raw(DOC, &idx(i), &[]);
                     let at = o.len();
                     exec::emit(d, p, &m, o).map_err(|e| e.during("find", &self.ns))?;
@@ -1763,20 +1801,26 @@ impl Cur {
                         o.i64("$recordId", rid as i64 + 1);
                         o.end(at);
                     }
+                    if i > 0 && full(&o[..before], o.len() - at) {
+                        left = o.split_off(at);
+                        o.truncate(before);
+                        return Ok(false);
+                    }
                     i += 1;
-                    Ok(i < n && o.len() - start < BATCH_BYTES)
+                    Ok(i < n)
                 })?;
-                !c.done
+                self.held = left;
+                !c.done || !self.held.is_empty()
             }
             Kind::Agg(a) => {
                 let cmd = if cx.name == "getMore" { "getMore" } else { "aggregate" };
                 let mut env = Env::new(cx.srv, &mut cx.run, &self.db);
                 loop {
-                    if i >= n || o.len() - start >= BATCH_BYTES {
+                    if i >= n {
                         break !a.finished();
                     }
                     let Some(d) = a.next(&mut env, n - i).map_err(|e| e.during(cmd, &self.ns))? else { break a.dry };
-                    if i > 0 && o.len() - start + d.len() > BATCH_BYTES {
+                    if i > 0 && full(o, d.len()) {
                         break true;
                     }
                     o.raw(DOC, &idx(i), d);
@@ -1785,7 +1829,7 @@ impl Cur {
                 }
             }
             Kind::List(v, at) => {
-                while i < n && *at < v.len() && o.len() - start < BATCH_BYTES {
+                while i < n && *at < v.len() && (i == 0 || !full(o, v[*at].len())) {
                     o.raw(DOC, &idx(i), &v[*at]);
                     *at += 1;
                     i += 1;
@@ -1994,6 +2038,9 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     } else if let Some(d) = from.filter(|_| !stages.first().is_some_and(Stage::source)).map_or(Ok(None), |n| users::system(cx, n))? {
         stages.insert(0, Stage::Source("$system".into(), empty_element()));
         made = Some(d);
+    } else if let Some(c) = coll.as_deref().filter(|c| !c.is_view() && p.items().next().is_some_and(|s| get(s.v, b"$planCacheStats").is_some())) {
+        made = Some(seen::list_plans(cx, c)?);
+        stages[0] = Stage::Source("$planCacheStats".into(), empty_element());
     }
     if let Some(agg::Stage::Source(n, e)) = stages.first()
         && n == "$changeStream"
@@ -2009,7 +2056,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         stages.remove(0);
         return Ok((Agg::follow(Tap::Stream(Box::new(s)), stages), ns));
     }
-    if cx.db == "local" && from == Some("oplog.rs") && srv.db.log.replicated() {
+    if cx.db == "local" && from == Some("oplog.rs") && srv.db.log.replicated() && !stages.first().is_some_and(Stage::source) {
         let first = p.items().next().and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v);
         let hint = opt_doc(body, "hint");
         let t = follow::Oplog::open(&srv.db, first, opt_int(hint, "$natural", 1) < 0, opt_bool(body, "tailable", false))?;
@@ -2139,6 +2186,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         list(&all).filter(|d| q.filter.matches(d)).try_for_each(|d| take(d).map(|_| ()))?;
     }
     out.sort_by(|a, b| a.el().cmp(&b.el()));
+    cx.nret = out.len() as i64;
     let v = V::array(out);
     if v.b.len() > MAX_DOC {
         return err(17217, "distinct too big, 16mb cap");
@@ -2250,7 +2298,7 @@ fn writable(cx: &Cx) -> Res<()> {
     if cx.db == "local" && name == "oplog.rs" && cx.srv.db.log.replicated() {
         return err(73, "cannot write to local.oplog.rs");
     }
-    if name.starts_with("system.") { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
+    if name.starts_with("system.") && name != "system.js" { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
 pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
@@ -2548,19 +2596,25 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
             collate(at.name, s, coll.as_deref())?;
             let by = ("update", opt_bool(cx.body, "bypassDocumentValidation", false));
-            let vars = cx.vars(cx.body)?;
-            let mut filter = cx.filter(get(s, at.q))?;
+            let mut vars = cx.vars(cx.body)?;
+            let constants = get(s, at.c).filter(|c| c.t != NULL);
+            let mut filter = match constants {
+                None => cx.filter(get(s, at.q))?,
+                Some(c) => {
+                    // they win over the command's variables of the same name
+                    let own = c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
+                    vars.retain(|v| own.iter().all(|o| o.0 != v.0));
+                    vars.extend(own);
+                    query::parse_filter(get(s, at.q).map_or(EMPTY, |q| q.v))?
+                }
+            };
             if !vars.is_empty() {
                 filter.bind(&vars);
             }
             let Some(u) = get(s, at.u) else { return err(40414, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
             let mut u = Update::parse(&u, get(s, b"arrayFilters"))?;
-            let mut vars = vars;
-            if let Some(c) = get(s, at.c).filter(|c| c.t != NULL) {
-                if !matches!(u, Update::Pipe(_)) {
-                    return err(51198, "Constant values may only be specified for pipeline updates");
-                }
-                vars.extend(c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?);
+            if constants.is_some() && !matches!(u, Update::Pipe(_)) {
+                return err(51198, "Constant values may only be specified for pipeline updates");
             }
             u.bind(&vars);
             let many = opt_bool(s, "multi", false);
@@ -2663,7 +2717,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 }
             }
             // MongoDB ends the whole command here, and keeps what came before
-            Err(e) if matches!(e.code, 40323 | 40324) => return Err(e),
+            Err(e) if agg::early(&e) => return Err(e),
             Err(e) => {
                 errs.add(i, e)?;
                 if ordered {

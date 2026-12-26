@@ -96,6 +96,8 @@ Run it with `tests/bench/run.py`; its first lines say how.
 - **Being added:** text search scores, `mapReduce`, and many of the options and date and string operators of expressions.
 - **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
   MongoDB's own storage engine and locks. The log goes to standard error, so there is no log rotation.
+- **There is no cache of plans**: each query is planned anew. `$planCacheStats` lists the queries that several indexes could
+  serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.
 - `$exp`, `$ln`, `$log`, `$log10` and `$pow` of Decimal128 values are worked out at double precision; everything else is exact.
 - No compression of data files.
 - **Nothing is spilled to disk.** A stage that sorts or groups may hold 512 MB, and all of them a third of the machine's memory; past that

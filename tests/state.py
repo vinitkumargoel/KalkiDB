@@ -112,5 +112,22 @@ c.admin.command("setClusterParameter", {"defaultMaxTimeMS": {"readOperations": 0
 stop()
 c = pymongo.MongoClient("127.0.0.1", serve())
 check("gone after a restart", (list(c.admin.aggregate([{"$querySettings": {}}])), c.admin.command("getClusterParameter", "defaultMaxTimeMS")["clusterParameters"][0]["readOperations"], code(c.shop.t.insert_one, {})), ([], 0, 0))
+
+# what is remembered of clients and their queries
+db = c.shop
+db.t.insert_many([{"a": i % 9, "b": i % 7} for i in range(200)]); db.t.create_index("a"); db.t.create_index("b")
+seen = lambda: [(x["createdFromQuery"]["query"], x["cachedPlan"]["stage"]) for x in db.t.aggregate([{"$planCacheStats": {}}])]
+check("no choice of index yet", seen(), [])
+for v in 1, 2, 3: list(db.t.find({"a": v, "b": 1}))
+check("one shape, as it came first", seen(), [({"a": 1, "b": 1}, "FETCH")])
+db.command("planCacheClear", "t", query={"zz": 1}); check("another shape forgotten", len(seen()), 1)
+db.command("planCacheClear", "t", query={"b": 5, "a": 5}); check("this shape forgotten", seen(), [])
+s = c.start_session(); c.admin.command("ping", session=s); mine = {"$match": {"_id.id": s.session_id["id"]}}
+used = lambda: len(list(c.admin.aggregate([{"$listLocalSessions": {}}, mine]))) + len(list(c.config["system.sessions"].aggregate([{"$listSessions": {}}, mine])))
+check("a session that was used", used(), 2)
+c.admin.command("endSessions", [s.session_id]); check("a session that ended", used(), 0)
+for _ in range(1500): db.t.count_documents({"a": 1})
+q = [x for x in c.admin.aggregate([{"$queryStats": {}}]) if x["key"]["queryShape"]["command"] == "aggregate"]
+check("a sample of the queries", (len(q), q[0]["key"]["queryShape"]["pipeline"][0], 5 <= q[0]["metrics"]["execCount"] <= 40) if q else None, (1, {"$match": {"a": {"$eq": "?number"}}}, True))
 check("only in a set", [code(c.admin.command, "setQuerySettings", {**find, "$db": "shop"}, settings={"reject": True}), code(c.admin.command, "removeQuerySettings", h)] + [code(c.admin.command, "setUserWriteBlockMode", 1, **{"global": True})], [20] * 3)
 print("FAILED" if bad else "good"); sys.exit(bool(bad))

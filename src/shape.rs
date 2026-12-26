@@ -94,7 +94,7 @@ pub fn field(name: &str, e: &El) -> Res<()> {
         List => ok(ARRAY, " 'array'"),
         Docs => {
             ok(ARRAY, " 'array'")?;
-            e.items().find(|x| x.t != DOC).map_or(Ok(()), |x| wrong(&format!("{at}.{}", String::from_utf8_lossy(x.key)), &x, " 'object'"))
+            e.items().find(|x| x.t != DOC && x.t != NULL).map_or(Ok(()), |x| wrong(&format!("{at}.{}", String::from_utf8_lossy(x.key)), &x, " 'object'"))
         }
         Hint if !matches!(e.t, DOC | STR) => err(PARSE, "Hint must be a string or an object"),
         Int if e.as_i64().is_none() => wrong(&at, e, " 'int'"),
