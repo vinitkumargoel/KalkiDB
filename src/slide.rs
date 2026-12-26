@@ -202,6 +202,20 @@ enum State {
     Order(BTreeMap<(Vec<u8>, u64), V<'static>>, VecDeque<Option<Vec<u8>>>),
     Sorted(Sorted),
 }
+/// Counts a value in or out of a set. Of equal ones the oldest stands for all.
+fn same(m: &mut BTreeMap<Vec<u8>, VecDeque<V<'static>>>, x: &El, add: bool) {
+    let mut k = vec![];
+    encode(x, &mut k);
+    if add {
+        return m.entry(k).or_default().push_back(V::new(x.t, x.v));
+    }
+    if let Some(l) = m.get_mut(&k) {
+        l.pop_front();
+        if l.is_empty() {
+            m.remove(&k);
+        }
+    }
+}
 /// One function over a window.
 pub struct Slide<'d> {
     acc: &'d AccDef,
@@ -232,42 +246,19 @@ impl<'d> Slide<'d> {
     }
     /// Takes in the next value. Gives how much more memory that holds.
     pub fn add(&mut self, v: V, doc: &[u8]) -> Res<isize> {
-        let (acc, at) = (self.acc, self.came);
-        self.came += 1;
         let v = v.owned();
+        let at = self.came;
+        self.came += 1;
         match &mut self.s {
-            State::Peak(q) => {
-                let mut grew = 0;
-                if !v.is_nullish() {
-                    let min = acc.op == Op::Min;
-                    // of equal ones the first is the lowest and the last the highest, unless the window only grows
-                    while q.back().is_some_and(|x| match v.el().cmp(&x.0.el()) {
-                        Ordering::Less => min,
-                        Ordering::Greater => !min,
-                        Ordering::Equal => !min && !self.grows,
-                    }) {
-                        grew -= q.pop_back().map_or(0, |x| size(&x.0));
-                    }
-                    grew += size(&v);
-                    q.push_back((v, at));
-                }
-                return Ok(grew);
-            }
+            State::Peak(_) => return Ok(self.climb(v, at)),
             State::Order(l, keys) => {
-                let k = acc.key(&v, doc)?;
+                let k = self.acc.key(&v, doc)?;
                 let grew = k.as_ref().map_or(EACH, |k| 2 * k.len() as isize + EACH + size(&v));
                 if let Some(k) = &k {
-                    l.insert((k.clone(), at), acc.output(v));
+                    l.insert((k.clone(), at), self.acc.output(v));
                 }
                 keys.push_back(k);
                 return Ok(grew);
-            }
-            State::Sum(s, n) => *n += s.change(&v.el(), true) as u64,
-            State::Dev(s) => s.change(&v.el(), true),
-            State::Together(s) => {
-                if let Some((x, y)) = pair(&v).filter(|p| p.0.is_num() && p.1.is_num()) {
-                    s.change(&x, &y, true);
-                }
             }
             State::Area(s, odd) => {
                 *odd += nan(&v) as u64;
@@ -275,27 +266,10 @@ impl<'d> Slide<'d> {
                     s.change(&a.el(), true);
                 }
             }
-            State::Same(m) => {
-                let mut one = |x: El| {
-                    let mut k = vec![];
-                    encode(&x, &mut k);
-                    m.entry(k).or_default().push_back(V::new(x.t, x.v));
-                };
-                match acc.op {
-                    Op::SetUnion => acc.items(&v)?.for_each(one),
-                    _ if v.t == MISSING => {}
-                    _ => one(v.el()),
-                }
-            }
-            State::Sorted(s) => {
-                if v.el().is_num() && !v.el().as_f64().is_nan() {
-                    s.insert(v.el().as_f64());
-                }
-            }
-            State::All if acc.op == Op::Concat => drop(acc.items(&v)?),
-            State::All => {}
+            State::All if self.acc.op == Op::Concat => drop(self.acc.items(&v)?),
+            _ => self.change(&v, true)?,
         }
-        let grew = size(&v) * if matches!(self.s, State::Same(_)) { 3 } else { 1 };
+        let grew = self.held(&v);
         self.all.push_back(v);
         Ok(grew)
     }
@@ -313,41 +287,71 @@ impl<'d> Slide<'d> {
             _ => {}
         }
         let Some(v) = self.all.pop_front() else { return Ok(0) };
+        if let State::Area(s, odd) = &mut self.s {
+            *odd -= nan(&v) as u64;
+            if let Some(a) = self.all.front().and_then(|b| strip(&v, b)) {
+                s.change(&a.el(), false);
+            }
+        }
+        self.change(&v, false)?;
+        Ok(-self.held(&v))
+    }
+    fn held(&self, v: &V) -> isize {
+        size(v) * if matches!(self.s, State::Same(_)) { 3 } else { 1 }
+    }
+    /// A new value for $min and $max: those it beats can never be the answer again.
+    fn climb(&mut self, v: V<'static>, at: u64) -> isize {
+        let State::Peak(q) = &mut self.s else { return 0 };
+        if v.is_nullish() {
+            return 0;
+        }
+        let min = self.acc.op == Op::Min;
+        // of equal ones the first is the lowest and the last the highest, unless the window only grows
+        let beats = |x: &V| match v.el().cmp(&x.el()) {
+            Ordering::Less => min,
+            Ordering::Greater => !min,
+            Ordering::Equal => !min && !self.grows,
+        };
+        let mut grew = size(&v);
+        while q.back().is_some_and(|x| beats(&x.0)) {
+            grew -= q.pop_back().map_or(0, |x| size(&x.0));
+        }
+        q.push_back((v, at));
+        grew
+    }
+    /// Counts a value in or out where that does not depend on its neighbours.
+    fn change(&mut self, v: &V, add: bool) -> Res<()> {
+        let e = v.el();
         match &mut self.s {
-            State::Sum(s, n) => *n -= s.change(&v.el(), false) as u64,
-            State::Dev(s) => s.change(&v.el(), false),
-            State::Together(s) => {
-                if let Some((x, y)) = pair(&v).filter(|p| p.0.is_num() && p.1.is_num()) {
-                    s.change(&x, &y, false);
+            State::Sum(s, n) => {
+                if s.change(&e, add) {
+                    *n = if add { *n + 1 } else { *n - 1 };
                 }
             }
-            State::Area(s, odd) => {
-                *odd -= nan(&v) as u64;
-                if let Some(a) = self.all.front().and_then(|b| strip(&v, b)) {
-                    s.change(&a.el(), false);
+            State::Dev(s) => s.change(&e, add),
+            State::Together(s) => {
+                if let Some((x, y)) = pair(v).filter(|p| p.0.is_num() && p.1.is_num()) {
+                    s.change(&x, &y, add);
+                }
+            }
+            State::Sorted(s) if e.is_num() && !e.as_f64().is_nan() => {
+                if add {
+                    s.insert(e.as_f64());
+                } else {
+                    s.remove(e.as_f64());
                 }
             }
             State::Same(m) => {
-                let mut one = |x: El| {
-                    let mut k = vec![];
-                    encode(&x, &mut k);
-                    if let Some(l) = m.get_mut(&k) {
-                        l.pop_front();
-                        if l.is_empty() {
-                            m.remove(&k);
-                        }
-                    }
-                };
+                let mut one = |x: El| same(m, &x, add);
                 match self.acc.op {
-                    Op::SetUnion => v.el().items().for_each(one),
+                    Op::SetUnion => self.acc.items(v)?.for_each(one),
                     _ if v.t == MISSING => {}
-                    _ => one(v.el()),
+                    _ => one(e),
                 }
             }
-            State::Sorted(s) if v.el().is_num() && !v.el().as_f64().is_nan() => s.remove(v.el().as_f64()),
             _ => {}
         }
-        Ok(-size(&v) * if matches!(self.s, State::Same(_)) { 3 } else { 1 })
+        Ok(())
     }
     pub fn value(&mut self) -> V<'static> {
         let acc = self.acc;
