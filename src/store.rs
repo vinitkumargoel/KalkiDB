@@ -259,7 +259,7 @@ impl Role {
     }
 }
 /// A UUID as the value of a binary field.
-fn uuid(id: &[u8; 16]) -> Vec<u8> {
+pub fn uuid(id: &[u8; 16]) -> Vec<u8> {
     [&[16, 0, 0, 0, 4][..], id].concat()
 }
 /// A user as catalogs kept them before there were several ways to sign in.
@@ -327,7 +327,7 @@ pub struct Db {
 pub fn valid_db(db: &str) -> bool {
     !db.is_empty() && db.len() <= 63 && !db.contains(['/', '\\', '.', ' ', '"', '*', '<', '>', ':', '|', '?', '\0']) && (!db.contains('$') || db == "$external")
 }
-fn valid_ns(ns: &str) -> bool {
+pub fn valid_ns(ns: &str) -> bool {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
     let system = name.starts_with("system.") && name != "system.profile";
     valid_db(db) && db != "$external" && !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
@@ -563,32 +563,47 @@ impl Db {
         Ok(true)
     }
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Res<()> {
-        if !valid_ns(from) || !valid_ns(to) {
-            return err(73, format!("Invalid namespace: {}", if valid_ns(from) { to } else { from }));
+        for (what, n) in [("source", from), ("target", to)] {
+            if n.split_once('.').is_none_or(|(_, c)| c.is_empty() || c.starts_with('.')) {
+                return err(73, format!("Invalid {what} namespace: {n}"));
+            }
+            if !valid_ns(n) {
+                return err(20, format!("error with {what} namespace: Invalid namespace: {n}"));
+            }
+        }
+        if from == to {
+            return err(20, "Can't rename a collection to itself");
         }
         loop {
             let Some(c) = self.catalog()?.colls.get(from).cloned() else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
             let mut d = c.write();
             if !c.drop.load(Acquire) {
-                return self.move_to(&c, &mut d, to, replace);
+                return self.move_to(&c, &mut d, to, c.capped, replace);
             }
         }
     }
-    /// Gives a collection's data to a new one with another name.
-    fn move_to(&self, c: &Coll, d: &mut Data, to: &str, replace: bool) -> Res<()> {
+    /// Gives a collection new limits. Without `indexes` it loses all but the one on _id.
+    pub fn limit(&self, c: &Coll, capped: (i64, i64), indexes: bool) -> Res<()> {
+        let mut d = c.write();
+        let idx = if indexes { vec![] } else { std::mem::take(&mut d.idx) };
+        let r = self.move_to(c, &mut d, &c.ns, Some(capped), true);
+        if r.is_err() && !indexes {
+            d.idx = idx;
+        }
+        r
+    }
+    /// Gives a collection's data to a new one with another name or other limits.
+    fn move_to(&self, c: &Coll, d: &mut Data, to: &str, capped: Option<(i64, i64)>, replace: bool) -> Res<()> {
         let mut cat = self.change_catalog();
         if c.drop.load(Acquire) {
             return err(crate::exec::MOVED, "");
         }
-        if c.ns == to {
-            return err(20, "Can't rename a collection to itself");
-        }
         if cat.colls.contains_key(to) && !replace {
             return err(48, "target namespace exists");
         }
-        let old = cat.colls.remove(to);
         let here = cat.colls.remove(&c.ns);
-        let new = Arc::new(Coll::new(c.id, to, c.uuid, c.capped, std::mem::take(d)));
+        let old = cat.colls.remove(to);
+        let new = Arc::new(Coll::new(c.id, to, c.uuid, capped, std::mem::take(d)));
         cat.colls.insert(to.into(), new.clone());
         if let Err(e) = self.save(&cat) {
             cat.colls.remove(to);
@@ -725,7 +740,7 @@ fn dup(ns: &str, i: &Def, doc: &[u8], key: &[u8]) -> Err {
     Err { code: DUP, msg, extra }
 }
 fn id_def() -> Def {
-    Def { name: "_id_".into(), key: vec![(crate::query::Path::new("_id"), false)], key_doc: id_key(), unique: true, sparse: false, partial: None, ttl: None, hidden: false }
+    Def { name: "_id_".into(), key: vec![(crate::query::Path::new("_id"), false)], key_doc: id_key(), unique: true, prepare: false, sparse: false, partial: None, ttl: None, hidden: false }
 }
 pub fn id_key() -> Vec<u8> {
     let mut o = Vec::new();
@@ -753,7 +768,7 @@ impl Data {
     }
     /// Refuses keys another document already has in a unique index.
     fn check_unique(i: &Index, k: &Keys, me: u32, ns: &str, doc: &[u8]) -> Res<()> {
-        if !i.def.unique {
+        if !i.def.unique && !i.def.prepare {
             return Ok(());
         }
         let mut b = Vec::new();
@@ -807,6 +822,11 @@ impl Data {
         self.busy = false;
         self.bytes += doc.len() as u64;
         self.ver += 1;
+        self.trim(log, c)?;
+        Ok(rid)
+    }
+    /// Takes the oldest documents out of a capped collection until it is within its limits.
+    pub fn trim(&mut self, log: &Log, c: &Coll) -> Res<()> {
         if let Some((size, max)) = c.capped {
             while self.ids.count > 1 && (self.bytes as i64 > size || max > 0 && self.ids.count as i64 > max) {
                 while self.ids.off(self.first).is_none() {
@@ -815,7 +835,7 @@ impl Data {
                 self.remove(log, c, self.first)?;
             }
         }
-        Ok(rid)
+        Ok(())
     }
     /// Swaps a document for its new version (same _id).
     pub fn replace(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8]) -> Res<()> {

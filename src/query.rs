@@ -464,8 +464,8 @@ fn truncated(e: &El) -> Result<i64, &'static str> {
 #[derive(Debug, Clone)]
 pub struct Bits {
     mask: Vec<(u32, u64)>,
-    set: bool,
-    all: bool,
+    pub set: bool,
+    pub all: bool,
 }
 impl Bits {
     fn mask(path: &str, x: &El) -> Res<Vec<(u32, u64)>> {

@@ -1,19 +1,43 @@
 //! Commands about the server itself rather than its data.
+use crate::admin::VERSION;
 use crate::bson::*;
 use crate::cmd::{self, Cx, Need, Spec};
 use crate::err::*;
+use crate::exec::now_ms;
+use crate::{params, status};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering::*;
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
     Some(match name {
         "listCommands" => Spec(list_commands, None, false),
+        "buildInfo" | "buildinfo" => Spec(build_info, Signed, false),
+        "features" => Spec(features, None, false),
+        "hostInfo" => Spec(host_info, Cluster("hostInfo"), false),
+        "getCmdLineOpts" => Spec(cmd_line, Cluster("getCmdLineOpts"), false),
+        "serverStatus" => Spec(status::server_status, Cluster("serverStatus"), true),
+        "connPoolStats" => Spec(status::conn_pool_stats, Cluster("connPoolStats"), false),
+        "dropConnections" => Spec(drop_connections, Cluster("dropConnections"), false),
+        "lockInfo" => Spec(lock_info, Cluster("serverStatus"), false),
+        "getLog" => Spec(get_log, Cluster("getLog"), false),
+        "logRotate" => Spec(log_rotate, Cluster("logRotate"), false),
+        "getParameter" => Spec(params::get_parameter, Cluster("getParameter"), false),
+        "setParameter" => Spec(params::set_parameter, Cluster("setParameter"), false),
+        "setFeatureCompatibilityVersion" => Spec(set_version, Cluster("setFeatureCompatibilityVersion"), false),
+        "shutdown" => Spec(shutdown, Cluster("shutdown"), true),
         _ => return Option::None,
     })
 }
 /// The options of these commands, for the check of unknown ones.
 pub fn options(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "listCommands" => &[],
+        "buildInfo" | "buildinfo" | "hostInfo" | "getCmdLineOpts" | "lockInfo" | "getLog" | "logRotate" => &[],
+        "features" => &["oidReset"],
+        "dropConnections" => &["hostAndPort"],
+        "setFeatureCompatibilityVersion" => &["confirm", "fromConfigServer", "dryRun", "downgradeOnDiskChanges", "phase", "timestamp"],
+        "shutdown" => &["force", "timeoutSecs"],
         _ => return None,
     })
 }
@@ -21,10 +45,19 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
 /// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
 const TABLE: &str = include_str!("commands.txt");
 
+/// The names of all commands of MongoDB, in order.
+pub fn names() -> &'static [&'static str] {
+    static NAMES: LazyLock<Vec<&str>> = LazyLock::new(|| TABLE.lines().filter_map(|l| l.split(' ').next()).collect());
+    &NAMES
+}
+/// Where a command stands among those names.
+pub fn place(name: &str) -> Option<usize> {
+    names().binary_search(&name).ok()
+}
 /// Is this a command for the admin database alone?
 pub fn admin_only(name: &str) -> bool {
-    static NAMES: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| TABLE.lines().filter_map(|l| l.split_once(' ')).filter(|(_, r)| r.starts_with('a')).map(|(n, _)| n).collect());
-    NAMES.binary_search(&name).is_ok()
+    static NAMES: LazyLock<Vec<bool>> = LazyLock::new(|| TABLE.lines().map(|l| l.split_once(' ').is_some_and(|(_, r)| r.starts_with('a'))).collect());
+    place(name).is_some_and(|i| NAMES[i])
 }
 fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let d = o.begin_el(DOC, b"commands");
@@ -50,5 +83,219 @@ fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.end(x);
     }
     o.end(d);
+    Ok(())
+}
+
+// ---- the log ----
+
+/// The last lines of the log, and the warnings of the start.
+static LOG: Mutex<(u64, VecDeque<String>, Vec<String>)> = Mutex::new((0, VecDeque::new(), Vec::new()));
+
+/// Writes to the log: the severity (I, W, E), the part of the server that speaks, and what it has to say.
+pub fn say(severity: char, part: &str, msg: &str) {
+    eprintln!("{}{msg}", if severity == 'W' { "WARNING: " } else { "" });
+    let mut text = String::new();
+    for c in msg.chars() {
+        match c {
+            '"' | '\\' => text.extend(['\\', c]),
+            c if c < ' ' => text.push_str(&format!("\\u{:04x}", c as u32)),
+            c => text.push(c),
+        }
+    }
+    let at = crate::date::Zone::get("UTC").and_then(|z| crate::date::format("%Y-%m-%dT%H:%M:%S.%L+00:00", now_ms(), &z)).unwrap_or_default();
+    let ctx = std::thread::current().name().unwrap_or("main").to_string();
+    let line = format!(r#"{{"t":{{"$date":"{at}"}},"s":"{severity}","c":"{part}","id":0,"ctx":"{ctx}","msg":"{text}"}}"#);
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if severity == 'W' && PARSED.get().is_none() {
+        log.2.push(line.clone());
+    }
+    log.0 += 1;
+    log.1.push_back(line);
+    if log.1.len() > 1024 {
+        log.1.pop_front();
+    }
+}
+fn get_log(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("getLog", "s!")])?;
+    let name = cx.arg.as_str().unwrap_or("");
+    let log = LOG.lock().unwrap();
+    let (all, lines): (u64, Vec<&String>) = match name {
+        "*" => {
+            o.raw(ARRAY, b"names", &V::array([V::str("global"), V::str("startupWarnings")]).b);
+            return Ok(());
+        }
+        "global" => (log.0, log.1.iter().collect()),
+        "startupWarnings" => (log.2.len() as u64, log.2.iter().collect()),
+        _ => return err(96, format!("No log named '{name}'")),
+    };
+    o.int("totalLinesWritten", all as i64);
+    o.raw(ARRAY, b"log", &V::array(lines.into_iter().map(|l| V::str(l))).b);
+    Ok(())
+}
+/// The log goes to standard error, so there is no file to start anew.
+fn log_rotate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    match cx.arg.as_str() {
+        Some("server") => Ok(()),
+        Some(_) => err(4, "Log rotation failed due to one or more errors"),
+        None if cx.arg.is_num() || cx.arg.t == BOOL => Ok(()),
+        None => err(TYPE, format!("BSON field 'logRotate.logRotate' is the wrong type '{}', expected types '[bool, string]'", type_name(cx.arg.t))),
+    }
+}
+
+// ---- what the server is ----
+
+fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    o.str("version", VERSION);
+    o.str("gitVersion", concat!("sandpiperdb-", env!("CARGO_PKG_VERSION")));
+    o.raw(ARRAY, b"modules", EMPTY);
+    o.str("allocator", "system");
+    o.str("javascriptEngine", "sandpiperdb");
+    o.str("sysinfo", "deprecated");
+    o.raw(ARRAY, b"versionArray", &V::array(VERSION.split('.').map(|x| V::i32(x.parse().unwrap_or(0))).chain([V::i32(0)])).b);
+    let d = o.begin_el(DOC, b"openssl");
+    o.str("running", "rustls");
+    o.str("compiled", "rustls");
+    o.end(d);
+    let d = o.begin_el(DOC, b"buildEnvironment");
+    o.str("distarch", std::env::consts::ARCH);
+    o.str("target_arch", std::env::consts::ARCH);
+    o.str("target_os", std::env::consts::OS);
+    o.end(d);
+    o.i32("bits", 64);
+    o.bool("debug", cfg!(debug_assertions));
+    o.i64("maxBsonObjectSize", crate::store::MAX_DOC as i64);
+    o.bool("opentelemetry", false);
+    o.raw(ARRAY, b"storageEngines", &V::array([V::str("sandpiperdb")]).b);
+    Ok(())
+}
+fn features(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    static MACHINE: Mutex<Option<i32>> = Mutex::new(None);
+    let new = || (crate::expr::random_u64() >> 33) as i32;
+    let mut m = MACHINE.lock().unwrap();
+    let old = *m.get_or_insert_with(new);
+    let d = o.begin_el(DOC, b"js");
+    o.bool("utf8", true);
+    o.end(d);
+    if get(cx.body, b"oidReset").is_some_and(|e| e.truthy()) {
+        o.i32("oidMachineOld", old);
+        *m = Some(new());
+    }
+    o.i32("oidMachine", m.unwrap_or(old));
+    Ok(())
+}
+/// A number, in most cases of kilobytes, from a file with lines such as "MemTotal: 1 kB".
+pub fn proc_kb(file: &str, key: &str) -> i64 {
+    let t = std::fs::read_to_string(file).unwrap_or_default();
+    t.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+}
+fn host_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let read = |f: &str| std::fs::read_to_string(f).unwrap_or_default().trim().to_string();
+    let cpus = read("/proc/cpuinfo");
+    let of = |k: &str| cpus.lines().filter_map(|l| l.split_once(':')).find(|(n, _)| n.trim() == k).map_or("", |x| x.1.trim()).to_string();
+    let different = |k: &str| {
+        let mut v: Vec<&str> = cpus.lines().filter_map(|l| l.split_once(':')).filter(|(n, _)| n.trim() == k).map(|x| x.1).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.len().max(1) as i64
+    };
+    // SAFETY: plain queries.
+    let (cores, page, pages) = unsafe { (libc::sysconf(libc::_SC_NPROCESSORS_ONLN), libc::sysconf(libc::_SC_PAGESIZE), libc::sysconf(libc::_SC_PHYS_PAGES)) };
+    let sockets = different("physical id");
+    let nodes = std::fs::read_dir("/sys/devices/system/node").map_or(1, |d| d.flatten().filter(|e| e.file_name().to_string_lossy().strip_prefix("node").is_some_and(|n| n.parse::<u32>().is_ok())).count().max(1));
+    let d = o.begin_el(DOC, b"system");
+    o.date("currentTime", now_ms());
+    o.str("hostname", &cx.srv.host());
+    o.i32("cpuAddrSize", 64);
+    o.i64("memSizeMB", (pages * page) >> 20);
+    o.i64("memLimitMB", (crate::work::machine() >> 20) as i64);
+    o.i32("numCores", cores as i32);
+    o.i32("numCoresAvailableToProcess", std::thread::available_parallelism().map_or(1, |n| n.get()) as i32);
+    o.int("numPhysicalCores", sockets * of("cpu cores").parse().unwrap_or(cores / sockets));
+    o.int("numCpuSockets", sockets);
+    o.str("cpuArch", std::env::consts::ARCH);
+    o.bool("numaEnabled", nodes > 1);
+    o.int("numNumaNodes", nodes as i64);
+    o.end(d);
+    let release = read("/etc/os-release");
+    let about = |k: &str| release.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim_matches('"').to_string());
+    let d = o.begin_el(DOC, b"os");
+    o.str("type", "Linux");
+    o.str("name", &about("NAME=").unwrap_or("Linux".into()));
+    o.str("version", &about("VERSION_ID=").unwrap_or(read("/proc/sys/kernel/osrelease")));
+    o.end(d);
+    let d = o.begin_el(DOC, b"extra");
+    o.str("versionString", &read("/proc/version"));
+    o.str("kernelVersion", &read("/proc/sys/kernel/osrelease"));
+    o.str("cpuString", &of("model name"));
+    o.str("cpuFrequencyMHz", &of("cpu MHz"));
+    o.str("cpuFeatures", &of("flags"));
+    o.i64("pageSize", page);
+    o.int("numPages", pages);
+    o.int("maxOpenFiles", proc_limit());
+    o.str("overcommit_memory", &read("/proc/sys/vm/overcommit_memory"));
+    o.end(d);
+    Ok(())
+}
+fn proc_limit() -> i64 {
+    // SAFETY: a plain query into a zeroed record.
+    unsafe {
+        let mut r: libc::rlimit = std::mem::zeroed();
+        libc::getrlimit(libc::RLIMIT_NOFILE, &mut r);
+        r.rlim_cur.min(i64::MAX as u64) as i64
+    }
+}
+/// The command line as a document, as getCmdLineOpts shows it. Set once the server is ready.
+pub static PARSED: OnceLock<Vec<u8>> = OnceLock::new();
+fn cmd_line(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    o.raw(ARRAY, b"argv", &V::array(std::env::args().map(|a| V::str(&a))).b);
+    o.doc("parsed", PARSED.get().map_or(EMPTY, |p| p));
+    Ok(())
+}
+
+// ---- small ones ----
+
+/// Commands here take no locks that others could wait for long.
+fn lock_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    o.raw(ARRAY, b"lockInfo", EMPTY);
+    Ok(())
+}
+/// Closes the server's own connections to others, of which there are none.
+fn drop_connections(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("hostAndPort", "a!")])?;
+    for (i, h) in get(cx.body, b"hostAndPort").iter().flat_map(|a| a.items()).enumerate() {
+        let Some(s) = h.as_str() else { return err(TYPE, format!("BSON field 'dropConnections.hostAndPort.{i}' is the wrong type '{}', expected type 'string'", type_name(h.t))) };
+        // [::1]:27017 has colons of its own
+        let (name, port) = match s.rfind(']') {
+            Some(i) => (&s[..=i], s[i + 1..].strip_prefix(':')),
+            None => s.split_once(':').map_or((s, None), |(h, p)| (h, Some(p))),
+        };
+        if name.is_empty() {
+            return err(PARSE, format!("Empty host component parsing HostAndPort from \"{s}\""));
+        }
+        if port.is_some_and(|p| !p.parse::<u16>().is_ok_and(|n| n > 0)) {
+            return err(PARSE, format!("Bad digit or port number out of range parsing HostAndPort from \"{s}\""));
+        }
+    }
+    Ok(())
+}
+/// Data files have one format, so all there is to do is to agree.
+fn set_version(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("setFeatureCompatibilityVersion", "s!"), ("confirm", "f")])?;
+    let v = cx.arg.as_str().unwrap_or("");
+    if !matches!(v, "9.0" | "8.3" | "8.0") {
+        return err(4926900, format!("Invalid feature compatibility version value '{v}'. Expected one of the following versions: ''9.0', '8.3', '8.0'."));
+    }
+    if !get(cx.body, b"confirm").is_some_and(|c| c.truthy()) {
+        return err(7369100, "To proceed with the FCV downgrade, please re-run this command with 'confirm: true'.");
+    }
+    if v != "9.0" {
+        return err(20, "this server always works as version 9.0");
+    }
+    Ok(())
+}
+fn shutdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("force", "f"), ("timeoutSecs", "n")])?;
+    say('I', "COMMAND", "asked to stop");
+    cx.srv.quit.store(true, Release);
     Ok(())
 }

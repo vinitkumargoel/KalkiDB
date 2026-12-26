@@ -1,0 +1,302 @@
+//! Server parameters: getParameter, setParameter and --setParameter.
+use crate::auth::{Mech, X509};
+use crate::bson::*;
+use crate::cmd::{Cx, generic};
+use crate::err::*;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::{LazyLock, RwLock};
+
+/// The parameters in order: a name; its kind (i 32 bits, l 64 bits, d a fraction, b true or false, s text); letters for what
+/// holds of it (s and r: can be set at startup and at runtime, e: has an effect here); its value; and its bound.
+const TABLE: &str = include_str!("params.txt");
+
+struct Param {
+    name: &'static str,
+    kind: u8,
+    traits: &'static str,
+    value: &'static str,
+    bound: &'static str,
+}
+static ALL: LazyLock<Vec<Param>> = LazyLock::new(|| {
+    let part = |l: &'static str| {
+        let mut w = l.split(' ').map(|w| if w == "-" { "" } else { w });
+        let mut next = || w.next().unwrap_or("");
+        Param { name: next(), kind: next().as_bytes()[0], traits: next(), value: next(), bound: next() }
+    };
+    TABLE.lines().map(part).collect()
+});
+/// Values that were changed.
+static SET: RwLock<BTreeMap<&str, V>> = RwLock::new(BTreeMap::new());
+/// notablescan, which planning a query looks at.
+pub static NO_SCAN: AtomicBool = AtomicBool::new(false);
+
+fn find(name: &str) -> Option<&'static Param> {
+    ALL.binary_search_by(|p| p.name.cmp(name)).ok().map(|i| &ALL[i])
+}
+impl Param {
+    fn has(&self, c: char) -> bool {
+        self.traits.contains(c)
+    }
+    fn get(&self) -> V<'static> {
+        if let Some(v) = SET.read().unwrap().get(self.name) {
+            return v.clone();
+        }
+        match self.kind {
+            b'i' => V::i32(self.value.parse().unwrap_or(0)),
+            b'l' => V::i64(self.value.parse().unwrap_or(0)),
+            b'd' => V::f64(self.value.parse().unwrap_or(0.0)),
+            b'b' => V::bool(self.value == "true"),
+            _ => V::str(self.value),
+        }
+    }
+    /// The value as this parameter keeps it.
+    fn take(&self, e: &El) -> Res<V<'static>> {
+        let name = self.name;
+        let refuse = |why: &str| bad(format!("Failed validating {name}: {why}"));
+        if name == "logLevel" {
+            return match e.is_num().then(|| e.as_f64()) {
+                Some(n) if n > -1.0 && n < 2147483648.0 => Ok(V::i32((n as i32).min(5))),
+                _ => bad(format!("Invalid value for logLevel: logLevel: {}", crate::expr::json(e))),
+            };
+        }
+        if self.kind == b'b' {
+            return Ok(V::bool(e.truthy()));
+        }
+        if self.kind == b's' {
+            return e.as_str().map(|s| V::str(s)).ok_or(()).or_else(|_| refuse("Unable to coerce value to correct type"));
+        }
+        let whole = self.kind != b'd';
+        if !e.is_num() && e.t != BOOL {
+            return refuse(if whole { "Unable to coerce value to integral type" } else { "Unable to coerce value to correct type" });
+        }
+        let n = if e.t == BOOL { e.truthy() as i32 as f64 } else { e.as_f64() };
+        if self.kind == b'i' && !(-2147483648.0..2147483648.0).contains(&n) {
+            return refuse("Out of bounds coercing to integral value");
+        }
+        let n = if whole { n.trunc() } else { n };
+        let (or_equal, least) = self.bound.strip_prefix(">=").map_or((false, self.bound.strip_prefix('>')), |b| (true, Some(b)));
+        if let Some(l) = least
+            && let Ok(m) = l.parse::<f64>()
+            && (n < m || n == m && !or_equal)
+        {
+            return bad(format!("Invalid value for parameter {name}: {n} is not greater than {}{l}", if or_equal { "or equal to " } else { "" }));
+        }
+        Ok(match self.kind {
+            b'i' => V::i32(n as i32),
+            b'l' => V::i64(if e.t == DOUBLE { n as i64 } else { e.as_i64().unwrap_or(n as i64) }),
+            _ => V::f64(n),
+        })
+    }
+    /// Keeps a value. The old one comes back.
+    fn put(&self, v: V<'static>) -> V<'static> {
+        let was = self.get();
+        if self.name == "notablescan" {
+            NO_SCAN.store(v.el().truthy(), Relaxed);
+        }
+        SET.write().unwrap().insert(self.name, v);
+        was
+    }
+}
+/// The value of a parameter that is a number.
+pub fn int(name: &str) -> i64 {
+    find(name).and_then(|p| p.get().el().as_i64()).unwrap_or(0)
+}
+pub fn on(name: &str) -> bool {
+    find(name).is_some_and(|p| p.get().el().truthy())
+}
+/// May clients sign in this way?
+pub fn admits(mech: &str) -> bool {
+    let v = find("authenticationMechanisms").map(|p| p.get());
+    let v = v.as_ref().and_then(|v| std::str::from_utf8(v.b.get(4..v.b.len() - 1)?).ok()).unwrap_or("");
+    v.is_empty() || v.split(',').any(|m| m == mech)
+}
+
+/// Sets a parameter from the command line: name=value.
+pub fn startup(arg: &str) -> Result<(), String> {
+    let (name, v) = arg.split_once('=').ok_or("--setParameter needs name=value")?;
+    let p = find(name).filter(|p| p.has('s')).ok_or_else(|| format!("--setParameter: there is no parameter '{name}' to set at startup"))?;
+    let value = match (p.kind, v) {
+        (b's', _) => V::str(v),
+        (b'b', "true" | "1") => V::bool(true),
+        (b'b', "false" | "0") => V::bool(false),
+        (b'b', _) => return Err(format!("--setParameter: {name} is true or false, not '{v}'")),
+        (b'd', _) => V::f64(v.parse().map_err(|_| format!("--setParameter: '{v}' is not a number"))?),
+        _ => V::i64(v.parse().map_err(|_| format!("--setParameter: '{v}' is not a whole number"))?),
+    };
+    if name == "authenticationMechanisms"
+        && let Some(m) = v.split(',').find(|m| *m != X509 && Mech::of(m).is_none())
+    {
+        return Err(format!("--setParameter: '{m}' is no way to sign in here"));
+    }
+    p.put(p.take(&value.el()).map_err(|e| e.msg)?);
+    unheard(p);
+    Ok(())
+}
+/// The parameters set so far.
+pub fn given() -> Vec<u8> {
+    let mut o = vec![];
+    let d = o.begin();
+    SET.read().unwrap().iter().for_each(|(k, v)| o.raw(v.t, k.as_bytes(), &v.b));
+    o.end(d);
+    o
+}
+fn unheard(p: &Param) {
+    if !p.has('e') {
+        crate::server::say('W', "CONTROL", &format!("the parameter {} is kept but changes nothing here", p.name));
+    }
+}
+
+/// Parts of the server whose log messages MongoDB can tell apart.
+const PARTS: &str = "accessControl assert command{ slowInProgress } control executor geo index network{ asio bridge opMsg connectionPool } processHealth query{ optimizer ce rejected } queryStats \
+    replication{ election heartbeats initialSync rollback } sharding{ rangeDeleter shardingCatalogRefresh migration reshard migrationPerf } storage{ recovery journal wt{ wtBackup wtCheckpoint \
+    wtCheckpointCleanup wtCompact wtDisagg wtEviction wtFileOps wtHS wtLiveRestore wtRecovery wtRTS wtSalvage wtTiered wtTimestamp wtTransaction wtVerify wtWriteLog } magicRestore } write ftdc \
+    transaction test resourceConsumption streams disaggregatedStorage extension{ extensionMongot } trafficRecorder";
+/// How much each part says, where that was set: names such as storage.journal, and "" for all.
+static LEVELS: RwLock<BTreeMap<String, i32>> = RwLock::new(BTreeMap::new());
+
+fn level(part: &str) -> i32 {
+    LEVELS.read().unwrap().get(part).copied().unwrap_or(-1)
+}
+fn levels() -> V<'static> {
+    let mut o = vec![];
+    let mut open = vec![o.begin()];
+    let mut path = vec![];
+    o.i32("verbosity", int("logLevel") as i32);
+    for w in PARTS.split_ascii_whitespace() {
+        if w == "}" {
+            path.pop();
+            o.end(open.pop().unwrap());
+            continue;
+        }
+        let name = w.trim_end_matches('{');
+        path.push(name);
+        let d = o.begin_el(DOC, name.as_bytes());
+        o.i32("verbosity", level(&path.join(".")));
+        if name == w {
+            path.pop();
+            o.end(d);
+        } else {
+            open.push(d);
+        }
+    }
+    o.end(open.pop().unwrap());
+    V::new(DOC, &o)
+}
+/// The levels a document asks for: the name of a part and the level.
+fn asked(d: &[u8], path: &str, out: &mut Vec<(String, i32)>) -> Res<()> {
+    for e in iter(d) {
+        let key = String::from_utf8_lossy(e.key);
+        let part = if path.is_empty() { key.to_string() } else { format!("{path}.{key}") };
+        if key == "verbosity" {
+            if !e.is_num() {
+                return bad(format!("Expected {part} to be safely cast to integer, but could not: Unable to coerce value to integral type"));
+            }
+            let n = e.as_f64();
+            if n < -1.0 {
+                return bad(format!("Expected {part} to be greater than or equal to -1, but found {n}"));
+            }
+            out.push((path.into(), n.min(5.0) as i32));
+        } else if get_path(levels().el().v, format!("{part}.verbosity").as_bytes()).is_none() {
+            return bad(format!("Invalid component name {}", if path.is_empty() { format!("default.{part}") } else { part }));
+        } else if e.t == DOC {
+            asked(e.v, &part, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn value(cx: &Cx, p: &Param) -> V<'static> {
+    match p.name {
+        "authenticationMechanisms" => V::array([X509, "SCRAM-SHA-1", "SCRAM-SHA-256"].into_iter().filter(|m| admits(m)).map(V::str)),
+        "featureCompatibilityVersion" => {
+            let mut o = vec![];
+            let d = o.begin();
+            o.str("version", "9.0");
+            o.end(d);
+            V::new(DOC, &o)
+        }
+        "logComponentVerbosity" => levels(),
+        "tlsMode" | "sslMode" => V::str(cx.srv.tls.as_ref().map_or("disabled", |t| t.mode())),
+        _ => p.get(),
+    }
+}
+pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let how = if cx.arg.t == DOC { cx.arg.v } else { EMPTY };
+    let (mut all, mut details, mut at) = (cx.arg.as_str() == Some("*"), false, None);
+    for e in iter(how) {
+        let key = String::from_utf8_lossy(e.key);
+        match &*key {
+            "showDetails" | "allParameters" if !e.is_num() && e.t != BOOL => {
+                return err(TYPE, format!("BSON field 'getParameter.{key}' is the wrong type '{}', expected types '[long, bool, decimal, double, int]'", type_name(e.t)));
+            }
+            "showDetails" => details = e.truthy(),
+            "allParameters" => all = e.truthy(),
+            "setAt" => match e.as_str() {
+                Some("startup") => at = Some('s'),
+                Some("runtime") => at = Some('r'),
+                v => return bad(format!("Enumeration value '{}' for field 'getParameter.setAt' is not a valid value.", v.unwrap_or(""))),
+            },
+            _ => return err(40415, format!("BSON field 'getParameter.{key}' is an unknown field.")),
+        }
+    }
+    let mark = o.len();
+    for p in ALL.iter().filter(|p| (all || get(cx.body, p.name.as_bytes()).is_some()) && at.is_none_or(|c| p.has(c))) {
+        let v = value(cx, p);
+        if !details {
+            o.raw(v.t, p.name.as_bytes(), &v.b);
+            continue;
+        }
+        let d = o.begin_el(DOC, p.name.as_bytes());
+        o.raw(v.t, b"value", &v.b);
+        o.bool("settableAtRuntime", p.has('r'));
+        o.bool("settableAtStartup", p.has('s'));
+        o.end(d);
+    }
+    if o.len() == mark { err(72, "no option found to get") } else { Ok(()) }
+}
+pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let mut new = vec![];
+    let mut parts = None;
+    for e in iter(cx.body).skip(1).filter(|e| !generic(e.key)) {
+        let name = String::from_utf8_lossy(e.key);
+        let Some(p) = find(&name) else { return err(72, format!("attempted to set unrecognized parameter [{name}], use help:true to see options ")) };
+        if !p.has('r') {
+            return err(20, format!("not allowed to change [{name}] at runtime"));
+        }
+        match p.name {
+            "logComponentVerbosity" if e.t != DOC => return err(TYPE, format!("log component verbosity is not a BSON object: logComponentVerbosity: {}", crate::expr::json(&e))),
+            "logComponentVerbosity" => {
+                let mut l = vec![];
+                asked(e.v, "", &mut l)?;
+                parts = Some((l, levels()));
+            }
+            "tlsMode" | "sslMode" => return bad("the TLS mode can only be chosen when the server starts"),
+            "clusterAuthMode" => return bad("there is no TLS between the members of a cluster here"),
+            _ => new.push((p, p.take(&e)?)),
+        }
+    }
+    if new.is_empty() && parts.is_none() {
+        return err(72, "no option found to set, use help:true to see options ");
+    }
+    new.sort_by_key(|(p, _)| p.name);
+    let mut was = vec![];
+    for (p, v) in new {
+        was.push((p.name, p.put(v)));
+        unheard(p);
+    }
+    if let Some((l, old)) = parts {
+        let mut have = LEVELS.write().unwrap();
+        for (part, n) in l {
+            if part.is_empty() {
+                find("logLevel").unwrap().put(V::i32(n.max(0)));
+            } else {
+                have.insert(part, n);
+            }
+        }
+        was.push(("logComponentVerbosity", old));
+    }
+    was.sort_by_key(|w| w.0);
+    o.raw(was[0].1.t, b"was", &was[0].1.b);
+    Ok(())
+}

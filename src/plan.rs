@@ -445,6 +445,8 @@ pub struct Want<'a> {
     pub hint: Option<&'a El<'a>>,
     /// Fields the caller reads besides the filter's, when it can say.
     pub fields: Option<&'a [String]>,
+    /// The only indexes an administrator allows. The hint does not count then.
+    pub only: Option<&'a [V<'static>]>,
 }
 
 /// GEO INDEX HOOK: the one place that asks for the index a $near needs. Documents are still read one by one and sorted;
@@ -505,7 +507,11 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         })
     };
     let mut hinted = None;
-    if let Some(h) = w.hint {
+    let may = |name: &str, key: &[u8]| w.only.is_none_or(|o| crate::state::allows(o, name, key));
+    if let Some(back) = w.only.and_then(|o| o.iter().filter(|v| v.t == DOC).find_map(|v| get(&v.b, b"$natural"))) {
+        return ready(Access::Scan { back: back.as_i64().is_some_and(|n| n < 0) }, w.sort.is_empty());
+    }
+    if let Some(h) = w.hint.filter(|_| w.only.is_none()) {
         let found = match (h.t, h.as_str()) {
             (DOC, _) if natural.is_some_and(|b| get(h.v, b"$natural").is_some_and(|n| n.as_f64() < 0.0) != b) && get(h.v, b"$natural").is_some() => return bad("the hint and the sort ask for different $natural orders"),
             (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: natural.unwrap_or(opt_int(h.v, "$natural", 1) < 0) }, w.sort.is_empty() || natural.is_some()),
@@ -523,6 +529,7 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         return ready(Access::Scan { back }, true);
     }
     if hinted.as_deref().is_none_or(|h| h == "_id_")
+        && (w.only.is_none() || all.len() == 1 || may("_id_", &crate::store::id_key()))
         && let Some(Access::Ids(mut v)) = by_id(&ps)
     {
         // each once, and in _id order, which a sort may want
@@ -541,10 +548,10 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
     }
     // _id order or ranges use an index built on first need
     let wants_id = hinted.as_deref() == Some("_id_") || ps.iter().any(|p| p.path == "_id" && bounds(p.p).is_some()) || w.sort.first().is_some_and(|s| s.0.s == "_id");
-    if wants_id && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
+    if wants_id && (w.only.is_none() || may("_id_", &crate::store::id_key())) && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
         return Ok(Choice::NeedById);
     }
-    let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name)).filter_map(|i| candidate(i, all, &ps, w.sort)).collect();
+    let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)).filter_map(|i| candidate(i, all, &ps, w.sort)).collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {
         return ready(Access::Index { name: x.i.def.name.clone(), ranges: vec![], back: false, dedup: false, covered: false, on_key: None, key_doc: x.i.def.key_doc.clone() }, true);
     }
@@ -599,7 +606,7 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
                 // the other conditions narrow each branch too
                 let mut f: Vec<M> = b.conjuncts().to_vec();
                 f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).cloned());
-                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: None, fields: None })? {
+                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: None, fields: None, only: w.only })? {
                     Choice::NeedById => return Ok(Choice::NeedById),
                     Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) => break,
                     Choice::Ready(Plan { access: Access::Or(v), .. }) => {

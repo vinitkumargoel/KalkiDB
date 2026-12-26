@@ -16,7 +16,8 @@ python3 tests/harness/run.py --documentdb ghcr.io/documentdb/documentdb/document
 The first run downloads MongoDB from Docker Hub into `~/.cache/`. Every run starts its own servers on free ports and
 removes them afterwards, so several runs can share a machine.
 
-In the result, "Wrong but ok" counts cases where our server answers ok with something else than MongoDB, the worst kind of difference. "Only field
+In the result, "Wrong but ok" counts cases where our server answers ok with something else than MongoDB, the worst kind of difference. What differs only because an
+earlier write or transaction of the case was refused is not counted. "Only field
 order" counts those whose answers have the same content in another order. A crash of our server is always reported and makes the exit code 1.
 
 ## Speed and memory
@@ -90,6 +91,7 @@ A step is a command, or a dict with `run` and any of these:
 - Helpers shared by several modules go next to `lib.py`, which modules can import from.
 - When steps can't say it, use `"call": function` instead of `steps`. It gets a context `x` with `x.db` and `x.client(**options)` (pymongo), `x.run(command)`,
   `x.name` (the case's database), `x.port` and `x.tool("mongodump", ...)`, and returns the value to compare.
+  A function that catches a refusal returns `"refused: ..."` or `["refused", ...]`, so that it isn't counted as a wrong answer.
 
 ## Separate programs
 

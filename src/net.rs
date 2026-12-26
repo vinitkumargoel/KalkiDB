@@ -1,6 +1,7 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
 use crate::bson::rd32;
-use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Stats, handle};
+use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle};
+use crate::status::Stats;
 use crate::tls::Secure;
 use crate::work::Mem;
 use std::collections::VecDeque;
@@ -265,6 +266,7 @@ impl Loop {
         if let Line::Tls(s) = &mut c.line {
             s.bye(&c.sock);
         }
+        self.srv.clients.lock().unwrap().remove(&c.sess.as_ref().unwrap().id);
         self.conns[fd] = None;
         self.parked.retain(|p| *p != fd);
         self.srv.conns.fetch_sub(1, Relaxed);
@@ -615,7 +617,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         Ok(x) => x,
         Err(e) => {
             if !would_block(&e) {
-                eprintln!("accept: {e}");
+                crate::server::say('W', "NETWORK", &format!("accept: {e}"));
                 std::thread::sleep(Duration::from_millis(10)); // out of descriptors, most likely
             }
             return;
@@ -634,13 +636,14 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
     let id = srv.conns_made.fetch_add(1, Relaxed) + 1;
     let gone = Arc::new(AtomicBool::new(false));
     let server = sock.local_addr().map_or(addr.ip(), |a| a.ip()).to_canonical();
+    let who = Arc::new(Who { addr: addr.to_string(), about: Default::default() });
+    srv.clients.lock().unwrap().insert(id, who.clone());
     let sess = Session {
         id,
-        addr: addr.to_string(),
+        who,
         client: addr.ip().to_canonical(),
         server,
         local: addr.ip().to_canonical().is_loopback(),
-        app: String::new(),
         cert: None,
         users: vec![],
         ids: vec![],
@@ -666,7 +669,7 @@ fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// Serves until a shutdown is asked for. `bind` names one or more addresses. `threads` event loops share the connections.
-pub fn serve(srv: Arc<Server>, bind: &str, threads: usize) -> io::Result<()> {
+pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> io::Result<()> {
     let mut listeners = vec![];
     for a in bind.split(',').map(str::trim).filter(|a| !a.is_empty()) {
         for addr in (a, srv.port).to_socket_addrs()? {
@@ -683,8 +686,9 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize) -> io::Result<()> {
     }
     let open = listeners.iter().any(|l| l.local_addr().is_ok_and(|a| !a.ip().is_loopback()));
     if open && !srv.auth {
-        eprintln!("WARNING: anyone who can reach this address can read and change everything. Start with --auth, or listen on 127.0.0.1.");
+        crate::server::say('W', "CONTROL", "anyone who can reach this address can read and change everything. Start with --auth, or listen on 127.0.0.1.");
     }
+    _ = crate::server::PARSED.set(parsed);
     let mut all = vec![];
     for _ in 0..threads {
         // SAFETY: a new descriptor, owned here.

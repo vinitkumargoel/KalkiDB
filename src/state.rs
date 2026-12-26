@@ -1,0 +1,785 @@
+//! What an administrator sets for the whole server: index filters, query settings, cluster parameters and the block on writes.
+//! All but the index filters are kept in the config database.
+use crate::bson::*;
+use crate::cmd::{Cx, Need, Spec, sort};
+use crate::err::*;
+use crate::exec::{self, Query, Run};
+use crate::expr::{Ex, json};
+use crate::query::{M, P};
+use crate::rights::On;
+use crate::store::{Coll, Db};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU8, Ordering::*};
+use std::sync::{Arc, Mutex, RwLock};
+
+pub fn spec(name: &str) -> Option<Spec> {
+    use Need::*;
+    Some(match name {
+        "planCacheClear" => Spec(clear_plans, Ns("planCacheWrite"), false),
+        "planCacheSetFilter" => Spec(set_filter, Ns("planCacheIndexFilter"), false),
+        "planCacheListFilters" => Spec(list_filters, Ns("planCacheIndexFilter"), false),
+        "planCacheClearFilters" => Spec(clear_filters, Ns("planCacheIndexFilter"), false),
+        "setQuerySettings" => Spec(set_settings, Cluster("querySettings"), true),
+        "removeQuerySettings" => Spec(remove_settings, Cluster("querySettings"), true),
+        "getClusterParameter" => Spec(get_parameter, Cluster("getClusterParameter"), false),
+        "setClusterParameter" => Spec(set_parameter, Cluster("setClusterParameter"), true),
+        "setUserWriteBlockMode" => Spec(block_writes, Cluster("setUserWriteBlockMode"), true),
+        _ => return Option::None,
+    })
+}
+pub fn options(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "planCacheClear" => &["query", "sort", "projection", "collation"],
+        "setQuerySettings" => &["settings"],
+        "removeQuerySettings" | "setClusterParameter" => &[],
+        "setUserWriteBlockMode" => &["global", "reason"],
+        _ => return None,
+    })
+}
+
+/// Which of these are in use. A command that finds none set has nothing more to look at.
+static IN_USE: AtomicU8 = AtomicU8::new(0);
+const FILTERS: u8 = 1;
+const SETTINGS: u8 = 2;
+const LIMIT: u8 = 4;
+const BLOCK: u8 = 8;
+
+fn in_use(what: u8) -> bool {
+    IN_USE.load(Relaxed) & what != 0
+}
+fn set_use(what: u8, on: bool) {
+    if on { IN_USE.fetch_or(what, Release) } else { IN_USE.fetch_and(!what, Release) };
+}
+
+/// What there is to do before a command runs.
+pub fn start(cx: &mut Cx) -> Res<()> {
+    if IN_USE.load(Acquire) & !FILTERS == 0 {
+        return Ok(());
+    }
+    if in_use(LIMIT) && get(cx.body, b"maxTimeMS").is_none() && matches!(cx.name, "find" | "aggregate" | "count" | "distinct" | "dbHash") && cx.srv.auth && !cx.may(&On::Cluster, "bypassDefaultMaxTimeMS") {
+        let writes = get(cx.body, b"pipeline").is_some_and(|p| p.items().any(|s| iter(s.v).any(|e| matches!(e.key, b"$out" | b"$merge"))));
+        if !writes {
+            exec::limit(&mut cx.run, CLUSTER.read().unwrap().get("defaultMaxTimeMS").map_or(0, |d| opt_int(d, "readOperations", 0)));
+        }
+    }
+    if in_use(BLOCK) && !(cx.srv.auth && cx.may(&On::Cluster, "bypassWriteBlockingMode")) {
+        let at = match cx.name {
+            "update" | "delete" | "findAndModify" => format!("Plan executor error during {} :: caused by :: ", cx.name),
+            "aggregate" => format!("Executor error during aggregate command on namespace: {}.{} :: caused by :: ", cx.db, cx.arg.as_str().unwrap_or("")),
+            _ => String::new(),
+        };
+        cx.run.blocked = Some(format!("{at}User writes blocked, reason: {}", BLOCKED.read().unwrap()).into());
+        structure(cx)?;
+    }
+    if in_use(SETTINGS) && matches!(cx.name, "find" | "aggregate" | "distinct") {
+        cx.run.settings = settings_for(cx.name, cx.body, cx.db);
+        if cx.run.settings.as_ref().is_some_and(|s| s.reject) {
+            return err(411, "Query rejected by admin query settings");
+        }
+    }
+    Ok(())
+}
+
+// Shapes
+
+/// Writes a filter down without its values, the same for all filters that differ only there or in the order of their fields.
+fn shape(m: &M, types: bool, o: &mut String) {
+    let list = |v: &[M]| {
+        let mut all: Vec<String> = v.iter().map(|m| filter_shape(m, types)).collect();
+        all.sort_unstable();
+        all.join(",")
+    };
+    // how a value counts: not at all, or by its type
+    let value = |t: u8| match t {
+        _ if !types => 'v',
+        I32 | I64 | DOUBLE | DEC => 'n',
+        t => t as char,
+    };
+    let _ = match m {
+        M::True | M::And(_) => write!(o, "{}", list(m.conjuncts())),
+        M::False => write!(o, "false"),
+        M::Or(v) => write!(o, "or({})", list(v)),
+        M::Not(m) => write!(o, "not({})", filter_shape(m, types)),
+        M::Sample(_) => write!(o, "sample"),
+        M::Expr(e) => write!(o, "expr({})", without_values(e, types)),
+        M::Where(_) => write!(o, "where"),
+        M::Schema(_) => write!(o, "schema"),
+        M::Near(n) => write!(o, "{:?}:near {} {}", n.path.s, n.spherical, n.legacy),
+        M::Path(p, x) => {
+            let _ = write!(o, "{:?}:", p.s);
+            match x {
+                P::Cmp(c, v) => write!(o, "{c:?} {}", value(v.t)),
+                P::In(..) => write!(o, "in"),
+                P::Exists => write!(o, "exists"),
+                P::Type(_) => write!(o, "type"),
+                P::Size(_) => write!(o, "size"),
+                P::Mod(..) => write!(o, "mod"),
+                P::Regex(..) => write!(o, "regex"),
+                P::Elem(m) => write!(o, "elem({})", filter_shape(m, types)),
+                P::Bits(b) => write!(o, "bits {} {}", b.set, b.all),
+                P::Geo(s, within) => write!(o, "geo {within} {}", s.flat()),
+            }
+        }
+    };
+}
+fn filter_shape(m: &M, types: bool) -> String {
+    let mut o = String::new();
+    shape(m, types, &mut o);
+    o
+}
+/// An expression as Rust shows it, with the bytes of each constant (`V { t: 2, b: [..] }`) cut out.
+fn without_values(e: &Ex, types: bool) -> String {
+    let all = format!("{e:?}");
+    let mut parts = all.split("V { t: ");
+    let mut o = parts.next().unwrap_or("").to_string();
+    for p in parts {
+        let (t, rest) = p.split_once(", b: [").unwrap_or(("", p));
+        if types {
+            o += t;
+        }
+        o += rest.split_once(']').map_or("", |r| r.1);
+    }
+    o
+}
+
+// Index filters
+
+/// An index filter: for one shape of query, the indexes that may answer it.
+struct Filter {
+    shape: String,
+    /// The query, sort, projection and collation it was set with, as they are listed.
+    about: Vec<u8>,
+    indexes: Arc<Vec<V<'static>>>,
+}
+/// By the number of their collection, so that they end with it.
+static FILTER_LIST: RwLock<BTreeMap<u32, Vec<Filter>>> = RwLock::new(BTreeMap::new());
+
+fn query_shape(filter: &M, sort: &[(crate::query::Path, bool)], proj: Option<&[u8]>, collation: &[u8]) -> String {
+    let text = |d: &[u8]| if is_empty(d) { String::new() } else { json(&El { t: DOC, key: b"", v: d }) };
+    let mut o = filter_shape(filter, false);
+    for (p, down) in sort {
+        let _ = write!(o, "|{}{:?}", if *down { '-' } else { '+' }, p.s);
+    }
+    o + "|" + &text(proj.unwrap_or(EMPTY)) + "|" + &text(collation)
+}
+/// Do the indexes an administrator allows include this one?
+pub fn allows(list: &[V], name: &str, key: &[u8]) -> bool {
+    list.iter().any(|v| v.el().as_str() == Some(name) || v.t == DOC && v.el().same(&El { t: DOC, key: b"", v: key }))
+}
+/// Is there a projection to remember, which an index filter's shape has?
+pub fn projection(b: &[u8]) -> Option<Vec<u8>> {
+    get(b, b"projection").filter(|p| in_use(FILTERS) && p.t == DOC).map(|p| p.v.to_vec())
+}
+/// The indexes a query may use, when that is restricted, and whether it may go back to all of them if none of these will do.
+pub fn allowed(c: &Coll, q: &Query, run: &mut Run) -> Option<(Arc<Vec<V<'static>>>, bool)> {
+    if let Some(s) = &run.settings
+        && let Some(h) = s.hints.iter().find(|h| h.0 == c.ns)
+    {
+        return Some((h.1.clone(), true));
+    }
+    if !in_use(FILTERS) {
+        return None;
+    }
+    let all = FILTER_LIST.read().unwrap();
+    let mine = all.get(&c.id)?;
+    let s = query_shape(&q.filter, &q.sort, q.proj.as_deref(), EMPTY);
+    let f = mine.iter().find(|f| f.shape == s)?;
+    run.filtered = true;
+    Some((f.indexes.clone(), false))
+}
+/// The collection a plan cache command names.
+fn coll_of(cx: &Cx) -> Res<Option<Arc<Coll>>> {
+    match cx.arg.as_str() {
+        None => err(73, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
+        Some("") => err(73, format!("Invalid namespace specified: {}", cx.db)),
+        Some(_) => cx.srv.db.coll(&cx.ns()?),
+    }
+}
+/// The shape a command describes with query, sort, projection and collation, and those as they are listed.
+fn described(cx: &Cx) -> Res<Option<(String, Vec<u8>)>> {
+    for (i, k) in ["query", "sort", "projection", "collation"].iter().enumerate() {
+        if get(cx.body, k.as_bytes()).is_some_and(|e| e.t != DOC) {
+            return bad(format!("{} field {k} must be an object", if i == 0 { "required" } else { "optional" }));
+        }
+    }
+    let Some(q) = get(cx.body, b"query") else {
+        if ["sort", "projection", "collation"].iter().any(|k| get(cx.body, k.as_bytes()).is_some()) {
+            return bad("sort, projection, or collation provided without query");
+        }
+        return Ok(None);
+    };
+    let (order, proj, coll) = (opt_doc(cx.body, "sort"), opt_doc(cx.body, "projection"), opt_doc(cx.body, "collation"));
+    let coll = if opt_str(coll, "locale") == Some("simple") { EMPTY } else { coll };
+    let s = query_shape(&cx.filter(Some(q))?, &sort(cx.body, "sort")?, Some(proj), coll);
+    let mut o = vec![];
+    o.doc("query", q.v);
+    o.doc("sort", order);
+    o.doc("projection", proj);
+    if !is_empty(coll) {
+        o.doc("collation", coll);
+    }
+    Ok(Some((s, o)))
+}
+/// There is no cache of plans here (each query is planned anew, which costs little), so there is never anything to clear.
+fn clear_plans(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    coll_of(cx)?;
+    cx.fields(&[("query", "o"), ("sort", "o"), ("projection", "o"), ("collation", "o")])?;
+    described(cx).map(|_| ())
+}
+fn set_filter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let c = coll_of(cx)?;
+    let Some(c) = c else { return bad("no such collection") };
+    let list = match get(cx.body, b"indexes") {
+        None => return bad("required field indexes missing"),
+        Some(e) if e.t != ARRAY => return bad("required field indexes must be an array"),
+        Some(e) if e.items().next().is_none() => return bad("required field indexes must contain at least one index"),
+        Some(e) => e,
+    };
+    let mut indexes = vec![];
+    for e in list.items() {
+        match e.t {
+            DOC if is_empty(e.v) => return bad("index specification cannot be empty"),
+            DOC | STR => indexes.push(V::new(e.t, e.v)),
+            _ => return bad("each item in indexes must be an object or string"),
+        }
+    }
+    let Some((shape, about)) = described(cx)? else { return bad("required field query missing") };
+    // listed as MongoDB does: patterns, then names, each once and in order
+    indexes.sort_by(|a, b| a.el().cmp(&b.el()));
+    indexes.sort_by_key(|v| v.t == STR);
+    indexes.dedup_by(|a, b| a.el().same(&b.el()));
+    let live = |id: &u32| cx.srv.db.catalog().is_ok_and(|cat| cat.colls.values().any(|c| c.id == *id));
+    let mut all = FILTER_LIST.write().unwrap();
+    all.retain(|id, _| live(id));
+    let mine = all.entry(c.id).or_default();
+    mine.retain(|f| f.shape != shape);
+    mine.push(Filter { shape, about, indexes: Arc::new(indexes) });
+    set_use(FILTERS, true);
+    Ok(())
+}
+fn list_filters(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let c = coll_of(cx)?;
+    let all = FILTER_LIST.read().unwrap();
+    let a = o.begin_el(ARRAY, b"filters");
+    for (i, f) in c.and_then(|c| all.get(&c.id)).into_iter().flatten().enumerate() {
+        let d = o.begin_el(DOC, &idx(i));
+        o.extend_from_slice(&f.about);
+        let x = o.begin_el(ARRAY, b"indexes");
+        f.indexes.iter().enumerate().for_each(|(i, v)| o.raw(v.t, &idx(i), &v.b));
+        o.end(x);
+        o.end(d);
+    }
+    o.end(a);
+    Ok(())
+}
+fn clear_filters(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let c = coll_of(cx)?;
+    let one = described(cx)?;
+    let Some(c) = c else { return Ok(()) };
+    let mut all = FILTER_LIST.write().unwrap();
+    match one {
+        None => drop(all.remove(&c.id)),
+        Some((shape, _)) => all.entry(c.id).or_default().retain(|f| f.shape != shape),
+    }
+    all.retain(|_, f| !f.is_empty());
+    set_use(FILTERS, !all.is_empty());
+    Ok(())
+}
+
+// Kept in the config database
+
+/// Held while one of these documents and its copy in memory change.
+static CHANGE: Mutex<()> = Mutex::new(());
+const PARAMETERS: &str = "config.clusterParameters";
+const SECTIONS: &str = "config.user_writes_critical_sections";
+
+/// Stores the document with this _id, or takes it away.
+fn keep(db: &Db, ns: &str, id: &str, doc: Option<&[u8]>) -> Res<()> {
+    let c = match db.coll(ns)? {
+        Some(c) => c,
+        None if doc.is_none() => return Ok(()),
+        None => db.create(ns, None)?,
+    };
+    let mut d = c.change()?;
+    let old = d.find_id(&db.log, &V::str(id).el());
+    match (old, doc) {
+        (Some(rid), Some(doc)) => d.replace(&db.log, &c, rid, doc),
+        (Some(rid), None) => d.remove(&db.log, &c, rid),
+        (None, Some(doc)) => d.insert(&db.log, &c, doc).map(|_| ()),
+        (None, None) => Ok(()),
+    }
+}
+/// Reads what an earlier run of the server kept.
+pub fn load(db: &Db) -> Res<()> {
+    let one = |ns: &str, id: &str| -> Res<Option<Vec<u8>>> {
+        let Some(c) = db.coll(ns)? else { return Ok(None) };
+        let d = c.look()?;
+        Ok(d.find_id(&db.log, &V::str(id).el()).and_then(|rid| d.doc(&db.log, rid)).map(<[u8]>::to_vec))
+    };
+    for p in CLUSTER_TABLE.lines() {
+        let name = p.split(' ').next().unwrap();
+        if let Some(d) = one(PARAMETERS, name)?
+            && let Ok(v) = cluster_value(p, &d)
+        {
+            put_parameter(name, v);
+        }
+    }
+    let all: Vec<Setting> = one(PARAMETERS, "querySettings")?.iter().flat_map(|d| get(d, b"settingsArray")).flat_map(|a| a.items().filter_map(|e| Setting::read(e.v)).collect::<Vec<_>>()).collect();
+    put_settings(all.into_iter().map(|s| (s.hash.clone(), Arc::new(s))).collect());
+    if let Some(d) = one(SECTIONS, "")?
+        && opt_bool(&d, "blockUserWrites", false)
+    {
+        *BLOCKED.write().unwrap() = opt_str(&d, "blockUserWritesReason").unwrap_or(REASONS[0]).into();
+        set_use(BLOCK, true);
+    }
+    Ok(())
+}
+
+// Query settings
+
+/// What holds for all queries of one shape.
+pub struct Setting {
+    hash: String,
+    /// The fields of its settings document, each as it was given.
+    fields: Vec<(&'static str, V<'static>)>,
+    query: Option<Vec<u8>>,
+    pub reject: bool,
+    /// The indexes allowed for each collection.
+    hints: Vec<(String, Arc<Vec<V<'static>>>)>,
+}
+type Settings = BTreeMap<String, Arc<Setting>>;
+static SETTING_LIST: RwLock<Settings> = RwLock::new(BTreeMap::new());
+
+impl Setting {
+    fn new(hash: String, fields: Vec<(&'static str, V<'static>)>, query: Option<Vec<u8>>) -> Res<Setting> {
+        let (mut reject, mut hints) = (false, vec![]);
+        for (k, v) in &fields {
+            match *k {
+                "reject" => reject = v.el().truthy(),
+                "indexHints" => {
+                    for h in v.el().items() {
+                        let ns = opt_doc(h.v, "ns");
+                        let list = get(h.v, b"allowedIndexes").iter().flat_map(|a| a.items()).map(|e| V::new(e.t, e.v)).collect();
+                        hints.push((format!("{}.{}", opt_str(ns, "db").unwrap_or(""), opt_str(ns, "coll").unwrap_or("")), Arc::new(list)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Setting { hash, fields, query, reject, hints })
+    }
+    fn read(d: &[u8]) -> Option<Setting> {
+        let q = get(d, b"representativeQuery").map(|q| q.v.to_vec());
+        Setting::new(opt_str(d, "queryShapeHash")?.into(), setting_fields(opt_doc(d, "settings")).ok()?, q).ok()
+    }
+    /// The settings alone, as a document.
+    pub fn doc(&self) -> Vec<u8> {
+        let mut o = vec![];
+        let d = o.begin();
+        self.fields.iter().for_each(|(k, v)| o.raw(v.t, k.as_bytes(), &v.b));
+        o.end(d);
+        o
+    }
+    fn write(&self, query: bool, o: &mut Vec<u8>) {
+        o.str("queryShapeHash", &self.hash);
+        o.doc("settings", &self.doc());
+        if let Some(q) = self.query.as_ref().filter(|_| query) {
+            o.doc("representativeQuery", q);
+        }
+    }
+}
+fn put_settings(all: Settings) {
+    set_use(SETTINGS, !all.is_empty());
+    *SETTING_LIST.write().unwrap() = all;
+}
+/// Every query setting, for the stage $querySettings.
+pub fn list_settings(o: &mut Vec<u8>) {
+    for s in SETTING_LIST.read().unwrap().values() {
+        let d = o.begin();
+        s.write(true, o);
+        o.end(d);
+    }
+}
+/// How many there are, their size in bytes, and how many of them reject.
+pub fn count_settings() -> [i64; 3] {
+    let all = SETTING_LIST.read().unwrap();
+    [all.len() as i64, all.values().map(|s| s.doc().len() as i64 + s.query.as_ref().map_or(0, |q| q.len() as i64)).sum(), all.values().filter(|s| s.reject).count() as i64]
+}
+/// The shape of a whole query. Values in stages other than $match count, because some of them say what a stage does.
+fn command_shape(name: &str, b: &[u8], db: &str) -> Res<String> {
+    let filter = |k: &str| crate::query::parse(opt_doc(b, k)).map(|m| filter_shape(&m, true));
+    let mut o = format!("{name} {db}.{}", get(b, name.as_bytes()).map_or(String::new(), |e| json(&e)));
+    match name {
+        "find" => o += &filter("filter")?,
+        "distinct" => o = format!("{o} {} {}", opt_str(b, "key").unwrap_or(""), filter("query")?),
+        _ => {
+            for s in get(b, b"pipeline").iter().flat_map(|p| p.items()) {
+                let Some(e) = s.items().next() else { continue };
+                let _ = write!(o, "|{}", String::from_utf8_lossy(e.key));
+                match e.key {
+                    b"$match" if e.t == DOC => o += &filter_shape(&crate::query::parse(e.v)?, true),
+                    b"$limit" | b"$skip" | b"$sample" => {}
+                    _ => o += &json(&e),
+                }
+            }
+        }
+    }
+    for k in ["sort", "projection", "collation", "min", "max", "let"] {
+        if let Some(e) = get(b, k.as_bytes()).filter(|e| e.t == DOC && !is_empty(e.v)) {
+            let _ = write!(o, "|{k}{}", json(&e));
+        }
+    }
+    for k in ["skip", "limit", "singleBatch", "returnKey", "showRecordId", "tailable"] {
+        if get(b, k.as_bytes()).is_some_and(|e| e.truthy()) {
+            let _ = write!(o, "|{k}");
+        }
+    }
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, o.as_bytes());
+    Ok(crate::hash::hex(hash.as_ref()).to_uppercase())
+}
+/// The settings that hold for a query.
+pub fn settings_for(name: &str, b: &[u8], db: &str) -> Option<Arc<Setting>> {
+    if !in_use(SETTINGS) || matches!(db, "admin" | "config" | "local") {
+        return None;
+    }
+    SETTING_LIST.read().unwrap().get(&command_shape(name, b, db).ok()?).cloned()
+}
+/// The shape a command names by its hash or describes with a query, and that query.
+fn named(cx: &Cx) -> Res<(String, Option<Vec<u8>>)> {
+    let e = cx.arg;
+    match e.t {
+        STR => {
+            let s = e.as_str().unwrap_or("");
+            if s.len() % 2 > 0 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return bad("Hash input is not a hex string");
+            }
+            if s.len() != 64 {
+                return bad(format!("Invalid SHA256Block value length: expected 32 bytes, got {}", s.len() / 2));
+            }
+            Ok((s.to_uppercase(), None))
+        }
+        DOC => {
+            let name = iter(e.v).next().map(|e| e.key).unwrap_or(b"");
+            let (name, request) = match name {
+                b"find" => ("find", "findCommandRequest"),
+                b"aggregate" => ("aggregate", "aggregateCommandRequest"),
+                b"distinct" => ("distinct", "distinctCommandRequest"),
+                _ => return err(7746402, format!("QueryShape can not be computed for command: {}", json(&e))),
+            };
+            let Some(db) = opt_str(e.v, "$db") else { return err(40414, format!("BSON field '{request}.$db' is missing but a required field")) };
+            crate::cmd::known(name, e.v)?;
+            if cx.name == "setQuerySettings" {
+                if matches!(db, "admin" | "config" | "local") {
+                    return err(8584900, "setQuerySettings command cannot be used on internal databases");
+                }
+                let mut f = iter(opt_doc(e.v, "filter"));
+                if name == "find" && f.next().is_some_and(|x| x.key == b"_id" && !crate::query::is_ops(&x)) && f.next().is_none() {
+                    return err(7746606, "setQuerySettings command cannot be used on find queries eligible for IDHACK");
+                }
+            }
+            Ok((command_shape(name, e.v, db)?, Some(e.v.to_vec())))
+        }
+        t => err(TYPE, format!("BSON field '{0}.{0}' is the wrong type '{1}', expected types '[string, object]'", cx.name, type_name(t))),
+    }
+}
+/// The fields of a settings document, checked and in the order they are shown.
+fn setting_fields(d: &[u8]) -> Res<Vec<(&'static str, V<'static>)>> {
+    let mut o = vec![];
+    for k in ["indexHints", "queryFramework", "reject", "comment"] {
+        let Some(e) = get(d, k.as_bytes()) else { continue };
+        let wrong = |want: &str| err(TYPE, format!("BSON field 'QuerySettings.{k}' is the wrong type '{}', expected type '{want}'", type_name(e.t)));
+        let v = match k {
+            "indexHints" => {
+                let list = if e.t == ARRAY { V::new(ARRAY, e.v) } else { V::array([V::of(e)]) };
+                for h in list.el().items() {
+                    if h.t != DOC {
+                        return wrong("object");
+                    }
+                    let Some(ns) = get(h.v, b"ns") else { return err(40414, "BSON field 'IndexHintSpec.ns' is missing but a required field") };
+                    if get(h.v, b"allowedIndexes").is_none_or(|a| a.t != ARRAY) {
+                        return err(40414, "BSON field 'IndexHintSpec.allowedIndexes' is missing but a required field");
+                    }
+                    for (part, code) in [("db", 8727500), ("coll", 8727501)] {
+                        if opt_str(ns.v, part).is_none() {
+                            return err(code, format!("invalid index hint: 'ns.{part}' field is missing"));
+                        }
+                    }
+                }
+                list
+            }
+            "queryFramework" => match e.as_str() {
+                Some("classic" | "sbe") => V::new(e.t, e.v),
+                Some(x) => return bad(format!("Invalid value for 'queryFramework': expected classic or sbe, but got {x}")),
+                None => return wrong("string"),
+            },
+            "reject" if e.t != BOOL => return wrong("bool"),
+            _ => V::new(e.t, e.v),
+        };
+        o.push((k, v));
+    }
+    Ok(o)
+}
+fn save_settings(cx: &Cx, all: Settings) -> Res<()> {
+    let mut o = vec![];
+    let d = o.begin();
+    o.str("_id", "querySettings");
+    let a = o.begin_el(ARRAY, b"settingsArray");
+    for (i, s) in all.values().enumerate() {
+        let x = o.begin_el(DOC, &idx(i));
+        s.write(true, &mut o);
+        o.end(x);
+    }
+    o.end(a);
+    o.end(d);
+    if o.len() > 16 << 20 {
+        return err(10334, "the query settings of all queries together must fit into 16 MB");
+    }
+    keep(&cx.srv.db, PARAMETERS, "querySettings", Some(&o).filter(|_| !all.is_empty()).map(|o| &o[..]))?;
+    put_settings(all);
+    Ok(())
+}
+fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("settings", "o!")])?;
+    let (hash, query) = named(cx)?;
+    let new = setting_fields(opt_doc(cx.body, "settings"))?;
+    if new.is_empty() {
+        return err(8727502, "settings field in setQuerySettings command cannot be empty");
+    }
+    let _one = CHANGE.lock().unwrap();
+    let mut all = SETTING_LIST.read().unwrap().clone();
+    let old = all.get(&hash).cloned();
+    let mut fields = vec![];
+    for k in ["indexHints", "queryFramework", "reject", "comment"] {
+        let has = |f: &[(&str, V<'static>)]| f.iter().find(|f| f.0 == k).map(|f| f.1.clone());
+        if let Some(v) = has(&new).or_else(|| old.as_ref().and_then(|s| has(&s.fields)))
+            && (k != "reject" || v.el().truthy())
+        {
+            fields.push((k, v));
+        }
+    }
+    if fields.iter().all(|f| f.0 == "comment") {
+        return err(7746604, "the resulting settings cannot be empty or contain only default values");
+    }
+    let known = old.as_ref().and_then(|s| s.query.clone());
+    let fresh = known.is_none();
+    let s = Arc::new(Setting::new(hash.clone(), fields, known.or(query))?);
+    all.insert(hash, s.clone());
+    save_settings(cx, all)?;
+    s.write(fresh, o);
+    Ok(())
+}
+fn remove_settings(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let (hash, _) = named(cx)?;
+    let _one = CHANGE.lock().unwrap();
+    let mut all = SETTING_LIST.read().unwrap().clone();
+    if all.remove(&hash).is_some() {
+        save_settings(cx, all)?;
+    }
+    Ok(())
+}
+
+// Cluster parameters
+
+/// Each parameter: its name, then its fields with their kind (b true or false, i and l numbers of 32 and 64 bits, d a fraction),
+/// what they are at first, and the least they may be. Only defaultMaxTimeMS has an effect here.
+const CLUSTER_TABLE: &str = "addOrRemoveShardInProgress inProgress:b:false
+changeStreamOptions preAndPostImages:x:off
+changeStreams expireAfterSeconds:l:3600:1
+configServerReadPreferenceForCatalogQueries mustAlwaysUseNearest:b:false
+ddlLockOptimisticRecoveryWaitTimeout timeInMs:i:100:0
+defaultMaxTimeMS readOperations:l:0:0
+fleAllowTotalTagOverheadToExceedBSONLimit shouldOverride:b:false
+fleCompactionOptions maxCompactionSize:i:268435456:1 maxAnchorCompactionSize:i:268435456:1 maxESCEntriesPerCompactionDelete:i:350000:1
+fleDisableSubstringPreviewParameterLimits shouldOverride:b:false
+internalQueryCutoffForSampleFromRandomCursor sampleCutoff:d:0.05:0
+internalSearchOptions oversubscriptionFactor:d:1.064:1 batchSizeGrowthFactor:d:1.5:1
+internalVectorSearchStoredSource enabled:b:true
+onlyTargetDataOwningShardsForMultiWrites enabled:b:false
+pauseMigrationsDuringMultiUpdates enabled:b:false
+placementHistoryInitializationInProgress inProgress:b:false
+shardedClusterCardinalityForDirectConns hasTwoOrMoreShards:b:false";
+/// Parameters that were set, each a document of its fields.
+static CLUSTER: RwLock<BTreeMap<&str, Vec<u8>>> = RwLock::new(BTreeMap::new());
+
+/// A parameter's fields as given in `d`, or as they are at first.
+fn cluster_value(line: &str, d: &[u8]) -> Res<Vec<u8>> {
+    let mut parts = line.split(' ');
+    let name = parts.next().unwrap();
+    let fields: Vec<Vec<&str>> = parts.map(|f| f.split(':').collect()).collect();
+    if name != "changeStreamOptions"
+        && let Some(e) = iter(d).find(|e| !matches!(e.key, b"_id" | b"clusterParameterTime") && !fields.iter().any(|f| f[0].as_bytes() == e.key))
+    {
+        return err(40415, format!("Unknown field name: '{}'", String::from_utf8_lossy(e.key)));
+    }
+    let mut o = vec![];
+    let at = o.begin();
+    for f in fields {
+        let (k, given) = (f[0], get(d, f[0].as_bytes()));
+        let wrong = |e: &El, want: &str| bad(format!("Failed parsing ClusterServerParameter '{name}' :: caused by :: BSON field '{k}' is the wrong type '{}', expected type{want}", type_name(e.t)));
+        match f[1] {
+            "x" => {
+                if given.is_none() && !is_empty(d) {
+                    return bad(format!("Failed parsing new changeStreamOptions valueBSON field 'changeStreamOptions.{k}' is missing but a required field"));
+                }
+                let e = given.and_then(|p| get(p.v, b"expireAfterSeconds")).map(V::of).unwrap_or(V::str(f[2]));
+                let x = o.begin_el(DOC, k.as_bytes());
+                match e.el().as_i64() {
+                    Some(n) if n > 0 => o.i64("expireAfterSeconds", n),
+                    Some(_) => return bad("Numeric value of 'expireAfterSeconds' should be positive"),
+                    None if e.el().as_str() == Some("off") => o.str("expireAfterSeconds", "off"),
+                    None => return bad("Non-numeric value of 'expireAfterSeconds' should be 'off'"),
+                }
+                o.end(x);
+            }
+            "b" => match given {
+                Some(e) if e.t != BOOL => return wrong(&e, " 'bool'"),
+                e => o.bool(k, e.map_or(f[2] == "true", |e| e.truthy())),
+            },
+            kind => {
+                let v = match given {
+                    Some(e) if !e.is_num() => return wrong(&e, "s '[decimal, int, double, long]'"),
+                    Some(e) => e.as_f64(),
+                    None => f[2].parse().unwrap(),
+                };
+                if v < f[3].parse().unwrap() {
+                    return bad(format!("Failed parsing ClusterServerParameter '{name}' :: caused by :: BSON field '{k}' value must be >= {}, actual value '{v}'", f[3]));
+                }
+                match kind {
+                    "i" => o.i32(k, v as i32),
+                    "l" => o.i64(k, v as i64),
+                    _ => o.f64(k, v),
+                }
+            }
+        }
+    }
+    o.end(at);
+    Ok(o)
+}
+fn put_parameter(name: &'static str, v: Vec<u8>) {
+    if name == "defaultMaxTimeMS" {
+        set_use(LIMIT, opt_int(&v, "readOperations", 0) > 0);
+    }
+    CLUSTER.write().unwrap().insert(name, v);
+}
+/// The table's line for a parameter.
+fn parameter(name: &str) -> Res<&'static str> {
+    CLUSTER_TABLE.lines().find(|l| l.split(' ').next() == Some(name)).map_or_else(|| err(4, format!("Unknown server parameter: {name}")), Ok)
+}
+fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let wrong = |t: u8| err(TYPE, format!("BSON field 'getClusterParameter.getClusterParameter' is the wrong type '{}', expected types '[string]'", type_name(t)));
+    let mut lines = vec![];
+    match cx.arg.t {
+        STR if cx.arg.as_str() == Some("*") => lines.extend(CLUSTER_TABLE.lines()),
+        STR => lines.push(parameter(cx.arg.as_str().unwrap_or(""))?),
+        ARRAY => {
+            for e in cx.arg.items() {
+                let Some(n) = e.as_str() else { return wrong(e.t) };
+                lines.push(parameter(n)?);
+            }
+            if lines.is_empty() {
+                return bad("Must supply at least one cluster server parameter name to getClusterParameter");
+            }
+        }
+        t => return wrong(t),
+    }
+    let set = CLUSTER.read().unwrap();
+    let a = o.begin_el(ARRAY, b"clusterParameters");
+    for (i, l) in lines.into_iter().enumerate() {
+        let name = l.split(' ').next().unwrap();
+        let d = o.begin_el(DOC, &idx(i));
+        o.str("_id", name);
+        let v = set.get(name).map_or_else(|| cluster_value(l, EMPTY), |v| Ok(v.clone()))?;
+        iter(&v).for_each(|e| o.el(&e));
+        o.end(d);
+    }
+    o.end(a);
+    Ok(())
+}
+fn set_parameter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[(cx.name, "o!")])?;
+    let mut it = cx.arg.items();
+    let Some(e) = it.next() else { return err(4, "No cluster parameter provided") };
+    if it.next().is_some() {
+        return err(72, "setClusterParameter only supports setting exactly one parameter");
+    }
+    let line = parameter(crate::query::key_str(e.key)?)?;
+    if e.t != DOC {
+        return bad("Cluster parameter value must be an object");
+    }
+    let v = cluster_value(line, e.v)?;
+    let name = line.split(' ').next().unwrap();
+    let mut o = vec![];
+    let d = o.begin();
+    o.str("_id", name);
+    iter(&v).for_each(|e| o.el(&e));
+    o.end(d);
+    let _one = CHANGE.lock().unwrap();
+    keep(&cx.srv.db, PARAMETERS, name, Some(&o))?;
+    put_parameter(name, v);
+    Ok(())
+}
+
+// The block on writes
+
+const REASONS: [&str; 3] = ["Unspecified", "ClusterToClusterMigrationInProgress", "DiskUseThresholdExceeded"];
+/// Why writes are blocked, while they are.
+static BLOCKED: RwLock<String> = RwLock::new(String::new());
+
+/// Are the writes of users to this collection blocked?
+pub fn blocked(ns: &str) -> bool {
+    in_use(BLOCK) && !matches!(ns.split('.').next(), Some("admin" | "config" | "local"))
+}
+/// Refuses commands that would change a collection as a whole. Writes to documents are refused where they happen.
+fn structure(cx: &Cx) -> Res<()> {
+    let db = &cx.srv.db;
+    let name = cx.arg.as_str().unwrap_or("");
+    let mut ns = format!("{}.{name}", cx.db);
+    let refuse = match cx.name {
+        "create" => db.coll(&ns)?.is_none(),
+        "createIndexes" => match db.coll(&ns)? {
+            None => true,
+            Some(c) => {
+                let d = c.look()?;
+                cx.docs("indexes")?.0.any(|s| opt_str(s, "name").is_some_and(|n| n != "_id_" && !d.ready().any(|i| i.def.name == n)))
+            }
+        },
+        "drop" | "dropIndexes" | "deleteIndexes" | "collMod" | "convertToCapped" | "reIndex" => db.coll(&ns)?.is_some(),
+        "cloneCollectionAsCapped" => true,
+        "renameCollection" => {
+            ns = name.into();
+            db.coll(&ns)?.is_some()
+        }
+        "dropDatabase" => db.catalog()?.colls.keys().any(|k| k.starts_with(&ns)),
+        _ => false,
+    };
+    if refuse { cx.run.free(&ns) } else { Ok(()) }
+}
+fn block_writes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("global", "b!"), ("reason", "s")])?;
+    let on = opt_bool(cx.body, "global", false);
+    let reason = opt_str(cx.body, "reason").unwrap_or(REASONS[0]);
+    if !REASONS.contains(&reason) {
+        return bad(format!("Enumeration value '{reason}' for field 'setUserWriteBlockMode.reason' is not a valid value."));
+    }
+    let _one = CHANGE.lock().unwrap();
+    let now = in_use(BLOCK).then(|| BLOCKED.read().unwrap().clone());
+    if let Some(now) = now.as_ref().filter(|n| *n != reason) {
+        let what = if on { "acquire user writes critical section with different options than" } else { "release user writes critical section with different reason than" };
+        return err(20, format!("Cannot {what} the already existing one. reason: {reason}, current: {now}"));
+    }
+    if on == now.is_some() {
+        return Ok(());
+    }
+    let mut o = vec![];
+    let d = o.begin();
+    o.str("_id", "");
+    o.bool("blockNewUserShardedDDL", false);
+    o.bool("blockUserWrites", true);
+    o.str("blockUserWritesReason", reason);
+    o.end(d);
+    keep(&cx.srv.db, SECTIONS, "", on.then_some(&o[..]))?;
+    *BLOCKED.write().unwrap() = reason.into();
+    set_use(BLOCK, on);
+    Ok(())
+}
