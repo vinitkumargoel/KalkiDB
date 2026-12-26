@@ -1247,6 +1247,10 @@ pub static GLOBALS: &[Spec] = &[
         // on a thread of its own, as other clients would sleep too, and in small steps, so that it can be ended
         crate::work::pool()?;
         let ms = js.to_number(a.at(js, 0))?.clamp(0.0, 1e9);
+        if ms > 0.0 && crate::work::movable() {
+            crate::work::stop(crate::err::OFFLOAD); // never on a network thread, whose other clients would wait too
+            crate::work::check()?;
+        }
         let end = std::time::Instant::now() + std::time::Duration::from_millis(ms as u64);
         while std::time::Instant::now() < end {
             std::thread::sleep((end - std::time::Instant::now()).min(std::time::Duration::from_millis(5)));
