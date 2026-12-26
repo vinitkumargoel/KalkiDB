@@ -7,7 +7,7 @@ use crate::expr::json;
 use crate::mvcc::WAIT;
 use crate::query::{M, key_str};
 use crate::rights::On;
-use crate::store::{Coll, NEXT_UUID, valid_db};
+use crate::store::{Coll, MAX_DOC, NEXT_UUID, valid_db};
 use crate::update::Update;
 use std::sync::Arc;
 
@@ -131,9 +131,10 @@ fn permit(cx: &mut Cx, e: &[u8]) -> Res<()> {
     let (db, name) = opt_str(e, "ns").and_then(|n| n.split_once('.')).unwrap_or(("", ""));
     let acts = match op {
         "i" => &["insert"][..],
-        "u" => &["update", "insert"],
         "d" => &["remove"],
-        _ => &[],
+        "c" => &[],
+        // whatever else there is changes documents
+        _ => &["update", "insert"],
     };
     acts.iter().try_for_each(|a| cx.need(On::Ns(db, name), a))
 }
@@ -268,7 +269,7 @@ fn changed(old: &[u8], u: &[u8]) -> Res<Vec<u8>> {
     if get(u, b"$v").is_some_and(|v| v.as_i64() == Some(2)) {
         let mut o = vec![];
         let d = o.begin();
-        differ(old, opt_doc(u, "diff"), &mut o)?;
+        differ(old, opt_doc(u, "diff"), &mut o, &mut { MAX_DOC })?;
         o.end(d);
         return Ok(o);
     }
@@ -287,8 +288,8 @@ fn changed(old: &[u8], u: &[u8]) -> Res<Vec<u8>> {
     Ok(Update::parse(&El { t: DOC, key: b"", v: &x }, None)?.apply(old, &M::True, false)?.0)
 }
 /// Writes the fields of `old` as a difference changes them: d takes fields away, u changes them, i adds them at the end, and s
-/// followed by a name goes into a field.
-fn differ(old: &[u8], diff: &[u8], o: &mut Vec<u8>) -> Res<()> {
+/// followed by a name goes into a field. `room`: how many bytes the arrays in it may still grow by.
+fn differ(old: &[u8], diff: &[u8], o: &mut Vec<u8>, room: &mut usize) -> Res<()> {
     let part = |k: &str| opt_doc(diff, k);
     let (gone, new, set) = (part("d"), part("i"), part("u"));
     for e in iter(old) {
@@ -300,12 +301,12 @@ fn differ(old: &[u8], diff: &[u8], o: &mut Vec<u8>) -> Res<()> {
             (Some(v), _) => o.el(&v),
             (None, Some(s)) if e.t == ARRAY && opt_bool(s.v, "a", false) => {
                 let x = o.begin_el(ARRAY, e.key);
-                differ_items(&e, s.v, o)?;
+                differ_items(&e, s.v, o, room)?;
                 o.end(x);
             }
             (None, Some(s)) if e.t == DOC => {
                 let x = o.begin_el(DOC, e.key);
-                differ(e.v, s.v, o)?;
+                differ(e.v, s.v, o, room)?;
                 o.end(x);
             }
             _ => o.el(&e),
@@ -315,12 +316,22 @@ fn differ(old: &[u8], diff: &[u8], o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 /// The same for an array: l is its new length, and u or s with a number change one item.
-fn differ_items(old: &El, diff: &[u8], o: &mut Vec<u8>) -> Res<()> {
+fn differ_items(old: &El, diff: &[u8], o: &mut Vec<u8>, room: &mut usize) -> Res<()> {
+    // Makes it longer, up to what fits in a document: each null takes its type, its number and a zero byte.
+    fn grow(items: &mut Vec<V>, n: usize, room: &mut usize) -> Res<()> {
+        let size: usize = (items.len()..n).map(|i| 3 + i.checked_ilog10().unwrap_or(0) as usize).sum();
+        let Some(left) = room.checked_sub(size) else { return err(10334, format!("Resulting document after update is larger than {MAX_DOC}")) };
+        *room = left;
+        items.resize(n, V::null());
+        Ok(())
+    }
     let mut items: Vec<V> = old.items().map(V::of).collect();
     for e in iter(diff) {
         let (kind, at) = key_str(e.key)?.split_at(e.key.len().min(1));
         if kind == "l" {
-            items.resize(e.as_i64().unwrap_or(0).clamp(0, 1 << 24) as usize, V::null());
+            let n = e.as_i64().unwrap_or(0).clamp(0, 1 << 24) as usize;
+            items.truncate(n);
+            grow(&mut items, n, room)?;
             continue;
         }
         let Ok(at) = at.parse::<usize>() else { continue };
@@ -328,7 +339,7 @@ fn differ_items(old: &El, diff: &[u8], o: &mut Vec<u8>) -> Res<()> {
             return err(4770514, "array index in a difference is too large");
         }
         if at >= items.len() {
-            items.resize(at + 1, V::null());
+            grow(&mut items, at + 1, room)?;
         }
         if kind == "u" {
             items[at] = V::of(e);
@@ -336,9 +347,9 @@ fn differ_items(old: &El, diff: &[u8], o: &mut Vec<u8>) -> Res<()> {
             let mut x = vec![];
             let d = x.begin();
             if items[at].t == ARRAY {
-                differ_items(&items[at].el(), e.v, &mut x)?;
+                differ_items(&items[at].el(), e.v, &mut x, room)?;
             } else {
-                differ(if items[at].t == DOC { &items[at].b } else { EMPTY }, e.v, &mut x)?;
+                differ(if items[at].t == DOC { &items[at].b } else { EMPTY }, e.v, &mut x, room)?;
             }
             x.end(d);
             items[at] = V::own(if items[at].t == ARRAY { ARRAY } else { DOC }, x);

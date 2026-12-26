@@ -102,7 +102,7 @@ impl Client {
         sent.clear();
         reply.clear();
         command.to_writer(&mut sent)?;
-        self.0.db.handle(&sent, list, false, &mut reply);
+        self.0.db.handle(&sent, list, embed::Pace::Any, &mut reply);
         let r = (|| {
             let d = RawDocument::from_bytes(&reply)?;
             let ok = match d.get("ok")? {

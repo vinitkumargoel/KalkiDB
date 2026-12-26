@@ -574,6 +574,11 @@ impl<'a> R<'a, '_> {
     fn route(&self, ns: &str) -> Res<Arc<Route>> {
         placed(self.m, ns)
     }
+    /// Where a collection is, or is going to be: its database is made if there is none, or none any more.
+    fn made(&self, ns: &str) -> Res<Arc<Route>> {
+        have_db(self.m, ns)?;
+        self.route(ns)
+    }
     /// The command as it goes to a shard.
     fn body(&self, r: &Route, without: &[&str], f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
         doc(|o| {
@@ -1452,7 +1457,8 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
             todo.push((i, (*d).into()));
         }
     }
-    if act == Act::Insert || all.iter().any(|s| opt_bool(s, "upsert", false)) {
+    let makes = act == Act::Insert || all.iter().any(|s| opt_bool(s, "upsert", false));
+    if makes {
         have_db(m, ns)?;
     }
     let retry = get(cx.body, b"txnNumber").is_some() && get(cx.body, b"autocommit").is_none();
@@ -1472,7 +1478,14 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
         work::look()?;
         let r = route(m, ns)?;
         if r.home.is_none() {
-            break; // there is nothing to change
+            if !makes {
+                break; // there is nothing to change
+            }
+            if Instant::now() > end {
+                return err(26, format!("the database of {ns} is dropped again and again"));
+            }
+            have_db(m, ns)?; // it was dropped since this command began
+            continue;
         }
         let aim = |s: &[u8]| match r.sharded() {
             None => Goal::One(r.seat().into()),
@@ -2000,7 +2013,7 @@ impl<'a> R<'a, '_> {
         let retry = get(b, b"txnNumber").is_some() && !self.in_txn();
         let q = opt_doc(b, "query");
         let d = repeat(self.m, &[&ns], retry, || {
-            let r = self.route(&ns)?;
+            let r = if up { self.made(&ns)? } else { self.route(&ns)? };
             if r.home.is_none() {
                 return Ok(doc(|o| {
                     let l = o.begin_el(DOC, b"lastErrorObject");
@@ -2174,9 +2187,8 @@ impl<'a> R<'a, '_> {
     }
     fn create(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let ns = self.cx.ns()?;
-        have_db(self.m, &ns)?;
         let d = repeat(self.m, &[&ns], true, || {
-            let r = self.route(&ns)?;
+            let r = self.made(&ns)?;
             self.one(r.table.as_ref().map_or(r.seat(), |t| t.owners()[0]), self.body(&r, &[], |_| ()), false)
         })?;
         pass_on(&d, o);
@@ -2232,8 +2244,9 @@ impl<'a> R<'a, '_> {
     /// Sends the command to every shard that has the collection. `raw`: and shows what each of them said.
     fn everywhere(&mut self, o: &mut Vec<u8>, whole: bool) -> Res<()> {
         let ns = self.cx.ns()?;
+        let makes = self.cx.name == "createIndexes";
         let d = repeat(self.m, &[&ns], true, || {
-            let r = self.route(&ns)?;
+            let r = if makes { self.made(&ns)? } else { self.route(&ns)? };
             if r.home.is_none() {
                 return err(NS_NOT_FOUND, format!("ns does not exist: {ns}"));
             }

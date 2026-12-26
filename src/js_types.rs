@@ -1187,6 +1187,7 @@ fn inner(js: &mut Js, id: Id, look: &Look, depth: usize, o: &mut Buf) -> R<()> {
     } else {
         look.indent.clone()
     };
+    js.vm.fits((depth + 2) * indent.len())?;
     let pad = indent.repeat(depth);
     let below = Look { indent: indent.clone(), nolint: look.nolint, sort: look.sort };
     let gap: &[u8] = if one_line { b" " } else { b"\n" };
@@ -1205,7 +1206,8 @@ fn inner(js: &mut Js, id: Id, look: &Look, depth: usize, o: &mut Buf) -> R<()> {
             o.text(&k);
             o.ascii(b"\" : ");
         }
-        write(js, x, &below, depth + 1, o)?;
+        let held = o.bytes() + pad.len() + 2 * indent.len();
+        js.holding(held, |js| write(js, x, &below, depth + 1, o))?;
         js.vm.temp.truncate(mark);
         Ok::<(), Stop>(())
     };

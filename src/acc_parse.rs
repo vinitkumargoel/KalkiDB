@@ -70,22 +70,30 @@ fn fields(d: &[u8], early: bool) -> Res<Vec<AccDef>> {
 /// MongoDB computes $top and its like together when there are several with the same order and number, and gives them after
 /// all other fields. Several such groups come in no particular order there.
 fn together(v: &mut Vec<AccDef>) {
-    let same = |a: &AccDef, b: &AccDef| {
-        let n = |x: &AccDef| x.n.as_ref().filter(|n| fixed(n)).and_then(|n| n.run(EMPTY).ok());
-        let equal = match (&a.n, &b.n) {
-            (None, None) => true,
-            _ => n(a).zip(n(b)).is_some_and(|(x, y)| x.el().cmp(&y.el()).is_eq()),
-        };
-        a.op == b.op && equal && a.sort.len() == b.sort.len() && a.sort.iter().zip(&b.sort).all(|(x, y)| x.0.s == y.0.s && x.1 == y.1)
-    };
-    let of: Vec<usize> = v
+    // those that can be computed with others, each with its number if it has one; a number not known yet is like no other
+    let mut some: Vec<(usize, Option<V>)> = v
         .iter()
         .enumerate()
-        .map(|(i, a)| match a.op {
-            Op::Top | Op::TopN | Op::Bottom | Op::BottomN if v.iter().filter(|b| same(a, b)).count() > 1 => v.iter().position(|b| same(a, b)).unwrap_or(i) + 1,
-            _ => 0,
+        .filter(|(_, a)| matches!(a.op, Op::Top | Op::TopN | Op::Bottom | Op::BottomN))
+        .filter_map(|(i, a)| match &a.n {
+            None => Some((i, None)),
+            Some(n) => Some((i, Some(Some(n).filter(|n| fixed(n))?.run(EMPTY).ok()?))),
         })
         .collect();
+    let order = |a: &(usize, Option<V>), b: &(usize, Option<V>)| {
+        let (x, y) = (&v[a.0], &v[b.0]);
+        let sort = |x: &'_ AccDef, y: &'_ AccDef| x.sort.iter().map(|s| (&s.0.s, s.1)).cmp(y.sort.iter().map(|s| (&s.0.s, s.1)));
+        let n = match (&a.1, &b.1) {
+            (Some(x), Some(y)) => x.el().cmp(&y.el()),
+            (x, y) => x.is_some().cmp(&y.is_some()),
+        };
+        (x.op as u8).cmp(&(y.op as u8)).then_with(|| sort(x, y)).then(n)
+    };
+    some.sort_by(order); // which keeps the first of each group in front
+    let mut of = vec![0; v.len()];
+    for group in some.chunk_by(|a, b| order(a, b).is_eq()).filter(|g| g.len() > 1) {
+        group.iter().for_each(|x| of[x.0] = group[0].0 + 1);
+    }
     let mut all: Vec<_> = std::mem::take(v).into_iter().zip(of).collect();
     all.sort_by_key(|x| x.1);
     v.extend(all.into_iter().map(|x| x.0));

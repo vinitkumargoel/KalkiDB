@@ -7,15 +7,15 @@ use crate::own::{self, Own};
 use crate::repl::Repl;
 use crate::status::Stats;
 use crate::store::{self, Db};
-use crate::{ejson, out, server, state};
+use crate::{ejson, gate, out, server, state, work};
 use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, RwLock, TryLockError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, RwLock, RwLockReadGuard, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -35,14 +35,25 @@ pub struct Options {
     /// it need not be asked for again.
     pub transactions: bool,
 }
+/// How long a command may keep the thread that gives it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pace {
+    /// As long as it takes.
+    Any,
+    /// Milliseconds: for a thread that others wait for, as that of an event loop.
+    Quick,
+    /// Some 20 microseconds, and one change at most: for a thread that keeps all others from running, as Python's do. It never waits
+    /// for something that another thread of the application has to do first, not even for one that hears the log.
+    Brief,
+}
 /// What became of a command.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ran {
     /// The reply is there.
     Done,
-    /// Only for `quick`: nothing has happened, because the command takes longer or has to wait. Run it on a thread that may.
+    /// Not at pace `Any`: nothing has happened, because the command takes longer or has to wait. Run it on a thread that may.
     Later,
-    /// Only for `quick`: the reply is there, but what it promises is not on disk before `flush` has returned.
+    /// Not at pace `Any`: the reply is there, but what it promises is not on disk before `flush` has returned.
     Unflushed,
 }
 
@@ -72,6 +83,8 @@ struct Seat {
     stats: Arc<Stats>,
     /// The number under which collections count its commands.
     counter: u64,
+    /// See `gate::swift`.
+    busy: Arc<AtomicU64>,
     stack: Stack,
 }
 /// Wakes commands that wait for something to happen, as a change stream does.
@@ -168,16 +181,20 @@ impl Database {
     /// Runs a command: a document as MongoDB's drivers send it, with the database's name in `$db`. The reply is appended to
     /// `reply`, also when the command fails: then its `ok` is 0.
     pub fn run(&self, body: &[u8], reply: &mut Vec<u8>) {
-        self.handle(body, None, false, reply);
+        self.handle(body, None, Pace::Any, reply);
     }
     /// The same with a list that the command takes, such as `documents` of `insert`, as documents one after the other. This
-    /// saves making an array of them. `quick`: for a thread that others wait for. See `Ran`.
-    pub fn handle(&self, body: &[u8], list: Option<(&str, &[u8])>, quick: bool, reply: &mut Vec<u8>) -> Ran {
-        let r = match self.engine() {
-            Ok(e) => e.as_ref().unwrap().handle(&self.gone, body, list, quick, reply),
+    /// saves making an array of them.
+    pub fn handle(&self, body: &[u8], list: Option<(&str, &[u8])>, pace: Pace, reply: &mut Vec<u8>) -> Ran {
+        let mut run = || match self.engine(pace) {
+            Ok(e) => e.as_ref().unwrap().handle(&self.gone, body, list, pace != Pace::Any, reply),
             Err(e) => Err(e),
         };
+        let r = if pace == Pace::Brief { server::unheard(|| work::briefly(run)).unwrap_or(Ok(Ran::Later)) } else { run() };
         r.unwrap_or_else(|e| {
+            if e.code == OFFLOAD {
+                return Ran::Later;
+            }
             fail(&e, reply);
             Ran::Done
         })
@@ -186,7 +203,7 @@ impl Database {
     pub fn run_json(&self, command: &[u8]) -> Vec<u8> {
         let (mut reply, mut text) = (vec![], vec![]);
         // one use of the engine from beginning to end: a write that was done must not be answered with a refusal
-        let r = self.engine().and_then(|e| {
+        let r = self.engine(Pace::Any).and_then(|e| {
             let e = e.as_ref().unwrap();
             let c = e.seated(|s| s.stack.run(|| ejson::read_document(command)))?;
             e.handle(&self.gone, &c, None, false, &mut reply)?;
@@ -202,20 +219,26 @@ impl Database {
     }
     /// Waits until everything written so far is on disk.
     pub fn flush(&self) -> Result<(), String> {
-        let e = self.engine().map_err(|e| e.msg)?;
+        let e = self.engine(Pace::Any).map_err(|e| e.msg)?;
         let e = e.as_ref().unwrap();
         e.flush(e.srv.db.log.written());
         Ok(())
     }
     /// Has it transactions?
     pub fn transactions(&self) -> bool {
-        self.engine().is_ok_and(|e| e.as_ref().unwrap().srv.repl.is_some())
+        self.engine(Pace::Any).is_ok_and(|e| e.as_ref().unwrap().srv.repl.is_some())
     }
-    fn engine(&self) -> Res<std::sync::RwLockReadGuard<'_, Option<Arc<Engine>>>> {
+    /// OFFLOAD: someone closes it and waits for a long command to end, and `pace` does not allow that.
+    fn engine(&self, pace: Pace) -> Res<RwLockReadGuard<'_, Option<Arc<Engine>>>> {
         if self.forks != FORKS.load(Relaxed) {
             return err(CLOSED_CODE, "the database was opened before this process was forked; open it again here");
         }
-        let e = self.engine.read().unwrap_or_else(|e| e.into_inner());
+        let e = match self.engine.try_read() {
+            Ok(e) => e,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) if pace != Pace::Any => return err(OFFLOAD, ""),
+            Err(TryLockError::WouldBlock) => self.engine.read().unwrap_or_else(|e| e.into_inner()),
+        };
         if e.is_none() || self.gone.load(Relaxed) { err(CLOSED_CODE, "the database is closed") } else { Ok(e) }
     }
     /// Ends the use of this handle. Commands that only read or wait are interrupted, writes come to their end. The last handle
@@ -366,7 +389,7 @@ impl Engine {
     }
     fn go(&self, seat: &mut Seat, body: &[u8], list: Option<(&str, &[u8])>, quick: bool, reply: &mut Vec<u8>) -> Res<Ran> {
         let srv = &*self.srv;
-        let Seat { sess, stats, stack, .. } = seat;
+        let Seat { sess, stats, busy, stack, .. } = seat;
         // Like a server's network threads, most commands go without being listed for currentOp. Those that turn out to be long
         // begin again.
         let (mut listed, mut until, mut waits) = (false, None, None);
@@ -380,7 +403,8 @@ impl Engine {
         }
         let lsn = loop {
             let seen = if waits.is_some() { self.news.count() } else { 0 };
-            match stack.run(|| cmd::direct(srv, sess, stats, body, list, listed, until, reply)) {
+            let mut run = || stack.run(|| cmd::direct(srv, sess, stats, body, list, listed, until, reply));
+            match if listed { run() } else { gate::swift(busy, run) } {
                 Outcome::Done(lsn) => break lsn,
                 _ if quick => return Ok(Ran::Later),
                 Outcome::Offload if !listed => listed = true,
@@ -436,7 +460,7 @@ impl Drop for Engine {
             _ = t.join();
         }
         self.srv.cursors.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        while crate::gate::open().is_some() {}
+        while gate::open().is_some() {}
         self.srv.db.clear();
         self.own.seen.clear();
         // the files are free once the last part of the server is gone, which is this one
@@ -471,7 +495,7 @@ impl Seat {
         srv.conns.fetch_add(1, Relaxed);
         let here = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let sess = Session { id, who, client: here, server: here, local: true, cert: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, scram: None, gone: Arc::default(), apis: 0, exhaust: false, next: None, packs: vec![], met: false, last: Default::default() };
-        Ok(Seat { sess, stats: srv.thread_stats(), counter: store::new_counter(), stack: Stack::new()? })
+        Ok(Seat { sess, stats: srv.thread_stats(), counter: store::new_counter(), busy: gate::counter(), stack: Stack::new()? })
     }
 }
 /// Room for the calls of one command. Only the pages that have been used take memory.

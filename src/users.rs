@@ -117,11 +117,13 @@ fn roles_of(cx: &mut Cx, act: &str) -> Res<Option<Vec<Name>>> {
     if cx.name.starts_with("grantRolesTo") && list.iter().any(|r| r.1.contains('\0')) {
         return err(73, "namespace cannot have embedded null characters");
     }
-    for (_, db) in &list {
-        // "" would ask for the right on every database, which is not what a missing name means
-        cx.need(On::Db(if db.is_empty() { "admin" } else { db }), act)?;
-    }
+    may_give(cx, &list, act)?;
     Ok(Some(list))
+}
+/// To give or take a role needs the right to it on the role's own database.
+fn may_give(cx: &mut Cx, list: &[Name], act: &str) -> Res<()> {
+    // "" would ask for the right on every database, which is not what a missing name means
+    list.iter().try_for_each(|(_, db)| cx.need(On::Db(if db.is_empty() { "admin" } else { db }), act))
 }
 fn known(cat: &Catalog, list: &[Name]) -> Res<()> {
     match list.iter().find(|r| !rights::role_exists(cat, r)) {
@@ -580,6 +582,13 @@ fn role_info(cat: &Catalog, name: &Name, exact: bool, privs: bool, limits: bool,
 
 // ---- roles ----
 
+/// The database that a privilege is about. None: all of them, or the cluster.
+fn reach(p: &rights::Priv) -> Option<String> {
+    match &p.on {
+        rights::Target::Ns(d, _) | rights::Target::Buckets(d, _) => d.clone(),
+        _ => None,
+    }
+}
 fn priv_docs(cx: &mut Cx, act: &str) -> Res<Option<Vec<Vec<u8>>>> {
     let Some(p) = field(cx, "privileges", ARRAY)? else { return Ok(None) };
     let mut v: Vec<rights::Priv> = vec![];
@@ -588,10 +597,7 @@ fn priv_docs(cx: &mut Cx, act: &str) -> Res<Option<Vec<Vec<u8>>>> {
             return wrong(cx, &format!("privileges.{}", String::from_utf8_lossy(x.key)), x.t, "object");
         }
         let p = rights::parse(cx.name, x.v)?;
-        let db = match &p.on {
-            rights::Target::Ns(d, _) | rights::Target::Buckets(d, _) => d.clone(),
-            _ => None,
-        };
+        let db = reach(&p);
         if act == "grantRole" && cx.db != "admin" && (db.as_deref() != Some(cx.db) || matches!(p.on, rights::Target::Buckets(..))) {
             return err(49, format!("Roles on the '{}' database cannot be granted privileges that target other databases or the cluster", cx.db));
         }
@@ -844,6 +850,11 @@ fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     for a in ["createUser", "createRole", "grantRole"].iter().chain(drop.then_some(["dropUser", "dropRole", "revokeRole"].iter()).into_iter().flatten()) {
         cx.need(On::Db(&db), a)?;
     }
+    for k in ["tempUsersCollection", "tempRolesCollection"] {
+        if let Some((d, c)) = opt_str(cx.body, k).and_then(|n| n.split_once('.')) {
+            cx.need(On::Ns(d, c), "find")?;
+        }
+    }
     let docs = |k: &str| -> Res<Option<Vec<Vec<u8>>>> {
         let Some(ns) = opt_str(cx.body, k).filter(|n| !n.is_empty()) else { return Ok(None) };
         let Some(c) = cx.srv.db.coll(ns)? else { return Ok(Some(vec![])) };
@@ -858,6 +869,17 @@ fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let odd = |what: &str, d: &[u8]| Err { code: 2, msg: format!("this is not a {what}: {}", opt_str(d, "_id").unwrap_or("?")), extra: vec![] };
     let users = users.map(|v| v.iter().map(|d| User::parse(d).ok_or_else(|| odd("user", d))).collect::<Res<Vec<_>>>()).transpose()?;
     let roles = roles.map(|v| v.iter().map(|d| Role::parse(d).ok_or_else(|| odd("role", d))).collect::<Res<Vec<_>>>()).transpose()?;
+    // nobody can hand out more this way than with createUser and createRole
+    for u in users.iter().flatten() {
+        may_give(cx, &u.roles, "grantRole")?;
+    }
+    for r in roles.iter().flatten() {
+        may_give(cx, &r.roles, "grantRole")?;
+        for p in &r.privileges {
+            let db = reach(&rights::parse("", p)?);
+            cx.need(On::Db(db.as_deref().unwrap_or("admin")), "grantRole")?;
+        }
+    }
     accounts(cx, |cat| {
         let here = |d: &str| db.is_empty() || d == db;
         if let Some(v) = roles {

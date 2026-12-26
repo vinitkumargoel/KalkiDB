@@ -25,6 +25,11 @@ pub struct Take {
     /// What it is called here until all of it has come: another name while a collection gets a new shard key.
     into: String,
     from: Arc<Set>,
+    /// The shards that a copy under another name is put together from, this one included. A document may go from one to
+    /// another meanwhile, so what becomes of it here depends on all of them.
+    donors: Vec<Arc<Set>>,
+    /// Held while documents are brought up to date, by each that fills the same copy.
+    turn: Arc<Mutex<()>>,
     /// The ranges to fetch, as the value of _range, for the shard that has them, and here, where they are nobody's yet.
     range: Vec<u8>,
     range_here: Vec<u8>,
@@ -52,18 +57,21 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let m = cx.srv.mesh.as_ref().unwrap();
     m.shard.name(cx.srv)?;
     m.learn(&shard::shards_in(b))?;
-    let t = Arc::new(Take {
+    let donors = get(b, b"donors").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str()).map(|s| m.set(s)).collect::<Res<Vec<_>>>()?;
+    let mut t = Take {
         id: text("id")?,
         op: text("op")?,
         ns: cx.arg.as_str().unwrap_or("").into(),
         into: opt_str(b, "into").or(cx.arg.as_str()).unwrap_or("").into(),
         from: m.set(&text("from")?)?,
+        donors,
+        turn: Arc::default(),
         range: opt_doc(b, "_range").to_vec(),
         range_here: doc(|o| iter(opt_doc(b, "_range")).filter(|e| e.key != b"own").for_each(|e| o.el(&e))),
         uuid: get(b, b"uuid").map_or(vec![], |u| u.v.to_vec()),
         st: Mutex::default(),
         cv: Condvar::new(),
-    });
+    };
     if !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");
     }
@@ -74,6 +82,10 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         let s = t.st.lock().unwrap();
         !s.done && s.failed.is_none()
     });
+    if let Some(x) = all.values().find(|x| x.into == t.into && x.op == t.op) {
+        t.turn = x.turn.clone();
+    }
+    let t = Arc::new(t);
     all.insert(t.id.clone(), t.clone());
     drop(all);
     let cleaning = m.shard.cleaning.clone();
@@ -83,7 +95,8 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         let mut s = t.st.lock().unwrap();
         match r {
             Ok(()) => s.done = true,
-            Err(e) => s.failed = Some(e),
+            // a duplicate key would look as if the client had written one
+            Err(e) => s.failed = Some(if e.code == DUP { Err { code: 125, ..e } } else { e }),
         }
         t.cv.notify_all();
     };
@@ -257,17 +270,7 @@ impl Take {
             ids.sort_by(|a, b| a.el().cmp(&b.el()));
             ids.dedup_by(|a, b| a.el().same(&b.el()));
             let at = shard::token_time(&d);
-            for part in ids.chunks(500) {
-                // a document whose key changed may still be here from its old shard, whose changes come in beside these
-                let mut tries = 0;
-                while let Err(e) = self.again(&ask, own, part) {
-                    tries += 1;
-                    if e.code != DUP || self.into == self.ns || tries > 100 {
-                        return Err(e);
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
+            self.renew(&ask, own, &ids)?;
             let mut s = self.st.lock().unwrap();
             if !s.steady && ids.len() < 100 {
                 s.steady = true;
@@ -305,7 +308,9 @@ impl Take {
             self.stopped()?;
             let c = opt_doc(&d, "cursor");
             let docs: Vec<u8> = get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).flat_map(|e| e.v.to_vec()).collect();
-            self.store(own, &docs)?;
+            // it has come from another shard meanwhile, or two of them have it
+            let twice = self.store(own, &docs)?;
+            self.renew(ask, own, &twice)?;
             let id = opt_int(c, "id", 0);
             if id == 0 {
                 return Ok(());
@@ -364,9 +369,10 @@ impl Take {
             after = opt_int(&d, "after", 0) as u64;
         }
     }
-    /// Inserts documents that are not there yet.
-    fn store(&self, own: &Arc<Set>, docs: &[u8]) -> Res<()> {
+    /// Inserts documents that are not there yet. In a copy that several fill some may be: gives the _ids of those.
+    fn store(&self, own: &Arc<Set>, docs: &[u8]) -> Res<Vec<V<'static>>> {
         let (db, coll) = self.here();
+        let mut twice = vec![];
         let mut rest = docs;
         while !rest.is_empty() {
             let mut n = 0;
@@ -378,6 +384,7 @@ impl Take {
             let (now, later) = rest.split_at(n);
             let body = doc(|o| {
                 o.str("insert", coll);
+                o.bool("ordered", self.donors.is_empty());
                 o.bool("_quiet", true);
                 o.bool("bypassDocumentValidation", true);
                 let w = o.begin_el(DOC, b"writeConcern");
@@ -390,18 +397,49 @@ impl Take {
                 return err(INTERRUPTED, format!("{} was dropped while documents came in", self.into));
             }
             let h = own.hosts()[0].clone();
-            own.send(&h, &body, &[("documents", now)])?.answer(LONG).and_then(mesh::good).and_then(shard::no_write_error).map_err(|e| if e.code == 11000 { Err { code: 125, ..e } } else { e })?;
+            let d = own.send(&h, &body, &[("documents", now)])?.answer(LONG).and_then(mesh::good)?;
+            let errors: Vec<El> = get(&d, b"writeErrors").iter().flat_map(|a| a.items()).collect();
+            if !self.donors.is_empty() && !errors.is_empty() && errors.iter().all(|e| opt_int(e.v, "code", 0) == DUP as i64) {
+                let at: std::collections::HashSet<i64> = errors.iter().map(|e| opt_int(e.v, "index", 0)).collect();
+                let mut p = now;
+                for i in 0..count {
+                    let (d, rest) = p.split_at(rd32(p) as usize);
+                    p = rest;
+                    if at.contains(&i) {
+                        let id = get(d, b"_id").unwrap_or(El::MISSING);
+                        twice.push(V::own(id.t, id.v.to_vec()));
+                    }
+                }
+                count -= at.len() as i64;
+            } else {
+                shard::no_write_error(d)?;
+            }
             let mut s = self.st.lock().unwrap();
             s.docs += count;
             s.bytes += n as i64;
             drop(s);
             rest = later;
         }
+        Ok(twice)
+    }
+    fn renew(&self, ask: &dyn Fn(&[u8], Duration) -> Res<Vec<u8>>, own: &Arc<Set>, ids: &[V]) -> Res<()> {
+        for part in ids.chunks(500) {
+            // on its way from one shard to another a document may be at both for a moment
+            let mut tries = 0;
+            while let Err(e) = self.again(ask, own, part) {
+                tries += 1;
+                if e.code != DUP || self.donors.is_empty() || tries > 100 {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         Ok(())
     }
-    /// Brings some documents to the state they have at the other side.
+    /// Brings some documents to the state they have at the other side, or the other sides.
     fn again(&self, ask: &dyn Fn(&[u8], Duration) -> Res<Vec<u8>>, own: &Arc<Set>, ids: &[V]) -> Res<()> {
         self.stopped()?;
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         let (db, coll) = self.split();
         let among = |o: &mut Vec<u8>, key: &str| {
             let q = o.begin_el(DOC, key.as_bytes());
@@ -411,30 +449,37 @@ impl Take {
             o.end(q);
         };
         let mut docs = vec![];
-        let mut d = ask(
-            &doc(|o| {
-                o.str("find", coll);
-                among(o, "filter");
-                o.doc("_range", &self.range);
-                o.str("$db", db);
-            }),
-            LONG,
-        )?;
-        loop {
-            let c = opt_doc(&d, "cursor");
-            get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).for_each(|e| docs.extend_from_slice(e.v));
-            let id = opt_int(c, "id", 0);
-            if id == 0 {
-                break;
-            }
-            d = ask(
+        let mut read = |ask: &dyn Fn(&[u8], Duration) -> Res<Vec<u8>>| -> Res<()> {
+            let mut d = ask(
                 &doc(|o| {
-                    o.i64("getMore", id);
-                    o.str("collection", coll);
+                    o.str("find", coll);
+                    among(o, "filter");
+                    o.doc("_range", &self.range);
                     o.str("$db", db);
                 }),
                 LONG,
             )?;
+            loop {
+                let c = opt_doc(&d, "cursor");
+                get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).for_each(|e| docs.extend_from_slice(e.v));
+                let id = opt_int(c, "id", 0);
+                if id == 0 {
+                    return Ok(());
+                }
+                d = ask(
+                    &doc(|o| {
+                        o.i64("getMore", id);
+                        o.str("collection", coll);
+                        o.str("$db", db);
+                    }),
+                    LONG,
+                )?;
+            }
+        };
+        read(ask)?;
+        for s in self.donors.iter().filter(|s| s.id != self.from.id) {
+            let at = s.primary(Instant::now() + mesh::PATIENCE)?;
+            read(&|body, most| s.send(&at, body, &[])?.answer(most).and_then(mesh::good))?;
         }
         own.ask(
             &doc(|o| {
@@ -455,7 +500,8 @@ impl Take {
             LONG,
         )
         .and_then(shard::no_write_error)?;
-        self.store(own, &docs)
+        let twice = self.store(own, &docs)?;
+        if twice.is_empty() { Ok(()) } else { err(DUP, format!("two shards have a document of {} with the _id {}", self.ns, crate::expr::json(&twice[0].el()))) }
     }
 }
 /// Records of retryable writes to documents of some ranges, for the shard that is about to get those.

@@ -516,6 +516,9 @@ pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
     }
     let db = cx.srv.db.clone();
     let state = db.sessions.get(&k);
+    if start && work::brief() {
+        return err(OFFLOAD, ""); // it waits for other commands to end
+    }
     let first = if start { Some(at_start(cx)?) } else { None };
     loop {
         let s = state.lock().unwrap();

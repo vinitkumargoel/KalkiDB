@@ -3,6 +3,8 @@
 use crate::bson::*;
 use crate::err::*;
 use crate::shape;
+use crate::work;
+use std::collections::HashSet;
 
 fn wrong<T>(at: &str, t: u8, want: &str) -> Res<T> {
     err(TYPE, format!("BSON field '{at}' is the wrong type '{}', expected type{want}", type_name(t)))
@@ -413,15 +415,28 @@ pub fn hello(cmd: &str, body: &[u8]) -> Res<()> {
 }
 /// Refuses a command that names an option twice.
 pub fn once(cmd: &str, body: &[u8]) -> Res<()> {
+    const FEW: usize = 32;
     let mut seen = 0u64;
+    let mut many = HashSet::new();
     for (i, e) in iter(body).enumerate() {
-        // only names that share a bit are compared
         let k = e.key;
-        let bit = 1 << ((k.len() * 7 + k.last().map_or(0, |b| *b as usize) * 5 + k.first().map_or(0, |b| *b as usize)) % 64);
-        if seen & bit != 0 && i > 0 && iter(body).take(i).skip(1).any(|x| x.key == k) {
+        let twice = if i < FEW {
+            // only names that share a bit are compared
+            let bit = 1 << ((k.len() * 7 + k.last().map_or(0, |b| *b as usize) * 5 + k.first().map_or(0, |b| *b as usize)) % 64);
+            let shared = seen & bit != 0;
+            seen |= bit;
+            shared && i > 0 && iter(body).take(i).skip(1).any(|x| x.key == k)
+        } else {
+            // no command has so many options, but some take any
+            if i == FEW {
+                many.extend(iter(body).take(i).skip(1).map(|x| x.key));
+            }
+            work::spend(8)?;
+            !many.insert(k)
+        };
+        if twice {
             return err(40413, format!("BSON field '{cmd}.{}' is a duplicate field", String::from_utf8_lossy(k)));
         }
-        seen |= bit;
     }
     Ok(())
 }
