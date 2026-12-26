@@ -172,9 +172,7 @@ impl Coll {
     }
     /// This thread's counters. Each thread has its own, so that a busy collection is not slowed down by counting.
     fn my_uses(&self) -> Arc<Uses> {
-        static THREADS: AtomicU64 = AtomicU64::new(0);
-        thread_local!(static ME: u64 = THREADS.fetch_add(1, Relaxed));
-        let me = ME.with(|m| *m);
+        let me = ME.get();
         let mut all = self.uses.lock().unwrap();
         if let Some(u) = all.iter().find(|u| u.0 == me) {
             return u.1.clone();
@@ -623,9 +621,18 @@ pub struct Db {
     pub cleaned: AtomicU64,
     /// Databases whose last collection was dropped, on members of a replica set.
     pub emptied: Mutex<HashSet<String>>,
+    /// Keeps others out of the directory. The last field: it goes when everything else has.
+    pub lock: std::fs::File,
 }
 
+static COUNTERS: AtomicU64 = AtomicU64::new(0);
+/// A number for counters that only one thread at a time adds to.
+pub fn new_counter() -> u64 {
+    COUNTERS.fetch_add(1, Relaxed)
+}
 thread_local! {
+    /// The number under which this thread counts.
+    pub static ME: std::cell::Cell<u64> = std::cell::Cell::new(new_counter());
     /// Where the running command counts for top: the first collection it looked up.
     pub static USED: std::cell::RefCell<Option<Arc<Uses>>> = const { std::cell::RefCell::new(None) };
     /// The UUID that the next collection this thread makes has to get, for applyOps.
@@ -683,7 +690,7 @@ impl Db {
     /// Opens the data in a directory. `repl`: as a member of a replica set. `cut`: first undoes everything newer than that optime.
     pub fn open(dir: &str, repl: bool, cut: Option<u64>) -> io::Result<Arc<Db>> {
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
-        lock_dir(dir)?;
+        let lock = lock_dir(dir)?;
         let bad = |m: &str| io::Error::other(format!("catalog: {m}"));
         let file = Path::new(dir).join("catalog");
         // after a cut, the newest catalog from before it
@@ -828,7 +835,7 @@ impl Db {
             oplog: AtomicU64::new(1 << 30),
             hours: AtomicU64::new(0),
             cat: Lock::new(cat),
-            version: AtomicU64::new(1),
+            version: AtomicU64::new((new_counter() << 32) + 1), // different for each database, because threads remember it
             window: Default::default(),
             dropped: Mutex::default(),
             moved: Mutex::default(),
@@ -837,6 +844,7 @@ impl Db {
             started: std::time::Instant::now(),
             cleaned: AtomicU64::new(0),
             emptied: Mutex::default(),
+            lock,
         };
         if kept.is_empty() && let Err(e) = std::fs::remove_file(db.dir.join("snapshots")) && e.kind() != io::ErrorKind::NotFound {
             return Err(e); // it would name snapshots nobody looks after from here on
@@ -1117,6 +1125,12 @@ impl Db {
             }
             Ok(c)
         })
+    }
+    /// Gives back the memory of a database that is being closed. Threads that used it may remember its collections for long.
+    pub fn clear(&self) {
+        for c in self.catalog().iter().flat_map(|c| c.colls.values()) {
+            *c.write() = Data::default();
+        }
     }
     /// Bytes used and in all on the disk the data is on.
     pub fn disk_space(&self) -> (u64, u64) {
@@ -1545,11 +1559,11 @@ impl Lost {
         Ok(self.own)
     }
 }
-fn lock_dir(dir: &str) -> io::Result<()> {
+/// Nobody else can open the directory for as long as the file is.
+fn lock_dir(dir: &str) -> io::Result<std::fs::File> {
     let f = std::fs::File::options().write(true).create(true).truncate(false).open(Path::new(dir).join("lock"))?;
-    f.try_lock().map_err(|_| io::Error::other("another server is using this directory"))?;
-    std::mem::forget(f); // held until the process ends
-    Ok(())
+    f.try_lock().map_err(|_| io::Error::other("another server or application is using this directory"))?;
+    Ok(f)
 }
 
 /// The error for a key that is taken, in index i or that of the _id.

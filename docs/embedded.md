@@ -1,0 +1,66 @@
+# SandpiperDB inside your application
+
+SandpiperDB is also a library: your program opens a directory, as it would open a SQLite file, and there is no server to run. It has the same
+engine and data files as the server, and takes the same commands.
+
+| Language | Package | Looks like |
+| --- | --- | --- |
+| Python | [`packages/python`](../packages/python/README.md) | PyMongo |
+| Node.js, TypeScript | [`packages/node`](../packages/node/README.md) | MongoDB's Node.js driver |
+| Rust | [`packages/rust`](../packages/rust/README.md) | MongoDB's Rust driver, without async |
+| C, and whatever can call it | [`library`](../library/include/sandpiperdb.h) | ten functions; commands as BSON or JSON |
+
+There are no ready-made packages yet: each page says how to build its own. All of them need Linux.
+
+```python
+import sandpiperdb
+
+client = sandpiperdb.Client("./data")
+client.shore.birds.insert_one({"name": "sandpiper", "legs": 2})
+```
+
+From C, after `cargo build --release -p sandpiperdb-library`, which makes `target/release/libsandpiperdb.so` (13 MB once stripped) and `libsandpiperdb.a`:
+
+```c
+#include "sandpiperdb.h"
+
+sandpiperdb *db;
+sandpiperdb_reply reply = {0};
+char why[200];
+if (sandpiperdb_open("./data", 0, &db, why, sizeof why)) return puts(why), 1;
+sandpiperdb_run_json(db, "{\"find\": \"birds\", \"filter\": {\"legs\": 2}, \"$db\": \"shore\"}", &reply);
+puts((char *)reply.data);
+sandpiperdb_reply_free(&reply);
+sandpiperdb_free(db);
+```
+
+## Library or server?
+
+Take the library when one program uses the data and speed or simplicity counts. Take the server when several programs or machines share it, or when
+you need users, replicas or shards. You can change your mind: close the one, and start the other on the same directory.
+
+## What to know
+
+- **One process at a time** can have a directory open. A second one, library or server, gets an error at once. Threads share a handle freely, and one
+  process can have several directories open.
+- **Safety:** when your program crashes, everything it wrote is still there. A power cut can take the last tenth of a second. Flush, or write with `j: true`,
+  for what must not be lost. The server's drivers wait for the disk by default when transactions are on; the library does not.
+- **Transactions, change streams and retryable writes** are an option when you open the directory, because they need a log of all changes: up to 990 MB of
+  disk. The data remembers it. Such a directory is a replica set `rs0` whose only member is `localhost:27017`, so a server takes it over with
+  `--replSet rs0` on that port.
+- **Opening reads the data once** to rebuild the indexes: 0.3 seconds for a million small documents. Indexes stay in memory, 22 MB in that case.
+- **After a fork**, only the parent can go on. Open the directory in the child, once the parent has closed it.
+- **A failing disk ends the program**, as it ends the server: going on could lose what was confirmed. A full disk does not; writes are refused until there is room.
+- **Not there:** users and passwords, replication to other machines, sharding, the dashboard, and the commands `shutdown` and `replSet...`. Whoever can read the
+  directory can read the data.
+
+## How it is built
+
+`src/embed.rs` runs a command on the thread that calls, on a stack of its own, since recursion may need more than the caller has. What waits, such as a change
+stream, sleeps on a condition that writes wake. Threads that ask for the disk at the same time share one flush. Two threads of the library's own put
+the log on disk ten times a second and tidy up. `src/own.rs` keeps apart what belongs to each open database.
+
+`src/c.rs` is the C interface, with which Python and Node.js work. The library is built from the server's source as one crate: split in two, the
+compiler made grouping up to 25% slower. The Rust package has that disadvantage.
+
+[How it compares with SQLite](sqlite.md) · [How it is tested](testing.md)

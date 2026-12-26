@@ -1,4 +1,5 @@
 //! What this server remembers of its clients: their sessions, the queries that several indexes could serve, and a sample of all queries.
+use crate::own::own;
 use crate::bson::*;
 use crate::cmd::Cx;
 use crate::err::*;
@@ -7,7 +8,7 @@ use crate::query::{M, P};
 use crate::store::Coll;
 use crate::{explain, expr, state, txn};
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
 
 // Sessions
 
@@ -19,7 +20,23 @@ pub struct Sessions {
     /// So many are looked through for old ones.
     full: usize,
 }
-static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(Mutex::default);
+/// What is remembered for one database.
+#[derive(Default)]
+pub struct Own {
+    sessions: Mutex<Sessions>,
+    /// By the number of their collection.
+    choices: RwLock<HashMap<u32, Choices>>,
+    /// By their key: the shape of the query, the client, and what else there was.
+    kinds: Mutex<HashMap<Vec<u8>, Kind>>,
+}
+impl Own {
+    /// The database is closed.
+    pub fn clear(&self) {
+        *self.sessions.lock().unwrap() = Sessions::default();
+        self.choices.write().unwrap().clear();
+        self.kinds.lock().unwrap().clear();
+    }
+}
 /// Sessions end when they weren't used for so long.
 const KEPT: i64 = 30 * 60_000;
 /// More than this are not remembered.
@@ -51,7 +68,7 @@ pub fn session(cx: &mut Cx, id: &[u8]) {
 pub fn note(cx: &mut Cx, id: &[u8]) {
     let Ok(id) = <[u8; 16]>::try_from(id) else { return };
     let now = expr::now();
-    let mut s = SESSIONS.lock().unwrap();
+    let mut s = own().seen.sessions.lock().unwrap();
     let k = (id, s.user(&cx.sess.users));
     if s.last.len() >= s.full.max(1000) {
         s.clean();
@@ -64,13 +81,13 @@ pub fn note(cx: &mut Cx, id: &[u8]) {
 }
 pub fn end(cx: &mut Cx, id: &[u8]) {
     let Ok(id) = <[u8; 16]>::try_from(id) else { return };
-    let mut s = SESSIONS.lock().unwrap();
+    let mut s = own().seen.sessions.lock().unwrap();
     let k = (id, s.user(&cx.sess.users));
     s.last.remove(&k);
     cx.sess.last = Default::default();
 }
 pub fn sessions() -> usize {
-    let mut s = SESSIONS.lock().unwrap();
+    let mut s = own().seen.sessions.lock().unwrap();
     s.clean();
     s.last.len()
 }
@@ -82,7 +99,7 @@ pub fn list_sessions(cx: &Cx, how: &[u8]) -> Vec<u8> {
         Some(u) if !named.is_empty() => named.contains(&(&u.0, &u.1)),
         _ => named.is_empty() && u.as_ref() == cx.sess.users.first(),
     };
-    let mut s = SESSIONS.lock().unwrap();
+    let mut s = own().seen.sessions.lock().unwrap();
     s.clean();
     let mut o = vec![];
     for (n, u) in s.users.iter().enumerate().filter(|x| all || mine(x.1)) {
@@ -125,8 +142,6 @@ struct Choices {
     known: HashSet<u64>,
     all: Vec<Choice>,
 }
-/// By the number of their collection.
-static CHOICES: LazyLock<RwLock<HashMap<u32, Choices>>> = LazyLock::new(RwLock::default);
 /// A collection's list starts anew when it gets longer.
 const CHOICES_KEPT: usize = 200;
 
@@ -165,7 +180,7 @@ fn mark(m: &M, h: &mut u64) {
 pub fn is_new(c: &Coll, q: &crate::exec::Query) -> Option<u64> {
     let mut h = q.sort.len() as u64;
     mark(&q.filter, &mut h);
-    let known = CHOICES.read().unwrap().get(&c.id).is_some_and(|c| c.known.contains(&h));
+    let known = own().seen.choices.read().unwrap().get(&c.id).is_some_and(|c| c.known.contains(&h));
     (!known).then_some(h)
 }
 fn indexes(c: &Coll) -> String {
@@ -198,7 +213,7 @@ pub fn plan(cx: &Cx) {
         query.end(d);
     }
     let x = Choice { query, collation: coll.to_vec(), limit: opt_int(b, "limit", 0), shape, indexes: indexes(&c), at: expr::now(), keys: cx.run.keys, docs: cx.run.docs, given: cx.nret };
-    let mut all = CHOICES.write().unwrap();
+    let mut all = own().seen.choices.write().unwrap();
     let mine = all.entry(c.id).or_default();
     if mine.known.len() >= CHOICES_KEPT {
         *mine = Choices::default();
@@ -212,7 +227,7 @@ pub fn plan(cx: &Cx) {
 }
 /// Forgets the queries of one shape, or all.
 pub fn forget(c: &Coll, shape: Option<&str>) {
-    let mut all = CHOICES.write().unwrap();
+    let mut all = own().seen.choices.write().unwrap();
     let Some(mine) = all.get_mut(&c.id) else { return };
     mine.all.retain(|x| shape.is_some_and(|s| x.shape != s));
     mine.known.clear();
@@ -221,7 +236,7 @@ pub fn forget(c: &Coll, shape: Option<&str>) {
 pub fn list_plans(cx: &mut Cx, c: &Coll) -> Res<Vec<u8>> {
     let now = indexes(c);
     let list: Vec<(Vec<u8>, Vec<u8>, i64, [i64; 4])> = {
-        let all = CHOICES.read().unwrap();
+        let all = own().seen.choices.read().unwrap();
         let mine = all.get(&c.id).into_iter().flat_map(|x| &x.all).filter(|x| x.indexes == now);
         mine.map(|x| (x.query.clone(), x.collation.clone(), x.at, [x.limit, x.given, x.keys as i64, x.docs as i64])).collect()
     };
@@ -307,8 +322,6 @@ struct Kind {
     first: i64,
     latest: i64,
 }
-/// By their key: the shape of the query, the client, and what else there was.
-static KINDS: LazyLock<Mutex<HashMap<Vec<u8>, Kind>>> = LazyLock::new(Mutex::default);
 /// One query of so many is counted, as in MongoDB.
 pub const ONE_IN: u64 = 100;
 const KINDS_KEPT: usize = 1000;
@@ -542,7 +555,7 @@ pub fn query(cx: &Cx, micros: i64) {
     }
     let k = kind_of(cx);
     let now = expr::now();
-    let mut all = KINDS.lock().unwrap();
+    let mut all = own().seen.kinds.lock().unwrap();
     if all.len() >= KINDS_KEPT && !all.contains_key(&k) {
         // the one that wasn't seen for longest
         if let Some(old) = all.iter().min_by_key(|x| x.1.latest).map(|x| x.0.clone()) {
@@ -585,7 +598,7 @@ fn hidden(k: &aws_lc_rs::hmac::Key, d: &[u8], top: bool, o: &mut Vec<u8>) {
 pub fn list_queries(how: &[u8]) -> Vec<u8> {
     let secret = get(opt_doc(how, "transformIdentifiers"), b"hmacKey").map(|k| aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &k.v[5..]));
     let mut o = vec![];
-    for (key, x) in KINDS.lock().unwrap().iter() {
+    for (key, x) in own().seen.kinds.lock().unwrap().iter() {
         let d = o.begin();
         let shape = opt_doc(key, "queryShape");
         let k = o.begin_el(DOC, b"key");
