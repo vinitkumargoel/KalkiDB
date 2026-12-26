@@ -146,6 +146,73 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
         _ => return None,
     })
 }
+/// Index ranges for conditions that seldom narrow an index much: that a field is there, a rest after division, and that another
+/// condition isn't met.
+fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {
+    match m {
+        M::Path(p, P::Exists) if p.s == path => Some(others(vec![])),
+        M::Path(p, P::Mod(..)) if p.s == path => Some(vec![Iv::class(10)]),
+        M::Not(m) if !i.cut => {
+            let (p, x) = alone(m)?;
+            // the keys left out must be those of this very value
+            let own = |v: &V| !matches!(v.t, ARRAY | REGEX) && !(arrays && v.t == NULL);
+            let exact = match x {
+                P::Cmp(_, v) => own(v),
+                P::In(v, r) => r.is_empty() && v.iter().all(own),
+                _ => false,
+            };
+            if p.s != path || !exact { None } else { denied(x, i.def.rule).filter(|b| b.len() < 1000) }
+        }
+        _ => None,
+    }
+}
+/// Index ranges for what a condition refuses.
+fn denied(x: &P, rule: Rule) -> Option<Vec<Iv>> {
+    let mut b = bounds(x, rule)?;
+    if let (P::Cmp(op, v), [x]) = (x, &mut b[..])
+        && class(v.t) == 10
+    {
+        // NaN isn't less or more than anything, only equal to itself
+        if is_nan(&v.el()) {
+            b = if matches!(op, Cmp::Lte | Cmp::Gte) { vec![Iv::point(&v.el())] } else { vec![] };
+        } else if matches!(op, Cmp::Lt | Cmp::Lte) {
+            x.lo = least().lo;
+        }
+    }
+    Some(others(b))
+}
+fn is_nan(e: &El) -> bool {
+    e.is_num() && e.as_f64().is_nan()
+}
+/// The number that no other but NaN comes before.
+fn least() -> Iv {
+    Iv::point(&V::f64(f64::NEG_INFINITY).el())
+}
+/// The condition on a path that a filter comes down to.
+fn alone(m: &M) -> Option<(&Path, &P)> {
+    match m {
+        M::Path(p, x) => Some((p, x)),
+        M::And(v) | M::Or(v) if v.len() == 1 => alone(&v[0]),
+        _ => None,
+    }
+}
+/// All keys but those in `v`.
+fn others(mut v: Vec<Iv>) -> Vec<Iv> {
+    v.sort_by_cached_key(|x| x.range(false));
+    let mut out = vec![];
+    let mut from = Iv::class(class(MINKEY)).lo;
+    let end = Iv::class(class(MAXKEY)).hi;
+    for to in v.iter().map(|x| ((x.lo.0.clone(), !x.lo.1), Some((x.hi.0.clone(), !x.hi.1)))).chain([(end, None)]) {
+        let gap = Iv { lo: from, hi: to.0 };
+        let (a, b) = gap.range(false);
+        if a < b {
+            out.push(gap);
+        }
+        let Some(next) = to.1 else { break };
+        from = next;
+    }
+    out
+}
 /// The keys of a value. Those of an array are of its items, of which the first will do, or of the whole when it is in another.
 fn equal(v: &V) -> Vec<Iv> {
     let mut o = vec![Iv::point(&v.el())];
@@ -275,7 +342,7 @@ fn preds<'a>(m: &'a [M], out: &mut Vec<Pred<'a>>) {
             }
             M::Path(p, x) => out.push(Pred { path: p.s.clone(), p: x, elem: None }),
             // the key of a missing field is that of null
-            M::Not(m) if let M::Path(p, P::Exists) = &**m => out.push(Pred { path: p.s.clone(), p: &NOTHING, elem: None }),
+            M::Not(m) if let Some((p, P::Exists)) = alone(m) => out.push(Pred { path: p.s.clone(), p: &NOTHING, elem: None }),
             _ => {}
         }
     }
@@ -306,6 +373,8 @@ struct Cand<'a> {
     fields: Vec<Option<Vec<Iv>>>,
     /// As in Plan. None: it cannot answer a $near.
     near: Option<Vec<Vec<u8>>>,
+    /// Nothing but a loose condition on its first field speaks for it.
+    loose: bool,
 }
 const MAX_RANGES: usize = 5000;
 
@@ -439,7 +508,7 @@ fn numbered<'a>(i: &'a Index, w: &Wild, ps: &[Pred]) -> Option<Cand<'a>> {
     }
     ranges.sort();
     let key = [(Path::new("$_path"), false), (Path::new(&p.path), i.def.key[w.at].1)];
-    Some(Cand { i, key_doc: Some(pattern(&key)), dedup: true, ranges, bound: 1, sorted: None, fields: vec![], near: None })
+    Some(Cand { i, key_doc: Some(pattern(&key)), dedup: true, ranges, bound: 1, sorted: None, fields: vec![], near: None, loose: false })
 }
 fn pattern(key: &[(Path, bool)]) -> Vec<u8> {
     let mut o = vec![];
@@ -466,6 +535,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
     };
     let mut fields: Vec<Option<Vec<Iv>>> = vec![];
     let mut elems = vec![];
+    let mut weak = false;
     for (n, (path, _)) in key.iter().enumerate() {
         if on_path == Some(n) {
             fields.push(wild.as_ref().map(|w| w.0.clone()));
@@ -511,9 +581,22 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
             iv = Some(match iv {
                 None => (b, p.elem),
                 Some((a, e)) if one(e, p.elem, arrays(n)) => (both(a, &b), e.or(p.elem)),
-                Some((a, _)) if points(&b) < points(&a) => (b, p.elem),
+                Some((a, _)) if points(&b) <= points(&a) => (b, p.elem),
                 Some(a) => a,
             });
+        }
+        if wild.is_none() && matches!(i.def.kind, Kind::Plain) && !numbered && (iv.is_none() || arrays(n) == 0) {
+            for b in all.iter().filter_map(|m| loose(m, &path.s, i, multikey)) {
+                if shared(None) {
+                    break;
+                }
+                weak |= n == 0 && iv.is_none();
+                iv = Some(match iv {
+                    None => (b, None),
+                    Some((a, e)) if arrays(n) == 0 => (both(a, &b), e),
+                    Some(a) => a,
+                });
+            }
         }
         let (f, e) = iv.unzip();
         fields.push(f);
@@ -559,7 +642,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         }
         bound += 1;
         if iv.is_empty() {
-            return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), fields, near: None });
+            return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), fields, near: None, loose: false });
         }
         if iv.iter().all(Iv::is_point) && pre.len() * iv.len() <= MAX_RANGES {
             single.push(iv.len() == 1);
@@ -655,7 +738,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
             sorted = Some(back.unwrap_or(false));
         }
     }
-    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, fields, near })
+    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, fields, near, loose: weak })
 }
 fn points(v: &[Iv]) -> usize {
     v.iter()
@@ -855,6 +938,14 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         return ready(Access::Index { name: x.i.def.name.clone(), ranges: vec![], back: false, dedup: false, covered: false, on_key: None, key_doc: x.key_doc.clone().unwrap_or_else(|| x.i.def.key_doc.clone()) }, true);
     }
     let sorts = !w.sort.is_empty();
+    if hinted.is_none() && c.iter().any(|c| c.loose) {
+        // reading most of an index and then the documents takes longer than reading just those, unless there are few
+        const FEW: usize = 1100;
+        let firm = c.iter().any(|c| !c.loose && c.bound > 0);
+        let max = if w.limit > 0 && !sorts { (w.limit as usize).saturating_mul(8).clamp(8, FEW) } else { FEW };
+        let worth = |c: &Cand| !firm && (d.ids.count <= 100 || count(c.i, &c.ranges, max) < max);
+        c.retain(|c| !c.loose || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w) || worth(c));
+    }
     if let (Some((i, x)), true) = (wild, c.is_empty()) {
         c.extend(numbered(i, x, &ps));
     }
@@ -866,7 +957,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     } else if c.is_empty() {
         // the hinted index exists but may leave rows out: read all of it, as MongoDB does
         if let Some(i) = d.ready().find(|i| Some(&i.def.name) == hinted.as_ref()) {
-            c.push(Cand { i, key_doc: None, dedup: true, ranges: vec![(vec![], vec![255; 8])], bound: 0, sorted: None, fields: vec![], near: None });
+            c.push(Cand { i, key_doc: None, dedup: true, ranges: vec![(vec![], vec![255; 8])], bound: 0, sorted: None, fields: vec![], near: None, loose: false });
         }
     }
     let near = w.filter.near().is_some();
@@ -1038,6 +1129,8 @@ pub struct Shown {
     /// The values the bounds were made of.
     values: HashMap<Vec<u8>, V<'static>>,
     rule: Rule,
+    sparse: bool,
+    multikey: bool,
     /// The fields that hold places in a geo index, and how many bits a coordinate has in a 2d one.
     cells: Option<(Vec<String>, Option<u32>)>,
     pub ranges: Vec<Range>,
@@ -1074,11 +1167,12 @@ pub fn shown(i: &Index, filter: &M, key_doc: &[u8]) -> Shown {
             out.insert(prefix(s), V::str(s));
         }
     }
-    let mut out = Shown { fields: vec![], values: HashMap::new(), rule: i.def.rule, cells: None, ranges: vec![] };
+    let mut out = Shown { fields: vec![], values: HashMap::new(), rule: i.def.rule, sparse: i.def.sparse, multikey: i.multikey, cells: None, ranges: vec![] };
     if let Kind::Geo(g) = &i.def.kind {
         out.cells = Some((iter(&i.def.key_doc).filter(is_place).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect(), g.bits()));
     }
     values(filter, i.def.rule, &mut out.values);
+    out.values.insert(least().lo.0, V::f64(f64::NEG_INFINITY));
     let mut ps = vec![];
     preds(filter.conjuncts(), &mut ps);
     let mut c = candidates(i, filter.conjuncts(), &ps, &[]).into_iter().find(|c| c.key_doc.as_deref().unwrap_or(&i.def.key_doc) == key_doc);
@@ -1126,10 +1220,14 @@ impl Shown {
             _ => (V::new(MINKEY, &[]), V::new(MAXKEY, &[]), true),
         };
         let known = |k: &[u8]| self.values.get(k).map_or(V::missing(), |v| V::new(v.t, &v.b));
-        let (mut lo, lo_in) = if iv.lo.0.len() == 1 { (of(iv.lo.0[0]).0, true) } else { (known(&iv.lo.0), iv.lo.1) };
+        let (mut lo, lo_in) = match iv.lo.0[..] {
+            [c] if iv.lo.1 => (of(c).0, true),
+            [c] => (of(c).1, !of(c).2),
+            _ => (known(&iv.lo.0), iv.lo.1),
+        };
         let (hi, hi_in) = if iv.hi.0.len() == 1 {
-            let (_, hi, whole) = of(iv.hi.0[0]);
-            (hi, whole)
+            let (first, last, whole) = of(iv.hi.0[0]);
+            if iv.hi.1 { (last, whole) } else { (first, false) }
         } else {
             (known(&iv.hi.0), iv.hi.1)
         };
@@ -1212,17 +1310,26 @@ impl Shown {
     }
     /// Do the bounds alone see to this condition?
     pub fn sure(&self, m: &M) -> bool {
-        let M::Path(p, x) = m else { return false };
-        let plain = |v: &V| !matches!(v.t, NULL | ARRAY);
+        let own = |path: &Path| self.fields.iter().find(|f| f.0 == path.s).and_then(|f| f.2.as_ref());
+        let (p, x, not) = match m {
+            M::Path(p, P::Exists) => return self.sparse && own(p).is_some(),
+            M::Path(p, x) => (p, x, false),
+            M::Not(m) if !self.multikey => match alone(m) {
+                Some((p, x)) => (p, x, true),
+                None => return false,
+            },
+            _ => return false,
+        };
+        let plain = |v: &V| v.t != ARRAY && (not || v.t != NULL);
         if !match x {
             P::Cmp(_, v) => plain(v),
             P::In(v, r) => r.is_empty() && v.iter().all(plain),
+            P::Regex(r, _) => !not && r.only_prefix && self.rule.is_none(),
             _ => false,
         } {
             return false;
         }
-        let Some(Some(iv)) = self.fields.iter().find(|f| f.0 == p.s).map(|f| &f.2) else { return false };
-        let Some(b) = bounds(x, self.rule) else { return false };
+        let (Some(iv), Some(b)) = (own(p), if not { denied(x, self.rule) } else { bounds(x, self.rule) }) else { return false };
         let within = |v: &Iv| {
             let (lo, hi) = v.range(false);
             b.iter().any(|w| {

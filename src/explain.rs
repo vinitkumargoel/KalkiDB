@@ -352,7 +352,7 @@ impl Part {
     fn left(&self, sure: &dyn Fn(&M) -> bool) -> Part {
         // what an $expr says about fields only serves to find an index
         let hint = |p: &Part| matches!(p, Part::Whole(HINT, _));
-        let keep = |p: &&Part| !hint(p) && !(matches!(p, Part::Test(..)) && query::parse(&p.doc()).is_ok_and(|m| sure(&m)));
+        let keep = |p: &&Part| !hint(p) && !(matches!(p, Part::Test(..) | Part::Not(_)) && query::parse(&p.doc()).is_ok_and(|m| sure(&m)));
         match self {
             Part::And(v) => Part::list(v.iter().filter(keep).cloned().collect(), true),
             p => Part::list([p].into_iter().filter(keep).cloned().collect(), true),
@@ -378,6 +378,8 @@ struct Shape {
     hinted: bool,
     /// Only the first key of each value is looked at.
     leaps: bool,
+    /// It changes a document and answers with it.
+    gives: bool,
 }
 /// What the run came to: documents given, and its counters.
 type Ran<'a> = Option<(i64, &'a Run)>;
@@ -397,10 +399,16 @@ impl Tree<'_> {
             o.doc("filter", &filter.doc());
         }
         if self.ran.is_some() {
-            let works = given.max(seen) + 1;
+            let works = match (name, &input) {
+                // it takes its input whole, and then gives it out
+                ("SORT", Some(i)) => opt_int(i, "works", 0) + given + 1,
+                ("COUNT", Some(i)) => opt_int(i, "works", 0),
+                ("COUNT_SCAN", _) => seen,
+                _ => given.max(seen) + 1,
+            };
             o.int("nReturned", given);
             o.int("executionTimeMillisEstimate", 0);
-            for (k, n) in [("works", works), ("advanced", given), ("needTime", works - given - 1), ("needYield", 0), ("saveState", 0), ("restoreState", 0), ("isEOF", 1)] {
+            for (k, n) in [("works", works), ("advanced", given), ("needTime", (works - given - 1).max(0)), ("needYield", 0), ("saveState", 0), ("restoreState", 0), ("isEOF", 1)] {
                 o.int(k, n);
             }
         }
@@ -656,8 +664,12 @@ impl Tree<'_> {
                 o.bool("projectionCovered", covered);
             }
             if self.ran.is_some() {
-                for (k, x) in [("nReturned", if writes { 0 } else { n }), ("executionTimeMillisEstimate", 0), ("keysExamined", keys), ("docsExamined", docs)] {
+                for (k, x) in [("nReturned", if writes && !s.gives { 0 } else { n }), ("executionTimeMillisEstimate", 0), ("keysExamined", keys), ("docsExamined", docs)] {
                     o.int(k, x);
+                }
+                if writes {
+                    o.int("nWouldModify", if s.name == "UPDATE" { n } else { 0 });
+                    o.int("nWouldDelete", if s.name == "UPDATE" { 0 } else { n });
                 }
             }
             o.end(d);
@@ -665,7 +677,18 @@ impl Tree<'_> {
         }
         let whole = matches!(s.filter, Part::Or(_));
         let mut x = match &p.access {
-            Access::Ids(v) if v.len() == 1 && only("_id") && (s.name == "COUNT" || s.keys) => self.stage("IDHACK", &NONE, (n, docs), &mut |_| {}, None),
+            Access::Ids(v) if v.len() == 1 && only("_id") && (s.name == "COUNT" || s.keys) => self.stage(
+                "IDHACK",
+                &NONE,
+                (n, docs),
+                &mut |o| {
+                    if self.ran.is_some() {
+                        o.int("keysExamined", keys);
+                        o.int("docsExamined", docs);
+                    }
+                },
+                None,
+            ),
             Access::Index { name, key_doc, back, .. } if covered && s.name == "COUNT" => {
                 let shown = self.shown(name, key_doc, &s.filter);
                 let left = s.filter.left(&|m| shown.as_ref().is_some_and(|s| s.sure(m)) || matches!(m, M::Path(_, query::P::Cmp(query::Cmp::Eq, v)) if v.t == NULL));
@@ -699,10 +722,10 @@ impl Tree<'_> {
                 s.sort.iter().for_each(|(p, d)| o.i32(&p.s, if *d { -1 } else { 1 }));
                 o.end(d);
                 o.i32("memLimit", 100 << 20);
-                if s.limit > 0 {
-                    o.int("limitAmount", s.limit.saturating_add(s.skip));
+                if s.limit > 0 || writes {
+                    o.int("limitAmount", s.limit.max(1).saturating_add(s.skip));
                 }
-                o.str("type", "simple");
+                o.str("type", if writes { "default" } else { "simple" });
                 if self.ran.is_some() {
                     o.bool("usedDisk", false);
                     o.int("spills", 0);
@@ -717,9 +740,6 @@ impl Tree<'_> {
             x = self.plain("RETURN_KEY", &mut |_| {}, x);
         }
         if writes {
-            if !s.sort.is_empty() {
-                x = self.plain("LIMIT", &mut |o| o.i32("limitAmount", 1), x);
-            }
             let (_, _, docs) = self.counts();
             let more = &mut |o: &mut Vec<u8>| {
                 if self.ran.is_some() {
@@ -729,7 +749,7 @@ impl Tree<'_> {
                     }
                 }
             };
-            x = self.stage(s.name, &NONE, (0, docs), more, Some(x));
+            x = self.stage(s.name, &NONE, (if s.gives { n } else { 0 }, docs), more, Some(x));
         }
         if let Some((doc, simple)) = s.proj.as_ref().filter(|_| s.name != "COUNT") {
             let name = if covered && !(s.leaps && iter(doc).any(|e| e.key.contains(&b'.'))) {
@@ -869,7 +889,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
     let mut c = cx.srv.db.any(&ns)?;
     crate::cmd::collate(name, b, c.as_deref())?;
     let doc = |b: &[u8], k: &str| get(b, k.as_bytes()).filter(|e| e.t == DOC).map_or(EMPTY.to_vec(), |e| e.v.to_vec());
-    let mut s = Shape { name: "", filter: NONE, sort: vec![], limit: 0, skip: 0, proj: None, keys: false, bounded: false, hinted: false, leaps: false };
+    let mut s = Shape { name: "", filter: NONE, sort: vec![], limit: 0, skip: 0, proj: None, keys: false, bounded: false, hinted: false, leaps: false, gives: false };
     let mut q = Query::default();
     // a query of a view is one of what the view reads
     let view = c.as_ref().is_some_and(|c| c.is_view());
@@ -921,6 +941,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
             q.filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
             (q.sort, q.hint) = (crate::cmd::sort(b, "sort")?, hint(b)?);
             filter = doc(b, "query");
+            s.gives = true;
             s.name = if opt_bool(b, "remove", false) { "DELETE" } else { "UPDATE" };
             let fields = doc(b, "fields");
             s.proj = (!is_empty(&fields)).then_some((fields, false));
@@ -1095,7 +1116,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
         o.end(p);
         if run {
             let p = o.begin_el(DOC, b"executionStats");
-            let given = if s.name.is_empty() { n } else { 0 };
+            let given = if s.name.is_empty() || s.gives { n } else { 0 };
             let took = start.elapsed();
             o.bool("executionSuccess", true);
             o.int("nReturned", given);
