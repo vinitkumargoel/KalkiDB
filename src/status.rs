@@ -120,6 +120,9 @@ pub enum Event {
     BuildFailed,
     KeysSorted,
     BytesSorted,
+    /// Looks for transactions that took too long, and those ended for it.
+    TxnPass,
+    TxnExpired,
     /// Cursors that ended after more than one batch.
     LongCursor,
     /// Reads that took the default the administrator set, outside of transactions and inside.
@@ -369,6 +372,8 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         ("metrics/ttl/examinedKeys", Event::TtlKeysSeen),
         ("metrics/ttl/examinedDocuments", Event::TtlDocsSeen),
         ("metrics/ttl/subPasses", Event::TtlPass),
+        ("metrics/abortExpiredTransactions/passes", Event::TxnPass),
+        ("metrics/abortExpiredTransactions/successfulKills", Event::TxnExpired),
         ("indexBuilds/total", Event::Build),
         ("indexBuilds/failedDueToDuplicateKeyError", Event::BuildFailed),
         ("indexBuilds/phases/scanCollection", Event::Build),

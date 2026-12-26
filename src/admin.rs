@@ -17,7 +17,7 @@ use crate::seen;
 use crate::server::say;
 use crate::state;
 use crate::status::{self, Event};
-use crate::store::{Coll, Data, Db, Profile, id_key, put_roles};
+use crate::store::{Coll, Data, Db, Profile, id_key, is_id_key, put_roles};
 use crate::users;
 use crate::{member, pull, repl, session, txn};
 use std::sync::{Arc, LazyLock};
@@ -61,6 +61,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "_pullRecords" => Spec(pull::pull, Cluster("internal"), false),
         "_commonRecord" => Spec(pull::common, Cluster("internal"), true),
         "_copyData" => Spec(pull::copy, Cluster("internal"), true),
+        "appendOplogNote" => Spec(repl::note, Cluster("appendOplogNote"), true),
         "_isSelf" => Spec(repl::is_self, None, false),
         "listDatabases" => Spec(list_databases, Signed, true),
         "listCollections" => Spec(list_collections, Signed, false),
@@ -1170,7 +1171,7 @@ pub fn may_rename(cx: &mut Cx) -> Res<()> {
 }
 /// Refuses the kinds of index a time series does not take.
 fn series_index(d: &Def, t: &options::Series) -> Res<()> {
-    if d.key_doc == id_key() {
+    if is_id_key(&d.key_doc) {
         return bad("The index name '_id_' is reserved for the _id index, which must have key pattern {_id: 1}, found key: { control.min._id: 1, control.max._id: 1 }");
     }
     if matches!(d.kind, crate::spec::Kind::Text(_)) {
@@ -1314,7 +1315,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             options::engine(e.v, false)?;
         }
         crate::spec::check(s, &d)?;
-        if d.key_doc == id_key() && !collation::same(d.rule, have.as_ref().and_then(|c| c.rule)) {
+        if is_id_key(&d.key_doc) && !collation::same(d.rule, have.as_ref().and_then(|c| c.rule)) {
             return bad("The _id index must have the same collation as the collection.");
         }
         if let Some(t) = have.as_ref().and_then(|c| c.options().series.clone()) {
@@ -1328,15 +1329,19 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return bad("Standalones can't specify commitQuorum");
         }
     }
-    let made = txn.is_some() || db.coll(&ns)?.is_none();
+    let made = match &txn {
+        Some(t) => !t.made.lock().unwrap().contains_key(&ns) && db.coll(&ns)?.is_none(),
+        None => db.coll(&ns)?.is_none(),
+    };
     let c = cx.coll_or_new(&ns)?;
+    let known = |s: &Vec<u8>| Def::parse(s).is_ok_and(|n| is_id_key(&n.key_doc) || c.read().ready().any(|i| matches!(compare(&i.def, &n), Ok(true))));
     if let Some(t) = &txn
+        && !specs.iter().all(known)
         && (!t.made.lock().unwrap().contains_key(&ns) || t.over(c.id).is_some_and(|o| !o.docs.is_empty()))
     {
-        return err(263, format!("Cannot create new indexes on existing collection {ns} in a multi-document transaction."));
+        return err(263, format!("Cannot create new indexes on {} collection {ns} in a multi-document transaction.", if t.made.lock().unwrap().contains_key(&ns) { "non-empty" } else { "existing" }));
     }
-    // all there already: nothing to wait for
-    let known = |s: &Vec<u8>| Def::parse(s).is_ok_and(|n| n.key_doc == id_key() || c.read().ready().any(|i| matches!(compare(&i.def, &n), Ok(true))));
+    // when all are there already there is nothing to wait for
     if txn.is_none() && !specs.iter().all(known) {
         drop(db.take(&c)?); // what open transactions have written was not checked against a new index
     }
@@ -1347,7 +1352,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         // those of one command must not clash with each other either
         let new = specs.iter().map(|s| Def::parse(s)).collect::<Res<Vec<_>>>()?;
         let mut fresh: Vec<&Def> = vec![];
-        for n in new.iter().filter(|n| n.key_doc != id_key()) {
+        for n in new.iter().filter(|n| !is_id_key(&n.key_doc)) {
             if c.read().ready().map(|i| compare(&i.def, n)).collect::<Res<Vec<bool>>>()?.contains(&true) {
                 continue;
             }
@@ -1367,7 +1372,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut build = || {
         for s in &specs {
             let new = Def::parse(s)?;
-            if new.key_doc == id_key() {
+            if is_id_key(&new.key_doc) {
                 continue;
             }
             if new.name == "_id_" {
@@ -1407,7 +1412,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if before != after || made {
         o.bool("createdCollectionAutomatically", made);
     }
-    if (before != after || txn.is_none()) && cx.srv.repl.is_some() {
+    if cx.srv.repl.is_some() {
         match get(cx.body, b"commitQuorum").filter(|q| q.t != NULL) {
             Some(q) => o.el(&q),
             None => o.str("commitQuorum", "votingMembers"),
@@ -1447,7 +1452,7 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             let mut gone = vec![];
             for e in list {
                 if let Some(name) = &d.clustered
-                    && (e.as_str() == Some(name) || e.t == DOC && e.v == id_key())
+                    && (e.as_str() == Some(name) || e.t == DOC && is_id_key(e.v))
                 {
                     return err(5979800, "It is illegal to drop the clusteredIndex");
                 }
@@ -1570,7 +1575,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             new.action.get_or_insert(options::Action::Error);
         }
         if let Some(e) = opt("changeStreamPreAndPostImages") {
-            new.images = options::images(C, &e)?;
+            new.images = options::images(C, &e, &c.ns)?;
         }
         if let Some(e) = opt("expireAfterSeconds") {
             new.expire = options::expiry(&e, "clusteredIndex::expireAfterSeconds")?;
@@ -1632,7 +1637,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if !changes.iter().any(|k| part(k).is_some()) {
             return err(72, "no expireAfterSeconds, hidden, unique, or prepareUnique field");
         }
-        if by.as_str() == Some("_id_") || by.t == DOC && by.v == id_key() {
+        if by.as_str() == Some("_id_") || by.t == DOC && is_id_key(by.v) {
             if have.clustered.is_some() {
                 if part("hidden").is_some() {
                     return err(6011800, "The 'hidden' option is not supported for a clusteredIndex");
@@ -1784,7 +1789,7 @@ fn summary(cx: &Cx) -> String {
     let filter = match cx.name {
         "find" => opt_doc(b, "filter"),
         "aggregate" => get(b, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).map_or(EMPTY, |m| m.v),
-        "update" | "delete" => cx.docs(if cx.name == "update" { "updates" } else { "deletes" }).ok().and_then(|mut d| d.0.next()).map_or(EMPTY, |d| opt_doc(d, "q")),
+        "update" | "delete" => opt_doc(cx.command.as_deref().unwrap_or(EMPTY), "q"),
         _ => opt_doc(b, "query"),
     };
     if cx.name == "count" && is_empty(filter) && cx.run.plan.is_empty() {
@@ -1797,7 +1802,7 @@ fn summary(cx: &Cx) -> String {
         return "IXSCAN { _id: 1 }".into();
     }
     let does = match cx.name {
-        "update" | "delete" | "findAndModify" | "findandmodify" if cx.did[0] > 0 => return "IDHACK".into(),
+        "update" | "delete" | "findAndModify" | "findandmodify" if cx.did[0] > cx.told.map_or(0, |t| t[2]) => return "IDHACK".into(),
         "delete" => ",EXPRESS_DELETE",
         "findAndModify" | "findandmodify" if opt_bool(b, "remove", false) => ",EXPRESS_DELETE",
         "update" | "findAndModify" | "findandmodify" => ",EXPRESS_UPDATE",
@@ -1805,11 +1810,39 @@ fn summary(cx: &Cx) -> String {
     };
     format!("EXPRESS_IXSCAN {{ _id: 1 }}{does}")
 }
+/// Records one statement of an update or delete command, which has an entry of its own.
+pub fn profile_part(cx: &mut Cx, s: &[u8], took: Duration, failed: Option<&Err>) {
+    let d = oplog::doc(|o| {
+        iter(s).for_each(|e| o.el(&e));
+        for k in ["multi", "upsert"] {
+            if cx.name == "update" && get(s, k.as_bytes()).is_none() {
+                o.bool(k, false);
+            }
+        }
+    });
+    cx.command = Some(d);
+    let told = cx.told.unwrap_or_default();
+    cx.told = Some(told);
+    profile(cx, took, 0, failed);
+    cx.told = Some([cx.run.keys as i64, cx.run.docs as i64, cx.did[0], cx.did[1], cx.did[2], cx.nmod]);
+    cx.command = None;
+}
+/// Commands that look for documents. Only these have counts of what they looked at.
+const SEEKS: [&str; 11] = ["find", "aggregate", "getMore", "count", "distinct", "findAndModify", "findandmodify", "update", "delete", "mapReduce", "mapreduce"];
+/// Commands that MongoDB's profiler passes over, as they use no database.
+const PASSED: [&str; 14] = ["profile", "ping", "listCollections", "listDatabases", "hello", "isMaster", "ismaster", "buildInfo", "buildinfo", "serverStatus", "endSessions", "killOp", "currentOp", "whatsmyuri"];
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
+    let part = matches!(cx.name, "update" | "delete");
+    if PASSED.contains(&cx.name) || part && cx.command.is_none() {
+        return;
+    }
     let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
+    let was = cx.told.unwrap_or_default();
+    let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.nmod - was[5]);
+    let did = [cx.did[0] - was[2], cx.did[1] - was[3], cx.did[2] - was[4]];
     let ms = took.as_millis() as i64;
-    if p.level == 0 || cx.name == "profile" || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
+    if p.level == 0 || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
         return;
     }
     let mut o = vec![];
@@ -1819,16 +1852,33 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     o.str("ns", &cx.ns.clone().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db))));
     o.bool("isFromPriorityPortConnection", false);
     let c = cx.command.as_deref().unwrap_or(cx.body);
-    o.doc("command", &shown(cx.name, c));
+    let mut c = shown(cx.name, c);
+    let origin = cx.cursor.1.as_deref();
+    // getMore goes by the comment of its cursor
+    if let Some(e) = origin.and_then(|x| get(x, b"comment")).filter(|_| get(&c, b"comment").is_none()) {
+        c = oplog::doc(|o| {
+            iter(&c).for_each(|x| o.el(&x));
+            o.el(&e);
+        });
+    }
+    o.doc("command", &c);
+    if let Some(x) = origin {
+        o.doc("originatingCommand", x);
+    }
+    if cx.cursor.0 != 0 {
+        o.i64("cursorid", cx.cursor.0);
+    }
     o.int("opid", cx.srv.next_op.load(Relaxed));
-    if cx.name != "insert" {
-        o.int("keysExamined", cx.run.keys as i64);
-        o.int("docsExamined", cx.run.docs as i64);
+    // what was wrong from the start looked at nothing
+    let seeks = SEEKS.contains(&cx.name) && !(failed.is_some() && cx.run.plan.is_empty() && docs == 0);
+    if seeks {
+        o.int("keysExamined", keys);
+        o.int("docsExamined", docs);
     }
     if cx.run.sorts > 0 {
         o.bool("hasSortStage", true);
     }
-    if matches!(cx.name, "find" | "getMore") {
+    if seeks && matches!(cx.name, "find" | "getMore") {
         o.i32("nBatches", 1);
         if !cx.open {
             o.bool("cursorExhausted", true);
@@ -1838,15 +1888,36 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     if given {
         o.i32("numYield", 0);
     }
+    let modifies = matches!(cx.name, "findAndModify" | "findandmodify");
+    let removes = modifies && opt_bool(cx.body, "remove", false);
     match cx.name {
-        "insert" => o.int("ninserted", cx.did[0]),
-        "delete" => o.int("ndeleted", cx.did[2]),
-        "update" => {
-            o.int("nMatched", cx.did[1]);
-            o.int("nModified", cx.nmod);
-            o.i32("nUpserted", cx.did[0] as i32);
+        "insert" => o.int("ninserted", did[0]),
+        _ if cx.name == "delete" || removes => o.int("ndeleted", did[2]),
+        _ if cx.name == "update" || modifies => {
+            o.int("nMatched", did[1]);
+            o.int("nModified", nmod);
+            o.i32("nUpserted", did[0] as i32);
         }
-        _ => o.int("nreturned", cx.nret),
+        _ => {}
+    }
+    if seeks && given {
+        o.int("nreturned", cx.nret);
+    }
+    if seeks && !cx.run.plan.is_empty() && cx.name != "getMore" {
+        let filter = match cx.name {
+            "find" => opt_doc(cx.body, "filter"),
+            "aggregate" => get(cx.body, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v),
+            "update" | "delete" => opt_doc(&c, "q"),
+            _ => opt_doc(cx.body, "query"),
+        };
+        let sort = get(cx.body, b"sort").filter(|e| e.t == DOC).and_then(|e| crate::expr::parse_sort(&e).ok()).unwrap_or_default();
+        let coll = cx.arg.as_str().and_then(|n| cx.srv.db.coll(&format!("{}.{n}", cx.db)).ok().flatten());
+        if let Ok(m) = query::parse_filter(filter) {
+            let (shape, key) = crate::explain::hashes(&m, &sort, None, coll.as_deref());
+            o.str("planCacheShapeHash", &shape);
+            o.str("queryHash", &shape);
+            o.str("planCacheKey", &key);
+        }
     }
     if !given {
         o.i32("numYield", 0);
@@ -1854,8 +1925,11 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     if matches!(cx.name, "find" | "aggregate" | "count" | "distinct") {
         o.str("queryShapeHash", &seen::shape_hash(cx));
     }
-    o.int("responseLength", len as i64);
-    o.str("protocol", "op_msg");
+    o.str("planRanker", "none");
+    if !part {
+        o.int("responseLength", len as i64);
+        o.str("protocol", "op_msg");
+    }
     o.int("millis", ms);
     o.int("micros", took.as_micros() as i64);
     let plan = summary(cx);
@@ -1863,8 +1937,9 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
         o.str("planSummary", &plan);
     }
     if let Some(e) = failed {
-        o.bool("ok", false);
+        o.f64("ok", 0.0);
         o.str("errMsg", &e.msg);
+        o.str("errName", crate::err::code_name(e.code));
         o.i32("errCode", e.code);
     }
     o.date("ts", now_ms());
@@ -1881,6 +1956,7 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     let ns = format!("{}.system.profile", cx.db);
     let db = &cx.srv.db;
     // Losing a profile entry must not fail the command it describes.
+    crate::work::pin(); // the command is over: it cannot move to the pool any more
     let _ = db.coll(&ns).and_then(|c| c.map_or(Ok(0), |c| c.write().insert(&db.log, &c, &o)));
 }
 

@@ -54,6 +54,7 @@ fn shown(name: &str) -> &str {
         "$replaceWith" => "$replaceRoot",
         "$setWindowFields" | "$densify" | "$rankFusion" => "$sort",
         "$fill" => "$addFields",
+        "$changeStream" => "$_internalChangeStreamOplogMatch",
         "$score" | "$scoreFusion" => "$setMetadata",
         n => n,
     }
@@ -153,7 +154,7 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
         return Ok(v);
     }
     if part != In::Top
-        && let Some(n) = all.iter().find(|n| matches!(**n, "$out" | "$merge") || part == In::Facet && (FIRST.contains(n) || matches!(**n, "$facet" | "$geoNear" | "$changeStreamSplitLargeEvent")))
+        && let Some(n) = all.iter().find(|n| matches!(**n, "$out" | "$merge") || part == In::Facet && (FIRST.contains(n) || matches!(**n, "$facet" | "$geoNear" | "$changeStreamSplitLargeEvent")) || matches!(part, In::Lookup | In::Union) && **n == "$changeStream")
     {
         return part.refuse(if FIRST.contains(n) { shown(n) } else { n });
     }

@@ -1,5 +1,5 @@
 //! $graphLookup: follows links from document to document and collects all it reaches.
-use crate::agg::{Env, Need, Sink, Step, made, set_path};
+use crate::agg::{Agg, Env, Need, Sink, Stage, Step, made, set_path};
 use crate::bson::*;
 use crate::err::*;
 use crate::exec::{Cursor, Query, values};
@@ -183,14 +183,26 @@ impl Graph {
         if v.t == ARRAY { iter(v.v).for_each(|x| w.look_for(&x)) } else { w.look_for(&v) }
         Ok(())
     }
-    /// Has the shards look for each level.
+    /// The documents of a view that hold one of these links.
+    fn of_view(&self, links: &[V<'static>], env: &mut Env) -> Res<Vec<u8>> {
+        let exprs = links.iter().filter(|v| v.t == REGEX).map(|v| Ok(query::regex_of(&v.el())?.0)).collect::<Res<Vec<_>>>()?;
+        let filter = M::Path(self.to.clone(), P::In(links.to_vec(), exprs));
+        let mut o = vec![];
+        Agg::open(env, Some(&self.from), vec![Stage::Match(filter)], None, &mut |_, _| Ok(vec![]))?.run(env, &mut |d, _| {
+            o.extend_from_slice(d);
+            work::room(o.len())?;
+            Ok(true)
+        })?;
+        Ok(o)
+    }
+    /// Has a view or the shards look for each level.
     fn from_afar(&self, doc: &[u8], w: &mut Walk, env: &mut Env) -> Res<()> {
         self.start(doc, w)?;
         let mut level = 0;
         while !w.next.is_empty() {
             let links = std::mem::take(&mut w.next);
             let null = links.iter().any(|v| v.t == NULL);
-            let found = crate::afar::linked(env, &self.from, &self.to.s, &links)?;
+            let found = if crate::router::on() { crate::afar::linked(env, &self.from, &self.to.s, &links)? } else { self.of_view(&links, env)? };
             for d in crate::agg::docs(&found) {
                 if self.only.check(d)? && (!null || links.iter().any(|v| self.holds(d, &v.el()))) {
                     let mut k = vec![];
@@ -208,9 +220,10 @@ impl Graph {
     fn walk(&mut self, doc: &[u8], env: &mut Env) -> Res<Vec<u8>> {
         let mut w = Walk::default();
         let whole = w.found.begin();
-        if crate::router::on() {
+        let c = if crate::router::on() { None } else { env.db.any(&format!("{}.{}", env.dbname, self.from))? };
+        if crate::router::on() || c.as_ref().is_some_and(|c| c.is_view()) {
             self.from_afar(doc, &mut w, env)?;
-        } else if let Some(c) = env.db.coll(&format!("{}.{}", env.dbname, self.from))? {
+        } else if let Some(c) = c {
             self.start(doc, &mut w)?;
             let mut level = 0;
             while !w.next.is_empty() {

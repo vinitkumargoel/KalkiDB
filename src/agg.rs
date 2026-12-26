@@ -1218,7 +1218,8 @@ impl Agg {
         self.pipe.out.meta = self.tells;
         while self.pos >= self.pipe.out.buf.len() {
             if self.done || self.dry {
-                self.token = self.tap.as_ref().and_then(Tap::token);
+                // the end of the oplog may be the last event's own time, which stands before the event
+                self.token = self.tap.as_ref().and_then(Tap::token).max(self.token.take());
                 return Ok(None);
             }
             self.pipe.out.buf.clear();

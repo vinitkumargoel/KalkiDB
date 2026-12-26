@@ -1,11 +1,12 @@
 //! Reading the log as others follow it: the entries of `local.oplog.rs`, and the events of change streams. Neither is
 //! stored. Both are made from the log's records when someone asks, so a server nobody follows does no work for them.
-use crate::agg::Env;
+use crate::agg::{Env, Stage};
 use crate::bson::*;
 use crate::err::*;
 use crate::log::{Log, NOTE, Rec};
 use crate::mesh::Part;
 use crate::oplog::{self, *};
+use crate::query::M;
 use crate::store::{Db, Named};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -508,6 +509,11 @@ pub struct Stream {
     full: Full,
     before: Full,
     expanded: bool,
+    /// Changes of the server's own collections too.
+    system: bool,
+    /// Updates are described as in the oplog.
+    raw: bool,
+    filter: Option<M>,
     /// Events up to here have been given, or are not wanted.
     from: Token,
     /// Records read and not yet looked at, and the optime of their group.
@@ -536,6 +542,8 @@ pub struct Asked {
     full: Full,
     before: Full,
     expanded: bool,
+    system: bool,
+    raw: bool,
     pub from: Option<Token>,
     /// Asked for by a router: this shard's number in its tokens.
     at: u32,
@@ -553,7 +561,11 @@ impl Asked {
         let mut all = false;
         let (mut full, mut before, mut expanded) = (Full::Default, Full::Default, false);
         let mut from: Vec<(&str, Token)> = vec![];
+        let (mut system, mut raw, mut same) = (false, false, false);
         let mut at = 0;
+        if get(s, b"resumeAfter").is_some() && get(s, b"startAfter").is_some() {
+            return err(50865, "Do not specify both 'resumeAfter' and 'startAfter' in a $changeStream stage");
+        }
         for e in iter(s) {
             let key = String::from_utf8_lossy(e.key).into_owned();
             let wrong = |want: &str| err::<()>(TYPE, format!("BSON field '$changeStream.{key}' is the wrong type '{}', expected type '{want}'", type_name(e.t)));
@@ -565,14 +577,19 @@ impl Asked {
                 | b"allowToRunOnSystemNS"
                 | b"showSystemEvents"
                 | b"showRawUpdateDescription"
+                | b"showCommitTimestamp"
+                | b"ignoreRemovedShards"
                 | b"matchCollectionUUIDForUpdateLookup" => {
                     if e.t != BOOL {
-                        wrong("bool")?;
+                        return err(TYPE, format!("Field '{key}' should be a boolean value, but found: {}", type_name(e.t)));
                     }
                     match e.key {
                         b"allChangesForCluster" => all = e.truthy(),
                         b"showExpandedEvents" => expanded = e.truthy(),
-                        b"showMigrationEvents" | b"matchCollectionUUIDForUpdateLookup" => {} // without shards there are none, and names lead to the same collections
+                        b"showSystemEvents" => system = e.truthy(),
+                        b"showRawUpdateDescription" => raw = e.truthy(),
+                        b"matchCollectionUUIDForUpdateLookup" => same = e.truthy(), // names lead to the same collections
+                        b"showMigrationEvents" | b"showCommitTimestamp" | b"ignoreRemovedShards" => {} // there are none to tell of
                         _ if e.truthy() => return err(115, format!("the $changeStream option '{key}' is not supported")),
                         _ => {}
                     }
@@ -600,6 +617,9 @@ impl Asked {
                     }
                     let Some(d) = get(e.v, b"_data") else { return err(40647, format!("Bad resume token: _data of missing or of wrong type. Expected string, got {}", crate::expr::json(&e))) };
                     let Some(d) = d.as_str() else { return bad("Bad resume token: _data of missing or of wrong type") };
+                    if d.is_empty() {
+                        return err(40649, "invalid empty resume token");
+                    }
                     if d.len() % 2 != 0 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return err(9, "resume token string was not a valid hex string");
                     }
@@ -609,17 +629,30 @@ impl Asked {
                     }
                     from.push((if e.key == b"startAfter" { "startAfter" } else { "resumeAfter" }, t));
                 }
+                b"version" => {
+                    let Some(v) = e.as_str() else { return wrong("string").map(|_| unreachable!()) };
+                    if !matches!(v, "v1" | "v2") {
+                        return bad(format!("Enumeration value '{v}' for field '$changeStream.{key}' is not a valid value."));
+                    }
+                }
+                b"supportedEvents" => {
+                    if e.t != ARRAY {
+                        wrong("array")?;
+                    }
+                }
                 b"_at" if !matches!(crate::mesh::part(), Part::None | Part::Router) => at = e.as_i64().unwrap_or(0) as u32,
                 b"_from" if !matches!(crate::mesh::part(), Part::None | Part::Router) => from.extend(e.as_str().and_then(Token::read).map(|t| ("_from", t))),
                 _ => return err(40415, format!("BSON field '$changeStream.{key}' is an unknown field.")),
             }
         }
         if from.len() > 1 {
-            let resume = from.iter().filter(|f| f.0 != "startAtOperationTime").count();
-            return if resume > 1 { err(50865, "Do not specify both 'resumeAfter' and 'startAfter' in a $changeStream stage") } else { err(40674, "Only one type of resume option is allowed, but multiple were found.") };
+            return err(40674, "Only one type of resume option is allowed, but multiple were found.");
+        }
+        if same && full != Full::Lookup {
+            return err(12888201, "matchCollectionUUIDForUpdateLookup may only be specified when fullDocument is 'updateLookup'");
         }
         if all && (dbname != "admin" || coll.is_some()) {
-            return err(72, "A $changeStream with 'allChangesForCluster:true' may only be opened on the 'admin' database, and with no collection name");
+            return err(72, format!("A $changeStream with 'allChangesForCluster:true' may only be opened on the 'admin' database, and with no collection name; found {}", coll.map_or_else(|| format!("{dbname}.$cmd.aggregate"), |c| format!("{dbname}.{c}"))));
         }
         if matches!(dbname, "admin" | "config" | "local") && !all && at == 0 {
             return err(73, format!("$changeStream may not be opened on the internal {dbname} database"));
@@ -627,12 +660,12 @@ impl Asked {
         if let Some(c) = coll.filter(|c| c.starts_with("system.")) {
             return err(73, format!("$changeStream may not be opened on the internal {dbname}.{c} collection"));
         }
-        Ok(Asked { all, full, before, expanded, from: from.first().map(|f| f.1), at })
+        Ok(Asked { all, full, before, expanded, system, raw, from: from.first().map(|f| f.1), at })
     }
 }
 impl Stream {
     pub fn open(db: &Db, dbname: &str, coll: Option<&str>, spec: &El) -> Res<Stream> {
-        let Asked { all, full, before, expanded, from, at } = Asked::read(dbname, coll, spec)?;
+        let Asked { all, full, before, expanded, system, raw, from, at } = Asked::read(dbname, coll, spec)?;
         if !db.log.replicated() {
             return err(40573, "The $changeStream stage is only supported on replica sets");
         }
@@ -640,7 +673,7 @@ impl Stream {
         let start = from.unwrap_or_else(|| Token::before(db.log.last().ts + 1));
         let r = Reader::after(db, start.ts.saturating_sub(1))?;
         let db = if all { None } else { Some(dbname.into()) };
-        Ok(Stream { r, db, coll: coll.map(Into::into), full, before, expanded, from: start, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts })
+        Ok(Stream { r, db, coll: coll.map(Into::into), full, before, expanded, system, raw, filter: None, from: start, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts })
     }
     /// Must a router hear that this shard is past the time it asked about, though there is no event?
     pub fn tells(&mut self, sent: bool) -> bool {
@@ -679,7 +712,7 @@ impl Stream {
             })?;
         }
         if self.todo.is_empty() {
-            if upto >= self.token.ts && upto >= self.count.0 {
+            if upto >= self.token.ts && upto >= self.count.0 && !(self.token.event && upto == self.token.ts) {
                 // nothing up to there concerns this stream
                 self.token = self.token.max(Token::before(upto + 1));
             }
@@ -706,13 +739,29 @@ impl Stream {
         }
         Ok(if self.ended { Step::End } else { Step::More })
     }
+    /// Drops the event begun at `d` when the filter behind the stream doesn't let it through anyway.
+    fn passed_over(&self, out: &mut Vec<u8>, d: usize) -> bool {
+        let Some(m) = &self.filter else { return false };
+        out.end(d);
+        let pass = m.matches(&out[d..]);
+        out.truncate(if pass { out.len() } else { d });
+        !pass
+    }
+    /// Takes the filter that comes right behind the stream, as far as it needs no images.
+    pub fn filtered(mut self, first: Option<&Stage>) -> Stream {
+        if let Some(Stage::Match(m)) = first {
+            let v: Vec<M> = m.conjuncts().iter().filter_map(|m| m.renamed(&|p| (!p.starts_with("fullDocument")).then(|| p.into()))).collect();
+            self.filter = (!v.is_empty()).then_some(M::And(v));
+        }
+        self
+    }
     /// Is the stream about changes in this place?
     fn wants(&self, p: &Place) -> bool {
         match (&self.db, &self.coll) {
             (None, _) if matches!(p.db, "admin" | "config" | "local") => false,
             (Some(d), _) if d != p.db => false,
             (_, Some(c)) => p.coll == Some(c),
-            _ => p.coll.is_none_or(|c| !c.starts_with("system.")),
+            _ => self.system || p.coll.is_none_or(|c| !c.starts_with("system.")),
         }
     }
     /// The next event's token, or None when it has been given before.
@@ -768,13 +817,18 @@ impl Stream {
             Some(k) => out.doc("documentKey", k),
             None => out.doc("documentKey", &crate::mvcc::only_id(&id)),
         }
-        if kind == UPDATE {
+        if kind == UPDATE && self.raw {
+            let x = out.begin_el(DOC, b"rawUpdateDescription");
+            out.i32("$v", 2);
+            out.doc("diff", p.diff.unwrap_or(EMPTY));
+            out.end(x);
+        } else if kind == UPDATE {
             describe(p.diff.unwrap_or(EMPTY), self.expanded, out);
         }
         if self.before != Full::Default && kind != INSERT {
             match p.before.filter(|_| images) {
                 Some(b) => out.doc("fullDocumentBeforeChange", b),
-                None if self.before == Full::Required => return no_image("fullDocumentBeforeChange", "pre-image", &n.ns, &id),
+                None if self.before == Full::Required => return if self.passed_over(out, d) { Ok(()) } else { no_image("fullDocumentBeforeChange", "pre-image", &n.ns, &id) },
                 None => out.raw(NULL, b"fullDocumentBeforeChange", &[]),
             }
         }
@@ -784,7 +838,7 @@ impl Stream {
                 Full::Lookup => looks.push((out.len(), n.ns.clone(), V::new(id.t, id.v))),
                 _ if images => out.doc("fullDocument", r.data),
                 Full::Available => out.raw(NULL, b"fullDocument", &[]),
-                Full::Required => return no_image("fullDocument", "post-image", &n.ns, &id),
+                Full::Required => return if self.passed_over(out, d) { Ok(()) } else { no_image("fullDocument", "post-image", &n.ns, &id) },
             }
         }
         out.end(d);
@@ -799,7 +853,7 @@ impl Stream {
         let whole = Place { db: dbname, coll: None };
         let mut at = Place { db: dbname, coll: Some(coll) };
         let mut to = None;
-        let (name, always) = match first.key {
+        let (mut name, always) = match first.key {
             b"create" => ("create", false),
             b"createIndexes" => ("createIndexes", false),
             b"dropIndexes" => ("dropIndexes", false),
@@ -816,6 +870,18 @@ impl Stream {
             }
             _ => return Ok(()),
         };
+        // to another database MongoDB copies into a collection with a passing name, and then drops the first
+        let passing;
+        if let Some(d) = self.db.as_deref()
+            && to.as_ref().is_some_and(|t| t.db != at.db)
+        {
+            if d == at.db {
+                (name, to) = ("drop", None);
+            } else if let Some(t) = &to {
+                passing = format!("tmp{:05}.renameCollection", ts % 100_000);
+                at = Place { db: t.db, coll: Some(&passing) };
+            }
+        }
         // a collection's own stream sees the end of its database, and what is renamed onto it
         let mine = self.wants(&at) || self.coll.is_some() && (name == "dropDatabase" && self.db.as_deref() == Some(dbname) || to.as_ref().is_some_and(|x| self.wants(x)));
         if !mine || !always && !self.expanded {
@@ -823,7 +889,8 @@ impl Stream {
         }
         let ends = matches!(name, "drop" | "rename") && self.coll.is_some() || name == "dropDatabase" && self.db.is_some();
         let shown = !(name == "dropDatabase" && self.coll.is_some());
-        let uuid = get(c, b"ui").and_then(|u| u.v.get(5..21)).and_then(|u| <&[u8; 16]>::try_from(u).ok());
+        let view = get(cmd, b"viewOn").is_some() || opt_bool(o2, "view", false);
+        let uuid = get(c, b"ui").filter(|_| !view).and_then(|u| u.v.get(5..21)).and_then(|u| <&[u8; 16]>::try_from(u).ok());
         if let Some(t) = t.filter(|_| shown) {
             self.token = t;
             let d = out.begin();
@@ -888,6 +955,9 @@ pub fn check_stages(pipeline: &El) -> Res<()> {
     let names: Vec<&[u8]> = pipeline.items().skip(1).filter_map(|s| s.items().next().map(|e| e.key)).collect();
     for (i, n) in names.iter().enumerate() {
         let n = String::from_utf8_lossy(n);
+        if n == "$count" {
+            return err(20, "$group is not permitted in a $changeStream pipeline"); // which it stands for
+        }
         if !AFTER.contains(&&n[..]) {
             return err(20, format!("{n} is not permitted in a $changeStream pipeline"));
         }
@@ -990,6 +1060,9 @@ fn expand(name: &str, cmd: &[u8], o2: &[u8], to: Option<&Place>, o: &mut Vec<u8>
             let d = o.begin_el(DOC, b"operationDescription");
             rest(o);
             o.end(d);
+            if get(cmd, b"viewOn").is_some() {
+                return;
+            }
             let d = o.begin_el(DOC, b"stateBeforeChange");
             for e in iter(o2) {
                 let k = e.key.strip_suffix(b"_old").unwrap_or(e.key);

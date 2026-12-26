@@ -53,6 +53,8 @@ pub struct Open {
     pub view: View,
     pub started: Instant,
     pub level: String,
+    /// The API parameters of its first command, which the others have to repeat.
+    pub api: String,
     /// Keep the collections it wrote to on this shard.
     pub passes: Vec<Pass>,
 }
@@ -224,7 +226,9 @@ impl Sessions {
     /// Ends transactions that have been open too long and forgets idle sessions.
     pub fn expire(&self, db: &Db) {
         let life = Duration::from_secs(LIFETIME.load(Relaxed));
-        self.end(db, |_, s| s.began.is_some_and(|t| t.elapsed() > life));
+        let n = self.end(db, |_, s| s.began.is_some_and(|t| t.elapsed() > life));
+        crate::status::note(crate::status::Event::TxnPass, 1);
+        crate::status::note(crate::status::Event::TxnExpired, n as u64);
         for p in &self.parts {
             p.lock().unwrap().retain(|_, s| Arc::strong_count(s) > 1 || s.lock().unwrap().used.elapsed() < IDLE || s.lock().unwrap().alive());
         }
@@ -482,6 +486,15 @@ pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
 /// Refuses what cannot run inside a transaction, though its command can. The transaction does not survive that.
 pub fn fits(cx: &Cx) -> Res<()> {
     let b = cx.body;
+    if let Some(n) = cx.arg.as_str().filter(|n| n.starts_with("system.")) {
+        let ns = format!("{}.{n}", cx.db);
+        match cx.name {
+            "create" if n == "system.js" => return err(NOT_IN_TXN, format!("Cannot create system collection {ns} within a transaction.")),
+            "createIndexes" => return err(NOT_IN_TXN, format!("Cannot write to system collection {ns} within a transaction.")),
+            "insert" | "update" | "delete" | "findAndModify" | "findandmodify" => return err(50791, format!("Cannot write to system collection {ns} within a transaction.")),
+            _ => {}
+        }
+    }
     if cx.name == "find" && opt_bool(b, "tailable", false) {
         return err(72, "It is illegal to open a tailable cursor in a transaction");
     }
@@ -499,12 +512,20 @@ pub fn fits(cx: &Cx) -> Res<()> {
     }
     Ok(())
 }
+/// API parameters as errors show them.
+pub fn braced(api: &str) -> String {
+    if api.is_empty() { "{}".into() } else { format!("{{ {api} }}") }
+}
 /// The checks a statement of a transaction has to pass whatever the state of its session.
 fn allowed(cx: &Cx, start: bool) -> Res<()> {
     let b = cx.body;
     let no = |m: String| err(NOT_IN_TXN, m);
+    if matches!(cx.name, "ping" | "hello" | "isMaster" | "ismaster") {
+        return no("This command is not supported in transactions".into());
+    }
     if !in_txn(cx.name) {
-        return no(format!("Cannot run '{}' in a multi-document transaction.", cx.name));
+        let more = if cx.name == "count" { " Please see http://dochub.mongodb.org/core/transaction-count for a recommended alternative." } else { "" };
+        return no(format!("Cannot run '{}' in a multi-document transaction.{more}", cx.name));
     }
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
     if ends && cx.db != "admin" {
@@ -512,12 +533,16 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
     }
     if !ends {
         if cx.db == "local" || cx.db == "config" && crate::mesh::part() != crate::mesh::Part::Config {
-            return no(format!("Cannot run command against the '{}' database in a transaction.", cx.db));
+            let quote = if cx.db == "local" { "'" } else { "" };
+            return no(format!("Cannot run command against the {quote}{}{quote} database in a transaction.", cx.db));
+        }
+        if let Some(n) = cx.arg.as_str().filter(|n| matches!(*n, "system.views" | "system.profile")) {
+            return no(format!("Cannot run command against the '{}.{n}' collection in a transaction.", cx.db));
         }
         if get(b, b"writeConcern").is_some() {
             return err(72, "writeConcern is not allowed within a multi-statement transaction");
         }
-        if start && matches!(cx.name, "getMore" | "killCursors") {
+        if start && cx.name == "killCursors" {
             return no(format!("Cannot run {} as the first operation in a multi-document transaction.", cx.name));
         }
     }
@@ -527,7 +552,7 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
         return err(72, "The readConcern level must be either 'local' (default), 'majority' or 'snapshot' in order to run in a transaction");
     }
     if start && ends {
-        return err(72, format!("Cannot start a transaction with {}", cx.name));
+        return no(format!("Cannot start a transaction with {}", if cx.name == "commitTransaction" { "a commit" } else { "an abort" }));
     }
     if !start && get(b, b"readConcern").is_some_and(|r| r.t == DOC && !is_empty(r.v)) {
         return err(72, "Only the first command in a transaction may specify a readConcern");
@@ -562,13 +587,16 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         let view = View { snap, txn: Some(Arc::new(Changes::new(db.sessions.id()))), told: false };
         cx.run.view = Some(view.clone());
         db.sessions.started.fetch_add(1, Relaxed);
-        return Ok(held(&mut s, Kind::Open(Box::new(Open { view, started: Instant::now(), level, passes: vec![] })), Some(was)));
+        return Ok(held(&mut s, Kind::Open(Box::new(Open { view, started: Instant::now(), level, api: cx.api(), passes: vec![] })), Some(was)));
     }
     if txn {
         if num > s.num || matches!(s.kind, Kind::None | Kind::Writes(_)) {
             return err(NO_TXN, format!("Given transaction number {num} does not match any in-progress transactions. The active transaction number is {}", s.num));
         }
         match &s.kind {
+            Kind::Open(o) if cx.api() != o.api => {
+                return err(347, format!("API parameter mismatch: {} used params {}, the transaction's first command used {}", cx.name, braced(&cx.api()), braced(&o.api)));
+            }
             Kind::Open(o) => cx.run.view = Some(o.view.clone()),
             Kind::Committed(_) if cx.name == "commitTransaction" => {}
             Kind::Committed(_) => return err(256, format!("Transaction with {{ txnNumber: {num} }} has been committed.")),

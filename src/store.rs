@@ -1609,6 +1609,11 @@ pub fn id_key() -> Vec<u8> {
     o
 }
 
+/// Is it that key, whatever kind of number it has?
+pub fn is_id_key(key: &[u8]) -> bool {
+    El { t: DOC, key: b"", v: key }.same(&El { t: DOC, key: b"", v: &id_key() })
+}
+
 /// A new document on its way into the log, with what its record says besides.
 pub struct Made<'a> {
     pub doc: Cow<'a, [u8]>,

@@ -337,7 +337,7 @@ pub fn expiry(e: &El, off: &str) -> Res<Option<i64>> {
     }
     Ok(Some(n))
 }
-pub fn images(cmd: &str, e: &El) -> Res<bool> {
+pub fn images(cmd: &str, e: &El, ns: &str) -> Res<bool> {
     let d = object(cmd, "changeStreamPreAndPostImages", e)?;
     let at = format!("{cmd}.changeStreamPreAndPostImages");
     for x in iter(d) {
@@ -348,7 +348,13 @@ pub fn images(cmd: &str, e: &El) -> Res<bool> {
             return wrong(&at, "enabled", &x, "bool");
         }
     }
-    get(d, b"enabled").filter(|x| x.t != NULL).map_or_else(|| missing(&format!("{at}.enabled")), |x| Ok(x.truthy()))
+    get(d, b"enabled").filter(|x| x.t != NULL).map_or_else(|| missing(&format!("{at}.enabled")), |x| {
+        let db = ns.split('.').next().unwrap_or(ns);
+        if x.truthy() && matches!(db, "admin" | "config" | "local") {
+            return err(72, format!("changeStreamPreAndPostImages collection option is not supported on the {db} database"));
+        }
+        Ok(x.truthy())
+    })
 }
 pub fn level(cmd: &str, e: &El) -> Res<Level> {
     named(cmd, "validationLevel", &Level::NAMES, e)
@@ -650,7 +656,7 @@ impl Options {
                     return err(TYPE, format!("BSON field 'create.expireAfterSeconds' is the wrong type '{}', expected types '[double, decimal, long, int]'", type_name(e.t)));
                 }
                 b"expireAfterSeconds" => o.expire = expiry(&e, "expireAfterSeconds")?,
-                b"changeStreamPreAndPostImages" => o.images = images(C, &e)?,
+                b"changeStreamPreAndPostImages" => o.images = images(C, &e, ns)?,
                 b"storageEngine" => {
                     let d = object(C, "storageEngine", &e)?;
                     for x in iter(d) {

@@ -1373,6 +1373,14 @@ impl Shown {
     }
 }
 
+/// The key of an index in text. The shell sends its numbers as doubles, but they read as whole ones.
+fn key_text(key: &[u8]) -> String {
+    let part = |e: El| {
+        let v = if e.t == DOUBLE && e.as_f64().fract() == 0.0 { (e.as_f64() as i64).to_string() } else { crate::expr::json(&e) };
+        format!("{}: {v}", String::from_utf8_lossy(e.key))
+    };
+    format!("{{ {} }}", iter(key).map(part).collect::<Vec<_>>().join(", "))
+}
 impl Access {
     /// "IXSCAN { a: 1 }", as the profiler and logs name plans.
     pub fn summary(&self) -> String {
@@ -1380,8 +1388,8 @@ impl Access {
             Access::Ids(v) if v.len() == 1 => "IDHACK".into(),
             Access::Ids(_) => "IXSCAN { _id: 1 }".into(),
             Access::Scan { .. } => "COLLSCAN".into(),
-            Access::Index { key_doc, .. } => format!("IXSCAN {}", crate::expr::json(&El { t: DOC, key: b"", v: key_doc })),
-            Access::Text(s) => format!("IXSCAN {}", crate::expr::json(&El { t: DOC, key: b"", v: &s.key_doc })),
+            Access::Index { key_doc, .. } => format!("IXSCAN {}", key_text(key_doc)),
+            Access::Text(s) => format!("IXSCAN {}", key_text(&s.key_doc)),
             Access::Or(v) => v.iter().map(Access::summary).collect::<Vec<_>>().join(", "),
         }
     }

@@ -887,6 +887,14 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
     explain_in(cx, db, b, b, run, false, o)
 }
 /// The plan of a query, for a command that has checked the rights.
+/// What marks a query's shape, and that with the indexes there are: explain's and the profiler's queryHash and planCacheKey.
+pub fn hashes(filter: &M, sort: &SortSpec, needs: Option<&[u8]>, c: Option<&Coll>) -> (String, String) {
+    let hash = |s: &str| format!("{:08X}", crate::hash::crc32c(s.as_bytes()));
+    let rule = crate::collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc());
+    let shape = state::query_shape(filter, sort, needs, &rule);
+    let indexes = c.map_or(String::new(), |c| c.read().idx.iter().map(|i| &i.def.name[..]).collect::<Vec<_>>().join(","));
+    (hash(&shape), hash(&format!("{shape} {indexes}")))
+}
 pub fn plan_of(cx: &mut Cx, b: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let db = cx.db;
     explain_in(cx, db, b, b, false, true, o)
@@ -1136,7 +1144,6 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         let t = Tree { s: &s, c, ran };
         plan.as_ref().map_or_else(|| t.counted(n, None, "RECORD_STORE_FAST_COUNT"), |p| t.plan(p))
     };
-    let hash = |s: &str| format!("{:08X}", crate::hash::crc32c(s.as_bytes()));
     let show = |o: &mut Vec<u8>, cx: &Cx| {
         let p = o.begin_el(DOC, b"queryPlanner");
         let w = tree(None);
@@ -1147,12 +1154,10 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         }
         o.bool("indexFilterSet", cx.run.filtered);
         let needs = s.needs.as_deref().or(s.proj.as_ref().map(|p| &p.0[..]));
-        let rule = crate::collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc());
-        let shape = state::query_shape(&query::parse_filter(&filter).unwrap_or(M::True), &s.sort, needs, &rule);
-        let indexes = c.as_ref().map_or(String::new(), |c| c.read().idx.iter().map(|i| &i.def.name[..]).collect::<Vec<_>>().join(","));
-        o.str("queryHash", &hash(&shape));
-        o.str("planCacheShapeHash", &hash(&shape));
-        o.str("planCacheKey", &hash(&format!("{shape} {indexes}")));
+        let (shape, key) = hashes(&query::parse_filter(&filter).unwrap_or(M::True), &s.sort, needs, c.as_deref());
+        o.str("queryHash", &shape);
+        o.str("planCacheShapeHash", &shape);
+        o.str("planCacheKey", &key);
         o.int("optimizationTimeMillis", 0);
         for k in ["maxIndexedOrSolutionsReached", "maxIndexedAndSolutionsReached", "maxScansToExplodeReached", "prunedSimilarIndexes"] {
             o.bool(k, false);

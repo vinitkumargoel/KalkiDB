@@ -36,6 +36,9 @@ fn apply_ops(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(e) = get(b, b"alwaysUpsert").filter(|e| e.t != BOOL) {
         return failed(TYPE, format!("BSON field 'applyOps.alwaysUpsert' is the wrong type '{}', expected type 'bool'", type_name(e.t)));
     }
+    if opt_bool(b, "alwaysUpsert", false) {
+        return failed(6711601, "applyOps command no longer supports the 'alwaysUpsert' option".into());
+    }
     if let Some(k) = ["prepare", "partialTxn"].iter().find(|k| get(b, k.as_bytes()).is_some()) {
         return bad(format!("applyOps command can't have '{k}' field"));
     }
@@ -76,9 +79,11 @@ fn check(list: &El) -> Res<()> {
         }
         let Some(op) = opt_str(e.v, "op") else {
             let got = get(e.v, b"op").map_or("missing", |e| type_name(e.t));
-            return err(4, format!("Wrong type for \"\". Expected a string, got a {got}."));
+            return if got == "missing" { err(4, "Wrong type for \"\". Expected a string, got a missing.") } else { err(TYPE, format!("Wrong type for \"op\". Expected a string, got a {got}.")) };
         };
         match opt_str(e.v, "ns") {
+            None if get(e.v, b"ns").is_some() => return err(20, format!("\"ns\" field is not a string: {i}")),
+            Some(n) if op != "n" && !n.is_empty() && !n.contains('.') => return err(73, format!("invalid ns: {n}")),
             None => return err(20, format!("op does not contain required \"ns\" field: {i}")),
             Some("") if op != "n" => return err(20, format!("\"ns\" field value cannot be empty when op type is not 'n': {i}")),
             _ => {}
@@ -200,6 +205,12 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         ("i", Some(rid)) => ready(doc, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x)),
         ("d", Some(rid)) => d.remove(log, &c, rid),
         ("d", None) => Ok(()),
+        // `b` asks for an upsert
+        (_, None) if opt_bool(e, "b", false) => {
+            let old = crate::oplog::doc(|o| o.el(&id));
+            let new = changed(&old, doc)?;
+            ready(&new, false, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ())
+        }
         (_, None) => return trouble(),
         (_, Some(rid)) => {
             let new = changed(d.doc(log, rid).unwrap(), doc)?;
@@ -328,6 +339,7 @@ fn structure(cx: &mut Cx, db: &str, doc: &[u8], ui: Option<[u8; 16]>) -> Res<()>
     for (i, e) in iter(doc).enumerate() {
         match name {
             _ if i == 0 && first.t == STR => body.str(name, &target),
+            "create" if e.key == b"temp" => {}
             "renameCollection" if e.key == b"dropTarget" => body.bool("dropTarget", e.truthy()),
             _ => body.el(&e),
         }
