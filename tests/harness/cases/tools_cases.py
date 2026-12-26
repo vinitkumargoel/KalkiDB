@@ -114,8 +114,8 @@ def onto(x, *restore):
     d.c.delete_many({"_id": {"$lt": 5}})
     d.c.update_many({}, {"$set": {"v": "changed"}})
     d.c.insert_one({"_id": 99})
-    r = tried(lambda: x.tool("mongorestore", "--quiet", *at(x), "--archive", *restore, inp=out) and None)
-    return [r is None, look(d)]
+    r = tried(lambda: x.tool("mongorestore", "--quiet", *at(x), "--archive", *restore, inp=out))
+    return [r == b"", look(d)]
 
 
 for o in ((), ("--drop",), ("--stopOnError",), ("--drop", "--preserveUUID"), ("--dryRun",)):
@@ -165,7 +165,7 @@ def with_log(x):
 
 case(DUMP, "a moment of a server at work, with --oplog", with_log, on="replset", alone=True, timeout=120)
 case(DUMP, "--oplog without a replica set", lambda x: tried(lambda: x.tool("mongodump", *at(x), "--oplog", "--archive")).__class__.__name__)
-case(DUMP, "a wrong port, a wrong collection", lambda x: [tried(lambda: x.tool("mongodump", "--quiet", "--host=127.0.0.1", "--port=1", "--db=x", "--archive", "--serverSelectionTimeout=1") and 0).__class__.__name__, len(x.tool("mongodump", "--quiet", *at(x), f"--db={x.name}", "--collection=nowhere", "--archive")) < 2000])
+case(DUMP, "a wrong port, a wrong collection", lambda x: [tried(lambda: x.tool("mongodump", "--quiet", "--host=127.0.0.1", "--port=1", "--db=x", "--archive", "--serverSelectionTimeout=1")).__class__.__name__, len(x.tool("mongodump", "--quiet", *at(x), f"--db={x.name}", "--collection=nowhere", "--archive")) < 2000])
 
 
 # ---------------------------------------------------------------- export and import
@@ -184,8 +184,8 @@ for fmt in ("relaxed", "canonical"):
 def import_(x, text, *o, before=()):
     if before:
         x.db.c.insert_many([dict(b) for b in before])
-    r = tried(lambda: x.tool("mongoimport", "--quiet", *at(x), f"--db={x.name}", "--collection=c", *o, inp=text.encode()) and None)
-    return [r is None, sorted(({k: v for k, v in y.items() if k != "_id" or not isinstance(v, ObjectId)} for y in x.db.c.find()), key=str)]
+    r = tried(lambda: x.tool("mongoimport", "--quiet", *at(x), f"--db={x.name}", "--collection=c", *o, inp=text.encode()))
+    return [r == b"", sorted(({k: v for k, v in y.items() if k != "_id" or not isinstance(v, ObjectId)} for y in x.db.c.find()), key=str)]
 
 
 OLD = [{"_id": 1, "a": 1, "k": "x"}, {"_id": 2, "a": 2, "k": "y"}]
