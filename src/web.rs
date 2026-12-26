@@ -237,9 +237,10 @@ impl Visit {
         let until = Instant::now() + HEAD_TIME;
         if let Some(t) = &srv.tls {
             self.sock.set_read_timeout(Some(HEAD_TIME))?;
-            let mut first = [0];
-            if self.sock.peek(&mut first)? == 1 && first[0] == 0x16 {
-                self.line = Line::Tls(Box::new(Secure::web(t)?));
+            let mut first = [0; 4 << 10];
+            let n = self.sock.peek(&mut first)?;
+            if first[..n].starts_with(&[0x16]) {
+                self.line = Line::Tls(Box::new(Secure::web(t, &first[..n])?));
             }
         }
         let end = loop {

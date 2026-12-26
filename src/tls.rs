@@ -6,9 +6,9 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig, ServerConnection, SignatureScheme, StreamOwned, SupportedProtocolVersion};
+use rustls::server::{Acceptor, WebPkiClientVerifier};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, Error, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection, SignatureScheme, StreamOwned, SupportedProtocolVersion};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
@@ -112,11 +112,14 @@ pub struct Tls {
     /// Handshakes finished with TLS 1.2 and 1.3.
     pub done: [AtomicU64; 2],
 }
+/// The settings twice, the second time without secp384r1. The library prefers that group to X25519 and P-256, whatever the
+/// order: a client that guessed one of those would have to greet twice. See quick.
+type Pair = [Arc<ServerConfig>; 2];
 #[derive(Clone)]
 struct Loaded {
-    config: Arc<ServerConfig>,
+    config: Pair,
     /// The same for browsers, which are not asked for a certificate.
-    web: Arc<ServerConfig>,
+    web: Pair,
     /// For connections this server opens, to other members of its replica set.
     out: Arc<ClientConfig>,
     check: Arc<dyn ClientCertVerifier>,
@@ -301,13 +304,24 @@ fn load(o: &Options) -> Result<Loaded, String> {
         .with_no_client_auth()
         .with_single_cert(chain.clone(), own.clone_key())
         .map_err(|e| format!("{}: {e}", o.cert))?;
-    let config = ServerConfig::builder_with_provider(provider)
+    let config = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&versions)
         .map_err(|e| format!("--tlsDisabledProtocols: {e}"))?
-        .with_client_cert_verifier(asked)
+        .with_client_cert_verifier(asked.clone())
         .with_single_cert(chain, own)
         .map_err(|e| format!("{}: {e}", o.cert))?;
-    Ok(Loaded { config: Arc::new(config), web: Arc::new(web), out: Arc::new(out), check, subject: about.name, expires: about.end })
+    let mut fewer = CryptoProvider::clone(&provider);
+    fewer.kx_groups.retain(|g| g.name() != NamedGroup::secp384r1);
+    let fewer = Arc::new(fewer);
+    // the certificate and the sessions are shared: a client may come back with other groups
+    let pair = |full: ServerConfig, asked: Option<Arc<dyn ClientCertVerifier>>| -> Result<Pair, String> {
+        let b = ServerConfig::builder_with_provider(fewer.clone()).with_protocol_versions(&versions).map_err(|e| format!("--tlsDisabledProtocols: {e}"))?;
+        let b = if let Some(v) = asked { b.with_client_cert_verifier(v) } else { b.with_no_client_auth() };
+        let mut c = b.with_cert_resolver(full.cert_resolver.clone());
+        (c.session_storage, c.ticketer) = (full.session_storage.clone(), full.ticketer.clone());
+        Ok([Arc::new(full), Arc::new(c)])
+    };
+    Ok(Loaded { config: pair(config, Some(asked))?, web: pair(web, None)?, out: Arc::new(out), check, subject: about.name, expires: about.end })
 }
 fn in_time(path: &str, c: &Cert) -> Result<(), String> {
     let now = crate::exec::now_ms();
@@ -384,16 +398,18 @@ pub struct Secure {
 /// Bytes encrypted before the socket is asked to take them.
 const CHUNK: usize = 256 << 10;
 impl Secure {
-    pub fn new(t: &Tls) -> io::Result<Secure> {
-        Secure::with(t, |l| &l.config)
+    /// `first`: what has arrived so far, which take still has to get.
+    pub fn new(t: &Tls, first: &[u8]) -> io::Result<Secure> {
+        Secure::with(t, first, |l| &l.config)
     }
     /// For a browser, which needs no certificate of its own.
-    pub fn web(t: &Tls) -> io::Result<Secure> {
-        Secure::with(t, |l| &l.web)
+    pub fn web(t: &Tls, first: &[u8]) -> io::Result<Secure> {
+        Secure::with(t, first, |l| &l.web)
     }
-    fn with(t: &Tls, which: fn(&Loaded) -> &Arc<ServerConfig>) -> io::Result<Secure> {
+    fn with(t: &Tls, first: &[u8], which: fn(&Loaded) -> &Pair) -> io::Result<Secure> {
         let n = t.now.read().unwrap().clone();
-        let mut conn = ServerConnection::new(which(&n).clone()).map_err(io::Error::other)?;
+        let [full, fewer] = which(&n);
+        let mut conn = ServerConnection::new(if quick(full, first) { fewer } else { full }.clone()).map_err(io::Error::other)?;
         conn.set_buffer_limit(Some(CHUNK));
         Ok(Secure { conn, check: n.check, ready: false })
     }
@@ -425,7 +441,7 @@ impl Secure {
             return Ok(None);
         }
         self.ready = true;
-        let v = (self.conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3)) as usize;
+        let v = (self.conn.protocol_version() == Some(ProtocolVersion::TLSv1_3)) as usize;
         t.done[v].fetch_add(1, Relaxed);
         if t.opts.log.as_ref().is_some_and(|l| l.split(',').any(|x| x == VERSIONS[v + 2])) {
             let from = sock.peer_addr().map_or("a client that has left".into(), |a| a.to_string());
@@ -478,6 +494,14 @@ pub fn hello(first: &[u8]) -> bool {
         [0x16] | [0x16, 3] => true,
         _ => false,
     }
+}
+/// Does the client like X25519 or P-256 better than secp384r1? No when it cannot be told: the greeting is broken, or not all
+/// here. Groups that TLS 1.2 lacks do not count: they are post-quantum, which both settings prefer, and may come to nothing.
+fn quick(full: &ServerConfig, mut first: &[u8]) -> bool {
+    let mut a = Acceptor::default();
+    let Ok(Ok(Some(a))) = a.read_tls(&mut first).map(|_| a.accept()) else { return false };
+    let known = |n: &&NamedGroup| full.crypto_provider().kx_groups.iter().any(|g| g.name() == **n && g.usable_for_version(ProtocolVersion::TLSv1_2));
+    a.client_hello().named_groups().and_then(|l| l.iter().find(known)).is_some_and(|g| *g != NamedGroup::secp384r1)
 }
 
 /// rotateCertificates
