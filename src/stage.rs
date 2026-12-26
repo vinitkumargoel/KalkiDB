@@ -110,6 +110,13 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
         return part.refuse(if FIRST.contains(n) { shown(n) } else { n });
     }
     placed(&all, at)?;
+    let text = |s: &Stage| matches!(s, Stage::Match(m) if m.has_text());
+    if v.iter().skip(1).any(text) {
+        return err(17313, "$match with $text is only allowed as the first pipeline stage");
+    }
+    if part == In::Facet && v.first().is_some_and(text) {
+        return err(40218, "query requires text score metadata, but it is not available");
+    }
     geonear::placed(&v).map_err(|e| if part == In::Lookup { at.running(e) } else { e })?;
     Ok(v)
 }
@@ -288,13 +295,7 @@ pub fn written(at: &At, v: &mut Vec<Stage>, name: &str, arg: &[u8]) -> Res<()> {
 /// Reads one stage and adds what it stands for.
 fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
     let s = match name {
-        "$match" if e.t == DOC => {
-            let m = query::parse_match(e.v)?;
-            if !v.is_empty() && m.has_text() {
-                return err(17313, "$match with $text is only allowed as the first pipeline stage");
-            }
-            Stage::Match(m)
-        }
+        "$match" if e.t == DOC => Stage::Match(query::parse_match(e.v)?),
         "$match" => return err(15959, "the match filter must be an expression in an object"),
         "$project" if e.t == DOC => Stage::Project(Proj::parse(e.v, false)?),
         "$project" => return err(15969, "$project specification must be an object"),
@@ -651,9 +652,6 @@ fn facet(e: &El, at: &At) -> Res<Stage> {
     }
     let one = |p: El| {
         let v = meta::knowing(meta::known(), || parse_in(&p, &At { db: at.db, coll: at.coll.or(Some("")) }, In::Facet))?;
-        if matches!(v.first(), Some(Stage::Match(m)) if m.has_text()) {
-            return err(40218, "query requires text score metadata, but it is not available");
-        }
         Ok((key_str(p.key)?.to_string(), v))
     };
     Ok(Stage::Facet(iter(e.v).map(one).collect::<Res<_>>()?))
