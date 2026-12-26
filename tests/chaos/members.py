@@ -2,7 +2,7 @@
 import collections, os, random, shutil, threading, time
 from bson import Int64
 from pymongo.errors import OperationFailure, PyMongoError
-from cluster import Lost, Server
+from cluster import Lost, Server, key_file
 from tests import admin, test
 
 SECONDARY = {"$readPreference": {"mode": "secondaryPreferred"}}
@@ -29,7 +29,17 @@ def reconfig(rs, change, tries=80):
 @test("Replication")
 def members_come_and_go(cx):
     """Members are added, removed, promoted and killed under load, the primary too. Two are always fresh or stale strangers."""
-    rs, R, done = cx.set(3, net=False), cx.R, collections.Counter()
+    return come_and_go(cx)
+
+
+@test("Replication")
+def members_come_and_go_with_a_key_file(cx):
+    """The same, and everybody signs in."""
+    return come_and_go(cx, args=["--keyFile", key_file()])
+
+
+def come_and_go(cx, **o):
+    rs, R, done = cx.set(3, net=False, **o), cx.R, collections.Counter()
     spare, ids = [], iter(range(10, 10**6))
 
     def add(rs):
@@ -66,7 +76,7 @@ def members_come_and_go(cx):
         done["removed"] += 1
         end = time.time() + 15
         while time.time() < end:
-            h = admin(s, "hello")
+            h = s.stranger({"hello": 1})
             if not h["isWritablePrimary"] and not h.get("secondary"):
                 break
             time.sleep(0.1)
@@ -94,6 +104,27 @@ def members_come_and_go(cx):
     cx.note.append(str(dict(done)))
     if cx.seconds >= 20 and min(done[k] for k in ("added", "promoted", "removed", "killed")) < 1:
         bad.append(f"too little happened: {dict(done)}")
+    return bad
+
+
+@test("Replication")
+def a_new_set_is_killed_at_once(cx):
+    """Before anything is in it. Every member must start again, and the set must work."""
+    bad = []
+    for n, how in (1, "kill"), (1, "stop"), (3, "kill"), (3, "stop"):
+        rs = cx.set(n, net=False)
+        time.sleep(cx.R.random())
+        for s in rs.servers:
+            getattr(s, how)()
+        try:
+            rs.heal()
+            rs.wait_healthy()
+            rs.client(w="majority").app.c.insert_one({})
+        except (RuntimeError, PyMongoError) as e:
+            bad.append(f"{n} members, {how}: {str(e)[-300:]}")
+        for s in rs.servers:
+            s.kill()
+        cx.open.remove(rs)
     return bad
 
 
