@@ -384,7 +384,15 @@ impl Tree {
         if lo >= hi {
             return 0;
         }
-        let (a, b) = (self.seek(lo), self.seek(hi));
+        let a = self.seek(lo);
+        // most often both ends are in one leaf
+        if let Some(l) = self.nodes.get(a.node as usize) {
+            let end = l.lower(hi);
+            if end < l.n() {
+                return end.saturating_sub(a.i).min(most);
+            }
+        }
+        let b = self.seek(hi);
         let (mut at, mut from, mut n) = (a.node, a.i, 0);
         while at != NONE && at != b.node && n < most {
             let l = &self.nodes[at as usize];
