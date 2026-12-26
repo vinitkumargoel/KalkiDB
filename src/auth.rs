@@ -196,13 +196,17 @@ impl Mech {
         pbkdf2::derive(a, NonZeroU32::new(rounds).unwrap(), salt, secret, &mut o);
         o
     }
-    /// What to keep of a new password. `digested`: the client has already hashed it with the user's name.
-    pub fn secrets(self, user: &str, pw: &str, digested: bool) -> Res<Cred> {
-        let secret = match self {
+    /// The text that is stretched.
+    fn secret(self, user: &str, pw: &str, digested: bool) -> Res<String> {
+        Ok(match self {
             Mech::Sha1 if digested => pw.to_string(),
             Mech::Sha1 => hash::hex(&hash::md5(format!("{user}:mongo:{pw}").as_bytes())),
             Mech::Sha256 => prepare(pw)?,
-        };
+        })
+    }
+    /// What to keep of a new password. `digested`: the client has already hashed it with the user's name.
+    pub fn secrets(self, user: &str, pw: &str, digested: bool) -> Res<Cred> {
+        let secret = self.secret(user, pw, digested)?;
         let salt = random_bytes::<28>()[..self.len() - 4].to_vec();
         let p = self.stretch(secret.as_bytes(), &salt, self.rounds());
         Ok(Cred { rounds: self.rounds(), salt, stored: self.hash(&self.hmac(&p, b"Client Key")), server: self.hmac(&p, b"Server Key") })
@@ -241,6 +245,34 @@ impl Cred {
         let bin = |k| unbase64(opt_str(d, k)?);
         let c = Cred { rounds: opt_int(d, "iterationCount", 0).try_into().ok()?, salt: bin("salt")?, stored: bin("storedKey")?, server: bin("serverKey")? };
         (c.rounds > 0 && !c.salt.is_empty() && c.stored.len() == m.len() && c.server.len() == m.len()).then_some(c)
+    }
+}
+
+fn made_up(cat: &Catalog, db: &str, user: &str, mech: Mech) -> Cred {
+    let fake = Mech::Sha256.hmac(&cat.secret(), format!("{db}.{user}").as_bytes());
+    Cred { rounds: mech.rounds(), salt: fake[..mech.len() - 4].to_vec(), stored: vec![0; mech.len()], server: vec![0; mech.len()] }
+}
+
+/// What it takes to check a password that is given as it is, as browsers do. It is the same work for a user there is not.
+pub struct Check {
+    pub mech: Mech,
+    user: String,
+    cred: Cred,
+    real: bool,
+}
+impl Check {
+    pub fn of(cat: &Catalog, db: &str, user: &str) -> Check {
+        let found = cat.users.iter().find(|u| u.db == db && u.name == user && db != "$external");
+        let known = [Mech::Sha256, Mech::Sha1].into_iter().filter(|m| params::admits(m.name())).find_map(|m| Some((m, found?.cred(m)?.clone())));
+        let real = known.is_some();
+        let (mech, cred) = known.unwrap_or_else(|| (Mech::Sha256, made_up(cat, db, user, Mech::Sha256)));
+        Check { mech, user: user.into(), cred, real }
+    }
+    pub fn holds(&self, pw: &str) -> bool {
+        let Ok(secret) = self.mech.secret(&self.user, pw, false) else { return false };
+        let p = self.mech.stretch(secret.as_bytes(), &self.cred.salt, self.cred.rounds);
+        let key = self.mech.hash(&self.mech.hmac(&p, b"Client Key"));
+        constant_time::verify_slices_are_equal(&key, &self.cred.stored).is_ok() && self.real
     }
 }
 
@@ -311,10 +343,7 @@ impl Scram {
         };
         let real = cred.is_some();
         // An unknown user gets the same answer with a made-up but steady salt, so names cannot be tried out.
-        let cred = cred.unwrap_or_else(|| {
-            let fake = Mech::Sha256.hmac(&cat.secret(), format!("{db}.{user}").as_bytes());
-            Cred { rounds: mech.rounds(), salt: fake[..mech.len() - 4].to_vec(), stored: vec![0; mech.len()], server: vec![0; mech.len()] }
-        });
+        let cred = cred.unwrap_or_else(|| made_up(cat, db, &user, mech));
         let nonce = format!("{nonce}{}", base64(&random_bytes::<24>()));
         let first = format!("r={nonce},s={},i={}", base64(&cred.salt), cred.rounds);
         let s = Scram { mech, early: false, db: db.into(), nonce, said: format!("{bare},{first}"), cred, more: own.iter().skip(1).map(|k| k.cred.clone()).collect(), real, user, short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false), ok: false };
