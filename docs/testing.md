@@ -39,3 +39,24 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/driverspecs/run.py` | runs the tests that all of MongoDB's drivers share, with retries and failures made on purpose ([how](../tests/driverspecs/README.md)) |
 | `tests/documentdb/sql.py` | sends the 37,000 commands of DocumentDB's SQL tests to SandpiperDB and MongoDB and compares the answers |
 | `tests/harness/speed.py` | compares the speed and memory of two builds, or of a build and MongoDB, with one kind of query at a time and under load |
+
+## The last full run
+
+Everything below ran once on 26 December 2026 against commit [`d0a6768`](https://github.com/vinitkumargoel/sandpiperdb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50), on one 4-core Linux machine.
+
+| Test | Result |
+| --- | --- |
+| Every feature against MongoDB 9.0.9 | 14,369 of 14,423 cases give the same answer ([what differs](compatibility.md)) |
+| DocumentDB's driver tests | 62,447 run, no failure that isn't in the list of known ones; 182 are in it, and 745 fail on MongoDB too |
+| DocumentDB's SQL tests | 37,384 commands, 53 known differences; one more was found, see below |
+| Killed, cut off, frozen, out of disk | 70 of 71 tests of sets and clusters pass. In the other, a snapshot was refused as too old after members restarted; nothing was lost |
+| Kills and power cuts of one server | no confirmed write lost |
+| Full disk, failing system calls, damaged files, 160 MB of memory | nothing confirmed lost; damaged files are refused at the start or told in the log |
+| Attacks | 106 checks of rights, 481 of sign-in, 188 from the audit and 177 with heavy commands and crowds pass |
+| Damaged messages | 458,000 to a build that checks itself: no crash, no hang |
+| Who may do what, against MongoDB | 732,662 combinations; in 41 a user learns names of collections that MongoDB would keep back ([limits](limits.md)) |
+| Unit tests | 79 of 79 |
+| The library and its packages | all pass, but a Node.js program could abort when a worker thread ended in the middle of its work, see below |
+
+The run found two bugs, which are fixed since: that one in the Node.js package, and `$merge` with a collation into a collection that isn't there yet,
+which was refused. Neither is in a path that the [benchmarks](benchmarks.md) measure, so their numbers are those of the same commit.

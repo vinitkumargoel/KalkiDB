@@ -10,9 +10,9 @@
 SandpiperDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. Point your application at it and keep your code.
 
 - **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load.
-- **Light:** about 10 MB of its own memory with a million documents loaded, where MongoDB uses 611 MB.
+- **Light:** 10 MB of its own memory with a million documents loaded, where MongoDB uses 702 MB.
 - **Compatible:** MongoDB's drivers, `mongosh`, `mongodump` and `mongorestore` work with it, and
-  12,465 of 12,520 test cases give the same answer as a real MongoDB.
+  14,369 of 14,423 test cases give the same answer as a real MongoDB.
 
 > **Beta.** A single server is ready for a trial beside MongoDB, not yet to replace it: nobody has run it in production.
 > Use data you have a copy of. [What to know first](#before-you-rely-on-it)
@@ -93,17 +93,17 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
-  <img alt="Reads by id per second: SandpiperDB 243,400, MongoDB 39,200, DocumentDB 14,700. Inserts per second: 224,700, 35,200 and 14,600. Own memory with 1 million documents: 22, 611 and 182 MB." src="docs/images/benchmark-light.svg">
+  <img alt="Reads by id per second: SandpiperDB 224,500, MongoDB 37,000, DocumentDB 13,600. Inserts per second: 196,600, 32,500 and 13,700. Own memory with 1 million documents: 10, 702 and 182 MB." src="docs/images/benchmark-light.svg">
 </picture>
 
 MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the same machine, 1 million documents and 64 connections.
 
-- **You see the gain under load.** With a single connection, reads are 1.5 times as fast as MongoDB's, and behind one
+- **You see the gain under load.** With a single connection, reads and inserts are twice as fast as MongoDB's, and behind one
   Node.js process the difference is small, because the driver is the bottleneck.
 - **Own memory leaves out the file cache.** SandpiperDB lets the operating system cache the data files. That counts as the
   program's memory in some tools, but the system takes it back when another program needs it.
 
-[All results and how they were measured](docs/benchmarks.md)
+Measured on 26 December 2026 with commit [`d0a6768`](https://github.com/vinitkumargoel/sandpiperdb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50). [All results and how they were measured](docs/benchmarks.md)
 
 ### Or SQLite?
 
@@ -111,12 +111,12 @@ As a library, SandpiperDB does the same job as SQLite. On one machine with 1 mil
 
 | Compared with SQLite 3.54.1 | SandpiperDB is |
 | --- | --- |
-| Inserts and updates, one thread | **3 to 4 times as fast** |
-| Inserts and updates, four threads | **8 times as fast** |
-| Reads by id | 1.1 times as fast with one thread, 1.5 times with four |
+| Inserts and updates, one thread | **4 to 5 times as fast** |
+| Inserts and updates, four threads | **6 to 7 times as fast** |
+| Reads by id | 0.9 times as fast with one thread, 1.4 times with four |
 | Reads by id from Python or Node.js | 30 to 60% as fast |
 | Own memory | 11 MB, where SQLite uses 2.5 MB |
-| Opening the data | 293 ms, where SQLite takes 1 ms |
+| Opening the data | 389 ms, where SQLite takes 2 ms |
 
 SQLite also runs on phones, Windows and Macs, and has two decades of use behind it. [The full comparison](docs/sqlite.md)
 

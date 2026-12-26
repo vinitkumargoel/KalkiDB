@@ -1,29 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 172" width="900" height="172" role="img" aria-label="Reads by id per second: SandpiperDB 243,400, MongoDB 39,200, DocumentDB 14,700; Inserts per second: SandpiperDB 224,700, MongoDB 35,200, DocumentDB 14,600; Own memory, 1M documents: SandpiperDB 22 MB, MongoDB 611 MB, DocumentDB 182 MB" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 172" width="900" height="172" role="img" aria-label="Reads by id per second: SandpiperDB 224,500, MongoDB 37,000, DocumentDB 13,600; Inserts per second: SandpiperDB 196,600, MongoDB 32,500, DocumentDB 13,700; Own memory, 1M documents: SandpiperDB 10 MB, MongoDB 702 MB, DocumentDB 182 MB" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13">
 <text x="86" y="79" text-anchor="end" fill="#191919" font-weight="600">SandpiperDB</text>
 <text x="86" y="113" text-anchor="end" fill="#191919">MongoDB</text>
 <text x="86" y="147" text-anchor="end" fill="#191919">DocumentDB</text>
 <text x="96" y="22" font-size="14" font-weight="600" fill="#191919">Reads by id per second</text><text x="96" y="41" font-size="12" fill="#666666">higher is better</text>
 <path fill="#257de0" d="M96 65h161.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-161.0z"/>
-<text x="268.0" y="79" fill="#191919" font-weight="600">243,400</text>
-<path fill="#b8b8b8" d="M96 99h22.6a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-22.6z"/>
-<text x="129.6" y="113" fill="#191919">39,200</text>
+<text x="268.0" y="79" fill="#191919" font-weight="600">224,500</text>
+<path fill="#b8b8b8" d="M96 99h23.2a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-23.2z"/>
+<text x="130.2" y="113" fill="#191919">37,000</text>
 <path fill="#b8b8b8" d="M96 133h6.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-6.0z"/>
-<text x="113.0" y="147" fill="#191919">14,700</text>
+<text x="113.0" y="147" fill="#191919">13,600</text>
 <path stroke="#d9d9d9" d="M95.5 57V159"/>
 <text x="364" y="22" font-size="14" font-weight="600" fill="#191919">Inserts per second</text><text x="364" y="41" font-size="12" fill="#666666">higher is better</text>
 <path fill="#257de0" d="M364 65h161.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-161.0z"/>
-<text x="536.0" y="79" fill="#191919" font-weight="600">224,700</text>
-<path fill="#b8b8b8" d="M364 99h21.8a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-21.8z"/>
-<text x="396.8" y="113" fill="#191919">35,200</text>
-<path fill="#b8b8b8" d="M364 133h6.7a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-6.7z"/>
-<text x="381.7" y="147" fill="#191919">14,600</text>
+<text x="536.0" y="79" fill="#191919" font-weight="600">196,600</text>
+<path fill="#b8b8b8" d="M364 99h23.3a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-23.3z"/>
+<text x="398.3" y="113" fill="#191919">32,500</text>
+<path fill="#b8b8b8" d="M364 133h7.5a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-7.5z"/>
+<text x="382.5" y="147" fill="#191919">13,700</text>
 <path stroke="#d9d9d9" d="M363.5 57V159"/>
 <text x="632" y="22" font-size="14" font-weight="600" fill="#191919">Own memory, 1M documents</text><text x="632" y="41" font-size="12" fill="#666666">lower is better</text>
-<path fill="#257de0" d="M632 65h3.0a3.0 3.0 0 0 1 3.0 3.0v12.1a3.0 3.0 0 0 1 -3.0 3.0h-3.0z"/>
-<text x="644.9" y="79" fill="#191919" font-weight="600">22 MB</text>
+<path fill="#257de0" d="M632 65h1.2a1.2 1.2 0 0 1 1.2 1.2v15.6a1.2 1.2 0 0 1 -1.2 1.2h-1.2z"/>
+<text x="641.4" y="79" fill="#191919" font-weight="600">10 MB</text>
 <path fill="#b8b8b8" d="M632 99h161.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-161.0z"/>
-<text x="804.0" y="113" fill="#191919">611 MB</text>
-<path fill="#b8b8b8" d="M632 133h45.1a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-45.1z"/>
-<text x="688.1" y="147" fill="#191919">182 MB</text>
+<text x="804.0" y="113" fill="#191919">702 MB</text>
+<path fill="#b8b8b8" d="M632 133h38.8a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-38.8z"/>
+<text x="681.8" y="147" fill="#191919">182 MB</text>
 <path stroke="#d9d9d9" d="M631.5 57V159"/>
 </svg>

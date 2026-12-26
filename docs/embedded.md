@@ -48,7 +48,7 @@ you need users, replicas or shards. You can change your mind: close the one, and
 - **Transactions, change streams and retryable writes** are an option when you open the directory, because they need a log of all changes: up to 990 MB of
   disk. The data remembers it. Such a directory is a replica set `rs0` whose only member is `localhost:27017`, so a server takes it over with
   `--replSet rs0` on that port.
-- **Opening reads the data once** to rebuild the indexes: 0.3 seconds for a million small documents. Indexes stay in memory, 11 MB in that case.
+- **Opening reads the data once** to rebuild the indexes: 0.4 seconds for a million small documents. Indexes stay in memory, 11 MB in that case.
 - **After a fork**, only the parent can go on. Open the directory in the child, once the parent has closed it.
 - **A failing disk ends the program**, as it ends the server: going on could lose what was confirmed. A full disk does not; writes are refused until there is room.
 - **Not there:** users and passwords, replication to other machines, sharding, the dashboard, and the commands `shutdown` and `replSet...`. Whoever can read the

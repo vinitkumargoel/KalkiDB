@@ -4,9 +4,9 @@ usage: python3 tools/readme_chart.py     writes docs/images/benchmark-light.svg 
 import os
 
 NAMES = ("SandpiperDB", "MongoDB", "DocumentDB")
-PANELS = [("Reads by id per second", "higher is better", (243_400, 39_200, 14_700), "{:,}"),
-          ("Inserts per second", "higher is better", (224_700, 35_200, 14_600), "{:,}"),
-          ("Own memory, 1M documents", "lower is better", (22, 611, 182), "{} MB")]
+PANELS = [("Reads by id per second", "higher is better", (224_500, 37_000, 13_600), "{:,}"),
+          ("Inserts per second", "higher is better", (196_600, 32_500, 13_700), "{:,}"),
+          ("Own memory, 1M documents", "lower is better", (10, 702, 182), "{} MB")]
 THEMES = {"light": dict(ink="#191919", soft="#666666", ours="#257de0", other="#b8b8b8", line="#d9d9d9"),
           "dark": dict(ink="#efefef", soft="#9c9c9c", ours="#338ced", other="#5c5c5c", line="#3a3a3a")}
 WIDTH, HEIGHT, LEFT, PANEL, STEP, BAR, LONGEST = 900, 172, 96, 268, 34, 18, 165
