@@ -1,18 +1,21 @@
-//! What an administrator sets for the whole server: index filters, query settings, cluster parameters and the block on writes.
+//! What an administrator sets for the whole server: index filters, query settings, cluster parameters, the usual read and
+//! write concern and the block on writes.
 //! All but the index filters are kept in the config database.
 use crate::bson::*;
 use crate::cmd::{Cx, Need, Spec, sort};
 use crate::collation;
 use crate::err::*;
-use crate::exec::{self, Query, Run};
+use crate::exec::{self, Query, Run, now_ms};
 use crate::expr::{Ex, json};
 use crate::query::{M, P};
 use crate::rights::On;
+use crate::session::{self, CUSTOM, Concern, IMPLICIT, W};
 use crate::store::{Coll, Db};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
@@ -26,6 +29,8 @@ pub fn spec(name: &str) -> Option<Spec> {
         "getClusterParameter" => Spec(get_parameter, Cluster("getClusterParameter"), false),
         "setClusterParameter" => Spec(set_parameter, Cluster("setClusterParameter"), true),
         "setUserWriteBlockMode" => Spec(block_writes, Cluster("setUserWriteBlockMode"), true),
+        "getDefaultRWConcern" => Spec(get_concerns, Cluster("getDefaultRWConcern"), false),
+        "setDefaultRWConcern" => Spec(set_concerns, Cluster("setDefaultRWConcern"), true),
         _ => return Option::None,
     })
 }
@@ -35,6 +40,8 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "setQuerySettings" => &["settings"],
         "removeQuerySettings" | "setClusterParameter" => &[],
         "setUserWriteBlockMode" => &["global", "reason"],
+        "getDefaultRWConcern" => &["inMemory"],
+        "setDefaultRWConcern" => &["defaultReadConcern", "defaultWriteConcern"],
         _ => return None,
     })
 }
@@ -45,22 +52,47 @@ const FILTERS: u8 = 1;
 const SETTINGS: u8 = 2;
 const LIMIT: u8 = 4;
 const BLOCK: u8 = 8;
+/// Writes wait for fsyncUnlock.
+const HELD: u8 = 16;
+const READ: u8 = 32;
+const WRITE: u8 = 64;
 
 fn in_use(what: u8) -> bool {
-    IN_USE.load(Relaxed) & what != 0
+    IN_USE.load(SeqCst) & what != 0
 }
 fn set_use(what: u8, on: bool) {
-    if on { IN_USE.fetch_or(what, Release) } else { IN_USE.fetch_and(!what, Release) };
+    if on { IN_USE.fetch_or(what, SeqCst) } else { IN_USE.fetch_and(!what, SeqCst) };
+}
+
+/// Does an aggregation write what it finds to a collection?
+fn puts_out(body: &[u8]) -> bool {
+    get(body, b"pipeline").is_some_and(|p| p.items().any(|s| iter(s.v).any(|e| matches!(e.key, b"$out" | b"$merge"))))
+}
+/// While fsync holds the lock.
+pub fn hold(on: bool) {
+    set_use(HELD, on);
 }
 
 /// What there is to do before a command runs.
 pub fn start(cx: &mut Cx) -> Res<()> {
-    if IN_USE.load(Acquire) & !FILTERS == 0 {
+    if !in_use(!(FILTERS | READ)) {
         return Ok(());
     }
+    if in_use(HELD | WRITE) && session::writes(cx.name) && (cx.name != "aggregate" || puts_out(cx.body)) {
+        if in_use(HELD) {
+            return Err(cx.later(Duration::from_secs(1 << 30)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
+        }
+        let inside = get(cx.body, b"autocommit").is_some() && !matches!(cx.name, "commitTransaction" | "abortTransaction");
+        if !inside && cx.concern.as_ref().is_none_or(|c| c.from == IMPLICIT) {
+            let usual = CONCERNS.read().unwrap().write.clone();
+            cx.concern = match (usual, cx.concern.take()) {
+                (Some(d), Some(c)) if c.j || c.most != 0 => Some(Concern { w: d.w, from: CUSTOM, ..c }),
+                (d, c) => d.or(c),
+            };
+        }
+    }
     if in_use(LIMIT) && get(cx.body, b"maxTimeMS").is_none() && matches!(cx.name, "find" | "aggregate" | "count" | "distinct" | "dbHash") && cx.srv.auth && !cx.may(&On::Cluster, "bypassDefaultMaxTimeMS") {
-        let writes = get(cx.body, b"pipeline").is_some_and(|p| p.items().any(|s| iter(s.v).any(|e| matches!(e.key, b"$out" | b"$merge"))));
-        if !writes {
+        if !puts_out(cx.body) {
             exec::limit(&mut cx.run, CLUSTER.read().unwrap().get("defaultMaxTimeMS").map_or(0, |d| opt_int(d, "readOperations", 0)));
         }
     }
@@ -341,6 +373,164 @@ pub fn load(db: &Db) -> Res<()> {
         *BLOCKED.write().unwrap() = opt_str(&d, "blockUserWritesReason").unwrap_or(REASONS[0]).into();
         set_use(BLOCK, true);
     }
+    // looked at even if nothing is kept: a rollback may have taken it away
+    let mut c = Concerns { seen: now_ms(), ..Default::default() };
+    if let Some(d) = one(SETTINGS_OF_ALL, CONCERNS_ID)? {
+        c.read = opt_str(opt_doc(&d, "defaultReadConcern"), "level").and_then(level);
+        c.write = get(&d, b"defaultWriteConcern").and_then(|w| Concern::parse(&w, "setDefaultRWConcern").ok()).map(|w| Concern { from: CUSTOM, ..w });
+        c.at = get(&d, b"updateOpTime").filter(|e| e.t == TS).map(|e| rd64(e.v));
+        c.wall = get(&d, b"updateWallClockTime").and_then(|e| e.v.try_into().ok()).map_or(0, i64::from_le_bytes);
+    }
+    put_concerns(c);
+    Ok(())
+}
+
+// The usual read and write concern
+
+const SETTINGS_OF_ALL: &str = "config.settings";
+const CONCERNS_ID: &str = "ReadWriteConcernDefaults";
+#[derive(Clone, Default)]
+struct Concerns {
+    read: Option<&'static str>,
+    write: Option<Concern>,
+    /// When they were set: the optime, and by the clock. And when this member heard of it.
+    at: Option<u64>,
+    wall: i64,
+    seen: i64,
+}
+static CONCERNS: RwLock<Concerns> = RwLock::new(Concerns { read: None, write: None, at: None, wall: 0, seen: 0 });
+
+fn level(l: &str) -> Option<&'static str> {
+    ["local", "available", "majority"].into_iter().find(|x| *x == l)
+}
+fn put_concerns(c: Concerns) {
+    let (read, write) = (c.read.is_some(), c.write.is_some());
+    *CONCERNS.write().unwrap() = c;
+    set_use(READ, read);
+    set_use(WRITE, write);
+}
+pub fn has_read_default() -> bool {
+    in_use(READ)
+}
+/// The level that reads have which name none.
+pub fn read_default() -> &'static str {
+    CONCERNS.read().unwrap().read.unwrap_or("")
+}
+fn no_set(cx: &Cx) -> Res<()> {
+    if cx.srv.repl.is_some() { Ok(()) } else { err(51300, format!("'{}' is not supported on standalone nodes.", cx.name)) }
+}
+fn show_concerns(cx: &Cx, o: &mut Vec<u8>) {
+    let c = CONCERNS.read().unwrap().clone();
+    let r = o.begin_el(DOC, b"defaultReadConcern");
+    o.str("level", c.read.unwrap_or("local"));
+    o.end(r);
+    let w = o.begin_el(DOC, b"defaultWriteConcern");
+    match (&c.write, &cx.srv.repl) {
+        (Some(w), _) => w.put(o),
+        (None, Some(r)) => r.usual().put(o),
+        (None, None) => Concern { w: W::Mode("majority".into()), j: false, most: 0, from: IMPLICIT }.put(o),
+    }
+    o.end(w);
+    if let Some(at) = c.at {
+        o.raw(TS, b"updateOpTime", &at.to_le_bytes());
+        o.date("updateWallClockTime", c.wall);
+    }
+    let source = |set| if set { "global" } else { "implicit" };
+    o.str("defaultWriteConcernSource", source(c.write.is_some()));
+    o.str("defaultReadConcernSource", source(c.read.is_some()));
+}
+/// For serverStatus.
+pub fn concerns(cx: &Cx) -> Vec<u8> {
+    let mut o = vec![];
+    let d = o.begin();
+    show_concerns(cx, &mut o);
+    o.date("localUpdateWallClockTime", CONCERNS.read().unwrap().seen);
+    o.end(d);
+    o
+}
+fn get_concerns(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("inMemory", "b")])?;
+    no_set(cx)?;
+    show_concerns(cx, o);
+    if opt_bool(cx.body, "inMemory", false) {
+        o.bool("inMemory", true);
+    }
+    o.date("localUpdateWallClockTime", CONCERNS.read().unwrap().seen);
+    Ok(())
+}
+fn set_concerns(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("defaultReadConcern", "o"), ("defaultWriteConcern", "o")])?;
+    let given = |k: &[u8]| get(cx.body, k).filter(|e| e.t == DOC);
+    let (read, write) = (given(b"defaultReadConcern"), given(b"defaultWriteConcern"));
+    no_set(cx)?;
+    if read.is_none() && write.is_none() {
+        return bad("At least one of the \"defaultReadConcern\" or \"defaultWriteConcern\" fields must be present");
+    }
+    let _one = CHANGE.lock().unwrap();
+    let mut c = CONCERNS.read().unwrap().clone();
+    if let Some(e) = write {
+        if is_empty(e.v) {
+            if c.write.is_some() {
+                return err(20, "The global default write concern cannot be unset once it is set.");
+            }
+        } else {
+            let w = Concern::parse(&e, cx.name)?;
+            if w.from == IMPLICIT {
+                return bad("Default write concern must have 'w' field.");
+            }
+            if get(e.v, b"provenance").is_some() {
+                return bad("'provenance' must be unset in default write concern");
+            }
+            if w.w == W::N(0) {
+                return bad("Unacknowledged write concern is not suitable for the default write concern");
+            }
+            if let Some(r) = &cx.srv.repl
+                && let Err(e) = r.can_meet(&w.w)
+                && e.code == 79
+            {
+                return Err(e);
+            }
+            c.write = Some(Concern { from: CUSTOM, ..w });
+        }
+    }
+    if let Some(e) = read {
+        c.read = match opt_str(e.v, "level") {
+            None if is_empty(e.v) => None,
+            Some(l @ ("snapshot" | "linearizable")) => return bad(format!("level: '{l}' is not suitable for the default read concern")),
+            l => {
+                session::read_concern(cx, &e)?;
+                if let Some(x) = iter(e.v).find(|x| !matches!(x.key, b"level" | b"provenance")) {
+                    return bad(format!("'{}' is not suitable for the default read concern", String::from_utf8_lossy(x.key)));
+                }
+                if l.is_some() && get(e.v, b"provenance").is_some() {
+                    return bad("'provenance' must be unset in default read concern");
+                }
+                l.and_then(level)
+            }
+        };
+    }
+    (c.at, c.wall, c.seen) = (Some(cx.srv.db.log.clock().max(cx.srv.db.log.last().ts)), now_ms(), now_ms());
+    let mut d = vec![];
+    let at = d.begin();
+    d.str("_id", CONCERNS_ID);
+    if let Some(l) = c.read {
+        let r = d.begin_el(DOC, b"defaultReadConcern");
+        d.str("level", l);
+        d.end(r);
+    }
+    if let Some(w) = &c.write {
+        let x = d.begin_el(DOC, b"defaultWriteConcern");
+        w.put(&mut d);
+        d.end(x);
+    }
+    d.raw(TS, b"updateOpTime", &c.at.unwrap().to_le_bytes());
+    d.date("updateWallClockTime", c.wall);
+    d.end(at);
+    keep(&cx.srv.db, SETTINGS_OF_ALL, CONCERNS_ID, Some(&d))?;
+    let seen = c.seen;
+    put_concerns(c);
+    show_concerns(cx, o);
+    o.date("localUpdateWallClockTime", seen);
     Ok(())
 }
 

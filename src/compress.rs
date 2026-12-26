@@ -1,10 +1,60 @@
 //! Snappy, zlib and zstd for compressed messages (OP_COMPRESSED), each message on its own.
 //! `expand` reads what strangers send: every length and distance is checked, and all output goes through `Win`.
+use crate::bson::{DOC, Write};
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 pub const SNAPPY: u8 = 1;
 pub const ZLIB: u8 = 2;
 pub const ZSTD: u8 = 3;
+/// The kind of message that holds another one, and how much it puts before that: its kind, its size and the compressor.
+pub const OP: u32 = 2012;
+pub const HEAD: usize = 9;
+
+const NAMES: [&str; 4] = ["noop", "snappy", "zlib", "zstd"];
+/// Those in use, a bit for each.
+static IN_USE: AtomicU8 = AtomicU8::new(1 << SNAPPY | 1 << ZLIB | 1 << ZSTD);
+/// Bytes before and after, for expanding and for compressing with each.
+static BYTES: [[[AtomicU64; 2]; 2]; 4] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 2] }; 4];
+
+/// Sets those to use, a list of names or "disabled". False: there is one we don't know.
+pub fn choose(names: &str) -> bool {
+    if names == "disabled" {
+        IN_USE.store(0, Relaxed);
+        return true;
+    }
+    let all: Option<Vec<usize>> = names.split(',').map(|n| NAMES[1..].iter().position(|x| *x == n.trim()).map(|i| i + 1)).collect();
+    all.map(|a| IN_USE.store(a.iter().fold(0, |b, i| b | 1 << i), Relaxed)).is_some()
+}
+pub fn takes(kind: u8) -> bool {
+    kind < 8 && IN_USE.load(Relaxed) & 1 << kind != 0
+}
+/// Of the compressors a client offers, those we use too.
+pub fn common<'a>(offered: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    offered.filter(|n| NAMES.iter().position(|x| x == n).is_some_and(|i| takes(i as u8))).collect()
+}
+pub fn count(kind: u8, packed: bool, before: usize, after: usize) {
+    let [a, b] = &BYTES[kind as usize][packed as usize];
+    a.fetch_add(before as u64, Relaxed);
+    b.fetch_add(after as u64, Relaxed);
+}
+/// The counters, for serverStatus; and how much larger the messages were than what went over the network, in and out.
+pub fn stats(o: &mut Vec<u8>) -> [i64; 2] {
+    let mut saved = [0, 0];
+    for kind in [SNAPPY, ZSTD, ZLIB].into_iter().filter(|k| takes(*k)) {
+        let k = o.begin_el(DOC, NAMES[kind as usize].as_bytes());
+        for (i, name) in [(1, "compressor"), (0, "decompressor")] {
+            let [a, b] = [0, 1].map(|j| BYTES[kind as usize][i][j].load(Relaxed) as i64);
+            let d = o.begin_el(DOC, name.as_bytes());
+            o.i64("bytesIn", a);
+            o.i64("bytesOut", b);
+            o.end(d);
+            saved[i] += if i == 0 { b - a } else { a - b };
+        }
+        o.end(k);
+    }
+    saved
+}
 
 /// Tables for compressing. The vectors stay empty until a client turns compression on.
 struct Pack {

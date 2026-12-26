@@ -17,6 +17,7 @@ mod err;
 mod exec;
 mod expr;
 mod follow;
+mod gate;
 mod hash;
 mod index;
 mod lock;
@@ -63,6 +64,7 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --threads <n>      event loops (default: one per core)
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
   --auth             require users to sign in
+  --networkMessageCompressors <names>  how messages may be compressed for clients that ask for it (default: snappy,zstd,zlib), or disabled
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
 
 Replica sets (transactions and change streams need one, if only of one member):
@@ -147,6 +149,11 @@ fn main() {
             "--bind_ip" => bind = val(),
             "--threads" => threads = val().parse().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| fail("--threads needs a number from 1")),
             "--maxConns" => max = Some(val().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--maxConns needs a number from 1"))),
+            "--networkMessageCompressors" => {
+                if !compress::choose(&val()) {
+                    fail("--networkMessageCompressors takes snappy, zstd and zlib, separated by commas, or disabled");
+                }
+            }
             "--auth" => auth = true,
             "--keyFile" => {
                 auth::read_key(&val()).unwrap_or_else(|e| fail(e));

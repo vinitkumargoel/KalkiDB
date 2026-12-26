@@ -6,6 +6,7 @@ use crate::auth::{self, Scram};
 use crate::bson::*;
 use crate::bulk;
 use crate::check;
+use crate::compress;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
@@ -37,7 +38,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter::Peekable;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -79,7 +80,9 @@ pub struct Server {
     pub repl: Option<Arc<Repl>>,
     /// Commands that wait for news, and what wakes the threads that have them.
     pub asleep: AtomicUsize,
-    pub bell: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    pub bell: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
+    /// How often there was news of the replica set.
+    pub turn: AtomicU64,
     pub auth: bool,
     pub port: u16,
     pub tls: Option<Tls>,
@@ -115,6 +118,7 @@ impl Server {
             repl,
             asleep: AtomicUsize::new(0),
             bell: OnceLock::new(),
+            turn: AtomicU64::new(0),
             auth,
             port,
             tls,
@@ -139,7 +143,14 @@ impl Server {
         if self.asleep.load(SeqCst) > 0
             && let Some(b) = self.bell.get()
         {
-            b();
+            b(false);
+        }
+    }
+    /// The same when the replica set itself has changed.
+    pub fn turned(&self) {
+        self.turn.fetch_add(1, SeqCst);
+        if let Some(b) = self.bell.get() {
+            b(true);
         }
     }
     pub fn thread_stats(&self) -> Arc<Stats> {
@@ -178,6 +189,9 @@ impl Server {
                     self.quit.store(true, Release);
                     return stop();
                 }
+            }
+            if crate::gate::shut() {
+                continue;
             }
             if let Err(e) = self.db.tidy() {
                 if said.0 != e.msg || said.1.elapsed().as_secs() >= 600 {
@@ -225,6 +239,8 @@ pub struct Session {
     pub gone: Arc<AtomicBool>,
     /// Which versions of the API its commands asked for: 1 for version 1, 2 for none.
     pub apis: u8,
+    /// It has said hello. Only then may a client say what it is.
+    pub met: bool,
 }
 
 pub enum Kind {
@@ -290,7 +306,7 @@ pub struct Cx<'a> {
     /// The session of a retryable write or transaction.
     pub held: Option<Held>,
     /// What the command waits for before it answers.
-    concern: Option<Concern>,
+    pub concern: Option<Concern>,
     /// Some statement of a write failed, though the command did not.
     failed: bool,
     /// Statements that had been carried out before.
@@ -320,7 +336,8 @@ pub enum Outcome {
     /// The reply is written, but waits until other members have the write.
     Owes(u64, Box<Owed>),
     /// Has nothing to say yet: run it again when there is news, or at this time at the latest.
-    Later(Instant),
+    /// The command waits for news until then. `bool`: only for news of the replica set itself.
+    Later(Instant, bool),
     Close,
 }
 
@@ -392,6 +409,49 @@ pub fn write_error(e: &Err, o: &mut Vec<u8>) {
 /// Handles one complete message, adding any reply to o.
 /// `until`: the command has waited, and may do so until then.
 pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
+    if rd32(&m[12..]) == compress::OP { packed(srv, sess, stats, m, pooled, until, o) } else { plain(srv, sess, stats, m, pooled, until, o) }
+}
+/// Messages that hold more than this are left to the pool.
+const LARGE: usize = 256 << 10;
+/// The same for a compressed message, which gets a compressed reply.
+fn packed(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
+    let Some((h, data)) = m.split_at_checked(16 + compress::HEAD) else { return Outcome::Close };
+    let (op, size, kind) = (rd32(&h[16..]), rd32(&h[20..]) as usize, h[24]);
+    let most = if srv.auth && sess.users.is_empty() { MAX_STRANGER } else { MAX_MSG };
+    if op == compress::OP || size > most - 16 || !compress::takes(kind) {
+        return Outcome::Close;
+    }
+    if size > LARGE && !pooled {
+        return Outcome::Offload;
+    }
+    let mut whole = Vec::with_capacity(16 + size);
+    whole.extend_from_slice(&(16 + size as u32).to_le_bytes());
+    whole.extend_from_slice(&h[4..12]);
+    whole.extend_from_slice(&op.to_le_bytes());
+    if !compress::expand(kind, data, size, &mut whole) {
+        return Outcome::Close;
+    }
+    let start = o.len();
+    let r = plain(srv, sess, stats, &whole, pooled, until, o);
+    if matches!(r, Outcome::Done(_) | Outcome::Owes(..)) {
+        compress::count(kind, false, data.len(), size);
+    }
+    // a reply that is not finished goes as it is; it is short
+    if matches!(r, Outcome::Done(_)) && o.len() > start {
+        let reply = o.split_off(start + 16);
+        o.extend_from_slice(&o[start + 12..start + 16].to_vec());
+        o.extend_from_slice(&(reply.len() as u32).to_le_bytes());
+        o.push(kind);
+        let at = o.len();
+        compress::compress(kind, &reply, o);
+        compress::count(kind, true, reply.len(), o.len() - at);
+        let n = (o.len() - start) as u32;
+        o[start..start + 4].copy_from_slice(&n.to_le_bytes());
+        o[start + 12..start + 16].copy_from_slice(&compress::OP.to_le_bytes());
+    }
+    r
+}
+fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     let op = rd32(&m[12..]);
     let start = o.len();
     let parsed = parse_message(op, m);
@@ -441,9 +501,9 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
             o.truncate(start);
             return Outcome::Offload;
         }
-        Ran::Waits(t) => {
+        Ran::Waits(t, calm) => {
             o.truncate(start);
-            return Outcome::Later(t);
+            return Outcome::Later(t, calm);
         }
     };
     o.end(at);
@@ -536,7 +596,7 @@ enum Ran {
     Done(u64),
     Owes(u64, Box<Owed>),
     Moves,
-    Waits(Instant),
+    Waits(Instant, bool),
 }
 /// Runs a command into the reply document being built.
 /// `strict`: it came as MongoDB's present kind of message.
@@ -620,7 +680,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let mut unmet = false;
     let failed = match r {
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
-        Err(e) if e.code == LATER => return Ran::Waits(cx.until.unwrap()),
+        Err(e) if e.code == LATER => return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster")),
         Err(mut e) => {
             let label = match txn {
                 Some(true) if if op_ends(name) { matches!(e.code, txn::NO_TXN | CONFLICT) } else { txn::transient(e.code) } => "TransientTransactionError",
@@ -679,6 +739,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         // only the first statement of a transaction says how all of it reads
         let level = cx.asks.concern.filter(|_| cx.asks.txn != 1).unwrap_or(0);
         stats.add(status::LEVEL + level + if cx.asks.txn > 0 { status::IN_TXN } else { 0 }, 1);
+        if level == 0 && state::has_read_default() {
+            status::note(if cx.asks.txn > 0 { Event::TxnReadDefault } else { Event::ReadDefault }, 1);
+        }
     }
     if cx.sess.apis != 3 {
         let api = if cx.asks.api { 1 } else { 2 };
@@ -722,7 +785,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if failed.as_ref().is_some_and(|e| e.code == TIMEOUT) {
         stats.add(status::TIMEOUTS, 1);
     }
-    if profiling {
+    if profiling && !crate::gate::shut() {
         admin::profile(&mut cx, start.unwrap().elapsed(), o.len() - mark, failed.as_ref());
     }
     if !several && cx.concern.as_ref().is_some_and(|c| c.j || c.majority()) {
@@ -963,8 +1026,9 @@ impl<'a> Cx<'a> {
         }
         repl::readable(self)?;
         let rc = opt_doc(self.body, "readConcern");
-        if self.held.is_none() && !is_empty(rc) {
-            let level = opt_str(rc, "level").unwrap_or("");
+        let usual = if state::has_read_default() && self.held.is_none() && session::reads(self.name) && opt_str(rc, "level").is_none() { state::read_default() } else { "" };
+        if self.held.is_none() && (!is_empty(rc) || !usual.is_empty()) {
+            let level = opt_str(rc, "level").unwrap_or(usual);
             let after = get(rc, b"afterClusterTime").filter(|e| e.t == TS).map_or(0, |e| rd64(e.v));
             let several = self.srv.repl.as_ref().is_some_and(|r| r.several());
             if level == "linearizable" && !log.can_write() {
@@ -1021,6 +1085,10 @@ impl<'a> Cx<'a> {
         }
         db.log.ask_sync(db.log.written());
         Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
+    }
+    /// Has the command waited already, and now runs again?
+    pub fn waited(&self) -> bool {
+        self.until.is_some()
     }
     /// The error that makes a command wait for news, for `most` or maxTimeMS at the longest. None: it has waited long enough.
     pub fn later(&mut self, most: Duration) -> Option<Err> {
@@ -1305,7 +1373,8 @@ fn options(name: &str) -> Option<&'static [&'static str]> {
         "logout" => &[],
         "rotateCertificates" => &["message"],
         "connectionStatus" => &["showPrivileges"],
-        "ping" | "drop" | "dropDatabase" | "endSessions" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
+        "fsync" => &["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"],
+        "ping" | "drop" | "dropDatabase" | "endSessions" | "refreshSessions" | "fsyncUnlock" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
         _ => return users::options(name).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
     })
 }
@@ -2381,9 +2450,7 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
     }
     check_id(&id).map_err(|e| refused(e, by))?;
     cx.run.free(ns)?;
-    if cx.held.is_some() {
-        oplog::marks(oplog::UPSERT);
-    }
+    let was = if cx.held.is_some() { oplog::marks(oplog::UPSERT) } else { 0 };
     let c = cx.coll_or_new(ns)?;
     let new = fit(&c, &new, None, opt_bool(cx.body, "bypassDocumentValidation", false)).map_err(|e| refused(e, by))?.into_owned();
     let view = cx.run.view.clone();
@@ -2400,6 +2467,7 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
         let mut d = c.change()?;
         check_live(&c)?;
         if exec::exists_locked(db, &c, &d, q, &mut cx.run)? {
+            oplog::marks(was); // it will be changed instead
             return Ok(None);
         }
         match d.insert(&db.log, &c, &new) {
