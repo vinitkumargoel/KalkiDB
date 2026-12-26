@@ -12,6 +12,7 @@ use std::sync::Arc;
 /// The router's idea of where the documents are is out of date.
 pub const STALE: i32 = 13388;
 
+#[derive(Clone)]
 pub struct Home {
     pub name: String,
     pub primary: String,
@@ -20,6 +21,7 @@ pub struct Home {
     /// When it came to its shard; 0: it has always been there.
     pub since: u64,
 }
+#[derive(Clone)]
 pub struct Chunk {
     /// Its lower bound as a key; the next chunk's is its upper one.
     pub lo: Vec<u8>,
@@ -30,7 +32,10 @@ pub struct Chunk {
     pub at: u64,
     /// When it came to its shard. What was there before cannot be read there.
     pub since: u64,
+    /// From when on it was where before, the newest first.
+    pub before: Vec<(u64, Arc<str>)>,
 }
+#[derive(Clone)]
 pub struct Table {
     /// Its document in config.collections.
     pub doc: Vec<u8>,
@@ -44,6 +49,7 @@ pub struct Table {
     pub whole: bool,
     pub chunks: Vec<Chunk>,
 }
+#[derive(Clone)]
 pub struct Route {
     pub ns: String,
     pub home: Option<Home>,
@@ -209,6 +215,10 @@ impl Table {
     pub fn since(&self, shard: &str) -> u64 {
         self.chunks.iter().filter(|c| *c.shard == *shard).map(|c| c.since).max().unwrap_or(0)
     }
+    /// Has a chunk changed its shard after that time?
+    pub fn newer(&self, ts: u64) -> bool {
+        self.chunks.iter().any(|c| c.since > ts)
+    }
     /// The shards that have chunks, in order.
     pub fn owners(&self) -> Vec<&str> {
         let mut v: Vec<&str> = self.chunks.iter().map(|c| &*c.shard).collect();
@@ -237,6 +247,17 @@ impl Table {
     }
 }
 impl Route {
+    /// The shards as they were at an earlier time, for who reads what there was then.
+    pub fn at_time(&self, ts: u64) -> Res<Route> {
+        let mut r = self.clone();
+        for c in r.table.iter_mut().flat_map(|t| &mut t.chunks).filter(|c| c.since > ts) {
+            let Some(old) = c.before.iter().find(|x| x.0 <= ts) else {
+                return err(246, format!("Unable to read from a snapshot of {}: it is not known any more where all of its data was at that time", self.ns));
+            };
+            (c.since, c.shard) = old.clone();
+        }
+        Ok(r)
+    }
     /// When the last of what this shard has of it came there.
     pub fn since(&self, shard: &str) -> u64 {
         match &self.table {
@@ -257,17 +278,20 @@ impl Route {
                 let mut names: Vec<Arc<str>> = vec![];
                 let mut chunks = vec![];
                 for e in get(d, b"chunks").iter().flat_map(|a| a.items()) {
-                    let s = opt_str(e.v, "shard").unwrap_or("");
-                    let shard = match names.iter().find(|n| ***n == *s) {
-                        Some(n) => n.clone(),
-                        None => {
+                    let mut named = |d| {
+                        let s = opt_str(d, "shard").unwrap_or("");
+                        names.iter().find(|n| ***n == *s).cloned().unwrap_or_else(|| {
                             names.push(s.into());
                             names.last().unwrap().clone()
-                        }
+                        })
                     };
+                    let shard = named(e.v);
+                    let old = get(e.v, b"history");
+                    let old = old.iter().flat_map(|h| h.items()).skip(1);
+                    let before = old.filter_map(|h| Some((get(h.v, b"validAfter").filter(|t| t.t == TS).map(|t| rd64(t.v))?, named(h.v)))).collect();
                     let time = |k: &str| get(e.v, k.as_bytes()).filter(|t| t.t == TS).map_or(0, |t| rd64(t.v));
                     let (min, max) = (opt_doc(e.v, "min").to_vec(), opt_doc(e.v, "max").to_vec());
-                    chunks.push(Chunk { lo: key.bound(&min), min, max, shard, at: time("lastmod"), since: time("onCurrentShardSince") });
+                    chunks.push(Chunk { lo: key.bound(&min), min, max, shard, at: time("lastmod"), since: time("onCurrentShardSince"), before });
                 }
                 chunks.sort_by(|a, b| a.lo.cmp(&b.lo));
                 // read while they changed, two of them may overlap or leave a gap

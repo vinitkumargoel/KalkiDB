@@ -288,6 +288,8 @@ pub struct Cur {
     command: Vec<u8>,
     /// The snapshot it reads, unless that is its transaction's.
     view: Option<View>,
+    /// The time of that, or the one that all shards read at.
+    at: Option<u64>,
     /// The transaction it was opened in.
     txn: Option<i64>,
     /// The collation it compares with.
@@ -1074,18 +1076,23 @@ impl<'a> Cx<'a> {
             Need::Of(a) => self.need(c.split_once('.').map_or(On::Db(c), |(d, c)| On::Ns(d, c)), a),
         }
     }
-    /// What only members of a replica set look at: the session, cluster times, and which version to read.
-    fn member(&mut self) -> Res<()> {
-        let log = &self.srv.db.log;
+    /// Takes over the newest cluster time that the client knows of.
+    pub fn hears(&self) -> Res<()> {
         if let Some(t) = get(self.body, b"$clusterTime").filter(|e| e.t == DOC).and_then(|e| get(e.v, b"clusterTime")).filter(|e| e.t == TS).map(|e| rd64(e.v))
-            && t > log.clock()
+            && t > if router::on() { mesh::clock() } else { self.srv.db.log.clock() }
         {
             // a time far ahead would leave no room for optimes
             if (t >> 32) as i64 > exec::now_ms() / 1000 + 365 * 86400 {
                 return err(205, format!("New $clusterTime, {}, is too far from this node's wall clock time, {}.", t >> 32, exec::now_ms() / 1000));
             }
-            log.advance(t);
+            if router::on() { mesh::hear(t) } else { self.srv.db.log.advance(t) }
         }
+        Ok(())
+    }
+    /// What only members of a replica set look at: the session, cluster times, and which version to read.
+    fn member(&mut self) -> Res<()> {
+        self.hears()?;
+        let log = &self.srv.db.log;
         oplog::begin(None);
         self.held = txn::enter(self)?;
         if let Some(h) = &self.held {
@@ -1753,12 +1760,13 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         waits: tails && (cx.name == "aggregate" || opt_bool(cx.body, "awaitData", false)),
         plan: String::new(),
         command: vec![],
+        at: if router::on() { router::moment() } else { cx.run.view.as_ref().filter(|v| v.txn.is_none()).map(|v| v.snap.ts) },
         view: cx.run.view.clone().filter(|v| v.txn.is_none()),
         txn: txn_number(cx.body),
         rule: collation::current(),
     });
     let c = o.begin_el(DOC, b"cursor");
-    let ns = cur.ns.clone();
+    let (ns, time) = (cur.ns.clone(), cur.at);
     let bulk = cx.name == "bulkWrite";
     let lead = cx.name.starts_with("list") || bulk; // these name the cursor before its documents, as in MongoDB
     let mut at = 0;
@@ -1799,8 +1807,8 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     if !lead || bulk {
         o.str("ns", &ns);
     }
-    if let Some(v) = cx.run.view.as_ref().filter(|v| v.txn.is_none() && cx.run.plan != "EOF") {
-        o.raw(TS, b"atClusterTime", &v.snap.ts.to_le_bytes());
+    if let Some(t) = time.filter(|_| cx.run.plan != "EOF") {
+        o.raw(TS, b"atClusterTime", &t.to_le_bytes());
     }
     o.end(c);
     Ok(())
@@ -1965,8 +1973,8 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.i64("id", if more { id } else { 0 });
     o.str("ns", &cur.ns);
-    if let Some(v) = &cur.view {
-        o.raw(TS, b"atClusterTime", &v.snap.ts.to_le_bytes());
+    if let Some(t) = cur.at {
+        o.raw(TS, b"atClusterTime", &t.to_le_bytes());
     }
     o.end(c);
     if more {

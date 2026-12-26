@@ -548,6 +548,12 @@ fn put_routing(srv: &Server, ns: &str, o: &mut Vec<u8>) -> Res<()> {
                     o.el(&e);
                 }
             }
+            // where it was before matters as long as someone may read what there was then
+            if get(d, b"onCurrentShardSince").is_some_and(|t| rd64(t.v) >> 32 > (crate::exec::now_ms() / 1000 - 600) as u64)
+                && let Some(h) = get(d, b"history").filter(|h| h.items().count() > 1)
+            {
+                o.el(&h);
+            }
             o.end(x);
         }
         o.end(a);

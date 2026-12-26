@@ -139,6 +139,8 @@ struct Kept {
     snaps: VecDeque<(i64, Snap)>,
     /// The newest snapshot read here.
     used: i64,
+    /// When it was last heard that such reads happen: here, or at another member.
+    asked: i64,
     /// What the file says.
     saved: Vec<(i64, u64)>,
 }
@@ -171,11 +173,19 @@ impl Window {
         let mut w = self.0.lock().unwrap();
         let now = now_ms();
         let first = now - std::mem::replace(&mut w.used, now) > window();
+        w.asked = now;
         w.add(now, || Some(snap.clone()));
         first && window() > 0
     }
     /// Another member has had such reads.
     pub fn follow(&self, log: &Arc<Log>) {
+        let mut w = self.0.lock().unwrap();
+        let now = now_ms();
+        w.asked = now;
+        w.add(now, || log.snapshot(None));
+    }
+    /// A shard may be asked for a time that another one or a router chose, so it always remembers the last seconds.
+    pub fn go_along(&self, log: &Arc<Log>) {
         self.0.lock().unwrap().add(now_ms(), || log.snapshot(None));
     }
     /// Were there such reads here lately?
@@ -187,6 +197,11 @@ impl Window {
         let mut w = self.0.lock().unwrap();
         let old = now_ms() - window();
         let mut n = w.snaps.iter().take_while(|x| x.0 < old).count();
+        if w.asked < old {
+            // nobody reads such things: all but the last that reaches back far enough
+            let enough = now_ms() - window() / 16;
+            n = n.max(w.snaps.iter().filter(|x| x.0 < enough).count().saturating_sub(1));
+        }
         if held > HISTORY {
             n = n.max(w.snaps.len().div_ceil(2));
         }

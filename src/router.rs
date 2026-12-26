@@ -79,6 +79,7 @@ pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         cx.run.heavy()?;
     }
     guard::check(cx)?;
+    cx.hears()?;
     across::enter(cx)?;
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
     let r = if ends { across::end(cx, cx.srv.mesh.as_ref().unwrap(), o) } else { go(cx, local, o) };
@@ -99,6 +100,22 @@ fn go(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
     }
     cx.run.heavy()?;
     keep_options(cx);
+    let start = o.len();
+    let mut tries = 0;
+    loop {
+        match far_off(cx, local, o) {
+            // the time was chosen here, so any newer one will do as well
+            Err(e) if matches!(e.code, crate::txn::SNAPSHOT_GONE | 246) && tries < 20 && moment().is_some() && get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_none() => {
+                std::thread::sleep(Duration::from_millis(tries));
+                tries += 1;
+                o.truncate(start);
+                keep_options(cx);
+            }
+            r => return r,
+        }
+    }
+}
+fn far_off(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
     let mut r = R { m: cx.srv.mesh.as_ref().unwrap(), cx };
     match r.cx.name {
         "find" => r.find(local, o),
@@ -200,6 +217,11 @@ fn keep_options(cx: &Cx) {
 }
 pub fn options() -> Vec<u8> {
     OPTIONS.with_borrow(Clone::clone)
+}
+/// The time that a command outside a transaction reads at.
+pub fn moment() -> Option<u64> {
+    let o = OPTIONS.with_borrow(|o| if o.is_empty() { vec![] } else { doc(|d| d.extend_from_slice(o)) });
+    get(opt_doc(&o, "readConcern"), b"atClusterTime").filter(|e| e.t == TS && get(&o, b"autocommit").is_none()).map(|e| rd64(e.v))
 }
 pub fn set_options(o: Vec<u8>) {
     OPTIONS.set(o);
@@ -418,6 +440,14 @@ fn route(m: &Mesh, ns: &str) -> Res<Arc<Route>> {
     }
     Ok(r)
 }
+/// Where a collection is, or was at the time that the command reads at.
+fn placed(m: &Mesh, ns: &str) -> Res<Arc<Route>> {
+    let r = route(m, ns)?;
+    match moment() {
+        Some(t) if r.sharded().is_some_and(|x| x.newer(t)) => Ok(Arc::new(r.at_time(t)?)),
+        _ => Ok(r),
+    }
+}
 /// Runs `f` again when the router's knowledge was out of date, or, where that does no harm, when a shard got a new primary.
 fn repeat<T>(m: &Mesh, ns: &[&str], safe: bool, mut f: impl FnMut() -> Res<T>) -> Res<T> {
     let end = Instant::now() + mesh::PATIENCE;
@@ -473,7 +503,7 @@ impl<'a> R<'a, '_> {
         get(self.cx.body, b"autocommit").is_some()
     }
     fn route(&self, ns: &str) -> Res<Arc<Route>> {
-        route(self.m, ns)
+        placed(self.m, ns)
     }
     /// The command as it goes to a shard.
     fn body(&self, r: &Route, without: &[&str], f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
@@ -612,8 +642,6 @@ impl<'a> R<'a, '_> {
             let g = open(self.m, &to, q.sort.clone(), q.skip, q.limit, false)?;
             Ok((g, if late { proj.clone() } else { None }))
         })
-        .or_else(|e| if e.code == ELSEWHERE { err(ELSEWHERE, e.msg) } else { Err(e) })
-        .or_else(|e| if e.code == ELSEWHERE { Err(e) } else { Err(e) })
         .map_or_else(|e| if e.code == ELSEWHERE { Ok((None, None)) } else { Err(e) }, |(g, p)| Ok((Some(g), p)))?;
         let Some(g) = g else {
             // a view whose documents are on several shards
@@ -696,6 +724,7 @@ impl<'a> R<'a, '_> {
             }
             let to: Vec<&str> = match r.sharded() {
                 None => vec![r.seat()],
+                Some(_) if moment().is_some() => return err(72, "Cannot run 'distinct' on a sharded collection with readConcern level 'snapshot'"),
                 Some(t) => t.aim(&m),
             };
             let body = self.body(&r, &[], |_| ());
@@ -728,6 +757,9 @@ impl<'a> R<'a, '_> {
             r => r?,
         };
         o.raw(ARRAY, b"values", &v.b);
+        if let Some(t) = moment() {
+            o.raw(TS, b"atClusterTime", &t.to_le_bytes());
+        }
         Ok(())
     }
     fn changes(&mut self, p: &El, e: &El, batch: usize, o: &mut Vec<u8>) -> Res<()> {
@@ -1037,7 +1069,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
 }
 #[allow(clippy::too_many_arguments)]
 fn once(m: &Mesh, db: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8>], rest: &[u8], vars: &[(String, V<'static>)], apart: bool) -> Res<Agg> {
-    let r = route(m, ns)?;
+    let r = placed(m, ns)?;
     if r.home.is_none() {
         let mut s = parsed(db, p)?;
         agg::bind(&mut s, vars);
@@ -1081,7 +1113,7 @@ fn once(m: &Mesh, db: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8
     if to.len() == 1 && !apart {
         let mut all = true;
         for n in others {
-            let x = route(m, n)?;
+            let x = placed(m, n)?;
             all &= x.home.is_none() || x.sharded().is_none() && x.seat() == to[0] && r.table.is_none() && x.table.is_none();
         }
         if all {

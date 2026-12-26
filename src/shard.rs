@@ -540,7 +540,14 @@ pub fn entered(cx: &mut Cx) -> Res<()> {
             *x = None;
         }
     });
-    if NOW.with_borrow(|n| n.route.as_ref().is_some_and(|r| r.since(&n.me) > v.snap.ts)) && (cx.held.is_some() || get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_some()) {
+    let given = get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_some();
+    if let Some((r, me)) = NOW.with_borrow(|n| n.route.clone().filter(|r| given && cx.held.is_none() && r.sharded().is_some_and(|t| t.newer(v.snap.ts))).map(|r| (r, n.me.clone()))) {
+        // what has moved since then is still read where it was
+        let r = Arc::new(r.at_time(v.snap.ts)?);
+        NOW.with_borrow_mut(|n| (n.only, n.route) = (Some(Piece::Own(r.clone(), me, None)), Some(r)));
+        return Ok(());
+    }
+    if NOW.with_borrow(|n| n.route.as_ref().is_some_and(|r| r.since(&n.me) > v.snap.ts)) && (cx.held.is_some() || given) {
         return err(246, "Unable to read from a snapshot due to pending collection catalog changes: some of the data came to this shard after that time");
     }
     Ok(())
@@ -691,6 +698,7 @@ pub fn run(srv: &Arc<Server>) {
     let mut since: HashMap<String, Instant> = HashMap::new();
     let mut old = Instant::now();
     while !crate::stopped() {
+        srv.db.window.go_along(&srv.db.log);
         std::thread::sleep(Duration::from_millis(500));
         if !srv.db.log.can_write() {
             since.clear();
