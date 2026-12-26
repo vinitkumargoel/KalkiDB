@@ -5,11 +5,12 @@ use crate::bson::*;
 use crate::err::*;
 use crate::index::{Index, MAX_KEY, cut_key};
 use crate::log::{Log, Snap};
-use crate::store::{Coll, Data};
+use crate::exec::now_ms;
+use crate::store::{Coll, Data, write_whole};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
 
 /// A transaction has claimed the document or key: wait for its end and try again.
 pub const WAIT: i32 = -3;
@@ -122,32 +123,86 @@ pub struct Overlay {
 }
 
 /// Snapshots kept open for a while so that later commands can read the same moment again, as snapshot sessions do.
-/// Empty until the first such read, so a server that has none pays nothing.
+/// Empty until the first such read, so a server that has none pays nothing. A file lists them: after a restart the same
+/// moments are readable again. Members of a set tell each other, as such a session may go on at any of them.
 #[derive(Default)]
-pub struct Window(Mutex<VecDeque<(Instant, Snap)>>);
+pub struct Window(Mutex<Kept>);
+#[derive(Default)]
+struct Kept {
+    /// When each was opened, in milliseconds since 1970.
+    snaps: VecDeque<(i64, Snap)>,
+    /// The newest snapshot read here.
+    used: i64,
+    /// What the file says.
+    saved: Vec<(i64, u64)>,
+}
 /// minSnapshotHistoryWindowInSeconds.
 pub static WINDOW: AtomicU64 = AtomicU64::new(300);
 /// Bytes that remembering replaced versions may take before old ones go early.
 const HISTORY: usize = 64 << 20;
+/// Versions remembered while the log is read at a start. They are the same ones, so there is the same limit.
+pub const HISTORY_READ: usize = HISTORY / 120;
+fn window() -> i64 {
+    WINDOW.load(Relaxed) as i64 * 1000
+}
+/// The snapshots that were open when the server stopped, as far as they are not too old.
+pub fn kept_before(dir: &Path) -> Vec<(i64, u64)> {
+    let b = std::fs::read(dir.join("snapshots")).unwrap_or_default();
+    let Some((sum, list)) = b.split_first_chunk() else { return vec![] };
+    if u64::from_le_bytes(*sum) != hash_bytes(5, list) {
+        return vec![];
+    }
+    let now = now_ms();
+    list.chunks_exact(16).map(|x| (rd64(x) as i64, rd64(&x[8..]))).filter(|x| (now - window()..=now).contains(&x.0)).collect()
+}
 impl Window {
-    /// Everything since the oldest snapshot stays readable, so one now and then is enough.
-    pub fn keep(&self, snap: &Snap) {
+    /// Goes on with the snapshots from before a start.
+    pub fn go_on(&self, snaps: impl IntoIterator<Item = (i64, Snap)>) {
+        self.0.lock().unwrap().snaps.extend(snaps);
+    }
+    /// Everything since the oldest snapshot stays readable, so one now and then is enough. True for the first read in a while.
+    pub fn keep(&self, snap: &Snap) -> bool {
         let mut w = self.0.lock().unwrap();
-        let apart = Duration::from_millis(WINDOW.load(Relaxed) * 1000 / 16);
-        if !apart.is_zero() && w.back().is_none_or(|(t, _)| t.elapsed() > apart) {
-            w.push_back((Instant::now(), snap.clone()));
-        }
+        let now = now_ms();
+        let first = now - std::mem::replace(&mut w.used, now) > window();
+        w.add(now, || Some(snap.clone()));
+        first && window() > 0
+    }
+    /// Another member has had such reads.
+    pub fn follow(&self, log: &Arc<Log>) {
+        self.0.lock().unwrap().add(now_ms(), || log.snapshot(None));
+    }
+    /// Were there such reads here lately?
+    pub fn used(&self) -> bool {
+        now_ms() - self.0.lock().unwrap().used < window()
     }
     /// Closes snapshots that are too old, or of which too much has to be remembered.
-    pub fn trim(&self, held: usize) {
-        let most = Duration::from_secs(WINDOW.load(Relaxed));
+    pub fn trim(&self, held: usize, dir: &Path) {
         let mut w = self.0.lock().unwrap();
-        while w.front().is_some_and(|(t, _)| t.elapsed() > most) {
-            w.pop_front();
-        }
+        let old = now_ms() - window();
+        let mut n = w.snaps.iter().take_while(|x| x.0 < old).count();
         if held > HISTORY {
-            let n = w.len().div_ceil(2);
-            w.drain(..n);
+            n = n.max(w.snaps.len().div_ceil(2));
+        }
+        let list: Vec<(i64, u64)> = w.snaps.iter().skip(n).map(|x| (x.0, x.1.ts)).collect();
+        if list != w.saved {
+            // before they are closed: the file must not name one whose versions may be gone
+            let b: Vec<u8> = list.iter().flat_map(|x| [x.0 as u64, x.1]).flat_map(u64::to_le_bytes).collect();
+            let r = write_whole(&dir.join("snapshots"), &[&hash_bytes(5, &b).to_le_bytes(), &b]);
+            if let Err(e) = r {
+                eprintln!("cannot note which snapshots are open: {e}");
+                return;
+            }
+            w.saved = list;
+        }
+        w.snaps.drain(..n);
+    }
+}
+impl Kept {
+    fn add(&mut self, now: i64, snap: impl FnOnce() -> Option<Snap>) {
+        let apart = window() / 16;
+        if apart > 0 && self.snaps.back().is_none_or(|(t, _)| now - t > apart || now < *t) {
+            self.snaps.extend(snap().map(|s| (now, s)));
         }
     }
 }

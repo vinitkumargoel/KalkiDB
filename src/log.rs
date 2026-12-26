@@ -859,6 +859,13 @@ impl Log {
         self.oldest.store(*s.first_key_value().unwrap().0, Release);
         Some(Snap { log: self.clone(), ts })
     }
+    /// The same for an optime from before a start, when everything replaced since has been found in the log again.
+    pub fn snapshot_again(self: &Arc<Log>, ts: u64) -> Snap {
+        let mut s = self.snaps.lock().unwrap();
+        *s.entry(ts).or_default() += 1;
+        self.oldest.store(*s.first_key_value().unwrap().0, Release);
+        Snap { log: self.clone(), ts }
+    }
     /// Versions replaced at or before this optime are of no use to anyone.
     pub fn oldest(&self) -> u64 {
         self.oldest.load(Acquire).min(self.ts.load(Acquire))

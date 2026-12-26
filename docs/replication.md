@@ -23,6 +23,9 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - A transaction reads as of one optime, the snapshot. Its own writes stay in memory, in an overlay per collection.
 - While a snapshot is open, each write also notes which record it replaced and when (`Data::past`). Old versions are still in the log,
   so this costs a few bytes, and it is dropped when the last snapshot that needs it closes.
+- Snapshot reads keep a snapshot open for `minSnapshotHistoryWindowInSeconds`, so that later reads can ask for the same moment. A file lists
+  these; a start finds the versions replaced since in the log again. Members tell each other that there are such reads, and then all keep
+  snapshots, so a session can go on at the next primary. Without such reads nothing is kept.
 - A read inside a snapshot uses the ordinary plan for records that have not changed since, then looks at the changed ones one by one.
 - A record a transaction has written is claimed. Another transaction that wants it, or that finds it changed since its snapshot, fails at once
   with `WriteConflict`; a write outside any transaction waits until the claim is gone. Keys of unique indexes are claimed as well.
@@ -72,6 +75,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 
 ## Not the same as MongoDB
 
+- The history for snapshot reads begins with the first such read. A start loses the part before the last drop or rename of a collection.
 - Members with `buildIndexes: false` build indexes all the same.
 - After a rollback or a first copy, parameters set with `setParameter` while running are back at what the command line says.
 - A secondary pauses replication while it builds an index.

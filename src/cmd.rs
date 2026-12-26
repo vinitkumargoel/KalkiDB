@@ -986,11 +986,19 @@ impl<'a> Cx<'a> {
                     return self.common_view(after);
                 }
                 let Some(snap) = log.snapshot(at) else { return err(txn::SNAPSHOT_GONE, "Read timestamp is older than the oldest available timestamp.") };
-                self.srv.db.window.keep(&snap);
+                self.keep(&snap);
                 self.run.view = Some(View { snap, txn: None });
             }
         }
         Ok(())
+    }
+    /// Later commands may ask for the same moment again, also at another member.
+    fn keep(&self, snap: &crate::log::Snap) {
+        if self.srv.db.window.keep(snap)
+            && let Some(r) = self.srv.repl.as_ref().filter(|r| r.several())
+        {
+            r.beat_now(&mut r.lock());
+        }
     }
     /// Reads what a majority of the members has, once that includes `after`.
     fn common_view(&mut self, after: u64) -> Res<()> {
@@ -1000,7 +1008,7 @@ impl<'a> Cx<'a> {
             && safe > 0
             && let Some(snap) = db.log.snapshot(Some(safe))
         {
-            db.window.keep(&snap);
+            self.keep(&snap);
             self.run.view = Some(View { snap, txn: None });
             return Ok(());
         }
