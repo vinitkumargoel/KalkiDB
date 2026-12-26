@@ -11,6 +11,9 @@
 //! at: they can tell what a program may as well not know. Programs from before there was a format, which wrote 0 there, look at
 //! neither format nor features. Only a new magic keeps those out.
 //!
+//! Formats: 0 and 1 are the same. Since 2 the checksum of a record covers all of it, see fold(); its magic is new, because programs
+//! from before there was a format would take its records for a write cut short, and drop them.
+//!
 //! On a member of a replica set the log is the oplog too: a replicated record carries a trailer behind its document, which
 //! rec() splits off. Records of one transaction form a group, written in one go: all but the last say that more follow, and a
 //! segment's header says whether it starts inside a group. A group without its end at the end of the log never happened.
@@ -38,11 +41,13 @@ const SLOTS: usize = 8192; // 512 GB
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
 const RESTORE: &str = "Restore a backup, or delete the file \"list\" to go on without what is lost";
-const MAGIC: &[u8; 8] = b"SPDBSEG1";
-/// The newest format this program reads, and the one it writes. 0 is from before formats were counted and the same as 1.
+const MAGIC: &[u8; 8] = b"SPDBSEG2";
+/// Up to format 1.
+const MAGIC_1: &[u8; 8] = b"SPDBSEG1";
+/// The newest format this program reads, and the one it writes. 0 is from before formats were counted.
 /// One more when any older program would misread a segment. A segment keeps the format it began with, so one of an older format
 /// must not get records of a newer one: begin a new segment.
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 /// The features this program knows, one bit each: what only some segments have, and who doesn't know it can't read them. A segment
 /// has a feature's bit from its beginning, and only if it may use it: once the last of them is cleaned away, older programs can read
 /// the data again.
@@ -158,6 +163,8 @@ struct Tail {
     group: bool,
     /// Bytes written since the last mark.
     unmarked: u64,
+    /// The active segment is of an older format, so the next record begins a new one.
+    old: bool,
 }
 
 impl Tail {
@@ -185,7 +192,7 @@ impl New<'_> {
     }
     /// The checksum of everything but the stamp, worked out before the log is locked.
     fn sum(&self) -> u32 {
-        checksum(self.head(), self.coll, self.rid, self.data) ^ self.op.map_or(0, |(e, _)| sum_extras(e))
+        checksum(fold, self.head(), self.coll, self.rid, self.data) ^ self.op.map_or(0, |(e, _)| sum_extras(fold, e))
     }
     fn stamp(&mut self, s: Stamp) {
         if let Some((_, own)) = &mut self.op {
@@ -319,18 +326,29 @@ pub fn padded(n: usize) -> usize {
 pub fn rec_size(n: usize) -> u64 {
     (RHDR + padded(n)) as u64
 }
-fn checksum(a: u32, coll: u32, rid: u32, data: &[u8]) -> u32 {
-    let h = hash_bytes((a as u64) << 32 | rid as u64, data) ^ (coll as u64).wrapping_mul(0x9E3779B97F4A7C15);
-    fold(h)
+type Fold = fn(u64) -> u32;
+fn checksum(fold: Fold, a: u32, coll: u32, rid: u32, data: &[u8]) -> u32 {
+    fold(hash_bytes((a as u64) << 32 | rid as u64, data) ^ (coll as u64).wrapping_mul(K))
 }
+const K: u64 = 0x9E3779B97F4A7C15;
+/// Makes 32 bits of a hash, each of which depends on all of its bits.
 fn fold(h: u64) -> u32 {
+    (h.wrapping_mul(K) >> 32) as u32
+}
+/// The same up to format 1. It undoes the last step of hash_bytes(), and what is left does not depend on the upper half of the last
+/// 8 bytes: a change there goes unnoticed.
+fn fold_1(h: u64) -> u32 {
     (h ^ h >> 32) as u32
 }
-fn sum_extras(e: &[u8]) -> u32 {
+fn sum_extras(fold: Fold, e: &[u8]) -> u32 {
     fold(hash_bytes(2, e))
 }
-fn sum_stamp(s: &[u8; STAMP]) -> u32 {
+fn sum_stamp(fold: Fold, s: &[u8; STAMP]) -> u32 {
     fold(hash_bytes(3, s))
+}
+/// The checksum of a header's last part, the same in all formats. Its 12 bytes end in the lower half that fold_1() does cover.
+fn sum_before(h: &[u8]) -> u32 {
+    fold_1(hash_bytes(4, &h[48..60]))
 }
 /// Asks the processor to load the memory at p ahead of its use.
 #[inline]
@@ -367,7 +385,7 @@ fn header(file: &File) -> io::Result<[u8; SHDR as usize]> {
     Ok(h)
 }
 fn intact(h: &[u8]) -> bool {
-    &h[..8] == MAGIC && hash_bytes(1, &h[8..32]) == rd64(&h[32..])
+    [MAGIC, MAGIC_1].iter().any(|m| h[..8] == m[..]) && hash_bytes(1, &h[8..32]) == rd64(&h[32..])
 }
 /// Refuses a directory with segments that only a newer program can read. Changes nothing, and must come before anything that does or
 /// that reads another file there: those may be newer too. Damaged headers are left for open() to tell of. A file or directory that
@@ -428,7 +446,7 @@ impl Log {
             }
             taken[slot] = true;
             // the newest optime before it, in case all records that have one are cleaned away
-            let known = fold(hash_bytes(4, &h[48..60])) == rd32(&h[60..]);
+            let known = sum_before(&h) == rd32(&h[60..]);
             let start = if known { Stamp { ts: rd64(&h[48..]), term: rd32(&h[56..]), ..NEVER } } else { NEVER };
             // sequence -> slot, file, length, end of the previous segment, whether that one was safely on disk, starts in a group,
             // newest optime before it
@@ -439,7 +457,7 @@ impl Log {
             roomy: crate::work::machine() / 2,
             dir,
             base: base.cast(),
-            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0 })),
+            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
             segs,
             written: Apart(AtomicU64::new(0)),
             pushed: Apart(AtomicU64::new(0)),
@@ -623,14 +641,14 @@ impl Log {
             t.file.sync_all()?;
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
-            let have = log.bytes(slot, from, pos).to_vec();
+            let (have, old) = (log.bytes(slot, from, pos).to_vec(), log.format(slot) < FORMAT);
             if from < SEG {
                 log.lay(slot, from, SEG.min(from + CHUNK))?; // else it is full, and there is nothing to lay
             }
             // SAFETY: just laid there, and nobody else has the log yet.
             unsafe { std::ptr::copy_nonoverlapping(have.as_ptr(), log.addr(slot as u64 * SEG + from), have.len()) };
             let t = log.tail.get_mut().unwrap();
-            (t.window, t.pushed) = (SEG.min(from + CHUNK), pos);
+            (t.window, t.pushed, t.old) = (SEG.min(from + CHUNK), pos, old);
         }
         Ok(log)
     }
@@ -671,6 +689,10 @@ impl Log {
         // SAFETY: callers stay inside the file or the window, at bytes nobody writes any more.
         unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG + from), (to - from) as usize) }
     }
+    /// The format of a segment whose file is mapped, and whose header is intact.
+    fn format(&self, slot: usize) -> u8 {
+        self.bytes(slot, 25, 26)[0]
+    }
     /// The record at pos when it is whole and its checksum holds.
     fn valid(&self, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
         if pos + RHDR as u64 > len {
@@ -687,9 +709,10 @@ impl Log {
         if a >> 28 & OP != 0 && r.tail.len() < STAMP {
             return None;
         }
-        let mut sum = checksum(a, r.coll, r.rid, r.data);
+        let fold = if self.format(slot) < 2 { fold_1 } else { fold };
+        let mut sum = checksum(fold, a, r.coll, r.rid, r.data);
         if let Some(s) = r.stamp() {
-            sum ^= sum_extras(r.extras()) ^ sum_stamp(&s.bytes());
+            sum ^= sum_extras(fold, r.extras()) ^ sum_stamp(fold, &s.bytes());
         }
         (sum == rd32(&h[12..])).then_some(r)
     }
@@ -811,10 +834,10 @@ impl Log {
         if size > SEG - SHDR {
             return Err(io::Error::from_raw_os_error(libc::EFBIG).into()); // only with segments made tiny for tests
         }
-        if (t.pos + size > SEG || t.pos + size > t.alloc) && !spare && self.tight() {
+        if (t.old || t.pos + size > SEG || t.pos + size > t.alloc) && !spare && self.tight() {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
         }
-        if t.pos + size > SEG {
+        if t.old || t.pos + size > SEG {
             self.roll(t)?;
         }
         if t.pos + size > t.alloc {
@@ -837,7 +860,7 @@ impl Log {
                 std::ptr::copy_nonoverlapping(extras.as_ptr(), at, extras.len());
                 let b = s.bytes();
                 std::ptr::copy_nonoverlapping(b.as_ptr(), at.add(extras.len()), STAMP);
-                sum ^= sum_stamp(&b);
+                sum ^= sum_stamp(fold, &b);
             }
             let mut h = [0u8; RHDR];
             h[..4].copy_from_slice(&new.head().to_le_bytes());
@@ -1042,7 +1065,7 @@ impl Log {
         h[25] = FORMAT;
         h[48..56].copy_from_slice(&t.last.ts.to_le_bytes());
         h[56..60].copy_from_slice(&t.last.term.to_le_bytes());
-        let sum = fold(hash_bytes(4, &h[48..60]));
+        let sum = sum_before(&h);
         h[60..].copy_from_slice(&sum.to_le_bytes());
         let sum = hash_bytes(1, &h[8..32]);
         h[32..40].copy_from_slice(&sum.to_le_bytes());
@@ -1066,7 +1089,7 @@ impl Log {
         i.tomb.store(0, Relaxed);
         i.seq.store(t.seq + 1, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, SHDR, file, true);
-        (t.window, t.pushed) = (CHUNK, SHDR);
+        (t.window, t.pushed, t.old) = (CHUNK, SHDR, false);
         Ok(())
     }
     pub fn written(&self) -> u64 {
@@ -1400,8 +1423,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Data from before segments had a format opens and goes on. Data from a newer program is refused, whatever else is new about it,
-    /// and stays as it is.
+    /// Data from a newer program is refused, whatever else is new about it, and stays as it is.
     #[test]
     fn refuses_only_what_is_newer() {
         let dir = std::env::temp_dir().join(format!("sandpiperdb-format-{}", std::process::id()));
@@ -1422,20 +1444,12 @@ mod tests {
             std::fs::write(&seg, &s).unwrap();
             s
         };
-        // from before there was a format, and with a word to those who care
-        for (i, b) in [[0; 7], [FORMAT, 0, 0, 0, 0, 7, 7]].into_iter().enumerate() {
-            with(b);
-            readable(&dir).unwrap();
-            let mut n = 0;
-            let log = open(&mut n);
-            assert_eq!(n, 1, "{i}");
-            log.put(NOTE, 0, 0, &[5, 0, 0, 0, 0]).unwrap();
-            log.sync();
-            drop(log);
-            let mut n = 0;
-            drop(open(&mut n));
-            assert_eq!(n, 2, "{i}");
-        }
+        // with a word to those who care
+        with([FORMAT, 0, 0, 0, 0, 7, 7]);
+        readable(&dir).unwrap();
+        let mut n = 0;
+        drop(open(&mut n));
+        assert_eq!(n, 1);
         // a catalog this program can't read must not be what it complains of, nor may it tidy up first
         std::fs::write(dir.join("catalog"), b"of a new kind").unwrap();
         std::fs::write(dir.join("00001.seg"), b"").unwrap();
@@ -1449,6 +1463,86 @@ mod tests {
             assert!(std::fs::read(&seg).unwrap() == s && dir.join("00001.seg").exists(), "it changed newer data");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Segments of formats 0 and 1 are read as they are, and what is written next goes to a new one.
+    #[test]
+    fn goes_on_after_older_formats() {
+        let dir = std::env::temp_dir().join(format!("sandpiperdb-older-{}", std::process::id()));
+        for format in [0, 1] {
+            std::fs::create_dir_all(&dir).unwrap();
+            let open = |n: &mut usize| Log::open(dir.to_str().unwrap(), None, |_, _, _| *n += 1, |_| {}).unwrap();
+            let log = open(&mut 0);
+            log.replicate();
+            log.allow(Some(1));
+            log.put_op(PUT, 7, 1, &[8, 0, 0, 0, 10, b'a', 0, 0], b'i' as u32, &[1, 2, 3]).unwrap();
+            log.keep(PUT, 7, 2, &[5, 0, 0, 0, 0]).unwrap();
+            log.sync();
+            let end = log.here().1 as usize; // the file has space beyond it
+            drop(log);
+            // as an older program would have written it
+            let seg = dir.join("00000.seg");
+            let mut s = std::fs::read(&seg).unwrap();
+            s[..8].copy_from_slice(MAGIC_1);
+            s[25] = format;
+            let sum = hash_bytes(1, &s[8..32]);
+            s[32..40].copy_from_slice(&sum.to_le_bytes());
+            let mut at = SHDR as usize;
+            s.truncate(end);
+            while at < s.len() {
+                let (a, coll, rid) = (rd32(&s[at..]), rd32(&s[at + 4..]), rd32(&s[at + 8..]));
+                let n = (a & 0xFFF_FFFF) as usize;
+                let all = &s[at + RHDR..at + RHDR + n];
+                let sum = if a >> 28 & OP != 0 {
+                    let (data, tail) = all.split_at(rd32(all) as usize);
+                    let (extras, stamp) = tail.split_at(tail.len() - STAMP);
+                    checksum(fold_1, a, coll, rid, data) ^ sum_extras(fold_1, extras) ^ sum_stamp(fold_1, stamp.try_into().unwrap())
+                } else {
+                    checksum(fold_1, a, coll, rid, all)
+                };
+                s[at + 12..at + 16].copy_from_slice(&sum.to_le_bytes());
+                at += rec_size(n) as usize;
+            }
+            std::fs::write(&seg, &s).unwrap();
+            for kept in [2, 3, 4] {
+                readable(&dir).unwrap();
+                let mut n = 0;
+                let log = open(&mut n);
+                assert_eq!(n, kept, "format {format}");
+                log.keep(PUT, 7, 3, &[5, 0, 0, 0, 0]).unwrap();
+                log.sync();
+                assert_eq!(log.tail.lock().unwrap().seq, 2, "one new segment is enough");
+            }
+            assert!(std::fs::read(&seg).unwrap() == s, "it changed the older segment");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// No change of one byte goes unnoticed, wherever in a record it is. Up to format 1 some did.
+    #[test]
+    fn checksums_cover_everything() {
+        let missed = |fold: Fold| {
+            let mut missed = 0;
+            for n in 0..=40 {
+                let mut b: Vec<u8> = (0..12 + n + 3 + STAMP).map(|i| (i * 37 + 11) as u8).collect();
+                let sum = |b: &[u8]| {
+                    let (data, rest) = b[12..].split_at(n);
+                    checksum(fold, rd32(b), rd32(&b[4..]), rd32(&b[8..]), data) ^ sum_extras(fold, &rest[..3]) ^ sum_stamp(fold, rest[3..].try_into().unwrap())
+                };
+                let right = sum(&b);
+                for i in 0..b.len() {
+                    let was = b[i];
+                    for x in 1..=255 {
+                        b[i] = was ^ x;
+                        missed += (sum(&b) == right) as usize;
+                    }
+                    b[i] = was;
+                }
+            }
+            missed
+        };
+        assert_eq!(missed(fold), 0);
+        assert!(missed(fold_1) > 0, "then there is no need for two");
     }
 
     /// A group of records that goes on in a second segment, of which only the beginning has reached the files.
