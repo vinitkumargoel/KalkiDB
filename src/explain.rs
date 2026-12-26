@@ -946,7 +946,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         get(b, b"collation").iter().for_each(|e| body.el(e));
         body.end(d);
     }
-    let mut filter = EMPTY.to_vec();
+    let mut filter;
     let (mut n, mut rest) = (0, vec![]);
     let mut input = "$cursor";
     match if view { "aggregate" } else { name } {

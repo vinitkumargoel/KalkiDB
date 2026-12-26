@@ -1035,6 +1035,17 @@ impl M {
             M::And(v) => v.iter().any(M::never),
             M::Or(v) => !v.is_empty() && v.iter().all(M::never),
             M::Path(_, P::In(v, r)) => v.is_empty() && r.is_empty(),
+            M::Not(m) => m.always(),
+            _ => false,
+        }
+    }
+    /// Can it be seen that every document matches?
+    fn always(&self) -> bool {
+        match self {
+            M::True => true,
+            M::And(v) => v.iter().all(M::always),
+            M::Or(v) => v.iter().any(M::always),
+            M::Not(m) => m.never(),
             _ => false,
         }
     }

@@ -330,7 +330,7 @@ fn fsync(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(TYPE, format!("BSON field 'fsync.lock' is the wrong type '{}', expected types '[int, decimal, double, bool, long]'", type_name(e.t)));
     }
     let most = get(cx.body, b"fsyncLockAcquisitionTimeoutMillis").filter(|e| !e.is_nullish());
-    if let Some(e) = most.filter(|e| !e.is_num()) {
+    if let Some(e) = most.filter(|e| e.t != I32) {
         return err(TYPE, format!("BSON field 'fsync.fsyncLockAcquisitionTimeoutMillis' is the wrong type '{}', expected type 'int'", type_name(e.t)));
     }
     if !get(cx.body, b"lock").is_some_and(|e| e.truthy()) {
@@ -698,7 +698,7 @@ fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
     let mut o = vec![];
     match name {
-        "$querySettings" => state::list_settings(&mut o),
+        "$querySettings" => state::list_settings(opt_bool(e.v, "showDebugQueryShape", false), &mut o),
         "$currentOp" => {
             let all = opt_bool(e.v, "allUsers", false);
             if all || cx.srv.auth && cx.sess.users.is_empty() && !users::nobody(cx) {

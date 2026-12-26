@@ -38,7 +38,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "planCacheClear" => &["query", "sort", "projection", "collation"],
         "setQuerySettings" => &["settings"],
-        "removeQuerySettings" | "setClusterParameter" => &[],
+        "removeQuerySettings" => &[],
         "setUserWriteBlockMode" => &["global", "reason"],
         "getDefaultRWConcern" => &["inMemory"],
         "setDefaultRWConcern" => &["defaultReadConcern", "defaultWriteConcern"],
@@ -411,9 +411,9 @@ pub fn load(db: &Db) -> Res<()> {
     for p in CLUSTER_TABLE.lines() {
         let name = p.split(' ').next().unwrap();
         if let Some(d) = one(PARAMETERS, name)?
-            && let Ok(v) = cluster_value(p, &d)
+            && cluster_value(p, Some(&d)).is_ok()
         {
-            put_parameter(name, v);
+            put_parameter(name, d);
         }
     }
     let all: Vec<Setting> = one(PARAMETERS, "querySettings")?.iter().flat_map(|d| get(d, b"settingsArray")).flat_map(|a| a.items().filter_map(|e| Setting::read(e.v)).collect::<Vec<_>>()).collect();
@@ -643,10 +643,13 @@ fn put_settings(all: Settings) {
     *SETTING_LIST.write().unwrap() = all;
 }
 /// Every query setting, for the stage $querySettings.
-pub fn list_settings(o: &mut Vec<u8>) {
+pub fn list_settings(shapes: bool, o: &mut Vec<u8>) {
     for s in SETTING_LIST.read().unwrap().values() {
         let d = o.begin();
         s.write(true, o);
+        if let Some(q) = s.query.as_ref().filter(|_| shapes) {
+            o.doc("debugQueryShape", &crate::seen::shape_of(q));
+        }
         o.end(d);
     }
 }
@@ -655,44 +658,24 @@ pub fn count_settings() -> [i64; 3] {
     let all = SETTING_LIST.read().unwrap();
     [all.len() as i64, all.values().map(|s| s.doc().len() as i64 + s.query.as_ref().map_or(0, |q| q.len() as i64)).sum(), all.values().filter(|s| s.reject).count() as i64]
 }
-/// The shape of a whole query. Values in stages other than $match count, because some of them say what a stage does.
-fn command_shape(name: &str, b: &[u8], db: &str) -> Res<String> {
-    let filter = |k: &str| crate::query::parse_filter(opt_doc(b, k)).map(|m| filter_shape(&m, true));
-    let mut o = format!("{name} {db}.{}", get(b, name.as_bytes()).map_or(String::new(), |e| whole(&e)));
+/// Refuses a query that no one could run, whose shape would never come up.
+fn check_query(name: &str, b: &[u8]) -> Res<()> {
     match name {
-        "find" => o += &filter("filter")?,
-        "distinct" => o = format!("{o} {} {}", opt_str(b, "key").unwrap_or(""), filter("query")?),
+        "find" => crate::query::parse_filter(opt_doc(b, "filter")).map(|_| ()),
+        "distinct" => crate::query::parse_filter(opt_doc(b, "query")).map(|_| ()),
         _ => {
-            for s in get(b, b"pipeline").iter().flat_map(|p| p.items()) {
-                let Some(e) = s.items().next() else { continue };
-                let _ = write!(o, "|{}", String::from_utf8_lossy(e.key));
-                match e.key {
-                    b"$match" if e.t == DOC => o += &filter_shape(&crate::query::parse_match(e.v)?, true),
-                    b"$limit" | b"$skip" | b"$sample" => {}
-                    _ => o += &whole(&e),
-                }
-            }
+            let stages = get(b, b"pipeline");
+            let mut matches = stages.iter().flat_map(|p| p.items()).filter_map(|s| get(s.v, b"$match")).filter(|m| m.t == DOC);
+            matches.try_for_each(|m| crate::query::parse_match(m.v).map(|_| ()))
         }
     }
-    for k in ["sort", "projection", "collation", "min", "max", "let"] {
-        if let Some(e) = get(b, k.as_bytes()).filter(|e| e.t == DOC && !is_empty(e.v)) {
-            let _ = write!(o, "|{k}{}", whole(&e));
-        }
-    }
-    for k in ["skip", "limit", "singleBatch", "returnKey", "showRecordId", "tailable"] {
-        if get(b, k.as_bytes()).is_some_and(|e| e.truthy()) {
-            let _ = write!(o, "|{k}");
-        }
-    }
-    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, o.as_bytes());
-    Ok(crate::hash::hex(hash.as_ref()).to_uppercase())
 }
 /// The settings that hold for a query.
 pub fn settings_for(name: &str, b: &[u8], db: &str) -> Option<Arc<Setting>> {
     if !in_use(SETTINGS) || matches!(db, "admin" | "config" | "local") {
         return None;
     }
-    SETTING_LIST.read().unwrap().get(&command_shape(name, b, db).ok()?).cloned()
+    SETTING_LIST.read().unwrap().get(&crate::seen::hash_of(b, &format!("{db}.{}", get(b, name.as_bytes())?.as_str().unwrap_or("")))?).cloned()
 }
 /// The shape a command names by its hash or describes with a query, and that query.
 fn named(cx: &Cx) -> Res<(String, Option<Vec<u8>>)> {
@@ -704,7 +687,7 @@ fn named(cx: &Cx) -> Res<(String, Option<Vec<u8>>)> {
                 return bad("Hash input is not a hex string");
             }
             if s.len() != 64 {
-                return bad(format!("Invalid SHA256Block value length: expected 32 bytes, got {}", s.len() / 2));
+                return err(16, format!("Unsupported SHA256Block hash length: {}", s.len() / 2));
             }
             Ok((s.to_uppercase(), None))
         }
@@ -718,6 +701,10 @@ fn named(cx: &Cx) -> Res<(String, Option<Vec<u8>>)> {
             };
             let Some(db) = opt_str(e.v, "$db") else { return err(40414, format!("BSON field '{request}.$db' is missing but a required field")) };
             crate::cmd::known(name, e.v)?;
+            if db.is_empty() && let Some(c) = get(e.v, name.as_bytes()).filter(|c| c.t == STR) {
+                return err(73, format!("Invalid namespace specified: .{}", c.as_str().unwrap_or("")));
+            }
+            crate::expr::set_given(iter(opt_doc(e.v, "let")).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect());
             if cx.name == "setQuerySettings" {
                 if matches!(db, "admin" | "config" | "local") {
                     return err(8584900, "setQuerySettings command cannot be used on internal databases");
@@ -727,7 +714,8 @@ fn named(cx: &Cx) -> Res<(String, Option<Vec<u8>>)> {
                     return err(7746606, "setQuerySettings command cannot be used on find queries eligible for IDHACK");
                 }
             }
-            Ok((command_shape(name, e.v, db)?, Some(e.v.to_vec())))
+            check_query(name, e.v)?;
+            Ok((crate::seen::hash_shape(&crate::seen::shape_of(e.v)), Some(e.v.to_vec())))
         }
         t => err(TYPE, format!("BSON field '{0}.{0}' is the wrong type '{1}', expected types '[string, object]'", cx.name, type_name(t))),
     }
@@ -743,19 +731,31 @@ fn setting_fields(d: &[u8]) -> Res<Vec<(&'static str, V<'static>)>> {
                 let list = if e.t == ARRAY { V::new(ARRAY, e.v) } else { V::array([V::of(e)]) };
                 for h in list.el().items() {
                     if h.t != DOC {
-                        return wrong("object");
+                        return if e.t == ARRAY {
+                            err(10065, format!("invalid parameter: expected an object ({})", String::from_utf8_lossy(h.key)))
+                        } else {
+                            err(9, "'indexHints' must be an object or an array")
+                        };
                     }
-                    let Some(ns) = get(h.v, b"ns") else { return err(40414, "BSON field 'IndexHintSpec.ns' is missing but a required field") };
-                    if get(h.v, b"allowedIndexes").is_none_or(|a| a.t != ARRAY) {
-                        return err(40414, "BSON field 'IndexHintSpec.allowedIndexes' is missing but a required field");
+                    let part = |k: &str, t: u8| match get(h.v, k.as_bytes()) {
+                        None => err(40414, format!("BSON field 'IndexHintSpec.{k}' is missing but a required field")),
+                        Some(e) if e.t != t => err(TYPE, format!("BSON field 'IndexHintSpec.{k}' is the wrong type '{}', expected type '{}'", type_name(e.t), type_name(t))),
+                        Some(e) => Ok(e),
+                    };
+                    let ns = part("ns", DOC)?;
+                    if part("allowedIndexes", ARRAY)?.items().any(|i| !matches!(i.t, STR | DOC)) {
+                        return err(9, "Hint must be a string or an object");
                     }
                     for (part, code) in [("db", 8727500), ("coll", 8727501)] {
-                        if opt_str(ns.v, part).is_none() {
-                            return err(code, format!("invalid index hint: 'ns.{part}' field is missing"));
+                        match get(ns.v, part.as_bytes()) {
+                            None => return err(code, format!("invalid index hint: 'ns.{part}' field is missing")),
+                            Some(e) if e.t != STR => return err(TYPE, format!("BSON field 'IndexHintSpec.ns.{part}' is the wrong type '{}', expected type 'string'", type_name(e.t))),
+                            _ => {}
                         }
                     }
                 }
-                list
+                // one that allows no index says nothing
+                V::array(list.el().items().filter(|h| get(h.v, b"allowedIndexes").is_some_and(|a| !is_empty(a.v))).map(V::of))
             }
             "queryFramework" => match e.as_str() {
                 Some("classic" | "sbe") => V::new(e.t, e.v),
@@ -808,6 +808,7 @@ fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let has = |f: &[(&str, V<'static>)]| f.iter().find(|f| f.0 == k).map(|f| f.1.clone());
         if let Some(v) = has(&new).or_else(|| old.as_ref().and_then(|s| has(&s.fields)))
             && (k != "reject" || v.el().truthy())
+            && (k != "indexHints" || !is_empty(v.el().v))
         {
             fields.push((k, v));
         }
@@ -854,32 +855,47 @@ onlyTargetDataOwningShardsForMultiWrites enabled:b:false
 pauseMigrationsDuringMultiUpdates enabled:b:false
 placementHistoryInitializationInProgress inProgress:b:false
 shardedClusterCardinalityForDirectConns hasTwoOrMoreShards:b:false";
-/// Parameters that were set, each a document of its fields.
+/// Parameters that were set, each the document that is kept.
 static CLUSTER: RwLock<BTreeMap<&str, Vec<u8>>> = RwLock::new(BTreeMap::new());
 
 /// A parameter's fields as given in `d`, or as they are at first.
-fn cluster_value(line: &str, d: &[u8]) -> Res<Vec<u8>> {
+/// None: what it is before anyone set it.
+fn cluster_value(line: &str, d: Option<&[u8]>) -> Res<Vec<u8>> {
+    let (new, d) = (d.is_some(), d.unwrap_or(EMPTY));
     let mut parts = line.split(' ');
     let name = parts.next().unwrap();
     let fields: Vec<Vec<&str>> = parts.map(|f| f.split(':').collect()).collect();
-    if name != "changeStreamOptions"
-        && let Some(e) = iter(d).find(|e| !matches!(e.key, b"_id" | b"clusterParameterTime") && !fields.iter().any(|f| f[0].as_bytes() == e.key))
-    {
-        return err(40415, format!("Unknown field name: '{}'", String::from_utf8_lossy(e.key)));
+    let inside = |code: i32, m: String| match name {
+        "changeStreamOptions" => bad(format!("Failed parsing new changeStreamOptions valueBSON field 'changeStreamOptions.{m}")),
+        _ => err(code, format!("Failed parsing ClusterServerParameter '{name}' :: caused by :: BSON field 'ClusterServerParameter.{m}")),
+    };
+    // what is missing there comes before what is unknown
+    let unnamed = name == "changeStreamOptions" && get(d, b"preAndPostImages").is_none();
+    if !unnamed && let Some(e) = iter(d).find(|e| !matches!(e.key, b"_id" | b"clusterParameterTime") && !fields.iter().any(|f| f[0].as_bytes() == e.key)) {
+        return inside(40415, format!("{}' is an unknown field.", String::from_utf8_lossy(e.key)));
     }
     let mut o = vec![];
     let at = o.begin();
     for f in fields {
-        let (k, given) = (f[0], get(d, f[0].as_bytes()));
-        let wrong = |e: &El, want: &str| bad(format!("Failed parsing ClusterServerParameter '{name}' :: caused by :: BSON field '{k}' is the wrong type '{}', expected type{want}", type_name(e.t)));
+        let k = f[0];
+        // null stands for the usual value
+        let given = get(d, k.as_bytes()).filter(|e| f[1] == "x" || !e.is_nullish());
+        let wrong = |e: &El, want: &str| inside(TYPE, format!("{k}' is the wrong type '{}', expected type{want}", type_name(e.t)));
         match f[1] {
             "x" => {
-                if given.is_none() && !is_empty(d) {
-                    return bad(format!("Failed parsing new changeStreamOptions valueBSON field 'changeStreamOptions.{k}' is missing but a required field"));
+                if !new {
+                    let x = o.begin_el(DOC, k.as_bytes());
+                    o.str("expireAfterSeconds", f[2]);
+                    o.end(x);
+                    continue;
                 }
-                let e = given.and_then(|p| get(p.v, b"expireAfterSeconds")).map(V::of).unwrap_or(V::str(f[2]));
+                let Some(p) = given else { return inside(0, format!("{k}' is missing but a required field")) };
+                if !matches!(p.t, DOC | ARRAY) {
+                    return bad(format!("Failed parsing new changeStreamOptions valueinvalid parameter: expected an object ({k})"));
+                }
+                let Some(e) = get(p.v, b"expireAfterSeconds").map(V::of) else { return inside(0, "expireAfterSeconds' is missing but a required field".into()) };
                 let x = o.begin_el(DOC, k.as_bytes());
-                match e.el().as_i64() {
+                match e.el().is_num().then(|| e.el().whole()) {
                     Some(n) if n > 0 => o.i64("expireAfterSeconds", n),
                     Some(_) => return bad("Numeric value of 'expireAfterSeconds' should be positive"),
                     None if e.el().as_str() == Some("off") => o.str("expireAfterSeconds", "off"),
@@ -893,10 +909,13 @@ fn cluster_value(line: &str, d: &[u8]) -> Res<Vec<u8>> {
             },
             kind => {
                 let v = match given {
-                    Some(e) if !e.is_num() => return wrong(&e, "s '[decimal, int, double, long]'"),
+                    Some(e) if !e.is_num() => return wrong(&e, &format!("s {}", if name == "changeStreams" { "'[long, double, decimal, int]'" } else { "'[decimal, int, long, double]'" })),
                     Some(e) => e.as_f64(),
                     None => f[2].parse().unwrap(),
                 };
+                if name == "changeStreams" && v < 1.0 {
+                    return bad(format!("Expected a positive integer for '{k}' field"));
+                }
                 if v < f[3].parse().unwrap() {
                     return bad(format!("Failed parsing ClusterServerParameter '{name}' :: caused by :: BSON field '{k}' value must be >= {}, actual value '{v}'", f[3]));
                 }
@@ -943,9 +962,16 @@ fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for (i, l) in lines.into_iter().enumerate() {
         let name = l.split(' ').next().unwrap();
         let d = o.begin_el(DOC, &idx(i));
-        o.str("_id", name);
-        let v = set.get(name).map_or_else(|| cluster_value(l, EMPTY), |v| Ok(v.clone()))?;
-        iter(&v).for_each(|e| o.el(&e));
+        match set.get(name) {
+            Some(v) => iter(v).for_each(|e| o.el(&e)),
+            None => {
+                o.str("_id", name);
+                if cx.srv.repl.is_some() {
+                    o.raw(TS, b"clusterParameterTime", &[0; 8]);
+                }
+                iter(&cluster_value(l, None)?).for_each(|e| o.el(&e));
+            }
+        }
         o.end(d);
     }
     o.end(a);
@@ -962,16 +988,27 @@ fn set_parameter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if e.t != DOC {
         return bad("Cluster parameter value must be an object");
     }
-    let v = cluster_value(line, e.v)?;
+    if let Some(k) = e.items().find(|k| k.key.first() == Some(&b'$')) {
+        let k = String::from_utf8_lossy(k.key);
+        return err(52, format!("The dollar ($) prefixed field '{k}' in '{k}' is not allowed in the context of an update's replacement document. Consider using an aggregation pipeline with $replaceWith."));
+    }
     let name = line.split(' ').next().unwrap();
+    if get(e.v, b"clusterParameterTime").is_some() {
+        return err(40413, format!("Failed parsing ClusterServerParameter '{name}' :: caused by :: BSON field 'ClusterServerParameter.clusterParameterTime' is a duplicate field"));
+    }
+    if get(e.v, b"_id").is_some() {
+        return bad("Can't have multiple _id fields in one document");
+    }
+    let v = cluster_value(line, Some(e.v))?;
     let mut o = vec![];
     let d = o.begin();
     o.str("_id", name);
+    o.raw(TS, b"clusterParameterTime", &crate::expr::stamp());
     iter(&v).for_each(|e| o.el(&e));
     o.end(d);
     let _one = CHANGE.lock().unwrap();
     keep(&cx.srv.db, PARAMETERS, name, Some(&o))?;
-    put_parameter(name, v);
+    put_parameter(name, o);
     Ok(())
 }
 

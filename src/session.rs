@@ -230,7 +230,7 @@ impl Concern {
         if fsync && c.j {
             return err(PARSE, "fsync and j options cannot be used together");
         }
-        if !writes(cmd) {
+        if !writes(cmd) || cmd == "setClusterParameter" {
             return err(72, "Command does not support writeConcern");
         }
         c.j |= fsync;
