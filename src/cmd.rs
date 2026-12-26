@@ -2719,7 +2719,15 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                     return Ok(());
                 }
             }
-            let c = cx.coll_or_new(ns)?;
+            let c = match cx.coll_or_new(ns) {
+                Err(e) if e.code == 13297 => {
+                    for (i, _) in docs.by_ref().take(if ordered { 1 } else { usize::MAX }) {
+                        report(i, Err(e.clone()))?;
+                    }
+                    return Ok(());
+                }
+                c => c?,
+            };
             find_any(db, &cx.run, ns)?; // counts for top
             c
         }
@@ -3227,7 +3235,8 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(p) if p.t == DOC && !is_empty(p.v) => expr::folding("", || Proj::parse(p.v, true)).map(Some),
         _ => Ok(None),
     };
-    let (proj, asked) = meta::knowing(meta::of_filter(&filter) | meta::SORT | meta::GEO, || meta::asking(read))?;
+    // unlike find, it leaves out a text score that there is none of
+    let (proj, asked) = meta::knowing(meta::TEXT | meta::SCORE | meta::SORT | meta::GEO, || meta::asking(read))?;
     if asked & meta::SORT != 0 {
         return bad("Cannot use a $meta sortKey projection in findAndModify commands.");
     }

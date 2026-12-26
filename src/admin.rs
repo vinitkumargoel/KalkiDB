@@ -569,6 +569,12 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let name_only = opt_bool(cx.body, "nameOnly", false);
     let own = sees_own(cx)?;
     let filter = listed(cx)?;
+    if let Some(n) = get(opt_doc(cx.body, "filter"), b"name") {
+        let null = |e: &El| e.as_str().is_some_and(|s| s.contains('\0'));
+        if null(&n) || n.t == DOC && iter(n.v).any(|e| e.key == b"$eq" && null(&e) || e.key == b"$in" && e.items().any(|x| null(&x))) {
+            return err(73, "namespaces cannot have embedded null characters");
+        }
+    }
     let mut v = vec![];
     for c in colls(&cx.srv.db, cx.db)? {
         if own && !rights::any_on(&cx.sess.privs, &On::Ns(cx.db, c.name())) {
@@ -1000,7 +1006,19 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let b = cx.body;
     options::fresh(b, &ns)?;
-    let new = Options::parse(b, &ns)?;
+    let new = match Options::parse(b, &ns) {
+        // a collection that is there comes before what is wrong with the validator
+        Err(e) if get(b, b"validator").is_some_and(|v| v.t == DOC) => {
+            let mut rest = vec![];
+            let d = rest.begin();
+            iter(b).filter(|e| e.key != b"validator").for_each(|e| rest.el(&e));
+            rest.end(d);
+            let Some(c) = find_any(&cx.srv.db, &cx.run, &ns)?.filter(|c| !c.is_view() && cx.run.view.is_none() && Options::parse(&rest, &ns).is_ok()) else { return Err(e) };
+            let have = json(&El { t: DOC, key: b"", v: &c.options().to_doc() });
+            return err(48, format!("namespace '{ns}' already exists, but with different options: {have}, requested: {{ validator: {} }}", json(&get(b, b"validator").unwrap())));
+        }
+        r => r?,
+    };
     if ns == "local.oplog.rs" && new.capped.is_none() {
         return err(28838, "cannot create a non-capped oplog collection");
     }
@@ -1264,13 +1282,22 @@ fn well_formed(s: &[u8], lax: bool) -> Res<()> {
     if let Some(e) = iter(s).find(|e| !lax && !INDEX_OPTIONS.contains(&&String::from_utf8_lossy(e.key)[..])) {
         return err(197, format!("The field '{}' is not valid for an index specification. Specification: {}", String::from_utf8_lossy(e.key), json(&El { t: DOC, key: b"", v: s })));
     }
-    for k in ["key", "name"] {
-        match (k, get(s, k.as_bytes())) {
-            (_, None) => return err(PARSE, format!("The '{k}' field is a required property of an index specification")),
-            ("key", Some(e)) if e.t != DOC => return err(TYPE, format!("The field 'key' must be an object, but got {}", type_name(e.t))),
-            ("name", Some(e)) if e.t != STR => return err(TYPE, format!("The field 'name' must be a string, but got {}", type_name(e.t))),
+    for e in iter(s) {
+        match e.key {
+            b"key" if e.t != DOC => return err(TYPE, format!("The field 'key' must be an object, but got {}", type_name(e.t))),
+            b"name" if e.t != STR => return err(TYPE, format!("The field 'name' must be a string, but got {}", type_name(e.t))),
+            b"unique" | b"sparse" | b"background" | b"prepareUnique" | b"dropDups" if !e.is_num() && e.t != BOOL => {
+                let o = String::from_utf8_lossy(e.key);
+                return err(TYPE, format!("The field '{o} has value {o}: {}, which is not convertible to bool", json(&e)));
+            }
             _ => {}
         }
+    }
+    let there = |k: &str| if get(s, k.as_bytes()).is_some() { Ok(()) } else { err(PARSE, format!("The '{k}' field is a required property of an index specification")) };
+    there("key")?;
+    if let Err(e) = there("name") {
+        // what is wrong with the key comes first
+        return Def::parse(s).map_or_else(|k| Err(if k.code == 67 { k } else { e.clone() }), |_| Err(e.clone()));
     }
     if get(s, b"collation").is_some_and(|c| c.t == DOC && is_empty(c.v)) {
         return bad("The field 'collation' cannot be an empty object.");
@@ -1282,7 +1309,70 @@ const INDEX_OPTIONS: &[&str] = &[
     "key", "name", "unique", "sparse", "partialFilterExpression", "expireAfterSeconds", "hidden", "v", "ns", "background", "storageEngine", "weights", "default_language", "language_override", "textIndexVersion",
     "2dsphereIndexVersion", "bits", "min", "max", "bucketSize", "collation", "wildcardProjection", "prepareUnique", "dropDups", "clustered", "originalSpec", "coarsestIndexedLevel", "finestIndexedLevel",
 ];
+/// Words what went wrong while an index was built. On a collection that the command makes, there is only the reason.
+fn unbuilt(c: Option<&Arc<Coll>>, e: Err) -> Err {
+    let Some(c) = c else { return e };
+    let id = |u: &[u8; 16]| {
+        let h = format!("{:032x}", u128::from_be_bytes(*u));
+        [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-")
+    };
+    let build = id(&random_bytes());
+    let none = if c.read().bytes == 0 { format!("index build on empty collection failed: {build} :: caused by :: ") } else { String::new() };
+    Err { msg: format!("Index build failed: {build}: Collection {} ( {} ) :: caused by :: {none}{}", c.ns, id(&c.uuid), e.msg), ..e }
+}
+/// Refuses options that MongoDB looks at last, so that a clash with an index there is comes before them.
+fn late(c: Option<&Arc<Coll>>, s: &[u8]) -> Res<()> {
+    let clash = |n: &Def| c.map_or(Ok(()), |c| c.read().ready().try_for_each(|i| compare(&i.def, n).map(|_| ())));
+    let e = match Def::parse(s) {
+        Err(e) if e.code == 67 && e.msg.contains("TTL index 'expireAfterSeconds'") => {
+            // it is compared as if it were the longest time
+            let mut o = vec![];
+            let d = o.begin();
+            iter(s).for_each(|e| if e.key == b"expireAfterSeconds" { o.i32("expireAfterSeconds", i32::MAX) } else { o.el(&e) });
+            o.end(d);
+            clash(&Def::parse(&o)?)?;
+            e
+        }
+        Ok(d) => {
+            let crate::spec::Kind::Geo(g) = &d.kind else { return Ok(()) };
+            let Err(e) = crate::geokeys::check(g, s, opt_doc(s, "key")) else { return Ok(()) };
+            clash(&d)?;
+            unbuilt(c, e)
+        }
+        _ => return Ok(()),
+    };
+    Err(e)
+}
+/// Which of the new indexes must be built? Refuses those that clash with one there is, or with each other.
+fn fresh<'d>(c: Option<&Arc<Coll>>, new: &'d [Def]) -> Res<Vec<&'d Def>> {
+    let text = |d: &Def| matches!(d.kind, crate::spec::Kind::Text(_));
+    let one = |have: &Def, n: &Def| if text(have) && text(n) { err(67, format!("only one text index per collection allowed, found existing text index \"{}\"", have.name)) } else { Ok(()) };
+    let mut fresh: Vec<&Def> = vec![];
+    for n in new.iter().filter(|n| n.key_doc != id_key()) {
+        if let Some(c) = c {
+            let d = c.read();
+            if d.ready().map(|i| compare(&i.def, n)).collect::<Res<Vec<bool>>>()?.contains(&true) {
+                continue;
+            }
+            d.ready().try_for_each(|i| one(&i.def, n))?;
+        }
+        for f in &fresh {
+            let same = match compare(f, n) {
+                Ok(false) => one(f, n),
+                Ok(true) if c.is_some_and(|c| c.read().bytes > 0) => err(96, "Cannot build two identical indexes. Try again without duplicate indexes."),
+                Ok(true) => err(68, format!("Identical index already exists: {}", f.name)),
+                Err(e) => Err(e),
+            };
+            same.map_err(|e| unbuilt(c, e))?;
+        }
+        fresh.push(n);
+    }
+    Ok(fresh)
+}
 fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if get(cx.body, b"indexes").is_none() {
+        return err(40414, "BSON field 'createIndexes.indexes' is missing but a required field");
+    }
     let ns = cx.ns()?;
     if cx.arg.as_str().unwrap().starts_with("system.") && !crate::store::valid_ns(&ns) {
         return err(73, format!("Invalid system namespace: {ns}"));
@@ -1311,6 +1401,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         .collect();
     for s in &specs {
         crate::spec::in_spec(s, well_formed(s, lax))?;
+        late(have.as_ref(), s)?;
         let d = match Def::parse(s) {
             Err(e) if e.code == 2 && e.msg.starts_with("Field 'locale'") => {
                 return bad(format!("failed to add collation information to index spec for index creation: {} :: caused by :: {}", crate::spec::with_version(s), e.msg));
@@ -1336,6 +1427,10 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return bad("Standalones can't specify commitQuorum");
         }
     }
+    let new = specs.iter().map(|s| Def::parse(s)).collect::<Res<Vec<_>>>()?;
+    if have.is_none() {
+        fresh(None, &new)?; // so that no collection is made for them
+    }
     let made = txn.is_some() || db.coll(&ns)?.is_none();
     let c = cx.coll_or_new(&ns)?;
     if let Some(t) = &txn
@@ -1351,26 +1446,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let kept = c.options();
     let own = (!c.series && kept.clustered.is_none()) as usize; // the index on _id
     let before = c.read().ready().count() + own;
-    {
-        // those of one command must not clash with each other either
-        let new = specs.iter().map(|s| Def::parse(s)).collect::<Res<Vec<_>>>()?;
-        let mut fresh: Vec<&Def> = vec![];
-        for n in new.iter().filter(|n| n.key_doc != id_key()) {
-            if c.read().ready().map(|i| compare(&i.def, n)).collect::<Res<Vec<bool>>>()?.contains(&true) {
-                continue;
-            }
-            let clash = fresh.iter().map(|f| compare(f, n)).find(|r| !matches!(r, Ok(false)));
-            if let Some(r) = clash {
-                let e = r.err().unwrap_or(Err { code: 96, msg: "Cannot build two identical indexes. Try again without duplicate indexes.".into(), extra: vec![] });
-                let id = |u: &[u8; 16]| {
-                    let h = format!("{:032x}", u128::from_be_bytes(*u));
-                    [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-")
-                };
-                return err(e.code, format!("Index build failed: {}: Collection {ns} ( {} ) :: caused by :: {}", id(&random_bytes()), id(&c.uuid), e.msg));
-            }
-            fresh.push(n);
-        }
-    }
+    fresh(Some(&c), &new)?;
     let mut mine = vec![];
     let mut build = || {
         for s in &specs {
@@ -1435,21 +1511,22 @@ fn find_index(d: &Data, e: &El) -> Option<String> {
     }
 }
 fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let c = need_coll(cx, "ns not found ")?;
     let Some(which) = get(cx.body, b"index") else { return err(40414, "BSON field 'dropIndexes.index' is missing but a required field") };
+    let c = need_coll(cx, "ns not found ")?;
     if !matches!(which.t, STR | DOC | ARRAY) || which.items().any(|e| which.t == ARRAY && e.t != STR) {
         return err(TYPE, format!("BSON field 'dropIndexes.index' is the wrong type '{}', expected types '[string, object]'", type_name(which.t)));
     }
     drop(cx.srv.db.take(&c)?); // open transactions that wrote here end first
     // clustered and time series collections have no index on _id
     let (was, before) = ({ let d = c.read(); d.ready().count() + (d.clustered.is_none() && !d.loose) as usize }, c.read_defs());
-    let all = which.as_str() == Some("*") || which.t == ARRAY && iter(which.v).any(|e| e.as_str() == Some("*"));
+    // in a list, "*" means all of them when it comes first, and nothing elsewhere
+    let all = which.as_str() == Some("*") || which.t == ARRAY && iter(which.v).next().is_some_and(|e| e.as_str() == Some("*"));
     {
         let mut d = c.write();
         check_live(&c)?;
         let one = [which];
         let list: Vec<El> = if which.t == ARRAY { iter(which.v).collect() } else { one.to_vec() };
-        if all {
+        if all && !list.iter().any(|e| e.as_str() == Some("_id_")) {
             d.idx.retain(|i| !i.done());
         } else {
             let mut gone = vec![];
@@ -1464,7 +1541,7 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 }
                 let same: Vec<&Def> = d.ready().map(|i| &i.def).filter(|i| if e.t == DOC { e.same(&El { t: DOC, key: b"", v: &i.key_doc }) } else { e.as_str() == Some(&i.name) }).collect();
                 if same.len() > 1 {
-                    let list: Vec<String> = same.iter().map(|i| json(&El { t: DOC, key: b"", v: &i.to_doc() })).collect();
+                    let list: Vec<String> = same.iter().take(2).map(|i| json(&El { t: DOC, key: b"", v: &i.to_doc() })).collect();
                     return err(181, format!("{} indexes found for key: {}, identify by name instead. Conflicting indexes: {}", same.len(), json(&e), list.join(", ")));
                 }
                 gone.extend(same.iter().map(|i| i.name.clone()));

@@ -884,6 +884,16 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         if w.bounds.is_some() && h.t == DOC && get(h.v, b"$natural").is_some() {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: min and max are incompatible with $natural");
         }
+        if h.t == DOC {
+            let same: Vec<_> = d.ready().filter(|i| El { t: DOC, key: b"", v: &i.def.key_doc }.same(h) && !i.def.hidden).collect();
+            if let [a, b, ..] = same[..] {
+                let show = |i: &Index| {
+                    let j = |d: &[u8]| crate::expr::json(&El { t: DOC, key: b"", v: d });
+                    format!("kp: {}{} name: '({}, )' io: {}", j(&i.def.key_doc), if i.def.sparse { " sparse" } else { "" }, i.def.name, j(&i.def.to_doc()))
+                };
+                return err(27, format!("error enumerating plans for query: planner returned error :: caused by :: Hint matched multiple indexes, must hint by index name. Matched: {} and {}", show(a), show(b)));
+            }
+        }
         let found = match (h.t, h.as_str()) {
             (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: natural.unwrap_or(opt_int(h.v, "$natural", 1) < 0) }, w.sort.is_empty() || natural.is_some()),
             (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &id_key() }) => "_id_".to_string(),
@@ -912,6 +922,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     if hinted.as_deref().is_none_or(|h| h == "_id_")
         && !text
+        && w.filter.near().is_none()
         && (w.only.is_none() || all.len() == 1 || may("_id_", &crate::store::id_key()))
         && let Some(Access::Ids(mut v)) = by_id(&ps)
     {

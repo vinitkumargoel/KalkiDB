@@ -454,7 +454,8 @@ impl Update {
                 let cx = Cx { root: old, filters, insert, forced: Cell::new(false) };
                 edit(&cx, None, old, false, &list, 0, &mut o)?;
                 forced = cx.forced.get();
-                if list.iter().any(|i| i.segs[0].starts_with(b"$")) && !insert {
+                // a field that is there may change inside
+                if list.iter().any(|i| i.segs[0].starts_with(b"$") && (i.segs.len() == 1 || get(old, &i.segs[0]).is_none())) && !insert {
                     dollars(&o, Some(old))?;
                 }
                 if let Some(id) = get(old, b"_id")
@@ -496,7 +497,9 @@ impl Update {
     /// The document an upsert inserts.
     pub fn upsert(&self, filter: &M) -> Res<Vec<u8>> {
         let mut eq = vec![];
-        filter.equalities(&mut eq);
+        if !filter.never() {
+            filter.equalities(&mut eq);
+        }
         if matches!(self, Update::Replace(_)) {
             if let Some(e) = eq.iter().find(|e| e.0.starts_with("_id.")) {
                 return err(111, format!("field at '_id' must be exactly specified, field at sub-path '{}'found", e.0));

@@ -114,6 +114,9 @@ fn role_names(e: &El, db: &str) -> Res<Vec<Name>> {
 fn roles_of(cx: &mut Cx, act: &str) -> Res<Option<Vec<Name>>> {
     let Some(r) = field(cx, "roles", ARRAY)? else { return Ok(None) };
     let list = role_names(&r, cx.db)?;
+    if cx.name.starts_with("grantRolesTo") && list.iter().any(|r| r.1.contains('\0')) {
+        return err(73, "namespace cannot have embedded null characters");
+    }
     for (_, db) in &list {
         // "" would ask for the right on every database, which is not what a missing name means
         cx.need(On::Db(if db.is_empty() { "admin" } else { db }), act)?;
@@ -198,10 +201,10 @@ fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         if first && cx.srv.settled.load(Relaxed) {
             return err(UNAUTHORIZED, "Command createUser requires authentication"); // someone else was first
         }
+        known(cat, &roles)?;
         if cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
             return err(51003, format!("User \"{name}@{}\" already exists", cx.db));
         }
-        known(cat, &roles)?;
         cat.users.push(User { id: new_id(), db: cx.db.into(), name, sha1, sha256, roles, custom, limits: limits.unwrap_or_default(), late: false });
         Ok(())
     })

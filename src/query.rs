@@ -1028,6 +1028,16 @@ impl M {
             m => m.test(e),
         }
     }
+    /// Can it be seen from the filter alone that no document matches?
+    pub fn never(&self) -> bool {
+        match self {
+            M::False => true,
+            M::And(v) => v.iter().any(M::never),
+            M::Or(v) => !v.is_empty() && v.iter().all(M::never),
+            M::Path(_, P::In(v, r)) => v.is_empty() && r.is_empty(),
+            _ => false,
+        }
+    }
     /// Fields with a fixed value, which an upsert starts from.
     pub fn equalities(&self, out: &mut Vec<(String, V<'static>)>) {
         for m in self.conjuncts() {

@@ -211,6 +211,7 @@ impl Mech {
 fn prepare(pw: &str) -> Res<String> {
     let bad = |why| err(50692, format!("Error preflighting normalization: {why}"));
     match stringprep::saslprep(pw) {
+        Ok(p) if p.is_empty() && !pw.is_empty() => bad("U_STRING_NOT_TERMINATED_WARNING"),
         Ok(p) if p.is_empty() => err(50687, "Error preflighting UTF-8 conversion: the password is empty"),
         Ok(p) => Ok(p.into()),
         Err(e) if e.to_string().contains("bidirectional") => bad("U_STRINGPREP_CHECK_BIDI_ERROR"),

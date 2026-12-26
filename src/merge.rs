@@ -412,6 +412,9 @@ impl Rules {
             let mut buf = vec![];
             return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e));
         };
+        if let Some(id) = get(doc, b"_id").filter(|id| matches!(id.t, ARRAY | REGEX | UNDEF) && matches!(self.matched, Matched::Replace | Matched::Merge)) {
+            return err(53, format!("The '_id' value cannot be of type {}", type_name(id.t)));
+        }
         let u = match (&self.matched, pipe) {
             (Matched::Fail, _) => {
                 let mut buf = vec![];
@@ -435,10 +438,15 @@ impl Rules {
             }
         };
         let Some(old) = d.doc(log, rid) else { return Ok(false) };
+        // written as an insert that may find a document, so that validationLevel "moderate" does not excuse what was there
+        let strict = self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge);
         let (new, _) = u.apply(old, &M::True, false).map_err(|e| self.failed(e))?;
         if new != old {
             if log.replicated() {
                 oplog::by(Some(&u));
+            }
+            if strict {
+                crate::cmd::fit(c, &new, None, env.run.unchecked).map_err(|e| self.failed(e))?;
             }
             store(c, d, log, Some((rid, old)), &new, env.run.unchecked).map_err(|e| self.failed(e))?;
         }

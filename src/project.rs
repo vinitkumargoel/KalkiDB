@@ -163,6 +163,20 @@ impl Spec {
         }
         Ok(())
     }
+    /// Refuses rules below a path that has one of its own.
+    fn free(&self, k: &str, p: &str) -> Res<()> {
+        let mut n = &self.n;
+        let mut segs = p.split('.').peekable();
+        while let Some(s) = segs.next() {
+            match n.iter().find(|x| *x.0 == *s.as_bytes()) {
+                None => return Ok(()),
+                Some((_, Child::Sub(sub))) => n = sub,
+                Some(_) if segs.peek().is_none() => return err(31250, format!("Path collision at {k}")),
+                Some(_) => return err(31249, format!("Path collision at {k} remaining portion {}", segs.collect::<Vec<_>>().join("."))),
+            }
+        }
+        Ok(())
+    }
     /// Messages name the path as far as the document it stands in gives it.
     fn put(&mut self, k: &str, p: &str, c: Child) -> Res<()> {
         put(&mut self.n, p, c).map_err(|mut e| {
@@ -220,6 +234,7 @@ impl Spec {
         let mut it = iter(e.v);
         let Some(f) = it.next() else { return err(51270, format!("Invalid empty sub-projection: {k}")) };
         if !f.key.starts_with(b"$") || it.next().is_some() {
+            self.free(k, p)?;
             return self.doc(e.v, &format!("{p}."));
         }
         if self.find && f.key == b"$slice" {
