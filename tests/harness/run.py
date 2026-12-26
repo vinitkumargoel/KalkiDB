@@ -9,6 +9,7 @@ from servers import Lab
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/sandpiperdb"), help="our server")
+    p.add_argument("--documentdb", metavar="IMAGE", help="test DocumentDB from this Docker image in the place of our server")
     p.add_argument("--area", default="", help="only areas with this text in their name")
     p.add_argument("--feature", help="only this feature")
     p.add_argument("--case", default="", help="only cases with this text in their name")
@@ -209,7 +210,7 @@ def main():
     included = [json.loads(l) for f in args.include for l in open(f) if l.strip()]
     included = [x for x in included if x["status"] != "skipped"]
     if not CASES and not included and not args.random: sys.exit("no case matches")
-    start = time.time(); LAB = Lab(os.path.abspath(args.binary), args.keep); signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    start = time.time(); LAB = Lab(os.path.abspath(args.binary), args.keep, args.documentdb); signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         needed = dict.fromkeys((c.get("on", "single"), c.get("lane")) for c in CASES)
         if args.random: needed.update(dict.fromkeys([("single", None), ("replset", None)]))

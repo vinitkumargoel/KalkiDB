@@ -357,7 +357,7 @@ fn cmp_ok(c: Cmp, have: &El, want: &El) -> bool {
         };
     }
     if want.t == NULL {
-        return have.is_nullish() && !matches!(c, Cmp::Gt | Cmp::Lt);
+        return matches!(have.t, NULL | MISSING) && !matches!(c, Cmp::Gt | Cmp::Lt);
     }
     if hc != wc {
         return false;
@@ -384,7 +384,9 @@ impl P {
         match self {
             P::Cmp(c, v) => cmp_ok(*c, e, &v.el()),
             P::In(vals, res) => {
-                let hit = if e.is_nullish() {
+                let hit = if e.t == UNDEF {
+                    false
+                } else if e.is_nullish() {
                     vals.iter().any(|v| v.t == NULL)
                 } else if vals.len() < 8 {
                     vals.iter().any(|v| v.el().same(e))
@@ -553,6 +555,16 @@ pub fn item(e: &El) -> Res<M> {
 impl M {
     pub fn matches_value(&self, e: &El) -> bool {
         self.test(e)
+    }
+    /// The same for a value as a field would hold it: conditions also look at the items of an array.
+    pub fn matches_field(&self, e: &El) -> bool {
+        match self {
+            M::And(v) => v.iter().all(|m| m.matches_field(e)),
+            M::Or(v) => v.iter().any(|m| m.matches_field(e)),
+            M::Not(m) => !m.matches_field(e),
+            M::Path(p, pred) if p.segs.is_empty() => pred.test(e),
+            _ => self.test(e),
+        }
     }
     /// Fields with a fixed value, which an upsert starts from.
     pub fn equalities(&self, out: &mut Vec<(String, V<'static>)>) {

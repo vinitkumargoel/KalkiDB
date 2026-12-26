@@ -792,18 +792,53 @@ fn lock_dir(dir: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn dup(ns: &str, i: &Def, doc: &[u8]) -> Err {
-    let mut kv = Vec::new();
-    let a = kv.begin();
-    for (p, _) in &i.key {
-        let v = get_path(doc, p.s.as_bytes()).unwrap_or(El { t: NULL, key: b"", v: b"" });
-        kv.raw(v.t, p.s.as_bytes(), v.v);
-    }
-    kv.end(a);
-    let msg = format!("E11000 duplicate key error collection: {ns} index: {} dup key: {}", i.name, crate::expr::json(&El { t: DOC, key: b"", v: &kv }));
+/// `key` is the one that clashes. A key another index would have made is no use, so the fields as they are do as well.
+fn dup(ns: &str, i: &Def, doc: &[u8], key: &[u8]) -> Err {
+    let kv = i.values_of(doc, key).unwrap_or_else(|| {
+        let mut kv = Vec::new();
+        let a = kv.begin();
+        for (p, _) in &i.key {
+            let v = get_path(doc, p.s.as_bytes()).unwrap_or(El { t: NULL, key: b"", v: b"" });
+            kv.raw(v.t, p.s.as_bytes(), v.v);
+        }
+        kv.end(a);
+        kv
+    });
+    let json = |v: &[u8]| crate::expr::json(&El { t: DOC, key: b"", v });
     let mut extra = Vec::new();
     extra.doc("keyPattern", &i.key_doc);
-    extra.doc("keyValue", &kv);
+    let Some(rule) = i.rule else {
+        extra.doc("keyValue", &kv);
+        return Err { code: DUP, msg: format!("E11000 duplicate key error collection: {ns} index: {} dup key: {}", i.name, json(&kv)), extra };
+    };
+    // the strings are shown by their sort keys
+    let (mut said, mut hexed, mut which) = (vec![], vec![], vec![]);
+    let (a, b, c) = (said.begin(), hexed.begin(), which.begin());
+    for (n, e) in iter(&kv).enumerate() {
+        let hex = e.as_str().map(|s| {
+            let mut k = vec![];
+            rule.key(s, &mut k);
+            k.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        });
+        which.bool(&n.to_string(), hex.is_some());
+        match hex {
+            Some(h) => {
+                said.str(crate::query::key_str(e.key).unwrap_or(""), &format!("CollationKey(0x{h})"));
+                hexed.str(crate::query::key_str(e.key).unwrap_or(""), &h);
+            }
+            None => {
+                said.el(&e);
+                hexed.el(&e);
+            }
+        }
+    }
+    said.end(a);
+    hexed.end(b);
+    which.end(c);
+    extra.doc("keyValue", &hexed);
+    extra.raw(ARRAY, b"hexEncoded", &which);
+    extra.doc("collation", &rule.to_doc());
+    let msg = format!("E11000 duplicate key error collection: {ns} index: {} collation: {} dup key: {}", i.name, json(&rule.to_doc()), json(&said));
     Err { code: DUP, msg, extra }
 }
 fn id_def() -> Def {
@@ -850,7 +885,7 @@ impl Data {
             let mut p = i.tree.seek(key);
             while i.tree.read(p, &mut b) && b.starts_with(key) {
                 if b[b.len() - 4..] != me.to_be_bytes() {
-                    return Err(dup(ns, &i.def, doc));
+                    return Err(dup(ns, &i.def, doc, key));
                 }
                 p = i.tree.next(p);
             }
@@ -873,8 +908,8 @@ impl Data {
     pub fn insert(&mut self, log: &Log, c: &Coll, doc: &[u8]) -> Res<u32> {
         let id = get(doc, b"_id").unwrap();
         let hash = self.by_rule(|| id.hash());
-        if !self.loose && self.by_rule(|| self.ids.find(log, &id, hash)).is_some() {
-            let mut e = dup(&c.ns, &self.id_def(), doc);
+        if !self.loose && self.find_id(log, &id).is_some() {
+            let mut e = dup(&c.ns, &self.id_def(), doc, b"");
             if self.clustered.is_some() {
                 e.msg = e.msg.replacen(" index: _id_", "", 1) + " found value: {}";
                 e.extra.doc("foundValue", EMPTY);
@@ -1022,7 +1057,7 @@ impl Data {
                 let (a, b) = (key(&w[0]), key(&w[1]));
                 if a[..a.len() - 4] == b[..b.len() - 4] {
                     let rid = u32::from_be_bytes(b[b.len() - 4..].try_into().unwrap());
-                    return Err(dup(ns, &ix.def, self.doc(log, rid).unwrap()));
+                    return Err(dup(ns, &ix.def, self.doc(log, rid).unwrap(), &b[..b.len() - 4]));
                 }
             }
         }
@@ -1064,16 +1099,18 @@ impl Coll {
             let mut clash = None;
             for (rid, k) in keys {
                 if i.def.unique && Data::check_unique(i, &k, rid, "", EMPTY).is_err() {
-                    clash = Some(rid);
+                    clash = Some((rid, k));
                     break;
                 }
                 i.put(k, rid);
             }
             i.upto = to;
-            if let Some(rid) = clash {
+            if let Some((rid, k)) = clash {
                 let i = &*i as *const Index;
                 // SAFETY: i points into d, which stays locked and is only read here.
-                r = Err(dup(&self.ns, unsafe { &(*i).def }, d.doc(log, rid).unwrap()));
+                let i = unsafe { &*i };
+                let doc = d.doc(log, rid).unwrap();
+                r = Data::check_unique(i, &k, rid, &self.ns, doc);
             }
             if r.is_ok() && to == end {
                 pick(&mut d, name).unwrap().upto = NO_RID;
@@ -1085,8 +1122,8 @@ impl Coll {
             tick()?;
         }
     }
-    /// Adds an index. `compare` says whether an existing one is the same (true) or clashes (an error).
-    pub fn build_index(&self, log: &Log, def: Def, compare: fn(&Def, &Def) -> Res<bool>, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+    /// Adds an index, unless it is there already (false). `compare` says whether an existing one is the same (true) or clashes (an error).
+    pub fn build_index(&self, log: &Log, def: Def, compare: fn(&Def, &Def) -> Res<bool>, tick: &mut dyn FnMut() -> Res<()>) -> Res<bool> {
         let name = def.name.clone();
         loop {
             let mut d = self.write();
@@ -1097,7 +1134,7 @@ impl Coll {
             for i in &d.idx {
                 if compare(&i.def, &def)? {
                     if i.done() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     wait = true; // someone else is building it
                 }
@@ -1107,7 +1144,7 @@ impl Coll {
                     let i = d.build(log, def, &self.ns, tick)?;
                     d.idx.push(i);
                     self.note(&d);
-                    return Ok(());
+                    return Ok(true);
                 }
                 d.idx.push(Index { upto: 0, ..Index::new(def) });
                 break;
@@ -1121,7 +1158,7 @@ impl Coll {
         if r.is_err() {
             self.write().idx.retain(|i| i.def.name != name || i.done());
         }
-        r
+        r.map(|_| true)
     }
     /// Makes sure the ordered _id index exists.
     pub fn need_by_id(&self, log: &Log, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {

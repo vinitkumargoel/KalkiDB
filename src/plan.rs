@@ -201,8 +201,15 @@ fn implies(all: &[M], want: &M) -> bool {
     }
 }
 
-/// Every simple path condition, looking into nested $and and $elemMatch. The flag marks conditions on array items.
-fn preds<'a>(m: &'a [M], out: &mut Vec<(String, &'a P, bool)>) {
+/// A condition on a path.
+struct Pred<'a> {
+    path: String,
+    p: &'a P,
+    /// The $elemMatch it stands in, if any, and how many steps lead to that one's array.
+    elem: Option<(*const M, usize)>,
+}
+/// Every simple path condition, looking into nested $and and $elemMatch.
+fn preds<'a>(m: &'a [M], out: &mut Vec<Pred<'a>>) {
     for m in m {
         match m {
             M::And(v) => preds(v, out),
@@ -210,14 +217,14 @@ fn preds<'a>(m: &'a [M], out: &mut Vec<(String, &'a P, bool)>) {
             M::Path(p, P::Elem(inner)) => {
                 let mut sub = vec![];
                 preds(inner.conjuncts(), &mut sub);
-                for (q, x, _) in sub {
-                    let s = if q.is_empty() { p.s.clone() } else { format!("{}.{q}", p.s) };
-                    if !(q.is_empty() && matches!(x, P::Type(_))) {
-                        out.push((s, x, true));
+                for x in sub {
+                    let path = if x.path.is_empty() { p.s.clone() } else { format!("{}.{}", p.s, x.path) };
+                    if !(x.path.is_empty() && matches!(x.p, P::Type(_))) {
+                        out.push(Pred { path, p: x.p, elem: Some(x.elem.map_or((m, p.segs.len()), |(m, d)| (m, d + p.segs.len()))) });
                     }
                 }
             }
-            M::Path(p, x) => out.push((p.s.clone(), x, false)),
+            M::Path(p, x) => out.push(Pred { path: p.s.clone(), p: x, elem: None }),
             _ => {}
         }
     }
@@ -244,41 +251,57 @@ struct Cand<'a> {
 }
 const MAX_RANGES: usize = 5000;
 
-fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Path, bool)]) -> Option<Cand<'a>> {
+fn candidate<'a>(i: &'a Index, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Option<Cand<'a>> {
     let same = collation::same(i.def.rule, collation::current());
     if i.def.partial.as_ref().is_some_and(|(_, m)| !implies(all, m) || !same && wordy(m)) {
         return None;
     }
+    let arrays = |n: usize| i.arrays.get(n).copied().unwrap_or(0);
+    // Two conditions are met by one key when they stand in one $elemMatch and there is no array behind its own.
+    let one = |a: Option<(*const M, usize)>, b: Option<(*const M, usize)>, arrays: u64| match (a, b) {
+        _ if arrays == 0 => true,
+        (Some(a), Some(b)) => a == b && arrays >> a.1.min(63) <= 1,
+        _ => false,
+    };
     let mut fields: Vec<Option<Vec<Iv>>> = vec![];
+    let mut elems = vec![];
     for (n, (path, _)) in i.def.key.iter().enumerate() {
-        // On an array index two fields under the same array may match through different items.
-        let shared = i.multikey && i.def.key[..n].iter().zip(&fields).any(|((q, _), f)| f.is_some() && q.segs[0] == path.segs[0] && q.s != path.s);
-        let mut iv: Option<Vec<Iv>> = None;
-        let mut elem = false;
-        for (_, p, e) in ps.iter().filter(|p| p.0 == path.s && !shared) {
-            let Some(b) = bounds(p, i.def.rule) else { continue };
+        // On an array that two fields share, different items may meet their conditions.
+        let shared = |elem| {
+            i.def.key[..n].iter().enumerate().any(|(k, (q, _))| {
+                let steps = q.segs.iter().zip(&path.segs).take_while(|(a, b)| a == b).count();
+                let both = arrays(k) & arrays(n) & ((2u64 << steps.min(62)) - 1);
+                fields[k].is_some() && !one(elems[k], elem, both)
+            })
+        };
+        let mut iv: Option<(Vec<Iv>, _)> = None;
+        let numbered = path.segs.iter().any(|s| crate::query::seg_index(s).is_some());
+        for p in ps.iter().filter(|p| p.path == path.s) {
+            // "0" may be an item's place or a field that the items lack, and an index has only one of the two
+            if numbered && p.p.test(&El::MISSING) {
+                continue;
+            }
+            let Some(b) = bounds(p.p, i.def.rule) else { continue };
+            if shared(p.elem) {
+                continue;
+            }
             iv = Some(match iv {
-                None => b,
-                // conditions on one array may be met by different items, unless one $elemMatch holds both
-                Some(a) if i.multikey && !(elem && *e) => {
-                    if points(&b) < points(&a) {
-                        b
-                    } else {
-                        a
-                    }
-                }
-                Some(a) => both(a, &b),
+                None => (b, p.elem),
+                Some((a, e)) if one(e, p.elem, arrays(n)) => (both(a, &b), e.or(p.elem)),
+                Some((a, _)) if points(&b) < points(&a) => (b, p.elem),
+                Some(a) => a,
             });
-            elem = *e;
         }
-        fields.push(iv);
+        let (f, e) = iv.unzip();
+        fields.push(f);
+        elems.push(e.flatten());
     }
     if i.def.sparse {
         // rows missing every field are not in the index
         let has = i.def.key.iter().any(|(p, _)| {
-            ps.iter().any(|(s, x, _)| {
-                *s == p.s && {
-                    let m = M::Path(p.clone(), (*x).clone());
+            ps.iter().any(|x| {
+                x.path == p.s && {
+                    let m = M::Path(p.clone(), x.p.clone());
                     implies(std::slice::from_ref(&m), &M::Path(p.clone(), P::Exists))
                 }
             })
@@ -463,9 +486,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let natural = w.sort.first().filter(|s| s.0.s == "$natural").map(|s| s.1);
     let mut ps = vec![];
     preds(all, &mut ps);
-    let by_id = |ps: &[(String, &P, bool)]| -> Option<Access> {
+    let by_id = |ps: &[Pred]| -> Option<Access> {
         let same = collation::same(d.rule, collation::current());
-        ps.iter().filter(|p| p.0 == "_id" && !p.2 && !d.loose).find_map(|p| match p.1 {
+        ps.iter().filter(|p| p.path == "_id" && p.elem.is_none() && !d.loose).find_map(|p| match p.p {
             P::Cmp(Cmp::Eq, v) if v.t != REGEX && v.t != ARRAY && (same || !worded(v)) => Some(Access::Ids(vec![v.clone()])),
             P::In(v, r) if r.is_empty() && !v.iter().any(|v| v.t == ARRAY || v.t == REGEX || !same && worded(v)) => Some(Access::Ids(v.clone())),
             _ => None,
@@ -474,7 +497,8 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let mut hinted = None;
     if let Some(h) = w.hint {
         let found = match (h.t, h.as_str()) {
-            (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: opt_int(h.v, "$natural", 1) < 0 }, w.sort.is_empty()),
+            (DOC, _) if natural.is_some_and(|b| get(h.v, b"$natural").is_some_and(|n| n.as_f64() < 0.0) != b) && get(h.v, b"$natural").is_some() => return bad("the hint and the sort ask for different $natural orders"),
+            (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: natural.unwrap_or(opt_int(h.v, "$natural", 1) < 0) }, w.sort.is_empty() || natural.is_some()),
             (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &id_key() }) => "_id_".to_string(),
             (_, Some(s)) if d.clustered.is_some() => (if d.clustered.as_deref() == Some(s) {
                 "_id_"
@@ -514,7 +538,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         return ready(Access::Ids(v), sorted);
     }
     // _id order or ranges use an index built on first need
-    let wants_id = hinted.as_deref() == Some("_id_") || ps.iter().any(|p| p.0 == "_id" && bounds(p.1, d.rule).is_some()) || w.sort.first().is_some_and(|s| s.0.s == "_id");
+    let wants_id = hinted.as_deref() == Some("_id_") || ps.iter().any(|p| p.path == "_id" && bounds(p.p, d.rule).is_some()) || w.sort.first().is_some_and(|s| s.0.s == "_id");
     if wants_id && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
         return Ok(Choice::NeedById);
     }

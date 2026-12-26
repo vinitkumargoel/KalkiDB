@@ -1486,13 +1486,14 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                                 cx.run.heavy()?;
                             }
                             let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
+                            let mut changed = 0;
                             exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
                                 let (new, wrote) = u.apply(old, &q.filter, false)?;
-                                modified += (put(db, &c, d, rid, old, &new, by)?.modified | wrote) as i64;
+                                changed += (put(db, &c, d, rid, old, &new, by)?.modified | wrote) as i64;
                                 hits += 1;
                                 Ok(())
-                            })
-                            .inspect_err(|_| n += hits)?;
+                            })?;
+                            modified += changed;
                         } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                             let (new, wrote) = u.apply(old, &q.filter, false)?;
                             Ok(put(db, &c, d, rid, old, &new, by)?.modified | wrote)

@@ -1067,30 +1067,36 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             series_index(&d, &t)?;
         }
     }
-    let made = have.is_none();
+    let made = db.coll(&ns)?.is_none();
     let c = db.create(&ns, Options::default())?;
-    let had: Vec<String> = c.read().ready().map(|i| i.def.name.clone()).collect();
     let kept = c.options();
     let own = (!c.series && kept.clustered.is_none()) as usize; // the index on _id
-    let before = had.len() + own;
-    for s in &specs {
-        let new = Def::parse(s)?;
-        if new.key_doc == id_key() {
-            continue;
+    let before = c.read().ready().count() + own;
+    let mut mine = vec![];
+    let mut build = || {
+        for s in &specs {
+            let new = Def::parse(s)?;
+            if new.key_doc == id_key() {
+                continue;
+            }
+            if new.name == "_id_" {
+                return err(86, "The index name '_id_' is reserved for the _id index");
+            }
+            // stored later with the catalog, so it must survive being written and read
+            if too_deep(&new.to_doc()) {
+                return err(15, "the index specification is nested too deeply");
+            }
+            let name = new.name.clone();
+            if c.build_index(&db.log, new, compare, &mut || cx.run.tick(0))? {
+                mine.push(name);
+            }
         }
-        if new.name == "_id_" {
-            return err(86, "The index name '_id_' is reserved for the _id index");
-        }
-        // stored later with the catalog, so it must survive being written and read
-        if too_deep(&new.to_doc()) {
-            return err(15, "the index specification is nested too deeply");
-        }
-        c.build_index(&db.log, new, compare, &mut || cx.run.tick(0))?;
-    }
-    let saved = db.save(&db.change_catalog());
-    if let Err(e) = saved {
+        db.save(&db.change_catalog())
+    };
+    if let Err(e) = build() {
+        // all of them or none
         let mut d = c.write();
-        d.idx.retain(|i| !i.done() || had.contains(&i.def.name));
+        d.idx.retain(|i| !mine.contains(&i.def.name));
         c.note(&d);
         return Err(e);
     }
