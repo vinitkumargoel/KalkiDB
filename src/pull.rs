@@ -232,6 +232,9 @@ pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         for p in start..d.ids.len() {
             let rid = d.ids.at(p as i64);
             let Some(doc) = d.doc(&db.log, rid) else { continue };
+            if d.ids.off(rid).is_some_and(|o| !db.log.intact(o)) {
+                return err(1, format!("a document of {} is damaged on this member, so it hands out no copy. validate names it", c.ns));
+            }
             put_rec(&mut out, &Rec { kind: PUT, coll: c.id, rid, data: doc, size: 0, tail: &[], part: false });
             if out.len() >= BATCH {
                 next = rid as i64;

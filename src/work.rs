@@ -39,6 +39,35 @@ thread_local! {
     /// Counts the commands this thread has started, from a number of the thread's own.
     static SERIAL: Cell<u64> = Cell::new(THREADS.fetch_add(1 << 40, Relaxed));
 }
+thread_local! {
+    /// When the running command came, if it has waited for a thread.
+    static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// This thread has written to the log since the last question.
+    static WROTE: Cell<bool> = const { Cell::new(false) };
+    /// The command that is to move to the pool shows or ends others.
+    static URGENT: Cell<bool> = const { Cell::new(false) };
+}
+#[inline]
+pub fn wrote() {
+    WROTE.set(true);
+}
+pub fn has_written() -> bool {
+    WROTE.replace(false)
+}
+/// Time limits of the commands that follow count from then.
+pub fn since(t: Option<Instant>) {
+    SINCE.set(t);
+}
+pub fn came() -> Instant {
+    SINCE.get().unwrap_or_else(Instant::now)
+}
+/// Says whether the command has to get a thread even when others have taken all.
+pub fn urgent(yes: bool) {
+    URGENT.set(yes);
+}
+pub fn is_urgent() -> bool {
+    URGENT.get()
+}
 static THREADS: AtomicU64 = AtomicU64::new(0);
 /// Commands on network threads that are in the middle of several changes. They cannot move any more, and must not come upon
 /// what a transaction has claimed either: the command that ends the transaction may have to come through the same thread. So
@@ -305,6 +334,16 @@ impl Mem {
     }
     pub fn add(&mut self, n: usize) -> Res<()> {
         self.set(self.0 + n)
+    }
+    /// Counts what a client has sent. Is there room for more than this?
+    pub fn input(&mut self, n: usize) -> bool {
+        if n == self.0 {
+            return true;
+        }
+        let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };
+        let grew = n > self.0;
+        self.0 = n;
+        !(grew && n > 1 << 20 && all as u64 > machine() / 2)
     }
     pub fn set(&mut self, n: usize) -> Res<()> {
         let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };

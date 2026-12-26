@@ -171,6 +171,8 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
                      opening it to other machines needs --auth
   --networkMessageCompressors <names>  how messages may be compressed for clients that ask for it (default: snappy,zstd,zlib), or disabled
+  --repair           get past damaged or missing data files, say what is lost, and end; only without --replSet, and when
+                     there is no backup and no other member to copy from
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
 
 Replica sets (transactions and change streams need one, if only of one member):
@@ -210,6 +212,16 @@ extern "C" fn on_signal(_: libc::c_int) {
 /// Has the process been asked to stop?
 pub fn stopped() -> bool {
     STOP.load(Relaxed)
+}
+/// A page of a mapped file could not be read. Only what is safe in a signal handler: write a line, and end as one would without it.
+extern "C" fn on_bus(s: libc::c_int) {
+    let m = b"fatal: a data file has been cut short, or the disk failed to read it\n";
+    // SAFETY: plain system calls.
+    unsafe {
+        libc::write(2, m.as_ptr().cast(), m.len());
+        libc::signal(s, libc::SIG_DFL);
+        libc::raise(s);
+    }
 }
 fn fail(m: impl std::fmt::Display) -> ! {
     eprintln!("sandpiperdb: {m}");
@@ -290,6 +302,7 @@ fn main() {
                 }
             }
             "--auth" => auth = true,
+            "--repair" => log::REPAIR.store(true, Relaxed),
             "--dashboard" => dash = Some(val()),
             "--shardsvr" => part(mesh::Part::Shard),
             "--configsvr" => part(mesh::Part::Config),
@@ -332,6 +345,7 @@ fn main() {
             libc::signal(s, on_signal as *const () as libc::sighandler_t);
         }
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        libc::signal(libc::SIGBUS, on_bus as *const () as libc::sighandler_t);
         // few arenas: idle memory in each would add up
         libc::mallopt(libc::M_ARENA_MAX, 4);
         let mut r: libc::rlimit = std::mem::zeroed();
@@ -352,7 +366,18 @@ fn main() {
         Some((r, cut)) => (Some(Arc::new(r)), cut),
         None => (None, None),
     };
+    if log::repairing() && (repl.is_some() || role != mesh::Part::None) {
+        fail("--repair is for a server on its own. A member of a replica set gets everything from the others when it starts with an empty folder");
+    }
+    if std::fs::read_dir(&dir).is_err() {
+        server::say('W', "STORAGE", &format!("{dir} does not exist: starting without any data. If there should be some, look for the folder or the disk it is on"));
+    }
     let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
+    if log::repairing() {
+        db.repaired().unwrap_or_else(|e| fail(format!("{dir}: {}", e.msg)));
+        println!("repaired: start the server without --repair now, and look at the lines above for what is lost");
+        return;
+    }
     if cut.is_some() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
     }

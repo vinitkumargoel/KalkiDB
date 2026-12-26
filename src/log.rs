@@ -23,19 +23,26 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
 const SLOTS: usize = 8192; // 512 GB
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
-const RESTORE: &str = "Restore a backup, or delete the file \"list\" to go on without what is lost";
+const RESTORE: &str = "Restore a backup. A member of a replica set gets everything again when it starts with an empty folder. Without either, --repair keeps what can still be read";
+/// The files may be changed to get past damage. For a start that only does this.
+pub static REPAIR: AtomicBool = AtomicBool::new(false);
+pub fn repairing() -> bool {
+    REPAIR.load(Relaxed)
+}
 const MAGIC: &[u8; 8] = b"SPDBSEG1";
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = SEG / 128;
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
 const SPARE: u64 = 2 * SEG;
+/// A network thread waits so long at most for another one that hands writes to the files.
+const STANDS: Duration = Duration::from_millis(20);
 pub const PUT: u32 = 1;
 pub const DEL: u32 = 2;
 /// Not about one document: a change to the catalog or a notice to other members.
@@ -47,6 +54,8 @@ const PART: u32 = 8;
 pub const LOCAL: u32 = 1 << 31;
 /// End of a trailer: optime, wall clock, term, flags. Filled in with the end of the log locked.
 const STAMP: usize = 24;
+/// Size of a record that says a document is gone, once it is out of the oplog.
+pub const MARKER: u64 = RHDR as u64;
 /// Distance between the places in the log that can be found by optime.
 const MARK: u64 = 256 << 10;
 
@@ -265,6 +274,8 @@ pub struct Log {
     written: Apart<AtomicU64>,
     pushed: Apart<AtomicU64>,
     push_lock: Mutex<()>,
+    /// Handing writes to the files takes far longer than it should.
+    standing: AtomicBool,
     synced: AtomicU64,
     sync_lock: Mutex<()>,
     /// How far the file "list" says the log had got: sequence number, position.
@@ -359,6 +370,12 @@ impl Log {
             }
             if &h[..8] != MAGIC || hash_bytes(1, &h[8..32]) != rd64(&h[32..]) {
                 if len > SHDR && h.iter().any(|&b| b != 0) {
+                    if repairing() {
+                        let to = dir.join(format!("damaged-{slot:05}"));
+                        std::fs::rename(&path, &to)?;
+                        eprintln!("repair: the beginning of {} is damaged; moved to {}, and nothing in it is used", path.display(), to.display());
+                        continue;
+                    }
                     return Err(io::Error::other(format!("{} is not a SandpiperDB segment", path.display())));
                 }
                 std::fs::remove_file(&path)?; // created just before a crash, never used
@@ -382,6 +399,7 @@ impl Log {
             written: Apart(AtomicU64::new(0)),
             pushed: Apart(AtomicU64::new(0)),
             push_lock: Mutex::new(()),
+            standing: AtomicBool::new(false),
             synced: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
             listed: Mutex::new((0, 0)),
@@ -398,7 +416,26 @@ impl Log {
             emptied: Mutex::default(),
             reading: RwLock::new(()),
         };
-        let (end, listed) = log.read_list()?;
+        let (mut end, mut listed) = match log.read_list() {
+            Err(e) if repairing() => {
+                eprintln!("repair: {e}. Going on without it");
+                ((0, 0), vec![])
+            }
+            r => r?,
+        };
+        if repairing() {
+            for seq in listed.extract_if(.., |s| !found.contains_key(s)) {
+                eprintln!("repair: segment number {seq} is missing. What was written to it is lost");
+            }
+            if !found.contains_key(&end.0) {
+                end = (0, 0);
+            }
+        } else if listed.is_empty()
+            && let (Some(a), Some(b)) = (found.first_key_value(), found.last_key_value())
+            && (*a.0 > 1 || b.0 - a.0 >= found.len() as u64)
+        {
+            eprintln!("recovery: the file \"list\" is missing, so a lost data file cannot be told from one that was no longer needed. Of the segments up to number {} there are {}", b.0, found.len());
+        }
         *log.listed.get_mut().unwrap() = end;
         if let Some(seq) = listed.iter().find(|&s| !found.contains_key(s)) {
             return Err(io::Error::other(format!("a data file, segment number {seq}, is missing or cut short. {RESTORE}")));
@@ -421,7 +458,7 @@ impl Log {
         let (mut unmarked, mut marks, mut newest) = (0, vec![], NEVER);
         let mut cut_at = None;
         for (i, seq) in seqs.iter().enumerate() {
-            let Some((slot, file, len, _, _, inside, start)) = found.remove(seq) else { break };
+            let Some((slot, file, mut len, _, _, inside, start)) = found.remove(seq) else { break };
             log.map(slot, &file, 0, SEG)?;
             log.segs[slot].seq.store(*seq, Relaxed);
             if !inside {
@@ -433,7 +470,15 @@ impl Log {
                 group.drain(..).for_each(|off| replay(&log, off, &log.rec(off)));
             }
             let mut pos = SHDR;
-            while let Some(r) = log.valid(slot, pos, len) {
+            loop {
+                let Some(r) = log.valid(slot, pos, len) else {
+                    let goal = if i + 1 < seqs.len() { found.get(&(seq + 1)).map_or(len, |n| n.3) } else if *seq == end.0 { end.1 } else { pos };
+                    if repairing() && pos + RHDR as u64 <= goal && goal <= SEG {
+                        log.mend(slot, &file, pos, goal, &mut len)?;
+                        continue;
+                    }
+                    break;
+                };
                 let off = slot as u64 * SEG + pos;
                 if let Some(s) = r.stamp() {
                     if cut.is_some_and(|c| s.ts > c) {
@@ -473,7 +518,7 @@ impl Log {
                 let (want, safe) = next.map_or((len, true), |n| (n.3, n.4));
                 if pos != want {
                     if safe {
-                        return Err(io::Error::other(format!("segment {slot:05}.seg is damaged at byte {pos} of {want}; restore it from a backup")));
+                        return Err(io::Error::other(format!("segment {slot:05}.seg is damaged at byte {pos} of {want}. {RESTORE}")));
                     }
                     reached(*seq, pos)?;
                     // Power was lost before this segment reached the disk: nothing after it was promised to anyone.
@@ -572,7 +617,7 @@ impl Log {
         }
         Ok(log)
     }
-    fn path(&self, slot: usize) -> PathBuf {
+    pub fn path(&self, slot: usize) -> PathBuf {
         self.dir.join(format!("{slot:05}.seg"))
     }
     fn addr(&self, off: u64) -> *mut u8 {
@@ -595,6 +640,26 @@ impl Log {
             }
         }
         Ok(())
+    }
+    /// Puts a record without a meaning in place of what cannot be read at `pos`, up to the next record that can, or to `goal`.
+    /// The bytes that were there are saved.
+    fn mend(&self, slot: usize, file: &File, pos: u64, goal: u64, len: &mut u64) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        if *len < goal {
+            file.set_len(goal)?;
+            *len = goal;
+        }
+        let to = (pos + RHDR as u64..goal).step_by(8).find(|&p| self.valid(slot, p, goal).is_some()).unwrap_or(goal);
+        let kept = self.dir.join(format!("damaged-{slot:05}-{pos}"));
+        private(&kept)?.write_all(self.bytes(slot, pos, to))?;
+        eprintln!("repair: bytes {pos} to {to} of segment {slot:05} cannot be read. They are saved as {}", kept.display());
+        let zeros = vec![0; (to - pos) as usize - RHDR];
+        let new = New { kind: DEL, coll: 0, rid: 0, data: &zeros, op: None };
+        let mut b = vec![];
+        [new.head(), 0, 0, new.sum()].iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
+        b.extend_from_slice(&zeros);
+        file.write_all_at(&b, pos)?;
+        file.sync_all()
     }
     /// Lays window memory over from..to of a slot that nobody reads yet.
     fn lay(&self, slot: usize, from: u64, to: u64) -> io::Result<()> {
@@ -630,6 +695,10 @@ impl Log {
             sum ^= sum_extras(r.extras()) ^ sum_stamp(&s.bytes());
         }
         (sum == rd32(&h[12..])).then_some(r)
+    }
+    /// Is the record at `off` still what was written? False too when what stands there is no record.
+    pub fn intact(&self, off: u64) -> bool {
+        self.valid((off / SEG) as usize, off % SEG, SEG).is_some()
     }
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
@@ -794,6 +863,7 @@ impl Log {
             _ => {}
         }
         self.written.fetch_add(size, Release);
+        crate::work::wrote();
         let Some(s) = stamp else { return Ok(Place { off, ts: 0, keep: false }) };
         t.unmarked += size;
         if t.unmarked >= MARK && !t.group {
@@ -906,6 +976,10 @@ impl Log {
     pub fn retired(&self, slot: usize) -> bool {
         self.emptied.lock().unwrap().iter().any(|e| e.0 == slot)
     }
+    /// Bytes in retired segments.
+    pub fn retired_bytes(&self) -> u64 {
+        self.emptied.lock().unwrap().iter().map(|e| self.segs[e.0].used.load(Relaxed) as u64).sum()
+    }
     /// Deletes retired segments that neither a snapshot nor a rollback to `safe` can need. Returns how many.
     pub fn drop_retired(&self, safe: u64) -> io::Result<usize> {
         let upto = self.oldest.load(Acquire).min(safe);
@@ -1015,7 +1089,40 @@ impl Log {
         if self.pushed.load(Acquire) >= upto {
             return;
         }
-        let _one = self.push_lock.lock().unwrap();
+        self.push_with(self.push_lock.lock().unwrap(), upto);
+    }
+    pub fn all_pushed(&self) -> bool {
+        self.pushed.load(Acquire) >= self.written()
+    }
+    /// Does the disk stand still?
+    pub fn stands(&self) -> bool {
+        self.standing.load(Relaxed)
+    }
+    /// The same for a network thread, whose other clients wait meanwhile. False: another thread is at it and gets nowhere,
+    /// because the disk stands still.
+    pub fn push_soon(&self) -> bool {
+        let upto = self.written();
+        if self.pushed.load(Acquire) >= upto {
+            return true;
+        }
+        let mut start = None;
+        loop {
+            if let Ok(one) = self.push_lock.try_lock() {
+                self.push_with(one, upto);
+                return true;
+            }
+            // Which takes some microseconds as a rule. Once it has not, nobody waits until it is over.
+            if self.standing.load(Relaxed) {
+                return false;
+            }
+            if start.get_or_insert_with(Instant::now).elapsed() > STANDS {
+                self.standing.store(true, Relaxed);
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+    fn push_with(&self, _one: MutexGuard<()>, upto: u64) {
         if self.pushed.load(Acquire) >= upto {
             return; // the one before took ours along
         }
@@ -1044,13 +1151,31 @@ impl Log {
             std::process::abort();
         }
         self.pushed.store(upto, Release);
+        if self.standing.load(Relaxed) {
+            self.standing.store(false, Relaxed);
+        }
     }
     pub fn synced(&self) -> u64 {
         self.synced.load(Acquire)
     }
     /// Puts everything written so far on disk. A failed flush ends the process: the data's state is unknown after it.
     pub fn sync(&self) {
-        let _one = self.sync_lock.lock().unwrap();
+        self.sync_with(self.sync_lock.lock().unwrap())
+    }
+    /// The same for a network thread, unless others are at it for longer than `most`.
+    pub fn sync_soon(&self, most: Duration) {
+        let start = Instant::now();
+        while !self.standing.load(Relaxed) {
+            if let Ok(one) = self.sync_lock.try_lock() {
+                return self.sync_with(one);
+            }
+            if start.elapsed() > most {
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+    fn sync_with(&self, _one: MutexGuard<()>) {
         let (sealed, active, dir, upto, ts, at) = loop {
             self.push();
             let _still = self.push_lock.lock().unwrap();
@@ -1084,6 +1209,11 @@ impl Log {
             eprintln!("fatal: flushing to disk failed: {e}");
             std::process::abort();
         }
+        // a folder that is deleted under a running server takes writes until the next start, which finds nothing
+        if active.metadata().is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) == 0) {
+            eprintln!("fatal: the data files in {} have been deleted. Nothing written from now on would last", self.dir.display());
+            std::process::abort();
+        }
         self.fsyncs.fetch_add(1, Relaxed);
         self.safe_ts.fetch_max(ts, Release);
         self.synced.store(upto, SeqCst);
@@ -1095,6 +1225,14 @@ impl Log {
     pub fn close(&self) {
         self.stop.store(true, Relaxed);
         self.sync();
+    }
+    /// Writes the list anew from what there is.
+    pub fn relist(&self) -> io::Result<()> {
+        *self.listed.lock().unwrap() = (0, 0);
+        let t = self.tail.lock().unwrap();
+        let at = (t.seq, t.pushed);
+        drop(t);
+        self.write_list(Some(at))
     }
     /// Replaces the list on disk. Everything before `end` (sequence number, position) must be on disk already.
     fn write_list(&self, end: Option<(u64, u64)>) -> io::Result<()> {

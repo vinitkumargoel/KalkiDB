@@ -836,6 +836,12 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     };
     // a command that a fail point meets may have to sleep, and batches that follow each other would hold up other clients
     let test = failpoint::any();
+    work::urgent(match name {
+        "currentOp" | "killOp" | "serverStatus" | "replSetGetStatus" | "killSessions" | "killAllSessions" | "killAllSessionsByPattern" | "shutdown" => true,
+        "aggregate" => db == "admin" && get(body, b"pipeline").and_then(|p| iter(p.v).next()).is_some_and(|s| s.t == DOC && get(s.v, b"$currentOp").is_some()),
+        "getMore" => db == "admin" && opt_str(body, "collection") == Some("$cmd.aggregate"), // the rest of its list
+        _ => false,
+    });
     if (sp.2 || test || sess.exhaust && name == "getMore") && !pooled {
         return Ran::Moves;
     }
@@ -2629,6 +2635,9 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
         let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
         let waits = cx.nret == 0 && cur.waits && !tells;
+        if let Kind::Agg(a) = &mut cur.kind {
+            a.rest();
+        }
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.open = true;
         if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {

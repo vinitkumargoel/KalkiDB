@@ -955,7 +955,8 @@ impl Changes {
             };
             match &op.kind {
                 Change::Insert(doc) => {
-                    let r = sure(d.insert_by(&db.log, c, doc, self.id, None, &mut put));
+                    let place = at.and_then(|_| d.ids.next_rid(at));
+                    let r = sure(d.insert_by(&db.log, c, doc, self.id, place, &mut put));
                     real.insert((op.coll, op.rid), r);
                 }
                 Change::Replace(doc) => _ = sure(d.replace_by(&db.log, c, rid, doc, self.id, &mut put).map(|_| 0)),

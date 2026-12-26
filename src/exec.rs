@@ -469,7 +469,9 @@ impl Scan {
                             (at.begun, at.rid) = (true, rid);
                         }
                         let Some(off) = off else {
-                            left -= (rid % 16 == 0) as i64;
+                            // In a capped collection the position is always a document's. A pause amid what was removed would
+                            // begin there again, for ever if this took long enough.
+                            left -= (!ids.up && rid % 16 == 0) as i64;
                             continue;
                         };
                         let units = (work::done() - from) / 4000;
@@ -1849,7 +1851,7 @@ pub fn begin(run: &mut Run, body: &[u8]) {
 /// Gives the command this long from now on, if ms is not 0.
 pub fn limit(run: &mut Run, ms: i64) {
     if ms > 0 {
-        run.deadline = Some(Instant::now() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
+        run.deadline = Some(work::came() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
     }
     work::begin(!run.pooled(), run.deadline, run.killed.iter().chain(&run.gone).cloned().collect());
 }
