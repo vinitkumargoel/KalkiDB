@@ -298,6 +298,9 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
             return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {}", shown(k)));
         }
     }
+    if k.len() > 2048 {
+        return refuse("Index key pattern too large.");
+    }
     match get(d, b"name") {
         Some(n) if n.t != STR => return err(TYPE, format!("The field 'name' must be a string, but got {}", type_name(n.t))),
         Some(n) if n.str_bytes().contains(&0) => return refuse("index name cannot contain NUL bytes"),

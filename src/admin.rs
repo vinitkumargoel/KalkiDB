@@ -311,6 +311,12 @@ fn connection_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         rights::put(o, "authenticatedUserPrivileges", &rights::privileges(&cat, &given));
     }
     o.end(d);
+    // a name for this connection
+    static BASE: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| u128::from_le_bytes(random_bytes()));
+    let mut id = (*BASE ^ cx.sess.id as u128).to_le_bytes();
+    id[6] = id[6] & 0x0F | 0x40;
+    id[8] = id[8] & 0x3F | 0x80;
+    o.raw(BIN, b"uuid", &[&[16, 0, 0, 0, 4][..], &id].concat());
     Ok(())
 }
 
@@ -1299,7 +1305,7 @@ fn well_formed(s: &[u8], lax: bool) -> Res<()> {
     there("key")?;
     if let Err(e) = there("name") {
         // what is wrong with the key comes first
-        return Def::parse(s).map_or_else(|k| Err(if k.code == 67 { k } else { e.clone() }), |_| Err(e.clone()));
+        return Def::parse(s).map_or_else(|k| Err(if k.code == 67 && !k.msg.ends_with("must all be adjacent") { k } else { e.clone() }), |_| Err(e.clone()));
     }
     if get(s, b"collation").is_some_and(|c| c.t == DOC && is_empty(c.v)) {
         return bad("The field 'collation' cannot be an empty object.");

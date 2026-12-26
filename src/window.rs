@@ -37,8 +37,10 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
         mem.grow((p.len() + k.len() + 80) as isize)?;
         rows.push((p, k, i));
     }
-    // rows with equal keys come out in the same order as in MongoDB
-    heap::sort(&mut rows, &|a: &Row, b: &Row| (&a.0, &a.1) < (&b.0, &b.1));
+    // rows with equal keys come out in the same order as in MongoDB, which sorts only when there is something to sort by
+    if !sort.is_empty() || !matches!(by, Ex::Const(_)) {
+        heap::sort(&mut rows, &|a: &Row, b: &Row| (&a.0, &a.1) < (&b.0, &b.1));
+    }
     let decs: Vec<Cell<bool>> = out.iter().map(|_| Cell::new(false)).collect();
     for rows in rows.chunk_by(|a, b| a.0 == b.0) {
         let p = Part { docs: &docs, rows };

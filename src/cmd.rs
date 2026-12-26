@@ -2426,7 +2426,10 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"pipeline").is_none() {
         return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
     }
-    let Some(c) = get(cx.body, b"cursor") else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
+    let Some(c) = get(cx.body, b"cursor") else {
+        stage::listed(&get(cx.body, b"pipeline").unwrap_or(El::MISSING))?;
+        return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument");
+    };
     if c.t != DOC {
         return err(TYPE, "cursor field must be missing or an object");
     }
@@ -2875,6 +2878,9 @@ struct Changed {
 /// `wrote`: it counts as a change even when the document is the same. The oplog and change streams then tell it.
 fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], wrote: bool, by: (&str, bool)) -> Res<Changed> {
     if new == old && !(wrote && d.db.log.replicated()) {
+        if wrote {
+            fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
+        }
         return Ok(Changed { modified: false });
     }
     let new = fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;

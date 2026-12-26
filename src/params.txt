@@ -1,6 +1,7 @@
 KeysRotationIntervalSec i s 7776000
 TransactionRecordMinimumLifetimeMinutes i s 30
 allowDiskUseByDefault b sr true
+authSchemaVersion i - 5
 authenticationMechanisms s se -
 authorizationManagerCacheSize i s 100
 batchUserMultiDeletes b sr true

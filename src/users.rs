@@ -216,7 +216,7 @@ fn new_id() -> [u8; 16] {
     id
 }
 fn no_user<T>(name: &str, db: &str) -> Res<T> {
-    err(11, format!("User '{name}@{db}' not found"))
+    err(11, format!("User {name}@{db} not found"))
 }
 /// Checks the rights for updateUser. Gives the new roles.
 fn may_update(cx: &mut Cx, name: &str) -> Res<Option<Vec<Name>>> {
@@ -306,7 +306,7 @@ fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn drop_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
     accounts(cx, |cat| {
-        let Some(i) = cat.users.iter().position(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
+        let Some(i) = cat.users.iter().position(|u| u.db == cx.db && u.name == name) else { return err(11, format!("User '{name}@{}' not found", cx.db)) };
         cat.users.remove(i);
         Ok(())
     })
@@ -331,7 +331,7 @@ fn user_roles(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     accounts(cx, |cat| {
         if !cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
-            return no_user(&name, cx.db);
+            return err(11, format!("Could not find user \"{name}\" for db \"{}\"", cx.db));
         }
         known(cat, &list)?;
         let u = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name).unwrap();

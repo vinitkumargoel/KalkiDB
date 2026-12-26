@@ -112,6 +112,13 @@ fn count(v: &[Stage]) -> usize {
 pub fn short(p: &El, code: i32) -> Res<()> {
     if p.items().nth(MAX_STAGES).is_some() { err(code, format!("Pipeline length must be no longer than {MAX_STAGES} stages.")) } else { Ok(()) }
 }
+/// Refuses what is no list of documents.
+pub fn listed(p: &El) -> Res<()> {
+    if p.t != ARRAY {
+        return err(TYPE, "A pipeline must be an array of objects");
+    }
+    if p.items().any(|s| s.t != DOC) { err(TYPE, "Each element of the 'pipeline' array must be an object") } else { Ok(()) }
+}
 /// The one field of each item of a pipeline.
 fn items<'a>(p: &El<'a>) -> Res<Vec<El<'a>>> {
     if p.t != ARRAY {
