@@ -732,7 +732,7 @@ pub fn acosh(x: Dec) -> Dec {
         _ => x,
     }
 }
-/// For numbers from -1 to 1.
+/// Only numbers from -1 to 1 have one.
 pub fn atanh(x: Dec) -> Dec {
     let Num { neg, coef, exp } = x else { return Nan };
     if coef == 0 {
@@ -745,6 +745,9 @@ pub fn atanh(x: Dec) -> Dec {
     let rest = one.sub(x);
     if rest.is_zero() {
         return Inf(neg);
+    }
+    if matches!(rest, Num { neg: true, .. }) {
+        return Nan;
     }
     let y = x.div(rest);
     with_sign(dec(near(y.add(y)).ln_1p().near().half()), neg)
