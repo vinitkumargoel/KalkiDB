@@ -38,6 +38,10 @@ What to know before you move an application over. [compatibility.md](compatibili
   them keep the others. It does so when it reads a whole collection of 16,000 documents or more, and only `$match`, `$project`, `$set`, `$unset`,
   `$unwind` or `$replaceRoot` come before it. It stays on one core when an index is read, in snapshots and transactions, on capped collections, inside
   `$facet`, with JavaScript, with `$top`, `$bottom` and their kind, and once its groups go to disk.
+- **Large commands share that third.** The more sorts and groups of 4 MB or more run at once, the sooner each goes to disk: they get equal parts of
+  what the other commands leave, never less than 4 MB, and those that already run give some back when another one starts. With one or a few, nothing changes. When the
+  indexes take more than a third of the memory, all commands together get half of what is left instead. A command that may not go to
+  disk, and stages that can't, still fail when the memory is used up.
 - No compression of data files.
 - At most 512 GB of data files.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they

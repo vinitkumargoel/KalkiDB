@@ -1430,12 +1430,15 @@ impl Cursor {
         let spill = |runs: &mut Option<Runs>, v: &mut Vec<(Box<[u8]>, u32)>, size: usize| {
             v.sort_unstable();
             Runs::add(runs, &db.log, size, v.iter().map(|(k, rid)| (&k[..], *rid as u64, &[][..])))?;
-            v.clear();
+            *v = vec![];
             Ok::<_, Err>(())
         };
         let Cursor { scan, q, quick, c, ver, .. } = self;
         let m = quick.as_ref().unwrap_or(&q.filter);
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
+        if run.on_disk {
+            held.share();
+        }
         let mut same = true;
         let keys = std::mem::take(&mut scan.keys); // the order is that of the documents
         let (mut met, mut edge, mut go) = (0, None, true);
@@ -1479,11 +1482,14 @@ impl Cursor {
                 Ok(true)
             })?;
             drop(d);
-            if mem > most && run.on_disk {
-                run.heavy()?;
-                spill(&mut runs, &mut v, mem)?;
-                mem = 0;
-                held.set(room(&v))?;
+            if run.on_disk {
+                held.set(mem.max(room(&v)))?;
+                if held.full(most) {
+                    run.heavy()?;
+                    spill(&mut runs, &mut v, mem)?;
+                    mem = 0;
+                    held.set(0)?;
+                }
             }
             run.tick((run.docs + run.keys - looked) as i64)?;
         }
@@ -1497,6 +1503,9 @@ impl Cursor {
             drop(v);
             let (runs, mut list) = (runs.unwrap(), vec![]);
             run.spills += runs.count();
+            // the list takes far less than the indexes do, so it must not fail either
+            held = crate::work::Mem::default();
+            held.share();
             runs.merge(&mut |rid, _| {
                 list.push(rid as u32);
                 if list.len() % 65536 == 0 {
@@ -1506,6 +1515,7 @@ impl Cursor {
             })?;
             list
         } else {
+            held.settle();
             v.sort_unstable();
             v.truncate(top);
             v.into_iter().map(|x| x.1).collect()

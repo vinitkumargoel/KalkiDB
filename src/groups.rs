@@ -35,7 +35,7 @@ impl Group {
 pub struct Groups {
     find: ByHash,
     pub list: Vec<Group>,
-    /// What the list may hold.
+    /// What the list may hold, as of the last time it was full.
     room: usize,
     /// Groups with a higher hash are on disk.
     most: u64,
@@ -138,8 +138,17 @@ impl Groups {
     }
     /// Has something to go to disk?
     #[inline(always)]
-    pub fn full(&self, mem: &Mem) -> bool {
-        mem.held() > self.room && (mem.held() - self.wait.size().min(mem.held()) > self.room || self.wait.size() > runs::share() / 2)
+    pub fn full(&mut self, mem: &mut Mem) -> bool {
+        mem.full(runs::group_share()) && self.over(mem)
+    }
+    fn over(&mut self, mem: &Mem) -> bool {
+        // less than before when more large commands run by now
+        self.room = work::part().min(runs::group_share());
+        mem.held().saturating_sub(self.wait.size()) > self.room || self.wait.size() > self.buffer()
+    }
+    /// What may wait for the disk.
+    fn buffer(&self) -> usize {
+        (runs::share() / 2).min(self.room / 4)
     }
     /// Writes to disk what has to go there.
     #[cold]
@@ -149,7 +158,7 @@ impl Groups {
             self.shed(mem, env)?;
         }
         let wait = self.wait.size();
-        if wait > runs::share() / 2 {
+        if wait > self.buffer() {
             self.write(env)?;
             mem.set(mem.held().saturating_sub(wait))?;
         }
@@ -198,7 +207,7 @@ impl Groups {
             drop(g);
             work::spend(1 + o.len() / 64)?;
             self.push(hash, &o);
-            if self.wait.size() > runs::share() / 2 {
+            if self.wait.size() > self.buffer() {
                 self.write(env)?;
             }
         }
@@ -214,6 +223,7 @@ impl Groups {
             }
             e.run.spills += self.runs.as_ref().map_or(0, Runs::count);
         }
+        mem.settle();
         if !f(std::mem::take(&mut self.list), env)? {
             return Ok(());
         }
