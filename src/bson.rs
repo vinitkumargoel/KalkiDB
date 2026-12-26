@@ -61,7 +61,7 @@ pub struct El<'a> {
 }
 
 /// Size of a value of the given type, or None when it does not fit in v.
-#[inline]
+#[inline(always)]
 fn val_size(t: u8, v: &[u8]) -> Option<usize> {
     let n = match t {
         DOUBLE | DATE | TS | I64 => 8,
@@ -186,6 +186,7 @@ pub fn scope(v: &[u8]) -> Option<(&[u8], &[u8])> {
     Some(v.split_at(n))
 }
 /// Is this a column of values, in the compressed form that time series buckets have?
+#[cold]
 fn column(mut p: &[u8]) -> bool {
     // a value as it is, without a name
     fn plain(p: &[u8]) -> Option<&[u8]> {
