@@ -654,6 +654,9 @@ impl<'a> Cx<'a> {
             match e.key {
                 b"collation" => simple(&e)?,
                 b"readConcern" if e.t == DOC => match opt_str(e.v, "level") {
+                    Some("linearizable") if let Some(s) = stage::stores(self.body) => {
+                        return err(72, format!("Command aggregate does not support {{ readConcern: {{ level: \"linearizable\", provenance: \"clientSupplied\" }} }} :: caused by :: {s} cannot be used with a 'linearizable' read concern level"));
+                    }
                     Some(l @ ("snapshot" | "linearizable")) => return err(123, format!("node needs to be a replica set member to use readConcern: {l}")),
                     None | Some("local" | "available" | "majority") => {}
                     Some(l) => return bad(format!("Enumeration value '{l}' for field 'readConcern.level' is not a valid value.")),
@@ -670,6 +673,9 @@ impl<'a> Cx<'a> {
                 b"writeConcern" => {
                     if get(e.v, b"w").is_some_and(|w| w.as_i64().is_some_and(|w| w > 1)) {
                         return bad("cannot use 'w' > 1 when a host is not replicated");
+                    }
+                    if let Some(w) = opt_str(e.v, "w").filter(|w| *w != "majority") {
+                        return bad(format!("cannot use non-majority 'w' mode \"{w}\" when a host is not a member of a replica set"));
                     }
                 }
                 _ => {}
@@ -1262,12 +1268,15 @@ impl WriteErrors {
 fn check_id(e: &El) -> Res<()> {
     match e.t {
         ARRAY | REGEX | UNDEF => err(53, format!("The '_id' value cannot be of type {}", type_name(e.t))),
-        DOC if iter(e.v).any(|x| x.key.starts_with(b"$")) => err(52, "_id fields may not contain '$'-prefixed fields"),
+        DOC => match iter(e.v).find(|x| x.key.starts_with(b"$")) {
+            Some(x) => err(52, format!("_id fields may not contain '$'-prefixed fields: {} is not valid for storage.", String::from_utf8_lossy(x.key))),
+            None => Ok(()),
+        },
         _ => Ok(()),
     }
 }
 /// The document as it is stored: with an _id, first, and with the time in place of empty timestamps.
-fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
+pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
     if d.len() > MAX_DOC {
         return err(10334, format!("object to insert too large. size in bytes: {}, max size: {MAX_DOC}", d.len()));
     }

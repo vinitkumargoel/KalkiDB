@@ -9,7 +9,7 @@ use crate::optimize::optimize;
 use crate::project::{Proj, USE, names};
 use crate::query::{self, Path, key_str};
 use crate::window::window;
-use crate::{bucket_auto, densify, graph, info, redact};
+use crate::{bucket_auto, densify, graph, info, merge, out, redact};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
 #[derive(Clone, Copy)]
@@ -151,6 +151,16 @@ pub fn rights(v: &[Stage], at: &At, out: &mut Vec<Need>) {
             Stage::Step(s) => s.needs(at, out),
             _ => {}
         }
+    }
+}
+
+/// The last stage of an aggregate command when that one writes.
+pub fn stores(cmd: &[u8]) -> Option<&'static str> {
+    let last = get(cmd, b"pipeline")?.items().last()?;
+    match iter(last.v).next().filter(|_| last.t == DOC)?.key {
+        b"$out" => Some("$out"),
+        b"$merge" => Some("$merge"),
+        _ => None,
     }
 }
 
@@ -336,7 +346,8 @@ fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
         "$fill" => return densify::fill(e, at, v),
         "$graphLookup" => Stage::Step(Box::new(graph::Graph::parse(e, at)?)),
         "$redact" => Stage::Step(Box::new(redact::Redact::parse(e)?)),
-//TODO         "$out" | "$merge" => Stage::Step(Box::new(output::parse(name, e, at)?)),
+        "$out" => Stage::Step(Box::new(out::Out::parse(e, at)?)),
+        "$merge" => Stage::Step(Box::new(merge::Merge::parse(e, at)?)),
 //TODO         "$score" => return fusion::score(e, v),
 //TODO         "$rankFusion" | "$scoreFusion" => return fusion::parse(name, e, at, v),
         _ => info::parse(name, e, at)?,

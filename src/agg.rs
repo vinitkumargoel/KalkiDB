@@ -110,6 +110,14 @@ pub trait Step: Send + Sync {
     fn source(&self) -> bool {
         false
     }
+    /// Looks at what it will need, before anything is read.
+    fn open(&mut self, _env: &mut Env) -> Res<()> {
+        Ok(())
+    }
+    /// Does it change the database?
+    fn stores(&self) -> bool {
+        false
+    }
     /// Tells it the collection it runs on.
     fn place(&mut self, _ns: &str) {}
     /// Must no lock be held on the collection being read?
@@ -570,6 +578,15 @@ fn root(v: &V, what: &str, doc: &[u8]) -> Res<()> {
     let from = shown(&El { t: DOC, key: b"", v: doc });
     err(40228, format!("{what} must evaluate to an object, but resulting value was: {}. Type of resulting value: '{}'. Input document: {from}", shown(&v.el()), type_name(v.t)))
 }
+/// The documents that follow one another.
+pub fn docs(mut d: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let n = if d.is_empty() { return None } else { rd32(d) as usize };
+        let (one, rest) = d.split_at(n);
+        d = rest;
+        Some(one)
+    })
+}
 pub fn each_doc(mut d: &[u8], mut f: impl FnMut(usize, &[u8])) {
     let mut i = 0;
     while !d.is_empty() {
@@ -753,6 +770,9 @@ impl Agg {
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
         let mut a = Agg { cursor: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false };
+        if let Some(Stage::Step(s)) = stages.last_mut() {
+            s.open(env)?;
+        }
         if stages.first().is_some_and(Stage::source) {
             if let Some(Stage::Source(n, e)) = stages.first() {
                 a.input = source(n, &get(e, b"").unwrap_or(El::MISSING))?;

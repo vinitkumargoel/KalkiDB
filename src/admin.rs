@@ -1229,7 +1229,7 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
             let (mut a, _) = open_agg(cx, b)?;
             let stages: Vec<Vec<u8>> = get(b, b"pipeline").iter().flat_map(|p| p.items()).map(|s| s.v.to_vec()).collect();
             let info = a.cursor.as_ref().map(|c| (c.q.filter.clone(), c.q.sort.clone(), c.q.limit, c.q.skip, a.covered, c.q.fields.is_some()));
-            if run {
+            if run && crate::stage::stores(b).is_none() {
                 let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
                 while a.next(&mut env, 1000).map_err(|e| e.during("aggregate", &ns))?.is_some() {
                     a.took();
