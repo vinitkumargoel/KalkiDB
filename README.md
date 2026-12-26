@@ -35,8 +35,8 @@ some options are refused or some answers differ. What isn't supported is refused
 | Collection types, validation and collation | 16 | 2 | 0 | 535 of 540 |
 | BSON types | 25 | 0 | 0 | 471 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 16 | 5 | 0 | 949 of 955 |
-| **Total** | **524** | **33** | **1** | **12,320 of 12,391** |
+| Large features and tools | 16 | 4 | 1 | 872 of 955 |
+| **Total** | **524** | **32** | **2** | **12,243 of 12,391** |
 
 ## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 
@@ -89,10 +89,11 @@ Run it with `tests/bench/run.py`; its first lines say how.
 
 ## What it doesn't do
 
-- **Replica sets and sharded clusters** work (`--replSet`; `--shardsvr`, `--configsvr` and `--configdb`; `--keyFile` when users sign in), but
-  a MongoDB server cannot be a member of one. [docs/replication.md](docs/replication.md) and [docs/sharding.md](docs/sharding.md) say how
-  they work and where they differ. After a failover, a snapshot session may be refused as too old, which MongoDB would go on with.
-  Time series collections can't be sharded.
+- **Sharding is switched off.** The code is here, but tests showed that a confirmed write can be lost when a chunk moves to another shard, so
+  the server refuses the options for it until that is fixed ([docs/sharding.md](docs/sharding.md)). Its cases count as not passed above.
+- **Replica sets** work (`--replSet`, with `--keyFile` when users sign in), but a MongoDB server cannot be a member of one.
+  [docs/replication.md](docs/replication.md) lists where they differ. After a failover, a snapshot session may be refused as too old,
+  which MongoDB would go on with.
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds and 45 MB.
 - **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe

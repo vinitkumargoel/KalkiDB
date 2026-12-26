@@ -156,7 +156,7 @@ Replica sets (transactions and change streams need one, if only of one member):
   --keyFile <file>   the secret by which the members know each other, the same for all; turns on --auth
   --oplogSize <n>    megabytes of changes kept for other members and change streams (default: 990)
 
-Sharded clusters (each shard and the config servers are replica sets; clients talk to a router):
+Sharded clusters: SWITCHED OFF for now, they can still lose writes (each shard and the config servers are replica sets; clients talk to a router):
   --shardsvr         with --replSet: this set is to be a shard, which addShard makes it
   --configsvr        with --replSet: this set keeps what the cluster knows about itself
   --configdb <set/host:port,...>  be a router, for the cluster that these config servers belong to; it keeps no data
@@ -232,7 +232,14 @@ fn main() {
         if k != "--setParameter" && !seen.insert(k.clone()) {
             fail(format!("{k} is given twice"));
         }
-        let mut part = |p| if std::mem::replace(&mut role, p) != mesh::Part::None { fail("only one of --shardsvr, --configsvr and --configdb can be given") };
+        let mut part = |p| {
+            if std::env::var_os("SANDPIPERDB_UNSAFE_SHARDING").is_none() {
+                fail(format!("{k}: sharding is switched off, because it can still lose writes when a chunk moves. See docs/sharding.md"));
+            }
+            if std::mem::replace(&mut role, p) != mesh::Part::None {
+                fail("only one of --shardsvr, --configsvr and --configdb can be given")
+            }
+        };
         let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| fail(format!("{k} needs a value")));
         match &k[..] {
             "--dbpath" => dir = val(),
