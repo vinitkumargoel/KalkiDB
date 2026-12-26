@@ -9,6 +9,7 @@ use crate::btree::Tree;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::gate;
+use crate::ids::Ids;
 use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
@@ -692,7 +693,7 @@ impl Db {
             r => r?,
         };
         let base = stored.ts;
-        let mut seen: HashMap<u32, (Rule, Ids)> = HashMap::new();
+        let mut seen: HashMap<u32, Ids> = HashMap::new();
         let mut lost = Lost::new(dir);
         let sessions = crate::txn::Sessions::default();
         let mut past = Past::new();
@@ -701,13 +702,12 @@ impl Db {
             kept.clear();
         }
         let mut history = History { from: kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX), ..Default::default() };
-        let mut replay = |seen: &mut HashMap<u32, (Rule, Ids)>, stored: &Stored, log: &Log, off: u64, r: &crate::log::Rec| {
-            let (rule, ids) = seen.entry(r.coll).or_insert_with(|| (stored.rule(r.coll), Ids::default()));
+        let mut replay = |seen: &mut HashMap<u32, Ids>, log: &Log, off: u64, r: &crate::log::Rec| {
+            let ids = seen.entry(r.coll).or_default();
             let at = match r.kind {
                 PUT => {
                     log.info(off).live.fetch_add(r.size as u32, Relaxed);
-                    let hash = || get(r.data, b"_id").map_or(0, |e| e.hash());
-                    Some((if rule.is_none() { hash() } else { collation::under(*rule, hash) }, off))
+                    Some(off)
                 }
                 DEL => {
                     log.info(off).tomb.fetch_add(r.size as u32, Relaxed);
@@ -720,7 +720,7 @@ impl Db {
                 log.dead(old);
             }
             if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
-                history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.map_or(0, |x| x.1) }, r.part);
+                history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.unwrap_or(0) }, r.part);
             }
         };
         // the newest end of a collection or its name
@@ -739,7 +739,7 @@ impl Db {
                     }
                 }
                 None if r.kind == NOTE => sessions.take_in(r.data),
-                _ => replay(&mut seen, &stored, log, off, r),
+                _ => replay(&mut seen, log, off, r),
             },
             |r| lost.add(r),
         )?;
@@ -747,7 +747,7 @@ impl Db {
             let p = log.put(kind, coll, rid, &data).map_err(|e| io::Error::other(e.msg))?;
             log.info(p.off).live.fetch_sub(if kind == PUT { log.rec(p.off).size as u32 } else { 0 }, Relaxed); // replay counts it
             log.info(p.off).tomb.fetch_sub(if kind == DEL { log.rec(p.off).size as u32 } else { 0 }, Relaxed);
-            replay(&mut seen, &stored, &log, p.off, &log.rec(p.off));
+            replay(&mut seen, &log, p.off, &log.rec(p.off));
         }
         if repl {
             log.replicate();
@@ -761,7 +761,7 @@ impl Db {
                 continue; // the server stopped while an $out was filling it
             }
             let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
-            c.write().ids = seen.remove(&id).unwrap_or_default().1;
+            c.write().ids = seen.remove(&id).unwrap_or_default();
             defs.push((id, v));
             by_id.insert(id, c.clone());
             cat.colls.insert(ns, c);
@@ -769,7 +769,7 @@ impl Db {
         cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         // what is left belongs to dropped collections
-        for (_, d) in seen.into_values() {
+        for d in seen.into_values() {
             d.all().filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
         }
         // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
