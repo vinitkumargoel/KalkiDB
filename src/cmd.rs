@@ -8,20 +8,24 @@ use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, check_live};
 use crate::expr;
 use crate::options::{Options, invalid};
+use crate::params;
 use crate::project::Proj;
 use crate::query::{self, M};
 use crate::rights::{self, On, Priv};
 use crate::server;
+use crate::state;
+use crate::status::{self, Event, Stats};
 use crate::store::{Catalog, Coll, Data, Db, MAX_DOC};
 use crate::tls::Tls;
 use crate::update::{Update, new_oid};
+use crate::upkeep;
 use crate::users;
 use crate::work;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const MAX_MSG: usize = 48_000_000;
@@ -32,31 +36,29 @@ const MAX_WRITES: usize = 100_000;
 /// Documents and keys a command may look at on a network thread.
 const BUDGET: i64 = 5000;
 
-/// Counters of one thread, on cache lines of their own.
-#[repr(align(128))]
-#[derive(Default)]
-pub struct Stats {
-    pub bytes_in: AtomicU64,
-    pub bytes_out: AtomicU64,
-    pub requests: AtomicU64,
-    /// insert, query, update, delete, getmore, command
-    pub ops: [AtomicU64; 6],
-}
-fn bump(a: &AtomicU64, n: u64) {
-    a.store(a.load(Relaxed) + n, Relaxed); // one writer each
-}
 /// A command running on a pool thread, for currentOp and killOp.
 pub struct OpInfo {
     pub id: i64,
     pub conn: i64,
-    pub addr: String,
-    pub app: String,
+    pub who: Arc<Who>,
     pub users: Vec<(String, String)>,
     pub start: Instant,
     pub kind: &'static str,
     pub ns: String,
     pub command: Vec<u8>,
     pub killed: Arc<AtomicBool>,
+}
+/// A client, as lists of connections show it.
+pub struct Who {
+    pub addr: String,
+    /// What its driver says about itself. Clients of one program share this.
+    pub about: OnceLock<Arc<[u8]>>,
+}
+impl Who {
+    /// The name that the program gave itself.
+    pub fn app(&self) -> &str {
+        self.about.get().and_then(|a| get_path(a, b"application.name")).and_then(|n| n.as_str()).unwrap_or("")
+    }
 }
 pub struct Server {
     pub db: Arc<Db>,
@@ -69,14 +71,22 @@ pub struct Server {
     pub stats: Mutex<Vec<Arc<Stats>>>,
     pub retired: Stats,
     pub conns: AtomicI64,
+    /// The open connections, by number.
+    pub clients: Mutex<BTreeMap<i64, Arc<Who>>>,
+    abouts: Mutex<HashSet<Arc<[u8]>>>,
     pub conns_made: AtomicI64,
-    pub ttl_secs: AtomicU64,
     pub quit: AtomicBool,
     /// Most clients at a time, and how many were turned away.
     pub max_conns: i64,
     pub refused: AtomicI64,
+    /// What autoCompact asked for: megabytes to win and whether once only.
+    pub compacting: Mutex<Option<(i64, bool)>>,
 }
 impl Server {
+    /// This server's name and port, as replies give them.
+    pub fn host(&self) -> String {
+        format!("{}:{}", admin::host(), self.port)
+    }
     pub fn new(db: Arc<Db>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64) -> Server {
         Server {
             db,
@@ -89,11 +99,13 @@ impl Server {
             stats: Mutex::default(),
             retired: Stats::default(),
             conns: AtomicI64::new(0),
+            clients: Mutex::default(),
+            abouts: Mutex::default(),
             conns_made: AtomicI64::new(0),
-            ttl_secs: AtomicU64::new(60),
             quit: AtomicBool::new(false),
             max_conns,
             refused: AtomicI64::new(0),
+            compacting: Mutex::default(),
         }
     }
     pub fn thread_stats(&self) -> Arc<Stats> {
@@ -101,14 +113,22 @@ impl Server {
         self.stats.lock().unwrap().push(s.clone());
         s
     }
+    /// Keeps what a client says of itself, once for all clients that say the same.
+    pub fn introduce(&self, who: &Who, about: &[u8]) {
+        let mut all = self.abouts.lock().unwrap();
+        let a = all.get(about).cloned().unwrap_or_else(|| {
+            all.retain(|a| Arc::strong_count(a) > 1);
+            let a: Arc<[u8]> = about.into();
+            all.insert(a.clone());
+            a
+        });
+        _ = who.about.set(a);
+    }
     /// Keeps the counters of a thread that ends.
     pub fn retire(&self, s: &Arc<Stats>) {
         let mut all = self.stats.lock().unwrap();
         all.retain(|x| !Arc::ptr_eq(x, s));
-        let old = &self.retired;
-        for (a, b) in [(&old.bytes_in, &s.bytes_in), (&old.bytes_out, &s.bytes_out), (&old.requests, &s.requests)].into_iter().chain(old.ops.iter().zip(&s.ops)) {
-            a.fetch_add(b.load(Relaxed), Relaxed);
-        }
+        self.retired.absorb(s);
     }
     /// Timed work until the server stops: cleaning the log, expiring documents, closing idle cursors.
     pub fn chores(&self, stop: impl Fn()) {
@@ -124,14 +144,22 @@ impl Server {
             }
             if let Err(e) = self.db.tidy() {
                 if said.0 != e.msg || said.1.elapsed().as_secs() >= 600 {
-                    eprintln!("cleaning up: {}", e.msg);
+                    server::say('E', "STORAGE", &format!("cleaning up: {}", e.msg));
                     said = (e.msg, Instant::now());
                 }
             }
-            if ttl.elapsed().as_secs() >= self.ttl_secs.load(Relaxed) {
+            if ttl.elapsed().as_secs() as i64 >= params::int("ttlMonitorSleepSecs") {
                 ttl = Instant::now();
-                admin::expire(&self.db);
-                self.cursors.lock().unwrap().retain(|_, c| c.keep || c.used.elapsed().as_secs() < 600);
+                if params::on("ttlMonitorEnabled") {
+                    admin::expire(&self.db);
+                }
+            }
+            let idle = params::int("cursorTimeoutMillis");
+            if idle > 0 {
+                let mut all = self.cursors.lock().unwrap();
+                let n = all.len();
+                all.retain(|_, c| c.keep || (c.used.elapsed().as_millis() as i64) < idle);
+                status::note(Event::CursorTimeout, (n - all.len()) as u64);
             }
         }
     }
@@ -139,12 +167,11 @@ impl Server {
 /// What the server knows about one connection.
 pub struct Session {
     pub id: i64,
-    pub addr: String,
+    pub who: Arc<Who>,
     /// Both ends of the connection, as address restrictions see them.
     pub client: IpAddr,
     pub server: IpAddr,
     pub local: bool,
-    pub app: String,
     /// The name in the client's certificate, once that has been checked.
     pub cert: Option<String>,
     pub users: Vec<(String, String)>,
@@ -192,6 +219,14 @@ pub struct Cx<'a> {
     pub arg: El<'a>,
     pub run: Run,
     pub nret: i64,
+    /// Documents inserted, matched by updates, and deleted.
+    pub did: [i64; 3],
+    /// Documents that updates changed.
+    pub nmod: i64,
+    /// Is a cursor left open?
+    pub open: bool,
+    /// Statements of a write command, or documents to insert.
+    pub parts: u64,
     /// The profiler's view, when it differs from the message.
     pub ns: Option<String>,
     pub command: Option<Vec<u8>>,
@@ -256,7 +291,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "distinct" => Spec(distinct, Ns("find"), false),
         "killCursors" => Spec(kill_cursors, Signed, false),
         "explain" => Spec(admin::explain, Signed, true),
-        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| admin::spec(name)),
+        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| admin::spec(name)),
     })
 }
 
@@ -318,14 +353,14 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
         return Outcome::Offload;
     };
     o.end(at);
-    bump(&stats.requests, 1);
-    bump(&stats.bytes_in, m.len() as u64);
+    stats.add(status::REQUESTS, 1);
+    stats.add(status::BYTES_IN, m.len() as u64);
     if quiet {
         o.truncate(start);
     } else {
         let n = (o.len() - start) as u32;
         o[start..start + 4].copy_from_slice(&n.to_le_bytes());
-        bump(&stats.bytes_out, n as u64);
+        stats.add(status::BYTES_OUT, n as u64);
     }
     Outcome::Done(lsn)
 }
@@ -397,17 +432,20 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, ns: None, command: None, lsn: 0, ok: false, stats, needs: vec![] };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, needs: vec![] };
     let profiling = srv.db.profiling.load(Relaxed);
-    let start = (profiling || pooled).then(Instant::now);
+    // one of 16 short commands is timed for all of them
+    let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
+    let start = (profiling || weight > 0).then(Instant::now);
     let op = if pooled {
         let killed = Arc::new(AtomicBool::new(false));
         cx.run.killed = Some(killed.clone());
         let id = srv.next_op.fetch_add(1, Relaxed);
-        let ns = arg.as_str().map_or_else(|| format!("{db}.$cmd"), |c| format!("{db}.{c}"));
+        let whole = if matches!(name, "aggregate" | "currentOp") { "$cmd.aggregate" } else { "$cmd" };
+        let ns = format!("{db}.{}", arg.as_str().unwrap_or(whole));
         let command = shown(name, body);
         cx.run.gone = matches!(name, "find" | "getMore" | "aggregate" | "count" | "distinct" | "explain" | "validate").then(|| cx.sess.gone.clone());
-        let i = OpInfo { id, conn: cx.sess.id, addr: cx.sess.addr.clone(), app: cx.sess.app.clone(), users: cx.sess.users.clone(), start: Instant::now(), kind: op_kind(name), ns, command, killed };
+        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now(), kind: op_kind(name), ns, command, killed };
         srv.ops.lock().unwrap().insert(id, Arc::new(i));
         Some(Listed(srv, id))
     } else {
@@ -415,7 +453,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         None
     };
     exec::begin(&mut cx.run, body);
-    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| {
+    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| state::start(&mut cx)).and_then(|_| {
         loop {
             // a collection that was dropped or renamed in between is looked up again
             match sp.0(&mut cx, o) {
@@ -440,15 +478,36 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             None
         }
     };
-    let k = match name {
-        "insert" => 0,
-        "find" => 1,
-        "update" => 2,
-        "delete" => 3,
-        "getMore" => 4,
-        _ => 5,
+    // which counter, and whether it is a command, a read or a write
+    let (k, sort) = match name {
+        "insert" => (0, 2),
+        "find" => (1, 1),
+        "update" => (2, 2),
+        "delete" => (3, 2),
+        "getMore" => (4, 1),
+        "aggregate" => (6, 1),
+        "count" | "distinct" => (5, 1),
+        "findAndModify" | "findandmodify" => (5, 2),
+        _ => (5, 0),
     };
-    bump(&stats.ops[k], 1);
+    stats.add(status::OPS + k, cx.parts.max(1));
+    stats.command(name, failed.is_some());
+    if sort > 0 {
+        for (i, n) in cx.did.into_iter().enumerate().filter(|x| x.1 > 0) {
+            stats.add(status::DOCS + i, n as u64);
+        }
+        if sort == 1 || k == 5 {
+            stats.add(status::DOCS + 3, cx.nret as u64);
+        }
+        stats.add(status::KEYS_SEEN, cx.run.keys);
+        stats.add(status::DOCS_SEEN, cx.run.docs);
+    }
+    if let Some(t) = start.filter(|_| weight > 0) {
+        stats.add(status::TIME + sort, t.elapsed().as_micros() as u64 * weight);
+    }
+    if failed.as_ref().is_some_and(|e| e.code == TIMEOUT) {
+        stats.add(status::TIMEOUTS, 1);
+    }
     if profiling {
         admin::profile(&mut cx, start.unwrap().elapsed(), o.len() - mark, failed.as_ref());
     }
@@ -502,10 +561,37 @@ fn roles_of(cat: &Catalog, s: &Session) -> Vec<(String, String)> {
 impl<'a> Cx<'a> {
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
+            Some(c) if c.contains('\0') => err(73, "namespaces cannot have embedded null characters"),
+            Some(c) if c.starts_with('.') => err(73, format!("Collection names cannot start with '.': {c}")),
             Some(c) if !c.is_empty() => Ok(format!("{}.{c}", self.db)),
             Some(_) => err(73, format!("Invalid namespace specified '{}.'", self.db)),
             None => err(73, format!("collection name has invalid type {}", type_name(self.arg.t))),
         }
+    }
+    /// Checks the types of a command's fields: s text, o object, a array, n number, b true or false, f that or a number. A ! says
+    /// that the field is needed.
+    pub fn fields(&self, want: &[(&str, &str)]) -> Res<()> {
+        for (k, t) in want {
+            let e = if *k == self.name { Some(self.arg) } else { get(self.body, k.as_bytes()) };
+            let Some(e) = e.filter(|e| !matches!(e.t, NULL | UNDEF)) else {
+                if t.ends_with('!') {
+                    return err(40414, format!("BSON field '{}.{k}' is missing but a required field", self.name));
+                }
+                continue;
+            };
+            let (ok, name) = match t.as_bytes()[0] {
+                b's' => (e.t == STR, " 'string'"),
+                b'o' => (e.t == DOC, " 'object'"),
+                b'a' => (e.t == ARRAY, " 'array'"),
+                b'n' => (e.is_num(), "s '[decimal, int, double, long]'"),
+                b'b' => (e.t == BOOL, " 'bool'"),
+                _ => (e.t == BOOL || e.is_num(), "s '[bool, double, decimal, int, long]'"),
+            };
+            if !ok {
+                return err(TYPE, format!("BSON field '{}.{k}' is the wrong type '{}', expected type{name}", self.name, type_name(e.t)));
+            }
+        }
+        Ok(())
     }
     /// Works the signed-in users' rights out again after any change to users or roles.
     fn refresh(&mut self) -> Res<()> {
@@ -697,22 +783,22 @@ fn options(name: &str) -> Option<&'static [&'static str]> {
         "createIndexes" => &["indexes", "commitQuorum", "ignoreUnknownIndexOptions"],
         "dropIndexes" | "deleteIndexes" => &["index"],
         "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun"],
-        "renameCollection" => &["to", "dropTarget"],
+        "renameCollection" => &["to", "dropTarget", "stayTemp"],
         "listCollections" => &["filter", "nameOnly", "authorizedCollections", "cursor"],
         "listIndexes" => &["cursor"],
         "listDatabases" => &["filter", "nameOnly", "authorizedDatabases"],
-        "compact" => &["force", "freeSpaceTargetMB"],
+        "compact" => &["force", "freeSpaceTargetMB", "dryRun"],
         "collStats" => &["scale"],
         "dbStats" => &["scale", "freeStorage"],
-        "dataSize" => &["keyPattern", "min", "max", "estimate"],
         "profile" => &["slowms", "sampleRate", "filter"],
         "saslStart" => &["mechanism", "payload", "options", "autoAuthorize"],
         "saslContinue" => &["conversationId", "payload"],
         "authenticate" => &["mechanism", "user"],
-        "logout" | "rotateCertificates" => &[],
+        "logout" => &[],
+        "rotateCertificates" => &["message"],
         "connectionStatus" => &["showPrivileges"],
         "ping" | "drop" | "dropDatabase" | "endSessions" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
-        _ => return users::options(name).or_else(|| server::options(name)),
+        _ => return users::options(name).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
     })
 }
 fn takes(name: &str, k: &[u8]) -> bool {
@@ -791,7 +877,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
         return err(51024, format!("BSON field 'limit' value must be >= 0, actual value '{limit}'"));
     }
     let fields = proj.as_ref().and_then(|p| p.covered_fields());
-    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b), fields }, proj))
+    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b), fields, proj: state::projection(b) }, proj))
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -904,16 +990,17 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         rule: collation::current(),
     });
     let c = o.begin_el(DOC, b"cursor");
-    let lists = cx.name.starts_with("list"); // these say it in another order
-    let at = o.len() + 4;
-    if lists {
+    let ns = cur.ns.clone();
+    let lead = cx.name.starts_with("list"); // these name the cursor before its documents, as in MongoDB
+    let mut at = 0;
+    if lead {
         o.i64("id", 0);
-        o.str("ns", &cur.ns);
+        at = o.len() - 8;
+        o.str("ns", &ns);
     }
     let a = o.begin_el(ARRAY, b"firstBatch");
     let more = batch == 0 && !single && !matches!(&cur.kind, Kind::List(v, _) if v.is_empty()) || cur.fill(cx, batch, o)?;
     o.end(a);
-    let ns = cur.ns.clone();
     let mut id = 0;
     if more && !single {
         id = (expr::random_u64() >> 1) as i64;
@@ -925,8 +1012,11 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
             cur.command = shown(cx.name, cx.body);
         }
         cx.srv.cursors.lock().unwrap().insert(id, cur);
+        cx.stats.add(status::LONG_CURSORS, 1);
+        cx.open = true;
     }
-    if lists {
+    cx.stats.add(status::CURSORS, 1);
+    if lead {
         o[at..at + 8].copy_from_slice(&id.to_le_bytes());
     } else {
         o.i64("id", id);
@@ -1028,6 +1118,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if more {
         cur.used = Instant::now();
         cx.srv.cursors.lock().unwrap().insert(id, cur);
+        cx.open = true;
     }
     Ok(())
 }
@@ -1107,6 +1198,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
                 cx.need(On::Cluster, "listSessions")?;
             }
             b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" => {}
+            b"$querySettings" => cx.need(On::Cluster, "querySettings")?,
             s => {
                 let act = if s == b"$collStats" {
                     "collStats"
@@ -1185,6 +1277,7 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(c) => exec::count(&cx.srv.db, &c, q, &mut cx.run)?,
         None => users::system(cx, cx.arg.as_str().unwrap())?.map_or(0, |d| list(&d).filter(|d| q.filter.matches(d)).count() as i64),
     };
+    cx.nret = 1;
     o.int("n", n);
     Ok(())
 }
@@ -1243,6 +1336,9 @@ impl WriteErrors {
     fn add(&mut self, index: usize, e: Err) -> Res<()> {
         if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) {
             return Err(e);
+        }
+        if e.code == 11000 {
+            status::note(Event::Duplicate, 1);
         }
         let d = self.buf.begin_el(DOC, &idx(self.n));
         self.buf.i32("index", index as i32);
@@ -1353,6 +1449,18 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut errs = WriteErrors::default();
     let (mut n, mut buf) = (0, vec![]);
     let db = &cx.srv.db;
+    if let Err(e) = cx.run.free(&ns) {
+        for (i, _) in docs {
+            errs.add(i, Err { extra: vec![], msg: e.msg.clone(), ..e })?;
+            if ordered {
+                break;
+            }
+        }
+        cx.parts = errs.n as u64;
+        o.int("n", 0);
+        errs.finish(o);
+        return Ok(());
+    }
     let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);
     let mut c = match db.any(&ns)? {
         Some(c) => c,
@@ -1385,7 +1493,8 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     cx.run.changes += 1;
-    cx.nret = n;
+    cx.did[0] = n;
+    cx.parts = n as u64 + errs.n as u64;
     o.int("n", n);
     errs.finish(o);
     Ok(())
@@ -1415,12 +1524,13 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
     let db = &cx.srv.db;
     let new = u.upsert(&q.filter)?;
     check_id(&get(&new, b"_id").unwrap())?;
+    cx.run.free(ns)?;
     let c = db.coll(ns)?.map_or_else(|| db.create(ns, Options::default()), Ok)?;
     let by = if cx.name == "update" { "update" } else { "findAndModify" };
     let new = fit(&c, &new, None, opt_bool(cx.body, "bypassDocumentValidation", false)).map_err(|e| refused(e, by))?.into_owned();
     let mut d = c.change()?;
     check_live(&c)?;
-    if exec::exists_locked(db, &d, q, &mut cx.run)? {
+    if exec::exists_locked(db, &c, &d, q, &mut cx.run)? {
         return Ok(None);
     }
     d.insert(&db.log, &c, &new)?;
@@ -1444,6 +1554,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     for (i, s) in cx.many("updates")?.enumerate() {
         cx.statement(s)?;
+        cx.parts += 1;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
@@ -1531,7 +1642,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         }
     }
-    cx.nret = n;
+    (cx.did, cx.nmod) = ([nups as i64, n - nups as i64, 0], modified);
     o.int("n", n);
     errs.finish(o);
     if nups > 0 {
@@ -1556,6 +1667,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut errs = WriteErrors::default();
     for (i, s) in cx.many("deletes")?.enumerate() {
         cx.statement(s)?;
+        cx.parts += 1;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
@@ -1596,7 +1708,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         }
     }
-    cx.nret = n;
+    cx.did[2] = n;
     o.int("n", n);
     errs.finish(o);
     Ok(())
@@ -1661,6 +1773,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         if hit {
             cx.nret = 1;
+            cx.did[if remove { 2 } else { 1 }] = 1;
             return Ok(());
         }
         o.truncate(mark);
@@ -1671,6 +1784,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if made.is_none() {
                 continue; // someone else inserted it first
             }
+            cx.did[0] = 1;
         }
         let l = o.begin_el(DOC, b"lastErrorObject");
         o.i32("n", made.is_some() as i32);

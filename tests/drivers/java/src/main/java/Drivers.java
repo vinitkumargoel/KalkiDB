@@ -105,5 +105,6 @@ public class Drivers {
                 }
             });
         }
+        System.exit(0); // a failed check can leave a pool's threads waiting
     }
 }

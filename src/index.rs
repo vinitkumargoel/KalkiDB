@@ -192,6 +192,8 @@ pub struct Def {
     pub key: Vec<(Path, bool)>,
     pub key_doc: Vec<u8>,
     pub unique: bool,
+    /// Refuses new duplicates, while old ones may remain: the way to a unique index.
+    pub prepare: bool,
     pub sparse: bool,
     pub partial: Option<(Vec<u8>, M)>,
     pub ttl: Option<i64>,
@@ -236,7 +238,7 @@ impl Def {
             Some(c) if c.t == DOC => collation::read(c.v)?,
             Some(c) => return err(TYPE, format!("The field 'collation' must be an object, but got {}", type_name(c.t))),
         };
-        for (o, what) in [("wildcardProjection", "wildcardProjection"), ("prepareUnique", "prepareUnique")] {
+        for (o, what) in [("wildcardProjection", "wildcardProjection")] {
             if let Some(c) = get(d, o.as_bytes())
                 && !(c.t == DOC && opt_str(c.v, "locale") == Some("simple"))
                 && c.truthy()
@@ -261,7 +263,7 @@ impl Def {
         if ttl.is_some() && key.len() > 1 {
             return err(67, "TTL indexes are single-field indexes, compound indexes do not support TTL");
         }
-        Ok(Def { name, key, key_doc: k.v.to_vec(), unique: opt_bool(d, "unique", false), sparse, partial, ttl, hidden: opt_bool(d, "hidden", false), rule })
+        Ok(Def { name, key, key_doc: k.v.to_vec(), unique: opt_bool(d, "unique", false), prepare: opt_bool(d, "prepareUnique", false), sparse, partial, ttl, hidden: opt_bool(d, "hidden", false), rule })
     }
     pub fn to_doc(&self) -> Vec<u8> {
         let mut o = Vec::new();
@@ -272,17 +274,20 @@ impl Def {
         if self.unique && self.name != "_id_" {
             o.bool("unique", true);
         }
+        if self.prepare {
+            o.bool("prepareUnique", true);
+        }
         if self.sparse {
             o.bool("sparse", true);
         }
         if let Some((p, _)) = &self.partial {
             o.doc("partialFilterExpression", p);
         }
-        if let Some(t) = self.ttl {
-            o.int("expireAfterSeconds", t);
-        }
         if self.hidden {
             o.bool("hidden", true);
+        }
+        if let Some(t) = self.ttl {
+            o.int("expireAfterSeconds", t);
         }
         if let Some(c) = self.rule {
             o.doc("collation", &c.to_doc());
@@ -344,6 +349,19 @@ impl Index {
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
+    }
+    /// Two documents with the same key?
+    pub fn repeats(&self) -> bool {
+        let (mut p, mut last, mut b) = (self.tree.seek(&[]), vec![], vec![]);
+        while self.tree.read(p, &mut b) {
+            b.truncate(b.len() - 4);
+            if b == last && !last.is_empty() {
+                return true;
+            }
+            std::mem::swap(&mut b, &mut last);
+            p = self.tree.next(p);
+        }
+        false
     }
     pub fn done(&self) -> bool {
         self.upto == NO_RID

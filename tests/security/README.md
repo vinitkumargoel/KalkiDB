@@ -1,0 +1,15 @@
+# Security tests
+
+Programs that attack a server of ours and a real MongoDB in the same way and compare what comes of it. They start their own servers.
+Run one with `python3 tests/security/<name>.py --show`; add `--binary <program>` for another build.
+
+| Program | What it does | Time |
+| --- | --- | --- |
+| `grid.py` | Runs about 230 commands as every built-in role, every single right, and nobody, and compares who is refused | 1 to 2 min |
+| `first_user.py` | What a server without any user allows, and whether that door closes behind the first one | 3 s |
+| `tls.py` | Encrypted connections, good and bad certificates, start-up options, changing certificates while it runs, certificate sign-in | 20 s |
+| `hostile.py` | Broken lengths, documents, sections and checksums, deep nesting, old and compressed messages, half connections, floods, random changes (`--seconds`, `--seed`) | 35 s |
+
+They print one JSON object per check, for `tests/harness/run.py --include`. `tls.py` needs the Python package `cryptography`.
+
+To check the tests themselves, give a real `mongod` as `--binary`: everything must pass.

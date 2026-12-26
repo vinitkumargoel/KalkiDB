@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::cmd::Session;
 use crate::err::*;
 use crate::hash;
+use crate::params;
 use crate::rights;
 use crate::store::{Catalog, User};
 use aws_lc_rs::{constant_time, digest, hmac, pbkdf2};
@@ -55,10 +56,10 @@ impl Mech {
         Mech::ALL.into_iter().find(|m| m.name() == name)
     }
     pub fn rounds(self) -> u32 {
-        match self {
-            Mech::Sha1 => 10000,
-            Mech::Sha256 => 15000,
-        }
+        crate::params::int(match self {
+            Mech::Sha1 => "scramIterationCount",
+            Mech::Sha256 => "scramSHA256IterationCount",
+        }) as u32
     }
     /// Length of a hash.
     fn len(self) -> usize {
@@ -140,7 +141,9 @@ impl Cred {
 
 /// One sign-in under way.
 pub struct Scram {
-    mech: Mech,
+    pub mech: Mech,
+    /// It came along with hello.
+    pub early: bool,
     db: String,
     user: String,
     nonce: String,
@@ -171,7 +174,7 @@ impl Scram {
     pub fn start(cat: &Catalog, db: &str, body: &[u8], o: &mut Vec<u8>) -> Res<Scram> {
         let mech = match opt_str(body, "mechanism") {
             Some(X509) => return auth_failed(), // it has a command of its own
-            Some(m) => Mech::of(m).map_or_else(|| err(334, format!("Received authentication for mechanism {m} which is unknown or not enabled")), Ok)?,
+            Some(m) => Mech::of(m).filter(|m| params::admits(m.name())).map_or_else(|| err(334, format!("Received authentication for mechanism {m} which is unknown or not enabled")), Ok)?,
             None if get(body, b"mechanism").is_some() => return err(TYPE, "BSON field 'saslStart.mechanism' is the wrong type, expected type 'string'"),
             None => return err(40414, "BSON field 'saslStart.mechanism' is missing but a required field"),
         };
@@ -203,7 +206,7 @@ impl Scram {
         });
         let nonce = format!("{nonce}{}", base64(&random_bytes::<24>()));
         let first = format!("r={nonce},s={},i={}", base64(&cred.salt), cred.rounds);
-        let s = Scram { mech, db: db.into(), nonce, said: format!("{bare},{first}"), cred, real, user, short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false), ok: false };
+        let s = Scram { mech, early: false, db: db.into(), nonce, said: format!("{bare},{first}"), cred, real, user, short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false), ok: false };
         o.i32("conversationId", 1);
         o.bool("done", false);
         o.raw(BIN, b"payload", &payload(first.as_bytes()));
@@ -329,7 +332,7 @@ pub fn signed_in(cat: &Catalog, sess: &mut Session, who: (String, String)) -> Re
 }
 /// Signs in with the certificate that the connection was made with.
 pub fn certificate(cat: &Catalog, sess: &mut Session, db: &str, asked: Option<&str>) -> Res<String> {
-    let Some(name) = sess.cert.clone().filter(|n| db == "$external" && asked.is_none_or(|a| a.is_empty() || a == n)) else { return auth_failed() };
+    let Some(name) = sess.cert.clone().filter(|n| db == "$external" && params::admits(X509) && asked.is_none_or(|a| a.is_empty() || a == n)) else { return auth_failed() };
     if !cat.users.iter().any(|u| u.db == db && u.name == name) {
         return err(11, format!("Could not find user \"{name}\" for db \"$external\""));
     }
@@ -340,8 +343,8 @@ pub fn certificate(cat: &Catalog, sess: &mut Session, db: &str, asked: Option<&s
 pub fn mechs(cat: &Catalog, name: &str) -> Res<Vec<&'static str>> {
     let Some((db, user)) = name.split_once('.') else { return bad("UserName must contain a '.' separated database.user pair") };
     Ok(match cat.users.iter().find(|u| u.db == db && u.name == user) {
-        Some(u) => u.mechs(),
-        None => Mech::ALL.iter().map(|m| m.name()).collect(), // no telling that there is no such user
+        Some(u) => u.mechs().into_iter().filter(|m| params::admits(m)).collect(),
+        None => Mech::ALL.map(Mech::name).into_iter().filter(|m| params::admits(m)).collect(), // no telling that there is no such user
     })
 }
 
