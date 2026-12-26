@@ -356,6 +356,13 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Group(key, accs), Work::Groups(g)) => {
             let c = Ctx::new(doc);
+            if matches!(key, Key::Ex(Ex::Const(_))) && let Some(all) = g.list.first_mut() {
+                // everything is in one group
+                for (a, s) in accs.iter().zip(&mut all.2) {
+                    mem.grow(a.add(s, &c, doc)?)?;
+                }
+                return Ok(true);
+            }
             let id = key.of(&c)?;
             let (had, size) = (g.list.len(), id.b.len());
             let i = g.slot(id, accs);
@@ -601,7 +608,7 @@ pub fn shown(e: &El) -> String {
         MISSING => "MISSING".into(),
         DOC => format!("{{{}}}", list(true)),
         ARRAY => format!("[{}]", list(false)),
-        DATE => crate::date::Zone::get("UTC").and_then(|z| crate::date::format("%Y-%m-%dT%H:%M:%S.%LZ", e.millis(), &z)).unwrap_or_default(),
+        DATE => crate::date_format::iso(e.millis(), "Z").unwrap_or_default(),
         _ => expr::json(e),
     }
 }

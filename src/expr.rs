@@ -168,6 +168,14 @@ pub fn ignored<T>(f: impl FnOnce() -> T) -> T {
     FAULT.set(was);
     t
 }
+/// Notes an error in a constant part.
+pub fn failed(e: Err) {
+    FAULT.with_borrow_mut(|f| {
+        if matches!(f, Fold::Fine) {
+            *f = Fold::Failed(e);
+        }
+    });
+}
 /// Fixes $$NOW for the command that is starting.
 pub fn set_now(ms: i64) {
     NOW.set(ms);

@@ -1,11 +1,10 @@
 //! Operators that still have to move to the files of their kind.
 use crate::bson::*;
-use crate::date::{self, Zone};
 use crate::dec::{Dec, Round};
 use crate::err::*;
 use crate::expr::{Ctx, Ex};
 use crate::num::{add, arith, multiply};
-use crate::ops::{Call, EMPTY_ARRAY, MANY, Op, Wrong, array, fault, list, named};
+use crate::ops::{Call, EMPTY_ARRAY, MANY, Op, Wrong, array, fault, named};
 use crate::regex::Regex;
 use crate::show::{json, to_string};
 use crate::work;
@@ -45,15 +44,6 @@ pub const OPS: &[Op] = &[
     Op::list("$indexOfCP", 2, 4, plain),
     Op::list("$indexOfBytes", 2, 4, plain),
     Op::list("$strcasecmp", 2, 2, plain),
-    Op::list("$toString", 1, 1, plain),
-    Op::list("$toInt", 1, 1, plain),
-    Op::list("$toLong", 1, 1, plain),
-    Op::list("$toDouble", 1, 1, plain),
-    Op::list("$toBool", 1, 1, plain),
-    Op::list("$toDate", 1, 1, plain),
-    Op::list("$toObjectId", 1, 1, plain),
-    Op::list("$toDecimal", 1, 1, plain),
-    Op::list("$type", 1, 1, plain),
     Op::list("$isNumber", 1, 1, plain),
     Op::list("$binarySize", 1, 1, plain),
     Op::list("$bsonSize", 1, 1, plain),
@@ -61,30 +51,7 @@ pub const OPS: &[Op] = &[
     Op::list("$bitOr", 0, MANY, plain),
     Op::list("$bitXor", 0, MANY, plain),
     Op::list("$bitNot", 1, 1, plain),
-    Op::list("$tsSecond", 1, 1, plain),
-    Op::list("$tsIncrement", 1, 1, plain),
     Op::own("$rand", |o, _| Ok(Ex::Call(Box::new(Call::new(o, vec![])))), plain).impure(),
-    Op::lazy("$year", read_part, call_named),
-    Op::lazy("$month", read_part, call_named),
-    Op::lazy("$dayOfMonth", read_part, call_named),
-    Op::lazy("$hour", read_part, call_named),
-    Op::lazy("$minute", read_part, call_named),
-    Op::lazy("$second", read_part, call_named),
-    Op::lazy("$millisecond", read_part, call_named),
-    Op::lazy("$dayOfWeek", read_part, call_named),
-    Op::lazy("$dayOfYear", read_part, call_named),
-    Op::lazy("$week", read_part, call_named),
-    Op::lazy("$isoWeek", read_part, call_named),
-    Op::lazy("$isoWeekYear", read_part, call_named),
-    Op::lazy("$isoDayOfWeek", read_part, call_named),
-    Op::lazy("$dateToString", read_named, call_named),
-    Op::lazy("$dateFromString", read_named, call_named),
-    Op::lazy("$dateTrunc", read_named, call_named),
-    Op::lazy("$dateAdd", read_named, call_named),
-    Op::lazy("$dateSubtract", read_named, call_named),
-    Op::lazy("$dateDiff", read_named, call_named),
-    Op::lazy("$dateToParts", read_named, call_named),
-    Op::lazy("$dateFromParts", read_named, call_named),
     Op::lazy("$regexMatch", read_named, call_named),
     Op::lazy("$regexFind", read_named, call_named),
     Op::lazy("$regexFindAll", read_named, call_named),
@@ -93,7 +60,9 @@ pub const OPS: &[Op] = &[
     Op::lazy("$rtrim", read_named, call_named),
     Op::lazy("$replaceOne", read_named, call_named),
     Op::lazy("$replaceAll", read_named, call_named),
-    Op::lazy("$convert", read_named, call_named),
+    Op::lazy("$zip", read_named, call_named),
+    Op::lazy("$firstN", read_named, call_named),
+    Op::lazy("$lastN", read_named, call_named),
     Op::lazy("$minN", read_named, call_named),
     Op::lazy("$maxN", read_named, call_named),
 ];
@@ -111,34 +80,18 @@ fn wrong(name: &'static str, w: Wrong) -> Err {
         },
     )
 }
-fn read_part(op: &'static Op, e: &El) -> Res<Ex> {
-    let one = if e.t == ARRAY { iter(e.v).next().unwrap_or(El::MISSING) } else { *e };
-    if one.t == DOC && get(one.v, b"date").is_some() {
-        return Ok(named(op, &one, PART, wrong)?.fold());
-    }
-    Ok(Call::new(op, list(op.name, e, 1, 1)?).fold())
-}
-const PART: &[&str] = &["date", "|", "timezone"];
 fn read_named(op: &'static Op, e: &El) -> Res<Ex> {
     let c = named(op, e, names(op.name), wrong)?;
     Ok(c.fold())
 }
 fn names(op: &str) -> &'static [&'static str] {
-    NAMED.iter().find(|n| n.0 == op).map_or(PART, |n| n.1)
+    NAMED.iter().find(|n| n.0 == op).map_or(&[], |n| n.1)
 }
 fn position(op: &str, name: &str) -> Option<usize> {
     names(op).iter().filter(|n| **n != "|").position(|n| *n == name)
 }
 /// name, argument names; those after "|" are optional
 const NAMED: &[(&str, &[&str])] = &[
-    ("$dateToString", &["date", "|", "format", "timezone", "onNull"]),
-    ("$dateFromString", &["dateString", "|", "format", "timezone", "onError", "onNull"]),
-    ("$dateTrunc", &["date", "unit", "|", "binSize", "timezone", "startOfWeek"]),
-    ("$dateAdd", &["startDate", "unit", "amount", "|", "timezone"]),
-    ("$dateSubtract", &["startDate", "unit", "amount", "|", "timezone"]),
-    ("$dateDiff", &["startDate", "endDate", "unit", "|", "timezone", "startOfWeek"]),
-    ("$dateToParts", &["date", "|", "timezone", "iso8601"]),
-    ("$dateFromParts", &["|", "year", "month", "day", "hour", "minute", "second", "millisecond", "timezone", "isoWeekYear", "isoWeek", "isoDayOfWeek"]),
     ("$regexMatch", &["input", "regex", "|", "options"]),
     ("$regexFind", &["input", "regex", "|", "options"]),
     ("$regexFindAll", &["input", "regex", "|", "options"]),
@@ -147,7 +100,9 @@ const NAMED: &[(&str, &[&str])] = &[
     ("$rtrim", &["input", "|", "chars"]),
     ("$replaceOne", &["input", "find", "replacement"]),
     ("$replaceAll", &["input", "find", "replacement"]),
-    ("$convert", &["input", "to", "|", "onError", "onNull", "format", "base", "byteOrder"]),
+    ("$zip", &["inputs", "|", "useLongestLength", "defaults"]),
+    ("$firstN", &["input", "n"]),
+    ("$lastN", &["input", "n"]),
     ("$minN", &["input", "n"]),
     ("$maxN", &["input", "n"]),
 ];
@@ -172,105 +127,6 @@ fn whole(e: &El) -> i64 {
         I32 | I64 => e.as_i64().unwrap(),
         DEC => e.as_dec().round(0, Round::Even).to_i64().map_or(e.as_f64() as i64, |x| x.0),
         _ => e.as_f64().round() as i64,
-    }
-}
-pub fn convert(e: &El, to: u8) -> Res<V<'static>> {
-    let fail = || err(241, format!("Unsupported conversion from {} to {} in $convert with no onError value", type_name(e.t), type_name(to)));
-    let parse_fail = || err(241, format!("Failed to parse number '{}' in $convert with no onError value", e.as_str().unwrap_or("")));
-    let over = || err(241, "Conversion would overflow target type in $convert with no onError value");
-    if e.t == to {
-        return Ok(V::new(e.t, e.v));
-    }
-    Ok(match to {
-        STR => match to_string(e) {
-            Some(s) => V::str(&s),
-            None => return fail(),
-        },
-        BOOL => V::bool(if e.is_num() || e.t == BOOL { e.truthy() } else { true }),
-        I32 | I64 => {
-            let i = match e.t {
-                I32 | I64 => e.as_i64().unwrap(),
-                DOUBLE | DEC => match cut_i64(e) {
-                    Some(i) => i,
-                    None => return over(),
-                },
-                BOOL => e.v[0] as i64,
-                DATE if to == I64 => e.millis(),
-                STR => match e.as_str().and_then(|s| s.parse::<i64>().ok()) {
-                    Some(i) => i,
-                    None => return parse_fail(),
-                },
-                _ => return fail(),
-            };
-            if to == I64 {
-                V::i64(i)
-            } else {
-                match i32::try_from(i) {
-                    Ok(i) => V::i32(i),
-                    Err(_) => return over(),
-                }
-            }
-        }
-        DOUBLE => match e.t {
-            STR => match e.as_str().filter(|s| !s.is_empty() && !s.contains(char::is_whitespace)).and_then(|s| s.parse::<f64>().ok()) {
-                Some(d) => V::f64(d),
-                None => return parse_fail(),
-            },
-            BOOL => V::f64(e.v[0] as f64),
-            DATE => V::f64(e.millis() as f64),
-            DEC => {
-                let (d, x) = (e.as_dec(), e.as_f64());
-                if matches!(d, Dec::Num { .. }) && (x.is_infinite() || x == 0.0 && !d.is_zero()) {
-                    return over();
-                }
-                V::f64(x)
-            }
-            _ if e.is_num() => V::f64(e.as_f64()),
-            _ => return fail(),
-        },
-        DEC => V::dec(match e.t {
-            STR => match e.as_str().and_then(Dec::parse) {
-                Some(d) => d,
-                None => return parse_fail(),
-            },
-            I32 | I64 | DOUBLE => e.as_dec(),
-            BOOL => Dec::int(e.v[0] as i64),
-            DATE => Dec::int(e.millis()),
-            _ => return fail(),
-        }),
-        DATE => match e.t {
-            I64 | DOUBLE | DEC => match cut_i64(e) {
-                Some(i) => V::date(i),
-                None => return over(),
-            },
-            STR => match e.as_str().and_then(|s| date::read(s, None, &Zone::Fixed(0))) {
-                Some(d) => V::date(d),
-                None => return err(241, format!("Error parsing date string '{}'", e.as_str().unwrap_or(""))),
-            },
-            OID => V::date(u32::from_be_bytes(e.v[..4].try_into().unwrap()) as i64 * 1000),
-            TS => V::date((rd64(e.v) >> 32) as i64 * 1000),
-            _ => return fail(),
-        },
-        OID => {
-            let s = e.as_str().unwrap_or("");
-            if e.t != STR {
-                return fail();
-            }
-            let b: Option<Vec<u8>> = (s.len() == 24 && s.is_ascii()).then(|| (0..12).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect()).flatten();
-            match b {
-                Some(b) => V::own(OID, b),
-                None => return err(241, format!("Failed to parse objectId '{s}' in $convert with no onError value: Invalid string length for parsing to OID, expected 24 but found {}", s.len())),
-            }
-        }
-        _ => return fail(),
-    })
-}
-fn as_date(e: &El) -> Option<i64> {
-    match e.t {
-        DATE => Some(e.millis()),
-        OID => Some(u32::from_be_bytes(e.v[..4].try_into().unwrap()) as i64 * 1000),
-        TS => Some((rd64(e.v) >> 32) as i64 * 1000),
-        _ => None,
     }
 }
 /// The values themselves, or the items when there is a single array argument.
@@ -596,25 +452,6 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
                 None => V::i32(-1),
             }
         }
-        "$toString" | "$toInt" | "$toLong" | "$toDouble" | "$toBool" | "$toDate" | "$toObjectId" | "$toDecimal" => {
-            if null0() {
-                return Ok(V::null());
-            }
-            convert(
-                &e(0),
-                match op {
-                    "$toString" => STR,
-                    "$toInt" => I32,
-                    "$toLong" => I64,
-                    "$toDouble" => DOUBLE,
-                    "$toBool" => BOOL,
-                    "$toDate" => DATE,
-                    "$toObjectId" => OID,
-                    _ => DEC,
-                },
-            )?
-        }
-        "$type" => V::str(type_name(a[0].t)),
         "$isNumber" => V::bool(e(0).is_num()),
         "$binarySize" => match a[0].t {
             BIN => V::i32(rd32(&a[0].b) as i32),
@@ -645,13 +482,6 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
             };
             if long { V::i64(r) } else { V::i32(r as i32) }
         }
-        "$tsSecond" | "$tsIncrement" => {
-            if a[0].t != TS {
-                return if null0() { Ok(V::null()) } else { type_err(op, "requires a timestamp", &e(0)) };
-            }
-            let t = rd64(&a[0].b);
-            V::i64(if op == "$tsSecond" { t >> 32 } else { t & 0xFFFF_FFFF } as i64)
-        }
         _ => return err(1, format!("{op} has no implementation")),
     })
 }
@@ -670,9 +500,6 @@ impl<'x, 'a: 'x> Args<'x, 'a> {
             Some(v) => v.el().as_str().map_or_else(|| err(40517, format!("{} requires '{n}' to be a string, found: {}", self.0, type_name(v.t))), |s| Ok(Some(s.into()))),
         }
     }
-    fn zone(&self) -> Res<Option<std::sync::Arc<Zone>>> {
-        self.text("timezone", "UTC")?.map(|z| Zone::get(&z)).transpose()
-    }
     fn int(&self, n: &str, default: i64) -> Res<Option<i64>> {
         match self.opt(n)? {
             None => Ok(Some(default)),
@@ -680,111 +507,12 @@ impl<'x, 'a: 'x> Args<'x, 'a> {
             Some(v) => v.el().as_i64().map_or_else(|| err(5166400, format!("{} requires '{n}' to be an integer", self.0)), |i| Ok(Some(i))),
         }
     }
-    fn date(&self, n: &str) -> Res<Option<i64>> {
-        let v = self.get(n)?;
-        if v.is_nullish() {
-            return Ok(None);
-        }
-        as_date(&v.el()).map_or_else(|| err(16006, format!("can't convert from BSON type {} to Date", type_name(v.t))), |d| Ok(Some(d)))
-    }
 }
 fn call_named<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let op = f.name();
     let a = Args(op, f, c);
     const NULL: V<'static> = V::null();
-    if f.op.name != "$dateToParts" && names(op).len() == PART.len() && names(op) == PART {
-        let (Some(d), Some(z)) = (a.date("date")?, a.zone()?) else { return Ok(NULL) };
-        let p = date::parts(d + z.offset(d));
-        return Ok(match op {
-            "$isoWeekYear" => V::i64(p.iso_week().0),
-            _ => V::i32(match op {
-                "$year" => p.y,
-                "$month" => p.mo,
-                "$dayOfMonth" => p.d,
-                "$hour" => p.h,
-                "$minute" => p.mi,
-                "$second" => p.s,
-                "$millisecond" => p.ms,
-                "$dayOfWeek" => p.wd + 1,
-                "$dayOfYear" => p.yd,
-                "$week" => p.week(),
-                "$isoWeek" => p.iso_week().1,
-                _ => (p.wd + 6) % 7 + 1,
-            } as i32),
-        });
-    }
     Ok(match op {
-        "$dateToString" => {
-            let Some(d) = a.date("date")? else { return Ok(a.opt("onNull")?.unwrap_or(NULL).owned()) };
-            let Some(z) = a.zone()? else { return Ok(NULL) };
-            let default = if matches!(*z, Zone::Fixed(0)) { "%Y-%m-%dT%H:%M:%S.%LZ" } else { "%Y-%m-%dT%H:%M:%S.%L" };
-            let Some(f) = a.text("format", default)? else { return Ok(NULL) };
-            V::str(&date::format(&f, d, &z)?)
-        }
-        "$dateFromString" => {
-            let v = a.get("dateString")?;
-            if v.is_nullish() {
-                return Ok(a.opt("onNull")?.unwrap_or(NULL).owned());
-            }
-            let Some(z) = a.zone()? else { return Ok(NULL) };
-            let f = a.text("format", "")?.filter(|f| !f.is_empty());
-            match v.el().as_str().and_then(|s| date::read(s, f.as_deref(), &z)) {
-                Some(d) => V::date(d),
-                None => match a.opt("onError")? {
-                    Some(v) => v.owned(),
-                    None => return err(241, format!("Error parsing date string {}", json(&v.el()))),
-                },
-            }
-        }
-        "$dateTrunc" => {
-            let (Some(d), Some(u), Some(z), Some(b), Some(w)) = (a.date("date")?, a.text("unit", "")?, a.zone()?, a.int("binSize", 1)?, a.text("startOfWeek", "sunday")?) else { return Ok(NULL) };
-            if b <= 0 {
-                return err(5439018, "$dateTrunc requires 'binSize' to be greater than 0");
-            }
-            V::date(date::trunc(d, &u, b, &z, &w)?)
-        }
-        "$dateAdd" | "$dateSubtract" => {
-            let (Some(d), Some(u), Some(z), Some(n)) = (a.date("startDate")?, a.text("unit", "")?, a.zone()?, a.int("amount", 0)?) else { return Ok(NULL) };
-            V::date(date::add(d, &u, if op == "$dateAdd" { n } else { n.saturating_neg() }, &z)?)
-        }
-        "$dateDiff" => {
-            let (Some(x), Some(y), Some(u), Some(z), Some(w)) = (a.date("startDate")?, a.date("endDate")?, a.text("unit", "")?, a.zone()?, a.text("startOfWeek", "sunday")?) else { return Ok(NULL) };
-            V::i64(date::diff(x, y, &u, &z, &w)?)
-        }
-        "$dateToParts" => {
-            let (Some(d), Some(z)) = (a.date("date")?, a.zone()?) else { return Ok(NULL) };
-            let p = date::parts(d + z.offset(d));
-            let mut o = Vec::new();
-            let at = o.begin();
-            if El::truthy(&a.get("iso8601")?.el()) {
-                o.i32("isoWeekYear", p.iso_week().0 as i32);
-                o.i32("isoWeek", p.iso_week().1 as i32);
-                o.i32("isoDayOfWeek", ((p.wd + 6) % 7 + 1) as i32);
-            } else {
-                o.i32("year", p.y as i32);
-                o.i32("month", p.mo as i32);
-                o.i32("day", p.d as i32);
-            }
-            for (k, v) in [("hour", p.h), ("minute", p.mi), ("second", p.s), ("millisecond", p.ms)] {
-                o.i32(k, v as i32);
-            }
-            o.end(at);
-            V::own(DOC, o)
-        }
-        "$dateFromParts" => {
-            let Some(z) = a.zone()? else { return Ok(NULL) };
-            let g = |n, d| a.int(n, d);
-            let (Some(h), Some(mi), Some(s), Some(ms)) = (g("hour", 0)?, g("minute", 0)?, g("second", 0)?, g("millisecond", 0)?) else { return Ok(NULL) };
-            let day = if a.opt("isoWeekYear")?.is_some() {
-                let (Some(y), Some(w), Some(d)) = (g("isoWeekYear", 1970)?, g("isoWeek", 1)?, g("isoDayOfWeek", 1)?) else { return Ok(NULL) };
-                let jan4 = date::days(y, 1, 4);
-                jan4 - (jan4 + 3).rem_euclid(7) + (w - 1) * 7 + d - 1
-            } else {
-                let (Some(y), Some(m), Some(d)) = (g("year", 1970)?, g("month", 1)?, g("day", 1)?) else { return Ok(NULL) };
-                date::days(y, m, 1) + d - 1
-            };
-            V::date(z.to_utc(day * date::DAY + h * 3_600_000 + mi * 60_000 + s * 1000 + ms))
-        }
         "$regexMatch" | "$regexFind" | "$regexFindAll" => {
             let (input, re) = (a.get("input")?, a.get("regex")?);
             let none = || match op {
@@ -869,29 +597,36 @@ fn call_named<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
             work::spend(s[0].len() / 16)?;
             V::str(&if op == "$replaceOne" { s[0].replacen(s[1], s[2], 1) } else { s[0].replace(s[1], s[2]) })
         }
-        "$convert" => {
-            let (v, to) = (a.get("input")?, a.get("to")?);
-            if v.is_nullish() {
-                return Ok(a.opt("onNull")?.unwrap_or(NULL).owned());
+        "$zip" => {
+            let v = a.get("inputs")?;
+            let longest = El::truthy(&a.get("useLongestLength")?.el());
+            let defaults = a.get("defaults")?;
+            if v.t != ARRAY {
+                return if v.is_nullish() { Ok(NULL) } else { err(34461, "inputs must be an array of expressions") };
             }
-            if to.is_nullish() {
-                return Ok(NULL);
+            let mut cols: Vec<Vec<El>> = vec![];
+            for x in iter(&v.b) {
+                if x.is_nullish() {
+                    return Ok(NULL);
+                }
+                if x.t != ARRAY {
+                    return err(34468, format!("$zip found a non-array expression in input: {}", json(&x)));
+                }
+                cols.push(iter(x.v).collect());
             }
-            let name = if to.t == DOC { get(&to.b, b"type").map(|t| V::of(t).owned()).unwrap_or(V::missing()) } else { to.owned() };
-            let t = match name.el().as_str() {
-                Some(s) => type_code(s),
-                None => name.el().as_i64().and_then(|i| u8::try_from(if i == -1 { 255 } else { i }).ok()),
-            };
-            let Some(t) = t else { return bad(format!("Unknown type name: {}", json(&name.el()))) };
-            match convert(&v.el(), t) {
-                Err(e) => match a.opt("onError")? {
-                    Some(v) => v.owned(),
-                    None => return Err(e),
-                },
-                Ok(v) => v,
+            let n = cols.iter().map(Vec::len);
+            let n = if longest { n.max() } else { n.min() }.unwrap_or(0);
+            let df: Vec<El> = defaults.el().items().collect();
+            let (mut rows, mut size) = (vec![], 0);
+            for i in 0..n {
+                let row = array(cols.iter().enumerate().map(|(k, c)| c.get(i).or(df.get(k)).map_or(V::null(), |x| own(*x))))?;
+                size += row.b.len();
+                work::room(size)?;
+                rows.push(row);
             }
+            array(rows)?
         }
-        "$minN" | "$maxN" => {
+        "$firstN" | "$lastN" | "$minN" | "$maxN" => {
             let v = a.get("input")?;
             let Some(n) = a.int("n", 0)?.filter(|n| *n > 0) else { return err(5787908, format!("'n' must be greater than 0 for {op}")) };
             if v.t != ARRAY {

@@ -206,6 +206,9 @@ const ERRORS: &[(i32, i32, &str)] = &[
 /// An error of an operator as the newer engine words it.
 #[cold]
 pub fn reworded(op: &str, e: Err) -> Err {
+    if let Some((code, msg)) = crate::date_slots::reworded(op, &e) {
+        return Err { code, msg, ..e };
+    }
     let Some((_, code, text)) = ERRORS.iter().find(|x| x.0 == e.code) else { return e };
     // it looks at one part after the other, each with a code of its own
     let less = match (e.code, e.msg.rsplit(':').next().map(str::trim)) {
