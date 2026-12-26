@@ -236,16 +236,30 @@ struct Part {
     last: bool,
 }
 
+/// Keeps what every write changes off the cache lines of what every command reads.
+#[repr(align(128))]
+struct Apart<T>(T);
+impl<T> std::ops::Deref for Apart<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T> std::ops::DerefMut for Apart<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
 pub struct Log {
     dir: PathBuf,
     base: *mut u8,
-    tail: Mutex<Tail>,
+    tail: Apart<Mutex<Tail>>,
     pub segs: Box<[SegInfo]>,
     /// Half of the machine's memory: up to here the documents are taken to fit in the file cache.
     roomy: u64,
     /// Total bytes ever appended, how many of them the files have, and how many are on disk.
-    written: AtomicU64,
-    pushed: AtomicU64,
+    written: Apart<AtomicU64>,
+    pushed: Apart<AtomicU64>,
     push_lock: Mutex<()>,
     synced: AtomicU64,
     sync_lock: Mutex<()>,
@@ -353,10 +367,10 @@ impl Log {
             roomy: crate::work::machine() / 2,
             dir,
             base: base.cast(),
-            tail: Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0 }),
+            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0 })),
             segs,
-            written: AtomicU64::new(0),
-            pushed: AtomicU64::new(0),
+            written: Apart(AtomicU64::new(0)),
+            pushed: Apart(AtomicU64::new(0)),
             push_lock: Mutex::new(()),
             synced: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
