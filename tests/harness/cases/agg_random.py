@@ -32,7 +32,10 @@ class Pipe:
             ix = f"i{len(self.key)}"; self.add({"$unwind": {"path": "$" + r.choice(["l", "w", "x", "n", "o"]), "includeArrayIndex": ix, "preserveNullAndEmptyArrays": r.random() < .5}}); self.key = self.key + [ix]
         def group():
             by = r.choice([lambda: "$g", lambda: None, lambda: "$b", lambda: {"g": "$g", "t": {"$type": "$n"}}, lambda: self.e("num", 1), lambda: self.e("str", 1), lambda: {"$year": {"$cond": [{"$eq": [{"$type": "$d"}, "date"]}, "$d", None]}}])()
-            self.sort(); self.add({"$group": {"_id": by, **{f: self.accumulator() for f in r.sample(["n", "m", "s", "l", "z"], r.randint(1, 4))}}}); self.grouped()
+            self.sort()
+            # projections right in front of a $group are run together with it
+            for _ in range(r.choice([0, 0, 1, 1, 2])): r.choice([compute, project])()
+            self.add({"$group": {"_id": by, **{f: self.accumulator() for f in r.sample(["n", "m", "s", "l", "z"], r.randint(1, 4))}}}); self.grouped()
         def count(): self.add({"$sortByCount": self.e(r.choice(["num", "str"]), 1)}); self.grouped()
         def bucket():
             self.sort(); self.add({"$bucket": {"groupBy": {"$cond": [{"$isNumber": "$n"}, "$n", 0]}, "boundaries": sorted(r.sample([-100, -1, 0, 1, 2.5, 5, 50, 1000], r.randint(2, 5))), "default": lit("other"), "output": {"n": self.accumulator(), "c": {"$sum": 1}}}}); self.grouped()
@@ -47,7 +50,9 @@ class Pipe:
             if r.random() < .4: spec = {"from": "d", "let": {"v": "$g"}, "pipeline": [{"$match": {"$expr": {r.choice(["$eq", "$gt"]): ["$g", "$$v"]}}}, {"$sort": {"_id": 1}}, {"$project": {"n": 1}}], "as": "j"}
             self.add({"$lookup": spec})
         def union(): self.add({"$unionWith": {"coll": "d", "pipeline": [{"$match": query(r)}, {"$addFields": {"_id": {"$add": ["$_id", 1000]}}}]}}); self.sort()
-        def facet(): self.add({"$facet": {k: p.stages for k in "uv"[:r.randint(1, 2)] for p in [sub(self)]}})
+        def facet():
+            if r.random() < .5: compute()
+            self.add({"$facet": {k: p.stages for k in "uv"[:r.randint(1, 2)] for p in [sub(self)]}})
         def replace(): self.add({"$replaceWith": {"$mergeObjects": [{"z": self.e("num")}, "$$ROOT", {"y": self.e("str")}]}})
         def fill(): self.sort(); self.add({"$fill": {"sortBy": {k: 1 for k in self.key}, "output": {r.choice(["n", "s", "z"]): r.choice([{"value": self.e("num", 1)}, {"method": "locf"}])}}}); self.sort()
         def redact(): self.add({"$redact": {"$cond": [self.e("bool", 1), r.choice(["$$KEEP", "$$DESCEND"]), r.choice(["$$PRUNE", "$$KEEP"])]}})

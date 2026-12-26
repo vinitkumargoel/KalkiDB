@@ -53,6 +53,7 @@ mod graph;
 mod guard;
 mod hash;
 mod heap;
+mod held;
 mod hyperbolic;
 mod index;
 mod info;
