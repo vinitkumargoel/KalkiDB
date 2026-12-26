@@ -392,7 +392,7 @@ class Sharded:
 
     def __init__(self, binary, disk_mb=None, members=1):
         self.binary, self.net, self.name = binary, None, "sharded"
-        fast = ["--setParameter", "orphanCleanupDelaySecs=1"] if os.path.isdir(binary) else []
+        fast = ["--setParameter", "orphanCleanupDelaySecs=1"]
         self.sets = [ReplicaSet(binary, members, disk_mb, ["--shardsvr", *fast], name=f"shard{i}", net=False) for i in range(2)] + [ReplicaSet(binary, 1, disk_mb, ["--configsvr"], name="config", net=False)]
         where = "{}/{}".format("config", self.sets[2].servers[0].address)
         self.routers = [Server(binary, ["--configdb", where], program="mongos", name=f"router{GROUP}-{i}").start() for i in range(2)]
