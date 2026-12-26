@@ -24,7 +24,7 @@ some options are refused or some answers differ. What isn't supported is refused
 | Area | Works | Partly | Not yet | Cases passed |
 | --- | ---: | ---: | ---: | ---: |
 | Reading and writing | 12 | 1 | 0 | 355 of 359 |
-| Other commands | 68 | 10 | 0 | 1,579 of 1,609 |
+| Other commands | 67 | 11 | 0 | 1,578 of 1,609 |
 | Query and projection operators | 37 | 0 | 0 | 680 of 680 |
 | Update operators | 23 | 0 | 0 | 834 of 834 |
 | Aggregation stages | 43 | 0 | 0 | 599 of 599 |
@@ -36,8 +36,8 @@ some options are refused or some answers differ. What isn't supported is refused
 | Collection types, validation and collation | 16 | 2 | 0 | 536 of 540 |
 | BSON types | 25 | 0 | 0 | 471 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 17 | 3 | 1 | 874 of 962 |
-| **Total** | **535** | **22** | **1** | **12,270 of 12,407** |
+| Large features and tools | 17 | 3 | 1 | 874 of 963 |
+| **Total** | **534** | **23** | **1** | **12,269 of 12,408** |
 
 ## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 

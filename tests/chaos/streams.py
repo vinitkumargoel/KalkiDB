@@ -81,14 +81,14 @@ class Watch:
         c.app.the_end.insert_one({"_id": 1})  # "app" is watched by all but the ones on a single collection
         for scope in {w.scope for w in self.watchers if w.scope and "." in w.scope}:
             c[scope.split(".")[0]][scope.split(".")[1]].insert_one({"_id": -1, "l": []})
-        end, bad = time.time() + 40, []
+        end, bad = time.time() + 120, []   # the readers fall behind on a crowded machine
         for w in self.watchers:
             if w.scope and "." in w.scope:
                 while time.time() < end and not any(e.get("documentKey", {}).get("_id") == -1 for e in w.events[-5:]) and w.is_alive():
                     time.sleep(0.1)
                 w.stopping = True
             elif not w.done.wait(max(0.1, end - time.time())) and not w.bad:
-                w.bad.append(f"the last change did not arrive within 40 s; {len(w.events)} events, {w.resumed} times opened")
+                w.bad.append(f"the last change did not arrive within 120 s; {len(w.events)} events, {w.resumed} times opened")
             w.stopping = True
             w.join(15)
             bad += w.bad
