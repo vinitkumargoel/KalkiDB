@@ -566,7 +566,7 @@ pub fn commit(h: &mut Held) -> Res<u64> {
         _ => return err(NO_TXN, "Transaction has been aborted."),
     };
     let c = o.view.txn.as_ref().unwrap();
-    match c.commit(&h.db, o.view.snap.ts) {
+    match c.commit(&h.db, o.view.snap.ts, &h.part) {
         Ok(ts) => {
             h.db.sessions.committed.fetch_add(1, Relaxed);
             // one that only read is done when what it read is safe
@@ -632,6 +632,9 @@ impl Changes {
     pub fn make(&self, db: &Db, ns: &str, options: crate::options::Options) -> Res<Arc<Coll>> {
         let c = db.alloc_private(ns, options)?;
         self.made.lock().unwrap().insert(ns.into(), c.clone());
+        let mut b = self.begun.lock().unwrap();
+        let n = b.len();
+        b.insert(c.id, (self.ops.lock().unwrap().len(), n));
         Ok(c)
     }
     /// Lets go of everything the transaction has claimed.
@@ -660,8 +663,10 @@ impl Changes {
         db.ended.notify_all();
     }
     /// Makes the changes real, all at one optime. Nothing has changed when it fails.
-    fn commit(&self, db: &Db, ts: u64) -> Res<u64> {
-        let made: Vec<Arc<Coll>> = self.made.lock().unwrap().values().cloned().collect();
+    fn commit(&self, db: &Db, ts: u64, who: &SessionPart) -> Res<u64> {
+        let mut made: Vec<Arc<Coll>> = self.made.lock().unwrap().values().cloned().collect();
+        let begun = self.begun.lock().unwrap().clone();
+        made.sort_by_key(|m| begun.get(&m.id).copied());
         if self.ops.lock().unwrap().is_empty() && made.is_empty() {
             self.settle(db);
             return Ok(0);
@@ -702,15 +707,17 @@ impl Changes {
             }
             for m in &made {
                 c.colls.insert(m.ns.clone(), m.clone());
+                oplog::after_writes(begun.get(&m.id).map_or(0, |x| x.0));
                 oplog::created(m);
                 m.read_defs().iter().for_each(|d| oplog::indexed(m, d));
             }
+            oplog::after_writes(0);
             note = db.note(&c).unwrap_or_default();
             cat = Some(c);
         }
         work::check()?;
         // Sizes first: once the first record is written there is no way back.
-        let (mut size, mut entries, mut fill) = (rec_size(note.len() + 24), 1u32, note.len());
+        let (mut size, mut entries, mut fill) = (rec_size(note.len() + who.len() + 24), 1u32, note.len());
         let mut entry = vec![];
         for op in ops.iter() {
             let n = match &op.kind {
@@ -742,7 +749,7 @@ impl Changes {
             })
         };
         if !note.is_empty() {
-            g.put(NOTE, 0, 0, &note, 0, oplog::COMMAND as u32 | TXN, &[], ops.is_empty());
+            g.put(NOTE, 0, 0, &note, 0, oplog::COMMAND as u32 | TXN | oplog::SESSION, who, ops.is_empty());
         }
         let mut real: HashMap<(u32, u32), u32> = HashMap::new();
         for (n, op) in ops.iter().enumerate() {

@@ -18,7 +18,7 @@ use crate::options::Options;
 use crate::status::{Event, note};
 use crate::work;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -564,6 +564,8 @@ pub struct Db {
     pub profiling: AtomicBool,
     pub started: std::time::Instant,
     pub cleaned: AtomicU64,
+    /// Databases whose last collection was dropped, on members of a replica set.
+    pub emptied: Mutex<HashSet<String>>,
 }
 
 thread_local! {
@@ -759,6 +761,7 @@ impl Db {
             profiling: AtomicBool::new(false),
             started: std::time::Instant::now(),
             cleaned: AtomicU64::new(0),
+            emptied: Mutex::default(),
         };
         if kept.is_empty() && let Err(e) = std::fs::remove_file(db.dir.join("snapshots")) && e.kind() != io::ErrorKind::NotFound {
             return Err(e); // it would name snapshots nobody looks after from here on
@@ -1162,6 +1165,9 @@ impl Db {
             }
             let n = c.defs.lock().unwrap().len() + !(c.is_view() || c.series || c.options().clustered.is_some()) as usize;
             self.discard(c.clone());
+            if self.log.replicated() && !cat.colls.values().any(|x| x.db_name() == c.db_name()) {
+                self.emptied.lock().unwrap().insert(c.db_name().into());
+            }
             return Ok(Some(n));
         }
     }
@@ -1174,11 +1180,13 @@ impl Db {
             for n in &names {
                 self.drop_coll(n)?;
             }
-            if !names.is_empty() {
+            // MongoDB knows a database until it is dropped, also when it has no collections any more
+            let known = self.emptied.lock().unwrap().remove(db);
+            if known || !names.is_empty() {
                 oplog::dropped_db(db);
                 self.save(&self.change_catalog())?;
             }
-            return Ok(!names.is_empty());
+            return Ok(known || !names.is_empty());
         }
         let mut cat = self.change_catalog();
         let names = list(&cat);

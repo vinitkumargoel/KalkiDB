@@ -1083,8 +1083,14 @@ fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
             Ok(true)
         }) {
             Err(e) if e.code == KILLED => rids.clear(), // its index was dropped: plan again
-            r => return r.map(|_| rids),
-        };
+            r => r?,
+        }
+        // a small collection is read through, but others shall see the changes in the order in which MongoDB makes them
+        if db.log.replicated() && q.hint.is_none() && run.plan.starts_with("COLLSCAN") && plan::along_id(&q.filter) {
+            let d = c.look()?;
+            rids.sort_by_cached_key(|r| d.doc(&db.log, *r).and_then(|x| get(x, b"_id")).map(|e| crate::mvcc::id_key_of(&e)));
+        }
+        return Ok(rids);
     }
 }
 /// Removes every match, on a member of a replica set. The oplog shows ten at a time as one entry, the last of them first, as in MongoDB.

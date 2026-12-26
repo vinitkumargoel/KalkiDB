@@ -219,6 +219,8 @@ pub struct Changes {
     pub over: Mutex<HashMap<u32, Arc<Overlay>>>,
     /// Collections it has made, which nobody else sees yet, by name.
     pub made: Mutex<BTreeMap<String, Arc<Coll>>>,
+    /// How many changes, and how many of these collections, came before each of them, by id.
+    pub begun: Mutex<HashMap<u32, (usize, usize)>>,
     /// Collections it has used: they cannot be dropped or renamed meanwhile.
     pub used: Mutex<HashMap<u32, Arc<Coll>>>,
     pub ops: Mutex<Vec<Op>>,
@@ -298,7 +300,7 @@ fn conflict<T>() -> Res<T> {
 }
 impl Changes {
     pub fn new(id: u64) -> Changes {
-        Changes { id, over: Mutex::default(), made: Mutex::default(), used: Mutex::default(), ops: Mutex::default(), held: Mutex::default() }
+        Changes { id, over: Mutex::default(), made: Mutex::default(), begun: Mutex::default(), used: Mutex::default(), ops: Mutex::default(), held: Mutex::default() }
     }
     pub fn over(&self, coll: u32) -> Option<Arc<Overlay>> {
         self.over.lock().unwrap().get(&coll).cloned()
