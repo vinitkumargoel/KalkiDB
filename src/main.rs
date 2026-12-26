@@ -16,6 +16,7 @@ mod expr;
 mod hash;
 mod geo;
 mod geonear;
+mod graph;
 mod index;
 mod info;
 mod js;

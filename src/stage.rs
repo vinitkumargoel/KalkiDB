@@ -9,7 +9,7 @@ use crate::optimize::optimize;
 use crate::project::{Proj, USE, names};
 use crate::query::{self, Path, key_str};
 use crate::window::window;
-use crate::{bucket_auto, densify, info, redact};
+use crate::{bucket_auto, densify, graph, info, redact};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
 #[derive(Clone, Copy)]
@@ -334,7 +334,7 @@ fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
         "$bucketAuto" => Stage::Step(Box::new(bucket_auto::BucketAuto::parse(e)?)),
         "$densify" => return densify::parse(e, v),
         "$fill" => return densify::fill(e, at, v),
-//TODO         "$graphLookup" => Stage::Step(Box::new(graph::Graph::parse(e, at)?)),
+        "$graphLookup" => Stage::Step(Box::new(graph::Graph::parse(e, at)?)),
         "$redact" => Stage::Step(Box::new(redact::Redact::parse(e)?)),
 //TODO         "$out" | "$merge" => Stage::Step(Box::new(output::parse(name, e, at)?)),
 //TODO         "$score" => return fusion::score(e, v),
@@ -541,6 +541,7 @@ fn sample(e: &El) -> Res<Stage> {
 pub fn named<'a>(stage: &str, s: &'a str, at: &At) -> Res<&'a str> {
     match s {
         "" => err(73, format!("invalid {stage} namespace: {}", at.db)),
+        s if s.starts_with('.') => err(73, format!("Collection names cannot start with '.': {s}")),
         s if s.contains('\0') => err(73, "namespaces cannot have embedded null characters"),
         s => Ok(s),
     }
