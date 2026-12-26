@@ -153,6 +153,8 @@ struct At {
 struct Past {
     given: Vec<u64>,
     rest: Option<std::vec::IntoIter<u32>>,
+    /// Seen::span() when a scan began, as record ids: it looks at every changed record, and places move in a capped collection.
+    span: (u32, u32),
 }
 impl Past {
     fn give(&mut self, rid: u32) {
@@ -277,9 +279,15 @@ impl Scan {
     fn walk_seen(&mut self, seen: &Seen, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
         let at = &mut self.at;
         let ids = &seen.d.ids;
-        let (start, end) = seen.span();
+        if !at.begun && matches!(self.access[0], Access::Scan { .. }) {
+            let (start, end) = seen.span();
+            // what this view sees was all there or remembered by now, so later steps need not look again
+            self.past.span = (ids.at(start), ids.at(end));
+        }
+        let (start, end) = (ids.from_start(self.past.span.0), ids.from_start(self.past.span.1));
         // the transaction's own new documents come after all others
-        let own: Vec<u32> = seen.over.iter().flat_map(|o| o.docs.range(crate::mvcc::FIRST_NEW..)).map(|(r, _)| *r).collect();
+        const NEW: u32 = crate::mvcc::FIRST_NEW;
+        let own = |from: u32, to: u32| seen.over.into_iter().flat_map(move |o| o.docs.range(from.max(NEW)..to.max(NEW))).map(|(r, _)| *r);
         for _ in 0..CHUNK {
             let rid = match &self.access[0] {
                 Access::Ids(v) => {
@@ -293,16 +301,16 @@ impl Scan {
                 }
                 Access::Scan { back } => {
                     if !at.begun {
-                        (at.begun, at.rid) = (true, if *back { u32::MAX } else { ids.at(start) });
+                        (at.begun, at.rid) = (true, if *back { u32::MAX } else { self.past.span.0 });
                     }
                     // rid is where to go on: the next one, or going back one past it
                     let place = ids.from_start(at.rid);
                     let next = if *back {
-                        own.iter().rev().find(|r| **r < at.rid).copied().or_else(|| (place > start).then(|| ids.at(place.min(end) - 1)))
+                        own(NEW, at.rid).next_back().or_else(|| (place.min(end) > start).then(|| ids.at(place.min(end) - 1)))
                     } else if place < end {
                         Some(ids.at(place.max(start)))
                     } else {
-                        own.iter().find(|r| **r >= at.rid).copied()
+                        own(at.rid, u32::MAX).next()
                     };
                     let Some(rid) = next else {
                         self.done = true;
@@ -310,9 +318,9 @@ impl Scan {
                     };
                     at.rid = if *back {
                         rid
-                    } else if rid >= crate::mvcc::FIRST_NEW || ids.from_start(rid) + 1 == end {
+                    } else if rid >= NEW || ids.from_start(rid) + 1 == end {
                         // after the last of the others come its own
-                        (rid + 1).max(crate::mvcc::FIRST_NEW)
+                        (rid + 1).max(NEW)
                     } else {
                         ids.at(ids.from_start(rid) + 1)
                     };
