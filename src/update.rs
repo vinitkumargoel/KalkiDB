@@ -38,7 +38,7 @@ pub enum Update {
     Pipe(Vec<agg::Stage>),
 }
 
-fn seg_cmp(a: &[u8], b: &[u8]) -> Ordering {
+pub fn seg_cmp(a: &[u8], b: &[u8]) -> Ordering {
     match (seg_index(a), seg_index(b)) {
         (Some(x), Some(y)) => x.cmp(&y),
         (Some(_), None) => Ordering::Less,
@@ -71,7 +71,15 @@ const OPERATORS: [&str; 15] = ["$set", "$setOnInsert", "$unset", "$inc", "$mul",
 fn altered<T>(id: &El) -> Res<T> {
     err(66, format!("After applying the update, the (immutable) field '_id' was found to have been altered to _id: {}", expr::json(id)))
 }
+/// A path that an update by operators writes to, and whether it only adds to an array there.
+pub type Touched = (Vec<Box<[u8]>>, bool);
 impl Update {
+    /// The paths it writes to, as written: with $ and $[] in them.
+    pub fn touched(&self) -> Vec<Touched> {
+        let Update::Ops { items, .. } = self else { return vec![] };
+        let to = |i: &Item| if let Op::Rename(to) = &i.op { Some((to.split('.').map(|s| s.as_bytes().into()).collect(), false)) } else { None };
+        items.iter().flat_map(|i| [Some((i.segs.clone(), matches!(i.op, Op::Push { .. } | Op::AddToSet(_)))), to(i)]).flatten().collect()
+    }
     /// Reads the `u` of an update statement, or a findAndModify's `update`.
     pub fn parse(u: &El, filters: Option<El>) -> Res<Update> {
         if u.t == ARRAY {

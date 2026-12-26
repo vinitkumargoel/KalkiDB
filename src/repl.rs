@@ -60,6 +60,9 @@ struct Kept {
     rollbacks: i64,
     /// Everything newer than this optime has to go at the next start.
     cut: Option<u64>,
+    /// What replSetResizeOplog has set: megabytes and hours.
+    size: Option<i64>,
+    hours: Option<f64>,
 }
 impl Kept {
     fn read(path: &Path) -> io::Result<Kept> {
@@ -75,7 +78,12 @@ impl Kept {
             Some(c) => Some(Config::parse(c.v).map_err(|e| io::Error::other(format!("replset: {}", e.msg)))?),
             None => None,
         };
-        Ok(Kept { config, term: opt_int(d, "term", 0), vote: get(d, b"vote").and_then(|v| v.as_i64()), rollbacks: opt_int(d, "rollbacks", 1), cut: get(d, b"cut").and_then(|v| v.as_i64()).map(|c| c as u64) })
+        Ok(Kept { config, term: opt_int(d, "term", 0), vote: get(d, b"vote").and_then(|v| v.as_i64()), rollbacks: opt_int(d, "rollbacks", 1), cut: get(d, b"cut").and_then(|v| v.as_i64()).map(|c| c as u64), size: get(d, b"size").and_then(|v| v.as_i64()), hours: get(d, b"hours").map(|v| v.as_f64()) })
+    }
+    /// Sets how much of the oplog the database keeps.
+    fn limit(&self, db: &Db) {
+        self.size.iter().for_each(|&n| db.oplog.store((n as u64) << 20, Release));
+        self.hours.iter().for_each(|&h| db.hours.store((h * 3600.0) as u64, Release));
     }
     fn write(&self, path: &Path) -> io::Result<()> {
         let d = oplog::doc(|o| {
@@ -90,6 +98,8 @@ impl Kept {
             if let Some(c) = self.cut {
                 o.i64("cut", c as i64);
             }
+            self.size.iter().for_each(|&n| o.i64("size", n));
+            self.hours.iter().for_each(|&h| o.f64("hours", h));
         });
         crate::store::write_whole(path, &[&hash_bytes(7, &d).to_le_bytes(), &d])
     }
@@ -152,12 +162,19 @@ impl Repl {
         let st = State { kept, me: None, role: Role::Startup, primary: None, elected: None, frozen: None, maintenance: 0 };
         Ok((Repl { name: name.into(), path, process: random_bytes(), st: Mutex::new(st), news: Condvar::new(), counter: AtomicU64::new(0) }, cut))
     }
+    /// Sets how much of the oplog the database keeps, if a command has.
+    pub fn limit(&self, db: &Db) {
+        self.lock().kept.limit(db);
+    }
     /// The cut that load() asked for has been made.
     pub fn was_cut(&self) -> io::Result<()> {
         let mut st = self.st.lock().unwrap();
         st.kept.cut = None;
         st.kept.rollbacks += 1;
         st.kept.write(&self.path)
+    }
+    pub fn config(&self) -> Option<Config> {
+        self.lock().kept.config.clone()
     }
     fn lock(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap()
@@ -492,6 +509,9 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 pub fn get_config(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if let Some(e) = get(cx.body, b"commitmentStatus").filter(|e| e.t != BOOL && !e.is_num()) {
+        return err(TYPE, format!("Expected boolean or number type for field \"commitmentStatus\", found {}", type_name(e.t)));
+    }
     let st = repl(cx)?.lock();
     let Some(c) = &st.kept.config else { return none() };
     if opt_bool(cx.body, "commitmentStatus", false) && st.role != Role::Primary {
@@ -517,13 +537,8 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if cx.arg.t != DOC {
         return err(TYPE, "no configuration specified");
     }
-    let incompatible = |mut e: Err| {
-        if e.code == INVALID {
-            e.code = INCOMPATIBLE;
-        }
-        e
-    };
-    let mut c = Config::parse(cx.arg.v).map_err(incompatible)?;
+    let mut c = Config::read(cx.arg.v)?;
+    c.check().map_err(|e| Err { code: INCOMPATIBLE, ..e })?;
     if c.name != r.name {
         return err(INVALID, format!("Rejecting reconfig where new config set name differs from command line set name, new config set name: {}, old config set name: {}", c.name, r.name));
     }
@@ -681,8 +696,8 @@ pub fn freeze(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if st.kept.config.is_none() {
         return none();
     }
-    if secs < 0 {
-        return bad("Freeze time must be non-negative"); 
+    if secs < 0 && st.role != Role::Primary {
+        return bad("Freeze time must be non-negative");
     }
     if st.role == Role::Primary {
         return err(NOT_SECONDARY, "Cannot freeze node when primary or running for election, state: Primary");
@@ -715,6 +730,9 @@ pub fn sync_from(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let st = repl(cx)?.lock();
     let Some(c) = &st.kept.config else { return none() };
     let host = cx.arg.as_str().unwrap_or("");
+    if host.is_empty() {
+        return err(9, "Cannot parse HostAndPort from empty string");
+    }
     if st.role == Role::Primary {
         return err(NOT_SECONDARY, "primaries don't sync");
     }
@@ -733,16 +751,27 @@ pub fn abort_catch_up(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     err(20, "The node is not in catch-up mode.")
 }
 pub fn resize_oplog(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    repl(cx)?;
-    if let Some(s) = get(cx.body, b"size") {
-        if s.as_f64() < 990.0 {
-            return bad(format!("BSON field 'size' value must be >= 990, actual value '{}'", crate::expr::json(&s)));
+    let Some(r) = &cx.srv.repl else { return err(26, "oplog does not exist") };
+    if let Some(e) = iter(cx.body).skip(1).find(|e| !matches!(e.key, b"size" | b"minRetentionHours") && !crate::cmd::generic(e.key)) {
+        return err(40415, format!("BSON field 'replSetResizeOplog.{}' is an unknown field.", String::from_utf8_lossy(e.key)));
+    }
+    let (size, hours) = (get(cx.body, b"size"), get(cx.body, b"minRetentionHours"));
+    for (k, e) in [("size", size), ("minRetentionHours", hours)] {
+        if let Some(e) = e.filter(|e| !e.is_num()) {
+            return err(TYPE, format!("BSON field 'replSetResizeOplog.{k}' is the wrong type '{}', expected types '[long, int, decimal, double]'", type_name(e.t)));
         }
-        cx.srv.db.oplog.store((s.as_f64() as u64) << 20, Release);
     }
-    if get(cx.body, b"minRetentionHours").is_some_and(|h| h.as_f64() != 0.0) {
-        return err(115, "minRetentionHours is not supported");
+    if let Some(s) = size.filter(|s| s.as_f64() < 990.0) {
+        return bad(format!("BSON field 'size' value must be >= 990, actual value '{}'", crate::expr::json(&s)));
     }
+    if let Some(h) = hours.filter(|h| h.as_f64() < 0.0) {
+        return bad(format!("BSON field 'minRetentionHours' value must be >= 0, actual value '{}'", crate::expr::json(&h)));
+    }
+    let mut st = r.lock();
+    st.kept.size = size.map(|s| s.as_f64() as i64).or(st.kept.size);
+    st.kept.hours = hours.map(|h| h.as_f64()).or(st.kept.hours);
+    r.save(&st)?;
+    st.kept.limit(&cx.srv.db);
     Ok(())
 }
 pub fn rollback_id(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

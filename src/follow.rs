@@ -138,7 +138,7 @@ fn put_op(r: &Rec, flags: u32, p: &Parts, n: Option<&Named>, o: &mut Vec<u8>) {
 fn entries(db: &Db, names: &mut Reader, log: &Log, group: &[At], out: &mut Vec<Vec<u8>>) {
     let recs: Vec<Rec> = group.iter().map(|a| log.rec(a.off)).collect();
     let ts = |r: &Rec| r.stamp().unwrap().ts;
-    let mut prev = 0;
+    let mut prev = 0u64;
     for part in recs.chunk_by(|a, b| ts(a) == ts(b)) {
         let s = part.last().unwrap().stamp().unwrap();
         let mut ops: Vec<Vec<u8>> = vec![];
@@ -170,7 +170,7 @@ fn entries(db: &Db, names: &mut Reader, log: &Log, group: &[At], out: &mut Vec<V
             let n = names.name(db, r.coll, s.ts);
             ops.push(oplog::doc(|o| {
                 put_op(r, f, &p, n.as_deref(), o);
-                if let Some(i) = p.stmt.filter(|_| part.len() > 1) {
+                if let Some(i) = p.stmt.filter(|_| part.len() > 1 && f & TXN == 0) {
                     o.i32("stmtId", i);
                 }
             }));
@@ -205,12 +205,14 @@ fn entries(db: &Db, names: &mut Reader, log: &Log, group: &[At], out: &mut Vec<V
                 o.end(x);
             }
             o.raw(TS, b"ts", &s.ts.to_le_bytes());
-            o.i64("t", s.term as i64);
+            if s.term > 0 {
+                o.i64("t", s.term as i64);
+            }
             o.i64("v", 2);
             o.date("wall", s.wall);
             if session.is_some() {
                 let x = o.begin_el(DOC, b"prevOpTime");
-                o.raw(TS, b"ts", &(if txn { prev } else { 0 }).to_le_bytes());
+                o.raw(TS, b"ts", &if txn { prev } else { 0u64 }.to_le_bytes());
                 o.i64("t", if prev == 0 { -1 } else { s.term as i64 });
                 o.end(x);
             }
@@ -243,6 +245,9 @@ impl Tap {
             Tap::Oplog(x) => x.fill(env, out),
             Tap::Stream(x) => x.fill(env, out),
         }
+    }
+    pub fn token(&self) -> Option<Token> {
+        if let Tap::Stream(x) = self { Some(x.token) } else { None }
     }
     pub fn waits(&self) -> bool {
         match self {
@@ -300,7 +305,10 @@ impl Oplog {
         let back = back.then(|| {
             let mut v = vec![];
             let mut from = lo.max(floor);
-            for m in db.log.mark_times().into_iter().filter(|m| *m > from && *m < upto).chain([upto]) {
+            for m in db.log.mark_times().into_iter().filter(|m| *m < upto).chain([upto]) {
+                if m <= from {
+                    continue;
+                }
                 v.push((from, m));
                 from = m;
             }
@@ -479,12 +487,12 @@ impl Stream {
                     if e.t != DOC {
                         wrong("object")?;
                     }
-                    let Some(d) = get(e.v, b"_data") else { return err(40414, format!("BSON field '$changeStream.{key}._data' is missing but a required field")) };
+                    let Some(d) = get(e.v, b"_data") else { return err(40647, format!("Bad resume token: _data of missing or of wrong type. Expected string, got {}", crate::expr::json(&e))) };
                     let Some(d) = d.as_str() else { return bad("Bad resume token: _data of missing or of wrong type") };
                     if d.len() % 2 != 0 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return err(9, "resume token string was not a valid hex string");
                     }
-                    let Some(t) = Token::read(d) else { return err(BAD_TOKEN, "Invalid resume token: it was not made by this server") };
+                    let Some(t) = Token::read(d) else { return err(50811, "KeyString format error: the resume token was not made by this server") };
                     if t.end && e.key == b"resumeAfter" {
                         return err(BAD_TOKEN, "Attempting to resume a change stream using 'resumeAfter' is not allowed from an invalidate notification. Use 'startAfter' instead.");
                     }
@@ -653,7 +661,7 @@ impl Stream {
             b"createIndexes" => ("createIndexes", false),
             b"dropIndexes" => ("dropIndexes", false),
             b"collMod" => ("modify", false),
-            b"drop" => ("drop", true),
+            b"drop" => ("drop", !opt_bool(o2, "view", false)),
             b"dropDatabase" => {
                 at = whole;
                 ("dropDatabase", true)
@@ -681,11 +689,10 @@ impl Stream {
             {
                 o_session(out, s);
             }
+            // MongoDB has this one first
+            to.iter().for_each(|x| put_ns(out, "to", x));
             head(out, &t, name, ts, wall, uuid.filter(|_| self.expanded));
             put_ns(out, "ns", &at);
-            if let Some(x) = &to {
-                put_ns(out, "to", x);
-            }
             if self.expanded {
                 expand(name, cmd, o2, to.as_ref(), out);
             }
@@ -731,6 +738,51 @@ impl Stream {
         Ok(())
     }
 }
+/// Stages that a change stream may be followed by.
+const AFTER: [&str; 9] = ["$match", "$project", "$addFields", "$replaceRoot", "$replaceWith", "$redact", "$set", "$unset", "$changeStreamSplitLargeEvent"];
+/// Refuses a pipeline behind $changeStream that MongoDB refuses.
+pub fn check_stages(pipeline: &El) -> Res<()> {
+    let names: Vec<&[u8]> = pipeline.items().skip(1).filter_map(|s| s.items().next().map(|e| e.key)).collect();
+    for (i, n) in names.iter().enumerate() {
+        let n = String::from_utf8_lossy(n);
+        if !AFTER.contains(&&n[..]) {
+            return err(20, format!("{n} is not permitted in a $changeStream pipeline"));
+        }
+        if n == "$changeStreamSplitLargeEvent" && i + 1 < names.len() {
+            return err(7182802, "$changeStreamSplitLargeEvent must be the last stage in the pipeline");
+        }
+    }
+    Ok(())
+}
+/// Cuts an event that is too large for one document between its fields, leaving out the first parts.
+pub fn split(event: &[u8], skip: u32) -> Res<Vec<Vec<u8>>> {
+    let Some(token) = Token::of(event) else { return err(280, "the event has no resume token") };
+    let mut parts: Vec<Vec<El>> = vec![vec![]];
+    let mut size = 0;
+    let mut all: Vec<El> = iter(event).filter(|e| e.key != b"_id").collect();
+    all.sort_by_key(|e| (e.key.len() + e.v.len(), e.key)); // small fields first, as MongoDB does
+    for e in all {
+        let n = e.key.len() + e.v.len() + 2;
+        if size + n > crate::store::MAX_DOC - 512 && !parts.last().unwrap().is_empty() {
+            parts.push(vec![]);
+            size = 0;
+        }
+        size += n;
+        parts.last_mut().unwrap().push(e);
+    }
+    let of = parts.len();
+    let make = |(i, p): (usize, &Vec<El>)| {
+        oplog::doc(|o| {
+            Token { fragment: i as u32 + 1, ..token }.put("_id", o);
+            let d = o.begin_el(DOC, b"splitEvent");
+            o.i32("fragment", i as i32 + 1);
+            o.i32("of", of as i32);
+            o.end(d);
+            p.iter().for_each(|e| o.el(e));
+        })
+    };
+    Ok(parts.iter().enumerate().skip(skip as usize).map(make).collect())
+}
 fn no_image<T>(field: &str, what: &str, ns: &str, id: &El) -> Res<T> {
     err(47, format!("Change stream was configured to require a {what} for all update, delete and replace events ({field}), but the {what} was not found for event on {ns} with _id {}", crate::expr::json(id)))
 }
@@ -739,7 +791,8 @@ fn o_session(o: &mut Vec<u8>, s: &SessionPart) {
     let d = x.begin();
     put_session(&mut x, s);
     x.end(d);
-    iter(&x).for_each(|e| o.el(&e));
+    let e: Vec<El> = iter(&x).collect();
+    e.iter().rev().for_each(|e| o.el(e));
 }
 fn head(o: &mut Vec<u8>, t: &Token, name: &str, ts: u64, wall: i64, uuid: Option<&[u8; 16]>) {
     t.put("_id", o);

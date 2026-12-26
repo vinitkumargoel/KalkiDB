@@ -25,7 +25,7 @@ def main():
         o.server = mongodb.ROOT
 
     if o.one:  # a process of its own for each test
-        import cluster, history, tests
+        import cluster, history, load, tests
         history.self_test()
         name, area, feature, f = next(t for t in tests.TESTS if t[0] == o.one)
         cx, t0 = tests.Cx(o.server, o.seed, o.seconds), time.time()
@@ -35,12 +35,15 @@ def main():
             bad = bad + broken
         except Exception as e:
             bad = [f"{type(e).__name__}: {str(e)[:1200]}", traceback.format_exc()[-500:]]
+        gone, bad = [b for b in bad if b.startswith(load.OLD)], [b for b in bad if not b.startswith(load.OLD)]
+        for b in gone:
+            print(json.dumps({"id": f"{name}: old snapshots", "area": area, "feature": "Snapshot reads", "status": "fail", "detail": b, "seed": o.seed}), flush=True)
         print(json.dumps({"id": name, "area": area, "feature": feature, "status": "fail" if bad else "pass", "detail": "\n".join(bad) or "; ".join(cx.note), "seed": o.seed, "seconds": round(time.time() - t0, 1)}), flush=True)
         try:
             cx.close()
         finally:
             cluster.clean()
-            os._exit(bool(bad))
+            os._exit(bool(bad or gone))
 
     import tests
     picked = [t for t in tests.TESTS if any(x in t[0] for x in o.only.split(","))]
@@ -57,12 +60,13 @@ def main():
     def one(t):
         try:
             r = subprocess.run([sys.executable, __file__, "--one", t[0], "--server", os.path.abspath(o.server), "--seed", str(o.seed), "--seconds", str(o.seconds)], capture_output=True, text=True, timeout=o.seconds * 8 + 240)
-            line = r.stdout.strip().split("\n")[-1]
-            json.loads(line)
+            line = "\n".join(x for x in r.stdout.strip().split("\n") if x.startswith("{"))
+            ok = all(json.loads(x)["status"] == "pass" for x in line.split("\n"))
         except (subprocess.TimeoutExpired, ValueError) as e:
             line = json.dumps({"id": t[0], "area": t[1], "feature": t[2], "status": "fail", "detail": f"the test did not finish: {str(e)[:300]} {'' if isinstance(e, subprocess.TimeoutExpired) else r.stderr[-600:]}", "seed": o.seed})
+            ok = False
         print(line, flush=True)
-        return json.loads(line)["status"] == "pass"
+        return ok
 
 
     with ThreadPoolExecutor(o.jobs) as pool:

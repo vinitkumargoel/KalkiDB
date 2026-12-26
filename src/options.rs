@@ -23,6 +23,9 @@ impl Level {
 }
 impl Action {
     const NAMES: [(&'static str, Action); 3] = [("error", Action::Error), ("warn", Action::Warn), ("errorAndLog", Action::ErrorAndLog)];
+    pub fn name(self) -> &'static str {
+        name_of(&Action::NAMES, &self)
+    }
 }
 fn named<T: Copy>(cmd: &str, field: &str, of: &[(&'static str, T)], e: &El) -> Res<T> {
     let s = text(cmd, field, e)?;

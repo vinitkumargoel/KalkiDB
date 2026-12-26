@@ -122,6 +122,9 @@ fn wildcard(d: &[u8], key: &[(Path, bool)], wilds: &[(usize, &str)]) -> Res<Wild
     if wilds.len() > 1 {
         return err(7246201, "Index Key can contain only one wildcard index field");
     }
+    if get(d, b"v").is_some_and(|v| v.as_i64() == Some(1)) {
+        return refuse("Index type 'wildcard' is not allowed with index version v: 1");
+    }
     let (at, base) = wilds[0];
     let given = get(d, b"wildcardProjection");
     let mut others = key.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, (p, _))| &p.s);

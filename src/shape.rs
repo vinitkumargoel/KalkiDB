@@ -117,21 +117,6 @@ pub fn field(name: &str, e: &El) -> Res<()> {
         _ => Ok(()),
     }
 }
-/// How long a command may take: a whole number of milliseconds.
-pub fn time_limit(name: &str, e: &El) -> Res<()> {
-    if e.t == NULL {
-        return Ok(());
-    }
-    if !e.is_num() {
-        return wrong(&format!("{name}.maxTimeMS"), e, "s '[long, int, decimal, double]'");
-    }
-    match e.as_i64() {
-        None => err(PARSE, format!("Expected an integer: maxTimeMS: {}", crate::expr::json(e))),
-        Some(n) if n < 0 => bad(format!("BSON field 'maxTimeMS' value must be >= 0, actual value '{n}'")),
-        Some(n) if n > i32::MAX as i64 => bad(format!("BSON field 'maxTimeMS' value must be <= 2147483647, actual value '{n}'")),
-        _ => Ok(()),
-    }
-}
 /// What an update does to a document: operators, a replacement or a pipeline.
 fn change(e: &El) -> Res<()> {
     match e.t {
@@ -179,43 +164,4 @@ pub fn operation(s: &[u8]) -> Res<i64> {
         return bad(format!("BSON field '{}' value must be >= 0, actual value '{at}'", String::from_utf8_lossy(first.key)));
     }
     Ok(at)
-}
-/// The statements of one update or delete, each checked before the first is carried out.
-pub fn statement(name: &str, s: &[u8]) -> Res<()> {
-    let update = name == "update";
-    let of = if update { "update.updates" } else { "delete.deletes" };
-    let (mut q, mut second) = (false, false);
-    for e in iter(s) {
-        match e.key {
-            b"q" => q = e.t != NULL,
-            b"u" if update => {
-                second = true;
-                change(&e)?;
-            }
-            b"limit" if !update => {
-                second = true;
-                if e.is_num() && !matches!(e.as_i64(), Some(0 | 1)) {
-                    return err(PARSE, format!("The limit field in delete objects must be 0 or 1. Got {}", crate::expr::json(&e)));
-                }
-            }
-            b"hint" | b"collation" | b"sampleId" => {}
-            b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sort" if update => {}
-            k => return err(40415, format!("BSON field '{of}.{}' is an unknown field.", String::from_utf8_lossy(k))),
-        }
-        field(of, &e)?;
-    }
-    let need = |k: &str| err(40414, format!("BSON field '{of}.{k}' is missing but a required field"));
-    if !q {
-        return need("q");
-    }
-    if !second {
-        return need(if update { "u" } else { "limit" });
-    }
-    if update && opt_bool(s, "upsertSupplied", false) && !opt_bool(s, "upsert", false) {
-        return err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation");
-    }
-    if update && opt_bool(s, "multi", false) && get(s, b"sort").is_some_and(|e| e.t != NULL) {
-        return err(PARSE, "Cannot specify sort with multi=true");
-    }
-    Ok(())
 }
