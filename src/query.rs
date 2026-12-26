@@ -263,6 +263,8 @@ fn value(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
     let p = if e.t == REGEX {
         let (r, val) = regex_of(e)?;
         P::Regex(Box::new(r), val)
+    } else if e.t == UNDEF {
+        return bad("cannot compare to undefined");
     } else {
         P::Cmp(Cmp::Eq, V::new(e.t, e.v))
     };
@@ -278,6 +280,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
         let cmp = |c| P::Cmp(c, V::new(x.t, x.v));
         let not = |p| M::Not(Box::new(M::Path(path.clone(), p)));
         let p = match k {
+            "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte" if x.t == UNDEF => return bad("cannot compare to undefined"),
             "$eq" => cmp(Cmp::Eq),
             "$gt" | "$gte" | "$lt" | "$lte" => {
                 if x.t == REGEX {
@@ -309,6 +312,8 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                         vals.push(val);
                     } else if is_ops(&i) {
                         return bad("cannot nest $ under $in");
+                    } else if i.t == UNDEF {
+                        return bad("Cannot insert undefined into InListData");
                     } else {
                         vals.push(V::new(i.t, i.v));
                     }
@@ -820,11 +825,11 @@ impl M {
     /// Roughly how many tests this makes on a document.
     pub fn weight(&self) -> usize {
         match self {
-            M::And(v) | M::Or(v) => v.iter().map(M::weight).sum::<usize>() + 1,
+            M::And(v) | M::Or(v) => v.iter().fold(1, |n, m| m.weight().saturating_add(n)),
             M::Not(m) => m.weight(),
             M::Schema(s) => s.weight(),
             M::Where(_) => 100,
-            M::Path(_, P::Elem(m)) => m.weight() * 4,
+            M::Path(_, P::Elem(m)) => m.weight().saturating_mul(4),
             M::Path(_, P::In(v, r)) => 1 + v.len().min(8) + r.len(),
             M::Text(_) => 100,
             _ => 1,
@@ -939,6 +944,10 @@ pub fn item(e: &El) -> Res<(M, bool)> {
     if e.t == DOC && !iter(e.v).next().is_some_and(|f| OPS.contains(&f.key)) {
         plain(e)?;
         return Ok((M::And(vec![M::Path(Path::this(), P::Type(vec![DOC])), level(e.v, true)?]), false));
+    }
+    if e.t == UNDEF {
+        // a filter can't look for one
+        return Ok((M::Path(Path::this(), P::Cmp(Cmp::Eq, V::new(e.t, e.v))), false));
     }
     let mut v = vec![];
     field(Path::this(), e, &mut v)?;

@@ -232,7 +232,7 @@ pub fn fits(doc: &[u8]) -> Res<()> {
 pub fn made(doc: &[u8]) -> Res<()> {
     work::spend(doc.len() / 64 + 1)?;
     work::room(doc.len())?;
-    if too_deep(doc) {
+    if runs_deep(doc) {
         return err(15, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
     }
     Ok(())

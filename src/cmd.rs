@@ -402,9 +402,11 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     let op = rd32(&m[12..]);
     let start = o.len();
     let parsed = parse_message(op, m);
-    if parsed == Err(Fault::Broken) {
-        return Outcome::Close;
-    }
+    let parsed = match parsed {
+        Err(None) => return Outcome::Close,
+        Err(Some(e)) => Err(e),
+        Ok(p) => Ok(p),
+    };
     // the sender wants no reply
     let quiet = op == 2013 && rd32(&m[16..]) & MORE_TO_COME != 0;
     o.extend_from_slice(&[0; 4]);
@@ -423,8 +425,7 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &parsed {
         Ok((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, op == 2013, until, o),
         Err(f) => {
-            let (code, msg) = if *f == Fault::Deep { (15, format!("BSONObj exceeds maximum nested object depth: {MAX_DEPTH}")) } else { (238, "Code with scope is not supported".into()) };
-            write_error(&Err { code, msg, extra: vec![] }, o);
+            write_error(f, o);
             Ran::Done(0)
         }
     }));
@@ -478,9 +479,25 @@ const MORE_TO_COME: u32 = 2;
 /// Flags in the lower half change what a message means, so one we don't know can't be passed over.
 const REQUIRED: u32 = 0xFFFF;
 
-/// Takes a message apart. Broken: it breaks the protocol, and nothing after it on the connection can be trusted.
-fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
-    use Fault::Broken;
+/// Checks a document in a message.
+fn taken(p: &[u8]) -> Result<&[u8], Option<Err>> {
+    validate_sent(p).map_err(|f| {
+        let (code, what, path) = match f {
+            Fault::Broken => return None,
+            Fault::Deep(p) => (15, "BSONObj exceeds maximum nested object depth", p),
+            Fault::Column(p) => (378, "Invalid BSON column", p),
+        };
+        let whose = match get(p, b"_id") {
+            Some(id) => format!("object with _id: {}", expr::json(&id).replace('"', "\\\"")),
+            None => "object with unknown _id".into(),
+        };
+        Some(Err { code, msg: format!("{what} in element with field name '{path}' in {whose}"), extra: vec![] })
+    })
+}
+/// Takes a message apart. None: it breaks the protocol, and nothing after it on the connection can be trusted.
+fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Option<Err>> {
+    #[allow(non_upper_case_globals)]
+    const Broken: Option<Err> = None;
     // only a server answers something, and it doesn't do so to another
     if rd32(&m[8..]) != 0 {
         return Err(Broken);
@@ -499,7 +516,7 @@ fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
             let (mut body, mut seqs) = (None, vec![]);
             while let Some((&k, rest)) = p.split_first() {
                 if k == 0 {
-                    let d = validate(rest, 0)?;
+                    let d = taken(rest)?;
                     if body.replace(d).is_some() {
                         return Err(Broken);
                     }
@@ -512,7 +529,7 @@ fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
                     let docs = &s[z + 1..];
                     let mut d = docs;
                     while !d.is_empty() {
-                        d = &d[validate(d, 0)?.len()..];
+                        d = &d[taken(d)?.len()..];
                     }
                     if seqs.iter().any(|s: &(&str, _)| s.0 == name) {
                         return Err(Broken);
@@ -533,7 +550,7 @@ fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
             // the old query message, which clients still open with
             let p = m.get(20..).ok_or(Broken)?;
             let z = nul(p).ok_or(Broken)?;
-            Ok((validate(p.get(z + 9..).ok_or(Broken)?, 0)?, vec![]))
+            Ok((taken(p.get(z + 9..).ok_or(Broken)?)?, vec![]))
         }
         _ => Err(Broken),
     }
@@ -2059,7 +2076,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let fits = || if size.get() > MAX_DOC { err(17217, "distinct too big, 16mb cap") } else { Ok(true) };
     let mut take = |d: &[u8]| {
         exec::values(&El { t: DOC, key: b"", v: d }, &path.segs, &mut |v| {
-            if v.t != MISSING && v.t != UNDEF {
+            if v.t != MISSING {
                 add(v);
             }
         });
@@ -2249,6 +2266,15 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
     let mut c = match find_any(db, &cx.run, ns)? {
         Some(c) => c,
         None => {
+            // documents that nothing could store don't make a collection
+            while let Some(&(i, doc)) = docs.peek() {
+                let Err(e) = ready(doc, stamp, &mut buf).and_then(crate::store::Data::acceptable) else { break };
+                docs.next();
+                report(i, Err(e))?;
+                if ordered || docs.peek().is_none() {
+                    return Ok(());
+                }
+            }
             let c = cx.coll_or_new(ns)?;
             find_any(db, &cx.run, ns)?; // counts for top
             c

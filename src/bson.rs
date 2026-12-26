@@ -5,6 +5,11 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 pub const MAX_DEPTH: usize = 180;
+/// The deepest nesting of a message.
+const DEEPEST: usize = 200;
+/// The deepest nesting of what a query makes and sends back. Clients differ in what they take, so it is a bit above
+/// that of messages, and low enough for every walk through a document to be safe.
+const MADE: usize = 250;
 pub const MISSING: u8 = 0x00; // never on the wire: "no such field"
 pub const DOUBLE: u8 = 0x01;
 pub const STR: u8 = 0x02;
@@ -128,14 +133,22 @@ impl<'a> Iterator for Iter<'a> {
 pub enum Fault {
     /// It isn't BSON: whatever sent it can't be trusted to have meant anything.
     Broken,
-    Deep,
-    /// Code with a scope, which has no use here.
-    Scope,
+    /// Nested too deeply, at this path.
+    Deep(String),
+    /// Binary data at this path that claims to be a column and isn't one.
+    Column(String),
 }
-/// Checks that p starts with a well-formed document and returns it.
-pub fn validate(p: &[u8], depth: usize) -> Result<&[u8], Fault> {
-    if depth > MAX_DEPTH {
-        return Err(Fault::Deep);
+/// Checks that p starts with a well-formed document from this server's own files and returns it.
+pub fn validate(p: &[u8]) -> Result<&[u8], Fault> {
+    check(p, 0, false)
+}
+/// Checks that p starts with a document fit to be taken from a client and returns it.
+pub fn validate_sent(p: &[u8]) -> Result<&[u8], Fault> {
+    check(p, 0, true)
+}
+fn check(p: &[u8], depth: usize, sent: bool) -> Result<&[u8], Fault> {
+    if depth > DEEPEST {
+        return Err(Fault::Deep(String::new()));
     }
     let n = p.first_chunk().map_or(0, |n| u32::from_le_bytes(*n) as usize);
     if n < 5 || n > p.len() || p[n - 1] != 0 {
@@ -143,23 +156,94 @@ pub fn validate(p: &[u8], depth: usize) -> Result<&[u8], Fault> {
     }
     let mut it = iter(p);
     while let Some(e) = it.next() {
-        if (e.t == DOC || e.t == ARRAY) && validate(e.v, depth + 1)?.len() != e.v.len() || e.t == BOOL && e.v[0] > 1 {
-            return Err(Fault::Broken); // the inner size must fill the element exactly
-        }
-        if e.t == CODEWS {
-            return Err(Fault::Scope);
+        let inner = match e.t {
+            DOC | ARRAY => e.v,
+            CODEWS => scope(e.v).ok_or(Fault::Broken)?.1,
+            BOOL if e.v[0] > 1 => return Err(Fault::Broken),
+            BIN if sent && e.v[4] == 7 && !column(&e.v[5..]) => return Err(Fault::Column(String::from_utf8_lossy(e.key).into_owned())),
+            _ => continue,
+        };
+        // the inner size must fill the element exactly
+        if check(inner, depth + 1, sent).map_err(|f| under(&e, f))?.len() != inner.len() {
+            return Err(Fault::Broken);
         }
     }
     if it.rest.is_empty() { Ok(&p[..n]) } else { Err(Fault::Broken) }
 }
+#[cold]
+fn under(e: &El, f: Fault) -> Fault {
+    let at = |p: String| if p.is_empty() { String::from_utf8_lossy(e.key).into_owned() } else { format!("{}.{p}", String::from_utf8_lossy(e.key)) };
+    match f {
+        Fault::Broken => Fault::Broken,
+        Fault::Deep(p) => Fault::Deep(at(p)),
+        Fault::Column(p) => Fault::Column(at(p)),
+    }
+}
+/// Takes the value of code with a scope apart: the code, as a string's value, and the scope.
+pub fn scope(v: &[u8]) -> Option<(&[u8], &[u8])> {
+    let v = v.get(4..)?;
+    let n = val_size(STR, v)?;
+    Some(v.split_at(n))
+}
+/// Is this a column of values, in the compressed form that time series buckets have?
+fn column(mut p: &[u8]) -> bool {
+    // a value as it is, without a name
+    fn plain(p: &[u8]) -> Option<&[u8]> {
+        let (&t, v) = p.split_first()?;
+        let v = v.strip_prefix(&[0])?;
+        let n = val_size(t, v)?;
+        let ok = match t {
+            DOC | ARRAY => check(&v[..n], 1, true).is_ok_and(|d| d.len() == n),
+            BOOL => v[0] < 2,
+            CODEWS => scope(&v[..n]).is_some(),
+            _ => true,
+        };
+        ok.then_some(&v[n..])
+    }
+    // up to 16 blocks of 8 bytes, each with the differences between values
+    fn blocks(p: &[u8]) -> Option<&[u8]> {
+        p.get(1 + 8 * (p[0] as usize % 16 + 1)..)
+    }
+    loop {
+        let rest = match p.first() {
+            None => return false,
+            Some(0) => return p.len() == 1,
+            Some(0x80..=0xEF) => blocks(p),
+            // documents taken apart: one to go by, then blocks for each of its fields
+            Some(0xF0..=0xF2) => (|| {
+                let d = check(&p[1..], 1, true).ok()?;
+                let mut q = &p[1 + d.len()..];
+                loop {
+                    match q.first()? {
+                        0 => return Some(&q[1..]),
+                        0x80..=0xEF => q = blocks(q)?,
+                        _ => q = plain(q)?,
+                    }
+                }
+            })(),
+            _ => plain(p),
+        };
+        match rest {
+            Some(r) => p = r,
+            None => return false,
+        }
+    }
+}
 
-/// Is something in a computed document nested deeper than stored ones may be?
+/// Is something in a document nested deeper than stored ones may be?
 pub fn too_deep(doc: &[u8]) -> bool {
+    deeper(doc, MAX_DEPTH)
+}
+/// Is something in a computed document nested too deeply to go on with?
+pub fn runs_deep(doc: &[u8]) -> bool {
+    deeper(doc, MADE)
+}
+fn deeper(doc: &[u8], most: usize) -> bool {
     fn go(d: &[u8], left: usize) -> bool {
         // a level takes 7 bytes at least, so small documents need no look inside
         d.len() / 7 >= left && (left == 0 || iter(d).any(|e| matches!(e.t, DOC | ARRAY) && go(e.v, left - 1)))
     }
-    go(doc, MAX_DEPTH + 1)
+    go(doc, most)
 }
 
 #[inline]
@@ -370,6 +454,11 @@ impl<'a> El<'a> {
                 Some(c) => c.cmp(&self.text(), &o.text()),
             },
             60 => self.str_bytes().cmp(o.str_bytes()),
+            65 => match (scope(self.v), scope(o.v)) {
+                // collations leave the scope alone
+                (Some(a), Some(b)) => a.0[4..].cmp(&b.0[4..]).then_with(|| collation::under(None, || cmp_docs(a.1, b.1, true))),
+                (a, b) => a.is_some().cmp(&b.is_some()),
+            },
             20 | 25 => cmp_docs(self.v, o.v, self.t == DOC),
             30 => rd32(self.v).cmp(&rd32(o.v)).then_with(|| self.v[4..].cmp(&o.v[4..])),
             45 => (rd64(self.v) as i64).cmp(&(rd64(o.v) as i64)),
@@ -522,7 +611,13 @@ pub fn encode(e: &El, o: &mut Vec<u8>) {
         35 | 40 => o.extend_from_slice(e.v),
         45 => o.extend_from_slice(&((rd64(e.v) ^ 1 << 63).to_be_bytes())),
         47 => o.extend_from_slice(&rd64(e.v).to_be_bytes()),
-        50 | 55 | 65 => enc_bytes(e.v, o),
+        50 | 55 => enc_bytes(e.v, o),
+        65 => {
+            if let Some((code, scope)) = scope(e.v) {
+                enc_bytes(&code[4..code.len() - 1], o);
+                collation::under(None, || encode(&El { t: DOC, key: b"", v: scope }, o));
+            }
+        }
         _ => {}
     }
 }

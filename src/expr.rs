@@ -600,7 +600,7 @@ fn write_json(e: &El, o: &mut String) {
             o.push_str(&head(&e.v[8..n - 1]));
             o.push_str(", ");
             write_json(&El { t: DOC, key: b"", v: &e.v[n..] }, o);
-            " )".into()
+            ")".into()
         }
         MINKEY => "MinKey".into(),
         MAXKEY => "MaxKey".into(),
@@ -1864,7 +1864,7 @@ impl Ex {
                 for x in iter(&v.b) {
                     work::spend(20 + acc.b.len() / 64)?;
                     let next = p[2].eval(&c.with(&Scope { vars: &[("value", V::of(acc.el())), ("this", V::of(x))], up: c.vars }))?.owned();
-                    if matches!(next.t, DOC | ARRAY) && too_deep(&next.b) {
+                    if matches!(next.t, DOC | ARRAY) && runs_deep(&next.b) {
                         return err(15, "$reduce built a value that is nested too deeply");
                     }
                     acc = next;

@@ -93,8 +93,8 @@ fn segments(path: &str) -> Res<Segs> {
         return bad("Field names cannot contain null bytes");
     }
     let v = split(path);
-    if v.len() > MAX_DEPTH {
-        return err(15, "the update path is nested too deeply");
+    if v.len() > 255 {
+        return err(15, "FieldPath is too long");
     }
     Ok(v)
 }
@@ -404,16 +404,20 @@ impl Update {
     pub fn apply(&self, old: &[u8], filter: &M, insert: bool) -> Res<(Vec<u8>, bool)> {
         let mut forced = false;
         let new = match self {
-            Update::Replace(u) => replaced(old, u),
+            Update::Replace(u) => {
+                // MongoDB compares before it puts _id in its place
+                forced = iter(u).next().is_none_or(|e| e.key != b"_id");
+                replaced(old, u)
+            }
             Update::Pipe(p) => {
                 let new = agg::apply_update(p, old)?;
-                match (get(old, b"_id"), get(&new, b"_id")) {
-                    (Some(id), None) => {
+                match get(&new, b"_id").or(get(old, b"_id")) {
+                    Some(id) if iter(&new).next().is_none_or(|e| e.key != b"_id") => {
                         forced = true;
                         let mut o = Vec::with_capacity(new.len() + 24);
                         let d = o.begin();
                         o.el(&id);
-                        iter(&new).for_each(|e| o.el(&e));
+                        iter(&new).filter(|e| e.key != b"_id").for_each(|e| o.el(&e));
                         o.end(d);
                         o
                     }
@@ -489,7 +493,7 @@ impl Update {
         }
         work::check()?;
         if too_deep(&new) {
-            return err(15, "the update makes a document that is nested too deeply");
+            return err(15, format!("Document exceeds maximum nesting depth of {MAX_DEPTH}"));
         }
         if new.len() > MAX_DOC {
             return err(10334, format!("Resulting document after update is larger than {MAX_DOC}"));
