@@ -758,14 +758,9 @@ fn points(v: &[Iv]) -> usize {
 /// Keys in the ranges, counted up to a limit.
 fn count(i: &Index, r: &[Range], max: usize) -> usize {
     let mut n = 0;
-    let mut b = Vec::new();
     for (lo, hi) in r {
-        let mut p = i.tree.seek(lo);
-        while n < max && i.tree.read(p, &mut b) && b < *hi {
-            n += 1;
-            p = i.tree.next(p);
-        }
-        n += 1;
+        // finding a range costs something too
+        n += i.tree.count(lo, hi, max - n) + 1;
         if n >= max {
             return max;
         }
