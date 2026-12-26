@@ -8,11 +8,11 @@ use crate::exec::{self, sort_key};
 use crate::expr::{self, SortSpec};
 use crate::follow::{Step, Tap};
 use crate::mesh::{self, Mesh, Part, Prefer, Set};
+use crate::mvcc::CONFLICT;
 use crate::oplog::doc;
 use crate::query::M;
-use crate::mvcc::CONFLICT;
-use crate::shard::MOVES;
 use crate::route::{Key, Route, STALE, Table};
+use crate::shard::MOVES;
 use crate::shard::{put_majority, shards_in};
 use crate::stage::{self, At};
 use crate::update::Update;
@@ -30,9 +30,42 @@ pub const ELSEWHERE: i32 = 169;
 fn own(name: &str) -> bool {
     matches!(
         name,
-        "hello" | "isMaster" | "ismaster" | "ping" | "buildInfo" | "buildinfo" | "getParameter" | "setParameter" | "connectionStatus" | "startSession" | "endSessions" | "refreshSessions" | "killSessions" | "killAllSessions"
-            | "killAllSessionsByPattern" | "whatsmyuri" | "getLog" | "hostInfo" | "getCmdLineOpts" | "listCommands" | "logout" | "saslStart" | "saslContinue" | "authenticate" | "currentOp" | "killOp" | "serverStatus" | "features"
-            | "shutdown" | "logRotate" | "connPoolStats" | "killCursors" | "getMore" | "rotateCertificates" | "dropConnections" | "bulkWrite"
+        "hello"
+            | "isMaster"
+            | "ismaster"
+            | "ping"
+            | "buildInfo"
+            | "buildinfo"
+            | "getParameter"
+            | "setParameter"
+            | "connectionStatus"
+            | "startSession"
+            | "endSessions"
+            | "refreshSessions"
+            | "killSessions"
+            | "killAllSessions"
+            | "killAllSessionsByPattern"
+            | "whatsmyuri"
+            | "getLog"
+            | "hostInfo"
+            | "getCmdLineOpts"
+            | "listCommands"
+            | "logout"
+            | "saslStart"
+            | "saslContinue"
+            | "authenticate"
+            | "currentOp"
+            | "killOp"
+            | "serverStatus"
+            | "features"
+            | "shutdown"
+            | "logRotate"
+            | "connPoolStats"
+            | "killCursors"
+            | "getMore"
+            | "rotateCertificates"
+            | "dropConnections"
+            | "bulkWrite"
     )
 }
 pub fn on() -> bool {
@@ -99,7 +132,9 @@ fn go(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         "netstat" => Ok(()),
         "getShardVersion" => r.version(o),
         "replSetGetStatus" => err(0, "replSetGetStatus is not supported through mongos"),
-        "replSetGetConfig" | "replSetInitiate" | "replSetReconfig" | "replSetStepDown" | "applyOps" | "top" | "profile" | "fsync" | "fsyncUnlock" | "compact" | "reIndex" => err(115, format!("{} is not supported through a router: send it to the shard", r.cx.name)),
+        "replSetGetConfig" | "replSetInitiate" | "replSetReconfig" | "replSetStepDown" | "applyOps" | "top" | "profile" | "fsync" | "fsyncUnlock" | "compact" | "reIndex" => {
+            err(115, format!("{} is not supported through a router: send it to the shard", r.cx.name))
+        }
         n if cluster::theirs(n) || to_config(n) => r.ask_config(o),
         n => err(59, format!("no such cmd: {n}")),
     }
@@ -108,8 +143,26 @@ fn go(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
 fn to_config(n: &str) -> bool {
     matches!(
         n,
-        "createUser" | "updateUser" | "dropUser" | "dropAllUsersFromDatabase" | "grantRolesToUser" | "revokeRolesFromUser" | "usersInfo" | "createRole" | "updateRole" | "dropRole" | "dropAllRolesFromDatabase" | "grantRolesToRole"
-            | "revokeRolesFromRole" | "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "rolesInfo" | "getDefaultRWConcern" | "setDefaultRWConcern" | "getClusterParameter" | "setClusterParameter"
+        "createUser"
+            | "updateUser"
+            | "dropUser"
+            | "dropAllUsersFromDatabase"
+            | "grantRolesToUser"
+            | "revokeRolesFromUser"
+            | "usersInfo"
+            | "createRole"
+            | "updateRole"
+            | "dropRole"
+            | "dropAllRolesFromDatabase"
+            | "grantRolesToRole"
+            | "revokeRolesFromRole"
+            | "grantPrivilegesToRole"
+            | "revokePrivilegesFromRole"
+            | "rolesInfo"
+            | "getDefaultRWConcern"
+            | "setDefaultRWConcern"
+            | "getClusterParameter"
+            | "setClusterParameter"
     )
 }
 
@@ -184,6 +237,9 @@ impl Drop for Merge {
         let mut d = DEAD.lock().unwrap_or_else(|e| e.into_inner());
         d.extend(self.arms.iter().filter(|a| a.id != 0).map(|a| (a.set.clone(), a.host.clone(), self.db.clone(), self.coll.clone(), a.id)));
     }
+}
+pub fn let_go(set: &Arc<Set>, host: &str, db: &str, coll: &str, id: i64) {
+    DEAD.lock().unwrap_or_else(|e| e.into_inner()).push((set.clone(), host.into(), db.into(), coll.into(), id));
 }
 /// What a router does by itself, for as long as it runs: it ends cursors that were given up.
 pub fn chores() {
@@ -313,7 +369,13 @@ impl Merge {
             n += 1;
             Ok(n < 256 && out.len() < 1 << 20)
         })?;
-        Ok(if !more { Step::End } else if n == 0 { Step::Dry } else { Step::More })
+        Ok(if !more {
+            Step::End
+        } else if n == 0 {
+            Step::Dry
+        } else {
+            Step::More
+        })
     }
     pub fn tails(&self) -> bool {
         self.tail
@@ -654,6 +716,27 @@ impl<'a> R<'a, '_> {
         o.raw(ARRAY, b"values", &v.b);
         Ok(())
     }
+    fn changes(&mut self, p: &El, e: &El, batch: usize, o: &mut Vec<u8>) -> Res<()> {
+        let b = self.cx.body;
+        let at = At { db: self.cx.db, coll: self.cx.arg.as_str() };
+        let mut stages = stage::parse(p, &at)?;
+        let vars = self.cx.vars(b)?;
+        agg::bind(&mut stages, &vars);
+        if let Some(l) = opt_str(opt_doc(b, "readConcern"), "level").filter(|l| *l != "majority") {
+            return err(
+                72,
+                format!(
+                    "Command aggregate does not support {{ readConcern: {{ level: \"{l}\", provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage $changeStream cannot run with a readConcern other than 'majority'. Current readConcern: {l}"
+                ),
+            );
+        }
+        crate::follow::check_stages(p)?;
+        stages.remove(0);
+        let options = doc(|o| iter(b).filter(|e| matches!(e.key, b"let" | b"collation" | b"$readPreference" | b"comment")).for_each(|e| o.el(&e)));
+        let list: Vec<Vec<u8>> = p.items().skip(1).map(|e| e.v.to_vec()).collect();
+        let a = crate::flow::Flow::open(self.cx.srv, at.db, at.coll, e, &list, stages, &options)?;
+        cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), at.ns(), batch, false, false, o)
+    }
     fn aggregate(&mut self, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         let b = self.cx.body;
         if opt_bool(b, "explain", false) {
@@ -661,6 +744,11 @@ impl<'a> R<'a, '_> {
         }
         let Some(c) = get(b, b"cursor").filter(|c| c.t == DOC) else { return local(self.cx, o) };
         let batch = opt_int(c.v, "batchSize", 101).max(0) as usize;
+        if let Some(p) = get(b, b"pipeline").filter(|p| p.t == ARRAY)
+            && let Some(e) = p.items().next().and_then(|s| get(s.v, b"$changeStream"))
+        {
+            return self.changes(&p, &e, batch, o);
+        }
         let (Some(coll), Some(p)) = (self.cx.arg.as_str(), get(b, b"pipeline").filter(|p| p.t == ARRAY)) else { return local(self.cx, o) };
         let ns = self.cx.ns()?;
         // what is wrong with it is said here
@@ -672,7 +760,23 @@ impl<'a> R<'a, '_> {
         let list: Vec<Vec<u8>> = p.items().map(|e| e.v.to_vec()).collect();
         let rest = doc(|o| {
             for e in iter(b).skip(1) {
-                if !matches!(e.key, b"writeConcern" | b"pipeline" | b"cursor" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"readConcern" | b"$readPreference" | b"$db" | b"$clusterTime" | b"maxTimeMS" | b"comment" | b"explain") {
+                if !matches!(
+                    e.key,
+                    b"writeConcern"
+                        | b"pipeline"
+                        | b"cursor"
+                        | b"lsid"
+                        | b"txnNumber"
+                        | b"autocommit"
+                        | b"startTransaction"
+                        | b"readConcern"
+                        | b"$readPreference"
+                        | b"$db"
+                        | b"$clusterTime"
+                        | b"maxTimeMS"
+                        | b"comment"
+                        | b"explain"
+                ) {
                     o.el(&e);
                 }
             }
@@ -1049,7 +1153,13 @@ fn goal(t: &Table, act: Act, s: &[u8], m: impl Fn(&[u8]) -> Res<M>) -> Goal {
         if up && many && !t.pinned(&m) {
             return err(61, "An upsert on a sharded collection must contain the shard key and have the simple collation when {multi: true}");
         }
-        Ok(if to.len() == 1 && (!up || t.pinned(&m)) { Goal::One(to.into_iter().next().unwrap()) } else if many { Goal::Each(to) } else { Goal::Search(to) })
+        Ok(if to.len() == 1 && (!up || t.pinned(&m)) {
+            Goal::One(to.into_iter().next().unwrap())
+        } else if many {
+            Goal::Each(to)
+        } else {
+            Goal::Search(to)
+        })
     };
     find().unwrap_or_else(Goal::Fail)
 }
@@ -1345,7 +1455,10 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                 }
                 let (i, d) = &todo[k];
                 let many = act != Act::Insert && if act == Act::Update { opt_bool(d, "multi", false) } else { opt_int(d, "limit", 0) != 1 };
-                stale && many && r.sharded().is_some_and(|t| if let Goal::Each(v) = goal(t, act, d, |s| filter(cx, s)) { v.iter().any(|s| !done.get(i).is_some_and(|h| h.contains(s))) } else { false }) && !out.errors.iter().any(|e| e.0 == from + i)
+                stale
+                    && many
+                    && r.sharded().is_some_and(|t| if let Goal::Each(v) = goal(t, act, d, |s| filter(cx, s)) { v.iter().any(|s| !done.get(i).is_some_and(|h| h.contains(s))) } else { false })
+                    && !out.errors.iter().any(|e| e.0 == from + i)
             })
             .collect();
         let mut it = open.iter();
@@ -2105,7 +2218,23 @@ impl<'a> R<'a, '_> {
         }
         o.end(r);
         o.str("db", self.cx.db);
-        for k in ["collections", "views", "objects", "avgObjSize", "dataSize", "storageSize", "totalFreeStorageSize", "indexes", "indexSize", "indexFreeStorageSize", "indexTotalSize", "totalSize", "scaleFactor", "fsUsedSize", "fsTotalSize"] {
+        for k in [
+            "collections",
+            "views",
+            "objects",
+            "avgObjSize",
+            "dataSize",
+            "storageSize",
+            "totalFreeStorageSize",
+            "indexes",
+            "indexSize",
+            "indexFreeStorageSize",
+            "indexTotalSize",
+            "totalSize",
+            "scaleFactor",
+            "fsUsedSize",
+            "fsTotalSize",
+        ] {
             if all.iter().any(|d| get(d, k.as_bytes()).is_some()) {
                 let sum: f64 = all.iter().map(|d| get(d, k.as_bytes()).map_or(0.0, |e| e.as_f64())).sum();
                 let n: f64 = all.iter().map(|d| get(d, b"objects").map_or(0.0, |e| e.as_f64())).sum();

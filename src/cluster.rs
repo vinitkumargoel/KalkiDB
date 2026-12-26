@@ -9,6 +9,7 @@ use crate::err::*;
 use crate::expr::json;
 use crate::mesh::{self, Mesh, Part, Set};
 use crate::moving;
+use crate::mvcc::CONFLICT;
 use crate::oplog::{self, doc};
 use crate::query;
 use crate::route::{Key, Route, STALE, Table};
@@ -27,6 +28,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         return Option::None;
     }
     Some(match name {
+        "_pace" => Spec(crate::follow::pace, Cluster("internal"), false),
         "_routing" => Spec(routing, Cluster("internal"), false),
         "_createDatabase" => Spec(create_database, Cluster("internal"), true),
         "_drop" => Spec(drop_collection, Cluster("internal"), true),
@@ -68,7 +70,9 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "moveChunk" => &["find", "bounds", "to", "forceJumbo", "secondaryThrottle", "_secondaryThrottle", "waitForDelete", "_waitForDelete", "maxChunkSizeBytes"],
         "moveRange" => &["min", "max", "toShard", "forceJumbo", "secondaryThrottle", "waitForDelete"],
         "movePrimary" => &["to"],
-        "reshardCollection" => &["key", "unique", "numInitialChunks", "zones", "collation", "forceRedistribution", "presetReshardedChunks", "reshardingUUID", "shardDistribution", "relaxed", "demoMode", "implicitlyCreateIndex"],
+        "reshardCollection" => {
+            &["key", "unique", "numInitialChunks", "zones", "collation", "forceRedistribution", "presetReshardedChunks", "reshardingUUID", "shardDistribution", "relaxed", "demoMode", "implicitlyCreateIndex"]
+        }
         "unshardCollection" | "moveCollection" => &["toShard"],
         "addShardToZone" | "removeShardFromZone" => &["zone"],
         "updateZoneKeyRange" => &["min", "max", "zone"],
@@ -244,6 +248,17 @@ impl<'a> Boss<'a> {
     }
     /// Carries out several writes as one, if `guard` still stands.
     fn commit(&self, guard: Option<(&str, &str)>, writes: &[Edit]) -> Res<()> {
+        let mut n = 0;
+        loop {
+            // others may change the same collections of config, or be the first to make them
+            match self.try_commit(guard, writes) {
+                Err(e) if e.code == CONFLICT && n < 200 => std::thread::sleep(Duration::from_millis(5)),
+                r => return r,
+            }
+            n += 1;
+        }
+    }
+    fn try_commit(&self, guard: Option<(&str, &str)>, writes: &[Edit]) -> Res<()> {
         let (lsid, mut first) = (new_uuid(), true);
         let mut say = |f: &dyn Fn(&mut Vec<u8>), end: bool| {
             let d = doc(|o| {
@@ -844,7 +859,11 @@ fn indexes(boss: &Boss, at: &str, ns: &str) -> Res<Vec<Vec<u8>>> {
 /// Can this index find the documents of a range of the shard key?
 pub fn serves(ix: &[u8], key: &[u8]) -> bool {
     let k = opt_doc(ix, "key");
-    iter(key).count() <= iter(k).count() && iter(key).zip(iter(k)).all(|(a, b)| a.key == b.key && (a.t == STR && a.v == b.v || a.is_num() && b.is_num() && b.as_f64().abs() == 1.0)) && get(ix, b"partialFilterExpression").is_none() && !opt_bool(ix, "sparse", false) && get(ix, b"collation").is_none()
+    iter(key).count() <= iter(k).count()
+        && iter(key).zip(iter(k)).all(|(a, b)| a.key == b.key && (a.t == STR && a.v == b.v || a.is_num() && b.is_num() && b.as_f64().abs() == 1.0))
+        && get(ix, b"partialFilterExpression").is_none()
+        && !opt_bool(ix, "sparse", false)
+        && get(ix, b"collation").is_none()
 }
 fn check_ns(ns: &str) -> Res<()> {
     if ns.split_once('.').is_none_or(|(d, c)| d.is_empty() || c.is_empty()) { err(73, format!("Invalid namespace specified '{ns}'")) } else { Ok(()) }
@@ -1003,10 +1022,20 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let ix = if have.is_some() { indexes(&boss, &home, ns)? } else { vec![] };
     for i in ix.iter().filter(|i| opt_bool(i, "unique", false) && !prefixes(k, opt_doc(i, "key"))) {
-        return err(72, format!("can't shard collection '{ns}' with unique index on {} and proposed shard key {}. Uniqueness can't be maintained unless shard key is a prefix", json(&El { t: DOC, key: b"", v: opt_doc(i, "key") }), json(&El { t: DOC, key: b"", v: k })));
+        return err(
+            72,
+            format!(
+                "can't shard collection '{ns}' with unique index on {} and proposed shard key {}. Uniqueness can't be maintained unless shard key is a prefix",
+                json(&El { t: DOC, key: b"", v: opt_doc(i, "key") }),
+                json(&El { t: DOC, key: b"", v: k })
+            ),
+        );
     }
     let fit = ix.iter().find(|i| serves(i, k));
-    if unique && fit.is_some_and(|i| iter(opt_doc(i, "key")).count() != iter(k).count() || !(opt_bool(i, "unique", false) || opt_str(i, "name") == Some("_id_"))) && !ix.iter().any(|i| opt_bool(i, "unique", false) && opt_doc(i, "key") == k) {
+    if unique
+        && fit.is_some_and(|i| iter(opt_doc(i, "key")).count() != iter(k).count() || !(opt_bool(i, "unique", false) || opt_str(i, "name") == Some("_id_")))
+        && !ix.iter().any(|i| opt_bool(i, "unique", false) && opt_doc(i, "key") == k)
+    {
         return err(72, format!("can't shard collection {ns}, index {} is not unique, but the shard key is to be", json(&El { t: DOC, key: b"", v: opt_doc(fit.unwrap(), "key") })));
     }
     if fit.is_none() {
@@ -1159,7 +1188,11 @@ fn named<'t>(t: &'t Table, b: &[u8], ns: &str) -> Res<&'t crate::route::Chunk> {
     bad("need to specify find, bounds or middle")
 }
 fn fits(t: &Table, d: &[u8]) -> Res<()> {
-    if iter(d).map(|e| e.key).eq(iter(&t.key.doc).map(|e| e.key)) { Ok(()) } else { bad(format!("{} does not have the fields of the shard key {}", json(&El { t: DOC, key: b"", v: d }), json(&El { t: DOC, key: b"", v: &t.key.doc }))) }
+    if iter(d).map(|e| e.key).eq(iter(&t.key.doc).map(|e| e.key)) {
+        Ok(())
+    } else {
+        bad(format!("{} does not have the fields of the shard key {}", json(&El { t: DOC, key: b"", v: d }), json(&El { t: DOC, key: b"", v: &t.key.doc })))
+    }
 }
 /// The document of a chunk, with other bounds and a new version.
 fn cut(boss: &Boss, t: &Table, c: &crate::route::Chunk, f: impl Fn(&El, &mut Vec<u8>) -> bool) -> Res<Vec<u8>> {
@@ -1418,12 +1451,14 @@ fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
     let db = text("ns").split('.').next().unwrap();
     let shards: Vec<String> = get(d, b"shards").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).collect();
     let id_at = |s: &str, ns: &str| -> Res<Vec<u8>> { Ok(listed(boss, s, ns)?.map_or(vec![], |d| get(opt_doc(&d, "info"), b"uuid").map_or(vec![], |u| u.v.to_vec()))) };
+    let quiet = |s: &str, o: &mut Vec<u8>| o.bool("_quiet", s != text("shown"));
     let drop = |s: &str, ns: &str| {
         let (db, coll) = ns.split_once('.').unwrap();
         boss.ask(
             s,
             &doc(|o| {
                 o.str("drop", coll);
+                quiet(s, o);
                 put_majority(o);
                 o.str("$db", db);
             }),
@@ -1437,6 +1472,7 @@ fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
                 o.str("renameCollection", from);
                 o.str("to", to);
                 o.bool("dropTarget", true);
+                quiet(s, o);
                 put_majority(o);
                 o.str("$db", "admin");
             }),
@@ -1462,6 +1498,7 @@ fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
                     s,
                     &doc(|o| {
                         o.i32("dropDatabase", 1);
+                        quiet(s, o);
                         put_majority(o);
                         o.str("$db", db);
                     }),
@@ -1474,8 +1511,11 @@ fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
     boss.write(&unset("ddl", &with_id(text("_id")))).map(|_| ())
 }
 /// A decision, for `carry_out`. `wait`: who asks where this is waits until all is done.
-fn decision(id: &str, what: &str, ns: &str, from: &str, uuid: &[u8], shards: &[String], wait: &[&str]) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+/// `shown`: the shard whose change is the one that change streams tell of.
+fn decision(id: &str, what: &str, ns: &str, from: &str, uuid: &[u8], shards: &[String], wait: &[&str], shown: &str) -> Vec<u8> {
     doc(|o| {
+        o.str("shown", shown);
         o.str("_id", id);
         o.str("do", what);
         o.str("ns", ns);
@@ -1505,7 +1545,7 @@ fn drop_collection(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let _one = Hold::new(ns)?;
     let Some(t) = boss.route(ns)?.table else { return err(STALE, format!("{ns} is not sharded")) };
     let op = boss.begin(ns, t.owners().iter().map(|s| s.to_string()).collect())?;
-    let d = decision(&op.id, "drop", ns, "", &t.uuid, &all_shards(&boss)?, &[ns]);
+    let d = decision(&op.id, "drop", ns, "", &t.uuid, &all_shards(&boss)?, &[ns], t.owners()[0]);
     decide(op, &boss, forget(&t, ns), d)
 }
 fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -1522,11 +1562,11 @@ fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         let _two = Hold::new(&ns)?;
         let Some(t) = boss.route(&ns)?.table else { continue };
         let op = boss.begin(&ns, t.owners().iter().map(|s| s.to_string()).collect())?;
-        let d = decision(&op.id, "drop", &ns, "", &t.uuid, &all_shards(&boss)?, &[&ns]);
+        let d = decision(&op.id, "drop", &ns, "", &t.uuid, &all_shards(&boss)?, &[&ns], t.owners()[0]);
         decide(op, &boss, forget(&t, &ns), d)?;
     }
     let op = boss.begin(name, vec![opt_str(&db, "primary").unwrap_or("").into()])?;
-    let d = decision(&op.id, "dropDatabase", name, "", &[0, 0, 0, 0, 4], &all_shards(&boss)?, &[name]);
+    let d = decision(&op.id, "dropDatabase", name, "", &[0, 0, 0, 0, 4], &all_shards(&boss)?, &[name], opt_str(&db, "primary").unwrap_or(""));
     decide(op, &boss, vec![unset("databases", &with_id(name))], d)
 }
 fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -1585,7 +1625,7 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             }),
         ));
     }
-    let d = decision(&op.id, "name", to, from, &uuid, &all_shards(&boss)?, &[from, to]);
+    let d = decision(&op.id, "name", to, from, &uuid, &all_shards(&boss)?, &[from, to], owners(&rf).first().map_or("", |s| s));
     decide(op, &boss, w, d)
 }
 fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -1682,7 +1722,7 @@ fn redo(boss: &Boss, ns: &str, k: &[u8], unique: bool, whole: bool, places: &dyn
     to.dedup();
     // whatever becomes of this, the copy does not stay
     let id = format!("{}/copy", op.id);
-    let undo = decision(&id, "drop", &into, "", &uuid, &to.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[]);
+    let undo = decision(&id, "drop", &into, "", &uuid, &to.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[], "");
     boss.write(&set("ddl", &with_id(&id), &undo))?;
     let work = || -> Res<()> {
         let mut all = vec![];
@@ -1711,7 +1751,7 @@ fn redo(boss: &Boss, ns: &str, k: &[u8], unique: bool, whole: bool, places: &dyn
         w.extend(parts.iter().enumerate().map(|(i, p)| put_chunk(&chunk(boss.srv, &uuid, &p.0, &p.1, &p.2, (1, i as u64)))));
     }
     w.push(unset("ddl", &with_id(&id)));
-    let d = decision(&op.id, "name", ns, &into, &uuid, &all_shards(boss)?, &[ns]);
+    let d = decision(&op.id, "name", ns, &into, &uuid, &all_shards(boss)?, &[ns], "");
     decide(op, boss, w, d)
 }
 fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {

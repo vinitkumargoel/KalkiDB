@@ -4,11 +4,13 @@ use crate::agg::Env;
 use crate::bson::*;
 use crate::err::*;
 use crate::log::{Log, NOTE, Rec};
+use crate::mesh::Part;
 use crate::oplog::{self, *};
 use crate::store::{Db, Named};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const HISTORY_LOST: i32 = 286;
 const BAD_TOKEN: i32 = 260;
@@ -173,12 +175,15 @@ fn entries(db: &Db, names: &mut Reader, log: &Log, group: &[At], out: &mut Vec<V
                         o.raw(DOC, b"o", n.v);
                     }));
                 }
+                let quiet = opt_bool(r.data, "quiet", false);
                 for c in get(r.data, b"cmds").iter().flat_map(|c| c.items()) {
                     let d = oplog::doc(|o| {
                         o.str("op", "c");
                         iter(c.v).filter(|e| e.key != b"at").for_each(|e| o.el(&e));
                         if get(opt_doc(c.v, "o"), b"dropDatabase").is_some() {
-                            o.bool("fromMigrate", false);
+                            o.bool("fromMigrate", quiet);
+                        } else if quiet {
+                            o.bool("fromMigrate", true);
                         }
                     });
                     late.push_back((opt_int(c.v, "at", 0) as usize, d));
@@ -263,6 +268,8 @@ pub enum Tap {
     Stream(Box<Stream>),
     /// Other servers.
     Far(Box<crate::router::Merge>),
+    /// The change streams of all shards.
+    Flow(Box<crate::flow::Flow>),
 }
 pub enum Step {
     /// There may be more at once.
@@ -278,15 +285,20 @@ impl Tap {
             Tap::Oplog(x) => x.fill(env, out),
             Tap::Stream(x) => x.fill(env, out),
             Tap::Far(m) => m.fill(out),
+            Tap::Flow(f) => f.fill(env.srv, out),
         }
     }
     pub fn token(&self) -> Option<Token> {
-        if let Tap::Stream(x) = self { Some(x.token) } else { None }
+        match self {
+            Tap::Stream(x) => Some(x.token),
+            Tap::Flow(f) => Some(f.token()),
+            _ => None,
+        }
     }
     pub fn waits(&self) -> bool {
         match self {
             Tap::Oplog(x) => x.tail,
-            Tap::Stream(_) => true,
+            Tap::Stream(_) | Tap::Flow(_) => true,
             Tap::Far(m) => m.tails(),
         }
     }
@@ -387,10 +399,40 @@ impl Reader {
 
 // ---- change streams ----
 
+/// The number of a shard in tokens.
+pub fn number(shard: &str) -> u32 {
+    shard.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) | 1
+}
+/// A time that some router wants this shard to be past, because the events of others wait for it.
+static WANTED: AtomicU64 = AtomicU64::new(0);
+/// Makes the log pass a time, for the change streams of routers.
+pub fn pace(cx: &mut crate::cmd::Cx, _: &mut Vec<u8>) -> Res<()> {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    const EACH: Duration = Duration::from_millis(10);
+    if cx.arg.t != TS {
+        return bad("_pace needs a time");
+    }
+    let (ts, log) = (rd64(cx.arg.v), &cx.srv.db.log);
+    if ts > log.last().ts && log.can_write() {
+        // one record is enough for all that is wanted in a short while
+        let mut l = LAST.lock().unwrap();
+        if let Some(t) = l.map(|l| EACH.saturating_sub(l.elapsed())).filter(|t| !t.is_zero()) {
+            std::thread::sleep(t);
+        }
+        crate::txn::reach(cx.srv, ts, "_pace")?;
+        *l = Some(Instant::now());
+    }
+    WANTED.fetch_max(ts, SeqCst);
+    log.ask_sync(log.written());
+    cx.srv.ring();
+    Ok(())
+}
 /// Marks a point between two events. The bytes, and so their hexadecimal form, sort in the order of the events.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
 pub struct Token {
     pub ts: u64,
+    /// Over several shards: which of them it comes from. Events of the same optime go by this.
+    at: u32,
     /// Not an event, but the promise that all from before this optime have been given.
     event: bool,
     /// The number of the event among those with the same optime.
@@ -406,7 +448,8 @@ impl Token {
     }
     pub fn hex(&self) -> String {
         let mut s = format!("82{:016X}", self.ts);
-        s += &if self.event { format!("2B042C01{:08X}{}", self.n, if self.end { "6F" } else { "6E" }) } else { "2B0429".into() };
+        let place = if self.at > 0 { format!("02{:08X}", self.at) } else { "01".into() };
+        s += &if self.event { format!("2B042C{place}{:08X}{}", self.n, if self.end { "6F" } else { "6E" }) } else { "2B0429".into() };
         if self.fragment > 0 {
             s += &format!("29{:08X}", self.fragment);
         }
@@ -419,7 +462,15 @@ impl Token {
         if rest == "2B0429" {
             return Some(t);
         }
-        let (n, rest) = rest.strip_prefix("2B042C01")?.split_at_checked(8)?;
+        let mut rest = rest.strip_prefix("2B042C")?;
+        if let Some(r) = rest.strip_prefix("02") {
+            let (at, r) = r.split_at_checked(8)?;
+            t.at = u32::from_str_radix(at, 16).ok()?;
+            rest = r;
+        } else {
+            rest = rest.strip_prefix("01")?;
+        }
+        let (n, rest) = rest.split_at_checked(8)?;
         (t.event, t.n) = (true, u32::from_str_radix(n, 16).ok()?);
         let (end, rest) = rest.split_at_checked(2)?;
         t.end = match end {
@@ -466,6 +517,9 @@ pub struct Stream {
     /// Up to here everything has been given or passed over.
     pub token: Token,
     pub ended: bool,
+    at: u32,
+    /// How far the router knows that this shard is.
+    told: u64,
 }
 /// Where an event belongs.
 struct Place<'a> {
@@ -476,8 +530,22 @@ fn place(ns: &str) -> Place<'_> {
     let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
     Place { db, coll: Some(coll).filter(|c| !c.is_empty()) }
 }
-impl Stream {
-    pub fn open(db: &Db, dbname: &str, coll: Option<&str>, spec: &El) -> Res<Stream> {
+/// What a client says about its change stream.
+pub struct Asked {
+    all: bool,
+    full: Full,
+    before: Full,
+    expanded: bool,
+    pub from: Option<Token>,
+    /// Asked for by a router: this shard's number in its tokens.
+    at: u32,
+}
+impl Asked {
+    /// Must updates be given with the document as it is now?
+    pub fn looks(&self) -> bool {
+        self.full == Full::Lookup
+    }
+    pub fn read(dbname: &str, coll: Option<&str>, spec: &El) -> Res<Asked> {
         if spec.t != DOC {
             return err(6188500, "$changeStream must take a nested object but found a value of another type");
         }
@@ -485,11 +553,19 @@ impl Stream {
         let mut all = false;
         let (mut full, mut before, mut expanded) = (Full::Default, Full::Default, false);
         let mut from: Vec<(&str, Token)> = vec![];
+        let mut at = 0;
         for e in iter(s) {
             let key = String::from_utf8_lossy(e.key).into_owned();
             let wrong = |want: &str| err::<()>(TYPE, format!("BSON field '$changeStream.{key}' is the wrong type '{}', expected type '{want}'", type_name(e.t)));
             match e.key {
-                b"allChangesForCluster" | b"showExpandedEvents" | b"showMigrationEvents" | b"allowToRunOnConfigDB" | b"allowToRunOnSystemNS" | b"showSystemEvents" | b"showRawUpdateDescription" | b"matchCollectionUUIDForUpdateLookup" => {
+                b"allChangesForCluster"
+                | b"showExpandedEvents"
+                | b"showMigrationEvents"
+                | b"allowToRunOnConfigDB"
+                | b"allowToRunOnSystemNS"
+                | b"showSystemEvents"
+                | b"showRawUpdateDescription"
+                | b"matchCollectionUUIDForUpdateLookup" => {
                     if e.t != BOOL {
                         wrong("bool")?;
                     }
@@ -533,6 +609,8 @@ impl Stream {
                     }
                     from.push((if e.key == b"startAfter" { "startAfter" } else { "resumeAfter" }, t));
                 }
+                b"_at" if !matches!(crate::mesh::part(), Part::None | Part::Router) => at = e.as_i64().unwrap_or(0) as u32,
+                b"_from" if !matches!(crate::mesh::part(), Part::None | Part::Router) => from.extend(e.as_str().and_then(Token::read).map(|t| ("_from", t))),
                 _ => return err(40415, format!("BSON field '$changeStream.{key}' is an unknown field.")),
             }
         }
@@ -543,20 +621,34 @@ impl Stream {
         if all && (dbname != "admin" || coll.is_some()) {
             return err(72, "A $changeStream with 'allChangesForCluster:true' may only be opened on the 'admin' database, and with no collection name");
         }
-        if matches!(dbname, "admin" | "config" | "local") && !all {
+        if matches!(dbname, "admin" | "config" | "local") && !all && at == 0 {
             return err(73, format!("$changeStream may not be opened on the internal {dbname} database"));
         }
         if let Some(c) = coll.filter(|c| c.starts_with("system.")) {
             return err(73, format!("$changeStream may not be opened on the internal {dbname}.{c} collection"));
         }
+        Ok(Asked { all, full, before, expanded, from: from.first().map(|f| f.1), at })
+    }
+}
+impl Stream {
+    pub fn open(db: &Db, dbname: &str, coll: Option<&str>, spec: &El) -> Res<Stream> {
+        let Asked { all, full, before, expanded, from, at } = Asked::read(dbname, coll, spec)?;
         if !db.log.replicated() {
             return err(40573, "The $changeStream stage is only supported on replica sets");
         }
         // everything that happens from now on
-        let start = from.first().map_or_else(|| Token::before(db.log.last().ts + 1), |f| f.1);
+        let start = from.unwrap_or_else(|| Token::before(db.log.last().ts + 1));
         let r = Reader::after(db, start.ts.saturating_sub(1))?;
         let db = if all { None } else { Some(dbname.into()) };
-        Ok(Stream { r, db, coll: coll.map(Into::into), full, before, expanded, from: start, todo: VecDeque::new(), count: (0, 0), token: start, ended: false })
+        Ok(Stream { r, db, coll: coll.map(Into::into), full, before, expanded, from: start, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts })
+    }
+    /// Must a router hear that this shard is past the time it asked about, though there is no event?
+    pub fn tells(&mut self, sent: bool) -> bool {
+        let yes = self.at > 0 && self.told <= WANTED.load(SeqCst) && self.token.ts > self.told;
+        if yes || sent {
+            self.told = self.token.ts;
+        }
+        yes
     }
     fn fill(&mut self, env: &mut Env, out: &mut Vec<u8>) -> Res<Step> {
         if self.ended {
@@ -626,7 +718,7 @@ impl Stream {
     /// The next event's token, or None when it has been given before.
     fn next(&mut self, ts: u64) -> Option<Token> {
         self.count = if self.count.0 == ts { (ts, self.count.1 + 1) } else { (ts, 0) };
-        let t = Token { ts, event: true, n: self.count.1, end: false, fragment: 0 };
+        let t = Token { ts, at: self.at, event: true, n: self.count.1, end: false, fragment: 0 };
         // of an event that was split some parts may be missing
         if t < self.from && !(self.from.fragment > 0 && Token { fragment: 0, ..self.from } == t) || t == self.from { None } else { Some(t) }
     }
@@ -635,6 +727,9 @@ impl Stream {
         let flags = r.stamp().unwrap().flags;
         let p = oplog::parts(flags, r.extras());
         if r.kind == NOTE {
+            if opt_bool(r.data, "quiet", false) {
+                return Ok(());
+            }
             for (_, c) in get(r.data, b"cmds").iter().flat_map(|c| c.items()).enumerate().filter(|(i, _)| which == ALL || *i == which as usize) {
                 let t = self.next(ts);
                 self.command(c.v, ts, t, wall, &p, flags, out)?;
@@ -746,7 +841,7 @@ impl Stream {
             }
             out.end(d);
         }
-        let end = Token { end: true, ..Token { ts, event: true, n: self.count.1, end: false, fragment: 0 } };
+        let end = Token { end: true, ..Token { ts, at: self.at, event: true, n: self.count.1, end: false, fragment: 0 } };
         if ends && end > self.from {
             let d = out.begin();
             head(out, &end, "invalidate", ts, wall, None);
@@ -867,13 +962,26 @@ fn expand(name: &str, cmd: &[u8], o2: &[u8], to: Option<&Place>, o: &mut Vec<u8>
             let d = o.begin_el(DOC, b"operationDescription");
             rest(o);
             o.end(d);
-            o.str("nsType", if get(cmd, b"viewOn").is_some() { "view" } else if get(cmd, b"timeseries").is_some() { "timeseries" } else { "collection" });
+            o.str(
+                "nsType",
+                if get(cmd, b"viewOn").is_some() {
+                    "view"
+                } else if get(cmd, b"timeseries").is_some() {
+                    "timeseries"
+                } else {
+                    "collection"
+                },
+            );
         }
         "createIndexes" | "dropIndexes" => {
             let d = o.begin_el(DOC, b"operationDescription");
             let a = o.begin_el(ARRAY, b"indexes");
             let x = o.begin_el(DOC, b"0");
-            if name == "dropIndexes" { iter(o2).for_each(|e| o.el(&e)) } else { rest(o) }
+            if name == "dropIndexes" {
+                iter(o2).for_each(|e| o.el(&e))
+            } else {
+                rest(o)
+            }
             o.end(x);
             o.end(a);
             o.end(d);
@@ -921,7 +1029,11 @@ impl Changes {
                     (Some(k), key) => {
                         let i = std::str::from_utf8(&key[1..]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
                         at.push(Step1::At(i));
-                        if *k == b's' { self.take(e.v, at) } else { self.set.push((at.clone(), e.t, e.v.to_vec())) }
+                        if *k == b's' {
+                            self.take(e.v, at)
+                        } else {
+                            self.set.push((at.clone(), e.t, e.v.to_vec()))
+                        }
                         at.pop();
                     }
                     _ => {}
@@ -952,7 +1064,18 @@ impl Changes {
     }
 }
 fn joined(p: &[Step1]) -> Vec<u8> {
-    let each: Vec<Vec<u8>> = p.iter().map(|s| if let Step1::Field(f) = s { f.clone() } else if let Step1::At(i) = s { i.to_string().into_bytes() } else { vec![] }).collect();
+    let each: Vec<Vec<u8>> = p
+        .iter()
+        .map(|s| {
+            if let Step1::Field(f) = s {
+                f.clone()
+            } else if let Step1::At(i) = s {
+                i.to_string().into_bytes()
+            } else {
+                vec![]
+            }
+        })
+        .collect();
     each.join(&b'.')
 }
 /// The updateDescription of an event.

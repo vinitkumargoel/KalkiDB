@@ -1949,7 +1949,8 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.end(c);
     if more {
         cur.used = Instant::now();
-        let waits = cx.nret == 0 && cur.waits;
+        let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
+        let waits = cx.nret == 0 && cur.waits && !tells;
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.open = true;
         if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {

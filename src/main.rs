@@ -25,6 +25,7 @@ mod err;
 mod exec;
 mod explain;
 mod expr;
+mod flow;
 mod follow;
 mod gate;
 mod hash;

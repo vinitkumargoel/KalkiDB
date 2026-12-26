@@ -142,7 +142,40 @@ pub struct Sent {
     /// It opens a transaction there.
     pub first: bool,
 }
+/// Wakes the commands that wait for news when an answer comes in.
+fn pump() -> i32 {
+    static POLL: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *POLL.get_or_init(|| {
+        // SAFETY: a new descriptor that nobody else has, and that stays open.
+        let p = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        std::thread::spawn(move || {
+            let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
+            while !crate::stopped() {
+                // SAFETY: `evs` has room for as many events as the call is told.
+                if unsafe { libc::epoll_wait(p, evs.as_mut_ptr(), evs.len() as i32, 1000) } > 0 {
+                    srv().iter().for_each(|s| s.ring());
+                }
+            }
+        });
+        p
+    })
+}
 impl Sent {
+    /// When the answer comes, commands that wait for news run again.
+    pub fn watch(&self) {
+        let Some(fd) = self.peer.as_ref().map(|p| p.fd()) else { return };
+        let mut e = libc::epoll_event { events: (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLONESHOT) as u32, u64: 0 };
+        // SAFETY: both descriptors are open, and `e` lives through the calls. A connection used before is known already.
+        unsafe {
+            if libc::epoll_ctl(pump(), libc::EPOLL_CTL_MOD, fd, &mut e) != 0 {
+                libc::epoll_ctl(pump(), libc::EPOLL_CTL_ADD, fd, &mut e);
+            }
+        }
+    }
+    /// Has something come in?
+    pub fn ready(&mut self) -> bool {
+        self.peer.as_mut().is_some_and(|p| !p.quiet())
+    }
     /// Waits for the answer, which may say that the command failed. `most` counts from now.
     pub fn answer(mut self, most: Duration) -> Res<Vec<u8>> {
         let mut p = self.peer.take().unwrap();
@@ -319,7 +352,12 @@ impl Set {
         }
         loop {
             // every member is asked, so that nobody reads from one that is down or behind in copying
-            let all: Vec<(String, bool)> = self.hosts().into_iter().filter_map(|h| self.hello(&h, Duration::from_secs(2)).ok().map(|d| (h, d))).filter_map(|(h, d)| if opt_bool(&d, "secondary", false) { Some((h, false)) } else { opt_bool(&d, "isWritablePrimary", false).then_some((h, true)) }).collect();
+            let all: Vec<(String, bool)> = self
+                .hosts()
+                .into_iter()
+                .filter_map(|h| self.hello(&h, Duration::from_secs(2)).ok().map(|d| (h, d)))
+                .filter_map(|(h, d)| if opt_bool(&d, "secondary", false) { Some((h, false)) } else { opt_bool(&d, "isWritablePrimary", false).then_some((h, true)) })
+                .collect();
             let some: Vec<&String> = all.iter().filter(|x| matches!(p, Prefer::Any) || !x.1).map(|x| &x.0).collect();
             if !some.is_empty() {
                 return Ok(some[self.turn.fetch_add(1, Relaxed) % some.len()].clone());

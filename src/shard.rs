@@ -60,6 +60,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "_take" => Spec(crate::moving::take, Need::Cluster("internal"), true),
         "_taken" => Spec(crate::moving::taken, Need::Cluster("internal"), true),
         "_carriedOut" => Spec(carried_out, Need::Cluster("internal"), false),
+        "_pace" => Spec(crate::follow::pace, Need::Cluster("internal"), false),
         "_records" => Spec(crate::moving::records, Need::Cluster("internal"), false),
         "_commit" => Spec(crate::prepare::commit, Need::Cluster("internal"), true),
         "_prepare" => Spec(crate::prepare::prepare, Need::Cluster("internal"), true),

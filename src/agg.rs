@@ -685,7 +685,6 @@ pub fn set_path(doc: &[u8], segs: &[Box<[u8]>], v: Option<&El>, o: &mut Vec<u8>)
     o.end(d);
 }
 
-
 /// Counts the pipelines that wait for one another on this thread: views may hold more of them than their text shows.
 struct Deep;
 thread_local! {
@@ -906,7 +905,15 @@ impl Agg {
         self.token
     }
     pub fn invalidated(&self) -> bool {
-        matches!(&self.tap, Some(Tap::Stream(s)) if s.ended)
+        match &self.tap {
+            Some(Tap::Stream(s)) => s.ended,
+            Some(Tap::Flow(f)) => f.ended,
+            _ => false,
+        }
+    }
+    /// Is an empty batch news for the router that waits for it?
+    pub fn tells(&mut self, sent: bool) -> bool {
+        if let Some(Tap::Stream(s)) = &mut self.tap { s.tells(sent) } else { false }
     }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
@@ -1117,7 +1124,10 @@ impl Agg {
         let d = &d[..rd32(d) as usize];
         if self.token.is_some() {
             let Some(t) = Token::of(d) else {
-                return err(280, "Encountered an event whose _id field, which contains the resume token, was modified by the pipeline. Modifying the _id field of an event makes it impossible to resume the stream from that point. Only transformations that retain the unmodified _id field are allowed.");
+                return err(
+                    280,
+                    "Encountered an event whose _id field, which contains the resume token, was modified by the pipeline. Modifying the _id field of an event makes it impossible to resume the stream from that point. Only transformations that retain the unmodified _id field are allowed.",
+                );
             };
             self.token = Some(t);
         }

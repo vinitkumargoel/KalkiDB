@@ -4,6 +4,7 @@ use crate::config::host_port;
 use crate::err::*;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 pub const UNREACHABLE: i32 = 6;
@@ -112,6 +113,9 @@ impl Peer {
             return err(UNREACHABLE, "the answer is damaged");
         }
         Ok(d)
+    }
+    pub fn fd(&self) -> i32 {
+        self.line.sock().as_raw_fd()
     }
     /// Is an idle connection still open, with nothing in it?
     pub fn quiet(&mut self) -> bool {
