@@ -140,6 +140,17 @@ fn without_values(e: &Ex, types: bool) -> String {
     o
 }
 
+/// A value in full, where numbers of different types are the same. Unlike in messages nothing is cut off.
+fn whole(e: &El) -> String {
+    match e.t {
+        DOC | ARRAY => iter(e.v).fold(String::from(if e.t == DOC { "{" } else { "[" }), |o, x| o + &format!("{:?}:{},", String::from_utf8_lossy(x.key), whole(&x))) + "}",
+        BOOL => format!("{}", e.truthy() as u8),
+        I32 | I64 | DOUBLE => format!("{}", e.as_f64()),
+        STR => format!("{:?}", String::from_utf8_lossy(e.str_bytes())),
+        t => format!("{t} {}", crate::hash::hex(e.v)),
+    }
+}
+
 // Index filters
 
 /// An index filter: for one shape of query, the indexes that may answer it.
@@ -153,7 +164,7 @@ struct Filter {
 static FILTER_LIST: RwLock<BTreeMap<u32, Vec<Filter>>> = RwLock::new(BTreeMap::new());
 
 fn query_shape(filter: &M, sort: &[(crate::query::Path, bool)], proj: Option<&[u8]>, collation: &[u8]) -> String {
-    let text = |d: &[u8]| if is_empty(d) { String::new() } else { json(&El { t: DOC, key: b"", v: d }) };
+    let text = |d: &[u8]| if is_empty(d) { String::new() } else { whole(&El { t: DOC, key: b"", v: d }) };
     let mut o = filter_shape(filter, false);
     for (p, down) in sort {
         let _ = write!(o, "|{}{:?}", if *down { '-' } else { '+' }, p.s);
@@ -208,14 +219,13 @@ fn described(cx: &Cx) -> Res<Option<(String, Vec<u8>)>> {
     };
     let (order, proj, coll) = (opt_doc(cx.body, "sort"), opt_doc(cx.body, "projection"), opt_doc(cx.body, "collation"));
     let rule = if is_empty(coll) { coll_of(cx)?.and_then(|c| c.rule) } else { collation::read(coll)? };
-    let coll = if opt_str(coll, "locale") == Some("simple") { EMPTY } else { coll };
     let s = query_shape(&cx.filter(Some(q))?, &sort(cx.body, "sort")?, Some(proj), &rule.map_or(EMPTY.to_vec(), |r| r.to_doc()));
     let mut o = vec![];
     o.doc("query", q.v);
     o.doc("sort", order);
     o.doc("projection", proj);
-    if !is_empty(coll) {
-        o.doc("collation", coll);
+    if let Some(r) = rule.filter(|_| !is_empty(coll)) {
+        o.doc("collation", &r.to_doc());
     }
     Ok(Some((s, o)))
 }
@@ -407,7 +417,7 @@ pub fn count_settings() -> [i64; 3] {
 /// The shape of a whole query. Values in stages other than $match count, because some of them say what a stage does.
 fn command_shape(name: &str, b: &[u8], db: &str) -> Res<String> {
     let filter = |k: &str| crate::query::parse(opt_doc(b, k)).map(|m| filter_shape(&m, true));
-    let mut o = format!("{name} {db}.{}", get(b, name.as_bytes()).map_or(String::new(), |e| json(&e)));
+    let mut o = format!("{name} {db}.{}", get(b, name.as_bytes()).map_or(String::new(), |e| whole(&e)));
     match name {
         "find" => o += &filter("filter")?,
         "distinct" => o = format!("{o} {} {}", opt_str(b, "key").unwrap_or(""), filter("query")?),
@@ -418,14 +428,14 @@ fn command_shape(name: &str, b: &[u8], db: &str) -> Res<String> {
                 match e.key {
                     b"$match" if e.t == DOC => o += &filter_shape(&crate::query::parse(e.v)?, true),
                     b"$limit" | b"$skip" | b"$sample" => {}
-                    _ => o += &json(&e),
+                    _ => o += &whole(&e),
                 }
             }
         }
     }
     for k in ["sort", "projection", "collation", "min", "max", "let"] {
         if let Some(e) = get(b, k.as_bytes()).filter(|e| e.t == DOC && !is_empty(e.v)) {
-            let _ = write!(o, "|{k}{}", json(&e));
+            let _ = write!(o, "|{k}{}", whole(&e));
         }
     }
     for k in ["skip", "limit", "singleBatch", "returnKey", "showRecordId", "tailable"] {
@@ -537,9 +547,14 @@ fn save_settings(cx: &Cx, all: Settings) -> Res<()> {
     put_settings(all);
     Ok(())
 }
+/// Refuses a command that MongoDB leaves to replica sets.
+fn of_a_set(cx: &Cx, why: &str) -> Res<()> {
+    if cx.srv.repl.is_some() { Ok(()) } else { err(20, format!("{} {why}", cx.name)) }
+}
 fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("settings", "o!")])?;
     let (hash, query) = named(cx)?;
+    of_a_set(cx, "can only run on replica sets or sharded clusters")?;
     let new = setting_fields(opt_doc(cx.body, "settings"))?;
     if new.is_empty() {
         return err(8727502, "settings field in setQuerySettings command cannot be empty");
@@ -569,6 +584,7 @@ fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn remove_settings(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (hash, _) = named(cx)?;
+    of_a_set(cx, "can only run on replica sets or sharded clusters")?;
     let _one = CHANGE.lock().unwrap();
     let mut all = SETTING_LIST.read().unwrap().clone();
     if all.remove(&hash).is_some() {
@@ -760,6 +776,7 @@ fn block_writes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if !REASONS.contains(&reason) {
         return bad(format!("Enumeration value '{reason}' for field 'setUserWriteBlockMode.reason' is not a valid value."));
     }
+    of_a_set(cx, "cannot be run on standalones")?;
     let _one = CHANGE.lock().unwrap();
     let now = in_use(BLOCK).then(|| BLOCKED.read().unwrap().clone());
     if let Some(now) = now.as_ref().filter(|n| *n != reason) {

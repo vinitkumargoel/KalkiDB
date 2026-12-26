@@ -911,7 +911,7 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         return change_seen(db, c, q, run, &v, f);
     }
     // Straight to one document: the common case.
-    while let Some(id) = single_id(&q.filter) {
+    while let Some(id) = single_id(&q.filter).filter(|_| q.hint.is_none()) {
         let mut d = c.change()?;
         if d.loose || !collation::same(d.rule, collation::current()) {
             drop(d);

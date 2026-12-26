@@ -1,6 +1,6 @@
 //! How a member gets the records it lacks from another: the thread that asks for them, the commands that hand them out, going back
 //! to the last common record after a failover, and the copy of everything a new member begins with.
-use crate::apply::Applier;
+use crate::replay::Applier;
 use crate::bson::*;
 use crate::cmd::{Cx, Server};
 use crate::err::*;
@@ -427,6 +427,10 @@ impl Repl {
             }
             if std::mem::take(&mut to.settings) {
                 crate::state::load(db)?;
+            }
+            // (once there is a user, nobody gets in without one any more)
+            if srv.auth && !srv.settled.load(Relaxed) && !db.catalog()?.users.is_empty() {
+                srv.settled.store(true, Relaxed);
             }
             whole = bytes;
             drop(recs);

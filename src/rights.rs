@@ -267,6 +267,8 @@ pub enum On<'a> {
     /// The database as a whole; "" asks for a right that covers every database.
     Db(&'a str),
     Cluster,
+    /// Everything there is, which takes a right on any resource
+    All,
 }
 impl Target {
     fn covers(&self, on: &On) -> bool {
@@ -343,7 +345,7 @@ fn builtin(role: &str, db: &str) -> Option<Vec<Priv>> {
     Some(v)
 }
 pub fn is_builtin(r: &(String, String)) -> bool {
-    builtins(&r.1).any(|b| b == r.0)
+    r.1 != "$external" && builtins(&r.1).any(|b| b == r.0)
 }
 pub fn role<'c>(cat: &'c Catalog, r: &(String, String)) -> Option<&'c Role> {
     cat.roles.iter().find(|x| x.name == r.0 && x.db == r.1)

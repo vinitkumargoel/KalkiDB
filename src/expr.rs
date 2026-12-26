@@ -539,6 +539,7 @@ fn write_json(e: &El, o: &mut String) {
             format!("UUID(\"{}-{}-{}-{}-{}\")", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
         }
         BIN => format!("BinData({}, {} bytes)", e.v[4], rd32(e.v)),
+        TS => format!("Timestamp({}, {})", rd64(e.v) >> 32, rd64(e.v) as u32),
         MINKEY => "MinKey".into(),
         MAXKEY => "MaxKey".into(),
         _ => to_string(e).unwrap_or_else(|| type_name(e.t).into()),

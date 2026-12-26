@@ -287,7 +287,7 @@ def run_case(case, pair, db):
     mistakes += [f"marked as fails, but MongoDB does it: {name}" for name, step, b in seen if step.get("fails") is True and b.kind == "ok" and not b.refused]
     diffs, missing = [], False
     for (name, step), a, b in zip(steps, ours, real):
-        if not b or a == b: continue
+        if not b or a == b or case.get("any_fields") and only_order(a, b): continue
         diffs.append({"step": name, "ours": shown(a), "mongodb": shown(b), "silent": a.kind == "ok" and not a.told and not missing, "lost": a.kind == "lost", "order": only_order(a, b)})
         missing |= a.kind != "ok" and b.kind == "ok" and changes_something(step)   # what differs after this is only its consequence
     if case.get("fails") is True and not refused: mistakes.append("marked as fails, but MongoDB refuses nothing")

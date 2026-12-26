@@ -9,13 +9,17 @@ f = lambda n: f"{d}/{n}"
 sh = lambda *a: subprocess.run(a, check=True, capture_output=True, cwd=d)
 def authority(n):
     sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30", "-keyout", f"{n}.key", "-out", f"{n}.pem", "-subj", f"/CN={n}", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
-def cert(n, subject, by="ca", kind=("rsa:2048",), ext="extendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:localhost"):
+def cert(n, subject, by="ca", kind=("rsa:2048",), ext="extendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:localhost", days=30):
     sh("openssl", "req", "-utf8", "-newkey", *kind, "-nodes", "-keyout", f"{n}.key", "-out", f"{n}.csr", "-subj", subject)
     open(f("ext"), "w").write(ext)
-    sh("openssl", "x509", "-req", "-in", f"{n}.csr", "-CA", f"{by}.pem", "-CAkey", f"{by}.key", "-CAcreateserial", "-days", "30", "-extfile", "ext", "-out", f"{n}.crt")
+    sh("openssl", "x509", "-req", "-in", f"{n}.csr", "-CA", f"{by}.pem", "-CAkey", f"{by}.key", "-CAcreateserial", "-days", str(days), "-extfile", "ext", "-out", f"{n}.crt")
     open(f(n), "w").write(open(f(f"{n}.crt")).read() + open(f(f"{n}.key")).read())
 authority("ca"); authority("other")
+ROLES = "extendedKeyUsage=clientAuth\n1.3.6.1.4.1.34601.2.1.1=ASN1:SET:roles\n[roles]\na=SEQUENCE:one\n[one]\nr=UTF8:readWrite\nd=UTF8:t\n"   # how MongoDB writes roles into a certificate
 cert("server", "/O=Srv/CN=localhost"); cert("server2", "/O=Srv/CN=second", kind=("ec", "-pkeyopt", "ec_paramgen_curve:P-256"))
+cert("holder", "/CN=holder", ext=ROLES); cert("forged", "/CN=forged", by="other", ext=ROLES); cert("old", "/CN=old", days=-1); cert("srv", "/DC=x/O=Srv/OU=db/CN=localhost")
+sh("openssl", "pkcs8", "-topk8", "-in", "server.key", "-out", "locked.key", "-passout", "pass:sesame")
+open(f("locked"), "w").write(open(f("server.crt")).read() + open(f("locked.key")).read())
 cert("client", '/C=DE/ST=B, x/L=Köln/O=a"b\\\\c/CN=#app'); cert("stranger", "/CN=stranger", by="other")
 DN = 'CN=\\#app,O=a\\"b\\\\c,L=K\\C3\\B6ln,ST=B\\, x,C=DE'
 
@@ -39,6 +43,9 @@ def check(what, want, run):
     except pymongo.errors.PyMongoError as e: got = "refused"
     if got != want: bad += 1
     print("ok  " if got == want else "BAD ", what, "" if got == want else f"\n     wanted {want}\n     got    {got}")
+def code(run):
+    try: run(); return 0
+    except pymongo.errors.OperationFailure as e: return e.code
 ping = lambda c: lambda: c.admin.command("ping")["ok"]
 
 need, prefer, lax = serve("--tlsMode", "requireTLS", "--auth"), serve("--tlsMode", "preferTLS", "--tlsAllowConnectionsWithoutCertificates"), serve("--tlsMode=requireTLS", "--tlsAllowInvalidCertificates", "--auth")
@@ -138,4 +145,34 @@ check("after it", "second", seen)
 open(f("server"), "w").write("nonsense")
 check("a file that does not hold", 140, lambda: root.admin.command("rotateCertificates"))
 check("keeps the old one", "second", seen)
+
+# roles inside certificates, names that members of a cluster have
+check("roles in the certificate", ([], 1, 13), lambda: (lambda c: (list(c.t.c.find()), len(c.t.c.insert_one({}).inserted_id.binary) // 12, code(lambda: c.u.c.insert_one({}))))(me("holder")))
+check("roles in a certificate that does not hold", 18, ping(client(lax, "forged", authMechanism="MONGODB-X509")))
+def starts(*a, **files):
+    """Does a server start with these options, and who can connect?"""
+    a = ["--dbpath", tempfile.mkdtemp(dir=d), "--port", "0", *a]
+    p = subprocess.Popen([sys.argv[1], *a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try: p.wait(1); return False
+    except subprocess.TimeoutExpired: p.kill(); return True
+good = ["--tlsMode", "requireTLS", "--tlsCertificateKeyFile", f("srv"), "--tlsCAFile", f("ca.pem")]
+with_key = lambda n, *a: ["--tlsMode", "requireTLS", "--tlsCertificateKeyFile", f(n), "--tlsCAFile", f("ca.pem"), *a]
+open(f("empty"), "w").close()
+for what, want, a in [
+    ("good options", True, good), ("an expired certificate", False, with_key("old")), ("an empty list of revoked ones", False, [*good, "--tlsCRLFile", f("empty")]), ("an option given twice", False, [*good, "--tlsMode", "preferTLS"]),
+    ("a locked key", True, with_key("locked", "--tlsCertificateKeyFilePassword", "sesame")), ("a locked key, a wrong password", False, with_key("locked", "--tlsCertificateKeyFilePassword", "nope")), ("a locked key, no password", False, with_key("locked")),
+    ("the older names", True, ["--sslMode", "requireSSL", "--sslPEMKeyFile", f("srv"), "--sslCAFile", f("ca.pem")]), ("a protocol that does not exist", False, [*good, "--tlsDisabledProtocols", "TLS9"])]:
+    check(f"start: {what}", want, lambda: starts(*a))
+os.replace(f("srv"), f("server"))
+steps = serve("--tlsMode", "allowTLS", "--auth", "--tlsAllowConnectionsWithoutCertificates", "--tlsCertificateKeyFilePassword", "secret")
+client(steps).admin.command("createUser", "root", pwd="p", roles=["root"])
+c = client(steps, username="root", password="p")
+mode = lambda m: code(lambda: c.admin.command("setParameter", 1, tlsMode=m))
+check("the mode becomes stricter step by step", [2, 0, 0, 2, "requireTLS"], lambda: [mode("requireTLS"), mode("preferTLS"), mode("requireTLS"), mode("allowTLS"), c.admin.command("getParameter", 1, tlsMode=1)["tlsMode"]])
+check("and holds", "refused", ping(client(steps, tls=False)))
+check("no password is shown", (False, True), lambda: (lambda t: ("secret" in t, "<password>" in t))(str(c.admin.command("getCmdLineOpts"))))
+name = lambda n: code(lambda: c["$external"].command("createUser", n, roles=[]))
+check("no user is named like a member", [2, 2, 0, 0], lambda: [name("CN=me,OU=db,O=Srv,DC=x"), name("DC=x, O=Srv, OU=db, CN=me"), name("CN=me,OU=db"), name("CN=me,OU=db,O=srv,DC=x")])
+check("$external has no roles", 31, lambda: c["$external"].command("createUser", "CN=q", roles=["read"]))
+check("the first user is made once only", 13, lambda: (c["$external"].command("dropAllUsersFromDatabase"), c.admin.command("dropUser", "root"), client(steps).admin.command("createUser", "x", pwd="p", roles=["root"])))
 print("all good" if not bad else f"{bad} FAILED"); sys.exit(bad > 0)

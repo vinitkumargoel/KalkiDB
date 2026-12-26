@@ -1503,7 +1503,20 @@ impl Agg {
 
 // ---- update pipelines ----
 
+/// Is each stage of this pipeline one stage, and one that exists?
+fn update_stages(u: &El) -> Res<()> {
+    for s in iter(u.v).filter(|s| s.t == DOC) {
+        let mut it = s.items();
+        match (it.next(), it.next()) {
+            (Some(e), None) if crate::status::STAGES.binary_search(&&*String::from_utf8_lossy(e.key)).is_ok() => {}
+            (Some(e), None) => return err(40324, format!("Unrecognized pipeline stage name: '{}'", String::from_utf8_lossy(e.key))),
+            _ => return err(40323, "A pipeline stage specification object must contain exactly one field."),
+        }
+    }
+    Ok(())
+}
 pub fn parse_update(u: &El) -> Res<Vec<Stage>> {
+    update_stages(u)?;
     for s in iter(u.v) {
         let k = iter(s.v).next().map_or(&b""[..], |e| e.key);
         if s.t == DOC && !matches!(k, b"$set" | b"$addFields" | b"$unset" | b"$project" | b"$replaceRoot" | b"$replaceWith") {
@@ -1512,7 +1525,8 @@ pub fn parse_update(u: &El) -> Res<Vec<Stage>> {
     }
     parse(u)
 }
-pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
+/// `lost`: the pipeline left the _id out, which counts as a change although it stays.
+pub fn apply_update(p: &[Stage], old: &[u8], lost: &mut bool) -> Res<Vec<u8>> {
     let mut d = old.to_vec();
     for s in p {
         let mut o = Vec::with_capacity(d.len() + 64);
@@ -1531,6 +1545,7 @@ pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
         d = o;
     }
     if let (Some(id), None) = (get(old, b"_id"), get(&d, b"_id")) {
+        *lost = true;
         let mut o = Vec::with_capacity(d.len() + 24);
         let a = o.begin();
         o.el(&id);

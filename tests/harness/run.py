@@ -27,7 +27,7 @@ def arguments():
 
 # ---------------------------------------------------------------- cases
 
-KEYS = {"area", "feature", "name", "setup", "steps", "call", "on", "fails", "unordered", "ignore", "only", "sets", "message", "state", "alone", "lane", "last", "timeout", "compare", "loose_ints", "random"}
+KEYS = {"area", "feature", "name", "setup", "steps", "call", "on", "fails", "unordered", "ignore", "only", "sets", "message", "state", "alone", "lane", "last", "timeout", "compare", "loose_ints", "any_fields", "random"}
 FEATURES = json.load(open(f"{HERE}/features.json"))
 def load(args):
     """All cases that the arguments ask for, and the generators of random ones."""

@@ -1,241 +1,369 @@
-//! What a member does with the records it gets from another: it writes them into its own log and changes its data the same way.
-//! Only one thread does this, and nobody else writes to replicated collections meanwhile.
+//! applyOps: runs the entries of a replication log, which mongorestore uses to give collections back their UUIDs.
 use crate::bson::*;
+use crate::cmd::{Cx, Need, Spec, ready, spec as command};
 use crate::err::*;
-use crate::log::{DEL, NOTE, PUT, Place, Rec};
-use crate::options::Options;
-use crate::store::{Catalog, Changing, Coll, Data, Db, Role, User};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::exec::MOVED;
+use crate::expr::json;
+use crate::mvcc::WAIT;
+use crate::query::{M, key_str};
+use crate::rights::On;
+use crate::store::{Coll, NEXT_UUID};
+use crate::update::Update;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::*;
 
-/// Records of one collection that are applied before others get a turn at its lock.
-const RUN: usize = 256;
+pub fn spec(name: &str) -> Option<Spec> {
+    (name == "applyOps").then_some(Spec(apply_ops, Need::Cluster("applyOps"), true))
+}
 
-#[derive(Default)]
-pub struct Applier {
-    colls: HashMap<u32, Arc<Coll>>,
-    version: u64,
-    /// Settings kept in ordinary collections have changed.
-    pub settings: bool,
+const OPS: [&str; 6] = ["i", "u", "d", "c", "n", "xi"];
+/// Fields that an entry may have.
+const FIELDS: &[&str] = &[
+    "op", "ns", "o", "o2", "ui", "ts", "t", "v", "h", "wall", "b", "_id", "tid", "rid", "sizeMetadata", "versionContext", "lsid", "txnNumber", "stmtId", "prevOpTime", "preImageOpTime", "postImageOpTime", "needsRetryImage",
+    "fromMigrate", "destinedRecipient", "donorOpTime", "donorApplyOpsIndex", "checkExistenceForDiffInsert", "isTimeseries",
+];
+/// Commands that the log can hold, and those of them that this command runs.
+const COMMANDS: &[&str] = &[
+    "create", "drop", "dropDatabase", "dropIndexes", "collMod", "renameCollection", "applyOps", "createIndexes", "startIndexBuild", "commitIndexBuild", "abortIndexBuild", "commitTransaction", "abortTransaction",
+    "createDatabaseMetadata", "dropDatabaseMetadata", "importCollection",
+];
+
+fn apply_ops(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let b = cx.body;
+    let failed = |code, why: String| err(code, format!("Failed to parse applyOps command: {} :: caused by :: {why}", json(&El { t: DOC, key: b"", v: b })));
+    if get(b, b"preCondition").is_some() {
+        return failed(6711600, "applyOps command no longer supports the 'preCondition' option".into());
+    }
+    if let Some(e) = get(b, b"alwaysUpsert").filter(|e| e.t != BOOL) {
+        return failed(TYPE, format!("BSON field 'applyOps.alwaysUpsert' is the wrong type '{}', expected type 'bool'", type_name(e.t)));
+    }
+    if let Some(k) = ["prepare", "partialTxn"].iter().find(|k| get(b, k.as_bytes()).is_some()) {
+        return bad(format!("applyOps command can't have '{k}' field"));
+    }
+    if let Some(m) = opt_str(b, "oplogApplicationMode").filter(|m| !matches!(*m, "InitialSync" | "UnstableRecovering" | "StableRecovering" | "Secondary" | "ApplyOps")) {
+        return err(PARSE, format!("Could not parse oplogApplicationMode :: caused by :: Invalid oplog application mode provided: {m}"));
+    }
+    let arg = cx.arg;
+    check(&arg)?;
+    if arg.items().next().is_none() {
+        cx.need(On::All, "anyAction")?;
+    }
+    arg.items().try_for_each(|e| permit(cx, e.v))?;
+    let mut done = vec![];
+    let r = run(cx, &arg, &mut done);
+    let n = done.len() as i64;
+    let mut x = vec![];
+    x.int("applied", n);
+    let a = x.begin_el(ARRAY, b"results");
+    done.iter().enumerate().for_each(|(i, ok)| x.raw(BOOL, &idx(i), &[*ok as u8]));
+    x.end(a);
+    match r {
+        Err(e) if done.last() == Some(&false) && e.code != UNAUTHORIZED => Err(Err { extra: x, ..e }),
+        Err(e) => Err(e),
+        Ok(()) => {
+            o.extend_from_slice(&x);
+            Ok(())
+        }
+    }
 }
-/// There is no way back once the log has the record. A restart brings the data in line with the log.
-fn sure<T>(r: Res<T>) -> T {
-    r.unwrap_or_else(|e| {
-        eprintln!("fatal: a change made by another member could not be carried out: {}", e.msg);
-        std::process::abort()
-    })
+/// What must hold of all entries before the first one runs.
+fn check(list: &El) -> Res<()> {
+    if list.t != ARRAY {
+        return err(TYPE, format!("Wrong type for \"applyOps\". Expected a array, got a {}.", type_name(list.t)));
+    }
+    for (i, e) in list.items().enumerate() {
+        if e.t != DOC {
+            return err(TYPE, format!("Wrong type for \"{i}\". Expected a object, got a {}.", type_name(e.t)));
+        }
+        let Some(op) = opt_str(e.v, "op") else {
+            let got = get(e.v, b"op").map_or("missing", |e| type_name(e.t));
+            return err(4, format!("Wrong type for \"\". Expected a string, got a {got}."));
+        };
+        match opt_str(e.v, "ns") {
+            None => return err(20, format!("op does not contain required \"ns\" field: {i}")),
+            Some("") if op != "n" => return err(20, format!("\"ns\" field value cannot be empty when op type is not 'n': {i}")),
+            _ => {}
+        }
+        if op == "c" {
+            let o = get(e.v, b"o").and_then(|o| o.items().next());
+            let name = o.map_or(String::new(), |c| String::from_utf8_lossy(c.key).into_owned());
+            if !COMMANDS.contains(&&name[..]) {
+                return bad(format!("Enumeration value '{name}' for field 'commandString' is not a valid value."));
+            }
+            if let Some(o) = o.filter(|_| name == "applyOps") {
+                check(&o)?;
+            }
+        }
+    }
+    Ok(())
 }
-fn change(db: &Db, c: &Coll, d: &mut Changing, r: &Rec, p: Place) {
-    let go = |d: &mut Changing| {
-        let put = |_, _, _: &[u8]| Ok(p);
-        match (r.kind, d.ids.off(r.rid).is_some()) {
-            (PUT, true) => d.replace_by(&db.log, c, r.rid, r.data, 0, put),
-            (PUT, false) => d.insert_by(&db.log, c, r.data, 0, Some(r.rid), put).map(|_| ()),
-            (DEL, true) => d.remove_by(&db.log, r.rid, r.data, put),
-            _ => Ok(()),
+/// Asks for the rights that an entry takes. The commands inside others ask for theirs when they run.
+fn permit(cx: &mut Cx, e: &[u8]) -> Res<()> {
+    let op = opt_str(e, "op").unwrap_or("");
+    if op == "n" {
+        return cx.need(On::Cluster, "appendOplogNote");
+    }
+    if get(e, b"ui").is_some() {
+        cx.need(On::Cluster, "useUUID")?;
+        cx.need(On::Cluster, "forceUUID")?;
+    }
+    let (db, name) = opt_str(e, "ns").and_then(|n| n.split_once('.')).unwrap_or(("", ""));
+    let acts = match op {
+        "i" => &["insert"][..],
+        "u" => &["update", "insert"],
+        "d" => &["remove"],
+        _ => &[],
+    };
+    acts.iter().try_for_each(|a| cx.need(On::Ns(db, name), a))
+}
+/// Runs the entries in order, up to the first that fails, noting for each whether it went well.
+fn run(cx: &mut Cx, list: &El, done: &mut Vec<bool>) -> Res<()> {
+    for e in list.items() {
+        if opt_str(e.v, "op") == Some("n") {
+            continue;
+        }
+        cx.run.tick(0)?;
+        let r = loop {
+            match one(cx, e.v) {
+                Err(e) if e.code == MOVED => {} // look the collection up again
+                r => break r,
+            }
+        };
+        done.push(r.is_ok());
+        r?;
+    }
+    Ok(())
+}
+fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
+    let (op, ns) = (opt_str(e, "op").unwrap_or(""), opt_str(e, "ns").unwrap_or(""));
+    if let Some(x) = iter(e).find(|x| !FIELDS.iter().any(|f| f.as_bytes() == x.key)) {
+        return err(40415, format!("BSON field 'OplogEntryBase.{}' is an unknown field.", String::from_utf8_lossy(x.key)));
+    }
+    if !OPS.contains(&op) {
+        return bad(format!("Enumeration value '{op}' for field 'OplogEntryBase.op' is not a valid value."));
+    }
+    let doc = match get(e, b"o") {
+        None => return err(40414, "BSON field 'OplogEntryBase.o' is missing but a required field"),
+        Some(o) if o.t != DOC => return err(TYPE, format!("BSON field 'OplogEntryBase.o' is the wrong type '{}', expected type 'object'", type_name(o.t))),
+        Some(o) => o.v,
+    };
+    let ui = match get(e, b"ui") {
+        None => None,
+        Some(u) => match u.v.get(5..).map(<[u8; 16]>::try_from) {
+            Some(Ok(id)) if u.t == BIN && u.v[4] == 4 => Some(id),
+            _ => return err(TYPE, "BSON field 'OplogEntryBase.ui' must be a UUID"),
+        },
+    };
+    let db = ns.split_once('.').map_or(ns, |n| n.0);
+    if op == "c" {
+        return structure(cx, db, doc, ui);
+    }
+    let trouble = || err(8, "applyOps had one or more errors applying ops");
+    let c = match ui {
+        Some(id) => with_uuid(cx, &id)?,
+        None => cx.srv.db.coll(ns)?,
+    };
+    let c = match c {
+        Some(c) => c,
+        None if op == "d" => return Ok(()),
+        None if ui.is_some() => return trouble(),
+        None => return err(NS_NOT_FOUND, format!("cannot apply insert or update operation on a non-existent namespace {ns}: {}", json(&El { t: DOC, key: b"", v: e }))),
+    };
+    let (what, holder) = match op {
+        "i" => ("insert", doc),
+        "d" => ("delete", doc),
+        _ => ("update", opt_doc(e, "o2")),
+    };
+    let Some(id) = get(holder, b"_id") else {
+        let mut x = vec![];
+        let d = x.begin();
+        let y = x.begin_el(DOC, b"oplogEntry");
+        iter(e).for_each(|e| x.el(&e));
+        for (k, t) in [("ts", TS), ("wall", DATE)] {
+            if get(e, k.as_bytes()).is_none() {
+                x.raw(t, k.as_bytes(), &[0; 8]);
+            }
+        }
+        x.end(y);
+        x.end(d);
+        return err(4, format!("Failed to apply {what} due to missing _id: {}", json(&El { t: DOC, key: b"", v: &x })));
+    };
+    cx.run.free(&c.ns)?;
+    let log = &cx.srv.db.log;
+    let mut d = c.change()?;
+    if c.drop.load(std::sync::atomic::Ordering::Acquire) {
+        return err(MOVED, "");
+    }
+    let rid = d.find_id(log, &id);
+    let mut buf = vec![];
+    let r = match (op, rid) {
+        ("i", None) => ready(doc, false, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ()),
+        ("i", Some(rid)) => ready(doc, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x)),
+        ("d", Some(rid)) => d.remove(log, &c, rid),
+        ("d", None) => Ok(()),
+        (_, None) => return trouble(),
+        (_, Some(rid)) => {
+            let new = changed(d.doc(log, rid).unwrap(), doc)?;
+            ready(&new, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x))
         }
     };
-    if go(d).is_err() {
-        d.yield_to(r.rid, r.data);
-        sure(go(d));
+    if matches!(&r, Err(e) if e.code == WAIT) {
+        // an open transaction changed it: try again when that has ended
+        drop(d);
+        cx.srv.db.wait()?;
+        return err(MOVED, "");
     }
+    r?;
+    cx.run.changes += 1;
+    Ok(())
 }
-/// The catalog's part of a note.
-struct Delta {
-    colls: BTreeMap<u32, (Coll, Vec<Vec<u8>>)>,
-    drop: HashSet<u32>,
-    users: Option<Vec<User>>,
-    roles: Option<Vec<Role>>,
-    next: u32,
+fn with_uuid(cx: &Cx, id: &[u8; 16]) -> Res<Option<Arc<Coll>>> {
+    Ok(cx.srv.db.catalog()?.colls.values().find(|c| c.uuid == *id).cloned())
 }
-impl Delta {
-    fn parse(d: &[u8]) -> Res<Option<Delta>> {
-        if get(d, b"next").is_none() {
-            return Ok(None);
-        }
-        let list = |k: &[u8]| get(d, k).map(|e| e.items().map(|x| x.v).collect::<Vec<_>>());
-        let mut colls = BTreeMap::new();
-        for e in list(b"colls").into_iter().flatten() {
-            let (c, _) = Coll::from_entry(e)?;
-            colls.insert(c.id, (c, get(e, b"idx").iter().flat_map(|i| i.items()).map(|i| i.v.to_vec()).collect()));
-        }
-        Ok(Some(Delta {
-            colls,
-            drop: get(d, b"drop").iter().flat_map(|a| a.items()).filter_map(|i| i.as_i64()).map(|i| i as u32).collect(),
-            users: list(b"users").map(|v| v.into_iter().map(User::from_entry).collect()).transpose()?,
-            roles: list(b"roles").map(|v| v.into_iter().map(Role::from_entry).collect()).transpose()?,
-            next: opt_int(d, "next", 1) as u32,
-        }))
+
+/// The document after an update entry: a difference, update operators, or the whole new document.
+fn changed(old: &[u8], u: &[u8]) -> Res<Vec<u8>> {
+    if get(u, b"$v").is_some_and(|v| v.as_i64() == Some(2)) {
+        let mut o = vec![];
+        let d = o.begin();
+        differ(old, opt_doc(u, "diff"), &mut o)?;
+        o.end(d);
+        return Ok(o);
     }
+    let mut x = vec![];
+    let d = x.begin();
+    iter(u).filter(|e| e.key != b"$v").for_each(|e| x.el(&e));
+    x.end(d);
+    Ok(Update::parse(&El { t: DOC, key: b"", v: &x }, None)?.apply(old, &M::True, false)?.0)
 }
-fn name_of(def: &[u8]) -> &str {
-    opt_str(def, "name").unwrap_or("")
-}
-/// Gives a collection the indexes that the entry lists, but builds none.
-fn set_defs(c: &Coll, d: &mut Data, defs: &[Vec<u8>]) -> Res<()> {
-    d.idx.retain(|i| defs.iter().any(|x| name_of(x) == i.def.name));
-    for i in &mut d.idx {
-        let new = defs.iter().find(|x| name_of(x) == i.def.name).unwrap();
-        if i.def.to_doc() != **new {
-            i.def = crate::index::Def::parse(new)?; // collMod changes only what does not touch the keys
+/// Writes the fields of `old` as a difference changes them: d takes fields away, u changes them, i adds them at the end, and s
+/// followed by a name goes into a field.
+fn differ(old: &[u8], diff: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    let part = |k: &str| opt_doc(diff, k);
+    let (gone, new, set) = (part("d"), part("i"), part("u"));
+    for e in iter(old) {
+        if get(gone, e.key).is_some() || get(new, e.key).is_some() {
+            continue;
+        }
+        let sub = iter(diff).find(|s| s.key.len() > 1 && s.key[0] == b's' && s.key[1..] == *e.key);
+        match (get(set, e.key), sub) {
+            (Some(v), _) => o.el(&v),
+            (None, Some(s)) if e.t == ARRAY && opt_bool(s.v, "a", false) => {
+                let x = o.begin_el(ARRAY, e.key);
+                differ_items(&e, s.v, o)?;
+                o.end(x);
+            }
+            (None, Some(s)) if e.t == DOC => {
+                let x = o.begin_el(DOC, e.key);
+                differ(e.v, s.v, o)?;
+                o.end(x);
+            }
+            _ => o.el(&e),
         }
     }
-    c.note(d);
+    iter(set).filter(|e| get(old, e.key).is_none()).chain(iter(new)).for_each(|e| o.el(&e));
+    Ok(())
+}
+/// The same for an array: l is its new length, and u or s with a number change one item.
+fn differ_items(old: &El, diff: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    let mut items: Vec<V> = old.items().map(V::of).collect();
+    for e in iter(diff) {
+        let (kind, at) = key_str(e.key)?.split_at(e.key.len().min(1));
+        if kind == "l" {
+            items.resize(e.as_i64().unwrap_or(0).clamp(0, 1 << 24) as usize, V::null());
+            continue;
+        }
+        let Ok(at) = at.parse::<usize>() else { continue };
+        if at >= 1 << 24 {
+            return err(4770514, "array index in a difference is too large");
+        }
+        if at >= items.len() {
+            items.resize(at + 1, V::null());
+        }
+        if kind == "u" {
+            items[at] = V::of(e);
+        } else if kind == "s" {
+            let mut x = vec![];
+            let d = x.begin();
+            if items[at].t == ARRAY {
+                differ_items(&items[at].el(), e.v, &mut x)?;
+            } else {
+                differ(if items[at].t == DOC { &items[at].b } else { EMPTY }, e.v, &mut x)?;
+            }
+            x.end(d);
+            items[at] = V::own(if items[at].t == ARRAY { ARRAY } else { DOC }, x);
+        }
+    }
+    items.iter().enumerate().for_each(|(i, v)| o.raw(v.t, &idx(i), &v.b));
     Ok(())
 }
 
-impl Applier {
-    fn coll(&mut self, db: &Db, id: u32) -> Option<Arc<Coll>> {
-        let v = db.version.load(Acquire);
-        if v != self.version {
-            self.colls = db.catalog().ok()?.colls.values().map(|c| (c.id, c.clone())).collect();
-            self.version = v;
+/// Runs a command from the log.
+fn structure(cx: &mut Cx, db: &str, doc: &[u8], ui: Option<[u8; 16]>) -> Res<()> {
+    let Some(first) = iter(doc).next() else { return Ok(()) };
+    let name = key_str(first.key)?;
+    match name {
+        "applyOps" => {
+            first.items().try_for_each(|e| permit(cx, e.v))?;
+            return run(cx, &first, &mut vec![]);
         }
-        self.colls.get(&id).cloned()
+        "createIndexes" | "startIndexBuild" | "commitIndexBuild" | "abortIndexBuild" => return err(115, format!("The {name} operation is not supported in applyOps mode")),
+        "commitTransaction" | "abortTransaction" => return err(if name == "commitTransaction" { 50987 } else { 50972 }, format!("{name} is only used internally by secondaries.")),
+        "importCollection" => return err(40414, "BSON field 'importCollectionOplogEntry.catalogEntry' is missing but a required field"),
+        "createDatabaseMetadata" | "dropDatabaseMetadata" => return Ok(()),
+        _ => {}
     }
-    /// Applies whole groups of records, in order. After an error, those from its group on have not been.
-    pub fn run(&mut self, db: &Db, recs: &[Rec]) -> Res<()> {
-        let alone = |i: usize| recs[i].kind != NOTE && !recs[i].part && (i == 0 || !recs[i - 1].part);
-        let mut i = 0;
-        while i < recs.len() {
-            let mut end = i + 1;
-            if !alone(i) {
-                while recs[end - 1].part {
-                    end += 1;
-                }
-                self.group(db, &recs[i..end])?;
-            } else {
-                let id = recs[i].coll;
-                while end < recs.len() && end - i < RUN && recs[end].coll == id && alone(end) {
-                    end += 1;
-                }
-                self.single(db, id, &recs[i..end])?;
-            }
-            i = end;
+    let mut target = first.as_str().unwrap_or("").to_string();
+    if let ("create", Some(id)) = (name, &ui) {
+        cx.need(On::Ns(db, &target), "createCollection")?;
+        if settle(cx, &format!("{db}.{target}"), id)? {
+            return Ok(());
         }
-        Ok(())
+    } else if let Some(id) = &ui {
+        // the entry's collection, whatever it is called by now
+        let Some(c) = with_uuid(cx, id)? else { return Ok(()) };
+        target = if name == "renameCollection" { c.ns.clone() } else { c.ns.split_once('.').map_or("", |n| n.1).into() };
     }
-    fn single(&mut self, db: &Db, id: u32, recs: &[Rec]) -> Res<()> {
-        let c = self.coll(db, id);
-        let mut d = c.as_ref().map(|c| c.write());
-        for r in recs {
-            let p = db.log.copy(r)?;
-            match (&c, &mut d) {
-                (Some(c), Some(d)) => change(db, c, d, r, p),
-                _ if r.kind == PUT => db.log.dead(p.off), // of a collection that is gone by now
-                _ => {}
-            }
-            db.sessions.saw(&r.stamp().unwrap(), r.extras());
+    let mut body = vec![];
+    let d = body.begin();
+    for (i, e) in iter(doc).enumerate() {
+        match name {
+            _ if i == 0 && first.t == STR => body.str(name, &target),
+            "renameCollection" if e.key == b"dropTarget" => body.bool("dropTarget", e.truthy()),
+            _ => body.el(&e),
         }
-        self.settings |= c.as_ref().is_some_and(|c| c.db_name() == "config");
-        Ok(())
     }
-    fn group(&mut self, db: &Db, g: &[Rec]) -> Res<()> {
-        let mut delta = None;
-        for r in g.iter().filter(|r| r.kind == NOTE) {
-            if let Some(d) = Delta::parse(r.data)? {
-                delta = Some((d, r.data));
-            }
-        }
-        // indexes first: that takes long, and reads go on meanwhile
-        if let Some((d, _)) = &delta {
-            for (id, (_, defs)) in &d.colls {
-                let Some(c) = self.coll(db, *id) else { continue };
-                let has: Vec<String> = c.read().ready().map(|i| i.def.name.clone()).collect();
-                for x in defs.iter().filter(|x| !has.iter().any(|h| h == name_of(x))) {
-                    c.build_index(&db.log, crate::index::Def::parse(x)?, |a, b| Ok(a.name == b.name), &mut || Ok(()))?;
-                }
-            }
-        }
-        let mut ids: Vec<u32> = g.iter().filter(|r| r.kind != NOTE).map(|r| r.coll).collect();
-        ids.extend(delta.iter().flat_map(|(d, _)| d.colls.keys().chain(&d.drop)));
-        ids.sort_unstable();
-        ids.dedup();
-        let old: Vec<Arc<Coll>> = ids.iter().filter_map(|&id| self.coll(db, id)).collect();
-        let mut data: HashMap<u32, Changing> = HashMap::new();
-        for c in &old {
-            data.insert(c.id, db.take(c)?);
-        }
-        let mut cat = delta.as_ref().map(|_| db.change_catalog());
-        let places = db.log.copy_all(g)?;
-        let ts = places[0].ts;
-        let mut now: HashMap<u32, Arc<Coll>> = old.iter().map(|c| (c.id, c.clone())).collect();
-        if let (Some((delta, _)), Some(cat)) = (&mut delta, &mut cat) {
-            sure(self.catalog(db, delta, cat, &mut data, &mut now, ts));
-        }
-        let mut fresh: HashMap<u32, Changing> = HashMap::new();
-        for (r, p) in g.iter().zip(&places) {
-            if r.kind != NOTE {
-                match now.get(&r.coll) {
-                    Some(c) if !c.drop.load(Acquire) => {
-                        // a collection that is new or has a new name has a lock of its own
-                        let same = old.iter().any(|o| Arc::ptr_eq(o, c));
-                        if !same && !fresh.contains_key(&r.coll) {
-                            // SAFETY: `now` keeps the collection until after `fresh` is dropped, and is not changed any more.
-                            let c: &Coll = unsafe { &*Arc::as_ptr(c) };
-                            fresh.insert(r.coll, c.write());
-                        }
-                        change(db, c, if same { &mut data } else { &mut fresh }.get_mut(&r.coll).unwrap(), r, *p);
-                    }
-                    _ if r.kind == PUT => db.log.dead(p.off),
-                    _ => {}
-                }
-                self.settings |= now.get(&r.coll).is_some_and(|c| c.db_name() == "config");
-            }
-            db.sessions.saw(&r.stamp().unwrap(), r.extras());
-        }
-        if let (Some((_, note)), Some(cat)) = (&delta, &cat) {
-            db.checkpoint(cat, note, ts);
-        }
-        drop(fresh);
-        Ok(())
+    let on = if name == "renameCollection" { "admin" } else { db };
+    body.str("$db", on);
+    body.end(d);
+    let Some(Spec(f, need, _)) = command(name) else { return Ok(()) };
+    let arg = iter(&body).next().unwrap();
+    let mut reply = vec![];
+    let r = cx.within(on, name, arg, &body, |x| {
+        x.allowed(need)?;
+        NEXT_UUID.set(ui.filter(|_| name == "create"));
+        let r = f(x, &mut reply);
+        NEXT_UUID.set(None);
+        r
+    });
+    match r {
+        Err(e) if e.code == NS_NOT_FOUND => Ok(()), // it is gone already
+        r => r,
     }
-    fn catalog(&mut self, db: &Db, delta: &mut Delta, cat: &mut Catalog, data: &mut HashMap<u32, Changing>, now: &mut HashMap<u32, Arc<Coll>>, ts: u64) -> Res<()> {
-        cat.next = cat.next.max(delta.next);
-        for id in &delta.drop {
-            if let Some(c) = now.get(id) {
-                cat.colls.remove(&c.ns);
-                db.discard(c.clone());
-            }
-        }
-        for (id, (new, defs)) in std::mem::take(&mut delta.colls) {
-            let Some(c) = now.get(&id).cloned() else {
-                let mut d = new.write();
-                for x in &defs {
-                    d.idx.push(crate::index::Index::new(crate::index::Def::parse(x)?));
-                }
-                new.note(&d);
-                drop(d);
-                new.born.store(ts, Release);
-                let new = Arc::new(new);
-                cat.colls.insert(new.ns.clone(), new.clone());
-                now.insert(id, new);
-                continue;
-            };
-            let d = data.get_mut(&id).unwrap();
-            set_defs(&c, d, &defs)?;
-            let options: Arc<Options> = new.options();
-            if new.ns == c.ns && new.capped == c.capped {
-                c.choosy.store(options.check.is_some() || options.series.is_some() || options.images, Release);
-                c.set_options(options);
-                continue;
-            }
-            let to = Arc::new(Coll::new(id, &new.ns, c.uuid, options, std::mem::take(&mut **d)));
-            if cat.colls.get(&c.ns).is_some_and(|x| Arc::ptr_eq(x, &c)) {
-                cat.colls.remove(&c.ns);
-            }
-            cat.colls.insert(new.ns.clone(), to.clone());
-            c.drop.store(true, Release);
-            db.moved.lock().unwrap().push((c.ns.clone(), ts));
-            now.insert(id, to);
-        }
-        if let Some(u) = delta.users.take() {
-            cat.users = u;
-        }
-        if let Some(r) = delta.roles.take() {
-            cat.roles = r;
-        }
-        Ok(())
+}
+/// Makes room for a collection with this UUID. True: it is there, under its name.
+fn settle(cx: &Cx, ns: &str, id: &[u8; 16]) -> Res<bool> {
+    let db = &cx.srv.db;
+    let there = db.coll(ns)?;
+    if there.as_ref().is_some_and(|c| c.uuid == *id) {
+        return Ok(true);
+    }
+    if there.is_some() {
+        // another one has the name: it goes on under a temporary one, as in MongoDB
+        let tag = crate::hash::hex(&random_bytes::<3>());
+        db.rename(ns, &format!("{}.tmp{tag}.create", ns.split('.').next().unwrap()), false)?;
+    }
+    match with_uuid(cx, id)? {
+        Some(c) => db.rename(&c.ns, ns, false).map(|_| true),
+        None => Ok(false),
     }
 }
