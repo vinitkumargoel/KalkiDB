@@ -120,6 +120,7 @@ pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let _still = log.reading.read().unwrap();
     let mark = r.marks.lock().unwrap().get(&who).copied().filter(|m| m.after == order(&after) && m.skip == skip);
     let mut out = vec![];
+    let mut broken = None;
     let mut verdict = "";
     let mut next = Mark { after: order(&after), skip, at: (0, 0) };
     if order(&log.last()) < order(&after) {
@@ -134,7 +135,7 @@ pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             },
         };
         if let Some(mut at) = at {
-            let there = log.walk(&mut at, &mut |_, r| {
+            let there = log.walk(&mut at, &mut |off, r| {
                 let Some(s) = r.stamp() else { return true }; // copies the cleaner has made
                 if pass > 0 {
                     pass -= 1;
@@ -143,11 +144,19 @@ pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 if out.len() >= BATCH {
                     return false;
                 }
+                if !log.intact(off) {
+                    broken = Some(off);
+                    return false;
+                }
                 put_rec(&mut out, r);
                 if r.part { next.skip += 1 } else { (next.after, next.skip) = (order(&s), 0) }
                 true
             });
             next.at = at;
+            if let Some(off) = broken.filter(|_| out.is_empty()) {
+                drop(_still);
+                return err(DAMAGED, srv.db.told(off));
+            }
             if !there {
                 r.marks.lock().unwrap().remove(&who);
                 verdict = "again";
@@ -159,6 +168,8 @@ pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let most = Duration::from_millis(opt_int(b, "wait", 0).max(0) as u64);
     if verdict.is_empty() {
         r.marks.lock().unwrap().insert(who, next);
+        // (only who has finished its copy waits for more)
+        srv.db.copies_on(who, next.at.0, out.is_empty() && !most.is_zero());
         if out.is_empty()
             && safe <= known
             && !most.is_zero()
@@ -215,6 +226,10 @@ pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(13436, "this member has nothing to copy");
     }
     let Some(id) = cx.arg.as_i64().filter(|n| *n > 0) else {
+        let who = opt_int(cx.body, "id", -1);
+        if who >= 0 {
+            db.copying(who, db.log.here().0);
+        }
         let sessions = db.sessions.export(); // before the optime: what they do after it is in the log
         let (cat, at) = db.export()?;
         o.doc("catalog", &cat);
@@ -232,6 +247,11 @@ pub fn copy(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         for p in start..d.ids.len() {
             let rid = d.ids.at(p as i64);
             let Some(doc) = d.doc(&db.log, rid) else { continue };
+            // the copy would get a checksum of its own, and pass for intact
+            if let Some(off) = d.ids.off(rid).filter(|o| !db.log.intact(*o)) {
+                drop(d);
+                return err(DAMAGED, format!("{} Replace or delete it first", db.told(off)));
+            }
             put_rec(&mut out, &Rec { kind: PUT, coll: c.id, rid, data: doc, size: 0, tail: &[], part: false });
             if out.len() >= BATCH {
                 next = rid as i64;
@@ -572,6 +592,7 @@ impl Repl {
             let b = oplog::doc(|o| {
                 o.i64("_copyData", id);
                 o.i64("from", from);
+                o.i64("id", src.id);
                 o.str("$db", "admin");
             });
             p.call_while(&b, Duration::from_secs(60), &|| !srv.quit.load(Acquire))
