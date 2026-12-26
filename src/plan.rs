@@ -122,10 +122,7 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
             v.iter().flat_map(equal).chain(r.iter().map(|r| begins(r, rule))).collect()
         }
         // strings, and expressions stored as values, which match themselves
-        P::Regex(r, v) => vec![
-            begins(r, rule),
-            Iv::point(&v.el()),
-        ],
+        P::Regex(r, v) => vec![begins(r, rule), Iv::point(&v.el())],
         P::Type(t) => {
             if t.iter().any(|t| matches!(*t, ARRAY | NULL | UNDEF)) {
                 return None;
@@ -694,7 +691,10 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         if let Some(M::Text(f)) = all.iter().find(|m| matches!(m, M::Text(_))) {
             return match search::plan(d, f, all) {
                 Some(s) => ready(Access::Text(Box::new(s)), w.sort.is_empty()),
-                None => err(291, "error enumerating plans for query: planner returned error :: caused by :: failed to use text index to satisfy $text query (if text index is compound, are equality predicates given for all prefix fields?)"),
+                None => err(
+                    291,
+                    "error enumerating plans for query: planner returned error :: caused by :: failed to use text index to satisfy $text query (if text index is compound, are equality predicates given for all prefix fields?)",
+                ),
             };
         }
     }
@@ -768,7 +768,12 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if wants_id && (w.only.is_none() || may("_id_", &crate::store::id_key())) && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
         return Ok(Choice::NeedById);
     }
-    let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)).flat_map(|i| candidates(i, all, &ps, w.sort)).collect();
+    let mut c: Vec<Cand> = d
+        .ready()
+        .chain(d.by_id.as_deref().filter(|i| i.done()))
+        .filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc))
+        .flat_map(|i| candidates(i, all, &ps, w.sort))
+        .collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {
         return ready(Access::Index { name: x.i.def.name.clone(), ranges: vec![], back: false, dedup: false, covered: false, on_key: None, key_doc: x.key_doc.clone().unwrap_or_else(|| x.i.def.key_doc.clone()) }, true);
     }

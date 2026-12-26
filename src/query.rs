@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::dec::Dec;
 use crate::err::*;
 use crate::expr::{self, Ex};
+use crate::logic::Rel;
 use crate::geo::{self, Near};
 use crate::js::Func;
 use crate::regex::Regex;
@@ -165,7 +166,7 @@ fn level(f: &[u8], top: bool) -> Res<M> {
                 v.push(M::Not(Box::new(all)));
             }
             "$text" => v.push(M::Text(std::sync::Arc::new(Find::parse(&e)?))),
-            "$expr" => v.push(M::Expr(Box::new(expr::parse(&e)?))),
+            "$expr" => v.push(M::Expr(Box::new(expr::folding("Failed to optimize expression", || expr::parse(&e))?))),
             "$comment" => {}
             "$sampleRate" => match e.as_f64() {
                 _ if !e.is_num() => return bad("argument to $sampleRate must be a numeric type"),
@@ -981,25 +982,22 @@ impl M {
     /// Adds plain equalities that $expr parts imply, so that an index can find candidates.
     pub fn with_expr_hints(self) -> M {
         fn walk(e: &Ex, out: &mut Vec<M>) {
+            let whole = |p: &[Box<[u8]>]| Path::new(&p.iter().map(|s| String::from_utf8_lossy(s)).collect::<Vec<_>>().join("."));
             let plain = |v: &V| !matches!(v.t, NULL | MISSING | UNDEF | ARRAY | REGEX);
             match e {
                 Ex::And(v) => v.iter().for_each(|x| walk(x, out)),
-                Ex::Fn(op @ ("$eq" | "$in"), a) => {
-                    let (p, c) = match (&a[0], &a[1]) {
-                        (Ex::Path(None, p), Ex::Const(c)) => (p, c),
-                        (Ex::Const(c), Ex::Path(None, p)) if *op == "$eq" => (p, c),
-                        _ => return,
-                    };
-                    if p.is_empty() {
-                        return;
+                Ex::Compare(Rel::Eq, a) => match &a[..] {
+                    [Ex::Path(None, p), Ex::Const(c)] | [Ex::Const(c), Ex::Path(None, p)] if !p.is_empty() && plain(c) => {
+                        out.push(M::Path(whole(p), P::Cmp(Cmp::Eq, c.clone())));
                     }
-                    let path = Path::new(&p.iter().map(|s| String::from_utf8_lossy(s)).collect::<Vec<_>>().join("."));
-                    if *op == "$eq" && plain(c) {
-                        out.push(M::Path(path, P::Cmp(Cmp::Eq, c.clone())));
-                    } else if *op == "$in" && c.t == ARRAY {
+                    _ => {}
+                },
+                Ex::Call(f) if f.name() == "$in" => {
+                    let [Ex::Path(None, p), Ex::Const(c)] = &f.args[..] else { return };
+                    if !p.is_empty() && c.t == ARRAY {
                         let v: Vec<V> = iter(&c.b).map(|x| V::new(x.t, x.v)).collect();
                         if v.iter().all(plain) {
-                            out.push(M::Path(path, P::In(v, vec![])));
+                            out.push(M::Path(whole(p), P::In(v, vec![])));
                         }
                     }
                 }

@@ -9,12 +9,12 @@ use crate::btree::Tree;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::index::*;
-use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
 use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place, rec_size};
 use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::oplog;
 use crate::options::Options;
+use crate::spec::Kind;
 use crate::status::{Event, note};
 use crate::work;
 use std::borrow::Cow;
@@ -777,7 +777,10 @@ impl Db {
             cleaned: AtomicU64::new(0),
             emptied: Mutex::default(),
         };
-        if kept.is_empty() && let Err(e) = std::fs::remove_file(db.dir.join("snapshots")) && e.kind() != io::ErrorKind::NotFound {
+        if kept.is_empty()
+            && let Err(e) = std::fs::remove_file(db.dir.join("snapshots"))
+            && e.kind() != io::ErrorKind::NotFound
+        {
             return Err(e); // it would name snapshots nobody looks after from here on
         }
         db.window.go_on(kept.into_iter().map(|(at, ts)| (at, db.log.snapshot_again(ts))));
@@ -822,11 +825,14 @@ impl Db {
         }
         let was = last.colls.iter().filter(|(id, x)| now.get(id).is_none_or(|n| n.1.ns != x.1.ns));
         let was = V::array(was.map(|(id, x)| {
-            V::own(DOC, oplog::doc(|o| {
-                o.i64("id", *id as i64);
-                o.str("ns", &x.1.ns);
-                oplog::uuid(o, "uuid", &x.1.uuid);
-            }))
+            V::own(
+                DOC,
+                oplog::doc(|o| {
+                    o.i64("id", *id as i64);
+                    o.str("ns", &x.1.ns);
+                    oplog::uuid(o, "uuid", &x.1.uuid);
+                }),
+            )
         }));
         let gone: Vec<V> = last.colls.keys().filter(|id| !now.contains_key(id)).map(|id| V::i64(*id as i64)).collect();
         let mut any = !set.is_empty() || !gone.is_empty();

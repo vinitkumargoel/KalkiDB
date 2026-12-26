@@ -1,8 +1,8 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
 use crate::bson::rd32;
-use crate::member::Owed;
-use crate::err::Err;
 use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle};
+use crate::err::Err;
+use crate::member::Owed;
 use crate::status::Stats;
 use crate::tls::Secure;
 use crate::work::Mem;
@@ -820,6 +820,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         users: vec![],
         ids: vec![],
         privs: vec![],
+        roles: None,
         ver: 0,
         scram: None,
         gone: gone.clone(),
@@ -918,7 +919,21 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
     }
     let mut hands = vec![];
     for (i, me) in all.iter().enumerate() {
-        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], asleep: vec![], owed: vec![], all: all.clone(), rounds: 0 };
+        let mut l = Loop {
+            me: me.clone(),
+            srv: srv.clone(),
+            pool: pool.clone(),
+            stats: srv.thread_stats(),
+            conns: vec![],
+            rbuf: vec![0; RBUF],
+            out: vec![],
+            sends: vec![],
+            parked: vec![],
+            asleep: vec![],
+            owed: vec![],
+            all: all.clone(),
+            rounds: 0,
+        };
         let listeners = if i == 0 { std::mem::take(&mut listeners) } else { vec![] };
         hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listeners))?);
     }

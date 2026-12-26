@@ -30,7 +30,8 @@ enum Part {
     Whole(u8, Vec<u8>),
 }
 /// Where the tests stand among each other.
-const TESTS: [&str; 19] = ["$size", "$eq", "$lte", "$lt", "$gt", "$gte", "$regex", "$mod", "$exists", "$in", "$bitsAllSet", "$bitsAllClear", "$bitsAnySet", "$bitsAnyClear", "$not", "$nor", "$type", "$geoIntersects", "$geoWithin"];
+const TESTS: [&str; 19] =
+    ["$size", "$eq", "$lte", "$lt", "$gt", "$gte", "$regex", "$mod", "$exists", "$in", "$bitsAllSet", "$bitsAllClear", "$bitsAnySet", "$bitsAnyClear", "$not", "$nor", "$type", "$geoIntersects", "$geoWithin"];
 const FIRST: u8 = 4;
 const TEXT: u8 = FIRST + 40;
 const HINT: u8 = FIRST + 26;
@@ -601,17 +602,22 @@ impl Tree<'_> {
         let express = match &p.access {
             _ if s.hinted || s.skip > 0 || s.keys || s.bounded || !matches!(s.name, "" | "UPDATE" | "DELETE") => None,
             Access::Ids(v) if v.len() == 1 && only("_id") && self.c.options().clustered.is_none() => Some(("_id_", id_key())),
-            Access::Index { name, key_doc, .. } if s.name.is_empty() && s.limit == 1 && s.sort.is_empty() && iter(key_doc).next().is_some_and(|e| only(&String::from_utf8_lossy(e.key))) => Some((&name[..], key_doc.clone())),
+            Access::Index { name, key_doc, .. } if s.name.is_empty() && s.limit == 1 && s.sort.is_empty() && iter(key_doc).next().is_some_and(|e| only(&String::from_utf8_lossy(e.key))) => {
+                Some((&name[..], key_doc.clone()))
+            }
             _ => None,
         };
         if let Some((name, key)) = express {
             let mut o = vec![];
             let d = o.begin();
-            o.str("stage", match s.name {
-                "" => "EXPRESS_IXSCAN",
-                "UPDATE" => "EXPRESS_UPDATE",
-                _ => "EXPRESS_DELETE",
-            });
+            o.str(
+                "stage",
+                match s.name {
+                    "" => "EXPRESS_IXSCAN",
+                    "UPDATE" => "EXPRESS_UPDATE",
+                    _ => "EXPRESS_DELETE",
+                },
+            );
             o.doc("keyPattern", &key);
             o.str("indexName", name);
             if let Some((doc, _)) = &s.proj {

@@ -232,7 +232,10 @@ impl Step for Documents {
                 let shown = shown(&x);
                 return err(
                     40228,
-                    format!("elements within the array passed to $documents must evaluate to an object, but resulting value was: {shown}. Type of resulting value: '{}'. Input document: {{_tempDocumentsField: {shown}}}", type_name(x.t)),
+                    format!(
+                        "elements within the array passed to $documents must evaluate to an object, but resulting value was: {shown}. Type of resulting value: '{}'. Input document: {{_tempDocumentsField: {shown}}}",
+                        type_name(x.t)
+                    ),
                 );
             }
             made(x.v)?;

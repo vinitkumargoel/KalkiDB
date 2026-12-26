@@ -1,9 +1,9 @@
 //! Users and roles: the commands that make, change and list them, and the system collections they show up in.
-use crate::params;
 use crate::auth::{self, Mech};
 use crate::bson::*;
 use crate::cmd::{Cx, Need, Spec};
 use crate::err::*;
+use crate::params;
 use crate::query;
 use crate::rights::{self, On};
 use crate::store::{Catalog, Role, User, put_roles};
@@ -358,6 +358,18 @@ fn put_inherited(cat: &Catalog, roles: &[Name], o: &mut Vec<u8>) {
     put_roles(o, "inheritedRoles", &all);
     rights::put(o, "inheritedPrivileges", &rights::privileges(cat, roles));
     put_ranges(cat, &all, o);
+}
+/// Roles as $$USER_ROLES gives them.
+pub fn listed(roles: &[Name]) -> V<'static> {
+    V::array(roles.iter().map(|(role, db)| {
+        let mut o = Vec::new();
+        let d = o.begin();
+        o.str("_id", &format!("{db}.{role}"));
+        o.str("role", role);
+        o.str("db", db);
+        o.end(d);
+        V::own(DOC, o)
+    }))
 }
 fn put_ranges(cat: &Catalog, roles: &[Name], o: &mut Vec<u8>) {
     let l = roles.iter().filter_map(|r| rights::role(cat, r)).filter(|r| !r.limits.is_empty()).map(|r| ranges(&r.limits));

@@ -323,7 +323,9 @@ fn top(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for (ns, n) in all {
         let kinds = |pick: &[usize]| [0, 1].map(|i| pick.iter().map(|k| n[2 * k + i]).sum::<u64>());
         let c = o.begin_el(DOC, ns.as_bytes());
-        for (name, pick) in [("total", &[0, 1, 2, 3, 4, 5, 6][..]), ("readLock", &[0, 1, 5]), ("writeLock", &[2, 3, 4, 6]), (USES[0], &[0]), (USES[1], &[1]), (USES[2], &[2]), (USES[3], &[3]), (USES[4], &[4]), (USES[5], &[5, 6])] {
+        for (name, pick) in
+            [("total", &[0, 1, 2, 3, 4, 5, 6][..]), ("readLock", &[0, 1, 5]), ("writeLock", &[2, 3, 4, 6]), (USES[0], &[0]), (USES[1], &[1]), (USES[2], &[2]), (USES[3], &[3]), (USES[4], &[4]), (USES[5], &[5, 6])]
+        {
             let [count, time] = kinds(pick);
             let x = o.begin_el(DOC, name.as_bytes());
             o.int("time", time as i64);

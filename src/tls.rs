@@ -244,7 +244,13 @@ fn load(o: &Options) -> Result<Loaded, String> {
     }
     let (mut roots, mut servers) = (RootCertStore::empty(), RootCertStore::empty());
     let (shown, shown_key) = if o.member.is_empty() { (chain.clone(), own.clone_key()) } else { (certs(&o.member)?, key(&o.member, &o.member_password)?) };
-    let ca = if !o.member_ca.is_empty() { o.member_ca.clone() } else if !o.ca.is_empty() { o.ca.clone() } else { system_ca()? };
+    let ca = if !o.member_ca.is_empty() {
+        o.member_ca.clone()
+    } else if !o.ca.is_empty() {
+        o.ca.clone()
+    } else {
+        system_ca()?
+    };
     let list = certs(&ca)?;
     if o.ca.is_empty() && o.member_ca.is_empty() {
         roots.add_parsable_certificates(list); // not ours to correct
@@ -658,7 +664,13 @@ fn moment(tag: u8, t: &[u8]) -> Option<i64> {
     let digits: Vec<i64> = t.iter().filter(|b| b.is_ascii_digit()).map(|b| (b - b'0') as i64).collect();
     let (year, rest) = digits.split_at_checked(if tag == 0x17 { 2 } else { 4 })?;
     let year = year.iter().fold(0, |a, b| a * 10 + b);
-    let year = if tag != 0x17 { year } else if year < 50 { year + 2000 } else { year + 1900 };
+    let year = if tag != 0x17 {
+        year
+    } else if year < 50 {
+        year + 2000
+    } else {
+        year + 1900
+    };
     let two = |i: usize| Some(rest.get(i * 2)? * 10 + rest.get(i * 2 + 1)?);
     let days = crate::date::days(year, two(0)?, two(1)?);
     Some((((days * 24 + two(2)?) * 60 + two(3)?) * 60 + two(4)?) * 1000)

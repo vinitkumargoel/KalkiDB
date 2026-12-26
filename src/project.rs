@@ -60,7 +60,7 @@ fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
 /// Says that an error is about a stage's argument.
 fn invalid(stage: &str, mut e: Err) -> Err {
     // what documents carry is looked at when the whole pipeline is known
-    if e.code != 40218 {
+    if !matches!(e.code, 40218 | 10071200) {
         e.msg.insert_str(0, &format!("Invalid {stage} :: caused by :: "));
     }
     e
@@ -336,9 +336,7 @@ impl Proj {
             return err(51272, "Invalid $project :: caused by :: projection specification must have at least one field");
         }
         let mut c = Spec { find, ..Default::default() };
-        c.doc(d, "").map_err(|e| {
-            if find { e } else { invalid("$project", e) }
-        })?;
+        c.doc(d, "").map_err(|e| if find { e } else { invalid("$project", e) })?;
         let include = c.including || !c.excluding && (c.id == Some(true) || c.elem && !c.slice);
         let mut n = c.n;
         if let Some(i) = n.iter().position(|x| &*x.0 == b"_id" && matches!((&x.1, include), (Child::Keep, false) | (Child::Drop, true))) {

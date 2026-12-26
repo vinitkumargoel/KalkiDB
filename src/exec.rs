@@ -5,11 +5,11 @@ use crate::err::*;
 use crate::expr;
 use crate::index::{Index, NO_RID};
 use crate::log::Log;
+use crate::mvcc::{Overlay, Seen, View, WAIT};
 use crate::plan::{self, Access, Choice, Plan, Want};
 use crate::project::Proj;
 use crate::query::{M, Path};
 use crate::search::{self, Hits};
-use crate::mvcc::{Overlay, Seen, View, WAIT};
 use crate::state::{self, Setting};
 use crate::store::{Coll, Data, Db};
 use crate::work;
@@ -49,7 +49,24 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, score: None, blocked: None }
+        Run {
+            deadline: None,
+            budget: i64::MAX,
+            changes: 0,
+            killed: None,
+            gone: None,
+            docs: 0,
+            keys: 0,
+            scans: 0,
+            sorts: 0,
+            plan: String::new(),
+            plan_detail: None,
+            view: None,
+            settings: None,
+            filtered: false,
+            score: None,
+            blocked: None,
+        }
     }
 }
 impl Run {
@@ -347,7 +364,16 @@ impl Scan {
                     if at.begun && ids.up && ids.off(at.rid).is_none() {
                         return err(136, format!("CollectionScan died due to position in capped collection being deleted. Last seen record id: RecordId({})", at.rid as i64 + 1));
                     }
-                    let (mut place, end) = (if at.begun { ids.place(at.rid) as i64 } else if *back { ids.len() as i64 } else { -1 }, ids.len() as i64);
+                    let (mut place, end) = (
+                        if at.begun {
+                            ids.place(at.rid) as i64
+                        } else if *back {
+                            ids.len() as i64
+                        } else {
+                            -1
+                        },
+                        ids.len() as i64,
+                    );
                     loop {
                         place += if *back { -1 } else { 1 };
                         if place < 0 || place >= end {
@@ -525,7 +551,16 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
     loop {
         let d = c.look()?;
         let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: q.bounds.as_deref() };
+        let w = Want {
+            filter: &q.filter,
+            sort: &q.sort,
+            limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 },
+            hint: hint.as_ref(),
+            fields: q.fields.as_deref(),
+            only: only.as_ref().map(|o| &o.0[..]),
+            nulls: q.nulls,
+            bounds: q.bounds.as_deref(),
+        };
         match plan::choose(&d, &w)? {
             // settings that no plan can follow are passed over
             Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.1 && !o.0.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
@@ -931,7 +966,10 @@ impl<'a> Target<'a> {
             return err(263, format!("Cannot write to a time-series collection in a multi-document transaction: {}", self.c.ns));
         }
         if self.view.is_some_and(|v| self.c.drop.load(Acquire) || self.c.altered.load(Acquire) > v.snap.ts) {
-            return err(crate::mvcc::CONFLICT, format!("Caused by :: Unable to write to collection '{}' due to catalog changes; please retry the operation :: Please retry your operation or multi-document transaction.", self.c.ns));
+            return err(
+                crate::mvcc::CONFLICT,
+                format!("Caused by :: Unable to write to collection '{}' due to catalog changes; please retry the operation :: Please retry your operation or multi-document transaction.", self.c.ns),
+            );
         }
         Ok(())
     }

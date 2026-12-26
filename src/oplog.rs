@@ -230,7 +230,11 @@ fn how(w: &El, n: &El, on: On) -> How {
     }
     let mut b = vec![];
     let Some((list, d)) = on else {
-        if n.t == DOC { diff(w.v, n.v, None, &mut b) } else { diff_array(w.v, n.v, None, &mut b) }
+        if n.t == DOC {
+            diff(w.v, n.v, None, &mut b)
+        } else {
+            diff_array(w.v, n.v, None, &mut b)
+        }
         return if b.len() < n.v.len() { How::Inside(b) } else { How::Whole };
     };
     let part: Vec<&Touched> = list.iter().filter(|t| t.0.get(d).is_some_and(|s| **s == *n.key || s.first() == Some(&b'$') && n.key.iter().all(u8::is_ascii_digit))).copied().collect();
@@ -247,7 +251,11 @@ fn how(w: &El, n: &El, on: On) -> How {
     if n.t == ARRAY && part.iter().any(|t| t.0[d + 1].starts_with(b"$")) && iter(w.v).zip(iter(n.v)).filter(|(a, b)| a.t != b.t || a.v != b.v).nth(1).is_some() {
         return How::Whole;
     }
-    if n.t == DOC { diff(w.v, n.v, Some((&part, d + 1)), &mut b) } else { diff_array(w.v, n.v, Some((&part, d + 1)), &mut b) }
+    if n.t == DOC {
+        diff(w.v, n.v, Some((&part, d + 1)), &mut b)
+    } else {
+        diff_array(w.v, n.v, Some((&part, d + 1)), &mut b)
+    }
     How::Inside(b)
 }
 /// The difference between two versions of a document in the oplog's own form: d (removed), u (changed), i (new) and s<field>

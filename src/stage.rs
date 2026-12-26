@@ -38,7 +38,8 @@ impl In {
 }
 const MAX_STAGES: usize = 1000;
 /// Stages that make their own documents, and so come first.
-const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream"];
+const FIRST: &[&str] =
+    &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream"];
 /// Those of them that no collection is needed for.
 const ALONE: &[&str] = &["$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog"];
 
@@ -57,7 +58,7 @@ fn shown(name: &str) -> &str {
 }
 
 pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
-    let mut v = meta::knowing(0, || parse_in(p, at, In::Top))?;
+    let mut v = expr::folding("Failed to optimize pipeline", || meta::knowing(0, || parse_in(p, at, In::Top)))?;
     // each stage calls the next, so their number is also a depth
     if count(&v) > MAX_STAGES {
         return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
@@ -599,8 +600,9 @@ fn lookup(e: &El, at: &At) -> Res<Stage> {
         Some(_) if local.is_some() != foreign.is_some() => return err(PARSE, "$lookup requires both or neither of 'localField' and 'foreignField' to be specified"),
         _ => {}
     }
-    let lets = variables(get(d, b"let"))?;
-    let pipe = given.map_or(Ok(vec![]), |p| nested(NAME, &p, from, at, In::Lookup))?;
+    let lets = expr::ignored(|| variables(get(d, b"let")))?;
+    // it is worked out for each document, so an error in a constant part shows only then
+    let pipe = given.map_or(Ok(vec![]), |p| expr::giving(lets.iter().map(|l| &l.0[..]), || expr::ignored(|| nested(NAME, &p, from, at, In::Lookup))))?;
     if local.is_some() && matches!(pipe.first(), Some(Stage::GeoNear(_))) {
         return err(40603, geonear::LATE); // the match on foreignField goes before it
     }
@@ -651,7 +653,8 @@ fn facet(e: &El, at: &At) -> Res<Stage> {
         }
     }
     let one = |p: El| {
-        let v = meta::knowing(meta::known(), || parse_in(&p, &At { db: at.db, coll: at.coll.or(Some("")) }, In::Facet))?;
+        let of = At { db: at.db, coll: at.coll.or(Some("")) };
+        let v = expr::folding("Failed to optimize pipeline", || meta::knowing(meta::known(), || parse_in(&p, &of, In::Facet)))?;
         Ok((key_str(p.key)?.to_string(), v))
     };
     Ok(Stage::Facet(iter(e.v).map(one).collect::<Res<_>>()?))

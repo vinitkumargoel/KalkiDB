@@ -211,7 +211,15 @@ impl Dec {
             Inf(false) => 3,
         };
         let (Num { neg: na, coef: ca, exp: ea }, Num { neg: nb, coef: cb, exp: eb }) = (self, o) else { return rank(self).cmp(&rank(o)) };
-        let sign = |neg: bool, c: u128| if c == 0 { 0 } else if neg { -1 } else { 1 };
+        let sign = |neg: bool, c: u128| {
+            if c == 0 {
+                0
+            } else if neg {
+                -1
+            } else {
+                1
+            }
+        };
         let (sa, sb) = (sign(na, ca), sign(nb, cb));
         if sa != sb || sa == 0 {
             return sa.cmp(&sb);
@@ -361,7 +369,13 @@ impl Dec {
             (Inf(_), _) => return self,
             (_, Inf(_)) => return o,
             // the one with the higher exponent first
-            (Num { exp: x, .. }, Num { exp: y, .. }) => if x >= y { (self, o) } else { (o, self) },
+            (Num { exp: x, .. }, Num { exp: y, .. }) => {
+                if x >= y {
+                    (self, o)
+                } else {
+                    (o, self)
+                }
+            }
         };
         let (Num { neg: na, coef: ca, exp: ea }, Num { neg: nb, coef: cb, exp: eb }) = (a, b) else { return Nan };
         if ca == 0 {
@@ -504,7 +518,13 @@ impl Dec {
             return if d < 0.0 { o.reverse() } else { o };
         }
         if self.is_zero() || d == 0.0 {
-            return if self.is_zero() { Ordering::Equal } else if self.is_neg() { Ordering::Less } else { Ordering::Greater };
+            return if self.is_zero() {
+                Ordering::Equal
+            } else if self.is_neg() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
         }
         if let Num { neg, coef, exp } = self
             && let Some(o) = cmp_exact(coef, exp, d.abs())
@@ -662,7 +682,13 @@ mod tests {
     }
     impl Dec {
         fn coef_sign(self) -> Ordering {
-            if self.is_zero() { Ordering::Equal } else if self.is_neg() { Ordering::Less } else { Ordering::Greater }
+            if self.is_zero() {
+                Ordering::Equal
+            } else if self.is_neg() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
         }
     }
     #[test]

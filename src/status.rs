@@ -6,8 +6,8 @@ use crate::err::*;
 use crate::exec::now_ms;
 use crate::server;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::{LazyLock, Mutex};
 
 pub const BYTES_IN: usize = 16; // what comes before keeps two threads off one cache line
 pub const BYTES_OUT: usize = 17;
@@ -183,9 +183,54 @@ pub fn signed_in(mech: &str, early: bool, ok: Option<bool>) {
 
 /// The stages of pipelines, counted by use.
 pub const STAGES: &[&str] = &[
-    "$addFields", "$bucket", "$bucketAuto", "$changeStream", "$changeStreamSplitLargeEvent", "$collStats", "$count", "$currentOp", "$densify", "$documents", "$facet", "$fill", "$geoNear", "$graphLookup", "$group", "$indexStats", "$limit", "$listCachedAndActiveUsers",
-    "$listCatalog", "$listClusterCatalog", "$listLocalSessions", "$listSampledQueries", "$listSearchIndexes", "$listSessions", "$lookup", "$match", "$merge", "$out", "$planCacheStats", "$project", "$querySettings", "$queryStats", "$redact", "$replaceRoot", "$replaceWith",
-    "$sample", "$search", "$searchMeta", "$set", "$setWindowFields", "$shardedDataDistribution", "$skip", "$sort", "$sortByCount", "$unionWith", "$unset", "$unwind", "$vectorSearch",
+    "$addFields",
+    "$bucket",
+    "$bucketAuto",
+    "$changeStream",
+    "$changeStreamSplitLargeEvent",
+    "$collStats",
+    "$count",
+    "$currentOp",
+    "$densify",
+    "$documents",
+    "$facet",
+    "$fill",
+    "$geoNear",
+    "$graphLookup",
+    "$group",
+    "$indexStats",
+    "$limit",
+    "$listCachedAndActiveUsers",
+    "$listCatalog",
+    "$listClusterCatalog",
+    "$listLocalSessions",
+    "$listSampledQueries",
+    "$listSearchIndexes",
+    "$listSessions",
+    "$lookup",
+    "$match",
+    "$merge",
+    "$out",
+    "$planCacheStats",
+    "$project",
+    "$querySettings",
+    "$queryStats",
+    "$redact",
+    "$replaceRoot",
+    "$replaceWith",
+    "$sample",
+    "$search",
+    "$searchMeta",
+    "$set",
+    "$setWindowFields",
+    "$shardedDataDistribution",
+    "$skip",
+    "$sort",
+    "$sortByCount",
+    "$unionWith",
+    "$unset",
+    "$unwind",
+    "$vectorSearch",
 ];
 static USED: [AtomicU64; STAGES.len()] = [const { AtomicU64::new(0) }; STAGES.len()];
 pub fn stage(name: &str) {
@@ -321,7 +366,11 @@ fn catalog(srv: &Server, all: bool, v: &mut HashMap<&str, V<'static>>) -> Res<()
         ("catalogStats/clustered", clustered),
         ("catalogStats/timeseries", series),
         ("catalogStats/views", views),
-        ("catalogStats/capped", capped), ("catalogStats/internalCollections", own), ("catalogStats/systemProfile", prof), ("indexStats/count", total)] {
+        ("catalogStats/capped", capped),
+        ("catalogStats/internalCollections", own),
+        ("catalogStats/systemProfile", prof),
+        ("indexStats/count", total),
+    ] {
         v.insert(k, V::i64(n));
     }
     for ((c, a), s) in FEATURES.iter().zip(sum) {

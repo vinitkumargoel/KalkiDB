@@ -180,7 +180,11 @@ impl Graph {
         if let Some(c) = env.db.coll(&format!("{}.{}", env.dbname, self.from))? {
             let v = self.start.run(doc)?;
             let v = v.el();
-            if v.t == ARRAY { iter(v.v).for_each(|x| w.look_for(&x)) } else { w.look_for(&v) }
+            if v.t == ARRAY {
+                iter(v.v).for_each(|x| w.look_for(&x))
+            } else {
+                w.look_for(&v)
+            }
             let mut level = 0;
             while !w.next.is_empty() {
                 let links = std::mem::take(&mut w.next);

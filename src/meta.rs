@@ -35,6 +35,7 @@ pub fn knowing<T>(what: u8, f: impl FnOnce() -> T) -> T {
 fn missing<T>(what: &str) -> Res<T> {
     err(40218, format!("query requires {what} metadata, but it is not available"))
 }
+const NAMES: [&str; 9] = ["score", "scoreDetails", "randVal", "recordId", "indexKey", "searchHighlights", "searchScoreDetails", "searchSequenceToken", "timeseriesBucketMinTime"];
 /// The argument of a `$meta` expression.
 pub fn parse(e: &El) -> Res<Ex> {
     let Some(name) = e.as_str() else { return err(17307, "$meta only supports string arguments") };
@@ -49,11 +50,12 @@ pub fn parse(e: &El) -> Res<Ex> {
         "searchRootDocumentId" => return missing("$search root document id"),
         "stream" => return err(9692105, "Unsupported $meta field: stream"),
         "sortKey" => return Ok(Ex::Const(V::own(ARRAY, EMPTY.to_vec()))),
-        "score" | "scoreDetails" => {}
-        "randVal" | "recordId" | "indexKey" | "searchHighlights" | "searchScoreDetails" | "searchSequenceToken" | "timeseriesBucketMinTime" => {}
-        _ => return err(17308, format!("Unsupported $meta field: {name}")),
+        _ => {}
     }
-    Ok(Ex::Fn("$meta", vec![Ex::Const(V::own(STR, e.v.to_vec()))]))
+    match NAMES.iter().find(|n| **n == name) {
+        Some(n) => Ok(Ex::Meta(n)),
+        None => err(17308, format!("Unsupported $meta field: {name}")),
+    }
 }
 /// The sort key for `{field: {$meta: ...}}`.
 pub fn sort_path(m: &El) -> Res<Path> {
@@ -72,6 +74,9 @@ pub fn sort_path(m: &El) -> Res<Path> {
 
 /// What `$meta` gives. Documents of another collection may come without a score.
 pub fn value(name: &str) -> Res<V<'static>> {
+    if name.starts_with("$$") {
+        return err(51144, format!("Builtin variable '{name}' is not available"));
+    }
     let v = NOW.with_borrow(|m| get(m, name.as_bytes()).map(|e| V::of(e).owned()));
     match v {
         None if matches!(name, "score" | "scoreDetails") => missing(name),

@@ -31,14 +31,54 @@ fn provenance(of: &str, e: &El) -> Res<()> {
 pub fn writes(name: &str) -> bool {
     matches!(
         name,
-        "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "aggregate" | "applyOps" | "appendOplogNote"
-            | "create" | "createIndexes" | "drop" | "dropDatabase" | "dropIndexes" | "deleteIndexes" | "collMod" | "renameCollection"
-            | "cloneCollectionAsCapped" | "convertToCapped" | "createSearchIndexes" | "updateSearchIndex" | "analyze"
-            | "createUser" | "updateUser" | "dropUser" | "dropAllUsersFromDatabase" | "grantRolesToUser" | "revokeRolesFromUser"
-            | "createRole" | "updateRole" | "dropRole" | "dropAllRolesFromDatabase" | "grantRolesToRole" | "revokeRolesFromRole"
-            | "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "_mergeAuthzCollections" | "commitTransaction" | "abortTransaction"
-            | "setDefaultRWConcern" | "setFeatureCompatibilityVersion" | "setClusterParameter" | "setUserWriteBlockMode"
-            | "setQuerySettings" | "removeQuerySettings" | "configureQueryAnalyzer" | "setIndexCommitQuorum" | "cleanupOrphaned"
+        "insert"
+            | "update"
+            | "delete"
+            | "findAndModify"
+            | "findandmodify"
+            | "bulkWrite"
+            | "aggregate"
+            | "applyOps"
+            | "appendOplogNote"
+            | "create"
+            | "createIndexes"
+            | "drop"
+            | "dropDatabase"
+            | "dropIndexes"
+            | "deleteIndexes"
+            | "collMod"
+            | "renameCollection"
+            | "cloneCollectionAsCapped"
+            | "convertToCapped"
+            | "createSearchIndexes"
+            | "updateSearchIndex"
+            | "analyze"
+            | "createUser"
+            | "updateUser"
+            | "dropUser"
+            | "dropAllUsersFromDatabase"
+            | "grantRolesToUser"
+            | "revokeRolesFromUser"
+            | "createRole"
+            | "updateRole"
+            | "dropRole"
+            | "dropAllRolesFromDatabase"
+            | "grantRolesToRole"
+            | "revokeRolesFromRole"
+            | "grantPrivilegesToRole"
+            | "revokePrivilegesFromRole"
+            | "_mergeAuthzCollections"
+            | "commitTransaction"
+            | "abortTransaction"
+            | "setDefaultRWConcern"
+            | "setFeatureCompatibilityVersion"
+            | "setClusterParameter"
+            | "setUserWriteBlockMode"
+            | "setQuerySettings"
+            | "removeQuerySettings"
+            | "configureQueryAnalyzer"
+            | "setIndexCommitQuorum"
+            | "cleanupOrphaned"
     )
 }
 
@@ -96,7 +136,7 @@ fn subtype(t: u8) -> &'static str {
     }
 }
 
-/// Checks the cluster time a client passes along. 
+/// Checks the cluster time a client passes along.
 pub fn cluster_time(name: &str, e: &El) -> Res<()> {
     if e.is_nullish() {
         return Ok(());
@@ -298,10 +338,7 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
         return err(72, "atClusterTime field can be set only if level is equal to snapshot");
     }
     if at && after {
-        return err(
-            72,
-            "Specifying a timestamp for readConcern snapshot in a causally consistent session is not allowed. See https://docs.mongodb.com/manual/core/read-isolation-consistency-recency/#causal-consistency",
-        );
+        return err(72, "Specifying a timestamp for readConcern snapshot in a causally consistent session is not allowed. See https://docs.mongodb.com/manual/core/read-isolation-consistency-recency/#causal-consistency");
     }
     let (name, set) = (cx.name, cx.srv.repl.is_some());
     // a transaction reads by the concern its first command brings, whichever that is

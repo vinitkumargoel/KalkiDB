@@ -50,7 +50,11 @@ fn in_use(what: u8) -> bool {
     IN_USE.load(Relaxed) & what != 0
 }
 fn set_use(what: u8, on: bool) {
-    if on { IN_USE.fetch_or(what, Release) } else { IN_USE.fetch_and(!what, Release) };
+    if on {
+        IN_USE.fetch_or(what, Release)
+    } else {
+        IN_USE.fetch_and(!what, Release)
+    };
 }
 
 /// What there is to do before a command runs.

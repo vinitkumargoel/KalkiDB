@@ -3,14 +3,14 @@
 //! What a transaction has written so far stays in its own `Overlay`s until it commits.
 use crate::bson::*;
 use crate::err::*;
+use crate::exec::now_ms;
 use crate::index::{Index, MAX_KEY, cut_key};
 use crate::log::{Log, Snap};
-use crate::exec::now_ms;
 use crate::store::{Coll, Data, write_whole};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 /// A transaction has claimed the document or key: wait for its end and try again.
 pub const WAIT: i32 = -3;
@@ -337,8 +337,7 @@ impl Changes {
                     Some(_) => {}
                 }
             }
-            if let Some(x) = &d.extra
-            {
+            if let Some(x) = &d.extra {
                 // in use when this transaction began
                 if x.freed.get(&k).is_some_and(|t| *t > ts) {
                     return dup();

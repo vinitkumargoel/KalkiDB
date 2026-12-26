@@ -15,7 +15,20 @@ fn absent<T>(at: &str) -> Res<T> {
 }
 /// Options that clients have no use for, because members of a cluster send them to each other.
 pub fn internal(k: &[u8]) -> bool {
-    matches!(k, b"$configServerState" | b"$replData" | b"$oplogQueryData" | b"$traceCtx" | b"tracking_info" | b"coordinator" | b"expectPrefix" | b"databaseVersion" | b"shardVersion" | b"requestGossipRoutingCache" | b"versionContext")
+    matches!(
+        k,
+        b"$configServerState"
+            | b"$replData"
+            | b"$oplogQueryData"
+            | b"$traceCtx"
+            | b"tracking_info"
+            | b"coordinator"
+            | b"expectPrefix"
+            | b"databaseVersion"
+            | b"shardVersion"
+            | b"requestGossipRoutingCache"
+            | b"versionContext"
+    )
 }
 /// How MongoDB reads the value of an option.
 enum Kind {
@@ -255,7 +268,10 @@ pub fn option(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
 /// The commands that read or write the documents of a collection, or say how it is made.
 fn takes_raw(cmd: &str) -> bool {
     matches!(cmd, "find" | "aggregate" | "count" | "distinct" | "getMore" | "killCursors" | "explain" | "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite")
-        || matches!(cmd, "create" | "collMod" | "collStats" | "collstats" | "createIndexes" | "dropIndexes" | "deleteIndexes" | "listIndexes" | "listCollections" | "drop" | "renameCollection" | "dataSize" | "planCacheClear")
+        || matches!(
+            cmd,
+            "create" | "collMod" | "collStats" | "collstats" | "createIndexes" | "dropIndexes" | "deleteIndexes" | "listIndexes" | "listCollections" | "drop" | "renameCollection" | "dataSize" | "planCacheClear"
+        )
 }
 fn whole_ms(at: &str, name: &str, e: &El) -> Res<i64> {
     if !e.is_num() {

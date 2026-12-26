@@ -45,7 +45,24 @@ pub struct Other {
 }
 impl Other {
     pub fn new(id: i64, host: &str) -> Other {
-        Other { id, host: host.into(), heard: None, since: None, answered: 0, called: 0, role: Role::Unknown, term: -1, applied: NEVER, durable: NEVER, config: (-2, -1), elected: None, source: String::new(), ping: 0, message: String::new(), avoid: None }
+        Other {
+            id,
+            host: host.into(),
+            heard: None,
+            since: None,
+            answered: 0,
+            called: 0,
+            role: Role::Unknown,
+            term: -1,
+            applied: NEVER,
+            durable: NEVER,
+            config: (-2, -1),
+            elected: None,
+            source: String::new(),
+            ping: 0,
+            message: String::new(),
+            avoid: None,
+        }
     }
     pub fn up(&self, within: Duration) -> bool {
         self.heard.is_some_and(|t| t.elapsed() < within)
@@ -378,7 +395,15 @@ impl Repl {
     fn reached(&self, srv: &Server, st: &State, disk: bool) -> Vec<u64> {
         let (Some((first, _)), term) = (st.elected, st.kept.term as u32) else { return vec![0; st.others.len()] };
         let own = if disk { srv.db.log.durable() } else { srv.db.log.last() };
-        let at = |i: usize, x: &Other| if Some(i) == st.me { own } else if disk { x.durable } else { x.applied };
+        let at = |i: usize, x: &Other| {
+            if Some(i) == st.me {
+                own
+            } else if disk {
+                x.durable
+            } else {
+                x.applied
+            }
+        };
         st.others.iter().enumerate().map(|(i, x)| at(i, x)).map(|s| if s.term == term && s.ts >= first { s.ts } else { 0 }).collect()
     }
     /// Moves the commit point on when a majority has got further.

@@ -2,7 +2,6 @@
 use crate::admin;
 use crate::agg::{self, Agg, Env, Stage};
 use crate::apply;
-use crate::stage::{self, At};
 use crate::auth::{self, Scram};
 use crate::bson::*;
 use crate::bulk;
@@ -10,23 +9,24 @@ use crate::check;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
+use crate::explain;
+use crate::expr;
+use crate::follow::{self, Stream, Tap};
+use crate::hash::crc32c;
 use crate::log::PUT;
 use crate::member::Owed;
 use crate::mvcc::{CONFLICT, View, WAIT};
-use crate::expr;
-use crate::explain;
-use crate::follow::{self, Stream, Tap};
-use crate::hash::crc32c;
+use crate::oplog;
 use crate::options::{Options, invalid};
 use crate::params;
 use crate::project::Proj;
 use crate::query::{self, M};
-use crate::oplog;
 use crate::repl::{self, Repl};
 use crate::rights::{self, On, Priv};
 use crate::search::absent;
 use crate::server;
 use crate::session::{self, Concern, W};
+use crate::stage::{self, At};
 use crate::state;
 use crate::status::{self, Event, Stats};
 use crate::store::{Catalog, Coll, Db, MAX_DOC, Made, USED};
@@ -222,6 +222,8 @@ pub struct Session {
     /// the rights, and there is no such user.
     pub ids: Vec<[u8; 16]>,
     pub privs: Vec<Priv>,
+    /// The roles of the users, those they inherit too, as $$USER_ROLES has them.
+    pub roles: Option<Arc<V<'static>>>,
     pub ver: u64,
     pub scram: Option<Scram>,
     /// Raised when the client leaves while a command of its runs.
@@ -592,7 +594,33 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
+    let mut cx = Cx {
+        srv,
+        sess,
+        body,
+        seqs,
+        db,
+        name,
+        arg,
+        run: Run::default(),
+        nret: 0,
+        did: [0; 3],
+        nmod: 0,
+        open: false,
+        parts: 0,
+        ns: None,
+        command: None,
+        lsn: 0,
+        ok: false,
+        stats,
+        held: None,
+        concern: None,
+        failed: false,
+        retried: vec![],
+        until,
+        needs: vec![],
+        asks: Asks::default(),
+    };
     let profiling = srv.db.profiling.load(Relaxed);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
@@ -859,7 +887,33 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() };
+        let mut x = Cx {
+            srv: self.srv,
+            sess: self.sess,
+            body,
+            seqs: &[],
+            db,
+            name,
+            arg,
+            run,
+            nret: 0,
+            did: [0; 3],
+            nmod: 0,
+            open: false,
+            parts: 0,
+            ns: None,
+            command: None,
+            lsn: 0,
+            ok: false,
+            stats: self.stats,
+            held: None,
+            concern: None,
+            failed: false,
+            retried: vec![],
+            until: None,
+            needs: vec![],
+            asks: Asks::default(),
+        };
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -917,9 +971,12 @@ impl<'a> Cx<'a> {
                 s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
                 s.users = s.ids.iter().filter_map(|id| cat.users.iter().find(|u| u.id == *id)).map(|u| (u.name.clone(), u.db.clone())).collect();
             }
-            s.privs = rights::privileges(&cat, &roles_of(&cat, s));
+            let roles = roles_of(&cat, s);
+            s.privs = rights::privileges(&cat, &roles);
+            s.roles = Some(Arc::new(users::listed(&rights::closure(&cat, &roles))));
             self.sess.ver = v;
         }
+        expr::set_roles(self.sess.roles.clone());
         Ok(())
     }
     pub fn may(&self, on: &On, act: &str) -> bool {
@@ -1060,7 +1117,11 @@ impl<'a> Cx<'a> {
         let h = self.held.as_ref()?;
         let n = self.stmt(i);
         let d = h.done(n);
-        if d.is_some() { self.retried.push(n) } else { oplog::statement(n, 0) }
+        if d.is_some() {
+            self.retried.push(n)
+        } else {
+            oplog::statement(n, 0)
+        }
         d
     }
     fn did(&mut self, i: usize) {
@@ -1131,9 +1192,11 @@ impl<'a> Cx<'a> {
             return unknown(self.name, k.as_bytes());
         }
         check::once(self.name, self.body)?;
+        expr::set_given(vec![]);
         for e in iter(self.body) {
             check::option(self.name, &e, self.body)?;
             match e.key {
+                b"let" => expr::set_given(e.items().map(|e| String::from_utf8_lossy(e.key).into_owned()).collect()),
                 b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" if e.t == NULL => {}
                 b"readConcern" => {
                     session::read_concern(self, &e)?;
@@ -1229,19 +1292,24 @@ impl<'a> Cx<'a> {
         check::statement(self.name, s)
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
-        let one = |e: El| {
-            let k = query::key_str(e.key)?;
-            if !k.starts_with(|c: char| c.is_ascii_lowercase() || !c.is_ascii()) {
-                return err(PARSE, format!("Invalid 'let' parameter :: caused by :: '{k}' starts with an invalid character for a user variable name"));
-            }
-            let x = expr::parse(&e)?;
+        let one = |e: El, had: &[(String, V<'static>)]| -> Res<(String, V<'static>)> {
+            let k = expr::var_name(query::key_str(e.key)?).map_err(|e| e.inside("Invalid 'let' parameter"))?;
+            let mut x = expr::parse(&e)?;
+            x.bind(had);
             let mut read = vec![];
             if !x.deps(&mut read) || !read.is_empty() {
                 return err(4890500, "Command let Expression tried to access a field, but this is not allowed because Command let Expressions run before the query examines any documents.");
             }
             Ok((k.to_string(), x.run(EMPTY)?))
         };
-        get(from, b"let").iter().flat_map(|l| l.items()).map(one).collect()
+        // each may use the ones before it
+        let mut v: Vec<(String, V<'static>)> = vec![];
+        for e in get(from, b"let").iter().flat_map(|l| l.items()) {
+            expr::set_given(v.iter().map(|v| v.0.clone()).collect());
+            v.push(one(e, &v)?);
+        }
+        expr::set_given(v.iter().map(|v| v.0.clone()).collect());
+        Ok(v)
     }
     pub fn filter(&self, e: Option<El>) -> Res<M> {
         let Some(e) = e else { return Ok(M::True) };
@@ -1267,13 +1335,49 @@ pub fn by_id(filter: &[u8]) -> bool {
 pub fn generic(k: &[u8]) -> bool {
     matches!(
         k,
-        b"$db" | b"lsid" | b"$clusterTime" | b"$readPreference" | b"readConcern" | b"writeConcern" | b"maxTimeMS" | b"comment" | b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" | b"txnNumber" | b"autocommit" | b"startTransaction"
-    ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData") || check::internal(k)
+        b"$db"
+            | b"lsid"
+            | b"$clusterTime"
+            | b"$readPreference"
+            | b"readConcern"
+            | b"writeConcern"
+            | b"maxTimeMS"
+            | b"comment"
+            | b"apiVersion"
+            | b"apiStrict"
+            | b"apiDeprecationErrors"
+            | b"txnNumber"
+            | b"autocommit"
+            | b"startTransaction"
+    ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData")
+        || check::internal(k)
 }
 /// The options of a command, for those whose options MongoDB checks. None: it takes whatever it is given.
 pub fn options(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay", "includeQueryStatsMetrics"],
+        "find" => &[
+            "filter",
+            "limit",
+            "singleBatch",
+            "batchSize",
+            "projection",
+            "sort",
+            "skip",
+            "hint",
+            "collation",
+            "let",
+            "max",
+            "min",
+            "returnKey",
+            "showRecordId",
+            "tailable",
+            "awaitData",
+            "noCursorTimeout",
+            "allowPartialResults",
+            "allowDiskUse",
+            "oplogReplay",
+            "includeQueryStatsMetrics",
+        ],
         "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
         "update" => &["updates", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
         "delete" => &["deletes", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
@@ -1366,8 +1470,35 @@ pub fn collate(name: &str, d: &[u8], c: Option<&Coll>) -> Res<()> {
 }
 /// The commands of MongoDB's stable API that exist here.
 const STABLE: &[&str] = &[
-    "abortTransaction", "aggregate", "bulkWrite", "collMod", "commitTransaction", "count", "create", "createIndexes", "delete", "drop", "dropDatabase", "dropIndexes", "endSessions", "explain", "find", "findAndModify", "getMore", "hello", "insert",
-    "killCursors", "listCollections", "listDatabases", "listIndexes", "ping", "refreshSessions", "renameCollection", "saslContinue", "saslStart", "update",
+    "abortTransaction",
+    "aggregate",
+    "bulkWrite",
+    "collMod",
+    "commitTransaction",
+    "count",
+    "create",
+    "createIndexes",
+    "delete",
+    "drop",
+    "dropDatabase",
+    "dropIndexes",
+    "endSessions",
+    "explain",
+    "find",
+    "findAndModify",
+    "getMore",
+    "hello",
+    "insert",
+    "killCursors",
+    "listCollections",
+    "listDatabases",
+    "listIndexes",
+    "ping",
+    "refreshSessions",
+    "renameCollection",
+    "saslContinue",
+    "saslStart",
+    "update",
 ];
 pub fn hint(d: &[u8]) -> Option<Vec<u8>> {
     let h = get(d, b"hint").filter(|h| !(h.t == DOC && is_empty(h.v)))?;
@@ -1446,7 +1577,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     let filter = cx.filter(get(b, b"filter"))?;
     let proj = match get(b, b"projection") {
         Some(p) if p.t == DOC && !is_empty(p.v) => {
-            let mut p = Proj::parse(p.v, true)?;
+            let mut p = expr::folding("", || Proj::parse(p.v, true))?;
             if !vars.is_empty() {
                 p.bind(&vars);
             }
@@ -1526,7 +1657,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if let Some(id) = plain_id(b).filter(|_| cx.run.view.is_none() && !coll.as_ref().is_some_and(|c| c.series)) {
         let proj = match get(b, b"projection") {
-            Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
+            Some(p) if p.t == DOC && !is_empty(p.v) => Some(expr::folding("", || Proj::parse(p.v, true))?),
             _ => None,
         };
         let c = o.begin_el(DOC, b"cursor");
@@ -1679,10 +1810,11 @@ impl Cur {
             Kind::Find(c, p) => {
                 let m = if p.is_some() { c.q.filter.clone() } else { M::True };
                 let rids = c.rids;
+                let cmd = if cx.name == "getMore" { "getMore" } else { "find" };
                 c.each(db, &mut cx.run, &mut |rid, d| {
                     o.raw(DOC, &idx(i), &[]);
                     let at = o.len();
-                    exec::emit(d, p, &m, o).map_err(|e| e.during("find", &self.ns))?;
+                    exec::emit(d, p, &m, o)?;
                     if rids {
                         o.pop();
                         o.i64("$recordId", rid as i64 + 1);
@@ -1690,7 +1822,8 @@ impl Cur {
                     }
                     i += 1;
                     Ok(i < n && o.len() - start < BATCH_BYTES)
-                })?;
+                })
+                .map_err(|e| e.during(cmd, &self.ns))?;
                 !c.done
             }
             Kind::Agg(a) => {
@@ -1927,7 +2060,12 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
             return err(166, format!("Namespace {ns} is a view, not a collection"));
         }
         if let Some(l) = opt_str(opt_doc(body, "readConcern"), "level").filter(|l| *l != "majority") {
-            return err(72, format!("Command aggregate does not support {{ readConcern: {{ level: \"{l}\", provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage $changeStream cannot run with a readConcern other than 'majority'. Current readConcern: {l}"));
+            return err(
+                72,
+                format!(
+                    "Command aggregate does not support {{ readConcern: {{ level: \"{l}\", provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage $changeStream cannot run with a readConcern other than 'majority'. Current readConcern: {l}"
+                ),
+            );
         }
         let s = Stream::open(&srv.db, cx.db, from, &get(e, b"").unwrap())?;
         follow::check_stages(&p)?;
@@ -2473,7 +2611,8 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                 filter.bind(&vars);
             }
             let Some(u) = get(s, at.u) else { return err(40414, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
-            let mut u = Update::parse(&u, get(s, b"arrayFilters"))?;
+            let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
+            let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
             let mut vars = vars;
             if let Some(c) = get(s, at.c).filter(|c| c.t != NULL) {
                 if !matches!(u, Update::Pipe(_)) {
@@ -2694,8 +2833,9 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(_) if remove => return err(PARSE, "Cannot specify both an 'update' and 'remove'=true"),
         _ if remove && get(b, b"arrayFilters").is_some() => return err(PARSE, "Cannot specify 'arrayFilters' and 'remove'=true"),
         Some(u) => {
+            let vars = cx.vars(b)?;
             let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
-            u.bind(&cx.vars(b)?);
+            u.bind(&vars);
             Some(u)
         }
         None if remove => None,
@@ -2708,7 +2848,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.need(On::Ns(cx.db, name), a)?;
     }
     let proj = match get(b, b"fields") {
-        Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
+        Some(p) if p.t == DOC && !is_empty(p.v) => Some(expr::folding("", || Proj::parse(p.v, true))?),
         _ => None,
     };
     if new && proj.as_ref().is_some_and(|p| p.first) {
@@ -2809,7 +2949,11 @@ fn modified_before(cx: &mut Cx, was: txn::Done, may_insert: bool, new: bool, o: 
         return clash(40609, "is not compatible with previous write in the transaction, which was no findAndModify");
     }
     if !up && !remove && new != (was.flags & oplog::AFTER != 0) {
-        return if new { clash(40611, "wants the document after update returned, but only before update document is stored") } else { clash(40612, "wants the document before update returned, but only after update document is stored") };
+        return if new {
+            clash(40611, "wants the document after update returned, but only before update document is stored")
+        } else {
+            clash(40612, "wants the document before update returned, but only after update document is stored")
+        };
     }
     let l = o.begin_el(DOC, b"lastErrorObject");
     o.i32("n", 1);
@@ -2821,7 +2965,13 @@ fn modified_before(cx: &mut Cx, was: txn::Done, may_insert: bool, new: bool, o: 
         o.raw(id.t, b"upserted", id.v);
     }
     o.end(l);
-    match if up && !new { None } else if new { Some(doc) } else { before } {
+    match if up && !new {
+        None
+    } else if new {
+        Some(doc)
+    } else {
+        before
+    } {
         Some(d) => {
             o.doc("value", &d);
         }

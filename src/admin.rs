@@ -5,7 +5,7 @@ use crate::check;
 use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, Who, op_kind, open_cursor, shown};
 use crate::collation;
 use crate::err::*;
-use crate::exec::{self, find_any, Query, Run, check_live, now_ms};
+use crate::exec::{self, Query, Run, check_live, find_any, now_ms};
 use crate::expr::json;
 use crate::index::Def;
 use crate::oplog;
@@ -1062,8 +1062,34 @@ fn compare(have: &Def, new: &Def) -> Res<bool> {
 }
 /// What an index specification may hold. Options for kinds of index there are none of here have no effect in MongoDB either.
 const INDEX_OPTIONS: &[&str] = &[
-    "key", "name", "unique", "sparse", "partialFilterExpression", "expireAfterSeconds", "hidden", "v", "ns", "background", "storageEngine", "weights", "default_language", "language_override", "textIndexVersion",
-    "2dsphereIndexVersion", "bits", "min", "max", "bucketSize", "collation", "wildcardProjection", "prepareUnique", "dropDups", "clustered", "originalSpec", "coarsestIndexedLevel", "finestIndexedLevel",
+    "key",
+    "name",
+    "unique",
+    "sparse",
+    "partialFilterExpression",
+    "expireAfterSeconds",
+    "hidden",
+    "v",
+    "ns",
+    "background",
+    "storageEngine",
+    "weights",
+    "default_language",
+    "language_override",
+    "textIndexVersion",
+    "2dsphereIndexVersion",
+    "bits",
+    "min",
+    "max",
+    "bucketSize",
+    "collation",
+    "wildcardProjection",
+    "prepareUnique",
+    "dropDups",
+    "clustered",
+    "originalSpec",
+    "coarsestIndexedLevel",
+    "finestIndexedLevel",
 ];
 fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;

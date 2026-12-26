@@ -365,7 +365,11 @@ pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
     if txn {
         allowed(cx, start)?;
     } else if !retryable(cx.name) {
-        return if in_txn(cx.name) || repl::about_data(cx.name) { err(50768, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
+        return if in_txn(cx.name) || repl::about_data(cx.name) {
+            err(50768, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name))
+        } else {
+            err(50889, "It is illegal to provide a txnNumber for this command")
+        };
     }
     if !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");

@@ -482,7 +482,14 @@ impl Stream {
             let key = String::from_utf8_lossy(e.key).into_owned();
             let wrong = |want: &str| err::<()>(TYPE, format!("BSON field '$changeStream.{key}' is the wrong type '{}', expected type '{want}'", type_name(e.t)));
             match e.key {
-                b"allChangesForCluster" | b"showExpandedEvents" | b"showMigrationEvents" | b"allowToRunOnConfigDB" | b"allowToRunOnSystemNS" | b"showSystemEvents" | b"showRawUpdateDescription" | b"matchCollectionUUIDForUpdateLookup" => {
+                b"allChangesForCluster"
+                | b"showExpandedEvents"
+                | b"showMigrationEvents"
+                | b"allowToRunOnConfigDB"
+                | b"allowToRunOnSystemNS"
+                | b"showSystemEvents"
+                | b"showRawUpdateDescription"
+                | b"matchCollectionUUIDForUpdateLookup" => {
                     if e.t != BOOL {
                         wrong("bool")?;
                     }
@@ -857,13 +864,26 @@ fn expand(name: &str, cmd: &[u8], o2: &[u8], to: Option<&Place>, o: &mut Vec<u8>
             let d = o.begin_el(DOC, b"operationDescription");
             rest(o);
             o.end(d);
-            o.str("nsType", if get(cmd, b"viewOn").is_some() { "view" } else if get(cmd, b"timeseries").is_some() { "timeseries" } else { "collection" });
+            o.str(
+                "nsType",
+                if get(cmd, b"viewOn").is_some() {
+                    "view"
+                } else if get(cmd, b"timeseries").is_some() {
+                    "timeseries"
+                } else {
+                    "collection"
+                },
+            );
         }
         "createIndexes" | "dropIndexes" => {
             let d = o.begin_el(DOC, b"operationDescription");
             let a = o.begin_el(ARRAY, b"indexes");
             let x = o.begin_el(DOC, b"0");
-            if name == "dropIndexes" { iter(o2).for_each(|e| o.el(&e)) } else { rest(o) }
+            if name == "dropIndexes" {
+                iter(o2).for_each(|e| o.el(&e))
+            } else {
+                rest(o)
+            }
             o.end(x);
             o.end(a);
             o.end(d);
@@ -911,7 +931,11 @@ impl Changes {
                     (Some(k), key) => {
                         let i = std::str::from_utf8(&key[1..]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
                         at.push(Step1::At(i));
-                        if *k == b's' { self.take(e.v, at) } else { self.set.push((at.clone(), e.t, e.v.to_vec())) }
+                        if *k == b's' {
+                            self.take(e.v, at)
+                        } else {
+                            self.set.push((at.clone(), e.t, e.v.to_vec()))
+                        }
                         at.pop();
                     }
                     _ => {}
@@ -942,7 +966,18 @@ impl Changes {
     }
 }
 fn joined(p: &[Step1]) -> Vec<u8> {
-    let each: Vec<Vec<u8>> = p.iter().map(|s| if let Step1::Field(f) = s { f.clone() } else if let Step1::At(i) = s { i.to_string().into_bytes() } else { vec![] }).collect();
+    let each: Vec<Vec<u8>> = p
+        .iter()
+        .map(|s| {
+            if let Step1::Field(f) = s {
+                f.clone()
+            } else if let Step1::At(i) = s {
+                i.to_string().into_bytes()
+            } else {
+                vec![]
+            }
+        })
+        .collect();
     each.join(&b'.')
 }
 /// The updateDescription of an event.
