@@ -49,7 +49,7 @@ fn spec(json: &str) -> Res<Spec> {
 }
 fn search(json: &str, spec: &Spec) -> Res<Query> {
     let q = bson(json);
-    Query::parse(&El { t: DOC, key: b"$text", v: &q }, Some(spec))
+    Query::parse(&El { t: DOC, key: b"$text", v: &q }, spec)
 }
 
 /// Sentences and their terms, cut and without the common words, in each language.

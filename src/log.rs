@@ -131,6 +131,8 @@ struct Tail {
     dir_dirty: bool,
     /// The newest record's optime, wall clock and term.
     last: Stamp,
+    /// The first optime of that term, as far as known.
+    since: u64,
     /// The newest cluster time heard of or given out.
     clock: u64,
     /// The term this member writes in, or None while it may not: only a primary takes writes.
@@ -369,7 +371,7 @@ impl Log {
             roomy: crate::work::machine() / 2,
             dir,
             base: base.cast(),
-            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0 })),
+            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0 })),
             segs,
             written: Apart(AtomicU64::new(0)),
             pushed: Apart(AtomicU64::new(0)),
@@ -544,7 +546,7 @@ impl Log {
             a.store(newest.ts, Relaxed);
         }
         let t = log.tail.get_mut().unwrap();
-        (t.last, t.clock, t.pushed_ts) = (newest, newest.ts, newest.ts);
+        (t.last, t.since, t.clock, t.pushed_ts) = (newest, newest.ts, newest.ts, newest.ts);
         t.next_slot = taken.iter().rposition(|&x| x).map_or(0, |i| i + 1);
         t.free = (0..t.next_slot).filter(|&i| !taken[i]).map(|i| i as u32).collect();
         if let Some((slot, seq, pos, file)) = last {
@@ -682,15 +684,44 @@ impl Log {
     }
     /// Appends a record as another member wrote it, trailer and all. Its optime must be newer than any here.
     pub fn copy(&self, r: &Rec) -> Res<Place> {
-        let Some(stamp) = r.stamp() else { return err(1, "a record from another member has no optime") };
-        let new = New { kind: r.kind | if r.part { PART } else { 0 }, coll: r.coll, rid: r.rid, data: r.data, op: Some((r.extras(), stamp)) };
-        let sum = new.sum();
         let mut t = self.tail.lock().unwrap();
-        if stamp.ts < t.last.ts || stamp.ts == t.last.ts && !t.group {
+        self.copy_to(&mut t, r, false)
+    }
+    /// The same for a group of records, which gets here as a whole or not at all.
+    pub fn copy_all(&self, g: &[Rec]) -> Res<Vec<Place>> {
+        let mut t = self.tail.lock().unwrap();
+        if self.tight_for(g.iter().map(|r| r.size).sum()) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
+        }
+        let last = g.last().and_then(|r| r.stamp()).map_or(0, |s| s.ts);
+        let mut out = Vec::with_capacity(g.len());
+        for (i, r) in g.iter().enumerate() {
+            match self.copy_to(&mut t, r, i > 0) {
+                Ok(p) => out.push(Place { ts: last, keep: self.oldest.load(Relaxed) < last, ..p }),
+                Err(e) if i == 0 => return Err(e),
+                Err(e) => {
+                    // half a group cannot be taken back once parts of it may be in the files
+                    eprintln!("fatal: copying a transaction failed: {}", e.msg);
+                    std::process::abort();
+                }
+            }
+        }
+        Ok(out)
+    }
+    fn copy_to(&self, t: &mut Tail, r: &Rec, inside: bool) -> Res<Place> {
+        let Some(stamp) = r.stamp() else { return err(1, "a record from another member has no optime") };
+        if t.writing.is_some() {
+            return err(crate::err::NOT_PRIMARY, "this member writes its own records now");
+        }
+        if stamp.ts < t.last.ts || stamp.ts == t.last.ts && !inside {
             return err(1, "a record from another member is older than what is here");
         }
-        let p = self.append(&mut t, &new, sum, true)?;
+        let new = New { kind: r.kind | if r.part { PART } else { 0 }, coll: r.coll, rid: r.rid, data: r.data, op: Some((r.extras(), stamp)) };
+        let sum = new.sum();
+        t.group = inside;
+        let p = self.append(t, &new, sum, inside)?;
         t.group = r.part;
+        t.clock = t.clock.max(stamp.ts);
         Ok(p)
     }
     fn append(&self, t: &mut Tail, new: &New, sum: u32, spare: bool) -> Res<Place> {
@@ -754,6 +785,9 @@ impl Log {
         if s.ts != t.last.ts {
             self.segs[t.slot].entries.fetch_add(1, Relaxed);
         }
+        if s.term != t.last.term {
+            t.since = s.ts;
+        }
         t.last = s;
         self.ts.store(s.ts, Release);
         Ok(Place { off, ts: s.ts, keep: self.oldest.load(Relaxed) < s.ts })
@@ -775,6 +809,31 @@ impl Log {
     /// The newest record's optime and term.
     pub fn last(&self) -> Stamp {
         self.tail.lock().unwrap().last
+    }
+    /// The newest record that is on disk. Its term is 0 when that is not known: it is older than the newest one then.
+    pub fn durable(&self) -> Stamp {
+        let t = self.tail.lock().unwrap();
+        let ts = self.safe_ts.load(Acquire);
+        if ts >= t.last.ts {
+            t.last
+        } else {
+            Stamp { ts, term: if ts >= t.since { t.last.term } else { 0 }, ..t.last }
+        }
+    }
+    /// Lets an empty log begin behind an optime: what came before is copied in another way.
+    pub fn begin_after(&self, s: Stamp) -> Res<()> {
+        let mut t = self.tail.lock().unwrap();
+        if t.seq != 0 {
+            return err(1, "the log is not empty");
+        }
+        (t.last, t.since, t.clock, t.pushed_ts) = (s, s.ts, t.clock.max(s.ts), s.ts);
+        self.ts.store(s.ts, Release);
+        self.safe_ts.store(s.ts, Release);
+        Ok(())
+    }
+    /// Are there no files yet?
+    pub fn empty(&self) -> bool {
+        self.tail.lock().unwrap().seq == 0
     }
     pub fn can_write(&self) -> bool {
         self.tail.lock().unwrap().writing.is_some()
@@ -799,6 +858,13 @@ impl Log {
         *s.entry(ts).or_default() += 1;
         self.oldest.store(*s.first_key_value().unwrap().0, Release);
         Some(Snap { log: self.clone(), ts })
+    }
+    /// The same for an optime from before a start, when everything replaced since has been found in the log again.
+    pub fn snapshot_again(self: &Arc<Log>, ts: u64) -> Snap {
+        let mut s = self.snaps.lock().unwrap();
+        *s.entry(ts).or_default() += 1;
+        self.oldest.store(*s.first_key_value().unwrap().0, Release);
+        Snap { log: self.clone(), ts }
     }
     /// Versions replaced at or before this optime are of no use to anyone.
     pub fn oldest(&self) -> u64 {
@@ -1125,14 +1191,18 @@ impl Log {
     }
     /// The oldest segment from which on none is missing, and the newest optime before it: the log is complete from there on.
     pub fn floor(&self) -> (u64, u64) {
+        let (seq, s) = self.bottom();
+        (seq, s.ts)
+    }
+    pub fn bottom(&self) -> (u64, Stamp) {
         let _still = self.reading.read().unwrap();
         let mut all: Vec<(u64, usize)> = self.segs.iter().enumerate().map(|(i, s)| (s.seq.load(Acquire), i)).filter(|x| x.0 > 0).collect();
         all.sort_unstable();
         let first = all.windows(2).rposition(|w| w[0].0 + 1 != w[1].0).map_or(0, |i| i + 1);
-        let Some(&(seq, slot)) = all.get(first) else { return (0, 0) };
+        let Some(&(seq, slot)) = all.get(first) else { return (0, NEVER) };
         // SAFETY: a segment with a number has its file mapped, header included.
         let h = unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG), SHDR as usize) };
-        (seq, rd64(&h[48..]))
+        (seq, Stamp { ts: rd64(&h[48..]), term: rd32(&h[56..]), ..NEVER })
     }
     /// Where a segment's records begin.
     pub fn first_of(&self, seq: u64) -> (u64, u64) {
