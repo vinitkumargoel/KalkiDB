@@ -912,6 +912,9 @@ impl Op {
                 }
             }
             (Stage::Sort(_), Work::Sort { mut v, top, .. }) => {
+                if let Some(e) = env {
+                    e.run.sorts += 1;
+                }
                 v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
                 if top > 0 {
                     v.truncate(top);

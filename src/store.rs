@@ -14,6 +14,7 @@ use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place};
 use crate::mvcc::{Extra, WAIT, id_key_of, only_id, unique_key};
 use crate::oplog;
 use crate::options::Options;
+use crate::status::{Event, note};
 use crate::work;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -1701,6 +1702,10 @@ impl Coll {
     /// Adds an index, unless it is there already (false). `compare` says whether an existing one is the same (true) or clashes (an error).
     pub fn build_index(&self, log: &Log, def: Def, compare: fn(&Def, &Def) -> Res<bool>, tick: &mut dyn FnMut() -> Res<()>) -> Res<bool> {
         let name = def.name.clone();
+        let failed = |e: Err| {
+            note(Event::BuildFailed, (e.code == DUP) as u64);
+            e
+        };
         loop {
             let mut d = self.write();
             if self.drop.load(Acquire) {
@@ -1716,8 +1721,10 @@ impl Coll {
                 }
             }
             if !wait {
+                note(Event::Build, 1);
                 if d.ids.count <= 2000 {
-                    let i = d.build(log, def, &self.ns, tick)?;
+                    let i = d.build(log, def, &self.ns, tick).map_err(failed)?;
+                    note(Event::KeysSorted, i.tree.len as u64);
                     d.idx.push(i);
                     self.note(&d);
                     return Ok(true);
@@ -1730,7 +1737,7 @@ impl Coll {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let pick: Pick = |d, n| d.idx.iter_mut().find(|i| i.def.name == n);
-        let r = self.fill(log, &name, pick, tick);
+        let r = self.fill(log, &name, pick, tick).map_err(failed);
         if r.is_err() {
             self.write().idx.retain(|i| i.def.name != name || i.done());
         }
