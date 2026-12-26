@@ -12,6 +12,10 @@ use std::sync::atomic::Ordering::*;
 
 pub const HISTORY_LOST: i32 = 286;
 const BAD_TOKEN: i32 = 260;
+/// The log has moved past a reader that is open.
+fn overtaken<T>() -> Res<T> {
+    err(136, "Error in $cursor stage :: caused by :: CollectionScan died due to position in capped collection being deleted.")
+}
 /// How much is made ready at once: records, and bytes of documents.
 const AHEAD: usize = 256;
 const AHEAD_BYTES: usize = 1 << 20;
@@ -36,11 +40,13 @@ impl Reader {
     pub fn after(db: &Db, ts: u64) -> Res<Reader> {
         let mut r = Reader { at: db.log.seek(ts), after: ts, names: HashMap::new(), version: 0 };
         let (seq, before) = db.log.floor();
-        if r.at.0 < seq {
+        if r.at.0 <= seq {
             if before > ts {
                 return err(HISTORY_LOST, "Resume of change stream was not possible, as the resume point may no longer be in the oplog.");
             }
-            r.at = db.log.first_of(seq);
+            if r.at.0 < seq {
+                r.at = db.log.first_of(seq);
+            }
         }
         Ok(r)
     }
@@ -83,7 +89,7 @@ impl Reader {
             group.clear();
             go
         });
-        if !there { err(HISTORY_LOST, "Resume of change stream was not possible, as the resume point may no longer be in the oplog.") } else { Ok(()) }
+        if !there { overtaken() } else { Ok(()) }
     }
     /// A collection as it was called at an optime.
     fn name(&mut self, db: &Db, id: u32, ts: u64) -> Option<Arc<Named>> {
@@ -559,7 +565,7 @@ impl Stream {
                 }
                 let Some((a, ts, wall)) = self.todo.pop_front() else { break };
                 if log.info(a.off).seq.load(Acquire) != a.seq {
-                    return err(HISTORY_LOST, "Resume of change stream was not possible, as the resume point may no longer be in the oplog.");
+                    return overtaken();
                 }
                 self.record(env.db, &log.rec(a.off), ts, wall, out, &mut looks)?;
             }
