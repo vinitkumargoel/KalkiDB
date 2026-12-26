@@ -273,6 +273,10 @@ impl Index {
             *a.get_mut() |= b;
         }
     }
+    /// Do the values of field i that are numbers, strings, ids, dates or booleans have keys that compare just as they do?
+    pub fn simple(&self, i: usize) -> bool {
+        self.seen[i].load(std::sync::atomic::Ordering::Relaxed) & SEEN_OTHER == 0
+    }
     /// How to turn field i's part of a key back into a value, or None when that cannot be done: the type of its numbers,
     /// and whether an empty key stands for a missing field (else for null).
     /// With `nulls` a missing field may be given as null.
