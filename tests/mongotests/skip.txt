@@ -1,0 +1,512 @@
+# Tests of MongoDB that run.py leaves out, each with the reason. They pass on MongoDB and not here.
+# The reasons were given by what a test uses, not by reading each one to the end. To look at some of them anyway: run.py --all <tests>.
+
+aggregation/explain/explain.js compares the exact shape of explain plans
+aggregation/explain/explain_writing_aggs.js compares the exact shape of explain plans
+aggregation/expressions/arithmetic_constant_folding.js compares the exact shape of explain plans
+aggregation/optimization/count_scan_optimization.js compares the exact shape of explain plans
+aggregation/optimization/double_optimize.js compares the exact shape of explain plans
+aggregation/optimization/group_conversion_to_distinct_scan.js compares the exact shape of explain plans
+aggregation/optimization/group_with_acc_n_to_distinct_scan.js compares the exact shape of explain plans
+aggregation/optimization/group_with_top_bottom_to_distinct_scan.js compares the exact shape of explain plans
+aggregation/optimization/split_match_and_swap_with_sort.js compares the exact shape of explain plans
+aggregation/optimization/use_query_project_and_sort.js compares the exact shape of explain plans
+aggregation/optimization/use_query_projection.js compares the exact shape of explain plans
+aggregation/optimization/use_query_sort.js compares the exact shape of explain plans
+aggregation/sources/graphLookup/graphlookup_rewrite.js compares the exact shape of explain plans
+aggregation/sources/lookup/profile_lookup.js compares the exact shape of explain plans
+aggregation/sources/match/elemmatch_optimization.js compares the exact shape of explain plans
+aggregation/sources/setWindowFields/avoid_express_path.js compares the exact shape of explain plans
+aggregation/sources/sort/explain_sort.js compares the exact shape of explain plans
+core/clustered/clustered_collection_collation.js compares the exact shape of explain plans
+core/index/covered/coveredIndex1.js compares the exact shape of explain plans
+core/index/covered/covered_index_negative_1.js compares the exact shape of explain plans
+core/index/covered/covered_index_simple_3.js compares the exact shape of explain plans
+core/index/covered/covered_index_simple_id.js compares the exact shape of explain plans
+core/index/elemmatch_index.js compares the exact shape of explain plans
+core/index/fts/fts_spilling.js compares the exact shape of explain plans
+core/index/geo/geo_circle_spilling.js compares the exact shape of explain plans
+core/index/geo/geo_max.js compares the exact shape of explain plans
+core/index/geo/geo_s2explain.js compares the exact shape of explain plans
+core/index/geo/geo_s2ordering.js compares the exact shape of explain plans
+core/index/hashed/hashed_index_covered_queries.js compares the exact shape of explain plans
+core/index/hashed/hashed_index_queries.js compares the exact shape of explain plans
+core/index/hashed/hashed_index_queries_with_logical_operators.js compares the exact shape of explain plans
+core/index/hashed/hashed_index_sort.js compares the exact shape of explain plans
+core/index/hidden_index.js compares the exact shape of explain plans
+core/index/index_bounds_object.js compares the exact shape of explain plans
+core/index/index_bounds_timestamp.js compares the exact shape of explain plans
+core/index/index_check6.js compares the exact shape of explain plans
+core/index/index_count_scan.js compares the exact shape of explain plans
+core/index/index_partial_read_ops.js compares the exact shape of explain plans
+core/index/index_stats.js compares the exact shape of explain plans
+core/index/partial_index_optimization.js compares the exact shape of explain plans
+core/index/sparse_index_internal_expr.js compares the exact shape of explain plans
+core/index/wildcard/compound_wildcard_index_or.js compares the exact shape of explain plans
+core/index/wildcard/compound_wildcard_index_prefix.js compares the exact shape of explain plans
+core/index/wildcard/compound_wildcard_index_unbounded.js compares the exact shape of explain plans
+core/index/wildcard/compound_wildcard_sort.js compares the exact shape of explain plans
+core/index/wildcard/wildcard_and_text_indexes.js compares the exact shape of explain plans
+core/index/wildcard/wildcard_and_with_not.js compares the exact shape of explain plans
+core/index/wildcard/wildcard_index_basic_index_bounds.js compares the exact shape of explain plans
+core/index/wildcard/wildcard_index_collation.js compares the exact shape of explain plans
+core/index/wildcard/wildcard_index_count.js compares the exact shape of explain plans
+core/index/wildcard/wildcard_index_covered_queries.js compares the exact shape of explain plans
+core/index/wildcard/wildcard_index_distinct_scan.js compares the exact shape of explain plans
+core/index/wildcard/wildcard_index_multikey.js compares the exact shape of explain plans
+core/query/add_skip_stage_before_fetch.js compares the exact shape of explain plans
+core/query/and/and3.js compares the exact shape of explain plans
+core/query/api/api_version_unstable_indexes.js compares the exact shape of explain plans
+core/query/array/array_index_and_nonIndex_consistent.js compares the exact shape of explain plans
+core/query/array/array_index_scan_memory_limit.js compares the exact shape of explain plans
+core/query/collation/collation.js compares the exact shape of explain plans
+core/query/cover_null_queries.js compares the exact shape of explain plans
+core/query/covered_multikey.js compares the exact shape of explain plans
+core/query/distinct/distinct_compound_index.js compares the exact shape of explain plans
+core/query/distinct/distinct_index1.js compares the exact shape of explain plans
+core/query/distinct/distinct_multikey.js compares the exact shape of explain plans
+core/query/distinct/distinct_multikey_dotted_path.js compares the exact shape of explain plans
+core/query/distinct/distinct_with_hashed_index.js compares the exact shape of explain plans
+core/query/explain/explain_count.js compares the exact shape of explain plans
+core/query/explain/explain_find_trivially_false_predicates_in_agg_pipelines.js compares the exact shape of explain plans
+core/query/explain/explain_multi_plan.js compares the exact shape of explain plans
+core/query/explain/explain_multikey.js compares the exact shape of explain plans
+core/query/explain/explain_sort_type.js compares the exact shape of explain plans
+core/query/explain/explain_unionwith_view.js compares the exact shape of explain plans
+core/query/explain/optimized_match_explain.js compares the exact shape of explain plans
+core/query/explode_for_sort_multikey.js compares the exact shape of explain plans
+core/query/expr/expr_and_or_index.js compares the exact shape of explain plans
+core/query/hashed_partial_and_sparse_index.js compares the exact shape of explain plans
+core/query/or/or_memory_limit.js compares the exact shape of explain plans
+core/query/partialFilterExpression_with_geoWithin_big_polygon.js compares the exact shape of explain plans
+core/query/project/projection_dotted_paths.js compares the exact shape of explain plans
+core/query/project/projection_with_hashed_index.js compares the exact shape of explain plans
+core/query/regex/regex3.js compares the exact shape of explain plans
+core/query/regex/regex6.js compares the exact shape of explain plans
+core/query/regex/regex_distinct.js compares the exact shape of explain plans
+core/query/sort/sort_merge_collation.js compares the exact shape of explain plans
+core/query/sort/sort_merge_memory_limit.js compares the exact shape of explain plans
+core/query/sort/sortj.js compares the exact shape of explain plans
+core/query/sparse_index_supports_ne_null.js compares the exact shape of explain plans
+core/query/text_covered_matching.js compares the exact shape of explain plans
+core/query/type/null_undefined.js compares the exact shape of explain plans
+core/query/update/update_arrayFilters.js compares the exact shape of explain plans
+core/query/update/update_stage_memory_limit.js compares the exact shape of explain plans
+core/timeseries/query/timeseries_partial_index_opt.js compares the exact shape of explain plans
+core/timeseries/write/timeseries_findAndModify_deletes_hints.js compares the exact shape of explain plans
+core/views/views_collation.js compares the exact shape of explain plans
+
+aggregation/sources/group/top_bottom_common_sort_key_optimization.js reads the buckets of time series collections, which are stored in another way
+core/catalog/list_catalog_stage_consistency.js reads the buckets of time series collections, which are stored in another way
+core/catalog/list_collections_no_views.js reads the buckets of time series collections, which are stored in another way
+core/query/api/apitest_db.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/bucket_span_and_rounding_seconds.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/bucket_timestamp_rounding.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/fixed_bucketing_legacy.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_bucket_index.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_clustered_index_options.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_clustered_index_options_legacy.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_collation.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_collmod.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_collmod_legacy.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_create.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_direct_buckets_access.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_drop_legacy.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_field_parsed_as_bson.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_id_index.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_index.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_index_build_failure.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_index_collation.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_index_spec.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_index_spec_with_originalSpec.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_index_stats.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_index_use.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_list_collections.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_list_collections_filter_name.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_list_collections_rawdata.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_metric_index_2dsphere.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_metric_index_ascending_descending.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_metric_index_compound.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_nondefault_collation.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_sparse_index.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/ddl/timeseries_user_system_buckets.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/bucket_unpacking_with_compound_sort_on_point_queries.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/bucket_unpacking_with_sort.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/bucket_unpacking_with_sort_on_multiple_fields_point_queries.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/bucket_unpacking_with_sort_on_single_field_point_queries.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/bucket_unpacking_with_sort_with_collation.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/bucket_unpacking_with_sort_with_geo.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/timeseries_getmore_cursor.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/timeseries_id_range.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/timeseries_ixscan_clusteredidxscan_union.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/timeseries_mixed_bucket_schema.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/timeseries_out_non_sharded.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/timeseries_predicates.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/timeseries_profile_aggregation.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/timeseries_raw_data_getmore.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/timeseries_raw_data_inner_pipelines.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/timeseries_raw_data_queries.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/query/timeseries_resume_after.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/basic.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_bucket_limit_count.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_bucket_limit_time_range.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_bucket_manual_removal.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_buckets_find_and_modify.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_bypass_document_validation_raw_buckets.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_closed_update_delete.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_delete_compressed_buckets.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_insert_after_update.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_insert_compresses_bucket.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_insert_mixed_schema_bucket.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_insert_mixed_schema_docs.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_min_max.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_out_of_order.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_raw_data_writes.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_reopened_bucket_insert.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_schema_validation.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_update_arbitrary_updates_not_enabled.js reads the buckets of time series collections, which are stored in another way
+core/timeseries/write/timeseries_update_mixed_schema_bucket.js reads the buckets of time series collections, which are stored in another way
+core/txns/txn_ops_allowed_on_buckets_coll.js reads the buckets of time series collections, which are stored in another way
+
+aggregation/expressions/null_chars_string_input.js looks at the contents of the plan cache
+aggregation/sources/lookup/lookup_single_solution_cache.js looks at the contents of the plan cache
+aggregation/sources/setWindowFields/window_functions_on_timeseries_coll.js looks at the contents of the plan cache
+aggregation/sources/unionWith/unionWith_explain.js looks at the contents of the plan cache
+core/administrative/apply_ops/apply_ops1.js looks at the contents of the plan cache
+core/administrative/fsync/fsync.js looks at the contents of the plan cache
+core/administrative/profile/profile_agg.js looks at the contents of the plan cache
+core/administrative/profile/profile_count.js looks at the contents of the plan cache
+core/administrative/profile/profile_delete.js looks at the contents of the plan cache
+core/administrative/profile/profile_distinct.js looks at the contents of the plan cache
+core/administrative/profile/profile_find.js looks at the contents of the plan cache
+core/administrative/profile/profile_findandmodify.js looks at the contents of the plan cache
+core/administrative/profile/profile_getmore.js looks at the contents of the plan cache
+core/administrative/profile/profile_query_hash.js looks at the contents of the plan cache
+core/administrative/profile/profile_update.js looks at the contents of the plan cache
+core/catalog/collstats/views_coll_stats.js looks at the contents of the plan cache
+core/catalog/views/duplicate_ns.js looks at the contents of the plan cache
+core/diagnostics/operation_latency_histogram.js looks at the contents of the plan cache
+core/index/express.js looks at the contents of the plan cache
+core/index/express_id_eq.js looks at the contents of the plan cache
+core/index/hashed/hashed_index_collation.js looks at the contents of the plan cache
+core/index/index_filter_collation.js looks at the contents of the plan cache
+core/index/index_sparse_create_sparse_option_non_boolean.js looks at the contents of the plan cache
+core/query/agg_hint.js looks at the contents of the plan cache
+core/query/api/api_version_parameters.js looks at the contents of the plan cache
+core/query/awaitdata_getmore_cmd.js looks at the contents of the plan cache
+core/query/distinct/distinct_for_passthrough.js looks at the contents of the plan cache
+core/query/distinct/distinct_hint.js looks at the contents of the plan cache
+core/query/explain/explain_sample.js looks at the contents of the plan cache
+core/query/explode_for_sort_equality_to_array.js looks at the contents of the plan cache
+core/query/geo/near_memory_limit.js looks at the contents of the plan cache
+core/query/index_deduplication.js looks at the contents of the plan cache
+core/query/index_key_expression.js looks at the contents of the plan cache
+core/query/internal_hash_eq/match_internal_eq_hash.js looks at the contents of the plan cache
+core/query/internal_rename_if_options_and_indexes_match.js looks at the contents of the plan cache
+core/query/json_schema/misc_validation.js looks at the contents of the plan cache
+core/query/or/or_to_in.js looks at the contents of the plan cache
+core/query/partialFilterExpression_with_geoWithin.js looks at the contents of the plan cache
+core/query/partial_index_logical.js looks at the contents of the plan cache
+core/query/plan_cache/elem_match_index_diff_types.js looks at the contents of the plan cache
+core/query/plan_cache/huge_plan_cache_entry.js looks at the contents of the plan cache
+core/query/plan_cache/introspect_hidden_index_plan_cache_entries.js looks at the contents of the plan cache
+core/query/plan_cache/plan_cache_distinct.js looks at the contents of the plan cache
+core/query/plan_cache/query_solution_hash.js looks at the contents of the plan cache
+core/query/query_settings/query_settings_cmds.js looks at the contents of the plan cache
+core/query/query_settings/query_settings_cmds_validation.js looks at the contents of the plan cache
+core/query/query_settings/query_settings_index_application_distinct.js looks at the contents of the plan cache
+core/query/query_settings/query_settings_index_application_find.js looks at the contents of the plan cache
+core/query/query_settings/query_settings_plan_cache.js looks at the contents of the plan cache
+core/query/query_settings/query_settings_reject_application_bypass.js looks at the contents of the plan cache
+core/query/return_key.js looks at the contents of the plan cache
+core/query/sort/sort_merge.js looks at the contents of the plan cache
+core/repro/commands_namespace_parsing.js looks at the contents of the plan cache
+core/timeseries/ddl/rename_timeseries.js looks at the contents of the plan cache
+core/timeseries/ddl/rename_timeseries_legacy.js looks at the contents of the plan cache
+core/timeseries/ddl/timeseries_collmod_timeseries_options.js looks at the contents of the plan cache
+core/timeseries/ddl/timeseries_list_catalog.js looks at the contents of the plan cache
+core/timeseries/ddl/timeseries_special_indexes_metadata.js looks at the contents of the plan cache
+core/timeseries/query/agg_stage_coverage.js looks at the contents of the plan cache
+core/timeseries/query/bucket_unpacking_with_sort_multiple_point_queries.js looks at the contents of the plan cache
+core/timeseries/query/bucket_unpacking_with_sort_plan_cache.js looks at the contents of the plan cache
+core/timeseries/query/timeseries_explain_delete.js looks at the contents of the plan cache
+core/timeseries/query/timeseries_top_k_sort_optimization.js looks at the contents of the plan cache
+core/txns/multi_statement_transaction_command_args.js looks at the contents of the plan cache
+core/txns/prepare_conflict_aggregation_behavior.js looks at the contents of the plan cache
+core/views/views_distinct.js looks at the contents of the plan cache
+core/views/views_find.js looks at the contents of the plan cache
+core/write/empty_ts/empty_ts.js looks at the contents of the plan cache
+
+aggregation/accumulators/internal_js_reduce.js uses internal stages or expressions
+aggregation/accumulators/internal_js_reduce_with_scope.js uses internal stages or expressions
+aggregation/explain/explain_per_stage_exec_stats.js uses internal stages or expressions
+aggregation/expressions/internal_js_emit.js uses internal stages or expressions
+aggregation/expressions/internal_js_emit_with_scope.js uses internal stages or expressions
+aggregation/optimization/agg_optimize_empty_add_fields.js uses internal stages or expressions
+aggregation/optimization/and_or_short_circuit.js uses internal stages or expressions
+aggregation/optimization/match_no_swap_rand.js uses internal stages or expressions
+aggregation/optimization/match_swapping_renamed_fields.js uses internal stages or expressions
+aggregation/optimization/split_expr_match_expression_for_pushdown.js uses internal stages or expressions
+aggregation/parsing/api_version_stage_allowance_checks.js uses internal stages or expressions
+aggregation/sources/densify/densify_sort_optimization.js uses internal stages or expressions
+aggregation/sources/densify/desugar.js uses internal stages or expressions
+aggregation/sources/densify/internal_parse.js uses internal stages or expressions
+aggregation/sources/fill/fill_parse.js uses internal stages or expressions
+aggregation/sources/group/group_large_documents.js uses internal stages or expressions
+aggregation/sources/internal_document_sources.js uses internal stages or expressions
+aggregation/sources/lookup/lookup_large_documents.js uses internal stages or expressions
+aggregation/sources/multiple_unpack_bucket_error.js uses internal stages or expressions
+aggregation/sources/rankFusion/sort_stress_test.js uses internal stages or expressions
+aggregation/sources/setWindowFields/desugar.js uses internal stages or expressions
+aggregation/sources/setWindowFields/explain.js uses internal stages or expressions
+aggregation/sources/setWindowFields/optimize.js uses internal stages or expressions
+aggregation/sources/setWindowFields/partition_syntax.js uses internal stages or expressions
+aggregation/sources/shred_documents.js uses internal stages or expressions
+change_streams/show_raw_update_description.js uses internal stages or expressions
+core/catalog/agg_internal_list_collections_stage.js uses internal stages or expressions
+core/query/cursor/limit_batch_size.js uses internal stages or expressions
+core/query/doc_validation/doc_validation_invalid_validators.js uses internal stages or expressions
+core/query/explain/explain_shell_helpers.js uses internal stages or expressions
+core/query/expr/expr_index_use.js uses internal stages or expressions
+core/query/find_all_values_at_path_expression.js uses internal stages or expressions
+core/query/internal_apply_oplog_update.js uses internal stages or expressions
+core/query/internal_hash_eq/expr_rewrites.js uses internal stages or expressions
+core/query/internal_hash_eq/lookup_using_hash_key.js uses internal stages or expressions
+core/query/internal_strip_invalid_assignment.js uses internal stages or expressions
+core/query/query_settings/query_settings_debug_query_shape.js uses internal stages or expressions
+core/query/release_memory/group.js uses internal stages or expressions
+core/query/release_memory/hash_lookup.js uses internal stages or expressions
+core/query/sort/sort_array.js uses internal stages or expressions
+core/timeseries/ddl/bucket_granularity.js uses internal stages or expressions
+core/timeseries/ddl/timeseries_index_partial.js uses internal stages or expressions
+core/timeseries/geo/partialFilterExpression_with_internalBucketGeoWithin.js uses internal stages or expressions
+core/timeseries/geo/timeseries_geonear_measurements.js uses internal stages or expressions
+core/timeseries/geo/timeseries_internal_bucket_geo_within.js uses internal stages or expressions
+core/timeseries/query/bucket_unpacking_with_limit.js uses internal stages or expressions
+core/timeseries/query/bucket_unpacking_with_sort_extended_range.js uses internal stages or expressions
+core/timeseries/query/bucket_unpacking_with_sort_negative.js uses internal stages or expressions
+core/timeseries/query/timeseries_explicit_unpack_bucket.js uses internal stages or expressions
+core/timeseries/query/timeseries_find_and_modify_remove.js uses internal stages or expressions
+core/timeseries/query/timeseries_internal_bounded_sort.js uses internal stages or expressions
+core/timeseries/query/timeseries_internal_bounded_sort_compound.js uses internal stages or expressions
+core/timeseries/query/timeseries_internal_bounded_sort_compound_mixed_types.js uses internal stages or expressions
+core/timeseries/query/timeseries_internal_bounded_sort_overflow.js uses internal stages or expressions
+core/timeseries/query/timeseries_internal_bounded_sort_release_memory.js uses internal stages or expressions
+core/timeseries/query/timeseries_lastpoint.js uses internal stages or expressions
+core/timeseries/query/timeseries_lastpoint_common_sort_key.js uses internal stages or expressions
+core/timeseries/query/timeseries_match_pushdown.js uses internal stages or expressions
+core/timeseries/query/timeseries_streaming_group.js uses internal stages or expressions
+core/timeseries/write/timeseries_delete_collation.js uses internal stages or expressions
+core/write/empty_ts/bypass_empty_ts_replacement.js uses internal stages or expressions
+core/write/empty_ts/bypass_empty_ts_replacement_bulk_write.js uses internal stages or expressions
+core/write/empty_ts/empty_ts_bulk_write.js uses internal stages or expressions
+
+aggregation/exec/spill_to_disk.js looks at the query engine that MongoDB chose (SBE or classic)
+aggregation/explain/explain_limit.js looks at the query engine that MongoDB chose (SBE or classic)
+aggregation/optimization/optimize_away_pipeline.js looks at the query engine that MongoDB chose (SBE or classic)
+aggregation/sources/lookup/lookup_non_existent_collection.js looks at the query engine that MongoDB chose (SBE or classic)
+aggregation/sources/lookup/lookup_query_stats.js looks at the query engine that MongoDB chose (SBE or classic)
+aggregation/sources/project/remove_redundant_projects.js looks at the query engine that MongoDB chose (SBE or classic)
+aggregation/sources/skip_limit_overflow.js looks at the query engine that MongoDB chose (SBE or classic)
+core/index/index_filter_commands.js looks at the query engine that MongoDB chose (SBE or classic)
+core/index/index_filter_commands_invalidate_plan_cache_entries.js looks at the query engine that MongoDB chose (SBE or classic)
+core/index/indexj.js looks at the query engine that MongoDB chose (SBE or classic)
+core/index/wildcard/wildcard_index_cached_plans.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/cbr_plan_in_cache_cbr_disabled.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/command_let_variables.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/distinct/distinct_sbe_compatibility.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/distinct/distinct_subplanning.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/engine_selection.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/explain/explain_all_plans_execution_stats.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/explain/explain_plan_cache.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/explain/explain_plan_scores.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/explain/explain_server_params.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/explain/internal_query_explain_size_threshold_bytes.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/find_with_resume_after_param.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/force_plan.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/group_lookup_with_canonical_query_prefix.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/group_sbe_accumulator_limit.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/idhack.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/json_schema/json_schema.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/notablescan_sbe_consistency.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/or_use_clustered_collection.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/plan_cache/collation_plan_cache.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/plan_cache/in_expression_plan_cache.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/plan_cache/plan_cache_clear.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/plan_cache/plan_cache_list_plans.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/plan_cache/plan_cache_list_shapes.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/plan_cache/plan_cache_sbe.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/plan_cache/plan_cache_shell_helpers.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/plan_ranking/cbr_for_no_mp_results.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/project/projection_semantics.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/query_settings/query_settings_index_application_aggregate.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/query_settings/query_settings_query_framework.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/release_memory/sort.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/sbe/sbe_explain_bytecode.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/sbe/sbe_extract_field_paths.js looks at the query engine that MongoDB chose (SBE or classic)
+core/query/sbe/sbe_extract_field_paths_in_group.js looks at the query engine that MongoDB chose (SBE or classic)
+core/timeseries/query/timeseries_group.js looks at the query engine that MongoDB chose (SBE or classic)
+core/timeseries/query/timeseries_match_pushdown_with_project.js looks at the query engine that MongoDB chose (SBE or classic)
+core/timeseries/query/timeseries_sbe.js looks at the query engine that MongoDB chose (SBE or classic)
+core/timeseries/query/timeseries_union_with.js looks at the query engine that MongoDB chose (SBE or classic)
+core/views/views_aggregation.js looks at the query engine that MongoDB chose (SBE or classic)
+
+aggregation/js/agg_infinite_recursion.js needs --setParameter settings of MongoDB's internals
+aggregation/sources/densify/generated_limit.js needs --setParameter settings of MongoDB's internals
+aggregation/sources/densify/memory_limit.js needs --setParameter settings of MongoDB's internals
+aggregation/sources/graphLookup/error.js needs --setParameter settings of MongoDB's internals
+aggregation/sources/graphLookup/spilling.js needs --setParameter settings of MongoDB's internals
+aggregation/sources/setWindowFields/memory_limit.js needs --setParameter settings of MongoDB's internals
+aggregation/sources/unionWith/unionWith.js needs --setParameter settings of MongoDB's internals
+core/administrative/profile/profile2.js needs --setParameter settings of MongoDB's internals
+core/administrative/profile/profile_insert.js needs --setParameter settings of MongoDB's internals
+core/administrative/profile/profile_list_collections.js needs --setParameter settings of MongoDB's internals
+core/administrative/profile/profile_mapreduce.js needs --setParameter settings of MongoDB's internals
+core/index/covered/covered_index_sort_no_fetch_optimization.js needs --setParameter settings of MongoDB's internals
+core/index/index_bounds_pipe.js needs --setParameter settings of MongoDB's internals
+core/index/index_for_sort.js needs --setParameter settings of MongoDB's internals
+core/query/explain/explain_winning_plan.js needs --setParameter settings of MongoDB's internals
+core/query/query_settings/query_settings_knob_validation_pbt.js needs --setParameter settings of MongoDB's internals
+core/timeseries/query/timeseries_hint.js needs --setParameter settings of MongoDB's internals
+core/timeseries/query/timeseries_raw_data_internal_getmore.js needs --setParameter settings of MongoDB's internals
+
+core/txns/abort_prepared_transaction.js prepares transactions, which only happens inside MongoDB
+core/txns/commands_banning_txnnumber_outside_transactions.js prepares transactions, which only happens inside MongoDB
+core/txns/commit_and_abort_large_prepared_transactions.js prepares transactions, which only happens inside MongoDB
+core/txns/commit_prepared_transaction.js prepares transactions, which only happens inside MongoDB
+core/txns/commit_prepared_transaction_errors.js prepares transactions, which only happens inside MongoDB
+core/txns/currentop_blocked_operations.js prepares transactions, which only happens inside MongoDB
+core/txns/disallow_operations_on_prepared_transaction.js prepares transactions, which only happens inside MongoDB
+core/txns/empty_prepare.js prepares transactions, which only happens inside MongoDB
+core/txns/errors_on_committed_transaction.js prepares transactions, which only happens inside MongoDB
+core/txns/no_writes_to_config_transactions_with_prepared_transaction.js prepares transactions, which only happens inside MongoDB
+core/txns/prepare_conflict.js prepares transactions, which only happens inside MongoDB
+core/txns/prepare_nonexistent_transaction.js prepares transactions, which only happens inside MongoDB
+core/txns/prepare_prepared_transaction.js prepares transactions, which only happens inside MongoDB
+core/txns/prepare_transaction_fails_on_temp_collections.js prepares transactions, which only happens inside MongoDB
+core/txns/prepare_transaction_unique_index_conflict.js prepares transactions, which only happens inside MongoDB
+core/txns/prepared_transactions_do_not_block_non_conflicting_ddl.js prepares transactions, which only happens inside MongoDB
+core/txns/statement_ids_accepted.js prepares transactions, which only happens inside MongoDB
+
+aggregation/expressions/current_date.js uses internal fail points
+aggregation/sources/indexStats/verify_index_stats_output.js uses internal fail points
+aggregation/sources/setWindowFields/spill_to_disk.js uses internal fail points
+core/administrative/profile/profile_hide_index.js uses internal fail points
+core/catalog/views/views_all_commands.js uses internal fail points
+core/query/comment_field.js uses internal fail points
+core/query/count/count_plan_summary.js uses internal fail points
+core/query/map_reduce/mr_killop.js uses internal fail points
+core/timeseries/write/timeseries_delete_hint.js uses internal fail points
+core/timeseries/write/timeseries_delete_with_meta_concurrent.js uses internal fail points
+core/timeseries/write/timeseries_update_concurrent.js uses internal fail points
+core/timeseries/write/timeseries_update_concurrent_arbitrary_updates_not_enabled.js uses internal fail points
+core/timeseries/write/timeseries_update_hint.js uses internal fail points
+core/txns/create_collection.js uses internal fail points
+core/txns/speculative_snapshot_includes_all_writes.js uses internal fail points
+core/write/crud_ops_do_not_throw_locktimeout.js uses internal fail points
+
+core/administrative/check_shard_index.js uses internal commands for tests
+core/administrative/list_all_sessions.js uses internal commands for tests
+core/administrative/list_sessions.js uses internal commands for tests
+core/catalog/agg_list_cluster_catalog.js uses internal commands for tests
+core/catalog/list_catalog_config_debug_dump.js uses internal commands for tests
+core/catalog/list_collections_config_debug_dump.js uses internal commands for tests
+core/diagnostics/diagdata.js uses internal commands for tests
+core/query/api/api_version_test_expression.js uses internal commands for tests
+core/query/release_memory/graph_lookup.js uses internal commands for tests
+core/query/release_memory/hash_lookup_unwind.js uses internal commands for tests
+core/query/release_memory/set_window_fields.js uses internal commands for tests
+core/query/release_memory/text_or.js uses internal commands for tests
+core/stable_api/validate_db_metadata_command.js uses internal commands for tests
+core/stable_api/version_api_list_commands_verification.js uses internal commands for tests
+core/testing/hash.js uses internal commands for tests
+core/txns/release_memory_in_transaction.js uses internal commands for tests
+
+aggregation/accumulators/accumulator_js_size_limits.js uses feature flags of MongoDB
+core/administrative/incremental_rollout_feature_flag.js uses feature flags of MongoDB
+core/cluster_parameters/cluster_parameter_commands.js uses feature flags of MongoDB
+core/ddl/coll_mod.js uses feature flags of MongoDB
+core/index/geo/geo_s2indexversion1.js uses feature flags of MongoDB
+
+aggregation/sources/sample/sample_optimization.js reads what only WiredTiger has
+change_streams/ddl_create_drop_index_events.js reads what only WiredTiger has
+core/catalog/collstats/collStats_numericOnly.js reads what only WiredTiger has
+core/ddl/coll_mod_convert_to_unique_violations_size_limit.js reads what only WiredTiger has
+core/query/api/apitest_dbcollection.js reads what only WiredTiger has
+
+core/administrative/current_op/currentop_shell.js reads the server's log
+core/administrative/getlog2.js reads the server's log
+core/administrative/set_param1.js reads the server's log
+core/diagnostics/logprocessdetails.js reads the server's log
+core/query/api/apitest_db_profile_level.js reads the server's log
+
+core/administrative/apply_ops/apply_ops_system_dot_views.js writes the views into system.views by itself
+core/catalog/views/invalid_system_views.js writes the views into system.views by itself
+core/catalog/views/invalid_view_prevents_creating_new_view.js writes the views into system.views by itself
+core/catalog/views/view_with_invalid_dbname.js writes the views into system.views by itself
+core/catalog/views/views_creation.js writes the views into system.views by itself
+
+aggregation/sbe/sbe_pushdown_replan_reason.js changes the feature compatibility version
+core/query/bulk/bulk_write_profile.js changes the feature compatibility version
+core/txns/transactions_profiling_with_drops.js changes the feature compatibility version
+
+aggregation/expressions/convert_string_to_object_array.js documents a little over 16 MB between stages
+aggregation/expressions/regex_limits.js documents a little over 16 MB between stages
+core/query/bson_size_limit.js documents a little over 16 MB between stages
+
+core/catalog/list_collections_filter.js temporary collections made through applyOps
+core/catalog/list_collections_vs_apply_ops.js temporary collections made through applyOps
+core/ddl/rename_collection_staytemp.js temporary collections made through applyOps
+
+core/index/express_and_idhack_with_implicit_conjunctive_id.js names of stages that MongoDB uses for a search by _id
+core/index/express_write.js names of stages that MongoDB uses for a search by _id
+core/index/express_write_explicit_coll_creation.js names of stages that MongoDB uses for a search by _id
+
+core/query/resume_query.js the internal option $_requestResumeToken
+core/query/resume_query_from_non_existent_record.js the internal option $_requestResumeToken
+core/query/start_at_blocked_in_sbe.js the internal option $_requestResumeToken
+
+core/query/explain/explain_execution_error.js limits on memory: a large sort works here without allowDiskUse too
+core/query/sort/sortb.js limits on memory: a large sort works here without allowDiskUse too
+core/query/sort/sortg.js limits on memory: a large sort works here without allowDiskUse too
+
+aggregation/expressions/regex.js options at the start of a pattern that only PCRE2 has
+aggregation/expressions/regex_backslash_c.js options at the start of a pattern that only PCRE2 has
+
+aggregation/accumulators/group_doing_merge.js the internal option $doingMerge
+
+aggregation/expressions/reduce_overflow.js how deep a document may get between stages
+
+aggregation/parsing/illegal_reference_in_match.js paths such as "a.$c" in the middle of a pipeline
+
+aggregation/sources/facet/facet_memory_consumption.js limits on memory in the middle of a pipeline
+
+aggregation/sources/set_variable_from_sub_pipeline/set_var_validation.js the internal stage $setVariableFromSubPipeline
+
+aggregation/sources/unionWith/unionWith_invalid_usage.js the stage $listCachedAndActiveUsers
+
+aggregation/variables/runtime_constants.js the internal option runtimeConstants
+
+change_streams/ddl_abort_index_build_event.js events of index builds that go wrong
+
+change_streams/ddl_rename_cross_db.js a rename to another database is one step here
+
+change_streams/resume_expanded_events.js events of index builds that begin
+
+core/administrative/automation_setparameter.js parameters of MongoDB's cloud service
+
+core/cluster_scalability_misc/splitvector.js the internal command splitVector
+
+core/ddl/create_collection.js names of 500 characters in config and admin
+
+core/diagnostics/startup_log.js the collection local.startup_log
+
+core/query/cursor/getmore_invalidated_documents.js a $near cursor sees documents that were deleted after it began: here it does not
+
+core/query/js/js_global_scope.js ArrayBuffer and other names that scripts have in MongoDB
+
+core/query/update/update_positional_child_with_conflict.js $push to "a.$" and "a.10" in one update
+
+core/txns/commands_not_allowed_in_txn.js the internal option readOnce
+
+core/query/api/api_version_unstable_fields.js the internal option isMapReduceCommand

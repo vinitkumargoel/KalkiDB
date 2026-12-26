@@ -939,7 +939,7 @@ impl M {
     pub fn any(&self, is: &dyn Fn(&M) -> bool) -> bool {
         is(self)
             || match self {
-                M::And(v) | M::Or(v) => v.iter().any(|m| m.any(is)),
+                M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(|m| m.any(is)),
                 M::Not(m) | M::Path(_, P::Elem(m)) => m.any(is),
                 _ => false,
             }

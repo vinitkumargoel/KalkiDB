@@ -55,6 +55,21 @@ wildcard indexes and covered queries.
 | `mongosh` | the sharding helpers |
 | `mongostat` | no `dirty` and `used` columns: there is no cache for them to describe |
 
+### Small things that MongoDB's own tests look at
+
+These were found by running MongoDB's and DocumentDB's test suites ([how](testing.md)), and are left as they are:
+
+- **Change streams:** several indexes built by one `createIndexes` on a collection with documents are several events, not one. A rename to another
+  database is one event. There are no `startIndexBuild` events.
+- **Profiler:** the updates that `$merge` makes have no entries of their own, and `writeConcern`, `resolvedViews` and `queues` are missing.
+- **Sorting without `allowDiskUse`:** a large sort works where MongoDB refuses it for its limit on memory.
+- **Regular expressions:** the options `(*LIMIT_MATCH)`, `(*LIMIT_RECURSION)` and `(*BSR_ANYCRLF)` at the start of a pattern are refused.
+- **Scripts:** `ArrayBuffer` and typed arrays do not exist in server-side JavaScript.
+- **Documents over 16 MB:** the limits between two stages of a pipeline are a little different, as is the limit of `distinct` on a view.
+- **Numbers:** a decimal `NaN` may come back without its minus sign.
+- **Not there:** `splitVector`, `$listCachedAndActiveUsers`, `local.startup_log`, tables of MongoDB's internals such as `$_internal...` stages, and
+  the commands for Queryable Encryption's upkeep (`compactStructuredEncryptionData`).
+
 ## Every feature
 
 All of these work, except the ones listed above as partly there.
