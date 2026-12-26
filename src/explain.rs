@@ -38,7 +38,7 @@ const NEAR: u8 = FIRST + 20;
 const TEXT: u8 = FIRST + 40;
 const HINT: u8 = FIRST + 26;
 
-fn doc_of(name: &str, t: u8, v: &[u8]) -> Vec<u8> {
+pub fn doc_of(name: &str, t: u8, v: &[u8]) -> Vec<u8> {
     let mut o = vec![];
     let d = o.begin();
     o.raw(t, name.as_bytes(), v);

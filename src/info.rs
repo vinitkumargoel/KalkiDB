@@ -315,7 +315,7 @@ impl Step for OfColl {
         let mut o = vec![];
         match (&self.what, c) {
             (What::Coll(want), None) if self.ns == "local.oplog.rs" && e.db.log.replicated() => log_stats(e.db, &host, want, &mut o),
-            (What::Coll(want), c) => stats(&self.ns, &host, want, c, &mut o)?,
+            (What::Coll(want), c) => stats(e.db, &self.ns, &host, want, c, &mut o)?,
             (What::Indexes, Some(c)) => {
                 let start = now_ms() - e.db.started.elapsed().as_millis() as i64;
                 indexes(&c, &host, start, &mut o);
@@ -342,9 +342,10 @@ fn log_stats(db: &crate::store::Db, host: &str, want: &[u8], o: &mut Vec<u8>) {
     }
     o.end(d);
 }
-fn stats(ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8>) -> Res<()> {
+fn stats(db: &crate::store::Db, ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8>) -> Res<()> {
     let has = |k: &str| get(want, k.as_bytes()).is_some_and(|e| e.t == DOC);
-    if let Some(k) = ["storageStats", "count", "queryExecStats"].iter().find(|k| c.is_none() && has(k)) {
+    let listed = ns.ends_with(".system.views") && admin::view_stats(db, ns, 1, &mut vec![])?.is_some();
+    if let Some(k) = ["storageStats", "count", "queryExecStats"].iter().find(|k| c.is_none() && !listed && has(k)) {
         return err(NS_NOT_FOUND, format!("Unable to retrieve {k} in $collStats stage :: caused by :: Collection [{ns}] not found."));
     }
     if has("operationStats") {
@@ -378,6 +379,18 @@ fn stats(ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8
             o.end(y);
         }
         o.end(x);
+    }
+    if listed {
+        let mut all = vec![];
+        let a = all.begin();
+        let n = admin::view_stats(db, ns, opt_int(opt_doc(want, "storageStats"), "scale", 1), &mut all)?;
+        all.end(a);
+        if has("storageStats") {
+            o.doc("storageStats", &all);
+        }
+        if has("count") {
+            o.int("count", n.unwrap_or(0));
+        }
     }
     if let Some(c) = &c {
         if has("storageStats") {

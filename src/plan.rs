@@ -330,6 +330,8 @@ fn preds<'a>(m: &'a [M], out: &mut Vec<Pred<'a>>) {
             M::And(v) => preds(v, out),
             M::Or(v) if v.len() == 1 => preds(&v[..1], out),
             // a place in an array gives the item there as one value, so its own items have no keys
+            // no index has a field without a name, and inside $elemMatch it is not the item itself
+            M::Path(p, _) if p.s.is_empty() && !p.segs.is_empty() => {}
             M::Path(p, P::Elem(_)) if p.segs.last().is_some_and(|s| crate::query::seg_index(s).is_some()) => {}
             M::Path(p, P::Elem(inner)) => {
                 let mut sub = vec![];

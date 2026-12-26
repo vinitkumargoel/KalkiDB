@@ -110,6 +110,8 @@ static ALONE: LazyLock<[u8; 12]> = LazyLock::new(random_bytes);
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
     check::hello(cx.name, cx.body)?;
+    // first: having to wait for it starts the command over
+    let cat = if [&b"saslSupportedMechs"[..], b"speculativeAuthenticate"].iter().any(|k| get(cx.body, k).is_some()) { Some(cx.srv.db.catalog()?) } else { None };
     if let Some(c) = get(cx.body, b"client") {
         if cx.sess.met && !cx.waited() {
             return err(186, "The client metadata document may only be sent in the first hello");
@@ -173,7 +175,7 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             DOC => format!("{}.{}", opt_str(u.v, "db").unwrap_or(""), opt_str(u.v, "user").unwrap_or("")),
             t => return err(TYPE, format!("BSON field '{}.saslSupportedMechs' is the wrong type '{}', expected types '[string, object]'", cx.name, type_name(t))),
         };
-        let m = auth::mechs(&*cx.srv.db.catalog()?, &name)?;
+        let m = auth::mechs(cat.as_ref().unwrap(), &name)?;
         o.raw(ARRAY, b"saslSupportedMechs", &V::array(m.into_iter().map(V::str)).b);
     }
     // the first sign-in step may ride along; when it fails the client goes the long way
@@ -191,13 +193,13 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mech = opt_str(s, "mechanism").unwrap_or("");
         status::signed_in(mech, true, Option::None);
         let d = o.begin_el(DOC, b"speculativeAuthenticate");
-        let cat = cx.srv.db.catalog()?;
+        let cat = cat.as_ref().unwrap();
         let r = if get(s, b"saslStart").is_some() && mech == X509 {
-            auth::certificate_step(&cat, cx.sess, opt_str(s, "db").unwrap_or(""), s, o)
+            auth::certificate_step(cat, cx.sess, opt_str(s, "db").unwrap_or(""), s, o)
         } else if get(s, b"saslStart").is_some() {
-            Scram::start(&cat, opt_str(s, "db").unwrap_or(""), s, o).map(|x| cx.sess.scram = Some(x))
+            Scram::start(cat, opt_str(s, "db").unwrap_or(""), s, o).map(|x| cx.sess.scram = Some(x))
         } else if get(s, b"authenticate").is_some() && opt_str(s, "mechanism") == Some(auth::X509) {
-            auth::certificate(&cat, cx.sess, "$external", opt_str(s, "user")).map(|n| put_certified(&n, o))
+            auth::certificate(cat, cx.sess, "$external", opt_str(s, "user")).map(|n| put_certified(&n, o))
         } else {
             auth::auth_failed()
         };
@@ -422,6 +424,31 @@ pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
     o.int("totalSize", used as i64 / scale);
     o.int("scaleFactor", scale);
 }
+/// The same for system.views, whose documents come from the catalog. Their number, or None where there are no views.
+pub fn view_stats(db: &Db, ns: &str, scale: i64, o: &mut Vec<u8>) -> Res<Option<i64>> {
+    let Some(of) = ns.strip_suffix(".system.views") else { return Ok(None) };
+    let all = users::views(&*db.catalog()?, of);
+    let (n, size) = (all.len() as i64, all.iter().map(|d| d.len() as i64).sum::<i64>());
+    if n == 0 {
+        return Ok(None);
+    }
+    put_num(o, "size", size, scale);
+    o.int("count", n);
+    o.int("avgObjSize", size / n);
+    o.i32("numOrphanDocs", 0);
+    put_num(o, "storageSize", size, scale);
+    o.i32("freeStorageSize", 0);
+    o.bool("capped", false);
+    o.i32("nindexes", 1);
+    o.raw(ARRAY, b"indexBuilds", EMPTY);
+    o.i32("totalIndexSize", 0);
+    let x = o.begin_el(DOC, b"indexSizes");
+    o.i32("_id_", 0);
+    o.end(x);
+    put_num(o, "totalSize", size, scale);
+    o.int("scaleFactor", scale);
+    Ok(Some(n))
+}
 fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     cx.fields(&[("scale", "n")])?;
@@ -437,6 +464,9 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         None => {
             o.str("ns", &ns);
+            if view_stats(&cx.srv.db, &ns, scale, o)?.is_some() {
+                return Ok(());
+            }
             for k in ["size", "count", "numOrphanDocs", "storageSize", "totalSize", "nindexes", "totalIndexSize"] {
                 o.i32(k, 0);
             }
@@ -628,6 +658,9 @@ fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut v = vec![id_spec(None)];
         v.extend(users::system_index(name));
         return open_cursor(cx, Kind::List(v, 0), format!("admin.{name}"), batch, false, true, o);
+    }
+    if view_stats(&cx.srv.db, &cx.ns()?, 1, &mut vec![])?.is_some() {
+        return open_cursor(cx, Kind::List(vec![id_spec(None)], 0), cx.ns()?, batch, false, true, o);
     }
     let c = need_coll(cx, "ns does not exist: ")?;
     let kept = c.options();
@@ -1697,13 +1730,22 @@ fn stated(cx: &Cx, s: &[u8]) -> Vec<u8> {
     let mut o = vec![];
     let d = o.begin();
     let mut some = |names: &[&str]| names.iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
+    // a name of an index is told as a document
+    let hint = |o: &mut Vec<u8>| match get(s, b"hint") {
+        Some(h) if h.t == STR => o.doc("hint", &crate::explain::doc_of("$hint", h.t, h.v)),
+        Some(h) => o.el(&h),
+        None => {}
+    };
     if cx.name == "update" {
-        some(&["q", "u", "c", "arrayFilters", "hint"]);
+        some(&["q", "u", "c", "arrayFilters"]);
+        hint(&mut o);
         o.bool("multi", opt_bool(s, "multi", false));
         o.bool("upsert", opt_bool(s, "upsert", false));
         ["collation", "sort"].iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
     } else {
-        some(&["q", "limit", "hint", "collation"]);
+        some(&["q", "limit"]);
+        hint(&mut o);
+        get(s, b"collation").iter().for_each(|e| o.el(e));
     }
     if let Some(e) = get(cx.body, b"comment") {
         o.el(&e);
