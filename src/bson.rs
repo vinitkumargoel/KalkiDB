@@ -758,12 +758,52 @@ pub fn encode_dir(e: &El, desc: bool, o: &mut Vec<u8>) {
     }
 }
 
+/// Eight bytes of a key.
+#[inline]
+fn key8(p: &[u8], at: usize, desc: bool) -> Option<u64> {
+    let b = u64::from_be_bytes(p.get(at..at + 8)?.try_into().unwrap());
+    Some(if desc { !b } else { b })
+}
+/// How long the string at the start of p is in there, without the two zeros at its end.
+#[inline]
+fn key_text(p: &[u8], desc: bool) -> Option<usize> {
+    let zero = if desc { 255 } else { 0 };
+    let mut i = 0;
+    loop {
+        i += p[i..].iter().position(|b| *b == zero)?;
+        if *p.get(i + 1)? == zero {
+            return Some(i);
+        }
+        i += 2;
+    }
+}
+/// The length of one encoded scalar, or None for those that decode() cannot rebuild.
+#[inline]
+pub fn encoded_len(p: &[u8], desc: bool) -> Option<usize> {
+    let at = |i: usize| p.get(i).map(|&b| if desc { !b } else { b });
+    Some(match at(0)? {
+        1 | 5 | 127 => 1,
+        10 => {
+            let b = key8(p, 1, desc)?;
+            // the numbers from 2^53 on, of either sign
+            let n = if b != 0 && (if b >> 63 == 1 { b & !(1 << 63) } else { !b & !(1 << 63) }) >= TWO53.to_bits() { 12 } else { 10 };
+            if at(n - 1)? != 0 {
+                return None;
+            }
+            n
+        }
+        15 => key_text(&p[1..], desc)? + 3,
+        35 => 13,
+        40 => 2,
+        45 => 9,
+        _ => return None,
+    })
+}
 /// Reads one encoded scalar back. `num` is the BSON type numbers had. Returns the bytes used, or None for
 /// values that cannot be rebuilt (documents, arrays, regexes...).
+#[inline]
 pub fn decode(p: &[u8], desc: bool, num: u8, key: &[u8], o: &mut Vec<u8>) -> Option<usize> {
     let at = |i: usize| p.get(i).map(|&b| if desc { !b } else { b });
-    let take = |from: usize, n: usize| -> Option<Vec<u8>> { (from..from + n).map(at).collect() };
-    let w8 = |from: usize| -> Option<u64> { Some(u64::from_be_bytes(take(from, 8)?.try_into().unwrap())) };
     let n = match at(0)? {
         1 => {
             o.raw(MINKEY, key, &[]);
@@ -774,39 +814,44 @@ pub fn decode(p: &[u8], desc: bool, num: u8, key: &[u8], o: &mut Vec<u8>) -> Opt
             1
         }
         10 => {
-            let b = w8(1)?;
+            let b = key8(p, 1, desc)?;
             let d = if b == 0 { f64::NAN } else { f64::from_bits(if b >> 63 == 1 { b & !(1 << 63) } else { !b }) };
             let big = d.abs() >= TWO53;
-            let r = if big { u16::from_be_bytes(take(9, 2)?.try_into().unwrap()) } else { 0 };
+            let r = if big { u16::from_be_bytes([at(9)?, at(10)?]) } else { 0 };
             match num {
                 I32 => o.raw(I32, key, &(d as i32).to_le_bytes()),
-                I64 => o.raw(I64, key, &((d as i128 + r as i128) as i64).to_le_bytes()),
+                // d is the largest double not above the number, so what is added to it cannot take it past the last one
+                I64 => o.raw(I64, key, &(d as i64).wrapping_add(r as i64).to_le_bytes()),
                 DOUBLE => o.raw(DOUBLE, key, &d.to_le_bytes()),
                 _ => return None,
             }
             if big { 12 } else { 10 }
         }
         15 => {
-            let mut s = Vec::new();
-            let mut i = 1;
-            loop {
-                let b = at(i)?;
-                if b == 0 {
-                    if at(i + 1)? == 0 {
-                        break;
-                    }
-                    i += 1;
+            let n = key_text(&p[1..], desc)?;
+            o.raw(STR, key, &[0; 4]);
+            let from = o.len();
+            if !desc && nul(&p[1..=n]).is_none() {
+                o.extend_from_slice(&p[1..=n]);
+            } else {
+                let mut i = 1;
+                while i <= n {
+                    let b = at(i)?;
+                    o.push(b);
+                    i += 1 + (b == 0) as usize;
                 }
-                s.push(b);
-                i += 1;
             }
-            o.raw(STR, key, &(s.len() as u32 + 1).to_le_bytes());
-            o.extend_from_slice(&s);
             o.push(0);
-            i + 2
+            let len = (o.len() - from) as u32;
+            o[from - 4..from].copy_from_slice(&len.to_le_bytes());
+            n + 3
         }
         35 => {
-            o.raw(OID, key, &take(1, 12)?);
+            let mut id: [u8; 12] = p.get(1..13)?.try_into().unwrap();
+            if desc {
+                id.iter_mut().for_each(|b| *b = !*b);
+            }
+            o.raw(OID, key, &id);
             13
         }
         40 => {
@@ -814,7 +859,7 @@ pub fn decode(p: &[u8], desc: bool, num: u8, key: &[u8], o: &mut Vec<u8>) -> Opt
             2
         }
         45 => {
-            o.raw(DATE, key, &(w8(1)? ^ 1 << 63).to_le_bytes());
+            o.raw(DATE, key, &(key8(p, 1, desc)? ^ 1 << 63).to_le_bytes());
             9
         }
         127 => {
@@ -1181,5 +1226,31 @@ mod get_tests {
             found += have.is_some() as usize;
         }
         assert!(found > 1000);
+    }
+    /// Scalars come back from their keys, whatever follows them, and their keys are as long as encoded_len() says.
+    #[test]
+    fn keys_give_values_back() {
+        let ints = [0, 1, -1, 7, i32::MAX as i64, 1 << 53, (1 << 53) + 1, -(1 << 53) - 1, (1 << 62) + 5, i64::MAX, i64::MIN, i64::MIN + 1];
+        let doubles = [0.0, 0.5, -2.5, 1e300, -5e-324, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 9007199254740992.0, -9007199254740994.0];
+        let mut all: Vec<V> = ints.iter().map(|i| V::i64(*i)).chain(doubles.iter().map(|d| V::f64(*d))).chain(ints.iter().map(|i| V::date(*i))).collect();
+        all.extend(["", "a", "\0", "a\0", "\0\0b", "\u{ff}\u{ff}", "a\0\0\u{1}"].map(V::str));
+        all.extend([V::bool(true), V::bool(false), V::null(), V::i32(-5), V::new(OID, &[0, 255, 0, 0, 1, 2, 3, 4, 5, 6, 0, 0]), V::new(MINKEY, &[]), V::new(MAXKEY, &[])]);
+        for v in &all {
+            for (desc, next) in [(false, 0), (true, 0), (false, 255), (true, 255)] {
+                let mut k = vec![];
+                encode_dir(&v.el(), desc, &mut k);
+                let n = k.len();
+                k.extend_from_slice(&[next; 4]);
+                let mut o = vec![];
+                assert_eq!((encoded_len(&k, desc), decode(&k, desc, v.t, b"k", &mut o)), (Some(n), Some(n)), "{v:?}");
+                assert_eq!((o[0], &o[3..]), (v.t, &v.b[..]), "{v:?}");
+                assert!((0..n).all(|n| encoded_len(&k[..n], desc).is_none_or(|x| x > n) && decode(&k[..n], desc, v.t, b"k", &mut vec![]).is_none_or(|x| x > n)), "{v:?} cut");
+            }
+        }
+        for v in [V::new(DOC, EMPTY), V::dec(crate::dec::Dec::parse("1.1").unwrap())] {
+            let mut k = vec![];
+            encode(&v.el(), &mut k);
+            assert_eq!(encoded_len(&k, false), None);
+        }
     }
 }
