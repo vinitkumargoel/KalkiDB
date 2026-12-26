@@ -6,12 +6,18 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Units of work (a few nanoseconds each) between looks at the clock.
 const SLICE: i64 = 200_000;
 /// Units a network thread may spend on one command before it moves to the pool.
 const QUICK: i64 = 1_000_000;
+/// What it may always spend, and what it can save up. While many commands come that take longer, each gets less, so that
+/// those behind them need not wait for one long try after the other.
+const LEAST: i64 = 20_000;
+const SAVED: i64 = 3 * QUICK;
+/// Units that a microsecond gives back: about half of what one can do in it.
+const REFILL: i64 = 100;
 /// The same for a command that keeps other threads of an application from running.
 const BRIEF: i64 = 2_000;
 
@@ -27,6 +33,8 @@ thread_local! {
     static MOVABLE: Cell<bool> = const { Cell::new(false) };
     /// What commands may spend here while they can move.
     static MOST: Cell<i64> = const { Cell::new(QUICK) };
+    /// What this network thread has saved up, and when that was last worked out.
+    static SAVINGS: Cell<(i64, Option<Instant>)> = const { Cell::new((SAVED, None)) };
     static ENDS: RefCell<Ends> = const { RefCell::new((None, vec![])) };
     /// Whether the command waits for a transaction, as currentOp shows it.
     static WAITS: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
@@ -137,6 +145,36 @@ pub fn briefly<T>(f: impl FnOnce() -> T) -> T {
     let r = f();
     MOST.set(QUICK);
     r
+}
+/// Settles what the next command may spend on this network thread. `alone`: it has only one client, whom nobody waits for.
+#[inline]
+pub fn allow(alone: bool) {
+    let (mut have, at) = SAVINGS.get();
+    if alone || have >= SAVED {
+        return MOST.set(QUICK);
+    }
+    let now = Instant::now();
+    have = (have + at.map_or(0, |t| (now - t).as_micros().min(1 << 30) as i64 * REFILL)).min(SAVED);
+    SAVINGS.set((have, Some(now)));
+    MOST.set(have.clamp(LEAST, QUICK));
+}
+/// Counts what the command has spent. Work that a pool thread does once more was in vain and counts more.
+#[inline]
+pub fn paid(moved: bool) {
+    let n = done();
+    if n > LEAST || moved {
+        let (have, at) = SAVINGS.get();
+        let cost = n.saturating_mul(if moved { 4 } else { 1 });
+        SAVINGS.set((have.saturating_sub(cost).max(-SAVED), Some(at.unwrap_or_else(Instant::now))));
+    }
+}
+/// How long a command that can move may wait for a lock of which it could wait `most`.
+pub fn patience(most: Duration) -> Duration {
+    if brief() { most / 40 } else { most * MOST.get().min(QUICK) as u32 / QUICK as u32 }
+}
+/// It did so in vain.
+pub fn waited(d: Duration) {
+    LEFT.set(LEFT.get() - d.as_micros() as i64 * REFILL * 2);
 }
 /// Is the command one of those, and may it still move?
 pub fn brief() -> bool {
@@ -313,8 +351,22 @@ pub fn machine() -> u64 {
     *N.get_or_init(|| {
         // SAFETY: plain queries.
         let all = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * libc::sysconf(libc::_SC_PAGESIZE) as u64 };
-        let group = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
-        group.iter().filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok()).fold(all, u64::min)
+        // a limit may be set on any of the groups that the process is in, such as one that systemd made for it
+        let mut files = vec!["/sys/fs/cgroup/memory.max".to_string(), "/sys/fs/cgroup/memory/memory.limit_in_bytes".into()];
+        for l in std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default().lines() {
+            let mut l = l.splitn(3, ':').skip(1);
+            let (Some(kind), Some(path)) = (l.next(), l.next()) else { continue };
+            let (root, name) = if kind.is_empty() { ("", "memory.max") } else { ("/memory", "memory.limit_in_bytes") };
+            if kind.is_empty() || kind.split(',').any(|k| k == "memory") {
+                files.extend(std::path::Path::new(path).ancestors().map(|p| format!("/sys/fs/cgroup{root}{}/{name}", p.display())));
+            }
+        }
+        // SAFETY: getrlimit fills it.
+        let own = unsafe {
+            let mut r: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_DATA, &mut r) == 0 { r.rlim_cur } else { u64::MAX }
+        };
+        files.iter().filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok()).fold(all.min(own), u64::min)
     })
 }
 /// Memory held by a part of a command, given back when it goes.

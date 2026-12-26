@@ -38,7 +38,7 @@ impl Own {
     }
 }
 /// Sessions end when they weren't used for so long.
-const KEPT: i64 = 30 * 60_000;
+pub const KEPT: i64 = 30 * 60_000;
 /// More than this are not remembered.
 const MOST: usize = 1_000_000;
 
@@ -78,6 +78,12 @@ pub fn note(cx: &mut Cx, id: &[u8]) {
         s.last.insert(k, now);
     }
     cx.sess.last = (id, now);
+}
+/// Has the session been used of late, by anyone?
+pub fn alive(id: &[u8]) -> bool {
+    let Ok(id) = <[u8; 16]>::try_from(id) else { return false };
+    let s = own().seen.sessions.lock().unwrap();
+    (0..s.users.len() as u32).any(|u| s.last.get(&(id, u)).is_some_and(|t| *t > expr::now() - KEPT))
 }
 pub fn end(cx: &mut Cx, id: &[u8]) {
     let Ok(id) = <[u8; 16]>::try_from(id) else { return };

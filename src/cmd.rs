@@ -232,7 +232,9 @@ impl Server {
             if idle > 0 {
                 let mut all = self.cursors.lock().unwrap();
                 let n = all.len();
-                all.retain(|_, c| c.keep || (c.used.elapsed().as_millis() as i64) < idle);
+                // one without a time limit ends with its session
+                let kept = |c: &Cur| c.keep && c.session.as_ref().is_none_or(|s| c.used.elapsed().as_millis() < crate::seen::KEPT as u128 || crate::seen::alive(s));
+                all.retain(|_, c| kept(c) || !c.keep && (c.used.elapsed().as_millis() as i64) < idle);
                 status::note(Event::CursorTimeout, (n - all.len()) as u64);
             }
         }
@@ -479,6 +481,12 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
 }
 /// Messages that hold more than this are left to the pool.
 const LARGE: usize = 256 << 10;
+/// The same for documents to insert, which take less work for their size.
+const LARGE_INSERT: usize = 4 << 20;
+/// Is it so large that reading it alone takes long?
+fn large(m: &[u8]) -> bool {
+    m.len() > LARGE && (m.len() > LARGE_INSERT || !m.get(20..32).is_some_and(|h| h[0] == 0 && &h[6..] == b"insert"))
+}
 /// The same for a compressed message, which gets a compressed reply.
 fn packed(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     let Some((h, data)) = m.split_at_checked(16 + compress::HEAD) else { return Outcome::Close };
@@ -518,6 +526,9 @@ fn packed(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: boo
     r
 }
 fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
+    if !pooled && large(m) {
+        return Outcome::Offload;
+    }
     let op = rd32(&m[12..]);
     let start = o.len();
     let parsed = parse_message(op, m);

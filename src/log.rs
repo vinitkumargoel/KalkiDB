@@ -280,6 +280,8 @@ pub struct Log {
     sync_lock: Mutex<()>,
     /// How far the file "list" says the log had got: sequence number, position.
     listed: Mutex<(u64, u64)>,
+    /// A file handle that is given up when a program has used up all of its own.
+    spare: Mutex<Option<File>>,
     want: Mutex<u64>,
     wake: Condvar,
     pub stop: AtomicBool,
@@ -403,6 +405,7 @@ impl Log {
             synced: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
             listed: Mutex::new((0, 0)),
+            spare: Mutex::new(File::open("/dev/null").ok()),
             want: Mutex::new(0),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -1197,11 +1200,15 @@ impl Log {
                 std::os::unix::fs::FileExt::write_all_at(&*next, &[1], 40)?;
             }
             if dir {
-                File::open(&self.dir)?.sync_all()?;
+                self.with_handle(|| File::open(&self.dir)?.sync_all())?;
             }
             active.sync_data()?;
             if mark {
-                self.write_list(Some(at))?;
+                match self.write_list(Some(at)) {
+                    // the data has its room; the older list is still right, it only knows less
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => eprintln!("the disk is full: the list of data files is not up to date"),
+                    r => r?,
+                }
             }
             Ok(())
         };
@@ -1236,6 +1243,24 @@ impl Log {
     }
     /// Replaces the list on disk. Everything before `end` (sequence number, position) must be on disk already.
     fn write_list(&self, end: Option<(u64, u64)>) -> io::Result<()> {
+        self.with_handle(|| self.write_new_list(end))
+    }
+    /// Does something that opens one file at a time. When the process has no file handles left, that is no failure of the
+    /// disk: one is kept for this, and otherwise some may come free.
+    fn with_handle(&self, f: impl Fn() -> io::Result<()>) -> io::Result<()> {
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut r = f();
+        while r.as_ref().is_err_and(|e| matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))) && Instant::now() < end {
+            let mut spare = self.spare.lock().unwrap();
+            if spare.take().is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r = f();
+            *spare = File::open("/dev/null").ok();
+        }
+        r
+    }
+    fn write_new_list(&self, end: Option<(u64, u64)>) -> io::Result<()> {
         let mut listed = self.listed.lock().unwrap();
         let end = end.map_or(*listed, |e| e.max(*listed));
         let seqs = self.segs.iter().map(|s| s.seq.load(Acquire)).filter(|&s| s != 0 && s <= end.0);

@@ -1,4 +1,5 @@
 //! Update documents: operators, replacements and pipelines.
+use std::collections::HashMap;
 use crate::agg;
 use crate::bson::*;
 use crate::err::*;
@@ -755,11 +756,20 @@ fn edit(cx: &Cx, way: Option<&Way>, old: &[u8], array: bool, items: &[&Item], d:
     let start = o.begin();
     let mut used = vec![false; items.len()];
     let mut n = 0;
+    // many fields of a document are looked up by their names
+    let named = (!array && items.len() > 16).then(|| {
+        let mut m: HashMap<&[u8], Vec<usize>> = HashMap::new();
+        items.iter().enumerate().for_each(|(k, i)| m.entry(&i.segs[d]).or_default().push(k));
+        m
+    });
     for e in iter(old) {
-        work::spend(1 + items.len())?;
+        let near = named.as_ref().map(|m| m.get(e.key).map_or(&[][..], |v| v));
+        let count = near.map_or(items.len(), <[usize]>::len);
+        work::spend(1 + count)?;
         let mut mine: Vec<&Item> = vec![];
         let mut by_filter = false;
-        for (k, i) in items.iter().enumerate() {
+        for k in (0..count).map(|k| near.map_or(k, |v| v[k])) {
+            let i = items[k];
             let s = &i.segs[d];
             let hit = if &**s == e.key {
                 true
@@ -1027,12 +1037,14 @@ impl Op {
                     Err(_) => return bad("Cannot apply $pull to a non-array value"),
                 };
                 let n = v.len();
-                if let Op::PullAll(p) = self {
-                    work::spend(n * p.len() / 4)?;
-                }
                 match self {
                     Op::Pull(m, items) => v.retain(|x| !m.takes(x, *items)),
-                    Op::PullAll(p) => v.retain(|x| !p.iter().any(|y| y.el().same(x))),
+                    Op::PullAll(p) => {
+                        work::spend(n + p.len())?;
+                        let p = V::array(p.iter().map(|y| V::of(y.el())));
+                        let all = crate::sets::Index::of(&p.b);
+                        v.retain(|x| !all.has(&p.b, x));
+                    }
                     _ => {}
                 }
                 if v.len() == n {

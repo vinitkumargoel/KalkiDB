@@ -267,7 +267,8 @@ impl Scan {
                     if let Some(h) = &mut self.hits {
                         h.note(rid, run.score);
                     }
-                    if !f(rid, doc, run)? {
+                    let doc = like_key(d, &self.access, self.nulls, doc);
+                    if !f(rid, &doc, run)? {
                         return Ok(false);
                     }
                 }
@@ -497,6 +498,12 @@ impl Scan {
                         continue;
                     };
                     let t = &ix.tree;
+                    if at.begun && !d.loose && d.by_id.as_deref().is_some_and(|i| std::ptr::eq(i, ix)) {
+                        // The document may have been deleted and stored again since the last batch, under another record id.
+                        // Nobody wants to see it twice.
+                        let n = at.key.len() - 4;
+                        at.key[n..].fill(if *back { 0 } else { 255 });
+                    }
                     let mut p = match (at.begun, *back) {
                         (false, false) => t.seek(lo),
                         (false, true) => t.seek_back(hi),
@@ -736,6 +743,23 @@ fn nest(s: usize, o: &mut Vec<u8>) {
     let flat = o.split_off(s);
     let paths: Vec<(Vec<&[u8]>, El)> = iter(&flat).map(|e| (e.key.split(|b| *b == b'.').collect(), e)).collect();
     gather(&paths, 0, o);
+}
+/// What a covered query shows of a document that it had to read in an older version: the same as of the others.
+fn like_key<'a>(d: &Data, access: &[Access], nulls: bool, doc: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    let ix = access.iter().find_map(|a| match a {
+        Access::Index { name, covered: true, .. } if nulls => d.idx.iter().find(|i| i.def.name == *name && matches!(i.def.kind, crate::spec::Kind::Plain)),
+        _ => None,
+    });
+    let mut o = vec![];
+    if let Some(ix) = ix
+        && let Ok(k) = ix.keys(doc)
+        && let [key] = &k.v[..]
+        && !k.multikey
+        && from_key(ix, key, &mut || doc, &mut o)
+    {
+        return o.into();
+    }
+    doc.into()
 }
 /// The document that a key makes up, where missing fields are null and paths are put back into documents. Its fields are in
 /// the order of the index, as in MongoDB.
@@ -1429,7 +1453,8 @@ impl Cursor {
                         work::spend(1)?;
                         let met = if q.keys { key_met(&d, q, &scan.access, doc) } else { vec![] };
                         run.score = scan.hits.as_ref().and_then(|h| h.score(rid));
-                        if (same || matches(scan.again(&d, run, &q.filter), doc)?) && !take(rid, doc, if q.keys { &met } else { doc }, run)? {
+                        let shown = if q.keys { met.into() } else { like_key(&d, &scan.access, q.nulls, doc) };
+                        if (same || matches(scan.again(&d, run, &q.filter), doc)?) && !take(rid, doc, &shown, run)? {
                             go = false;
                             break;
                         }

@@ -168,7 +168,14 @@ impl Drop for Changing<'_> {
 /// waits until the command is given up.
 fn or_move<T>(got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
     if work::movable() {
-        return got(Some(if work::brief() { PATIENCE / 40 } else { PATIENCE })).map_or_else(|| err(OFFLOAD, ""), Ok);
+        let most = work::patience(PATIENCE);
+        return got(Some(most)).map_or_else(
+            || {
+                work::waited(most);
+                err(OFFLOAD, "")
+            },
+            Ok,
+        );
     }
     loop {
         if let Some(g) = got(Some(Duration::from_millis(100))) {

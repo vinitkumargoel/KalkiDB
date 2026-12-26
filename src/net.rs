@@ -505,6 +505,7 @@ impl Loop {
         let mut wait = 0;
         let (mut owes, mut sleeps) = (None, None);
         _ = crate::work::has_written();
+        let alone = self.me.conns.load(Relaxed) <= 1;
         let c = self.conns[fd].as_mut().unwrap();
         while p.len() - used >= 16 {
             let len = rd32(&p[used..]) as usize;
@@ -517,7 +518,9 @@ impl Loop {
             }
             used += len;
             let mut sess = c.sess.take().unwrap();
+            crate::work::allow(alone);
             let mut r = handle(&self.srv, &mut sess, &self.stats, m, false, None, &mut self.out);
+            crate::work::paid(matches!(r, Outcome::Offload));
             let mut more = None;
             while let (Outcome::Done(_), Some(m)) = (&r, sess.next.take()) {
                 r = handle(&self.srv, &mut sess, &self.stats, &m, false, None, &mut self.out);
@@ -827,7 +830,10 @@ impl Loop {
             let Sleep { msg: m, until, .. } = *s;
             let mut sess = c.sess.take().unwrap();
             let mut out = vec![];
-            match handle(&self.srv, &mut sess, &self.stats, &m, false, Some(until), &mut out) {
+            crate::work::allow(false);
+            let r = handle(&self.srv, &mut sess, &self.stats, &m, false, Some(until), &mut out);
+            crate::work::paid(matches!(r, Outcome::Offload));
+            match r {
                 Outcome::Later(until, calm) => {
                     c.sess = Some(sess);
                     c.sleeps = Some(Box::new(Sleep { msg: m, until, calm }));
