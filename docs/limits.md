@@ -1,0 +1,31 @@
+# Limits and differences from MongoDB
+
+What to know before you move an application over. [compatibility.md](compatibility.md) counts what works, feature by feature.
+
+## Clusters
+
+- **Sharding is switched off.** The code is here, but tests showed that a confirmed write can be lost when a chunk moves to another shard, so
+  the server refuses the options for it until that is fixed ([sharding.md](sharding.md)). Its cases count as not passed in [compatibility.md](compatibility.md).
+- **Replica sets** work (`--replSet`, with `--keyFile` when users sign in), but a MongoDB server cannot be a member of one.
+  [replication.md](replication.md) lists where they differ. After a failover, a snapshot session may be refused as too old,
+  which MongoDB would go on with.
+
+## Data and memory
+
+- **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
+  documents with one extra index took 2.1 seconds and 45 MB.
+- **Nothing is spilled to disk.** A stage that sorts or groups may hold 512 MB, and all of them a third of the machine's memory; past that
+  the query fails, also with `allowDiskUse`. The memory goes back to the system about a second after the query.
+- No compression of data files.
+- At most 512 GB of data files.
+- Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
+  database alone loses nothing that was answered.
+
+## Features
+
+- **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,
+  `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.
+- **There is no cache of plans**: each query is planned anew. `$planCacheStats` lists the queries that several indexes could
+  serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.
+- **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
+  MongoDB's own storage engine and locks. The log goes to standard error, so there is no log rotation.
