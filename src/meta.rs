@@ -1,9 +1,11 @@
 //! What stages know about a document that is not in it, which `$meta` gives: scores.
 use crate::agg::{Env, Sink, Stage, Step};
 use crate::bson::*;
+use crate::collation;
 use crate::err::*;
 use crate::expr::{Ex, SortSpec};
-use crate::query::{M, Path};
+use crate::index::Def;
+use crate::query::{M, Path, seg_index};
 use crate::work::Mem;
 use std::cell::{Cell, RefCell};
 
@@ -200,6 +202,14 @@ pub fn anew<T>(f: impl FnOnce() -> T) -> T {
 }
 /// The values a document was sorted by.
 pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
+    // fields inside one array are compared item by item, together, and an item an array gives by its place whole
+    let fields: Vec<_> = sort.iter().filter(|s| s.0.segs.first().is_none_or(|s| sorted_by(s).is_none())).cloned().collect();
+    let mut joint = None;
+    if fields.len() > 1 && crate::exec::over_array(doc, &fields) || fields.iter().any(|(p, _)| p.segs.iter().skip(1).any(|s| seg_index(s).is_some())) {
+        let def = Def { key: fields, rule: collation::current(), ..Default::default() };
+        joint = def.keys(doc)?.v.into_iter().min().and_then(|k| def.values_of(doc, &k));
+    }
+    let mut joint = joint.as_deref().map(iter);
     let a = o.begin_el(ARRAY, b"sortKey");
     for (i, one) in sort.iter().enumerate() {
         match one.0.segs.first().and_then(|s| sorted_by(s)) {
@@ -208,7 +218,11 @@ pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()
                 o.raw(if v.t == MISSING { NULL } else { v.t }, i.to_string().as_bytes(), v.v);
             }
             None => {
-                let v = crate::exec::sort_value(doc, one);
+                let v = match joint.as_mut().and_then(Iterator::next) {
+                    Some(e) if e.t == MISSING => V::null(),
+                    Some(e) => V::of(e).owned(),
+                    None => crate::exec::sort_value(doc, one),
+                };
                 o.raw(v.t, i.to_string().as_bytes(), &v.b);
             }
         }

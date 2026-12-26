@@ -216,6 +216,8 @@ impl Repl {
             crate::pull::make_way(Path::new(dir), kept.copying)?;
         }
         let cut = kept.cut;
+        // from the start: what is on this disk alone says nothing about a majority
+        let several = kept.config.as_ref().is_some_and(|c| c.members.len() > 1);
         let st = State {
             kept,
             me: None,
@@ -246,7 +248,7 @@ impl Repl {
             beats: Condvar::new(),
             told: Condvar::new(),
             moves: AtomicU64::new(0),
-            several: AtomicBool::new(false),
+            several: AtomicBool::new(several),
             purge: AtomicBool::new(false),
             base: Mutex::default(),
             marks: Mutex::default(),
