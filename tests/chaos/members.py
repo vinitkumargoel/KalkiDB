@@ -141,6 +141,9 @@ def write_concerns_along_a_chain(cx):
     rs, R = cx.set(5, net=False, members=[{"tags": t, "priority": 5 if i == 0 else 0} for i, t in enumerate(where)], settings={"getLastErrorModes": {"twoPlaces": {"dc": 2}, "allPlaces": {"dc": 3}, "both": {"dc": 2, "disk": 2}}}), cx.R
     bad, count, lock, stop = [], collections.Counter(), threading.Lock(), threading.Event()
     head = rs.servers[0]
+    while rs.primary() is not head:
+        time.sleep(0.2)
+    reconfig(rs, lambda c: c["settings"].update(electionTimeoutMillis=60000))  # the primary stays the primary when most others are frozen
     rs.client(w=5).app.c.insert_one({"_id": "first"})
 
     def link():
@@ -210,11 +213,12 @@ def write_concerns_along_a_chain(cx):
     for s in rs.servers[2:]:
         s.pause()
     for w, fine in (1, True), (2, True), (3, False), ("majority", False), ("twoPlaces", False), ("both", False):
-        a = head.raw({"insert": "c", "documents": [{"_id": f"few/{w}"}], "writeConcern": {"w": w, "wtimeout": 700}}, "app")
-        if a.get("ok") and bool(a.get("writeConcernError")) == fine:
+        a = head.raw({"insert": "c", "documents": [{"_id": f"few/{w}"}], "writeConcern": {"w": w, "wtimeout": 8000 if fine else 700}}, "app")
+        if not a.get("ok") or bool(a.get("writeConcernError")) == fine:
             bad.append(f"three of five are frozen and w: {w} says {a.get('writeConcernError', 'done')}")
     for s in rs.servers[2:]:
         s.resume()
+    rs.wait_healthy()
     for w, want in ("nowhere", 79), ({"dc": 4}, None), (6, 100):
         a = head.raw({"insert": "c", "documents": [{"_id": f"bad/{w}"}], "writeConcern": {"w": w, "wtimeout": 700}}, "app")
         cx.note.append(f"{w}: {(a.get('writeConcernError') or a).get('code')}")
