@@ -1740,7 +1740,11 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    Ok((Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by }, proj.filter(|_| !keys)))
+    let mut q = Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by };
+    if q.any_order() {
+        q.fields = None; // in the order of the documents, not of an index
+    }
+    Ok((q, proj.filter(|_| !keys)))
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {

@@ -88,8 +88,9 @@ while time.time() < end:
         last = R.choice([lambda: [match()], lambda: [match()], lambda: [{"$sort": {path(): R.choice([1, -1]), "_id": 1}}, {"$limit": 5}], lambda: [{"$sort": {"_id": 1}}, {"$skip": 2}, {"$limit": 4}]])()
         o = {"collation": {"locale": "en", "strength": 2}} if R.random() < 0.15 else {}
         ordered = False
-        # an order that leaves ties would make a limit take any of them
-        if any("$limit" in s or "$skip" in s for s in last) and any(k in s for s in first for k in ("$group", "$unwind", "$replaceRoot", "$unionWith", "$project")) or len(first) > 1 and any(k in s for s in last for k in ("$limit", "$skip", "$sort")): last = [match()]
+        # an order that leaves ties lets a limit take any of them, but ours keeps the order that $unwind gives
+        ties = len(first) == 1 and "$unwind" in first[0] and any("$sort" in s for s in last)
+        if not ties and any("$limit" in s or "$skip" in s for s in last) and any(k in s for s in first for k in ("$group", "$unwind", "$replaceRoot", "$unionWith", "$project")) or len(first) > 1 and any(k in s for s in last for k in ("$limit", "$skip", "$sort")): last = [match()]
         t = us[name].t
         a, b = answer(t, first + last, o), answer(t, first + BARRIER + last, o)
         runs += 1
@@ -98,7 +99,7 @@ while time.time() < end:
         if a != b and not isinstance(b, int):
             bad += 1
             if bad <= 5: print("DIFFERS", first, "|", last, o, "\n  as written", a if isinstance(a, int) else [decode(x) for x in a][:6], "\n  with barrier", [decode(x) for x in b][:6])
-        if them:
+        if them and not ties:
             m = answer(them[name].t, first + last, o)
             if type(m) != type(a) and m != 16746 or isinstance(m, list) and isinstance(a, list) and sorted(encode(shuffled(decode(x))) for x in a) != sorted(encode(shuffled(decode(x))) for x in m):
                 m2 = answer(them[name].t, first + BARRIER + last, o)

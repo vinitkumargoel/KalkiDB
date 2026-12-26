@@ -34,6 +34,26 @@ fn with_sign(x: Dec, neg: bool) -> Dec {
         Nan => Nan,
     }
 }
+/// The same as Dec::order, but the numbers here mostly are of very different sizes: then their lengths are enough.
+fn order(x: Dec, y: Dec) -> Ordering {
+    if let (Num { neg: a, coef: cx @ 1.., exp: ex }, Num { neg: b, coef: cy @ 1.., exp: ey }) = (x, y)
+        && a == b
+    {
+        // this many digits, or one more
+        let place = |c: u128, exp: i32| exp + ((128 - c.leading_zeros() as i32) * 1233 >> 12);
+        let (px, py) = (place(cx, ex), place(cy, ey));
+        if (px - py).abs() > 1 {
+            return if a { py.cmp(&px) } else { px.cmp(&py) };
+        }
+        // or the same exponent for both
+        let same = |c: u128, up: i32| if (0..38).contains(&up) { c.checked_mul(10u128.pow(up as u32)) } else { None };
+        let two = if ex > ey { same(cx, ex - ey).map(|c| (c, cy)) } else { same(cy, ey - ex).map(|c| (cx, c)) };
+        if let Some((x, y)) = two {
+            return if a { y.cmp(&x) } else { x.cmp(&y) };
+        }
+    }
+    x.order(y)
+}
 fn negative(x: Dec) -> bool {
     matches!(x, Inf(true) | Num { neg: true, .. })
 }
@@ -229,13 +249,14 @@ impl Big {
         }
         self
     }
-    fn digits(mut self) -> u32 {
-        let mut n = 0;
-        while self.0[2..] != [0; 4] {
-            over(&mut self.0, 10u64.pow(19));
-            n += 19;
-        }
-        n + ((self.0[1] as u128) << 64 | self.0[0] as u128).checked_ilog10().map_or(0, |d| d + 1)
+    fn digits(&self) -> u32 {
+        /// All powers of ten that fit.
+        static TENS: LazyLock<[Big; 116]> = LazyLock::new(|| std::array::from_fn(|n| Big::of(1).ten(n as u32)));
+        let Some(top) = self.0.iter().rposition(|w| *w != 0) else { return 0 };
+        // as many as the bits stand for, or one more
+        let bits = 64 * (top as u32 + 1) - self.0[top].leading_zeros();
+        let n = bits * 1233 >> 12;
+        n + self.cmp(&TENS[n as usize]).is_ge() as u32
     }
     /// All but the last n digits, the first of those, and whether the others are more than zeros.
     fn without(mut self, n: u32) -> (u128, u64, bool) {
@@ -282,8 +303,8 @@ pub fn exp(x: Dec) -> Dec {
         Nan => Nan,
         Inf(neg) => if neg { num(0, 0) } else { x },
         _ if x.is_zero() => num(1, 0),
-        _ if x.order(num(15000, 0)).is_gt() => Inf(false),
-        _ if x.order(num(15000, 0).neg()).is_lt() => num(0, EMIN),
+        _ if order(x, num(15000, 0)).is_gt() => Inf(false),
+        _ if order(x, num(15000, 0).neg()).is_lt() => num(0, EMIN),
         _ => {
             let (high, low) = two_parts(x);
             let far = Quad::int(11000);
@@ -302,8 +323,8 @@ fn exp2(x: Dec) -> Dec {
         Nan => Nan,
         Inf(neg) => if neg { num(0, 0) } else { x },
         _ if x.is_zero() => num(1, 0),
-        _ if x.order(far).is_gt() => Inf(false),
-        _ if x.order(far.neg()).is_lt() => num(0, EMIN),
+        _ if order(x, far).is_gt() => Inf(false),
+        _ if order(x, far.neg()).is_lt() => num(0, EMIN),
         _ => {
             let (high, low) = two_parts(x);
             let raised = |high: Quad| {
@@ -325,7 +346,7 @@ fn exp10(x: Dec) -> Dec {
         Nan => Nan,
         Inf(neg) => if neg { num(0, 0) } else { x },
         _ if x.is_zero() => num(0, 0),
-        _ if size.order(num(6400, 0)).is_gt() => if negative(x) { num(0, EMIN) } else { Inf(false) },
+        _ if order(size, num(6400, 0)).is_gt() => if negative(x) { num(0, EMIN) } else { Inf(false) },
         _ => {
             let whole = with_sign(size.round(0, Round::Even), negative(x));
             let r = dec(near(x.sub(whole)).mul(LN10).exp().near());
@@ -337,10 +358,10 @@ fn exp10(x: Dec) -> Dec {
 /// The logarithm in binary digits, and how many times ln(10) is missing.
 fn ln_quad(x: Dec) -> (Quad, i64) {
     const FAR: i32 = 4464;
-    if x.order(num(1, FAR)).is_gt() {
+    if order(x, num(1, FAR)).is_gt() {
         return (near(x.mul(num(1, -FAR))).ln().near(), FAR as i64);
     }
-    if x.order(num(1, -FAR)).is_lt() {
+    if order(x, num(1, -FAR)).is_lt() {
         return (near(x.mul(num(1, FAR))).ln().near(), -FAR as i64);
     }
     let q = near(x);
@@ -368,28 +389,28 @@ pub fn log10(x: Dec) -> Dec {
 /// x^y, for any two numbers. MongoDB has the library's own functions for 10 and 2.
 pub fn pow(x: Dec, y: Dec) -> Dec {
     let one = num(1, 0);
-    if x.order(num(10, 0)).is_eq() {
+    if order(x, num(10, 0)).is_eq() {
         return exp10(y);
     }
-    if x.order(num(2, 0)).is_eq() {
+    if order(x, num(2, 0)).is_eq() {
         return exp2(y);
     }
-    if y.is_zero() || x.order(one).is_eq() {
+    if y.is_zero() || order(x, one).is_eq() {
         return one;
     }
     if x == Nan || y == Nan {
         return Nan;
     }
-    let big = if negative(y) { x.abs().order(one).is_lt() } else { x.abs().order(one).is_gt() };
+    let big = if negative(y) { order(x.abs(), one).is_lt() } else { order(x.abs(), one).is_gt() };
     if let Inf(_) = y {
-        return match x.abs().order(one) {
+        return match order(x.abs(), one) {
             Ordering::Equal => one,
             _ if big => Inf(false),
             _ => num(0, 0),
         };
     }
     let whole = y.round(0, Round::Even);
-    let is_whole = whole.order(y).is_eq();
+    let is_whole = order(whole, y).is_eq();
     let odd = is_whole && matches!(whole, Num { coef, exp: 0, .. } if coef & 1 == 1);
     if matches!(x, Inf(_)) || x.is_zero() {
         return with_sign(if big { Inf(false) } else { num(0, 0) }, odd && negative(x));
@@ -582,9 +603,11 @@ pub fn tan(x: Dec) -> Dec {
 }
 
 /// Is a number too small to be worked with in binary digits?
-fn tiny(x: Dec) -> bool {
-    size(&near(x), &near(TINY)).is_lt()
+fn tiny(q: &Quad) -> bool {
+    size(q, &KNOWN.0).is_lt()
 }
+/// TINY and 0.7
+static KNOWN: LazyLock<(Quad, Quad)> = LazyLock::new(|| (near(TINY), near(num(7, -1))));
 /// sqrt(1 - x^2) for a number near 1 or -1.
 fn beside(x: Dec) -> Quad {
     near(fma(x, x, num(1, 0).neg())).neg().sqrt().near()
@@ -592,19 +615,19 @@ fn beside(x: Dec) -> Quad {
 /// For numbers from -1 to 1, like the next one.
 pub fn asin(x: Dec) -> Dec {
     let Num { neg, .. } = x else { return Nan };
-    if tiny(x) {
+    let q = near(x);
+    if tiny(&q) {
         return fma(x, TINY, x);
     }
-    let q = near(x);
-    dec(if size(&q, &near(num(7, -1))).is_le() { q.asin().near() } else { beside(x).acos().near().signed(neg) })
+    dec(if size(&q, &KNOWN.1).is_le() { q.asin().near() } else { beside(x).acos().near().signed(neg) })
 }
 pub fn acos(x: Dec) -> Dec {
     let Num { neg, .. } = x else { return Nan };
-    if tiny(x) {
+    let q = near(x);
+    if tiny(&q) {
         return PI_1_2;
     }
-    let q = near(x);
-    if size(&q, &near(num(7, -1))).is_le() {
+    if size(&q, &KNOWN.1).is_le() {
         return dec(q.acos().near());
     }
     if !neg && size(&q, &ONE).is_ge() {
@@ -618,8 +641,10 @@ pub fn atan(x: Dec) -> Dec {
         Nan => Nan,
         Inf(neg) => dec(HALF_PI.near()).mul(with_sign(num(1, 0), neg)),
         _ if x.is_zero() => x,
-        _ if tiny(x) => fma(x, TINY, x),
-        _ => dec(near(x).atan().near()),
+        _ => {
+            let q = near(x);
+            if tiny(&q) { fma(x, TINY, x) } else { dec(q.atan().near()) }
+        }
     }
 }
 /// The angle of the point (x, y).
@@ -635,9 +660,9 @@ pub fn atan2(y: Dec, x: Dec) -> Dec {
         _ if x.is_zero() => PI_1_2,
         _ => {
             let z = y.div(x);
-            if z.abs().order(num(1, 36)).is_gt() {
+            if order(z.abs(), num(1, 36)).is_gt() {
                 PI_1_2
-            } else if z.abs().order(num(1, -36)).is_lt() {
+            } else if order(z.abs(), num(1, -36)).is_lt() {
                 if !left {
                     return z;
                 }
@@ -663,7 +688,7 @@ fn hyperbolic(x: Dec, sine: bool) -> Dec {
     let neg = sine && negative(x);
     let Num { .. } = x else { return if x == Nan { Nan } else { Inf(neg) } };
     let (q, half, one) = (near(x), num(5, -1), num(1, 0));
-    if size(&q, &near(TINY)).is_le() {
+    if size(&q, &KNOWN.0).is_le() {
         return if sine { fma(x, TINY, x) } else { one.add(TINY) };
     }
     if size(&q, &ONE).is_le() {
@@ -696,8 +721,10 @@ pub fn tanh(x: Dec) -> Dec {
         Nan => Nan,
         Inf(neg) => Num { neg, coef: 1, exp: 0 },
         _ if x.is_zero() => x,
-        _ if tiny(x) => fma(x, TINY, x),
-        _ => dec(near(x).tanh().near()),
+        _ => {
+            let q = near(x);
+            if tiny(&q) { fma(x, TINY, x) } else { dec(q.tanh().near()) }
+        }
     }
 }
 /// ln(2x) for a number with a large exponent.
@@ -726,7 +753,7 @@ pub fn asinh(x: Dec) -> Dec {
 /// For numbers from 1.
 pub fn acosh(x: Dec) -> Dec {
     match x {
-        Num { .. } if x.order(num(103125, -5)).is_lt() => dec(near(fma(x, x, num(1, 0).neg()).sqrt()).asinh().near()),
+        Num { .. } if order(x, num(103125, -5)).is_lt() => dec(near(fma(x, x, num(1, 0).neg()).sqrt()).asinh().near()),
         Num { coef, exp, .. } if exp > 34 => ln_twice(coef, exp),
         Num { .. } => dec(near(x).acosh().near()),
         _ => x,
@@ -756,6 +783,19 @@ pub fn atanh(x: Dec) -> Dec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lengths_of_large_numbers() {
+        for n in 1..115 {
+            let x = Big::of(1).ten(n);
+            assert_eq!((x.digits(), x.minus(&Big::of(1)).digits()), (n + 1, n));
+        }
+        for bits in 0..384 {
+            let mut x = Big([0; 6]);
+            x.0[bits / 64] = 1 << (bits % 64);
+            assert_eq!(x.digits(), (bits as f64 * 2f64.log10()) as u32 + 1);
+        }
+    }
 
     fn d(s: &str) -> Dec {
         Dec::parse(s).unwrap()

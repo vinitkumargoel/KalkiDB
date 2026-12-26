@@ -4,8 +4,8 @@ use crate::dec::{Dec, Round};
 use crate::dec_math as dm;
 use crate::err::*;
 use crate::expr::{Ex, parse};
+use crate::hyperbolic;
 use crate::ops::{Call, Op};
-use crate::quad_fn as qf;
 use crate::show::general;
 
 pub const OPS: &[Op] = &[
@@ -26,9 +26,9 @@ pub const OPS: &[Op] = &[
     Op::list("$sinh", 1, 1, |c, a| real(c, a, f64::sinh, dm::sinh)),
     Op::list("$cosh", 1, 1, |c, a| real(c, a, f64::cosh, dm::cosh)),
     Op::list("$tanh", 1, 1, |c, a| real(c, a, f64::tanh, dm::tanh)),
-    Op::list("$asinh", 1, 1, |c, a| real(c, a, qf::asinh, dm::asinh)),
-    Op::list("$acosh", 1, 1, |c, a| within(c, a, (1.0, f64::INFINITY, "[1,inf]"), qf::acosh, dm::acosh)),
-    Op::list("$atanh", 1, 1, |c, a| within(c, a, ONE, qf::atanh, dm::atanh)),
+    Op::list("$asinh", 1, 1, |c, a| real(c, a, hyperbolic::asinh, dm::asinh)),
+    Op::list("$acosh", 1, 1, |c, a| within(c, a, (1.0, f64::INFINITY, "[1,inf]"), hyperbolic::acosh, dm::acosh)),
+    Op::list("$atanh", 1, 1, |c, a| within(c, a, ONE, hyperbolic::atanh, dm::atanh)),
     Op::lazy("$atan2", |o, e| crate::arith::read(o, e, 2, 2), atan2),
     Op::list("$degreesToRadians", 1, 1, |c, a| real(c, a, f64::to_radians, |x| x.mul(Dec::Num { neg: false, coef: 1745329251994329576923690768488613, exp: -35 }))),
     Op::list("$radiansToDegrees", 1, 1, |c, a| real(c, a, |x| x * (180.0 / std::f64::consts::PI), |x| x.mul(Dec::Num { neg: false, coef: 5729577951308232087679815481410517, exp: -32 }))),

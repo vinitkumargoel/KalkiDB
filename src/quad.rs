@@ -49,19 +49,21 @@ pub fn top(x: &[u64; 3], y: &[u64; 3]) -> [u64; 3] {
     [low as u64, middle as u64, ((c >> 64) + (middle >> 64)) as u64]
 }
 /// Moves the bits of a number up, by less than all of them.
+#[inline]
 fn up<const N: usize>(m: [u64; N], n: u32) -> [u64; N] {
     let (words, bits) = ((n / 64) as usize, n % 64);
     std::array::from_fn(|i| {
         let at = |i: Option<usize>| i.map_or(0, |i| m[i]);
         let (high, low) = (at(i.checked_sub(words)), at(i.checked_sub(words + 1)));
-        if bits == 0 { high } else { high << bits | low >> (64 - bits) }
+        high << bits | low >> 1 >> (63 - bits)
     })
 }
+#[inline]
 pub fn down<const N: usize>(m: [u64; N], n: u32) -> [u64; N] {
     let (words, bits) = ((n / 64) as usize, n % 64);
     std::array::from_fn(|i| {
         let at = |i: usize| m.get(i).copied().unwrap_or(0);
-        if bits == 0 { at(i + words) } else { at(i + words) >> bits | at(i + words + 1) << (64 - bits) }
+        at(i + words) >> bits | at(i + words + 1) << 1 << (63 - bits)
     })
 }
 /// The bits of a sum, and whether one more is needed.
@@ -87,6 +89,7 @@ pub fn minus<const N: usize>(a: [u64; N], b: [u64; N]) -> [u64; N] {
 
 impl Quad {
     /// A number from its bits, of which the highest stands for 2^(e-1).
+    #[inline]
     pub fn of<const N: usize>(neg: bool, e: i32, m: [u64; N]) -> Quad {
         let Some(top) = m.iter().rposition(|w| *w != 0) else { return Quad { neg, ..ZERO } };
         let zeros = (N - 1 - top) as u32 * 64 + m[top].leading_zeros();
@@ -114,7 +117,9 @@ impl Quad {
         if self.neg { -x } else { x }
     }
     pub fn f64(&self) -> f64 {
-        self.lead() * 2f64.powi(self.e)
+        // the power of two from its bits, unless it is one of the extremes
+        let power = if self.e.abs() < 1000 { f64::from_bits(((1023 + self.e) as u64) << 52) } else { 2f64.powi(self.e) };
+        self.lead() * power
     }
     pub fn is_zero(&self) -> bool {
         self.m[2] == 0
@@ -141,23 +146,30 @@ impl Quad {
     }
     /// Rounded to n digits, halves to even.
     pub fn round(self, n: u32) -> Quad {
-        let (r, one) = (self.cut(n), up([1, 0, 0], 192 - n));
-        let odd = (0..3).any(|i| self.m[i] & one[i] != 0);
-        match minus(self.m, r.m).iter().rev().cmp(up([1, 0, 0], 191 - n).iter().rev()) {
-            Ordering::Less => r,
-            Ordering::Equal if !odd => r,
-            _ => match plus(r.m, one) {
-                (_, true) => Quad { e: r.e + 1, m: ONE.m, ..r },
-                (m, _) => Quad { m, ..r },
-            },
+        let r = self.cut(n);
+        let bit = |i: u32| (self.m.get((i / 64) as usize).copied().unwrap_or(0), 1u64 << (i % 64));
+        let (word, half) = bit(191 - n);
+        if word & half == 0 {
+            return r;
+        }
+        let (last, one) = bit(192 - n);
+        let more = word & (half - 1) != 0 || self.m[..((191 - n) / 64) as usize].iter().any(|w| *w != 0);
+        if !more && last & one == 0 {
+            return r;
+        }
+        match plus(r.m, up([1, 0, 0], 192 - n)) {
+            (_, true) => Quad { e: r.e + 1, m: ONE.m, ..r },
+            (m, _) => Quad { m, ..r },
         }
     }
     /// The first n digits.
+    #[inline]
     pub fn cut(self, n: u32) -> Quad {
         let mask = up([u64::MAX; 3], 192 - n);
         Quad { m: std::array::from_fn(|i| self.m[i] & mask[i]), ..self }
     }
     /// The number with 113 digits that is next to this one; of two, the larger, as in Intel's library.
+    #[inline]
     pub fn near(self) -> Quad {
         let r = self.cut(113);
         if self.m[1] & 1 << 14 == 0 {
@@ -174,6 +186,7 @@ impl Quad {
     pub fn half(self) -> Quad {
         Quad { e: self.e - 1, ..self }
     }
+    #[inline]
     pub fn add(self, o: Quad) -> Quad {
         let (a, b) = if self.size(&o).is_lt() { (o, self) } else { (self, o) };
         let gap = a.e.wrapping_sub(b.e);
@@ -194,9 +207,11 @@ impl Quad {
             }
         }
     }
+    #[inline]
     pub fn sub(self, o: Quad) -> Quad {
         self.add(o.neg())
     }
+    #[inline]
     pub fn mul(self, o: Quad) -> Quad {
         if self.is_zero() || o.is_zero() {
             return Quad { neg: self.neg != o.neg, ..ZERO };
@@ -248,9 +263,8 @@ impl Quad {
         let e = self.e.div_euclid(2);
         let a = Quad { e: self.e - 2 * e, ..self };
         let mut r = Quad::from_f64(1.0 / a.f64().sqrt());
-        for _ in 0..2 {
-            r = r.add(r.mul(ONE.sub(a.mul(r).mul(r))).half());
-        }
+        r = r.add(r.mul(ONE.sub(a.mul(r).mul(r))).half());
+        // that has 100 digits, and this step doubles them
         let s = a.mul(r);
         let s = s.add(r.mul(a.sub(s.mul(s))).half());
         Quad { e: s.e + e, ..s }
