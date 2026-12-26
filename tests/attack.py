@@ -71,9 +71,11 @@ def rights():
     r.one.c.insert_one({"a": 1}); r.two.secret.insert_one({"k": "SECRET"})
     r.admin.command("createRole", "grantonly", privileges=[{"resource": {"db": "one", "collection": ""}, "actions": ["createUser", "createRole"]}], roles=[])
     r.one.command("createRole", "mine", privileges=[], roles=[])
+    r.one.command("createRole", "viewer", privileges=[{"resource": {"db": "one", "collection": "v"}, "actions": ["find", "createCollection", "collMod"]}, {"resource": {"db": "one", "collection": "c"}, "actions": ["find"]}], roles=[])
     mk("one", "ua", ["userAdmin"]); mk("one", "rw", ["readWrite"]); mk("one", "ro", ["read"]); mk("one", "owner", ["dbOwner"]); mk("two", "victim", ["readWrite"])
-    mk("admin", "maker", ["grantonly"]); mk("admin", "uaany", ["userAdminAnyDatabase"])
-    ua, rw, ro, owner = (client(n, "pw", "one") for n in ("ua", "rw", "ro", "owner")); maker = client("maker", "pw")
+    mk("one", "viewer", ["viewer"]); mk("admin", "maker", ["grantonly"]); mk("admin", "uaany", ["userAdminAnyDatabase"])
+    ua, rw, ro, owner = (client(n, "pw", "one") for n in ("ua", "rw", "ro", "owner")); maker = client("maker", "pw"); viewer = client("viewer", "pw", "one")
+    look = [{"$facet": {"a": [{"$lookup": {"from": "hidden", "pipeline": [], "as": "x"}}]}}]
     own = [{"resource": {"db": "one", "collection": ""}, "actions": ["find"]}]; theirs = [{"resource": {"db": "two", "collection": ""}, "actions": ["find"]}]
     root = [{"role": "root", "db": "admin"}]; two = [{"role": "readWrite", "db": "two"}]
     T = [  # who, database, command, code expected (0: allowed, None: anything but allowed)
@@ -93,6 +95,10 @@ def rights():
         (ro, "one", {"insert": "c", "documents": [{"a": 1}]}, 13), (ro, "one", {"update": "c", "updates": [{"q": {}, "u": {"$set": {"a": 2}}, "upsert": True}]}, 13), (ro, "one", {"findAndModify": "c", "query": {}, "remove": True}, 13), (ro, "one", {"aggregate": "c", "pipeline": [{"$out": "d"}], "cursor": {}}, None), (ro, "one", {"aggregate": "c", "pipeline": [{"$merge": "d"}], "cursor": {}}, None),
         (ro, "one", {"drop": "c"}, 13), (ro, "one", {"createIndexes": "c", "indexes": [{"key": {"a": 1}, "name": "a"}]}, 13), (ro, "one", {"collMod": "c"}, 13), (ro, "one", {"dropDatabase": 1}, 13), (ro, "one", {"profile": 2}, 13), (rw, "one", {"dropDatabase": 1}, 13),
         (rw, "admin", {"renameCollection": "two.secret", "to": "one.stolen"}, 13), (rw, "admin", {"renameCollection": "one.c", "to": "two.c"}, 13), (owner, "admin", {"renameCollection": "two.secret", "to": "one.stolen"}, 13),
+        # a view must not show its maker what they may not read
+        (viewer, "one", {"create": "v", "viewOn": "hidden", "pipeline": []}, 13), (viewer, "one", {"create": "v", "viewOn": "c", "pipeline": look}, 13), (viewer, "one", {"create": "v", "viewOn": "c", "pipeline": []}, 0),
+        (viewer, "one", {"collMod": "v", "viewOn": "hidden", "pipeline": []}, 13), (viewer, "one", {"collMod": "v", "viewOn": "c", "pipeline": look}, 13), (viewer, "one", {"collMod": "v", "pipeline": look}, None), (viewer, "one", {"find": "v"}, 0),
+        (rw, "one", {"insert": "system.views", "documents": [{"_id": "one.w", "viewOn": "c", "pipeline": []}]}, None),
         (owner, "admin", {"shutdown": 1}, 13), (owner, "admin", {"setParameter": 1, "logLevel": 1}, 13), (owner, "admin", {"currentOp": 1}, 13), (owner, "admin", {"fsync": 1}, 13), (owner, "admin", {"getLog": "global"}, 13), (owner, "admin", {"killOp": 1, "op": 1}, 13), (owner, "one", {"createUser": "x4", "pwd": "x", "roles": [{"role": "readAnyDatabase", "db": "admin"}]}, 13),
         (owner, "one", {"insert": "system.users", "documents": [{"a": 1}]}, None), (r, "admin", {"insert": "system.users", "documents": [{"a": 1}]}, None), (r, "admin", {"update": "system.users", "updates": [{"q": {}, "u": {"$unset": {"credentials": 1}}}]}, None), (client("uaany", "pw"), "admin", {"update": "system.users", "updates": [{"q": {}, "u": {"$set": {"roles": []}}}]}, 13), (owner, "one", {"insert": "system.profile", "documents": [{"a": 1}]}, None),
     ]

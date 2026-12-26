@@ -1,0 +1,267 @@
+//! bulkWrite: inserts, updates and deletes over several collections in one command.
+use crate::bson::*;
+use crate::cmd::{self, Cx, Kind, Names};
+use crate::err::*;
+use crate::exec::MOVED;
+use crate::rights::On;
+use crate::shape;
+use crate::status::{self, Event};
+use crate::store::valid_db;
+
+const AT: Names = Names { name: "bulkWrite.ops", q: b"filter", u: b"updateMods", c: b"constants" };
+
+#[derive(Clone, Copy, PartialEq)]
+enum Does {
+    Insert,
+    Update,
+    Delete,
+}
+/// One operation: what it does, to which of the collections, and its document.
+struct Op<'a>(Does, usize, &'a [u8]);
+
+/// The number of the collection an operation names. Its first field says what it does as well.
+fn read(s: &[u8]) -> Res<Op<'_>> {
+    let first = iter(s).next();
+    let does = match first.as_ref().map(|e| e.key) {
+        Some(b"insert") => Does::Insert,
+        Some(b"update") => Does::Update,
+        Some(b"delete") => Does::Delete,
+        k => return err(40415, format!("BSON field 'bulkWrite{}' is an unknown field.", k.map_or(String::new(), |k| format!(".{}", String::from_utf8_lossy(k))))),
+    };
+    let at = shape::operation(s)?;
+    let doc = if does == Does::Insert { opt_doc(s, "document") } else { s };
+    Ok(Op(does, usize::try_from(at).unwrap_or(usize::MAX), doc))
+}
+/// The collections the operations are for.
+fn names<'a>(cx: &Cx<'a>) -> Res<Vec<&'a str>> {
+    let mut all = vec![];
+    for s in cx.list("nsInfo")?.0 {
+        for e in iter(s) {
+            match e.key {
+                b"ns" if e.t == STR || e.t == NULL => {}
+                b"ns" => return err(TYPE, format!("BSON field 'bulkWrite.nsInfo.ns' is the wrong type '{}', expected type 'string'", type_name(e.t))),
+                b"collectionUUID" | b"encryptionInformation" | b"shardVersion" | b"databaseVersion" => return err(238, format!("bulkWrite.nsInfo.{} is not supported", String::from_utf8_lossy(e.key))),
+                k => return err(40415, format!("BSON field 'bulkWrite.nsInfo.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            }
+        }
+        let Some(ns) = opt_str(s, "ns") else { return err(40414, "BSON field 'bulkWrite.nsInfo.ns' is missing but a required field") };
+        all.push(ns);
+    }
+    Ok(all)
+}
+fn check_name(ns: &str) -> Res<()> {
+    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
+    if coll.is_empty() || !valid_db(db) || coll.contains('\0') {
+        return err(73, format!("Invalid namespace specified for bulkWrite: '{}'", ns.strip_suffix('.').unwrap_or(ns)));
+    }
+    if coll.contains('$') || coll.starts_with('.') {
+        return err(73, format!("Invalid collection name: {coll}"));
+    }
+    if coll.starts_with("system.") {
+        return err(73, format!("Invalid system namespace: {ns}"));
+    }
+    Ok(())
+}
+
+/// How the operations fared, for the reply.
+struct Results {
+    list: Vec<Vec<u8>>,
+    errors_only: bool,
+    silent: bool,
+    failed: i32,
+    inserted: i64,
+    matched: i64,
+    modified: i64,
+    upserted: i64,
+    deleted: i64,
+}
+impl Results {
+    fn add(&mut self, does: Does, i: usize, n: i64, modified: i64, made: Option<V>, r: Res<()>) -> Res<()> {
+        let mut o = Vec::with_capacity(48);
+        let d = o.begin();
+        o.f64("ok", if r.is_ok() { 1.0 } else { 0.0 });
+        o.i32("idx", i as i32);
+        if let Err(e) = &r {
+            o.i32("code", e.code);
+            o.str("errmsg", &e.msg);
+            o.extend_from_slice(&e.extra);
+        }
+        o.i32("n", n as i32);
+        if does == Does::Update {
+            o.i32("nModified", modified as i32);
+        }
+        if let Some(id) = &made {
+            let u = o.begin_el(DOC, b"upserted");
+            o.raw(id.t, b"_id", &id.b);
+            o.end(u);
+        }
+        o.end(d);
+        match does {
+            Does::Insert => self.inserted += n,
+            Does::Update if made.is_some() => self.upserted += 1,
+            Does::Update => (self.matched, self.modified) = (self.matched + n, self.modified + modified),
+            Does::Delete => self.deleted += n,
+        }
+        let failed = r.is_err();
+        if let Err(e) = r {
+            if cmd::ends_all(&e) {
+                return Err(e);
+            }
+            if e.code == DUP {
+                status::note(Event::Duplicate, 1);
+            }
+            self.failed += 1;
+        }
+        if !self.silent && (failed || !self.errors_only) {
+            self.list.push(o);
+        }
+        Ok(())
+    }
+}
+
+pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let (docs, many) = cx.docs("ops")?;
+    let mut ops = Vec::with_capacity(many);
+    for s in docs {
+        ops.push(read(s)?);
+    }
+    let names = names(cx)?;
+    if let Some(i) = ops.iter().position(|x| x.1 >= names.len()) {
+        let s = cx.docs("ops")?.0.nth(i).unwrap();
+        return bad(format!("BulkWrite ops entry {} has an invalid nsInfo index.", crate::expr::json(&El { t: DOC, key: b"", v: s })));
+    }
+    names.iter().try_for_each(|n| check_name(n))?;
+    if names.contains(&"local.oplog.rs") && cx.srv.db.log.replicated() {
+        return err(73, "cannot write to local.oplog.rs");
+    }
+    cx.check_stmts(many)?;
+    rights(cx, &ops, &names)?;
+    // after the first change a command has to stay on its thread
+    let quick = |x: &Op| x.0 == Does::Insert || !opt_bool(x.2, "multi", false) && cmd::by_id(opt_doc(x.2, "filter"));
+    if many > 1000 || many > 1 && !ops.iter().all(quick) {
+        cx.run.heavy()?;
+    }
+    let ordered = cx.ordered();
+    let mut all = Results { list: vec![], errors_only: opt_bool(cx.body, "errorsOnly", false), silent: cx.silent(), failed: 0, inserted: 0, matched: 0, modified: 0, upserted: 0, deleted: 0 };
+    let mut i = 0;
+    while i < many && !(ordered && all.failed > 0) {
+        let Op(does, at, s) = ops[i];
+        let ns = names[at];
+        let from = i;
+        match does {
+            Does::Insert => {
+                let run = ops[i..].iter().take_while(|x| x.0 == Does::Insert && x.1 == at).count();
+                insert(cx, ns, i, &ops[i..i + run], ordered, &mut all)?;
+                i += run;
+            }
+            Does::Update => {
+                let (w, r) = match cmd::update_one(cx, ns, s, &AT, i) {
+                    Ok(w) => (w, Ok(())),
+                    Err(e) => (Default::default(), Err(e)),
+                };
+                all.add(does, i, w.n, w.modified, w.made, r)?;
+                i += 1;
+            }
+            Does::Delete => {
+                let mut n = 0;
+                let r = cmd::delete_one(cx, ns, s, (AT.name, AT.q), opt_bool(s, "multi", false), i, &mut n);
+                all.add(does, i, n, 0, None, r)?;
+                i += 1;
+            }
+        }
+        cx.stats.add(status::OPS + [0, 2, 3][does as usize], (i - from) as u64);
+    }
+    (cx.did, cx.nmod) = ([all.inserted + all.upserted, all.matched, all.deleted], all.modified);
+    let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
+    cmd::open_cursor(cx, Kind::List(std::mem::take(&mut all.list), 0), "admin.$cmd.bulkWrite".into(), batch, false, true, o)?;
+    o.i32("nErrors", all.failed);
+    for (k, n) in [("nInserted", all.inserted), ("nMatched", all.matched), ("nModified", all.modified), ("nUpserted", all.upserted), ("nDeleted", all.deleted)] {
+        o.i32(k, if all.silent && all.failed > 0 { 0 } else { n as i32 });
+    }
+    cx.end_write(all.failed > 0, o);
+    Ok(())
+}
+/// Inserts the documents of neighbouring operations on one collection, the first of them being number `from`.
+fn insert(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &mut Results) -> Res<()> {
+    let mut docs = ops.iter().enumerate().map(|(i, x)| (from + i, x.2)).peekable();
+    while docs.peek().is_some() {
+        let r = match cx.run.free(ns) {
+            Ok(()) => cmd::insert_all(cx, ns, &mut docs, ordered, &mut |i, r| all.add(Does::Insert, i, r.is_ok() as i64, 0, None, r)),
+            e => e,
+        };
+        match r {
+            Ok(()) => {}
+            Err(e) if cmd::ends_all(&e) => return Err(e),
+            Err(e) if e.code == MOVED => {} // the collection was dropped in between: look it up again
+            Err(e) => {
+                let i = docs.next().map_or(from, |x| x.0);
+                all.add(Does::Insert, i, 0, 0, None, Err(e))?;
+            }
+        }
+        if ordered && all.failed > 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+fn rights(cx: &mut Cx, ops: &[Op], names: &[&str]) -> Res<()> {
+    if !cx.srv.auth {
+        return Ok(());
+    }
+    let pass = opt_bool(cx.body, "bypassDocumentValidation", false);
+    for (at, ns) in names.iter().enumerate() {
+        let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
+        let on = || On::Ns(db, coll);
+        let mut need = [false; 3];
+        for x in ops.iter().filter(|x| x.1 == at) {
+            need[x.0 as usize] = true;
+            need[0] |= x.0 == Does::Update && opt_bool(x.2, "upsert", false);
+        }
+        for (_, act) in need.iter().zip(["insert", "update", "remove"]).filter(|x| *x.0) {
+            cx.need(on(), act)?;
+        }
+        if pass && need.contains(&true) {
+            cx.need(on(), "bypassDocumentValidation")?;
+        }
+    }
+    Ok(())
+}
+/// The update or delete that explaining this command comes down to: its database and the command itself.
+pub fn to_explain(b: &[u8]) -> Res<(String, Vec<u8>)> {
+    let list = |k: &str| get(b, k.as_bytes()).filter(|e| e.t == ARRAY).map(|e| iter(e.v).filter(|x| x.t == DOC).map(|x| x.v).collect::<Vec<_>>()).unwrap_or_default();
+    let ops = list("ops");
+    let [one] = ops[..] else { return err(16, "explained bulkWrite ops must be of size 1") };
+    let Op(does, at, s) = read(one)?;
+    let Some(ns) = list("nsInfo").get(at).and_then(|s| opt_str(s, "ns")) else { return bad("BulkWrite ops entry has an invalid nsInfo index.") };
+    check_name(ns)?;
+    let (db, coll) = ns.split_once('.').unwrap();
+    let (name, list) = match does {
+        Does::Insert => return err(20, "Cannot explain insert cmd for bulkWrite"),
+        Does::Update => ("update", "updates"),
+        Does::Delete => ("delete", "deletes"),
+    };
+    let mut o = vec![];
+    let d = o.begin();
+    o.str(name, coll);
+    let a = o.begin_el(ARRAY, list.as_bytes());
+    let x = o.begin_el(DOC, b"0");
+    for e in iter(s).skip(1) {
+        match e.key {
+            b"filter" => o.raw(e.t, b"q", e.v),
+            b"updateMods" => o.raw(e.t, b"u", e.v),
+            b"constants" => o.raw(e.t, b"c", e.v),
+            b"multi" if does == Does::Delete => {}
+            _ => o.el(&e),
+        }
+    }
+    if does == Does::Delete {
+        o.i32("limit", !opt_bool(s, "multi", false) as i32);
+    }
+    o.end(x);
+    o.end(a);
+    if let Some(l) = get(b, b"let") {
+        o.el(&l);
+    }
+    o.end(d);
+    Ok((db.into(), o))
+}

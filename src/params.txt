@@ -49,12 +49,12 @@ maxIndexBuildMemoryUsageMegabytes d sr 200.0 >=50
 maxLogSizeKB i sr 10 >=0
 maxNumActiveUserIndexBuilds i sr 3 >=0
 maxSessions i s 1000000
-maxTransactionLockRequestTimeoutMillis i sr 5
+maxTransactionLockRequestTimeoutMillis i sre 5
 maxValidateMBperSec i sr 0 >=0
 maxValidateMemoryUsageMB i sr 200 >0
-minSnapshotHistoryWindowInSeconds i sr 300 >=0
+minSnapshotHistoryWindowInSeconds i sre 300 >=0
 notablescan b sre false
-opensslCipherConfig s s -
+opensslCipherConfig s s HIGH:!EXPORT:!aNULL@STRENGTH
 opensslCipherSuiteConfig s s -
 periodicNoopIntervalSecs i s 10
 planCacheSize s sr 5%
@@ -77,10 +77,11 @@ tcpFastOpenClient b s true
 tcpFastOpenQueueSize i s 1024
 tcpFastOpenServer b s true
 tlsMode s re disabled
+tlsUseSystemCA b se false
 tlsWithholdClientCertificate b s false
 tlsX509ExpirationWarningThresholdDays i s 30
 traceExceptions b sr false
-transactionLifetimeLimitSeconds i sr 60 >=1
+transactionLifetimeLimitSeconds i sre 60 >=1
 ttlIndexDeleteTargetDocs i sr 50000 >=0
 ttlIndexDeleteTargetTimeMS i sr 1000 >=0
 ttlMonitorBatchDeletes b sr true

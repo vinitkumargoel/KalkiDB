@@ -43,6 +43,10 @@ pub const DUP: i32 = 11000;
 pub const REGEX_LIMIT: i32 = 51156;
 /// Not an answer: the work is too big for a network thread and starts again on a pool thread.
 pub const OFFLOAD: i32 = -1;
+/// Not an answer either: the command waits for news and is then run again.
+pub const LATER: i32 = -4;
+/// Only the primary of a replica set takes writes.
+pub const NOT_PRIMARY: i32 = 10107;
 /// The operation was stopped by killOp.
 pub const INTERRUPTED: i32 = 11601;
 

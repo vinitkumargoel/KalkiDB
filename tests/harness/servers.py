@@ -1,5 +1,5 @@
 """Starts the servers that cases run on, ours and MongoDB's, on free ports with empty directories."""
-import itertools, os, resource, shutil, signal, socket, subprocess, tempfile, threading, time
+import itertools, os, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import mongodb
 from wire import Lost, Refused, Wire
 
@@ -131,7 +131,10 @@ class Lab:
     def make_replset3(self):
         real = [self.mongod(f"mongodb-member{i}", "--replSet", "rs", "--oplogSize", "990") for i in range(3)]; initiate(real)
         if "--replSet" not in self.flags: return Pair(self.sandpiper("ours-member"), real[0])
-        ours = [self.sandpiper(f"ours-member{i}", "--replSet", "rs", "--oplogSize", "990") for i in range(3)]; initiate(ours)
+        ours = [self.sandpiper(f"ours-member{i}", "--replSet", "rs", "--oplogSize", "990") for i in range(3)]
+        try: initiate(ours)
+        except SystemExit as e:   # not written yet: a set of one, and what needs others fails
+            print(e, file=sys.stderr); initiate(ours[:1])
         return Pair(ours[0], real[0])
     def make_sharded(self):
         quick = [a for p in ("reshardingMinimumOperationDurationMillis=0", "reshardingDelayBeforeRemainingOperationTimeQueryMillis=0", "reshardingMaxDelayBetweenRemainingOperationTimeQueriesMillis=200") for a in ("--setParameter", p)]   # not five minutes

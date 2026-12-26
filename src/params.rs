@@ -3,6 +3,7 @@ use crate::auth::{Mech, X509};
 use crate::bson::*;
 use crate::cmd::{Cx, generic};
 use crate::err::*;
+use crate::{mvcc, tls, txn};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{LazyLock, RwLock};
@@ -93,6 +94,13 @@ impl Param {
         let was = self.get();
         if self.name == "notablescan" {
             NO_SCAN.store(v.el().truthy(), Relaxed);
+        }
+        let n = v.el().as_i64().unwrap_or(0);
+        match self.name {
+            "transactionLifetimeLimitSeconds" => txn::LIFETIME.store(n as u64, Relaxed),
+            "maxTransactionLockRequestTimeoutMillis" => txn::LOCK_WAIT.store(n, Relaxed),
+            "minSnapshotHistoryWindowInSeconds" => mvcc::WINDOW.store(n as u64, Relaxed),
+            _ => {}
         }
         SET.write().unwrap().insert(self.name, v);
         was
@@ -217,9 +225,42 @@ fn value(cx: &Cx, p: &Param) -> V<'static> {
             V::new(DOC, &o)
         }
         "logComponentVerbosity" => levels(),
-        "tlsMode" | "sslMode" => V::str(cx.srv.tls.as_ref().map_or("disabled", |t| t.mode())),
+        "tlsMode" => V::str(tls::MODES[mode(cx)]),
+        "sslMode" => V::str(tls::OLD_MODES[mode(cx)]),
         _ => p.get(),
     }
+}
+/// The place of the TLS mode in tls::MODES.
+fn mode(cx: &Cx) -> usize {
+    cx.srv.tls.as_ref().map_or(0, |t| t.mode())
+}
+fn plain_text(e: &El) -> String {
+    e.as_str().map_or_else(|| crate::expr::json(e), String::from)
+}
+/// While the server runs, the TLS mode can only become one step stricter.
+fn next_mode(cx: &Cx, name: &str, e: &El) -> Res<V<'static>> {
+    let (names, to) = (if name == "tlsMode" { tls::MODES } else { tls::OLD_MODES }, plain_text(e));
+    let Some(i) = names.iter().position(|m| *m == to) else {
+        return bad(format!("Invalid {name} setting '{to}', expected one of: '{}', '{}', '{}', or '{}'", names[0], names[1], names[2], names[3]));
+    };
+    match mode(cx) {
+        n if n > 0 && i == n + 1 => Ok(V::str(names[i])),
+        n => bad(format!("Illegal state transition for {name}, attempt to change from {} to {to}", names[n])),
+    }
+}
+/// How members of a cluster prove who they are also changes step by step, towards certificates.
+fn next_cluster_mode(cx: &Cx, p: &Param, e: &El) -> Res<V<'static>> {
+    const STEPS: [&str; 4] = ["keyFile", "sendKeyFile", "sendX509", "x509"];
+    let (to, was) = (plain_text(e), p.get());
+    let was = was.el().as_str().unwrap_or("undefined").to_string();
+    let Some(i) = STEPS.iter().position(|m| *m == to) else { return bad(format!("Invalid clusterAuthMode '{to}'")) };
+    if i > 0 && mode(cx) < 2 {
+        return bad("Illegal state transition for clusterAuthMode, need to enable SSL for outgoing connections");
+    }
+    if STEPS.iter().position(|m| *m == was).is_some_and(|n| i != n + 1) {
+        return err(5579202, format!("Illegal state transition for clusterAuthMode from '{was}' to '{to}'"));
+    }
+    Ok(V::str(STEPS[i]))
 }
 pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let how = if cx.arg.t == DOC { cx.arg.v } else { EMPTY };
@@ -271,8 +312,8 @@ pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 asked(e.v, "", &mut l)?;
                 parts = Some((l, levels()));
             }
-            "tlsMode" | "sslMode" => return bad("the TLS mode can only be chosen when the server starts"),
-            "clusterAuthMode" => return bad("there is no TLS between the members of a cluster here"),
+            "tlsMode" | "sslMode" => new.push((p, next_mode(cx, p.name, &e)?)),
+            "clusterAuthMode" => new.push((p, next_cluster_mode(cx, p, &e)?)),
             _ => new.push((p, p.take(&e)?)),
         }
     }
@@ -282,6 +323,14 @@ pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     new.sort_by_key(|(p, _)| p.name);
     let mut was = vec![];
     for (p, v) in new {
+        if matches!(p.name, "tlsMode" | "sslMode") {
+            was.push((p.name, value(cx, p)));
+            let names = if p.name == "tlsMode" { tls::MODES } else { tls::OLD_MODES };
+            if let Some(t) = &cx.srv.tls {
+                t.set_mode(names.iter().position(|m| v.el().as_str() == Some(m)).unwrap_or(0));
+            }
+            continue;
+        }
         was.push((p.name, p.put(v)));
         unheard(p);
     }

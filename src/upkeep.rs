@@ -1,10 +1,12 @@
 //! Commands that look after collections: checking, measuring, converting and rebuilding them.
 use crate::bson::*;
+use crate::collation;
 use crate::cmd::{Cx, Need, Spec};
 use crate::err::*;
 use crate::exec::check_live;
 use crate::hash::{Md5, hex};
 use crate::index::{Def, Index};
+use crate::options::{Action, Check, Level, Options};
 use crate::rights::On;
 use crate::store::{Coll, Data, valid_ns};
 use std::sync::Arc;
@@ -19,7 +21,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "dbHash" | "dbhash" => Spec(db_hash, Db("dbHash"), true),
         "filemd5" => Spec(file_md5, Signed, true),
         "validateDBMetadata" => Spec(metadata, Signed, true),
-        "dbCheck" => Spec(db_check, Db("dbCheck"), true),
+        "dbCheck" => Spec(db_check, Signed, true),
         "autoCompact" => Spec(auto_compact, Cluster("compact"), false),
         _ => return Option::None,
     })
@@ -63,7 +65,7 @@ fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             (size, n) = (d.bytes as i64, d.ids.count as i64);
         } else if is_empty(min) {
             let d = c.read();
-            let _ = (0..d.ids.loc.len() as u32).filter_map(|r| d.doc(&cx.srv.db.log, r)).all(|x| one(x.len()));
+            let _ = d.ids.all().filter_map(|r| d.doc(&cx.srv.db.log, r)).all(|x| one(x.len()));
         } else {
             range(cx, c, min, max, &mut one)?;
         }
@@ -127,20 +129,27 @@ fn the(cx: &Cx, code: i32, msg: impl Fn(&str) -> String) -> Res<Arc<Coll>> {
     cx.srv.db.coll(&ns)?.map_or_else(|| err(code, msg(&ns)), Ok)
 }
 fn re_index(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if cx.srv.repl.is_some() {
+        return err(20, "reIndex is only allowed on a standalone mongod instance.");
+    }
     let c = the(cx, NS_NOT_FOUND, |_| "collection does not exist".into())?;
     rebuild(cx, &c)?;
     let d = c.read();
-    let n = d.ready().count() as i32 + 1;
-    o.i32("nIndexesWas", n);
-    o.i32("nIndexes", n);
-    let all = [crate::admin::id_spec()].into_iter().chain(d.ready().map(|i| i.def.to_doc()));
-    o.raw(ARRAY, b"indexes", &V::array(all.map(|x| V::own(DOC, x))).b);
+    let all = specs(&c, &d);
+    o.i32("nIndexesWas", all.len() as i32);
+    o.i32("nIndexes", all.len() as i32);
+    o.raw(ARRAY, b"indexes", &V::array(all.into_iter().map(|x| V::own(DOC, x))).b);
     Ok(())
+}
+/// The indexes of a collection. Clustered and time series ones have none on _id.
+fn specs(c: &Coll, d: &Data) -> Vec<Vec<u8>> {
+    let own = (d.clustered.is_none() && !d.loose).then(|| crate::admin::id_spec(c.rule));
+    own.into_iter().chain(d.ready().map(|i| i.def.to_doc())).collect()
 }
 /// Builds the indexes of a collection again from its documents.
 fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     let log = &cx.srv.db.log;
-    let mut d = c.write();
+    let mut d = cx.srv.db.take(c)?;
     check_live(c)?;
     if let Some(i) = d.idx.iter().find(|i| !i.done()) {
         return err(12586, format!("cannot perform operation: an index build is currently running: {}", i.def.name));
@@ -148,6 +157,7 @@ fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     let new = d.idx.iter().map(|i| d.build(log, Def::parse(&i.def.to_doc())?, &c.ns, &mut || cx.run.tick(0))).collect::<Res<Vec<_>>>()?;
     d.idx = new;
     d.by_id = None;
+    c.altered.store(log.last().ts, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 /// The size of a capped collection to be.
@@ -167,11 +177,12 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let db = &cx.srv.db;
     let c = the(cx, NS_NOT_FOUND, |n| format!("source collection {n} does not exist"))?;
     check_live(&c)?;
+    crate::oplog::altered(&c, "convertToCapped", EMPTY.to_vec(), |o| o.int("size", size));
     db.limit(&c, (size, 0), false)?;
     let Some(c) = db.coll(&ns)? else { return Ok(()) };
     let mut d = c.write();
     check_live(&c)?;
-    d.trim(&db.log, &c)
+    d.evict(&db.log, &c)
 }
 fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     for (k, e) in [(cx.name, Some(cx.arg)), ("toCollection", get(cx.body, b"toCollection"))] {
@@ -196,25 +207,27 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     // only the newest documents have room in the new collection
     let (mut rid, end) = {
         let d = from.read();
-        let (mut left, mut at) = (size, d.ids.loc.len() as u32);
+        let (mut left, mut at) = (size, d.ids.len() as i64);
         while at > 0 && left >= 0 {
             at -= 1;
-            left -= d.doc(&db.log, at).map_or(0, |x| x.len() as i64);
+            left -= d.doc(&db.log, d.ids.at(at)).map_or(0, |x| x.len() as i64);
         }
-        (if left < 0 { at + 1 } else { at }, d.ids.loc.len() as u32)
+        (d.ids.at(if left < 0 { at + 1 } else { at }), d.ids.at(d.ids.len() as i64))
     };
-    let c = db.create(&new, Some((size, 0)))?;
-    while rid < end {
+    let c = db.create(&new, Options { capped: Some((size, 0)), ..Options::default() })?;
+    while rid != end {
         cx.run.tick(0)?;
         let mut part: Vec<Vec<u8>> = vec![];
         {
             let d = from.read();
-            let mut n = 0;
-            while rid < end && n < 1 << 20 {
-                part.extend(d.doc(&db.log, rid).map(<[u8]>::to_vec));
+            let (mut n, last) = (0, d.ids.from_start(end));
+            let mut at = d.ids.from_start(rid).max(0); // the first ones may have gone meanwhile
+            while at < last && n < 1 << 20 {
+                part.extend(d.doc(&db.log, d.ids.at(at)).map(<[u8]>::to_vec));
                 n += part.last().map_or(0, |x| x.len() + 24);
-                rid += 1;
+                at += 1;
             }
+            rid = if at < last { d.ids.at(at) } else { end };
         }
         let mut d = c.write();
         check_live(&c)?;
@@ -237,7 +250,7 @@ fn db_hash(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let start = std::time::Instant::now();
     let (mut all, mut list) = (Md5::new(), vec![]);
     for c in crate::admin::colls(db, cx.db)? {
-        if !only.is_empty() && !only.contains(&c.name()) || c.name() == "system.profile" {
+        if !only.is_empty() && !only.contains(&c.name()) || c.name() == "system.profile" || c.is_view() {
             continue;
         }
         let mut m = Md5::new();
@@ -257,7 +270,7 @@ fn db_hash(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     p = i.tree.next(p);
                 }
             }
-            None => (0..d.ids.loc.len() as u32).try_for_each(add)?,
+            None => d.ids.all().try_for_each(add)?,
         }
         let h = hex(&m.done());
         all.add(h.as_bytes());
@@ -376,6 +389,7 @@ fn metadata(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Compares the documents of collections with their indexes. What it finds goes to the server's log, as MongoDB's goes to
 /// its health log.
 fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.need(On::All, "dbCheck")?;
     if !cx.arg.is_num() && cx.arg.t != STR {
         return err(TYPE, format!("BSON field '.dbCheck' is the wrong type '{}', expected types '[decimal, int, double, long]'", type_name(cx.arg.t)));
     }
@@ -415,23 +429,23 @@ fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-/// Looks at every document and every key. Returns how many keys each index has, _id first, and what is wrong.
+/// Looks at every document and every key. Returns how many keys each index has, as in `specs`, and what is wrong.
 pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
     let log = &cx.srv.db.log;
     let mut errors = vec![];
-    for rid in 0..d.ids.loc.len() as u32 {
+    for rid in d.ids.all() {
         let Some(doc) = d.doc(log, rid) else { continue };
         cx.run.tick(1)?;
-        let ok = validate(doc, 0).is_some_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
+        let ok = validate(doc, 0).is_ok_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
         if !ok {
             errors.push(format!("record {rid} is damaged or cannot be found by its _id"));
         }
     }
-    let mut keys = vec![d.ids.count];
+    let mut keys = if d.clustered.is_none() && !d.loose { vec![d.ids.count] } else { vec![] };
     for i in d.ready() {
         // every key an index should have, and no others
         let (mut n, mut b) = (0, vec![]);
-        for rid in 0..d.ids.loc.len() as u32 {
+        for rid in d.ids.all() {
             let Some(doc) = d.doc(log, rid) else { continue };
             cx.run.tick(1)?;
             for mut k in i.keys(doc)?.v {
@@ -450,6 +464,16 @@ pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
     errors.truncate(100);
     Ok((keys, errors))
 }
+/// How many documents the collection's validator would refuse now.
+fn misfits(cx: &mut Cx, d: &Data, k: &Check) -> Res<i32> {
+    let mut n = 0;
+    for rid in d.ids.all() {
+        let Some(doc) = d.doc(&cx.srv.db.log, rid) else { continue };
+        cx.run.tick(1)?;
+        n += !collation::under(d.rule, || k.m.check(doc))? as i32;
+    }
+    Ok(n)
+}
 /// validate: checks a collection and reports.
 pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
@@ -460,34 +484,50 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if background && repair {
         return err(72, "Running the validate command with both { background: true } and { repair: true } is not supported.");
     }
-    if background {
+    if background && cx.srv.repl.is_none() {
         return err(115, "Running the validate command with { background: true } is not supported in standalone mode");
     }
     if meta && (full || repair || multikey || ["enforceFastCount", "checkBSONConformance"].iter().any(|k| opt_bool(cx.body, k, false))) {
         return err(72, "Running the validate command with { metadata: true } is not supported with any other options");
     }
     let c = the(cx, NS_NOT_FOUND, |n| format!("Collection '{n}' does not exist to validate."))?;
-    let (mut keys, mut errors) = if meta { (vec![0; c.read().ready().count() + 1], vec![]) } else { check(cx, &c.read())? };
+    let (mut keys, mut errors) = if meta { (vec![0; specs(&c, &c.read()).len()], vec![]) } else { check(cx, &c.read())? };
     let broken = !errors.is_empty();
     if repair && broken {
         rebuild(cx, &c)?;
         (keys, errors) = check(cx, &c.read())?;
     }
     let d = c.read();
-    let ids = [crate::admin::id_spec()].into_iter().chain(d.ready().map(|i| i.def.to_doc()));
-    let names: Vec<(String, Vec<u8>, bool)> = ids.zip([false].into_iter().chain(d.ready().map(|i| i.multikey))).map(|(s, m)| (opt_str(&s, "name").unwrap_or("").into(), s, m)).collect();
+    let multi = |n: &str| d.ready().any(|i| i.def.name == n && i.multikey);
+    let names: Vec<(String, Vec<u8>, bool)> = specs(&c, &d)
+        .into_iter()
+        .map(|s| {
+            let n = opt_str(&s, "name").unwrap_or("").to_string();
+            let m = multi(&n);
+            (n, s, m)
+        })
+        .collect();
     o.bool("valid", errors.is_empty());
     o.bool("repaired", broken && errors.is_empty());
     o.str("repairMode", if repair { "FixErrors" } else if multikey { "AdjustMultikey" } else { "None" });
     o.str("ns", &ns);
     o.raw(BIN, b"uuid", &crate::store::uuid(&c.uuid));
-    o.raw(ARRAY, b"warnings", EMPTY);
+    let kept = c.options();
+    let misfits = match &kept.check {
+        Some(k) if !meta && kept.level != Some(Level::Off) => misfits(cx, &d, k)?,
+        _ => 0,
+    };
+    let warning = format!(
+        "Detected one or more documents not compliant with the collection's schema with '{}' validation action. Check logs for log id 5363500.",
+        kept.action.unwrap_or(Action::Error).name()
+    );
+    o.raw(ARRAY, b"warnings", &V::array((misfits > 0).then(|| V::str(&warning))).b);
     o.raw(ARRAY, b"errors", &V::array(errors.iter().map(|e| V::str(e))).b);
     o.raw(ARRAY, b"extraIndexEntries", EMPTY);
     o.raw(ARRAY, b"missingIndexEntries", EMPTY);
     if !meta {
         o.i32("nInvalidDocuments", errors.iter().filter(|e| e.starts_with("record")).count() as i32);
-        o.i32("nNonCompliantDocuments", 0);
+        o.i32("nNonCompliantDocuments", misfits);
         o.int("nrecords", d.ids.count as i64);
     }
     o.raw(ARRAY, b"corruptRecords", EMPTY);

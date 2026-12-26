@@ -45,7 +45,7 @@ pub enum Update {
 }
 
 /// Fields are handled in this order: numbers by size, between the names that sort before and after them.
-fn seg_cmp(a: &[u8], b: &[u8]) -> Ordering {
+pub fn seg_cmp(a: &[u8], b: &[u8]) -> Ordering {
     let n = |s| seg_index(s).filter(|i| *i > 0);
     match (n(a), n(b)) {
         (Some(x), Some(y)) => x.cmp(&y),
@@ -171,7 +171,15 @@ fn top_name<'a>(f: &El<'a>, name: &mut Option<&'a str>) -> Res<()> {
     Ok(())
 }
 
+/// A path that an update by operators writes to, and whether it only adds to an array there.
+pub type Touched = (Segs, bool);
 impl Update {
+    /// The paths it writes to, as written: with $ and $[] in them.
+    pub fn touched(&self) -> Vec<Touched> {
+        let Update::Ops { items, .. } = self else { return vec![] };
+        let to = |i: &Item| if let Op::Rename(to) = &i.op { Some((to.segs.clone(), false)) } else { None };
+        items.iter().flat_map(|i| [Some((i.segs.clone(), matches!(i.op, Op::Push { .. } | Op::AddToSet(_)))), to(i)]).flatten().collect()
+    }
     /// Gives a pipeline its variables.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         if let Update::Pipe(p) = self {

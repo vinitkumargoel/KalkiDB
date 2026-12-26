@@ -4,6 +4,7 @@ use crate::bson::*;
 use crate::cmd::{self, Cx, Need, Spec};
 use crate::err::*;
 use crate::exec::now_ms;
+use crate::store::USES;
 use crate::{params, status};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::*;
@@ -14,12 +15,13 @@ pub fn spec(name: &str) -> Option<Spec> {
     Some(match name {
         "listCommands" => Spec(list_commands, None, false),
         "buildInfo" | "buildinfo" => Spec(build_info, Signed, false),
-        "features" => Spec(features, None, false),
+        "features" => Spec(features, Signed, false),
         "hostInfo" => Spec(host_info, Cluster("hostInfo"), false),
         "getCmdLineOpts" => Spec(cmd_line, Cluster("getCmdLineOpts"), false),
         "serverStatus" => Spec(status::server_status, Cluster("serverStatus"), true),
         "connPoolStats" => Spec(status::conn_pool_stats, Cluster("connPoolStats"), false),
         "dropConnections" => Spec(drop_connections, Cluster("dropConnections"), false),
+        "top" => Spec(top, Cluster("top"), false),
         "lockInfo" => Spec(lock_info, Cluster("serverStatus"), false),
         "getLog" => Spec(get_log, Cluster("getLog"), false),
         "logRotate" => Spec(log_rotate, Cluster("logRotate"), false),
@@ -146,12 +148,12 @@ fn log_rotate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 
 fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("version", VERSION);
+    o.raw(ARRAY, b"versionArray", &V::array(VERSION.split('.').map(|x| V::i32(x.parse().unwrap_or(0))).chain([V::i32(0)])).b);
     o.str("gitVersion", concat!("sandpiperdb-", env!("CARGO_PKG_VERSION")));
     o.raw(ARRAY, b"modules", EMPTY);
     o.str("allocator", "system");
     o.str("javascriptEngine", "sandpiperdb");
     o.str("sysinfo", "deprecated");
-    o.raw(ARRAY, b"versionArray", &V::array(VERSION.split('.').map(|x| V::i32(x.parse().unwrap_or(0))).chain([V::i32(0)])).b);
     let d = o.begin_el(DOC, b"openssl");
     o.str("running", "rustls");
     o.str("compiled", "rustls");
@@ -246,8 +248,20 @@ fn proc_limit() -> i64 {
 }
 /// The command line as a document, as getCmdLineOpts shows it. Set once the server is ready.
 pub static PARSED: OnceLock<Vec<u8>> = OnceLock::new();
+/// The arguments of this process. Passwords are left out.
+fn arguments() -> Vec<String> {
+    const SECRET: [&str; 4] = ["--tlsCertificateKeyFilePassword", "--tlsClusterPassword", "--sslPEMKeyPassword", "--sslClusterPassword"];
+    let (mut v, mut hide) = (vec![], false);
+    for a in std::env::args() {
+        let secret = a.split_once('=').filter(|(k, _)| SECRET.contains(k)).map(|(k, _)| format!("{k}=<password>"));
+        let next = SECRET.contains(&&a[..]);
+        v.push(if hide { "<password>".into() } else { secret.unwrap_or(a) });
+        hide = next && !hide;
+    }
+    v
+}
 fn cmd_line(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    o.raw(ARRAY, b"argv", &V::array(std::env::args().map(|a| V::str(&a))).b);
+    o.raw(ARRAY, b"argv", &V::array(arguments().iter().map(|a| V::str(a))).b);
     o.doc("parsed", PARSED.get().map_or(EMPTY, |p| p));
     Ok(())
 }
@@ -297,5 +311,26 @@ fn shutdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("force", "f"), ("timeoutSecs", "n")])?;
     say('I', "COMMAND", "asked to stop");
     cx.srv.quit.store(true, Release);
+    Ok(())
+}
+
+/// How often and for how long commands used each collection.
+fn top(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let all: Vec<_> = cx.srv.db.catalog()?.colls.values().map(|c| (c.ns.clone(), c.used())).filter(|c| c.1.iter().any(|n| *n > 0)).collect();
+    let t = o.begin_el(DOC, b"totals");
+    o.str("note", "all times in microseconds");
+    for (ns, n) in all {
+        let kinds = |pick: &[usize]| [0, 1].map(|i| pick.iter().map(|k| n[2 * k + i]).sum::<u64>());
+        let c = o.begin_el(DOC, ns.as_bytes());
+        for (name, pick) in [("total", &[0, 1, 2, 3, 4, 5, 6][..]), ("readLock", &[0, 1, 5]), ("writeLock", &[2, 3, 4, 6]), (USES[0], &[0]), (USES[1], &[1]), (USES[2], &[2]), (USES[3], &[3]), (USES[4], &[4]), (USES[5], &[5, 6])] {
+            let [count, time] = kinds(pick);
+            let x = o.begin_el(DOC, name.as_bytes());
+            o.int("time", time as i64);
+            o.int("count", count as i64);
+            o.end(x);
+        }
+        o.end(c);
+    }
+    o.end(t);
     Ok(())
 }
