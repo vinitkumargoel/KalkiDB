@@ -777,7 +777,7 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
             return Ok(());
         }
         let from = *since.entry(id.into()).or_insert_with(Instant::now);
-        if (from.elapsed().as_secs() as i64) < params::int("orphanCleanupDelaySecs") {
+        if opt_str(d, "whenToClean") != Some("now") && (from.elapsed().as_secs() as i64) < params::int("orphanCleanupDelaySecs") {
             return Ok(());
         }
         let own = own_set(srv)?;

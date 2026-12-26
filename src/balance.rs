@@ -183,9 +183,9 @@ fn tend(boss: &Boss, ns: &str, all: &[Shards]) -> Res<bool> {
     if let Some(m) = middle(boss, &t, ns, c, Some((size / one).max(1)))? {
         divide(boss, &t, c, &[m])?;
         let t = boss.sharded(ns)?;
-        give(boss, &t, ns, t.at(&min), &p.to)?;
+        give(boss, &t, ns, t.at(&min), &p.to, false)?;
     } else {
-        give(boss, &t, ns, c, &p.to)?;
+        give(boss, &t, ns, c, &p.to, false)?;
     }
     Ok(true)
 }

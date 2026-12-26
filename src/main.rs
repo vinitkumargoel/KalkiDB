@@ -5,6 +5,7 @@ mod afar;
 mod acc_parse;
 mod admin;
 mod agg;
+mod analyze;
 mod apply;
 mod auth;
 mod balance;

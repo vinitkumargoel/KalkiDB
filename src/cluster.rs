@@ -54,6 +54,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "updateZoneKeyRange" => Spec(zone_range, Cluster("enableSharding"), true),
         "balancerStart" | "balancerStop" => Spec(crate::balance::switch, Cluster("enableSharding"), true),
         "configureCollectionBalancing" => Spec(crate::balance::configure, Of("enableSharding"), true),
+        "checkMetadataConsistency" => Spec(check, Cluster("checkMetadataConsistency"), true),
         "clearJumboFlag" => Spec(crate::balance::clear_flag, Of("clearJumboFlag"), true),
         "mergeAllChunksOnShard" => Spec(crate::balance::merge_all, Of("splitChunk"), true),
         "balancerStatus" => Spec(crate::balance::status, Cluster("enableSharding"), true),
@@ -80,6 +81,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "unshardCollection" | "moveCollection" => &["toShard"],
         "addShardToZone" | "removeShardFromZone" => &["zone"],
         "configureCollectionBalancing" => &["chunkSize", "defragmentCollection", "enableAutoMerger", "enableBalancing"],
+        "checkMetadataConsistency" => &["cursor", "checkIndexes"],
         "clearJumboFlag" => &["find", "bounds", "middle"],
         "mergeAllChunksOnShard" => &["shard", "maxNumberOfChunksToMerge", "maxTimeProcessingChunksMS"],
         "updateZoneKeyRange" => &["min", "max", "zone"],
@@ -443,18 +445,20 @@ impl Op<'_> {
         Ok(())
     }
     /// Has a shard remember that the documents of a range stop being its own with this change.
-    fn mark(&self, at: &str, ns: &str, uuid: &[u8], min: &[u8], max: &[u8]) -> Res<()> {
+    fn mark(&self, at: &str, ns: &str, uuid: &[u8], min: &[u8], max: &[u8], now: bool) -> Res<String> {
+        let id = format!("{}/{ns}", self.id);
         let d = doc(|o| {
-            o.str("_id", &format!("{}/{ns}", self.id));
+            o.str("_id", &id);
             o.str("op", &self.id);
             o.str("nss", ns);
             o.raw(BIN, b"uuid", uuid);
             o.doc("min", min);
             o.doc("max", max);
             o.bool("pending", true);
+            o.str("whenToClean", if now { "now" } else { "delayed" });
         });
         let s = self.boss.m.set(at)?;
-        moving::put(&s, "config", shard::RANGES.split_once('.').unwrap().1, &d, true)
+        moving::put(&s, "config", shard::RANGES.split_once('.').unwrap().1, &d, true).map(|_| id)
     }
 }
 impl Drop for Op<'_> {
@@ -875,7 +879,7 @@ pub fn serves(ix: &[u8], key: &[u8]) -> bool {
 fn check_ns(ns: &str) -> Res<()> {
     if ns.split_once('.').is_none_or(|(d, c)| d.is_empty() || c.is_empty()) { err(73, format!("Invalid namespace specified '{ns}'")) } else { Ok(()) }
 }
-fn check_key(k: &[u8]) -> Res<()> {
+pub fn check_key(k: &[u8]) -> Res<()> {
     let shown = || json(&El { t: DOC, key: b"", v: k });
     if is_empty(k) {
         return bad("Shard key is empty");
@@ -1426,19 +1430,33 @@ fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     } else {
         named(&t, cx.body, ns)?
     };
-    give(&boss, &t, ns, c, to)?;
+    let from = c.shard.to_string();
+    let now = opt_bool(cx.body, "waitForDelete", false) || opt_bool(cx.body, "_waitForDelete", false);
+    let mark = give(&boss, &t, ns, c, to, now)?;
     drop(one);
+    if now && !mark.is_empty() {
+        let q = doc(|o| {
+            o.str("count", "rangeDeletions");
+            o.doc("query", &with_id(&mark));
+            o.str("$db", "config");
+        });
+        while opt_int(&boss.ask(&from, &q, SHORT)?, "n", 0) > 0 {
+            work::look()?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     o.i32("millis", start.elapsed().as_millis() as i32);
     Ok(())
 }
 /// Moves a chunk to another shard.
-pub fn give(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, to: &str) -> Res<()> {
+/// Moves a chunk. `now`: what stays behind goes at once. Gives the id of the mark for that.
+pub fn give(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, to: &str, now: bool) -> Res<String> {
     let from = c.shard.to_string();
     if from == to {
-        return Ok(());
+        return Ok(String::new());
     }
     let op = boss.begin(ns, vec![from.clone()])?;
-    op.mark(&from, ns, &t.uuid, &c.min, &c.max)?;
+    let mark = op.mark(&from, ns, &t.uuid, &c.min, &c.max, now)?;
     let f = Fetch { ns: ns.into(), into: None, from: from.clone(), to: to.into(), uuid: t.uuid.clone(), range: range(&t.key.doc, &[(&c.min, &c.max)], true) };
     op.fetch(&[f])?;
     let v = t.version + 1;
@@ -1462,7 +1480,7 @@ pub fn give(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, to: &str)
         }
         true
     })?;
-    op.commit(&[put_chunk(&new)], Some(v))
+    op.commit(&[put_chunk(&new)], Some(v)).map(|_| mark)
 }
 
 // ---- collections as a whole ----
@@ -1697,7 +1715,7 @@ fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             op.stop_writes()?;
         }
         let uuid = get(opt_doc(e.v, "info"), b"uuid").map_or(vec![], |u| u.v.to_vec());
-        op.mark(&from, &ns, &uuid, &key.end(false), &key.end(true))?;
+        op.mark(&from, &ns, &uuid, &key.end(false), &key.end(true), false)?;
         fetch.push(Fetch { ns, into: None, from: from.clone(), to: to.into(), uuid, range: range(&whole, &[(&key.end(false), &key.end(true))], false) });
     }
     for (coll, opts) in &views {
@@ -1990,6 +2008,105 @@ fn zone_range(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }),
     ))
     .map(|_| ())
+}
+
+/// checkMetadataConsistency: does what the config servers say agree with what the shards have?
+pub fn check(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let boss = Boss::new(cx.srv)?;
+    let one = cx.arg.as_str().map(|c| format!("{}.{c}", cx.db));
+    let within = |ns: &str| match &one {
+        Some(n) => ns == n,
+        None => cx.db == "admin" || ns.split('.').next() == Some(cx.db),
+    };
+    let mut found: Vec<Vec<u8>> = vec![];
+    let mut say = |kind: &str, text: String, ns: &str, shard: &str| {
+        found.push(doc(|o| {
+            o.str("type", kind);
+            o.str("description", &text);
+            let d = o.begin_el(DOC, b"details");
+            o.str("namespace", ns);
+            if !shard.is_empty() {
+                o.str("shard", shard);
+            }
+            o.end(d);
+        }));
+    };
+    let shards = boss.shards()?;
+    // sharded collections: their chunks cover everything, and the shards that have some have the collection
+    for c in boss.rows("collections", EMPTY)? {
+        let ns = opt_str(&c, "_id").unwrap_or("");
+        if !within(ns) {
+            continue;
+        }
+        let _one = Hold::new(ns)?;
+        let t = match boss.route(ns) {
+            Ok(Route { table: Some(t), .. }) => t,
+            Ok(_) => continue, // dropped meanwhile
+            Err(e) => {
+                say("RoutingTableRangeGap", format!("the chunks do not cover the whole shard key: {}", e.msg), ns, "");
+                continue;
+            }
+        };
+        for s in t.owners() {
+            if !shards.iter().any(|x| x.0 == *s) {
+                say("CorruptedChunkShardKey", "a chunk is on a shard that is not part of the cluster".into(), ns, s);
+                continue;
+            }
+            match listed(&boss, s, ns)? {
+                None => say("MissingLocalCollection", "a shard that owns chunks does not have the collection".into(), ns, s),
+                Some(d) if get(opt_doc(&d, "info"), b"uuid").is_none_or(|u| u.v != t.uuid) => say("CollectionUUIDMismatch", "the shard's collection of this name has another UUID".into(), ns, s),
+                Some(_) => {
+                    if !t.whole && !indexes(&boss, s, ns)?.iter().any(|i| serves(i, &t.key.doc)) {
+                        say("MissingShardKeyIndex", "the shard has no index that begins with the shard key".into(), ns, s);
+                    }
+                }
+            }
+        }
+        let mut z: Vec<(Vec<u8>, Vec<u8>)> = boss.rows("tags", &doc(|o| o.str("ns", ns)))?.iter().map(|d| (t.key.bound(opt_doc(d, "min")), t.key.bound(opt_doc(d, "max")))).collect();
+        z.sort();
+        if z.windows(2).any(|w| w[0].1 > w[1].0) {
+            say("ZonesRangeOverlap", "ranges of zones overlap".into(), ns, "");
+        }
+    }
+    // unsharded ones are at the database's primary
+    for d in boss.rows("databases", EMPTY)? {
+        let name = opt_str(&d, "_id").unwrap_or("");
+        if !(cx.db == "admin" || cx.db == name) {
+            continue;
+        }
+        let home = opt_str(&d, "primary").unwrap_or("");
+        if !shards.iter().any(|s| s.0 == home) {
+            say("MisplacedDatabase", "the database's primary shard is not part of the cluster".into(), name, home);
+        }
+        for (s, _) in shards.iter().filter(|s| s.0 != home) {
+            let l = boss.ask(
+                s,
+                &doc(|o| {
+                    o.i32("listCollections", 1);
+                    o.bool("nameOnly", true);
+                    o.str("$db", name);
+                }),
+                SHORT,
+            )?;
+            for e in get(opt_doc(&l, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()) {
+                let ns = format!("{name}.{}", opt_str(e.v, "name").unwrap_or(""));
+                // a shard may keep an empty sharded collection; views and internal collections do not count
+                if !within(&ns) || opt_str(e.v, "type") == Some("view") || ns.contains(".system.") || ns.contains(".tmp.agg_out.") {
+                    continue;
+                }
+                let _one = Hold::new(&ns)?;
+                if boss.route(&ns)?.table.is_none() && listed(&boss, s, &ns)?.is_some() {
+                    say("MisplacedCollection", "an unsharded collection is at a shard that is not the database's primary".into(), &ns, s);
+                }
+            }
+        }
+    }
+    let c = o.begin_el(DOC, b"cursor");
+    o.i64("id", 0);
+    o.str("ns", &one.unwrap_or_else(|| format!("{}.$cmd.aggregate", cx.db)));
+    o.raw(ARRAY, b"firstBatch", &V::array(found.iter().map(|d| V::new(DOC, d))).b);
+    o.end(c);
+    Ok(())
 }
 
 /// What the primary does by itself, for as long as the server runs: it carries out decisions that a failure interrupted.

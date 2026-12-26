@@ -66,6 +66,8 @@ fn own(name: &str) -> bool {
             | "rotateCertificates"
             | "dropConnections"
             | "bulkWrite"
+            | "analyzeShardKey"
+            | "configureQueryAnalyzer"
     )
 }
 pub fn on() -> bool {
@@ -509,6 +511,12 @@ fn start(m: &Mesh, shard: &str, body: &[u8], seqs: &[(&str, &[u8])], reads: bool
 /// The shard key of a collection.
 pub fn shard_key(ns: &str) -> Res<Option<Vec<u8>>> {
     Ok(route(mesh::srv().unwrap().mesh.as_ref().unwrap(), ns)?.sharded().map(|t| t.key.doc.clone()))
+}
+/// Runs a command at one of the shards that have a collection, for what need not be exact.
+pub fn at_first(ns: &str, body: &[u8]) -> Res<Vec<u8>> {
+    let m = mesh::srv().unwrap().mesh.as_ref().unwrap();
+    let r = route(m, ns)?;
+    m.set(r.table.as_ref().map_or(r.seat(), |t| t.owners()[0]))?.ask(body, LONG)
 }
 /// Runs a command as if a client had sent it, for one that takes several. Gives the whole answer.
 pub fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
@@ -1879,7 +1887,7 @@ impl<'a> R<'a, '_> {
     fn ask_config(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let b = self.cx.body;
         if let Some(l) = cluster::options(self.cx.name) {
-            if self.cx.db != "admin" {
+            if self.cx.db != "admin" && self.cx.name != "checkMetadataConsistency" {
                 return err(13, format!("{} may only be run against the admin database.", self.cx.name));
             }
             if let Some(e) = iter(b).skip(1).find(|e| !cmd::generic(e.key) && !l.iter().any(|x| x.as_bytes() == e.key)) {

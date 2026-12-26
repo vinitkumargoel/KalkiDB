@@ -1,6 +1,7 @@
 //! Wire messages in, replies out: command dispatch, reads and writes. Administration is in admin.rs.
 use crate::admin;
 use crate::agg::{self, Agg, Env, Stage};
+use crate::analyze;
 use crate::apply;
 use crate::stage::{self, At};
 use crate::auth::{self, Scram};
@@ -394,6 +395,8 @@ pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
     Some(match name {
         "find" => Spec(find, Ns("find"), false),
+        "analyzeShardKey" => Spec(analyze::run, Of("analyzeShardKey"), true),
+        "configureQueryAnalyzer" => Spec(analyze::configure, Of("configureQueryAnalyzer"), true),
         "insert" => Spec(insert, Ns("insert"), false),
         "update" => Spec(update, Ns("update"), false),
         "delete" => Spec(delete, Ns("remove"), false),
@@ -1458,6 +1461,8 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "collStats" => &["scale"],
         "dbStats" => &["scale", "freeStorage"],
         "profile" => &["slowms", "sampleRate", "filter"],
+        "analyzeShardKey" => &["key", "keyCharacteristics", "readWriteDistribution", "sampleRate", "sampleSize"],
+        "configureQueryAnalyzer" => &["mode", "samplesPerSecond"],
         "saslStart" => &["mechanism", "payload", "options", "autoAuthorize"],
         "saslContinue" => &["conversationId", "payload"],
         "authenticate" => &["mechanism", "user"],
@@ -2117,7 +2122,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     }
     shard::reads(cx.db, &p)?;
     let ours = shard::narrow(M::True);
-    if made.is_none() && !matches!(ours, M::True) {
+    if made.is_none() && !matches!(ours, M::True) && !stages.first().is_some_and(Stage::source) {
         stages.insert(0, agg::Stage::Match(ours));
     }
     let mut env = Env::new(srv, &mut cx.run, cx.db);
