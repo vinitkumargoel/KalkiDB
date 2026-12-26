@@ -20,6 +20,10 @@ What to know before you move an application over. [compatibility.md](compatibili
   name in the data folder, unless `allowDiskUse` is false. On a `mongos` router it can't. Every other stage, such as `$group`, and the results of a pipeline
   that ends in one of these stages may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
   The memory goes back to the system about a second after the query.
+- **Large commands share that third.** The more sorts and groups of 4 MB or more run at once, the sooner each goes to disk: they get equal parts of
+  what the other commands leave, never less than 4 MB, and those that already run give some back when another one starts. With one or a few, nothing changes. When the
+  indexes take more than a third of the memory, all commands together get half of what is left instead. A command that may not go to
+  disk, and stages that can't, still fail when the memory is used up.
 - No compression of data files.
 - At most 512 GB of data files.
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the

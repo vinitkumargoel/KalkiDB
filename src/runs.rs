@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// What a sort may hold in memory. In crash tests little, so that they sort on disk as well.
 pub const SORT_MEM: usize = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 100 << 20 };
-/// The same on a machine with little memory.
+/// The same on a machine with little memory. While other large commands run it may be less: see `Mem::full`.
 pub fn share() -> usize {
     SORT_MEM.min(work::machine() as usize / 8)
 }
@@ -162,7 +162,9 @@ impl Runs {
     }
     /// Gives number and document of all items in the order of their keys, then of their numbers, until f says stop.
     pub fn merge(self, f: &mut dyn FnMut(u64, &[u8]) -> Res<bool>) -> Res<()> {
-        let room = (READ / self.ends.len()).clamp(4 << 10, 1 << 20);
+        let mut mem = work::Mem::default();
+        let room = (READ.min(mem.part()) / self.ends.len()).clamp(4 << 10, 1 << 20);
+        mem.set(room * self.ends.len())?;
         let mut from = 0;
         let mut all = vec![];
         for end in &self.ends {
@@ -221,6 +223,7 @@ impl Reader<'_> {
         self.buf.drain(..self.pos);
         self.pos = 0;
         let more = ((self.end - self.at) as usize).min(self.room.max(n - have));
+        self.buf.reserve_exact(more);
         self.buf.resize(have + more, 0);
         self.file.read_exact_at(&mut self.buf[have..], self.at)?;
         self.at += more as u64;

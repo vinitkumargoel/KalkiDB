@@ -266,6 +266,11 @@ pub const MAX_VALUE: usize = 64 << 20;
 /// What one stage of a pipeline may hold.
 const MAX_STAGE: usize = 512 << 20;
 static HELD: AtomicUsize = AtomicUsize::new(0);
+/// The stages that can go to disk and hold more than a little right now, and how much of HELD is theirs.
+static SHARERS: AtomicUsize = AtomicUsize::new(0);
+static SHARED: AtomicUsize = AtomicUsize::new(0);
+/// What such a stage may hold however many there are: with less, sorting on disk takes ever more and shorter runs.
+const LEAST: usize = if cfg!(feature = "tiny-segments") { 256 << 10 } else { 4 << 20 };
 /// Memory of one stage that is worth handing back to the system.
 const MUCH: usize = 16 << 20;
 static WAS_BIG: AtomicBool = AtomicBool::new(false);
@@ -295,6 +300,35 @@ pub fn machine() -> u64 {
         let group = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
         group.iter().filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok()).fold(all, u64::min)
     })
+}
+/// What all commands together may hold: a third of the memory, or half of what the indexes leave if that is less. The indexes
+/// may have gone beyond their limit, so a little is there in any case.
+fn most() -> usize {
+    let all = machine() as usize;
+    (all / 3).min(spare() / 2).max(all / 32)
+}
+/// What each stage that can go to disk may hold now: an equal part of what the others leave. A quarter stays free, because
+/// a stage only notices at its next document that its part has become smaller.
+pub fn part() -> usize {
+    part_of(most(), HELD.load(Relaxed), SHARED.load(Relaxed), SHARERS.load(Relaxed))
+}
+fn part_of(most: usize, held: usize, shared: usize, sharers: usize) -> usize {
+    // the numbers are read one after the other, so they may not fit together for a moment
+    let free = most.saturating_sub(held.saturating_sub(shared));
+    let part = free / 4 * 3 / sharers.max(1);
+    // others have not given back yet what is no longer theirs
+    let part = if held > most { part / 2 } else { part };
+    part.max(LEAST)
+}
+/// Whether a stage can go to disk.
+#[derive(Default, PartialEq, Clone, Copy)]
+enum Way {
+    #[default]
+    No,
+    /// It can, but holds too little to count.
+    Can,
+    /// It is one of SHARERS.
+    Shares,
 }
 /// What all indexes and lookup tables hold.
 static INDEXED: AtomicUsize = AtomicUsize::new(0);
@@ -363,8 +397,40 @@ impl Drop for Share {
 }
 /// Memory held by a part of a command, given back when it goes.
 #[derive(Default)]
-pub struct Mem(usize, isize);
+pub struct Mem(usize, isize, Way);
 impl Mem {
+    /// Its owner asks `full` after each document and goes to disk when told to. Nobody else may call this.
+    #[inline]
+    pub fn share(&mut self) {
+        if self.2 == Way::No {
+            self.2 = Way::Can;
+        }
+    }
+    /// Its owner has all it needs and cannot give anything back until it is done, so others have to do with the rest.
+    pub fn settle(&mut self) {
+        if self.2 == Way::Shares {
+            SHARED.fetch_sub(self.0, Relaxed);
+            SHARERS.fetch_sub(1, Relaxed);
+        }
+        self.2 = Way::No;
+    }
+    /// Is it time to go to disk? That is so at `most` bytes, and earlier while other large commands need memory too.
+    #[inline]
+    pub fn full(&mut self, most: usize) -> bool {
+        self.0 > most.min(LEAST) && self.2 != Way::No && self.over(most)
+    }
+    fn over(&mut self, most: usize) -> bool {
+        self.0 > self.part().min(most)
+    }
+    /// The same as a number, for what decides once how much it takes. From here on the others have less.
+    pub fn part(&mut self) -> usize {
+        if self.2 != Way::Shares {
+            self.2 = Way::Shares;
+            SHARERS.fetch_add(1, Relaxed);
+            SHARED.fetch_add(self.0, Relaxed);
+        }
+        part()
+    }
     /// Counts small changes and reports them once they add up.
     #[inline]
     pub fn grow(&mut self, n: isize) -> Res<()> {
@@ -387,6 +453,9 @@ impl Mem {
     pub fn set(&mut self, n: usize) -> Res<()> {
         let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };
         let grew = n > self.0;
+        if self.2 == Way::Shares {
+            if grew { SHARED.fetch_add(n - self.0, Relaxed) } else { SHARED.fetch_sub(self.0 - n, Relaxed) };
+        }
         self.0 = n;
         if grew && n > MUCH {
             WAS_BIG.store(true, Relaxed);
@@ -394,7 +463,8 @@ impl Mem {
         if grew {
             holds(n)?;
         }
-        if grew && n > 1 << 20 && all as u64 > machine() / 3 {
+        // what can go to disk does that instead of failing
+        if grew && n > 1 << 20 && all > most() && self.2 == Way::No {
             return err(292, "The server has too little memory left for this operation; try again when fewer large ones are running.");
         }
         Ok(())
@@ -402,6 +472,25 @@ impl Mem {
 }
 impl Drop for Mem {
     fn drop(&mut self) {
+        self.settle();
         HELD.fetch_sub(self.0, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parts_shrink() {
+        let (mb, most) = (1 << 20, 1200 << 20);
+        assert_eq!(part_of(most, 0, 0, 0), 900 * mb);
+        assert_eq!(part_of(most, 100 * mb, 100 * mb, 1), 900 * mb);
+        assert_eq!(part_of(most, 600 * mb, 600 * mb, 3), 300 * mb);
+        // what cannot go to disk comes off first
+        assert_eq!(part_of(most, 1000 * mb, 600 * mb, 2), 300 * mb);
+        // too much is in use, so all give back more
+        assert_eq!(part_of(most, 1300 * mb, 1300 * mb, 3), 150 * mb);
+        assert_eq!(part_of(most, 1300 * mb, 0, 3), LEAST);
+        assert_eq!(part_of(most, 0, 10, 1000), LEAST);
     }
 }

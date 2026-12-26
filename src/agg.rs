@@ -290,6 +290,18 @@ impl Pipe {
         }
         Pipe { ops, ..Default::default() }
     }
+    /// The command may write to disk: its sorts and groups do that when they hold more than their share.
+    fn may_spill(&mut self) {
+        for o in &mut self.ops {
+            match (&o.s, &mut o.w) {
+                // a single group would have to be read back whole
+                (Stage::Group(Key::Ex(Ex::Const(_)), _), _) => {}
+                (_, Work::Sort { .. } | Work::Groups(_)) => o.mem.share(),
+                (_, Work::Facet(p)) => p.iter_mut().for_each(Pipe::may_spill),
+                _ => {}
+            }
+        }
+    }
     fn feed(&mut self, doc: &[u8], env: &mut Option<Env>) -> Res<bool> {
         if !self.closed && !feed(&mut self.ops, doc, &mut self.out, env)? {
             self.closed = true;
@@ -324,12 +336,12 @@ fn most(rest: &[Stage]) -> usize {
 fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res<bool> {
     if ops.first().is_some_and(|o| o.fast.is_some()) && fed(ops, doc)? {
         match ops.iter_mut().find(|o| !matches!(o.s, Stage::Project(_))) {
-            Some(Op { s: Stage::Group(key, _), w: Work::Groups(g), mem, .. }) => out.full |= settle(key, g, mem, env)?,
+            Some(Op { w: Work::Groups(g), mem, .. }) => out.full |= settle(g, mem, env)?,
             // no lock is held while there is a $facet
             Some(Op { w: Work::Facet(p), .. }) => {
                 for p in p {
-                    if let Some(Op { s: Stage::Group(key, _), w: Work::Groups(g), mem, .. }) = p.ops.first_mut() {
-                        settle(key, g, mem, env)?;
+                    if let Some(Op { w: Work::Groups(g), mem, .. }) = p.ops.first_mut() {
+                        settle(g, mem, env)?;
                     }
                 }
             }
@@ -411,7 +423,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             // a constant puts every document in the first group
             let id = if g.list.is_empty() || !matches!(key, Key::Ex(Ex::Const(_))) { Some(key.of(&c)?) } else { None };
             mem.grow(g.add(id, accs, &c, doc)?)?;
-            out.full |= settle(key, g, mem, env)?;
+            out.full |= settle(g, mem, env)?;
             Ok(true)
         }
         (Stage::Sort(spec), Work::Sort { v, n, top, runs }) => {
@@ -425,8 +437,8 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                 v.keep(*top);
                 mem.set(v.size())?;
             }
-            if v.size() > runs::share()
-                && let Some(e) = env.as_mut().filter(|e| may_spill(e.run))
+            if mem.full(runs::share())
+                && let Some(e) = env
             {
                 e.run.heavy()?;
                 v.spill(runs, &e.db.log)?;
@@ -545,19 +557,13 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
 }
 /// Lets a $group write to disk if its groups have become too large. True: it has to, but a lock is held.
 #[inline(always)]
-fn settle(key: &Key, g: &mut Groups, mem: &mut Mem, env: &mut Option<Env>) -> Res<bool> {
-    // a single group would have to be read back whole
-    if !g.full(mem) || matches!(key, Key::Ex(Ex::Const(_))) {
+fn settle(g: &mut Groups, mem: &mut Mem, env: &mut Option<Env>) -> Res<bool> {
+    if !g.full(mem) {
         return Ok(false);
     }
     let Some(e) = env else { return Ok(true) };
-    if may_spill(e.run) {
-        g.spill(mem, e)?;
-    }
+    g.spill(mem, e)?;
     Ok(false)
-}
-fn may_spill(run: &Run) -> bool {
-    run.on_disk && !crate::router::on()
 }
 /// Takes a document through the projections and the $group or $facet that come first. False: that has to be done one by one.
 fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
@@ -638,12 +644,14 @@ impl Op {
                 }
                 if let Some(r) = runs {
                     drop(v);
+                    self.mem.set(0)?;
                     let mut given = 0;
                     return r.merge(&mut |_, doc| {
                         given += 1;
                         Ok(meta::give(doc, |d| sink(d, env))? && given != top)
                     });
                 }
+                self.mem.settle();
                 v.sort();
                 for x in v.docs().take(if top > 0 { top } else { usize::MAX }) {
                     if !meta::give(x, |d| sink(d, env))? {
@@ -1214,6 +1222,9 @@ impl Agg {
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
         let Agg { cursor, tap, pipe, aside, input, .. } = self;
+        if env.run.on_disk && !crate::router::on() {
+            pipe.may_spill();
+        }
         let target = pipe.out.n.saturating_add(want);
         // a batch is 16 MB at most, so there is no point in holding much more
         let more = move |o: &Out| o.n < target && (want == ALL || o.buf.len() < MAX_DOC);
@@ -1260,9 +1271,8 @@ impl Agg {
         }
         if let Some(cu) = cursor {
             if !*aside {
-                let spills = may_spill(env.run);
-                cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out) && !(spills && pipe.out.full)))?;
-                *aside = spills && pipe.out.full;
+                cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out) && !pipe.out.full))?;
+                *aside = pipe.out.full;
             }
             if *aside {
                 // other collections are read with no lock held on this one
