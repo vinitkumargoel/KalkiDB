@@ -842,7 +842,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if profiling && !crate::gate::shut() {
         admin::profile(&mut cx, start.unwrap().elapsed(), o.len() - mark, failed.as_ref());
     }
-    if !several && cx.concern.as_ref().is_some_and(|c| c.j || c.majority()) {
+    let exact = opt_str(opt_doc(body, "readConcern"), "level") == Some("linearizable");
+    if !several && (exact || cx.concern.as_ref().is_some_and(|c| c.j || c.majority())) {
         cx.lsn = srv.db.log.written();
     }
     if op_writes(name) {
@@ -853,7 +854,6 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         let r = srv.repl.as_ref().unwrap();
         let now = srv.db.log.written();
         let ends = op_ends(name);
-        let exact = opt_str(opt_doc(body, "readConcern"), "level") == Some("linearizable");
         let waits = if exact { true } else { (cx.concern.is_some() || now != wrote && session::writes(name)) && (ends || txn != Some(true)) || name == "commitTransaction" };
         if waits && failed.is_none() && !unmet {
             let mut concern = if exact { None } else { cx.concern.take() }.unwrap_or_else(|| r.usual());
@@ -1084,15 +1084,16 @@ impl<'a> Cx<'a> {
         if self.held.is_none() && (!is_empty(rc) || !usual.is_empty()) {
             let level = opt_str(rc, "level").unwrap_or(usual);
             let after = get(rc, b"afterClusterTime").filter(|e| e.t == TS).map_or(0, |e| rd64(e.v));
-            let several = self.srv.repl.as_ref().is_some_and(|r| r.several());
+            // what one member alone holds counts as a majority's once it is on the disk
+            let shared = self.srv.repl.is_some();
             if level == "linearizable" && !log.can_write() {
                 return err(NOT_PRIMARY, "cannot satisfy linearizable read concern on non-primary node");
             }
-            if several && level == "majority" && !get(self.body, b"pipeline").and_then(|p| p.items().next()).is_some_and(|s| get(s.v, b"$changeStream").is_some()) {
+            if shared && level == "majority" && !get(self.body, b"pipeline").and_then(|p| p.items().next()).is_some_and(|s| get(s.v, b"$changeStream").is_some()) {
                 if after > log.last().ts && log.can_write() {
                     txn::reach(self.srv, after, "afterClusterTime")?;
                 }
-                return self.common_view(after);
+                return self.common_view(after, false);
             }
             if let Some(t) = get(rc, b"afterClusterTime").filter(|e| e.t == TS).map(|e| rd64(e.v))
                 && t > log.ts.load(Acquire)
@@ -1107,12 +1108,12 @@ impl<'a> Cx<'a> {
                     return err(72, format!("{} command does not support read concern snapshot outside of a transaction", self.name));
                 }
                 let (at, _) = txn::snapshot_of(self)?;
-                if several && at.is_none() {
-                    return self.common_view(after);
+                if shared && at.is_none() {
+                    return self.common_view(after, true);
                 }
                 let Some(snap) = log.snapshot(at) else { return err(txn::SNAPSHOT_GONE, "Read timestamp is older than the oldest available timestamp.") };
                 self.keep(&snap);
-                self.run.view = Some(View { snap, txn: None });
+                self.run.view = Some(View { snap, txn: None, told: true });
             }
         }
         Ok(())
@@ -1126,15 +1127,18 @@ impl<'a> Cx<'a> {
         }
     }
     /// Reads what a majority of the members has, once that includes `after`.
-    fn common_view(&mut self, after: u64) -> Res<()> {
+    fn common_view(&mut self, after: u64, told: bool) -> Res<()> {
         let db = &self.srv.db;
+        if let Some(r) = self.srv.repl.as_ref().filter(|r| !r.several()) {
+            r.commit(self.srv);
+        }
         let safe = db.committed.load(Acquire);
         if safe >= after
             && safe > 0
             && let Some(snap) = db.log.snapshot(Some(safe))
         {
             self.keep(&snap);
-            self.run.view = Some(View { snap, txn: None });
+            self.run.view = Some(View { snap, txn: None, told });
             return Ok(());
         }
         db.log.ask_sync(db.log.written());
@@ -1769,7 +1773,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     if !lead || bulk {
         o.str("ns", &ns);
     }
-    if let Some(v) = cx.run.view.as_ref().filter(|v| v.txn.is_none() && cx.run.plan != "EOF") {
+    if let Some(v) = cx.run.view.as_ref().filter(|v| v.told && cx.run.plan != "EOF") {
         o.raw(TS, b"atClusterTime", &v.snap.ts.to_le_bytes());
     }
     o.end(c);
@@ -1953,7 +1957,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.i64("id", if more { id } else { 0 });
     o.str("ns", &cur.ns);
-    if let Some(v) = &cur.view {
+    if let Some(v) = cur.view.as_ref().filter(|v| v.told) {
         o.raw(TS, b"atClusterTime", &v.snap.ts.to_le_bytes());
     }
     o.end(c);
@@ -2220,7 +2224,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(17217, "distinct too big, 16mb cap");
     }
     o.raw(ARRAY, b"values", &v.b);
-    if let Some(v) = cx.run.view.as_ref().filter(|v| v.txn.is_none()) {
+    if let Some(v) = cx.run.view.as_ref().filter(|v| v.told) {
         o.raw(TS, b"atClusterTime", &v.snap.ts.to_le_bytes());
     }
     if view {
