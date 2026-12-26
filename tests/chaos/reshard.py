@@ -1,0 +1,391 @@
+"""Documents that change shards by themselves, collections that get another shard key, snapshots over shards, and results that a failover cuts short."""
+import collections
+import random
+import threading
+import time
+
+from pymongo import ReturnDocument
+from pymongo.errors import PyMongoError
+from pymongo.read_concern import ReadConcern
+
+import load
+from shards import RACES
+from tests import admin, test
+
+BUSY = load.TROUBLE | RACES | {11000, 72, 338, 342, 246, 10065600}
+
+
+class Crowd:
+    """Threads that call their function again and again. An error that nothing explains is a problem found."""
+
+    def __init__(self, cx, rs, jobs, fine=()):
+        self.stop, self.bad, self.count, self.fine = False, [], collections.Counter(), set(fine)
+        self.threads = [threading.Thread(target=self.go, args=(cx, rs, f, i), daemon=True) for f, k in jobs for i in range(k)]
+        for t in self.threads:
+            t.start()
+
+    def go(self, cx, rs, f, i):
+        c, R = rs.client(w="majority"), random.Random(f"{cx.seed} {f.__name__} {i}")
+        while not self.stop and len(self.bad) < 5:
+            try:
+                f(self, c, R, i)
+                self.count[f.__name__] += 1
+            except PyMongoError as e:
+                self.count["error"] += 1
+                if getattr(e, "code", None) not in self.fine and not e.has_error_label("TransientTransactionError"):
+                    self.bad.append(f"{f.__name__}: {e!r}"[:400])
+                time.sleep(0.02)
+            except Exception as e:
+                self.bad.append(f"{f.__name__}: {type(e).__name__}: {e}"[:400])
+        c.close()
+
+    def end(self):
+        self.stop = True
+        for t in self.threads:
+            t.join(90)
+            if t.is_alive():
+                self.bad.append("a client still waits after 90 seconds")
+        return self.bad[:5]
+
+
+def moving(cx, rs, count, name, every=0.2, may=()):
+    """Moves a random piece of a collection to the other shard."""
+    c = rs.routers[cx.R.randrange(2)].client()
+    try:
+        k = cx.R.choice(list(c.config.chunks.find({"uuid": c.config.collections.find_one({"_id": name})["uuid"]})))
+        c.admin.command({"moveChunk": name, "bounds": [k["min"], k["max"]], "to": "shard1" if k["shard"] == "shard0" else "shard0"})
+        count["move"] += 1
+    except PyMongoError as e:
+        if getattr(e, "code", None) not in RACES | load.TROUBLE | set(may):
+            raise
+        count["no move"] += 1
+    time.sleep(cx.R.uniform(0, every))
+
+
+@test("Sharding")
+def snapshots_while_pieces_move(cx):
+    """Money goes from account to account over both shards while pieces move. Every snapshot shows all of it, and the same each time it is read."""
+    rs = cx.sharded()
+    n, each = 200, 100
+    c = rs.client(w="majority")
+    rs.admin({"shardCollection": "app.m", "key": {"k": 1}})
+    for at in range(25, n, 25):
+        rs.admin({"split": "app.m", "middle": {"k": at}})
+    c.app.m.insert_many([{"_id": i, "k": i, "n": each} for i in range(n)])
+    c.app.m.create_index("n")
+
+    def pay(s, c, R, i):
+        a, b = R.sample(range(n), 2)
+        with c.start_session() as x, x.start_transaction():
+            m = R.randrange(1, 5)
+            c.app.m.update_one({"k": a}, {"$inc": {"n": -m}}, session=x)
+            c.app.m.update_one({"k": b}, {"$inc": {"n": m}}, session=x)
+
+    def total(s, how, docs):
+        if len(docs) != n or sum(d["n"] for d in docs) != n * each:
+            s.bad.append(f"{how}: {len(docs)} of {n} accounts with {sum(d['n'] for d in docs)} of {n * each}")
+
+    def look(s, c, R, i):
+        """Reads the same snapshot several times in different ways."""
+        kind = R.choice(["session", "transaction"])
+        with c.start_session(snapshot=kind == "session") as x:
+            if kind == "transaction":
+                x.start_transaction(read_concern=ReadConcern("snapshot"))
+            first = None
+            for _ in range(4):
+                how = R.choice(["find", "sorted by an index", "in parts"])
+                q = c.app.m.find({}, session=x, batch_size=R.choice([7, 30, 1000]))
+                if how == "sorted by an index":
+                    q = q.sort("n")
+                docs = []
+                for d in q:
+                    docs.append(d)
+                    if how == "in parts" and R.random() < 0.03:
+                        time.sleep(0.03)
+                total(s, f"{kind}, {how}", docs)
+                docs.sort(key=lambda d: d["_id"])
+                if first is not None and docs != first:
+                    s.bad.append(f"{kind}, {how}: the same snapshot shows something else than before")
+                first = docs
+                g = list(c.app.m.aggregate([{"$group": {"_id": None, "n": {"$sum": "$n"}, "c": {"$sum": 1}}}], session=x))
+                if g[0]["n"] != n * each or g[0]["c"] != n:
+                    s.bad.append(f"{kind}, $group: {g}")
+                time.sleep(R.uniform(0, 0.1))
+            if kind == "transaction":
+                x.commit_transaction()
+
+    s = Crowd(cx, rs, [(pay, 5), (look, 5)], fine={112, 246, 251, 239, 13388, 314})
+    end = time.time() + cx.seconds
+    while time.time() < end and len(s.bad) < 5:
+        moving(cx, rs, s.count, "app.m")
+    bad = s.end()
+    total(s, "in the end", list(c.app.m.find()))
+    cx.note.append(str(dict(s.count)))
+    return bad + s.bad[len(bad):] + ([] if min(s.count[k] for k in ("pay", "look", "move")) > 2 else [f"too little happened: {dict(s.count)}"])
+
+
+@test("Sharding")
+def documents_change_their_shard(cx):
+    """Clients change shard keys, so that documents go from shard to shard, by several commands, alone and in transactions, several clients on one document."""
+    rs = cx.sharded()
+    n = 60
+    c = rs.client(w="majority")
+    rs.admin({"shardCollection": "app.s", "key": {"k": 1}})
+    for at in (100, 200, 300, 400, 500):
+        rs.admin({"split": "app.s", "middle": {"k": at}})
+    c.app.s.insert_many([{"_id": i, "k": i * 10, "n": 0, "x": "x" * 300} for i in range(n)])
+    done, unsure, lock = collections.Counter(), collections.Counter(), threading.Lock()
+
+    def change(s, c, R, i):
+        id_ = R.randrange(n)
+        try:
+            one(s, c, R, id_)
+        except PyMongoError as e:
+            if getattr(e, "code", None) == 262:  # out of time: it may have happened
+                with lock:
+                    unsure[id_] += 1
+            raise
+
+    def one(s, c, R, id_):
+        d = c.app.s.find_one({"_id": id_})
+        if d is None:  # on its way at this moment
+            return
+        q, to = {"_id": id_, "k": d["k"]}, R.randrange(600)
+        kind = R.choice(["update", "modify", "replace", "pipeline", "transaction", "count only"])
+        if kind == "update":
+            got = c.app.s.update_one(q, {"$set": {"k": to}, "$inc": {"n": 1}}).matched_count
+        elif kind == "modify":
+            got = c.app.s.find_one_and_update(q, {"$set": {"k": to}, "$inc": {"n": 1}}, return_document=ReturnDocument.AFTER)
+            if got and got["k"] != to:
+                s.bad.append(f"findAndModify answers with k: {got['k']}, not {to}")
+        elif kind == "replace":
+            got = c.app.s.replace_one({**q, "n": d["n"]}, {"k": to, "n": d["n"] + 1, "x": d["x"]}).matched_count
+        elif kind == "pipeline":
+            got = c.app.s.update_one(q, [{"$set": {"k": to, "n": {"$add": ["$n", 1]}}}]).matched_count
+        elif kind == "transaction":
+            with c.start_session() as x, x.start_transaction():
+                got = c.app.s.update_one(q, {"$set": {"k": to}}, session=x).matched_count
+                if got:
+                    c.app.s.update_one({"_id": id_, "k": to}, {"$inc": {"n": 1}}, session=x)
+        else:
+            got = c.app.s.update_one({"_id": id_}, {"$inc": {"n": 1}}).matched_count
+        with lock:
+            done[id_] += 1 if got else 0
+            s.count[f"{kind}: {'yes' if got else 'no'}"] += 1
+
+    # 11000: the old copy on the shard it comes back to isn't cleaned up yet; MongoDB says so too
+    s = Crowd(cx, rs, [(change, 8)], fine={112, 246, 251, 13388, 11000, 262, 24})
+    end = time.time() + cx.seconds
+    while time.time() < end and len(s.bad) < 5:
+        moving(cx, rs, s.count, "app.s", 0.6, may={125, 11000})  # documents came back to where the piece goes
+    bad = s.end()
+    there = list(c.app.s.find())
+    ids = collections.Counter(d["_id"] for d in there)
+    if set(ids) != set(range(n)) or max(ids.values()) > 1:
+        bad.append(f"gone {sorted(set(range(n)) - set(ids))}, twice {[k for k, v in ids.items() if v > 1]}")
+    wrong = [(d["_id"], d["n"], done[d["_id"]]) for d in there if not 0 <= d["n"] - done[d["_id"]] <= unsure[d["_id"]]]
+    if wrong:
+        bad.append(f"documents that count something else than was confirmed: (_id, there, confirmed) {wrong[:5]}")
+    for d in there:
+        if (e := c.app.s.find_one({"k": d["k"], "_id": d["_id"]})) != d:
+            bad.append(f"found by its key, {d['_id']} is {e}")
+            break
+    cx.note.append(str(dict(s.count)))
+    return bad
+
+
+def resharding(cx, trouble=None, **o):
+    rs = cx.sharded(**o)
+    n, writers = 1200, 6
+    c = rs.client(w="majority")
+    rs.admin({"shardCollection": "app.r", "key": {"k": 1}})
+    rs.admin({"split": "app.r", "middle": {"k": n // 2}})
+    rs.admin({"moveChunk": "app.r", "find": {"k": n}, "to": "shard1"})
+    docs = {i: {"_id": i, "k": i, "j": (i * 7919) % n, "n": 0, "x": "x" * 200} for i in range(n)}
+    c.app.r.insert_many(list(docs.values()))
+    c.app.r.create_index("n")
+    c.app.r.create_index([("j", 1), ("k", 1)])
+    may = {i: [d] for i, d in docs.items()}
+
+    def write(s, c, R, i):
+        id_ = R.randrange(n // writers) * writers + i
+        d0, key = docs[id_], {f: docs[id_][f] for f in ("_id", "k", "j")}
+        old = may[id_]
+        kind = R.choice(["inc", "delete", "insert", "replace"])
+        x = R.randrange(10**9)
+        new = [{"inc": d and {**d, "n": d["n"] + 1}, "delete": None, "insert": d or {**d0, "n": x}, "replace": d and {**d0, "n": x}}[kind] for d in old]
+        may[id_] = old + new
+        at = c.app.r
+        got = {
+            "inc": lambda: at.update_one(key, {"$inc": {"n": 1}}).matched_count,
+            "delete": lambda: at.delete_one(key).deleted_count,
+            "insert": lambda: at.update_one(key, {"$setOnInsert": {"n": x, "x": d0["x"]}}, upsert=True).matched_count,
+            "replace": lambda: at.replace_one(key, {**d0, "n": x}).matched_count,
+        }[kind]()
+        fits = [b for a, b in zip(old, new) if got == (a is not None)]
+        if not fits:
+            s.bad.append(f"{kind} of {id_} answers {got}, it was one of {[a and a['n'] for a in old][:4]}")
+            fits = [at.find_one(key)]
+        may[id_] = fits
+
+    def read(s, c, R, i):
+        id_ = R.randrange(n)
+        field = R.choice(["_id", "k", "j"])
+        got = list(c.app.r.find({field: docs[id_][field]}))
+        if len(got) > 1 or got and got[0]["_id"] != id_:
+            s.bad.append(f"find by {field} shows {[d['_id'] for d in got]}, wanted {id_}")
+
+    s = Crowd(cx, rs, [(write, writers), (read, 2)], fine=BUSY | {None} if trouble else {13388})
+    keys = [{"j": 1}, {"_id": "hashed"}, {"k": 1, "j": 1}, {"k": 1}]
+    end, t = time.time() + cx.seconds, 0
+    while time.time() < end and len(s.bad) < 5:
+        key = keys[t % len(keys)]
+        t += 1
+        err = []
+
+        def change():
+            try:
+                rs.routers[t % 2].client().admin.command({"reshardCollection": "app.r", "key": key, "numInitialChunks": 4})
+            except PyMongoError as e:
+                err.append(e)
+        if trouble:
+            w = threading.Thread(target=change)
+            w.start()
+            trouble(rs)
+            w.join(90)
+            if w.is_alive():
+                s.bad.append("reshardCollection doesn't end within 90 s after a server died")
+                break
+        else:
+            change()
+        s.count["resharded" if not err else "not resharded"] += 1
+        if err and not trouble:
+            s.bad.append(f"reshardCollection to {key}: {err[0]!r}"[:400])
+        is_ = c.config.collections.find_one({"_id": "app.r"})
+        if not err and not trouble and is_["key"] != key:
+            s.bad.append(f"resharded to {key}, and the key is {is_['key']}")
+    if trouble:
+        rs.heal()
+        rs.wait_healthy()
+        time.sleep(2)
+    bad = s.end()
+    until = time.time() + 60
+    while time.time() < until:  # a half done change ends by itself
+        try:
+            if not (c.config.reshardingOperations.count_documents({}) or c.config.collections.count_documents({"_id": {"$regex": "resharding"}})):
+                break
+        except PyMongoError:
+            pass
+        time.sleep(0.5)
+    else:
+        bad.append("a change of the shard key is still unfinished a minute later")
+    there = {d["_id"]: d for d in c.app.r.find()}
+    wrong = [(i, there.get(i), may[i][:3]) for i in range(n) if there.get(i) not in may[i]]
+    if wrong:
+        bad.append(f"{len(wrong)} documents differ from what was confirmed, like {wrong[0]}"[:900])
+    total = c.app.r.count_documents({})
+    if total != len(there):
+        bad.append(f"{total} documents counted, {len(there)} different ones")
+    for f in ("k", "j", "_id"):
+        for i in cx.R.sample(range(n), 100):
+            got = [d["_id"] for d in c.app.r.find({f: docs[i][f]})]
+            if got != ([i] if i in there else []):
+                bad.append(f"in the end, find by {f} shows {got} for {i}, which is {'there' if i in there else 'gone'}")
+                break
+    until = time.time() + 30
+    while any(names := [sorted(x for x in r.primary().client().app.list_collection_names() if "resharding" in x) for r in rs.sets[:2]]) and time.time() < until:
+        time.sleep(0.5)
+    if any(names):
+        bad.append(f"left behind on the shards: {names}")
+    have = [sorted(r.primary().client().app.r.index_information()) for r in rs.sets[:2] if "r" in r.primary().client().app.list_collection_names()]
+    if any(not {"n_1", "j_1_k_1"} <= set(h) for h in have):
+        bad.append(f"indexes are gone: {have}")
+    cx.note.append(str(dict(s.count)))
+    return bad + ([] if s.count["resharded"] else [f"too little happened: {dict(s.count)}"])
+
+
+@test("Sharding")
+def another_shard_key_under_load(cx):
+    """A collection gets one shard key after the other while clients write and read it."""
+    return resharding(cx)
+
+
+@test("Sharding")
+def another_shard_key_while_servers_die(cx):
+    """The same, and a shard, the config server or a router is killed in the middle. The collection has the old key or the new one, and every document."""
+    def trouble(rs):
+        time.sleep(cx.R.uniform(0, 1.5))
+        s = cx.R.choice(rs.servers)
+        s.kill()
+        time.sleep(cx.R.choice([0, 0.5]))
+        s.start()
+    return resharding(cx, trouble)
+
+
+@test("$out", "Aggregation stages")
+def results_cut_short_by_a_failover(cx):
+    """$out and $merge, asked at a primary or a secondary, while the primary dies or steps down. $out leaves the old collection or the new one."""
+    rs, bad, count, end = cx.set(3), [], collections.Counter(), time.time() + cx.seconds
+    n = 4000
+    c = rs.client(w="majority")
+    c.app.src.insert_many([{"_id": i, "x": "x" * 100} for i in range(n)])
+    c.app.out.insert_many([{"_id": i, "v": 0} for i in range(n)])
+    c.app.out.create_index("v")
+    c.app.merged.insert_many([{"_id": i, "v": 0, "own": i} for i in range(n)])
+    v, was = 0, {0}
+    merged = {0}
+    while time.time() < end and len(bad) < 5:
+        v += 1
+        rs.wait_healthy()
+        p = rs.primary()
+        kind = cx.R.choice(["out", "merge"])
+        at = cx.R.choice([p, cx.R.choice([s for s in rs.servers if s is not p])])
+        stage = {"$out": "out"} if kind == "out" else {"$merge": {"into": "merged", "whenMatched": "merge", "whenNotMatched": "fail"}}
+        answer = []
+
+        def ask():
+            try:
+                answer.append(at.raw({"aggregate": "src", "pipeline": [{"$project": {"v": {"$literal": v}}}, stage], "cursor": {}, "$readPreference": {"mode": "secondaryPreferred"}, "writeConcern": {"w": "majority", "wtimeout": 20000}}, "app"))
+            except Exception as e:
+                answer.append({"ok": 0, "lost": repr(e)})
+        t = threading.Thread(target=ask)
+        t.start()
+        time.sleep(cx.R.uniform(0, 0.12))
+        how = cx.R.choice(["kill", "step down", "nothing"])
+        if how == "kill":
+            p.kill()
+            rs.primary(among=[s for s in rs.servers if s is not p])
+            p.start()
+        elif how == "step down":
+            try:
+                admin(p, "replSetStepDown", 2, force=True)
+            except PyMongoError:
+                pass
+        t.join(60)
+        if t.is_alive():
+            return bad + [f"{kind} still has no answer a minute after '{how}'"]
+        ok = answer[0].get("ok") == 1 and "writeConcernError" not in answer[0]
+        if how == "nothing" and not ok:
+            bad.append(f"{kind} at {'the primary' if at is p else 'a secondary'}: {answer[0]}"[:400])
+        count[f"{kind}, {how}: {'done' if ok else 'cut short'}"] += 1
+        rs.wait_healthy()
+        if kind == "out":
+            got = collections.Counter(d["v"] for d in c.app.out.find())
+            if len(got) != 1 or sum(got.values()) != n or not set(got) <= ({v} if ok else was | {v}):
+                bad.append(f"$out number {v}, '{how}', {'confirmed' if ok else 'cut short'}: the collection holds {dict(got)}, before it was {was}")
+            was = set(got)
+            if "v_1" not in c.app.out.index_information():
+                bad.append(f"after $out and '{how}' the index is gone")
+        else:
+            got = collections.Counter(d["v"] for d in c.app.merged.find({"own": {"$gte": 0}}))
+            if sum(got.values()) != n or not set(got) <= ({v} if ok else merged | {v}):
+                bad.append(f"$merge number {v}, '{how}', {'confirmed' if ok else 'cut short'}: the collection holds {dict(got)}, before it was {merged}")
+            merged = set(got)
+        until = time.time() + 10
+        while (left := [x for x in rs.primary().client().app.list_collection_names() if x not in ("src", "out", "merged")]) and time.time() < until:
+            time.sleep(0.2)
+        if left:
+            bad.append(f"after {kind} and '{how}' {left} is left behind")
+    rs.wait_healthy()
+    cx.note.append(str(dict(count)))
+    return bad + load.same_everywhere(rs)
