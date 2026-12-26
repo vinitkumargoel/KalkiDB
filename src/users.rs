@@ -98,6 +98,12 @@ fn role_names(e: &El, db: &str) -> Res<Vec<Name>> {
             }
             _ => return bad("Role name must be either a document or string"),
         };
+        if x.1.contains('.') {
+            return err(73, format!("'.' is an invalid character in a db name: {}", x.1));
+        }
+        if x.1.len() > 63 {
+            return err(73, format!("db name must be at most 63 characters, found: {}", x.1.len()));
+        }
         if !v.contains(&x) {
             v.push(x);
         }

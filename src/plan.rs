@@ -105,8 +105,14 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
     Some(match p {
         P::Cmp(c, v) => {
             let e = v.el();
-            if matches!(v.t, MINKEY | MAXKEY | UNDEF | REGEX) || !same && worded(v) {
+            if matches!(v.t, UNDEF | REGEX) || !same && worded(v) {
                 return None;
+            }
+            if matches!(v.t, MINKEY | MAXKEY) {
+                // these compare with values of every type
+                let below = matches!(c, Cmp::Lt | Cmp::Lte) == (v.t == MINKEY);
+                let own = vec![Iv::point(&e)];
+                return Some(if *c == Cmp::Eq || below { own } else if matches!(c, Cmp::Gt | Cmp::Lt) { others(own) } else { others(vec![]) });
             }
             if *c == Cmp::Eq {
                 return Some(equal(v));
@@ -157,7 +163,7 @@ fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {
         M::Not(m) if !i.cut => {
             let (p, x) = alone(m)?;
             // the keys left out must be those of this very value
-            let own = |v: &V| !matches!(v.t, ARRAY | REGEX) && !(arrays && v.t == NULL);
+            let own = |v: &V| !matches!(v.t, ARRAY | REGEX | MINKEY | MAXKEY) && !(arrays && v.t == NULL);
             let exact = match x {
                 P::Cmp(_, v) => own(v),
                 P::In(v, r) => r.is_empty() && v.iter().all(own),
@@ -1355,7 +1361,7 @@ impl Shown {
             },
             _ => return false,
         };
-        let plain = |v: &V| v.t != ARRAY && (not || v.t != NULL);
+        let plain = |v: &V| !matches!(v.t, ARRAY | MINKEY | MAXKEY) && (not || v.t != NULL);
         if !match x {
             P::Cmp(_, v) => plain(v),
             P::In(v, r) => r.is_empty() && v.iter().all(plain),

@@ -1361,7 +1361,11 @@ impl<'a> Cx<'a> {
     }
     /// Refuses a collection that is not the one the client means by the UUID it gives in `key`.
     pub fn meant(&self, key: &str, ns: &str) -> Res<()> {
-        let Some(id) = get(self.body, key.as_bytes()).filter(|e| e.t == BIN && e.v.len() == 21).map(|e| &e.v[5..]) else { return Ok(()) };
+        self.meant_in(self.body, key, ns)
+    }
+    /// The same for a UUID in a part of the command.
+    pub fn meant_in(&self, d: &[u8], key: &str, ns: &str) -> Res<()> {
+        let Some(id) = get(d, key.as_bytes()).filter(|e| e.t == BIN && e.v.len() == 21).map(|e| &e.v[5..]) else { return Ok(()) };
         let db = &self.srv.db;
         if find_any(db, &self.run, ns)?.is_some_and(|c| c.uuid == id) {
             return Ok(());
@@ -1891,6 +1895,9 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     q.asks |= told(b);
     let single = opt_bool(b, "singleBatch", false);
     let tail = opt_bool(b, "tailable", false);
+    if tail && coll.as_ref().is_some_and(|c| c.series) {
+        return err(168, "Tailable cursors are not supported in aggregation.");
+    }
     if tail {
         if single {
             return bad("cannot use tailable option with the 'singleBatch' option");
@@ -2170,7 +2177,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 (Some(t), Some(m)) => err(50741, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
             };
         }
-        if !c.waits && !c.tails && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
+        if !c.waits && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
             return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
         }
         if !c.light {
@@ -2231,7 +2238,7 @@ fn end_txn(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (mut gone, mut none) = (vec![], vec![]);
-    let ns = cx.ns()?;
+    cx.ns()?; // which collection it names makes no difference
     let ids = get(cx.body, b"cursors").filter(|e| e.t != NULL);
     let Some(all) = &ids else { return err(40414, "BSON field 'killCursors.cursors' is missing but a required field") };
     if let Some(e) = all.items().find(|e| e.t != I64 && !e.is_nullish()) {
@@ -2245,8 +2252,8 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     for id in ids.iter().flat_map(|e| e.items()).filter_map(|e| e.as_i64()) {
         let mut all = cx.srv.cursors.lock().unwrap();
-        if all.get(&id).is_some_and(|c| c.ns == ns) {
-            let c = all.remove(&id);
+        let c = all.remove(&id);
+        if c.is_some() {
             drop(all);
             drop(c);
             gone.push(V::i64(id));
@@ -2318,6 +2325,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         return err(167, "Cannot override a view's default collation");
     }
     collate("aggregate", body, coll.as_deref())?;
+    let rule = collation::current();
     let at = At { db: cx.db, coll: from };
     // MongoDB looks at the names of the stages first
     let vars = cx.vars(body);
@@ -2328,6 +2336,16 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let mut stages = read?;
     meta::place(&mut stages, told(body));
     let ns = at.ns();
+    let mut read = vec![];
+    if stages.iter().any(|s| matches!(s, Stage::Lookup(_) | Stage::Union(..) | Stage::Facet(_) | Stage::Step(_))) && !crate::router::on() {
+        stage::rights(&stages, &at, &mut read);
+    }
+    for (db, c, _) in read.iter().filter(|r| r.2 == "find" && Some(&r.1[..]) != from) {
+        let ns = format!("{db}.{c}");
+        if find_any(&srv.db, &cx.run, &ns)?.is_some_and(|v| v.is_view() && !collation::same(rule, v.rule)) {
+            return err(167, format!("Cannot override a view's default collation{ns}"));
+        }
+    }
     if srv.auth {
         may_run(cx, &stages, &at)?;
     }
@@ -2671,7 +2689,8 @@ fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, upsert: bool
     if m.has_expr() || f.iter().any(|f| !s.is_meta(f)) {
         return invalid(format!("Cannot perform an update or delete on a time-series collection when querying on a field that is not the metaField '{meta}'"));
     }
-    if u.items().flat_map(|x| x.items()).any(|x| !s.is_meta(&String::from_utf8_lossy(x.key))) {
+    let renamed = |x: &El| x.key == b"$rename" && x.items().any(|y| y.as_str().is_some_and(|to| !s.is_meta(to)));
+    if u.items().any(|x| renamed(&x)) || u.items().flat_map(|x| x.items()).any(|x| !s.is_meta(&String::from_utf8_lossy(x.key))) {
         return invalid(format!("Cannot perform an update on a time-series collection which updates a field that is not the metaField '{meta}'"));
     }
     Ok(())
@@ -2858,10 +2877,7 @@ fn no_expr(filter: &M) -> Res<()> {
 }
 /// The sort of a statement that changes one document.
 fn first_by(d: &[u8]) -> Res<expr::SortSpec> {
-    match get(d, b"sort") {
-        Some(s) if s.t == DOC && !iter(s.v).any(|e| e.t == DOC || e.key == b"$natural") => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
-        _ => sort(d, "sort"),
-    }
+    sort(d, "sort")
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
 fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {

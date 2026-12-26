@@ -390,6 +390,7 @@ fn metadata(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     match coll {
         Some(c) if c.contains('\0') => return err(73, "namespaces cannot have embedded null characters"),
+        Some("") => return err(73, format!("Namespace {} is not a valid collection name", db.unwrap_or("admin"))),
         Some(c) if c.starts_with('.') => return err(73, format!("Collection names cannot start with '.': {c}")),
         _ => {}
     }

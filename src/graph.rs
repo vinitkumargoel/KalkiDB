@@ -1,5 +1,5 @@
 //! $graphLookup: follows links from document to document and collects all it reaches.
-use crate::agg::{Env, Need, Sink, Step, made, set_path};
+use crate::agg::{Agg, Env, Need, Sink, Stage, Step, made, set_path};
 use crate::bson::*;
 use crate::err::*;
 use crate::exec::{Cursor, Query, values};
@@ -39,7 +39,7 @@ struct Walk {
     /// Records reached, and values that were looked for.
     seen: HashSet<u32>,
     asked: HashSet<Vec<u8>>,
-    /// At a router: a number for each _id, in place of the record's.
+    /// At a router and for a view: a number for each _id, in place of the record's.
     ids: HashMap<Vec<u8>, u32>,
     next: Vec<V<'static>>,
 }
@@ -124,9 +124,8 @@ impl Graph {
     /// Goes one level on through an index. False when there is none, and nothing was done.
     fn indexed(&self, c: &Arc<Coll>, links: &[V<'static>], w: &mut Walk, level: i64, env: &mut Env) -> Res<bool> {
         // an expression also leads to the texts it matches
-        let exprs = links.iter().filter(|v| v.t == REGEX).map(|v| Ok(query::regex_of(&v.el())?.0)).collect::<Res<Vec<_>>>()?;
-        let some = exprs.is_empty();
-        let filter = M::Path(self.to.clone(), P::In(links.to_vec(), exprs));
+        let some = !links.iter().any(|v| v.t == REGEX);
+        let filter = self.leads(links)?;
         let mut cu = Cursor::open(env.db, c.clone(), Query { filter, ..Default::default() }, env.run)?;
         if some && matches!(cu.plan.access, Access::Scan { .. }) {
             return Ok(false);
@@ -183,6 +182,35 @@ impl Graph {
         if v.t == ARRAY { iter(v.v).for_each(|x| w.look_for(&x)) } else { w.look_for(&v) }
         Ok(())
     }
+    /// The filter for the documents some links lead to. It also finds those without the field, for null.
+    fn leads(&self, links: &[V<'static>]) -> Res<M> {
+        let exprs = links.iter().filter(|v| v.t == REGEX).map(|v| Ok(query::regex_of(&v.el())?.0)).collect::<Res<Vec<_>>>()?;
+        Ok(M::Path(self.to.clone(), P::In(links.to_vec(), exprs)))
+    }
+    /// Asks a view for each level.
+    fn through(&self, doc: &[u8], w: &mut Walk, env: &mut Env) -> Res<()> {
+        self.start(doc, w)?;
+        let ns = format!("{}.{}", env.dbname, self.from);
+        let mut level = 0;
+        while !w.next.is_empty() {
+            let links = std::mem::take(&mut w.next);
+            let null = links.iter().any(|v| v.t == NULL);
+            let stages = vec![Stage::Match(self.leads(&links)?), Stage::Match(self.only.clone())];
+            let mut found = Agg::open(env, Some(&self.from), stages, None, &mut |_, _| Ok(vec![]))?;
+            found.run(env, &mut |d, _| {
+                if !null || links.iter().any(|v| self.holds(d, &v.el())) {
+                    if get(d, b"_id").is_none() {
+                        return err(40271, format!("Documents in the '{ns}' namespace must contain an _id for de-duplication in {NAME}"));
+                    }
+                    let id = w.number(d);
+                    self.reach(w, id, d, level)?;
+                }
+                Ok(true)
+            })?;
+            level += 1;
+        }
+        Ok(())
+    }
     /// Has the shards look for each level.
     fn from_afar(&self, doc: &[u8], w: &mut Walk, env: &mut Env) -> Res<()> {
         self.start(doc, w)?;
@@ -193,10 +221,7 @@ impl Graph {
             let found = crate::afar::linked(env, &self.from, &self.to.s, &links)?;
             for d in crate::agg::docs(&found) {
                 if self.only.check(d)? && (!null || links.iter().any(|v| self.holds(d, &v.el()))) {
-                    let mut k = vec![];
-                    encode(&get(d, b"_id").unwrap_or(El::MISSING), &mut k);
-                    let next = w.ids.len() as u32;
-                    let id = *w.ids.entry(k).or_insert(next);
+                    let id = w.number(d);
                     self.reach(w, id, d, level)?;
                 }
             }
@@ -210,7 +235,12 @@ impl Graph {
         let whole = w.found.begin();
         if crate::router::on() {
             self.from_afar(doc, &mut w, env)?;
-        } else if let Some(c) = env.db.coll(&format!("{}.{}", env.dbname, self.from))? {
+        } else if let Some(c) = env.db.any(&format!("{}.{}", env.dbname, self.from))? {
+            if c.is_view() {
+                self.through(doc, &mut w, env)?;
+                w.found.end(whole);
+                return Ok(w.found);
+            }
             self.start(doc, &mut w)?;
             let mut level = 0;
             while !w.next.is_empty() {
@@ -228,6 +258,13 @@ impl Graph {
     }
 }
 impl Walk {
+    /// What stands for a document that has no record here.
+    fn number(&mut self, d: &[u8]) -> u32 {
+        let mut k = vec![];
+        encode(&get(d, b"_id").unwrap_or(El::MISSING), &mut k);
+        let next = self.ids.len() as u32;
+        *self.ids.entry(k).or_insert(next)
+    }
     /// Notes a link to follow, unless that was done before.
     fn look_for(&mut self, x: &El) {
         if matches!(x.t, MISSING | UNDEF) {

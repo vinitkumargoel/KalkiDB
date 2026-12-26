@@ -366,7 +366,7 @@ impl Rules {
         {
             return Ok(None);
         }
-        let fits = |i: &Index| i.done() && i.def.unique && i.def.partial.is_none() && i.def.key.len() == self.on.len() && self.on.iter().all(|p| i.def.key.iter().any(|k| k.0 == *p));
+        let fits = |i: &Index| i.done() && i.def.unique && i.def.partial.is_none() && crate::collation::same(i.def.rule, crate::collation::current()) && i.def.key.len() == self.on.len() && self.on.iter().all(|p| i.def.key.iter().any(|k| k.0 == *p));
         d.idx.iter().position(fits).map_or_else(|| err(51183, "Cannot find index to verify that join fields will be unique"), |i| Ok(Some(i)))
     }
     /// Can the document be looked for? No value may be an array.

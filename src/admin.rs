@@ -983,6 +983,10 @@ fn compact(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return bad(format!("BSON field 'freeSpaceTargetMB' value must be >= 1, actual value '{}'", opt_int(cx.body, "freeSpaceTargetMB", 0)));
     }
     need_coll(cx, "collection does not exist: ")?;
+    if opt_bool(cx.body, "dryRun", false) {
+        o.int("estimatedBytesFreed", 0);
+        return Ok(());
+    }
     let before = cx.srv.db.log.usage().0;
     cx.srv.db.tidy()?;
     o.int("bytesFreed", before.saturating_sub(cx.srv.db.log.usage().0) as i64);
@@ -1695,7 +1699,13 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 *now = new;
             }
         };
+        let hidden = ix.def.hidden;
         switch("hidden", &mut ix.def.hidden);
+        if ix.def.hidden != hidden {
+            // what is told of its use begins anew
+            ix.uses.store(0, Relaxed);
+            ix.since = now_ms();
+        }
         if !ix.def.unique {
             switch("prepareUnique", &mut ix.def.prepare);
         }

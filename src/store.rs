@@ -1306,6 +1306,9 @@ impl Db {
             if c.is_view() {
                 return err(166, format!("Namespace {from} is a view, not a collection"));
             }
+            if self.catalog()?.colls.get(to).is_some_and(|c| c.is_view()) {
+                return err(48, format!("a view already exists with that name: {to}"));
+            }
             self.catalog()?.other_case(to)?;
             let mut d = self.take(&c)?;
             if self.catalog()?.colls.get(to).is_some_and(|c| c.users.load(Acquire) > 0) {
@@ -1677,8 +1680,14 @@ impl Data {
     }
     /// Refuses an _id too long for the records of a clustered collection.
     pub fn fits(&self, id: &El) -> Res<()> {
-        if self.clustered.is_some() && id.v.len() > 8 << 20 {
-            return err(5894900, format!("Size of RecordId ({}) is above limit of 8388608 bytes", id.v.len()));
+        // a record's id is the type, the value and what ends it
+        let size = match id.t {
+            STR => id.v.len() - 3,
+            BIN => id.v.len() + 2,
+            _ => id.v.len(),
+        };
+        if self.clustered.is_some() && size > 8 << 20 {
+            return err(5894900, format!("Size of RecordId ({size}) is above limit of 8388608 bytes"));
         }
         Ok(())
     }

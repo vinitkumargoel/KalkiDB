@@ -66,8 +66,7 @@ pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
                 check_uuid(&x, &field(&key))?;
                 *(if x.key == b"id" { &mut id } else { &mut inner }) = true;
             }
-            b"uid" if x.v.len() != 37 => return err(12, format!("Unsupported SHA256Block hash length: {}", x.v.len() - 5)),
-            b"uid" => {}
+            b"uid" => check_uid(&x, &field(&key))?,
             b"txnNumber" if x.t != I64 => return wrong(&field("txnNumber"), &x, "long"),
             b"txnNumber" => inner = true,
             _ => return stray(&format!("{name}.lsid"), &x),
@@ -95,6 +94,16 @@ fn subtype(t: u8) -> &'static str {
         128.. => "Custom",
         _ => "invalid",
     }
+}
+/// Checks the digest that stands for a session's user.
+fn check_uid(e: &El, at: &str) -> Res<()> {
+    if e.t != BIN {
+        return err(TYPE, format!("BSON field '{at}' is the wrong type '{}', expected type 'binData'", type_name(e.t)));
+    }
+    if e.v[4] != 0 {
+        return err(TYPE, format!("BSON field '{at}' is the wrong binData type '{}', expected type 'general'", subtype(e.v[4])));
+    }
+    if e.v.len() != 37 { err(12, format!("Unsupported SHA256Block hash length: {}", e.v.len() - 5)) } else { Ok(()) }
 }
 /// Checks binary data that has to be a UUID.
 pub fn check_uuid(e: &El, at: &str) -> Res<()> {
@@ -130,6 +139,7 @@ pub fn check_id(e: &El, at: &str) -> Res<()> {
     for x in iter(e.v) {
         match x.key {
             b"id" => id = Some(x).filter(|x| x.t != NULL),
+            b"uid" if x.t != NULL => check_uid(&x, &format!("{at}.uid"))?,
             b"uid" | b"txnNumber" | b"txnUUID" => {}
             k => return err(40415, format!("BSON field '{at}.{}' is an unknown field.", String::from_utf8_lossy(k))),
         }
