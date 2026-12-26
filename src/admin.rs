@@ -108,6 +108,15 @@ fn start_session(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 static ALONE: LazyLock<[u8; 12]> = LazyLock::new(random_bytes);
 
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let met = cx.sess.met;
+    greet(cx, o).inspect_err(|e| {
+        // it will run again on another thread, which must not take it for the second one
+        if e.code == OFFLOAD {
+            cx.sess.met = met;
+        }
+    })
+}
+fn greet(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
     check::hello(cx.name, cx.body)?;
     if let Some(c) = get(cx.body, b"client") {
