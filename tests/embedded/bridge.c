@@ -1,9 +1,9 @@
 // Lets programs that talk to a server talk to the library instead, so that the tests of the server can test it as well: a thread for each
 // connection takes MongoDB's messages apart and gives the commands to libsandpiperdb.so.
 // build: cc -O2 -g -pthread -Ilibrary/include -o target/bridge tests/embedded/bridge.c -Ltarget/release -lsandpiperdb -Wl,-rpath,'$ORIGIN/release'
-// usage: bridge --port <n> --dbpath <dir> [--replSet <name>] [--quick], in the place of the server
+// usage: bridge --port <n> --dbpath <dir> [--replSet <name>] [--quick | --brief], in the place of the server
 // With options that only a server knows, such as --auth, it starts the one that SANDPIPERDB_SERVER names. --quick: tries every command with
-// SANDPIPERDB_QUICK first, as an event loop does.
+// SANDPIPERDB_QUICK first, as an event loop does. --brief: the same with SANDPIPERDB_BRIEF, as the Python package does with some.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
@@ -49,7 +49,7 @@ static void *serve(void *arg) {
     static const u8 fine[] = "\x11\0\0\0\x01ok\0\0\0\0\0\0\0\xf0\x3f";
     if (is(body, n, "replSetInitiate")) { sandpiperdb_reply_free(&r); r = (sandpiperdb_reply){0}; x = -1; } // it is a set of its own from the start
     else {
-      x = quick ? sandpiperdb_call(db, body, n, list, items, size, SANDPIPERDB_QUICK, &r) : SANDPIPERDB_LATER;
+      x = quick ? sandpiperdb_call(db, body, n, list, items, size, quick, &r) : SANDPIPERDB_LATER;
       if (x == SANDPIPERDB_LATER) x = sandpiperdb_call(db, body, n, list, items, size, 0, &r);
       else if (x == SANDPIPERDB_UNFLUSHED) x = sandpiperdb_flush(db);
       if (x || over) break; // a server that stops says nothing more
@@ -71,11 +71,12 @@ int main(int c, char **v) {
     if (!strcmp(v[i], "--port") && i + 1 < c) port = atoi(v[++i]);
     else if (!strcmp(v[i], "--dbpath") && i + 1 < c) dir = v[++i];
     else if (!strcmp(v[i], "--replSet") && i + 1 < c) set = 1, i++;
-    else if (!strcmp(v[i], "--quick")) quick = 1;
+    else if (!strcmp(v[i], "--quick")) quick = SANDPIPERDB_QUICK;
+    else if (!strcmp(v[i], "--brief")) quick = SANDPIPERDB_BRIEF;
     else if ((!strcmp(v[i], "--threads") || !strcmp(v[i], "--oplogSize")) && i + 1 < c) i++;
     else { char *server = getenv("SANDPIPERDB_SERVER"); if (!server) { fprintf(stderr, "%s is for the server; SANDPIPERDB_SERVER can say where that is\n", v[i]); return 1; } execv(server, v); return 1; }
   }
-  if (getenv("BRIDGE_QUICK")) quick = 1; // for tests that start it themselves and know no such option
+  if (getenv("BRIDGE_QUICK")) quick = SANDPIPERDB_QUICK; if (getenv("BRIDGE_BRIEF")) quick = SANDPIPERDB_BRIEF; // for tests that start it themselves and know no such option
   if (getenv("BRIDGE_SET")) set = 1;
   signal(SIGPIPE, SIG_IGN); sigemptyset(&ends); sigaddset(&ends, SIGTERM); sigaddset(&ends, SIGINT); pthread_sigmask(SIG_BLOCK, &ends, NULL);
   sandpiperdb_log(hear, NULL);

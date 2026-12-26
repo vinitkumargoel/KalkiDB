@@ -66,6 +66,14 @@ int main(int n, char **v) {
   static const uint8_t ping[] = "\x1a\0\0\0\x10ping\0\1\0\0\0\x02$db\0\2\0\0\0t\0"; CHECK(sandpiperdb_call(a, ping, 26, "documents", ping, 7, 0, &r) == SANDPIPERDB_OK); CHECK(r.length > 30);
   CHECK(sandpiperdb_call(a, ping, 26, NULL, NULL, 0, SANDPIPERDB_QUICK, &r) == SANDPIPERDB_OK); CHECK(r.length == 17); // {ok: 1}
 
+  // who cannot wait does not: while others hear the log, for more than one change, and while writes are locked
+  static const uint8_t give[] = "\x1e\0\0\0\x02insert\0\2\0\0\0c\0\x02$db\0\2\0\0\0t\0", none[] = "\5\0\0\0\0\5\0\0\0";
+  #define ADD(size, flags) sandpiperdb_call(a, give, sizeof give, "documents", none, size, flags, &r)
+  CHECK(ADD(5, SANDPIPERDB_BRIEF) == SANDPIPERDB_LATER); CHECK(ADD(5, SANDPIPERDB_QUICK) == SANDPIPERDB_OK); sandpiperdb_log(NULL, NULL); CHECK(ADD(5, SANDPIPERDB_BRIEF) == SANDPIPERDB_OK);
+  CHECK(ADD(10, SANDPIPERDB_BRIEF) == SANDPIPERDB_LATER); CHECK(ADD(10, SANDPIPERDB_QUICK) == SANDPIPERDB_OK);
+  OK(a, "{\"fsync\":1,\"lock\":true,\"$db\":\"admin\"}"); CHECK(ADD(5, SANDPIPERDB_BRIEF) == SANDPIPERDB_LATER); CHECK(ADD(5, SANDPIPERDB_QUICK) == SANDPIPERDB_LATER); OK(a, "{\"fsyncUnlock\":1,\"$db\":\"admin\"}");
+  sandpiperdb_log(hear, &lines); CHECK(says(a, "{\"count\":\"c\",\"$db\":\"t\"}", "\"n\":5")); OK(a, "{\"delete\":\"c\",\"deletes\":[{\"q\":{\"in\":{\"$exists\":false}},\"limit\":0}],\"$db\":\"t\"}");
+
   // another process cannot have the directory, and a child cannot use what its parent opened
   pid_t p = fork(); if (!p) { alarm(20); sandpiperdb *d; if (sandpiperdb_open(at("a"), 0, &d, why, sizeof why) != SANDPIPERDB_ERROR || !strstr(why, "using this directory")) _exit(fprintf(stderr, "child opened: %s\n", why)); if (!says(a, find, "forked")) _exit(2); sandpiperdb_free(a); d = opened("child", 0); if (!says(d, find, "\"ok\":1")) _exit(3); sandpiperdb_free(d); _exit(0); }
   waitpid(p, &s, 0); CHECK(!s); CHECK(says(a, find, "\"in\":\"a\"")); OK(a, "{\"insert\":\"c\",\"documents\":[{\"_id\":2}],\"writeConcern\":{\"j\":true},\"$db\":\"t\"}");
