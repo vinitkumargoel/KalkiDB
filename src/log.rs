@@ -31,16 +31,19 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
+
+mod salvage;
+pub use salvage::{Bad, Found, Salvage};
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
 const SLOTS: usize = 8192; // 512 GB
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
-const RESTORE: &str = "Restore a backup, or delete the file \"list\" to go on without what is lost";
+const RESTORE: &str = "Restore a backup, or save what can be read with --repairTo <new directory>";
 const MAGIC: &[u8; 8] = b"SPDBSEG2";
 /// Up to format 1.
 const MAGIC_1: &[u8; 8] = b"SPDBSEG1";
@@ -130,6 +133,8 @@ pub struct SegInfo {
     pub tomb: AtomicU32,
     /// How many entries of the oplog begin here.
     pub entries: AtomicU32,
+    /// Which checksum the records have, when a repair had to find out by trying: 1 is fold_1(), 2 is fold(). Else 0, and the header says.
+    sums: AtomicU8,
 }
 
 struct Tail {
@@ -365,12 +370,16 @@ pub fn prefetch<T>(p: *const T) {
 fn private(p: &Path) -> io::Result<File> {
     std::os::unix::fs::OpenOptionsExt::mode(File::options().read(true).write(true).create(true).truncate(true), 0o600).open(p)
 }
+/// The slot that a segment's file belongs to, by its name.
+fn slot_of(path: &Path) -> Option<usize> {
+    path.file_name()?.to_str()?.strip_suffix(".seg")?.parse().ok()
+}
 /// The segment files in a directory: slot, path.
 fn segments(dir: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
     let mut all = vec![];
     for e in std::fs::read_dir(dir)? {
         let path = e?.path();
-        if let Some(slot) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".seg")).and_then(|n| n.parse().ok()) {
+        if let Some(slot) = slot_of(&path) {
             all.push((slot, path));
         }
     }
@@ -388,7 +397,7 @@ fn intact(h: &[u8]) -> bool {
     [MAGIC, MAGIC_1].iter().any(|m| h[..8] == m[..]) && hash_bytes(1, &h[8..32]) == rd64(&h[32..])
 }
 /// Refuses a directory with segments that only a newer program can read. Changes nothing, and must come before anything that does or
-/// that reads another file there: those may be newer too. Damaged headers are left for open() to tell of. A file or directory that
+/// that reads another file there: those may be newer too. Damaged headers, and those the disk can't read, are left for open() to tell of. A file or directory that
 /// isn't there is fine: another server may be at work in it, or none has been yet.
 pub fn readable(dir: &Path) -> io::Result<()> {
     let there = |e: &io::Error| e.kind() != io::ErrorKind::NotFound;
@@ -399,11 +408,9 @@ pub fn readable(dir: &Path) -> io::Result<()> {
     for (_, path) in all {
         let h = match File::open(&path) {
             Err(e) if !there(&e) => continue,
-            f => header(&f?)?,
+            f => header(&f?),
         };
-        if !intact(&h) {
-            continue;
-        }
+        let Some(h) = h.ok().filter(|h| intact(h)) else { continue };
         let (format, unknown) = (h[25], rd32(&h[26..]) & !FEATURES);
         let what = match () {
             _ if format > FORMAT => format!("it has file format {format}, and this version reads formats up to {FORMAT}"),
@@ -421,39 +428,39 @@ fn check(r: i32) -> io::Result<()> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// What a segment's header says.
+struct Head {
+    seq: u64,
+    /// Where the segment before it ends, and whether that one was safely on disk.
+    want: u64,
+    safe: bool,
+    /// It starts inside a group.
+    inside: bool,
+    /// The newest optime before it, in case all records that have one are cleaned away.
+    start: Stamp,
+}
+impl Head {
+    /// None: this is no header, or a damaged one.
+    fn read(h: &[u8; SHDR as usize]) -> Option<Head> {
+        if !intact(h) {
+            return None;
+        }
+        let known = sum_before(h) == rd32(&h[60..]);
+        let start = if known { Stamp { ts: rd64(&h[48..]), term: rd32(&h[56..]), ..NEVER } } else { NEVER };
+        Some(Head { seq: rd64(&h[8..]), want: rd64(&h[16..]), safe: h[40] == 1, inside: h[24] == 1, start })
+    }
+}
+
 impl Log {
-    /// Opens the directory and hands every intact record, oldest first, to `replay`. With `cut`, everything from the first
-    /// record newer than that optime on is taken out of the log and given to `gone` instead.
-    pub fn open(dir: &str, cut: Option<u64>, mut replay: impl FnMut(&Log, u64, &Rec), mut gone: impl FnMut(&Rec)) -> io::Result<Log> {
-        let dir = PathBuf::from(dir);
+    /// A log without any files yet. Reserves address space only.
+    fn blank(dir: PathBuf) -> io::Result<Log> {
         // SAFETY: reserves address space only.
         let base = unsafe { libc::mmap(std::ptr::null_mut(), SEG as usize * SLOTS, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
         if base == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let mut found = BTreeMap::new();
-        let mut taken = vec![false; SLOTS];
-        for (slot, path) in segments(&dir)? {
-            let file = File::options().read(true).write(true).open(&path)?;
-            let len = file.metadata()?.len();
-            let h = if slot < SLOTS { header(&file)? } else { [0; SHDR as usize] };
-            if !intact(&h) {
-                if len > SHDR && h.iter().any(|&b| b != 0) {
-                    return Err(io::Error::other(format!("{} is not a SandpiperDB segment", path.display())));
-                }
-                std::fs::remove_file(&path)?; // created just before a crash, never used
-                continue;
-            }
-            taken[slot] = true;
-            // the newest optime before it, in case all records that have one are cleaned away
-            let known = sum_before(&h) == rd32(&h[60..]);
-            let start = if known { Stamp { ts: rd64(&h[48..]), term: rd32(&h[56..]), ..NEVER } } else { NEVER };
-            // sequence -> slot, file, length, end of the previous segment, whether that one was safely on disk, starts in a group,
-            // newest optime before it
-            found.insert(rd64(&h[8..]), (slot, file, len, rd64(&h[16..]), h[40] == 1, h[24] == 1, start));
-        }
         let segs = (0..SLOTS).map(|_| SegInfo::default()).collect();
-        let mut log = Log {
+        Ok(Log {
             roomy: crate::work::machine() / 2,
             dir,
             base: base.cast(),
@@ -477,7 +484,29 @@ impl Log {
             marks: Mutex::default(),
             emptied: Mutex::default(),
             reading: RwLock::new(()),
-        };
+        })
+    }
+    /// Opens the directory and hands every intact record, oldest first, to `replay`. With `cut`, everything from the first
+    /// record newer than that optime on is taken out of the log and given to `gone` instead.
+    pub fn open(dir: &str, cut: Option<u64>, mut replay: impl FnMut(&Log, u64, &Rec), mut gone: impl FnMut(&Rec)) -> io::Result<Log> {
+        let dir = PathBuf::from(dir);
+        let mut found = BTreeMap::new();
+        let mut taken = vec![false; SLOTS];
+        for (slot, path) in segments(&dir)? {
+            let file = File::options().read(true).write(true).open(&path)?;
+            let len = file.metadata()?.len();
+            let h = if slot < SLOTS { header(&file)? } else { [0; SHDR as usize] };
+            let Some(head) = Head::read(&h) else {
+                if len > SHDR && h.iter().any(|&b| b != 0) {
+                    return Err(io::Error::other(format!("{} is not a SandpiperDB segment, or its beginning is damaged. {RESTORE}", path.display())));
+                }
+                std::fs::remove_file(&path)?; // created just before a crash, never used
+                continue;
+            };
+            taken[slot] = true;
+            found.insert(head.seq, (slot, file, len, head));
+        }
+        let mut log = Log::blank(dir)?;
         let (end, listed) = log.read_list()?;
         *log.listed.get_mut().unwrap() = end;
         if let Some(seq) = listed.iter().find(|&s| !found.contains_key(s)) {
@@ -501,13 +530,13 @@ impl Log {
         let (mut unmarked, mut marks, mut newest) = (0, vec![], NEVER);
         let mut cut_at = None;
         for (i, seq) in seqs.iter().enumerate() {
-            let Some((slot, file, len, _, _, inside, start)) = found.remove(seq) else { break };
+            let Some((slot, file, len, head)) = found.remove(seq) else { break };
             log.map(slot, &file, 0, SEG)?;
             log.segs[slot].seq.store(*seq, Relaxed);
-            if !inside {
+            if !head.inside {
                 // of a group that goes on in here the end may be missing, and then it never happened
-                if start.ts > newest.ts {
-                    newest = start;
+                if head.start.ts > newest.ts {
+                    newest = head.start;
                 }
                 // its end was in a segment that has been emptied and deleted
                 group.drain(..).for_each(|off| replay(&log, off, &log.rec(off)));
@@ -550,10 +579,10 @@ impl Log {
             let is_last = i + 1 == seqs.len();
             if !is_last {
                 let next = found.get(&(seq + 1));
-                let (want, safe) = next.map_or((len, true), |n| (n.3, n.4));
+                let (want, safe) = next.map_or((len, true), |n| (n.3.want, n.3.safe));
                 if pos != want {
                     if safe {
-                        return Err(io::Error::other(format!("segment {slot:05}.seg is damaged at byte {pos} of {want}; restore it from a backup")));
+                        return Err(io::Error::other(format!("segment {slot:05}.seg is damaged at byte {pos} of {want}. {RESTORE}")));
                     }
                     reached(*seq, pos)?;
                     // Power was lost before this segment reached the disk: nothing after it was promised to anyone.
@@ -695,6 +724,13 @@ impl Log {
     }
     /// The record at pos when it is whole and its checksum holds.
     fn valid(&self, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
+        let old = match self.segs[slot].sums.load(Relaxed) {
+            0 => self.format(slot) < 2,
+            n => n == 1,
+        };
+        self.valid_by(if old { fold_1 } else { fold }, slot, pos, len)
+    }
+    fn valid_by(&self, fold: Fold, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
         if pos + RHDR as u64 > len {
             return None;
         }
@@ -709,7 +745,6 @@ impl Log {
         if a >> 28 & OP != 0 && r.tail.len() < STAMP {
             return None;
         }
-        let fold = if self.format(slot) < 2 { fold_1 } else { fold };
         let mut sum = checksum(fold, a, r.coll, r.rid, r.data);
         if let Some(s) = r.stamp() {
             sum ^= sum_extras(fold, r.extras()) ^ sum_stamp(fold, &s.bytes());

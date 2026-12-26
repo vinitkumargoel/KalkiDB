@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+pub mod repair;
+
 /// How long a network thread waits for a lock before the command moves to the pool.
 const PATIENCE: Duration = Duration::from_millis(2);
 /// How long a job of many steps waits for others to have their turn before it goes on.

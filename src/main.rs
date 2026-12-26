@@ -171,6 +171,8 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
                      opening it to other machines needs --auth
   --networkMessageCompressors <names>  how messages may be compressed for clients that ask for it (default: snappy,zstd,zlib), or disabled
+  --repairTo <dir>   save what can be read of a damaged database in --dbpath to this new directory, say what could not be saved,
+                     and end. The damaged one is not changed
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
 
 Replica sets (transactions and change streams need one, if only of one member):
@@ -254,6 +256,24 @@ fn root_user() -> Option<(String, String)> {
         _ => fail("SANDPIPERDB_ROOT_USERNAME and SANDPIPERDB_ROOT_PASSWORD have to be set together"),
     }
 }
+/// Saves what can be read of a damaged database, and ends: with 0 when nothing was lost, with 2 when something was.
+fn repair(from: &str, to: &str) -> ! {
+    /// So many lines of a list are shown; all of them are in the file.
+    const SHOWN: usize = 50;
+    let done = store::repair::repair(from, to, |step| println!("{step}")).unwrap_or_else(|e| fail(format!("the repair failed: {}", e.msg)));
+    println!("saved {} documents in {} collections to {to}", done.docs, done.colls);
+    for (head, list) in [("Lost, or to be checked:", &done.lost), ("Good to know:", &done.notes)] {
+        if !list.is_empty() {
+            println!("\n{head}");
+            list.iter().take(SHOWN).for_each(|l| println!("- {l}"));
+            if list.len() > SHOWN {
+                println!("- and {} more", list.len() - SHOWN);
+            }
+        }
+    }
+    println!("\nThe whole report is in {}", std::path::Path::new(to).join(store::repair::REPORT).display());
+    std::process::exit(if done.lost.is_empty() { 0 } else { 2 })
+}
 fn main() {
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let root = root_user();
@@ -263,6 +283,7 @@ fn main() {
     let mut max = None;
     let mut tls = tls::Options::default();
     let (mut set, mut oplog) = (None, 990u64);
+    let mut fixed = None;
     let (mut role, mut config) = (mesh::Part::None, None);
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut seen = std::collections::HashSet::new();
@@ -280,6 +301,7 @@ fn main() {
         let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| fail(format!("{k} needs a value")));
         match &k[..] {
             "--dbpath" => dir = val(),
+            "--repairTo" => fixed = Some(val()),
             "--port" => port = val().parse().unwrap_or_else(|_| fail("--port needs a number")),
             "--bind_ip" => bind = val(),
             "--threads" => threads = val().parse().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| fail("--threads needs a number from 1")),
@@ -308,6 +330,12 @@ fn main() {
             "--version" => return println!("sandpiperdb {} (MongoDB {} protocol)", env!("CARGO_PKG_VERSION"), admin::VERSION),
             _ => tls.set(&k, &mut val).unwrap_or_else(|| Err(format!("unknown option {k}\n\n{USAGE}"))).unwrap_or_else(|e| fail(e)),
         }
+    }
+    if let Some(to) = fixed {
+        if let Some(k) = seen.iter().find(|k| !["--dbpath", "--repairTo"].contains(&&k[..])) {
+            fail(format!("--repairTo goes with --dbpath only, not with {k}"));
+        }
+        repair(&dir, &to)
     }
     if auth && set.is_some() && !key {
         fail("--keyFile is required when --auth is used with --replSet: with it, the members of the set sign in to each other");
