@@ -185,7 +185,12 @@ impl Take {
             let (lo, hi) = (key.bound(min), key.bound(max));
             // when they were here before, somebody may still be reading them
             let me = shard.name(mesh::srv().unwrap())?;
+            let end = Instant::now() + Duration::from_secs(10);
             while shard.in_use(&self.ns, &me, &lo, &hi) {
+                if Instant::now() > end {
+                    // a cursor that a dead router left can stay for minutes
+                    return err(262, format!("documents of {} that were here before are still being read", self.ns));
+                }
                 self.stopped()?;
                 std::thread::sleep(Duration::from_millis(20));
             }
