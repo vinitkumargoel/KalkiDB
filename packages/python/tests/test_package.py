@@ -379,6 +379,7 @@ def closed(client):
         time.sleep(.05)
     turns.append(time.monotonic())
     all[2].start()
+    turns.append(time.monotonic()) # everything may have ended by now
     while len(left) < 3:
         time.sleep(.001)
         turns.append(time.monotonic())
