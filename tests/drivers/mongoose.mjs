@@ -6,7 +6,7 @@ async function check(name, f) {
   try { r = await f(); } catch (e) { r = `error ${e.code ?? e.name}`; }
   console.log(`${name}: ${JSON.stringify(r)}`);
 }
-await mongoose.connect(process.argv[2], { dbName: "drv_mongoose" });
+await mongoose.connect(process.argv[2], { dbName: `drv_mongoose${process.env.VERSION ?? ""}` });
 await mongoose.connection.dropDatabase();
 const Author = mongoose.model("Author", new Schema({ name: { type: String, required: true, unique: true }, tags: [String] }, { timestamps: true, optimisticConcurrency: true }));
 const Book = mongoose.model("Book", new Schema({ title: { type: String, index: true }, author: { type: Schema.Types.ObjectId, ref: "Author" }, pages: Number }));
