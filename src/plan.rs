@@ -1290,7 +1290,11 @@ fn reach(b: Cand, w: &Want, all: &[M]) -> Access {
             })
             .cloned()
             .collect();
-        (!v.is_empty() && (0..b.i.def.key.len()).all(|n| b.i.readable(n, w.nulls).is_some())).then(|| Box::new(M::And(v)))
+        (!v.is_empty() && (0..b.i.def.key.len()).all(|n| b.i.readable(n, w.nulls).is_some())).then(|| {
+            let mut m = Box::new(M::And(v));
+            m.quick_first();
+            m
+        })
     };
     Access::Index { name: b.i.def.name.clone(), dedup: b.dedup, ranges: b.ranges, back: !w.sort.is_empty() && b.sorted == Some(true), covered, on_key, key_doc: b.key_doc.unwrap_or_else(|| b.i.def.key_doc.clone()) }
 }

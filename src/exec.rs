@@ -1085,7 +1085,9 @@ struct Rings {
 impl Rings {
     fn new(q: &Query, before: Vec<Vec<u8>>, access: Access) -> Option<Box<Rings>> {
         let near = q.filter.near()?.clone();
-        Some(Box::new(Rings { near, rest: q.filter.without_near(), before, access, scan: None, seen: None, read: vec![], far: -1.0, gave: 0, wait: vec![], ver: None }))
+        let mut rest = q.filter.without_near();
+        rest.quick_first();
+        Some(Box::new(Rings { near, rest, before, access, scan: None, seen: None, read: vec![], far: -1.0, gave: 0, wait: vec![], ver: None }))
     }
     /// The first circle: about as wide as the smallest cell around the centre with enough keys.
     fn first(&self, i: &Index, g: &Geo, want: i64) -> Option<f64> {
@@ -1205,6 +1207,8 @@ pub struct Cursor {
     pub c: Arc<Coll>,
     pub q: Query,
     pub plan: Plan,
+    /// The query's filter with quick tests first, where that is another order.
+    quick: Option<M>,
     scan: Scan,
     /// A $near that has not looked at all of its index yet.
     rings: Option<Box<Rings>>,
@@ -1231,7 +1235,13 @@ impl Cursor {
         }
         let mut scan = Scan::new(plan.access.clone(), &q);
         scan.among = among;
-        let mut cu = Cursor { scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false };
+        // not for documents by _id, which are few
+        let quick = (!matches!(plan.access, Access::Ids(_)) && q.filter.waits()).then(|| {
+            let mut m = q.filter.clone();
+            m.quick_first();
+            m
+        });
+        let mut cu = Cursor { quick, scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false };
         if let Some(other) = cu.plan.other.take() {
             cu.attempt(db, run, *other)?;
             if cu.list.is_some() {
@@ -1272,7 +1282,7 @@ impl Cursor {
             same &= self.ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
             self.scan.most = CHUNK.min((most as u64 + keys - run.keys) as i64);
-            go = self.scan.step(&c, &d, &db.log, &self.q.filter, run, &mut |rid, _, _| {
+            go = self.scan.step(&c, &d, &db.log, self.quick.as_ref().unwrap_or(&self.q.filter), run, &mut |rid, _, _| {
                 list.push(rid);
                 Ok(list.len() < top)
             })?;
@@ -1330,10 +1340,11 @@ impl Cursor {
         if self.plan.sorted && clean && top <= 1000 {
             // the few that are asked for, all under this one lock
             let mut list = vec![];
-            let Cursor { scan, q, .. } = self;
+            let Cursor { scan, q, quick, .. } = self;
+            let m = quick.as_ref().unwrap_or(&q.filter);
             let mut go = true;
             while go && !scan.done {
-                go = scan.walk(&d, &db.log, &q.filter, run, &mut |rid, _, _| {
+                go = scan.walk(&d, &db.log, m, run, &mut |rid, _, _| {
                     list.push(rid);
                     Ok((list.len() as i64) < top)
                 })?;
@@ -1377,7 +1388,8 @@ impl Cursor {
             v.clear();
             Ok::<_, Err>(())
         };
-        let Cursor { scan, q, c, ver, .. } = self;
+        let Cursor { scan, q, quick, c, ver, .. } = self;
+        let m = quick.as_ref().unwrap_or(&q.filter);
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
         let mut same = true;
         let keys = std::mem::take(&mut scan.keys); // the order is that of the documents
@@ -1386,7 +1398,7 @@ impl Cursor {
             let d = c.look()?;
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
-            go = scan.step(c, &d, &db.log, &q.filter, run, &mut |rid, doc, run| {
+            go = scan.step(c, &d, &db.log, m, run, &mut |rid, doc, run| {
                 k.clear();
                 met += 1;
                 if let Some(n) = lead.filter(|_| met >= top) {
@@ -1470,7 +1482,8 @@ impl Cursor {
             let looked = run.docs + run.keys;
             let c = self.c.clone();
             let d = c.look()?;
-            let Cursor { skip, left, q, scan, list, ver, .. } = self;
+            let Cursor { skip, left, q, quick, scan, list, ver, .. } = self;
+            let m = quick.as_ref().unwrap_or(&q.filter);
             let same = *ver == Some(d.ver);
             let index = (q.asks & crate::meta::INDEX != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
             let (q, met) = (&*q, index.as_ref().map(|a| (&*d, &a[..])));
@@ -1517,7 +1530,7 @@ impl Cursor {
                         work::spend(1)?;
                         let met = if q.keys { key_met(&d, q, &scan.access, doc) } else { vec![] };
                         run.score = scan.hits.as_ref().and_then(|h| h.score(rid));
-                        if (same || matches(scan.again(&d, run, &q.filter), doc)?) && !take(rid, doc, if q.keys { &met } else { doc }, run)? {
+                        if (same || matches(scan.again(&d, run, m), doc)?) && !take(rid, doc, if q.keys { &met } else { doc }, run)? {
                             go = false;
                             break;
                         }
@@ -1529,7 +1542,7 @@ impl Cursor {
                 }
             } else {
                 scan.dry = false;
-                go = scan.step(&c, &d, &db.log, &q.filter, run, &mut |rid, doc, run| take(rid, doc, doc, run))? && !scan.dry;
+                go = scan.step(&c, &d, &db.log, m, run, &mut |rid, doc, run| take(rid, doc, doc, run))? && !scan.dry;
                 if go && scan.done {
                     self.done = true;
                 }
