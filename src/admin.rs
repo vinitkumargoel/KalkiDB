@@ -370,7 +370,13 @@ pub fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
     let d = c.read();
     o.str("ns", &c.ns);
     put_num(o, "size", d.bytes as i64, scale);
-    o.int("count", d.ids.count as i64);
+    if c.options().series.is_some() {
+        let t = o.begin_el(DOC, b"timeseries");
+        o.str("bucketsNs", &c.ns);
+        o.end(t);
+    } else {
+        o.int("count", d.ids.count as i64);
+    }
     if d.ids.count > 0 {
         o.int("avgObjSize", (d.bytes / d.ids.count as u64) as i64);
     }
@@ -1149,6 +1155,24 @@ fn compare(have: &Def, new: &Def) -> Res<bool> {
     }
     Ok(false)
 }
+/// Looks at the parts of a new index's specification that need no reading of its key.
+fn well_formed(s: &[u8], lax: bool) -> Res<()> {
+    if let Some(e) = iter(s).find(|e| !lax && !INDEX_OPTIONS.contains(&&String::from_utf8_lossy(e.key)[..])) {
+        return err(197, format!("The field '{}' is not valid for an index specification. Specification: {}", String::from_utf8_lossy(e.key), json(&El { t: DOC, key: b"", v: s })));
+    }
+    for k in ["key", "name"] {
+        match (k, get(s, k.as_bytes())) {
+            (_, None) => return err(PARSE, format!("The '{k}' field is a required property of an index specification")),
+            ("key", Some(e)) if e.t != DOC => return err(TYPE, format!("The field 'key' must be an object, but got {}", type_name(e.t))),
+            ("name", Some(e)) if e.t != STR => return err(TYPE, format!("The field 'name' must be a string, but got {}", type_name(e.t))),
+            _ => {}
+        }
+    }
+    if get(s, b"collation").is_some_and(|c| c.t == DOC && is_empty(c.v)) {
+        return bad("The field 'collation' cannot be an empty object.");
+    }
+    Ok(())
+}
 /// What an index specification may hold. Options for kinds of index there are none of here have no effect in MongoDB either.
 const INDEX_OPTIONS: &[&str] = &[
     "key", "name", "unique", "sparse", "partialFilterExpression", "expireAfterSeconds", "hidden", "v", "ns", "background", "storageEngine", "weights", "default_language", "language_override", "textIndexVersion",
@@ -1179,21 +1203,14 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         })
         .collect();
     for s in &specs {
-        if let Some(e) = iter(s).find(|e| !lax && !INDEX_OPTIONS.contains(&&String::from_utf8_lossy(e.key)[..])) {
-            return err(197, format!("The field '{}' is not valid for an index specification", String::from_utf8_lossy(e.key)));
-        }
-        for k in ["key", "name"] {
-            match (k, get(s, k.as_bytes())) {
-                (_, None) => return err(PARSE, format!("The '{k}' field is a required property of an index specification")),
-                ("key", Some(e)) if e.t != DOC => return err(TYPE, format!("The field 'key' must be an object, but got {}", type_name(e.t))),
-                ("name", Some(e)) if e.t != STR => return err(TYPE, format!("The field 'name' must be a string, but got {}", type_name(e.t))),
-                _ => {}
+        crate::spec::in_spec(s, well_formed(s, lax))?;
+        let d = match Def::parse(s) {
+            Err(e) if e.code == 2 && e.msg.starts_with("Field 'locale'") => {
+                return bad(format!("failed to add collation information to index spec for index creation: {} :: caused by :: {}", crate::spec::with_version(s), e.msg));
             }
-        }
-        if get(s, b"collation").is_some_and(|c| c.t == DOC && is_empty(c.v)) {
-            return bad("The field 'collation' cannot be an empty object.");
-        }
-        let d = Def::parse(s)?;
+            Err(e) if matches!(e.code, 14 | 67 | 2) => return crate::spec::in_spec(s, Err(e)),
+            d => d?,
+        };
         crate::spec::check(s, &d)?;
         if d.key_doc == id_key() && !collation::same(d.rule, have.as_ref().and_then(|c| c.rule)) {
             return bad("The _id index must have the same collation as the collection.");
@@ -1315,7 +1332,8 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(TYPE, format!("BSON field 'dropIndexes.index' is the wrong type '{}', expected types '[string, object]'", type_name(which.t)));
     }
     drop(cx.srv.db.take(&c)?); // open transactions that wrote here end first
-    let (was, before) = (c.read().ready().count() + 1, c.read_defs());
+    // clustered and time series collections have no index on _id
+    let (was, before) = ({ let d = c.read(); d.ready().count() + (d.clustered.is_none() && !d.loose) as usize }, c.read_defs());
     let all = which.as_str() == Some("*") || which.t == ARRAY && iter(which.v).any(|e| e.as_str() == Some("*"));
     {
         let mut d = c.write();
@@ -1350,6 +1368,9 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     before.iter().filter(|d| !after.contains(d)).for_each(|d| oplog::unindexed(&c, d));
     if before.len() == after.len() {
         o.int("nIndexesWas", was as i64);
+        if all {
+            o.str("msg", "non-_id indexes dropped for collection");
+        }
         return Ok(());
     }
     let cat = cx.srv.db.change_catalog();
