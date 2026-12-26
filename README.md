@@ -146,6 +146,8 @@ A single server passes all our tests that kill it, cut its power, fill its disk 
 - **Big groups must fit in memory too.** One may use 512 MB; past that the query fails, even with `allowDiskUse`. Big sorts go to disk.
 - **A power cut can lose the last 100 ms of writes**, as with MongoDB's defaults. Write with `j: true` for what must not be lost.
 
+If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md).
+
 [All limits and differences](docs/limits.md)
 
 ## Learn more
@@ -153,6 +155,7 @@ A single server passes all our tests that kill it, cut its power, fill its disk 
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
 - [Compatibility](docs/compatibility.md): what works, feature by feature
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
+- [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
 - [Limits](docs/limits.md): what differs from MongoDB
