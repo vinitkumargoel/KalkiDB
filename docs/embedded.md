@@ -57,8 +57,8 @@ you need users, replicas or shards. You can change your mind: close the one, and
 ## How it is built
 
 `src/embed.rs` runs a command on the thread that calls, on a stack of its own, since recursion may need more than the caller has. What waits, such as a change
-stream, sleeps on a condition that writes wake. Threads that ask for the disk at the same time share one flush. Two threads of the library's own put
-the log on disk ten times a second and tidy up. `src/own.rs` keeps apart what belongs to each open database.
+stream, sleeps on a condition that writes wake. Threads that ask for the disk at the same time share one flush. Three threads of the library's own put
+the log on disk ten times a second, tidy up and delete expired documents. `src/own.rs` keeps apart what belongs to each open database.
 
 `src/c.rs` is the C interface, with which Python and Node.js work. The library is built from the server's source as one crate: split in two, the
 compiler made grouping up to 25% slower. The Rust package has that disadvantage.

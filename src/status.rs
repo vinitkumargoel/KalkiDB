@@ -104,6 +104,8 @@ impl Stats {
 #[derive(Clone, Copy)]
 pub enum Event {
     TtlPass,
+    /// A turn for each rule that has something left to delete.
+    TtlRound,
     TtlDeleted,
     CursorTimeout,
     Duplicate,
@@ -392,7 +394,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         ("metrics/ttl/deletedKeys", Event::TtlKeysDeleted),
         ("metrics/ttl/examinedKeys", Event::TtlKeysSeen),
         ("metrics/ttl/examinedDocuments", Event::TtlDocsSeen),
-        ("metrics/ttl/subPasses", Event::TtlPass),
+        ("metrics/ttl/subPasses", Event::TtlRound),
         ("metrics/abortExpiredTransactions/passes", Event::TxnPass),
         ("metrics/abortExpiredTransactions/successfulKills", Event::TxnExpired),
         ("indexBuilds/total", Event::Build),

@@ -52,6 +52,7 @@ use std::iter::Peekable;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const MAX_MSG: usize = 48_000_000;
@@ -115,6 +116,8 @@ pub struct Server {
     abouts: Mutex<HashSet<Arc<[u8]>>>,
     pub conns_made: AtomicI64,
     pub quit: AtomicBool,
+    /// Expiry is to end, which it does before anything else.
+    pub expired: Arc<AtomicBool>,
     /// Most clients at a time, and how many were turned away.
     pub max_conns: i64,
     pub refused: AtomicI64,
@@ -150,6 +153,7 @@ impl Server {
             abouts: Mutex::default(),
             conns_made: AtomicI64::new(0),
             quit: AtomicBool::new(false),
+            expired: Arc::default(),
             max_conns,
             refused: AtomicI64::new(0),
             compacting: Mutex::default(),
@@ -194,15 +198,20 @@ impl Server {
         all.retain(|x| !Arc::ptr_eq(x, s));
         self.retired.absorb(s);
     }
-    /// Timed work until the server stops: cleaning the log, expiring documents, closing idle cursors.
-    pub fn chores(&self, stop: impl Fn()) {
-        let mut ttl = Instant::now();
+    /// Timed work until the server stops: cleaning the log, ending transactions and cursors that took too long.
+    /// `expiry`: the thread that expires documents, if this one is to end it.
+    pub fn chores(&self, expiry: Option<JoinHandle<()>>, stop: impl Fn()) {
         let mut said = (String::new(), Instant::now());
         let mut full: Option<Instant> = None;
         loop {
             for _ in 0..5 {
                 std::thread::park_timeout(Duration::from_millis(200)); // whoever sets `quit` may wake it
                 if self.quit.load(Acquire) || crate::stopped() {
+                    if let Some(t) = expiry {
+                        self.expired.store(true, Release);
+                        t.thread().unpark();
+                        _ = t.join();
+                    }
                     if !self.quit.load(Acquire) {
                         self.repl.iter().for_each(|r| r.leave(self));
                     }
@@ -228,12 +237,6 @@ impl Server {
             }
             if self.repl.is_some() {
                 self.db.sessions.expire(&self.db);
-            }
-            if ttl.elapsed().as_secs() as i64 >= params::int("ttlMonitorSleepSecs") {
-                ttl = Instant::now();
-                if params::on("ttlMonitorEnabled") {
-                    admin::expire(&self.db);
-                }
             }
             let idle = params::int("cursorTimeoutMillis");
             if idle > 0 {

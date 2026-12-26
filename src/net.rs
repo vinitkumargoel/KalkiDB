@@ -1049,10 +1049,15 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         })?;
     }
     {
+        let s = srv.clone();
+        let expiry = std::thread::Builder::new().name("expiry".into()).stack_size(STACK).spawn(move || {
+            let _vital = Vital("expiry");
+            crate::expire::run(&s.db, &s.expired)
+        })?;
         let (all, srv) = (all.clone(), srv.clone());
         std::thread::Builder::new().name("chores".into()).stack_size(STACK).spawn(move || {
             let _vital = Vital("chores");
-            srv.chores(|| all.iter().for_each(|w| w.ring()))
+            srv.chores(Some(expiry), || all.iter().for_each(|w| w.ring()))
         })?;
     }
     let mut hands = vec![];

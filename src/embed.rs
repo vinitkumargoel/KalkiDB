@@ -74,6 +74,7 @@ struct Engine {
     flushing: Mutex<()>,
     sync: Option<JoinHandle<()>>,
     chores: Option<JoinHandle<()>>,
+    expiry: Option<JoinHandle<()>>,
     path: PathBuf,
     forks: usize,
 }
@@ -320,9 +321,10 @@ impl Engine {
             Some(r) => r.alone(&srv).map_err(told)?,
             None => out::sweep(&srv.db),
         }
-        let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, path: path.clone(), forks: FORKS.load(Relaxed) };
+        let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, expiry: None, path: path.clone(), forks: FORKS.load(Relaxed) };
         e.sync = Some(e.thread("sandpiperdb-sync", 256 << 10, |srv| srv.db.log.sync_loop(|| srv.repl.iter().for_each(|r| r.commit(srv))))?);
-        e.chores = Some(e.thread("sandpiperdb-tidy", STACK, |srv| srv.chores(|| {}))?);
+        e.chores = Some(e.thread("sandpiperdb-tidy", STACK, |srv| srv.chores(None, || {}))?);
+        e.expiry = Some(e.thread("sandpiperdb-ttl", STACK, |srv| crate::expire::run(&srv.db, &srv.expired))?);
         Ok(e)
     }
     /// A thread of the database's own. The application's signals are none of its business.
@@ -449,6 +451,11 @@ impl Drop for Engine {
     fn drop(&mut self) {
         own::enter(self.own);
         let log = &self.srv.db.log;
+        self.srv.expired.store(true, SeqCst);
+        if let Some(t) = self.expiry.take() {
+            t.thread().unpark();
+            _ = t.join();
+        }
         self.srv.quit.store(true, SeqCst);
         if let Some(t) = self.chores.take() {
             t.thread().unpark();

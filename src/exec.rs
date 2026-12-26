@@ -1655,7 +1655,7 @@ fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f:
     run.changes += 1;
     Ok(Some(r))
 }
-fn matches(m: &M, doc: &[u8]) -> Res<bool> {
+pub fn matches(m: &M, doc: &[u8]) -> Res<bool> {
     if m.has_expr() {
         return m.check(doc);
     }
@@ -1743,7 +1743,7 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut 
     Ok(())
 }
 /// The records that match, in no order.
-fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
+pub fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
     let mut rids = vec![];
     loop {
         let q2 = Query { filter: q.filter.clone(), sort: vec![], hint: q.hint.clone(), ..Default::default() };
