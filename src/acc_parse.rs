@@ -201,9 +201,9 @@ fn fractions(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
     }
     let gone = |k: &str| Err { code: 40414, extra: vec![], msg: format!("BSON field '{name}.{k}' is missing but a required field") };
     let input = input.ok_or_else(|| gone("input"))?;
+    let method = method.ok_or_else(|| gone("method"))?;
     let half = V::array([V::f64(0.5)]);
     let p = if op == Op::Median { half.el() } else { p.ok_or_else(|| gone("p"))? };
-    let method = method.ok_or_else(|| gone("method"))?;
     let mut d = AccDef::new(field, op, expr::parse(&input)?);
     d.ps = match constant(&p)? {
         Some(v) => ranks(&v)?,

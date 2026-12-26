@@ -95,7 +95,6 @@ Run it with `tests/bench/run.py`; its first lines say how.
   documents with one extra index took 2.1 seconds and 45 MB.
 - **Indexes:** geo. So `$near` and `$geoNear`, which demand a geo index, give an error; `$geoWithin` and `$geoIntersects` work.
   Text search works, but not yet its scores.
-- `$exp`, `$ln`, `$log`, `$log10` and `$pow` of Decimal128 values are worked out at double precision; everything else is exact.
 - No compression of data files.
 - **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,
   `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.

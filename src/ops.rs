@@ -54,8 +54,8 @@ impl Op {
     }
 }
 
-fn tables() -> [&'static [Op]; 3] {
-    [crate::logic::OPS, crate::each::OPS, crate::old::OPS]
+fn tables() -> [&'static [Op]; 7] {
+    [crate::logic::OPS, crate::each::OPS, crate::arith::OPS, crate::calculus::OPS, crate::many::OPS, crate::vector::OPS, crate::old::OPS]
 }
 pub fn find(name: &str) -> Option<&'static Op> {
     tables().into_iter().flatten().find(|o| o.name == name)

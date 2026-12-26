@@ -4,7 +4,6 @@ use crate::date::{self, Zone};
 use crate::dec::{Dec, Round};
 use crate::err::*;
 use crate::expr::{Ctx, Ex, merge};
-use crate::num::{add, arith, multiply};
 use crate::ops::{Call, EMPTY_ARRAY, MANY, Op, Wrong, array, fault, list, named};
 use crate::regex::Regex;
 use crate::show::{json, to_string};
@@ -12,28 +11,6 @@ use crate::work;
 use std::cmp::Ordering;
 
 pub const OPS: &[Op] = &[
-    Op::list("$add", 0, MANY, plain),
-    Op::list("$subtract", 2, 2, plain),
-    Op::list("$multiply", 0, MANY, plain),
-    Op::list("$divide", 2, 2, plain),
-    Op::list("$mod", 2, 2, plain),
-    Op::list("$abs", 1, 1, plain),
-    Op::list("$ceil", 1, 1, plain),
-    Op::list("$floor", 1, 1, plain),
-    Op::list("$round", 1, 2, plain),
-    Op::list("$trunc", 1, 2, plain),
-    Op::list("$sqrt", 1, 1, plain),
-    Op::list("$pow", 2, 2, plain),
-    Op::list("$exp", 1, 1, plain),
-    Op::list("$ln", 1, 1, plain),
-    Op::list("$log", 2, 2, plain),
-    Op::list("$log10", 1, 1, plain),
-    Op::list("$min", 0, MANY, plain),
-    Op::list("$max", 0, MANY, plain),
-    Op::list("$avg", 0, MANY, plain),
-    Op::list("$sum", 0, MANY, plain),
-    Op::list("$stdDevPop", 0, MANY, plain),
-    Op::list("$stdDevSamp", 0, MANY, plain),
     Op::list("$concat", 0, MANY, plain),
     Op::list("$toLower", 1, 1, plain),
     Op::list("$toUpper", 1, 1, plain),
@@ -55,7 +32,6 @@ pub const OPS: &[Op] = &[
     Op::list("$toObjectId", 1, 1, plain),
     Op::list("$toDecimal", 1, 1, plain),
     Op::list("$type", 1, 1, plain),
-    Op::list("$isNumber", 1, 1, plain),
     Op::list("$size", 1, 1, plain),
     Op::list("$arrayElemAt", 2, 2, plain),
     Op::list("$slice", 2, 3, plain),
@@ -79,13 +55,8 @@ pub const OPS: &[Op] = &[
     Op::list("$mergeObjects", 0, MANY, plain),
     Op::list("$binarySize", 1, 1, plain),
     Op::list("$bsonSize", 1, 1, plain),
-    Op::list("$bitAnd", 0, MANY, plain),
-    Op::list("$bitOr", 0, MANY, plain),
-    Op::list("$bitXor", 0, MANY, plain),
-    Op::list("$bitNot", 1, 1, plain),
     Op::list("$tsSecond", 1, 1, plain),
     Op::list("$tsIncrement", 1, 1, plain),
-    Op::own("$rand", |o, _| Ok(Ex::Call(Box::new(Call::new(o, vec![])))), plain).impure(),
     Op::lazy("$year", read_part, call_named),
     Op::lazy("$month", read_part, call_named),
     Op::lazy("$dayOfMonth", read_part, call_named),
@@ -119,8 +90,6 @@ pub const OPS: &[Op] = &[
     Op::lazy("$zip", read_named, call_named),
     Op::lazy("$firstN", read_named, call_named),
     Op::lazy("$lastN", read_named, call_named),
-    Op::lazy("$minN", read_named, call_named),
-    Op::lazy("$maxN", read_named, call_named),
     Op::lazy("$getField", read_named, call_named),
     Op::lazy("$setField", read_named, call_named),
     Op::lazy("$unsetField", read_named, call_named),
@@ -185,8 +154,6 @@ const NAMED: &[(&str, &[&str])] = &[
     ("$zip", &["inputs", "|", "useLongestLength", "defaults"]),
     ("$firstN", &["input", "n"]),
     ("$lastN", &["input", "n"]),
-    ("$minN", &["input", "n"]),
-    ("$maxN", &["input", "n"]),
     ("$getField", &["field", "|", "input"]),
     ("$setField", &["field", "input", "value"]),
     ("$unsetField", &["field", "input"]),
@@ -317,23 +284,6 @@ fn as_date(e: &El) -> Option<i64> {
 fn flat<'x>(a: &'x [V]) -> Vec<El<'x>> {
     if a.len() == 1 && a[0].t == ARRAY { iter(&a[0].b).collect() } else { a.iter().map(V::el).collect() }
 }
-fn sum<'x>(it: impl Iterator<Item = El<'x>>) -> V<'static> {
-    let (dec, rest): (Vec<El>, Vec<El>) = it.filter(|e| e.is_num()).partition(|e| e.t == DEC);
-    let s = rest.iter().fold(V::i32(0), |s, e| add(&s.el(), e));
-    if dec.is_empty() {
-        return s;
-    }
-    let s = if s.t == DOUBLE { Dec::from_f64_full(s.el().as_f64()) } else { s.el().as_dec() };
-    V::dec(dec.iter().fold(s, |s, e| s.add(e.as_dec())))
-}
-pub fn std_dev(v: &[f64], sample: bool) -> Option<f64> {
-    let n = v.len() as f64;
-    if v.is_empty() || sample && v.len() < 2 {
-        return None;
-    }
-    let m = v.iter().sum::<f64>() / n;
-    Some((v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / if sample { n - 1.0 } else { n }).sqrt())
-}
 fn sorted_set<'x>(v: &'x V) -> Vec<El<'x>> {
     let mut s: Vec<El> = iter(&v.b).collect();
     s.sort_by(|a, b| a.cmp(b));
@@ -342,38 +292,6 @@ fn sorted_set<'x>(v: &'x V) -> Vec<El<'x>> {
 }
 fn own(e: El) -> V {
     V::of(e)
-}
-fn round(e: &El, places: i64, truncate: bool) -> V<'static> {
-    if e.is_int() {
-        let i = e.as_i64().unwrap();
-        if places >= 0 {
-            return V::new(e.t, e.v);
-        }
-        let p = 10i64.checked_pow(-places as u32).unwrap_or(i64::MAX);
-        let mut q = i / p;
-        let r = (i % p).abs();
-        if !truncate && (r * 2 > p || r * 2 == p && q % 2 != 0) {
-            q += i.signum();
-        }
-        return if e.t == I32 { V::int(q * p) } else { V::i64(q * p) };
-    }
-    if e.t == DEC {
-        return V::dec(e.as_dec().round(places as i32, if truncate { Round::Zero } else { Round::Even }));
-    }
-    let d = e.as_f64();
-    if places == 0 {
-        return V::f64(if truncate { d.trunc() } else { d.round_ties_even() });
-    }
-    if places > 0 {
-        if truncate {
-            let s = format!("{d:.*}", places as usize + 17);
-            let cut = s.find('.').map_or(s.len(), |i| (i + 1 + places as usize).min(s.len()));
-            return V::f64(s[..cut].parse().unwrap_or(d));
-        }
-        return V::f64(format!("{d:.*}", places as usize).parse().unwrap_or(d));
-    }
-    let p = 10f64.powi(-places as i32);
-    V::f64(if truncate { (d / p).trunc() } else { (d / p).round_ties_even() } * p)
 }
 fn index_arg(op: &str, a: &[V], i: usize, default: usize) -> Res<usize> {
     match a.get(i).map(V::el) {
@@ -389,179 +307,9 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
     let e = |i: usize| a[i].el();
     let null0 = || a[0].is_nullish();
     let any_null = || a.iter().any(V::is_nullish);
-    // exact for decimals where `d` is given; the others are worked out as doubles
-    let num1 = |f: fn(f64) -> f64, d: Option<fn(Dec) -> Dec>| -> Res<V<'static>> {
-        if a[0].is_nullish() {
-            return Ok(V::null());
-        }
-        if !a[0].el().is_num() {
-            return type_err(op, "only supports numeric types", &a[0].el());
-        }
-        let x = a[0].el();
-        Ok(match d {
-            Some(d) if x.t == DEC => V::dec(d(x.as_dec())),
-            _ if x.t == DEC => V::dec(Dec::from_f64(f(x.as_f64()))),
-            _ => V::f64(f(x.as_f64())),
-        })
-    };
-    let float = |x: f64| if a.iter().any(|x| x.t == DEC) { V::dec(Dec::from_f64(x)) } else { V::f64(x) };
     let arr = |i: usize| -> Res<El<'_>> { if a[i].t == ARRAY { Ok(a[i].el()) } else { err(17124, format!("The argument to {op} must be an array, but was of type: {}", type_name(a[i].t))) } };
     let string = |i: usize| -> Res<&str> { a[i].el().as_str().map_or_else(|| err(34471, format!("{op} requires a string argument, found: {}", type_name(a[i].t))), |s| Ok(unsafe { &*(s as *const str) })) };
     Ok(match op {
-        "$add" => {
-            let mut s = V::i32(0);
-            let mut date = None;
-            for x in a {
-                let x = x.el();
-                if x.is_nullish() {
-                    return Ok(V::null());
-                }
-                if x.t == DATE {
-                    if date.replace(x.millis()).is_some() {
-                        return err(16612, "only one date allowed in an $add expression");
-                    }
-                } else if x.is_num() {
-                    s = add(&s.el(), &x);
-                } else {
-                    return type_err("$add", "only supports numeric or date types", &x);
-                }
-            }
-            match date {
-                Some(d) => V::date(d.saturating_add(whole(&s.el()))),
-                None => s,
-            }
-        }
-        "$subtract" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            let (x, y) = (e(0), e(1));
-            match (x.t, y.t) {
-                (DATE, DATE) => V::i64(x.millis().wrapping_sub(y.millis())),
-                (DATE, _) if y.is_num() => V::date(x.millis().saturating_sub(whole(&y))),
-                _ if x.is_num() && y.is_num() => arith(&x, &y, i64::checked_sub, |x, y| x - y, Dec::sub),
-                _ => return err(TYPE, format!("can't $subtract {} from {}", type_name(y.t), type_name(x.t))),
-            }
-        }
-        "$multiply" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            if let Some(x) = a.iter().find(|x| !x.el().is_num()) {
-                return type_err(op, "only supports numeric types", &x.el());
-            }
-            a.iter().fold(V::i32(1), |s, x| multiply(&s.el(), &x.el()))
-        }
-        "$divide" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            if !e(0).is_num() || !e(1).is_num() {
-                return err(TYPE, format!("$divide only supports numeric types, not {} and {}", type_name(a[0].t), type_name(a[1].t)));
-            }
-            if e(1).as_f64() == 0.0 && (e(1).t != DEC || e(1).as_dec().is_zero()) {
-                return bad("can't $divide by zero");
-            }
-            if a.iter().any(|x| x.t == DEC) { V::dec(e(0).as_dec().div(e(1).as_dec())) } else { V::f64(e(0).as_f64() / e(1).as_f64()) }
-        }
-        "$mod" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            if !e(0).is_num() || !e(1).is_num() {
-                return err(TYPE, format!("$mod only supports numeric types, not {} and {}", type_name(a[0].t), type_name(a[1].t)));
-            }
-            if e(1).as_f64() == 0.0 && (e(1).t != DEC || e(1).as_dec().is_zero()) {
-                return if a.iter().any(|x| x.t == DEC) { err(5733415, "can't $mod by zero") } else { bad("can't $mod by zero") };
-            }
-            arith(&e(0), &e(1), i64::checked_rem, |x, y| x % y, Dec::rem)
-        }
-        "$abs" if e(0).is_int() => {
-            let i = e(0).as_i64().unwrap();
-            if i == i64::MIN {
-                return err(28680, "can't take $abs of long long min");
-            }
-            if a[0].t == I32 { V::int(i.abs()) } else { V::i64(i.abs()) }
-        }
-        "$abs" => num1(f64::abs, Some(Dec::abs))?,
-        "$ceil" | "$floor" if e(0).is_int() => a[0].clone().owned(),
-        "$ceil" => num1(f64::ceil, Some(|x| x.round(0, Round::Up)))?,
-        "$floor" => num1(f64::floor, Some(|x| x.round(0, Round::Down)))?,
-        "$sqrt" => {
-            if e(0).is_num() && (e(0).as_f64() < 0.0 || e(0).t == DEC && e(0).as_dec().is_neg()) {
-                return err(28714, "$sqrt's argument must be greater than or equal to 0");
-            }
-            num1(f64::sqrt, Some(Dec::sqrt))?
-        }
-        "$exp" => num1(f64::exp, None)?,
-        "$ln" | "$log10" => {
-            if e(0).is_num() && e(0).as_f64() <= 0.0 {
-                return err(28766, format!("{op}'s argument must be a positive number"));
-            }
-            num1(if op == "$ln" { f64::ln } else { f64::log10 }, None)?
-        }
-        "$log" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            let (x, b) = (e(0).as_f64(), e(1).as_f64());
-            if !(x > 0.0 && b > 0.0 && b != 1.0) {
-                return err(28758, "$log's arguments must be positive numbers and the base not 1");
-            }
-            float(x.ln() / b.ln())
-        }
-        "$pow" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            if !e(0).is_num() || !e(1).is_num() {
-                return err(28762, format!("$pow's base must be numeric, not {}", type_name(a[0].t)));
-            }
-            let (x, y) = (e(0).as_f64(), e(1).as_f64());
-            if x == 0.0 && y < 0.0 {
-                return err(28764, "$pow cannot take a base of 0 and a negative exponent");
-            }
-            if e(0).is_int() && e(1).is_int() && y >= 0.0 {
-                if let Some(r) = e(0).as_i64().unwrap().checked_pow(y.min(1e6) as u32) {
-                    return Ok(if a[0].t == I32 && a[1].t == I32 { V::int(r) } else { V::i64(r) });
-                }
-            }
-            float(x.powf(y))
-        }
-        "$round" | "$trunc" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            if !e(0).is_num() {
-                return type_err(op, "only supports numeric types", &e(0));
-            }
-            let p = match a.get(1).map(|p| p.el().as_i64()) {
-                None => 0,
-                Some(Some(p @ -20..=100)) => p,
-                _ => return err(51083, format!("cannot apply {op} with precision value outside [-20, 100]")),
-            };
-            round(&e(0), p, op == "$trunc")
-        }
-        "$min" | "$max" => {
-            let v = flat(a);
-            let it = v.into_iter().filter(|x| !x.is_nullish());
-            let r = if op == "$min" { it.reduce(|x, y| if y.cmp(&x).is_lt() { y } else { x }) } else { it.reduce(|x, y| if y.cmp(&x).is_gt() { y } else { x }) };
-            r.map_or(V::null(), |r| own(r).owned())
-        }
-        "$sum" => sum(flat(a).into_iter()),
-        "$avg" => {
-            let v = flat(a);
-            if v.iter().any(|x| x.t == DEC) {
-                let n = v.iter().filter(|x| x.is_num()).count();
-                return Ok(V::dec(sum(v.into_iter()).el().as_dec().div(Dec::int(n as i64))));
-            }
-            let v: Vec<f64> = v.iter().filter(|x| x.is_num()).map(El::as_f64).collect();
-            if v.is_empty() { V::null() } else { V::f64(v.iter().sum::<f64>() / v.len() as f64) }
-        }
-        "$stdDevPop" | "$stdDevSamp" => {
-            let v: Vec<f64> = flat(a).iter().filter(|x| x.is_num()).map(El::as_f64).collect();
-            std_dev(&v, op == "$stdDevSamp").map_or(V::null(), V::f64)
-        }
         "$concat" => {
             let mut s = Vec::new();
             for x in a {
@@ -656,7 +404,6 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
             )?
         }
         "$type" => V::str(type_name(a[0].t)),
-        "$isNumber" => V::bool(e(0).is_num()),
         "$isArray" => V::bool(a[0].t == ARRAY),
         "$size" => V::i32(iter(arr(0)?.v).count() as i32),
         "$arrayElemAt" => {
@@ -861,24 +608,6 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
             _ if null0() => V::null(),
             t => return err(31393, format!("$bsonSize requires a document input, found: {}", type_name(t))),
         },
-        "$rand" => V::f64(crate::expr::random()),
-        "$bitAnd" | "$bitOr" | "$bitXor" | "$bitNot" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            if let Some(x) = a.iter().find(|x| !x.el().is_int()) {
-                return type_err(op, "only supports int and long operands", &x.el());
-            }
-            let long = a.iter().any(|x| x.t == I64);
-            let it = a.iter().map(|x| x.el().as_i64().unwrap());
-            let r = match op {
-                "$bitAnd" => it.fold(-1, |x, y| x & y),
-                "$bitOr" => it.fold(0, |x, y| x | y),
-                "$bitXor" => it.fold(0, |x, y| x ^ y),
-                _ => !e(0).as_i64().unwrap(),
-            };
-            if long { V::i64(r) } else { V::i32(r as i32) }
-        }
         "$tsSecond" | "$tsIncrement" => {
             if a[0].t != TS {
                 return if null0() { Ok(V::null()) } else { type_err(op, "requires a timestamp", &e(0)) };
@@ -1154,7 +883,7 @@ fn call_named<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
             }
             array(rows)?
         }
-        "$firstN" | "$lastN" | "$minN" | "$maxN" => {
+        "$firstN" | "$lastN" => {
             let v = a.get("input")?;
             let Some(n) = a.int("n", 0)?.filter(|n| *n > 0) else { return err(5787908, format!("'n' must be greater than 0 for {op}")) };
             if v.t != ARRAY {
@@ -1164,12 +893,7 @@ fn call_named<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
             let n = n as usize;
             match op {
                 "$firstN" => x.truncate(n),
-                "$lastN" => drop(x.drain(..x.len().saturating_sub(n))),
-                _ => {
-                    x.retain(|e| !e.is_nullish());
-                    x.sort_by(|p, q| if op == "$minN" { p.cmp(q) } else { q.cmp(p) });
-                    x.truncate(n);
-                }
+                _ => drop(x.drain(..x.len().saturating_sub(n))),
             }
             array(x.into_iter().map(own))?
         }
