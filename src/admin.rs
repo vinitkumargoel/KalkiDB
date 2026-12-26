@@ -1323,8 +1323,11 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if before != after || made {
         o.bool("createdCollectionAutomatically", made);
     }
-    if before != after && cx.srv.repl.is_some() {
-        o.str("commitQuorum", "votingMembers");
+    if (before != after || txn.is_none()) && cx.srv.repl.is_some() {
+        match get(cx.body, b"commitQuorum").filter(|q| q.t != NULL) {
+            Some(q) => o.el(&q),
+            None => o.str("commitQuorum", "votingMembers"),
+        }
     }
     if before == after {
         o.str("note", "all indexes already exist");
