@@ -1,12 +1,14 @@
 //! Runs queries: cursors over a plan, and the writes that start from a query.
 use crate::bson::*;
+use crate::collation;
 use crate::err::*;
 use crate::expr;
-use crate::index::NO_RID;
+use crate::index::{Index, NO_RID};
 use crate::log::Log;
 use crate::plan::{self, Access, Choice, Plan, Want};
 use crate::project::Proj;
 use crate::query::{M, Path};
+use crate::mvcc::{Overlay, Seen, View, WAIT};
 use crate::state::{self, Setting};
 use crate::store::{Coll, Data, Db};
 use crate::work;
@@ -28,8 +30,13 @@ pub struct Run {
     pub gone: Option<Arc<AtomicBool>>,
     pub docs: u64,
     pub keys: u64,
+    /// Plans that go through a whole collection, and sorts that had to see everything first.
+    pub scans: u64,
+    pub sorts: u64,
     pub plan: String,
     pub plan_detail: Option<Plan>,
+    /// A snapshot to read, instead of the newest versions.
+    pub view: Option<View>,
     /// Query settings that hold for the command.
     pub settings: Option<Arc<Setting>>,
     /// Did an index filter decide on the plan?
@@ -39,7 +46,7 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, plan: String::new(), plan_detail: None, settings: None, filtered: false, blocked: None }
+        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, blocked: None }
     }
 }
 impl Run {
@@ -89,10 +96,16 @@ pub struct Query {
     pub fields: Option<Vec<String>>,
     /// The projection, while there are index filters.
     pub proj: Option<Vec<u8>>,
+    /// Answers from an index alone show missing fields as null, as MongoDB's do.
+    pub nulls: bool,
+    /// Gives the index keys that were met in place of the documents.
+    pub keys: bool,
+    /// find's min and max; either may be empty.
+    pub bounds: Option<Box<[Vec<u8>; 2]>>,
 }
 impl Default for Query {
     fn default() -> Query {
-        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None }
+        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None }
     }
 }
 
@@ -101,33 +114,158 @@ impl Default for Query {
 struct At {
     n: usize,     // range, id or branch
     key: Vec<u8>, // last key read in it
-    rid: u32,     // next record of a scan
+    rid: u32,     // record of a scan: the next one in a snapshot, else the last one
     begun: bool,
 }
+/// Reading a snapshot: records given so far, and at the end those whose newest version is not the one to see.
+#[derive(Default)]
+struct Past {
+    given: Vec<u64>,
+    rest: Option<std::vec::IntoIter<u32>>,
+}
+impl Past {
+    fn give(&mut self, rid: u32) {
+        let i = rid as usize / 64;
+        if i >= self.given.len() {
+            self.given.resize(i + 1, 0);
+        }
+        self.given[i] |= 1 << (rid % 64);
+    }
+    fn gave(&self, rid: u32) -> bool {
+        self.given.get(rid as usize / 64).is_some_and(|w| w >> (rid % 64) & 1 != 0)
+    }
+}
 pub struct Scan {
+    past: Past,
     access: Vec<Access>,
     branch: usize,
     at: At,
     /// Documents already given, when a plan can meet one twice.
     seen: Option<HashSet<u32>>,
     done: bool,
+    /// At the end, wait there for more; dry says that it does.
+    tail: bool,
+    dry: bool,
+    nulls: bool,
+    keys: bool,
 }
 const CHUNK: i64 = 512;
 
 impl Scan {
-    fn new(a: Access) -> Scan {
+    fn new(a: Access, q: &Query) -> Scan {
         let seen = match &a {
             Access::Or(_) | Access::Index { dedup: true, .. } => Some(HashSet::new()),
             _ => None,
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
-        Scan { access, branch: 0, at: At::default(), seen, done: false }
+        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys }
     }
     /// Looks at up to CHUNK entries under one lock, passing each match on until f says stop.
-    fn step(&mut self, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
+    fn step(&mut self, c: &Coll, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
+        let Some(v) = run.view.clone() else { return self.walk(d, log, m, run, f) };
+        let over = v.txn.as_ref().and_then(|t| t.over(c.id));
+        let seen = Seen { d, log, ts: v.snap.ts, over: over.as_deref() };
+        if let [Access::Ids(_) | Access::Scan { .. }] = &self.access[..] {
+            return self.walk_seen(&seen, m, run, f);
+        }
+        if self.past.rest.is_none() {
+            let mut past = std::mem::take(&mut self.past);
+            let r = self.walk(d, log, m, run, &mut |rid, doc, run| {
+                // looked at below, as it was
+                if seen.differs(rid) {
+                    return Ok(true);
+                }
+                past.give(rid);
+                f(rid, doc, run)
+            });
+            self.past = past;
+            if !r? {
+                return Ok(false);
+            }
+            if !std::mem::take(&mut self.done) {
+                return Ok(true);
+            }
+            self.past.rest = Some(seen.others().into_iter());
+        }
+        for _ in 0..CHUNK {
+            let Some(rid) = self.past.rest.as_mut().unwrap().next() else {
+                self.done = true;
+                return Ok(true);
+            };
+            if self.past.gave(rid) {
+                continue;
+            }
+            if let Some(doc) = seen.doc(rid) {
+                run.docs += 1;
+                if m.check(doc)? && !f(rid, doc, run)? {
+                    return Ok(false);
+                }
+                work::check()?;
+            }
+        }
+        Ok(true)
+    }
+    /// step() for documents by _id and whole collections, where each record's version can be picked on the way.
+    fn walk_seen(&mut self, seen: &Seen, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
+        let at = &mut self.at;
+        let ids = &seen.d.ids;
+        let (start, end) = seen.span();
+        // the transaction's own new documents come after all others
+        let own: Vec<u32> = seen.over.iter().flat_map(|o| o.docs.range(crate::mvcc::FIRST_NEW..)).map(|(r, _)| *r).collect();
+        for _ in 0..CHUNK {
+            let rid = match &self.access[0] {
+                Access::Ids(v) => {
+                    let Some(id) = v.get(at.n) else {
+                        self.done = true;
+                        return Ok(true);
+                    };
+                    at.n += 1;
+                    run.keys += 1;
+                    seen.find(&id.el())
+                }
+                Access::Scan { back } => {
+                    if !at.begun {
+                        (at.begun, at.rid) = (true, if *back { u32::MAX } else { ids.at(start) });
+                    }
+                    // rid is where to go on: the next one, or going back one past it
+                    let place = ids.from_start(at.rid);
+                    let next = if *back {
+                        own.iter().rev().find(|r| **r < at.rid).copied().or_else(|| (place > start).then(|| ids.at(place.min(end) - 1)))
+                    } else if place < end {
+                        Some(ids.at(place.max(start)))
+                    } else {
+                        own.iter().find(|r| **r >= at.rid).copied()
+                    };
+                    let Some(rid) = next else {
+                        self.done = true;
+                        return Ok(true);
+                    };
+                    at.rid = if *back {
+                        rid
+                    } else if rid >= crate::mvcc::FIRST_NEW || ids.from_start(rid) + 1 == end {
+                        // after the last of the others come its own
+                        (rid + 1).max(crate::mvcc::FIRST_NEW)
+                    } else {
+                        ids.at(ids.from_start(rid) + 1)
+                    };
+                    Some(rid)
+                }
+                _ => unreachable!(),
+            };
+            let Some((rid, doc)) = rid.and_then(|r| Some((r, seen.doc(r)?))) else { continue };
+            run.docs += 1;
+            if m.check(doc)? && !f(rid, doc, run)? {
+                return Ok(false);
+            }
+            work::check()?;
+        }
+        Ok(true)
+    }
+    fn walk(&mut self, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
         let exact = m.has_expr(); // expressions can fail, and then the query does
         // costly filters and stages look at fewer documents per lock
         let mut left = CHUNK;
+        let (nulls, keys) = (self.nulls, self.keys);
         let per = 1 + m.weight() as i64 / 64;
         let (from, mut paid) = (work::done(), 0);
         let mut buf = Vec::new();
@@ -138,11 +276,14 @@ impl Scan {
                 return Ok(true);
             };
             let at = &mut self.at;
-            let mut give = |rid: u32, doc: &[u8], run: &mut Run, seen: &mut Option<HashSet<u32>>| -> Res<bool> {
+            let mut give = |rid: u32, doc: &[u8], run: &mut Run, seen: &mut Option<HashSet<u32>>, by: Option<(&Index, &[u8])>| -> Res<bool> {
                 let hit = if exact { m.check(doc)? } else { m.matches(doc) };
                 work::check()?;
                 if !hit || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
                     return Ok(true);
+                }
+                if keys {
+                    return f(rid, &by.map_or(EMPTY.to_vec(), |(i, k)| i.def.values_of(doc, k).unwrap_or(EMPTY.to_vec())), run);
                 }
                 f(rid, doc, run)
             };
@@ -162,18 +303,30 @@ impl Scan {
                     run.keys += 1;
                     if let Some(rid) = d.find_id(log, &e) {
                         run.docs += 1;
-                        if !give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen)? {
+                        let doc = d.doc(log, rid).unwrap();
+                        if keys {
+                            if m.matches(doc) && !f(rid, &only_id(doc), run)? {
+                                return Ok(false);
+                            }
+                        } else if !give(rid, doc, run, &mut self.seen, None)? {
                             return Ok(false);
                         }
                     }
                 }
                 Access::Scan { back } => {
-                    if !at.begun {
-                        at.begun = true;
-                        at.rid = if *back { d.ids.loc.len() as u32 } else { 0 };
+                    // at.rid is the record looked at last
+                    let ids = &d.ids;
+                    if at.begun && ids.up && ids.off(at.rid).is_none() {
+                        return err(136, format!("CollectionScan died due to position in capped collection being deleted. Last seen record id: RecordId({})", at.rid as i64 + 1));
                     }
+                    let (mut place, end) = (if at.begun { ids.place(at.rid) as i64 } else if *back { ids.len() as i64 } else { -1 }, ids.len() as i64);
                     loop {
-                        if *back && at.rid == 0 || !*back && at.rid as usize >= d.ids.loc.len() {
+                        place += if *back { -1 } else { 1 };
+                        if place < 0 || place >= end {
+                            if self.tail {
+                                self.dry = true;
+                                return Ok(true);
+                            }
                             self.branch += 1;
                             *at = At::default();
                             break;
@@ -181,12 +334,9 @@ impl Scan {
                         if left <= 0 {
                             return Ok(true);
                         }
-                        if *back {
-                            at.rid -= 1;
-                        }
-                        let rid = at.rid;
-                        if !*back {
-                            at.rid += 1;
+                        let rid = ids.at(place);
+                        if !ids.up || ids.off(rid).is_some() {
+                            (at.begun, at.rid) = (true, rid);
                         }
                         let Some(off) = d.ids.off(rid) else {
                             left -= (rid % 16 == 0) as i64;
@@ -203,7 +353,7 @@ impl Scan {
                             log.prefetch(off, 1 << 20);
                         }
                         run.docs += 1;
-                        if !give(rid, log.rec(off).data, run, &mut self.seen)? {
+                        if !give(rid, log.rec(off).data, run, &mut self.seen, None)? {
                             return Ok(false);
                         }
                     }
@@ -271,12 +421,12 @@ impl Scan {
                             let mut id = None;
                             for (n, (path, desc)) in ix.def.key.iter().enumerate() {
                                 let from = fake.len();
-                                let Some((used, missing)) = ix.readable(n).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
+                                let Some((used, missing)) = ix.readable(n, nulls).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
                                     // a value keys cannot give back arrived after planning
                                     return err(KILLED, "query plan killed :: the index no longer covers the query");
                                 };
                                 o += used;
-                                if missing && fake[from] == NULL {
+                                if missing && !nulls && fake[from] == NULL {
                                     fake.truncate(from);
                                 } else if path.s == "_id" && n > 0 {
                                     id = Some(from..fake.len());
@@ -287,12 +437,12 @@ impl Scan {
                             }
                             fake.end(s);
                             if *covered {
-                                go = give(rid, &fake, run, &mut self.seen)?;
+                                go = give(rid, &fake, run, &mut self.seen, None)?;
                             }
                         }
                         if !*covered && on_key.as_ref().is_none_or(|m| m.matches(&fake)) {
                             run.docs += 1;
-                            go = give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen)?;
+                            go = give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen, Some((ix, &buf[..buf.len() - 4])))?;
                         }
                         if !go || left <= 0 {
                             std::mem::swap(&mut at.key, &mut buf);
@@ -308,6 +458,28 @@ impl Scan {
     }
 }
 
+/// {_id: ..} of a document.
+fn only_id(doc: &[u8]) -> Vec<u8> {
+    let mut o = vec![];
+    let at = o.begin();
+    get(doc, b"_id").iter().for_each(|e| o.el(e));
+    o.end(at);
+    o
+}
+/// The key by which a plan meets a document.
+fn key_met(d: &Data, a: &[Access], doc: &[u8]) -> Vec<u8> {
+    a.iter()
+        .find_map(|a| match a {
+            Access::Ids(_) => Some(only_id(doc)),
+            Access::Index { name, ranges, .. } => {
+                let i = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name)?;
+                let k = i.keys(doc).ok()?.v.into_iter().find(|k| ranges.iter().any(|(lo, hi)| k >= lo && k < hi))?;
+                i.def.values_of(doc, &k)
+            }
+            _ => None,
+        })
+        .unwrap_or(EMPTY.to_vec())
+}
 /// Is this a collection of the server itself, which notablescan leaves alone?
 fn ours(ns: &str) -> bool {
     matches!(ns.split('.').next(), Some("admin" | "config" | "local"))
@@ -325,7 +497,7 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
     loop {
         let d = c.look()?;
         let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]) };
+        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: q.bounds.as_deref() };
         match plan::choose(&d, &w)? {
             // settings that no plan can follow are passed over
             Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.1 && !o.0.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
@@ -333,6 +505,7 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
                 if crate::params::NO_SCAN.load(Relaxed) && matches!(p.access, Access::Scan { .. }) && hint.is_none() && !matches!(&q.filter, M::True) && !by_id(&q.filter) && !ours(&c.ns) {
                     return err(291, format!("error processing query: ns={} planner returned error :: caused by :: No indexed plans available, and running with 'notablescan' 2", c.ns));
                 }
+                run.scans += matches!(p.access, Access::Scan { .. }) as u64;
                 run.saw(&p);
                 fn used(d: &Data, a: &Access) {
                     match a {
@@ -413,7 +586,7 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
                 None => add(&El::MISSING),
             }
         } else {
-            values(&root, &p.segs, &mut add);
+            at_path(&root, &p.segs, false, &mut add);
         }
         let k = best.unwrap_or(vec![5]);
         o.extend(k.iter().map(|b| if *desc { !b } else { *b }));
@@ -430,8 +603,11 @@ fn first_array(mut e: El, segs: &[Box<[u8]>]) -> Option<*const u8> {
     }
     (e.t == ARRAY).then_some(e.v.as_ptr())
 }
-/// Values at a path the way index keys see them.
+/// Values at a path the way index keys see them, except that an array found at a position in another is opened as well.
 pub fn values(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El)) {
+    at_path(v, segs, true, f)
+}
+fn at_path(v: &El, segs: &[Box<[u8]>], open: bool, f: &mut dyn FnMut(&El)) {
     match (segs.split_first(), v.t) {
         (None, ARRAY) => {
             if is_empty(v.v) {
@@ -441,17 +617,20 @@ pub fn values(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El)) {
         }
         (None, _) => f(v),
         (Some((s, rest)), DOC) => match get(v.v, s) {
-            Some(e) => values(&e, rest, f),
+            Some(e) => at_path(&e, rest, open, f),
             None => f(&El::MISSING),
         },
         (Some((s, rest)), ARRAY) => {
             if let Some(e) = crate::query::seg_index(s).and_then(|i| iter(v.v).nth(i)) {
-                return values(&e, rest, f);
+                if rest.is_empty() && !open {
+                    return f(&e); // it counts as one value
+                }
+                return at_path(&e, rest, open, f);
             }
             let mut any = false;
             for x in iter(v.v) {
                 any = true;
-                if x.t == DOC { values(&x, segs, f) } else { f(&El::MISSING) }
+                if x.t == DOC { at_path(&x, segs, open, f) } else { f(&El::MISSING) }
             }
             if !any {
                 f(&El::MISSING);
@@ -473,6 +652,8 @@ pub struct Cursor {
     ver: Option<u64>,
     pub skip: i64,
     pub left: i64, // -1: no limit
+    /// Whoever shows the documents is to add their record ids.
+    pub rids: bool,
     pub done: bool,
 }
 const SORT_MEM: usize = 100 << 20;
@@ -480,14 +661,68 @@ const SORT_MEM: usize = 100 << 20;
 impl Cursor {
     pub fn open(db: &Db, c: Arc<Coll>, q: Query, run: &mut Run) -> Res<Cursor> {
         let plan = make_plan(db, &c, &q, run)?;
-        let mut cu = Cursor { scan: Scan::new(plan.access.clone()), skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, ver: None, done: false };
-        if !cu.plan.sorted || cu.q.sort.is_empty() && cu.q.filter.near().is_some() {
+        let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, ver: None, done: false };
+        if let Some(v) = &run.view {
+            cu.order_seen(db, &v.clone(), run)?;
+        } else if !cu.plan.sorted || cu.q.sort.is_empty() && cu.q.filter.near().is_some() {
             cu.sort(db, run)?;
         }
         Ok(cu)
     }
-    fn gone(&self) -> bool {
-        self.c.drop.load(Acquire)
+    /// Stays open at the end, for the documents that come later. An empty collection has no end to wait at.
+    pub fn follow(&mut self) -> Res<()> {
+        let ids = &self.c.look()?.ids;
+        if self.c.capped.is_none() {
+            return bad(format!("error processing query: ns={} tailable cursor requested on non capped collection", self.c.ns));
+        }
+        self.scan.tail = ids.count > 0;
+        Ok(())
+    }
+    pub fn follows(&self) -> bool {
+        self.scan.tail
+    }
+    /// An index gives a snapshot in order only as long as no record differs from its newest version.
+    fn order_seen(&mut self, db: &Db, v: &View, run: &mut Run) -> Res<()> {
+        let c = self.c.clone();
+        let Some(Access::Index { name, back, .. }) = self.scan.access.first().filter(|_| self.scan.access.len() == 1) else {
+            return if self.plan.sorted && (self.q.sort.is_empty() || matches!(self.scan.access[..], [Access::Scan { .. }])) { Ok(()) } else { self.sort(db, run) };
+        };
+        let d = c.look()?;
+        let over = v.txn.as_ref().and_then(|t| t.over(c.id));
+        let clean = !Seen { d: &d, log: &db.log, ts: v.snap.ts, over: over.as_deref() }.any();
+        let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) } else { i64::MAX };
+        if self.q.sort.is_empty() && clean {
+            return Ok(()); // no order was asked for, and until others write it is that of the index
+        }
+        if self.plan.sorted && clean && top <= 1000 {
+            // the few that are asked for, all under this one lock
+            let mut list = vec![];
+            let Cursor { scan, q, .. } = self;
+            let mut go = true;
+            while go && !scan.done {
+                go = scan.walk(&d, &db.log, &q.filter, run, &mut |rid, _, _| {
+                    list.push(rid);
+                    Ok((list.len() as i64) < top)
+                })?;
+                run.tick(CHUNK)?;
+            }
+            self.list = Some(list.into_iter());
+            return Ok(());
+        }
+        let asked = self.q.sort.clone();
+        if asked.is_empty()
+            && let Some(i) = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name)
+        {
+            self.q.sort = i.def.key.iter().map(|(p, desc)| (p.clone(), *desc != *back)).collect();
+        }
+        drop(d);
+        let r = self.sort(db, run);
+        self.q.sort = asked;
+        r
+    }
+    fn gone(&self, run: &Run) -> bool {
+        // a snapshot from before the drop goes on
+        self.c.drop.load(Acquire) && run.view.as_ref().is_none_or(|v| v.snap.ts >= self.c.gone.load(Acquire))
     }
     fn sort(&mut self, db: &Db, run: &mut Run) -> Res<()> {
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
@@ -501,7 +736,7 @@ impl Cursor {
             let d = c.look()?;
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
-            scan.step(&d, &db.log, &q.filter, run, &mut |rid, doc, _| {
+            scan.step(c, &d, &db.log, &q.filter, run, &mut |rid, doc, _| {
                 k.clear();
                 match near {
                     Some(n) => n.sort_key(doc, &mut k),
@@ -534,6 +769,7 @@ impl Cursor {
         }
         v.sort_unstable();
         v.truncate(top);
+        run.sorts += 1;
         self.list = Some(v.into_iter().map(|x| x.1).collect::<Vec<_>>().into_iter());
         Ok(())
     }
@@ -541,7 +777,7 @@ impl Cursor {
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
         let mut go = true;
         while go && !self.done {
-            if self.gone() {
+            if self.gone(run) {
                 return err(KILLED, "query plan killed :: collection dropped");
             }
             let looked = run.docs + run.keys;
@@ -561,15 +797,22 @@ impl Cursor {
             };
             if let Some(l) = list {
                 let mut n = 0;
+                let view = run.view.clone();
+                let over = view.as_ref().and_then(|v| v.txn.as_ref()?.over(c.id));
+                let doc_of = |rid| match &view {
+                    None => d.doc(&db.log, rid),
+                    Some(v) => Seen { d: &d, log: &db.log, ts: v.snap.ts, over: over.as_deref() }.doc(rid),
+                };
                 loop {
                     let Some(rid) = l.next() else {
                         self.done = true;
                         break;
                     };
-                    if let Some(doc) = d.doc(&db.log, rid) {
+                    if let Some(doc) = doc_of(rid) {
                         work::spend(1)?;
                         run.docs += scan.access.iter().any(|a| matches!(a, Access::Index { covered: true, .. })) as u64;
-                        if (same || matches(&q.filter, doc)?) && !take(rid, doc, run)? {
+                        let met = if q.keys { key_met(&d, &scan.access, doc) } else { vec![] };
+                        if (same || matches(&q.filter, doc)?) && !take(rid, if q.keys { &met } else { doc }, run)? {
                             go = false;
                             break;
                         }
@@ -580,7 +823,8 @@ impl Cursor {
                     }
                 }
             } else {
-                go = scan.step(&d, &db.log, &q.filter, run, &mut take)?;
+                scan.dry = false;
+                go = scan.step(&c, &d, &db.log, &q.filter, run, &mut take)? && !scan.dry;
                 if go && scan.done {
                     self.done = true;
                 }
@@ -606,10 +850,78 @@ pub fn emit(doc: &[u8], p: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 
+/// Finds a collection for a command, which in a transaction may be one that others do not see yet.
+pub fn find_coll(db: &Db, run: &Run, ns: &str) -> Res<Option<Arc<Coll>>> {
+    match &run.view {
+        None => db.coll(ns),
+        Some(_) => find_any(db, run, ns)?.map(|c| db.no_view(c)).transpose(),
+    }
+}
+/// The same, but it may be a view.
+pub fn find_any(db: &Db, run: &Run, ns: &str) -> Res<Option<Arc<Coll>>> {
+    match &run.view {
+        None => db.any(ns),
+        Some(View { txn: Some(t), snap }) => t.coll(db, ns, snap.ts),
+        Some(v) => db.coll_at(ns, v.snap.ts),
+    }
+}
+/// How many documents there are.
+pub fn total(db: &Db, c: &Coll, run: &Run) -> Res<i64> {
+    let d = c.look()?;
+    let Some(v) = &run.view else { return Ok(d.ids.count as i64) };
+    let over = v.txn.as_ref().and_then(|t| t.over(c.id));
+    Ok(Seen { d: &d, log: &db.log, ts: v.snap.ts, over: over.as_deref() }.count())
+}
+/// A collection's data on its way to be changed: for good, or as part of a transaction.
+pub struct Target<'a> {
+    pub d: &'a mut Data,
+    db: &'a Db,
+    pub c: &'a Coll,
+    view: Option<&'a View>,
+}
+impl<'a> Target<'a> {
+    pub fn new(d: &'a mut Data, db: &'a Db, c: &'a Coll, view: Option<&'a View>) -> Target<'a> {
+        Target { d, db, c, view: view.filter(|v| v.txn.is_some()) }
+    }
+    /// May a transaction write here at all?
+    fn open(&self) -> Res<()> {
+        if self.view.is_some() && self.c.capped.is_some() {
+            return err(263, format!("Collection '{}' is a capped collection. Writes in transactions are not allowed on capped collections.", self.c.ns));
+        }
+        if self.view.is_some() && self.c.series {
+            return err(263, format!("Cannot write to a time-series collection in a multi-document transaction: {}", self.c.ns));
+        }
+        if self.view.is_some_and(|v| self.c.drop.load(Acquire) || self.c.altered.load(Acquire) > v.snap.ts) {
+            return err(crate::mvcc::CONFLICT, format!("Caused by :: Unable to write to collection '{}' due to catalog changes; please retry the operation :: Please retry your operation or multi-document transaction.", self.c.ns));
+        }
+        Ok(())
+    }
+    pub fn insert(&mut self, doc: &[u8]) -> Res<u32> {
+        self.open()?;
+        match self.view {
+            None => self.d.insert(&self.db.log, self.c, doc),
+            Some(v) => v.txn.as_ref().unwrap().insert(self.d, &self.db.log, self.c, v.snap.ts, doc),
+        }
+    }
+    pub fn replace(&mut self, rid: u32, old: &[u8], doc: &[u8]) -> Res<()> {
+        self.open()?;
+        match self.view {
+            None => self.d.replace(&self.db.log, self.c, rid, doc),
+            Some(v) => v.txn.as_ref().unwrap().replace(self.d, &self.db.log, self.c, v.snap.ts, rid, old, doc),
+        }
+    }
+    pub fn remove(&mut self, rid: u32, old: &[u8]) -> Res<()> {
+        self.open()?;
+        match self.view {
+            None => self.d.remove(&self.db.log, self.c, rid),
+            Some(v) => v.txn.as_ref().unwrap().remove(self.d, &self.db.log, self.c, v.snap.ts, rid, old),
+        }
+    }
+}
 pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
     // the index a hint names may leave documents out
     if matches!(q.filter, M::True) && q.hint.is_none() {
-        let n = (c.look()?.ids.count as i64 - q.skip).max(0);
+        let n = (total(db, c, run)? - q.skip).max(0);
         return Ok(if q.limit > 0 { n.min(q.limit) } else { n });
     }
     let mut n = 0;
@@ -623,12 +935,19 @@ pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
 
 /// Finds the first match in order and changes it, all under one write lock.
 /// `f` gets the locked data, the record and its document.
-pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Data, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
+pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
+    if let Some(v) = run.view.clone() {
+        return change_seen(db, c, q, run, &v, f);
+    }
     // Straight to one document: the common case.
-    if let Some(id) = single_id(&q.filter) {
+    while let Some(id) = single_id(&q.filter).filter(|_| q.hint.is_none()) {
+        let mut d = c.change()?;
+        if d.loose || !collation::same(d.rule, collation::current()) {
+            drop(d);
+            break;
+        }
         run.plan.clear();
         run.plan.push_str("IDHACK");
-        let mut d = c.change()?;
         check_live(c)?;
         run.keys += 1;
         let Some(rid) = d.find_id(&db.log, &id) else { return Ok(None) };
@@ -638,10 +957,18 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
             return Ok(None);
         }
         run.free(&c.ns)?;
-        let r = f(&mut d, rid, doc)?;
+        let r = f(&mut Target::new(&mut d, db, c, None), rid, doc);
+        if matches!(&r, Err(e) if e.code == WAIT) {
+            drop(d);
+            db.wait()?;
+            continue;
+        }
         run.changes += 1;
-        return Ok(Some(r));
+        return r.map(Some);
     }
+    change_first(db, c, q, run, f)
+}
+fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
     loop {
         let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), ..Default::default() };
         let mut cu = Cursor::open(db, c.clone(), q2, run)?;
@@ -669,10 +996,38 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
             continue;
         };
         run.free(&c.ns)?;
-        let r = f(&mut d, hit, doc)?;
+        let r = f(&mut Target::new(&mut d, db, c, None), hit, doc);
+        if matches!(&r, Err(e) if e.code == WAIT) {
+            drop(d);
+            db.wait()?;
+            continue;
+        }
         run.changes += 1;
-        return Ok(Some(r));
+        return r.map(Some);
     }
+}
+/// A document as a view has it.
+fn doc_in(db: &Db, c: &Coll, d: &Data, v: &View, rid: u32) -> Option<Vec<u8>> {
+    let over: Option<Arc<Overlay>> = v.txn.as_ref().and_then(|t| t.over(c.id));
+    Seen { d, log: &db.log, ts: v.snap.ts, over: over.as_deref() }.doc(rid).map(<[u8]>::to_vec)
+}
+/// change_one() inside a transaction, where nobody else can change what it sees.
+fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
+    let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), ..Default::default() };
+    let mut hit = NO_RID;
+    Cursor::open(db, c.clone(), q2, run)?.each(db, run, &mut |rid, _| {
+        hit = rid;
+        Ok(false)
+    })?;
+    if hit == NO_RID {
+        return Ok(None);
+    }
+    let mut d = c.change()?;
+    let Some(doc) = doc_in(db, c, &d, v, hit) else { return Ok(None) };
+    run.free(&c.ns)?;
+    let r = f(&mut Target::new(&mut d, db, c, Some(v)), hit, &doc)?;
+    run.changes += 1;
+    Ok(Some(r))
 }
 fn matches(m: &M, doc: &[u8]) -> Res<bool> {
     if m.has_expr() {
@@ -699,7 +1054,7 @@ pub fn single_id(m: &M) -> Option<El<'_>> {
     })
 }
 /// Changes every match, a group of records per lock.
-pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn FnMut(&mut Data, u32, &[u8]) -> Res<()>) -> Res<()> {
+pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
     let filter = q.filter.clone();
     // the full list first, so that documents an update moves in an index are not met again
     let mut rids = vec![];
@@ -715,23 +1070,42 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn 
         };
     }
     let mut left = &rids[..];
+    let view = run.view.clone();
     while !left.is_empty() {
         let mut d = c.change()?;
-        check_live(c)?;
-        let (mut n, start) = (0, work::done());
+        if view.is_none() {
+            check_live(c)?;
+        }
+        let (mut n, start, mut wait) = (0, work::done(), false);
         while n < left.len().min(64) && work::done() - start < 100_000 {
             let rid = left[n];
             n += 1;
+            if let Some(v) = &view {
+                let Some(doc) = doc_in(db, c, &d, v, rid) else { continue };
+                run.free(&c.ns)?;
+                f(&mut Target::new(&mut d, db, c, Some(v)), rid, &doc)?;
+                run.changes += 1;
+                continue;
+            }
             let Some(doc) = d.doc(&db.log, rid) else { continue };
             if !matches(&filter, doc)? {
                 continue;
             }
             run.free(&c.ns)?;
-            f(&mut d, rid, doc)?;
+            match f(&mut Target::new(&mut d, db, c, None), rid, doc) {
+                Err(e) if e.code == WAIT => {
+                    (n, wait) = (n - 1, true);
+                    break;
+                }
+                r => r?,
+            }
             run.changes += 1;
         }
         drop(d);
         left = &left[n..];
+        if wait {
+            db.wait()?;
+        }
         run.tick(0)?;
     }
     Ok(())
@@ -742,15 +1116,15 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     // through the same index: one with gaps would otherwise see less than this does, and the upsert would never end
     let hint = q.hint.as_ref().and_then(|h| get(h, b""));
     let only = state::allowed(c, q, run);
-    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]) };
+    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
         Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true },
     };
-    let mut s = Scan::new(p.access);
+    let mut s = Scan::new(p.access, &Query::default());
     let mut hit = false;
     while !s.done && !hit {
-        s.step(d, &db.log, m, run, &mut |_, _, _| {
+        s.step(c, d, &db.log, m, run, &mut |_, _, _| {
             hit = true;
             Ok(false)
         })?;
@@ -761,6 +1135,7 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 pub fn begin(run: &mut Run, body: &[u8]) {
+    collation::set(None);
     expr::set_now(now_ms());
     let ms = opt_int(body, "maxTimeMS", 0);
     limit(run, ms);

@@ -27,7 +27,7 @@ def arguments():
 
 # ---------------------------------------------------------------- cases
 
-KEYS = {"area", "feature", "name", "setup", "steps", "call", "on", "fails", "unordered", "ignore", "only", "sets", "message", "state", "alone", "lane", "last", "timeout", "compare", "loose_ints", "random"}
+KEYS = {"area", "feature", "name", "setup", "steps", "call", "on", "fails", "unordered", "ignore", "only", "sets", "message", "state", "alone", "lane", "last", "timeout", "compare", "loose_ints", "any_fields", "random"}
 FEATURES = json.load(open(f"{HERE}/features.json"))
 def load(args):
     """All cases that the arguments ask for, and the generators of random ones."""
@@ -70,7 +70,9 @@ def batches(cases):
     for l in lanes.values(): l.sort(key=lambda n: bool(cases[n].get("last")))
     size = max(1, min(8, len(rest) // 40))
     return list(lanes.values()) + [rest[i:i + size] for i in range(0, len(rest), size)], alone
-def quiet(): signal.signal(signal.SIGINT, signal.SIG_IGN)
+def quiet():
+    """A worker leaves Ctrl-C to the main process, and ends at once when that tells it to."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN); signal.signal(signal.SIGTERM, signal.SIG_DFL)
 def watch(stop):
     """Starts our servers again when they have crashed, so that the other cases can go on."""
     while not stop.wait(.05):

@@ -4,6 +4,7 @@ use crate::bson::*;
 use crate::cmd::ready;
 use crate::err::*;
 use crate::index::Def;
+use crate::options::Options;
 use crate::stage::{At, fields, named};
 use crate::store::{Coll, Db, MAX_DOC, valid_db};
 use crate::work::{self, Mem};
@@ -82,11 +83,12 @@ impl Out {
         if old.as_ref().is_some_and(|c| c.capped.is_some()) {
             return err(17152, format!("namespace '{}' is capped so it can't be used for {NAME}", self.ns()));
         }
+        let options = old.as_ref().map(|c| Options::clone(&c.options())).unwrap_or_default();
         let mut id: [u8; 16] = random_bytes();
         id[6] = id[6] & 0x0F | 0x40;
         id[8] = id[8] & 0x3F | 0x80;
         let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        let c = db.create(&format!("{}.{TEMP}{}-{}-{}-{}-{}", self.db, &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]), None)?;
+        let c = db.create(&format!("{}.{TEMP}{}-{}-{}-{}-{}", self.db, &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]), options)?;
         env.run.changes += 1;
         self.temp = Some(Temp { db: db.clone(), c: c.clone() });
         if let Some(old) = old {
@@ -103,7 +105,8 @@ impl Out {
             let mut d = t.c.change()?;
             let mut buf = vec![];
             for doc in docs(&self.waiting) {
-                d.insert(&t.db.log, &t.c, ready(doc, true, &mut buf)?)?;
+                let doc = ready(doc, true, &mut buf)?;
+                d.insert(&t.db.log, &t.c, &crate::cmd::fit(&t.c, doc, None, false)?)?;
             }
         }
         env.run.changes += self.n as u64;

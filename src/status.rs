@@ -5,8 +5,8 @@ use crate::cmd::{Cx, Server};
 use crate::err::*;
 use crate::exec::now_ms;
 use crate::server;
-use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
 pub const BYTES_IN: usize = 16; // what comes before keeps two threads off one cache line
@@ -23,9 +23,39 @@ pub const FAILED: usize = 32;
 pub const TIME: usize = 33;
 pub const TIMEOUTS: usize = 36;
 pub const CURSORS: usize = 37;
-pub const LONG_CURSORS: usize = 38;
+pub const SCANS: usize = 39;
+pub const SORTS: usize = 40;
+/// Reads for each of LEVELS, outside of transactions and, IN_TXN further on, inside.
+pub const LEVEL: usize = 41;
+pub const IN_TXN: usize = 7;
+const LEVELS: [&str; 14] = [
+    "readConcernCounters/nonTransactionOps/none",
+    "readConcernCounters/nonTransactionOps/local",
+    "readConcernCounters/nonTransactionOps/majority",
+    "readConcernCounters/nonTransactionOps/snapshot/withoutClusterTime",
+    "readConcernCounters/nonTransactionOps/snapshot/withClusterTime",
+    "readConcernCounters/nonTransactionOps/available",
+    "readConcernCounters/nonTransactionOps/linearizable",
+    "readConcernCounters/transactionOps/none",
+    "readConcernCounters/transactionOps/local",
+    "readConcernCounters/transactionOps/majority",
+    "readConcernCounters/transactionOps/snapshot/withoutClusterTime",
+    "readConcernCounters/transactionOps/snapshot/withClusterTime",
+    "",
+    "",
+];
+/// Which of the first seven a readConcern is. None: it names no level.
+pub fn read_level(c: &[u8]) -> Option<usize> {
+    Some(match opt_str(c, "level")? {
+        "local" => 1,
+        "majority" => 2,
+        "snapshot" => 3 + get(c, b"atClusterTime").is_some() as usize,
+        "available" => 5,
+        _ => 6,
+    })
+}
 /// All runs and the failed ones of each command.
-const EACH: usize = 40;
+const EACH: usize = 56;
 
 /// The counters of one thread, which alone writes them.
 pub struct Stats(Box<[AtomicU64]>);
@@ -77,11 +107,65 @@ pub enum Event {
     TtlDeleted,
     CursorTimeout,
     Duplicate,
+    DefaultTimeout,
+    Conflict,
+    /// A command that ended because its client had left.
+    Left,
+    TtlTime,
+    TtlKeysDeleted,
+    TtlKeysSeen,
+    TtlDocsSeen,
+    /// Index builds, those that met a duplicate, and the keys sorted for them.
+    Build,
+    BuildFailed,
+    KeysSorted,
+    /// Cursors that ended after more than one batch.
+    LongCursor,
+    /// Seven more: cursors by how long they were open.
+    CursorLife,
     MechsAsked,
     /// Six for each way to sign in, X509 first: speculative ones and others, each with all, then those that succeeded.
-    SignIn,
+    SignIn = Event::CursorLife as isize + 7,
 }
-static EVENTS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+static EVENTS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
+/// How long cursors were open: up to how many seconds, and the name of the counter.
+const LIVES: [(u64, &str); 7] = [
+    (1, "metrics/cursor/lifespan/lessThan1Second"),
+    (5, "metrics/cursor/lifespan/lessThan5Seconds"),
+    (15, "metrics/cursor/lifespan/lessThan15Seconds"),
+    (30, "metrics/cursor/lifespan/lessThan30Seconds"),
+    (60, "metrics/cursor/lifespan/lessThan1Minute"),
+    (600, "metrics/cursor/lifespan/lessThan10Minutes"),
+    (u64::MAX, "metrics/cursor/lifespan/greaterThanOrEqual10Minutes"),
+];
+pub fn cursor_ends(secs: u64, long: bool) {
+    let i = LIVES.iter().position(|l| secs < l.0).unwrap_or(6);
+    EVENTS[Event::CursorLife as usize + i].fetch_add(1, Relaxed);
+    note(Event::LongCursor, long as u64);
+}
+/// The versions of the API that programs asked for, by the name each gave itself: 1 for version 1, 2 for none.
+static APIS: Mutex<BTreeMap<Box<str>, u8>> = Mutex::new(BTreeMap::new());
+pub fn note_api(app: &str, api: u8) {
+    let mut all = APIS.lock().unwrap();
+    // clients choose the names, so there is an end to them
+    if let Some(a) = all.get_mut(app) {
+        *a |= api;
+    } else if all.len() < 100 {
+        all.insert(app.into(), api);
+    }
+}
+/// What waits at a port for the server to accept it.
+fn waiting(port: u16) -> i64 {
+    let end = format!(":{port:04X}");
+    let all = ["/proc/net/tcp", "/proc/net/tcp6"].map(|f| std::fs::read_to_string(f).unwrap_or_default()).concat();
+    // the local address, the other end, the state (0A: listening), and the queues
+    let queue = |l: &str| {
+        let f: Vec<&str> = l.split_ascii_whitespace().take(5).collect();
+        let listens = f.len() == 5 && f[1].ends_with(&end) && f[3] == "0A";
+        listens.then(|| f[4].split_once(':').and_then(|q| i64::from_str_radix(q.1, 16).ok()))?
+    };
+    all.lines().filter_map(queue).sum()
+}
 pub fn note(e: Event, n: u64) {
     EVENTS[e as usize].fetch_add(n, Relaxed);
 }
@@ -98,7 +182,7 @@ pub fn signed_in(mech: &str, early: bool, ok: Option<bool>) {
 }
 
 /// The stages of pipelines, counted by use.
-const STAGES: &[&str] = &[
+pub const STAGES: &[&str] = &[
     "$addFields", "$bucket", "$bucketAuto", "$changeStream", "$changeStreamSplitLargeEvent", "$collStats", "$count", "$currentOp", "$densify", "$documents", "$facet", "$fill", "$geoNear", "$graphLookup", "$group", "$indexStats", "$limit", "$listCachedAndActiveUsers",
     "$listCatalog", "$listClusterCatalog", "$listLocalSessions", "$listSampledQueries", "$listSearchIndexes", "$listSessions", "$lookup", "$match", "$merge", "$out", "$planCacheStats", "$project", "$querySettings", "$queryStats", "$redact", "$replaceRoot", "$replaceWith",
     "$sample", "$search", "$searchMeta", "$set", "$setWindowFields", "$shardedDataDistribution", "$skip", "$sort", "$sortByCount", "$unionWith", "$unset", "$unwind", "$vectorSearch",
@@ -110,8 +194,8 @@ pub fn stage(name: &str) {
     }
 }
 
-/// The sections of the reply: names with the kind of value (i 32 bits, f a fraction, b, s, x left to the code, else 64
-/// bits), and { } around documents. What is not filled in is 0: it cannot happen here, such as elections.
+/// The sections of the reply: names with the kind of value (i 32 bits, f a fraction, b, s, t a timestamp, x left to the code, o left out
+/// without a value, else 64 bits), and { } around documents. A section after ? is only there when it is asked for. What is not filled in is 0: it cannot happen here, such as elections.
 const SHAPE: &str = include_str!("status.txt");
 
 /// Writes one section with the values found for paths such as "connections.current".
@@ -140,10 +224,12 @@ fn section(shape: &str, vals: &HashMap<&str, V>, o: &mut Vec<u8>) {
             (Some(v), "i") => o.i32(&shown, v.el().as_i64().unwrap_or(0).clamp(0, i32::MAX as i64) as i32),
             (Some(v), "") => o.i64(&shown, v.el().as_i64().unwrap_or(0)),
             (Some(v), _) => o.raw(v.t, key, &v.b),
+            (None, "o") => {}
             (None, "i") => o.i32(&shown, 0),
             (None, "f") => o.f64(&shown, 0.0),
             (None, "b") => o.bool(&shown, false),
             (None, "s") => o.str(&shown, ""),
+            (None, "t") => o.raw(TS, key, &[0; 8]),
             (None, _) => o.i64(&shown, 0),
         }
         path.truncate(was);
@@ -158,6 +244,17 @@ fn use_of_machine(v: &mut HashMap<&str, V<'static>>) {
     };
     let us = |t: libc::timeval| t.tv_sec * 1_000_000 + t.tv_usec;
     v.insert("extra_info/note", V::str("fields vary by platform"));
+    // how long something had to wait for the machine, as the kernel counts it
+    for (file, some, full) in [
+        ("memory", "extra_info/pressure/memory/some/totalMicros", "extra_info/pressure/memory/full/totalMicros"),
+        ("cpu", "extra_info/pressure/cpu/some/totalMicros", "extra_info/pressure/cpu/full/totalMicros"),
+        ("io", "extra_info/pressure/io/some/totalMicros", "extra_info/pressure/io/full/totalMicros"),
+    ] {
+        let text = std::fs::read_to_string(format!("/proc/pressure/{file}")).unwrap_or_default();
+        for (l, k) in text.lines().zip([some, full]) {
+            v.insert(k, V::f64(l.rsplit('=').next().and_then(|n| n.parse().ok()).unwrap_or(0.0)));
+        }
+    }
     for (k, n) in [
         ("extra_info/user_time_us", us(r.ru_utime)),
         ("extra_info/system_time_us", us(r.ru_stime)),
@@ -189,8 +286,18 @@ fn catalog(srv: &Server, all: bool, v: &mut HashMap<&str, V<'static>>) -> Res<()
     let (mut colls, mut capped, mut own, mut prof) = (0, 0, 0, 0);
     let (mut sum, mut total) = ([(0i64, 0i64); 9], 0);
     let list: Vec<_> = srv.db.catalog()?.colls.values().cloned().collect();
+    let (mut views, mut clustered, mut series) = (0, 0, 0);
     for c in &list {
         let (db, name) = c.ns.split_once('.').unwrap_or((&c.ns, ""));
+        if c.is_view() {
+            views += 1;
+            continue;
+        }
+        clustered += c.options().clustered.is_some() as i64;
+        if c.series {
+            series += 1;
+            continue;
+        }
         *if matches!(db, "admin" | "config" | "local") { &mut own } else { &mut colls } += 1;
         capped += c.capped.is_some() as i64;
         prof += (name == "system.profile") as i64;
@@ -209,7 +316,12 @@ fn catalog(srv: &Server, all: bool, v: &mut HashMap<&str, V<'static>>) -> Res<()
             }
         }
     }
-    for (k, n) in [("catalogStats/collections", colls), ("catalogStats/capped", capped), ("catalogStats/internalCollections", own), ("catalogStats/systemProfile", prof), ("indexStats/count", total)] {
+    for (k, n) in [
+        ("catalogStats/collections", colls),
+        ("catalogStats/clustered", clustered),
+        ("catalogStats/timeseries", series),
+        ("catalogStats/views", views),
+        ("catalogStats/capped", capped), ("catalogStats/internalCollections", own), ("catalogStats/systemProfile", prof), ("indexStats/count", total)] {
         v.insert(k, V::i64(n));
     }
     for ((c, a), s) in FEATURES.iter().zip(sum) {
@@ -236,6 +348,34 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let wants = |name: &str| get(cx.body, name.as_bytes()).map_or(!none, |e| e.truthy());
     let mut v: HashMap<&str, V> = HashMap::new();
     let mut put = |k: &'static str, n: i64| _ = v.insert(k, V::i64(n));
+    LEVELS.iter().enumerate().for_each(|(i, k)| put(k, n(LEVEL + i) as i64));
+    put("readConcernCounters/nonTransactionOps/noneInfo/implicitDefault/local", n(LEVEL) as i64);
+    put("readConcernCounters/transactionOps/noneInfo/implicitDefault/local", n(LEVEL + IN_TXN) as i64);
+    LIVES.iter().enumerate().for_each(|(i, l)| put(l.1, EVENTS[Event::CursorLife as usize + i].load(Relaxed) as i64));
+    for (k, e) in [
+        ("metrics/cursor/moreThanOneBatch", Event::LongCursor),
+        ("metrics/operation/killedDueToClientDisconnect", Event::Left),
+        ("metrics/operation/killedDueToDefaultMaxTimeMSExpired", Event::DefaultTimeout),
+        ("metrics/operation/writeConflicts", Event::Conflict),
+        ("metrics/ttl/durationMicros", Event::TtlTime),
+        ("metrics/ttl/deletedKeys", Event::TtlKeysDeleted),
+        ("metrics/ttl/examinedKeys", Event::TtlKeysSeen),
+        ("metrics/ttl/examinedDocuments", Event::TtlDocsSeen),
+        ("metrics/ttl/subPasses", Event::TtlPass),
+        ("indexBuilds/total", Event::Build),
+        ("indexBuilds/failedDueToDuplicateKeyError", Event::BuildFailed),
+        ("indexBuilds/phases/scanCollection", Event::Build),
+        ("indexBulkBuilder/count", Event::Build),
+        ("indexBulkBuilder/numSorted", Event::KeysSorted),
+    ] {
+        put(k, event(e) as i64);
+    }
+    put("indexBuilds/phases/commit", event(Event::Build).saturating_sub(event(Event::BuildFailed)) as i64);
+    for k in ["metrics/queryExecutor/collectionScans/total", "metrics/queryExecutor/collectionScans/nonTailable"] {
+        put(k, n(SCANS) as i64);
+    }
+    put("metrics/operation/scanAndOrder", n(SORTS) as i64);
+    put("network/tcpFastOpen/kernelSetting", std::fs::read_to_string("/proc/sys/net/ipv4/tcp_fastopen").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0));
 
     let conns = srv.conns.load(Relaxed);
     let active = srv.ops.lock().unwrap().len() as i64;
@@ -266,12 +406,18 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let ran = |names: &[&str]| names.iter().filter_map(|c| server::place(c)).map(|i| n(EACH + 2 * i) as i64).sum::<i64>();
     let (reads, writes) = (ran(READS), ran(WRITES));
-    put("opLatencies/commands/latency", n(TIME) as i64);
-    put("opLatencies/commands/ops", n(REQUESTS) as i64 - reads - writes);
-    put("opLatencies/reads/latency", n(TIME + 1) as i64);
-    put("opLatencies/reads/ops", reads);
-    put("opLatencies/writes/latency", n(TIME + 2) as i64);
-    put("opLatencies/writes/ops", writes);
+    // no command waits for a ticket, so all of the time is working time
+    for (k, n) in [
+        ("opLatencies/commands/latency", n(TIME) as i64),
+        ("opLatencies/commands/ops", n(REQUESTS) as i64 - reads - writes),
+        ("opLatencies/reads/latency", n(TIME + 1) as i64),
+        ("opLatencies/reads/ops", reads),
+        ("opLatencies/writes/latency", n(TIME + 2) as i64),
+        ("opLatencies/writes/ops", writes),
+    ] {
+        put(k, n);
+        put(WORKING.iter().find(|w| w.ends_with(&k[11..])).unwrap(), n);
+    }
     let tls = |i: usize| srv.tls.as_ref().map_or(0, |t| t.done[i].load(Relaxed) as i64);
     put("transportSecurity/1.2", tls(0));
     put("transportSecurity/1.3", tls(1));
@@ -289,7 +435,6 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("metrics/cursor/open/singleTarget", open.len() as i64);
     put("metrics/cursor/open/noTimeout", open.iter().sum());
     put("metrics/cursor/totalOpened", n(CURSORS) as i64);
-    put("metrics/cursor/moreThanOneBatch", n(LONG_CURSORS) as i64);
     put("metrics/cursor/timedOut", event(Event::CursorTimeout) as i64);
     put("metrics/operation/killedDueToMaxTimeMSExpired", n(TIMEOUTS) as i64);
     put("metrics/operation/insertFailedDueToDuplicateKeyError", event(Event::Duplicate) as i64);
@@ -303,6 +448,17 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("sandpiperdb/segmentsCleaned", srv.db.cleaned.load(Relaxed) as i64);
     put("sandpiperdb/flushes", srv.db.log.fsyncs.load(Relaxed) as i64);
     put("sandpiperdb/openCursors", open.len() as i64);
+    let (sessions, open, idle) = srv.db.sessions.count();
+    put("logicalSessionRecordCache/sessionCatalogSize", sessions as i64);
+    if srv.repl.is_some() {
+        let s = &srv.db.sessions;
+        put("transactions/currentOpen", open as i64);
+        put("transactions/currentActive", (open - idle) as i64);
+        put("transactions/currentInactive", idle as i64);
+        put("transactions/totalAborted", s.aborted.load(Relaxed) as i64);
+        put("transactions/totalCommitted", s.committed.load(Relaxed) as i64);
+        put("transactions/totalStarted", s.started.load(Relaxed) as i64);
+    }
     use_of_machine(&mut v);
     if wants("indexStats") || wants("catalogStats") {
         catalog(srv, wants("indexStats"), &mut v)?;
@@ -315,10 +471,31 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     ways.iter().for_each(|(k, n)| _ = v.insert(k, V::i64(*n as i64)));
     v.insert("mem/supported", V::bool(true));
+    if wants("network") {
+        let mut x = vec![];
+        let d = x.begin();
+        x.i32(&srv.host(), waiting(srv.port) as i32);
+        x.end(d);
+        v.insert("network/listenerSocketBacklogQueueDepths", V::array([V::new(DOC, &x)]));
+    }
+    if wants("metrics") {
+        let mut x = vec![];
+        let d = x.begin();
+        for (app, a) in APIS.lock().unwrap().iter() {
+            let said = [(1, "1"), (2, "default")].into_iter().filter(|s| a & s.0 != 0);
+            x.raw(ARRAY, app.replace('\0', "").as_bytes(), &V::array(said.map(|s| V::str(s.1))).b);
+        }
+        x.end(d);
+        v.insert("metrics/apiVersions", V::new(DOC, &x));
+    }
     v.insert("storageEngine/name", V::str("sandpiperdb"));
     v.insert("storageEngine/persistent", V::bool(true));
     for (k, n) in ["querySettings/count", "querySettings/size", "querySettings/rejectCount"].into_iter().zip(crate::state::count_settings()) {
         v.insert(k, V::i64(n));
+    }
+    if let Some((name, end)) = srv.tls.as_ref().map(|t| t.about()) {
+        v.insert("security/SSLServerSubjectName", V::str(&name));
+        v.insert("security/SSLServerCertificateExpirationDate", V::new(DATE, &end.to_le_bytes()));
     }
     let mut x = vec![];
     let d = x.begin();
@@ -335,11 +512,23 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     x.end(d);
     v.insert("metrics/commands", V::new(DOC, &x));
-    SHAPE.lines().filter(|l| wants(&l[..l.find('{').unwrap_or(0)])).for_each(|l| section(l, &v, o));
+    for l in SHAPE.lines() {
+        let shape = l.trim_start_matches('?');
+        let name = &shape[..shape.find('{').unwrap_or(0)];
+        if wants(name) && (l == shape || get(cx.body, name.as_bytes()).is_some()) {
+            section(shape, &v, o);
+        }
+    }
+    if let Some(r) = srv.repl.as_ref().filter(|_| wants("repl")) {
+        let d = o.begin_el(DOC, b"repl");
+        r.hello(srv, false, o);
+        o.end(d);
+    }
     Ok(())
 }
+const WORKING: [&str; 6] = ["opWorkingTime/commands/latency", "opWorkingTime/commands/ops", "opWorkingTime/reads/latency", "opWorkingTime/reads/ops", "opWorkingTime/writes/latency", "opWorkingTime/writes/ops"];
 pub const READS: &[&str] = &["find", "getMore", "aggregate", "count", "distinct"];
-pub const WRITES: &[&str] = &["insert", "update", "delete", "findAndModify", "findandmodify"];
+pub const WRITES: &[&str] = &["insert", "update", "delete", "findAndModify", "findandmodify", "bulkWrite"];
 
 /// The connections to other servers, of which there are none.
 pub fn conn_pool_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

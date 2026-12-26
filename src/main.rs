@@ -3,17 +3,24 @@ mod acc;
 mod acc_parse;
 mod admin;
 mod agg;
+mod apply;
 mod auth;
 mod bson;
 mod btree;
 mod bucket_auto;
+mod bulk;
+mod check;
 mod cmd;
+mod collation;
+mod compress;
+mod config;
 mod date;
 mod dec;
 mod densify;
 mod err;
 mod exec;
 mod expr;
+mod follow;
 mod hash;
 mod fusion;
 mod geo;
@@ -35,17 +42,22 @@ mod js_vm;
 mod lock;
 mod log;
 mod merge;
+mod mvcc;
 mod net;
 mod meta;
 mod optimize;
 mod out;
+mod oplog;
+mod options;
 mod params;
 mod percentile;
+mod peer;
 mod plan;
 mod project;
 mod query;
 mod redact;
 mod regex;
+mod repl;
 mod rights;
 mod round;
 mod schema;
@@ -53,12 +65,18 @@ mod server;
 mod stage;
 mod slide;
 mod slots;
+mod session;
+mod shape;
+mod spec;
 mod state;
 mod status;
+mod stem;
 mod store;
 mod sum;
+mod text;
 mod tls;
 mod unicode;
+mod txn;
 mod update;
 mod upkeep;
 mod users;
@@ -79,14 +97,24 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --auth             require users to sign in
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
 
+Replica sets (transactions and change streams need one, if only of one member):
+  --replSet <name>   be a member of the replica set with this name; replSetInitiate starts it
+  --oplogSize <n>    megabytes of changes kept for other members and change streams (default: 990)
+
 Encrypted connections:
   --tlsMode <mode>   disabled, allowTLS, preferTLS (both: plain and encrypted ones) or requireTLS (default: disabled)
   --tlsCertificateKeyFile <file>            the server's certificate and private key (PEM)
-  --tlsCAFile <file>                        who may sign the clients' certificates (PEM)
+  --tlsCertificateKeyFilePassword <text>    what the private key is locked with
+  --tlsCAFile <file>                        who may sign the clients' certificates (PEM);
+                                            --setParameter tlsUseSystemCA=true for those the system trusts
   --tlsCRLFile <file>                       certificates that no longer count (PEM)
+  --tlsClusterFile, --tlsClusterPassword, --tlsClusterCAFile
+                                            the same for members of a cluster; clients are checked against that authority too
   --tlsAllowConnectionsWithoutCertificates  clients need no certificate of their own
   --tlsAllowInvalidCertificates             let in clients whose certificate does not hold
-  --tlsDisabledProtocols <list>             TLS1_2 or TLS1_3; older ones are always off";
+  --tlsDisabledProtocols <list>             TLS1_2 or TLS1_3; older ones are always off
+  --tlsLogVersions <list>                   note clients that use TLS1_2 or TLS1_3 in the log
+  The older names of these options (--sslMode requireSSL, --sslPEMKeyFile and so on) work too.";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
@@ -110,7 +138,7 @@ fn parsed(dir: &str, port: u16, bind: &str, auth: bool, tls: &tls::Options) -> V
     o.i32("port", port as i32);
     if !tls.mode.is_empty() {
         let t = o.begin_el(DOC, b"tls");
-        [("mode", &tls.mode), ("certificateKeyFile", &tls.cert), ("CAFile", &tls.ca), ("CRLFile", &tls.crl)].iter().filter(|x| !x.1.is_empty()).for_each(|(k, v)| o.str(k, v));
+        tls.shown(&mut o);
         o.end(t);
     }
     o.end(net);
@@ -133,10 +161,15 @@ fn main() {
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let mut max = None;
     let mut tls = tls::Options::default();
+    let (mut set, mut oplog) = (None, 990u64);
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut seen = std::collections::HashSet::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (k, v) = a.split_once('=').map_or((a.clone(), None), |(k, v)| (k.into(), Some(v.to_string())));
+        if k != "--setParameter" && !seen.insert(k.clone()) {
+            fail(format!("{k} is given twice"));
+        }
         let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| fail(format!("{k} needs a value")));
         match &k[..] {
             "--dbpath" => dir = val(),
@@ -145,26 +178,12 @@ fn main() {
             "--threads" => threads = val().parse().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| fail("--threads needs a number from 1")),
             "--maxConns" => max = Some(val().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--maxConns needs a number from 1"))),
             "--auth" => auth = true,
+            "--replSet" => set = Some(val()).filter(|s| !s.is_empty()),
+            "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--oplogSize needs a number of megabytes")),
             "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
-            "--tlsMode" => tls.mode = val(),
-            "--tlsCertificateKeyFile" => tls.cert = val(),
-            "--tlsCAFile" => tls.ca = val(),
-            "--tlsCRLFile" => tls.crl = val(),
-            "--tlsAllowConnectionsWithoutCertificates" => tls.optional = true,
-            "--tlsAllowInvalidCertificates" => tls.invalid = true,
-            "--tlsDisabledProtocols" => {
-                for p in val().split(',') {
-                    match p.trim() {
-                        "TLS1_0" | "TLS1_1" => {}
-                        "TLS1_2" => tls.no_12 = true,
-                        "TLS1_3" => tls.no_13 = true,
-                        p => fail(format!("--tlsDisabledProtocols does not know '{p}'")),
-                    }
-                }
-            }
             "--help" | "-h" => return println!("{USAGE}"),
             "--version" => return println!("sandpiperdb {} (MongoDB {} protocol)", env!("CARGO_PKG_VERSION"), admin::VERSION),
-            _ => fail(format!("unknown option {k}\n\n{USAGE}")),
+            _ => tls.set(&k, &mut val).unwrap_or_else(|| Err(format!("unknown option {k}\n\n{USAGE}"))).unwrap_or_else(|e| fail(e)),
         }
     }
     let mut files = 1024;
@@ -186,9 +205,19 @@ fn main() {
     let parsed = parsed(&dir, port, &bind, auth, &tls);
     let tls = tls::Tls::new(tls).unwrap_or_else(|e| fail(e));
     let start = std::time::Instant::now();
-    let db = store::Db::open(&dir).unwrap_or_else(|e| fail(format!("{dir}: {e}")));
+    let bad = |e: std::io::Error| -> ! { fail(format!("{dir}: {e}")) };
+    let (repl, cut) = match set.map(|s| repl::Repl::load(&dir, &s).unwrap_or_else(|e| bad(e))) {
+        Some((r, cut)) => (Some(Arc::new(r)), cut),
+        None => (None, None),
+    };
+    let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
+    if cut.is_some() {
+        repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
+    }
+    db.oplog.store(oplog << 20, Release);
+    repl.iter().for_each(|r| r.limit(&db));
     state::load(&db).unwrap_or_else(|e| fail(format!("{dir}: {}", e.msg)));
-    let srv = Arc::new(cmd::Server::new(db, auth, port, tls, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64)));
+    let srv = Arc::new(cmd::Server::new(db, repl, auth, port, tls, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64)));
     let (n, docs) = {
         let c = srv.db.catalog().unwrap();
         (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())

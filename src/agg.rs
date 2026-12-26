@@ -5,6 +5,7 @@ use crate::cmd::Server;
 use crate::err::*;
 use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
+use crate::follow::{Tap, Token};
 use crate::geonear::GeoNear;
 use crate::meta;
 use crate::project::Proj;
@@ -93,6 +94,8 @@ pub enum Stage {
     Sample(usize),
     GeoNear(Box<GeoNear>),
     Union(String, Vec<Stage>),
+    /// $changeStreamSplitLargeEvent; how many parts of the first event the client has already.
+    Split(u32),
     /// A first stage that makes its own documents from what the command knows: name and argument.
     Source(String, Vec<u8>),
     Step(Box<dyn Step>),
@@ -300,6 +303,17 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         (Stage::Match(m), _) => {
             let hit = if m.has_expr() { m.check(doc)? } else { m.matches(doc) };
             if hit { feed(rest, doc, out, env) } else { Ok(true) }
+        }
+        (Stage::Split(skip), _) => {
+            if doc.len() <= MAX_DOC {
+                return feed(rest, doc, out, env);
+            }
+            for part in crate::follow::split(doc, std::mem::take(skip))? {
+                if !feed(rest, &part, out, env)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         (Stage::Project(p), _) => {
             buf.clear();
@@ -520,6 +534,9 @@ impl Op {
                 }
             }
             (Stage::Sort(_), Work::Sort { mut v, top, .. }) => {
+                if let Some(e) = env {
+                    e.run.sorts += 1;
+                }
                 v.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
                 if top > 0 {
                     v.truncate(top);
@@ -557,6 +574,7 @@ impl Op {
                 }
             }
             (Stage::Union(from, pipe), _) => {
+                let _deep = Deep::enter()?;
                 let e = env.as_mut().unwrap();
                 let mut a = Agg::open(e, Some(from), pipe.clone(), None, &mut nothing)?;
                 a.run(e, &mut |d, e| sink(d, &mut Some(e.again())))?;
@@ -655,6 +673,25 @@ pub fn set_path(doc: &[u8], segs: &[Box<[u8]>], v: Option<&El>, o: &mut Vec<u8>)
 }
 
 
+/// Counts the pipelines that wait for one another on this thread: views may hold more of them than their text shows.
+struct Deep;
+thread_local! {
+    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+impl Deep {
+    fn enter() -> Res<Deep> {
+        if DEPTH.get() >= 20 {
+            return err(232, "Maximum number of nested sub-pipelines exceeded. Limit is 20");
+        }
+        DEPTH.set(DEPTH.get() + 1);
+        Ok(Deep)
+    }
+}
+impl Drop for Deep {
+    fn drop(&mut self) {
+        DEPTH.set(DEPTH.get() - 1);
+    }
+}
 impl Lookup {
     /// The pipeline that finds the documents for this one.
     fn open(&self, doc: &[u8], env: &mut Env) -> Res<Agg> {
@@ -681,6 +718,7 @@ impl Lookup {
         Agg::open(env, Some(&self.from), pipe, None, &mut nothing)
     }
     fn find(&self, doc: &[u8], env: &mut Env) -> Res<V<'static>> {
+        let _deep = Deep::enter()?;
         let mut a = self.open(doc, env)?;
         let mut o = vec![];
         a.all(env, &mut o)?;
@@ -786,6 +824,12 @@ fn deps(v: &[Stage]) -> Option<Vec<String>> {
 /// A pipeline being run.
 pub struct Agg {
     pub cursor: Option<Cursor>,
+    /// Where the documents come from when that is the log.
+    tap: Option<Tap>,
+    /// The log had no more to give for now.
+    pub dry: bool,
+    /// The point in the change stream that the client has reached.
+    token: Option<Token>,
     input: Vec<u8>, // documents from a source stage
     pipe: Pipe,
     aside: bool,
@@ -799,9 +843,27 @@ type Source<'s> = dyn FnMut(&str, &El) -> Res<Vec<u8>> + 's;
 /// How many documents to get ready: every one.
 const ALL: usize = usize::MAX;
 impl Agg {
+    /// Runs stages over what comes out of the log.
+    pub fn follow(tap: Tap, mut stages: Vec<Stage>) -> Agg {
+        let token = tap.token();
+        if let (Some(t), Some(Stage::Split(n))) = (&token, stages.last_mut()) {
+            *n = t.fragment;
+        }
+        Agg { cursor: None, token, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false }
+    }
+    /// Does it go on for ever? With the lookups of a change stream, a batch takes longer.
+    pub fn tails(&self) -> bool {
+        self.tap.as_ref().is_some_and(Tap::waits)
+    }
+    pub fn token(&self) -> Option<Token> {
+        self.token
+    }
+    pub fn invalidated(&self) -> bool {
+        matches!(&self.tap, Some(Tap::Stream(s)) if s.ended)
+    }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
-        let mut a = Agg { cursor: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false };
+        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false };
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
         }
@@ -816,6 +878,21 @@ impl Agg {
             a.pipe = Pipe::new(stages);
             return Ok(a);
         }
+        let find = |env: &Env, n: &str| crate::exec::find_any(env.db, env.run, &format!("{}.{n}", env.dbname));
+        let mut coll = from.map(|n| find(env, n)).transpose()?.flatten();
+        let mut depth = 0;
+        while let Some(v) = coll.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {
+            // what the view shows, then what is asked of it
+            depth += 1;
+            if depth > 20 {
+                return err(165, "View depth too deep or view cycle detected; maximum depth is 20");
+            }
+            let mut all = parse(&El { t: ARRAY, key: b"", v: &v.pipeline }, &At { db: env.dbname, coll: Some(&v.on) })?;
+            all.append(&mut stages);
+            stages = all;
+            a.aside = stages.iter().any(Stage::aside);
+            coll = find(env, &v.on)?;
+        }
         // What the query engine can do itself: filter, order, skip and limit.
         let mut q = Query { hint, ..Default::default() };
         let mut f = vec![];
@@ -828,7 +905,6 @@ impl Agg {
             }
         }
         q.filter = if f.is_empty() { M::True } else { M::And(f) };
-        let coll = from.map(|n| env.db.coll(&format!("{}.{n}", env.dbname))).transpose()?.flatten();
         if let Some(Stage::GeoNear(g)) = stages.first_mut() {
             let d = coll.as_ref().map(|c| c.look()).transpose()?;
             q.filter = g.open(d.as_deref(), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
@@ -849,7 +925,7 @@ impl Agg {
             && let Some(Stage::Group(Key::Ex(Ex::Const(id)), acc)) = stages.first()
             && acc.iter().all(|a| a.op == crate::acc::Op::Sum && matches!(&a.arg, Ex::Const(v) if v.el().is_int()))
         {
-            let n = c.look()?.ids.count as i64;
+            let n = crate::exec::total(env.db, &c, env.run)?;
             let id = id.clone();
             let mut d = vec![];
             if n > 0 {
@@ -891,11 +967,11 @@ impl Agg {
     }
     /// Runs stages on these documents.
     pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false }
+        Agg { cursor: None, tap: None, dry: false, token: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false }
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
-        let Agg { cursor, pipe, aside, input, .. } = self;
+        let Agg { cursor, tap, pipe, aside, input, .. } = self;
         let target = pipe.out.n.saturating_add(want);
         // a batch is 16 MB at most, so there is no point in holding much more
         let more = move |o: &Out| o.n < target && (want == ALL || o.buf.len() < MAX_DOC);
@@ -910,6 +986,28 @@ impl Agg {
                     break;
                 }
                 o += n;
+            }
+        }
+        if let Some(tap) = tap {
+            end = pipe.closed;
+            while !end && more(&pipe.out) {
+                let mut part = vec![];
+                let step = tap.fill(env, &mut part)?;
+                let mut o = 0;
+                let mut e = Some(env.again());
+                while o < part.len() && !pipe.closed {
+                    let n = rd32(&part[o..]) as usize;
+                    pipe.feed(&part[o..o + n], &mut e)?;
+                    o += n;
+                }
+                match step {
+                    crate::follow::Step::More => end = pipe.closed,
+                    crate::follow::Step::End => end = true,
+                    crate::follow::Step::Dry => {
+                        self.dry = true;
+                        break;
+                    }
+                }
             }
         }
         if let Some(cu) = cursor {
@@ -948,8 +1046,10 @@ impl Agg {
     }
     /// The next result, or None at the end.
     pub fn next(&mut self, env: &mut Env, ahead: usize) -> Res<Option<&[u8]>> {
+        self.dry = false;
         while self.pos >= self.pipe.out.buf.len() {
-            if self.done {
+            if self.done || self.dry {
+                self.token = self.tap.as_ref().and_then(Tap::token);
                 return Ok(None);
             }
             self.pipe.out.buf.clear();
@@ -958,7 +1058,14 @@ impl Agg {
             self.fill(env, ahead.max(1))?;
         }
         let d = &self.pipe.out.buf[self.pos..];
-        Ok(Some(&d[..rd32(d) as usize]))
+        let d = &d[..rd32(d) as usize];
+        if self.token.is_some() {
+            let Some(t) = Token::of(d) else {
+                return err(280, "Encountered an event whose _id field, which contains the resume token, was modified by the pipeline. Modifying the _id field of an event makes it impossible to resume the stream from that point. Only transformations that retain the unmodified _id field are allowed.");
+            };
+            self.token = Some(t);
+        }
+        Ok(Some(d))
     }
     /// Moves past what next() gave.
     pub fn took(&mut self) {

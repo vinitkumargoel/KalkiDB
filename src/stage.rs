@@ -135,8 +135,8 @@ fn placed(all: &[&str], at: &At) -> Res<()> {
         }
     }
     match all.iter().find(|n| **n == "$changeStreamSplitLargeEvent") {
-        Some(n) => err(20, format!("{n} can only be used in a $changeStream pipeline")),
-        None => Ok(()),
+        Some(n) if all[0] != "$changeStream" => err(20, format!("{n} can only be used in a $changeStream pipeline")),
+        _ => Ok(()),
     }
 }
 impl At<'_> {

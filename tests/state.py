@@ -7,8 +7,9 @@ from pymongo.errors import OperationFailure
 
 d, procs, bad = tempfile.mkdtemp(prefix="state-"), [], 0
 atexit.register(lambda: [p.kill() for p in procs])
+s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
 def serve(*a):
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    # the same port each time, because the configuration of the set names it
     procs.append(subprocess.Popen([sys.argv[1], "--dbpath", d, "--port", str(port), *a], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     for _ in range(100):
         try: socket.create_connection(("127.0.0.1", port)).close(); return port
@@ -27,7 +28,10 @@ def plan(cmd):
     while "inputStage" in w: w = w["inputStage"]
     return w.get("indexName", w["stage"]), p["indexFilterSet"]
 
-c = pymongo.MongoClient("127.0.0.1", serve()); db = c.shop; t = db.t
+port = serve("--replSet", "rs")
+c = pymongo.MongoClient("127.0.0.1", port, directConnection=True); c.admin.command("replSetInitiate", {"_id": "rs", "members": [{"_id": 0, "host": f"127.0.0.1:{port}"}]})
+while not c.admin.command("hello")["isWritablePrimary"]: time.sleep(0.05)
+db = c.shop; t = db.t
 t.insert_many([{"_id": i, "a": i % 10, "b": i % 7, "s": "x"} for i in range(500)])
 t.create_index("a"); t.create_index("b"); t.create_index([("a", 1), ("b", 1)])
 both = {"a": 1, "b": 1}
@@ -72,9 +76,9 @@ c.admin.command("setUserWriteBlockMode", 1, **{"global": True, "reason": "DiskUs
 stop()
 
 # all of it but index filters is there after a restart
-port = serve("--auth")
-c = pymongo.MongoClient("127.0.0.1", port, username="root", password="p"); db = c.shop
-rw = pymongo.MongoClient("127.0.0.1", port, username="rw", password="p", authSource="shop").shop
+port = serve("--auth", "--replSet", "rs")
+c = pymongo.MongoClient("127.0.0.1", port, username="root", password="p", directConnection=True); db = c.shop
+rw = pymongo.MongoClient("127.0.0.1", port, username="rw", password="p", authSource="shop", directConnection=True).shop
 kept = list(c.admin.aggregate([{"$querySettings": {}}]))
 check("settings kept", (len(kept), h in [k["queryShapeHash"] for k in kept]), (2, True))
 check("still rejected", code(rw.command, agg), 411)
@@ -106,4 +110,5 @@ c.admin.command("setClusterParameter", {"defaultMaxTimeMS": {"readOperations": 0
 stop()
 c = pymongo.MongoClient("127.0.0.1", serve())
 check("gone after a restart", (list(c.admin.aggregate([{"$querySettings": {}}])), c.admin.command("getClusterParameter", "defaultMaxTimeMS")["clusterParameters"][0]["readOperations"], code(c.shop.t.insert_one, {})), ([], 0, 0))
+check("only in a set", [code(c.admin.command, "setQuerySettings", {**find, "$db": "shop"}, settings={"reject": True}), code(c.admin.command, "removeQuerySettings", h)] + [code(c.admin.command, "setUserWriteBlockMode", 1, **{"global": True})], [20] * 3)
 print("FAILED" if bad else "good"); sys.exit(bool(bad))

@@ -114,6 +114,7 @@ class Side:
         self.process, self.port, self.auth, self.name, self.case = process, process.port, pair.auth, db, case
         self.ca, self.client_pem = pair.ca, pair.client_pem
         self.wires, self.replies, self.threads, self.clients = {}, {}, {}, []
+        self.open = {}   # transactions that the case has used
         self.timeout = case.get("timeout", 60)
     def close(self):
         for t, _ in self.threads.values(): t.join(1)
@@ -135,6 +136,7 @@ class Side:
         return v
     def send(self, cmd, wire=None):
         cmd = self.fill(cmd); cmd = {**cmd, "$db": cmd.get("$db", self.name)}
+        if {"autocommit", "lsid", "txnNumber"} <= cmd.keys(): self.open[repr((cmd["lsid"], cmd["txnNumber"]))] = {k: cmd[k] for k in ("lsid", "txnNumber", "autocommit")}
         return (wire or self.wire()).run(cmd)
     def must(self, cmd):
         r = self.send(cmd)
@@ -195,6 +197,7 @@ class Side:
             out.append(f"{name} ({c['type']}) {text(c['options'])}\n  indexes: {sorted(map(text, ix))}\n  documents: {sorted(map(text, docs))}")
         return Answer("ok", "\n".join(sorted(out)))
     def drop(self):
+        for t in list(self.open.values()): self.send({"abortTransaction": 1, **t, "$db": "admin"})   # one left open would hold up the drop; for one that has ended this is refused
         names = [self.name]
         if "@db_" in repr(self.case): names = [d["name"] for d in self.send({"listDatabases": 1, "nameOnly": True, "$db": "admin"}).get("databases", []) if d["name"].startswith(self.name)]
         for n in names:
@@ -233,7 +236,8 @@ def called(side, f):
     except AutoReconnect as e: return Answer("lost", str(e)[:200])
     except PyMongoError as e: a = Answer("refused", str(code_of(e))); a.message = str(e).split(", full error")[0]; return a
     except Lost as e: return Answer("lost", str(e))
-    except Exception as e: return Answer("refused", f"{type(e).__name__}: {e}"[:300])   # an answer without its fields, or a tool that fails
+    except Exception as e:   # an answer without its fields, a tool that fails, or a mistake in the function
+        a = Answer("refused", f"{type(e).__name__}: {e}"[:300]); a.broken = not isinstance(e, (ToolFailed, OSError)); return a
 def code_of(e):
     d = getattr(e, "details", None) or {}
     return getattr(e, "code", None) or (d.get("writeErrors") or [{}])[0].get("code") or type(e).__name__
@@ -282,9 +286,10 @@ def run_case(case, pair, db):
     seen = [(name, step, b) for (name, step), b in zip(steps, real) if b]
     mistakes = [f"MongoDB: {b} {getattr(b, 'message', '')} at {name}" for name, step, b in seen if b.kind == "lost" and may_fail(case, step) != "lost" or b.refused and not may_fail(case, step)]
     mistakes += [f"marked as fails, but MongoDB does it: {name}" for name, step, b in seen if step.get("fails") is True and b.kind == "ok" and not b.refused]
+    if getattr(real[0], "broken", False): mistakes = [f"the function itself fails on MongoDB: {real[0].value}"]   # it would on both, and seem to pass
     diffs, missing = [], False
     for (name, step), a, b in zip(steps, ours, real):
-        if not b or a == b: continue
+        if not b or a == b or case.get("any_fields") and only_order(a, b): continue
         diffs.append({"step": name, "ours": shown(a), "mongodb": shown(b), "silent": a.kind == "ok" and not a.told and not missing, "lost": a.kind == "lost", "order": only_order(a, b)})
         missing |= a.kind != "ok" and b.kind == "ok" and changes_something(step)   # what differs after this is only its consequence
     if case.get("fails") is True and not refused: mistakes.append("marked as fails, but MongoDB refuses nothing")

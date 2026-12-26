@@ -55,7 +55,9 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
         }
         "$listLocalSessions" if at.coll.is_some() => return err(73, format!("{name} must be run against the database with {{aggregate: 1}}, not a collection")),
         "$listSessions" if at.db != "config" || at.coll != Some("system.sessions") => return err(73, format!("{name} may only be run against config.system.sessions")),
-        "$listLocalSessions" | "$listSessions" => {}
+        "$listLocalSessions" | "$listSessions" | "$changeStream" => {}
+        "$changeStreamSplitLargeEvent" if e.t != DOC || !is_empty(e.v) => return err(7182800, "$changeStreamSplitLargeEvent spec should be an empty object"),
+        "$changeStreamSplitLargeEvent" => return Ok(Stage::Split(0)),
         _ => return refused(name, at),
     }
     let mut o = vec![];
@@ -69,8 +71,6 @@ fn refused(name: &str, at: &At) -> Res<Stage> {
     match name {
         "$search" | "$searchMeta" | "$searchBeta" | "$vectorSearch" => err(31082, format!("Using $search and $vectorSearch aggregation stages {NOT_HERE}{MORE}")),
         "$listSearchIndexes" => err(31082, format!("Using Atlas Search Database Commands and the $listSearchIndexes aggregation stage {NOT_HERE} {MORE}")),
-        "$changeStream" => err(40573, "The $changeStream stage is only supported on replica sets or mongos"),
-        "$changeStreamSplitLargeEvent" => Ok(Stage::Step(Box::new(Given(vec![])))), // refused with a look at its place
         "$listSampledQueries" | "$_analyzeShardKeyReadWriteDistribution" => err(20, format!("{name} is not supported on a standalone mongod")),
         "$listMqlEntities" => err(224, format!("{name} is not allowed with the current configuration. You may need to enable the corresponding feature flag")),
         "$listExtensions" => {
@@ -363,7 +363,7 @@ fn indexes(c: &Coll, host: &str, start: i64, o: &mut Vec<u8>) {
         o.doc("spec", spec);
         o.end(x);
     };
-    one("_id_", &crate::store::id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &admin::id_spec());
+    one("_id_", &crate::store::id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &admin::id_spec(c.rule));
     for i in d.ready() {
         one(&i.def.name, &i.def.key_doc, i.uses.load(Relaxed), i.since, &i.def.to_doc());
     }

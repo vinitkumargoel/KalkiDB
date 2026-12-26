@@ -1,0 +1,418 @@
+//! What a replicated record says besides its document, and the oplog made from that. `local.oplog.rs` is not stored: its
+//! entries are put together from the records of the log when someone reads them.
+use crate::bson::*;
+use crate::err::*;
+use crate::log::{DEL, Log, NOTE, Rec};
+use crate::store::Coll;
+use crate::update::{Touched, Update, seg_cmp};
+use std::cell::{Cell, RefCell};
+
+// The low byte of a trailer's flags is the operation, as the letter the oplog uses.
+pub const INSERT: u8 = b'i';
+/// An update by operators, described by what it changed.
+pub const UPDATE: u8 = b'u';
+/// An update that gave the whole new document.
+pub const REPLACE: u8 = b'r';
+pub const DELETE: u8 = b'd';
+pub const COMMAND: u8 = b'c';
+pub const NOOP: u8 = b'n';
+/// A change other members need but the oplog does not show, such as a capped collection letting go of old documents.
+pub const HIDDEN: u8 = b'x';
+// The optional parts of a trailer follow each other in this order.
+/// Session id (16 bytes), hash of its user (32), transaction number (8).
+pub const SESSION: u32 = 1 << 8;
+/// Number of the statement in its retryable write (4).
+pub const STATEMENT: u32 = 1 << 9;
+/// What an update changed, as a document.
+pub const DIFF: u32 = 1 << 10;
+/// The document before the change.
+pub const BEFORE: u32 = 1 << 11;
+/// An insert that came from an upsert, and a change made by findAndModify: a repeated command must be answered the same way.
+pub const UPSERT: u32 = 1 << 12;
+pub const MODIFY: u32 = 1 << 13;
+/// The change made by findAndModify answered with the document after it.
+pub const AFTER: u32 = 1 << 15;
+/// The record holds the document before the change, or is the one after it, for change streams.
+pub const IMAGES: u32 = 1 << 16;
+/// Part of a transaction.
+pub const TXN: u32 = 1 << 14;
+
+/// Session id, hash of its user, transaction number.
+pub type SessionPart = [u8; 56];
+
+/// A command as the oplog shows it.
+pub struct Command {
+    db: String,
+    cmd: Vec<u8>,
+    /// The collection's uuid.
+    uuid: Option<[u8; 16]>,
+    /// What there was before.
+    old: Option<Vec<u8>>,
+}
+
+/// What the running command wants its next records to say.
+#[derive(Default)]
+struct Note {
+    session: Option<SessionPart>,
+    stmt: Option<i32>,
+    /// Set with stmt when the record itself must tell a retry apart: UPSERT or MODIFY.
+    marks: u32,
+    replacement: bool,
+    /// The newest record gives a whole document.
+    whole: bool,
+    /// The paths an update by operators writes to.
+    touched: Vec<Touched>,
+    hidden: bool,
+    update: bool,
+    diff: Vec<u8>,
+    before: Vec<u8>,
+    images: bool,
+    /// Commands the next change of the catalog stands for.
+    commands: Vec<Command>,
+}
+thread_local! {
+    static NOW: RefCell<Note> = RefCell::default();
+    /// The optime and flags of the last record this thread wrote.
+    static LAST: Cell<(u64, u32)> = const { Cell::new((0, 0)) };
+}
+/// Forgets everything said about an earlier command.
+pub fn begin(session: Option<SessionPart>) {
+    NOW.set(Note { session, ..Default::default() });
+}
+/// The next writes belong to this statement of a retryable write.
+pub fn statement(id: i32, marks: u32) {
+    LAST.set((0, 0));
+    NOW.with_borrow_mut(|n| (n.stmt, n.marks) = (Some(id), marks));
+}
+pub fn wrote(ts: u64, flags: u32) {
+    LAST.set((ts, flags));
+}
+pub fn last() -> (u64, u32) {
+    LAST.get()
+}
+pub fn marks(marks: u32) {
+    NOW.with_borrow_mut(|n| n.marks = marks);
+}
+/// The next changes come from this update.
+pub fn by(u: Option<&Update>) {
+    NOW.with_borrow_mut(|n| (n.replacement, n.touched) = (matches!(u, Some(Update::Replace(_))), u.map_or(vec![], Update::touched)));
+}
+pub fn hidden(yes: bool) {
+    NOW.with_borrow_mut(|n| n.hidden = yes);
+}
+/// Describes the change about to be written. `images`: change streams may ask how the document was before and after it.
+pub fn describe(old: Option<&[u8]>, new: Option<&[u8]>, images: bool) {
+    NOW.with_borrow_mut(|n| {
+        n.diff.clear();
+        n.before.clear();
+        n.images = images;
+        n.update = old.is_some() && new.is_some();
+        n.whole = n.replacement;
+        if let (Some(a), Some(b), false) = (old, new, n.replacement) {
+            let on: Vec<&Touched> = n.touched.iter().collect();
+            diff(a, b, (!on.is_empty()).then_some((&on[..], 0)), &mut n.diff);
+            if on.is_empty() && n.diff.len() + 15 > b.len() {
+                // a pipeline's change that takes more room than the document, by MongoDB's count
+                n.whole = true;
+                n.diff.clear();
+            }
+        }
+        if let Some(a) = old.filter(|_| images || n.marks & MODIFY != 0) {
+            n.before.extend_from_slice(a);
+        }
+    });
+}
+fn command(db: &str, cmd: Vec<u8>, uuid: Option<[u8; 16]>, old: Option<Vec<u8>>) {
+    NOW.with_borrow_mut(|n| n.commands.push(Command { db: db.into(), cmd, uuid, old }));
+}
+/// A command about one collection: {name: collection, ...}.
+fn about(c: &Coll, name: &str, old: Option<Vec<u8>>, rest: impl FnOnce(&mut Vec<u8>)) {
+    if c.local() {
+        return;
+    }
+    let cmd = doc(|o| {
+        o.str(name, c.name());
+        rest(o);
+    });
+    command(c.db_name(), cmd, Some(c.uuid), old);
+}
+pub fn commands() -> Vec<Command> {
+    NOW.with_borrow_mut(|n| std::mem::take(&mut n.commands))
+}
+/// Hands the flags and optional parts for a record of this kind to f.
+pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
+    NOW.with_borrow(|n| {
+        let mut flags = match kind {
+            DEL if n.hidden => HIDDEN,
+            DEL => DELETE,
+            NOTE => COMMAND,
+            _ if !n.update => INSERT,
+            _ if n.whole => REPLACE,
+            _ => UPDATE,
+        } as u32;
+        if n.images && kind != NOTE {
+            flags |= IMAGES;
+        }
+        if n.session.is_none() && n.diff.is_empty() && n.before.is_empty() {
+            return f(flags, &[]);
+        }
+        let mut b = Vec::with_capacity(64 + n.diff.len() + n.before.len());
+        if let Some(s) = &n.session {
+            flags |= SESSION;
+            b.extend_from_slice(s);
+            if let Some(i) = n.stmt {
+                flags |= STATEMENT | n.marks;
+                b.extend_from_slice(&i.to_le_bytes());
+            }
+        }
+        for (bit, d) in [(DIFF, &n.diff), (BEFORE, &n.before)] {
+            if !d.is_empty() {
+                flags |= bit;
+                b.extend_from_slice(d);
+            }
+        }
+        f(flags, &b)
+    })
+}
+
+/// The optional parts of a trailer, taken apart.
+#[derive(Default, Clone, Copy)]
+pub struct Parts<'a> {
+    pub session: Option<&'a SessionPart>,
+    pub stmt: Option<i32>,
+    pub diff: Option<&'a [u8]>,
+    pub before: Option<&'a [u8]>,
+}
+pub fn parts(flags: u32, mut p: &[u8]) -> Parts<'_> {
+    let mut o = Parts::default();
+    if flags & SESSION != 0
+        && let Some((s, rest)) = p.split_first_chunk()
+    {
+        (o.session, p) = (Some(s), rest);
+    }
+    if flags & STATEMENT != 0
+        && let Some((s, rest)) = p.split_first_chunk()
+    {
+        (o.stmt, p) = (Some(i32::from_le_bytes(*s)), rest);
+    }
+    let mut doc = |bit| {
+        let n = if flags & bit != 0 && p.len() >= 5 { rd32(p) as usize } else { return None };
+        let (d, rest) = p.split_at_checked(n)?;
+        p = rest;
+        Some(d)
+    };
+    o.diff = doc(DIFF);
+    o.before = doc(BEFORE);
+    o
+}
+
+// ---- what an update changed ----
+
+/// Which of the paths written to lead through here, and how deep this is. None: compare everything.
+type On<'a> = Option<(&'a [&'a Touched], usize)>;
+/// What an update did to one field that is not as before.
+enum How {
+    /// It gave a new value.
+    Whole,
+    /// It changed something inside.
+    Inside(Vec<u8>),
+}
+fn how(w: &El, n: &El, on: On) -> How {
+    if w.t != n.t || !matches!(n.t, DOC | ARRAY) {
+        return How::Whole;
+    }
+    let mut b = vec![];
+    let Some((list, d)) = on else {
+        if n.t == DOC { diff(w.v, n.v, None, &mut b) } else { diff_array(w.v, n.v, None, &mut b) }
+        return if b.len() < n.v.len() { How::Inside(b) } else { How::Whole };
+    };
+    let part: Vec<&Touched> = list.iter().filter(|t| t.0.get(d).is_some_and(|s| **s == *n.key || s.first() == Some(&b'$') && n.key.iter().all(u8::is_ascii_digit))).copied().collect();
+    if let Some(t) = part.iter().find(|t| t.0.len() == d + 1) {
+        // elements added at the end are told one by one
+        let grown = t.1 && n.t == ARRAY && n.v[4..].starts_with(&w.v[4..w.v.len() - 1]);
+        if !grown {
+            return How::Whole;
+        }
+        diff_array(w.v, n.v, None, &mut b);
+        return How::Inside(b);
+    }
+    if n.t == DOC { diff(w.v, n.v, Some((&part, d + 1)), &mut b) } else { diff_array(w.v, n.v, Some((&part, d + 1)), &mut b) }
+    How::Inside(b)
+}
+/// The difference between two versions of a document in the oplog's own form: d (removed), u (changed), i (new) and s<field>
+/// for a difference inside a field.
+pub fn diff(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
+    let d = o.begin();
+    let (mut gone, mut changed, mut made, mut inner) = (vec![], vec![], vec![], vec![]);
+    // both versions mostly have the same fields in the same order
+    let mut olds = iter(old);
+    let mut ahead: Vec<El> = vec![];
+    for n in iter(new) {
+        let was = match ahead.iter().position(|e| e.key == n.key) {
+            Some(i) => Some(ahead.swap_remove(i)),
+            None => loop {
+                match olds.next() {
+                    Some(e) if e.key == n.key => break Some(e),
+                    Some(e) => ahead.push(e),
+                    None => break None,
+                }
+            },
+        };
+        match was {
+            None => made.push(n),
+            Some(w) if w.t == n.t && w.v == n.v => {}
+            Some(w) => match how(&w, &n, on) {
+                How::Inside(b) => inner.push((n.key, b)),
+                How::Whole => changed.push(n),
+            },
+        }
+    }
+    if on.is_some() {
+        // operators go through their paths in order
+        inner.sort_by(|a, b| seg_cmp(a.0, b.0));
+        changed.sort_by(|a, b| seg_cmp(a.key, b.key));
+    }
+    gone.extend(ahead);
+    gone.extend(olds);
+    if !gone.is_empty() {
+        let x = o.begin_el(DOC, b"d");
+        gone.iter().for_each(|e| o.raw(BOOL, e.key, &[0]));
+        o.end(x);
+    }
+    for (k, list) in [("u", changed), ("i", made)] {
+        if !list.is_empty() {
+            let x = o.begin_el(DOC, k.as_bytes());
+            list.iter().for_each(|e| o.el(e));
+            o.end(x);
+        }
+    }
+    inner.iter().for_each(|(k, b)| o.raw(DOC, &[b"s", *k].concat(), b));
+    o.end(d);
+}
+/// The same for arrays: a: true, l (new length, when shorter), u<index> and s<index>.
+fn diff_array(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
+    let d = o.begin();
+    o.bool("a", true);
+    let n = iter(new).count();
+    if n < iter(old).count() {
+        o.i32("l", n as i32);
+    }
+    let mut olds = iter(old);
+    let written = |i: usize| on.is_none_or(|(list, d)| list.iter().any(|t| t.0.get(d).is_none_or(|s| *s.as_ref() == *idx(i) || s.first() == Some(&b'$'))));
+    for (i, e) in iter(new).enumerate() {
+        match olds.next() {
+            Some(w) if w.t == e.t && w.v == e.v => {}
+            Some(w) if let How::Inside(b) = how(&w, &e, on) => o.raw(DOC, &[b"s", &idx(i)[..]].concat(), &b),
+            None if e.t == NULL && !written(i) => {} // filled up to the place that was written
+            _ => o.raw(e.t, &[b"u", &idx(i)[..]].concat(), e.v),
+        }
+    }
+    o.end(d);
+}
+
+// ---- changes to the catalog ----
+
+pub fn doc(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut o = vec![];
+    let d = o.begin();
+    f(&mut o);
+    o.end(d);
+    o
+}
+pub fn uuid(o: &mut Vec<u8>, key: &str, u: &[u8; 16]) {
+    o.raw(BIN, key.as_bytes(), &[&[16, 0, 0, 0, 4][..], u].concat());
+}
+pub fn created(c: &Coll) {
+    about(c, "create", None, |o| {
+        let x = c.options();
+        x.put(o);
+        if x.view.is_none() && x.clustered.is_none() && x.series.is_none() {
+            o.doc("idIndex", &crate::admin::id_spec(c.rule));
+        }
+    });
+}
+pub fn dropped(c: &Coll, count: usize) {
+    if c.is_view() {
+        return about(c, "drop", Some(doc(|o| o.bool("view", true))), |_| ());
+    }
+    about(c, "drop", Some(doc(|o| o.int("numRecords", count as i64))), |_| ());
+}
+pub fn dropped_db(db: &str) {
+    if db != "local" {
+        command(db, doc(|o| o.i32("dropDatabase", 1)), None, None);
+    }
+}
+/// collMod and other commands that change a collection. `old`: what it was before.
+pub fn altered(c: &Coll, name: &str, old: Vec<u8>, rest: impl FnOnce(&mut Vec<u8>)) {
+    about(c, name, Some(old), rest);
+}
+pub fn renamed(c: &Coll, to: &str, over: Option<&Coll>) {
+    if c.local() {
+        return;
+    }
+    let cmd = doc(|o| {
+        o.str("renameCollection", &c.ns);
+        o.str("to", to);
+        match over {
+            Some(old) => uuid(o, "dropTarget", &old.uuid),
+            None => {}
+        }
+        o.bool("stayTemp", false);
+    });
+    let old = over.map(|c| doc(|o| o.int("numRecords", c.read().ids.count as i64)));
+    command(c.db_name(), cmd, Some(c.uuid), old);
+}
+/// The record of a change to the catalog: `cmds` for the oplog, and beside them the entries that changed.
+pub fn catalog_note(cmds: &[Command], delta: &[u8]) -> Vec<u8> {
+    doc(|o| {
+        let a = o.begin_el(ARRAY, b"cmds");
+        for (i, c) in cmds.iter().enumerate() {
+            let d = o.begin_el(DOC, &idx(i));
+            o.str("ns", &format!("{}.$cmd", c.db));
+            if let Some(u) = &c.uuid {
+                uuid(o, "ui", u);
+            }
+            o.doc("o", &c.cmd);
+            if let Some(old) = &c.old {
+                o.doc("o2", old);
+            }
+            o.end(d);
+        }
+        o.end(a);
+        iter(delta).for_each(|e| o.el(&e));
+    })
+}
+/// A record that changes nothing: it carries a message, and an optime.
+pub fn notice(msg: &str) -> Vec<u8> {
+    noop(&doc(|o| o.str("msg", msg)))
+}
+pub fn noop(d: &[u8]) -> Vec<u8> {
+    doc(|o| o.doc("n", d))
+}
+pub fn indexed(c: &Coll, def: &[u8]) {
+    about(c, "createIndexes", None, |o| {
+        // MongoDB has the options between the version and the key
+        let last = |e: &El| matches!(e.key, b"key" | b"name");
+        iter(def).filter(|e| e.key == b"v").for_each(|e| o.el(&e));
+        iter(def).filter(|e| e.key != b"v" && !last(e)).for_each(|e| o.el(&e));
+        iter(def).filter(last).for_each(|e| o.el(&e));
+    });
+}
+pub fn unindexed(c: &Coll, def: &[u8]) {
+    about(c, "dropIndexes", Some(def.to_vec()), |o| o.str("index", opt_str(def, "name").unwrap_or("")));
+}
+/// Finds the record with this optime.
+pub fn find<T>(log: &Log, ts: u64, f: impl Fn(&Rec) -> Option<T>) -> Res<T> {
+    let _still = log.reading.read().unwrap();
+    let mut at = log.seek(ts - 1);
+    let mut hit = None;
+    log.walk(&mut at, &mut |_, r| match r.stamp() {
+        Some(s) if s.ts == ts => {
+            hit = f(r);
+            false
+        }
+        Some(s) => s.ts < ts,
+        None => true,
+    });
+    hit.map_or_else(|| err(217, "Incomplete history detected: the oplog no longer holds what an earlier run of this write did"), Ok)
+}

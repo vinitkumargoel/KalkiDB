@@ -5,6 +5,9 @@ use crate::cmd::ready;
 use crate::err::*;
 use crate::expr::Ex;
 use crate::index::Index;
+use crate::log::Log;
+use crate::mvcc::WAIT;
+use crate::options::Options;
 use crate::out::check_target;
 use crate::query::{M, Path};
 use crate::stage::{At, choice, fields, named, path, variables};
@@ -86,7 +89,8 @@ impl Merge {
         env.run.free(&self.r.ns())?;
         let (mut first, mut alone) = (None, false);
         let mut docs = agg::docs(&self.batch).peekable();
-        while docs.peek().is_some() {
+        let mut again = None; // a transaction was in its way
+        while again.is_some() || docs.peek().is_some() {
             let Some(c) = self.r.target(env)? else {
                 alone = true;
                 break;
@@ -97,16 +101,28 @@ impl Merge {
             }
             let which = self.r.index(&d)?;
             for _ in 0..MANY {
-                let Some(doc) = docs.next() else { break };
-                let vars = if self.r.lets.is_empty() { None } else { docs.next() };
+                let (doc, vars) = match again.take() {
+                    Some(x) => x,
+                    None => {
+                        let Some(doc) = docs.next() else { break };
+                        (doc, if self.r.lets.is_empty() { None } else { docs.next() })
+                    }
+                };
                 match self.r.put(env, &c, &mut d, which, self.pipe.as_deref(), doc, vars) {
                     Ok(true) => env.run.changes += 1,
                     Ok(false) => alone = true,
+                    Err(e) if e.code == WAIT => {
+                        again = Some((doc, vars));
+                        break;
+                    }
                     Err(e) if e.code <= 0 || matches!(e.code, TIMEOUT | INTERRUPTED) => return Err(e),
                     Err(e) => first = first.or(Some(e)),
                 }
             }
             drop(d);
+            if again.is_some() {
+                env.db.wait()?;
+            }
             env.run.tick(0)?;
         }
         drop(docs);
@@ -197,7 +213,7 @@ impl Rules {
     fn target(&self, env: &Env) -> Res<Option<Arc<Coll>>> {
         let ns = self.ns();
         match env.db.coll(&ns)? {
-            None if self.missed == Missed::Insert => env.db.create(&ns, None).map(Some),
+            None if self.missed == Missed::Insert => env.db.create(&ns, Options::default()).map(Some),
             c => Ok(c),
         }
     }
@@ -246,12 +262,12 @@ impl Rules {
                 return Ok(false);
             }
             let mut buf = vec![];
-            return d.insert(log, c, ready(doc, true, &mut buf)?).map(|_| true).map_err(|e| self.failed(e));
+            return store(c, d, log, None, ready(doc, true, &mut buf)?).map_err(|e| self.failed(e));
         };
         let u = match (&self.matched, pipe) {
             (Matched::Fail, _) => {
                 let mut buf = vec![];
-                return d.insert(log, c, ready(doc, true, &mut buf)?).map(|_| true).map_err(|e| self.failed(e));
+                return store(c, d, log, None, ready(doc, true, &mut buf)?).map_err(|e| self.failed(e));
             }
             (Matched::Keep, _) => return Ok(true),
             (Matched::Replace, _) => Update::Replace(doc.to_vec()),
@@ -273,7 +289,7 @@ impl Rules {
         let Some(old) = d.doc(log, rid) else { return Ok(false) };
         let (new, _) = u.apply(old, &M::True, false).map_err(|e| self.failed(e))?;
         if new != old {
-            d.replace(log, c, rid, &new).map_err(|e| self.failed(e))?;
+            store(c, d, log, Some((rid, old)), &new).map_err(|e| self.failed(e))?;
         }
         Ok(true)
     }
@@ -290,6 +306,15 @@ impl Rules {
         let e = if fails { e } else { e.writing("update") };
         if what.is_empty() { e } else { e.inside(what) }
     }
+}
+/// Stores a document the way its collection wants it, in place of an old one or as a new one.
+fn store(c: &Coll, d: &mut Data, log: &Log, old: Option<(u32, &[u8])>, doc: &[u8]) -> Res<bool> {
+    let new = crate::cmd::fit(c, doc, old.map(|o| o.1), false)?;
+    match old {
+        Some((rid, _)) => d.replace(log, c, rid, &new)?,
+        None => _ = d.insert(log, c, &new)?,
+    }
+    Ok(true)
 }
 fn joined_on(e: &El) -> Res<Vec<Path>> {
     let mut v: Vec<Path> = vec![];
