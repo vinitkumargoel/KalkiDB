@@ -24,6 +24,7 @@ mod query;
 mod regex;
 mod rights;
 mod server;
+mod spec;
 mod state;
 mod status;
 mod stem;

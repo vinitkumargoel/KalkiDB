@@ -3,7 +3,7 @@ use crate::bson::*;
 use crate::collation;
 use crate::err::*;
 use crate::expr;
-use crate::index::NO_RID;
+use crate::index::{Index, NO_RID};
 use crate::log::Log;
 use crate::plan::{self, Access, Choice, Plan, Want};
 use crate::project::Proj;
@@ -90,10 +90,16 @@ pub struct Query {
     pub fields: Option<Vec<String>>,
     /// The projection, while there are index filters.
     pub proj: Option<Vec<u8>>,
+    /// Answers from an index alone show missing fields as null, as MongoDB's do.
+    pub nulls: bool,
+    /// Gives the index keys that were met in place of the documents.
+    pub keys: bool,
+    /// find's min and max; either may be empty.
+    pub bounds: Option<Box<[Vec<u8>; 2]>>,
 }
 impl Default for Query {
     fn default() -> Query {
-        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None }
+        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None }
     }
 }
 
@@ -112,23 +118,26 @@ pub struct Scan {
     /// Documents already given, when a plan can meet one twice.
     seen: Option<HashSet<u32>>,
     done: bool,
+    nulls: bool,
+    keys: bool,
 }
 const CHUNK: i64 = 512;
 
 impl Scan {
-    fn new(a: Access) -> Scan {
+    fn new(a: Access, q: &Query) -> Scan {
         let seen = match &a {
             Access::Or(_) | Access::Index { dedup: true, .. } => Some(HashSet::new()),
             _ => None,
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
-        Scan { access, branch: 0, at: At::default(), seen, done: false }
+        Scan { access, branch: 0, at: At::default(), seen, done: false, nulls: q.nulls, keys: q.keys }
     }
     /// Looks at up to CHUNK entries under one lock, passing each match on until f says stop.
     fn step(&mut self, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
         let exact = m.has_expr(); // expressions can fail, and then the query does
         // costly filters and stages look at fewer documents per lock
         let mut left = CHUNK;
+        let (nulls, keys) = (self.nulls, self.keys);
         let per = 1 + m.weight() as i64 / 64;
         let (from, mut paid) = (work::done(), 0);
         let mut buf = Vec::new();
@@ -139,11 +148,14 @@ impl Scan {
                 return Ok(true);
             };
             let at = &mut self.at;
-            let mut give = |rid: u32, doc: &[u8], run: &mut Run, seen: &mut Option<HashSet<u32>>| -> Res<bool> {
+            let mut give = |rid: u32, doc: &[u8], run: &mut Run, seen: &mut Option<HashSet<u32>>, by: Option<(&Index, &[u8])>| -> Res<bool> {
                 let hit = if exact { m.check(doc)? } else { m.matches(doc) };
                 work::check()?;
                 if !hit || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
                     return Ok(true);
+                }
+                if keys {
+                    return f(rid, &by.map_or(EMPTY.to_vec(), |(i, k)| i.def.values_of(doc, k).unwrap_or(EMPTY.to_vec())), run);
                 }
                 f(rid, doc, run)
             };
@@ -163,7 +175,12 @@ impl Scan {
                     run.keys += 1;
                     if let Some(rid) = d.find_id(log, &e) {
                         run.docs += 1;
-                        if !give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen)? {
+                        let doc = d.doc(log, rid).unwrap();
+                        if keys {
+                            if m.matches(doc) && !f(rid, &only_id(doc), run)? {
+                                return Ok(false);
+                            }
+                        } else if !give(rid, doc, run, &mut self.seen, None)? {
                             return Ok(false);
                         }
                     }
@@ -204,7 +221,7 @@ impl Scan {
                             log.prefetch(off, 1 << 20);
                         }
                         run.docs += 1;
-                        if !give(rid, log.rec(off).data, run, &mut self.seen)? {
+                        if !give(rid, log.rec(off).data, run, &mut self.seen, None)? {
                             return Ok(false);
                         }
                     }
@@ -272,12 +289,12 @@ impl Scan {
                             let mut id = None;
                             for (n, (path, desc)) in ix.def.key.iter().enumerate() {
                                 let from = fake.len();
-                                let Some((used, missing)) = ix.readable(n).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
+                                let Some((used, missing)) = ix.readable(n, nulls).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
                                     // a value keys cannot give back arrived after planning
                                     return err(KILLED, "query plan killed :: the index no longer covers the query");
                                 };
                                 o += used;
-                                if missing && fake[from] == NULL {
+                                if missing && !nulls && fake[from] == NULL {
                                     fake.truncate(from);
                                 } else if path.s == "_id" && n > 0 {
                                     id = Some(from..fake.len());
@@ -288,12 +305,12 @@ impl Scan {
                             }
                             fake.end(s);
                             if *covered {
-                                go = give(rid, &fake, run, &mut self.seen)?;
+                                go = give(rid, &fake, run, &mut self.seen, None)?;
                             }
                         }
                         if !*covered && on_key.as_ref().is_none_or(|m| m.matches(&fake)) {
                             run.docs += 1;
-                            go = give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen)?;
+                            go = give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen, Some((ix, &buf[..buf.len() - 4])))?;
                         }
                         if !go || left <= 0 {
                             std::mem::swap(&mut at.key, &mut buf);
@@ -309,6 +326,28 @@ impl Scan {
     }
 }
 
+/// {_id: ..} of a document.
+fn only_id(doc: &[u8]) -> Vec<u8> {
+    let mut o = vec![];
+    let at = o.begin();
+    get(doc, b"_id").iter().for_each(|e| o.el(e));
+    o.end(at);
+    o
+}
+/// The key by which a plan meets a document.
+fn key_met(d: &Data, a: &[Access], doc: &[u8]) -> Vec<u8> {
+    a.iter()
+        .find_map(|a| match a {
+            Access::Ids(_) => Some(only_id(doc)),
+            Access::Index { name, ranges, .. } => {
+                let i = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name)?;
+                let k = i.keys(doc).ok()?.v.into_iter().find(|k| ranges.iter().any(|(lo, hi)| k >= lo && k < hi))?;
+                i.def.values_of(doc, &k)
+            }
+            _ => None,
+        })
+        .unwrap_or(EMPTY.to_vec())
+}
 /// Is this a collection of the server itself, which notablescan leaves alone?
 fn ours(ns: &str) -> bool {
     matches!(ns.split('.').next(), Some("admin" | "config" | "local"))
@@ -326,7 +365,7 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
     loop {
         let d = c.look()?;
         let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]) };
+        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: q.bounds.as_deref() };
         match plan::choose(&d, &w)? {
             // settings that no plan can follow are passed over
             Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.1 && !o.0.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
@@ -435,6 +474,9 @@ pub fn values(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El)) {
         },
         (Some((s, rest)), ARRAY) => {
             if let Some(e) = crate::query::seg_index(s).and_then(|i| iter(v.v).nth(i)) {
+                if rest.is_empty() {
+                    return f(&e); // an array in an array counts as one value
+                }
                 return values(&e, rest, f);
             }
             let mut any = false;
@@ -460,6 +502,8 @@ pub struct Cursor {
     list: Option<std::vec::IntoIter<u32>>,
     pub skip: i64,
     pub left: i64, // -1: no limit
+    /// Whoever shows the documents is to add their record ids.
+    pub rids: bool,
     pub done: bool,
 }
 const SORT_MEM: usize = 100 << 20;
@@ -467,7 +511,7 @@ const SORT_MEM: usize = 100 << 20;
 impl Cursor {
     pub fn open(db: &Db, c: Arc<Coll>, q: Query, run: &mut Run) -> Res<Cursor> {
         let plan = make_plan(db, &c, &q, run)?;
-        let mut cu = Cursor { scan: Scan::new(plan.access.clone()), skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, done: false };
+        let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, done: false };
         if !cu.plan.sorted {
             cu.sort(db, run)?;
         }
@@ -546,7 +590,8 @@ impl Cursor {
                     if let Some(doc) = d.doc(&db.log, rid) {
                         work::spend(1)?;
                         run.docs += scan.access.iter().any(|a| matches!(a, Access::Index { covered: true, .. })) as u64;
-                        if q.filter.matches(doc) && !take(rid, doc, run)? {
+                        let met = if q.keys { key_met(&d, &scan.access, doc) } else { vec![] };
+                        if q.filter.matches(doc) && !take(rid, if q.keys { &met } else { doc }, run)? {
                             go = false;
                             break;
                         }
@@ -723,12 +768,12 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     // through the same index: one with gaps would otherwise see less than this does, and the upsert would never end
     let hint = q.hint.as_ref().and_then(|h| get(h, b""));
     let only = state::allowed(c, q, run);
-    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]) };
+    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
         Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true },
     };
-    let mut s = Scan::new(p.access);
+    let mut s = Scan::new(p.access, &Query::default());
     let mut hit = false;
     while !s.done && !hit {
         s.step(d, &db.log, m, run, &mut |_, _, _| {

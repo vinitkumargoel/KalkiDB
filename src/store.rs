@@ -8,6 +8,7 @@ use crate::btree::Tree;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::index::*;
+use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
 use crate::log::{DEL, Log, PUT};
 use crate::options::Options;
@@ -979,6 +980,7 @@ impl Data {
         for (n, i) in self.trees(rid).enumerate() {
             // untouched fields mean untouched keys
             if i.def.partial.is_none()
+                && matches!(i.def.kind, Kind::Plain | Kind::Hashed)
                 && i.def.key.iter().all(|(p, _)| {
                     let f = |d| get(d, &p.segs[0]).map(|e| (e.t, e.v));
                     f(old) == f(doc)

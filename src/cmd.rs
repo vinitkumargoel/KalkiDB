@@ -847,7 +847,21 @@ pub fn hint(d: &[u8]) -> Option<Vec<u8>> {
 }
 pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
     match get(d, key.as_bytes()) {
-        Some(s) if s.t == DOC => expr::parse_sort(&s).or_else(|e| bad(e.msg.replace("$sort key ordering", "Failed to parse sort: sort key ordering"))),
+        Some(s) if s.t == DOC && iter(s.v).any(|e| e.key == b"$natural") => {
+            let mut it = iter(s.v);
+            let back = match (it.next().unwrap(), it.next()) {
+                (e, None) if e.is_num() && e.as_f64().abs() == 1.0 => e.as_f64() < 0.0,
+                _ => return bad("$natural sort cannot be set to a value other than -1 or 1."),
+            };
+            Ok(vec![(query::Path::new("$natural"), back)])
+        }
+        Some(s) if s.t == DOC => {
+            iter(s.v).try_for_each(|e| field_path(&String::from_utf8_lossy(e.key)))?;
+            if iter(s.v).count() > 32 {
+                return err(13103, "too many compound keys");
+            }
+            expr::parse_sort(&s).or_else(|e| bad(e.msg.replace("$sort key ordering", "Failed to parse sort: sort key ordering")))
+        }
         None => Ok(vec![]),
         Some(s) if s.t == NULL => Ok(vec![]),
         Some(s) => err(TYPE, format!("BSON field 'sort' is the wrong type '{}', expected type 'object'", type_name(s.t))),
@@ -856,7 +870,59 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
 
 // ---- reading ----
 
+/// Checks the types and ranges of find's options.
+fn find_options(b: &[u8]) -> Res<()> {
+    for e in iter(b).skip(1) {
+        let k = || String::from_utf8_lossy(e.key).into_owned();
+        match e.key {
+            b"filter" | b"sort" | b"projection" | b"collation" | b"min" | b"max" => {
+                if e.t != DOC {
+                    return err(TYPE, format!("Expected field {} to be of type object", k()));
+                }
+            }
+            b"limit" | b"skip" | b"batchSize" if e.t != NULL => {
+                if !e.is_num() {
+                    return err(TYPE, format!("BSON field 'find.{}' is the wrong type '{}', expected types '[decimal, int, long, double]'", k(), type_name(e.t)));
+                }
+                if e.as_f64() <= -1.0 {
+                    return bad(format!("BSON field '{}' value must be >= 0, actual value '{}'", k(), e.as_f64() as i64));
+                }
+            }
+            b"let" | b"readConcern" if !matches!(e.t, DOC | NULL) => return err(TYPE, format!("BSON field 'find.{}' is the wrong type '{}', expected type 'object'", k(), type_name(e.t))),
+            b"singleBatch" | b"allowDiskUse" | b"noCursorTimeout" | b"tailable" | b"awaitData" | b"allowPartialResults" | b"returnKey" | b"showRecordId" if e.t != BOOL => {
+                return err(TYPE, format!("Field '{}' should be a boolean value, but found: {}", k(), type_name(e.t)));
+            }
+            b"oplogReplay" if e.t != BOOL => return err(TYPE, "Expected field oplogReplay to be of type bool"),
+            b"hint" if !matches!(e.t, DOC | STR) => return err(PARSE, "Hint must be a string or an object"),
+            b"writeConcern" if e.t == DOC => return err(72, "Command does not support writeConcern"),
+            _ => {}
+        }
+    }
+    if opt_bool(b, "awaitData", false) && !opt_bool(b, "tailable", false) {
+        return err(PARSE, "Cannot set 'awaitData' without also setting 'tailable'");
+    }
+    Ok(())
+}
+/// The name of a field to sort by, as MongoDB takes them.
+fn field_path(s: &str) -> Res<()> {
+    if s.is_empty() {
+        return err(40352, "FieldPath cannot be constructed with empty string");
+    }
+    if s.ends_with('.') {
+        return err(40353, "FieldPath must not end with a '.'.");
+    }
+    for part in s.split('.') {
+        if part.is_empty() {
+            return err(15998, "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not be empty strings.");
+        }
+        if part.starts_with('$') && !matches!(part, "$id" | "$ref" | "$db") {
+            return err(16410, format!("Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not start with '$', given '{part}'."));
+        }
+    }
+    Ok(())
+}
 pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
+    find_options(b)?;
     let filter = cx.filter(get(b, b"filter"))?;
     let proj = match get(b, b"projection") {
         Some(p) if p.t == DOC && !is_empty(p.v) => {
@@ -870,14 +936,19 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
         _ => None,
     };
     let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0));
-    if skip < 0 {
-        return err(51024, format!("BSON field 'skip' value must be >= 0, actual value '{skip}'"));
-    }
-    if limit < 0 {
-        return err(51024, format!("BSON field 'limit' value must be >= 0, actual value '{limit}'"));
-    }
-    let fields = proj.as_ref().and_then(|p| p.covered_fields());
-    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b), fields, proj: state::projection(b) }, proj))
+    let keys = opt_bool(b, "returnKey", false);
+    let fields = proj.as_ref().filter(|_| !keys).and_then(|p| p.covered_fields());
+    let bounds = match ["min", "max"].map(|k| opt_doc(b, k)) {
+        [a, z] if is_empty(a) && is_empty(z) => None,
+        [a, z] => {
+            let names = |d| iter(d).map(|e| e.key.to_vec()).collect::<Vec<_>>();
+            if !is_empty(a) && !is_empty(z) && names(a) != names(z) {
+                return err(51176, "min and max must have the same field names");
+            }
+            Some(Box::new([a.to_vec(), z.to_vec()]))
+        }
+    };
+    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b), fields, proj: state::projection(b), nulls: true, keys, bounds }, proj.filter(|_| !keys)))
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -902,6 +973,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (srv, b) = (cx.srv, cx.body);
     let ns = cx.ns()?;
     let coll = srv.db.any(&ns)?;
+    find_options(b)?;
     collate("find", b, coll.as_deref())?;
     if coll.as_ref().is_some_and(|c| c.is_view()) || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
         for k in ["min", "max", "returnKey", "showRecordId"] {
@@ -953,7 +1025,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.end(c);
         return Ok(());
     }
-    for k in ["min", "max", "returnKey", "showRecordId", "tailable"] {
+    for k in ["tailable"] {
         if get(b, k.as_bytes()).is_some_and(|e| if e.t == DOC { !is_empty(e.v) } else { e.truthy() }) {
             return err(115, format!("find option '{k}' is not supported"));
         }
@@ -961,15 +1033,14 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (q, proj) = find_query(cx, b)?;
     let single = opt_bool(b, "singleBatch", false);
     let batch = opt_int(b, "batchSize", 101);
-    if batch < 0 {
-        return err(51024, format!("BSON field 'batchSize' value must be >= 0, actual value '{batch}'"));
-    }
     let Some(coll) = coll else {
         cx.run.plan.push_str("EOF");
         return open_cursor(cx, Kind::List(vec![], 0), ns, 0, true, false, o);
     };
-    let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none();
-    let cu = Cursor::open(&srv.db, coll, q, &mut cx.run)?;
+    let rids = opt_bool(b, "showRecordId", false) && !q.keys && !get(opt_doc(b, "projection"), b"$recordId").is_some_and(|e| !e.truthy());
+    let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none() && !q.keys;
+    let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run)?;
+    cu.rids = rids;
     open_cursor(cx, Kind::Find(Box::new(cu), proj), ns, batch as usize, single, light, o)
 }
 /// Writes the first batch and keeps the cursor when there may be more.
@@ -1040,9 +1111,16 @@ impl Cur {
         let more = match &mut self.kind {
             Kind::Find(c, p) => {
                 let m = if p.is_some() { c.q.filter.clone() } else { M::True };
-                c.each(db, &mut cx.run, &mut |_, d| {
+                let rids = c.rids;
+                c.each(db, &mut cx.run, &mut |rid, d| {
                     o.raw(DOC, &idx(i), &[]);
+                    let at = o.len();
                     exec::emit(d, p, &m, o)?;
+                    if rids {
+                        o.pop();
+                        o.i64("$recordId", rid as i64 + 1);
+                        o.end(at);
+                    }
                     i += 1;
                     Ok(i < n && o.len() - start < BATCH_BYTES)
                 })?;
