@@ -235,6 +235,10 @@ pub fn truthy(e: &El) -> bool {
 
 // ---- reading ----
 
+/// Is this a name with a dollar that cannot be in a path? The fields of a DBRef can.
+pub fn bad_dollar(s: &str) -> bool {
+    s.starts_with('$') && !matches!(s, "$id" | "$ref" | "$db")
+}
 pub fn path_segs(p: &str) -> Res<Vec<Box<[u8]>>> {
     const HINT: &str = "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by ::";
     if p.is_empty() {
@@ -247,7 +251,7 @@ pub fn path_segs(p: &str) -> Res<Vec<Box<[u8]>>> {
         if s.is_empty() {
             return err(15998, format!("{HINT} FieldPath field names may not be empty strings."));
         }
-        if s.starts_with('$') && !crate::project::dbref(s) {
+        if bad_dollar(s) {
             return err(16410, format!("{HINT} FieldPath field names may not start with '$', given '{s}'."));
         }
         if s.contains('\0') {

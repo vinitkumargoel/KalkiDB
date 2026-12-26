@@ -740,7 +740,7 @@ pub fn plain_name(stage: &str, name: &str) -> Res<()> {
     let bad = |code, why: String| err(code, format!("{stage} pipeline names must follow the naming rules of field path expressions. :: caused by :: FieldPath field names may not {why}"));
     match name {
         "" => bad(15998, "be empty strings.".into()),
-        n if n.starts_with('$') => bad(16410, format!("start with '$', given '{n}'.")),
+        n if expr::bad_dollar(n) => bad(16410, format!("start with '$', given '{n}'.")),
         n if n.contains('.') => bad(16412, format!("contain '.', given '{n}'.")),
         _ => Ok(()),
     }

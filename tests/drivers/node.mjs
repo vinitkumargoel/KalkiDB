@@ -1,8 +1,11 @@
 // The checks with MongoDB's Node.js driver. usage: node node.mjs <uri>
-import { MongoClient, ObjectId, Decimal128, Long, Binary, Timestamp, GridFSBucket, MinKey } from "mongodb";
+import mongodb from "mongodb";
+const { MongoClient, ObjectId, Decimal128, Long, Binary, Timestamp, GridFSBucket, MinKey } = mongodb;
+const NAME = `drv_node${process.env.VERSION ?? ""}`;
 const uri = process.argv[2];
-const client = new MongoClient(uri);
-const db = client.db("drv_node");
+const client = new MongoClient(uri, process.env.VERSION === "3" ? { useUnifiedTopology: true } : {});
+await client.connect();
+const db = client.db(NAME);
 const c = db.collection("c");
 async function check(name, f) {
   let r;
@@ -10,7 +13,6 @@ async function check(name, f) {
   console.log(`${name}: ${JSON.stringify(r)}`);
 }
 const later = (ms) => new Promise((r) => setTimeout(r, ms));
-await client.connect();
 await db.dropDatabase();
 await check("insert", async () => (await c.insertMany(Array.from({ length: 1000 }, (_, i) => ({ _id: i, a: i % 10, s: "x".repeat(i) })))).insertedCount);
 await check("cursor", async () => { let n = 0; for await (const d of c.find({ a: { $gt: 3 } }).sort({ _id: -1 }).batchSize(37)) n += d._id; return n; });
@@ -19,13 +21,13 @@ await check("update", async () => { const r = await c.updateMany({ a: 1 }, { $in
 await check("upsert", async () => { const r = await c.updateOne({ _id: "u" }, { $set: { b: 1 } }, { upsert: true }); return [r.upsertedId, r.upsertedCount]; });
 await check("duplicate", () => c.insertOne({ _id: 1 }));
 await check("unordered bulk", async () => { try { await c.bulkWrite([{ insertOne: { document: { _id: 1 } } }, { insertOne: { document: { _id: 5000 } } }, { deleteOne: { filter: { _id: 2 } } }], { ordered: false }); } catch (e) { return [e.code, e.result.insertedCount, e.result.deletedCount, e.writeErrors.length]; } });
-await check("client bulkWrite", async () => { const r = await client.bulkWrite([{ namespace: "drv_node.c", name: "insertOne", document: { _id: 6000 } }, { namespace: "drv_node.d", name: "insertOne", document: { _id: 1 } }]); return r.insertedCount; });
-await check("find and modify", async () => (await c.findOneAndUpdate({ _id: 3 }, { $set: { z: 1 } }, { returnDocument: "after", projection: { s: 0 } })));
+await check("client bulkWrite", async () => { const r = await client.bulkWrite([{ namespace: NAME + ".c", name: "insertOne", document: { _id: 6000 } }, { namespace: NAME + ".d", name: "insertOne", document: { _id: 1 } }]); return r.insertedCount; });
+await check("find and modify", async () => (await c.findOneAndUpdate({ _id: 3 }, { $set: { z: 1 } }, { returnDocument: "after", returnOriginal: false, projection: { s: 0 } }).then((r) => r.lastErrorObject ? r.value : r)));
 await check("aggregate", async () => c.aggregate([{ $match: { a: { $type: "number" } } }, { $group: { _id: "$a", n: { $sum: 1 } } }, { $sort: { _id: 1 } }]).toArray());
 await check("indexes", async () => { await c.createIndex({ a: 1, _id: -1 }, { name: "ai" }); await c.createIndex({ n: 1 }, { sparse: true, unique: false }); return (await c.indexes()).map((i) => i.name).sort(); });
 await check("explain", async () => JSON.stringify(await c.find({ a: 3 }).explain("queryPlanner")).includes("IXSCAN"));
 await check("types", async () => {
-  const d = { _id: "t", o: new ObjectId("65a1b2c3d4e5f60718293a4b"), d: Decimal128.fromString("1.10"), l: Long.fromString("9007199254740993"), b: new Binary(Buffer.from("hi")), t: new Date(0), ts: new Timestamp({ t: 1, i: 2 }), r: /a/i, m: new MinKey(), n: null };
+  const d = { _id: "t", o: new ObjectId("65a1b2c3d4e5f60718293a4b"), d: Decimal128.fromString("1.10"), l: Long.fromString("9007199254740993"), b: new Binary(Buffer.from("hi")), t: new Date(0), ts: process.env.VERSION === "3" ? new Timestamp(2, 1) : new Timestamp({ t: 1, i: 2 }), r: /a/i, m: new MinKey(), n: null };
   await c.insertOne(d); return c.findOne({ _id: "t" }, { promoteLongs: false });
 });
 await check("count and distinct", async () => [await c.countDocuments({ a: 4 }), (await c.distinct("a")).length, (await db.listCollections().toArray()).map((x) => x.name).sort()]);
@@ -55,6 +57,6 @@ await check("GridFS", async () => {
   await new Promise((ok, no) => b.openUploadStream("f").on("finish", ok).on("error", no).end(data));
   const parts = []; for await (const p of b.openDownloadStreamByName("f")) parts.push(p); return Buffer.concat(parts).equals(data);
 });
-for (const z of ["zlib", "none"]) await check(`compression ${z}`, async () => { const k = new MongoClient(uri, { compressors: z }); const n = await k.db("drv_node").collection("c").countDocuments({ a: 5 }); await k.close(); return n; });
-await check("stable API", async () => { const k = new MongoClient(uri, { serverApi: { version: "1", strict: true, deprecationErrors: true } }); const n = await k.db("drv_node").collection("c").countDocuments({ a: 5 }); await k.close(); return n; });
+for (const z of ["zlib", "none"]) await check(`compression ${z}`, async () => { const k = new MongoClient(uri, { compressors: z }); const n = await k.db(NAME).collection("c").countDocuments({ a: 5 }); await k.close(); return n; });
+await check("stable API", async () => { const k = new MongoClient(uri, { serverApi: { version: "1", strict: true, deprecationErrors: true } }); const n = await k.db(NAME).collection("c").countDocuments({ a: 5 }); await k.close(); return n; });
 await client.close();

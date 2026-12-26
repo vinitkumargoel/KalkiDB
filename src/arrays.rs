@@ -250,6 +250,7 @@ fn zip<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         if v.t != ARRAY {
             return err(34468, format!("$zip found a non-array expression in input: {}", show(&v.el())));
         }
+        work::spend(4 + v.b.len() / 8)?;
         all.push(v);
     }
     let size: usize = all.iter().map(|v| v.b.len()).sum();

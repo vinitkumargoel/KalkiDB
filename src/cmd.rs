@@ -267,6 +267,10 @@ pub struct Session {
     pub met: bool,
     /// The ways to compress messages that it and this server both know.
     pub packs: Vec<&'static str>,
+    /// The sender of its message takes any number of replies.
+    pub exhaust: bool,
+    /// The message that is taken as sent once the reply before it is out.
+    pub next: Option<Vec<u8>>,
     /// The session of its newest command, and when that was noted.
     pub last: ([u8; 16], i64),
 }
@@ -524,6 +528,7 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
     };
     // the sender wants no reply
     let quiet = op == 2013 && rd32(&m[16..]) & MORE_TO_COME != 0;
+    sess.exhaust = op == 2013 && !quiet && rd32(&m[16..]) & EXHAUST != 0;
     o.extend_from_slice(&[0; 4]);
     o.extend_from_slice(&(srv.next_op.load(Relaxed) as u32).to_le_bytes());
     o.extend_from_slice(&m[4..8]);
@@ -574,6 +579,10 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
         }
     };
     o.end(at);
+    if let (true, Ok((body, _))) = (sess.exhaust, &parsed) {
+        sess.next = once_more(body, &o[start..]);
+        o[start + 16] |= (MORE_TO_COME * sess.next.is_some() as u32) as u8;
+    }
     stats.add(status::REQUESTS, 1);
     stats.add(status::BYTES_IN, m.len() as u64);
     if quiet {
@@ -595,9 +604,25 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
 type Parsed<'a> = (&'a [u8], Vec<(&'a str, &'a [u8])>);
 const CHECKSUM: u32 = 1;
 const MORE_TO_COME: u32 = 2;
+const EXHAUST: u32 = 1 << 16;
 /// Flags in the lower half change what a message means, so one we don't know can't be passed over.
 const REQUIRED: u32 = 0xFFFF;
 
+/// The message that a client would send after this reply, when it is one that goes on without asking: the next getMore of a cursor
+/// that has more, or, after a hello that waits for news, one that knows this reply's topology version.
+fn once_more(body: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
+    let more = iter(body).next().is_some_and(|e| e.key == b"getMore") && get_path(&reply[21..], b"cursor.id").is_some_and(|e| e.as_i64() != Some(0));
+    let seen = get(&reply[21..], b"topologyVersion").filter(|_| opt_int(body, "maxAwaitTimeMS", 0) > 0);
+    let seen = if more { El::MISSING } else { seen? };
+    let mut m = [&[0; 4], &reply[4..8], &[0; 4], &2013u32.to_le_bytes(), &EXHAUST.to_le_bytes()].concat();
+    m.push(0);
+    let d = m.begin();
+    iter(body).for_each(|e| m.el(if e.key == seen.key { &seen } else { &e }));
+    m.end(d);
+    let n = m.len() as u32;
+    m[..4].copy_from_slice(&n.to_le_bytes());
+    Some(m)
+}
 /// Checks a document in a message.
 fn taken(p: &[u8]) -> Result<&[u8], Option<Err>> {
     validate_sent(p).map_err(|f| {
@@ -770,9 +795,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         status::note(Event::UnknownCommand, 1);
         return fail(&Err { code: 59, msg: format!("no such command: '{name}'"), extra: vec![] }, o);
     };
-    // a command that a fail point meets may have to sleep
+    // a command that a fail point meets may have to sleep, and batches that follow each other would hold up other clients
     let test = failpoint::any();
-    if (sp.2 || test) && !pooled {
+    if (sp.2 || test || sess.exhaust && name == "getMore") && !pooled {
         return Ran::Moves;
     }
     let (some, mut halt) = (std::cell::OnceCell::new(), Halt::No);
@@ -1964,7 +1989,7 @@ fn field_path(s: &str) -> Res<()> {
         if part.is_empty() {
             return err(15998, "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not be empty strings.");
         }
-        if part.starts_with('$') && !crate::project::dbref(part) {
+        if expr::bad_dollar(part) {
             return err(16410, format!("Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not start with '$', given '{part}'."));
         }
     }
@@ -2981,16 +3006,11 @@ fn writable(cx: &Cx) -> Res<()> {
     }
     // what a collection with a new shard key is called while it is filled
     let filling = mesh::part() == Part::Shard && name.starts_with("system.resharding.");
-    if matches!(name, "system.views" | "system.profile") {
-        return err(73, format!("cannot write to {}.{name}", cx.db));
+    match name {
+        "system.profile" | "system.views" => err(73, format!("cannot write to {}.{name}", cx.db)),
+        _ if name.starts_with("system.") && !crate::store::plain_system(cx.db, name) && !filling => err(73, format!("Invalid system namespace: {}.{name}", cx.db)),
+        _ => Ok(()),
     }
-    if name.starts_with("system.") && name != "system.js" && !filling {
-        return err(73, format!("Invalid system namespace: {}.{name}", cx.db));
-    }
-    if cx.db.len() + name.len() >= 255 {
-        return err(73, format!("Fully qualified namespace is too long. Namespace: {}.{name} Max: 255", cx.db));
-    }
-    Ok(())
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
 pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {

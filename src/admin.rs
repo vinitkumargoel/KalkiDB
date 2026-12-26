@@ -112,6 +112,8 @@ static ALONE: LazyLock<[u8; 12]> = LazyLock::new(random_bytes);
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
     check::hello(cx.name, cx.body)?;
+    // first: having to wait for it starts the command over
+    let cat = if [&b"saslSupportedMechs"[..], b"speculativeAuthenticate"].iter().any(|k| get(cx.body, k).is_some()) { Some(cx.srv.db.catalog()?) } else { None };
     if let Some(c) = get(cx.body, b"client") {
         if cx.sess.met && !cx.waited() {
             return err(186, "The client metadata document may only be sent in the first hello");
@@ -120,6 +122,9 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     cx.sess.met = true;
     let (seen, most) = (get(cx.body, b"topologyVersion").filter(|e| e.t == DOC), get(cx.body, b"maxAwaitTimeMS").and_then(|e| e.as_i64()));
+    if cx.sess.exhaust && most.is_none() {
+        return err(51756, "An isMaster or hello request with exhaust must specify 'maxAwaitTimeMS'");
+    }
     match (seen, most) {
         (Some(_), None) => return err(31368, "A request with a 'topologyVersion' must include 'maxAwaitTimeMS'"),
         (None, Some(_)) => return err(31368, "A request with 'maxAwaitTimeMS' must include a 'topologyVersion'"),
@@ -179,7 +184,7 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             DOC => format!("{}.{}", opt_str(u.v, "db").unwrap_or(""), opt_str(u.v, "user").unwrap_or("")),
             t => return err(TYPE, format!("BSON field '{}.saslSupportedMechs' is the wrong type '{}', expected types '[string, object]'", cx.name, type_name(t))),
         };
-        let m = auth::mechs(&*cx.srv.db.catalog()?, &name)?;
+        let m = auth::mechs(cat.as_ref().unwrap(), &name)?;
         o.raw(ARRAY, b"saslSupportedMechs", &V::array(m.into_iter().map(V::str)).b);
     }
     // the first sign-in step may ride along; when it fails the client goes the long way
@@ -197,13 +202,13 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mech = opt_str(s, "mechanism").unwrap_or("");
         status::signed_in(mech, true, Option::None);
         let d = o.begin_el(DOC, b"speculativeAuthenticate");
-        let cat = cx.srv.db.catalog()?;
+        let cat = cat.as_ref().unwrap();
         let r = if get(s, b"saslStart").is_some() && mech == X509 {
-            auth::certificate_step(&cat, cx.sess, opt_str(s, "db").unwrap_or(""), s, o)
+            auth::certificate_step(cat, cx.sess, opt_str(s, "db").unwrap_or(""), s, o)
         } else if get(s, b"saslStart").is_some() {
-            Scram::start(&cat, opt_str(s, "db").unwrap_or(""), s, o).map(|x| cx.sess.scram = Some(x))
+            Scram::start(cat, opt_str(s, "db").unwrap_or(""), s, o).map(|x| cx.sess.scram = Some(x))
         } else if get(s, b"authenticate").is_some() && opt_str(s, "mechanism") == Some(auth::X509) {
-            auth::certificate(&cat, cx.sess, "$external", opt_str(s, "user")).map(|n| put_certified(&n, o))
+            auth::certificate(cat, cx.sess, "$external", opt_str(s, "user")).map(|n| put_certified(&n, o))
         } else {
             auth::auth_failed()
         };
@@ -428,6 +433,31 @@ pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
     o.int("totalSize", used as i64 / scale);
     o.int("scaleFactor", scale);
 }
+/// The same for system.views, whose documents come from the catalog. Their number, or None where there are no views.
+pub fn view_stats(db: &Db, ns: &str, scale: i64, o: &mut Vec<u8>) -> Res<Option<i64>> {
+    let Some(of) = ns.strip_suffix(".system.views") else { return Ok(None) };
+    let all = users::views(&*db.catalog()?, of);
+    let (n, size) = (all.len() as i64, all.iter().map(|d| d.len() as i64).sum::<i64>());
+    if n == 0 {
+        return Ok(None);
+    }
+    put_num(o, "size", size, scale);
+    o.int("count", n);
+    o.int("avgObjSize", size / n);
+    o.i32("numOrphanDocs", 0);
+    put_num(o, "storageSize", size, scale);
+    o.i32("freeStorageSize", 0);
+    o.bool("capped", false);
+    o.i32("nindexes", 1);
+    o.raw(ARRAY, b"indexBuilds", EMPTY);
+    o.i32("totalIndexSize", 0);
+    let x = o.begin_el(DOC, b"indexSizes");
+    o.i32("_id_", 0);
+    o.end(x);
+    put_num(o, "totalSize", size, scale);
+    o.int("scaleFactor", scale);
+    Ok(Some(n))
+}
 fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     cx.fields(&[("scale", "n")])?;
@@ -443,6 +473,9 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         None => {
             o.str("ns", &ns);
+            if view_stats(&cx.srv.db, &ns, scale, o)?.is_some() {
+                return Ok(());
+            }
             for k in ["size", "count", "numOrphanDocs", "storageSize", "totalSize", "nindexes", "totalIndexSize"] {
                 o.i32(k, 0);
             }
@@ -644,6 +677,9 @@ fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut v = vec![id_spec(None)];
         v.extend(users::system_index(name));
         return open_cursor(cx, Kind::List(v, 0), format!("admin.{name}"), batch, false, true, o);
+    }
+    if view_stats(&cx.srv.db, &cx.ns()?, 1, &mut vec![])?.is_some() {
+        return open_cursor(cx, Kind::List(vec![id_spec(None)], 0), cx.ns()?, batch, false, true, o);
     }
     let c = need_coll(cx, "ns does not exist: ")?;
     let kept = c.options();
@@ -1119,7 +1155,7 @@ fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if ns == "local.oplog.rs" && cx.srv.db.log.replicated() {
         return err(5255000, "can't drop live oplog while replicating");
     }
-    if cx.db == "admin" && users::SYSTEM.contains(&cx.arg.as_str().unwrap()) {
+    if users::SYSTEM.contains(&cx.arg.as_str().unwrap()) && (cx.db == "admin" || cx.srv.db.coll(&ns)?.is_some()) {
         return err(20, format!("cannot drop system collection {ns}"));
     }
     if cx.arg.as_str() == Some("system.profile") && cx.srv.db.profiles.read().unwrap().get(cx.db).is_some_and(|p| p.level > 0) {
@@ -1972,18 +2008,41 @@ fn summary(cx: &Cx) -> String {
     };
     format!("EXPRESS_IXSCAN {{ _id: 1 }}{does}")
 }
+/// One statement of an update or delete as the profiler shows it.
+fn stated(cx: &Cx, s: &[u8]) -> Vec<u8> {
+    let mut o = vec![];
+    let d = o.begin();
+    let mut some = |names: &[&str]| names.iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
+    // a name of an index is told as a document
+    let hint = |o: &mut Vec<u8>| match get(s, b"hint") {
+        Some(h) if h.t == STR => o.doc("hint", &crate::explain::doc_of("$hint", h.t, h.v)),
+        Some(h) => o.el(&h),
+        None => {}
+    };
+    if cx.name == "update" {
+        some(&["q", "u", "c", "arrayFilters"]);
+        hint(&mut o);
+        o.bool("multi", opt_bool(s, "multi", false));
+        o.bool("upsert", opt_bool(s, "upsert", false));
+        ["collation", "sort"].iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
+    } else {
+        some(&["q", "limit"]);
+        hint(&mut o);
+        get(s, b"collation").iter().for_each(|e| o.el(e));
+    }
+    if let Some(e) = get(cx.body, b"comment") {
+        o.el(&e);
+    }
+    o.end(d);
+    o
+}
+/// The collection that an explained command is about.
+fn explained<'a>(cx: &Cx<'a>) -> Option<&'a str> {
+    if cx.name == "explain" { iter(cx.arg.v).next().and_then(|e| e.as_str()) } else { None }
+}
 /// Records one statement of an update or delete command, which has an entry of its own.
 pub fn profile_part(cx: &mut Cx, s: &[u8], took: Duration, failed: Option<&Err>) {
-    let d = oplog::doc(|o| {
-        iter(s).for_each(|e| o.el(&e));
-        for k in ["multi", "upsert"] {
-            if cx.name == "update" && get(s, k.as_bytes()).is_none() {
-                o.bool(k, false);
-            }
-        }
-        get(cx.body, b"comment").iter().for_each(|c| o.el(c));
-    });
-    cx.command = Some(d);
+    cx.command = Some(stated(cx, s));
     let told = cx.told.unwrap_or_default();
     cx.told = Some(told);
     profile(cx, took, 0, failed);
@@ -2045,13 +2104,20 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     let d = o.begin();
     o.raw(OID, b"_id", &crate::update::new_oid());
     o.str("op", op);
-    o.str("ns", &cx.ns.clone().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd{}", cx.db, if cx.name == "aggregate" { ".aggregate" } else { "" }), |c| format!("{}.{c}", cx.db))));
+    let about = || match (cx.arg.as_str().or(explained(cx)), cx.name) {
+        (Some(c), _) => format!("{}.{c}", cx.db),
+        (None, "dbStats") => cx.db.to_string(),
+        (None, "aggregate") => format!("{}.$cmd.aggregate", cx.db),
+        _ => format!("{}.$cmd", cx.db),
+    };
+    o.str("ns", &cx.ns.clone().unwrap_or_else(about));
     o.bool("isFromPriorityPortConnection", false);
     let c = cx.command.as_deref().unwrap_or(cx.body);
     let mut c = shown(cx.name, c);
     let origin = cx.cursor.1.as_deref();
-    // getMore goes by the comment of its cursor
-    if let Some(e) = origin.and_then(|x| get(x, b"comment")).filter(|_| get(&c, b"comment").is_none()) {
+    // getMore goes by the comment of its cursor, explain by that of the command it explains
+    let from = if explained(cx).is_some() { Some(cx.arg.v) } else { origin };
+    if let Some(e) = from.and_then(|x| get(x, b"comment")).filter(|_| get(&c, b"comment").is_none()) {
         c = oplog::doc(|o| {
             iter(&c).for_each(|x| o.el(&x));
             o.el(&e);
@@ -2179,7 +2245,11 @@ pub fn expire(db: &Db) {
         let own = kept.expire.map(|t| (kept.series.as_ref().map_or("_id".to_string(), |s| s.time.clone()), t, vec![]));
         for (field, secs, mut f) in due.into_iter().chain(own) {
             let mut run = Run::default();
-            f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(now_ms() - secs * 1000))));
+            let due = match &kept.series {
+                Some(s) if s.time == field => s.due(secs),
+                _ => now_ms() - secs * 1000,
+            };
+            f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(due))));
             let q = Query { filter: M::And(f), ..Default::default() };
             let gone = exec::change_many(db, &c, q, &mut run, &mut |d, rid, old| {
                 let keys = |d: &exec::Target| d.d.ready().map(|i| i.tree.len).sum::<usize>();

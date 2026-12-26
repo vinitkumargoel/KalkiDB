@@ -3,7 +3,7 @@
 Every feature is run on SandpiperDB and on a real MongoDB 9.0.9, and the full answers are compared, along with what is stored afterwards
 ([how](../tests/harness/README.md)). A feature **works** if every one of its cases gives MongoDB's answer. It is **partly** there if some do.
 
-12,351 of 12,409 cases give the same answer.
+12,415 of 12,472 cases give the same answer.
 
 | Area | Works | Partly | Not yet | Cases passed |
 | --- | ---: | ---: | ---: | ---: |
@@ -11,7 +11,7 @@ Every feature is run on SandpiperDB and on a real MongoDB 9.0.9, and the full an
 | Other commands | 68 | 10 | 0 | 1,579 of 1,609 |
 | Query and projection operators | 37 | 0 | 0 | 680 of 680 |
 | Update operators | 23 | 0 | 0 | 834 of 834 |
-| Aggregation stages | 43 | 0 | 0 | 599 of 599 |
+| Aggregation stages | 43 | 0 | 0 | 601 of 601 |
 | Accumulators | 25 | 0 | 0 | 380 of 380 |
 | Window functions | 36 | 0 | 0 | 567 of 567 |
 | Expression operators | 170 | 0 | 0 | 4,102 of 4,102 |
@@ -20,8 +20,9 @@ Every feature is run on SandpiperDB and on a real MongoDB 9.0.9, and the full an
 | Collection types, validation and collation | 16 | 2 | 0 | 535 of 540 |
 | BSON types | 25 | 0 | 0 | 471 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 17 | 4 | 0 | 955 of 963 |
-| **Total** | **535** | **23** | **0** | **12,351 of 12,409** |
+| Large features and tools | 17 | 4 | 0 | 956 of 963 |
+| Moving an application (what breaks in practice) | 3 | 0 | 0 | 61 of 61 |
+| **Total** | **538** | **23** | **0** | **12,415 of 12,472** |
 
 ## What is only partly there
 
