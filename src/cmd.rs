@@ -1672,7 +1672,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 (Some(t), Some(m)) => err(50741, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
             };
         }
-        if get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
+        if !c.waits && !c.tails && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
             return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
         }
         if !c.light {
@@ -1685,9 +1685,6 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cur.waits {
         cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
         cx.run.deadline = None;
-    } else if wait.is_some() && !cur.tails {
-        cx.srv.cursors.lock().unwrap().insert(id, cur);
-        return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
     }
     work::pin();
     cx.run.budget = i64::MAX;
