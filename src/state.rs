@@ -303,10 +303,9 @@ fn described(cx: &Cx) -> Res<Option<(String, Vec<u8>)>> {
 fn clear_plans(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let c = coll_of(cx)?;
     cx.fields(&[("query", "o"), ("sort", "o"), ("projection", "o"), ("collation", "o")])?;
+    let Some(c) = c else { return Ok(()) };
     let one = described(cx)?;
-    if let Some(c) = c {
-        crate::seen::forget(&c, one.as_ref().map(|x| &x.0[..]));
-    }
+    crate::seen::forget(&c, one.as_ref().map(|x| &x.0[..]));
     Ok(())
 }
 fn set_filter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {

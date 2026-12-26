@@ -1895,6 +1895,9 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     q.asks |= told(b);
     let single = opt_bool(b, "singleBatch", false);
     let tail = opt_bool(b, "tailable", false);
+    if coll.as_ref().is_some_and(|c| c.series) {
+        query::unordered_too(&q.filter)?;
+    }
     if tail && coll.as_ref().is_some_and(|c| c.series) {
         return err(168, "Tailable cursors are not supported in aggregation.");
     }

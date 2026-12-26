@@ -374,6 +374,7 @@ impl Fusion {
                 let (list, vars, _) = &**p.far.as_ref().unwrap();
                 crate::router::other(env.dbname, &self.coll, list.clone(), vars, if self.rank { 0 } else { meta::SCORE | meta::DETAILS | meta::TEXT })?
             }
+            None if env.db.any(&format!("{}.{}", env.dbname, self.coll))?.is_some_and(|c| c.series) => return err(10557301, "$rankFusion and $scoreFusion are unsupported on timeseries collections"),
             None => Agg::open(env, Some(&self.coll), p.pipe.clone(), None, &mut |_, _| Ok(vec![]))?,
         };
         let (mut count, mut rank, mut last) = (0, 0, vec![]);

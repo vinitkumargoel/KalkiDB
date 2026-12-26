@@ -652,9 +652,8 @@ fn boundaries(e: &El) -> Res<Vec<V<'static>>> {
     let mut v: Vec<V> = vec![];
     for x in iter(e.v) {
         match constant(&x)? {
-            Some(c) => v.push(c),
-            _ if x.as_str().is_some_and(|s| s.starts_with("$$")) => return err(40191, format!("The $bucket 'boundaries' field must be an array of constant values, but found value: {}.", expr::json(&El { key: b"", ..x }))),
-            None => return err(40191, format!("The $bucket 'boundaries' field must be an array of constant values, but found value: {}.", expr::json(&El { key: b"", ..x }))),
+            Some(c) if !x.as_str().is_some_and(|s| s.starts_with("$$")) => v.push(c),
+            _ => return err(40191, format!("The $bucket 'boundaries' field must be an array of constant values, but found value: {}.", expr::json(&El { key: b"", ..x }))),
         }
     }
     if v.len() < 2 {
@@ -680,8 +679,7 @@ fn sample(e: &El) -> Res<Stage> {
         match key_str(x.key)? {
             "size" if !x.is_num() => return err(28746, "size argument to $sample must be a number"),
             // fractions are cut off and what does not fit is the largest number
-            "size" if x.t == DEC => size = Some(x.as_f64().round_ties_even() as i64),
-            "size" => size = Some(x.as_i64().unwrap_or(x.as_f64() as i64)),
+            "size" => size = Some(x.whole()),
             k => return err(28748, format!("unrecognized option to $sample: {k}")),
         }
     }

@@ -350,7 +350,13 @@ impl Def {
         let mut o = vec![];
         encode(&El { t: DOC, key: b"", v: &self.key_doc }, &mut o);
         match &self.kind {
-            Kind::Wild(w) => o.extend(w.proj.iter().flat_map(|p| spec::flat(&p.0)).flat_map(|(p, yes)| [p.as_bytes(), &[0, yes as u8]].concat())),
+            Kind::Wild(w) => {
+                let mut all: Vec<_> = w.proj.iter().flat_map(|p| spec::flat(&p.0)).collect();
+                if all.len() > 1 {
+                    all.retain(|(p, yes)| *yes || *p != *"_id"); // it is left out unless named
+                }
+                o.extend(all.into_iter().flat_map(|(p, yes)| [p.as_bytes(), &[0, yes as u8]].concat()));
+            }
             _ => {}
         }
         o

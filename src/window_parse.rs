@@ -328,6 +328,7 @@ impl<'a> Spec<'a> {
         }
         let (mut input, mut min, mut max) = (None, None, None);
         for x in iter(self.f.v) {
+            crate::stage::single(at, self.f.v, &x)?;
             match key_str(x.key)? {
                 "input" => input = Some(expr::parse(&x)?),
                 "min" => min = Some(limit(&x)?),

@@ -236,7 +236,7 @@ impl Spec {
                 return err(31255, "Cannot specify positional operator and $elemMatch.");
             }
             self.elem = true;
-            return self.put(k, p, Child::Elem(query::elem(&f)?));
+            return self.put(k, p, Child::Elem(query::shown_elem(&f)?));
         }
         if f.key == b"$elemMatch" {
             return err(168, "Cannot use $elemMatch in this context");

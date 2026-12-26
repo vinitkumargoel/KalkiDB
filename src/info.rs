@@ -122,15 +122,17 @@ fn coll_stats(e: &El) -> Res<()> {
         return err(5447000, format!("$collStats must take a nested object but found: {}", shown_field(e)));
     }
     fields(NAME, e.v, &[("latencyStats", "o"), ("storageStats", "o"), ("count", "o"), ("queryExecStats", "o"), ("operationStats", "o"), ("targetAllNodes", "b")])?;
+    let latency = opt_doc(e.v, "latencyStats");
+    get(latency, b"histograms").map_or(Ok(()), |h| flag(&h, "histograms"))?;
+    fields("$collStats.latencyStats", latency, &[("histograms", "b")])?;
     for k in ["count", "queryExecStats", "operationStats"] {
         if !is_empty(opt_doc(e.v, k)) {
             return err(31170, format!("expected an empty object, but got {}", expr::json(&El { key: b"", ..get(e.v, k.as_bytes()).unwrap_or(El::MISSING) })));
         }
     }
-    let latency = opt_doc(e.v, "latencyStats");
-    get(latency, b"histograms").map_or(Ok(()), |h| flag(&h, "histograms"))?;
-    fields("$collStats.latencyStats", latency, &[("histograms", "b")])?;
-    let storage = opt_doc(e.v, "storageStats");
+    // of these MongoDB overlooks fields it doesn't know
+    let known = |x: &El| matches!(x.key, b"scale" | b"verbose" | b"waitForLock" | b"numericOnly");
+    let storage = &crate::oplog::doc(|o| iter(opt_doc(e.v, "storageStats")).filter(known).for_each(|x| o.el(&x)))[..];
     fields("$collStats.storageStats", storage, &[("scale", "ndouble, long, decimal, int"), ("verbose", "b"), ("waitForLock", "b"), ("numericOnly", "b")])?;
     if let Some(n) = get(storage, b"scale").filter(|n| n.is_num() && n.whole() < 1) {
         return bad(format!("BSON field 'scale' value must be >= 1, actual value '{}'", n.whole()));

@@ -984,6 +984,12 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         if c.is_empty() {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
         }
+        if let (Some(n), Kind::Geo(g)) = (w.filter.near(), &c[0].i.def.kind)
+            && let Geo::Flat { grid, .. } = &**g
+            && ![n.centre.xy[0], n.centre.xy[1]].iter().all(|x| (grid.min..=grid.max).contains(x))
+        {
+            return err(16433, format!("point not in interval of [ {}, {} ] :: caused by :: {{ 0: {:?}, 1: {:?} }}", grid.min, grid.max, n.centre.xy[0], n.centre.xy[1]));
+        }
     }
     // An index on arrays gives the order only when all of it is read, which may still be less than sorting what matches.
     if sorts && w.limit > 0 && !near && c.iter().any(|c| c.i.multikey) && c.iter().all(|c| c.sorted.is_none() && c.bound > 0) {
