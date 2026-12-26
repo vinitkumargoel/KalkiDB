@@ -89,13 +89,14 @@ Run it with `tests/bench/run.py`; its first lines say how.
 
 ## What it doesn't do
 
-- **No transactions, replication, sharding or change streams.** One server, no standby. Use `mongodump` for backups.
+- **One server only.** `--replSet` starts a replica set of one member, which is what transactions, change streams and the
+  oplog need. Sets with several members and sharding are not supported, so there is no standby: use `mongodump` for backups.
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds and 45 MB.
 - **Stages:** `$merge`, `$out`, `$graphLookup`, `$bucketAuto`, `$geoNear`. **Accumulators:** `$median`, `$percentile`.
-- **Indexes:** text, geo, wildcard. **Collections:** views, time series, validators. Only the simple collation.
+- **Indexes:** text and geo.
 - `$exp`, `$ln`, `$log`, `$log10` and `$pow` of Decimal128 values are worked out at double precision; everything else is exact.
-- No compression of messages or files.
+- No compression of data files.
 - At most 512 GB of data files.
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
   database alone loses nothing that was answered.
@@ -118,4 +119,4 @@ Run it with `tests/bench/run.py`; its first lines say how.
 
 ## License
 
-Apache 2.0, see `LICENSE`. MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.
+Apache 2.0, see `LICENSE`. The sort orders of languages come from Unicode data, see `src/collation-LICENSE.txt`. MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.
