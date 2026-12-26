@@ -80,6 +80,9 @@ fn arrays<'a>(f: &'a Call, c: &Ctx<'a>, code: i32) -> Res<Option<Vec<V<'a>>>> {
         if v.is_nullish() {
             return Ok(None);
         }
+        if v.t != ARRAY && f.nullish(c) {
+            return Ok(None);
+        }
         if v.t != ARRAY {
             return err(code, format!("All operands of {} must be arrays. One argument is of type: {}", f.name(), type_name(v.t)));
         }

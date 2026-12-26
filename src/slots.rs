@@ -1,9 +1,11 @@
-//! Which of MongoDB's two engines runs a $group. The newer one ("slots") takes the first $group of a pipeline when it can
-//! also run all stages before it. The answers differ a little: see `acc`.
+//! Which of MongoDB's two engines runs which part of a pipeline. The newer one ("slots") takes the first stages if there is
+//! a $group or a simple $lookup among them. The answers differ a little: see `acc` for the accumulators. Expressions
+//! give the same there, but their errors have other codes.
 use crate::acc_parse::fixed;
 use crate::agg::Stage;
 use crate::bson::*;
 use crate::err::*;
+use std::cell::Cell;
 
 /// Operators that keep an expression out of the newer engine, unless they have a constant value.
 const OLD: &[&str] = &[
@@ -83,13 +85,15 @@ fn by_id(e: &El) -> bool {
 fn new_accs<'a>(mut l: impl Iterator<Item = El<'a>>) -> bool {
     l.all(|f| f.items().all(|a| !matches!(a.key, b"$median" | b"$percentile" | b"$accumulator") && new(&a)))
 }
-/// Can the newer engine run the pipeline up to and including its first $group?
-fn reaches(p: &El) -> bool {
-    let mut sorts = true;
+const GROUPS: &[&[u8]] = &[b"$group", b"$bucket", b"$sortByCount", b"$count"];
+/// How many stages at the start of a pipeline the newer engine runs.
+fn span(p: &El) -> usize {
+    let (mut sorts, mut grouped, mut n) = (true, false, 0);
     for (i, s) in p.items().enumerate() {
-        let Some(e) = s.items().next() else { return false };
+        let Some(e) = s.items().next() else { return n };
         let ok = match e.key {
             b"$match" => new_match(&e) && !(i == 0 && by_id(&e)),
+            b"$sort" | b"$limit" | b"$skip" if grouped => false,
             b"$sort" => sorts,
             b"$limit" | b"$skip" | b"$project" | b"$addFields" | b"$set" | b"$unset" | b"$replaceRoot" | b"$replaceWith" => {
                 sorts = false;
@@ -99,16 +103,30 @@ fn reaches(p: &El) -> bool {
                 sorts = true;
                 get(e.v, b"localField").is_some() && get(e.v, b"pipeline").is_none()
             }
-            b"$group" => return e.items().next().is_some() && get(e.v, b"_id").is_some_and(|k| new(&k)) && new_accs(e.items().filter(|x| x.key != b"_id")),
-            b"$bucket" => return get(e.v, b"groupBy").is_some_and(|k| new(&k)) && get(e.v, b"output").is_none_or(|o| new_accs(o.items())),
-            b"$sortByCount" => return new(&e),
+            b"$group" => e.items().next().is_some() && get(e.v, b"_id").is_some_and(|k| new(&k)) && new_accs(e.items().filter(|x| x.key != b"_id")),
+            b"$bucket" => get(e.v, b"groupBy").is_some_and(|k| new(&k)) && get(e.v, b"output").is_none_or(|o| new_accs(o.items())),
+            b"$sortByCount" => new(&e),
+            b"$count" => true,
             _ => false,
         };
         if !ok {
-            return false;
+            return n;
+        }
+        if GROUPS.contains(&e.key) || e.key == b"$lookup" {
+            (n, grouped) = (i + 1, grouped || e.key != b"$lookup");
+        } else if n > 0 {
+            n = i + 1;
+        }
+        // these two end with a $sort
+        if matches!(e.key, b"$bucket" | b"$sortByCount") {
+            return n;
         }
     }
-    false
+    n
+}
+/// Can the newer engine run the pipeline up to and including its first $group?
+fn reaches(p: &El) -> bool {
+    p.items().position(|s| s.items().next().is_some_and(|e| GROUPS.contains(&e.key))).is_some_and(|i| i < span(p))
 }
 /// Marks the accumulators of a parsed pipeline that the newer engine runs, and checks their constants as it does.
 pub fn mark(p: &El, v: &mut [Stage]) -> Res<()> {
@@ -123,4 +141,79 @@ pub fn mark(p: &El, v: &mut [Stage]) -> Res<()> {
         }
     }
     Ok(())
+}
+
+thread_local! {
+    /// Are the expressions being read those of a stage that the newer engine runs?
+    static READING: Cell<bool> = const { Cell::new(false) };
+}
+/// Calls `read` with a place for the number of the stage that is being read; `can` says whether the newer engine may run it.
+pub fn reading<T>(p: &El, can: bool, read: impl FnOnce(&dyn Fn(usize)) -> T) -> T {
+    let n = if can { span(p) } else { 0 };
+    let was = READING.get();
+    let t = read(&|i| READING.set(i < n));
+    READING.set(was);
+    t
+}
+pub fn on() -> bool {
+    READING.get()
+}
+
+/// Errors of expressions: the code in the older engine, and code and text in the newer one, where {} is the operator.
+const ERRORS: &[(i32, i32, &str)] = &[
+    (40386, 5153200, "$arrayToObject requires an array input"),
+    (40398, 5153201, "Input to $arrayToObject should be either an array or object"),
+    (40396, 5153202, "$arrayToObject requires a consistent input format. Expected an array"),
+    (40395, 5153204, "$arrayToObject requires an array of key-value pairs, where the key must be of type string"),
+    (40397, 5153206, "$arrayToObject requires an array of size 2 arrays"),
+    (4940400, 5153207, "Key field cannot contain an embedded null byte"),
+    (40391, 5153208, "$arrayToObject requires a consistent input format. Expected an object"),
+    (40392, 5153211, "$arrayToObject requires an object keys of 'k' and 'v'. Found incorrect number of keys"),
+    (40393, 5153212, "$arrayToObject requires an object with keys 'k' and 'v'."),
+    (40394, 5153213, "$arrayToObject requires an object with keys 'k' and 'v', where the value of 'k' must be of type string"),
+    (4940401, 5153214, "Key field cannot contain an embedded null byte"),
+    (40390, 5153215, "$objectToArray requires an object input"),
+    (34435, 7158002, "$reverseArray argument must be an array"),
+    (40081, 5153700, "$in requires an array as a second argument"),
+    (34443, 7157711, "$range only supports numeric types for start"),
+    (34445, 7157712, "$range only supports numeric types for end"),
+    (34447, 7157713, "$range only supports numeric types for step"),
+    (34444, 7157714, "$range start argument cannot be represented as a 32-bit integer"),
+    (34446, 7157715, "$range end argument cannot be represented as a 32-bit integer"),
+    (34448, 7157716, "$range step argument cannot be represented as a 32-bit integer"),
+    (34449, 7157717, "$range requires a non-zero step value"),
+    (28664, 7158000, "$concatArrays only supports arrays"),
+    (17043, 7158101, "All operands of {} must be arrays."),
+    (17047, 7158101, "All operands of {} must be arrays."),
+    (17048, 7158101, "All operands of {} must be arrays."),
+    (17049, 7158101, "All operands of {} must be arrays."),
+    (17044, 7158100, "All operands of {} must be arrays."),
+    (17046, 7158100, "All operands of {} must be arrays."),
+    (17042, 7158100, "All operands of {} must be arrays."),
+    (17041, 7158300, "$anyElementTrue's argument must be an array"),
+    (34468, 5156500, "All operands of $zip must be array expressions."),
+    (2942504, 7158001, "$sortArray input argument must be an array"),
+    (721213, 11274612, "{} input argument must be an array"),
+    (721217, 11274612, "{} input argument must be an array"),
+    (721211, 11274611, "{} input argument must be an array"),
+    (721215, 11274611, "{} input argument must be an array"),
+    (721210, 1127469, "{} requires 'n' to be an integer"),
+    (721214, 1127469, "{} requires 'n' to be an integer"),
+    (721212, 11274610, "{} requires a non-negative integer for the n argument"),
+    (721216, 11274610, "{} requires a non-negative integer for the n argument"),
+    (40066, 7158303, "$switch could not find a matching branch for an input, and no default was specified."),
+];
+/// An error of an operator as the newer engine words it.
+#[cold]
+pub fn reworded(op: &str, e: Err) -> Err {
+    let Some((_, code, text)) = ERRORS.iter().find(|x| x.0 == e.code) else { return e };
+    // it looks at one part after the other, each with a code of its own
+    let less = match (e.code, e.msg.rsplit(':').next().map(str::trim)) {
+        (40397, Some("0")) => 3,
+        (40397, Some("1")) => 1,
+        (40392, Some("0")) => 2,
+        (40392, Some("1")) => 1,
+        _ => 0,
+    };
+    Err { code: code - less, msg: text.replace("{}", op), ..e }
 }

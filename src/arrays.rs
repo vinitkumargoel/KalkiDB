@@ -147,6 +147,9 @@ fn concat<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         if v.is_nullish() {
             return Ok(V::null());
         }
+        if v.t != ARRAY && f.nullish(c) {
+            return Ok(V::null());
+        }
         if v.t != ARRAY {
             return err(28664, format!("$concatArrays only supports arrays, not {}", type_name(v.t)));
         }
@@ -191,8 +194,9 @@ fn range<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     }
     let n = if (to > from) == (step > 0) && to != from { ((to - from).abs() - 1) / step.abs() + 1 } else { 0 } as usize;
     const MAX: usize = 100 << 20;
-    if n * 16 + 40 > MAX {
-        return err(146, format!("$range would use too much memory ({} bytes) and cannot spill to disk. Memory limit: {MAX} bytes", n * 16 + 40));
+    let size = if f.slots { n * 9 + 33 } else { n * 16 + 40 };
+    if size > MAX {
+        return err(146, format!("$range would use too much memory ({size} bytes) and cannot spill to disk. Memory limit: {MAX} bytes"));
     }
     work::spend(n)?;
     let mut o = List::new(n * 8);
@@ -238,6 +242,9 @@ fn zip<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     for x in inputs {
         let v = x.eval(c)?;
         if v.is_nullish() {
+            return Ok(V::null());
+        }
+        if v.t != ARRAY && f.nullish(c) {
             return Ok(V::null());
         }
         if v.t != ARRAY {
