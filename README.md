@@ -22,21 +22,21 @@ some options are refused or some answers differ. What isn't supported is refused
 
 | Area | Works | Partly | Not yet | Cases passed |
 | --- | ---: | ---: | ---: | ---: |
-| Reading and writing | 10 | 2 | 1 | 342 of 358 |
-| Other commands | 59 | 19 | 0 | 1,559 of 1,609 |
+| Reading and writing | 11 | 1 | 1 | 345 of 359 |
+| Other commands | 65 | 13 | 0 | 1,576 of 1,609 |
 | Query and projection operators | 29 | 8 | 0 | 611 of 680 |
-| Update operators | 18 | 5 | 0 | 819 of 834 |
-| Aggregation stages | 26 | 17 | 0 | 559 of 589 |
+| Update operators | 22 | 1 | 0 | 831 of 834 |
+| Aggregation stages | 29 | 14 | 0 | 566 of 590 |
 | Accumulators | 12 | 13 | 0 | 341 of 380 |
 | Window functions | 36 | 0 | 0 | 567 of 567 |
 | Expression operators | 1 | 132 | 37 | 2,266 of 4,102 |
 | Aggregation variables | 3 | 2 | 2 | 10 of 16 |
 | Index types and options | 11 | 7 | 0 | 438 of 492 |
-| Collection types, validation and collation | 10 | 8 | 0 | 522 of 540 |
+| Collection types, validation and collation | 11 | 7 | 0 | 524 of 540 |
 | BSON types | 11 | 13 | 1 | 415 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 14 | 6 | 1 | 849 of 930 |
-| **Total** | **283** | **233** | **42** | **10,089 of 12,362** |
+| Large features and tools | 16 | 4 | 1 | 853 of 930 |
+| **Total** | **300** | **216** | **42** | **10,134 of 12,364** |
 
 ## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 
@@ -120,6 +120,7 @@ Run it with `tests/bench/run.py`; its first lines say how.
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
+| `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
