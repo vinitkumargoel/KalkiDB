@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const LONG: Duration = Duration::from_secs(24 * 3600);
+/// Bytes of statements in one message to a shard.
+const MOST: usize = 30 << 20;
 const STALE_DB: i32 = 249;
 /// A view's shard says so when it does not have all that the view stands for.
 pub const ELSEWHERE: i32 = 169;
@@ -1484,7 +1486,13 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
             None => lots.push((s, vec![k])),
         };
         let mut last: Option<String> = None;
+        let mut size = 0;
         for (k, (i, d)) in todo.iter().enumerate() {
+            // a client may fill its message to the last byte, and what is added here must fit as well: the rest goes next time
+            size += d.len();
+            if k > 0 && size > MOST {
+                break;
+            }
             let g = aim(d);
             if ordered {
                 // what goes to one shard goes there together, up to the first that does not
@@ -1588,7 +1596,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                 Ok(()) => gone.push(k),
                 Err(e) if again(e.code) && Instant::now() < end => stale = true,
                 Err(e) if retry && (mesh::lost(e.code) || mesh::deposed(e.code)) && Instant::now() < end => stale = true,
-                Err(e) if cmd::ends_all(&e) || mesh::lost(e.code) => return Err(labelled(e, retry)),
+                Err(e) if cmd::ends_all(&e) || mesh::lost(e.code) || across::on() && across::transient(e.code) => return Err(labelled(e, retry)),
                 Err(e) => {
                     out.errors.push((from + i, e));
                     gone.push(k);
@@ -1717,13 +1725,14 @@ fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, retry: bool, name: &str, s: &[u8], e
         return err(20, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.");
     }
     let kept = options();
-    let mut turn = 0;
+    let (mut turn, end) = (0, Instant::now() + mesh::PATIENCE);
     let r = loop {
         turn += 1;
         match own_txn(cx, db, name, coll, s) {
-            Err(e) if turn < 20 && (e.code == CONFLICT || across::transient(e.code) || e.code == crate::txn::NO_TXN) && !mesh::lost(e.code) => {
+            // whoever sent the write knows of no transaction, so it is begun again here
+            Err(e) if Instant::now() < end && across::transient(e.code) && !mesh::lost(e.code) => {
                 work::look()?;
-                std::thread::sleep(Duration::from_millis(turn * 3));
+                std::thread::sleep(Duration::from_millis((turn * 3).min(50)));
             }
             r => break r,
         }
