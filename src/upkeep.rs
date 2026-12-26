@@ -258,6 +258,9 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 // ---- checksums ----
 
 fn db_hash(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if cx.arg.as_str() == Some("") {
+        return err(73, "Cannot pass empty string for 'dbHash' field");
+    }
     let mut only = vec![];
     for e in get(cx.body, b"collections").filter(|c| c.t == ARRAY).iter().flat_map(|c| c.items()) {
         let Some(n) = e.as_str() else { return bad("collections entries have to be strings") };
@@ -313,6 +316,7 @@ fn file_md5(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(_) => return err(73, "'root' must be of type String"),
     };
     let name = format!("{root}.chunks");
+    crate::stage::named("filemd5", &name, &crate::stage::At { db: cx.db, coll: None })?;
     cx.need(On::Ns(cx.db, &name), "find")?;
     let (mut m, mut n) = (Md5::new(), 0);
     if let Some(s) = get(cx.body, b"md5state") {

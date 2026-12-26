@@ -23,6 +23,8 @@ thread_local! {
     static ENDS: RefCell<Ends> = const { RefCell::new((None, vec![])) };
     /// The command makes one change at most.
     static LONE: Cell<bool> = const { Cell::new(false) };
+    /// The command asks for MongoDB's stable API only.
+    static STRICT: Cell<bool> = const { Cell::new(false) };
     /// It is counted in ROUND.
     static ROUNDS: Cell<bool> = const { Cell::new(false) };
     /// Counts the commands this thread has started, from a number of the thread's own.
@@ -35,6 +37,16 @@ static THREADS: AtomicU64 = AtomicU64::new(0);
 /// those that did not have ended.
 static ROUND: AtomicUsize = AtomicUsize::new(0);
 static OPEN: AtomicUsize = AtomicUsize::new(0);
+/// With 'apiStrict', refuses what is not in MongoDB's stable API.
+pub fn stable(name: &str) -> Res<()> {
+    if STRICT.get() { err(323, format!("{name} is not allowed with 'apiStrict: true' in API Version 1")) } else { Ok(()) }
+}
+pub fn strict() -> bool {
+    STRICT.get()
+}
+pub fn set_strict(on: bool) {
+    STRICT.set(on);
+}
 type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
 /// Starts the account of a command. Any of the flags ends it early.
@@ -44,6 +56,7 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
     STOP.set(0);
     MOVABLE.set(movable);
     LONE.set(false);
+    STRICT.set(false);
     end();
     ENDS.set((deadline, flags));
     SERIAL.set(SERIAL.get() + 1);

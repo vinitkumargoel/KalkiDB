@@ -976,7 +976,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             }
         }
         "count" | "distinct" => {
-            q.filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
+            q.filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
             q.hint = hint(b)?;
             q.fields = Some(opt_str(b, "key").map(str::to_string).into_iter().collect());
             filter = doc(b, "query");
@@ -986,7 +986,8 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             }
         }
         "findAndModify" | "findandmodify" => {
-            q.filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
+            q.filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
+            crate::cmd::modification(cx, b)?;
             (q.sort, q.hint) = (meta::knowing(meta::of_filter(&q.filter), || crate::cmd::sort(b, "sort"))?, hint(b)?);
             natural(&q.sort, b)?;
             filter = doc(b, "query");
@@ -1016,7 +1017,8 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             };
         }
         "aggregate" | "mapReduce" | "mapreduce" => {
-            let (mut a, mut stages) = if name == "aggregate" {
+            let reduces = matches!(name, "mapReduce" | "mapreduce");
+            let (mut a, mut stages) = if !reduces {
                 (open_agg(cx, &body)?.0, get(&body, b"pipeline").iter().flat_map(|p| p.items()).map(|s| s.v.to_vec()).collect::<Vec<_>>())
             } else {
                 let job = crate::mapreduce::open(cx, &body, &iter(&body).next().unwrap_or(El::MISSING), true)?;
@@ -1058,7 +1060,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                     input = "$geoNearCursor";
                 } else if stages.iter().any(|s| !planned(s)) {
                     rest = stages.iter().skip_while(|s| planned(s)).cloned().collect();
-                    if name != "aggregate" {
+                    if reduces {
                         s.proj = Some((iter(&rest.remove(0)).next().map_or(vec![], |p| p.v.to_vec()), false));
                     }
                 }

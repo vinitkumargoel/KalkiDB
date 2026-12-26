@@ -739,6 +739,10 @@ fn by_format(r: &mut Reader, f: &Format) {
         match p {
             Part::Text(t) => {
                 for c in t {
+                    // the format ends there, as it does for MongoDB's date library
+                    if *c == 0 {
+                        break 'parts;
+                    }
                     if r.peek() == 0 {
                         full = false;
                         break 'parts;

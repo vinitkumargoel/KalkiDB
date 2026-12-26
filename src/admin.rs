@@ -1223,7 +1223,7 @@ fn compare(have: &Def, new: &Def) -> Res<bool> {
         }
         o
     };
-    let (same, opts) = (ident(have) == ident(new), (have.ttl, have.hidden, words(have)) == (new.ttl, new.hidden, words(new)));
+    let (same, opts) = (ident(have) == ident(new), (have.ttl, have.hidden, have.prepare, words(have)) == (new.ttl, new.hidden, new.prepare, words(new)));
     let show = |d: &Def| {
         // these come before the key in MongoDB's messages
         let (doc, mut o) = (d.to_doc(), vec![]);
@@ -1251,6 +1251,31 @@ fn compare(have: &Def, new: &Def) -> Res<bool> {
         return err(85, if opts { format!("Index already exists with a different name: {}", have.name) } else { format!("An equivalent index already exists with a different name and options. {}", both()) });
     }
     Ok(false)
+}
+/// Refuses to make an index unique, with the _ids of the documents that share keys, if there are any.
+fn clashes(log: &crate::log::Log, d: &Data, index: &str) -> Res<()> {
+    const MOST: usize = 8 << 20;
+    let mut all: Vec<V> = vec![];
+    let mut size = 0;
+    d.idx.iter().find(|i| i.def.name == index).unwrap().repeats(|rids| {
+        let ids: Vec<V> = rids.iter().filter_map(|r| Some(V::of(get(d.doc(log, *r)?, b"_id")?).owned())).collect();
+        size += ids.iter().map(|v| v.b.len() + 8).sum::<usize>();
+        let mut o = vec![];
+        let at = o.begin();
+        o.raw(ARRAY, b"ids", &V::array(ids).b);
+        o.end(at);
+        if size <= MOST {
+            all.push(V { t: DOC, b: o.into() });
+        }
+        Ok(size <= MOST)
+    })?;
+    if all.is_empty() && size == 0 {
+        return Ok(());
+    }
+    let what = if size > MOST { "Too many conflicting documents were detected. Please resolve them and rerun collMod." } else { "Please resolve conflicting documents before running collMod again." };
+    let mut extra = vec![];
+    extra.raw(ARRAY, b"violations", &V::array(all).b);
+    Err(Err { code: 359, msg: format!("Cannot convert the index to unique. {what}"), extra })
 }
 /// Looks at the parts of a new index's specification that need no reading of its key.
 fn well_formed(s: &[u8], lax: bool) -> Res<()> {
@@ -1413,7 +1438,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.bool("createdCollectionAutomatically", made);
     }
     if cx.srv.repl.is_some() {
-        match get(cx.body, b"commitQuorum").filter(|q| q.t != NULL) {
+        match get(cx.body, b"commitQuorum").filter(|q| !q.is_nullish()) {
             Some(q) => o.el(&q),
             None => o.str("commitQuorum", "votingMembers"),
         }
@@ -1550,8 +1575,18 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     cx.fields(&[("index", "o"), ("dryRun", "f"), ("cappedSize", "n"), ("cappedMax", "n")])?;
     let dry = opt_bool(b, "dryRun", false);
-    if dry && get(opt_doc(b, "index"), b"unique").is_none() {
-        return err(72, "dry run mode requires an valid index modification.");
+    if dry {
+        let index = opt_doc(b, "index");
+        if is_empty(index) {
+            return err(72, "dry run mode requires an valid index modification.");
+        }
+        if !opt_bool(index, "unique", false) {
+            return err(72, "dry run mode requires an index modification with unique: true.");
+        }
+        let one = |d: &[u8], known: &[&[u8]]| iter(d).skip(1).all(|e| known.contains(&e.key) || crate::cmd::generic(e.key) || e.t == NULL);
+        if !one(b, &[b"index", b"dryRun"]) || iter(index).any(|e| !matches!(e.key, b"name" | b"keyPattern" | b"unique") && e.t != NULL) {
+            return err(72, "unique: true cannot be combined with any other modification in dry run mode.");
+        }
     }
     const C: &str = "collMod";
     let opt = |k: &str| get(b, k.as_bytes()).filter(|e| e.t != NULL);
@@ -1656,7 +1691,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let Some(n) = find_index(&d, &by) else {
             return err(27, format!("cannot find index {} for ns {}", if by.t == DOC { json(&by) } else { by.as_str().unwrap_or("").into() }, c.ns));
         };
-        let ix = d.idx.iter_mut().find(|i| i.def.name == n).unwrap();
+        let ix = d.idx.iter().find(|i| i.def.name == n).unwrap();
         // everything that can be refused comes before the first change
         let ttl = part("expireAfterSeconds").map(|t| t.whole());
         if ttl.is_some_and(|t| t < 0) {
@@ -1672,13 +1707,14 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if !ix.def.unique && !ix.def.prepare {
                 return err(72, "Cannot make index unique with 'prepareUnique=false'. Run collMod to set it first.");
             }
-            if !ix.def.unique && ix.repeats() {
-                return err(359, "Cannot convert the index to unique. Please resolve conflicting documents before running collMod again.");
+            if !ix.def.unique {
+                clashes(&cx.srv.db.log, &d, &n)?;
             }
         }
         if dry {
             return Ok(());
         }
+        let ix = d.idx.iter_mut().find(|i| i.def.name == n).unwrap();
         if let Some(t) = ttl {
             if ix.def.key.len() > 1 {
                 return err(72, "TTL indexes are single-field indexes, compound indexes do not support TTL");

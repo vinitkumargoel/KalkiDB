@@ -459,18 +459,26 @@ impl Index {
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
     }
-    /// Two documents with the same key?
-    pub fn repeats(&self) -> bool {
-        let (mut p, mut last, mut b) = (self.tree.seek(&[]), vec![], vec![]);
+    /// The documents that share a key, for each such key, until `more` has seen enough.
+    pub fn repeats(&self, mut more: impl FnMut(&[u32]) -> Res<bool>) -> Res<()> {
+        let (mut p, mut last, mut b, mut group) = (self.tree.seek(&[]), vec![], vec![], vec![]);
         while self.tree.read(p, &mut b) {
+            let rid = u32::from_be_bytes(b[b.len() - 4..].try_into().unwrap());
             b.truncate(b.len() - 4);
-            if b == last && !last.is_empty() {
-                return true;
+            if b != last {
+                if group.len() > 1 && !more(&group)? {
+                    return Ok(());
+                }
+                group.clear();
+                std::mem::swap(&mut b, &mut last);
             }
-            std::mem::swap(&mut b, &mut last);
+            group.push(rid);
             p = self.tree.next(p);
         }
-        false
+        if group.len() > 1 {
+            more(&group)?;
+        }
+        Ok(())
     }
     pub fn done(&self) -> bool {
         self.upto == NO_RID

@@ -1,5 +1,6 @@
 //! Filter documents compiled to a tree, and matching them against stored documents.
 use crate::bson::*;
+use crate::collation;
 use crate::dec::Dec;
 use crate::err::*;
 use crate::expr::{self, Ex};
@@ -184,7 +185,7 @@ fn level(f: &[u8], top: bool) -> Res<M> {
                     v.push(M::False);
                 }
             }
-            "$jsonSchema" if e.t == DOC => v.push(M::Schema(Box::new(schema::parse(e.v, true)?))),
+            "$jsonSchema" if e.t == DOC => v.push(M::Schema(Box::new(collation::under(None, || schema::parse(e.v, true))?))),
             "$jsonSchema" => return err(TYPE, "$jsonSchema must be an object"),
             "$where" => v.push(M::Where(where_of(&e)?)),
             "$text" => v.push(M::Text(std::sync::Arc::new(Find::parse(&e)?))),
@@ -777,7 +778,8 @@ impl M {
             M::Sample(r) => expr::random() < *r,
             M::Text(f) => root.t == DOC && f.score(root.v).is_some(),
             M::Part(p) => p.matches(root.v),
-            M::Schema(s) => s.test(root),
+            // a schema follows no collation
+            M::Schema(s) => collation::under(None, || s.test(root)),
             M::Where(f) => root.t == DOC && f.test(root.v).is_ok_and(|b| b),
             M::Near(n) => n.wanted(root.v).is_some(),
         }

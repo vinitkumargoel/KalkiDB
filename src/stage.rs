@@ -9,7 +9,7 @@ use crate::geonear::{self, GeoNear};
 use crate::optimize::optimize;
 use crate::project::{Proj, USE, names};
 use crate::query::{self, Path, key_str};
-use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact, slots};
+use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact, slots, work};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
 #[derive(Clone, Copy)]
@@ -115,7 +115,18 @@ fn items<'a>(p: &El<'a>) -> Res<Vec<El<'a>>> {
     };
     iter(p.v).map(one).collect()
 }
-/// Reads stages, and gives their names too.
+/// Refuses stages that are not in MongoDB's stable API.
+fn stable(name: &str, e: &El) -> Res<()> {
+    const NOT: &[&str] = &[
+        "$changeStreamSplitLargeEvent", "$currentOp", "$fill", "$indexStats", "$listCachedAndActiveUsers", "$listCatalog", "$listClusterCatalog", "$listLocalSessions", "$listSearchIndexes", "$listSessions", "$planCacheStats", "$querySettings", "$queryStats",
+        "$rankFusion", "$score", "$scoreFusion", "$search", "$searchMeta", "$vectorSearch",
+    ];
+    match name {
+        _ if NOT.contains(&name) => work::stable(name),
+        "$collStats" if e.t == DOC && iter(e.v).any(|x| x.key != b"count") => err(323, "only the 'count' option to $collStats is supported in API Version 1"),
+        _ => Ok(()),
+    }
+}
 /// What `$meta` may ask for after a stage.
 fn know(name: &str, s: Option<&Stage>) {
     use meta::*;
@@ -131,11 +142,15 @@ fn know(name: &str, s: Option<&Stage>) {
         _ => was & !FRESH,
     });
 }
+/// Reads stages, and gives their names too.
 fn read_all<'a>(list: &[El<'a>], at: &At, at_stage: &dyn Fn(usize)) -> Res<(Vec<Stage>, Vec<&'a str>)> {
     let (mut v, mut all) = (vec![], vec![]);
     for (i, e) in list.iter().enumerate() {
         at_stage(i);
         let name = key_str(e.key)?;
+        if work::strict() {
+            stable(name, e)?;
+        }
         crate::status::stage(name);
         all.push(name);
         if name == "$match" {
@@ -468,6 +483,9 @@ fn unwind(e: &El) -> Res<Stage> {
         _ => return err(15981, format!("expected either a string or an object as specification for $unwind stage, got {}", type_name(e.t))),
     }
     let Some(s) = from.filter(|s| !s.is_empty()) else { return err(28812, "no path specified to $unwind stage") };
+    if s.contains('\0') {
+        return err(16419, "field path must not contain embedded null characters");
+    }
     let Some(p) = s.strip_prefix('$') else { return err(28818, format!("path option to $unwind stage should be prefixed with a '$': {s}")) };
     Ok(Stage::Unwind { path: path(p)?, index, keep })
 }

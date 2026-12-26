@@ -1304,7 +1304,10 @@ impl Db {
         loop {
             let Some(c) = self.catalog()?.colls.get(from).cloned() else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
             if c.is_view() {
-                return err(166, format!("Namespace {from} is a view, not a collection"));
+                return err(166, format!("cannot rename view: {from}"));
+            }
+            if self.catalog()?.colls.get(to).is_some_and(|c| c.is_view()) {
+                return err(48, format!("a view already exists with that name: {to}"));
             }
             self.catalog()?.other_case(to)?;
             let mut d = self.take(&c)?;

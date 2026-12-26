@@ -1024,7 +1024,7 @@ impl Agg {
         while let Some(v) = coll.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {
             // what the view shows, then what is asked of it
             depth += 1;
-            if depth > 20 {
+            if depth >= 20 {
                 return err(165, "View depth too deep or view cycle detected; maximum depth is 20");
             }
             let p = El { t: ARRAY, key: b"", v: &v.pipeline };

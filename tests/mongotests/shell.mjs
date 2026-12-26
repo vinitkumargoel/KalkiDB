@@ -134,7 +134,7 @@ const knobs = new Map(), knob = /^(internal(?!QueryJavaScript|DocumentSource)|fe
 function lenient(cmd, r) {
     const [name] = Object.keys(cmd), rest = Object.keys(cmd).filter((k) => k != name && !["lsid", "$db", "comment", "txnNumber", "$clusterTime", "$readPreference"].includes(k));
     if (!["setParameter", "getParameter"].includes(name) || !rest.length || !rest.every((k) => knob.test(k))) return r;
-    if (name == "getParameter") return {...Object.fromEntries(rest.map((k) => [k, knobs.has(k) ? knobs.get(k) : k.startsWith("featureFlag") ? {value: false, defaultValue: false} : 0])), ok: 1};
+    if (name == "getParameter") return {...Object.fromEntries(rest.map((k) => [k, knobs.has(k) ? knobs.get(k) : k == "internalQueryFindCommandBatchSize" ? 101 : k.startsWith("featureFlag") ? {value: false, defaultValue: false} : 0])), ok: 1};
     const was = knobs.get(rest[0]) ?? 0; for (const k of rest) knobs.set(k, cmd[k]); return {was, ok: 1};
 }
 function send(m, db, cmd) {

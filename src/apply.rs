@@ -7,7 +7,7 @@ use crate::expr::json;
 use crate::mvcc::WAIT;
 use crate::query::{M, key_str};
 use crate::rights::On;
-use crate::store::{Coll, NEXT_UUID};
+use crate::store::{Coll, NEXT_UUID, valid_db};
 use crate::update::Update;
 use std::sync::Arc;
 
@@ -145,6 +145,9 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     }
     if !OPS.contains(&op) {
         return bad(format!("Enumeration value '{op}' for field 'OplogEntryBase.op' is not a valid value."));
+    }
+    if op != "c" && !(valid_db(ns.split('.').next().unwrap_or("")) && ns.split_once('.').is_some_and(|n| !n.1.is_empty() && !n.1.starts_with('.') && !n.1.contains('\0'))) {
+        return err(73, format!("invalid ns: {}", ns.strip_suffix('.').unwrap_or(ns)));
     }
     let doc = match get(e, b"o") {
         None => return err(40414, "BSON field 'OplogEntryBase.o' is missing but a required field"),

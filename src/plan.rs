@@ -436,7 +436,9 @@ fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(
             continue;
         }
         tried.push(&p.path);
-        let mine = || ps.iter().filter(|x| x.path == p.path && !x.p.test(&El::MISSING));
+        // what is asked of the items of an array is not asked of what is missing
+        let inside = |x: &Pred| x.elem.is_some_and(|e| e.1 == path.segs.len());
+        let mine = || ps.iter().filter(|x| x.path == p.path && (!x.p.test(&El::MISSING) || inside(x)));
         let point = |s: &[u8]| {
             let mut k = vec![];
             wild_path(Some(s), &mut k);
@@ -878,6 +880,13 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         if w.bounds.is_some() && h.t == DOC && get(h.v, b"$natural").is_some() {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: min and max are incompatible with $natural");
         }
+        let named = |i: &&Index| !i.def.hidden && El { t: DOC, key: b"", v: &i.def.key_doc }.same(h);
+        if h.t == DOC
+            && let (Some(a), Some(b)) = (d.ready().find(named), d.ready().filter(named).nth(1))
+        {
+            let show = |i: &Index| format!("kp: {} name: '({}, )' io: {}", crate::spec::shown(&i.def.key_doc), i.def.name, crate::spec::shown(&i.def.to_doc()));
+            return err(27, format!("error enumerating plans for query: planner returned error :: caused by :: Hint matched multiple indexes, must hint by index name. Matched: {} and {}", show(a), show(b)));
+        }
         let found = match (h.t, h.as_str()) {
             (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: natural.unwrap_or(opt_int(h.v, "$natural", 1) < 0) }, w.sort.is_empty() || natural.is_some()),
             (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &id_key() }) => "_id_".to_string(),
@@ -939,6 +948,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         // MongoDB does not use the index for these, and so refuses the hint
         let whole = |v: &V| matches!(v.t, DOC | ARRAY) && !is_empty(&v.b);
         ps.retain(|p| !match p.p {
+            P::Cmp(Cmp::Gt | Cmp::Gte | Cmp::Lt, v) if v.t == DOC => true,
             P::Cmp(_, v) => whole(v),
             P::In(v, _) => v.iter().any(whole),
             P::Size(_) | P::Bits(..) => true,
@@ -965,7 +975,8 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if hinted.is_none() || either {
         c.retain(|c| c.bound > 0 || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w));
     } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Text(_) | Kind::Geo(_))) {
-        return err(291, "error enumerating plans for query: planner returned error :: caused by :: No query solutions");
+        let why = if wild.is_some() { "$hint: refusing to build whole-index solution, because it's a wildcard index" } else { "No query solutions" };
+        return err(291, format!("error enumerating plans for query: planner returned error :: caused by :: {why}"));
     } else if c.is_empty() {
         // the hinted index exists but may leave rows out: read all of it, as MongoDB does
         if let Some(i) = d.ready().find(|i| Some(&i.def.name) == hinted.as_ref()) {

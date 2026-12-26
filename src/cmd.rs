@@ -677,9 +677,26 @@ enum Ran {
     Waits(Instant, bool),
 }
 /// Runs a command into the reply document being built.
+/// A command with null for each option that is `undefined`.
+fn no_undefined(body: &[u8]) -> Vec<u8> {
+    let mut o = vec![];
+    let at = o.begin();
+    for e in iter(body) {
+        match (e.t, e.key) {
+            (UNDEF, k) => o.raw(NULL, k, &[]),
+            (DOC, b"timeseries") => o.raw(DOC, e.key, &no_undefined(e.v)),
+            _ => o.el(&e),
+        }
+    }
+    o.end(at);
+    o
+}
 /// `strict`: it came as MongoDB's present kind of message.
 #[allow(clippy::too_many_arguments)]
 fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &[(&str, &[u8])], pooled: bool, strict: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Ran {
+    // an option without a value is one that was not given, whatever kind of nothing a driver sends
+    let clean = if iter(body).any(|e| e.t == UNDEF || e.key == b"timeseries") { Some(no_undefined(body)) } else { None };
+    let body = clean.as_deref().unwrap_or(body);
     let mark = o.len();
     let fail = |e: &Err, o: &mut Vec<u8>| {
         o.truncate(mark);
@@ -1054,10 +1071,9 @@ impl<'a> Cx<'a> {
                 _ => Ok(format!("{}.{c}", self.db)),
             },
             Some(c) if !c.is_empty() => Ok(format!("{}.{c}", self.db)),
-            Some(_) if matches!(self.name, "killCursors" | "collStats" | "setIndexCommitQuorum" | "createIndexes" | "dropIndexes") => err(73, format!("Invalid namespace specified: {}", self.db)),
-            Some(_) => err(73, format!("Invalid namespace specified '{}{}'", self.db, if self.name == "validate" { "" } else { "." })),
-            None if matches!(self.name, "killCursors" | "collStats" | "setIndexCommitQuorum" | "createIndexes" | "dropIndexes" | "validate") => err(73, format!("Collection name has invalid type {}", type_name(self.arg.t))),
-            None => err(73, format!("collection name has invalid type {}", type_name(self.arg.t))),
+            Some(_) if matches!(self.name, "validate" | "reIndex" | "compact") => err(73, format!("Invalid namespace specified '{}'", self.db)),
+            Some(_) => err(73, format!("Invalid namespace specified: {}", self.db)),
+            None => err(73, format!("Collection name has invalid type {}", type_name(self.arg.t))),
         }
     }
     /// Checks the types of a command's fields: s text, o object, a array, n number, b true or false, f that or a number. A ! says
@@ -1369,8 +1385,17 @@ impl<'a> Cx<'a> {
     }
     /// The numbers of a retryable write's statements have to be as many as those.
     pub fn check_stmts(&self, n: usize) -> Res<()> {
-        match get(self.body, b"stmtIds").filter(|a| a.t == ARRAY).map(|a| iter(a.v).count()) {
-            Some(k) if k != n => err(16, format!("Number of statement ids must match the number of batch entries. Got {k} statement ids but {n} operations.")),
+        let Some(ids) = get(self.body, b"stmtIds").filter(|a| a.t == ARRAY) else { return Ok(()) };
+        if get(self.body, b"stmtId").is_some_and(|e| !e.is_nullish()) {
+            return err(72, "May not specify both stmtId and stmtIds in write command.");
+        }
+        let mut seen = std::collections::HashSet::new();
+        // -1 stands for none
+        if let Some(twice) = ids.items().filter_map(|e| e.as_i64()).find(|&i| i != -1 && !seen.insert(i)) {
+            return err(72, format!("Statement ids must be unique within a write command. Found duplicate statement id {twice}"));
+        }
+        match Some(ids.items().count()) {
+            Some(k) if k != n => err(16, format!("Number of statement ids must match the number of batch entries. Got {k} statement ids but {n} operations. Statement ids: {}", expr::json(&ids))),
             _ => Ok(()),
         }
     }
@@ -1411,7 +1436,12 @@ impl<'a> Cx<'a> {
         }
         check::once(self.name, self.body)?;
         expr::set_given(vec![]);
+        let strict = STABLE.contains(&self.name) && get(self.body, b"apiStrict").is_some_and(|x| x.truthy());
+        work::set_strict(strict);
         for e in iter(self.body) {
+            if strict {
+                stable(self.name, &e)?;
+            }
             check::option(self.name, &e, self.body)?;
             match e.key {
                 b"let" => expr::set_given(e.items().map(|e| String::from_utf8_lossy(e.key).into_owned()).collect()),
@@ -1429,7 +1459,7 @@ impl<'a> Cx<'a> {
                 b"$clusterTime" => session::cluster_time(self.name, &e)?,
                 b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
-                b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1", self.name)),
+                b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1. Information on supported commands and migrations in API Version 1 can be found at https://dochub.mongodb.org/core/manual-versioned-api.", self.name)),
                 b"txnNumber" | b"autocommit" | b"startTransaction" if e.is_nullish() => {}
                 b"txnNumber" if e.t != I64 => return err(TYPE, format!("BSON field '{}.txnNumber' is the wrong type '{}', expected type 'long'", self.name, type_name(e.t))),
                 b"autocommit" | b"startTransaction" if e.t != BOOL => return err(TYPE, format!("BSON field '{}.{}' is the wrong type '{}', expected type 'bool'", self.name, String::from_utf8_lossy(e.key), type_name(e.t))),
@@ -1686,6 +1716,7 @@ pub fn collation(name: &str, d: &[u8]) -> Res<Option<Rule>> {
 /// Makes comparisons follow the collation that `d` asks for, or else the collection's own.
 pub fn collate(name: &str, d: &[u8], c: Option<&Coll>) -> Res<()> {
     collation::set(match collation(name, d)? {
+        Some(r) if c.is_some_and(|c| c.is_view() && !collation::same(r, c.rule)) => return err(167, "Cannot override a view's default collation"),
         Some(r) => r,
         None => c.and_then(|c| c.rule),
     });
@@ -1696,6 +1727,26 @@ const STABLE: &[&str] = &[
     "abortTransaction", "aggregate", "bulkWrite", "collMod", "commitTransaction", "count", "create", "createIndexes", "delete", "drop", "dropDatabase", "dropIndexes", "endSessions", "explain", "find", "findAndModify", "getMore", "hello", "insert",
     "killCursors", "listCollections", "listDatabases", "listIndexes", "ping", "refreshSessions", "renameCollection", "saslContinue", "saslStart", "update",
 ];
+/// Refuses fields of a command that are not in the stable API.
+fn stable(name: &str, e: &El) -> Res<()> {
+    let k = query::key_str(e.key)?;
+    let not = match (name, k) {
+        ("aggregate" | "count" | "delete" | "find" | "insert" | "update", "collectionUUID") => true,
+        ("aggregate", "explain" | "isMapReduceCommand" | "resumeToken" | "startAt" | "requestResumeToken") => true,
+        ("find", "awaitData" | "max" | "min" | "noCursorTimeout" | "oplogReplay" | "readOnce" | "returnKey" | "showRecordId" | "tailable" | "term" | "$_requestResumeToken" | "$_resumeAfter" | "$_startAt") => true,
+        ("getMore", "term" | "lastKnownCommittedOpTime") => true,
+        ("count", "fields") => true,
+        ("listIndexes", "includeBuildUUIDs" | "includeIndexBuildInfo") => true,
+        ("create", "changeStreamPreAndPostImages" | "encryptedFields" | "flags" | "indexOptionDefaults" | "max" | "size" | "storageEngine") => true,
+        ("collMod", "changeStreamPreAndPostImages" | "dryRun" | "cappedSize" | "cappedMax" | "recordPreImages") => true,
+        ("update", "updates") if e.t == ARRAY => return if e.items().any(|u| u.t == DOC && get(u.v, b"sort").is_some()) { unstable("sort") } else { Ok(()) },
+        _ => false,
+    };
+    if not { unstable(k) } else { Ok(()) }
+}
+fn unstable(k: &str) -> Res<()> {
+    err(323, format!("BSON field '{k}' is not allowed with apiStrict:true."))
+}
 pub fn hint(d: &[u8]) -> Res<Option<Vec<u8>>> {
     let Some(h) = get(d, b"hint").filter(|h| !(h.t == DOC && is_empty(h.v))) else { return Ok(None) };
     if h.t == DOC
@@ -2160,6 +2211,8 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     match opt_str(cx.body, "collection") {
         Some("") => return err(73, "Collection names cannot be empty"),
+        Some(c) if c.starts_with('.') => return err(73, format!("Collection names cannot start with '.': {c}")),
+        Some(c) if c.contains('\0') => return err(73, "Collection names cannot have embedded null characters"),
         Some(_) => {}
         None => return err(40414, "BSON field 'getMore.collection' is missing but a required field"),
     }
@@ -2201,7 +2254,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if c.api != api {
             return err(347, format!("API parameter mismatch: getMore used params {}, the cursor-creating command used {}", txn::braced(&api), txn::braced(&c.api)));
         }
-        if !c.waits && !c.tails && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
+        if !c.waits && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
             return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
         }
         if !c.light {
@@ -2499,7 +2552,7 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("count", cx.body, coll.as_deref())?;
-    let filter = cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?;
+    let filter = cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, ..Default::default() };
     absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     let n = match coll {
@@ -2525,7 +2578,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("distinct", cx.body, coll.as_deref())?;
-    let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
+    let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))?, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
     absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
@@ -2674,7 +2727,13 @@ fn writable(cx: &Cx) -> Res<()> {
     }
     // what a collection with a new shard key is called while it is filled
     let filling = mesh::part() == Part::Shard && name.starts_with("system.resharding.");
-    if name.starts_with("system.") && name != "system.js" && !filling { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
+    if name.starts_with("system.") && name != "system.js" && !filling {
+        return err(73, format!("Invalid system namespace: {}.{name}", cx.db));
+    }
+    if cx.db.len() + name.len() >= 255 {
+        return err(73, format!("Fully qualified namespace is too long. Namespace: {}.{name} Max: 255", cx.db));
+    }
+    Ok(())
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
 pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
@@ -3237,22 +3296,13 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.put_n(n, errs, o);
     Ok(())
 }
-fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let (b, ns) = (cx.body, cx.ns()?);
-    writable(cx)?;
-    work::lone();
-    let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
-    collate("findAndModify", b, coll.as_deref())?;
-    let by = ("findAndModify", opt_bool(b, "bypassDocumentValidation", false));
-    cx.vars(b)?;
-    let filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
-    if let Some(c) = coll.filter(|c| c.series) {
-        series(&c, "update", &filter, get(b, b"update").as_ref(), false, false)?;
-    }
+/// What a findAndModify makes of the document it finds; None when it removes it.
+pub fn modification(cx: &Cx, b: &[u8]) -> Res<Option<Update>> {
     let (remove, new, up) = (opt_bool(b, "remove", false), opt_bool(b, "new", false), opt_bool(b, "upsert", false));
     let u = match get(b, b"update") {
         Some(_) if remove => return err(PARSE, "Cannot specify both an 'update' and 'remove'=true"),
         _ if remove && get(b, b"arrayFilters").is_some() => return err(PARSE, "Cannot specify 'arrayFilters' and 'remove'=true"),
+        Some(u) if u.t == ARRAY && get(b, b"arrayFilters").is_some() => return err(PARSE, "Cannot specify 'arrayFilters' and a pipeline update"),
         Some(u) => {
             let vars = cx.vars(b)?;
             let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
@@ -3265,6 +3315,22 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if remove && (up || new) {
         return err(PARSE, if up { "Cannot specify both 'upsert'=true and 'remove'=true " } else { "Cannot specify both 'new'=true and 'remove'=true; 'remove' always returns the deleted document" });
     }
+    Ok(u)
+}
+fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let (b, ns) = (cx.body, cx.ns()?);
+    writable(cx)?;
+    work::lone();
+    let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
+    collate("findAndModify", b, coll.as_deref())?;
+    let by = ("findAndModify", opt_bool(b, "bypassDocumentValidation", false));
+    cx.vars(b)?;
+    let filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
+    if let Some(c) = coll.filter(|c| c.series) {
+        series(&c, "update", &filter, get(b, b"update").as_ref(), false, false)?;
+    }
+    let u = modification(cx, b)?;
+    let (remove, new, up) = (u.is_none(), opt_bool(b, "new", false), opt_bool(b, "upsert", false));
     may_modify(cx)?;
     let read = || match get(b, b"fields") {
         Some(p) if p.t == DOC && !is_empty(p.v) => expr::folding("", || Proj::parse(p.v, true)).map(Some),

@@ -296,9 +296,10 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     };
     let to = target(&field("out"), cx.db)?;
     let Some(coll) = from.as_str() else { return err(73, format!("Collection name has invalid type {}", type_name(from.t))) };
-    if coll.is_empty() {
-        return err(73, format!("Invalid namespace specified: {}", cx.db));
-    }
+    match coll {
+        "" => return err(73, format!("Invalid namespace specified: {}", cx.db)),
+        _ => stage::named("mapReduce", coll, &At { db: cx.db, coll: None })?,
+    };
     let ns = format!("{}.{coll}", cx.db);
     let c = find_any(&cx.srv.db, &cx.run, &ns)?;
     let far = if router::on() { listed(cx.db, coll)? } else { None };
@@ -341,7 +342,7 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     let (last, plain) = (store(&scope), store(EMPTY));
     run.push(Stage::Step(Box::new(Reduce { map, reduce, finalize, scope, find: Default::default(), groups: vec![], size: 0 })));
     if let Some(l) = last {
-        let end = parse(std::slice::from_ref(&l)).map_err(|e| e.inside(INTERNAL))?;
+        let end = parse(std::slice::from_ref(&l)).map_err(|e| if e.code == 73 { e } else { e.inside(INTERNAL) })?;
         run.extend(end.into_iter().filter(|_| !dry));
         stages.extend(plain);
     }

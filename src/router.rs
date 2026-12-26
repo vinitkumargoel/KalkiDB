@@ -739,7 +739,7 @@ impl<'a> R<'a, '_> {
     fn count(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let ns = self.cx.ns()?;
         let b = self.cx.body;
-        let m = self.cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
+        let m = self.cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
         let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0).abs());
         collation::set(self.rule(b)?);
         let n = repeat(self.m, &[&ns], !self.in_txn(), || {
@@ -787,7 +787,7 @@ impl<'a> R<'a, '_> {
         let ns = self.cx.ns()?;
         let b = self.cx.body;
         let Some(key) = opt_str(b, "key") else { return err(40414, "BSON field 'distinct.key' is missing but a required field") };
-        let m = self.cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
+        let m = self.cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
         collation::set(self.rule(b)?);
         let r = repeat(self.m, &[&ns], !self.in_txn(), || {
             let r = self.route(&ns)?;
@@ -1159,7 +1159,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
         match r {
             Err(e) if e.code == ELSEWHERE => {
                 depth += 1;
-                if depth > 21 {
+                if depth > 20 {
                     return err(165, "View depth too deep or view cycle detected; maximum depth is 20");
                 }
                 let d = doc(|o| o.extend_from_slice(&e.extra));
@@ -1996,7 +1996,7 @@ impl<'a> R<'a, '_> {
             have_db(self.m, &ns)?;
         }
         collation::set(self.rule(b)?);
-        let m = self.cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
+        let m = self.cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
         let retry = get(b, b"txnNumber").is_some() && !self.in_txn();
         let q = opt_doc(b, "query");
         let d = repeat(self.m, &[&ns], retry, || {

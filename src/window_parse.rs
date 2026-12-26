@@ -9,6 +9,7 @@ use crate::err::*;
 use crate::expr::{self, Ex, SortSpec, json};
 use crate::query::{Path, key_str};
 use crate::slide::Pair;
+use crate::work;
 
 /// The rows around the current one that a function sees. None is unbounded.
 #[derive(Clone, Copy, PartialEq)]
@@ -148,6 +149,9 @@ fn window(e: &El, sort: &SortSpec) -> Res<Win> {
     let acc = AccDef::new("", Op::Push, Ex::Const(V::null()));
     let mut w = Win { to, acc, fun: Fun::Acc, rows: Rows::Docs(None, None), range: None, key };
     let f = Spec { name: key_str(f.key)?, f, all: *e, sort };
+    if f.name == "$minMaxScaler" {
+        work::stable(f.name)?;
+    }
     match f.name {
         "$rank" | "$denseRank" | "$documentNumber" => f.rank(&mut w)?,
         "$shift" => f.shift(&mut w)?,

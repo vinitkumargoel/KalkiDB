@@ -229,6 +229,10 @@ impl Spec {
         if !f.key.starts_with(b"$") || it.next().is_some() {
             return self.doc(e.v, &format!("{p}."));
         }
+        // the parts of a reference to a document are fields, not operators
+        if matches!(f.key, b"$ref" | b"$id" | b"$db") {
+            return self.doc(e.v, &format!("{p}."));
+        }
         if self.find && f.key == b"$slice" {
             return self.slice(e, &f, k, p);
         }

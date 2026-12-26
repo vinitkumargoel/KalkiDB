@@ -84,7 +84,8 @@ impl Check {
         if let Some(op) = banned(d) {
             return bad(format!("{op} is not allowed in this context"));
         }
-        let m = collation::under(rule, || query::parse(d))?;
+        // a condition that can't be worked out is one that documents do not meet
+        let m = collation::under(rule, || crate::expr::ignored(|| query::parse(d)))?;
         repeats(d, false)?;
         Ok(Some(Arc::new(Check { doc: d.to_vec(), m })))
     }
@@ -554,14 +555,16 @@ pub fn fresh(b: &[u8], ns: &str) -> Res<()> {
     }
     has("encryptedFields").map_or(Ok(()), |e| encrypted(b, &e))
 }
+/// An id with its dashes.
+pub fn shown_uuid(u: &[u8; 16]) -> String {
+    let mut o = vec![];
+    crate::convert_bin::put_uuid(u, &mut o);
+    String::from_utf8_lossy(&o).into_owned()
+}
 /// Collections of the system take no validator.
 pub fn no_check(ns: &str, uuid: Option<&[u8; 16]>) -> Res<()> {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    let with = uuid.map_or(String::new(), |u| {
-        let mut o = vec![];
-        crate::convert_bin::put_uuid(u, &mut o);
-        format!(" with UUID {}", String::from_utf8_lossy(&o))
-    });
+    let with = uuid.map_or(String::new(), |u| format!(" with UUID {}", shown_uuid(u)));
     if matches!(db, "admin" | "config" | "local") {
         return invalid(format!("Document validators are not allowed on collection {ns}{with} in the {db} internal database"));
     }
@@ -800,7 +803,11 @@ impl Options {
     pub fn admit(&self, doc: &[u8], old: Option<&[u8]>, ns: &str) -> Res<()> {
         let Some(c) = &self.check else { return Ok(()) };
         let level = self.level.unwrap_or(Level::Strict);
-        if level == Level::Off || collation::under(self.rule, || c.m.check(doc))? {
+        let fits = || match collation::under(self.rule, || c.m.check(doc)) {
+            Err(e) if !crate::cmd::ends_all(&e) => Ok(false),
+            r => r,
+        };
+        if level == Level::Off || fits()? {
             return Ok(());
         }
         if level == Level::Moderate && old.is_some_and(|old| !collation::under(self.rule, || c.m.check(old)).unwrap_or(false)) {

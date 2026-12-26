@@ -1110,7 +1110,7 @@ impl Cursor {
         let tell = self.tells();
         while go && !self.done {
             if self.gone(run) {
-                return err(KILLED, "query plan killed :: collection dropped");
+                return err(KILLED, format!("collection dropped. UUID {}", crate::options::shown_uuid(&self.c.uuid)));
             }
             let looked = run.docs + run.keys;
             let c = self.c.clone();

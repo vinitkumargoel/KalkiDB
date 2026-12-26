@@ -361,6 +361,9 @@ pub fn parse(e: &El) -> Res<Ex> {
                 return err(15983, format!("An object representing an expression must have exactly one field: {}", json(e)));
             }
             let name = key_str(first.key)?;
+            if work::strict() && UNSTABLE.contains(&name) {
+                work::stable(name)?;
+            }
             match ops::find(name) {
                 Some(op) => op.parse(&first),
                 None => err(168, format!("Unrecognized expression '{name}'")),
@@ -369,6 +372,8 @@ pub fn parse(e: &El) -> Res<Ex> {
         _ => constant(e),
     }
 }
+/// The operators that are not in MongoDB's stable API.
+const UNSTABLE: &[&str] = &["$bottom", "$bottomN", "$createObjectId", "$createUUID", "$currentDate", "$sigmoid", "$similarityCosine", "$similarityDotProduct", "$similarityEuclidean", "$subtype", "$top", "$topN"];
 /// A value as it is.
 pub fn constant(e: &El) -> Res<Ex> {
     fn check(e: &El) -> Res<()> {

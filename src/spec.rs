@@ -41,7 +41,7 @@ const PLUGINS: [&str; 6] = ["text", "2d", "2dsphere", "hashed", "wildcard", "geo
 fn refuse<T>(msg: impl Into<String>) -> Res<T> {
     err(67, msg)
 }
-fn shown(d: &[u8]) -> String {
+pub fn shown(d: &[u8]) -> String {
     json(&El { t: DOC, key: b"", v: d })
 }
 /// The specification with the version it gets.
@@ -79,6 +79,9 @@ fn pattern(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
                     return refuse("Values in the index key pattern cannot be empty strings");
                 }
                 let Some(p) = PLUGINS.iter().find(|p| **p == s) else { return refuse(format!("Unknown index plugin '{s}'")) };
+                if *p == "text" && crate::work::strict() {
+                    return err(323, "text indexes cannot be created with apiStrict: true");
+                }
                 if plugin.replace(p).is_some_and(|q| q != *p) {
                     return refuse("Can't use more than one index plugin for a single index.");
                 }
@@ -239,6 +242,10 @@ pub fn flat(proj: &[u8]) -> Vec<(String, bool)> {
     let mut all = vec![];
     add(proj, "", &mut all);
     all.sort();
+    // it leaves _id out anyway
+    if all.len() > 1 {
+        all.retain(|x| x.1 || x.0 != "_id");
+    }
     all
 }
 /// Are the values at a path among those that a wildcardProjection lets through?
@@ -681,11 +688,22 @@ pub fn extras(d: &[u8], text: bool) -> Vec<u8> {
     o.end(at);
     o
 }
+/// How many conditions stand inside each other.
+fn depth(m: &M) -> usize {
+    match m {
+        M::And(v) | M::Or(v) => 1 + v.iter().map(depth).max().unwrap_or(0),
+        M::Not(m) => 1 + depth(m),
+        _ => 1,
+    }
+}
 /// The condition of a partial index, under its collation.
 pub fn filter(d: &[u8], rule: collation::Rule) -> Res<Option<(Vec<u8>, M)>> {
     match get(d, b"partialFilterExpression") {
         None => Ok(None),
-        Some(p) if p.t == DOC => Ok(Some((p.v.to_vec(), collation::under(rule, || query::parse(p.v))?))),
+        Some(p) if p.t == DOC => {
+            let m = collation::under(rule, || query::parse(p.v))?;
+            if depth(&m) > 4 { bad("partialFilterExpression depth may not exceed 4").map_err(|e| Err { code: 67, ..e }) } else { Ok(Some((p.v.to_vec(), m))) }
+        }
         Some(p) => err(TYPE, format!("The field 'partialFilterExpression' must be an object, but got {}", type_name(p.t))),
     }
 }
