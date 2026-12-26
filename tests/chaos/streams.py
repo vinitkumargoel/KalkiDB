@@ -110,7 +110,8 @@ class Watch:
             if a != b:
                 at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
                 bad.append(f"two streams tell different stories: one on {w.scope or 'everything'} has {len(a)} events, expected {len(b)}, first difference at {at}: {brief(mine[at]) if at < len(a) else 'nothing'} / {brief(want[at]) if at < len(b) else 'nothing'}")
-        bad += together(story) + self.replay(c, story)
+        # each shard reports its part of a transaction with its own time, in MongoDB too
+        bad += ([] if hasattr(self.rs, "sets") else together(story)) + self.replay(c, story)
         self.summary = f"{len(story)} events, streams opened {[w.resumed for w in self.watchers]} times"
         c.close()
         return bad

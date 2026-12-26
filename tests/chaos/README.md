@@ -19,7 +19,7 @@ It needs root on Linux with iptables, ext4 and loop devices. `--list` names the 
 | `load.py` | The clients: lists, money transfers, tickets that move between collections, claims under a unique index, causal and snapshot reads. `judge()` checks what is left, that all members hold the same bytes and that indexes agree with documents. |
 | `history.py` | Decides whether a recorded history can have happened under snapshot isolation, and shows the cycle if not. |
 | `streams.py` | Change streams that are interrupted all the time. Replaying their events must rebuild every document. |
-| `tests.py` | The tests. |
+| `tests.py` | The tests. `Sharded` in `cluster.py` starts routers of ours as `sandpiperdb --configdb config/<address>`, and members with `--shardsvr` and `--configsvr`. |
 
 A write whose answer was lost may or may not be there, but never half. Reads of a transaction that was never confirmed may come from a
 branch that a failover undid, as in MongoDB. Everything else counts as a failure, also an error code that no failover explains.

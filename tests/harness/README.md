@@ -10,10 +10,26 @@ python3 tests/harness/run.py --area "Update operators"  # one area (any part of 
 python3 tests/harness/run.py --area Index --case unique --verbose     # only cases with that text in their name, all answers
 python3 tests/harness/run.py --area Aggregation --random 60           # also random cases for 60 seconds; --seed repeats a run
 python3 tests/harness/run.py --json now.json --against before.json    # what got better and worse; exit code 1 if anything got worse
+python3 tests/harness/run.py --documentdb ghcr.io/documentdb/documentdb/documentdb-local:latest --area Index   # DocumentDB in our place; needs Docker
 ```
 
 The first run downloads MongoDB from Docker Hub into `~/.cache/`. Every run starts its own servers on free ports and
 removes them afterwards, so several runs can share a machine.
+
+In the result, "Wrong but ok" counts cases where our server answers ok with something else than MongoDB, the worst kind of difference. "Only field
+order" counts those whose answers have the same content in another order. A crash of our server is always reported and makes the exit code 1.
+
+## Speed and memory
+
+```bash
+python3 tests/harness/speed.py /tmp/main/sandpiperdb target/release/sandpiperdb   # did this change make anything slower or bigger? exit code 1 if so
+python3 tests/harness/speed.py mongodb target/release/sandpiperdb --queries       # which kinds of query are slower than in MongoDB?
+```
+
+It needs `cc`, takes about two minutes, and should have the machine to itself. `--load` or `--queries` runs one half, `--only text` a part of it.
+The two builds take turns in short slices, and a figure counts as worse only if it is more than 7% off (`--tolerance`) in the median, in the best
+slice and in three quarters of the pairs, three times in a row. Comparing a build with itself should report nothing; if it does, the machine is too busy.
+Add a line to `queries.py` for each new feature that does work per document.
 
 ## Writing cases
 
@@ -38,11 +54,11 @@ CASES = [
 
 | Key of a case | Meaning |
 | --- | --- |
-| `area`, `feature`, `name` | Area and feature as spelled in `features.json`. `name` is unique in the feature. A new feature may be added there. |
+| `area`, `feature`, `name` | Area and feature as spelled in `features.json`. `name` is unique for the feature within a file. A module names features that are missing there in `FEATURES = {"area": ["feature"]}`. |
 | `setup` | Collections to make: `{"c": [documents]}` or `{"c": {"options": {...}, "docs": [...], "indexes": [{"key": {"a": 1}, "name": "a_1"}]}}`. `options` go to `create`. |
 | `steps` | What to run, in order. See below. |
 | `on` | Servers it needs: `"single"` (default), `"replset"` (one member), `"replset3"`, `"sharded"`, `"auth"` (with TLS offered). |
-| `fails` | `True` if MongoDB refuses a step on purpose. Without it, an error from MongoDB is reported as a mistake in the case. `"maybe"`: whatever MongoDB answers is right. Steps after a refused one still run. |
+| `fails` | `True` if MongoDB refuses a step on purpose. Without it, an error from MongoDB, `writeErrors` included, is reported as a mistake in the case. `"lost"`: MongoDB closes the connection, as after `shutdown`. `"maybe"`: whatever MongoDB answers is right. Steps after a refused one still run. |
 | `unordered` | `True` if documents may come back in any order. |
 | `ignore`, `only` | Dotted paths to leave out of every reply, or the only ones to compare. `*` stands for any key or array position. |
 | `sets` | Dotted paths of arrays without an order, such as `["users.*.roles", "roles.*.privileges.*.actions"]`. |

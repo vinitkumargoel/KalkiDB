@@ -1,0 +1,231 @@
+# What each built-in role allows, as MongoDB 9.0.9's rolesInfo with showPrivileges lists it.
+# set <name> <actions>; role <name> here|admin (made in every database, or in admin only), then one line for each
+# privilege: cluster, any, ns <db> <collection> or buckets <db> <collection>, then its actions. '@' is the role's own
+# database, '*' every one, and '=' starts the name of a set.
+
+set read changeStream collStats dbHash dbStats find killCursors listCollections listIndexes listSearchIndexes planCacheRead performRawDataOperations
+set readWrite changeStream cleanupStructuredEncryptionData collStats compactStructuredEncryptionData convertToCapped createCollection createIndex createSearchIndexes dbHash dbStats dropCollection dropIndex dropSearchIndex find insert killCursors listCollections listIndexes listSearchIndexes updateSearchIndex planCacheRead performRawDataOperations remove renameCollectionSameDB update
+set dbAdmin analyze bypassDocumentValidation collMod collStats compact configureQueryAnalyzer convertToCapped createCollection createIndex createSearchIndexes dbStats dropCollection dropDatabase dropIndex dropSearchIndex enableProfiler listCollections listIndexes listSearchIndexes updateSearchIndex planCacheIndexFilter planCacheRead planCacheWrite performRawDataOperations reIndex renameCollectionSameDB storageDetails validate
+set dbAdmin2 changeStream collStats convertToCapped createCollection dbHash dbStats dropCollection find killCursors listCollections listIndexes listSearchIndexes planCacheRead performRawDataOperations
+set userAdmin changeCustomData changePassword createRole createUser dropRole dropUser grantRole revokeRole setAuthenticationRestriction viewRole viewUser
+set userAdminAnyDatabase changeStream collStats createIndex createSearchIndexes dbHash dbStats dropIndex dropSearchIndex find killCursors listCollections listIndexes listSearchIndexes planCacheRead performRawDataOperations
+set clusterMonitor changeStream collStats dbHash dbStats find getDatabaseVersion getShardVersion indexStats killCursors listCollections listIndexes listSearchIndexes planCacheRead performRawDataOperations
+set clusterMonitor2 collStats dbStats getDatabaseVersion getShardVersion indexStats
+set clusterManager analyzeShardKey clearJumboFlag configureQueryAnalyzer enableSharding moveChunk moveCollection refineCollectionShardKey reshardCollection rewriteCollection splitChunk splitVector unshardCollection
+set clusterManager2 insert remove update
+set clusterAdmin analyzeShardKey changeStream clearJumboFlag collStats configureQueryAnalyzer dbHash dbStats enableSharding find getDatabaseVersion getShardVersion indexStats insert killCursors listCollections listIndexes listSearchIndexes moveChunk moveCollection planCacheRead performRawDataOperations refineCollectionShardKey remove reshardCollection rewriteCollection splitChunk splitVector unshardCollection update
+set clusterAdmin2 find insert remove update
+set backup collStats listCollections listIndexes listSearchIndexes
+set backup2 find insert performRawDataOperations update
+set restore bypassDocumentValidation collMod convertToCapped createCollection createIndex createSearchIndexes dropCollection insert updateSearchIndex performRawDataOperations
+set restore2 bypassDocumentValidation collMod convertToCapped createCollection createIndex createSearchIndexes dropCollection find insert updateSearchIndex performRawDataOperations
+set restore3 bypassDocumentValidation collMod convertToCapped createCollection createIndex createSearchIndexes dropCollection find insert updateSearchIndex performRawDataOperations remove update
+set root analyzeShardKey bypassDocumentValidation changeCustomData changePassword changeStream clearJumboFlag collMod collStats configureQueryAnalyzer convertToCapped createCollection createIndex createRole createSearchIndexes createUser dbHash dbStats dropCollection dropRole dropUser enableSharding find getDatabaseVersion getShardVersion grantRole indexStats insert killCursors listCollections listIndexes listSearchIndexes updateSearchIndex moveChunk moveCollection planCacheRead performRawDataOperations refineCollectionShardKey remove reshardCollection revokeRole rewriteCollection setAuthenticationRestriction splitChunk splitVector unshardCollection update viewRole viewUser
+set root2 bypassDocumentValidation changeStream collMod collStats convertToCapped createCollection createIndex createSearchIndexes dbHash dbStats dropCollection find insert killCursors listCollections listIndexes listSearchIndexes updateSearchIndex planCacheRead performRawDataOperations
+
+role read here
+ns @ * =read
+ns @ system.js =read
+
+role readWrite here
+ns @ * =readWrite
+ns @ system.js =readWrite
+
+role dbAdmin here
+ns @ * =dbAdmin
+ns @ system.profile =dbAdmin2
+
+role dbOwner here
+ns @ * analyze bypassDocumentValidation changeCustomData changePassword changeStream cleanupStructuredEncryptionData collMod collStats compact compactStructuredEncryptionData configureQueryAnalyzer convertToCapped createCollection createIndex createRole createSearchIndexes createUser dbHash dbStats dropCollection dropDatabase dropIndex dropRole dropSearchIndex dropUser enableProfiler find grantRole insert killCursors listCollections listIndexes listSearchIndexes updateSearchIndex planCacheIndexFilter planCacheRead planCacheWrite performRawDataOperations reIndex remove renameCollectionSameDB revokeRole setAuthenticationRestriction storageDetails update validate viewRole viewUser
+ns @ system.js =readWrite
+ns @ system.profile =dbAdmin2
+
+role userAdmin here
+ns @ * =userAdmin
+
+role enableSharding here
+ns * * analyzeShardKey enableSharding moveCollection refineCollectionShardKey reshardCollection rewriteCollection unshardCollection
+cluster enableSharding
+
+role readAnyDatabase admin
+ns * * =read
+cluster listDatabases
+ns * system.js =read
+buckets * * =read
+
+role readWriteAnyDatabase admin
+ns * * =readWrite
+cluster listDatabases
+ns * system.js =readWrite
+buckets * * =readWrite
+
+role dbAdminAnyDatabase admin
+cluster listDatabases applyOps
+ns * * =dbAdmin
+ns * system.profile =dbAdmin2
+buckets * * analyze bypassDocumentValidation collMod collStats compact convertToCapped createCollection createIndex createSearchIndexes dbStats dropCollection dropDatabase dropIndex dropSearchIndex enableProfiler listCollections listIndexes listSearchIndexes updateSearchIndex planCacheIndexFilter planCacheRead planCacheWrite performRawDataOperations reIndex renameCollectionSameDB storageDetails validate
+
+role userAdminAnyDatabase admin
+ns * * changeCustomData changePassword createRole createUser dropRole dropUser grantRole listCachedAndActiveUsers revokeRole setAuthenticationRestriction viewRole viewUser
+ns local * =userAdmin
+ns config * =userAdmin
+cluster authSchemaUpgrade invalidateUserCache listDatabases viewUser
+ns admin system.users =userAdminAnyDatabase
+ns admin system.roles =userAdminAnyDatabase
+ns * system.users =read
+ns admin system.version =read
+ns admin system.backup_users =read
+
+role clusterMonitor admin
+ns config * =clusterMonitor
+ns config system.js =read
+ns local * =clusterMonitor
+ns local system.js =read
+cluster listClusterCatalog allCollectionStats connPoolStats getCmdLineOpts getDefaultRWConcern getLog getParameter getShardMap getTransitionToDedicatedConfigServerStatus hostInfo inprog listDatabases listExtensions listSampledQueries listSessions listShards netstat queryStatsRead queryStatsReadTransformed replSetGetConfig replSetGetStatus serverStatus shardDrainingStatus shardedDataDistribution shardingState top useUUID
+ns * * =clusterMonitor2
+buckets * * =clusterMonitor2
+ns config system.sessions =clusterMonitor2
+ns local system.replset find
+ns local replset.election find
+ns local replset.minvalid find
+ns * system.profile find
+
+role clusterManager admin
+ns * * =clusterManager
+cluster addShard appendOplogNote applicationMessage bypassReplicaSetWritesBlocking checkMetadataConsistency cleanupOrphaned enableSharding flushRouterConfig getClusterParameter getDefaultRWConcern getTransitionToDedicatedConfigServerStatus listExtensions listSessions listShards querySettings blockReplicaSetWrites removeShard replSetConfigure replSetGetConfig replSetGetStatus replSetStateChange resync setClusterParameter setDefaultRWConcern setFeatureCompatibilityVersion shardDrainingStatus transitionFromDedicatedConfigServer transitionToDedicatedConfigServer
+ns config * analyzeShardKey changeStream clearJumboFlag collStats configureQueryAnalyzer dbHash dbStats enableSharding find insert killCursors listCollections listIndexes listSearchIndexes moveChunk moveCollection planCacheRead performRawDataOperations refineCollectionShardKey remove reshardCollection rewriteCollection splitChunk splitVector unshardCollection update
+ns config system.js =read
+buckets * * =clusterManager
+ns local * analyzeShardKey clearJumboFlag configureQueryAnalyzer enableSharding insert moveChunk moveCollection refineCollectionShardKey remove reshardCollection rewriteCollection splitChunk splitVector unshardCollection update
+ns local system.replset =read
+any dbCheck
+ns local system.healthlog =read
+ns local replset.election =clusterManager2
+ns local replset.minvalid =clusterManager2
+
+role hostManager admin
+cluster applicationMessage auditConfigure compact connPoolSync dropConnections flushRouterConfig fsync invalidateUserCache killAnyCursor killAnySession killop logRotate oidcListKeys oidcRefreshKeys oidReset replSetResizeOplog resync rotateCertificates setParameter shutdown touch trafficRecord unlock
+ns * * killCursors
+
+role clusterAdmin admin
+ns config * =clusterAdmin
+ns config system.js =read
+ns local * =clusterAdmin
+ns local system.js =read
+cluster addShard listClusterCatalog allCollectionStats appendOplogNote applicationMessage auditConfigure bypassReplicaSetWritesBlocking checkMetadataConsistency cleanupOrphaned compact connPoolStats connPoolSync dropConnections enableSharding flushRouterConfig fsync getClusterParameter getCmdLineOpts getDefaultRWConcern getLog getParameter getShardMap getTransitionToDedicatedConfigServerStatus hostInfo inprog invalidateUserCache killAnyCursor killAnySession killop listDatabases listExtensions listSampledQueries listSessions listShards logRotate netstat oidcListKeys oidcRefreshKeys oidReset querySettings queryStatsRead queryStatsReadTransformed blockReplicaSetWrites removeShard replSetConfigure replSetGetConfig replSetGetStatus replSetResizeOplog replSetStateChange resync rotateCertificates serverStatus setClusterParameter setDefaultRWConcern setFeatureCompatibilityVersion setParameter shardDrainingStatus shardedDataDistribution shardingState shutdown top touch trafficRecord transitionFromDedicatedConfigServer transitionToDedicatedConfigServer unlock useUUID
+ns * * analyzeShardKey clearJumboFlag collStats configureQueryAnalyzer dbStats dropDatabase enableSharding getDatabaseVersion getShardVersion indexStats killCursors moveChunk moveCollection refineCollectionShardKey reshardCollection rewriteCollection splitChunk splitVector unshardCollection
+buckets * * analyzeShardKey clearJumboFlag collStats configureQueryAnalyzer dbStats enableSharding getDatabaseVersion getShardVersion indexStats moveChunk moveCollection refineCollectionShardKey reshardCollection rewriteCollection splitChunk splitVector unshardCollection
+ns config system.sessions =clusterMonitor2
+ns local system.replset =read
+ns local replset.election =clusterAdmin2
+ns local replset.minvalid =clusterAdmin2
+ns * system.profile find
+any dbCheck exportCollection importCollection
+ns local system.healthlog =read
+
+role directShardOperations admin
+cluster issueDirectShardOperations
+
+role searchCoordinator admin
+ns config * =clusterMonitor
+ns config system.js =read
+ns local * =clusterMonitor
+ns local system.js =read
+cluster listClusterCatalog allCollectionStats bypassDefaultMaxTimeMS connPoolStats fsync getCmdLineOpts getDefaultRWConcern getLog getParameter getShardMap getTransitionToDedicatedConfigServerStatus hostInfo inprog issueDirectShardOperations listDatabases listExtensions listSampledQueries listSessions listShards netstat queryStatsRead queryStatsReadTransformed replSetGetConfig replSetGetStatus serverStatus shardDrainingStatus shardedDataDistribution shardingState top useUUID
+ns * * =clusterMonitor
+buckets * * =clusterMonitor
+ns config system.sessions =clusterMonitor2
+ns local system.replset find
+ns local replset.election find
+ns local replset.minvalid find
+ns * system.profile find
+ns * system.js =read
+ns __mdb_internal_search * =readWrite
+
+role backup admin
+any =backup
+ns * * find performRawDataOperations
+buckets * * find performRawDataOperations
+cluster appendOplogNote getParameter listDatabases readBackupFile serverStatus setUserWriteBlockMode useUUID
+ns config * find performRawDataOperations
+ns local * find performRawDataOperations
+ns local replset.election find performRawDataOperations
+ns local replset.minvalid find performRawDataOperations
+ns * system.js find performRawDataOperations
+ns * system.users find performRawDataOperations
+ns * system.profile find performRawDataOperations
+ns admin system.backup_users find performRawDataOperations
+ns admin system.roles find performRawDataOperations
+ns admin system.version find performRawDataOperations
+ns admin system.authForInternalNamespace find performRawDataOperations
+ns config settings =backup2
+
+role restore admin
+cluster bypassWriteBlockingMode forceUUID getParameter setUserWriteBlockMode useUUID applyOps
+ns local * =restore
+ns config * =restore
+buckets * * =restore
+ns local system.replset =restore
+ns local replset.election =restore
+ns local replset.minvalid =restore
+any listCollections
+ns * * bypassDocumentValidation changeCustomData changePassword collMod convertToCapped createCollection createIndex createRole createSearchIndexes createUser dropCollection dropRole dropUser grantRole insert updateSearchIndex performRawDataOperations revokeRole setAuthenticationRestriction viewRole viewUser
+ns * system.js =restore
+ns admin tempusers find
+ns admin temproles find
+ns admin system.backup_users =restore
+ns admin system.version =restore2
+ns admin system.authForInternalNamespace =restore
+ns * system.users =restore3
+ns admin system.roles createIndex
+ns * system.views dropCollection
+
+role root admin
+ns config * =root
+ns config system.js =read
+ns local * =root
+ns local system.js =read
+cluster addShard listClusterCatalog allCollectionStats appendOplogNote applicationMessage auditConfigure authSchemaUpgrade bypassDefaultMaxTimeMS bypassWriteBlockingMode bypassReplicaSetWritesBlocking checkMetadataConsistency cleanupOrphaned compact connPoolStats connPoolSync dropConnections enableSharding flushRouterConfig forceUUID fsync getClusterParameter getCmdLineOpts getDefaultRWConcern getLog getParameter getShardMap getTransitionToDedicatedConfigServerStatus hostInfo inprog invalidateUserCache issueDirectShardOperations killAnyCursor killAnySession killop listDatabases listExtensions listSampledQueries listSessions listShards logRotate netstat oidcListKeys oidcRefreshKeys oidReset querySettings queryStatsRead queryStatsReadTransformed blockReplicaSetWrites readBackupFile removeShard replSetConfigure replSetGetConfig replSetGetStatus replSetResizeOplog replSetStateChange resync rotateCertificates serverStatus setClusterParameter setDefaultRWConcern setFeatureCompatibilityVersion setParameter setUserWriteBlockMode shardDrainingStatus shardedDataDistribution shardingState shutdown top touch trafficRecord transitionFromDedicatedConfigServer transitionToDedicatedConfigServer unlock useTenant useUUID viewUser applyOps
+ns * * analyze analyzeShardKey bypassDocumentValidation changeCustomData changePassword changeStream clearJumboFlag cleanupStructuredEncryptionData collMod collStats compact compactStructuredEncryptionData configureQueryAnalyzer convertToCapped createCollection createIndex createRole createSearchIndexes createUser dbHash dbStats dropCollection dropDatabase dropIndex dropRole dropSearchIndex dropUser enableProfiler enableSharding find getDatabaseVersion getShardVersion grantRole indexStats insert killCursors listCachedAndActiveUsers listCollections listIndexes listSearchIndexes updateSearchIndex moveChunk moveCollection planCacheIndexFilter planCacheRead planCacheWrite performRawDataOperations refineCollectionShardKey reIndex remove renameCollectionSameDB reshardCollection revokeRole rewriteCollection setAuthenticationRestriction splitChunk splitVector storageDetails unshardCollection update validate viewRole viewUser
+buckets * * analyze analyzeShardKey bypassDocumentValidation changeStream clearJumboFlag cleanupStructuredEncryptionData collMod collStats compact compactStructuredEncryptionData configureQueryAnalyzer convertToCapped createCollection createIndex createSearchIndexes dbHash dbStats dropCollection dropDatabase dropIndex dropSearchIndex enableProfiler enableSharding find getDatabaseVersion getShardVersion indexStats insert killCursors listCollections listIndexes listSearchIndexes updateSearchIndex moveChunk moveCollection planCacheIndexFilter planCacheRead planCacheWrite performRawDataOperations refineCollectionShardKey reIndex remove renameCollectionSameDB reshardCollection rewriteCollection splitChunk splitVector storageDetails unshardCollection update validate
+ns config system.sessions =clusterMonitor2
+ns local system.replset =root2
+ns local replset.election =restore3
+ns local replset.minvalid =restore3
+ns * system.profile =dbAdmin2
+any collStats dbCheck exportCollection importCollection listCollections listIndexes listSearchIndexes validate
+ns local system.healthlog =read
+ns admin system.users =userAdminAnyDatabase
+ns admin system.roles =userAdminAnyDatabase
+ns * system.users bypassDocumentValidation changeStream collMod collStats convertToCapped createCollection createIndex createSearchIndexes dbHash dbStats dropCollection find insert killCursors listCollections listIndexes listSearchIndexes updateSearchIndex planCacheRead performRawDataOperations remove update
+ns admin system.version =root2
+ns admin system.backup_users =root2
+ns * system.js bypassDocumentValidation changeStream cleanupStructuredEncryptionData collMod collStats compactStructuredEncryptionData convertToCapped createCollection createIndex createSearchIndexes dbHash dbStats dropCollection dropIndex dropSearchIndex find insert killCursors listCollections listIndexes listSearchIndexes updateSearchIndex planCacheRead performRawDataOperations remove renameCollectionSameDB update
+ns admin system.authForInternalNamespace =restore2
+ns config settings =backup2
+ns admin tempusers find
+ns admin temproles find
+ns * system.views dropCollection
+ns config system.preimages find remove
+ns config system.change_collection =clusterAdmin2
+
+role __queryableBackup admin
+any =backup
+ns * * find performRawDataOperations
+buckets * * find performRawDataOperations
+cluster getParameter listDatabases useUUID
+ns config * find performRawDataOperations
+ns local * find performRawDataOperations
+ns local replset.election find performRawDataOperations
+ns local replset.minvalid find performRawDataOperations
+ns * system.js find performRawDataOperations
+ns * system.users find performRawDataOperations
+ns * system.profile find performRawDataOperations
+ns admin system.backup_users find performRawDataOperations
+ns admin system.roles find performRawDataOperations
+ns admin system.version find performRawDataOperations
+ns admin system.authForInternalNamespace find performRawDataOperations
+ns config settings find performRawDataOperations
+
+role __system admin
+any anyAction

@@ -3,6 +3,7 @@
 //! Lock order: one collection's data, then the catalog, then the log's tail. No thread holds two collections at once, except
 //! to commit a transaction: that locks them in the order of their ids. A collection can be in use for long, so nobody waits
 //! for one with the catalog locked.
+use crate::auth::{self, Cred, Mech};
 use crate::bson::*;
 use crate::btree::Tree;
 use crate::err::*;
@@ -172,12 +173,84 @@ impl Coll {
 pub struct User {
     pub db: String,
     pub name: String,
-    pub salt: Vec<u8>,
-    pub iter: u32,
-    pub stored: Vec<u8>,
-    pub server: Vec<u8>,
+    pub id: [u8; 16],
+    /// How the password can be checked, for each way to sign in.
+    pub sha1: Option<Cred>,
+    pub sha256: Option<Cred>,
     pub roles: Vec<(String, String)>, // role, db
     pub custom: Vec<u8>,
+    /// Raw authenticationRestrictions; empty when there are none.
+    pub limits: Vec<u8>,
+    /// They came after the user was made. MongoDB then shows them after the roles.
+    pub late: bool,
+}
+impl User {
+    pub fn cred(&self, m: Mech) -> Option<&Cred> {
+        match m {
+            Mech::Sha1 => self.sha1.as_ref(),
+            Mech::Sha256 => self.sha256.as_ref(),
+        }
+    }
+    pub fn mechs(&self) -> Vec<&'static str> {
+        if self.db == "$external" { vec!["external"] } else { Mech::ALL.into_iter().filter(|m| self.cred(*m).is_some()).map(Mech::name).collect() }
+    }
+    pub fn put_name(&self, o: &mut Vec<u8>) {
+        o.str("_id", &format!("{}.{}", self.db, self.name));
+        o.raw(BIN, b"userId", &uuid(&self.id));
+        o.str("user", &self.name);
+        o.str("db", &self.db);
+    }
+    pub fn put_creds(&self, o: &mut Vec<u8>) {
+        let c = o.begin_el(DOC, b"credentials");
+        if self.db == "$external" {
+            o.bool("external", true);
+        }
+        Mech::ALL.into_iter().filter_map(|m| Some((m, self.cred(m)?))).for_each(|(m, c)| o.doc(m.name(), &c.to_doc()));
+        o.end(c);
+    }
+    /// The document of system.users.
+    pub fn to_doc(&self) -> Vec<u8> {
+        let mut o = vec![];
+        let d = o.begin();
+        self.put_name(&mut o);
+        self.put_creds(&mut o);
+        self.put_rest(&mut o, true, true);
+        o.end(d);
+        o
+    }
+    pub fn put_rest(&self, o: &mut Vec<u8>, custom: bool, limits: bool) {
+        let some = limits && !self.limits.is_empty();
+        if some && !self.late {
+            o.raw(ARRAY, b"authenticationRestrictions", &self.limits);
+        }
+        if custom && !self.custom.is_empty() {
+            o.doc("customData", &self.custom);
+        }
+        put_roles(o, "roles", &self.roles);
+        if some && self.late {
+            o.raw(ARRAY, b"authenticationRestrictions", &self.limits);
+        }
+    }
+    pub fn parse(d: &[u8]) -> Option<User> {
+        let c = opt_doc(d, "credentials");
+        let cred = |m: Mech| get(c, m.name().as_bytes()).map_or(Some(None), |x| Cred::parse(x.v, m).map(Some));
+        let (db, name) = (opt_str(d, "db")?.to_string(), opt_str(d, "user").filter(|n| !n.is_empty())?.to_string());
+        let id = get(d, b"userId").filter(|u| u.t == BIN).and_then(|u| u.v.get(5..21)?.try_into().ok());
+        let limits = get(d, b"authenticationRestrictions").map_or(Some(vec![]), |l| auth::limits("createUser", &l).ok())?;
+        let late = iter(d).position(|e| e.key == b"authenticationRestrictions") > iter(d).position(|e| e.key == b"roles");
+        let u = User {
+            late,
+            id: id.unwrap_or_else(random_bytes),
+            sha1: cred(Mech::Sha1)?,
+            sha256: cred(Mech::Sha256)?,
+            roles: read_roles(d),
+            custom: get(d, b"customData").map_or(vec![], |c| c.v.to_vec()),
+            limits,
+            db,
+            name,
+        };
+        (u.db == "$external" || u.sha1.is_some() || u.sha256.is_some()).then_some(u)
+    }
 }
 #[derive(Clone)]
 pub struct Role {
@@ -186,44 +259,60 @@ pub struct Role {
     /// Raw privilege documents, as createRole gave them.
     pub privileges: Vec<Vec<u8>>,
     pub roles: Vec<(String, String)>,
+    /// Raw authenticationRestrictions; empty when there are none.
+    pub limits: Vec<u8>,
 }
-impl User {
-    pub fn entry(&self) -> Vec<u8> {
-        let mut o = Vec::new();
+impl Role {
+    /// The document of system.roles.
+    pub fn to_doc(&self) -> Vec<u8> {
+        let mut o = vec![];
         let d = o.begin();
+        o.str("_id", &format!("{}.{}", self.db, self.name));
+        o.str("role", &self.name);
         o.str("db", &self.db);
-        o.str("user", &self.name);
-        o.i32("iter", self.iter as i32);
-        for (k, v) in [("salt", &self.salt), ("stored", &self.stored), ("server", &self.server)] {
-            o.raw(BIN, k.as_bytes(), &[&(v.len() as u32).to_le_bytes()[..], &[0], v].concat());
-        }
+        o.raw(ARRAY, b"privileges", &V::array(self.privileges.iter().map(|p| V::new(DOC, p))).b);
         put_roles(&mut o, "roles", &self.roles);
-        o.doc("custom", &self.custom);
+        if !self.limits.is_empty() {
+            o.raw(ARRAY, b"authenticationRestrictions", &self.limits);
+        }
         o.end(d);
         o
     }
-    pub fn from_entry(e: &[u8]) -> User {
-        let bin = |k: &[u8]| get(e, k).and_then(|b| b.v.get(5..)).map_or(vec![], <[u8]>::to_vec);
-        let s = |k| opt_str(e, k).unwrap_or("").to_string();
-        User { db: s("db"), name: s("user"), salt: bin(b"salt"), iter: opt_int(e, "iter", 0) as u32, stored: bin(b"stored"), server: bin(b"server"), roles: read_roles(e), custom: opt_doc(e, "custom").to_vec() }
+    pub fn parse(d: &[u8]) -> Option<Role> {
+        let privileges = get(d, b"privileges").iter().flat_map(|p| p.items()).map(|p| p.v.to_vec()).collect::<Vec<_>>();
+        let limits = get(d, b"authenticationRestrictions").map_or(Some(vec![]), |l| auth::limits("createRole", &l).ok())?;
+        let r = Role { db: opt_str(d, "db")?.into(), name: opt_str(d, "role").filter(|n| !n.is_empty())?.into(), roles: read_roles(d), privileges, limits };
+        r.privileges.iter().all(|p| crate::rights::parse("", p).is_ok()).then_some(r)
+    }
+}
+/// A UUID as the value of a binary field.
+fn uuid(id: &[u8; 16]) -> Vec<u8> {
+    [&[16, 0, 0, 0, 4][..], id].concat()
+}
+/// A user as catalogs kept them before there were several ways to sign in.
+fn old_user(d: &[u8]) -> Option<User> {
+    let bin = |k: &[u8]| Some(get(d, k)?.v.get(5..)?.to_vec());
+    let (db, name) = (opt_str(d, "db")?.to_string(), opt_str(d, "user")?.to_string());
+    let c = Cred { rounds: opt_int(d, "iter", 0) as u32, salt: bin(b"salt")?, stored: bin(b"stored")?, server: bin(b"server")? };
+    let id = crate::hash::md5(format!("{db}.{name}").as_bytes()); // the same after every start
+    Some(User { id, sha1: None, sha256: Some(c), roles: read_roles(d), custom: opt_doc(d, "custom").to_vec(), limits: vec![], late: false, db, name })
+}
+/// How the catalog and the replication log keep them.
+impl User {
+    pub fn entry(&self) -> Vec<u8> {
+        self.to_doc()
+    }
+    pub fn from_entry(e: &[u8]) -> Res<User> {
+        let u = if get(e, b"credentials").is_none() { old_user(e) } else { User::parse(e) };
+        u.map_or_else(|| err(1, "a user is damaged"), Ok)
     }
 }
 impl Role {
     pub fn entry(&self) -> Vec<u8> {
-        let mut o = Vec::new();
-        let d = o.begin();
-        o.str("db", &self.db);
-        o.str("role", &self.name);
-        let a = o.begin_el(ARRAY, b"privileges");
-        self.privileges.iter().enumerate().for_each(|(i, p)| o.raw(DOC, &idx(i), p));
-        o.end(a);
-        put_roles(&mut o, "roles", &self.roles);
-        o.end(d);
-        o
+        self.to_doc()
     }
-    pub fn from_entry(e: &[u8]) -> Role {
-        let s = |k| opt_str(e, k).unwrap_or("").to_string();
-        Role { db: s("db"), name: s("role"), privileges: get(e, b"privileges").iter().flat_map(|p| p.items()).map(|p| p.v.to_vec()).collect(), roles: read_roles(e) }
+    pub fn from_entry(e: &[u8]) -> Res<Role> {
+        Role::parse(e).map_or_else(|| err(1, "a role is damaged"), Ok)
     }
 }
 #[derive(Default)]
@@ -437,8 +526,8 @@ impl Db {
             by_id.insert(id, c.clone());
             cat.colls.insert(ns, c);
         }
-        cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect();
-        cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect();
+        cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
+        cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         // what is left belongs to dropped collections
         for d in seen.into_values() {
             (0..d.loc.len() as u32).filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
@@ -1012,17 +1101,21 @@ fn lock_dir(dir: &str) -> io::Result<()> {
 }
 
 /// The error for a key that is taken, in index i or that of the _id.
-pub fn duplicate(ns: &str, i: Option<&Def>, doc: &[u8]) -> Err {
-    i.map_or_else(|| dup(ns, &id_def(), doc), |i| dup(ns, i, doc))
+pub fn duplicate(ns: &str, i: Option<&Def>, doc: &[u8], key: &[u8]) -> Err {
+    i.map_or_else(|| dup(ns, &id_def(), doc, b""), |i| dup(ns, i, doc, key))
 }
-fn dup(ns: &str, i: &Def, doc: &[u8]) -> Err {
-    let mut kv = Vec::new();
-    let a = kv.begin();
-    for (p, _) in &i.key {
-        let v = get_path(doc, p.s.as_bytes()).unwrap_or(El { t: NULL, key: b"", v: b"" });
-        kv.raw(v.t, p.s.as_bytes(), v.v);
-    }
-    kv.end(a);
+/// `key` is the one that clashes. A key another index would have made is no use, so the fields as they are do as well.
+fn dup(ns: &str, i: &Def, doc: &[u8], key: &[u8]) -> Err {
+    let kv = i.values_of(doc, key).unwrap_or_else(|| {
+        let mut kv = Vec::new();
+        let a = kv.begin();
+        for (p, _) in &i.key {
+            let v = get_path(doc, p.s.as_bytes()).unwrap_or(El { t: NULL, key: b"", v: b"" });
+            kv.raw(v.t, p.s.as_bytes(), v.v);
+        }
+        kv.end(a);
+        kv
+    });
     let msg = format!("E11000 duplicate key error collection: {ns} index: {} dup key: {}", i.name, crate::expr::json(&El { t: DOC, key: b"", v: &kv }));
     let mut extra = Vec::new();
     extra.doc("keyPattern", &i.key_doc);
@@ -1066,7 +1159,7 @@ impl Data {
             let mut p = i.tree.seek(key);
             while i.tree.read(p, &mut b) && b.starts_with(key) {
                 if b[b.len() - 4..] != me.to_be_bytes() {
-                    return Err(dup(ns, &i.def, doc));
+                    return Err(dup(ns, &i.def, doc, key));
                 }
                 p = i.tree.next(p);
             }
@@ -1125,7 +1218,7 @@ impl Data {
         let id = get(doc, b"_id").unwrap();
         let hash = id.hash();
         if self.find_id(log, &id).is_some() {
-            return Err(duplicate(&c.ns, None, doc));
+            return Err(duplicate(&c.ns, None, doc, b""));
         }
         Self::key_claimed(&self.extra, me, || id_key_of(&id))?;
         let rid = at.unwrap_or_else(|| self.ids.next_rid());
@@ -1324,7 +1417,7 @@ impl Data {
                 let (a, b) = (key(&w[0]), key(&w[1]));
                 if a[..a.len() - 4] == b[..b.len() - 4] {
                     let rid = u32::from_be_bytes(b[b.len() - 4..].try_into().unwrap());
-                    return Err(dup(ns, &ix.def, self.doc(log, rid).unwrap()));
+                    return Err(dup(ns, &ix.def, self.doc(log, rid).unwrap(), &b[..b.len() - 4]));
                 }
             }
         }
@@ -1366,16 +1459,18 @@ impl Coll {
             let mut clash = None;
             for (rid, k) in keys {
                 if i.def.unique && Data::check_unique(i, &k, rid, "", EMPTY).is_err() {
-                    clash = Some(rid);
+                    clash = Some((rid, k));
                     break;
                 }
                 i.put(k, rid);
             }
             i.upto = to;
-            if let Some(rid) = clash {
+            if let Some((rid, k)) = clash {
                 let i = &*i as *const Index;
                 // SAFETY: i points into d, which stays locked and is only read here.
-                r = Err(dup(&self.ns, unsafe { &(*i).def }, d.doc(log, rid).unwrap()));
+                let i = unsafe { &*i };
+                let doc = d.doc(log, rid).unwrap();
+                r = Data::check_unique(i, &k, rid, &self.ns, doc);
             }
             if r.is_ok() && to == end {
                 pick(&mut d, name).unwrap().upto = NO_RID;
@@ -1387,8 +1482,8 @@ impl Coll {
             tick()?;
         }
     }
-    /// Adds an index. `compare` says whether an existing one is the same (true) or clashes (an error).
-    pub fn build_index(&self, log: &Log, def: Def, compare: fn(&Def, &Def) -> Res<bool>, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+    /// Adds an index, unless it is there already (false). `compare` says whether an existing one is the same (true) or clashes (an error).
+    pub fn build_index(&self, log: &Log, def: Def, compare: fn(&Def, &Def) -> Res<bool>, tick: &mut dyn FnMut() -> Res<()>) -> Res<bool> {
         let name = def.name.clone();
         loop {
             let mut d = self.write();
@@ -1399,7 +1494,7 @@ impl Coll {
             for i in &d.idx {
                 if compare(&i.def, &def)? {
                     if i.done() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     wait = true; // someone else is building it
                 }
@@ -1409,7 +1504,7 @@ impl Coll {
                     let i = d.build(log, def, &self.ns, tick)?;
                     d.idx.push(i);
                     self.note(&d);
-                    return Ok(());
+                    return Ok(true);
                 }
                 d.idx.push(Index { upto: 0, ..Index::new(def) });
                 break;
@@ -1423,7 +1518,7 @@ impl Coll {
         if r.is_err() {
             self.write().idx.retain(|i| i.def.name != name || i.done());
         }
-        r
+        r.map(|_| true)
     }
     /// Makes sure the ordered _id index exists.
     pub fn need_by_id(&self, log: &Log, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {

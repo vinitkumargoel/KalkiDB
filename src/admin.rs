@@ -1,7 +1,7 @@
 //! Commands around the data: collections, indexes, users and roles, statistics, the profiler and explain.
 use crate::mvcc;
 use crate::agg::Env;
-use crate::auth::{self, On, Scram};
+use crate::auth::{self, Mech, Scram};
 use crate::bson::*;
 use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, find_query, hint, op_kind, open_agg, open_cursor, shown};
 use crate::err::*;
@@ -10,8 +10,10 @@ use crate::expr::json;
 use crate::index::Def;
 use crate::plan::{Access, Plan};
 use crate::query::{self, M};
+use crate::rights::{self, On};
+use crate::store::{Coll, Data, Db, Profile, id_key, put_roles};
+use crate::users;
 use crate::{repl, session, txn};
-use crate::store::{Catalog, Coll, Data, Db, Profile, Role, User, id_key, put_roles};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering::*};
 use std::time::Duration;
@@ -24,15 +26,17 @@ pub fn spec(name: &str) -> Option<Spec> {
     Some(match name {
         "hello" | "isMaster" | "ismaster" => Spec(hello, None, false),
         "ping" => Spec(nothing, None, false),
-        "refreshSessions" => Spec(session::refresh, None, false),
+        "refreshSessions" => Spec(session::refresh, Signed, false),
         "startSession" => Spec(start_session, Signed, false),
-        "endSessions" | "killSessions" => Spec(session::end, None, false),
+        "endSessions" | "killSessions" => Spec(session::end, Signed, false),
         "killAllSessions" | "killAllSessionsByPattern" => Spec(session::end_all, Cluster("killAnySession"), false),
         "saslStart" => Spec(sasl_start, None, false),
         "saslContinue" => Spec(sasl_continue, None, false),
+        "authenticate" => Spec(authenticate, None, false),
+        "rotateCertificates" => Spec(rotate_certificates, Cluster("rotateCertificates"), true),
         "logout" => Spec(logout, Signed, false),
         "buildInfo" | "buildinfo" => Spec(build_info, Signed, false),
-        "whatsmyuri" => Spec(whatsmyuri, None, false),
+        "whatsmyuri" => Spec(whatsmyuri, Signed, false),
         "connectionStatus" => Spec(connection_status, None, false),
         "getParameter" => Spec(get_parameter, Cluster("getParameter"), false),
         "setParameter" => Spec(set_parameter, Cluster("setParameter"), false),
@@ -59,7 +63,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "collStats" | "collstats" => Spec(coll_stats, Ns("collStats"), true),
         "dbStats" | "dbstats" => Spec(db_stats, Db("dbStats"), true),
         "dataSize" => Spec(data_size, Signed, true),
-        "create" => Spec(create, Ns("createCollection"), true),
+        "create" => Spec(create, Signed, true),
         "drop" => Spec(drop_coll, Ns("dropCollection"), true),
         "dropDatabase" => Spec(drop_database, Db("dropDatabase"), true),
         "createIndexes" => Spec(create_indexes, Ns("createIndex"), true),
@@ -72,18 +76,6 @@ pub fn spec(name: &str) -> Option<Spec> {
         "profile" => Spec(set_profile, Signed, true),
         "currentOp" => Spec(current_op, Signed, true),
         "killOp" => Spec(kill_op, Signed, false),
-        "createUser" => Spec(create_user, None, true),
-        "updateUser" => Spec(update_user, Signed, true),
-        "dropUser" => Spec(drop_user, Db("dropUser"), true),
-        "dropAllUsersFromDatabase" => Spec(drop_users, Db("dropUser"), true),
-        "grantRolesToUser" | "revokeRolesFromUser" => Spec(user_roles, Signed, true),
-        "usersInfo" => Spec(users_info, Signed, true),
-        "createRole" => Spec(create_role, Db("createRole"), true),
-        "updateRole" => Spec(update_role, Signed, true),
-        "dropRole" => Spec(drop_role, Db("dropRole"), true),
-        "dropAllRolesFromDatabase" => Spec(drop_roles, Db("dropRole"), true),
-        "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "grantRolesToRole" | "revokeRolesFromRole" => Spec(role_parts, Signed, true),
-        "rolesInfo" => Spec(roles_info, Signed, true),
         "shutdown" => Spec(shutdown, Cluster("shutdown"), true),
         _ => return Option::None,
     })
@@ -145,59 +137,90 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("minWireVersion", 0);
     o.i32("maxWireVersion", 29);
     o.bool("readOnly", false);
-    if let Some(u) = opt_str(cx.body, "saslSupportedMechs") {
-        // the same for every name, or it would tell which users exist
-        if u.contains('.') {
-            let a = o.begin_el(ARRAY, b"saslSupportedMechs");
-            o.str("0", "SCRAM-SHA-256");
-            o.end(a);
-        }
+    if let Some(u) = get(cx.body, b"saslSupportedMechs") {
+        let name = match u.t {
+            STR => u.as_str().unwrap_or("").to_string(),
+            DOC => format!("{}.{}", opt_str(u.v, "db").unwrap_or(""), opt_str(u.v, "user").unwrap_or("")),
+            t => return err(TYPE, format!("BSON field '{}.saslSupportedMechs' is the wrong type '{}', expected types '[string, object]'", cx.name, type_name(t))),
+        };
+        let m = auth::mechs(&*cx.srv.db.catalog()?, &name)?;
+        o.raw(ARRAY, b"saslSupportedMechs", &V::array(m.into_iter().map(V::str)).b);
     }
-    // the first sign-in step may ride along
-    let s = opt_doc(cx.body, "speculativeAuthenticate");
-    if !is_empty(s) && opt_str(s, "mechanism") == Some("SCRAM-SHA-256") {
+    // the first sign-in step may ride along; when it fails the client goes the long way
+    if let Some(s) = get(cx.body, b"speculativeAuthenticate") {
+        if s.t != DOC {
+            return err(TYPE, format!("BSON field '{}.speculativeAuthenticate' is the wrong type '{}', expected type 'object'", cx.name, type_name(s.t)));
+        }
+        let s = s.v;
+        match iter(s).next().map(|e| e.key) {
+            None => return bad("Cannot specify an empty speculativeAuthenticate"),
+            Some(b"saslStart" | b"authenticate") => {}
+            Some(k) => return err(51769, format!("Unknown speculativeAuthenticate command '{}'", String::from_utf8_lossy(k))),
+        }
         let mark = o.len();
         let d = o.begin_el(DOC, b"speculativeAuthenticate");
-        let db = opt_str(s, "db").unwrap_or("admin");
-        match Scram::start(&*cx.srv.db.catalog()?, db, s, o) {
-            Ok(x) => {
-                cx.sess.scram = Some(x);
-                o.end(d);
-            }
+        let cat = cx.srv.db.catalog()?;
+        let r = if get(s, b"saslStart").is_some() {
+            Scram::start(&cat, opt_str(s, "db").unwrap_or(""), s, o).map(|x| cx.sess.scram = Some(x))
+        } else if get(s, b"authenticate").is_some() && opt_str(s, "mechanism") == Some(auth::X509) {
+            auth::certificate(&cat, cx.sess, "$external", opt_str(s, "user")).map(|n| put_certified(&n, o))
+        } else {
+            auth::auth_failed()
+        };
+        match r {
+            Ok(()) => o.end(d),
             Err(_) => o.truncate(mark),
         }
     }
     Ok(())
 }
+fn put_certified(name: &str, o: &mut Vec<u8>) {
+    o.str("dbname", "$external");
+    o.str("user", name);
+}
+fn authenticate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    match opt_str(cx.body, "mechanism") {
+        Some(auth::X509) => {}
+        _ => return auth::auth_failed(),
+    }
+    let n = auth::certificate(&*cx.srv.db.catalog()?, cx.sess, cx.db, opt_str(cx.body, "user")).inspect_err(|e| failed(cx.sess.cert.as_deref().unwrap_or("no certificate"), &cx.sess.addr, e))?;
+    put_certified(&n, o);
+    Ok(())
+}
+/// Notes a failed sign-in, once a second at most: a guessing run must not fill the disk with these.
+fn failed(who: &str, addr: &str, e: &Err) {
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    if LAST.swap(now_ms() / 1000, Relaxed) != now_ms() / 1000 {
+        eprintln!("sign-in failed for {who:?} from {addr}: {}", e.msg);
+    }
+}
 fn sasl_start(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    cx.sess.scram = None;
     cx.sess.scram = Some(Scram::start(&*cx.srv.db.catalog()?, cx.db, cx.body, o)?);
     Ok(())
 }
 fn sasl_continue(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let cat = cx.srv.db.catalog()?; // first: having to wait for it starts the command over
     let Some(mut s) = cx.sess.scram.take() else { return err(17, "No SASL session state found") };
-    let again = s.ok;
-    s.step(cx.body, o).inspect_err(|_| {
-        // once a second at most: a guessing run must not fill the disk with these
-        static LAST: AtomicI64 = AtomicI64::new(0);
-        if LAST.swap(now_ms() / 1000, Relaxed) != now_ms() / 1000 {
-            eprintln!("sign-in failed for {:?} from {}", s.who(), cx.sess.addr);
-        }
-    })?;
-    if !again {
-        let who = s.who();
-        // one identity per database, the newest wins
-        cx.sess.users.retain(|u| u.1 != who.1);
-        cx.sess.users.push(who);
-        cx.sess.ver = 0;
+    if s.who().1 != cx.db {
+        return auth::auth_failed(); // it belongs to another database
+    }
+    let done = s.step(cx.body, o).and_then(|done| if done { auth::signed_in(&cat, cx.sess, s.who()).map(|_| true) } else { Ok(false) });
+    if !done.inspect_err(|e| failed(&format!("{}@{}", s.who().0, s.who().1), &cx.sess.addr, e))? {
         cx.sess.scram = Some(s);
     }
     Ok(())
 }
 fn logout(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let db = cx.db;
-    cx.sess.users.retain(|u| u.1 != db);
+    let cat = cx.srv.db.catalog()?;
+    let gone: Vec<_> = cat.users.iter().filter(|u| u.db == cx.db).map(|u| u.id).collect();
+    cx.sess.ids.retain(|id| !gone.contains(id));
+    cx.sess.users.retain(|u| u.1 != cx.db);
     cx.sess.ver = 0;
     Ok(())
+}
+fn rotate_certificates(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    crate::tls::rotate(cx.srv)
 }
 fn whatsmyuri(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("you", &cx.sess.addr);
@@ -214,14 +237,15 @@ fn put_users(o: &mut Vec<u8>, key: &str, users: &[(String, String)]) {
     o.end(a);
 }
 fn connection_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let show = opt_bool(cx.body, "showPrivileges", false);
+    let show = users::flag(cx, "showPrivileges", false)?;
     let cat = cx.srv.db.catalog()?;
-    let roles: Vec<_> = cat.users.iter().filter(|u| cx.sess.users.iter().any(|x| x.0 == u.name && x.1 == u.db)).flat_map(|u| u.roles.clone()).collect();
+    let given = cx.roles()?;
+    let roles = rights::closure(&cat, &given);
     let d = o.begin_el(DOC, b"authInfo");
     put_users(o, "authenticatedUsers", &cx.sess.users);
     put_roles(o, "authenticatedUserRoles", &roles);
     if show {
-        auth::put_privs(o, "authenticatedUserPrivileges", &auth::privileges(&cat, &roles));
+        rights::put(o, "authenticatedUserPrivileges", &rights::privileges(&cat, &given));
     }
     o.end(d);
     Ok(())
@@ -252,7 +276,10 @@ fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.end(d);
     }
     if want("authenticationMechanisms") {
-        o.raw(ARRAY, b"authenticationMechanisms", &V::array([V::str("SCRAM-SHA-256")]).b);
+        o.raw(ARRAY, b"authenticationMechanisms", &V::array(Mech::ALL.map(|m| V::str(m.name())).into_iter().chain(cx.srv.tls.is_some().then(|| V::str(auth::X509)))).b);
+    }
+    if want("authSchemaVersion") {
+        o.i32("authSchemaVersion", 5);
     }
     if want("ttlMonitorSleepSecs") {
         o.i32("ttlMonitorSleepSecs", cx.srv.ttl_secs.load(Relaxed) as i32);
@@ -270,7 +297,10 @@ fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.i32("localLogicalSessionTimeoutMinutes", 30);
     }
     if want("scramSHA256IterationCount") {
-        o.i32("scramSHA256IterationCount", auth::ITERATIONS as i32);
+        o.i32("scramSHA256IterationCount", Mech::Sha256.rounds() as i32);
+    }
+    if want("scramIterationCount") {
+        o.i32("scramIterationCount", Mech::Sha1.rounds() as i32);
     }
     if o.len() == mark { err(72, "no option found to get") } else { Ok(()) }
 }
@@ -549,10 +579,16 @@ fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let all = cx.may(&On::Cluster, "listDatabases");
+    let asked = get(cx.body, b"authorizedDatabases").filter(|e| e.t != NULL).map(|e| e.truthy());
+    let may = cx.may(&On::Cluster, "listDatabases");
+    if asked == Some(false) && !may {
+        return err(UNAUTHORIZED, "Insufficient permissions to list all databases");
+    }
+    let all = !cx.srv.auth || may && asked != Some(true);
     let filter = cx.filter(get(cx.body, b"filter"))?;
     let name_only = opt_bool(cx.body, "nameOnly", false);
     let mut sizes: std::collections::BTreeMap<String, i64> = Default::default();
+    sizes.insert("admin".into(), 0); // it always holds the users
     let list: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().cloned().collect();
     for c in list {
         let d = c.read();
@@ -561,7 +597,7 @@ fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let a = o.begin_el(ARRAY, b"databases");
     let (mut i, mut total) = (0, 0);
     for (n, s) in sizes {
-        if !all && !cx.may(&On::Db(&n), "find") && !cx.sess.privs.iter().any(|p| p.db.as_ref() == Some(&n)) {
+        if !all && !rights::any_in(&cx.sess.privs, &n) {
             continue;
         }
         let mut x = vec![];
@@ -589,7 +625,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let name_only = opt_bool(cx.body, "nameOnly", false);
     let mut own = false;
     if !cx.may(&On::Db(cx.db), "listCollections") {
-        own = name_only && opt_bool(cx.body, "authorizedCollections", false);
+        own = name_only && opt_bool(cx.body, "authorizedCollections", false) && rights::any_in(&cx.sess.privs, cx.db);
         if !own {
             cx.need(On::Db(cx.db), "listCollections")?;
         }
@@ -597,7 +633,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let filter = cx.filter(get(cx.body, b"filter"))?;
     let mut v = vec![];
     for c in colls(&cx.srv.db, cx.db)? {
-        if own && !cx.may(&On::Ns(cx.db, c.name()), "find") {
+        if own && !rights::any_on(&cx.sess.privs, &On::Ns(cx.db, c.name())) {
             continue;
         }
         let mut x = vec![];
@@ -625,6 +661,25 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             v.push(x);
         }
     }
+    if cx.db == "admin" {
+        for n in users::system_names(&*cx.srv.db.catalog()?).into_iter().filter(|n| !own || rights::any_on(&cx.sess.privs, &On::Ns("admin", n))) {
+            let mut x = vec![];
+            let d = x.begin();
+            x.str("name", n);
+            x.str("type", "collection");
+            if !name_only {
+                x.doc("options", EMPTY);
+                let i = x.begin_el(DOC, b"info");
+                x.bool("readOnly", false);
+                x.end(i);
+                x.doc("idIndex", &id_spec());
+            }
+            x.end(d);
+            if filter.matches(&x) {
+                v.push(x);
+            }
+        }
+    }
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     open_cursor(cx, Kind::List(v, 0), format!("{}.$cmd.listCollections", cx.db), batch, false, true, o)
 }
@@ -642,10 +697,15 @@ fn need_coll(cx: &Cx, what: &str) -> Res<Arc<Coll>> {
     cx.srv.db.coll(&ns)?.map_or_else(|| err(NS_NOT_FOUND, format!("{what}{ns}")), Ok)
 }
 fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
+    if let Some(name) = cx.arg.as_str().filter(|n| cx.db == "admin" && users::SYSTEM.contains(n)) {
+        let mut v = vec![id_spec()];
+        v.extend(users::system_index(name));
+        return open_cursor(cx, Kind::List(v, 0), format!("admin.{name}"), batch, false, true, o);
+    }
     let c = need_coll(cx, "ns does not exist: ")?;
     let mut v = vec![id_spec()];
     v.extend(c.look()?.ready().map(|i| i.def.to_doc()));
-    let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     open_cursor(cx, Kind::List(v, 0), c.ns.clone(), batch, false, true, o)
 }
 /// The documents of $collStats, $indexStats and $currentOp.
@@ -863,6 +923,7 @@ fn compact(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 // ---- collections and indexes ----
 
 fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    users::may_create(cx, cx.arg.as_str().unwrap_or(""))?;
     let ns = cx.ns()?;
     let b = cx.body;
     for k in ["viewOn", "timeseries", "clusteredIndex", "encryptedFields", "expireAfterSeconds", "changeStreamPreAndPostImages"] {
@@ -894,6 +955,9 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
+    if cx.db == "admin" && users::SYSTEM.contains(&cx.arg.as_str().unwrap()) {
+        return err(20, format!("cannot drop system collection {ns}"));
+    }
     if cx.arg.as_str() == Some("system.profile") && cx.srv.db.profiles.read().unwrap().get(cx.db).is_some_and(|p| p.level > 0) {
         return err(20, "turn off profiling before dropping system.profile collection");
     }
@@ -903,11 +967,8 @@ fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-fn drop_database(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    if cx.srv.db.drop_db(cx.db)? {
-        o.str("dropped", cx.db);
-    }
-    Ok(())
+fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.srv.db.drop_db(cx.db).map(|_| ())
 }
 fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (Some(from), Some(to)) = (cx.arg.as_str(), opt_str(cx.body, "to")) else { return err(PARSE, "renameCollection needs a source and 'to'") };
@@ -989,26 +1050,32 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if own.is_none() {
         drop(db.take(&c)?); // what open transactions have written was not checked against a new index
     }
-    let had: Vec<String> = c.read().ready().map(|i| i.def.name.clone()).collect();
-    let before = had.len() + 1;
-    for s in specs {
-        let new = Def::parse(s)?;
-        if new.key_doc == id_key() {
-            continue;
+    let before = c.read().ready().count() + 1;
+    let mut mine = vec![];
+    let build = || {
+        for s in specs {
+            let new = Def::parse(s)?;
+            if new.key_doc == id_key() {
+                continue;
+            }
+            if new.name == "_id_" {
+                return err(86, "The index name '_id_' is reserved for the _id index");
+            }
+            // stored later with the catalog, so it must survive being written and read
+            if too_deep(&new.to_doc()) {
+                return err(15, "the index specification is nested too deeply");
+            }
+            let name = new.name.clone();
+            if c.build_index(&db.log, new, compare, &mut || cx.run.tick(0))? {
+                mine.push(name);
+            }
         }
-        if new.name == "_id_" {
-            return err(86, "The index name '_id_' is reserved for the _id index");
-        }
-        // stored later with the catalog, so it must survive being written and read
-        if too_deep(&new.to_doc()) {
-            return err(15, "the index specification is nested too deeply");
-        }
-        c.build_index(&db.log, new, compare, &mut || cx.run.tick(0))?;
-    }
-    let saved = if own.is_some() { Ok(()) } else { db.save(&db.change_catalog()) };
-    if let Err(e) = saved {
+        if own.is_some() { Ok(()) } else { db.save(&db.change_catalog()) }
+    };
+    if let Err(e) = build() {
+        // all of them or none
         let mut d = c.write();
-        d.idx.retain(|i| !i.done() || had.contains(&i.def.name));
+        d.idx.retain(|i| !mine.contains(&i.def.name));
         c.note(&d);
         return Err(e);
     }
@@ -1117,286 +1184,6 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let cat = cx.srv.db.change_catalog();
     cx.srv.db.save(&cat)
-}
-
-// ---- users and roles ----
-
-/// Refused rather than passed over: whoever sets this relies on it.
-fn no_restrictions(cx: &Cx) -> Res<()> {
-    match get(cx.body, b"authenticationRestrictions") {
-        Some(a) if a.t != ARRAY || !is_empty(a.v) => err(115, "'authenticationRestrictions' is not supported"),
-        _ => Ok(()),
-    }
-}
-fn password(cx: &Cx) -> Res<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>> {
-    if let Some(m) = get(cx.body, b"mechanisms")
-        && !m.items().any(|m| m.as_str() == Some("SCRAM-SHA-256"))
-    {
-        return bad("only the SCRAM-SHA-256 mechanism is supported");
-    }
-    match get(cx.body, b"pwd") {
-        None => Ok(None),
-        Some(p) => match p.as_str() {
-            Some("") | None => bad("Password must be a non-empty string"),
-            Some(_) if !opt_bool(cx.body, "digestPassword", true) => bad("Use of SCRAM-SHA-256 requires undigested passwords"),
-            Some(p) => Ok(Some(auth::secrets(p))),
-        },
-    }
-}
-/// Changes users or roles and stores that. All or nothing.
-fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
-    let mut cat = cx.srv.db.change_catalog();
-    let old = (cat.users.clone(), cat.roles.clone());
-    let r = f(&mut cat).and_then(|_| cx.srv.db.save(&cat));
-    if r.is_err() {
-        (cat.users, cat.roles) = old;
-    }
-    r
-}
-/// The roles a command names. Handing them out or taking them away needs that right on the database of each.
-fn roles_of(cx: &mut Cx, act: &str) -> Res<Option<Vec<(String, String)>>> {
-    let Some(r) = get(cx.body, b"roles") else { return Ok(None) };
-    if r.t != ARRAY {
-        return err(TYPE, format!("BSON field '{}.roles' is the wrong type '{}', expected type 'array'", cx.name, type_name(r.t)));
-    }
-    let list = auth::role_list(None, Some(r), cx.db)?;
-    for (_, db) in &list {
-        // "" would ask for the right on every database, which is not what a missing name means
-        cx.need(On::Db(if db.is_empty() { "admin" } else { db }), act)?;
-    }
-    Ok(Some(list))
-}
-fn known(cat: &Catalog, list: &[(String, String)]) -> Res<()> {
-    match list.iter().find(|r| !auth::role_exists(cat, r)) {
-        Some(r) => err(31, format!("Could not find role: {}@{}", r.0, r.1)),
-        None => Ok(()),
-    }
-}
-fn named(cx: &Cx) -> Res<String> {
-    match cx.arg.as_str() {
-        Some(n) if !n.is_empty() => Ok(n.into()),
-        _ => bad(format!("{} needs a name", cx.name)),
-    }
-}
-fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    no_restrictions(cx)?;
-    let name = named(cx)?;
-    // the first user may be made from this machine without signing in
-    let first = cx.srv.auth && cx.sess.users.is_empty() && cx.sess.local && cx.db == "admin" && cx.srv.db.catalog()?.users.is_empty();
-    if !first {
-        cx.need(On::Db(cx.db), "createUser")?;
-    }
-    let Some((salt, stored, server)) = password(cx)? else { return bad("Must provide a 'pwd' field for all user documents, except those with '$external' as the user's source db") };
-    if get(cx.body, b"roles").is_none() {
-        return bad("\"createUser\" command requires a \"roles\" array");
-    }
-    let roles = if first { auth::role_list(None, get(cx.body, b"roles"), cx.db)? } else { roles_of(cx, "grantRole")?.unwrap_or_default() };
-    accounts(cx, |cat| {
-        if first && !cat.users.is_empty() {
-            return err(UNAUTHORIZED, "Command createUser requires authentication"); // someone else was first
-        }
-        if cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
-            return err(51003, format!("User \"{name}@{}\" already exists", cx.db));
-        }
-        known(cat, &roles)?;
-        cat.users.push(User { db: cx.db.into(), name, salt, iter: auth::ITERATIONS, stored, server, roles, custom: opt_doc(cx.body, "customData").to_vec() });
-        Ok(())
-    })
-}
-fn no_user<T>(name: &str, db: &str) -> Res<T> {
-    err(11, format!("User '{name}@{db}' not found"))
-}
-fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    no_restrictions(cx)?;
-    let name = named(cx)?;
-    let own = cx.sess.users.iter().any(|u| u.0 == name && u.1 == cx.db);
-    if get(cx.body, b"pwd").is_some() && !(own && cx.may(&On::Db(cx.db), "changeOwnPassword")) {
-        cx.need(On::Db(cx.db), "changePassword")?;
-    }
-    if get(cx.body, b"roles").is_some() {
-        cx.need(On::Db(""), "revokeRole")?; // a new list takes away whatever it leaves out
-    }
-    let roles = roles_of(cx, "grantRole")?;
-    if get(cx.body, b"customData").is_some() {
-        cx.need(On::Db(cx.db), "changeCustomData")?;
-    }
-    let pw = password(cx)?;
-    accounts(cx, |cat| {
-        known(cat, roles.as_deref().unwrap_or_default())?;
-        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
-        if let Some((a, b, c)) = pw {
-            (u.salt, u.stored, u.server, u.iter) = (a, b, c, auth::ITERATIONS);
-        }
-        if let Some(r) = roles {
-            u.roles = r;
-        }
-        if let Some(d) = get(cx.body, b"customData").filter(|d| d.t == DOC) {
-            u.custom = d.v.to_vec();
-        }
-        Ok(())
-    })
-}
-fn drop_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let name = named(cx)?;
-    accounts(cx, |cat| {
-        let Some(i) = cat.users.iter().position(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
-        cat.users.remove(i);
-        Ok(())
-    })
-}
-fn drop_users(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let mut n = 0;
-    accounts(cx, |cat| {
-        n = cat.users.len();
-        cat.users.retain(|u| u.db != cx.db);
-        n -= cat.users.len();
-        Ok(())
-    })?;
-    o.int("n", n as i64);
-    Ok(())
-}
-fn user_roles(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let name = named(cx)?;
-    let add = cx.name.starts_with("grant");
-    let Some(list) = roles_of(cx, if add { "grantRole" } else { "revokeRole" })? else { return bad(format!("\"{}\" command requires a \"roles\" array", cx.name)) };
-    accounts(cx, |cat| {
-        known(cat, &list)?;
-        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
-        change_roles(&mut u.roles, list, add);
-        Ok(())
-    })
-}
-fn change_roles(have: &mut Vec<(String, String)>, list: Vec<(String, String)>, add: bool) {
-    have.retain(|r| !list.contains(r));
-    if add {
-        have.extend(list);
-    }
-}
-fn users_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let secrets = opt_bool(cx.body, "showCredentials", false);
-    for (name, db) in auth::asked(&cx.arg, cx.db, "user") {
-        let db = db.unwrap_or_default();
-        if secrets || !cx.sess.users.iter().any(|u| u.0 == name && u.1 == db) {
-            cx.need(On::Db(&db), "viewUser")?;
-        }
-    }
-    auth::users_info(&*cx.srv.db.catalog()?, &cx.arg, cx.db, cx.body, o);
-    Ok(())
-}
-fn roles_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    for (_, db) in auth::asked(&cx.arg, cx.db, "role") {
-        cx.need(On::Db(&db.unwrap_or_default()), "viewRole")?;
-    }
-    auth::roles_info(&*cx.srv.db.catalog()?, &cx.arg, cx.db, cx.body, o);
-    Ok(())
-}
-fn priv_docs(cx: &mut Cx, act: &str) -> Res<Option<Vec<Vec<u8>>>> {
-    let Some(p) = get(cx.body, b"privileges").filter(|p| p.t == ARRAY) else { return Ok(None) };
-    let v: Vec<Vec<u8>> = iter(p.v).map(|x| x.v.to_vec()).collect();
-    for p in &v {
-        let p = auth::parse_priv(p)?;
-        if cx.db != "admin" && (p.cluster || p.db.as_deref() != Some(cx.db)) {
-            return bad(format!("Roles on the '{}' database cannot be granted privileges that target other databases or the cluster", cx.db));
-        }
-        cx.need(On::Db(p.db.as_deref().filter(|_| !p.cluster).unwrap_or("admin")), act)?;
-    }
-    Ok(Some(v))
-}
-/// The roles a role is given: outside admin only those of its own database.
-fn sub_roles(cx: &mut Cx, act: &str) -> Res<Option<Vec<(String, String)>>> {
-    let list = roles_of(cx, act)?;
-    if cx.db != "admin" && list.iter().flatten().any(|r| r.1 != cx.db) {
-        return bad(format!("Roles on the '{}' database cannot be granted roles from other databases", cx.db));
-    }
-    Ok(list)
-}
-fn create_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    no_restrictions(cx)?;
-    let name = named(cx)?;
-    let Some(privileges) = priv_docs(cx, "grantRole")? else { return bad("\"createRole\" command requires a \"privileges\" array") };
-    let roles = sub_roles(cx, "grantRole")?.unwrap_or_default();
-    accounts(cx, |cat| {
-        let role = (name.clone(), cx.db.to_string());
-        if auth::role_exists(cat, &role) && !cat.roles.iter().any(|r| r.name == role.0 && r.db == role.1) {
-            return bad("Cannot create roles with the same name as a built-in role");
-        }
-        if auth::role_exists(cat, &role) {
-            return err(51002, format!("Role \"{name}@{}\" already exists", cx.db));
-        }
-        known(cat, &roles)?;
-        cat.roles.push(Role { db: cx.db.into(), name, privileges, roles });
-        Ok(())
-    })
-}
-fn no_role<T>(name: &str, db: &str) -> Res<T> {
-    err(31, format!("Role '{name}@{db}' not found"))
-}
-fn update_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    no_restrictions(cx)?;
-    let name = named(cx)?;
-    cx.need(On::Db(""), "revokeRole")?;
-    let (p, roles) = (priv_docs(cx, "grantRole")?, sub_roles(cx, "grantRole")?);
-    accounts(cx, |cat| {
-        known(cat, roles.as_deref().unwrap_or_default())?;
-        let Some(r) = cat.roles.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_role(&name, cx.db) };
-        if let Some(p) = p {
-            r.privileges = p;
-        }
-        if let Some(x) = roles {
-            r.roles = x;
-        }
-        Ok(())
-    })
-}
-fn role_parts(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let name = named(cx)?;
-    let add = cx.name.starts_with("grant");
-    let act = if add { "grantRole" } else { "revokeRole" };
-    let (p, list) = (priv_docs(cx, act)?, sub_roles(cx, act)?.unwrap_or_default());
-    accounts(cx, |cat| {
-        known(cat, &list)?;
-        let Some(r) = cat.roles.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_role(&name, cx.db) };
-        for p in p.iter().flatten() {
-            let new = auth::parse_priv(p)?;
-            let mut acts = if add { new.acts } else { 0 };
-            // one entry for each resource, with all of its actions
-            r.privileges.retain(|x| match auth::parse_priv(x) {
-                Ok(x) if (&x.db, &x.coll, x.cluster) == (&new.db, &new.coll, new.cluster) => {
-                    acts |= if add { x.acts } else { x.acts & !new.acts };
-                    false
-                }
-                _ => true,
-            });
-            if acts != 0 {
-                r.privileges.push(auth::priv_doc(opt_doc(p, "resource"), acts));
-            }
-        }
-        change_roles(&mut r.roles, list, add);
-        Ok(())
-    })
-}
-fn drop_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let name = named(cx)?;
-    accounts(cx, |cat| {
-        let Some(i) = cat.roles.iter().position(|u| u.db == cx.db && u.name == name) else { return no_role(&name, cx.db) };
-        cat.roles.remove(i);
-        let gone = (name, cx.db.to_string());
-        cat.users.iter_mut().for_each(|u| u.roles.retain(|r| *r != gone));
-        cat.roles.iter_mut().for_each(|u| u.roles.retain(|r| *r != gone));
-        Ok(())
-    })
-}
-fn drop_roles(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let mut n = 0;
-    accounts(cx, |cat| {
-        let gone: Vec<_> = cat.roles.extract_if(.., |r| r.db == cx.db).map(|r| (r.name, r.db)).collect();
-        cat.users.iter_mut().for_each(|u| u.roles.retain(|r| !gone.contains(r)));
-        cat.roles.iter_mut().for_each(|u| u.roles.retain(|r| !gone.contains(r)));
-        n = gone.len();
-        Ok(())
-    })?;
-    o.int("n", n as i64);
-    Ok(())
 }
 
 // ---- profiler ----
@@ -1516,7 +1303,16 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
     get(b, b"collation").map_or(Ok(()), |c| crate::cmd::simple(&c))?;
     let coll = first.as_str().unwrap_or("");
     let ns = format!("{}.{coll}", cx.db);
-    cx.need(On::Ns(cx.db, coll), "find")?;
+    let acts: &[&str] = match name {
+        "update" => &["update"],
+        "delete" => &["remove"],
+        "findAndModify" | "findandmodify" if opt_bool(b, "remove", false) => &["find", "remove"],
+        "findAndModify" | "findandmodify" => &["find", "update"],
+        _ => &["find"],
+    };
+    for a in acts {
+        cx.need(On::Ns(cx.db, coll), a)?;
+    }
     let start = std::time::Instant::now();
     let mut n = 0;
     let (mut proj, mut q) = (None, Query::default());

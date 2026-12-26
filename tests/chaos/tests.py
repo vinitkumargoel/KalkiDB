@@ -1,12 +1,12 @@
 """The tests. Each is a function (cx) that returns a list of problems; cx.sets makes replica sets that are removed afterwards."""
-import random, time
+import os, random, time, uuid
 from datetime import datetime, timezone
 import pymongo
 from bson import Binary, Int64, Timestamp
 from pymongo.errors import OperationFailure, PyMongoError
 from pymongo.write_concern import WriteConcern
 import load, streams
-from cluster import Lost, ReplicaSet, full
+from cluster import Alone, Lost, ReplicaSet, Sharded, full
 
 TESTS = []
 BIG = "Large features and tools"
@@ -27,6 +27,14 @@ class Cx:
         r = ReplicaSet(self.binary, n, name=f"set{len(self.open)}", **o)
         self.open.append(r)
         return r
+
+    def alone(self, **o):
+        self.open.append(Alone(self.binary, **o))
+        return self.open[-1]
+
+    def sharded(self, **o):
+        self.open.append(Sharded(self.binary, **o))
+        return self.open[-1]
 
     def close(self):
         for r in self.open:
@@ -106,6 +114,54 @@ def structure_changes_among_transactions(cx):
     return cx.storm(cx.set(1), ddl, watch=3)
 
 
+# ---- a server without a replica set: confirmed with j: true means it is on the disk
+SETS_ONLY = ("lists", "exact_read", "transfer", "audit", "ticket", "claim", "causal", "old_snapshot")
+SAFE = "Read and write concerns"
+
+
+@test(SAFE)
+def alone_killed(cx):
+    return cx.storm(cx.alone(), kill_one, without=SETS_ONLY)
+
+
+@test(SAFE)
+def alone_power_cut(cx):
+    def cut(rs):
+        s = rs.servers[0]
+        for _ in range(cx.R.choice([0, 0, 1, 3])):
+            s.power_cut(cx.R)
+            s.start(wait=False)
+            time.sleep(cx.R.random() * 0.2)
+        s.power_cut(cx.R)
+        s.start()
+    return cx.storm(cx.alone(disk_mb=2500), cut, without=SETS_ONLY, every=(0.1, 1))
+
+
+@test(SAFE)
+def alone_failing_disk(cx):
+    def trouble(rs):
+        s = rs.servers[0]
+        s.disk.fail()
+        time.sleep(cx.R.uniform(0.1, 1.5))
+        s.kill()
+        s.disk.remount()
+        s.start()
+    return cx.storm(cx.alone(disk_mb=2500), trouble, without=SETS_ONLY, disk=True)
+
+
+@test(SAFE)
+def alone_full_disk(cx):
+    def trouble(rs):
+        s = rs.servers[0]
+        name = full(s.disk.path)
+        time.sleep(cx.R.uniform(1, 3))
+        os.remove(name)
+        time.sleep(0.3)
+        if not s.up:
+            s.start()
+    return cx.storm(cx.alone(disk_mb=1400), trouble, without=SETS_ONLY, disk=True)
+
+
 # ---- one server dies
 def kill_one(rs, among=None):
     s = among or rs.servers[0]
@@ -164,7 +220,7 @@ def full_disk(cx):
         s = rs.servers[0]
         name = full(s.disk.path)
         time.sleep(cx.R.uniform(1, 3))
-        __import__("os").remove(name)
+        os.remove(name)
         time.sleep(0.3)
         if not s.up:
             s.start()
@@ -506,7 +562,7 @@ def copy_too_old_for_the_log(cx):
         except PyMongoError:
             pass
         late.stop()
-        import shutil, os
+        import shutil
         shutil.rmtree(late.dir)
         os.mkdir(late.dir)
         late.start()
@@ -622,7 +678,7 @@ def same_write_sent_to_the_next_primary(cx):
     rs, bad = cx.set(3, disk_mb=1500), []
     c = rs.client(w="majority")
     c.app.c.insert_many([{"_id": i, "n": 0} for i in range(10)])
-    mine = {"id": Binary(__import__("uuid").uuid4().bytes, 4)}
+    mine = {"id": Binary(uuid.uuid4().bytes, 4)}
     wc = {"w": "majority", "wtimeout": 15000}
     writes = [
         {"update": "c", "updates": [{"q": {"_id": 1}, "u": {"$inc": {"n": 1}}}, {"q": {"_id": 2}, "u": {"$inc": {"n": 1}}}]},
@@ -680,7 +736,7 @@ def commit_repeated_after_failover(cx):
     c.app.create_collection("c")
     wc = {"w": "majority", "wtimeout": 15000}
     for n in range(1, 7):
-        lsid = {"id": Binary(__import__("uuid").uuid4().bytes, 4)}
+        lsid = {"id": Binary(uuid.uuid4().bytes, 4)}
         t = {"lsid": lsid, "txnNumber": Int64(n), "autocommit": False}
         p = rs.wait_healthy()
         committed = n % 2
@@ -773,3 +829,44 @@ def streams_with_every_kind_of_change(cx):
     bad = w.judge()
     cx.note.append(f"{n} changes, {getattr(w, 'summary', '')}")
     return bad
+
+
+# ---- transactions over several shards
+def move(cx, rs):
+    """Moves a random piece of a collection to the other shard."""
+    try:
+        c = rs.routers[0].client()
+        n = cx.R.choice(load.LISTS + ["app.bank", "other.ledger"])
+        k = cx.R.choice(list(c.config.chunks.find({"uuid": c.config.collections.find_one({"_id": n})["uuid"]})))
+        rs.admin({"moveChunk": n, "bounds": [k["min"], k["max"]], "to": "shard1" if k["shard"] == "shard0" else "shard0"})
+        cx.moved = getattr(cx, "moved", 0) + 1
+    except PyMongoError as e:
+        if getattr(e, "code", None) not in load.TROUBLE | {None, 96, 117, 46, 63, 13388, 150, 70, 133, 236, 334}:
+            raise
+
+
+@test("Sharding")
+def transactions_over_shards(cx):
+    return cx.storm(cx.sharded(), watch=3, ledger_audit=True)
+
+
+@test("Sharding")
+def pieces_move_among_transactions(cx):
+    bad = cx.storm(cx.sharded(), lambda rs: move(cx, rs), watch=3, every=(0.1, 0.5))
+    cx.note.append(f"{getattr(cx, 'moved', 0)} pieces moved")
+    return bad + ([] if getattr(cx, "moved", 0) else ["no piece was moved"])
+
+
+@test("Sharding")
+def shards_and_routers_die(cx):
+    """Any shard, the config server or a router is killed or loses power, also in the middle of a commit over both shards."""
+    def trouble(rs):
+        s = cx.R.choice(rs.sets[0].servers + rs.sets[1].servers + rs.servers)
+        if s.disk and cx.R.random() < 0.7:
+            s.power_cut(cx.R)
+        else:
+            s.kill()
+        if cx.R.random() < 0.4:
+            move(cx, rs)
+        s.start()
+    return cx.storm(cx.sharded(disk_mb=1500), trouble, watch=3, every=(0.5, 2), processes=2)

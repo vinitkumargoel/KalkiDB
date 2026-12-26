@@ -269,7 +269,7 @@ class ReplicaSet:
             self.net.join(self.servers)
         extra = members or [{} for _ in range(n)]
         self.settings = {"electionTimeoutMillis": 1500, "heartbeatIntervalMillis": 300, "catchUpTimeoutMillis": 5000, **(settings or {})}
-        self.config = {"_id": name, "version": 1, "members": [{"_id": i, "host": s.address, **extra[i]} for i, s in enumerate(self.servers)], "settings": self.settings}
+        self.config = {"_id": name, **({"configsvr": True} if "--configsvr" in args else {}), "version": 1, "members": [{"_id": i, "host": s.address, **extra[i]} for i, s in enumerate(self.servers)], "settings": self.settings}
         self.servers[0].client().admin.command("replSetInitiate", self.config)
         self.wait_healthy()
 
@@ -346,6 +346,88 @@ class ReplicaSet:
             s.kill()
         if self.net:
             self.net.stop()
+
+
+class Sharded:
+    """Two shards, a config server and two routers. A router is mongos, or our server started with --configdb."""
+
+    def __init__(self, binary, disk_mb=None, members=1):
+        self.binary, self.net, self.name = binary, None, "sharded"
+        fast = ["--setParameter", "orphanCleanupDelaySecs=1"] if os.path.isdir(binary) else []
+        self.sets = [ReplicaSet(binary, members, disk_mb, ["--shardsvr", *fast], name=f"shard{i}", net=False) for i in range(2)] + [ReplicaSet(binary, 1, disk_mb, ["--configsvr"], name="config", net=False)]
+        where = "{}/{}".format("config", self.sets[2].servers[0].address)
+        self.routers = [Server(binary, ["--configdb", where], program="mongos", name=f"router{GROUP}-{i}").start() for i in range(2)]
+        for s in self.sets[:2]:
+            self.admin({"addShard": f"{s.name}/{','.join(x.address for x in s.servers)}"})
+
+    def admin(self, cmd):
+        return self.routers[0].client().admin.command(cmd)
+
+    @property
+    def servers(self):
+        return [s for r in self.sets for s in r.servers] + self.routers
+
+    @property
+    def uri(self):
+        return f"mongodb://{','.join(s.address for s in self.routers)}/"
+
+    def client(self, **o):
+        return pymongo.MongoClient(self.uri, **{"serverSelectionTimeoutMS": 20000, **o})
+
+    def spread(self, *names):
+        """Shards empty collections by a hash of _id, two pieces on each shard."""
+        for n in names:
+            self.admin({"shardCollection": n, "key": {"_id": "hashed"}, "numInitialChunks": 4})
+
+    def primary(self, *_, **__):
+        return [r.primary() for r in self.sets][0]
+
+    def wait_healthy(self, seconds=90, lag=0):
+        for r in self.sets:
+            r.wait_healthy(seconds, lag)
+        end = time.time() + seconds
+        while True:  # routers find the new primaries by themselves
+            try:
+                for r in self.routers:
+                    list(r.client().app.la0.find(max_time_ms=3000))
+                return self.sets[0].primary()
+            except PyMongoError:
+                if time.time() > end:
+                    raise
+                time.sleep(0.2)
+
+    def heal(self):
+        for r in self.sets:
+            r.heal()
+        for s in self.routers:
+            s.resume()
+            if not s.up:
+                s.start(wait=False)
+        for s in self.routers:
+            s.wait_up()
+
+    def close(self):
+        for s in self.servers:
+            s.resume()
+            s.kill()
+
+
+class Alone(ReplicaSet):
+    """One server that is no replica set, used in the same way."""
+
+    def __init__(self, binary, disk_mb=None, args=()):
+        self.binary, self.net, self.servers = binary, None, [Server(binary, args, disk_mb)]
+        self.servers[0].start()
+
+    @property
+    def uri(self):
+        return f"mongodb://{self.servers[0].address}/?retryWrites=false"
+
+    def primary(self, *_, **__):
+        self.servers[0].wait_up()
+        return self.servers[0]
+
+    wait_healthy = primary
 
 
 def full(path):

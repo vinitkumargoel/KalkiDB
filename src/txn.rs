@@ -183,10 +183,10 @@ pub fn key(cx: &Cx, lsid: &[u8]) -> Res<Key> {
 }
 /// How a session's key names its user.
 pub fn user(name: &str, db: &str) -> Vec<u8> {
-    crate::auth::sha256(format!("{name}@{db}").as_bytes()).to_vec()
+    crate::hash::sha256(format!("{name}@{db}").as_bytes()).to_vec()
 }
 pub fn user_of(who: &[(String, String)]) -> Vec<u8> {
-    who.first().map_or_else(|| crate::auth::sha256(b"").to_vec(), |u| user(&u.0, &u.1))
+    who.first().map_or_else(|| crate::hash::sha256(b"").to_vec(), |u| user(&u.0, &u.1))
 }
 
 /// What a command with a transaction number holds of its session while it runs.

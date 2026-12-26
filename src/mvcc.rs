@@ -256,7 +256,7 @@ impl Changes {
         let seen = Seen { d, log, ts, over: Some(&over) };
         let (mut add, mut lose) = (vec![], vec![]);
         let mut one = |i: Option<&Index>, k: Vec<u8>, bare: &[u8]| -> Res<()> {
-            let dup = || Err(crate::store::duplicate(&c.ns, i.map(|i| &i.def), doc));
+            let dup = || Err(crate::store::duplicate(&c.ns, i.map(|i| &i.def), doc, bare));
             if over.keys.get(&k).is_some_and(|r| *r != rid) {
                 return dup();
             }

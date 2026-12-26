@@ -13,7 +13,7 @@ from history import Txn
 
 LISTS = ["app.la0", "app.la1", "other.la2"]  # lists live in several collections and databases
 ACCOUNTS, MONEY, TICKETS = 40, 1000, 60
-MAJORITY = WriteConcern("majority", wtimeout=6000)
+MAJORITY = WriteConcern("majority", wtimeout=6000, j=True)
 # What a server in trouble may answer. Anything else is a failure of the test, whatever is going on.
 TROUBLE = {6, 7, 9001, 24, 50, 64, 79, 89, 91, 100, 112, 133, 134, 136, 175, 189, 237, 246, 251, 262, 290, 11600, 11601, 11602, 10107, 13435, 13436, 43}
 DISK = {8, 14031, 12, 39, 74, 1}  # with a full or failing disk, also these
@@ -27,14 +27,15 @@ class Worker:
     def __init__(self, uri, seed, n, stop, clock, opts):
         self.R, self.n, self.stop, self.clock, self.opts = random.Random(f"{seed}/{n}"), n, stop, clock, opts
         self.uri, self.log, self.errors, self.count, self.values = uri, [], collections.Counter(), collections.Counter(), itertools.count(n * 10_000_000 + 1)
-        self.session, self.done_late, self.claims, self.ledger = f"w{n}", 0, [], []
+        self.sure = WriteConcern(1, j=True) if opts["alone"] else MAJORITY
+        self.session, self.claims, self.ledger = f"w{n}", [], []
 
     def connect(self):
-        self.c = pymongo.MongoClient(self.uri, serverSelectionTimeoutMS=8000, connectTimeoutMS=2000, socketTimeoutMS=9000, maxPoolSize=50, w="majority", wTimeoutMS=6000)
+        self.c = pymongo.MongoClient(self.uri, serverSelectionTimeoutMS=8000, connectTimeoutMS=2000, socketTimeoutMS=9000, maxPoolSize=50, w=1, journal=True)
 
-    def coll(self, name, rc=None, wc=MAJORITY, pref=None):
+    def coll(self, name, rc=None, wc=0, pref=None):
         d, c = name.split(".")
-        return self.c[d].get_collection(c, read_concern=rc, write_concern=wc, read_preference=pref)
+        return self.c[d].get_collection(c, read_concern=rc, write_concern=self.sure if wc == 0 else wc, read_preference=pref)
 
     def key(self):
         # keys come into use and fall out of use, so lists stay short and there are always a few that everybody fights over
@@ -130,7 +131,8 @@ class Worker:
                     time.sleep(R.random() * 0.02)
         t0 = time.time()
         ok, e = self.transaction(body, abort=0.07)
-        self.log.append(Txn(self.session, t0, time.time(), ok, ops))
+        # A router may start a transaction at a time from before what others were told through another router.
+        self.log.append(Txn(self.session, t0, time.time(), ok, ops, fresh=not self.opts["routers"]))
         if e:
             raise e
 
@@ -314,7 +316,7 @@ def _process(uri, seed, first, threads, stop, clock, opts, until, out):
 class Load:
     def __init__(self, rs, seed=1, processes=3, threads=5, trouble=True, disk=False, pause=0, turnover=4, without=(), ledger_audit=False, limit=600):
         self.rs, self.seed = rs, seed
-        self.opts = dict(trouble=trouble, disk=disk, pause=pause, turnover=turnover, without=tuple(without), ledger_audit=ledger_audit)
+        self.opts = dict(trouble=trouble, disk=disk, pause=pause, turnover=turnover, without=tuple(without), ledger_audit=ledger_audit, alone=not hasattr(rs, "name"), routers=hasattr(rs, "routers"))  # a server alone, MongoDB too, flushes for j: true but not for majority
         self.processes, self.threads, self.limit = processes, threads, limit
         self.log, self.errors, self.count, self.claims, self.ledger = [], collections.Counter(), collections.Counter(), [], []
         prepare(rs)
@@ -340,15 +342,18 @@ class Load:
 
 
 def prepare(rs):
-    c = rs.client(w="majority")
+    c = rs.client(w="majority" if hasattr(rs, "name") else 1, journal=True)
     for n in ("app", "other"):
         c.drop_database(n)
     for n in LISTS:
         d, x = n.split(".")
         c[d].create_collection(x)
+    if hasattr(rs, "spread"):
+        rs.spread(*LISTS, "app.bank", "other.ledger")
     c.app.bank.insert_many([{"_id": i, "n": MONEY} for i in range(ACCOUNTS)])
     c.app.bank.create_index("n")
-    c.other.create_collection("ledger")
+    if "ledger" not in c.other.list_collection_names():
+        c.other.create_collection("ledger")
     c.app.here.insert_many([{"_id": f"{i}/0", "t": i, "moves": 0} for i in range(TICKETS)])
     c.app.create_collection("there")
     for n in ("here", "there"):
@@ -398,7 +403,9 @@ def judge(rs, load, need=1):
     for k in ("lists", "append", "transfer", "ticket"):
         if k not in load.opts["without"] and load.count[k] < need:
             bad.append(f"only {load.count[k]} of '{k}' went through, so this run proves too little")
-    return bad + same_everywhere(rs)
+    for r in getattr(rs, "sets", [rs])[:2]:
+        bad += same_everywhere(r)
+    return bad
 
 
 def contents(server):
