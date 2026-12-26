@@ -16,6 +16,7 @@ use crate::mvcc::{Extra, WAIT, id_key_of, only_id, unique_key};
 use crate::oplog;
 use crate::options::Options;
 use crate::work;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1436,6 +1437,12 @@ pub fn id_key() -> Vec<u8> {
     o
 }
 
+/// A new document on its way into the log, with what its record says besides.
+pub struct Made<'a> {
+    pub doc: Cow<'a, [u8]>,
+    pub flags: u32,
+    pub extras: Vec<u8>,
+}
 impl Data {
     /// The indexes that hold (or should hold) this record.
     fn trees(&mut self, rid: u32) -> impl Iterator<Item = &mut Index> {
@@ -1547,6 +1554,17 @@ impl Data {
     }
     /// insert() on behalf of transaction `me` (0: none), with its own way into the log. `at`: the record id another member chose.
     pub fn insert_by(&mut self, log: &Log, c: &Coll, doc: &[u8], me: u64, at: Option<u32>, mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<u32> {
+        let (rid, hash, keys) = self.look(log, c, doc, me, at)?;
+        let p = put(PUT, rid, doc)?;
+        self.enter(log, rid, hash, keys, doc, p);
+        // another member says itself what it lets go of
+        if at.is_none() {
+            self.evict(log, c)?;
+        }
+        Ok(rid)
+    }
+    /// What a new document needs to get in: its record id, the hash of its _id and its keys. An error: it cannot.
+    fn look(&mut self, log: &Log, c: &Coll, doc: &[u8], me: u64, at: Option<u32>) -> Res<(u32, u64, Vec<Keys>)> {
         let id = get(doc, b"_id").unwrap();
         let find = || {
             let hash = id.hash();
@@ -1576,7 +1594,10 @@ impl Data {
         r?;
         self.fits(&id)?;
         Self::storable(doc)?;
-        let p = put(PUT, rid, doc)?;
+        Ok((rid, hash, keys))
+    }
+    /// Makes a document in the log part of the collection.
+    fn enter(&mut self, log: &Log, rid: u32, hash: u64, keys: Vec<Keys>, doc: &[u8], p: Place) {
         self.busy = true;
         self.ids.add(rid, hash, p.off);
         for (i, k) in self.trees(rid).zip(keys) {
@@ -1588,11 +1609,39 @@ impl Data {
         if p.keep {
             self.remember(log, |x| x.replaced(rid, p.ts, 0));
         }
-        // another member says itself what it lets go of
-        if at.is_none() {
-            self.evict(log, c)?;
+    }
+    /// Stores several documents at the same moment and says when that was. None: something is in the way of one of them, or
+    /// may be, and nothing was done.
+    pub fn insert_together(&mut self, log: &Log, c: &Coll, docs: &[Made]) -> Option<u64> {
+        if self.idx.iter().any(|i| !i.done()) || docs.len() >= self.ids.room() {
+            return None;
         }
-        Ok(rid)
+        let mut found = Vec::with_capacity(docs.len());
+        // what no two of them may share
+        let mut own = Vec::with_capacity(docs.len());
+        let mut size = 0;
+        for m in docs {
+            let (_, hash, keys) = self.look(log, c, &m.doc, 0, None).ok()?;
+            own.push(hash);
+            for (n, (i, k)) in self.trees(0).zip(&keys).enumerate() {
+                if i.def.unique {
+                    own.extend(k.v.iter().map(|k| std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(), (n, k))));
+                }
+            }
+            found.push((hash, keys));
+            size += rec_size(m.doc.len() + m.extras.len() + 24);
+        }
+        own.sort_unstable();
+        if own.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
+        let mut g = log.group(size, 1).ok()?;
+        for (n, (m, (hash, keys))) in docs.iter().zip(found).enumerate() {
+            let rid = self.ids.next_rid().unwrap(); // there is room, see above
+            let p = g.put(PUT, c.id, rid, &m.doc, 0, m.flags, &m.extras, n + 1 == docs.len());
+            self.enter(log, rid, hash, keys, &m.doc, p);
+        }
+        Some(g.last)
     }
     /// Takes the oldest documents out of a capped collection until it is within its limits.
     pub fn evict(&mut self, log: &Log, c: &Coll) -> Res<()> {
@@ -1689,12 +1738,45 @@ impl Data {
     }
     /// `what` goes into the log: {_id: ...} where others need to know, or nothing.
     pub fn remove_by(&mut self, log: &Log, rid: u32, what: &[u8], mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
-        let off = self.ids.off(rid).unwrap();
-        let old = log.rec(off).data;
-        let keys = self.trees(rid).map(|i| i.keys(old)).collect::<Res<Vec<_>>>()?;
+        let keys = self.keys_of(log, rid)?;
         work::check()?;
         work::pin();
         let p = put(DEL, rid, what)?;
+        self.leave(log, rid, keys, p);
+        Ok(())
+    }
+    /// Removes several documents at the same moment, in this order. WAIT: a transaction is in the way, and nothing was done.
+    pub fn remove_together(&mut self, log: &Log, c: &Coll, rids: &[u32]) -> Res<()> {
+        let mut all = Vec::with_capacity(rids.len());
+        let mut size = 0;
+        for &rid in rids {
+            self.claimed(rid, 0)?;
+            let old = self.doc(log, rid).unwrap();
+            let what = only_id(&get(old, b"_id").unwrap());
+            oplog::describe(Some(old), None, false);
+            let (flags, extras) = oplog::noted(DEL, |f, e| (f, e.to_vec()));
+            size += rec_size(what.len() + extras.len() + 24);
+            all.push((rid, what, flags, extras, self.keys_of(log, rid)?));
+        }
+        work::check()?;
+        work::pin();
+        let mut g = log.group(size, 1)?;
+        let n = all.len();
+        for (i, (rid, what, flags, extras, keys)) in all.into_iter().enumerate() {
+            let p = g.put(DEL, c.id, rid, &what, 0, flags, &extras, i + 1 == n);
+            self.leave(log, rid, keys, p);
+        }
+        oplog::wrote(g.last, 0);
+        Ok(())
+    }
+    fn keys_of(&mut self, log: &Log, rid: u32) -> Res<Vec<Keys>> {
+        let old = self.doc(log, rid).unwrap();
+        self.trees(rid).map(|i| i.keys(old)).collect()
+    }
+    /// Takes a document out of the collection, now that the log says so.
+    fn leave(&mut self, log: &Log, rid: u32, keys: Vec<Keys>, p: Place) {
+        let off = self.ids.off(rid).unwrap();
+        let old = log.rec(off).data;
         self.busy = true;
         let mut freed = vec![];
         for (i, k) in self.trees(rid).zip(keys) {
@@ -1729,7 +1811,6 @@ impl Data {
                 freed.into_iter().chain([id_key]).for_each(|k| x.freed(k, p.ts));
             });
         }
-        Ok(())
     }
     /// Builds an index over the documents there are. `tick` can stop it.
     pub fn build(&self, log: &Log, def: Def, ns: &str, tick: &mut dyn FnMut() -> Res<()>) -> Res<Index> {

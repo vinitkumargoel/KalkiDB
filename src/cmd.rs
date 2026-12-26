@@ -9,6 +9,7 @@ use crate::check;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
+use crate::log::PUT;
 use crate::member::Owed;
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::expr;
@@ -25,7 +26,7 @@ use crate::server;
 use crate::session::{self, Concern, W};
 use crate::state;
 use crate::status::{self, Event, Stats};
-use crate::store::{Catalog, Coll, Db, MAX_DOC, USED};
+use crate::store::{Catalog, Coll, Db, MAX_DOC, Made, USED};
 use crate::tls::Tls;
 use crate::txn::{self, Held};
 use crate::update::{Update, new_oid};
@@ -33,7 +34,7 @@ use crate::upkeep;
 use crate::users;
 use crate::work;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter::Peekable;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::*};
@@ -2131,6 +2132,9 @@ fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, upsert: bool
     Ok(())
 }
 /// Inserts documents, each with its place in the command, and reports how every one of them fared.
+/// How many documents, or how many bytes of them, may be inserted at the same moment. As in MongoDB.
+const TOGETHER: usize = 500;
+const TOGETHER_BYTES: usize = 256 << 10;
 pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<Item = (usize, &'d [u8])>>, ordered: bool, report: &mut impl FnMut(usize, Res<()>) -> Res<()>) -> Res<()> {
     let db = &cx.srv.db;
     let stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
@@ -2145,13 +2149,15 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
         }
     };
     let view = cx.run.view.clone();
+    // taken from docs, and to be stored one by one
+    let mut left: VecDeque<(usize, &[u8])> = VecDeque::new();
     if c.is_view() {
         for (i, _) in docs.by_ref().take(if ordered { 1 } else { usize::MAX }) {
             report(i, Err(db.coll(ns).err().unwrap()))?;
         }
         while docs.next().is_some() {}
     }
-    'all: while docs.peek().is_some() {
+    'all: while !left.is_empty() || docs.peek().is_some() {
         let mut d = c.change()?;
         if c.drop.load(Acquire) && view.is_none() {
             drop(d);
@@ -2159,10 +2165,52 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             continue;
         }
         let mut wait = false;
+        // the oplog shows documents inserted together as one entry, so they go into the log together
+        let group = db.log.replicated() && view.is_none() && c.capped.is_none() && !c.local();
+        if group && left.is_empty() {
+            let mut size = 0;
+            while left.len() < TOGETHER && size < TOGETHER_BYTES {
+                let Some((i, doc)) = docs.next() else { break };
+                if cx.held.is_some() && cx.done(i).is_some() {
+                    report(i, Ok(()))?;
+                    continue;
+                }
+                size += doc.len();
+                left.push_back((i, doc));
+            }
+            if left.len() > 1 {
+                let mut all: Vec<Made> = Vec::with_capacity(left.len());
+                let fine = left.iter().try_for_each(|&(i, doc)| {
+                    let x = ready(doc, stamp, &mut buf)?;
+                    let own = !std::ptr::eq(x, doc);
+                    let doc = match fit(&c, x, None, unchecked)? {
+                        Cow::Borrowed(_) if !own => Cow::Borrowed(doc),
+                        x => Cow::Owned(x.into_owned()),
+                    };
+                    if cx.held.is_some() {
+                        cx.done(i);
+                    }
+                    oplog::describe(None, Some(&doc), false);
+                    all.push(oplog::noted(PUT, |flags, extras| Made { doc, flags, extras: extras.to_vec() }));
+                    Ok::<_, Err>(())
+                });
+                if fine.is_ok()
+                    && let Some(ts) = d.insert_together(&db.log, &c, &all)
+                {
+                    drop(d);
+                    for ((i, _), m) in left.drain(..).zip(&all) {
+                        oplog::wrote(ts, m.flags);
+                        cx.did(i);
+                        report(i, Ok(()))?;
+                    }
+                    continue;
+                }
+            }
+        }
         for _ in 0..64 {
-            let Some(&(i, doc)) = docs.peek() else { break };
+            let Some((i, doc)) = left.front().copied().or_else(|| if group { None } else { docs.peek().copied() }) else { break };
             if cx.held.is_some() && cx.done(i).is_some() {
-                docs.next();
+                left.pop_front().or_else(|| docs.next());
                 report(i, Ok(()))?;
                 continue;
             }
@@ -2183,7 +2231,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                     }
                 }
             }
-            docs.next();
+            left.pop_front().or_else(|| docs.next());
         }
         drop(d);
         if wait {
@@ -2482,6 +2530,9 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             }
             if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
                 cx.run.heavy()?;
+            }
+            if db.log.replicated() && cx.run.view.is_none() && c.capped.is_none() && !c.local() && !c.images() {
+                return exec::remove_many(db, &c, q, &mut cx.run, n);
             }
             exec::change_many(db, &c, q, &mut cx.run, &mut |d, rid, old| {
                 d.remove(rid, old)?;

@@ -1025,18 +1025,7 @@ pub fn single_id(m: &M) -> Option<El<'_>> {
 pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
     let filter = q.filter.clone();
     // the full list first, so that documents an update moves in an index are not met again
-    let mut rids = vec![];
-    loop {
-        let q2 = Query { filter: q.filter.clone(), sort: vec![], hint: q.hint.clone(), ..Default::default() };
-        let mut cu = Cursor::open(db, c.clone(), q2, run)?;
-        match cu.each(db, run, &mut |rid, _| {
-            rids.push(rid);
-            Ok(true)
-        }) {
-            Err(e) if e.code == KILLED => rids.clear(), // its index was dropped: plan again
-            r => break r?,
-        };
-    }
+    let rids = list(db, c, &q, run)?;
     let mut left = &rids[..];
     let view = run.view.clone();
     while !left.is_empty() {
@@ -1071,6 +1060,67 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn 
         }
         drop(d);
         left = &left[n..];
+        if wait {
+            db.wait()?;
+        }
+        run.tick(0)?;
+    }
+    Ok(())
+}
+/// The records that match, in no order.
+fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
+    let mut rids = vec![];
+    loop {
+        let q2 = Query { filter: q.filter.clone(), sort: vec![], hint: q.hint.clone(), ..Default::default() };
+        let mut cu = Cursor::open(db, c.clone(), q2, run)?;
+        match cu.each(db, run, &mut |rid, _| {
+            rids.push(rid);
+            Ok(true)
+        }) {
+            Err(e) if e.code == KILLED => rids.clear(), // its index was dropped: plan again
+            r => return r.map(|_| rids),
+        };
+    }
+}
+/// Removes every match, on a member of a replica set. The oplog shows ten at a time as one entry, the last of them first, as in MongoDB.
+pub fn remove_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, n: &mut i64) -> Res<()> {
+    let filter = q.filter.clone();
+    let rids = list(db, c, &q, run)?;
+    let mut left = &rids[..];
+    while !left.is_empty() {
+        let mut d = c.change()?;
+        check_live(c)?;
+        let (start, mut wait) = (work::done(), false);
+        for _ in 0..8 {
+            let (mut at, mut some) = (0, vec![]);
+            while at < left.len() && some.len() < 10 {
+                let rid = left[at];
+                at += 1;
+                if let Some(doc) = d.doc(&db.log, rid)
+                    && matches(&filter, doc)?
+                {
+                    some.push(rid);
+                }
+            }
+            if !some.is_empty() {
+                run.free(&c.ns)?;
+                some.reverse();
+                match d.remove_together(&db.log, c, &some) {
+                    Err(e) if e.code == WAIT => {
+                        wait = true;
+                        break;
+                    }
+                    r => r?,
+                }
+                *n += some.len() as i64;
+                run.changes += some.len() as u64;
+            }
+            left = &left[at..];
+            if work::done() - start > 100_000 {
+                break;
+            }
+        }
+        drop(d);
         if wait {
             db.wait()?;
         }
