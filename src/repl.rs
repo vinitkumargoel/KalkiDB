@@ -313,6 +313,16 @@ impl Repl {
     pub fn half(dir: &Path) -> io::Result<bool> {
         Ok(Kept::read(&dir.join("replset"))?.copying != 0)
     }
+    /// Writes what data that leaves its set takes along: the size of its oplog, and the term, as later records must not have an
+    /// earlier one. It knows no other members, so replSetInitiate can make it the first member of a new set.
+    pub fn alone_from_here(from: &Path, to: &Path, term: u32) -> io::Result<()> {
+        let k = Kept::read(&from.join("replset"))?;
+        Kept { config: None, term: k.term.max(term as i64), vote: None, cut: None, copying: 0, ..k }.write(&to.join("replset"))
+    }
+    /// The optime behind which everything has to go when the data in a directory is opened.
+    pub fn to_cut(dir: &Path) -> io::Result<Option<u64>> {
+        Ok(Kept::read(&dir.join("replset"))?.cut)
+    }
     /// The name of the replica set that the data in a directory belongs to.
     pub fn known(dir: &str) -> io::Result<Option<String>> {
         crate::log::readable(Path::new(dir))?;
@@ -349,7 +359,7 @@ impl Repl {
     /// Begins a set that has never been one.
     fn found(&self, srv: &Server, st: &mut State, c: Config, me: usize) -> Res<()> {
         let log = &srv.db.log;
-        log.allow(Some(0));
+        log.allow(Some(st.kept.term as u32)); // 0, unless the data was restored from an older set
         let p = log.put(NOTE, 0, 0, &oplog::notice("initiating set"));
         log.allow(None);
         p?;

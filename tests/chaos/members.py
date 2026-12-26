@@ -340,3 +340,26 @@ def reads_on_secondaries_after_a_given_time(cx):
     if count["after: read"] < 20 or count["at: members that answered"] < 20:
         bad.append(f"too little went through: {dict(count)}")
     return bad[:8]
+
+
+@test("Replication")
+def a_secondary_starts_again_during_an_out(cx):
+    """The collection that $out is filling at the primary must not be lost on a member that is killed meanwhile."""
+    rs, bad, n, end = cx.set(3, net=False), [], 0, time.time() + cx.seconds
+    c = rs.client(w="majority")
+    c.a.source.insert_many([{"_id": i, "x": "y" * 300} for i in range(40000)])
+    s = rs.secondaries()[0]
+    while time.time() < end and not bad:
+        n += 1
+        t = threading.Thread(target=lambda: c.a.source.aggregate([{"$set": {"n": n}}, {"$out": "copy"}]))
+        t.start()
+        time.sleep(cx.R.uniform(0.02, 0.3))
+        s.kill()
+        s.start()
+        t.join()
+        rs.wait_healthy()
+        got = s.raw({"count": "copy", "query": {"n": n}, **SECONDARY}, "a")["n"]
+        if got != 40000:
+            bad.append(f"round {n}: the secondary has {got} of 40000 documents")
+    cx.note.append(f"{n} rounds")
+    return bad

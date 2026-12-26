@@ -837,8 +837,8 @@ impl Db {
         let mut defs: Vec<(u32, Vec<Def>)> = vec![];
         for e in stored.colls.values() {
             let (c, v) = Coll::from_entry(e).map_err(|e| bad(&e.msg))?;
-            if c.name().starts_with(crate::out::TEMP) {
-                continue; // the server stopped while an $out was filling it
+            if !repl && c.name().starts_with(crate::out::TEMP) {
+                continue; // the server stopped while an $out was filling it (in a set, the primary may still be at it, or drops it)
             }
             let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
             c.write().ids = seen.remove(&id).unwrap_or_default();
