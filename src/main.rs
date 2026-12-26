@@ -46,6 +46,7 @@ mod geonear;
 mod graph;
 mod hash;
 mod heap;
+mod hyperbolic;
 mod index;
 mod info;
 mod js;
