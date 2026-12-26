@@ -5,7 +5,6 @@ use crate::err::*;
 use crate::log::{NOTE, Snap, Stamp, rec_size};
 use crate::mvcc::{CONFLICT, Change, Changes, View};
 use crate::oplog::{self, SessionPart, TXN};
-use crate::repl;
 use crate::shard::Pass;
 use crate::store::{Changing, Coll, Db};
 use crate::work;
@@ -419,6 +418,12 @@ impl Held {
 fn retryable(name: &str) -> bool {
     matches!(name, "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite")
 }
+/// Commands that have nothing to do with sessions.
+const NO_SESSION: [&str; 6] = ["connectionStatus", "echo", "hello", "isMaster", "listCommands", "ping"];
+/// Is this a statement of a transaction, with a command that none can hold?
+pub fn barred(name: &str, body: &[u8]) -> bool {
+    get(body, b"autocommit").is_some_and(|a| a.t == BOOL && !a.truthy()) && get(body, b"txnNumber").is_some_and(|n| n.t == I64) && !in_txn(name)
+}
 fn in_txn(name: &str) -> bool {
     retryable(name) || matches!(name, "find" | "aggregate" | "distinct" | "getMore" | "killCursors" | "create" | "createIndexes" | "commitTransaction" | "abortTransaction")
 }
@@ -426,9 +431,10 @@ fn in_txn(name: &str) -> bool {
 /// What a command says of its session: that and the user, the number, whether it is a transaction's, and whether that begins.
 pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     let b = cx.body;
-    let num = get(b, b"txnNumber");
-    let (auto, start) = (get(b, b"autocommit"), opt_bool(b, "startTransaction", false));
-    if !start && get(b, b"startTransaction").is_some() {
+    let given = |k: &str| get(b, k.as_bytes()).filter(|e| !e.is_nullish());
+    let num = given("txnNumber");
+    let (auto, start) = (given("autocommit"), opt_bool(b, "startTransaction", false));
+    if !start && given("startTransaction").is_some() {
         return err(72, "Specifying startTransaction=false is not allowed.");
     }
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
@@ -459,7 +465,7 @@ pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     if txn {
         allowed(cx, start)?;
     } else if !retryable(cx.name) {
-        return if in_txn(cx.name) || repl::about_data(cx.name) { err(50768, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
+        return if !NO_SESSION.contains(&cx.name) { err(50768, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
     }
     Ok(Some((key(cx, lsid.v)?, num, txn, start)))
 }
@@ -504,7 +510,7 @@ pub fn fits(cx: &Cx) -> Res<()> {
             b"$changeStream" | b"$currentOp" | b"$listLocalSessions" | b"$listSessions" | b"$planCacheStats" => {
                 return err(NOT_IN_TXN, format!("Operation not permitted in transaction :: caused by :: Aggregation stage {} cannot run within a multi-document transaction.", String::from_utf8_lossy(s.key)));
             }
-            b"$collStats" | b"$indexStats" | b"$listCatalog" => {
+            b"$collStats" | b"$indexStats" | b"$listCatalog" | b"$unionWith" => {
                 return err(NOT_IN_TXN, format!("Stage not supported inside of a multi-document transaction: {}", String::from_utf8_lossy(s.key)));
             }
             _ => {}

@@ -1230,7 +1230,7 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
         }
         if all {
             let g = open(m, &[(&to[0], body(p))], By { asks: asks & !HERE, ..By::default() }, 0, 0, false)?;
-            return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![]).leading(true));
+            return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![])?.leading(true));
         }
     }
     let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
@@ -1247,7 +1247,7 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
     let g = open(m, &to.iter().map(|s| (&s[..], b.clone())).collect::<Vec<_>>(), By { sort, near: None, asks }, 0, 0, false)?;
     // MongoDB has a shard do the last half of these, which orders the fields of the answer in another way
     let lead = p.iter().any(|s| matches!(stage_of(s).0, "$out" | "$merge" | "$unionWith"));
-    Ok(Agg::follow(Tap::Far(Box::new(g)), here).leading(lead))
+    Ok(Agg::follow(Tap::Far(Box::new(g)), here)?.leading(lead))
 }
 /// The options of an aggregate, with variables as constants.
 fn copy_rest(o: &mut Vec<u8>, rest: &[u8], vars: &[(String, V<'static>)]) {

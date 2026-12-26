@@ -346,6 +346,9 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Split(skip), _) => {
             if doc.len() <= MAX_DOC {
+                if *skip > 0 {
+                    return err(280, "Attempted to resume from a split event fragment, but the event in the resumed stream was not large enough to be split");
+                }
                 return feed(rest, doc, out, env);
             }
             for part in crate::follow::split(doc, std::mem::take(skip))? {
@@ -1022,12 +1025,15 @@ type Source<'s> = dyn FnMut(&str, &El) -> Res<Vec<u8>> + 's;
 const ALL: usize = usize::MAX;
 impl Agg {
     /// Runs stages over what comes out of the log.
-    pub fn follow(tap: Tap, mut stages: Vec<Stage>) -> Agg {
+    pub fn follow(tap: Tap, mut stages: Vec<Stage>) -> Res<Agg> {
         let token = tap.token();
-        if let (Some(t), Some(Stage::Split(n))) = (&token, stages.last_mut()) {
-            *n = t.fragment;
+        let part = token.map_or(0, |t| t.fragment);
+        match stages.last_mut() {
+            Some(Stage::Split(n)) => *n = part,
+            _ if part > 0 => return err(280, "To resume from a split event, the $changeStream pipeline must include a $changeStreamSplitLargeEvent stage"),
+            _ => {}
         }
-        Agg { cursor: None, token, next: None, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Ok(Agg { cursor: None, token, next: None, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false })
     }
     /// Runs more stages after its own.
     pub fn then(mut self, more: Vec<Stage>, env: &mut Env) -> Res<Agg> {

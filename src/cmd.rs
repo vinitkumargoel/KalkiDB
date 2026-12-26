@@ -805,6 +805,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         if opt_bool(body, "apiStrict", false) && opt_str(body, "apiVersion") == Some("1") && !STABLE.contains(&name) {
             return fail(&not_stable(name), o);
         }
+        if txn::barred(name, body) {
+            return fail(&Err { code: 263, msg: format!("Cannot run '{name}' in a multi-document transaction."), extra: vec![] }, o);
+        }
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
     let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
@@ -1854,7 +1857,8 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "rotateCertificates" => &["message"],
         "connectionStatus" => &["showPrivileges"],
         "fsync" => &["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"],
-        "ping" | "dropDatabase" | "endSessions" | "refreshSessions" | "fsyncUnlock" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
+        "fsyncUnlock" => return None, // it takes anything
+        "ping" | "dropDatabase" | "endSessions" | "refreshSessions" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
         _ => return cluster::options(name).or_else(|| shard::options(name)).or_else(|| users::options(name)).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
     })
 }
@@ -2771,13 +2775,13 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         let s = Stream::open(&srv.db, cx.db, from, &get(e, b"").unwrap())?;
         follow::check_stages(&p)?;
         stages.remove(0);
-        return Ok((Agg::follow(Tap::Stream(Box::new(s.filtered(stages.first()))), stages), ns));
+        return Ok((Agg::follow(Tap::Stream(Box::new(s.filtered(stages.first()))), stages)?, ns));
     }
     if cx.db == "local" && from == Some("oplog.rs") && srv.db.log.replicated() && !stages.first().is_some_and(Stage::source) {
         let first = p.items().next().and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v);
         let hint = opt_doc(body, "hint");
         let t = follow::Oplog::open(&srv.db, first, opt_int(hint, "$natural", 1) < 0, opt_bool(body, "tailable", false))?;
-        return Ok((Agg::follow(Tap::Oplog(t), stages), ns));
+        return Ok((Agg::follow(Tap::Oplog(t), stages)?, ns));
     }
     shard::reads(cx.db, &p)?;
     let ours = shard::narrow(M::True);

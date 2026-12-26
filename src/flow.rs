@@ -134,7 +134,7 @@ impl Flow {
             to.push((opt_str(&d, "_id").unwrap_or("").into(), from.max(Token::before(since))));
         }
         f.arms = f.open_arms(srv, &to)?;
-        Ok(Agg::follow(Tap::Flow(Box::new(f)), if looks { rest } else { vec![] }))
+        Agg::follow(Tap::Flow(Box::new(f)), if looks { rest } else { vec![] })
     }
     /// The shards as the config servers have them.
     fn list(&self, srv: &Server) -> Res<Vec<Vec<u8>>> {

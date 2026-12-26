@@ -457,10 +457,25 @@ impl Token {
         s + "04"
     }
     pub fn read(s: &str) -> Option<Token> {
-        let s = s.strip_prefix("82")?.strip_suffix("04")?;
-        let (ts, rest) = s.split_at_checked(16)?;
+        Token::parse(s).filter(|t| t.hex() == s)
+    }
+    /// A token from a client. Like MongoDB it overlooks what comes behind the last part, even when its end is not there.
+    fn given(s: &str) -> Res<Token> {
+        let s = s.to_ascii_uppercase();
+        if !s.starts_with("82") {
+            return err(50811, format!("KeyString format error: Unknown type: {}", u8::from_str_radix(&s[..2], 16).unwrap_or(0)));
+        }
+        match Token::parse(&s) {
+            Some(t) => Ok(t),
+            None if s.len() == 18 => err(50796, "Resume Token does not contain version"),
+            None if s.len() < 38 => err(15, "Invalid advance (1) past end of buffer[0] at offset: 0"),
+            None => err(50811, "KeyString format error: the resume token was not made by this server"),
+        }
+    }
+    fn parse(s: &str) -> Option<Token> {
+        let (ts, rest) = s.strip_prefix("82")?.split_at_checked(16)?;
         let mut t = Token::before(u64::from_str_radix(ts, 16).ok()?);
-        if rest == "2B0429" {
+        if rest.starts_with("2B0429") {
             return Some(t);
         }
         let mut rest = rest.strip_prefix("2B042C")?;
@@ -479,8 +494,8 @@ impl Token {
             "6F" => true,
             _ => return None,
         };
-        if !rest.is_empty() {
-            t.fragment = u32::from_str_radix(rest.strip_prefix("29").filter(|r| r.len() == 8)?, 16).ok()?;
+        if let Some(r) = rest.strip_prefix("29") {
+            t.fragment = u32::from_str_radix(r.get(..8)?, 16).ok()?;
         }
         Some(t)
     }
@@ -516,6 +531,8 @@ pub struct Stream {
     filter: Option<M>,
     /// Events up to here have been given, or are not wanted.
     from: Token,
+    /// `from` is an event that this stream has not come to yet. It has to be one of its own.
+    sought: bool,
     /// Records read and not yet looked at, and the optime of their group.
     todo: VecDeque<(At, u64, i64, u32)>,
     /// The optime of the last record looked at, and how many events there have been at it.
@@ -563,13 +580,15 @@ impl Asked {
         let mut from: Vec<(&str, Token)> = vec![];
         let (mut system, mut raw, mut same) = (false, false, false);
         let mut at = 0;
-        if get(s, b"resumeAfter").is_some() && get(s, b"startAfter").is_some() {
+        let given = |k: &str| get(s, k.as_bytes()).is_some_and(|e| !e.is_nullish());
+        if given("resumeAfter") && given("startAfter") {
             return err(50865, "Do not specify both 'resumeAfter' and 'startAfter' in a $changeStream stage");
         }
         for e in iter(s) {
             let key = String::from_utf8_lossy(e.key).into_owned();
             let wrong = |want: &str| err::<()>(TYPE, format!("BSON field '$changeStream.{key}' is the wrong type '{}', expected type '{want}'", type_name(e.t)));
             match e.key {
+                b"resumeAfter" | b"startAfter" | b"startAtOperationTime" | b"fullDocument" | b"fullDocumentBeforeChange" | b"version" | b"supportedEvents" if e.is_nullish() => {}
                 b"allChangesForCluster"
                 | b"showExpandedEvents"
                 | b"showMigrationEvents"
@@ -618,15 +637,19 @@ impl Asked {
                     if e.t != DOC {
                         wrong("object")?;
                     }
-                    let Some(d) = get(e.v, b"_data") else { return err(40647, format!("Bad resume token: _data of missing or of wrong type. Expected string, got {}", crate::expr::json(&e))) };
-                    let Some(d) = d.as_str() else { return bad("Bad resume token: _data of missing or of wrong type") };
+                    let token = || iter(e.v).map(|e| format!("{}: {}", String::from_utf8_lossy(e.key), crate::expr::json(&e))).collect::<Vec<_>>().join(", ");
+                    let Some(d) = get(e.v, b"_data") else { return err(40647, format!("Bad resume token: _data of missing or of wrong type. Expected string, got {{{}}}", token())) };
+                    let Some(d) = d.as_str() else { return err(40647, format!("Bad resume token: _data of missing or of wrong type. Expected string, got {{{}}}", token())) };
+                    if get(e.v, b"_typeBits").is_some_and(|b| b.t != BIN) {
+                        return err(40648, format!("Bad resume token: _typeBits of wrong type {{{}}}", token()));
+                    }
                     if d.is_empty() {
                         return err(40649, "invalid empty resume token");
                     }
                     if d.len() % 2 != 0 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return err(9, "resume token string was not a valid hex string");
                     }
-                    let Some(t) = Token::read(d) else { return err(50811, "KeyString format error: the resume token was not made by this server") };
+                    let t = Token::given(d)?;
                     if t.end && e.key == b"resumeAfter" {
                         return err(BAD_TOKEN, "Attempting to resume a change stream using 'resumeAfter' is not allowed from an invalidate notification");
                     }
@@ -681,7 +704,7 @@ impl Stream {
         let start = from.unwrap_or_else(|| Token::before(db.log.last().ts + 1));
         let r = Reader::after(db, start.ts.saturating_sub(1))?;
         let db = if all { None } else { Some(dbname.into()) };
-        Ok(Stream { r, db, coll: coll.map(Into::into), full, before, expanded, system, raw, filter: None, from: start, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts })
+        Ok(Stream { r, db, coll: coll.map(Into::into), full, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts })
     }
     /// Must a router hear that this shard is past the time it asked about, though there is no event?
     pub fn tells(&mut self, sent: bool) -> bool {
@@ -779,6 +802,16 @@ impl Stream {
         // of an event that was split some parts may be missing
         if t < self.from && !(self.from.fragment > 0 && Token { fragment: 0, ..self.from } == t) || t == self.from { None } else { Some(t) }
     }
+    /// Notes whether the event at hand belongs to this stream. The one that it resumes after has to.
+    fn meets(&mut self, ts: u64, wanted: bool) -> Res<()> {
+        if self.sought && ts == self.from.ts && self.count.1 == self.from.n {
+            if !wanted {
+                return err(280, format!("cannot resume stream; the resume token was not found. {{_data: \"{}\", _typeBits: BinData(0, \"828000\")}}", self.from.hex()));
+            }
+            self.sought = false;
+        }
+        Ok(())
+    }
     /// The events that one record stands for.
     fn record(&mut self, db: &Db, r: &Rec, (ts, wall, which): (u64, i64, u32), out: &mut Vec<u8>, looks: &mut Vec<(usize, String, V<'static>)>) -> Res<()> {
         let flags = r.stamp().unwrap().flags;
@@ -795,13 +828,16 @@ impl Stream {
             }
             return Ok(());
         }
-        let Some(t) = self.next(ts) else { return Ok(()) };
+        let t = self.next(ts);
+        if t.is_none() && !self.sought {
+            return Ok(());
+        }
         let kind = flags as u8;
         let Some(n) = self.r.name(db, r.coll, r.stamp().unwrap().ts).filter(|_| kind != HIDDEN) else { return Ok(()) };
         let at = place(&n.ns);
-        if n.series || !self.wants(&at) {
-            return Ok(());
-        }
+        let mine = !n.series && self.wants(&at);
+        self.meets(ts, mine)?;
+        let Some(t) = t.filter(|_| mine) else { return Ok(()) };
         let name = match kind {
             INSERT => "insert",
             UPDATE => "update",
@@ -901,7 +937,9 @@ impl Stream {
         }
         // a collection's own stream sees what is renamed onto it, but not the end of its database
         let mine = if name == "dropDatabase" { self.coll.is_none() && self.wants(&at) } else { self.wants(&at) || self.coll.is_some() && to.as_ref().is_some_and(|x| self.wants(x)) };
-        if !mine || !always && !self.expanded {
+        let mine = mine && (always || self.expanded);
+        self.meets(ts, mine)?;
+        if !mine {
             return Ok(());
         }
         let ends = matches!(name, "drop" | "rename") && self.coll.is_some() || name == "dropDatabase" && self.db.is_some();

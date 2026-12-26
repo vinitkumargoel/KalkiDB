@@ -30,6 +30,9 @@ const COMMANDS: &[&str] = &[
 fn apply_ops(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let b = cx.body;
     let failed = |code, why: String| err(code, format!("Failed to parse applyOps command: {} :: caused by :: {why}", json(&El { t: DOC, key: b"", v: b })));
+    fn get<'a>(b: &'a [u8], k: &[u8]) -> Option<El<'a>> {
+        crate::bson::get(b, k).filter(|e| !e.is_nullish())
+    }
     if get(b, b"preCondition").is_some() {
         return failed(6711600, "applyOps command no longer supports the 'preCondition' option".into());
     }
@@ -39,8 +42,14 @@ fn apply_ops(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if opt_bool(b, "alwaysUpsert", false) {
         return failed(6711601, "applyOps command no longer supports the 'alwaysUpsert' option".into());
     }
-    if let Some(k) = ["prepare", "partialTxn"].iter().find(|k| get(b, k.as_bytes()).is_some()) {
-        return bad(format!("applyOps command can't have '{k}' field"));
+    if let Some(e) = get(b, b"count") {
+        return if e.is_num() { err(31240, "applyOps command can't have 'count' field.") } else { failed(TYPE, format!("BSON field 'applyOps.count' is the wrong type '{}', expected types '[decimal, int, long, double]'", type_name(e.t))) };
+    }
+    if get(b, b"partialTxn").is_some() {
+        return err(31056, "applyOps command can't have 'partialTxn' field.");
+    }
+    if get(b, b"prepare").is_some() {
+        return bad("applyOps command can't have 'prepare' field");
     }
     if let Some(m) = opt_str(b, "oplogApplicationMode").filter(|m| !matches!(*m, "InitialSync" | "UnstableRecovering" | "StableRecovering" | "Secondary" | "ApplyOps")) {
         return err(PARSE, format!("Could not parse oplogApplicationMode :: caused by :: Invalid oplog application mode provided: {m}"));
@@ -81,6 +90,9 @@ fn check(list: &El) -> Res<()> {
             let got = get(e.v, b"op").map_or("missing", |e| type_name(e.t));
             return if got == "missing" { err(4, "Wrong type for \"\". Expected a string, got a missing.") } else { err(TYPE, format!("Wrong type for \"op\". Expected a string, got a {got}.")) };
         };
+        if op.is_empty() {
+            return err(20, format!("\"op\" field value cannot be empty: {i}"));
+        }
         match opt_str(e.v, "ns") {
             None if get(e.v, b"ns").is_some() => return err(20, format!("\"ns\" field is not a string: {i}")),
             Some(n) if op != "n" && !n.is_empty() && !n.contains('.') => return err(73, format!("invalid ns: {n}")),
