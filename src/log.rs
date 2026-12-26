@@ -1131,7 +1131,7 @@ impl Log {
     }
     /// Flushes when asked, and every 100 ms anyway. `done` runs after each flush, also after one that another thread made.
     pub fn sync_loop(&self, done: impl Fn()) {
-        let mut told = self.synced();
+        let mut told = 0; // a flush before the loop began has to be told too
         while !self.stop.load(Relaxed) {
             let g = self.want.lock().unwrap();
             drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), |w| *w <= self.synced() && self.synced() == told).unwrap());
