@@ -20,23 +20,23 @@ cargo build --release                          # about 35 seconds on 4 cores
 Every feature is run on SandpiperDB and on MongoDB 9.0.9 and the answers are compared (`tests/harness`). "Partly" means that
 some options are refused or some answers differ. What isn't supported is refused with an error, not passed over.
 
-| Area | Works | Partly | Not yet | Total |
+| Area | Works | Partly | Not yet | Cases passed |
 | --- | ---: | ---: | ---: | ---: |
-| Reading and writing | 3 | 8 | 2 | 13 |
-| Other commands | 24 | 12 | 42 | 78 |
-| Query and projection operators | 28 | 1 | 8 | 37 |
-| Update operators | 23 | 0 | 0 | 23 |
-| Aggregation stages | 23 | 1 | 19 | 43 |
-| Accumulators | 20 | 0 | 5 | 25 |
-| Window functions | 23 | 1 | 12 | 36 |
-| Expression operators | 120 | 11 | 39 | 170 |
-| Aggregation variables | 4 | 0 | 3 | 7 |
-| Index types and options | 11 | 0 | 7 | 18 |
-| Collection types, validation and collation | 2 | 0 | 16 | 18 |
-| BSON types | 23 | 1 | 1 | 25 |
-| Users and security | 29 | 7 | 4 | 40 |
-| Large features and tools | 10 | 1 | 10 | 21 |
-| **Total** | **343** | **43** | **168** | **554** |
+| Reading and writing | 0 | 11 | 2 | 205 of 357 |
+| Other commands | 37 | 36 | 5 | 1,325 of 1,609 |
+| Query and projection operators | 17 | 14 | 6 | 442 of 680 |
+| Update operators | 2 | 21 | 0 | 757 of 834 |
+| Aggregation stages | 2 | 25 | 16 | 143 of 589 |
+| Accumulators | 0 | 20 | 5 | 166 of 380 |
+| Window functions | 0 | 24 | 12 | 133 of 567 |
+| Expression operators | 0 | 131 | 39 | 2,181 of 4,102 |
+| Aggregation variables | 1 | 3 | 3 | 6 of 16 |
+| Index types and options | 4 | 9 | 5 | 318 of 492 |
+| Collection types, validation and collation | 6 | 11 | 1 | 369 of 540 |
+| BSON types | 10 | 14 | 1 | 412 of 471 |
+| Users and security | 43 | 1 | 0 | 791 of 794 |
+| Large features and tools | 8 | 7 | 6 | 404 of 814 |
+| **Total** | **130** | **327** | **101** | **7,652 of 12,245** |
 
 ## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 
