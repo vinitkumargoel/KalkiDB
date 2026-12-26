@@ -481,12 +481,24 @@ impl Proj {
         }
         Ok(true)
     }
-    /// The top-level-or-dotted fields this reads, when an index could supply them all; None otherwise.
+    /// The fields and dotted paths this reads, when an index could supply them all; None otherwise.
     pub fn covered_fields(&self) -> Option<Vec<String>> {
         if self.mode != Mode::Include {
             return None;
         }
-        self.n.iter().map(|(k, c)| if matches!(c, Child::Keep) { String::from_utf8(k.to_vec()).ok() } else { None }).collect()
+        fn go(n: &Node, pre: &str, out: &mut Vec<String>) -> Option<()> {
+            n.iter().try_for_each(|(k, c)| {
+                let p = format!("{pre}{}", std::str::from_utf8(k).ok()?);
+                match c {
+                    Child::Keep => out.push(p),
+                    Child::Sub(s) => go(s, &format!("{p}."), out)?,
+                    _ => return None,
+                }
+                Some(())
+            })
+        }
+        let mut v = vec![];
+        go(&self.n, "", &mut v).map(|()| v)
     }
     /// Fields an inclusion (computed fields included) reads.
     pub fn deps(&self, out: &mut Vec<String>) -> bool {

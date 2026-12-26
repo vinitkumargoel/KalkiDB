@@ -1093,8 +1093,32 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
 /// Is there already an index like this one? Some(true): the very same; an error: one that clashes.
 fn compare(have: &Def, new: &Def) -> Res<bool> {
     let ident = |d: &Def| (d.shape(), d.partial.as_ref().map(|p| p.0.clone()), d.unique, d.sparse, d.rule.map(|r| r as *const _));
-    let (same, opts) = (ident(have) == ident(new), have.ttl == new.ttl);
-    let show = |d: &Def| json(&El { t: DOC, key: b"", v: &d.to_doc() });
+    let words = |d: &Def| {
+        let mut o = vec![];
+        if let crate::spec::Kind::Text(t) = &d.kind {
+            t.spec.write(&mut o);
+        }
+        if let crate::spec::Kind::Geo(g) = &d.kind {
+            // the version makes no difference here
+            let mut all = vec![];
+            let at = all.begin();
+            crate::geokeys::write(g, &mut all);
+            all.end(at);
+            iter(&all).filter(|e| e.key != b"2dsphereIndexVersion").for_each(|e| o.el(&e));
+        }
+        o
+    };
+    let (same, opts) = (ident(have) == ident(new), (have.ttl, have.hidden, words(have)) == (new.ttl, new.hidden, words(new)));
+    let show = |d: &Def| {
+        // these come before the key in MongoDB's messages
+        let (doc, mut o) = (d.to_doc(), vec![]);
+        let first = |e: &El| matches!(e.key, b"v" | b"unique" | b"hidden");
+        let s = o.begin();
+        iter(&doc).filter(first).for_each(|e| o.el(&e));
+        iter(&doc).filter(|e| !first(e)).for_each(|e| o.el(&e));
+        o.end(s);
+        json(&El { t: DOC, key: b"", v: &o })
+    };
     let both = || format!("Requested index: {}, existing index: {}", show(new), show(have));
     if have.name == new.name {
         if !same {
@@ -1192,6 +1216,26 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let kept = c.options();
     let own = (!c.series && kept.clustered.is_none()) as usize; // the index on _id
     let before = c.read().ready().count() + own;
+    {
+        // those of one command must not clash with each other either
+        let new = specs.iter().map(|s| Def::parse(s)).collect::<Res<Vec<_>>>()?;
+        let mut fresh: Vec<&Def> = vec![];
+        for n in new.iter().filter(|n| n.key_doc != id_key()) {
+            if c.read().ready().map(|i| compare(&i.def, n)).collect::<Res<Vec<bool>>>()?.contains(&true) {
+                continue;
+            }
+            let clash = fresh.iter().map(|f| compare(f, n)).find(|r| !matches!(r, Ok(false)));
+            if let Some(r) = clash {
+                let e = r.err().unwrap_or(Err { code: 96, msg: "Cannot build two identical indexes. Try again without duplicate indexes.".into(), extra: vec![] });
+                let id = |u: &[u8; 16]| {
+                    let h = format!("{:032x}", u128::from_be_bytes(*u));
+                    [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-")
+                };
+                return err(e.code, format!("Index build failed: {}: Collection {ns} ( {} ) :: caused by :: {}", id(&random_bytes()), id(&c.uuid), e.msg));
+            }
+            fresh.push(n);
+        }
+    }
     let mut mine = vec![];
     let mut build = || {
         for s in &specs {
