@@ -132,6 +132,10 @@ pub struct Data {
     pub clustered: Option<String>,
     /// Counts changes, so work done under a read lock can tell whether it is stale.
     pub ver: u64,
+    /// Counts documents that the cleaner has moved.
+    moved: u64,
+    /// What is saved on disk of the indexes.
+    pub kept: Mutex<crate::saved::Kept>,
     /// What open snapshots and transactions need to know. None on a server that has none.
     pub extra: Option<Box<Extra>>,
     /// Set while records and indexes disagree.
@@ -628,6 +632,8 @@ pub struct Db {
     pub dir: PathBuf,
     /// Held while tidy() is at work.
     tidying: Mutex<()>,
+    /// Held while indexes are saved.
+    pub saving: Mutex<()>,
     pub log: Arc<Log>,
     /// The catalog's entries as last saved, by hash: collections by id, then users and roles.
     saved: Mutex<Saved>,
@@ -746,7 +752,8 @@ impl Db {
             r => r?,
         };
         let base = stored.ts;
-        let mut seen: HashMap<u32, Ids> = HashMap::new();
+        // with the size of the documents
+        let mut seen: HashMap<u32, (Ids, u64)> = HashMap::new();
         let mut lost = Lost::new(dir);
         let sessions = crate::txn::Sessions::default();
         let mut past = Past::new();
@@ -755,10 +762,11 @@ impl Db {
             kept.clear();
         }
         let mut history = History { from: kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX), ..Default::default() };
-        let mut replay = |seen: &mut HashMap<u32, Ids>, log: &Log, off: u64, r: &crate::log::Rec| {
-            let ids = seen.entry(r.coll).or_default();
+        let mut replay = |seen: &mut HashMap<u32, (Ids, u64)>, log: &Log, off: u64, r: &crate::log::Rec| {
+            let (ids, bytes) = seen.entry(r.coll).or_default();
             let at = match r.kind {
                 PUT => {
+                    *bytes += r.data.len() as u64;
                     log.info(off).live.fetch_add(r.size as u32, Relaxed);
                     Some(off)
                 }
@@ -770,17 +778,20 @@ impl Db {
             };
             let old = ids.recover(r.rid, at);
             if let Some(old) = old {
+                *bytes -= log.rec(old).data.len() as u64;
                 log.dead(old);
             }
             if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
                 history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.unwrap_or(0) }, r.part);
             }
         };
+        let (saved, mut points) = crate::saved::find(Path::new(dir))?;
         // the newest end of a collection or its name
         let mut gone = 0;
         let log = Log::open(
             dir,
             cut,
+            &mut points,
             |log, off, r| match r.stamp().inspect(|s| sessions.saw(s, r.extras())) {
                 Some(s) if r.kind == NOTE => {
                     if ended(&mut past, r.data, s.ts) {
@@ -814,7 +825,9 @@ impl Db {
                 continue; // the server stopped while an $out was filling it
             }
             let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
-            c.write().ids = seen.remove(&id).unwrap_or_default();
+            let mut d = c.write();
+            (d.ids, d.bytes) = seen.remove(&id).unwrap_or_default();
+            drop(d);
             defs.push((id, v));
             by_id.insert(id, c.clone());
             cat.colls.insert(ns, c);
@@ -822,14 +835,15 @@ impl Db {
         cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         // what is left belongs to dropped collections
-        for d in seen.into_values() {
+        for (d, _) in seen.into_values() {
             d.all().filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
         }
         // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
         history.from = history.from.max(gone);
         kept.retain(|k| k.1 >= history.from && k.1 <= log.last().ts);
         let history = Mutex::new(if kept.is_empty() { HashMap::new() } else { history.finish() });
-        // Rebuild lookup tables and indexes, one collection per core at a time.
+        // Load lookup tables and indexes, or build them again, one collection per core at a time.
+        let saved: HashMap<u32, _> = saved.into_iter().zip(points).map(|(f, p)| (f.id(), (f, p))).collect();
         let work = Mutex::new(defs);
         let fail = Mutex::new(None);
         std::thread::scope(|s| {
@@ -839,9 +853,18 @@ impl Db {
                         let Some((id, defs)) = work.lock().unwrap().pop() else { return };
                         let mut d = by_id[&id].write();
                         let rule = d.rule;
-                        collation::under(rule, || d.ids.recovered(&log, by_id[&id].capped.is_some()));
-                        d.bytes = d.ids.all().filter_map(|r| d.ids.off(r)).map(|o| log.rec(o).data.len() as u64).sum();
-                        for def in defs {
+                        d.ids.settle(by_id[&id].capped.is_some());
+                        let had = saved.get(&id).and_then(|(f, points)| collation::under(rule, || f.load(&by_id[&id], &mut d, &log, &defs, points)));
+                        if had.is_none() {
+                            saved.get(&id).iter().for_each(|(f, _)| f.delete());
+                            collation::under(rule, || d.ids.recovered(&log));
+                        }
+                        let mut had = had.unwrap_or_default();
+                        for (n, def) in defs.into_iter().enumerate() {
+                            if let Some(i) = had.remove(&n) {
+                                d.idx.push(i);
+                                continue;
+                            }
                             match d.build(&log, def, &by_id[&id].ns, &mut || Ok(())) {
                                 Ok(i) => d.idx.push(i),
                                 Err(e) => *fail.lock().unwrap() = Some(e.msg),
@@ -857,9 +880,11 @@ impl Db {
         if let Some(m) = fail.into_inner().unwrap() {
             return Err(io::Error::other(format!("rebuilding indexes: {m}")));
         }
+        saved.values().filter(|(f, _)| !by_id.contains_key(&f.id())).for_each(|(f, _)| f.delete());
         let db = Db {
             dir: dir.into(),
             tidying: Mutex::default(),
+            saving: Mutex::default(),
             log: Arc::new(log),
             saved: Mutex::default(),
             past: Mutex::new(past),
@@ -1462,6 +1487,7 @@ impl Db {
         for c in gone {
             let d = std::mem::take(&mut *c.write());
             d.ids.all().filter_map(|r| d.ids.off(r)).for_each(|off| self.log.dead(off));
+            self.unsave(&c);
         }
         self.log.drop_retired(self.committed.load(Acquire))?;
         if self.log.replicated() {
@@ -1554,6 +1580,7 @@ impl Db {
                 if r.kind == PUT && d.ids.off(r.rid) == Some(off) {
                     let to = self.log.keep(PUT, coll, r.rid, r.data)?;
                     d.ids.moved(r.rid, to);
+                    d.moved += 1;
                     self.log.dead(off);
                 }
                 if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.drop.load(Acquire) {
@@ -1696,6 +1723,10 @@ pub struct Made<'a> {
     pub extras: Vec<u8>,
 }
 impl Data {
+    /// How many documents have been written, removed or moved.
+    pub fn changes(&self) -> u64 {
+        self.ver.wrapping_add(self.moved)
+    }
     /// The indexes that hold (or should hold) this record.
     fn trees(&mut self, rid: u32) -> impl Iterator<Item = &mut Index> {
         self.idx.iter_mut().chain(self.by_id.iter_mut().map(|b| &mut **b)).filter(move |i| rid < i.upto)

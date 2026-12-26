@@ -219,6 +219,7 @@ impl Server {
                     said = (e.msg, Instant::now());
                 }
             }
+            self.db.save_indexes(false);
             if self.repl.is_some() {
                 self.db.sessions.expire(&self.db);
             }

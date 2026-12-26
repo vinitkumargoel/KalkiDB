@@ -461,6 +461,9 @@ impl Drop for Engine {
         }
         self.srv.cursors.lock().unwrap_or_else(|e| e.into_inner()).clear();
         while gate::open().is_some() {}
+        if !std::thread::panicking() {
+            self.srv.db.save_indexes(true);
+        }
         self.srv.db.clear();
         self.own.seen.clear();
         // the files are free once the last part of the server is gone, which is this one

@@ -16,7 +16,7 @@
 //! every core whenever the kernel writes a page back.
 use crate::bson::{hash_bytes, rd32, rd64};
 use crate::err::{Res, err};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
@@ -110,6 +110,27 @@ pub struct SegInfo {
     pub tomb: AtomicU32,
     /// How many entries of the oplog begin here.
     pub entries: AtomicU32,
+    /// A hash over the checksums of its records, in order. See Points.
+    chain: AtomicU64,
+}
+/// How far each segment went at some moment, and the chain there. Two logs that agree on a point of a segment hold the same records
+/// up to it, so whoever kept something about them can tell whether it still holds: also after a rollback, a write that did not
+/// reach the disk, or a restored backup.
+#[derive(Clone, Default)]
+pub struct Points(pub Vec<Point>);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub seq: u64,
+    pub pos: u32,
+    pub chain: u64,
+}
+/// Which records were there at some points, by slot: those before this position.
+pub struct Known(Vec<u32>);
+impl Known {
+    #[inline]
+    pub fn has(&self, off: u64) -> bool {
+        ((off % SEG) as u32) < self.0[(off / SEG) as usize]
+    }
 }
 
 struct Tail {
@@ -311,6 +332,11 @@ fn checksum(a: u32, coll: u32, rid: u32, data: &[u8]) -> u32 {
 fn fold(h: u64) -> u32 {
     (h ^ h >> 32) as u32
 }
+/// The chain of a segment with one more record.
+fn chained(chain: u64, sum: u32) -> u64 {
+    let h = (chain ^ sum as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ h >> 32
+}
 fn sum_extras(e: &[u8]) -> u32 {
     fold(hash_bytes(2, e))
 }
@@ -338,8 +364,9 @@ fn check(r: i32) -> io::Result<()> {
 
 impl Log {
     /// Opens the directory and hands every intact record, oldest first, to `replay`. With `cut`, everything from the first
-    /// record newer than that optime on is taken out of the log and given to `gone` instead.
-    pub fn open(dir: &str, cut: Option<u64>, mut replay: impl FnMut(&Log, u64, &Rec), mut gone: impl FnMut(&Rec)) -> io::Result<Log> {
+    /// record newer than that optime on is taken out of the log and given to `gone` instead. Of `points` those remain that the log
+    /// agrees with.
+    pub fn open(dir: &str, cut: Option<u64>, points: &mut [Points], mut replay: impl FnMut(&Log, u64, &Rec), mut gone: impl FnMut(&Rec)) -> io::Result<Log> {
         let dir = PathBuf::from(dir);
         // SAFETY: reserves address space only.
         let base = unsafe { libc::mmap(std::ptr::null_mut(), SEG as usize * SLOTS, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
@@ -420,6 +447,10 @@ impl Log {
         let mut seen = 0;
         let (mut unmarked, mut marks, mut newest) = (0, vec![], NEVER);
         let mut cut_at = None;
+        // the points to look at, by segment, and which of them were right
+        let mut asked: BTreeMap<u64, BTreeSet<(u32, u64)>> = BTreeMap::new();
+        points.iter().flat_map(|p| &p.0).for_each(|p| _ = asked.entry(p.seq).or_default().insert((p.pos, p.chain)));
+        let mut met: HashSet<(u64, u32, u64)> = HashSet::new();
         for (i, seq) in seqs.iter().enumerate() {
             let Some((slot, file, len, _, _, inside, start)) = found.remove(seq) else { break };
             log.map(slot, &file, 0, SEG)?;
@@ -433,6 +464,8 @@ impl Log {
                 group.drain(..).for_each(|off| replay(&log, off, &log.rec(off)));
             }
             let mut pos = SHDR;
+            let mut chain = 0;
+            let mut ask = asked.remove(seq).unwrap_or_default().into_iter().peekable();
             while let Some(r) = log.valid(slot, pos, len) {
                 let off = slot as u64 * SEG + pos;
                 if let Some(s) = r.stamp() {
@@ -452,6 +485,12 @@ impl Log {
                 }
                 log.segs[slot].used.store((pos + r.size) as u32, Relaxed);
                 pos += r.size;
+                chain = chained(chain, log.sum(off));
+                while let Some((at, c)) = ask.next_if(|a| a.0 as u64 <= pos) {
+                    if (at as u64, c) == (pos, chain) {
+                        met.insert((*seq, at, c));
+                    }
+                }
                 if r.part {
                     group.push(off);
                     continue;
@@ -460,6 +499,7 @@ impl Log {
                 replay(&log, off, &r);
                 newest = r.stamp().unwrap_or(newest);
             }
+            log.segs[slot].chain.store(chain, Relaxed);
             if cut_at.is_some() {
                 // what follows is taken out below
                 before.extend(last.take().map(|x: (usize, u64, u64, File)| (x.0, x.1)));
@@ -542,12 +582,22 @@ impl Log {
             let file = File::options().read(true).write(true).open(log.path(to))?;
             file.set_len(pos)?;
             log.segs[to].used.store(pos as u32, Relaxed);
+            let (mut p, mut chain) = (SHDR, 0);
+            while p < pos {
+                let off = to as u64 * SEG + p;
+                chain = chained(chain, log.sum(off));
+                p += log.rec(off).size;
+            }
+            log.segs[to].chain.store(chain, Relaxed);
             marks.retain(|m| if (m.1 / SEG) as usize == to { m.1 < off } else { taken[(m.1 / SEG) as usize] });
             last = Some((to, rest[0].1, pos, file));
         }
         if last.is_none() {
             reached(0, 0)?;
         }
+        // (what lies behind a cut is no longer there)
+        let ends: HashMap<u64, u32> = log.segs.iter().map(|s| (s.seq.load(Relaxed), s.used.load(Relaxed))).filter(|s| s.0 != 0).collect();
+        points.iter_mut().for_each(|p| p.0.retain(|p| met.contains(&(p.seq, p.pos, p.chain)) && ends.get(&p.seq).is_some_and(|e| p.pos <= *e)));
         log.marks = Mutex::new(marks);
         for a in [&log.ts, &log.safe_ts] {
             a.store(newest.ts, Relaxed);
@@ -630,6 +680,21 @@ impl Log {
             sum ^= sum_extras(r.extras()) ^ sum_stamp(&s.bytes());
         }
         (sum == rd32(&h[12..])).then_some(r)
+    }
+    /// The checksum that the record at off came with.
+    fn sum(&self, off: u64) -> u32 {
+        rd32(self.bytes((off / SEG) as usize, off % SEG + 12, off % SEG + 16))
+    }
+    /// How far the log goes now. Everything about a collection that is locked is in front of that.
+    pub fn points(&self) -> Points {
+        let _t = self.tail.lock().unwrap();
+        let all = self.segs.iter().map(|s| Point { seq: s.seq.load(Acquire), pos: s.used.load(Relaxed), chain: s.chain.load(Relaxed) });
+        Points(all.filter(|p| p.seq != 0).collect())
+    }
+    /// What lies before these points, which open() has looked at.
+    pub fn known(&self, points: &Points) -> Known {
+        let at: HashMap<u64, u32> = points.0.iter().map(|p| (p.seq, p.pos)).collect();
+        Known(self.segs.iter().map(|s| at.get(&s.seq.load(Relaxed)).copied().unwrap_or(0)).collect())
     }
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
@@ -764,11 +829,11 @@ impl Log {
             t.window = end;
         }
         let off = t.slot as u64 * SEG + t.pos;
+        let mut sum = sum;
         // SAFETY: [off, off+size) is in the window, past everything published, and we hold the tail lock.
         unsafe {
             let p = self.addr(off);
             let mut at = p.add(RHDR);
-            let mut sum = sum;
             std::ptr::copy_nonoverlapping(new.data.as_ptr(), at, new.data.len());
             if let Some(s) = stamp {
                 at = at.add(new.data.len());
@@ -786,6 +851,7 @@ impl Log {
         }
         t.pos += size;
         let s = &self.segs[t.slot];
+        s.chain.store(chained(s.chain.load(Relaxed), sum), Relaxed);
         // whoever reads the log without its lock may go up to here
         s.used.store(t.pos as u32, Release);
         match new.kind & 3 {
@@ -1001,6 +1067,7 @@ impl Log {
         i.used.store(SHDR as u32, Relaxed);
         i.live.store(0, Relaxed);
         i.tomb.store(0, Relaxed);
+        i.chain.store(0, Relaxed);
         i.seq.store(t.seq + 1, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, SHDR, file, true);
         (t.window, t.pushed) = (CHUNK, SHDR);
@@ -1288,7 +1355,7 @@ mod tests {
     fn flushes_by_others_are_told() {
         let dir = std::env::temp_dir().join(format!("sandpiperdb-log-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let log = Log::open(dir.to_str().unwrap(), None, |_, _, _| {}, |_| {}).unwrap();
+        let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
         let (tell, told) = mpsc::channel();
         std::thread::scope(|s| {
             s.spawn(|| log.sync_loop(|| tell.send(log.synced()).unwrap()));
@@ -1315,7 +1382,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let open = || {
             let n = std::cell::Cell::new(0);
-            let log = Log::open(dir.to_str().unwrap(), None, |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
+            let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
             (log, n.get())
         };
         let (log, _) = open();
@@ -1342,7 +1409,7 @@ mod tests {
     fn half_a_group_never_happened() {
         let dir = std::env::temp_dir().join(format!("sandpiperdb-half-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let open = |kept: &mut usize| Log::open(dir.to_str().unwrap(), None, |_, _, _| *kept += 1, |_| {}).unwrap();
+        let open = |kept: &mut usize| Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| *kept += 1, |_| {}).unwrap();
         let data = |n: usize| {
             let mut o = vec![];
             let d = o.begin();

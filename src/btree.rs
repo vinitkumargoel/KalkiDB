@@ -470,33 +470,13 @@ impl Tree {
         let mut level: Vec<Vec<u8>> = Vec::new(); // separator + child of each finished node
         let mut last: Option<&[u8]> = None;
         t.nodes.clear();
-        fn flush<'a>(t: &mut Tree, batch: &mut Vec<&'a [u8]>, level: &mut Vec<Vec<u8>>, last: &mut Option<&'a [u8]>, leaf: bool) {
-            let mut n = Node { leaf, prev: NONE, next: NONE, ..Default::default() };
-            n.fill(batch.iter().copied());
-            let id = t.nodes.len() as u32;
-            if !level.is_empty() {
-                n.prev = id - 1;
-                t.nodes[id as usize - 1].next = id;
-            }
-            t.nodes.push(n);
-            let b = batch[0];
-            let mut sep = match *last {
-                None => vec![],
-                Some(a) if leaf => b[..(common(a, b) + 1).min(b.len())].to_vec(),
-                Some(_) => b[..b.len() - 4].to_vec(),
-            };
-            sep.extend_from_slice(&id.to_be_bytes());
-            level.push(sep);
-            *last = batch.last().copied();
-            batch.clear();
-        }
         for k in keys {
             t.len += 1;
             t.bytes += k.len();
             if batch.len() >= 2 {
                 let p = common(batch[0], k);
                 if (size + k.len()).saturating_sub((batch.len() + 1) * p) + 2 * batch.len() > MAX_BYTES * 9 / 10 {
-                    flush(&mut t, &mut batch, &mut level, &mut last, true);
+                    t.close(&mut batch, &mut level, &mut last, true);
                     size = 0;
                 }
             }
@@ -507,8 +487,37 @@ impl Tree {
             return Tree::default();
         }
         if !batch.is_empty() {
-            flush(&mut t, &mut batch, &mut level, &mut last, true);
+            t.close(&mut batch, &mut level, &mut last, true);
         }
+        t.crown(level);
+        t
+    }
+    /// The next node of a level, from the keys in `batch`. `level` gets what the level above has to say of it.
+    fn close<'a>(&mut self, batch: &mut Vec<&'a [u8]>, level: &mut Vec<Vec<u8>>, last: &mut Option<&'a [u8]>, leaf: bool) {
+        let mut n = Node { leaf, prev: NONE, next: NONE, ..Default::default() };
+        n.fill(batch.iter().copied());
+        self.append(n, level, *last, batch[0]);
+        *last = batch.last().copied();
+        batch.clear();
+    }
+    /// Puts a node behind the others of its level. `last`: the key before its first one, which is `b`, if there is one.
+    fn append(&mut self, mut n: Node, level: &mut Vec<Vec<u8>>, last: Option<&[u8]>, b: &[u8]) {
+        let id = self.nodes.len() as u32;
+        if !level.is_empty() {
+            n.prev = id - 1;
+            self.nodes[id as usize - 1].next = id;
+        }
+        let mut sep = match last.filter(|_| !level.is_empty()) {
+            None => vec![],
+            Some(a) if n.leaf => b[..(common(a, b) + 1).min(b.len())].to_vec(),
+            Some(_) => b[..b.len() - 4].to_vec(),
+        };
+        self.nodes.push(n);
+        sep.extend_from_slice(&id.to_be_bytes());
+        level.push(sep);
+    }
+    /// Builds the levels above the leaves.
+    fn crown(&mut self, mut level: Vec<Vec<u8>>) {
         while level.len() > 1 {
             let below = std::mem::take(&mut level);
             let mut batch: Vec<&[u8]> = Vec::new();
@@ -516,16 +525,95 @@ impl Tree {
             let mut size = 0;
             for k in &below {
                 if batch.len() >= 2 && size + k.len() + 2 > MAX_BYTES * 9 / 10 {
-                    flush(&mut t, &mut batch, &mut level, &mut last, false);
+                    self.close(&mut batch, &mut level, &mut last, false);
                     size = 0;
                 }
                 size += k.len() + 2;
                 batch.push(k);
             }
-            flush(&mut t, &mut batch, &mut level, &mut last, false);
+            self.close(&mut batch, &mut level, &mut last, false);
         }
-        t.root = t.nodes.len() as u32 - 1;
-        t
+        self.root = self.nodes.len() as u32 - 1;
+    }
+
+    // ---- saving and loading ----
+
+    /// Copies whole leaves in order, beginning behind the key `from`, until `most` bytes are there. `from` becomes the last key
+    /// copied. False: that was the end.
+    pub fn leaves(&self, from: &mut Vec<u8>, most: usize, out: &mut Vec<u8>) -> bool {
+        let mut p = self.seek(from);
+        // (keys are record ids behind something, so none is empty)
+        let mut k = vec![];
+        if self.read(p, &mut k) && k == *from {
+            p = self.next(p);
+        }
+        while p != Pos::END {
+            let n = &self.nodes[p.node as usize];
+            let at = n.start(p.i);
+            for x in [n.n() - p.i, n.prefix.len(), n.data.len() - at] {
+                out.extend_from_slice(&(x as u32).to_le_bytes());
+            }
+            n.ends[p.i..].iter().for_each(|e| out.extend_from_slice(&(e - at as u16).to_le_bytes()));
+            out.extend_from_slice(&n.prefix);
+            out.extend_from_slice(&n.data[at..]);
+            if out.len() >= most {
+                *from = n.full(n.n() - 1);
+                return true;
+            }
+            p = self.settle(Pos { node: p.node, i: n.n() });
+        }
+        false
+    }
+}
+/// Makes a tree of what leaves() copied.
+pub struct Loader {
+    t: Tree,
+    level: Vec<Vec<u8>>,
+    last: Vec<u8>,
+}
+impl Loader {
+    pub fn new() -> Loader {
+        Loader { t: Tree { nodes: vec![], ..Tree::default() }, level: vec![], last: vec![] }
+    }
+    /// Takes in the leaves in `b`. `good` says which record ids to keep; the keys of others go into `bad`, for removing them from the
+    /// finished tree. None: this is not what leaves() makes.
+    pub fn add(&mut self, mut b: &[u8], good: impl Fn(u32) -> bool, bad: &mut Vec<Vec<u8>>) -> Option<()> {
+        while !b.is_empty() {
+            let mut num = || Some(u32::from_le_bytes(*b.split_off(..4)?.first_chunk()?) as usize);
+            let (n, prefix, data) = (num()?, num()?, num()?);
+            let ends: Vec<u16> = b.split_off(..2 * n)?.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect();
+            let node = Node { leaf: true, prev: NONE, next: NONE, prefix: b.split_off(..prefix)?.to_vec(), ends, data: b.split_off(..data)?.to_vec() };
+            let mut at = 0;
+            for (i, e) in node.ends.iter().map(|e| *e as usize).enumerate() {
+                // part of the id may be in the prefix
+                let whole = |k: &[u8]| k.last_chunk().map(|r| u32::from_be_bytes(*r));
+                let rid = whole(node.data.get(at..e)?).or_else(|| whole(&node.full(i)))?;
+                if !good(rid) {
+                    bad.push(node.full(i));
+                }
+                at = e;
+            }
+            if n == 0 || at != data {
+                return None;
+            }
+            let first = node.full(0);
+            if !self.level.is_empty() && first <= self.last {
+                return None;
+            }
+            let last = node.full(n - 1);
+            self.t.len += n;
+            self.t.bytes += n * prefix + data;
+            self.t.append(node, &mut self.level, Some(&self.last), &first);
+            self.last = last;
+        }
+        Some(())
+    }
+    pub fn done(mut self) -> Tree {
+        if self.level.is_empty() {
+            return Tree::default();
+        }
+        self.t.crown(self.level);
+        self.t
     }
 }
 
@@ -579,6 +667,54 @@ mod tests {
             p = t.prev(p);
         }
         assert!(!t.read(p, &mut b));
+    }
+    /// What is saved, copied in pieces while others write, has every key that stays, and makes a sound tree.
+    #[test]
+    fn copied_while_it_changes() {
+        for mode in 0..5 {
+            for n in [0, 1, 40, 20_000] {
+                let (mut t, mut m, mut r) = (Tree::default(), BTreeSet::new(), 5 + mode as u64);
+                for _ in 0..n {
+                    let k = key(&mut r, mode);
+                    if m.insert(k.clone()) {
+                        t.insert(&k);
+                    }
+                }
+                let goes = |k: &[u8]| k[k.len() - 1] % 2 == 0;
+                let stay: BTreeSet<Vec<u8>> = m.iter().filter(|k| !goes(k)).cloned().collect();
+                let (mut l, mut bad, mut from, mut more) = (Loader::new(), vec![], vec![], true);
+                while more {
+                    let mut b = vec![];
+                    more = t.leaves(&mut from, 5000, &mut b);
+                    l.add(&b, |rid| rid % 2 != 0, &mut bad).unwrap();
+                    for _ in 0..200.min(n) {
+                        let k = key(&mut r, mode);
+                        if goes(&k) {
+                            if m.remove(&k) {
+                                assert!(t.remove(&k));
+                            } else {
+                                m.insert(k.clone());
+                                t.insert(&k);
+                            }
+                        }
+                    }
+                }
+                let mut u = l.done();
+                sound(&u, u.root, &[], None);
+                assert_eq!(u.len, stay.len() + bad.len());
+                for k in &bad {
+                    assert!(u.remove(k));
+                }
+                sound(&u, u.root, &[], None);
+                same(&u, &stay);
+                assert_eq!(u.bytes, stay.iter().map(Vec::len).sum::<usize>());
+                for k in m.iter().filter(|k| goes(k)) {
+                    u.insert(k);
+                }
+                sound(&u, u.root, &[], None);
+                same(&u, &m);
+            }
+        }
     }
     #[test]
     fn behaves_like_a_sorted_set() {
