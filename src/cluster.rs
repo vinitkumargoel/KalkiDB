@@ -1750,8 +1750,9 @@ fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     op.fetch(&fetch)?;
     op.still()?;
     let v = opt_doc(&db, "version");
-    let new = database(cx.srv, name, to, opt_int(v, "lastMod", 1) + 1, get(v, b"uuid").map_or(&[], |u| u.v));
-    op.commit(&[set("databases", &with_id(name), &new)], None)?;
+    let next = opt_int(v, "lastMod", 1) + 1;
+    let new = database(cx.srv, name, to, next, get(v, b"uuid").map_or(&[], |u| u.v));
+    op.commit(&[set("databases", &with_id(name), &new)], Some(next as u64))?;
     for (coll, _) in &views {
         let _ = boss.ask(
             &from,

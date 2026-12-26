@@ -88,15 +88,16 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
             }
         }
         let rc = opt_doc(cx.body, "readConcern");
-        let whole = opt_str(rc, "level") == Some("snapshot") && get(rc, b"atClusterTime").is_none() && mesh::clock() > 0;
+        let whole = opt_str(rc, "level") == Some("snapshot") && get(rc, b"atClusterTime").is_none();
+        let now = mesh::now()?;
         let concern = doc(|o| {
             iter(rc).filter(|x| !(whole && x.key == b"afterClusterTime")).for_each(|x| o.el(&x));
             if whole {
                 // the same moment on all shards
-                o.raw(TS, b"atClusterTime", &mesh::clock().to_le_bytes());
+                o.raw(TS, b"atClusterTime", &now.to_le_bytes());
             }
         });
-        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, began: mesh::clock(), used: Instant::now() }));
+        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, began: now, used: Instant::now() }));
         all.lock().unwrap().insert(key, t.clone());
         NOW.set(Some(t));
         return txn::fits(cx);

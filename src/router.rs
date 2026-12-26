@@ -205,7 +205,7 @@ fn keep_options(cx: &Cx) {
                 let at = opt_str(e.v, "level") == Some("snapshot") && get(e.v, b"atClusterTime").is_none() && get(cx.body, b"autocommit").is_none();
                 let d = o.begin_el(DOC, b"readConcern");
                 iter(e.v).filter(|x| !(at && x.key == b"afterClusterTime")).for_each(|x| o.el(&x));
-                if at && mesh::clock() > 0 {
+                if at && mesh::now().is_ok_and(|t| t > 0) {
                     // the same moment on all shards
                     o.raw(TS, b"atClusterTime", &mesh::clock().to_le_bytes());
                 }

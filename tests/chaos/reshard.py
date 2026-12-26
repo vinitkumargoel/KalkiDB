@@ -63,24 +63,29 @@ def moving(cx, rs, count, name, every=0.2, may=()):
 
 
 
-@test("Sharding")
-def a_piece_moves_between_read_and_write(cx):
+def counting(cx, change, sharded=True):
     """Transactions read a number and write the next one, with every read concern. None may write over what another one wrote
-    after a piece has moved."""
+    after the document has gone to another shard."""
     rs = cx.sharded()
     c, bad = rs.client(w="majority"), []
-    rs.admin({"shardCollection": "app.h", "key": {"_id": 1}})
-    c.app.h.insert_many([{"_id": i, "n": 0} for i in range(8)])
-    rs.admin({"split": "app.h", "middle": {"_id": 4}})
+    if sharded:
+        rs.admin({"shardCollection": "app.h", "key": {"_id": 1}})
+    c.app.h.insert_many([{"_id": i, "k": -i, "n": 0} for i in range(8)])
+    if sharded:
+        rs.admin({"split": "app.h", "middle": {"_id": 4}})
     sure, maybe = collections.Counter(), collections.Counter()
 
     def count(s, c, R, i):
         id_ = R.randrange(8)
         with c.start_session() as t:
-            t.start_transaction(read_concern=ReadConcern(R.choice(["local", "majority", "snapshot"])))
-            n = c.app.h.find_one({"_id": id_}, session=t)["n"]
+            t.start_transaction(read_concern=ReadConcern(how := R.choice(["local", "majority", "snapshot"])))
+            d = c.app.h.find_one({"_id": id_}, session=t)
+            if not d and how == "snapshot":
+                return  # from before all this, as nobody told the router the time
+            n = d["n"]
             time.sleep(R.choice([0, 0, 0.02, 0.1]))
-            c.app.h.update_one({"_id": id_}, {"$set": {"n": n + 1}}, session=t)
+            u = c.app.h.update_one({"_id": id_}, {"$set": {"n": n + 1}}, session=t)
+            assert u.modified_count == 1, f"{id_} with n = {n} was not there to change, {how}, {u.raw_result}"
             try:
                 t.commit_transaction()
             except PyMongoError as e:
@@ -92,13 +97,40 @@ def a_piece_moves_between_read_and_write(cx):
     s = Crowd(cx, rs, [(count, 8)], fine=BUSY)
     end = time.time() + cx.seconds
     while time.time() < end and not s.bad:
-        moving(cx, rs, s.count, "app.h", every=0.05)
+        change(rs, s.count)
     bad += s.end()
     for d in c.app.h.find():
         if not sure[d["_id"]] <= d["n"] <= sure[d["_id"]] + maybe[d["_id"]]:
             bad.append(f"{d}, but {sure[d['_id']]} transactions confirmed the next number, and {maybe[d['_id']]} may have")
     cx.note.append(str(dict(s.count)))
-    return bad
+    return bad + ([] if any(s.count[k] for k in ("move", "reshard")) else [f"nothing changed its place: {dict(s.count)}"])
+
+
+@test("Sharding")
+def a_piece_moves_between_read_and_write(cx):
+    return counting(cx, lambda rs, n: moving(cx, rs, n, "app.h", every=0.05))
+
+
+def changing(cx, rs, count, name, cmd):
+    try:
+        rs.routers[cx.R.randrange(2)].client().admin.command(cmd)
+        count[name] += 1
+    except PyMongoError as e:
+        if getattr(e, "code", None) not in RACES | load.TROUBLE:
+            raise
+        count[f"no {name}, {e.code}"] += 1
+    time.sleep(cx.R.uniform(0, 0.1))
+
+
+@test("Sharding")
+def another_shard_key_between_read_and_write(cx):
+    keys = [{"k": 1}, {"_id": "hashed"}, {"_id": 1}]
+    return counting(cx, lambda rs, n: changing(cx, rs, n, "reshard", {"reshardCollection": "app.h", "key": keys[n["reshard"] % 3], "numInitialChunks": 2}))
+
+
+@test("Sharding")
+def a_database_moves_between_read_and_write(cx):
+    return counting(cx, lambda rs, n: changing(cx, rs, n, "move", {"movePrimary": "app", "to": f"shard{cx.R.randrange(2)}"}), sharded=False)
 
 
 @test("Sharding")
