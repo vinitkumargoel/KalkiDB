@@ -43,7 +43,7 @@ fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     let (d, c) = ns.split_once('.').unwrap_or((ns, ""));
     if !valid_ns(ns) {
-        return err(73, format!("Namespace {ns} is not a valid collection name"));
+        return err(73, format!("Namespace {ns}is not a valid collection name"));
     }
     cx.need(On::Ns(d, c), "find")?;
     let (min, max, guess) = (opt_doc(cx.body, "min"), opt_doc(cx.body, "max"), opt_bool(cx.body, "estimate", false));
@@ -162,7 +162,7 @@ fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
 }
 /// The size of a capped collection to be.
 fn cap(cx: &Cx) -> Res<i64> {
-    match get(cx.body, b"size").filter(|e| e.is_num()).map_or(0, |e| e.as_f64() as i64) {
+    match opt_int(cx.body, "size", 0) {
         ..=0 => err(72, "Capped collection size must be greater than zero"),
         n if n > 1 << 50 => bad("size cannot exceed 1 PB"),
         n => Ok(n),
@@ -171,10 +171,21 @@ fn cap(cx: &Cx) -> Res<i64> {
 fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let size = cap(cx)?;
+    let (db, name) = (&cx.srv.db, cx.arg.as_str().unwrap_or(""));
+    if crate::admin::colls(db, cx.db)?.is_empty() {
+        return err(NS_NOT_FOUND, format!("database {} not found", cx.db));
+    }
+    // as if copied to a collection with this name first
+    let between = format!("{}.tmp00000.convertToCapped.{name}", cx.db);
+    if between.len() > 255 {
+        return err(73, format!("Fully qualified namespace is too long. Namespace: {between} Max: 255"));
+    }
+    if name.starts_with("system.") {
+        return bad(format!("Invalid namespace: {between}"));
+    }
     if !valid_ns(&ns) {
         return err(73, format!("Invalid collection name: {ns}"));
     }
-    let db = &cx.srv.db;
     let c = the(cx, NS_NOT_FOUND, |n| format!("source collection {n} does not exist"))?;
     check_live(&c)?;
     crate::oplog::altered(&c, "convertToCapped", EMPTY.to_vec(), |o| o.int("size", size));
@@ -195,6 +206,10 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
     }
     let to = opt_str(cx.body, "toCollection").unwrap_or("");
+    let from = cx.arg.as_str().unwrap_or("");
+    if from.is_empty() || from.contains('$') {
+        return err(73, format!("Invalid source collection name: {from}"));
+    }
     may_clone(cx)?;
     let size = cap(cx)?;
     let new = format!("{}.{to}", cx.db);
@@ -353,8 +368,8 @@ fn file_md5(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn metadata(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("apiParameters", "o!"), ("db", "s"), ("collection", "s")])?;
     let p = opt_doc(cx.body, "apiParameters");
-    let Some(v) = get(p, b"version") else { return err(40414, "BSON field 'validateDBMetadata.apiParameters.version' is missing but a required field") };
-    for e in iter(p) {
+    let Some(v) = get(p, b"version").filter(|v| v.t != NULL) else { return err(40414, "BSON field 'validateDBMetadata.apiParameters.version' is missing but a required field") };
+    for e in iter(p).filter(|e| e.t != NULL) {
         let (ok, want) = match e.key {
             b"version" => (e.t == STR, "string"),
             b"strict" | b"deprecationErrors" => (e.t == BOOL, "bool"),
@@ -365,6 +380,20 @@ fn metadata(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     let (db, coll) = (opt_str(cx.body, "db"), opt_str(cx.body, "collection"));
+    match db.unwrap_or(cx.db) {
+        "" => return err(28539, "need a valid database name"),
+        d if d.contains('\0') => return err(73, "namespace cannot have embedded null characters"),
+        d if d.contains('.') => return err(73, format!("'.' is an invalid character in a db name: {d}")),
+        d if d.len() > 63 => return err(73, format!("db name must be at most 63 characters, found: {}", d.len())),
+        d if !crate::store::valid_db(d) => return err(13280, format!("invalid db name: {d}")),
+        _ => {}
+    }
+    match coll {
+        Some(c) if c.contains('\0') => return err(73, "namespaces cannot have embedded null characters"),
+        Some("") => return err(73, format!("Namespace {} is not a valid collection name", db.unwrap_or("admin"))),
+        Some(c) if c.starts_with('.') => return err(73, format!("Collection names cannot start with '.': {c}")),
+        _ => {}
+    }
     match (db, coll) {
         (Some(d), Some(c)) => cx.need(On::Ns(d, c), "validate")?,
         (Some(d), None) => cx.need(On::Db(d), "validate")?,
@@ -479,18 +508,24 @@ fn misfits(cx: &mut Cx, d: &Data, k: &Check) -> Res<i32> {
 /// validate: checks a collection and reports.
 pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
-    let [full, meta, background, repair, multikey] = ["full", "metadata", "background", "repair", "fixMultikey"].map(|k| opt_bool(cx.body, k, false));
+    let [full, meta, background, repair, multikey, fast, bson] = ["full", "metadata", "background", "repair", "fixMultikey", "enforceFastCount", "checkBSONConformance"].map(|k| opt_bool(cx.body, k, false));
+    if background && fast {
+        return err(72, "Running the validate command with both { background: true } and { enforceFastCount: true } or { enforceFastSize: true } is not supported.");
+    }
+    if bson && repair {
+        return err(72, "Running the validate command with both { checkBSONConformance: true } and { repair: true } is not supported.");
+    }
     if background && full {
         return err(72, "Running the validate command with both { background: true } and { full: true } is not supported.");
     }
     if background && repair {
         return err(72, "Running the validate command with both { background: true } and { repair: true } is not supported.");
     }
+    if meta && (full || repair || multikey || fast || bson || background) {
+        return err(72, "Running the validate command with { metadata: true } is not supported with any other options");
+    }
     if background && cx.srv.repl.is_none() {
         return err(115, "Running the validate command with { background: true } is not supported in standalone mode");
-    }
-    if meta && (full || repair || multikey || ["enforceFastCount", "checkBSONConformance"].iter().any(|k| opt_bool(cx.body, k, false))) {
-        return err(72, "Running the validate command with { metadata: true } is not supported with any other options");
     }
     let c = the(cx, NS_NOT_FOUND, |n| format!("Collection '{n}' does not exist to validate."))?;
     let (mut keys, mut errors) = if meta { (vec![0; specs(&c, &c.read()).len()], vec![]) } else { check(cx, &c.read())? };
@@ -550,14 +585,19 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 /// Space is given back all the time here, so there is nothing to start; what was asked for is remembered.
 fn auto_compact(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let on = cx.arg.t == BOOL;
-    if !on {
-        return err(TYPE, format!("BSON field 'autoCompact.autoCompact' is the wrong type '{}', expected type 'bool'", type_name(cx.arg.t)));
-    }
-    cx.fields(&[("freeSpaceTargetMB", "n"), ("runOnce", "f")])?;
+    cx.fields(&[("autoCompact", "b!"), ("freeSpaceTargetMB", "n"), ("runOnce", "b")])?;
     let target = opt_int(cx.body, "freeSpaceTargetMB", 20);
     if target < 1 {
         return bad(format!("BSON field 'freeSpaceTargetMB' value must be >= 1, actual value '{target}'"));
+    }
+    if cx.arg.truthy() {
+        // WiredTiger reads the size in bytes, and wants at least 1 MB
+        let refused = |why: &str| bad(format!("Failed to configure auto compact 22: Invalid argument - {why}"));
+        match target.wrapping_mul(1 << 20) {
+            ..0 => return refused("Invalid value for key 'free_space_target': expected a int"),
+            0 => return refused("Value too small for key 'free_space_target' the minimum is 1048576"),
+            _ => {}
+        }
     }
     let new = (target, opt_bool(cx.body, "runOnce", false));
     let mut now = cx.srv.compacting.lock().unwrap();

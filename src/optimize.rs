@@ -54,7 +54,8 @@ pub fn optimize(v: &mut Vec<Stage>) {
     for i in (1..v.len()).rev() {
         let sorts = match &v[i] {
             Stage::Sort(_) => true,
-            Stage::Window { by, sort, .. } => !sort.is_empty() || !matches!(by, Ex::Const(_)),
+            // for MongoDB, a computed partition is one more stage in between
+            Stage::Window { by, sort, .. } => matches!(by, Ex::Path(None, _)) || !sort.is_empty() && matches!(by, Ex::Const(_)),
             _ => false,
         };
         if sorts && matches!(v[i - 1], Stage::Sort(_)) {

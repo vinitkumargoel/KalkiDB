@@ -446,7 +446,7 @@ pub fn many(e: &El) -> Res<usize> {
 }
 /// Refuses numbers that are too large for a long.
 pub fn in_range(e: &El) -> Res<()> {
-    if matches!(e.t, DOUBLE | DEC) && !(-9223372036854775808.0..9223372036854775808.0).contains(&e.as_f64()) {
+    if matches!(e.t, DOUBLE | DEC) && !(e.t == DEC && e.as_i64().is_some()) && !(-9223372036854775808.0..9223372036854775808.0).contains(&e.as_f64()) {
         return err(31109, format!("Can't coerce out of range {} {} to long", if e.t == DEC { "decimal value" } else { "value" }, show(e)));
     }
     Ok(())

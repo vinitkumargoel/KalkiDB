@@ -263,6 +263,8 @@ pub struct Session {
     pub exhaust: bool,
     /// The message that is taken as sent once the reply before it is out.
     pub next: Option<Vec<u8>>,
+    /// The ways to compress messages that it and this server both know.
+    pub packs: Vec<&'static str>,
     /// The session of its newest command, and when that was noted.
     pub last: ([u8; 16], i64),
 }
@@ -761,7 +763,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     expr::set_cluster_time(if replicated { srv.db.log.ts.load(Acquire) } else { 0 });
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
-    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
+    let right = |cx: &mut Cx| if matches!(name, "find" | "aggregate" | "createIndexes" | "dropIndexes" | "collMod" | "drop") && arg.t == STR { cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns)) } else { Ok(()) };
+    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
         match part {
             Part::None | Part::Config => {}
             Part::Router => return router::run(&mut cx, sp.0, o),
@@ -1066,7 +1069,9 @@ impl<'a> Cx<'a> {
                 _ => Ok(format!("{}.{c}", self.db)),
             },
             Some(c) if !c.is_empty() => Ok(format!("{}.{c}", self.db)),
-            Some(_) => err(73, format!("Invalid namespace specified '{}.'", self.db)),
+            Some(_) if matches!(self.name, "killCursors" | "collStats" | "setIndexCommitQuorum" | "createIndexes" | "dropIndexes") => err(73, format!("Invalid namespace specified: {}", self.db)),
+            Some(_) => err(73, format!("Invalid namespace specified '{}{}'", self.db, if self.name == "validate" { "" } else { "." })),
+            None if matches!(self.name, "killCursors" | "collStats" | "setIndexCommitQuorum" | "createIndexes" | "dropIndexes" | "validate") => err(73, format!("Collection name has invalid type {}", type_name(self.arg.t))),
             None => err(73, format!("collection name has invalid type {}", type_name(self.arg.t))),
         }
     }
@@ -1384,6 +1389,28 @@ impl<'a> Cx<'a> {
             _ => Ok(()),
         }
     }
+    /// Refuses a collection that is not the one the client means by the UUID it gives in `key`.
+    pub fn meant(&self, key: &str, ns: &str) -> Res<()> {
+        self.meant_in(self.body, key, ns)
+    }
+    /// The same for a UUID in a part of the command.
+    pub fn meant_in(&self, d: &[u8], key: &str, ns: &str) -> Res<()> {
+        let Some(id) = get(d, key.as_bytes()).filter(|e| e.t == BIN && e.v.len() == 21).map(|e| &e.v[5..]) else { return Ok(()) };
+        let db = &self.srv.db;
+        if find_any(db, &self.run, ns)?.is_some_and(|c| c.uuid == id) {
+            return Ok(());
+        }
+        let (own, name) = ns.split_once('.').unwrap_or((ns, ""));
+        let mut extra = vec![];
+        extra.str("db", own);
+        extra.raw(BIN, b"collectionUUID", &[&[16, 0, 0, 0, 4], id].concat());
+        extra.str("expectedCollection", name);
+        match admin::colls(db, own)?.iter().find(|c| c.uuid == id) {
+            Some(c) => extra.str("actualCollection", c.name()),
+            None => extra.raw(NULL, b"actualCollection", &[]),
+        }
+        Err(Err { code: 361, msg: "Collection UUID does not match that specified".into(), extra })
+    }
     /// The collection to insert into, made if there is none.
     pub fn coll_or_new(&self, ns: &str) -> Res<Arc<Coll>> {
         let db = &self.srv.db;
@@ -1422,6 +1449,11 @@ impl<'a> Cx<'a> {
                 b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
                 b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1", self.name)),
+                b"txnNumber" | b"autocommit" | b"startTransaction" if e.is_nullish() => {}
+                b"txnNumber" if e.t != I64 => return err(TYPE, format!("BSON field '{}.txnNumber' is the wrong type '{}', expected type 'long'", self.name, type_name(e.t))),
+                b"autocommit" | b"startTransaction" if e.t != BOOL => return err(TYPE, format!("BSON field '{}.{}' is the wrong type '{}', expected type 'bool'", self.name, String::from_utf8_lossy(e.key), type_name(e.t))),
+                b"autocommit" if !self.has("txnNumber") => return err(72, "'autocommit' field requires a transaction number to also be specified"),
+                b"startTransaction" if !self.has("autocommit") => return err(72, "'startTransaction' field requires 'autocommit' field to also be specified"),
                 b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() => return err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
                 b"apiVersion" => self.asks.api = true,
                 b"autocommit" => self.asks.txn |= 1,
@@ -1441,6 +1473,10 @@ impl<'a> Cx<'a> {
             }
         }
         Ok(())
+    }
+    /// Is this field there, and not null?
+    pub fn has(&self, key: &str) -> bool {
+        get(self.body, key.as_bytes()).is_some_and(|e| !e.is_nullish())
     }
     /// The documents of a write, and how many there are.
     pub fn docs(&self, name: &str) -> Res<(Docs<'a>, usize)> {
@@ -1508,11 +1544,15 @@ impl<'a> Cx<'a> {
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
         let one = |e: El| -> Res<(String, V<'static>)> {
-            let k = expr::var_name(query::key_str(e.key)?).map_err(|e| e.inside("Invalid 'let' parameter"))?;
-            let x = expr::parse(&e)?;
+            let k = query::key_str(e.key)?;
+            if matches!(k, "NOW" | "CLUSTER_TIME" | "JS_SCOPE" | "IS_MR" | "USER_ROLES") {
+                return err(4738901, format!("Attempt to set internal constant: {k}"));
+            }
+            let k = expr::var_name(k).map_err(|e| e.inside("Invalid 'let' parameter"))?;
+            let x = if matches!(self.name, "find" | "aggregate" | "explain") { expr::early(|| expr::parse(&e))? } else { expr::parse(&e)? };
             let mut read = vec![];
             if !x.deps(&mut read) || !read.is_empty() {
-                return err(4890500, "Command let Expression tried to access a field, but this is not allowed because Command let Expressions run before the query examines any documents.");
+                return err(4890500, "Command let Expression tried to access a field, but this is not allowed becauseCommand let Expressions run before the query examines any documents.");
             }
             Ok((k.to_string(), x.run(EMPTY)?))
         };
@@ -1556,16 +1596,16 @@ pub fn generic(k: &[u8]) -> bool {
 /// The options of a command, for those whose options MongoDB checks. None: it takes whatever it is given.
 pub fn options(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay", "includeQueryStatsMetrics"],
-        "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
-        "update" => &["updates", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
-        "delete" => &["deletes", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
-        "aggregate" => &["pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation"],
+        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay", "includeQueryStatsMetrics", "collectionUUID"],
+        "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "collectionUUID"],
+        "update" => &["updates", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let", "collectionUUID"],
+        "delete" => &["deletes", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let", "collectionUUID"],
+        "aggregate" => &["pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation", "collectionUUID"],
         "findAndModify" | "findandmodify" => &["query", "update", "remove", "sort", "new", "fields", "upsert", "arrayFilters", "hint", "collation", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement"],
         "count" => &["query", "includeQueryStatsMetrics", "limit", "skip", "hint", "collation", "fields"],
         "mapReduce" | "mapreduce" => &["map", "reduce", "out", "query", "sort", "collation", "limit", "finalize", "scope", "jsMode", "verbose", "bypassDocumentValidation"],
         "distinct" => &["key", "includeQueryStatsMetrics", "query", "collation", "hint"],
-        "getMore" => &["collection", "batchSize", "includeQueryStatsMetrics"],
+        "getMore" => &["collection", "batchSize", "includeQueryStatsMetrics", "term", "lastKnownCommittedOpTime"],
         "bulkWrite" => &["ops", "nsInfo", "ordered", "errorsOnly", "cursor", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
         "killCursors" => &["cursors"],
         "commitTransaction" | "abortTransaction" => &["txnRetryCounter", "recoveryToken"],
@@ -1591,10 +1631,12 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
             "temp",
             "flags",
         ],
-        "createIndexes" => &["indexes", "commitQuorum", "ignoreUnknownIndexOptions"],
-        "dropIndexes" | "deleteIndexes" => &["index"],
-        "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun"],
-        "renameCollection" => &["to", "dropTarget", "stayTemp"],
+        "setIndexCommitQuorum" => &["indexNames", "commitQuorum"],
+        "createIndexes" => &["indexes", "commitQuorum", "ignoreUnknownIndexOptions", "collectionUUID"],
+        "dropIndexes" | "deleteIndexes" => &["index", "collectionUUID"],
+        "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun", "collectionUUID"],
+        "renameCollection" => &["to", "dropTarget", "stayTemp", "collectionUUID"],
+        "drop" => &["collectionUUID"],
         "listCollections" => &["filter", "nameOnly", "authorizedCollections", "cursor"],
         "listIndexes" => &["cursor", "includeBuildUUIDs", "includeIndexBuildInfo"],
         "listDatabases" => &["filter", "nameOnly", "authorizedDatabases"],
@@ -1611,7 +1653,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "rotateCertificates" => &["message"],
         "connectionStatus" => &["showPrivileges"],
         "fsync" => &["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"],
-        "ping" | "drop" | "dropDatabase" | "endSessions" | "refreshSessions" | "fsyncUnlock" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
+        "ping" | "dropDatabase" | "endSessions" | "refreshSessions" | "fsyncUnlock" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
         _ => return cluster::options(name).or_else(|| shard::options(name)).or_else(|| users::options(name)).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
     })
 }
@@ -1619,6 +1661,9 @@ fn takes(name: &str, k: &[u8]) -> bool {
     generic(k) || options(name).is_none_or(|o| o.iter().any(|x| x.as_bytes() == k))
 }
 fn unknown<T>(name: &str, k: &[u8]) -> Res<T> {
+    if k == b"jsonSchema" {
+        return err(4662500, format!("BSON field '{name}.jsonSchema' is an unknown field. This command may be meant for a mongocryptd process."));
+    }
     err(40415, format!("BSON field '{name}.{}' is an unknown field.", String::from_utf8_lossy(k)))
 }
 /// A misspelled option must not be passed over: a find whose filter is ignored finds everything.
@@ -1670,6 +1715,16 @@ pub fn hint(d: &[u8]) -> Res<Option<Vec<u8>>> {
     o.end(a);
     Ok(Some(o))
 }
+/// A sort by $natural leaves no choice for a hint.
+pub fn natural(sort: &expr::SortSpec, d: &[u8]) -> Res<()> {
+    let Some((_, back)) = sort.first().filter(|s| s.0.s == "$natural") else { return Ok(()) };
+    let Some(h) = get(d, b"hint").filter(|h| !(h.t == DOC && is_empty(h.v))) else { return Ok(()) };
+    match get(h.v, b"$natural").filter(|_| h.t == DOC) {
+        None => bad("index hint not allowed with $natural sort order"),
+        Some(n) if (n.as_f64() < 0.0) != *back => bad("$natural hint must be in the same direction as $natural sort order"),
+        _ => Ok(()),
+    }
+}
 pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
     match get(d, key.as_bytes()) {
         Some(s) if s.t == DOC && iter(s.v).any(|e| e.key == b"$natural") => {
@@ -1685,7 +1740,7 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
             if iter(s.v).count() > 32 {
                 return err(13103, "too many compound keys");
             }
-            let one = |e: &El| match (e.as_i64(), e.t) {
+            let one = |e: &El| match (e.is_num().then(|| e.whole()), e.t) {
                 (Some(1), _) => Ok((query::Path::new(query::key_str(e.key)?), false)),
                 (Some(-1), _) => Ok((query::Path::new(query::key_str(e.key)?), true)),
                 _ if e.is_num() => err(15975, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"),
@@ -1696,7 +1751,12 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
                 },
                 _ => err(15974, format!("Illegal key in $sort specification: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))),
             };
-            iter(s.v).map(|e| one(&e)).collect()
+            let mut v = vec![];
+            for e in iter(s.v) {
+                v.push(one(&e)?);
+                stage::once(&v)?;
+            }
+            Ok(v)
         }
         None => Ok(vec![]),
         Some(s) if s.t == NULL => Ok(vec![]),
@@ -1724,6 +1784,9 @@ fn field_path(s: &str) -> Res<()> {
     if s.ends_with('.') {
         return err(40353, "FieldPath must not end with a '.'.");
     }
+    if s.len() > 400 && s.split('.').count() > 200 {
+        return err(15, "FieldPath is too long");
+    }
     for part in s.split('.') {
         if part.is_empty() {
             return err(15998, "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not be empty strings.");
@@ -1734,7 +1797,7 @@ fn field_path(s: &str) -> Res<()> {
     }
     Ok(())
 }
-fn projection(b: &[u8], vars: &[(String, V<'static>)]) -> Res<Option<Proj>> {
+pub fn projection(b: &[u8], vars: &[(String, V<'static>)]) -> Res<Option<Proj>> {
     match get(b, b"projection") {
         Some(p) if p.t == DOC && !is_empty(p.v) => {
             let mut p = expr::folding("", || Proj::parse(p.v, true))?;
@@ -1762,6 +1825,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
         return err(224, "$expr is not allowed in this context");
     }
     let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0));
+    natural(&sort, b)?;
     let keys = opt_bool(b, "returnKey", false);
     let fields = proj.as_ref().filter(|_| !keys).and_then(|p| p.covered_fields());
     let bounds = match ["min", "max"].map(|k| opt_doc(b, k)) {
@@ -1861,6 +1925,12 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     q.asks |= told(b);
     let single = opt_bool(b, "singleBatch", false);
     let tail = opt_bool(b, "tailable", false);
+    if coll.as_ref().is_some_and(|c| c.series) {
+        query::unordered_too(&q.filter)?;
+    }
+    if tail && coll.as_ref().is_some_and(|c| c.series) {
+        return err(168, "Tailable cursors are not supported in aggregation.");
+    }
     if tail {
         if single {
             return bad("cannot use tailable option with the 'singleBatch' option");
@@ -1878,6 +1948,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let rids = opt_bool(b, "showRecordId", false) && !q.keys && !get(opt_doc(b, "projection"), b"$recordId").is_some_and(|e| !e.truthy());
     let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none() && !q.keys && q.asks == 0;
+    cx.run.on_disk = opt_bool(b, "allowDiskUse", params::on("allowDiskUseByDefault"));
     let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run).map_err(|e| e.sorting("find", &ns))?;
     cu.rids = rids;
     if tail {
@@ -2140,7 +2211,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 (Some(t), Some(m)) => err(50741, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
             };
         }
-        if !c.waits && !c.tails && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
+        if !c.waits && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
             return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
         }
         if !c.light {
@@ -2201,10 +2272,10 @@ fn end_txn(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (mut gone, mut none) = (vec![], vec![]);
-    let ns = cx.ns()?;
+    cx.ns()?; // which collection it names makes no difference
     let ids = get(cx.body, b"cursors").filter(|e| e.t != NULL);
     let Some(all) = &ids else { return err(40414, "BSON field 'killCursors.cursors' is missing but a required field") };
-    if let Some(e) = all.items().find(|e| e.t != I64) {
+    if let Some(e) = all.items().find(|e| e.t != I64 && !e.is_nullish()) {
         return err(TYPE, format!("BSON field 'killCursors.cursors.{}' is the wrong type '{}', expected type 'long'", String::from_utf8_lossy(e.key), type_name(e.t)));
     }
     if cx.srv.auth {
@@ -2213,11 +2284,10 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             cx.need(On::Ns(cx.db, cx.arg.as_str().unwrap_or("")), "killAnyCursor")?;
         }
     }
-    for e in ids.iter().flat_map(|e| e.items()) {
-        let id = e.as_i64().unwrap_or(0);
+    for id in ids.iter().flat_map(|e| e.items()).filter_map(|e| e.as_i64()) {
         let mut all = cx.srv.cursors.lock().unwrap();
-        if all.get(&id).is_some_and(|c| c.ns == ns) {
-            let c = all.remove(&id);
+        let c = all.remove(&id);
+        if c.is_some() {
             drop(all);
             drop(c);
             gone.push(V::i64(id));
@@ -2289,6 +2359,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         return err(167, "Cannot override a view's default collation");
     }
     collate("aggregate", body, coll.as_deref())?;
+    let rule = collation::current();
     let at = At { db: cx.db, coll: from };
     // MongoDB looks at the names of the stages first
     let vars = cx.vars(body);
@@ -2299,6 +2370,16 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let mut stages = read?;
     meta::place(&mut stages, told(body));
     let ns = at.ns();
+    let mut read = vec![];
+    if stages.iter().any(|s| matches!(s, Stage::Lookup(_) | Stage::Union(..) | Stage::Facet(_) | Stage::Step(_))) && !crate::router::on() {
+        stage::rights(&stages, &at, &mut read);
+    }
+    for (db, c, _) in read.iter().filter(|r| r.2 == "find" && Some(&r.1[..]) != from) {
+        let ns = format!("{db}.{c}");
+        if find_any(&srv.db, &cx.run, &ns)?.is_some_and(|v| v.is_view() && !collation::same(rule, v.rule)) {
+            return err(167, format!("Cannot override a view's default collation{ns}"));
+        }
+    }
     if srv.auth {
         may_run(cx, &stages, &at)?;
     }
@@ -2362,18 +2443,24 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
     }
     if opt_bool(cx.body, "explain", false) {
+        if get(cx.body, b"writeConcern").is_some() {
+            return err(9, "Aggregation explain does not support the 'writeConcern' option");
+        }
         return explain::explain_of(cx, cx.body, true, o);
     }
     match (cx.arg.as_str(), cx.arg.as_i64()) {
         (Some(_), _) => _ = cx.ns()?,
-        (_, Some(1)) => {}
+        _ if cx.arg.is_num() && (cx.arg.as_f64() == 1.0) => {}
         _ if !cx.arg.is_num() => return err(73, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
         _ => return bad("Invalid command format: the 'aggregate' field must specify a collection name or 1"),
     }
     if get(cx.body, b"pipeline").is_none() {
         return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
     }
-    let Some(c) = get(cx.body, b"cursor") else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
+    let Some(c) = get(cx.body, b"cursor") else {
+        stage::listed(&get(cx.body, b"pipeline").unwrap_or(El::MISSING))?;
+        return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument");
+    };
     if c.t != DOC {
         return err(TYPE, "cursor field must be missing or an object");
     }
@@ -2386,6 +2473,7 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let stores = get(cx.body, b"pipeline").and_then(|p| iter(p.v).last()).and_then(|s| iter(s.v).next()).is_some_and(|e| matches!(e.key, b"$out" | b"$merge"));
     let _away = stores.then(|| crate::afar::Away::new(cx)).flatten();
     cx.afar = _away.is_some();
+    cx.run.on_disk = opt_bool(cx.body, "allowDiskUse", params::on("allowDiskUseByDefault"));
     let (a, ns) = open_agg(cx, cx.body)?;
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
 }
@@ -2406,6 +2494,10 @@ fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> 
     }
     Ok(())
 }
+/// count and distinct look up $$NOW and its like only once they run, and have none.
+fn no_builtin(e: Err, cmd: &str, ns: &str) -> Err {
+    if e.code == 51144 { e.during(cmd, ns) } else { e }
+}
 fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(l) = get(cx.body, b"limit") {
         if !l.is_num() {
@@ -2415,9 +2507,10 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return err(PARSE, format!("Expected an integer: limit: {}", expr::json(&l)));
         }
     }
-    let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
+    let ns = cx.ns()?;
+    let coll = find_any(&cx.srv.db, &cx.run, &ns)?;
     collate("count", cx.body, coll.as_deref())?;
-    let filter = cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?;
+    let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))).map_err(|e| no_builtin(e, "count", &ns))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, ..Default::default() };
     absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     let n = match coll {
@@ -2441,9 +2534,11 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if key.contains('\0') {
         return err(9527900, "illegal embedded NUL byte");
     }
-    let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
+    let ns = cx.ns()?;
+    let coll = find_any(&cx.srv.db, &cx.run, &ns)?;
     collate("distinct", cx.body, coll.as_deref())?;
-    let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
+    let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))).map_err(|e| no_builtin(e, "distinct", &ns))?;
+    let q = Query { filter, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
     absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     if coll.is_some() && !matches!(q.filter, M::True) {
         field_path(key)?;
@@ -2568,11 +2663,14 @@ pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]
     }
     let empty = |e: &El| stamp && e.t == TS && e.v == [0; 8] && e.key != b"_id";
     match iter(d).next() {
-        Some(e) if e.key == b"_id" && !iter(d).any(|e| empty(&e)) => {
+        Some(e) if e.key == b"_id" && !iter(d).skip(1).any(|e| e.key == b"_id" || empty(&e)) => {
             check_id(&e)?;
             Ok(d)
         }
         _ => {
+            if iter(d).filter(|e| e.key == b"_id").nth(1).is_some() {
+                return bad("can't have multiple _id fields in one document");
+            }
             buf.clear();
             let a = buf.begin();
             match get(d, b"_id") {
@@ -2639,7 +2737,8 @@ fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, upsert: bool
     if m.has_expr() || f.iter().any(|f| !s.is_meta(f)) {
         return invalid(format!("Cannot perform an update or delete on a time-series collection when querying on a field that is not the metaField '{meta}'"));
     }
-    if u.items().flat_map(|x| x.items()).any(|x| !s.is_meta(&String::from_utf8_lossy(x.key))) {
+    let renamed = |x: &El| x.key == b"$rename" && x.items().any(|y| y.as_str().is_some_and(|to| !s.is_meta(to)));
+    if u.items().any(|x| renamed(&x)) || u.items().flat_map(|x| x.items()).any(|x| !s.is_meta(&String::from_utf8_lossy(x.key))) {
         return invalid(format!("Cannot perform an update on a time-series collection which updates a field that is not the metaField '{meta}'"));
     }
     Ok(())
@@ -2665,7 +2764,15 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                     return Ok(());
                 }
             }
-            let c = cx.coll_or_new(ns)?;
+            let c = match cx.coll_or_new(ns) {
+                Err(e) if e.code == 13297 => {
+                    for (i, _) in docs.by_ref().take(if ordered { 1 } else { usize::MAX }) {
+                        report(i, Err(e.clone()))?;
+                    }
+                    return Ok(());
+                }
+                c => c?,
+            };
             find_any(db, &cx.run, ns)?; // counts for top
             c
         }
@@ -2778,9 +2885,9 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut docs = docs.enumerate().peekable();
     let mut errs = WriteErrors::default();
     let mut n = 0;
-    if let Err(e) = cx.run.free(&ns) {
+    if let Err(e) = cx.run.free(&ns).and_then(|_| cx.meant("collectionUUID", &ns)) {
         for (i, _) in docs {
-            errs.add(i, Err { extra: vec![], msg: e.msg.clone(), ..e })?;
+            errs.add(i, Err { extra: e.extra.clone(), msg: e.msg.clone(), ..e })?;
             if ordered {
                 break;
             }
@@ -2810,6 +2917,9 @@ struct Changed {
 /// `wrote`: it counts as a change even when the document is the same. The oplog and change streams then tell it.
 fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], wrote: bool, by: (&str, bool)) -> Res<Changed> {
     if new == old && !(wrote && d.db.log.replicated()) {
+        if wrote {
+            fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
+        }
         return Ok(Changed { modified: false });
     }
     let new = fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
@@ -2826,10 +2936,7 @@ fn no_expr(filter: &M) -> Res<()> {
 }
 /// The sort of a statement that changes one document.
 fn first_by(d: &[u8]) -> Res<expr::SortSpec> {
-    match get(d, b"sort") {
-        Some(s) if s.t == DOC && !iter(s.v).any(|e| e.t == DOC && get(e.v, b"$meta").is_some()) => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
-        _ => sort(d, "sort"),
-    }
+    sort(d, "sort")
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
 fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
@@ -2949,6 +3056,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                 no_expr(&filter)?;
             }
             let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(s)))?;
+            natural(&sort, s)?;
             let q = Query { filter, hint: hint(s)?, sort, asks, ..Default::default() };
             if many && !q.sort.is_empty() {
                 return err(PARSE, "Cannot specify sort with multi=true");
@@ -3024,7 +3132,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         cx.parts += 1;
         let did = |r: &Res<Wrote>| r.as_ref().map_or(([0; 3], 0), |w| ([w.made.is_some() as i64, w.n - w.made.is_some() as i64, 0], w.modified));
-        match admin::each(cx, s, |cx| update_one(cx, &ns, s, &AT, i), did) {
+        match admin::each(cx, s, |cx| cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i)), did) {
             Ok(w) => {
                 n += w.n;
                 modified += w.modified;
@@ -3124,7 +3232,12 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             work::lone();
         }
         let mut one = 0;
-        let r = admin::each(cx, s, |cx| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut one).map(|_| one), |r| ([0, 0, *r.as_ref().unwrap_or(&0)], 0));
+        let run = |cx: &mut Cx| {
+            cx.meant("collectionUUID", &ns)?;
+            cx.vars(cx.body)?;
+            delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut one).map(|_| one)
+        };
+        let r = admin::each(cx, s, run, |r| ([0, 0, *r.as_ref().unwrap_or(&0)], 0));
         n += one;
         if let Err(e) = r {
             errs.add(i, e)?;
@@ -3147,6 +3260,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
     collate("findAndModify", b, coll.as_deref())?;
     let by = ("findAndModify", opt_bool(b, "bypassDocumentValidation", false));
+    cx.vars(b)?;
     let filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
     if let Some(c) = coll.filter(|c| c.series) {
         series(&c, "update", &filter, get(b, b"update").as_ref(), false, false)?;
@@ -3172,7 +3286,8 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(p) if p.t == DOC && !is_empty(p.v) => expr::folding("", || Proj::parse(p.v, true)).map(Some),
         _ => Ok(None),
     };
-    let (proj, asked) = meta::knowing(meta::of_filter(&filter) | meta::SORT | meta::GEO, || meta::asking(read))?;
+    // unlike find, it leaves out a text score that there is none of
+    let (proj, asked) = meta::knowing(meta::TEXT | meta::SCORE | meta::SORT | meta::GEO, || meta::asking(read))?;
     if asked & meta::SORT != 0 {
         return bad("Cannot use a $meta sortKey projection in findAndModify commands.");
     }
@@ -3183,6 +3298,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         no_expr(&filter)?;
     }
     let (sort, more) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(b)))?;
+    natural(&sort, b)?;
     let q = Query { filter, sort, hint: hint(b)?, asks: asked | more, ..Default::default() };
     if cx.srv.db.log.replicated() {
         oplog::by(u.as_ref());

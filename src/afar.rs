@@ -196,6 +196,7 @@ pub fn session() -> Session {
     let here = std::net::IpAddr::from([127, 0, 0, 1]);
     Session {
         roles: None,
+        packs: vec![],
         id: 0,
         who: std::sync::Arc::new(crate::cmd::Who { addr: String::new(), about: Default::default() }),
         client: here,
