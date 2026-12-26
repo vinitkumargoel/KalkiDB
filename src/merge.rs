@@ -82,7 +82,7 @@ impl Merge {
             return err(OFFLOAD, "");
         }
         if let (Matched::Pipe(raw), None) = (&self.r.matched, &self.pipe) {
-            let names = self.r.vars.iter().map(|v| &v.0[..]);
+            let names = ["new"].into_iter().chain(self.r.lets.iter().map(|l| &l.0[..])).chain(self.r.vars.iter().map(|v| &v.0[..]));
             let mut p = expr::giving(names, || agg::parse_update(&El { t: ARRAY, key: b"", v: raw }))?;
             agg::bind(&mut p, &self.r.vars);
             self.pipe = Some(p);
