@@ -1,9 +1,11 @@
 //! Wire messages in, replies out: command dispatch, reads and writes. Administration is in admin.rs.
 use crate::admin;
 use crate::agg::{self, Agg, Env};
+use crate::apply;
 use crate::auth::{self, Scram};
 use crate::bson::*;
 use crate::bulk;
+use crate::check;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
@@ -20,10 +22,9 @@ use crate::repl::{self, Repl};
 use crate::rights::{self, On, Priv};
 use crate::server;
 use crate::session::{self, Concern, W};
-use crate::shape;
 use crate::state;
 use crate::status::{self, Event, Stats};
-use crate::store::{Catalog, Coll, Db, MAX_DOC};
+use crate::store::{Catalog, Coll, Db, MAX_DOC, USED};
 use crate::tls::Tls;
 use crate::txn::{self, Held};
 use crate::update::{Update, new_oid};
@@ -80,6 +81,8 @@ pub struct Server {
     pub auth: bool,
     pub port: u16,
     pub tls: Option<Tls>,
+    /// There is or was a user since the start: the first one can no longer be made without signing in.
+    pub settled: AtomicBool,
     pub cursors: Mutex<HashMap<i64, Box<Cur>>>,
     pub ops: Mutex<BTreeMap<i64, Arc<OpInfo>>>,
     pub next_op: AtomicI64,
@@ -103,7 +106,9 @@ impl Server {
         format!("{}:{}", admin::host(), self.port)
     }
     pub fn new(db: Arc<Db>, repl: Option<Arc<Repl>>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64) -> Server {
+        let settled = AtomicBool::new(db.catalog().is_ok_and(|c| !c.users.is_empty()));
         Server {
+            settled,
             db,
             repl,
             asleep: AtomicUsize::new(0),
@@ -202,10 +207,11 @@ pub struct Session {
     pub client: IpAddr,
     pub server: IpAddr,
     pub local: bool,
-    /// The name in the client's certificate, once that has been checked.
-    pub cert: Option<String>,
+    /// The client's certificate, once that has been checked.
+    pub cert: Option<Box<crate::tls::Cert>>,
     pub users: Vec<(String, String)>,
-    /// The ids of those users: one that was dropped and made again is someone else.
+    /// The ids of those users: one that was dropped and made again is someone else. BY_CERT: the certificate itself gives
+    /// the rights, and there is no such user.
     pub ids: Vec<[u8; 16]>,
     pub privs: Vec<Priv>,
     pub ver: u64,
@@ -340,9 +346,9 @@ pub fn spec(name: &str) -> Option<Spec> {
         "count" => Spec(count, Ns("find"), false),
         "distinct" => Spec(distinct, Ns("find"), false),
         "killCursors" => Spec(kill_cursors, Signed, false),
-        "commitTransaction" | "abortTransaction" => Spec(end_txn, None, false),
+        "commitTransaction" | "abortTransaction" => Spec(end_txn, Signed, false),
         "explain" => Spec(admin::explain, Signed, true),
-        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| admin::spec(name)),
+        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
     })
 }
 
@@ -385,7 +391,7 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     // A bug in one command must not take the others down: it fails alone, unless it was changing data, when the
     // collection's lock refuses to go on (see Coll::write).
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &parsed {
-        Ok((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, until, o),
+        Ok((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, op == 2013, until, o),
         Err(f) => {
             let (code, msg) = if *f == Fault::Deep { (15, format!("BSONObj exceeds maximum nested object depth: {MAX_DEPTH}")) } else { (238, "Code with scope is not supported".into()) };
             write_error(&Err { code, msg, extra: vec![] }, o);
@@ -497,8 +503,9 @@ enum Ran {
     Waits(Instant),
 }
 /// Runs a command into the reply document being built.
+/// `strict`: it came as MongoDB's present kind of message.
 #[allow(clippy::too_many_arguments)]
-fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &[(&str, &[u8])], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Ran {
+fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &[(&str, &[u8])], pooled: bool, strict: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Ran {
     let mark = o.len();
     let fail = |e: &Err, o: &mut Vec<u8>| {
         o.truncate(mark);
@@ -509,7 +516,15 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     // the old form wraps the command: {$query: {...}}
     let Some(arg) = first else { return fail(&Err { code: PARSE, msg: "no command given".into(), extra: vec![] }, o) };
     let name = std::str::from_utf8(arg.key).unwrap_or("?");
-    let db = opt_str(body, "$db").unwrap_or("admin");
+    let named = get(body, b"$db");
+    // the old message has no such field
+    if strict && named.is_none() {
+        return fail(&Err { code: 40414, msg: format!("BSON field '{name}.$db' is missing but a required field"), extra: vec![] }, o);
+    }
+    if let Some(Err(e)) = named.map(|e| check::option(name, &e, body)) {
+        return fail(&e, o);
+    }
+    let db = named.and_then(|e| e.as_str()).unwrap_or("admin");
     // a dot here would name another database's collections, past the rights check
     if !crate::store::valid_db(db) {
         return fail(&Err { code: 73, msg: format!("Invalid database name: '{}'", &db[..(0..=db.len().min(80)).rev().find(|&i| db.is_char_boundary(i)).unwrap()]), extra: vec![] }, o);
@@ -543,6 +558,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         cx.run.budget = BUDGET;
         None
     };
+    USED.with_borrow_mut(|u| *u = None);
     exec::begin(&mut cx.run, body);
     let replicated = srv.db.log.replicated();
     let wrote = if replicated { srv.db.log.written() } else { 0 };
@@ -624,6 +640,19 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     if let Some(t) = start.filter(|_| weight > 0) {
         stats.add(status::TIME + sort, t.elapsed().as_micros() as u64 * weight);
+    }
+    if sort > 0 || k == 5 && matches!(name, "count" | "distinct") {
+        // for top; k numbers the kinds as USES does for the first five
+        let kind = [2, 0, 3, 4, 1, 5 + (sort == 2) as usize, 5][k];
+        USED.with_borrow(|u| {
+            let Some(u) = u else { return };
+            // only this thread writes here
+            let add = |i: usize, n: u64| u[i].store(u[i].load(Relaxed) + n, Relaxed);
+            add(2 * kind, 1);
+            if let Some(t) = start.filter(|_| weight > 0) {
+                add(2 * kind + 1, t.elapsed().as_micros() as u64 * weight);
+            }
+        });
     }
     if failed.as_ref().is_some_and(|e| e.code == TIMEOUT) {
         stats.add(status::TIMEOUTS, 1);
@@ -708,9 +737,20 @@ pub fn shown(name: &str, body: &[u8]) -> Vec<u8> {
 }
 
 fn roles_of(cat: &Catalog, s: &Session) -> Vec<(String, String)> {
+    if s.ids == [auth::BY_CERT] {
+        return s.cert.as_ref().map_or(vec![], |c| c.roles.clone());
+    }
     cat.users.iter().filter(|u| s.ids.contains(&u.id)).flat_map(|u| u.roles.clone()).collect()
 }
 impl<'a> Cx<'a> {
+    /// Runs a command that this one consists of, for the same user and with the same limits.
+    pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
+        let run = std::mem::take(&mut self.run);
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![] };
+        let r = f(&mut x);
+        self.run = x.run;
+        r
+    }
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
             Some(c) if c.contains('\0') => err(73, "namespaces cannot have embedded null characters"),
@@ -756,15 +796,17 @@ impl<'a> Cx<'a> {
         if self.sess.ver != v {
             let cat = self.srv.db.catalog()?;
             let s = &mut *self.sess;
-            s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
-            s.users = s.ids.iter().filter_map(|id| cat.users.iter().find(|u| u.id == *id)).map(|u| (u.name.clone(), u.db.clone())).collect();
+            if s.ids != [auth::BY_CERT] {
+                s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
+                s.users = s.ids.iter().filter_map(|id| cat.users.iter().find(|u| u.id == *id)).map(|u| (u.name.clone(), u.db.clone())).collect();
+            }
             s.privs = rights::privileges(&cat, &roles_of(&cat, s));
             self.sess.ver = v;
         }
         Ok(())
     }
     pub fn may(&self, on: &On, act: &str) -> bool {
-        !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a))
+        !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a)) || users::nobody(self) && matches!(act, "grantRole" | "listDatabases" | "replSetGetStatus")
     }
     /// The roles given to the signed-in users.
     pub fn roles(&self) -> Res<Vec<(String, String)>> {
@@ -779,7 +821,7 @@ impl<'a> Cx<'a> {
         }
         err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, expr::json(&El { t: DOC, key: b"", v: &shown(self.name, self.body) })))
     }
-    fn allowed(&mut self, n: Need) -> Res<()> {
+    pub fn allowed(&mut self, n: Need) -> Res<()> {
         if !self.srv.auth {
             return Ok(());
         }
@@ -787,7 +829,7 @@ impl<'a> Cx<'a> {
         let c = self.arg.as_str().unwrap_or("");
         match n {
             Need::None => Ok(()),
-            Need::Signed if self.sess.users.is_empty() => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),
+            Need::Signed if self.sess.users.is_empty() && !users::nobody(self) => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),
             Need::Signed => Ok(()),
             Need::Ns(a) => self.need(On::Ns(self.db, c), a),
             Need::Db(a) => self.need(On::Db(self.db), a),
@@ -922,12 +964,15 @@ impl<'a> Cx<'a> {
     }
     /// Refuses options that would change results if they were passed over.
     fn common(&mut self) -> Res<()> {
-        known(self.name, self.body)?;
+        names(self.name, self.body)?;
         if let Some((k, _)) = self.seqs.iter().find(|s| !takes(self.name, s.0.as_bytes())) {
             return unknown(self.name, k.as_bytes());
         }
+        check::once(self.name, self.body)?;
         for e in iter(self.body) {
+            check::option(self.name, &e, self.body)?;
             match e.key {
+                b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" if e.t == NULL => {}
                 b"readConcern" => session::read_concern(self, &e)?,
                 b"lsid" => session::check_own(self, &e)?,
                 b"$clusterTime" => session::cluster_time(self.name, &e)?,
@@ -983,13 +1028,37 @@ impl<'a> Cx<'a> {
     /// The statements of an update or delete. After the first change a command has to stay on its thread, so a list
     /// that may take long moves to the pool before it starts.
     fn many(&mut self, name: &str) -> Res<Docs<'a>> {
-        let (d, n) = self.docs(name)?;
+        let (mut d, n) = self.docs(name)?;
         self.check_stmts(n)?;
-        self.docs(name)?.0.try_for_each(|s| shape::statement(self.name, s))?;
+        // all of them before the first one changes anything
+        d.try_for_each(|s| self.statement(s))?;
+        let (d, _) = self.docs(name)?;
         if n > 1000 || n > 1 && !self.docs(name)?.0.all(|s| by_id(opt_doc(s, "q"))) {
             self.run.heavy()?;
         }
         Ok(d)
+    }
+    /// Checks what one statement of an update or delete asks for.
+    fn statement(&self, s: &[u8]) -> Res<()> {
+        let update = self.name == "update";
+        for e in iter(s) {
+            match e.key {
+                b"q" | b"hint" => {}
+                b"u" | b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sampleId" if update => {}
+                b"sort" if update => {
+                    if opt_bool(s, "multi", false) {
+                        return err(PARSE, "Cannot specify sort with multi=true");
+                    }
+                }
+                b"limit" | b"sampleId" if !update => {}
+                b"collation" => {}
+                k => return err(40415, format!("BSON field '{0}.{0}s.{1}' is an unknown field.", self.name, String::from_utf8_lossy(k))),
+            }
+        }
+        if update && opt_bool(s, "upsertSupplied", false) && !opt_bool(s, "upsert", false) {
+            return err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation");
+        }
+        check::statement(self.name, s)
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
         let one = |e: El| {
@@ -1031,20 +1100,20 @@ pub fn generic(k: &[u8]) -> bool {
     matches!(
         k,
         b"$db" | b"lsid" | b"$clusterTime" | b"$readPreference" | b"readConcern" | b"writeConcern" | b"maxTimeMS" | b"comment" | b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" | b"txnNumber" | b"autocommit" | b"startTransaction"
-    ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData" | b"includeQueryStatsMetrics")
+    ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData") || check::internal(k)
 }
 /// The options of a command, for those whose options MongoDB checks. None: it takes whatever it is given.
 fn options(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay"],
+        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay", "includeQueryStatsMetrics"],
         "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
         "update" => &["updates", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
         "delete" => &["deletes", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
-        "aggregate" => &["pipeline", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation"],
+        "aggregate" => &["pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation"],
         "findAndModify" | "findandmodify" => &["query", "update", "remove", "sort", "new", "fields", "upsert", "arrayFilters", "hint", "collation", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement"],
-        "count" => &["query", "limit", "skip", "hint", "collation", "fields"],
-        "distinct" => &["key", "query", "collation", "hint"],
-        "getMore" => &["collection", "batchSize"],
+        "count" => &["query", "includeQueryStatsMetrics", "limit", "skip", "hint", "collation", "fields"],
+        "distinct" => &["key", "includeQueryStatsMetrics", "query", "collation", "hint"],
+        "getMore" => &["collection", "batchSize", "includeQueryStatsMetrics"],
         "bulkWrite" => &["ops", "nsInfo", "ordered", "errorsOnly", "cursor", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
         "killCursors" => &["cursors"],
         "commitTransaction" | "abortTransaction" => &["txnRetryCounter", "recoveryToken"],
@@ -1075,7 +1144,7 @@ fn options(name: &str) -> Option<&'static [&'static str]> {
         "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun"],
         "renameCollection" => &["to", "dropTarget", "stayTemp"],
         "listCollections" => &["filter", "nameOnly", "authorizedCollections", "cursor"],
-        "listIndexes" => &["cursor"],
+        "listIndexes" => &["cursor", "includeBuildUUIDs", "includeIndexBuildInfo"],
         "listDatabases" => &["filter", "nameOnly", "authorizedDatabases"],
         "compact" => &["force", "freeSpaceTargetMB", "dryRun"],
         "collStats" => &["scale"],
@@ -1099,18 +1168,16 @@ fn unknown<T>(name: &str, k: &[u8]) -> Res<T> {
 }
 /// A misspelled option must not be passed over: a find whose filter is ignored finds everything.
 pub fn known(name: &str, body: &[u8]) -> Res<()> {
+    names(name, body)?;
+    iter(body).skip(1).try_for_each(|e| check::option(name, &e, body))
+}
+/// The same, but looks only at the names.
+fn names(name: &str, body: &[u8]) -> Res<()> {
     let Some(o) = options(name) else { return Ok(()) };
-    let name = if name == "findandmodify" { "findAndModify" } else { name };
-    for e in iter(body).skip(1) {
-        if e.key == b"maxTimeMS" {
-            shape::time_limit(name, &e)?;
-        } else if generic(e.key) || o.iter().any(|x| x.as_bytes() == e.key) {
-            shape::field(name, &e)?;
-        } else {
-            return unknown(name, e.key);
-        }
+    match iter(body).skip(1).find(|e| !generic(e.key) && !o.iter().any(|x| x.as_bytes() == e.key)) {
+        Some(e) => unknown(name, e.key),
+        None => Ok(()),
     }
-    Ok(())
 }
 /// The collation a command or statement asks for. None: it leaves that to the collection.
 pub fn collation(name: &str, d: &[u8]) -> Res<Option<Rule>> {
@@ -1539,6 +1606,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     work::pin();
     cx.run.budget = i64::MAX;
+    cx.srv.db.any(&cur.ns)?; // counts for top
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
     if cur.view.is_some() {
@@ -1630,6 +1698,22 @@ pub fn others(p: &El, out: &mut Vec<String>) {
         }
     }
 }
+fn first_stage<'a>(p: &El<'a>) -> &'a [u8] {
+    p.items().next().and_then(|s| s.items().next()).map_or(b"", |e| e.key)
+}
+/// The collections a pipeline on `from` reads, and the right that takes for each.
+pub fn reads(from: &str, p: &El) -> Vec<(String, &'static str)> {
+    let mut more = vec![];
+    others(p, &mut more);
+    let act = match first_stage(p) {
+        b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" | b"$querySettings" => None,
+        b"$changeStream" if from.is_empty() => None,
+        b"$collStats" => Some("collStats"),
+        b"$indexStats" => Some("indexStats"),
+        _ => Some("find"),
+    };
+    act.map(|a| (from.into(), a)).into_iter().chain(more.into_iter().map(|c| (c, "find"))).collect()
+}
 /// {"": {}}: a stage's argument when there is none.
 fn empty_element() -> Vec<u8> {
     let mut o = vec![];
@@ -1655,36 +1739,21 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         return err(73, "'$documents' can only be run with database or cluster-level aggregation {aggregate: 1}");
     }
     if srv.auth {
-        let first = p.items().next().and_then(|s| s.items().next().map(|e| e.key.to_vec())).unwrap_or_default();
-        match &first[..] {
+        let first = first_stage(&p);
+        match first {
             b"$listLocalSessions" | b"$listSessions" if stages.iter().any(|s| matches!(s, agg::Stage::Source(_, e) if get(e, b"").is_some_and(|e| opt_bool(e.v, "allUsers", false)))) => {
                 cx.need(On::Cluster, "listSessions")?;
             }
-            b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" => {}
             b"$changeStream" if from.is_none() => {
-                let on = if cx.db == "admin" { On::Db("") } else { On::Db(cx.db) };
-                cx.need(on, "changeStream")?;
-                let on = if cx.db == "admin" { On::Db("") } else { On::Db(cx.db) };
-                cx.need(on, "find")?;
-            }
-            b"$querySettings" => cx.need(On::Cluster, "querySettings")?,
-            s => {
-                let act = if s == b"$collStats" {
-                    "collStats"
-                } else if s == b"$indexStats" {
-                    "indexStats"
-                } else {
-                    "find"
-                };
-                cx.needs.push((from.unwrap_or("").into(), act));
-                if s == b"$changeStream" {
-                    cx.needs.push((from.unwrap_or("").into(), "changeStream"));
+                for act in ["changeStream", "find"] {
+                    cx.need(if cx.db == "admin" { On::Db("") } else { On::Db(cx.db) }, act)?;
                 }
             }
+            b"$changeStream" => cx.needs.push((from.unwrap().into(), "changeStream")),
+            b"$querySettings" => cx.need(On::Cluster, "querySettings")?,
+            _ => {}
         }
-        let mut more = vec![];
-        others(&p, &mut more);
-        cx.needs.extend(more.into_iter().map(|c| (c, "find")));
+        cx.needs.extend(reads(from.unwrap_or(""), &p));
         for (c, act) in cx.needs.clone() {
             cx.need(On::Ns(cx.db, &c), act)?;
         }
@@ -1903,7 +1972,7 @@ fn check_id(e: &El) -> Res<()> {
     }
 }
 /// The document as it is stored: with an _id, first, and with the time in place of empty timestamps.
-fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
+pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
     if d.len() > MAX_DOC {
         return err(10334, format!("object to insert too large. size in bytes: {}, max size: {MAX_DOC}", d.len()));
     }
@@ -1987,7 +2056,11 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
     let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);
     let mut c = match find_any(db, &cx.run, ns)? {
         Some(c) => c,
-        None => cx.coll_or_new(ns)?,
+        None => {
+            let c = cx.coll_or_new(ns)?;
+            find_any(db, &cx.run, ns)?; // counts for top
+            c
+        }
     };
     let view = cx.run.view.clone();
     if c.is_view() {

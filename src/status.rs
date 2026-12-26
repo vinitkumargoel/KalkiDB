@@ -110,7 +110,7 @@ pub fn stage(name: &str) {
     }
 }
 
-/// The sections of the reply: names with the kind of value (i 32 bits, f a fraction, b, s, x left to the code, else 64
+/// The sections of the reply: names with the kind of value (i 32 bits, f a fraction, b, s, x left to the code, o left out without a value, else 64
 /// bits), and { } around documents. What is not filled in is 0: it cannot happen here, such as elections.
 const SHAPE: &str = include_str!("status.txt");
 
@@ -140,6 +140,7 @@ fn section(shape: &str, vals: &HashMap<&str, V>, o: &mut Vec<u8>) {
             (Some(v), "i") => o.i32(&shown, v.el().as_i64().unwrap_or(0).clamp(0, i32::MAX as i64) as i32),
             (Some(v), "") => o.i64(&shown, v.el().as_i64().unwrap_or(0)),
             (Some(v), _) => o.raw(v.t, key, &v.b),
+            (None, "o") => {}
             (None, "i") => o.i32(&shown, 0),
             (None, "f") => o.f64(&shown, 0.0),
             (None, "b") => o.bool(&shown, false),
@@ -344,6 +345,10 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     v.insert("storageEngine/persistent", V::bool(true));
     for (k, n) in ["querySettings/count", "querySettings/size", "querySettings/rejectCount"].into_iter().zip(crate::state::count_settings()) {
         v.insert(k, V::i64(n));
+    }
+    if let Some((name, end)) = srv.tls.as_ref().map(|t| t.about()) {
+        v.insert("security/SSLServerSubjectName", V::str(&name));
+        v.insert("security/SSLServerCertificateExpirationDate", V::new(DATE, &end.to_le_bytes()));
     }
     let mut x = vec![];
     let d = x.begin();

@@ -1,11 +1,12 @@
 //! Commands that look after collections: checking, measuring, converting and rebuilding them.
 use crate::bson::*;
+use crate::collation;
 use crate::cmd::{Cx, Need, Spec};
 use crate::err::*;
 use crate::exec::check_live;
 use crate::hash::{Md5, hex};
 use crate::index::{Def, Index};
-use crate::options::Options;
+use crate::options::{Action, Check, Level, Options};
 use crate::rights::On;
 use crate::store::{Coll, Data, valid_ns};
 use std::sync::Arc;
@@ -20,7 +21,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "dbHash" | "dbhash" => Spec(db_hash, Db("dbHash"), true),
         "filemd5" => Spec(file_md5, Signed, true),
         "validateDBMetadata" => Spec(metadata, Signed, true),
-        "dbCheck" => Spec(db_check, Db("dbCheck"), true),
+        "dbCheck" => Spec(db_check, Signed, true),
         "autoCompact" => Spec(auto_compact, Cluster("compact"), false),
         _ => return Option::None,
     })
@@ -388,6 +389,7 @@ fn metadata(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Compares the documents of collections with their indexes. What it finds goes to the server's log, as MongoDB's goes to
 /// its health log.
 fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.need(On::All, "dbCheck")?;
     if !cx.arg.is_num() && cx.arg.t != STR {
         return err(TYPE, format!("BSON field '.dbCheck' is the wrong type '{}', expected types '[decimal, int, double, long]'", type_name(cx.arg.t)));
     }
@@ -462,6 +464,16 @@ pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
     errors.truncate(100);
     Ok((keys, errors))
 }
+/// How many documents the collection's validator would refuse now.
+fn misfits(cx: &mut Cx, d: &Data, k: &Check) -> Res<i32> {
+    let mut n = 0;
+    for rid in d.ids.all() {
+        let Some(doc) = d.doc(&cx.srv.db.log, rid) else { continue };
+        cx.run.tick(1)?;
+        n += !collation::under(d.rule, || k.m.check(doc))? as i32;
+    }
+    Ok(n)
+}
 /// validate: checks a collection and reports.
 pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
@@ -472,7 +484,7 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if background && repair {
         return err(72, "Running the validate command with both { background: true } and { repair: true } is not supported.");
     }
-    if background {
+    if background && cx.srv.repl.is_none() {
         return err(115, "Running the validate command with { background: true } is not supported in standalone mode");
     }
     if meta && (full || repair || multikey || ["enforceFastCount", "checkBSONConformance"].iter().any(|k| opt_bool(cx.body, k, false))) {
@@ -500,13 +512,22 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("repairMode", if repair { "FixErrors" } else if multikey { "AdjustMultikey" } else { "None" });
     o.str("ns", &ns);
     o.raw(BIN, b"uuid", &crate::store::uuid(&c.uuid));
-    o.raw(ARRAY, b"warnings", EMPTY);
+    let kept = c.options();
+    let misfits = match &kept.check {
+        Some(k) if !meta && kept.level != Some(Level::Off) => misfits(cx, &d, k)?,
+        _ => 0,
+    };
+    let warning = format!(
+        "Detected one or more documents not compliant with the collection's schema with '{}' validation action. Check logs for log id 5363500.",
+        kept.action.unwrap_or(Action::Error).name()
+    );
+    o.raw(ARRAY, b"warnings", &V::array((misfits > 0).then(|| V::str(&warning))).b);
     o.raw(ARRAY, b"errors", &V::array(errors.iter().map(|e| V::str(e))).b);
     o.raw(ARRAY, b"extraIndexEntries", EMPTY);
     o.raw(ARRAY, b"missingIndexEntries", EMPTY);
     if !meta {
         o.i32("nInvalidDocuments", errors.iter().filter(|e| e.starts_with("record")).count() as i32);
-        o.i32("nNonCompliantDocuments", 0);
+        o.i32("nNonCompliantDocuments", misfits);
         o.int("nrecords", d.ids.count as i64);
     }
     o.raw(ARRAY, b"corruptRecords", EMPTY);

@@ -2,6 +2,7 @@
 use crate::agg::Env;
 use crate::auth::{self, Scram, X509};
 use crate::bson::*;
+use crate::check;
 use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, Who, find_query, hint, op_kind, open_agg, open_cursor, shown};
 use crate::collation;
 use crate::err::*;
@@ -97,10 +98,8 @@ fn start_session(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
-    if let Some(t) = get(cx.body, b"topologyVersion").filter(|t| t.t != DOC) {
-        return err(TYPE, format!("BSON field '{}.topologyVersion' is the wrong type '{}', expected type 'object'", cx.name, type_name(t.t)));
-    }
-    if let Some(c) = get(cx.body, b"client").filter(|c| c.t == DOC && c.v.len() <= 512) {
+    check::hello(cx.name, cx.body)?;
+    if let Some(c) = get(cx.body, b"client") {
         cx.srv.introduce(&cx.sess.who, c.v);
     }
     let (seen, most) = (get(cx.body, b"topologyVersion").filter(|e| e.t == DOC), get(cx.body, b"maxAwaitTimeMS").and_then(|e| e.as_i64()));
@@ -140,6 +139,7 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         status::note(Event::MechsAsked, 1);
         let name = match u.t {
             STR => u.as_str().unwrap_or("").to_string(),
+            DOC if opt_str(u.v, "user").is_none() => return bad("UserName must contain a field named: user"),
             DOC => format!("{}.{}", opt_str(u.v, "db").unwrap_or(""), opt_str(u.v, "user").unwrap_or("")),
             t => return err(TYPE, format!("BSON field '{}.saslSupportedMechs' is the wrong type '{}', expected types '[string, object]'", cx.name, type_name(t))),
         };
@@ -147,13 +147,13 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.raw(ARRAY, b"saslSupportedMechs", &V::array(m.into_iter().map(V::str)).b);
     }
     // the first sign-in step may ride along; when it fails the client goes the long way
-    if let Some(s) = get(cx.body, b"speculativeAuthenticate") {
+    if let Some(s) = get(cx.body, b"speculativeAuthenticate").filter(|s| s.t != NULL) {
         if s.t != DOC {
             return err(TYPE, format!("BSON field '{}.speculativeAuthenticate' is the wrong type '{}', expected type 'object'", cx.name, type_name(s.t)));
         }
         let s = s.v;
         match iter(s).next().map(|e| e.key) {
-            None => return bad("Cannot specify an empty speculativeAuthenticate"),
+            None => return bad(format!("{}.speculativeAuthenticate must be a non-empty Object", cx.name)),
             Some(b"saslStart" | b"authenticate") => {}
             Some(k) => return err(51769, format!("Unknown speculativeAuthenticate command '{}'", String::from_utf8_lossy(k))),
         }
@@ -162,7 +162,9 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         status::signed_in(mech, true, Option::None);
         let d = o.begin_el(DOC, b"speculativeAuthenticate");
         let cat = cx.srv.db.catalog()?;
-        let r = if get(s, b"saslStart").is_some() {
+        let r = if get(s, b"saslStart").is_some() && mech == X509 {
+            auth::certificate_step(&cat, cx.sess, opt_str(s, "db").unwrap_or(""), s, o)
+        } else if get(s, b"saslStart").is_some() {
             Scram::start(&cat, opt_str(s, "db").unwrap_or(""), s, o).map(|x| cx.sess.scram = Some(x))
         } else if get(s, b"authenticate").is_some() && opt_str(s, "mechanism") == Some(auth::X509) {
             auth::certificate(&cat, cx.sess, "$external", opt_str(s, "user")).map(|n| put_certified(&n, o))
@@ -189,12 +191,12 @@ fn put_certified(name: &str, o: &mut Vec<u8>) {
     o.str("user", name);
 }
 fn authenticate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    match opt_str(cx.body, "mechanism") {
-        Some(auth::X509) => {}
-        _ => return auth::auth_failed(),
+    cx.fields(&[("mechanism", "s!"), ("user", "s")])?;
+    if opt_str(cx.body, "mechanism") != Some(X509) {
+        return auth::auth_failed();
     }
     status::signed_in(X509, false, Option::None);
-    let n = auth::certificate(&*cx.srv.db.catalog()?, cx.sess, cx.db, opt_str(cx.body, "user")).inspect_err(|e| failed(cx.sess.cert.as_deref().unwrap_or("no certificate"), &cx.sess.who.addr, e))?;
+    let n = auth::certificate(&*cx.srv.db.catalog()?, cx.sess, cx.db, opt_str(cx.body, "user")).inspect_err(|e| failed(cx.sess.cert.as_ref().map_or("no certificate", |c| &c.name), &cx.sess.who.addr, e))?;
     status::signed_in(X509, false, Some(true));
     put_certified(&n, o);
     Ok(())
@@ -209,6 +211,11 @@ fn failed(who: &str, addr: &str, e: &Err) {
 fn sasl_start(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.sess.scram = None;
     status::signed_in(opt_str(cx.body, "mechanism").unwrap_or(""), false, Option::None);
+    if opt_str(cx.body, "mechanism") == Some(X509) {
+        auth::certificate_step(&*cx.srv.db.catalog()?, cx.sess, cx.db, cx.body, o)?;
+        status::signed_in(X509, false, Some(true));
+        return Ok(());
+    }
     cx.sess.scram = Some(Scram::start(&*cx.srv.db.catalog()?, cx.db, cx.body, o)?);
     Ok(())
 }
@@ -229,6 +236,9 @@ fn sasl_continue(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn logout(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let cat = cx.srv.db.catalog()?;
+    if cx.db == "$external" && cx.sess.ids == [auth::BY_CERT] {
+        cx.sess.ids.clear();
+    }
     let gone: Vec<_> = cat.users.iter().filter(|u| u.db == cx.db).map(|u| u.id).collect();
     cx.sess.ids.retain(|id| !gone.contains(id));
     cx.sess.users.retain(|u| u.1 != cx.db);
@@ -377,7 +387,10 @@ fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let free = opt_int(cx.body, "freeStorage", 0) != 0;
     let size = |n: i64| n as f64 / scale as f64;
     let (mut n, mut objs, mut data, mut store, mut idxs, mut isize) = (0, 0, 0, 0, 0, 0);
-    for c in colls(&cx.srv.db, cx.db)? {
+    let views = users::views(&*cx.srv.db.catalog()?, cx.db);
+    objs += views.len() as i64;
+    data += views.iter().map(|v| v.len() as i64).sum::<i64>();
+    for c in colls(&cx.srv.db, cx.db)?.into_iter().filter(|c| !c.is_view()) {
         let d = c.read();
         n += 1;
         objs += d.ids.count as i64;
@@ -389,7 +402,7 @@ fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.str("db", cx.db);
     o.i64("collections", n);
-    o.i64("views", 0);
+    o.i64("views", views.len() as i64);
     o.i64("objects", objs);
     o.f64("avgObjSize", if objs > 0 { data as f64 / objs as f64 } else { 0.0 });
     o.f64("dataSize", size(data));
@@ -546,6 +559,10 @@ fn need_coll(cx: &Cx, what: &str) -> Res<Arc<Coll>> {
 }
 fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
+    let wrap = opt_bool(cx.body, "includeIndexBuildInfo", false);
+    if wrap && opt_bool(cx.body, "includeBuildUUIDs", false) {
+        return err(72, "The includeBuildUUIDs flag and includeBuildIndexInfo flag cannot both be set to true");
+    }
     if let Some(name) = cx.arg.as_str().filter(|n| cx.db == "admin" && users::SYSTEM.contains(n)) {
         let mut v = vec![id_spec(None)];
         v.extend(users::system_index(name));
@@ -575,6 +592,15 @@ fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     };
     v.extend(c.look()?.ready().map(|i| i.def.to_doc()));
+    if wrap {
+        for x in &mut v {
+            let mut o = vec![];
+            let d = o.begin();
+            o.doc("spec", x);
+            o.end(d);
+            *x = o;
+        }
+    }
     open_cursor(cx, Kind::List(v, 0), c.ns.clone(), batch, false, true, o)
 }
 /// The documents of $collStats, $indexStats and $currentOp.
@@ -626,7 +652,7 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
         "$querySettings" => state::list_settings(&mut o),
         "$currentOp" => {
             let all = opt_bool(e.v, "allUsers", false);
-            if all || cx.srv.auth && cx.sess.users.is_empty() {
+            if all || cx.srv.auth && cx.sess.users.is_empty() && !users::nobody(cx) {
                 cx.need(On::Cluster, "inprog")?;
             }
             for i in ops(cx, all) {
@@ -1222,6 +1248,10 @@ fn relimit(cx: &Cx, c: &Coll) -> Res<()> {
     cx.srv.db.limit(c, (size.unwrap_or(s), m), true)
 }
 fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if cx.srv.auth && get(cx.body, b"viewOn").is_some() != get(cx.body, b"pipeline").is_some() {
+        return err(72, "Must specify both 'viewOn' and 'pipeline' when modifying a view and auth is enabled");
+    }
+    users::may_show(cx, cx.arg.as_str().unwrap_or(""))?;
     let (ns, b) = (cx.ns()?, cx.body);
     let Some(c) = cx.srv.db.any(&ns)? else { return err(NS_NOT_FOUND, format!("namespace does not exist: {ns}")) };
     let have = c.options();

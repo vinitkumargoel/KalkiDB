@@ -45,6 +45,8 @@ pub struct Coll {
     /// The finished indexes as the catalog stores them.
     defs: Mutex<Vec<Vec<u8>>>,
     pub drop: AtomicBool,
+    /// What each thread did here, by the thread's number.
+    uses: Mutex<Vec<(u64, Arc<Uses>)>>,
     /// Open transactions that have used it. It cannot be dropped, renamed or given indexes meanwhile.
     pub users: AtomicU32,
     /// Optime at which it was made; a snapshot from before does not know it.
@@ -56,6 +58,10 @@ pub struct Coll {
     /// How many wait to drop or rename it.
     pub wanted: AtomicUsize,
 }
+/// Commands that used a collection and the microseconds they took, two numbers for each of the kinds in USES.
+pub type Uses = [AtomicU64; 14];
+/// Kinds of use as the command top names them. The last is for other commands that write.
+pub const USES: [&str; 7] = ["queries", "getmore", "insert", "update", "remove", "commands", "commands"];
 #[derive(Default)]
 pub struct Data {
     pub ids: Ids,
@@ -137,9 +143,28 @@ impl Coll {
             altered: AtomicU64::new(0),
             gone: AtomicU64::new(0),
             wanted: AtomicUsize::new(0),
+            uses: Mutex::default(),
         };
         c.note(&c.read());
         c
+    }
+    /// This thread's counters. Each thread has its own, so that a busy collection is not slowed down by counting.
+    fn my_uses(&self) -> Arc<Uses> {
+        static THREADS: AtomicU64 = AtomicU64::new(0);
+        thread_local!(static ME: u64 = THREADS.fetch_add(1, Relaxed));
+        let me = ME.with(|m| *m);
+        let mut all = self.uses.lock().unwrap();
+        if let Some(u) = all.iter().find(|u| u.0 == me) {
+            return u.1.clone();
+        }
+        let u: Arc<Uses> = Arc::default();
+        all.push((me, u.clone()));
+        u
+    }
+    /// Commands and microseconds for each kind in USES, over all threads.
+    pub fn used(&self) -> [u64; 14] {
+        let all = self.uses.lock().unwrap();
+        std::array::from_fn(|i| all.iter().map(|u| u.1[i].load(Relaxed)).sum())
     }
     pub fn options(&self) -> Arc<Options> {
         self.options.read().unwrap().clone()
@@ -489,6 +514,12 @@ pub struct Db {
     pub cleaned: AtomicU64,
 }
 
+thread_local! {
+    /// Where the running command counts for top: the first collection it looked up.
+    pub static USED: std::cell::RefCell<Option<Arc<Uses>>> = const { std::cell::RefCell::new(None) };
+    /// The UUID that the next collection this thread makes has to get, for applyOps.
+    pub static NEXT_UUID: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
+}
 /// Replaces a file in one step: after a crash it holds either what it did or all of this.
 pub fn write_whole(file: &Path, parts: &[&[u8]]) -> io::Result<()> {
     let tmp = file.with_extension("new");
@@ -501,12 +532,12 @@ pub fn write_whole(file: &Path, parts: &[&[u8]]) -> io::Result<()> {
     std::fs::File::open(file.parent().unwrap())?.sync_all()
 }
 pub fn valid_db(db: &str) -> bool {
-    !db.is_empty() && db.len() <= 63 && !db.contains(['/', '\\', '.', ' ', '"', '*', '<', '>', ':', '|', '?', '\0']) && (!db.contains('$') || db == "$external")
+    !db.is_empty() && db.len() <= 63 && !db.contains(['/', '\\', '.', ' ', '"', '\0'])
 }
 pub fn valid_ns(ns: &str) -> bool {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
     let system = name.starts_with("system.") && name != "system.profile";
-    valid_db(db) && db != "$external" && !name.is_empty() && !name.starts_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
+    valid_db(db) && !db.contains('$') && !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
 }
 pub fn put_roles(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
     let a = o.begin_el(ARRAY, key.as_bytes());
@@ -852,20 +883,29 @@ impl Db {
         }
         // each thread keeps the collections it found until the catalog changes
         thread_local! {
-            static SEEN: std::cell::RefCell<(u64, HashMap<String, Arc<Coll>>)> = std::cell::RefCell::default();
+            static SEEN: std::cell::RefCell<(u64, HashMap<String, (Arc<Coll>, Arc<Uses>)>)> = std::cell::RefCell::default();
         }
+        // what a command names comes first; what it looks up besides does not count for top
+        let first = |u: &Arc<Uses>| {
+            USED.with_borrow_mut(|x| {
+                x.get_or_insert_with(|| u.clone());
+            })
+        };
         SEEN.with_borrow_mut(|(ver, map)| {
             let now = self.version.load(Acquire);
             if *ver != now {
                 map.clear();
                 *ver = now;
             }
-            if let Some(c) = map.get(ns) {
+            if let Some((c, u)) = map.get(ns) {
+                first(u);
                 return Ok(Some(c.clone()));
             }
             let c = self.catalog()?.colls.get(ns).cloned();
             if let Some(c) = &c {
-                map.insert(ns.into(), c.clone());
+                let u = c.my_uses();
+                first(&u);
+                map.insert(ns.into(), (c.clone(), u));
             }
             Ok(c)
         })
@@ -925,9 +965,12 @@ impl Db {
     }
     /// A new collection that is not in the catalog yet.
     fn alloc(&self, cat: &mut Catalog, ns: &str, options: Options) -> Arc<Coll> {
-        let mut uuid: [u8; 16] = random_bytes();
-        uuid[6] = uuid[6] & 0x0F | 0x40;
-        uuid[8] = uuid[8] & 0x3F | 0x80;
+        let uuid = NEXT_UUID.take().unwrap_or_else(|| {
+            let mut uuid: [u8; 16] = random_bytes();
+            uuid[6] = uuid[6] & 0x0F | 0x40;
+            uuid[8] = uuid[8] & 0x3F | 0x80;
+            uuid
+        });
         let own = ns.starts_with("local.") || ns.ends_with(".system.profile");
         let next = if own && self.log.replicated() { &mut cat.next_local } else { &mut cat.next };
         let c = Arc::new(Coll::new(*next, ns, uuid, Arc::new(options), Data::default()));

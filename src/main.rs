@@ -1,10 +1,12 @@
 #![allow(dead_code)]
 mod admin;
 mod agg;
+mod apply;
 mod auth;
 mod bson;
 mod btree;
 mod bulk;
+mod check;
 mod cmd;
 mod collation;
 mod compress;
@@ -67,11 +69,17 @@ Replica sets (transactions and change streams need one, if only of one member):
 Encrypted connections:
   --tlsMode <mode>   disabled, allowTLS, preferTLS (both: plain and encrypted ones) or requireTLS (default: disabled)
   --tlsCertificateKeyFile <file>            the server's certificate and private key (PEM)
-  --tlsCAFile <file>                        who may sign the clients' certificates (PEM)
+  --tlsCertificateKeyFilePassword <text>    what the private key is locked with
+  --tlsCAFile <file>                        who may sign the clients' certificates (PEM);
+                                            --setParameter tlsUseSystemCA=true for those the system trusts
   --tlsCRLFile <file>                       certificates that no longer count (PEM)
+  --tlsClusterFile, --tlsClusterPassword, --tlsClusterCAFile
+                                            the same for members of a cluster; clients are checked against that authority too
   --tlsAllowConnectionsWithoutCertificates  clients need no certificate of their own
   --tlsAllowInvalidCertificates             let in clients whose certificate does not hold
-  --tlsDisabledProtocols <list>             TLS1_2 or TLS1_3; older ones are always off";
+  --tlsDisabledProtocols <list>             TLS1_2 or TLS1_3; older ones are always off
+  --tlsLogVersions <list>                   note clients that use TLS1_2 or TLS1_3 in the log
+  The older names of these options (--sslMode requireSSL, --sslPEMKeyFile and so on) work too.";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
@@ -95,7 +103,7 @@ fn parsed(dir: &str, port: u16, bind: &str, auth: bool, tls: &tls::Options) -> V
     o.i32("port", port as i32);
     if !tls.mode.is_empty() {
         let t = o.begin_el(DOC, b"tls");
-        [("mode", &tls.mode), ("certificateKeyFile", &tls.cert), ("CAFile", &tls.ca), ("CRLFile", &tls.crl)].iter().filter(|x| !x.1.is_empty()).for_each(|(k, v)| o.str(k, v));
+        tls.shown(&mut o);
         o.end(t);
     }
     o.end(net);
@@ -120,9 +128,13 @@ fn main() {
     let mut tls = tls::Options::default();
     let (mut set, mut oplog) = (None, 990u64);
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut seen = std::collections::HashSet::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (k, v) = a.split_once('=').map_or((a.clone(), None), |(k, v)| (k.into(), Some(v.to_string())));
+        if k != "--setParameter" && !seen.insert(k.clone()) {
+            fail(format!("{k} is given twice"));
+        }
         let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| fail(format!("{k} needs a value")));
         match &k[..] {
             "--dbpath" => dir = val(),
@@ -134,25 +146,9 @@ fn main() {
             "--replSet" => set = Some(val()).filter(|s| !s.is_empty()),
             "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--oplogSize needs a number of megabytes")),
             "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
-            "--tlsMode" => tls.mode = val(),
-            "--tlsCertificateKeyFile" => tls.cert = val(),
-            "--tlsCAFile" => tls.ca = val(),
-            "--tlsCRLFile" => tls.crl = val(),
-            "--tlsAllowConnectionsWithoutCertificates" => tls.optional = true,
-            "--tlsAllowInvalidCertificates" => tls.invalid = true,
-            "--tlsDisabledProtocols" => {
-                for p in val().split(',') {
-                    match p.trim() {
-                        "TLS1_0" | "TLS1_1" => {}
-                        "TLS1_2" => tls.no_12 = true,
-                        "TLS1_3" => tls.no_13 = true,
-                        p => fail(format!("--tlsDisabledProtocols does not know '{p}'")),
-                    }
-                }
-            }
             "--help" | "-h" => return println!("{USAGE}"),
             "--version" => return println!("sandpiperdb {} (MongoDB {} protocol)", env!("CARGO_PKG_VERSION"), admin::VERSION),
-            _ => fail(format!("unknown option {k}\n\n{USAGE}")),
+            _ => tls.set(&k, &mut val).unwrap_or_else(|| Err(format!("unknown option {k}\n\n{USAGE}"))).unwrap_or_else(|e| fail(e)),
         }
     }
     let mut files = 1024;

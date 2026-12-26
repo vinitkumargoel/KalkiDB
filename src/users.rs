@@ -8,6 +8,7 @@ use crate::query;
 use crate::rights::{self, On};
 use crate::store::{Catalog, Role, User, put_roles};
 use crate::update::Update;
+use std::sync::atomic::Ordering::*;
 
 type Name = (String, String);
 
@@ -75,6 +76,9 @@ fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
     let mut cat = cx.srv.db.change_catalog();
     let old = (cat.users.clone(), cat.roles.clone());
     let r = f(&mut cat).and_then(|_| cx.srv.db.save(&cat));
+    if !cat.users.is_empty() {
+        cx.srv.settled.store(true, Relaxed);
+    }
     if r.is_err() {
         (cat.users, cat.roles) = old;
     }
@@ -154,19 +158,27 @@ type Creds = (Option<auth::Cred>, Option<auth::Cred>);
 
 // ---- users ----
 
+/// Has the server no user yet, and is this someone at the machine itself? They may make the first one.
+pub fn nobody(cx: &Cx) -> bool {
+    cx.srv.auth && !cx.srv.settled.load(Relaxed) && cx.sess.local && cx.sess.users.is_empty() && params::on("enableLocalhostAuthBypass")
+}
+
 fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
     // the first user may be made from this machine without signing in
-    let first = cx.srv.auth && params::on("enableLocalhostAuthBypass") && cx.sess.users.is_empty() && cx.sess.local && cx.db == "admin" && cx.srv.db.catalog()?.users.is_empty();
+    let first = nobody(cx) && matches!(cx.db, "admin" | "$external");
     if !first {
         cx.need(On::Db(cx.db), "createUser")?;
     }
-    if cx.db == "local" {
-        return bad("Cannot create users in the local database");
+    if cx.db == "$external" && cx.srv.tls.as_ref().is_some_and(|t| t.is_member(&name)) {
+        return bad("Cannot create an x.509 user with a subjectname that would be recognized as an internal cluster member");
     }
     let Some(r) = field(cx, "roles", ARRAY)? else { return missing(cx, "roles") };
     let roles = if first { role_names(&r, cx.db)? } else { roles_of(cx, "grantRole")?.unwrap_or_default() };
     let limits = if first { get(cx.body, b"authenticationRestrictions").map(|e| auth::limits(cx.name, &e).and_then(|l| auth::ranges_valid(&l).map(|_| l))).transpose()? } else { limits(cx)? };
+    if cx.db == "local" {
+        return bad("Cannot create users in the local database");
+    }
     let custom = field(cx, "customData", DOC)?.map_or(vec![], |c| c.v.to_vec());
     let mechs = mechanisms(cx)?;
     let creds = password(cx, &name, mechs.as_deref())?;
@@ -175,7 +187,7 @@ fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let (sha1, sha256) = creds.unwrap_or_default();
     accounts(cx, |cat| {
-        if first && !cat.users.is_empty() {
+        if first && cx.srv.settled.load(Relaxed) {
             return err(UNAUTHORIZED, "Command createUser requires authentication"); // someone else was first
         }
         if cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
@@ -874,12 +886,26 @@ fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-/// The rights check for creating a collection: whoever may insert into it may also create it.
+/// The rights check for creating a collection: whoever may insert into it may also create it, unless it is a view.
 pub fn may_create(cx: &mut Cx, name: &str) -> Res<()> {
-    if cx.may(&On::Ns(cx.db, name), "insert") {
+    let view = get(cx.body, b"viewOn").is_some_and(|e| e.t == STR);
+    if view || !cx.may(&On::Ns(cx.db, name), "insert") {
+        cx.need(On::Ns(cx.db, name), "createCollection")?;
+    }
+    if opt_bool(cx.body, "capped", false) {
+        cx.need(On::Ns(cx.db, name), "convertToCapped")?;
+    }
+    may_show(cx, name)
+}
+/// A view lets others read what its maker may read. So who could read the view may only make or change it with the rights to
+/// read what it shows.
+pub fn may_show(cx: &mut Cx, name: &str) -> Res<()> {
+    let Some(on) = opt_str(cx.body, "viewOn").filter(|v| !v.is_empty()) else { return Ok(()) };
+    if !cx.srv.auth || !cx.may(&On::Ns(cx.db, name), "find") {
         return Ok(());
     }
-    cx.need(On::Ns(cx.db, name), "createCollection")
+    let p = get(cx.body, b"pipeline").filter(|p| p.t == ARRAY).unwrap_or(El::MISSING);
+    crate::cmd::reads(on, &p).iter().try_for_each(|(c, act)| cx.need(On::Ns(cx.db, c), act))
 }
 /// Reads a system collection with what an ordinary find, count or distinct would ask of it.
 pub fn stages(b: &[u8]) -> Res<V<'static>> {
