@@ -432,7 +432,7 @@ fn command_shape(name: &str, b: &[u8], db: &str) -> Res<String> {
                 let Some(e) = s.items().next() else { continue };
                 let _ = write!(o, "|{}", String::from_utf8_lossy(e.key));
                 match e.key {
-                    b"$match" if e.t == DOC => o += &filter_shape(&crate::query::parse_filter(e.v)?, true),
+                    b"$match" if e.t == DOC => o += &filter_shape(&crate::query::parse_match(e.v)?, true),
                     b"$limit" | b"$skip" | b"$sample" => {}
                     _ => o += &whole(&e),
                 }

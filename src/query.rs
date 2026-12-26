@@ -6,8 +6,8 @@ use crate::expr::{self, Ex};
 use crate::geo::{self, Near};
 use crate::js::Func;
 use crate::regex::Regex;
-use crate::schema::{self, Schema};
 use crate::search::Find;
+use crate::schema::{self, Schema};
 use crate::work;
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -46,12 +46,12 @@ pub enum M {
     Path(Path, P),
     Expr(Box<Ex>),
     Sample(f64),
+    /// $text, answered through the collection's text index.
+    Text(std::sync::Arc<Find>),
     Schema(Box<Schema>),
     Where(Func),
     /// Only where a query can also order by distance.
     Near(Box<Near>),
-    /// $text, answered through the collection's text index.
-    Text(std::sync::Arc<Find>),
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Path {
@@ -107,14 +107,7 @@ pub fn no_where(e: &El) -> Res<()> {
 pub fn parse_filter(f: &[u8]) -> Res<M> {
     with_where(None, || parse_query(f))
 }
-fn one_text(m: M) -> Res<M> {
-    if m.texts() > 1 { bad("Too many text expressions") } else { Ok(m) }
-}
-/// The filter of a $match, where $text may stand but no $near.
-pub fn parse_match(f: &[u8]) -> Res<M> {
-    unordered(one_text(level(f, true)?)?)
-}
-/// A filter for a place that cannot order documents by distance, and so takes no $near, and has no text index to use.
+/// A filter for a place that cannot order documents by distance, and so takes no $near.
 pub fn parse(f: &[u8]) -> Res<M> {
     let m = unordered(level(f, true)?)?;
     if m.has_text() { bad("$text is not allowed in this context") } else { Ok(m) }
@@ -128,7 +121,11 @@ fn unordered(m: M) -> Res<M> {
     }
     Ok(m)
 }
-/// The filter of a query, which may have one $near.
+/// The filter of a $match, which takes a $text.
+pub fn parse_match(f: &[u8]) -> Res<M> {
+    unordered(parse_query(f)?)
+}
+/// The filter of a query, which may have one $near or one $text.
 pub fn parse_query(f: &[u8]) -> Res<M> {
     /// Counts the $near that every result must meet; any other is an error.
     fn nears(m: &M) -> Res<usize> {
@@ -140,7 +137,10 @@ pub fn parse_query(f: &[u8]) -> Res<M> {
             _ => Ok(0),
         }
     }
-    let m = one_text(level(f, true)?)?;
+    let m = level(f, true)?;
+    if m.texts() > 1 {
+        return bad("Too many text expressions");
+    }
     if nears(&m)? > 1 { bad("Too many geoNear expressions") } else { Ok(m) }
 }
 /// Operators that stand where a field name could; $expr and others only work on whole documents.
@@ -164,7 +164,6 @@ fn level(f: &[u8], top: bool) -> Res<M> {
                 }
                 v.push(M::Not(Box::new(all)));
             }
-            "$text" => v.push(M::Text(std::sync::Arc::new(Find::parse(&e)?))),
             "$expr" => v.push(M::Expr(Box::new(expr::parse(&e)?))),
             "$comment" => {}
             "$sampleRate" => match e.as_f64() {
@@ -183,6 +182,7 @@ fn level(f: &[u8], top: bool) -> Res<M> {
             "$jsonSchema" if e.t == DOC => v.push(M::Schema(Box::new(schema::parse(e.v, true)?))),
             "$jsonSchema" => return err(TYPE, "$jsonSchema must be an object"),
             "$where" => v.push(M::Where(where_of(&e)?)),
+            "$text" => v.push(M::Text(std::sync::Arc::new(Find::parse(&e)?))),
             "$not" => return bad("unknown top level operator: $not. If you are trying to negate an entire expression, use $nor."),
             _ => return bad(format!("unknown top level operator: {k}. If you have a field name that starts with a '$' symbol, consider using $getField or $setField.")),
         }
@@ -671,7 +671,10 @@ impl P {
             P::Exists => e.t != MISSING,
             P::Type(ts) => ts.contains(&e.t) && e.t != MISSING,
             P::Size(n) => e.t == ARRAY && iter(e.v).count() as i64 == *n,
-            P::Mod(d, r) => e.is_num() && truncated(e).is_ok_and(|i| i.checked_rem(*d).unwrap_or(0) == *r),
+            P::Mod(d, r) => {
+                let i = if e.t == DEC { e.as_dec().to_i64().map(|x| x.0) } else { truncated(e).ok().filter(|_| e.is_num()) };
+                i.is_some_and(|i| i.checked_rem(*d).unwrap_or(0) == *r)
+            }
             P::Regex(r, val) => match e.t {
                 STR | SYMBOL => e.as_str().is_some_and(|s| r.is_match(s)),
                 REGEX => e.v == &val.b[..],
@@ -713,10 +716,10 @@ impl M {
             },
             M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| expr::truthy(&v.el())),
             M::Sample(r) => expr::random() < *r,
+            M::Text(f) => root.t == DOC && f.score(root.v).is_some(),
             M::Schema(s) => s.test(root),
             M::Where(f) => root.t == DOC && f.test(root.v).is_ok_and(|b| b),
             M::Near(n) => n.wanted(root.v).is_some(),
-            M::Text(f) => root.t == DOC && f.score(root.v).is_some(),
         }
     }
     /// Tests an array's item. A filter on fields reads an item that is an array as if it were a document.
@@ -757,6 +760,28 @@ impl M {
             _ => false,
         }
     }
+    fn texts(&self) -> usize {
+        match self {
+            M::Text(_) => 1,
+            M::And(v) | M::Or(v) => v.iter().map(M::texts).sum(),
+            _ => 0,
+        }
+    }
+    /// Has its $text been read for an index?
+    pub fn aimed(&self) -> bool {
+        match self {
+            M::Text(f) => f.query().is_some(),
+            M::And(v) | M::Or(v) => v.iter().any(M::aimed),
+            _ => false,
+        }
+    }
+    pub fn has_text(&self) -> bool {
+        match self {
+            M::Text(_) => true,
+            M::And(v) | M::Or(v) => v.iter().any(M::has_text),
+            _ => false,
+        }
+    }
     /// A filter an upsert cannot start from.
     pub fn computes(&self) -> bool {
         match self {
@@ -781,28 +806,6 @@ impl M {
             M::And(v) => v.iter().find_map(M::near),
             M::Or(v) if v.len() == 1 => v[0].near(),
             _ => None,
-        }
-    }
-    fn texts(&self) -> usize {
-        match self {
-            M::Text(_) => 1,
-            M::And(v) | M::Or(v) => v.iter().map(M::texts).sum(),
-            _ => 0,
-        }
-    }
-    /// Has its $text been read for an index?
-    pub fn aimed(&self) -> bool {
-        match self {
-            M::Text(f) => f.query().is_some(),
-            M::And(v) | M::Or(v) => v.iter().any(M::aimed),
-            _ => false,
-        }
-    }
-    pub fn has_text(&self) -> bool {
-        match self {
-            M::Text(_) => true,
-            M::And(v) | M::Or(v) => v.iter().any(M::has_text),
-            _ => false,
         }
     }
     /// Roughly how many tests this makes on a document.
