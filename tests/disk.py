@@ -1,10 +1,12 @@
 """Takes the disk and the memory away from the server and checks that nothing it confirmed is lost.
-usage: disk.py <server binary> <port> <section>...   sections: full fail damage memory   (env N: rounds, SEED)
+usage: disk.py <server binary> <port> <section>...   sections: full fail damage memory cold   (env N: rounds, SEED)
   full    a small disk fills up: writes are refused, reads and deletes go on, and space freed is used again
   fail    fail.so (see fail.c) makes one system call fail at a random moment
   damage  random bytes, cut-off, missing and swapped files: the server says so or starts with nothing wrong in what it has
   memory  a 160 MB memory limit with ten times that in data and heavy queries (needs cgroups)
-Build the server with --features tiny-segments. "full" and "memory" need root."""
+  cold    data three times the memory the server sees, scattered by updates: starts, index builds, sorts on _id and drops find
+          everything, and read the disk in large pieces (needs cgroups)
+Build the server with --features tiny-segments. "full", "memory" and "cold" need root."""
 import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
 import bson, pymongo
 from pymongo.errors import AutoReconnect, OperationFailure, PyMongoError
@@ -152,6 +154,52 @@ def memory():
         assert c.db.c.estimated_document_count() == n
     assert c.db.c.count_documents({}) == n; print("memory: OK,", n, "documents,", deaths, "times out of memory,", stats, "peak MB", int(open(g + "/memory.max_usage_in_bytes").read()) >> 20); stop(p, c); time.sleep(.5); os.rmdir(g)
     no_panic("memory")
+def cold():
+    # the limit is what the server sees of its container; version 1 and 2 of cgroups name it differently
+    g = f"/sys/fs/cgroup/memory/sandpiper-{port}"; seen, name = ("/sys/fs/cgroup/memory", "/memory.limit_in_bytes") if os.path.exists("/sys/fs/cgroup/memory/tasks") else ("/sys/fs/cgroup", "/memory.max")
+    if seen == "/sys/fs/cgroup": g = f"/sys/fs/cgroup/sandpiper-{port}"
+    os.makedirs(g, exist_ok=True); open(g + name, "w").write(str(80 << 20)); data = root + "/cold"
+    wrap = ("unshare", "-m", "sh", "-c", f'echo $$ > {g}/cgroup.procs; mount --bind {g} {seen}; exec "$@"', "sh")
+    begin = lambda: start(data, wait=60, wrap=wrap)
+    faults = lambda: int(open(f"/proc/{p.pid}/stat").read().rsplit(")", 1)[1].split()[9])
+    live = lambda: c.admin.command("serverStatus")["sandpiperdb"]["liveBytes"]
+    p, c, why = begin(); assert p, why; have = {"a": {}, "b": {}, "ring": {}}; most = 0
+    c.db.create_collection("ring", capped=True, size=20 << 20); c.db.a.create_index("k"); c.db.a.create_index([("u", 1)], unique=True); c.db.b.create_index("l")
+    doc = lambda i: {"_id": i, "k": R.randrange(1000), "u": f"u{i}", "l": [R.randrange(50), R.randrange(50)], "s": R.randbytes(R.choice([10, 900, 1100, 1300, 9000]))}
+    for t in range(0, 48000, 1000):
+        for name in have:
+            if name == "ring" and t >= 9000: continue
+            v = [doc(i) for i in range(t, t + 1000)]; c.db[name].insert_many(v); have[name].update((d["_id"], d) for d in v)
+        if t == 9000: c.db.gone.insert_many([doc(i) for i in range(5000)])
+        if t % 16000 == 7000: c.db.b.drop(); have["b"] = {}; c.db.b.create_index("l")
+    for turn in range(3):
+        for name in "ab":  # neighbours by number end up far apart
+            ids = list(have[name]); R.shuffle(ids); ops = []
+            for i in ids[:15000]:
+                if R.random() < .1: del have[name][i]; ops.append(pymongo.DeleteOne({"_id": i}))
+                else: have[name][i]["k"] = k = R.randrange(1000); ops.append(pymongo.UpdateOne({"_id": i}, {"$set": {"k": k}}))
+            c.db[name].bulk_write(ops, ordered=False)
+        if turn == 1: c.db.gone.drop()
+        time.sleep(1.5); size = live(); stop(p, c, R.choice([signal.SIGKILL, signal.SIGTERM]))
+        for f in os.listdir(data):
+            fd = os.open(f"{data}/{f}", os.O_RDONLY); os.fsync(fd); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)
+        p, c, why = begin(); assert p, why; most = max(most, faults()); assert live() == size, (turn, live(), size)
+        a = c.db.a; w = have["a"]; n = faults(); a.create_index([("k", 1), ("u", 1)], name="ku")
+        assert [d["_id"] for d in a.find({}, {"_id": 1}).sort("_id", -1)] == sorted(w, reverse=True), turn; most = max(most, faults() - n)
+        ring = [d["_id"] for d in c.db.ring.find()]; assert ring == list(range(ring[0], 9000)), turn
+        for name in "ab":
+            w = have[name]; assert {d["_id"]: d for d in c.db[name].find()} == w, (turn, name); valid(c, name)
+            for k in R.sample(range(1000), 20): assert sorted(d["_id"] for d in c.db[name].find({"k": k})) == sorted(i for i, d in w.items() if d["k"] == k), (turn, name, k)
+        for k in range(0, 50, 7): assert sorted(d["_id"] for d in c.db.b.find({"l": k}).hint("l_1")) == sorted(i for i, d in have["b"].items() if k in d["l"]), (turn, k)
+        for i in R.sample(sorted(have["a"]), 200): assert c.db.a.find_one({"_id": i}) == have["a"][i]
+        try: a.insert_one({"u": have["a"][i]["u"]}); assert 0, "a key was taken twice"
+        except OperationFailure as e: assert e.code == 11000
+        a.drop_index("ku"); have["a"][10**6 + turn] = d = {**doc(turn), "_id": 10**6 + turn, "u": turn}; a.insert_one(d)
+    assert most < 15000, (most, "times it waited for a single page")
+    n = c.db.a.count_documents({}); c.db.a.drop(); c.db.ring.drop(); end = time.time() + 60
+    rest = sum(len(bson.encode(d)) + 24 for d in have["b"].values())
+    while live() > rest * 1.01: assert time.time() < end, (live(), rest); time.sleep(.1)
+    stop(p, c); print("cold: OK,", n, "documents, at most", most, "waits for a page"); time.sleep(.5); os.rmdir(g); no_panic("cold")
 running = []
 try:
     for s in sections: globals()[s]()

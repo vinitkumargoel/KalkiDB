@@ -4,6 +4,7 @@
 //! while its data lies together, 10 when it is spread out.
 use crate::bson::*;
 use crate::log::{Log, prefetch};
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Record ids are below this.
 const LIMIT: u32 = crate::mvcc::FIRST_NEW;
@@ -619,8 +620,18 @@ impl Ids {
         }
         old
     }
-    /// Recovery: builds the lookup tables once every record has been read.
-    pub fn recovered(&mut self, log: &Log, capped: bool) {
+    /// For a job that reads all documents, before the i-th of them: has the disk fetch it and the next ones, up to 4 MB, when
+    /// the data is larger than the file cache. `rid` gives the i-th record id, `size` is what will be read of each.
+    #[inline]
+    pub fn ahead(&self, log: &Log, i: usize, size: u64, rid: impl Fn(usize) -> Option<u32>) {
+        let n = ((4 << 20) / size.max(1)).clamp(1, 1024) as usize;
+        if i % n == 0 && !log.fits() {
+            log.prefetch_all(size, (i..i + n).map_while(rid).filter_map(|r| self.off(r)));
+        }
+    }
+    /// Recovery: builds the lookup tables once every record has been read, and counts the records as live. Gives the ids of
+    /// the documents in the order to read them in, and the documents' size.
+    pub fn recovered(&mut self, log: &Log, capped: bool) -> (Vec<u32>, u64) {
         self.up = capped;
         let mut n = self.len();
         while n > 0 && self.loc.get(n - 1).is_none() {
@@ -632,16 +643,31 @@ impl Ids {
         } else {
             self.loc.shift(std::mem::take(&mut self.base) as usize);
         }
+        let mut order = vec![];
         for rid in self.all() {
-            if let Some(o) = self.off(rid.saturating_add(8)) {
-                log.soon(o);
-            }
             match self.off(rid) {
-                Some(off) => self.link(rid, get(log.rec(off).data, b"_id").map_or(0, |e| e.hash())),
+                Some(_) => order.push(rid),
                 None if capped => {}
                 None => self.free.push(rid),
             }
         }
+        if !log.fits() {
+            // updates scatter documents over the log, and a cache that can't hold them would read most pages again and again
+            order.sort_unstable_by_key(|&rid| self.off(rid));
+        }
+        let mut bytes = 0;
+        for (i, &rid) in order.iter().enumerate() {
+            self.ahead(log, i, 1, |i| order.get(i).copied());
+            if let Some(o) = order.get(i + 8).and_then(|&r| self.off(r)) {
+                log.soon(o);
+            }
+            let off = self.off(rid).unwrap();
+            let r = log.rec(off);
+            log.info(off).live.fetch_add(r.size as u32, Relaxed);
+            bytes += r.data.len() as u64;
+            self.link(rid, get(r.data, b"_id").map_or(0, |e| e.hash()));
+        }
+        (order, bytes)
     }
     pub fn mem(&self) -> usize {
         let pages = self.pages.capacity() * size_of::<Page>() + self.pages.iter().map(|p| p.rest.as_ref().map_or(0, |r| size_of::<Vec<u32>>() + r.capacity() * 4)).sum::<usize>() + self.pool.mem();

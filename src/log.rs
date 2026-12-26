@@ -374,7 +374,7 @@ impl Log {
         }
         let segs = (0..SLOTS).map(|_| SegInfo::default()).collect();
         let mut log = Log {
-            roomy: crate::work::machine() / 2,
+            roomy: u64::MAX, // until everything has been read once, below
             dir,
             base: base.cast(),
             tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0 })),
@@ -552,6 +552,12 @@ impl Log {
         for a in [&log.ts, &log.safe_ts] {
             a.store(newest.ts, Relaxed);
         }
+        // from here on as in map()
+        log.roomy = crate::work::machine() / 2;
+        for (_, slot) in log.numbered().into_iter().skip((log.roomy / SEG) as usize) {
+            // SAFETY: advice only, on a slot of the reservation.
+            unsafe { libc::madvise(log.addr(slot as u64 * SEG).cast(), SEG as usize, libc::MADV_RANDOM) };
+        }
         let t = log.tail.get_mut().unwrap();
         (t.last, t.since, t.clock, t.pushed_ts) = (newest, newest.ts, newest.ts, newest.ts);
         t.next_slot = taken.iter().rposition(|&x| x).map_or(0, |i| i + 1);
@@ -590,11 +596,21 @@ impl Log {
             }
             // Data that fits in memory is read in larger pieces, so a file cache that was
             // emptied fills again quickly. Beyond that a miss should cost one page only.
-            if self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).count() as u64 * SEG > self.roomy {
+            if !self.fits() {
                 libc::madvise(at, n, libc::MADV_RANDOM);
             }
         }
         Ok(())
+    }
+    /// Does the file cache hold all data, as far as one can tell?
+    pub fn fits(&self) -> bool {
+        self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).count() as u64 * SEG <= self.roomy
+    }
+    /// The segments there are by sequence number, and their slots.
+    fn numbered(&self) -> Vec<(u64, usize)> {
+        let mut all: Vec<(u64, usize)> = self.segs.iter().enumerate().map(|(i, s)| (s.seq.load(Acquire), i)).filter(|x| x.0 > 0).collect();
+        all.sort_unstable();
+        all
     }
     /// Lays window memory over from..to of a slot that nobody reads yet.
     fn lay(&self, slot: usize, from: u64, to: u64) -> io::Result<()> {
@@ -1233,8 +1249,7 @@ impl Log {
     }
     pub fn bottom(&self) -> (u64, Stamp) {
         let _still = self.reading.read().unwrap();
-        let mut all: Vec<(u64, usize)> = self.segs.iter().enumerate().map(|(i, s)| (s.seq.load(Acquire), i)).filter(|x| x.0 > 0).collect();
-        all.sort_unstable();
+        let all = self.numbered();
         let first = all.windows(2).rposition(|w| w[0].0 + 1 != w[1].0).map_or(0, |i| i + 1);
         let Some(&(seq, slot)) = all.get(first) else { return (0, NEVER) };
         // SAFETY: a segment with a number has its file mapped, header included.
@@ -1266,6 +1281,16 @@ impl Log {
         let len = len.min((SEG - a % SEG) as usize);
         // SAFETY: advice only, inside one slot of the reservation.
         unsafe { libc::madvise(self.addr(a).cast(), len, libc::MADV_WILLNEED) };
+    }
+    /// The same for the first `size` bytes of the records at these offsets. Those near each other are read in one go, because
+    /// a small gap costs less than another trip to the disk. Little else is read, so that the cache keeps what others use.
+    pub fn prefetch_all(&self, size: u64, offs: impl Iterator<Item = u64>) {
+        let mut v: Vec<u64> = offs.collect();
+        v.sort_unstable();
+        for run in v.chunk_by(|a, b| b - a <= size + (16 << 10) && a / SEG == b / SEG) {
+            let from = run[0] & !4095;
+            self.prefetch(from, (run[run.len() - 1] + RHDR as u64 + size - from) as usize);
+        }
     }
     /// How many entries the oplog has.
     pub fn entries(&self) -> i64 {

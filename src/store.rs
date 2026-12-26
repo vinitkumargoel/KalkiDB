@@ -758,10 +758,7 @@ impl Db {
         let mut replay = |seen: &mut HashMap<u32, Ids>, log: &Log, off: u64, r: &crate::log::Rec| {
             let ids = seen.entry(r.coll).or_default();
             let at = match r.kind {
-                PUT => {
-                    log.info(off).live.fetch_add(r.size as u32, Relaxed);
-                    Some(off)
-                }
+                PUT => Some(off), // counted as live once it is known to be the newest
                 DEL => {
                     log.info(off).tomb.fetch_add(r.size as u32, Relaxed);
                     None
@@ -769,9 +766,6 @@ impl Db {
                 _ => return,
             };
             let old = ids.recover(r.rid, at);
-            if let Some(old) = old {
-                log.dead(old);
-            }
             if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
                 history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.unwrap_or(0) }, r.part);
             }
@@ -798,7 +792,7 @@ impl Db {
         )?;
         for (kind, coll, rid, data) in lost.finish(&stored)? {
             let p = log.put(kind, coll, rid, &data).map_err(|e| io::Error::other(e.msg))?;
-            log.info(p.off).live.fetch_sub(if kind == PUT { log.rec(p.off).size as u32 } else { 0 }, Relaxed); // replay counts it
+            log.info(p.off).live.fetch_sub(if kind == PUT { log.rec(p.off).size as u32 } else { 0 }, Relaxed); // counted below
             log.info(p.off).tomb.fetch_sub(if kind == DEL { log.rec(p.off).size as u32 } else { 0 }, Relaxed);
             replay(&mut seen, &log, p.off, &log.rec(p.off));
         }
@@ -821,10 +815,7 @@ impl Db {
         }
         cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
-        // what is left belongs to dropped collections
-        for d in seen.into_values() {
-            d.all().filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
-        }
+        drop(seen); // what is left belongs to dropped collections
         // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
         history.from = history.from.max(gone);
         kept.retain(|k| k.1 >= history.from && k.1 <= log.last().ts);
@@ -839,10 +830,10 @@ impl Db {
                         let Some((id, defs)) = work.lock().unwrap().pop() else { return };
                         let mut d = by_id[&id].write();
                         let rule = d.rule;
-                        collation::under(rule, || d.ids.recovered(&log, by_id[&id].capped.is_some()));
-                        d.bytes = d.ids.all().filter_map(|r| d.ids.off(r)).map(|o| log.rec(o).data.len() as u64).sum();
+                        let (order, bytes) = collation::under(rule, || d.ids.recovered(&log, by_id[&id].capped.is_some()));
+                        d.bytes = bytes;
                         for def in defs {
-                            match d.build(&log, def, &by_id[&id].ns, &mut || Ok(())) {
+                            match d.build(&log, def, &by_id[&id].ns, &order, &mut || Ok(())) {
                                 Ok(i) => d.idx.push(i),
                                 Err(e) => *fail.lock().unwrap() = Some(e.msg),
                             }
@@ -1461,7 +1452,12 @@ impl Db {
         };
         for c in gone {
             let d = std::mem::take(&mut *c.write());
-            d.ids.all().filter_map(|r| d.ids.off(r)).for_each(|off| self.log.dead(off));
+            for (i, rid) in d.ids.all().enumerate() {
+                d.ids.ahead(&self.log, i, 1, |i| (i < d.ids.len()).then(|| d.ids.at(i as i64)));
+                if let Some(off) = d.ids.off(rid) {
+                    self.log.dead(off);
+                }
+            }
         }
         self.log.drop_retired(self.committed.load(Acquire))?;
         if self.log.replicated() {
@@ -1533,7 +1529,10 @@ impl Db {
         let my_seq = self.log.segs[slot].seq.load(Relaxed);
         let oldest = self.log.segs.iter().all(|s| s.seq.load(Relaxed) == 0 || s.seq.load(Relaxed) >= my_seq);
         let end = self.log.end(slot);
-        let mut off = Log::first(slot);
+        // nothing in it is in use any more: no need to read it
+        let s = &self.log.segs[slot];
+        let empty = s.live.load(Acquire) == 0 && (oldest || s.tomb.load(Relaxed) == 0);
+        let mut off = if empty { end } else { Log::first(slot) };
         while off < end {
             let r = self.log.rec(off);
             let coll = r.coll;
@@ -2108,16 +2107,22 @@ impl Data {
             });
         }
     }
-    /// Builds an index over the documents there are. `tick` can stop it.
-    pub fn build(&self, log: &Log, def: Def, ns: &str, tick: &mut dyn FnMut() -> Res<()>) -> Res<Index> {
+    /// Bytes to read ahead of each document for its keys: all of it on average, but of large ones only the start, because the
+    /// search for a field skips what is in front of it.
+    fn front(&self) -> u64 {
+        (self.bytes / self.ids.count.max(1) as u64).min(4 << 10)
+    }
+    /// Builds an index over the documents there are, read in the order of `rids`. `tick` can stop it.
+    pub fn build(&self, log: &Log, def: Def, ns: &str, rids: &[u32], tick: &mut dyn FnMut() -> Res<()>) -> Res<Index> {
         let mut ix = Index::new(def);
         // keys back to back in one buffer, then an order over them
         let mut buf: Vec<u8> = Vec::new();
         let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count); // first 8 bytes, start / 4, length
-        for rid in self.ids.all() {
-            if rid % 4096 == 0 {
+        for (i, &rid) in rids.iter().enumerate() {
+            if i % 4096 == 0 {
                 tick()?;
             }
+            self.ids.ahead(log, i, self.front(), |i| rids.get(i).copied());
             let Some(doc) = self.doc(log, rid) else { continue };
             let k = ix.keys(doc)?;
             ix.note(&k);
@@ -2165,7 +2170,8 @@ impl Coll {
             let to = if d.ids.up { end } else { end.min(from + 1024) };
             let mut keys = vec![];
             let mut r = Ok(());
-            for rid in (from..to).map(|p| d.ids.at(p as i64)) {
+            for (p, rid) in (from..to).map(|p| (p as usize, d.ids.at(p as i64))) {
+                d.ids.ahead(log, p, d.front(), |p| (p < end as usize).then(|| d.ids.at(p as i64)));
                 if let Some(off) = d.ids.off(rid + 8) {
                     log.soon(off);
                 }
@@ -2231,7 +2237,7 @@ impl Coll {
             if !wait {
                 note(Event::Build, 1);
                 if d.ids.count <= 2000 {
-                    let i = d.build(log, def, &self.ns, tick).map_err(failed)?;
+                    let i = d.build(log, def, &self.ns, &d.ids.all().collect::<Vec<_>>(), tick).map_err(failed)?;
                     note(Event::KeysSorted, i.tree.len as u64);
                     note(Event::BytesSorted, i.tree.mem() as u64);
                     d.idx.push(i);
@@ -2260,7 +2266,7 @@ impl Coll {
                 Some(i) if i.done() => return Ok(()),
                 Some(_) => {}
                 None if d.ids.count <= 2000 => {
-                    d.by_id = Some(Box::new(d.build(log, d.id_def(), "", tick)?));
+                    d.by_id = Some(Box::new(d.build(log, d.id_def(), "", &d.ids.all().collect::<Vec<_>>(), tick)?));
                     return Ok(());
                 }
                 None => {
