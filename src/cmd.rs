@@ -515,6 +515,19 @@ fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
     }
 }
 
+/// Errors of scripts say which command ran them.
+fn in_script(e: Err, name: &str, ns: &str) -> Err {
+    if !crate::js::has_failed() || e.msg.contains("xecutor error during ") {
+        return e;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "getmore" => Err { msg: format!("Executor error during getMore :: caused by :: {}", e.msg), ..e },
+        "find" => e.during("find", ns),
+        "update" | "delete" => e.writing(name),
+        "findandmodify" => e.writing("findAndModify"),
+        _ => Err { msg: format!("Executor error during {name} command on namespace: {ns} :: caused by :: {}", e.msg), ..e },
+    }
+}
 enum Ran {
     Done(u64),
     Moves,
@@ -601,7 +614,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let failed = match r {
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => return Ran::Waits(cx.until.unwrap()),
-        Err(mut e) => {
+        Err(e) => {
+            let mut e = in_script(e, name, &cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
             let label = match txn {
                 Some(true) if if op_ends(name) { matches!(e.code, txn::NO_TXN | CONFLICT) } else { txn::transient(e.code) } => "TransientTransactionError",
                 Some(t) if txn::again(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
@@ -1130,7 +1144,7 @@ impl<'a> Cx<'a> {
         if e.t != DOC {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }
-        let mut m = query::parse_find(e.v)?;
+        let mut m = query::parse_filter(e.v)?;
         if m.has_expr() {
             let vars = self.vars(self.body)?;
             if !vars.is_empty() {
@@ -1342,6 +1356,9 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
         }
         _ => None,
     };
+    if filter.computes() && proj.as_ref().is_some_and(Proj::positional) {
+        return err(224, "$expr is not allowed in this context");
+    }
     let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0));
     let keys = opt_bool(b, "returnKey", false);
     let fields = proj.as_ref().filter(|_| !keys).and_then(|p| p.covered_fields());
@@ -1422,7 +1439,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             cx.run.keys = 1;
             if let Some(rid) = d.find_id(&srv.db.log, &id) {
                 o.raw(DOC, b"0", &[]);
-                exec::emit(d.doc(&srv.db.log, rid).unwrap(), &proj, &M::True, o)?;
+                exec::emit(d.doc(&srv.db.log, rid).unwrap(), &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
                 cx.run.docs = 1;
                 cx.nret = 1;
             }
@@ -1566,7 +1583,7 @@ impl Cur {
                 c.each(db, &mut cx.run, &mut |rid, d| {
                     o.raw(DOC, &idx(i), &[]);
                     let at = o.len();
-                    exec::emit(d, p, &m, o)?;
+                    exec::emit(d, p, &m, o).map_err(|e| e.during("find", &self.ns))?;
                     if rids {
                         o.pop();
                         o.i64("$recordId", rid as i64 + 1);
@@ -2238,10 +2255,17 @@ fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], by: (&str, bool)) -> Re
 }
 /// An error that carrying out a change met, in MongoDB's words.
 fn refused(e: Err, by: &str) -> Err {
-    if !matches!(e.code, 2 | 14 | 28 | 40 | 52..=55 | 66 | 121 | 10334) {
-        return e;
+    if e.code == CONFLICT || e.msg.starts_with("Plan executor error") { e } else { e.writing(by) }
+}
+fn no_expr(filter: &M) -> Res<()> {
+    if filter.computes() { err(224, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
+}
+/// The sort of a statement that changes one document.
+fn first_by(d: &[u8]) -> Res<expr::SortSpec> {
+    match get(d, b"sort") {
+        Some(s) if s.t == DOC => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
+        _ => sort(d, "sort"),
     }
-    Err { msg: format!("Plan executor error during {by} :: caused by :: {}", e.msg), ..e }
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
 fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
@@ -2281,7 +2305,7 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
                 db.wait()?;
             }
             r => {
-                r?;
+                r.map_err(|e| refused(e, by))?;
                 break;
             }
         };
@@ -2347,7 +2371,10 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             if many && matches!(u, Update::Replace(_)) {
                 return err(PARSE, "multi update is not supported for replacement-style update");
             }
-            let q = Query { filter, hint: hint(s)?, sort: sort(s, "sort")?, ..Default::default() };
+            if up {
+                no_expr(&filter)?;
+            }
+            let q = Query { filter, hint: hint(s)?, sort: first_by(s)?, ..Default::default() };
             if many && !q.sort.is_empty() {
                 return err(PARSE, "Cannot specify sort with multi=true");
             }
@@ -2371,12 +2398,15 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                             changed += (put(d, rid, old, &new, by)?.modified | wrote) as i64;
                             hits += 1;
                             Ok(())
-                        })?;
+                        })
+                        .map_err(|e| refused(e, by.0))?;
                         modified = changed;
                     } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                         let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                         Ok(put(d, rid, old, &new, by)?.modified | wrote)
-                    })? {
+                    })
+                    .map_err(|e| refused(e, by.0))?
+                    {
                         hits = 1;
                         modified = x as i64;
                     }
@@ -2475,7 +2505,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             absent(&q.filter, coll.as_ref(), ns)?;
             let Some(c) = coll else { return Ok(()) };
             if !many {
-                *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old))?.is_some() as i64;
+                *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old)).map_err(|e| refused(e, "delete"))?.is_some() as i64;
                 return Ok(());
             }
             if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
@@ -2486,6 +2516,7 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
                 *n += 1;
                 Ok(())
             })
+            .map_err(|e| refused(e, "delete"))
         };
         match one() {
             Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
@@ -2538,7 +2569,8 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let (remove, new, up) = (opt_bool(b, "remove", false), opt_bool(b, "new", false), opt_bool(b, "upsert", false));
     let u = match get(b, b"update") {
-        Some(_) if remove => return err(PARSE, "Cannot specify both an update and remove=true"),
+        Some(_) if remove => return err(PARSE, "Cannot specify both an 'update' and 'remove'=true"),
+        _ if remove && get(b, b"arrayFilters").is_some() => return err(PARSE, "Cannot specify 'arrayFilters' and 'remove'=true"),
         Some(u) => {
             let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
             u.bind(&cx.vars(b)?);
@@ -2548,7 +2580,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         None => return err(PARSE, "Either an update or remove=true must be specified"),
     };
     if remove && (up || new) {
-        return err(PARSE, if up { "Cannot specify both upsert=true and remove=true" } else { "Cannot specify both new=true and remove=true; 'remove' always returns the deleted document" });
+        return err(PARSE, if up { "Cannot specify both 'upsert'=true and 'remove'=true " } else { "Cannot specify both 'new'=true and 'remove'=true; 'remove' always returns the deleted document" });
     }
     for a in [remove.then_some("remove"), (!remove).then_some("update"), up.then_some("insert")].into_iter().flatten() {
         cx.need(On::Ns(cx.db, name), a)?;
@@ -2557,7 +2589,13 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
         _ => None,
     };
-    let q = Query { filter, sort: sort(b, "sort")?, hint: hint(b)?, ..Default::default() };
+    if new && proj.as_ref().is_some_and(|p| p.first) {
+        return bad("cannot use a positional projection and return the new document");
+    }
+    if up {
+        no_expr(&filter)?;
+    }
+    let q = Query { filter, sort: first_by(b)?, hint: hint(b)?, ..Default::default() };
     if cx.srv.db.log.replicated() {
         oplog::by(u.as_ref());
     }
@@ -2593,7 +2631,8 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
                 put(d, rid, old, &doc, by)?;
                 Ok(())
-            })?
+            })
+            .map_err(|e| refused(e, by.0))?
             .is_some();
         }
         if hit {

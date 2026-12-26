@@ -16,6 +16,8 @@ enum Child {
     First, // a.$
 }
 type Node = Vec<(Box<[u8]>, Child)>;
+/// Where a positional projection's item is: None when no array waits for it, Some(None) when the filter found none.
+type At = Option<Option<usize>>;
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     Include,
@@ -26,35 +28,231 @@ enum Mode {
 pub struct Proj {
     mode: Mode,
     n: Node,
-    /// `a.$`: the array path whose matched item is kept
-    first: Option<String>,
+    /// There is a `a.$`: the first array on that path keeps only the item that matched.
+    pub first: bool,
 }
 
 fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
     if path.len() > 400 && path.split('.').count() > 200 {
         return err(15, "FieldPath is too deep");
     }
-    let (s, rest) = path.split_once('.').map_or((path, None), |(a, b)| (a, Some(b)));
-    if s.is_empty() || rest == Some("") {
+    names(path)?;
+    let (whole, mut n, mut p) = (path, n, path);
+    let c = loop {
+        let (s, rest) = p.split_once('.').map_or((p, None), |(a, b)| (a, Some(b)));
+        work::spend(1 + n.len() / 4)?;
+        let i = n.iter().position(|x| *x.0 == *s.as_bytes());
+        match (i, rest) {
+            (None, None) => break c,
+            (Some(_), None) => return err(31250, format!("Path collision at {whole}")),
+            (None, Some(_)) => n.push((s.as_bytes().into(), Child::Sub(vec![]))),
+            _ => {}
+        }
+        let i = i.unwrap_or(n.len() - 1);
+        let Child::Sub(sub) = &mut n[i].1 else {
+            return err(31249, format!("Path collision at {whole} remaining portion {}", whole.split_once('.').map_or("", |x| x.1)));
+        };
+        (n, p) = (sub, rest.unwrap_or(""));
+    };
+    n.push((p.as_bytes().into(), c));
+    Ok(())
+}
+/// Checks the names in a path.
+fn names(path: &str) -> Res<()> {
+    const USE: &str = "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not";
+    if path.is_empty() {
+        return err(40352, "FieldPath cannot be constructed with empty string");
+    }
+    if path.ends_with('.') {
         return err(40353, "FieldPath must not end with a '.'.");
     }
-    let clash = || err(31249, format!("Path collision at {path}"));
-    work::spend(1 + n.len() / 4)?;
-    let i = n.iter().position(|x| *x.0 == *s.as_bytes());
-    match (i, rest) {
-        (None, None) => n.push((s.as_bytes().into(), c)),
-        (Some(_), None) => return clash(),
-        (None, Some(r)) => {
-            let mut sub = vec![];
-            put(&mut sub, r, c)?;
-            n.push((s.as_bytes().into(), Child::Sub(sub)));
-        }
-        (Some(i), Some(r)) => match &mut n[i].1 {
-            Child::Sub(sub) => put(sub, r, c)?,
-            _ => return clash(),
-        },
+    match path.split('.').find(|s| s.is_empty() || s.starts_with('$')) {
+        Some("") => err(15998, format!("{USE} be empty strings.")),
+        Some(s) => err(16410, format!("{USE} start with '$', given '{s}'.")),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// A projection while it is read: what kinds of rules it has so far.
+#[derive(Default)]
+struct Spec {
+    n: Node,
+    find: bool,
+    including: bool,
+    excluding: bool,
+    id: Option<bool>,
+    first: bool,
+    elem: bool,
+    slice: bool,
+}
+impl Spec {
+    fn doc(&mut self, d: &[u8], pre: &str) -> Res<()> {
+        for e in iter(d) {
+            let k = key_str(e.key)?;
+            let p = format!("{pre}{k}");
+            if self.find && p.contains(".$.") {
+                return err(
+                    31394,
+                    "As of 4.4, it's illegal to specify positional operator in the middle of a path.Positional projection may only be used at the end, for example: a.b.$. If the query previously used a form like a.b.$.d, remove the parts following the '$' and the results will be equivalent.",
+                );
+            }
+            if self.find
+                && let Some(path) = p.strip_suffix(".$").filter(|_| k.len() > 1)
+            {
+                self.first(&e, k, path)?;
+                continue;
+            }
+            names(k)?;
+            match e.t {
+                DOC => self.rule(&e, k, &p)?,
+                BOOL => self.plain(&e, k, &p)?,
+                _ if e.is_num() => self.plain(&e, k, &p)?,
+                _ if self.excluding => return err(31310, format!("Cannot use an expression {k}: {} in an exclusion projection", expr::json(&e))),
+                _ => {
+                    self.including = true;
+                    self.put(k, &p, Child::Expr(expr::parse(&e)?))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Messages name the path as far as the document it stands in gives it.
+    fn put(&mut self, k: &str, p: &str, c: Child) -> Res<()> {
+        put(&mut self.n, p, c).map_err(|mut e| {
+            e.msg = if e.code == 31250 {
+                format!("Path collision at {k}")
+            } else if e.code == 31249 {
+                let own = if k.len() < p.len() { p.split_once('.').map_or("", |x| x.1) } else { k.split_once('.').map_or("", |x| x.1) };
+                format!("Path collision at {k} remaining portion {own}")
+            } else {
+                e.msg
+            };
+            e
+        })
+    }
+    fn plain(&mut self, e: &El, k: &str, p: &str) -> Res<()> {
+        let yes = e.truthy();
+        if p == "_id" {
+            self.id = Some(yes);
+        } else {
+            self.mode(yes, k)?;
+        }
+        self.put(k, p, if yes { Child::Keep } else { Child::Drop })
+    }
+    fn mode(&mut self, yes: bool, k: &str) -> Res<()> {
+        let (code, what, other) = if yes { (31253, "inclusion", "exclusion") } else { (31254, "exclusion", "inclusion") };
+        if if yes { self.excluding } else { self.including } {
+            return err(code, format!("Cannot do {what} on field {k} in {other} projection"));
+        }
+        *if yes { &mut self.including } else { &mut self.excluding } = true;
+        Ok(())
+    }
+    /// `path.$`
+    fn first(&mut self, e: &El, k: &str, path: &str) -> Res<()> {
+        match e.t {
+            DOC => return err(31271, "positional projection cannot be used with an expression or sub object"),
+            BOOL => {}
+            _ if !e.is_num() => return err(31308, "positional projection cannot be used with a literal"),
+            _ => {}
+        }
+        if !e.truthy() {
+            return err(31395, "positional projection cannot be used with exclusion");
+        }
+        self.mode(true, k)?;
+        if self.first {
+            return err(31276, "Cannot specify more than one positional projection per query.");
+        }
+        if self.elem {
+            return err(31256, "Cannot specify positional operator and $elemMatch.");
+        }
+        self.first = true;
+        self.put(k.strip_suffix(".$").unwrap_or(k), path, Child::First)
+    }
+    /// A document: rules for the fields below, or one operator.
+    fn rule(&mut self, e: &El, k: &str, p: &str) -> Res<()> {
+        let mut it = iter(e.v);
+        let Some(f) = it.next() else { return err(51270, format!("Invalid empty sub-projection: {k}")) };
+        if !f.key.starts_with(b"$") || it.next().is_some() {
+            return self.doc(e.v, &format!("{p}."));
+        }
+        if self.find && f.key == b"$slice" {
+            return self.slice(e, &f, k, p);
+        }
+        if self.find && f.key == b"$elemMatch" {
+            if p.contains('.') {
+                return err(31275, "Cannot use $elemMatch projection on a nested field.");
+            }
+            if f.t != DOC {
+                return err(31274, format!("elemMatch: Invalid argument, object required, but got {}", type_name(f.t)));
+            }
+            if self.first {
+                return err(31255, "Cannot specify positional operator and $elemMatch.");
+            }
+            self.elem = true;
+            return self.put(k, p, Child::Elem(query::elem(&f)?));
+        }
+        if self.excluding {
+            return err(31252, "Cannot use expression other than $meta in exclusion projection");
+        }
+        self.including = true;
+        let name = key_str(f.key)?;
+        let x = expr::parse(e).or_else(|e| if e.code == 168 && e.msg == format!("Unrecognized expression '{name}'") { err(31325, format!("Unknown expression {name}")) } else { Err(e) })?;
+        self.put(k, p, Child::Expr(x))
+    }
+    fn slice(&mut self, e: &El, f: &El, k: &str, p: &str) -> Res<()> {
+        // doubles lose their fraction and what does not fit becomes the nearest number that does
+        let int = |x: &El| {
+            if x.is_int() {
+                x.as_i64().unwrap_or(0)
+            } else if x.t == DEC {
+                x.as_f64().round_ties_even() as i64
+            } else {
+                x.as_f64() as i64
+            }
+        };
+        let args: Vec<El> = f.items().collect();
+        let c = match (f.t, &args[..]) {
+            _ if f.is_num() => Ok(Child::Slice(int(f), None)),
+            (ARRAY, [skip, n]) if skip.is_num() && n.is_num() && int(n) > 0 => Ok(Child::Slice(int(skip), Some(int(n)))),
+            (ARRAY, [_, n]) if !n.is_num() => Err(format!("Location31258: $slice expects the limit argument to be a number, got {}", type_name(n.t))),
+            (ARRAY, [_, _]) => Err("Location28724: $slice limit must be positive".into()),
+            (ARRAY, _) => Err("Location31272: $slice array argument should be of form [skip, limit]".into()),
+            _ => Err("Location31273: $slice only supports numbers and [skip, limit] arrays".into()),
+        };
+        let why = match c {
+            Ok(c) => match self.put(k, p, c) {
+                Ok(()) => {
+                    self.slice = true;
+                    return Ok(());
+                }
+                Err(x) => format!("Location{}: {}", x.code, x.msg),
+            },
+            Err(m) => m,
+        };
+        // not find's $slice, so the aggregation operator's
+        let n = if f.t == ARRAY { args.len() } else { 1 };
+        let both = |code, m: &str| {
+            err::<Ex>(
+                code,
+                format!(
+                    "Invalid $slice syntax. The given syntax {} did not match the find() syntax because :: {why} :: The given syntax did not match the expression $slice syntax. :: caused by :: {m}",
+                    expr::json(&El { key: b"", ..*e })
+                ),
+            )
+        };
+        if !(2..=3).contains(&n) {
+            return both(28667, &format!("Expression $slice takes at least 2 arguments, and at most 3, but {n} were passed in.")).map(drop);
+        }
+        let x = expr::parse(e).or_else(|e| both(e.code, &e.msg))?;
+        if let Some(a) = args.first().filter(|a| !matches!(a.t, DOC | ARRAY | NULL | UNDEF) && !a.as_str().is_some_and(|s| s.starts_with('$'))) {
+            return err(28724, format!("First argument to $slice must be an array, but is of type: {}", type_name(a.t)));
+        }
+        if self.excluding {
+            return err(31252, "Cannot use expression other than $meta in exclusion projection");
+        }
+        self.including = true;
+        self.put(k, p, Child::Expr(x))
+    }
 }
 
 impl Proj {
@@ -75,7 +273,7 @@ impl Proj {
             Ok(())
         }
         go(d.v, "", &mut n)?;
-        Ok(Proj { mode: Mode::Add, n, first: None })
+        Ok(Proj { mode: Mode::Add, n, first: false })
     }
     pub fn unset(e: &El) -> Res<Proj> {
         let mut n = vec![];
@@ -87,102 +285,36 @@ impl Proj {
                 None => return err(31002, "$unset specification must be a string or an array containing only string values"),
             }
         }
-        Ok(Proj { mode: Mode::Exclude, n, first: None })
+        Ok(Proj { mode: Mode::Exclude, n, first: false })
     }
     /// `find` allows $slice, $elemMatch and positional projections.
     pub fn parse(d: &[u8], find: bool) -> Res<Proj> {
         if is_empty(d) && !find {
             return err(51272, "Invalid $project :: caused by :: projection specification must have at least one field");
         }
-        let mut n = vec![];
-        let (mut inc, mut exc, mut id, mut first, mut computed) = (None::<String>, None::<String>, None, None, false);
-        #[allow(clippy::too_many_arguments)]
-        fn go(d: &[u8], pre: &str, find: bool, n: &mut Node, inc: &mut Option<String>, exc: &mut Option<String>, id: &mut Option<bool>, first: &mut Option<String>, computed: &mut bool) -> Res<()> {
-            for e in iter(d) {
-                let k = key_str(e.key)?;
-                let p = format!("{pre}{k}");
-                if k.starts_with('$') {
-                    return err(16410, format!("FieldPath field names may not start with '$'. Consider using $getField or $setField. Field: {k}"));
-                }
-                if e.is_num() || e.t == BOOL {
-                    let yes = e.truthy();
-                    if p == "_id" {
-                        *id = Some(yes);
-                        continue;
-                    }
-                    if let (true, Some(a)) = (find, p.strip_suffix(".$")) {
-                        *first = Some(a.into());
-                        inc.get_or_insert(p.clone());
-                        put(n, a, Child::First)?;
-                        continue;
-                    }
-                    let other = if yes { &exc } else { &inc };
-                    if other.is_some() || !yes && *computed && !find {
-                        return err(if yes { 31253 } else { 31254 }, format!("Cannot do {} on field {p} in {} projection", if yes { "inclusion" } else { "exclusion" }, if yes { "exclusion" } else { "inclusion" }));
-                    }
-                    if yes { &mut *inc } else { &mut *exc }.get_or_insert(p.clone());
-                    put(n, &p, if yes { Child::Keep } else { Child::Drop })?;
-                    continue;
-                }
-                if e.t == DOC && !is_empty(e.v) {
-                    let f = iter(e.v).next().unwrap();
-                    if find && f.key == b"$slice" && (f.t != ARRAY || iter(f.v).next().is_some_and(|x| x.is_num())) {
-                        let c = match (f.as_i64(), f.t) {
-                            (Some(i), _) => Child::Slice(i, None),
-                            (_, ARRAY) => {
-                                let v: Vec<i64> = iter(f.v).filter_map(|x| x.as_i64()).collect();
-                                if v.len() != 2 || v[1] <= 0 {
-                                    return err(28724, "$slice limit must be positive");
-                                }
-                                Child::Slice(v[0], Some(v[1]))
-                            }
-                            _ => return err(28667, "Invalid $slice syntax. The given syntax did not match the find() syntax"),
-                        };
-                        put(n, &p, c)?;
-                        continue;
-                    }
-                    if find && f.key == b"$elemMatch" {
-                        let m = query::item(&if f.t == DOC { f } else { return err(31274, "elemMatch: Invalid argument, object required") })?;
-                        inc.get_or_insert(p.clone());
-                        put(n, &p, Child::Elem(m))?;
-                        continue;
-                    }
-                    if !f.key.starts_with(b"$") {
-                        go(e.v, &format!("{p}."), find, n, inc, exc, id, first, computed)?;
-                        continue;
-                    }
-                }
-                if let Some(x) = &exc {
-                    return err(31252, format!("Cannot use an expression {p} in exclusion projection with {x}"));
-                }
-                *computed = true;
-                put(n, &p, Child::Expr(expr::parse(&e)?))?;
+        let mut c = Spec { find, ..Default::default() };
+        c.doc(d, "").map_err(|mut e| {
+            if !find {
+                e.msg.insert_str(0, "Invalid $project :: caused by :: ");
             }
-            Ok(())
+            e
+        })?;
+        let include = c.including || !c.excluding && (c.id == Some(true) || c.elem && !c.slice);
+        let mut n = c.n;
+        if let Some(i) = n.iter().position(|x| &*x.0 == b"_id" && matches!((&x.1, include), (Child::Keep, false) | (Child::Drop, true))) {
+            n.remove(i);
         }
-        go(d, "", find, &mut n, &mut inc, &mut exc, &mut id, &mut first, &mut computed)?;
-        let slices = n.iter().any(|x| matches!(x.1, Child::Slice(..)));
-        let mode = if inc.is_some() || computed || exc.is_none() && id == Some(true) && !slices { Mode::Include } else { Mode::Exclude };
-        let has_id = n.iter().any(|x| &*x.0 == b"_id");
-        match mode {
-            Mode::Include if id != Some(false) && !has_id => n.insert(0, (b"_id"[..].into(), Child::Keep)),
-            Mode::Exclude if id == Some(false) => n.push((b"_id"[..].into(), Child::Drop)),
-            _ => {}
+        if include && c.id.is_none() && !n.iter().any(|x| &*x.0 == b"_id") {
+            n.insert(0, (b"_id"[..].into(), Child::Keep));
         }
-        Ok(Proj { mode, n, first })
+        Ok(Proj { mode: if include { Mode::Include } else { Mode::Exclude }, n, first: c.first })
+    }
+    pub fn positional(&self) -> bool {
+        self.first
     }
     /// Projects doc into o as a complete document. `m` is the query, for positional projections.
     pub fn apply(&self, doc: &[u8], m: &M, o: &mut Vec<u8>) -> Res<()> {
-        let at = match &self.first {
-            Some(p) => match m.position(doc, p) {
-                Some(i) => i,
-                None if get_path(doc, p.as_bytes()).is_some_and(|a| a.t == ARRAY) => {
-                    return err(51246, "Executor error during find command :: caused by :: positional operator '.$' couldn't find a matching element in the array");
-                }
-                None => 0,
-            },
-            None => 0,
-        };
+        let at = self.first.then(|| m.position(doc));
         let from = o.len();
         self.node(&self.n, doc, &Ctx::new(doc), at, o)?;
         if too_deep(&o[from..]) {
@@ -190,7 +322,7 @@ impl Proj {
         }
         work::check()
     }
-    fn node(&self, n: &Node, doc: &[u8], c: &Ctx, at: usize, o: &mut Vec<u8>) -> Res<()> {
+    fn node(&self, n: &Node, doc: &[u8], c: &Ctx, at: At, o: &mut Vec<u8>) -> Res<()> {
         let start = o.begin();
         let mut left = n.len();
         for e in iter(doc) {
@@ -238,14 +370,15 @@ impl Proj {
                     };
                     o.raw(ARRAY, e.key, &V::array(iter(e.v).skip(skip as usize).take(n as usize).map(V::of)).b);
                 }
-                Child::Elem(_) => {}
-                Child::First => {
-                    if e.t == ARRAY {
-                        o.raw(ARRAY, e.key, &V::array(iter(e.v).skip(at).take(1).map(V::of)).b);
-                    } else {
-                        o.el(&e);
+                Child::Elem(m) => {
+                    if self.mode == Mode::Exclude {
+                        matching(&e, m, o);
                     }
                 }
+                Child::First => match at {
+                    Some(at) if e.t == ARRAY => o.raw(ARRAY, e.key, &V::array([V::of(matched(&e, at)?)]).b),
+                    _ => o.el(&e),
+                },
             }
         }
         // computed fields that were not already there
@@ -260,12 +393,9 @@ impl Proj {
                         o.raw(v.t, k, &v.b);
                     }
                 }
-                Child::Elem(m) => {
-                    if let Some(e) = get(doc, k)
-                        && e.t == ARRAY
-                        && let Some(x) = iter(e.v).find(|x| m.matches_value(x))
-                    {
-                        o.raw(ARRAY, k, &V::array([V::of(x)]).b);
+                Child::Elem(m) if self.mode == Mode::Include => {
+                    if let Some(e) = get(doc, k) {
+                        matching(&e, m, o);
                     }
                 }
                 Child::Sub(s) if computes(s) && get(doc, k).is_none() => {
@@ -279,13 +409,18 @@ impl Proj {
         Ok(())
     }
     /// Writes the value of a field that has rules below it. False when nothing is left of it.
-    fn sub(&self, s: &Node, e: &El, c: &Ctx, at: usize, tag: usize, o: &mut Vec<u8>) -> Res<bool> {
+    fn sub(&self, s: &Node, e: &El, c: &Ctx, at: At, tag: usize, o: &mut Vec<u8>) -> Res<bool> {
         match e.t {
             DOC => self.node(s, e.v, c, at, o)?,
             ARRAY => {
                 let a = o.begin();
                 let mut i = 0;
-                for x in iter(e.v) {
+                // the first array on a positional path keeps one item
+                let (one, at) = match at {
+                    Some(at) if firsts(s) => (Some(matched(e, at)?), None),
+                    _ => (None, at),
+                };
+                for x in one.is_none().then(|| iter(e.v)).into_iter().flatten().chain(one) {
                     let len = o.len();
                     o.raw(x.t, &idx(i), &[]);
                     if self.sub(s, &x, c, at, len, o)? {
@@ -306,12 +441,24 @@ impl Proj {
         }
         Ok(true)
     }
-    /// The top-level-or-dotted fields this reads, when an index could supply them all; None otherwise.
+    /// The fields and dotted paths this reads, when an index could supply them all; None otherwise.
     pub fn covered_fields(&self) -> Option<Vec<String>> {
         if self.mode != Mode::Include {
             return None;
         }
-        self.n.iter().map(|(k, c)| if matches!(c, Child::Keep) { String::from_utf8(k.to_vec()).ok() } else { None }).collect()
+        fn go(n: &Node, pre: &str, out: &mut Vec<String>) -> Option<()> {
+            n.iter().try_for_each(|(k, c)| {
+                let p = format!("{pre}{}", std::str::from_utf8(k).ok()?);
+                match c {
+                    Child::Keep => out.push(p),
+                    Child::Sub(s) => go(s, &format!("{p}."), out)?,
+                    _ => return None,
+                }
+                Some(())
+            })
+        }
+        let mut v = vec![];
+        go(&self.n, "", &mut v).map(|()| v)
     }
     /// Fields an inclusion (computed fields included) reads.
     pub fn deps(&self, out: &mut Vec<String>) -> bool {
@@ -343,6 +490,25 @@ impl Proj {
         }
         go(&mut self.n, vars);
     }
+}
+/// Adds the first item of an array that the filter accepts, as an array.
+fn matching(e: &El, m: &M, o: &mut Vec<u8>) {
+    if e.t == ARRAY
+        && let Some(x) = iter(e.v).find(|x| m.matches_item(x))
+    {
+        o.raw(ARRAY, e.key, &V::array([V::of(x)]).b);
+    }
+}
+fn matched<'a>(e: &El<'a>, at: Option<usize>) -> Res<El<'a>> {
+    let Some(at) = at else { return err(51246, "positional operator '.$' couldn't find a matching element in the array") };
+    iter(e.v).nth(at).map_or_else(|| err(51247, "positional operator '.$' element mismatch"), Ok)
+}
+fn firsts(n: &Node) -> bool {
+    n.iter().any(|(_, c)| match c {
+        Child::First => true,
+        Child::Sub(s) => firsts(s),
+        _ => false,
+    })
 }
 fn computes(n: &Node) -> bool {
     n.iter().any(|(_, c)| match c {

@@ -740,6 +740,8 @@ pub struct Cursor {
     scan: Scan,
     /// Set after a sort: records in order.
     list: Option<std::vec::IntoIter<u32>>,
+    /// The collection's state while it was sorted: until it changes, the records are known to match.
+    ver: Option<u64>,
     pub skip: i64,
     pub left: i64, // -1: no limit
     /// Whoever shows the documents is to add their record ids.
@@ -752,10 +754,10 @@ impl Cursor {
     pub fn open(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run) -> Res<Cursor> {
         aim(&c, &mut q.filter)?;
         let plan = make_plan(db, &c, &q, run)?;
-        let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, done: false };
+        let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, ver: None, done: false };
         if let Some(v) = &run.view {
             cu.order_seen(db, &v.clone(), run)?;
-        } else if !cu.plan.sorted {
+        } else if !cu.plan.sorted || cu.q.sort.is_empty() && cu.q.filter.near().is_some() {
             cu.sort(db, run)?;
         }
         Ok(cu)
@@ -820,13 +822,19 @@ impl Cursor {
         let mut v: Vec<(Box<[u8]>, u32)> = vec![];
         let (mut mem, mut k, mut held) = (0, vec![], crate::work::Mem::default());
         let mut worst: Option<Box<[u8]>> = None;
-        let Cursor { scan, q, c, .. } = self;
+        let Cursor { scan, q, c, ver, .. } = self;
+        let near = if q.sort.is_empty() { q.filter.near() } else { None };
+        let mut same = true;
         while !scan.done {
             let d = c.look()?;
+            same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
             scan.step(c, &d, &db.log, &q.filter, run, &mut |rid, doc, _| {
                 k.clear();
-                sort_key(doc, &q.sort, &mut k)?;
+                match near {
+                    Some(n) => n.sort_key(doc, &mut k),
+                    None => sort_key(doc, &q.sort, &mut k)?,
+                }
                 if worst.as_ref().is_some_and(|w| k[..] > w[..]) {
                     return Ok(true);
                 }
@@ -841,13 +849,16 @@ impl Cursor {
                 if v.len() % 1024 == 0 {
                     held.set(mem)?;
                 }
-                if mem > SORT_MEM {
+                if mem > SORT_MEM && near.is_none() {
                     return err(292, "Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.");
                 }
                 Ok(true)
             })?;
             drop(d);
             run.tick((run.docs + run.keys - looked) as i64)?;
+        }
+        if !same {
+            *ver = None;
         }
         v.sort_unstable();
         v.truncate(top);
@@ -865,7 +876,8 @@ impl Cursor {
             let looked = run.docs + run.keys;
             let c = self.c.clone();
             let d = c.look()?;
-            let Cursor { skip, left, q, scan, list, .. } = self;
+            let Cursor { skip, left, q, scan, list, ver, .. } = self;
+            let same = *ver == Some(d.ver);
             let mut take = |rid: u32, doc: &[u8], _: &mut Run| -> Res<bool> {
                 if *skip > 0 {
                     *skip -= 1;
@@ -894,7 +906,7 @@ impl Cursor {
                         run.docs += scan.access.iter().any(|a| matches!(a, Access::Index { covered: true, .. })) as u64;
                         let met = if q.keys { key_met(&d, &scan.access, doc) } else { vec![] };
                         run.score = scan.hits.as_ref().and_then(|h| h.score(rid));
-                        if scan.again(&d, run, &q.filter).matches(doc) && !take(rid, if q.keys { &met } else { doc }, run)? {
+                        if (same || matches(scan.again(&d, run, &q.filter), doc)?) && !take(rid, if q.keys { &met } else { doc }, run)? {
                             go = false;
                             break;
                         }
@@ -1120,6 +1132,9 @@ fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f:
     Ok(Some(r))
 }
 fn matches(m: &M, doc: &[u8]) -> Res<bool> {
+    if m.has_expr() {
+        return m.check(doc);
+    }
     let hit = m.matches(doc);
     work::check().map(|_| hit)
 }
