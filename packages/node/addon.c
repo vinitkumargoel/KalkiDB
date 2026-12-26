@@ -21,16 +21,19 @@ typedef struct Job {
   int kind, result, flags;
   Handle *h;
   napi_deferred promise;
-  napi_threadsafe_function back;
+  struct Env *env;
   sandpiperdb_reply reply;
   char error[1024], list[64];
   size_t length, size; int has_list;
   uint8_t data[]; // the command and then the items, or the directory
 } Job;
-typedef struct { napi_threadsafe_function back; int running; sandpiperdb_reply reply; } Env;
+// One for each thread of JavaScript. Such a thread can end while our threads still work for it, and Node.js frees `back` then, even when it was
+// acquired: `ended` says so, and `lock` keeps it from happening during a call.
+typedef struct Env { napi_threadsafe_function back; int running; sandpiperdb_reply reply; pthread_mutex_t lock; int ended; atomic_int users; } Env;
 
 static void leave(Handle *h) { if (h && atomic_fetch_sub(&h->users, 1) == 1) { sandpiperdb_free(h->db); free(h); } }
-static void done(Job *j) { leave(j->h); sandpiperdb_reply_free(&j->reply); free(j); }
+static void drop(Env *e) { if (e && atomic_fetch_sub(&e->users, 1) == 1) { sandpiperdb_reply_free(&e->reply); pthread_mutex_destroy(&e->lock); free(e); } }
+static void done(Job *j) { leave(j->h); drop(j->env); sandpiperdb_reply_free(&j->reply); free(j); }
 
 // ---- threads ----
 
@@ -46,10 +49,12 @@ static void work(Job *j) {
   case FLUSH: j->result = sandpiperdb_flush(j->h->db); break;
   case CLOSE: sandpiperdb_close(j->h->db); break;
   }
-  napi_threadsafe_function back = j->back;
-  // when the program is ending, nobody waits for the answer any more
-  if (napi_call_threadsafe_function(back, j, napi_tsfn_nonblocking) == napi_ok) napi_release_threadsafe_function(back, napi_tsfn_release);
-  else done(j);
+  Env *e = j->env; atomic_fetch_add(&e->users, 1); // the job may be gone once it is handed over
+  pthread_mutex_lock(&e->lock);
+  int told = !e->ended && napi_call_threadsafe_function(e->back, j, napi_tsfn_nonblocking) == napi_ok;
+  pthread_mutex_unlock(&e->lock);
+  if (!told) done(j); // the thread is ending, so nobody waits for the answer any more
+  drop(e);
 }
 static void *worker(void *_) {
   pthread_mutex_lock(&lock);
@@ -95,7 +100,7 @@ static void settle(napi_env env, napi_value _f, void *_c, void *data) {
   if (--e->running == 0) napi_unref_threadsafe_function(env, e->back);
   napi_value v = NULL;
   if (j->result != SANDPIPERDB_OK) {
-    napi_value text; napi_create_string_utf8(env, j->kind == OPEN ? j->error : "the database is closed", NAPI_AUTO_LENGTH, &text);
+    napi_value text = NULL; napi_create_string_utf8(env, j->kind == OPEN ? j->error : "the database is closed", NAPI_AUTO_LENGTH, &text);
     napi_create_error(env, NULL, text, &v); napi_reject_deferred(env, j->promise, v);
   } else {
     if (j->kind == OPEN) { atomic_fetch_add(&j->h->users, 1); napi_create_external(env, j->h, free_handle, NULL, &v); }
@@ -112,10 +117,11 @@ static Job *job(int kind, Handle *h, size_t room) {
 }
 static napi_value start(napi_env env, Job *j) {
   if (!j) return fail(env, "out of memory");
-  Env *e; napi_get_instance_data(env, (void **)&e);
-  napi_value promise; napi_create_promise(env, &j->promise, &promise);
+  Env *e = NULL; napi_get_instance_data(env, (void **)&e);
+  napi_value promise = NULL;
+  if (!e || napi_create_promise(env, &j->promise, &promise) != napi_ok) { done(j); return NULL; } // a thread that is being ended gets nothing any more
   if (e->running++ == 0) napi_ref_threadsafe_function(env, e->back); // the program must not end before the answer
-  napi_acquire_threadsafe_function(e->back); j->back = e->back;
+  atomic_fetch_add(&e->users, 1); j->env = e;
   give(j);
   return promise;
 }
@@ -132,7 +138,7 @@ static Handle *handle(napi_env env, napi_value v) { void *h = NULL; napi_valuety
 // call(handle, command, list, items): the reply, or a promise of it
 static napi_value js_call(napi_env env, napi_callback_info info) {
   size_t n = 4, length, size = 0, named = 0; napi_value a[4]; napi_get_cb_info(env, info, &n, a, NULL, NULL);
-  Handle *h = handle(env, a[0]); void *command, *items = NULL; char list[64]; napi_valuetype t;
+  Handle *h = handle(env, a[0]); void *command, *items = NULL; char list[64]; napi_valuetype t = napi_undefined;
   if (!h || napi_get_buffer_info(env, a[1], &command, &length) != napi_ok) return fail(env, "a database and a command are needed");
   napi_typeof(env, a[2], &t);
   if (t == napi_string && (napi_get_value_string_utf8(env, a[2], list, sizeof list, &named) != napi_ok || napi_get_buffer_info(env, a[3], &items, &size) != napi_ok)) return fail(env, "a list needs its documents");
@@ -157,14 +163,17 @@ static napi_value simple(napi_env env, napi_callback_info info, int kind) {
 static napi_value js_flush(napi_env env, napi_callback_info info) { return simple(env, info, FLUSH); }
 static napi_value js_close(napi_env env, napi_callback_info info) { return simple(env, info, CLOSE); }
 
-static void ends(napi_env env, void *data, void *_) { Env *e = data; sandpiperdb_reply_free(&e->reply); free(e); }
+static void ends(void *data) { Env *e = data; pthread_mutex_lock(&e->lock); e->ended = 1; pthread_mutex_unlock(&e->lock); }
+static void gone(napi_env env, void *data, void *_) { ends(data); drop(data); }
 
 NAPI_MODULE_INIT() {
   Env *e = calloc(1, sizeof *e); if (!e) return fail(env, "out of memory");
   napi_value name; napi_create_string_utf8(env, "sandpiperdb", NAPI_AUTO_LENGTH, &name);
   if (napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, NULL, NULL, NULL, settle, &e->back) != napi_ok) { free(e); return fail(env, "cannot reach this thread from others"); }
   napi_unref_threadsafe_function(env, e->back);
-  napi_set_instance_data(env, e, ends, NULL);
+  pthread_mutex_init(&e->lock, NULL); atomic_init(&e->users, 1);
+  napi_set_instance_data(env, e, gone, NULL);
+  napi_add_env_cleanup_hook(env, ends, e); // the newest hook runs first, so before Node.js frees `back`
   napi_property_descriptor all[] = {{"open", 0, js_open, 0, 0, 0, napi_enumerable, 0}, {"call", 0, js_call, 0, 0, 0, napi_enumerable, 0}, {"flush", 0, js_flush, 0, 0, 0, napi_enumerable, 0}, {"close", 0, js_close, 0, 0, 0, napi_enumerable, 0}};
   napi_define_properties(env, exports, 4, all);
   return exports;
