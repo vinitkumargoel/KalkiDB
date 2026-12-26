@@ -1,138 +1,126 @@
-# SandpiperDB
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
+    <img src="docs/brand/logo-light.svg" alt="SandpiperDB" height="150">
+  </picture>
+</h1>
 
-A small, fast database that speaks the MongoDB 9.0 protocol, written in Rust. Its only libraries are `libc` and, for encrypted connections, `rustls`.
-MongoDB's own drivers, `mongosh`, `mongodump` and `mongorestore` work with it.
+**A small, fast database that your MongoDB drivers already know how to talk to.**
 
-**Status: beta.** Single servers and replica sets pass every test we have that kills, starves, attacks or confuses them (see [Tests](#tests)),
-but nobody has run this in production yet. Start with data you have a copy of, and keep backups. Sharding is switched off: it can lose writes.
+SandpiperDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. Point your application at it and keep your code.
 
-## Build and run
+- **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load.
+- **Light:** 22 MB of its own memory with a million documents loaded, where MongoDB uses 611 MB.
+- **Compatible:** MongoDB's drivers, `mongosh`, `mongodump` and `mongorestore` work with it, and
+  12,269 of 12,408 test cases give the same answer as a real MongoDB.
+
+> **Beta.** A single server is ready for a trial beside MongoDB, not yet to replace it: nobody has run it in production.
+> Use data you have a copy of. [What to know first](#before-you-rely-on-it)
+
+## Get started
+
+You need Linux, [Rust](https://rustup.rs) and a C compiler. There are no ready-made downloads yet; the build takes a few minutes.
 
 ```bash
-cargo build --release                          # about 3 minutes
-./target/release/sandpiperdb --dbpath ./data --port 27017
+git clone https://github.com/vinitkumargoel/sandpiperdb
+cd sandpiperdb
+cargo build --release
+./target/release/sandpiperdb --dbpath ./data
 ```
 
-`--bind_ip` sets the address (default 127.0.0.1), `--threads` the number of event loops (default one per core) and
-`--auth` makes users sign in. As with MongoDB, the first user can be created from the same machine.
+It now listens on `localhost:27017`, like MongoDB. If MongoDB is already running there, add `--port 27018` and use that port below.
+Connect with the tools you have:
+
+```bash
+mongosh mongodb://localhost:27017
+```
+
+```js
+// Node.js: npm install mongodb
+import { MongoClient } from "mongodb";
+
+const client = await MongoClient.connect("mongodb://localhost:27017");
+const birds = client.db("shore").collection("birds");
+await birds.insertOne({ name: "sandpiper", legs: 2 });
+console.log(await birds.findOne({ name: "sandpiper" }));
+await client.close();
+```
+
+### Try it with your own data
+
+Copy a database over from MongoDB, here with SandpiperDB on port 27018, then run your application's tests against the copy:
+
+```bash
+mongodump --uri mongodb://localhost:27017 --db shop --archive |
+  mongorestore --uri mongodb://localhost:27018 --archive
+```
+
+### Common options
+
+| To | Add |
+| --- | --- |
+| Make users sign in | `--auth` (create the first user from the same machine) |
+| Accept connections from other machines | `--bind_ip 0.0.0.0`, together with `--auth` |
+| Use transactions and change streams | `--replSet rs0`, then run `rs.initiate()` once in `mongosh` |
+| Encrypt connections | `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`, and `--tlsAllowConnectionsWithoutCertificates` if clients have none |
+
+`sandpiperdb --help` lists them all.
+
+## How fast, how small
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
+  <img alt="Reads by id per second: SandpiperDB 243,400, MongoDB 39,200, DocumentDB 14,700. Inserts per second: 224,700, 35,200 and 14,600. Own memory with 1 million documents: 22, 611 and 182 MB." src="docs/images/benchmark-light.svg">
+</picture>
+
+MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the same machine, 1 million documents and 64 connections.
+
+- **You see the gain under load.** With a single connection, reads are 1.5 times as fast as MongoDB's, and behind one
+  Node.js process the difference is small, because the driver is the bottleneck.
+- **Own memory leaves out the file cache.** SandpiperDB lets the operating system cache the data files. That counts as the
+  program's memory in some tools, but the system takes it back when another program needs it.
+
+[All results and how they were measured](docs/benchmarks.md)
 
 ## What works
 
-Every feature is run on SandpiperDB and on MongoDB 9.0.9 and the answers are compared (`tests/harness`). "Partly" means that
-some options are refused or some answers differ. What isn't supported is refused with an error, not passed over.
+| | What you can use | What differs |
+| --- | --- | --- |
+| **Reading and writing** | find, insert, update, delete, bulk writes, every query and update operator | some details of `explain` |
+| **Aggregation** | all 43 stages, 170 expression operators, accumulators and window functions, from `$group` to `$lookup` | |
+| **Indexes** | compound, unique, partial, array, text, geo, hashed, wildcard and expiring (TTL) | a few queries that force an index with `hint` |
+| **Collections** | capped, clustered, time series, views, validation, collation | small details of time series |
+| **Transactions and change streams** | both, on a replica set (one member is enough) | |
+| **Replica sets** | elections, failover, rollback, read and write concerns | a set can't include MongoDB servers |
+| **Security** | users, roles, passwords, certificates, TLS | no FIPS mode |
+| **Tools** | `mongosh`, `mongodump`, `mongorestore`, `mongoexport`, `mongoimport`, GridFS | |
+| **Sharding** | | switched off, because it could lose writes |
 
-| Area | Works | Partly | Not yet | Cases passed |
-| --- | ---: | ---: | ---: | ---: |
-| Reading and writing | 12 | 1 | 0 | 355 of 359 |
-| Other commands | 67 | 11 | 0 | 1,578 of 1,609 |
-| Query and projection operators | 37 | 0 | 0 | 680 of 680 |
-| Update operators | 23 | 0 | 0 | 834 of 834 |
-| Aggregation stages | 43 | 0 | 0 | 599 of 599 |
-| Accumulators | 25 | 0 | 0 | 380 of 380 |
-| Window functions | 36 | 0 | 0 | 567 of 567 |
-| Expression operators | 170 | 0 | 0 | 4,102 of 4,102 |
-| Aggregation variables | 7 | 0 | 0 | 16 of 16 |
-| Index types and options | 13 | 5 | 0 | 486 of 494 |
-| Collection types, validation and collation | 16 | 2 | 0 | 536 of 540 |
-| BSON types | 25 | 0 | 0 | 471 of 471 |
-| Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 17 | 3 | 1 | 874 of 963 |
-| **Total** | **534** | **23** | **1** | **12,269 of 12,408** |
+Of the 558 features we test, 535 give MongoDB's answer in every case, 22 differ in part and sharding is missing.
+[Every feature, what differs, and DocumentDB beside it](docs/compatibility.md)
 
-## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
+## Before you rely on it
 
-One 4-core Linux machine: the server had 2 cores and the load generator the other 2, over loopback, with 1 million
-documents. Figures are medians of three rounds on 26 December 2026, on a Xeon at 2.1 GHz. Each connection sends one request and waits for its answer.
-DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 with DocumentDB's extensions and gateway.
+A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so keep backups and check these:
 
-| Work | MongoDB | DocumentDB | SandpiperDB | against MongoDB | against DocumentDB |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Bulk load, documents/s | 358,000 | 178,900 | 1,200,500 | 3.4x | 6.7x |
-| Read by id, 64 connections, /s | 39,200 | 14,700 | 243,400 | 6.2x | 17x |
-| Read by id, 1 connection, /s | 18,400 | 4,730 | 26,600 | 1.5x | 5.6x |
-| Indexed query, /s | 19,600 | 8,310 | 129,700 | 6.6x | 16x |
-| Group by, /s | 803 | 346 | 6,430 | 8.0x | 19x |
-| Full scan of 1M documents, /s | 13 | 0.4 | 53 | 4.2x | 145x |
-| Insert, /s | 35,200 | 14,600 | 224,700 | 6.4x | 15x |
-| Insert confirmed on disk (`j: true`), /s | 25,400 | 12,100 | 93,800 | 3.7x | 7.7x |
-| Update, /s | 25,600 | 10,600 | 178,100 | 6.9x | 17x |
-| Mixed reads and writes, /s | 31,300 | 11,500 | 189,300 | 6.0x | 16x |
-| Build an index on 1M documents | 1.23 s | 6.0 s | 1.04 s | 1.2x | 5.8x |
-| Slowest 1% of reads take at least | 2.1 ms | 8.2 ms | 0.66 ms | 3.2x | 12x |
+- **Don't shard.** The server refuses the options for it until confirmed writes are safe while data moves between shards.
+- **Indexes must fit in memory.** They are rebuilt at every start, so big collections start more slowly.
+- **Big sorts and groups must fit in memory too.** One may use 512 MB; past that the query fails, even with `allowDiskUse`.
+- **A power cut can lose the last 100 ms of writes**, as with MongoDB's defaults. Write with `j: true` for what must not be lost.
 
-| Footprint | MongoDB | DocumentDB | SandpiperDB |
-| --- | ---: | ---: | ---: |
-| Own memory, idle | 78 MB | 34 MB | 0.5 MB |
-| Own memory, 1M documents loaded | 611 MB | 182 MB | 22 MB |
-| Own memory, end of the round | 905 MB | 349 MB | 42 MB |
-| Disk, 1M documents loaded | 315 MB | 1,010 MB | 319 MB |
+[All limits and differences](docs/limits.md)
 
-- **Settings:** DocumentDB puts every write on disk before it answers unless told otherwise. That was switched off
-  (`synchronous_commit`) except for `j: true`, so that all three promise the same. The rest are defaults. With a cache of a quarter of
-  the machine's memory (`documentdb-tuned` in `tests/bench/run.py`) it used 563 MB in an earlier
-  round on another machine; most speeds changed little, but it made 1.7 full scans a second.
-- DocumentDB's connections were signed in before the clock started; the other two ran without users. No connection was encrypted.
-- DocumentDB's own memory is that of all its processes with shared pages counted once. Its disk space includes PostgreSQL's
-  write-ahead log. Its index time includes waiting for the background job that builds indexes.
-- **Features:** in the 1,385 cases of `features.py` and `format.py` at commit e62d1e1, over the 554 features above, DocumentDB gives
-  MongoDB's answers for 310 features, partly for 93 and not for 151. SandpiperDB at aac8f3e: 356, 36 and 162. Leaving out differences
-  in form only, such as the order of fields, DocumentDB has 320, 83 and 151. It has transactions and text and geo queries, which
-  SandpiperDB didn't have yet at that commit. The stricter cases added since then haven't been run on DocumentDB.
-- The rounds are timed, so by the end of a round a faster server has inserted more documents.
-- SandpiperDB leaves documents in the operating system's file cache instead of a cache of its own. That memory counts as
-  resident, but the system takes it back whenever another program needs it. Reads are slower until it fills again.
-- Why reads stop short of 10x MongoDB's: about 70% of SandpiperDB's time per read is spent in the kernel's network code. An empty
-  command (`ping`) reaches 365,000 a second, so a database that did no work would be about 9x here. The lead depends on the machine:
-  an earlier round on a slower one gave 7.1x for reads and 9.8x for indexed queries.
-- Through one Node.js process the difference is small (from 11% slower to 75% faster in a benchmark of one application),
-  because the driver is the bottleneck.
+## Learn more
 
-Run it with `tests/bench/run.py`; its first lines say how.
+- [Compatibility](docs/compatibility.md): what works, feature by feature
+- [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
+- [Limits](docs/limits.md): what differs from MongoDB
+- [Testing](docs/testing.md): how we try to break it, and how to run the tests
+- How it works inside: [transactions and replication](docs/replication.md), [sharding](docs/sharding.md)
 
-## What it doesn't do
-
-- **Sharding is switched off.** The code is here, but tests showed that a confirmed write can be lost when a chunk moves to another shard, so
-  the server refuses the options for it until that is fixed ([docs/sharding.md](docs/sharding.md)). Its cases count as not passed above.
-- **Replica sets** work (`--replSet`, with `--keyFile` when users sign in), but a MongoDB server cannot be a member of one.
-  [docs/replication.md](docs/replication.md) lists where they differ. After a failover, a snapshot session may be refused as too old,
-  which MongoDB would go on with.
-- **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
-  documents with one extra index took 2.1 seconds and 45 MB.
-- **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
-  MongoDB's own storage engine and locks. The log goes to standard error, so there is no log rotation.
-- **There is no cache of plans**: each query is planned anew. `$planCacheStats` lists the queries that several indexes could
-  serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.
-- No compression of data files.
-- **Nothing is spilled to disk.** A stage that sorts or groups may hold 512 MB, and all of them a third of the machine's memory; past that
-  the query fails, also with `allowDiskUse`. The memory goes back to the system about a second after the query.
-- **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,
-  `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.
-- At most 512 GB of data files.
-- Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
-  database alone loses nothing that was answered.
-
-## Tests
-
-| Test | What it does |
-| --- | --- |
-| `tests/compare.py` | sends the same random commands to SandpiperDB and MongoDB and compares the answers |
-| `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
-| `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on SandpiperDB and MongoDB and compared |
-| `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write |
-| `tests/fuzz.py` | sends damaged messages |
-| `tests/stress.py` | many clients changing the same data, then checks the totals |
-| `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
-| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
-| `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
-| `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
-| `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
-| `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
-| `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
-| `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
-| `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
-| `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](tests/harness/README.md)) |
-| `tests/harness/speed.py` | compares the speed and memory of two builds, or of a build and MongoDB, with one kind of query at a time and under load |
+Found an answer that differs from MongoDB's? [Open an issue](https://github.com/vinitkumargoel/sandpiperdb/issues) with the command and both answers.
 
 ## License
 
-Apache 2.0, see `LICENSE`. The sort orders of languages come from Unicode data, see `src/collation-LICENSE.txt`, and the rules for reading dates from timelib (MIT), see `src/timelib-LICENSE.txt`. MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.
+[Apache 2.0](LICENSE). The sort orders of languages come from Unicode data ([license](src/collation-LICENSE.txt)) and the rules for reading dates from
+timelib ([MIT](src/timelib-LICENSE.txt)). MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.

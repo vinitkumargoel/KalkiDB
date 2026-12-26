@@ -1,0 +1,191 @@
+# Compatibility
+
+Every feature is run on SandpiperDB and on a real MongoDB 9.0.9, and the full answers are compared, along with what is stored afterwards
+([how](../tests/harness/README.md)). A feature **works** if every one of its cases gives MongoDB's answer. It is **partly** there if some do.
+
+12,269 of 12,408 cases give the same answer. Sharding is counted as missing, because it is switched off.
+
+| Area | Works | Partly | Not yet | Cases passed |
+| --- | ---: | ---: | ---: | ---: |
+| Reading and writing | 12 | 1 | 0 | 355 of 359 |
+| Other commands | 68 | 10 | 0 | 1,579 of 1,609 |
+| Query and projection operators | 37 | 0 | 0 | 680 of 680 |
+| Update operators | 23 | 0 | 0 | 834 of 834 |
+| Aggregation stages | 43 | 0 | 0 | 599 of 599 |
+| Accumulators | 25 | 0 | 0 | 380 of 380 |
+| Window functions | 36 | 0 | 0 | 567 of 567 |
+| Expression operators | 170 | 0 | 0 | 4,102 of 4,102 |
+| Aggregation variables | 7 | 0 | 0 | 16 of 16 |
+| Index types and options | 13 | 5 | 0 | 486 of 494 |
+| Collection types, validation and collation | 16 | 2 | 0 | 535 of 540 |
+| BSON types | 25 | 0 | 0 | 471 of 471 |
+| Users and security | 43 | 1 | 0 | 791 of 794 |
+| Large features and tools | 17 | 3 | 1 | 874 of 963 |
+| **Total** | **535** | **22** | **1** | **12,269 of 12,408** |
+
+## What is only partly there
+
+Most of these are details in replies about the server. Three can change which documents a query finds, all of them only when `hint` forces an index: multikey indexes,
+wildcard indexes and covered queries.
+
+| Feature | What differs |
+| --- | --- |
+| `explain` | names another index or shows other bounds for some queries |
+| `buildInfo` | says `opentelemetry: false` |
+| `create` | a refused view doesn't leave a `system.views` collection behind |
+| `validate` | one field of the reply is missing (`fastCountType`) |
+| `serverStatus` | lacks the parts about MongoDB's own storage engine and locks |
+| `profile` | a recorded query lacks fields such as `execStats` and `cpuNanos` |
+| `setQuerySettings` | choosing the engine `sbe` changes nothing |
+| `removeQuerySettings` | outside the `admin` database it is refused, with another answer |
+| `applyOps` | an `_id` index that it creates has version 2, not 1 |
+| `replSetGetStatus` | two fields are missing, such as `electionCandidateMetrics` |
+| `replSetReconfig` | a call without a configuration gets another error code |
+| Multikey (arrays) | with an index forced by `hint`, a search for `null` at a position in an array (`a.0`) finds more documents than MongoDB does |
+| Wildcard | answers when forced for a query where MongoDB refuses |
+| Compound wildcard | `explain` writes the key in another way |
+| Collation | a duplicate key error shows the plain value of a document, not the encoded one |
+| Covered queries | with an index forced by `hint`, `{"a.b": {$gte: MinKey}}` leaves out some documents that MongoDB returns |
+| Time series | order of fields, and the type of one `ok` |
+| Default collation of a collection | the same difference in duplicate key errors |
+| SCRAM-SHA-256 | an unknown user is refused one step later in the exchange |
+| Replication | building an index is an entry of its own in the oplog |
+| `mongosh` | the sharding helpers |
+| `mongostat` | no `dirty` and `used` columns: there is no cache for them to describe |
+
+## Every feature
+
+All of these work, except the ones listed above as partly there.
+
+<details>
+<summary><b>Reading and writing</b> (13)</summary>
+
+`find`, `insert`, `update`, `delete`, `findAndModify`, `aggregate`, `count`, `distinct`, `getMore`, `killCursors`, `bulkWrite`, `mapReduce`, `explain`
+
+</details>
+
+<details>
+<summary><b>Other commands</b> (78)</summary>
+
+`buildInfo`, `hello`, `isMaster`, `ping`, `whatsmyuri`, `connectionStatus`, `collMod`, `collStats`, `dbStats`, `dataSize`, `create`, `drop`, `dropDatabase`, `createIndexes`, `dropIndexes`, `listCollections`, `listIndexes`, `listDatabases`, `listCommands`, `renameCollection`, `validate`, `compact`, `reIndex`, `convertToCapped`, `cloneCollectionAsCapped`, `dbHash`, `currentOp`, `killOp`, `serverStatus`, `top`, `hostInfo`, `getLog`, `getCmdLineOpts`, `connPoolStats`, `dropConnections`, `features`, `lockInfo`, `filemd5`, `fsync`, `fsyncUnlock`, `profile`, `getParameter`, `setParameter`, `logRotate`, `setFeatureCompatibilityVersion`, `planCacheClear`, `planCacheSetFilter`, `planCacheListFilters`, `planCacheClearFilters`, `setQuerySettings`, `removeQuerySettings`, `getDefaultRWConcern`, `setDefaultRWConcern`, `getClusterParameter`, `setClusterParameter`, `setUserWriteBlockMode`, `autoCompact`, `validateDBMetadata`, `dbCheck`, `rotateCertificates`, `applyOps`, `startSession`, `endSessions`, `refreshSessions`, `killSessions`, `killAllSessions`, `killAllSessionsByPattern`, `replSetGetStatus`, `replSetGetConfig`, `replSetFreeze`, `replSetResizeOplog`, `replSetInitiate`, `replSetReconfig`, `replSetStepDown`, `replSetMaintenance`, `replSetSyncFrom`, `replSetAbortPrimaryCatchUp`, `shutdown`
+
+</details>
+
+<details>
+<summary><b>Query and projection operators</b> (37)</summary>
+
+`$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$and`, `$or`, `$nor`, `$not`, `$exists`, `$type`, `$expr`, `$jsonSchema`, `$mod`, `$regex`, `$text`, `$where`, `$comment`, `$all`, `$elemMatch`, `$size`, `$bitsAllClear`, `$bitsAllSet`, `$bitsAnyClear`, `$bitsAnySet`, `$sampleRate`, `$geoWithin`, `$geoIntersects`, `$near`, `$nearSphere`, `$ (projection)`, `$elemMatch (projection)`, `$slice (projection)`, `$meta (projection)`
+
+</details>
+
+<details>
+<summary><b>Update operators</b> (23)</summary>
+
+`$currentDate`, `$inc`, `$mul`, `$min`, `$max`, `$rename`, `$set`, `$unset`, `$setOnInsert`, `$ (positional)`, `$[] (all elements)`, `$[name] (filtered)`, `$addToSet`, `$pop`, `$pull`, `$pullAll`, `$push`, `$each`, `$position`, `$slice`, `$sort`, `$bit`, `Update with a pipeline`
+
+</details>
+
+<details>
+<summary><b>Aggregation stages</b> (43)</summary>
+
+`$addFields`, `$set`, `$unset`, `$bucket`, `$bucketAuto`, `$count`, `$facet`, `$densify`, `$fill`, `$documents`, `$geoNear`, `$graphLookup`, `$group`, `$indexStats`, `$collStats`, `$planCacheStats`, `$limit`, `$skip`, `$match`, `$sort`, `$sortByCount`, `$lookup`, `$out`, `$merge`, `$project`, `$redact`, `$replaceRoot`, `$replaceWith`, `$sample`, `$setWindowFields`, `$unionWith`, `$unwind`, `$currentOp`, `$listLocalSessions`, `$listSessions`, `$listClusterCatalog`, `$querySettings`, `$queryStats`, `$changeStream`, `$changeStreamSplitLargeEvent`, `$rankFusion`, `$score`, `$scoreFusion`
+
+</details>
+
+<details>
+<summary><b>Accumulators</b> (25)</summary>
+
+`$sum`, `$avg`, `$min`, `$max`, `$count`, `$first`, `$last`, `$push`, `$addToSet`, `$setUnion`, `$concatArrays`, `$mergeObjects`, `$stdDevPop`, `$stdDevSamp`, `$top`, `$topN`, `$bottom`, `$bottomN`, `$firstN`, `$lastN`, `$minN`, `$maxN`, `$median`, `$percentile`, `$accumulator`
+
+</details>
+
+<details>
+<summary><b>Window functions</b> (36)</summary>
+
+`$sum`, `$avg`, `$min`, `$max`, `$push`, `$first`, `$last`, `$stdDevPop`, `$stdDevSamp`, `$count`, `$covariancePop`, `$covarianceSamp`, `$addToSet`, `$setUnion`, `$concatArrays`, `$mergeObjects`, `$rank`, `$denseRank`, `$documentNumber`, `$shift`, `$derivative`, `$integral`, `$expMovingAvg`, `$locf`, `$linearFill`, `$minMaxScaler`, `$top`, `$topN`, `$bottom`, `$bottomN`, `$firstN`, `$lastN`, `$minN`, `$maxN`, `$median`, `$percentile`
+
+</details>
+
+<details>
+<summary><b>Expression operators</b> (170)</summary>
+
+`$abs`, `$add`, `$subtract`, `$multiply`, `$divide`, `$mod`, `$ceil`, `$floor`, `$round`, `$trunc`, `$exp`, `$ln`, `$log`, `$log10`, `$pow`, `$sqrt`, `$sigmoid`, `$sin`, `$cos`, `$tan`, `$asin`, `$acos`, `$atan`, `$sinh`, `$cosh`, `$tanh`, `$asinh`, `$atanh`, `$degreesToRadians`, `$radiansToDegrees`, `$acosh`, `$atan2`, `$rand`, `$bitAnd`, `$bitOr`, `$bitXor`, `$bitNot`, `$and`, `$or`, `$not`, `$cmp`, `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$cond`, `$ifNull`, `$switch`, `$arrayElemAt`, `$arrayToObject`, `$objectToArray`, `$concatArrays`, `$filter`, `$in`, `$indexOfArray`, `$isArray`, `$map`, `$range`, `$reduce`, `$reverseArray`, `$size`, `$slice`, `$sortArray`, `$zip`, `$firstN`, `$lastN`, `$minN`, `$maxN`, `$first`, `$last`, `$sum`, `$avg`, `$min`, `$max`, `$stdDevPop`, `$stdDevSamp`, `$median`, `$percentile`, `$top`, `$topN`, `$bottom`, `$bottomN`, `$setDifference`, `$setEquals`, `$setIntersection`, `$setIsSubset`, `$setUnion`, `$allElementsTrue`, `$anyElementTrue`, `$concat`, `$split`, `$strLenBytes`, `$strLenCP`, `$strcasecmp`, `$substr`, `$substrBytes`, `$substrCP`, `$toLower`, `$toUpper`, `$indexOfBytes`, `$indexOfCP`, `$trim`, `$ltrim`, `$rtrim`, `$replaceOne`, `$replaceAll`, `$regexFind`, `$regexFindAll`, `$regexMatch`, `$dateAdd`, `$dateSubtract`, `$dateDiff`, `$dateTrunc`, `$dateFromParts`, `$dateToParts`, `$dateFromString`, `$dateToString`, `$year`, `$month`, `$week`, `$dayOfMonth`, `$dayOfWeek`, `$dayOfYear`, `$hour`, `$minute`, `$second`, `$millisecond`, `$isoDayOfWeek`, `$isoWeek`, `$isoWeekYear`, `$tsSecond`, `$tsIncrement`, `$convert`, `$toBool`, `$toDate`, `$toDecimal`, `$toDouble`, `$toInt`, `$toLong`, `$toObjectId`, `$toString`, `$toUUID`, `$toArray`, `$toObject`, `$type`, `$isNumber`, `$subtype`, `$bsonSize`, `$binarySize`, `$serializeEJSON`, `$deserializeEJSON`, `$getField`, `$setField`, `$unsetField`, `$mergeObjects`, `$let`, `$literal`, `$meta`, `$function`, `$toHashedIndexKey`, `$hash`, `$hexHash`, `$similarityCosine`, `$similarityDotProduct`, `$similarityEuclidean`, `$createObjectId`, `$createUUID`, `$currentDate`
+
+</details>
+
+<details>
+<summary><b>Aggregation variables</b> (7)</summary>
+
+`$$ROOT`, `$$CURRENT`, `$$REMOVE`, `$$KEEP, $$DESCEND, $$PRUNE`, `$$NOW`, `$$CLUSTER_TIME`, `$$USER_ROLES`
+
+</details>
+
+<details>
+<summary><b>Index types and options</b> (18)</summary>
+
+Single field, Compound, Multikey (arrays), Hashed, Wildcard, Compound wildcard, Text, 2dsphere, 2d, Unique, Sparse, Partial, Hidden, Collation, Expiring (TTL), prepareUnique, One index for each part of $or, Covered queries
+
+</details>
+
+<details>
+<summary><b>Collection types, validation and collation</b> (18)</summary>
+
+Capped, Tailable cursors, Clustered, Time series, Views, Validator with $jsonSchema, Validator with query operators, validationLevel, validationAction, bypassDocumentValidation, Pre- and post-images, Default collation of a collection, Collation: language order, Collation: strength, Collation: numericOrdering, Collation: caseLevel, caseFirst, Collation: alternate, maxVariable, backwards, Collation: simple
+
+</details>
+
+<details>
+<summary><b>BSON types</b> (25)</summary>
+
+double, string, object, array, binData, undefined, objectId, bool, date, null, regex, dbPointer, javascript, symbol, javascriptWithScope, int, timestamp, long, minKey, maxKey, decimal, decimal: exact comparison, decimal: arithmetic, Documents up to 16 MB, 100 levels of nesting
+
+</details>
+
+<details>
+<summary><b>Users and security</b> (44)</summary>
+
+SCRAM-SHA-1, SCRAM-SHA-256, createUser, updateUser, dropUser, dropAllUsersFromDatabase, grantRolesToUser, revokeRolesFromUser, usersInfo, createRole, updateRole, dropRole, dropAllRolesFromDatabase, grantPrivilegesToRole, revokePrivilegesFromRole, grantRolesToRole, revokeRolesFromRole, rolesInfo, invalidateUserCache, logout, Access control (--auth), Built-in role: read, Built-in role: readWrite, Built-in role: dbAdmin, Built-in role: dbOwner, Built-in role: userAdmin, Built-in role: readAnyDatabase, Built-in role: readWriteAnyDatabase, Built-in role: dbAdminAnyDatabase, Built-in role: userAdminAnyDatabase, Built-in role: clusterMonitor, Built-in role: clusterManager, Built-in role: hostManager, Built-in role: clusterAdmin, Built-in role: backup, Built-in role: restore, Built-in role: root, Custom roles, TLS connections, x.509 sign-in, Built-in role: enableSharding, Built-in role: directShardOperations, Built-in role: searchCoordinator, Built-in role: __system
+
+</details>
+
+<details>
+<summary><b>Large features and tools</b> (20)</summary>
+
+Transactions, Retryable writes, Change streams, Sessions with causal consistency, Snapshot reads, Read and write concerns, Replication, Wire compression: snappy, Wire compression: zlib, Wire compression: zstd, GridFS (through a driver), Stable API, Exhaust cursors, maxTimeMS, mongodump and mongorestore, mongoexport and mongoimport, mongofiles, mongosh, mongostat, mongotop
+
+</details>
+
+## Beside DocumentDB
+
+The open source DocumentDB 1.3.0 ran the 1,385 cases there were at commit e62d1e1, over 554 features. The stricter cases added since then haven't been run on it,
+so its figures can't be set beside the ones at the top of this page. SandpiperDB's figures for the same cases are from an early commit, aac8f3e.
+
+| | Works | Partly | Not at all |
+| --- | ---: | ---: | ---: |
+| DocumentDB 1.3.0 | 310 | 93 | 151 |
+| SandpiperDB at aac8f3e | 356 | 36 | 162 |
+
+Leaving out differences in form only, such as the order of fields, DocumentDB has 320, 83 and 151. It has transactions and text and geo queries, which
+SandpiperDB didn't have at that commit but has now.
+
+<details>
+<summary><b>DocumentDB by area</b></summary>
+
+| Area | Works | Partly | Not at all |
+| --- | ---: | ---: | ---: |
+| Reading and writing | 0 | 11 | 2 |
+| Other commands | 12 | 27 | 39 |
+| Query and projection operators | 33 | 3 | 1 |
+| Update operators | 23 | 0 | 0 |
+| Aggregation stages | 20 | 12 | 11 |
+| Accumulators | 20 | 2 | 3 |
+| Window functions | 28 | 2 | 6 |
+| Expression operators | 133 | 14 | 23 |
+| Aggregation variables | 5 | 0 | 2 |
+| Index types and options | 3 | 10 | 5 |
+| Collection types, validation and collation | 3 | 3 | 12 |
+| BSON types | 23 | 2 | 0 |
+| Users and security | 1 | 1 | 38 |
+| Large features and tools | 6 | 6 | 9 |
+
+</details>
