@@ -20,6 +20,12 @@ impl Text {
             Text::W(b) => b.len(),
         }
     }
+    pub fn bytes(&self) -> usize {
+        match self {
+            Text::A(b) => b.len(),
+            Text::W(b) => b.len() * 2,
+        }
+    }
     pub fn at(&self, i: usize) -> u16 {
         match self {
             Text::A(b) => b[i] as u16,

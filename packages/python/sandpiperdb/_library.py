@@ -1,13 +1,23 @@
-"""The functions of sandpiperdb.h. ctypes lets other threads run while one of them is at work."""
+"""The functions of sandpiperdb.h. ctypes lets other threads run while one of them is at work, except for short commands: giving Python's lock
+away and getting it back takes longer than they do, and much longer when other threads want it."""
 from __future__ import annotations
 
 import ctypes
 import os
 import pathlib
+import sys
 import threading
+import time
 from ctypes import POINTER, byref, c_char_p, c_int, c_size_t, c_void_p, string_at
 
 TRANSACTIONS = 1
+LATER, UNFLUSHED = 2, 3
+BRIEF = 2
+# more bytes than this are not worth trying with the lock held
+LARGE = 64 << 10
+# Bits of the clock in nanoseconds that are all zero for 0.26 of every 2.1 milliseconds. All commands give the lock away then, so that other
+# threads get it: a thread that gives it away only now and then takes it back before they have woken up, and they could wait for seconds.
+TURNS = 7 << 18
 
 
 class Reply(ctypes.Structure):
@@ -33,14 +43,16 @@ def _find() -> str:
 _lib = ctypes.CDLL(_find())
 
 
-def _function(name: str, result, *args):
-    f = getattr(_lib, name)
+def _function(name: str, result, *args, lib=_lib):
+    f = getattr(lib, name)
     f.restype, f.argtypes = result, args
     return f
 
 
 _open = _function("sandpiperdb_open", c_int, c_char_p, c_int, POINTER(c_void_p), c_char_p, c_size_t)
 _call = _function("sandpiperdb_call", c_int, c_void_p, c_char_p, c_size_t, c_char_p, c_char_p, c_size_t, c_int, POINTER(Reply))
+# the same with the lock held, for the flag BRIEF; where Python has no such lock there is nothing to win
+_brief = _function("sandpiperdb_call", _call.restype, *_call.argtypes, lib=ctypes.PyDLL(_lib._name)) if getattr(sys, "_is_gil_enabled", lambda: True)() else None
 _flush = _function("sandpiperdb_flush", c_int, c_void_p)
 _close = _function("sandpiperdb_close", None, c_void_p)
 _free = _function("sandpiperdb_free", None, c_void_p)
@@ -68,7 +80,15 @@ class Handle:
         except AttributeError:
             reply = self._local.reply = Reply()
             self._local.ref = byref(reply)
-        if _call(self._db, command, len(command), name, items, len(items) if items else 0, 0, self._local.ref):
+        size, did = len(items) if items else 0, LATER
+        # a find, or a write with a single statement
+        if _brief and time.perf_counter_ns() & TURNS and len(command) + size < LARGE and (items[:4] == size.to_bytes(4, "little") if items else command[4:10] == b"\x02find\0"):
+            did = _brief(self._db, command, len(command), name, items, size, BRIEF, self._local.ref)
+        if did == LATER:
+            did = _call(self._db, command, len(command), name, items, size, 0, self._local.ref)
+        if did == UNFLUSHED:
+            self.flush()
+        elif did:
             raise RuntimeError("the library failed; this is a bug in SandpiperDB")
         return string_at(reply.data, reply.length)
 
@@ -91,10 +111,12 @@ def version() -> str:
 
 
 _heard = None
+_hearing = threading.Lock()
 
 
 def log_to(f) -> None:
     global _heard
     new = _HEAR(lambda _, line: f(line.decode(errors="replace"))) if f else _HEAR()
-    _log(new, None)
-    _heard = new  # the library calls it: it must live, and the one before it until now
+    with _hearing:
+        _log(new, None)
+        _heard = new  # the library calls it: it must live, and the one before it until now

@@ -42,8 +42,12 @@ impl Buf {
             Text::W(b) => self.units(&b[from..to]),
         }
     }
+    /// What the text takes so far.
+    pub fn bytes(&self) -> usize {
+        self.a.len() + self.w.len() * 2
+    }
     pub fn check(&self, js: &mut Js) -> R<()> {
-        if self.len() * (1 + !self.w.is_empty() as usize) + js.vm.bytes > 2 * MAX_HEAP { Err(js.full()) } else { Ok(()) }
+        js.vm.fits(self.bytes())
     }
     pub fn done(self) -> Text {
         if self.w.is_empty() { Text::A(self.a.into()) } else { Text::wide(self.w) }
@@ -456,7 +460,7 @@ impl Subject {
         js.work(4)?;
         let unit = |b: usize| match &self.at {
             None => b,
-            Some(a) => a.partition_point(|x| (*x as usize) < b),
+            Some(a) => a.partition_point(|x| *x as usize <= b) - 1, // after both halves of a character, not between them
         };
         Ok(r.map(|v| v.into_iter().map(|g| g.map(|(x, y)| (unit(x), unit(y)))).collect()))
     }
@@ -673,15 +677,19 @@ pub fn search(js: &mut Js, this: Val, a: &Args) -> R<Val> {
     Ok(Num(t.find(js, &r, 0)?.map_or(-1.0, |m| m[0].unwrap().0 as f64)))
 }
 /// Writes a replacement, filling in $1, $& and their like.
-fn expand(js: &mut Js, o: &mut Buf, by: &Text, s: Id, m: &Found, names: &[Option<String>]) {
+fn expand(js: &mut Js, o: &mut Buf, by: &Text, s: Id, m: &Found, names: &[Option<String>]) -> R<()> {
     if !(0..by.len()).any(|i| by.at(i) == b'$' as u16) {
-        return o.text(by);
+        o.text(by);
+        return Ok(());
     }
     let mut put = |o: &mut Buf, g: Option<(usize, usize)>| {
         if let Some((x, y)) = g {
-            let t = js.flat(s);
-            o.part(t, x, y.min(t.len()));
+            let y = y.min(js.len(s));
+            js.work((y - x) / 16 + 1)?;
+            js.vm.fits(o.bytes() + 2 * (y - x))?;
+            o.part(js.flat(s), x, y);
         }
+        Ok::<(), Stop>(())
     };
     let (x, y) = m[0].unwrap();
     let mut i = 0;
@@ -696,17 +704,17 @@ fn expand(js: &mut Js, o: &mut Buf, by: &Text, s: Id, m: &Found, names: &[Option
         i += 2;
         match next {
             '$' => o.ascii(b"$"),
-            '&' => put(o, Some((x, y))),
-            '`' => put(o, Some((0, x))),
-            '\'' => put(o, Some((y, usize::MAX))),
+            '&' => put(o, Some((x, y)))?,
+            '`' => put(o, Some((0, x)))?,
+            '\'' => put(o, Some((y, usize::MAX)))?,
             '0'..='9' => {
                 let one = next as usize - 48;
                 let two = if i < by.len() && (48..58).contains(&by.at(i)) { one * 10 + by.at(i) as usize - 48 } else { 0 };
                 if two > 0 && two < m.len() {
                     i += 1;
-                    put(o, m[two]);
+                    put(o, m[two])?;
                 } else if one > 0 && one < m.len() {
-                    put(o, m[one]);
+                    put(o, m[one])?;
                 } else {
                     o.part(by, i - 2, i);
                 }
@@ -717,7 +725,7 @@ fn expand(js: &mut Js, o: &mut Buf, by: &Text, s: Id, m: &Found, names: &[Option
                     Some(e) => {
                         let n: Vec<u16> = (i..e).map(|j| by.at(j)).collect();
                         let n = String::from_utf16_lossy(&n);
-                        put(o, names.iter().position(|x| x.as_ref() == Some(&n)).and_then(|j| m.get(j + 1).copied().flatten()));
+                        put(o, names.iter().position(|x| x.as_ref() == Some(&n)).and_then(|j| m.get(j + 1).copied().flatten()))?;
                         i = e + 1;
                     }
                     None => o.ascii(b"$<"),
@@ -729,6 +737,7 @@ fn expand(js: &mut Js, o: &mut Buf, by: &Text, s: Id, m: &Found, names: &[Option
             }
         }
     }
+    Ok(())
 }
 pub fn replace(js: &mut Js, this: Val, a: &Args, every: bool) -> R<Val> {
     let s = this_text(js, this, if every { "replaceAll" } else { "replace" })?;
@@ -796,11 +805,13 @@ pub fn replace(js: &mut Js, this: Val, a: &Args, every: bool) -> R<Val> {
             };
             args.extend([Num(x as f64), Str(s)]);
             args.extend(g);
-            let r = js.call(by, Undef, &args)?;
-            let r = js.to_string(r)?;
+            let r = js.holding(o.bytes(), |js| {
+                let r = js.call(by, Undef, &args)?;
+                js.to_string(r)
+            })?;
             o.text(js.flat(r));
         } else {
-            expand(js, &mut o, &by_text, s, m, &names);
+            expand(js, &mut o, &by_text, s, m, &names)?;
         }
         at = y;
         o.check(js)?;
@@ -1029,11 +1040,12 @@ impl Writer {
     fn value(&mut self, js: &mut Js, holder: Val, k: Key, v: Val) -> R<bool> {
         let mut v = v;
         js.work(2)?;
+        self.o.check(js)?;
         if matches!(v, Obj(_) | Big(_)) {
             let f = js.get(v, key::TO_JSON)?;
             if js.callable(f) {
                 let name = js.key_val(k)?;
-                v = js.call(f, v, &[name])?;
+                v = js.holding(self.o.bytes(), |js| js.call(f, v, &[name]))?;
             }
         }
         if self.replacer != Undef {
@@ -1047,7 +1059,7 @@ impl Writer {
                     holder
                 },
             );
-            v = js.call(self.replacer, h, &[name, v])?;
+            v = js.holding(self.o.bytes(), |js| js.call(self.replacer, h, &[name, v]))?;
         }
         if let Obj(o) = v
             && let Kind::Boxed(p) = js.o(o).kind

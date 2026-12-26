@@ -250,7 +250,8 @@ fn one_of(v: Vec<M>) -> M {
     }
     M::Path(path.unwrap(), among(vals, res))
 }
-fn among(mut vals: Vec<V<'static>>, res: Vec<Regex>) -> P {
+/// One of these values. They have to be in order, because many are searched by halves.
+pub fn among(mut vals: Vec<V<'static>>, res: Vec<Regex>) -> P {
     vals.sort_by(|a, b| a.el().cmp(&b.el()));
     vals.dedup_by(|a, b| a.el().same(&b.el()));
     P::In(vals, res)
@@ -1050,7 +1051,7 @@ impl M {
             M::Or(v) => match &v[0] {
                 M::Path(p, P::Cmp(Cmp::Eq, _)) if v.iter().all(|m| matches!(m, M::Path(q, P::Cmp(Cmp::Eq, _)) if q == p)) => {
                     let vals = v.iter().filter_map(|m| if let M::Path(_, P::Cmp(_, v)) = m { Some(v.clone()) } else { None }).collect();
-                    M::Path(p.clone(), P::In(vals, vec![])).locate(root, at)
+                    M::Path(p.clone(), among(vals, vec![])).locate(root, at)
                 }
                 _ => self.test(root),
             },
@@ -1200,7 +1201,7 @@ impl M {
                     if !p.is_empty() && c.t == ARRAY {
                         let v: Vec<V> = iter(&c.b).map(|x| V::new(x.t, x.v)).collect();
                         if v.iter().all(plain) {
-                            out.push(M::Path(whole(p), P::In(v, vec![])));
+                            out.push(M::Path(whole(p), among(v, vec![])));
                         }
                     }
                 }

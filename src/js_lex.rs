@@ -34,6 +34,10 @@ impl Parser<'_> {
         self.nl = false;
         self.blank()?;
         self.at = self.i as u32;
+        // a long script takes a while: who reads one looks at why it was refused before telling of a mistake in it
+        if !self.hidden && !crate::work::more(8 + (self.i - self.end as usize) / 8) {
+            return self.fail("interrupted");
+        }
         let t = self.token()?;
         Ok(std::mem::replace(&mut self.t, t))
     }

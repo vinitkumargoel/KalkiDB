@@ -9,6 +9,7 @@ pub use crate::show::{dec_string, general, json, to_string};
 use crate::work;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -21,6 +22,8 @@ pub enum Ex {
     /// A path from a value that is held in place of a field, see `held`: how many steps up, and its position there.
     Held(u32, u32, Vec<Box<[u8]>>),
     Now,
+    /// $$CLUSTER_TIME in what the catalog holds, which is read once and used by many commands.
+    ClusterTime,
     Obj(Vec<(Box<[u8]>, Ex)>),
     Arr(Vec<Ex>),
     And(Vec<Ex>),
@@ -81,6 +84,8 @@ thread_local! {
     static EARLY: Cell<bool> = const { Cell::new(false) };
     /// The time of the replica set when the command began; 0 on a single server.
     static CLUSTER: Cell<u64> = const { Cell::new(0) };
+    /// Is it an expression for the catalog that is being read?
+    static STORED: Cell<Stored> = const { Cell::new(Stored::No) };
     /// The roles of the user whose command runs.
     static ROLES: RefCell<Option<Arc<V<'static>>>> = const { RefCell::new(None) };
     /// Names of the variables the caller will give values.
@@ -103,6 +108,28 @@ enum Fold {
     Ignore,
     Fine,
     Failed(Err),
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Stored {
+    No,
+    /// A client gives it.
+    Given,
+    /// The catalog has it. It was checked when it came there, and nothing in it may keep the server from starting.
+    Read,
+}
+/// Reads expressions that stay in the catalog.
+pub fn to_store<T>(f: impl FnOnce() -> T) -> T {
+    storing(if STORED.get() == Stored::Read { Stored::Read } else { Stored::Given }, f)
+}
+/// Reads expressions that the catalog holds.
+pub fn from_store<T>(f: impl FnOnce() -> T) -> T {
+    storing(Stored::Read, f)
+}
+fn storing<T>(s: Stored, f: impl FnOnce() -> T) -> T {
+    let was = STORED.replace(s);
+    let t = f();
+    STORED.set(was);
+    t
 }
 /// Parses expressions for `run_within`.
 pub fn apart<T>(f: impl FnOnce() -> T) -> T {
@@ -332,7 +359,8 @@ fn variable(s: &str) -> Res<Ex> {
         "NOW" | "CLUSTER_TIME" | "USER_ROLES" if EARLY.get() => return err(51144, format!("Builtin variable '$${name}' is not available")),
         "NOW" if segs.is_empty() => Ex::Now,
         "NOW" | "REMOVE" => Ex::Const(V::missing()),
-        "CLUSTER_TIME" if CLUSTER.get() > 0 => Ex::Const(resolve_v(V::new(TS, &CLUSTER.get().to_le_bytes()), &segs)),
+        "CLUSTER_TIME" if segs.is_empty() && (STORED.get() == Stored::Read || STORED.get() == Stored::Given && CLUSTER.get() > 0) => Ex::ClusterTime,
+        "CLUSTER_TIME" if CLUSTER.get() > 0 || STORED.get() == Stored::Read => Ex::Const(resolve_v(V::new(TS, &CLUSTER.get().to_le_bytes()), &segs)),
         "CLUSTER_TIME" => return err(10071200, "system variable $$CLUSTER_TIME is not available in standalone mode"),
         "USER_ROLES" => Ex::Const(resolve_v(ROLES.with_borrow(|r| r.as_ref().map_or(ops::EMPTY_ARRAY, |r| V::clone(r))), &segs)),
         "JS_SCOPE" | "IS_MR" => Ex::Meta(if name == "IS_MR" { "$$IS_MR" } else { "$$JS_SCOPE" }),
@@ -409,7 +437,9 @@ pub fn constant(e: &El) -> Res<Ex> {
 }
 fn object(e: &El) -> Res<Ex> {
     let mut o: Vec<(Box<[u8]>, Ex)> = vec![];
+    let mut many = HashSet::new(); // the names, once there are more than a few
     for x in iter(e.v) {
+        work::spend(4)?;
         let k = key_str(x.key)?;
         if k.contains('.') {
             return err(16412, format!("Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not contain '.', given '{k}'."));
@@ -418,7 +448,10 @@ fn object(e: &El) -> Res<Ex> {
             return err(15998, "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not be empty strings.");
         }
         path_segs(k)?;
-        if o.iter().any(|(n, _)| **n == *x.key) {
+        if o.len() == 16 {
+            many.extend(iter(e.v).take(16).map(|x| x.key));
+        }
+        if if o.len() < 16 { o.iter().any(|(n, _)| **n == *x.key) } else { !many.insert(x.key) } {
             return err(16406, format!("duplicate field name specified in object literal: {}", json(e)));
         }
         o.push((x.key.into(), parse(&x)?));
@@ -596,6 +629,7 @@ impl Ex {
             Ex::Compare(Rel::Cmp, a) => V::i32(self.order(a, c)? as i32),
             Ex::Compare(..) | Ex::And(_) | Ex::Or(_) => V::bool(self.test(c)?),
             Ex::Now => V::date(now()),
+            Ex::ClusterTime => V::own(TS, CLUSTER.get().to_le_bytes().to_vec()),
             Ex::Meta(name) => crate::meta::value(name)?,
             Ex::Js(f) => f.eval(c)?,
             Ex::Obj(f) => {
@@ -655,7 +689,7 @@ impl Ex {
     }
     fn parts(&self) -> Vec<&Ex> {
         match self {
-            Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Held(..) | Ex::Now | Ex::Meta(_) => vec![],
+            Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Held(..) | Ex::Now | Ex::ClusterTime | Ex::Meta(_) => vec![],
             Ex::Obj(f) => f.iter().map(|x| &x.1).collect(),
             Ex::Arr(v) | Ex::And(v) | Ex::Or(v) => v.iter().collect(),
             Ex::Compare(_, a) => a.iter().collect(),
@@ -672,7 +706,7 @@ impl Ex {
                     *self = Ex::Const(resolve_v(v.clone(), segs));
                 }
             }
-            Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Held(..) | Ex::Now | Ex::Meta(_) => {}
+            Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Held(..) | Ex::Now | Ex::ClusterTime | Ex::Meta(_) => {}
             Ex::Obj(f) => f.iter_mut().for_each(|x| x.1.bind(vars)),
             Ex::Arr(v) | Ex::And(v) | Ex::Or(v) => each(v),
             Ex::Compare(_, a) => each(&mut a[..]),
@@ -690,7 +724,7 @@ impl Ex {
                 *self = Ex::Held(up as u32, i as u32, segs.split_off(1));
                 Some(())
             }
-            Ex::Const(_) | Ex::Var(..) | Ex::Now => Some(()),
+            Ex::Const(_) | Ex::Var(..) | Ex::Now | Ex::ClusterTime => Some(()),
             Ex::Path(..) | Ex::Held(..) | Ex::Meta(_) | Ex::Js(_) => None,
             Ex::Obj(f) => f.iter_mut().try_for_each(|x| x.1.hold(at)),
             Ex::Arr(v) | Ex::And(v) | Ex::Or(v) => each(v),
@@ -703,7 +737,7 @@ impl Ex {
         let each = |v: &[Ex]| v.iter().map(|x| x.renamed(f)).collect::<Option<Vec<_>>>();
         Some(match self {
             Ex::Path(None, p) => Ex::Path(None, f(&p.iter().map(|x| String::from_utf8_lossy(x)).collect::<Vec<_>>().join("."))?.split('.').map(|s| s.as_bytes().into()).collect()),
-            Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Now => self.clone(),
+            Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Now | Ex::ClusterTime => self.clone(),
             Ex::Held(..) | Ex::Meta(_) | Ex::Js(_) => return None,
             Ex::Obj(v) => Ex::Obj(v.iter().map(|(k, x)| Some((k.clone(), x.renamed(f)?))).collect::<Option<_>>()?),
             Ex::Arr(v) => Ex::Arr(each(v)?),
