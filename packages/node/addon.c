@@ -100,7 +100,7 @@ static void settle(napi_env env, napi_value _f, void *_c, void *data) {
   if (--e->running == 0) napi_unref_threadsafe_function(env, e->back);
   napi_value v = NULL;
   if (j->result != SANDPIPERDB_OK) {
-    napi_value text; napi_create_string_utf8(env, j->kind == OPEN ? j->error : "the database is closed", NAPI_AUTO_LENGTH, &text);
+    napi_value text = NULL; napi_create_string_utf8(env, j->kind == OPEN ? j->error : "the database is closed", NAPI_AUTO_LENGTH, &text);
     napi_create_error(env, NULL, text, &v); napi_reject_deferred(env, j->promise, v);
   } else {
     if (j->kind == OPEN) { atomic_fetch_add(&j->h->users, 1); napi_create_external(env, j->h, free_handle, NULL, &v); }
@@ -117,8 +117,9 @@ static Job *job(int kind, Handle *h, size_t room) {
 }
 static napi_value start(napi_env env, Job *j) {
   if (!j) return fail(env, "out of memory");
-  Env *e; napi_get_instance_data(env, (void **)&e);
-  napi_value promise; napi_create_promise(env, &j->promise, &promise);
+  Env *e = NULL; napi_get_instance_data(env, (void **)&e);
+  napi_value promise = NULL;
+  if (!e || napi_create_promise(env, &j->promise, &promise) != napi_ok) { done(j); return NULL; } // a thread that is being ended gets nothing any more
   if (e->running++ == 0) napi_ref_threadsafe_function(env, e->back); // the program must not end before the answer
   atomic_fetch_add(&e->users, 1); j->env = e;
   give(j);
@@ -137,7 +138,7 @@ static Handle *handle(napi_env env, napi_value v) { void *h = NULL; napi_valuety
 // call(handle, command, list, items): the reply, or a promise of it
 static napi_value js_call(napi_env env, napi_callback_info info) {
   size_t n = 4, length, size = 0, named = 0; napi_value a[4]; napi_get_cb_info(env, info, &n, a, NULL, NULL);
-  Handle *h = handle(env, a[0]); void *command, *items = NULL; char list[64]; napi_valuetype t;
+  Handle *h = handle(env, a[0]); void *command, *items = NULL; char list[64]; napi_valuetype t = napi_undefined;
   if (!h || napi_get_buffer_info(env, a[1], &command, &length) != napi_ok) return fail(env, "a database and a command are needed");
   napi_typeof(env, a[2], &t);
   if (t == napi_string && (napi_get_value_string_utf8(env, a[2], list, sizeof list, &named) != napi_ok || napi_get_buffer_info(env, a[3], &items, &size) != napi_ok)) return fail(env, "a list needs its documents");

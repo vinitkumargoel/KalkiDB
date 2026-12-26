@@ -59,4 +59,5 @@ Everything below ran once on 26 December 2026 against commit [`d0a6768`](https:/
 | The library and its packages | all pass, but a Node.js program could abort when a worker thread ended in the middle of its work, see below |
 
 The run found two bugs, which are fixed since: that one in the Node.js package, and `$merge` with a collation into a collection that isn't there yet,
-which was refused. Neither is in a path that the [benchmarks](benchmarks.md) measure, so their numbers are those of the same commit.
+which was refused. Tests inside an application found two more right after, also fixed since: a Node.js program could crash when it ended a worker
+thread during slow commands, and a database whose last data file was full to the last byte did not open again. None of the four is in a path that the [benchmarks](benchmarks.md) measure, so their numbers are those of the same commit.

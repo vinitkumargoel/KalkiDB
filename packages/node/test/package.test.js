@@ -334,6 +334,15 @@ test("worker threads that end in the middle of their work", async () => {
       for (let i = 0; i < 30; i++) c.insertOne({ large }).catch(() => {}); setTimeout(() => process.exit(), workerData.n % 7); })()`;
   const end = (n) => new Promise((yes, no) => new Worker(code, { eval: true, workerData: { n, path: `${dir}/ends`, module: path.join(__dirname, "..") } }).on("exit", yes).on("error", no));
   for (let n = 0; n < 60; n += 6) await Promise.all([0, 1, 2, 3, 4, 5].map((i) => end(n + i)));
+  // ended from outside too, while slow commands are under way: Node.js then refuses what the package asks of it
+  const busy = `const { workerData, parentPort } = require("node:worker_threads"); const { MongoClient } = require(workerData.module);
+    (async () => { const c = (await MongoClient.connect(workerData.path)).db("shore").collection("busy"); const pad = "x".repeat(2000);
+      for (;;) { await Promise.all([c.insertMany(Array.from({ length: 200 }, () => ({ pad }))), c.countDocuments({ pad: /y$/ }), c.insertOne({ pad }, { writeConcern: { j: true } })]); parentPort.postMessage(1); } })()`;
+  const cut = (n) => new Promise((yes, no) => {
+    const w = new Worker(busy, { eval: true, workerData: { path: `${dir}/ends${n}`, module: path.join(__dirname, "..") } });
+    w.once("message", () => setTimeout(() => w.terminate(), n % 41)).on("exit", yes).on("error", no);
+  });
+  for (let n = 0; n < 120; n += 2) await Promise.all([cut(n), cut(n + 1)]);
   // their databases close when the last command has ended; the directory may only go after that
   const open = () => readdirSync("/proc/self/fd").some((f) => { try { return readlinkSync(`/proc/self/fd/${f}`).includes("/ends"); } catch { return false; } });
   for (let i = 0; i < 1000 && open(); i++) await new Promise((yes) => setTimeout(yes, 10));
