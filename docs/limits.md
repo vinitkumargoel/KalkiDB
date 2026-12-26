@@ -16,6 +16,8 @@ What to know before you move an application over. [compatibility.md](compatibili
 
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds. A million of them with one extra index take 23 MB.
+  All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
+  documents with 3 extra indexes took up to 390 MB instead of 209 MB on 4 cores. When too little is left, large indexes are built one after the other.
 - **Only sorts go to disk.** A sort that needs more than 100 MB, or more than an eighth of a small machine's memory, goes on in a file without a
   name in the data folder, unless `allowDiskUse` is false. On a `mongos` router it can't. Every other stage, such as `$group`, and the results of a pipeline
   that ends in one of these stages may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.

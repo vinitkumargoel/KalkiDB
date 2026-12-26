@@ -112,6 +112,7 @@ mod pull;
 mod quad;
 mod quad_fn;
 mod query;
+mod rebuild;
 mod recent;
 mod redact;
 mod regex;

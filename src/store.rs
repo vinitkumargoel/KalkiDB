@@ -16,6 +16,7 @@ use crate::lock::{Lock, Reading, Writing};
 use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place, rec_size};
 use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::oplog;
+use crate::rebuild;
 use crate::options::Options;
 use crate::status::{Event, note};
 use crate::work;
@@ -806,8 +807,7 @@ impl Db {
             log.replicate();
         }
         let mut cat = Catalog { next: stored.next, next_local: stored.next_local, ..Default::default() };
-        let mut by_id: HashMap<u32, Arc<Coll>> = HashMap::new();
-        let mut defs: Vec<(u32, Vec<Def>)> = vec![];
+        let mut defs: Vec<(Arc<Coll>, Vec<Def>)> = vec![];
         for e in stored.colls.values() {
             let (c, v) = Coll::from_entry(e).map_err(|e| bad(&e.msg))?;
             if c.name().starts_with(crate::out::TEMP) {
@@ -815,8 +815,7 @@ impl Db {
             }
             let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
             c.write().ids = seen.remove(&id).unwrap_or_default();
-            defs.push((id, v));
-            by_id.insert(id, c.clone());
+            defs.push((c.clone(), v));
             cat.colls.insert(ns, c);
         }
         cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
@@ -829,34 +828,11 @@ impl Db {
         history.from = history.from.max(gone);
         kept.retain(|k| k.1 >= history.from && k.1 <= log.last().ts);
         let history = Mutex::new(if kept.is_empty() { HashMap::new() } else { history.finish() });
-        // Rebuild lookup tables and indexes, one collection per core at a time.
-        let work = Mutex::new(defs);
-        let fail = Mutex::new(None);
-        std::thread::scope(|s| {
-            for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
-                s.spawn(|| {
-                    loop {
-                        let Some((id, defs)) = work.lock().unwrap().pop() else { return };
-                        let mut d = by_id[&id].write();
-                        let rule = d.rule;
-                        collation::under(rule, || d.ids.recovered(&log, by_id[&id].capped.is_some()));
-                        d.bytes = d.ids.all().filter_map(|r| d.ids.off(r)).map(|o| log.rec(o).data.len() as u64).sum();
-                        for def in defs {
-                            match d.build(&log, def, &by_id[&id].ns, &mut || Ok(())) {
-                                Ok(i) => d.idx.push(i),
-                                Err(e) => *fail.lock().unwrap() = Some(e.msg),
-                            }
-                        }
-                        by_id[&id].note(&d);
-                        let was = history.lock().unwrap().remove(&id);
-                        d.recall(&log, was.unwrap_or_default());
-                    }
-                });
-            }
-        });
-        if let Some(m) = fail.into_inner().unwrap() {
-            return Err(io::Error::other(format!("rebuilding indexes: {m}")));
-        }
+        rebuild::all(&log, defs, |c, d| {
+            let was = history.lock().unwrap().remove(&c.id);
+            d.recall(&log, was.unwrap_or_default());
+        })
+        .map_err(|e| io::Error::other(format!("rebuilding indexes: {}", e.msg)))?;
         let db = Db {
             dir: dir.into(),
             tidying: Mutex::default(),
