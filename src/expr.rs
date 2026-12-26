@@ -751,6 +751,16 @@ impl Ex {
             }
         })
     }
+    /// Can it never fail, whatever is in the document, nor give anything that is nested as deep as that?
+    pub fn safe(&self) -> bool {
+        match self {
+            Ex::Path(None, p) if p.is_empty() => return false,
+            Ex::Const(_) | Ex::Path(None, _) | Ex::Compare(..) | Ex::And(_) | Ex::Or(_) => {}
+            Ex::Call(f) if matches!(f.name(), "$not" | "$cond" | "$ifNull" | "$type" | "$isArray") => {}
+            _ => return false,
+        }
+        self.parts().into_iter().all(Ex::safe)
+    }
     /// Fields of the document this reads; None when it needs the whole document.
     pub fn deps(&self, out: &mut Vec<String>) -> bool {
         match self {

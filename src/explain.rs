@@ -988,6 +988,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
     let mut filter;
     let mut shown = None;
     let (mut n, mut rest) = (0, vec![]);
+    let mut counted = None;
     let mut input = "$cursor";
     match if view { "aggregate" } else { name } {
         "find" => {
@@ -1074,7 +1075,9 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             let all: Vec<Part> = stages.iter().map_while(|s| iter(s).next().filter(|e| e.key == b"$match").map(|e| Part::read(e.v))).collect();
             s.filter = Part::list(all, true);
             filter = s.filter.doc();
+            counted = a.counted;
             if let Some(cu) = &a.cursor {
+                s.leaps = cu.leaps();
                 (s.sort, s.limit, s.skip) = (cu.q.sort.clone(), cu.q.limit, cu.q.skip);
                 s.hinted = cu.q.hint.is_some();
                 s.needs = cu.q.fields.as_ref().filter(|f| !f.is_empty()).map(|f| crate::oplog::doc(|o| {
@@ -1120,6 +1123,13 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                     }
                 }
             }
+            if a.moved {
+                // the plan has them
+                let first = |s: &Vec<u8>| planned(s) && get(s, b"$match").is_none();
+                let i = rest.iter().take_while(|s| !first(s)).count();
+                let n = rest[i..].iter().take_while(|s| first(s)).count();
+                rest.drain(i..i + n);
+            }
             if run && crate::stage::stores(b).is_none() {
                 let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
                 loop {
@@ -1140,7 +1150,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         }
         _ => return err(59, format!("Explain failed due to unknown command: {name}")),
     }
-    let quick = s.name == "COUNT" && matches!(q.filter, M::True) && q.hint.is_none();
+    let quick = counted.is_some() || s.name == "COUNT" && matches!(q.filter, M::True) && q.hint.is_none();
     if !matches!(name, "aggregate" | "mapReduce" | "mapreduce") && !view {
         s.filter = Part::read(&filter);
         (s.sort, s.keys, s.bounded) = (q.sort.clone(), q.keys, q.bounds.is_some());
@@ -1224,7 +1234,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             return all;
         };
         let t = Tree { s: &s, c, ran };
-        plan.as_ref().map_or_else(|| t.counted(n, None, "RECORD_STORE_FAST_COUNT"), |p| t.plan(p))
+        plan.as_ref().map_or_else(|| t.counted(counted.unwrap_or(n), None, "RECORD_STORE_FAST_COUNT"), |p| t.plan(p))
     };
     let show = |o: &mut Vec<u8>, cx: &Cx| {
         let p = o.begin_el(DOC, b"queryPlanner");
