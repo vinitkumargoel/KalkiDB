@@ -61,8 +61,9 @@ pub struct Coll {
     /// How many wait to drop or rename it.
     pub wanted: AtomicUsize,
 }
-/// Commands that used a collection and the microseconds they took, two numbers for each of the kinds in USES.
-pub type Uses = [AtomicU64; 14];
+/// Commands that used a collection and the microseconds they took, two numbers for each of the kinds in USES,
+/// and how often they read all of it.
+pub type Uses = [AtomicU64; 15];
 /// Kinds of use as the command top names them. The last is for other commands that write.
 pub const USES: [&str; 7] = ["queries", "getmore", "insert", "update", "remove", "commands", "commands"];
 #[derive(Default)]
@@ -164,8 +165,8 @@ impl Coll {
         all.push((me, u.clone()));
         u
     }
-    /// Commands and microseconds for each kind in USES, over all threads.
-    pub fn used(&self) -> [u64; 14] {
+    /// Commands and microseconds for each kind in USES, over all threads, and reads of the whole collection.
+    pub fn used(&self) -> [u64; 15] {
         let all = self.uses.lock().unwrap();
         std::array::from_fn(|i| all.iter().map(|u| u.1[i].load(Relaxed)).sum())
     }

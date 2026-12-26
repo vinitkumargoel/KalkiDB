@@ -92,6 +92,7 @@ impl Merge {
         let mut docs = agg::docs(&self.batch).peekable();
         let mut again = None; // a transaction was in its way
         while again.is_some() || docs.peek().is_some() {
+            self.r.any_fit(env, &self.batch)?;
             let Some(c) = self.r.target(env)? else {
                 alone = true;
                 break;
@@ -135,6 +136,10 @@ impl Merge {
             None => Ok(()),
         }
     }
+}
+/// Does a pipeline refer to this variable?
+fn uses(e: &El, var: &str) -> bool {
+    e.as_str().and_then(|s| s.strip_prefix(var)).is_some_and(|s| s.is_empty() || s.starts_with('.')) || e.items().any(|x| uses(&x, var))
 }
 impl Rules {
     fn ns(&self) -> String {
@@ -210,6 +215,21 @@ impl Rules {
         named(NAME, &self.coll, at)?;
         check_target("Cannot $merge", (31319, 31320), &self.db, &self.coll)
     }
+    /// Refuses documents of which none can be stored, before a collection is made for them.
+    fn any_fit(&self, env: &Env, batch: &[u8]) -> Res<()> {
+        if env.db.coll(&self.ns())?.is_some() {
+            return Ok(());
+        }
+        let (mut first, mut buf) = (Ok(()), vec![]);
+        for doc in agg::docs(batch).step_by(if self.lets.is_empty() { 1 } else { 2 }) {
+            buf.clear();
+            match ready(doc, true, &mut buf) {
+                Ok(_) => return Ok(()),
+                Err(e) => first = first.and(Err(e)),
+            }
+        }
+        first
+    }
     /// The collection to write to, made if there is something to insert.
     fn target(&self, env: &Env) -> Res<Option<Arc<Coll>>> {
         let ns = self.ns();
@@ -261,6 +281,12 @@ impl Rules {
     #[allow(clippy::too_many_arguments)]
     fn put(&self, env: &Env, c: &Coll, d: &mut Data, which: Option<usize>, pipe: Option<&[Stage]>, doc: &[u8], vars: Option<&[u8]>) -> Res<bool> {
         let log = &env.db.log;
+        if let Matched::Pipe(p) = &self.matched {
+            let none = |n: &str| vars.and_then(|d| get(d, n.as_bytes())).is_none();
+            if let Some((n, _)) = self.lets.iter().find(|(n, _)| none(n) && uses(&El { t: ARRAY, key: b"", v: p }, &format!("$${n}"))) {
+                return err(17276, format!("Invalid $set :: caused by :: Use of undefined variable: {n}"));
+            }
+        }
         let Some(rid) = self.find(env, d, which, doc)? else {
             if self.missed != Missed::Insert {
                 return Ok(false);

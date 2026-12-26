@@ -87,6 +87,7 @@ pub fn score(e: &El) -> Res<Stage> {
     let scale = Scale::parse(AT, e.v)?;
     let given = get(e.v, b"weight").filter(El::is_num);
     let weight = given.map_or(1.0, |w| w.as_f64());
+    let weight = if weight.is_nan() { 0.0 } else { weight };
     let shown = || expr::json(&given.unwrap_or(El::MISSING));
     if weight < 0.0 {
         return bad(format!("BSON field 'weight' value must be >= 0, actual value '{}'", shown()));

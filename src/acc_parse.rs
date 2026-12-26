@@ -97,7 +97,7 @@ fn of_group(field: &str, e: &El, early: bool) -> Res<AccDef> {
         return err(40238, format!("The field '{field}' must specify one accumulator: {field}: {}", expr::json(e)));
     }
     let k = key_str(a.key)?;
-    if (k == "$count" || OPS.iter().any(|x| x.0 == k)) && a.t == ARRAY {
+    if k.starts_with('$') && a.t == ARRAY {
         return err(40237, format!("The {k} accumulator is a unary operator"));
     }
     if k == "$count" {

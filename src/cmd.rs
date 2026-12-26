@@ -702,6 +702,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     USED.with_borrow_mut(|u| *u = None);
     exec::begin(&mut cx.run, body);
     let replicated = srv.db.log.replicated();
+    expr::set_cluster_time(if replicated { srv.db.log.ts.load(Acquire) } else { 0 });
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
     let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
@@ -832,6 +833,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             // only this thread writes here
             let add = |i: usize, n: u64| u[i].store(u[i].load(Relaxed) + n, Relaxed);
             add(2 * kind, 1);
+            if cx.run.scans > 0 {
+                add(14, cx.run.scans);
+            }
             if let Some(t) = start.filter(|_| weight > 0) {
                 add(2 * kind + 1, t.elapsed().as_micros() as u64 * weight);
             }

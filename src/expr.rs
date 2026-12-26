@@ -62,6 +62,8 @@ thread_local! {
     static RND: Cell<u64> = const { Cell::new(0) };
     /// Is this for $redact, where $$ROOT is another document than $$CURRENT, and which has variables of its own?
     static APART: Cell<bool> = const { Cell::new(false) };
+    /// The time of the replica set when the command began; 0 on a single server.
+    static CLUSTER: Cell<u64> = const { Cell::new(0) };
     /// The roles of the user whose command runs.
     static ROLES: RefCell<Option<Arc<V<'static>>>> = const { RefCell::new(None) };
     /// Names of the variables the caller will give values.
@@ -91,6 +93,10 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
     let t = f();
     APART.set(was);
     t
+}
+/// Fixes $$CLUSTER_TIME for the command that is starting.
+pub fn set_cluster_time(ts: u64) {
+    CLUSTER.set(ts);
 }
 pub fn set_roles(v: Option<Arc<V<'static>>>) {
     ROLES.set(v);
@@ -285,6 +291,7 @@ fn variable(s: &str) -> Res<Ex> {
         "ROOT" | "CURRENT" => Ex::Path(None, segs),
         "NOW" if segs.is_empty() => Ex::Now,
         "NOW" | "REMOVE" => Ex::Const(V::missing()),
+        "CLUSTER_TIME" if CLUSTER.get() > 0 => Ex::Const(resolve_v(V::new(TS, &CLUSTER.get().to_le_bytes()), &segs)),
         "CLUSTER_TIME" => return err(10071200, "system variable $$CLUSTER_TIME is not available in standalone mode"),
         "USER_ROLES" => Ex::Const(resolve_v(ROLES.with_borrow(|r| r.as_ref().map_or(ops::EMPTY_ARRAY, |r| V::clone(r))), &segs)),
         "JS_SCOPE" | "IS_MR" => Ex::Meta(if name == "IS_MR" { "$$IS_MR" } else { "$$JS_SCOPE" }),

@@ -328,12 +328,12 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
         let what = if reads(name) { "read concern snapshot not supported" } else { "read concern not supported" };
         return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {what}", shown()));
     }
+    if level == "linearizable"
+        && let Some(s) = crate::stage::stores(cx.body).filter(|_| name == "aggregate")
+    {
+        return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {s} cannot be used with a 'linearizable' read concern level", shown()));
+    }
     if set {
-        if level == "linearizable"
-            && let Some(s) = crate::stage::stores(cx.body).filter(|_| name == "aggregate")
-        {
-            return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {s} cannot be used with a 'linearizable' read concern level", shown()));
-        }
         return Ok(());
     }
     if snapshot {
