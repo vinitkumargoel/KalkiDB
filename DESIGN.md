@@ -1,7 +1,7 @@
 # SandpiperDB design
 
-How SandpiperDB looks: the logo, the colours, and the rules for the dashboard that will ship with the server.
-The dashboard isn't built yet, so its sections are what to build to. Change this file in the same commit as the design it describes.
+How SandpiperDB looks: the logo, the colours, and the rules for the dashboard that ships with the server ([dashboard.md](docs/dashboard.md)).
+Change this file in the same commit as the design it describes.
 
 ## 1. Feel
 
@@ -62,7 +62,7 @@ The sidebar is steel `#16191d` in both themes, with white text and `#ff4d5e` for
 ## 4. Type
 
 - **Exo 2, extra bold italic,** for the name in the logo and nothing else. It is already drawn as shapes in the logo files, so no font has to load.
-- **Inter** for everything in the dashboard and on the website: titles, labels, tables and numbers. Weights 400, 500, 600 and 700. Fallback: `system-ui, sans-serif`.
+- **Inter** for everything in the dashboard and on the website: titles, labels, tables and numbers. Weights 400, 500 and 600; page titles use 600. The bundled file has basic Latin letters, digits and a few signs, so other scripts show in the fallback: `system-ui, sans-serif`.
 - Both are under the SIL Open Font License, so they can be bundled with the server.
 - **The system's monospace** for documents, queries, ids and shell commands: `ui-monospace, Menlo, Consolas, monospace`.
 - Sizes: 28 page title, 20 section title, 16 body, 14 tables and labels. Nothing smaller than 13.
@@ -108,6 +108,7 @@ SandpiperDB is chosen for its small footprint, and its dashboard has to match.
 
 - Served by the database itself, with every font, script and image bundled: no requests to other sites, so it works offline.
 - Plain numbers refresh at most once a second, and a hidden tab stops refreshing.
+- The logo and icon in `src/web/` are the ones of `docs/brand/` with coordinates rounded, which makes them a third of the size.
 - Both themes from the start, following the system's setting.
 
 ## 9. Words

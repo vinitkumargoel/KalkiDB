@@ -46,6 +46,15 @@ console.log(await birds.findOne({ name: "sandpiper" }));
 await client.close();
 ```
 
+### Look around in the dashboard
+
+Open <http://localhost:28017>, on the machine that runs the server. The port is always 1000 above the database's.
+
+![The dashboard's overview, with charts of operations and response times](docs/dashboard.png)
+
+Browse and edit collections, build indexes, try pipelines, see slow queries and who is connected, and manage users. It is part of the one program:
+nothing to install, and it loads nothing from the internet. [dashboard.md](docs/dashboard.md) says how to sign in, open it to other machines, or turn it off.
+
 ### Try it with your own data
 
 Copy a database over from MongoDB, here with SandpiperDB on port 27018, then run your application's tests against the copy:
@@ -59,8 +68,9 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 
 | To | Add |
 | --- | --- |
-| Make users sign in | `--auth` (create the first user from the same machine) |
+| Make users sign in | `--auth`, then create the first user in the dashboard, from the same machine |
 | Accept connections from other machines | `--bind_ip 0.0.0.0`, together with `--auth` |
+| Open the dashboard elsewhere, or not at all | `--dashboard 0.0.0.0:28017`, together with `--auth`, or `--dashboard off` |
 | Use transactions and change streams | `--replSet rs0`, then run `rs.initiate()` once in `mongosh` |
 | Encrypt connections | `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`, and `--tlsAllowConnectionsWithoutCertificates` if clients have none |
 
@@ -126,6 +136,7 @@ A single server passes all our tests that kill it, cut its power, fill its disk 
 
 ## Learn more
 
+- [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
 - [Compatibility](docs/compatibility.md): what works, feature by feature
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
 - [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
@@ -137,5 +148,5 @@ Found an answer that differs from MongoDB's? [Open an issue](https://github.com/
 
 ## License
 
-[Apache 2.0](LICENSE). The sort orders of languages come from Unicode data ([license](src/collation-LICENSE.txt)) and the rules for reading dates from
-timelib ([MIT](src/timelib-LICENSE.txt)). MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.
+[Apache 2.0](LICENSE). The sort orders of languages come from Unicode data ([license](src/collation-LICENSE.txt)) the rules for reading dates from
+timelib ([MIT](src/timelib-LICENSE.txt)), and the dashboard's font is Inter ([license](src/web/inter-LICENSE.txt)). MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.
