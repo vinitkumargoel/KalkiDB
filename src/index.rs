@@ -4,7 +4,8 @@ use crate::btree::Tree;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::log::Log;
-use crate::query::{self, M, Path, key_str, seg_index};
+use crate::query::{M, Path, seg_index};
+use crate::spec::{self, Kind};
 use std::sync::atomic::{AtomicU8, AtomicU64};
 
 pub const NO_RID: u32 = u32::MAX;
@@ -212,37 +213,16 @@ pub struct Def {
     pub hidden: bool,
     /// How strings compare in it.
     pub rule: Rule,
+    pub kind: Kind,
+    /// The version it was asked for in, which changes nothing here.
+    pub v: i32,
+    /// Options without a meaning here, for listings.
+    pub extra: Vec<u8>,
 }
 impl Def {
     pub fn parse(d: &[u8]) -> Res<Def> {
         let Some(k) = get(d, b"key").filter(|k| k.t == DOC && !is_empty(k.v)) else { return err(67, "The 'key' field must be a non-empty object") };
-        let mut key = vec![];
-        for e in iter(k.v) {
-            let n = key_str(e.key)?;
-            if let Some(s) = e.as_str() {
-                if s != "hashed" {
-                    return err(67, format!("{s} indexes are not supported"));
-                }
-            } else if !e.is_num() || e.as_f64() == 0.0 {
-                return err(67, "Values in the index key pattern must be non-zero numbers or 'hashed'");
-            }
-            if n.is_empty() || n.split('.').any(str::is_empty) {
-                return err(67, "Index keys cannot contain an empty field.");
-            }
-            if n.contains("$**") {
-                return err(67, "wildcard indexes are not supported");
-            }
-            if n.split('.').any(|s| s.starts_with('$') && !matches!(s, "$id" | "$ref" | "$db")) {
-                return err(67, "Index key contains an illegal field name: field name starts with '$'.");
-            }
-            if key.iter().any(|(p, _): &(Path, bool)| p.s == n) {
-                return bad(format!("Field '{n}' appears more than once in the key pattern"));
-            }
-            key.push((Path::new(n), e.is_num() && e.as_f64() < 0.0));
-        }
-        if key.len() > 32 {
-            return err(67, "too many fields in the index key");
-        }
+        let (key, kind) = spec::fields(d, k.v)?;
         let auto = || iter(k.v).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), crate::expr::to_string(&e).unwrap_or_default())).collect::<Vec<_>>().join("_");
         let name = opt_str(d, "name").map(str::to_string).unwrap_or_else(auto).replace('\0', "");
         let rule = match get(d, b"collation") {
@@ -250,37 +230,32 @@ impl Def {
             Some(c) if c.t == DOC => collation::read(c.v)?,
             Some(c) => return err(TYPE, format!("The field 'collation' must be an object, but got {}", type_name(c.t))),
         };
-        for (o, what) in [("wildcardProjection", "wildcardProjection")] {
-            if let Some(c) = get(d, o.as_bytes())
-                && !(c.t == DOC && opt_str(c.v, "locale") == Some("simple"))
-                && c.truthy()
-            {
-                return err(67, format!("index option {what} is not supported"));
-            }
-        }
-        let partial = match get(d, b"partialFilterExpression") {
-            None => None,
-            Some(p) if p.t == DOC => Some((p.v.to_vec(), collation::under(rule, || query::parse(p.v))?)),
-            Some(_) => return err(TYPE, "The field 'partialFilterExpression' must be an object"),
-        };
+        let partial = spec::filter(d, rule)?;
         let sparse = opt_bool(d, "sparse", false);
         if sparse && partial.is_some() {
             return err(67, "cannot mix \"partialFilterExpression\" and \"sparse\" options");
         }
-        let ttl = match get(d, b"expireAfterSeconds") {
-            None => None,
-            Some(t) if t.is_num() && t.as_f64() >= 0.0 && t.as_f64() <= i32::MAX as f64 => Some(t.as_f64() as i64),
-            Some(_) => return err(67, "TTL index 'expireAfterSeconds' option must be numeric and within an acceptable range"),
-        };
-        if ttl.is_some() && key.len() > 1 {
-            return err(67, "TTL indexes are single-field indexes, compound indexes do not support TTL");
+        let ttl = spec::ttl(d, iter(k.v).count())?;
+        let text = matches!(kind, Kind::Text(_));
+        let key_doc = if let Kind::Text(t) = &kind { t.spec.key.clone() } else { k.v.to_vec() };
+        let flag = |k| opt_bool(d, k, false);
+        Ok(Def { name, key, key_doc, unique: flag("unique"), prepare: flag("prepareUnique"), sparse, partial, ttl, hidden: flag("hidden"), rule, kind, v: opt_int(d, "v", 2) as i32, extra: spec::extras(d, text) })
+    }
+    /// Equal for indexes with the same keys: the pattern, whatever type its numbers have, and what the kind adds to it.
+    pub fn shape(&self) -> Vec<u8> {
+        let mut o = vec![];
+        encode(&El { t: DOC, key: b"", v: &self.key_doc }, &mut o);
+        match &self.kind {
+            Kind::Text(t) => t.spec.write(&mut o),
+            Kind::Wild(w) => o.extend(w.proj.iter().flat_map(|p| &p.0)),
+            _ => {}
         }
-        Ok(Def { name, key, key_doc: k.v.to_vec(), unique: opt_bool(d, "unique", false), prepare: opt_bool(d, "prepareUnique", false), sparse, partial, ttl, hidden: opt_bool(d, "hidden", false), rule })
+        o
     }
     pub fn to_doc(&self) -> Vec<u8> {
         let mut o = Vec::new();
         let d = o.begin();
-        o.i32("v", 2);
+        o.i32("v", self.v.max(1));
         o.doc("key", &self.key_doc);
         o.str("name", &self.name);
         if self.unique && self.name != "_id_" {
@@ -304,6 +279,18 @@ impl Def {
         if let Some(c) = self.rule {
             o.doc("collation", &c.to_doc());
         }
+        if !self.extra.is_empty() {
+            iter(&self.extra).for_each(|e| o.el(&e));
+        }
+        match &self.kind {
+            Kind::Text(t) => t.spec.write(&mut o),
+            Kind::Wild(w) => {
+                if let Some((p, _)) = w.proj.as_ref().filter(|p| !p.0.is_empty()) {
+                    o.doc("wildcardProjection", p);
+                }
+            }
+            _ => {}
+        }
         o.end(d);
         o
     }
@@ -325,6 +312,8 @@ pub struct Index {
     pub arrays: Vec<u64>,
     /// Keys cut short exist, so the order of the tree is not exact.
     pub cut: bool,
+    /// In a wildcard index: the paths that have an array in some document.
+    pub paths: Vec<Box<str>>,
     /// Per field: which types it has held. Tells whether values can be read back from keys.
     pub seen: Vec<AtomicU8>,
     pub uses: AtomicU64,
@@ -350,6 +339,8 @@ pub struct Keys {
     pub arrays: Vec<u64>,
     pub cut: bool,
     pub seen: Vec<u8>,
+    /// Paths with arrays, in a wildcard index.
+    pub paths: Vec<Box<str>>,
     /// A key to look out for, and the values it was made of.
     want: Option<(Vec<u8>, Vec<u8>)>,
 }
@@ -357,7 +348,7 @@ pub struct Keys {
 impl Index {
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
-        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID }
+        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
@@ -403,15 +394,21 @@ impl Index {
             self.arrays.iter_mut().zip(&k.arrays).for_each(|(a, b)| *a |= b);
         }
         self.cut |= k.cut;
+        for p in &k.paths {
+            if let Err(at) = self.paths.binary_search(p) {
+                self.paths.insert(at, p.clone());
+            }
+        }
         for (a, b) in self.seen.iter_mut().zip(&k.seen) {
             *a.get_mut() |= b;
         }
     }
     /// How to turn field i's part of a key back into a value, or None when that cannot be done: the type of its numbers,
     /// and whether an empty key stands for a missing field (else for null).
-    pub fn readable(&self, i: usize) -> Option<(u8, bool)> {
+    /// With `nulls` a missing field may be given as null.
+    pub fn readable(&self, i: usize, nulls: bool) -> Option<(u8, bool)> {
         let s = self.seen[i].load(std::sync::atomic::Ordering::Relaxed);
-        if s & SEEN_NULL != 0 && s & SEEN_MISSING != 0 {
+        if s & SEEN_NULL != 0 && s & SEEN_MISSING != 0 && !nulls {
             return None;
         }
         let num = match s & 15 {
@@ -432,17 +429,29 @@ impl Def {
         if self.partial.as_ref().is_some_and(|(_, m)| !m.matches(doc)) {
             return Ok(k);
         }
-        let root = El { t: DOC, key: b"", v: doc };
-        let parts: Vec<Part2> = self.key.iter().map(|(p, _)| Part2 { e: root, rest: &p.segs }).collect();
-        self.expand(parts, &mut k)?;
+        match &self.kind {
+            Kind::Text(t) => t.keys(self, doc, &mut k)?,
+            Kind::Wild(w) => w.keys(self, doc, &mut k)?,
+            _ => self.plain_keys(doc, &mut k)?,
+        }
         if k.v.len() > 1 {
-            k.v.sort();
+            k.v.sort_unstable();
             k.v.dedup();
         }
         Ok(k)
     }
+    fn plain_keys(&self, doc: &[u8], k: &mut Keys) -> Res<()> {
+        let root = El { t: DOC, key: b"", v: doc };
+        let parts: Vec<Part2> = self.key.iter().map(|(p, _)| Part2 { e: root, rest: &p.segs }).collect();
+        self.expand(parts, k)
+    }
     /// The values of a document's fields that gave this key, as a document.
     pub fn values_of(&self, doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        match &self.kind {
+            Kind::Text(t) => return t.values_of(self, doc, key),
+            Kind::Wild(w) => return w.values_of(self, doc, key),
+            _ => {}
+        }
         let mut k = Keys { seen: vec![0; self.key.len()], want: Some((key.to_vec(), vec![])), ..Default::default() };
         let root = El { t: DOC, key: b"", v: doc };
         self.expand(self.key.iter().map(|(p, _)| Part2 { e: root, rest: &p.segs }).collect(), &mut k).ok()?;
@@ -461,9 +470,17 @@ impl Def {
                             p.rest = &[];
                         }
                     }
-                    (ARRAY, Some((s, rest))) if seg_index(s).is_some_and(|i| iter(p.e.v).nth(i).is_some() && !iter(p.e.v).any(|x| x.t == DOC && get(x.v, s).is_some())) => {
+                    (ARRAY, Some((s, rest))) if seg_index(s).is_some_and(|i| iter(p.e.v).nth(i).is_some()) => {
+                        if iter(p.e.v).any(|x| x.t == DOC && get(x.v, s).is_some()) {
+                            let (name, mut d) = (String::from_utf8_lossy(s), p.e.v.to_vec());
+                            let items = crate::expr::json(&El { t: DOC, key: b"", v: std::mem::take(&mut d).as_slice() });
+                            return err(16746, format!("Ambiguous field name found in array (do not use numeric field names in embedded elements in an array), field: '{name}' for array: {items}"));
+                        }
                         p.e = iter(p.e.v).nth(seg_index(s).unwrap()).unwrap();
                         p.rest = rest;
+                        if rest.is_empty() {
+                            p.e.key = b"\0"; // an array in an array counts as one value
+                        }
                     }
                     // key b"\0" marks an array's own item: not expanded again
                     (ARRAY, _) if p.e.key != b"\0" || !p.rest.is_empty() => {
@@ -519,6 +536,10 @@ impl Def {
             k.v.push(o);
             return Ok(());
         };
+        if let Kind::Hashed = self.kind {
+            let deep = parts.iter().zip(&self.key).find(|(p, _)| p.e.t == ARRAY).map_or(String::new(), |(p, (path, _))| path.s.split('.').take(path.segs.len() - p.rest.len()).collect::<Vec<_>>().join("."));
+            return err(16766, format!("Error: hashed indexes do not currently support array values. Found array at path: {deep}"));
+        }
         k.multikey = true;
         let on = |p: &Part2| p.e.t == ARRAY && p.e.key != b"\0" && p.e.v.as_ptr() == a.v.as_ptr() || p.e.t == ARRAY && !p.rest.is_empty();
         k.arrays.resize(self.key.len(), 0);

@@ -256,7 +256,7 @@ impl Changes {
         let seen = Seen { d, log, ts, over: Some(&over) };
         let (mut add, mut lose) = (vec![], vec![]);
         let mut one = |i: Option<&Index>, k: Vec<u8>, bare: &[u8]| -> Res<()> {
-            let dup = || Err(crate::store::duplicate(&c.ns, i.map(|i| &i.def), doc, bare));
+            let dup = || Err(i.map_or_else(|| d.taken(&c.ns, doc), |i| crate::store::duplicate(&c.ns, Some(&i.def), doc, bare)));
             if over.keys.get(&k).is_some_and(|r| *r != rid) {
                 return dup();
             }
@@ -289,7 +289,9 @@ impl Changes {
             Ok(())
         };
         if old.is_none() {
-            one(None, d.by_rule(|| id_key_of(&get(doc, b"_id").unwrap())), &[])?;
+            let id = get(doc, b"_id").unwrap();
+            d.fits(&id)?;
+            one(None, d.by_rule(|| id_key_of(&id)), &[])?;
         }
         for i in d.idx.iter().filter(|i| i.done()) {
             let new = i.keys(doc)?;

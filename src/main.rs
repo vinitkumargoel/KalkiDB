@@ -31,6 +31,7 @@ mod repl;
 mod rights;
 mod server;
 mod session;
+mod spec;
 mod state;
 mod status;
 mod stem;

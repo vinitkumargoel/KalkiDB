@@ -9,6 +9,7 @@ use crate::btree::Tree;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::index::*;
+use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
 use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place};
 use crate::mvcc::{Extra, WAIT, id_key_of, only_id, unique_key};
@@ -1330,7 +1331,15 @@ impl Data {
         work::pin();
         Ok(())
     }
-    fn taken(&self, ns: &str, doc: &[u8]) -> Err {
+    /// Refuses an _id too long for the records of a clustered collection.
+    pub fn fits(&self, id: &El) -> Res<()> {
+        if self.clustered.is_some() && id.v.len() > 8 << 20 {
+            return err(5894900, format!("Size of RecordId ({}) is above limit of 8388608 bytes", id.v.len()));
+        }
+        Ok(())
+    }
+    /// The error for an _id that is taken.
+    pub fn taken(&self, ns: &str, doc: &[u8]) -> Err {
         let mut e = dup(ns, &self.id_def(), doc, b"");
         if self.clustered.is_some() {
             e.msg = e.msg.replacen(" index: _id_", "", 1) + " found value: {}";
@@ -1398,9 +1407,7 @@ impl Data {
         });
         self.extra = extra;
         r?;
-        if self.clustered.is_some() && id.v.len() > 8 << 20 {
-            return err(5894900, format!("Size of RecordId ({}) is above limit of 8388608 bytes", id.v.len()));
-        }
+        self.fits(&id)?;
         Self::storable(doc)?;
         let p = put(PUT, rid, doc)?;
         self.busy = true;
@@ -1451,6 +1458,7 @@ impl Data {
         let r: Res<()> = self.trees(rid).enumerate().try_for_each(|(n, i)| {
             // untouched fields mean untouched keys
             if i.def.partial.is_none()
+                && matches!(i.def.kind, Kind::Plain | Kind::Hashed)
                 && i.def.key.iter().all(|(p, _)| {
                     let f = |d| get(d, &p.segs[0]).map(|e| (e.t, e.v));
                     f(old) == f(doc)

@@ -400,7 +400,7 @@ impl P {
             P::Size(n) => e.t == ARRAY && iter(e.v).count() as i64 == *n,
             P::Mod(d, r) => {
                 let f = e.as_f64();
-                e.is_num() && f.is_finite() && (if e.t == I64 { rd64(e.v) as i64 } else { f as i64 }).checked_rem(*d).unwrap_or(0) == *r
+                e.is_num() && f.is_finite() && (e.t != DOUBLE || f.abs() < i64::MAX as f64) && (if e.t == I64 { rd64(e.v) as i64 } else { f as i64 }).checked_rem(*d).unwrap_or(0) == *r
             }
             P::Regex(r, val) => match e.t {
                 STR | SYMBOL => e.as_str().is_some_and(|s| r.is_match(s)),
