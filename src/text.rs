@@ -704,8 +704,8 @@ pub struct Query {
     lang: Lang,
 }
 impl Query {
-    /// Reads the document of a `$text`. Without an index only its form is checked.
-    pub fn parse(e: &El, spec: Option<&Spec>) -> Res<Query> {
+    /// Checks the form of a `$text` and gives its options: the search, the language, and whether case and accents count.
+    pub fn form<'a>(e: &El<'a>) -> Res<(El<'a>, Option<El<'a>>, bool, bool)> {
         if e.t != DOC {
             return bad("$text expects an object");
         }
@@ -720,15 +720,20 @@ impl Query {
         if iter(e.v).count() != 1 + language.is_some() as usize + case.is_some() as usize + accents.is_some() as usize {
             return bad("extra fields in $text");
         }
-        let version = spec.map_or(3, |s| s.version);
-        let default = spec.map_or("english", |s| s.language.name(version, &s.default_language));
+        Ok((search, language, case.is_some_and(|x| x.truthy()), accents.is_some_and(|x| x.truthy())))
+    }
+    /// Reads a `$text` for an index.
+    pub fn parse(e: &El, spec: &Spec) -> Res<Query> {
+        let (search, language, case_sensitive, diacritic_sensitive) = Query::form(e)?;
+        let version = spec.version;
+        let default = spec.language.name(version, &spec.default_language);
         let language = language.map(|l| String::from_utf8_lossy(l.str_bytes()).into_owned()).filter(|l| !l.is_empty()).unwrap_or(default.into());
         let Some(lang) = Lang::find(&language, version) else { return bad(format!("unsupported language: \"{language}\" for text index version {version}")) };
         let mut q = Query {
             search: String::from_utf8_lossy(search.str_bytes()).into_owned(),
             language,
-            case_sensitive: case.is_some_and(|x| x.truthy()),
-            diacritic_sensitive: accents.is_some_and(|x| x.truthy()),
+            case_sensitive,
+            diacritic_sensitive,
             lookup: vec![],
             terms: vec![],
             negated_terms: vec![],

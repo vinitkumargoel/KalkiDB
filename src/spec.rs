@@ -7,7 +7,7 @@ use crate::index::{Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
 use crate::project::Proj;
 use crate::query::{self, M, P, Path, key_str};
 use crate::text;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub enum Kind {
@@ -19,7 +19,7 @@ pub enum Kind {
     Wild(Box<Wild>),
 }
 pub struct Text {
-    pub spec: text::Spec,
+    pub spec: Arc<text::Spec>,
     /// How many plain fields stand before the text.
     pub before: usize,
     /// Remembers words from one document to the next.
@@ -97,7 +97,7 @@ pub fn fields(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
     let kind = match plugin {
         Some("hashed") if wilds.is_empty() => Kind::Hashed,
         Some("text") if wilds.is_empty() => {
-            let spec = text::Spec::parse(d)?;
+            let spec = Arc::new(text::Spec::parse(d)?);
             let reader = Mutex::new(text::Reader::new(&spec));
             let before = spec.around().0.len();
             key = iter(&spec.key).map(|e| (Path::new(&String::from_utf8_lossy(e.key)), e.as_f64() < 0.0)).collect();
@@ -324,6 +324,7 @@ fn partial(p: &[u8], m: &M) -> Res<()> {
             M::Not(m) if matches!(**m, M::Or(_)) => Some("$nor".into()),
             M::Not(_) => Some("$not".into()),
             M::Sample(_) => Some("$sampleRate".into()),
+            M::Text(_) => Some("$text".into()),
             M::Path(p, x) => {
                 let op = match x {
                     P::Mod(..) => "mod",
