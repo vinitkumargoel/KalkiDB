@@ -727,10 +727,25 @@ impl Options {
                 return invalid(format!("{ns}: 'timeseries' is not allowed with '{k}'"));
             }
         }
+        o.veiled()?;
         if o.expire.is_some() && o.series.is_none() && o.clustered.is_none() {
             return invalid("'expireAfterSeconds' is only supported on time-series collections or when the 'clusteredIndex' option is specified");
         }
         Ok(o)
+    }
+    /// A validator that asks for encrypted values has to be a strict one: what it let through would be stored unencrypted.
+    pub fn veiled(&self) -> Res<()> {
+        /// `names`: the keys are fields of the documents, not words of the schema.
+        fn asks(d: &[u8], names: bool) -> bool {
+            iter(d).any(|e| {
+                !names && matches!(e.key, b"encrypt" | b"encryptMetadata") || matches!(e.t, DOC | ARRAY) && asks(e.v, !names && matches!(e.key, b"properties" | b"patternProperties"))
+            })
+        }
+        let lax = matches!(self.level, Some(Level::Moderate)) || !matches!(self.action, None | Some(Action::Error));
+        if lax && self.check.as_ref().is_some_and(|c| iter(&c.doc).any(|e| e.key == b"$jsonSchema" && asks(e.v, false))) {
+            return err(224, "Encryption-related validator keywords are not allowed in this context");
+        }
+        Ok(())
     }
     /// The options in the order listCollections gives them.
     pub fn put(&self, o: &mut Vec<u8>) {

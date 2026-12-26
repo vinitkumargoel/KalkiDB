@@ -416,7 +416,10 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                     _ => return bad("$options has to be a string"),
                 };
                 match x.t {
-                    REGEX if get(e.v, b"$options").is_some() && x.v[x.v.len() - 2] != 0 => return err(51075, "options set in both $regex and $options"),
+                    REGEX if get(e.v, b"$options").is_some() && x.v[x.v.len() - 2] != 0 => {
+                        let first = iter(e.v).find(|x| matches!(x.key, b"$regex" | b"$options")).is_some_and(|x| x.key == b"$options");
+                        return err(if first { 51074 } else { 51075 }, "options set in both $regex and $options");
+                    }
                     REGEX if o.is_empty() => {
                         let (r, val) = regex_of(&x)?;
                         P::Regex(Box::new(r), val)
@@ -894,6 +897,38 @@ impl M {
             M::And(v) => v.iter().find_map(M::near),
             M::Or(v) if v.len() == 1 => v[0].near(),
             _ => None,
+        }
+    }
+    /// The same without the parts whose answer is known before any document is seen.
+    pub fn tidy(self) -> M {
+        match self {
+            M::And(v) => {
+                let v: Vec<M> = v.into_iter().map(M::tidy).filter(|m| !matches!(m, M::True)).collect();
+                match () {
+                    _ if v.iter().any(|m| matches!(m, M::False)) => M::False,
+                    _ if v.is_empty() => M::True,
+                    _ => M::And(v),
+                }
+            }
+            M::Or(v) => {
+                let v: Vec<M> = v.into_iter().map(M::tidy).filter(|m| !matches!(m, M::False)).collect();
+                if v.is_empty() { M::False } else { M::Or(v) }
+            }
+            M::Not(m) => match m.tidy() {
+                M::True => M::False,
+                M::False => M::True,
+                m => M::Not(Box::new(m)),
+            },
+            M::Path(p, P::Elem(m)) => match m.tidy() {
+                M::False => M::False,
+                m => M::Path(p, P::Elem(Box::new(m))),
+            },
+            M::Path(_, P::In(v, r)) if v.is_empty() && r.is_empty() => M::False,
+            M::Expr(e) if matches!(&*e, Ex::Const(_)) => {
+                let Ex::Const(v) = &*e else { unreachable!() };
+                if v.el().truthy() { M::True } else { M::False }
+            }
+            m => m,
         }
     }
     /// The same with other names for the fields it reads; None if one of them has none.

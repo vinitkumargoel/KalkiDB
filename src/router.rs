@@ -1348,7 +1348,7 @@ impl<'a> R<'a, '_> {
         let mut all = vec![];
         for d in docs {
             if act != Act::Insert {
-                self.cx.statement(d)?;
+                crate::cmd::statement(self.cx.name, d)?;
             }
             all.push(d);
         }

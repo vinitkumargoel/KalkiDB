@@ -691,11 +691,37 @@ fn no_undefined(body: &[u8]) -> Vec<u8> {
     o.end(at);
     o
 }
+fn by_uuid(e: &El) -> bool {
+    e.t == BIN && e.v.len() == 21 && e.v[4] == 4
+}
+/// The command with the name of the collection in place of its id.
+fn named_by(srv: &Server, body: &[u8], id: &El, db: &str) -> Res<Vec<u8>> {
+    let all = srv.db.catalog()?;
+    let Some(name) = all.colls.values().find(|c| c.uuid == id.v[5..]).and_then(|c| c.ns.split_once('.')).filter(|n| n.0 == db) else { return err(NS_NOT_FOUND, "Unable to resolve uuid") };
+    Ok(oplog::doc(|o| {
+        o.str(&String::from_utf8_lossy(id.key), name.1);
+        iter(body).skip(1).for_each(|e| o.el(&e));
+    }))
+}
 /// `strict`: it came as MongoDB's present kind of message.
 #[allow(clippy::too_many_arguments)]
 fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &[(&str, &[u8])], pooled: bool, strict: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Ran {
     // an option without a value is one that was not given, whatever kind of nothing a driver sends
-    let clean = if iter(body).any(|e| e.t == UNDEF || e.key == b"timeseries") { Some(no_undefined(body)) } else { None };
+    let clean = if iter(body).next().is_some_and(|e| by_uuid(&e)) {
+        let mut r = Ok(no_undefined(body));
+        if let Ok(b) = &mut r
+            && let Some(e) = iter(body).next().filter(|e| matches!(e.key, b"find" | b"count" | b"distinct" | b"listIndexes"))
+        {
+            r = named_by(srv, b, &e, opt_str(body, "$db").unwrap_or(""));
+        }
+        match r {
+            Ok(b) => Some(b),
+            Err(e) => {
+                write_error(&e, o);
+                return Ran::Done(0);
+            }
+        }
+    } else if iter(body).any(|e| e.t == UNDEF || e.key == b"timeseries") { Some(no_undefined(body)) } else { None };
     let body = clean.as_deref().unwrap_or(body);
     let mark = o.len();
     let fail = |e: &Err, o: &mut Vec<u8>| {
@@ -1073,6 +1099,7 @@ impl<'a> Cx<'a> {
             Some(c) if !c.is_empty() => Ok(format!("{}.{c}", self.db)),
             Some(_) if matches!(self.name, "validate" | "reIndex" | "compact") => err(73, format!("Invalid namespace specified '{}'", self.db)),
             Some(_) => err(73, format!("Invalid namespace specified: {}", self.db)),
+            None if by_uuid(&self.arg) => err(73, "Collection name must be provided. UUID is not valid in this context"),
             None => err(73, format!("Collection name has invalid type {}", type_name(self.arg.t))),
         }
     }
@@ -1524,31 +1551,12 @@ impl<'a> Cx<'a> {
         let (mut d, n) = self.docs(name)?;
         self.check_stmts(n)?;
         // all of them before the first one changes anything
-        d.try_for_each(|s| self.statement(s))?;
+        d.try_for_each(|s| statement(self.name, s))?;
         let (d, _) = self.docs(name)?;
         if n > 1000 || n > 1 && !self.docs(name)?.0.all(|s| by_id(opt_doc(s, "q"))) {
             self.run.heavy()?;
         }
         Ok(d)
-    }
-    /// Checks what one statement of an update or delete asks for.
-    pub fn statement(&self, s: &[u8]) -> Res<()> {
-        let update = self.name == "update";
-        for e in iter(s) {
-            match e.key {
-                b"q" | b"hint" => {}
-                b"u" | b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sampleId" if update => {}
-                b"sort" if update => {
-                    if opt_bool(s, "multi", false) {
-                        return err(PARSE, "Cannot specify sort with multi=true");
-                    }
-                }
-                b"limit" | b"sampleId" if !update => {}
-                b"collation" => {}
-                k => return err(40415, format!("BSON field '{0}.{0}s.{1}' is an unknown field.", self.name, String::from_utf8_lossy(k))),
-            }
-        }
-        check::statement(self.name, s)
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
         let one = |e: El| -> Res<(String, V<'static>)> {
@@ -1587,7 +1595,7 @@ impl<'a> Cx<'a> {
             }
             m = m.with_expr_hints();
         }
-        Ok(shard::narrow(m))
+        Ok(shard::narrow(m.tidy()))
     }
     /// The global variables that the database's system.js defines, as a document. They are there for $where and mapReduce.
     pub fn stored(&self) -> Res<Vec<u8>> {
@@ -2503,6 +2511,9 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
     }
     if opt_bool(cx.body, "explain", false) {
+        if get(cx.body, b"writeConcern").is_some() {
+            return err(PARSE, "Aggregation explain does not support the 'writeConcern' option");
+        }
         return explain::explain_of(cx, cx.body, true, o);
     }
     match (cx.arg.as_str(), cx.arg.as_i64()) {
@@ -3309,6 +3320,43 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     cx.did[2] = n;
     cx.put_n(n, errs, o);
+    Ok(())
+}
+/// Checks what one statement of an update or delete asks for.
+pub fn statement(name: &str, s: &[u8]) -> Res<()> {
+    let update = name == "update";
+    for e in iter(s) {
+        match e.key {
+            b"q" | b"hint" => {}
+            b"u" | b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sampleId" if update => {}
+            b"sort" if update => {
+                if opt_bool(s, "multi", false) {
+                    return err(PARSE, "Cannot specify sort with multi=true");
+                }
+            }
+            b"limit" | b"sampleId" if !update => {}
+            b"collation" => {}
+            k => return err(40415, format!("BSON field '{name}.{name}s.{}' is an unknown field.", String::from_utf8_lossy(k))),
+        }
+    }
+    check::statement(name, s)
+}
+/// Checks an update or delete that is to be explained, which has only one statement.
+pub fn explained(cx: &Cx, name: &str, all: &[Vec<u8>]) -> Res<()> {
+    let s = match all {
+        [] => return err(16, format!("Write batch sizes must be between 1 and {MAX_WRITES}. Got 0 operations.")),
+        [s] => s,
+        _ => return err(16, "explained write batches must be of size 1"),
+    };
+    statement(name, s)?;
+    if name == "update" {
+        let u = get(s, b"u").unwrap_or(El::MISSING);
+        cx.vars(cx.body)?;
+        let u = Update::parse(&u, get(s, b"arrayFilters"))?;
+        if opt_bool(s, "multi", false) && matches!(u, Update::Replace(_)) {
+            return err(PARSE, "multi update is not supported for replacement-style update");
+        }
+    }
     Ok(())
 }
 /// What a findAndModify makes of the document it finds; None when it removes it.

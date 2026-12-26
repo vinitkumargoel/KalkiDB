@@ -1110,6 +1110,9 @@ impl Cursor {
         let tell = self.tells();
         while go && !self.done {
             if self.gone(run) {
+                if let Some(now) = db.catalog()?.colls.values().find(|c| c.uuid == self.c.uuid && c.ns != self.c.ns && c.db_name() == self.c.db_name()) {
+                    return err(KILLED, format!("collection renamed from '{}' to '{}'. UUID {}", self.c.ns, now.ns, crate::options::shown_uuid(&now.uuid)));
+                }
                 return err(KILLED, format!("collection dropped. UUID {}", crate::options::shown_uuid(&self.c.uuid)));
             }
             let looked = run.docs + run.keys;

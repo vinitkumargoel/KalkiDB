@@ -476,15 +476,16 @@ impl Proj {
                     _ => (None, at),
                 };
                 let still = slices(s);
+                let uncut = if still { whole(s) } else { vec![] };
                 for x in one.is_none().then(|| iter(e.v)).into_iter().flatten().chain(one) {
                     let len = o.len();
-                    if still && x.t == ARRAY {
+                    if still && x.t == ARRAY && self.mode == Mode::Exclude {
                         o.raw(x.t, &idx(i), x.v);
                         i += 1;
                         continue;
                     }
                     o.raw(x.t, &idx(i), &[]);
-                    if self.sub(s, &x, c, at, len, o)? {
+                    if self.sub(if still && x.t == ARRAY { &uncut } else { s }, &x, c, at, len, o)? {
                         i += 1;
                     } else {
                         o.truncate(len);
@@ -656,6 +657,10 @@ fn slices(n: &Node) -> bool {
         Child::Sub(s) => slices(s),
         _ => false,
     })
+}
+/// The same fields, but not cut.
+fn whole(n: &Node) -> Node {
+    n.iter().map(|(k, c)| (k.clone(), if let Child::Sub(s) = c { Child::Sub(whole(s)) } else { Child::Keep })).collect()
 }
 fn computes(n: &Node) -> bool {
     n.iter().any(|(_, c)| match c {

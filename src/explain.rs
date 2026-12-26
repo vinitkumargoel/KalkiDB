@@ -84,7 +84,7 @@ impl Part {
                 p => all.push(p),
             }
         }
-        let never = |p: &Part| matches!(p, Part::Whole(_, d) if get(d, b"$alwaysFalse").is_some());
+        let never = |p: &Part| p.nothing();
         if and && all.iter().any(never) {
             return Part::never();
         }
@@ -100,6 +100,10 @@ impl Part {
             _ if and => Part::And(all),
             _ => Part::Or(all),
         }
+    }
+    /// Is it known that no document meets this?
+    fn nothing(&self) -> bool {
+        matches!(self, Part::Whole(_, d) if get(d, b"$alwaysFalse").is_some())
     }
     fn never() -> Part {
         Part::Whole(FIRST + 30, doc_of("$alwaysFalse", I32, &1i32.to_le_bytes()))
@@ -147,7 +151,8 @@ impl Part {
     fn not(p: Part) -> Part {
         match p {
             Part::Test(..) | Part::Elem(..) => Part::Not(Box::new(p)),
-            Part::Whole(_, ref d) if get(d, b"$alwaysFalse").is_some() => Part::And(vec![]),
+            p if p.nothing() => Part::And(vec![]),
+            p if p.always() => Part::never(),
             p => Part::Nor(vec![p]),
         }
     }
@@ -161,9 +166,14 @@ impl Part {
                 b"$or" => v.push(Part::list(list(), false)),
                 b"$nor" => {
                     let mut all = list();
-                    v.push(if all.len() == 1 { Part::not(all.pop().unwrap()) } else { Part::Nor(all) });
+                    all.retain(|p| !p.nothing());
+                    v.push(if all.is_empty() {
+                        Part::And(vec![])
+                    } else if all.iter().any(Part::always) {
+                        Part::never()
+                    } else if all.len() == 1 { Part::not(all.pop().unwrap()) } else { Part::Nor(all) });
                 }
-                b"$comment" => {}
+                b"$comment" | b"$alwaysTrue" => {}
                 b"$expr" => Part::expr(&e, &mut v),
                 b"$text" => {
                     v.push(Part::Whole(TEXT, doc_of("$text", e.t, e.v)));
@@ -238,7 +248,7 @@ impl Part {
                         Part::field("", &x, &mut inner);
                         Part::list(inner, true)
                     };
-                    Part::Elem(path.into(), object, Box::new(inner))
+                    if inner.nothing() { inner } else { Part::Elem(path.into(), object, Box::new(inner)) }
                 }
                 "$bitsAllSet" | "$bitsAllClear" | "$bitsAnySet" | "$bitsAnyClear" => {
                     let bits: Vec<V> = match x.t {
@@ -276,7 +286,10 @@ impl Part {
                 _ => o.doc(std::str::from_utf8(key).unwrap_or(""), &doc_of("$const", e.t, e.v)),
             }
         }
-        if e.t == BOOL && e.truthy() {
+        if let Ok(crate::expr::Ex::Const(c)) = crate::expr::parse(e) {
+            if !c.el().truthy() {
+                v.push(Part::never());
+            }
             return;
         }
         let mut o = vec![];
@@ -926,6 +939,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         Some("") => return err(73, format!("Invalid namespace specified: {db}")),
         Some(c) => c,
         None if name == "aggregate" => "",
+        None if first.t == BIN && first.v.len() == 21 && first.v[4] == 4 => return err(73, "Providing collection UUID for explain is forbidden"),
         None => return err(73, format!("Collection name has invalid type {}", type_name(first.t))),
     };
     let mut ns = format!("{db}.{coll}");
@@ -988,6 +1002,9 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         "findAndModify" | "findandmodify" => {
             q.filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
             crate::cmd::modification(cx, b)?;
+            if c.is_none() && crate::admin::colls(&cx.srv.db, db)?.is_empty() {
+                return err(26, format!("database {db} does not exist"));
+            }
             (q.sort, q.hint) = (meta::knowing(meta::of_filter(&q.filter), || crate::cmd::sort(b, "sort"))?, hint(b)?);
             natural(&q.sort, b)?;
             filter = doc(b, "query");
@@ -999,11 +1016,12 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         }
         "update" | "delete" => {
             let k = if name == "update" { "updates" } else { "deletes" };
-            let one = match get(b, k.as_bytes()) {
-                Some(e) if e.t == ARRAY => e.items().next().map(|e| e.v.to_vec()),
-                _ => cx.docs(k)?.0.next().map(<[u8]>::to_vec),
+            let mut all: Vec<Vec<u8>> = match get(b, k.as_bytes()) {
+                Some(e) if e.t == ARRAY => e.items().map(|e| e.v.to_vec()).collect(),
+                _ => cx.docs(k)?.0.map(<[u8]>::to_vec).collect(),
             };
-            let one = one.unwrap_or(EMPTY.to_vec());
+            crate::cmd::explained(cx, name, &all)?;
+            let one = all.remove(0);
             crate::cmd::collate(name, &one, c.as_deref())?;
             q.filter = cx.filter(get(&one, b"q"))?;
             (q.sort, q.hint) = (meta::knowing(meta::of_filter(&q.filter), || crate::cmd::sort(&one, "sort"))?, hint(&one)?);
@@ -1133,12 +1151,12 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             o.str("stage", "EOF");
             o.str("type", if c.is_none() { "nonExistentNamespace" } else { "predicateEvalsToFalse" });
             o.end(d);
-            if s.name != "COUNT" {
+            if s.name.is_empty() || c.is_none() && s.name != "COUNT" {
                 return o;
             }
             let mut all = vec![];
             let d = all.begin();
-            all.str("stage", "COUNT");
+            all.str("stage", s.name);
             all.doc("inputStage", &o);
             all.end(d);
             return all;
@@ -1221,6 +1239,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
     o.str("host", &host());
     o.i32("port", cx.srv.port as i32);
     o.str("version", VERSION);
+    o.str("gitVersion", crate::server::BUILD);
     o.end(d);
     // the settings that say how a query runs
     let d = o.begin_el(DOC, b"serverParameters");

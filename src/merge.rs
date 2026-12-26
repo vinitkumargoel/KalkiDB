@@ -361,12 +361,14 @@ impl Rules {
         if c.is_some_and(|c| c.series) {
             return err(1074330, "Cannot find index to verify that join fields will be unique: Timeseries collections cannot have unique indexes ");
         }
+        let rule = crate::collation::current();
         if let [p] = &self.on[..]
             && p.s == "_id"
+            && c.is_none_or(|c| crate::collation::same(c.rule, rule))
         {
             return Ok(None);
         }
-        let fits = |i: &Index| i.done() && i.def.unique && i.def.partial.is_none() && i.def.key.len() == self.on.len() && self.on.iter().all(|p| i.def.key.iter().any(|k| k.0 == *p));
+        let fits = |i: &Index| i.done() && i.def.unique && crate::collation::same(i.def.rule, rule) && i.def.partial.is_none() && i.def.key.len() == self.on.len() && self.on.iter().all(|p| i.def.key.iter().any(|k| k.0 == *p));
         d.idx.iter().position(fits).map_or_else(|| err(51183, "Cannot find index to verify that join fields will be unique"), |i| Ok(Some(i)))
     }
     /// Can the document be looked for? No value may be an array.

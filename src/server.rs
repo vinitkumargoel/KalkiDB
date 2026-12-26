@@ -45,6 +45,8 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
 }
 
 /// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
+/// What stands where MongoDB has the commit it was built from.
+pub const BUILD: &str = concat!("sandpiperdb-", env!("CARGO_PKG_VERSION"));
 const TABLE: &str = include_str!("commands.txt");
 
 /// The names of all commands of MongoDB, in order.
@@ -149,7 +151,7 @@ fn log_rotate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("version", VERSION);
     o.raw(ARRAY, b"versionArray", &V::array(VERSION.split('.').map(|x| V::i32(x.parse().unwrap_or(0))).chain([V::i32(0)])).b);
-    o.str("gitVersion", concat!("sandpiperdb-", env!("CARGO_PKG_VERSION")));
+    o.str("gitVersion", BUILD);
     o.raw(ARRAY, b"modules", EMPTY);
     o.str("allocator", "system");
     o.str("javascriptEngine", "sandpiperdb");

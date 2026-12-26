@@ -861,6 +861,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             };
         }
     }
+    if matches!(w.filter, M::False) && w.hint.is_none() {
+        return ready(Access::Ids(vec![]), true);
+    }
     let mut ps = vec![];
     preds(all, &mut ps);
     let by_id = |ps: &[Pred]| -> Option<Access> {

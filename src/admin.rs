@@ -1616,6 +1616,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if ["validator", "validationLevel", "validationAction"].iter().any(|k| opt(k).is_some()) {
             new.level.get_or_insert(options::Level::Strict);
             new.action.get_or_insert(options::Action::Error);
+            new.veiled().map_err(|e| e.inside(if opt("validator").is_some() { "Parsing of collection validator failed" } else { "Failed to set validation options :: caused by :: Parsing of collection validator failed" }))?;
         }
         if let Some(e) = opt("changeStreamPreAndPostImages") {
             new.images = options::images(C, &e, &c.ns)?;
