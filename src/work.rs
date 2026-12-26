@@ -160,7 +160,7 @@ pub fn pin() {
 pub fn movable() -> bool {
     MOVABLE.get()
 }
-/// For commands that ask other servers: the network threads must not wait for those.
+/// For commands that ask other servers or sleep: the network threads must not wait for that.
 pub fn pool() -> Res<()> {
     if movable() { err(OFFLOAD, "") } else { Ok(()) }
 }

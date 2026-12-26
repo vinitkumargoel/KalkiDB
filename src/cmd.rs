@@ -1994,7 +1994,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     let (sort, by) = meta::knowing(known, || meta::asking(|| sort(b, "sort")))?;
     let sorted = if sort.is_empty() { 0 } else { meta::SORT };
     let (proj, asks) = meta::knowing(known | sorted | meta::FIND, || meta::asking(|| projection(b, &vars)))?;
-    if filter.computes() && proj.as_ref().is_some_and(Proj::positional) {
+    if (filter.computes() || asks_expr(opt_doc(b, "filter"))) && proj.as_ref().is_some_and(Proj::positional) {
         return err(224, "$expr is not allowed in this context");
     }
     if filter.scripts() && proj.as_ref().is_some_and(Proj::positional) {
@@ -2018,7 +2018,19 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     if q.any_order() {
         q.fields = None; // in the order of the documents, not of an index
     }
-    Ok((q, proj.filter(|_| !keys)))
+    Ok((q, if keys { sort_keys(opt_doc(b, "projection"))? } else { proj }))
+}
+/// Is there an $expr, even one that is always true?
+fn asks_expr(filter: &[u8]) -> bool {
+    iter(filter).any(|e| e.key == b"$expr" || matches!(e.key, b"$and" | b"$or" | b"$nor") && e.items().any(|x| x.t == DOC && asks_expr(x.v)))
+}
+/// What returnKey leaves of a projection: the fields that show the sort key.
+fn sort_keys(projection: &[u8]) -> Res<Option<Proj>> {
+    let mut o = vec![];
+    let d = o.begin();
+    iter(projection).filter(|e| e.t == DOC && opt_str(e.v, "$meta") == Some("sortKey")).for_each(|e| o.el(&e));
+    o.end(d);
+    if is_empty(&o) { Ok(None) } else { meta::knowing(meta::SORT, || Proj::add_fields(&El { t: DOC, key: b"", v: &o }, "$addFields")).map(Some) }
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -2615,6 +2627,26 @@ pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
     stage::rights(stages, at, &mut cx.needs);
     cx.needs.clone().iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
 }
+/// Refuses a view that is on too many others, or reads such a one, before anything runs.
+fn deep(cx: &Cx, db: &str, name: &str, seen: &mut Vec<String>) -> Res<()> {
+    let ns = format!("{db}.{name}");
+    if seen.contains(&ns) {
+        return Ok(());
+    }
+    seen.push(ns.clone());
+    let (mut on, mut depth) = (ns.clone(), 0);
+    while let Some(v) = find_any(&cx.srv.db, &cx.run, &on)?.and_then(|c| c.options().view.clone()) {
+        depth += 1;
+        if depth >= 20 {
+            return err(165, format!("Failed to resolve view '{ns} :: caused by :: View depth too deep or view cycle detected; maximum depth is 20"));
+        }
+        for (db, c, _) in reads(db, &v.on, &El { t: ARRAY, key: b"", v: &v.pipeline })?.iter().filter(|r| r.2 == "find") {
+            deep(cx, db, c, seen)?;
+        }
+        on = format!("{db}.{}", v.on);
+    }
+    Ok(())
+}
 pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let srv = cx.srv;
     let from = get(body, b"aggregate").and_then(|e| e.as_str());
@@ -2645,6 +2677,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
             return err(167, format!("Cannot override a view's default collation{}", v.ns));
         }
     }
+    others.iter().filter(|n| n.2 == "find").try_for_each(|n| deep(cx, &n.0, &n.1, &mut vec![]))?;
     if srv.auth {
         may_run(cx, &stages, &at)?;
     }

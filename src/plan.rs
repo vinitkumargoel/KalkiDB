@@ -1384,12 +1384,18 @@ impl Shown {
             return false;
         }
         let (Some(iv), Some(b)) = (own(p), if not { denied(x, self.rule) } else { bounds(x, self.rule) }) else { return false };
+        let mut allowed: Vec<Range> = b.iter().map(|w| w.range(false)).collect();
+        allowed.sort();
+        // each with the furthest end so far
+        for i in 1..allowed.len() {
+            if allowed[i].1 < allowed[i - 1].1 {
+                allowed[i].1 = allowed[i - 1].1.clone();
+            }
+        }
         let within = |v: &Iv| {
             let (lo, hi) = v.range(false);
-            b.iter().any(|w| {
-                let (a, z) = w.range(false);
-                a <= lo && hi <= z
-            })
+            let n = allowed.partition_point(|r| r.0 <= lo);
+            n > 0 && hi <= allowed[n - 1].1
         };
         iv.iter().all(within)
     }

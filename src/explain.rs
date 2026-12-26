@@ -376,6 +376,12 @@ impl Part {
 
 // ---- stages ----
 
+/// Longer bounds are left out.
+const MAX_SHOWN: usize = 10 << 20;
+/// Does the answer tell of this error? Else the command itself fails, or starts over on another thread.
+fn told(e: &Err) -> bool {
+    e.code > 0 && !matches!(e.code, INTERRUPTED | NOT_PRIMARY)
+}
 /// What the command does with the documents that a plan finds.
 struct Shape {
     name: &'static str,
@@ -486,7 +492,11 @@ impl Tree<'_> {
                 o.bool("isFetching", false);
             }
             o.str("direction", if back { "backward" } else { "forward" });
-            o.doc("indexBounds", bounds);
+            if bounds.len() > MAX_SHOWN {
+                o.str("warning", "index bounds omitted due to BSON size limit for explain");
+            } else {
+                o.doc("indexBounds", bounds);
+            }
             if self.ran.is_some() && self.s.leaps {
                 [("keysExamined", keys), ("docsExamined", 0), ("chunkSkips", 0), ("orphanChunkSkips", 0)].iter().for_each(|(k, n)| o.int(k, *n));
             } else if self.ran.is_some() {
@@ -1087,7 +1097,20 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                     input = "$geoNearCursor";
                 } else if stages.iter().any(|s| !planned(s)) {
                     rest = stages.iter().skip_while(|s| planned(s)).cloned().collect();
-                    if reduces {
+                    // the first projection is part of the plan when only filters come before it
+                    let first = rest.first().and_then(|r| iter(r).next()).filter(|p| matches!((p.key, p.t), (b"$project", DOC) | (b"$unset", STR | ARRAY)));
+                    let lead = stages.len() - rest.len();
+                    if let Some(p) = first.filter(|_| !reduces && stages[..lead].iter().all(|s| get(s, b"$match").is_some())) {
+                        let spec = if p.t == DOC {
+                            p.v.to_vec()
+                        } else {
+                            crate::oplog::doc(|o| if p.t == STR { o.i32(p.as_str().unwrap_or(""), 0) } else { p.items().filter_map(|x| x.as_str()).for_each(|k| o.i32(k, 0)) })
+                        };
+                        let whole = iter(&spec).all(|e| !e.key.contains(&b'.') && matches!(e.t, BOOL | I32 | I64 | DOUBLE | DEC));
+                        rest.remove(0);
+                        s.proj = Some((spec, whole));
+                        // without other stages it is all one plan
+                    } else if reduces {
                         s.proj = Some((iter(&rest.remove(0)).next().map_or(vec![], |p| p.v.to_vec()), false));
                     }
                 }
@@ -1101,10 +1124,11 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                             a.took();
                             n += 1;
                         }
-                        Err(e) => {
+                        Err(e) if told(&e) => {
                             s.failed = Some((e, false));
                             break;
                         }
+                        Err(e) => return Err(e),
                     }
                 }
             }
@@ -1151,7 +1175,10 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                 } else {
                     Ok(())
                 };
-                s.failed = done.err().map(|e| (e, late));
+                match done {
+                    Err(e) if told(&e) => s.failed = Some((e, late)),
+                    r => r?,
+                }
                 if let (true, "count", Access::Index { covered: true, ranges, .. }) = (run, name, &cu.plan.access) {
                     r.keys += ranges.len() as u64; // the key after each range
                 }
@@ -1266,12 +1293,16 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
     if !coll.is_empty() || name == "aggregate" {
         crate::seen::hash_of(b, &format!("{db}.{coll}")).iter().for_each(|h| o.str("queryShapeHash", h));
     }
-    let d = o.begin_el(DOC, b"command");
-    iter(command).for_each(|e| o.el(&e));
-    if get(command, b"$db").is_none() {
-        o.str("$db", cx.db);
+    if o.len() + command.len() > crate::store::MAX_DOC {
+        o.str("warning", "'command' has been omitted due to BSON size limit");
+    } else {
+        let d = o.begin_el(DOC, b"command");
+        iter(command).for_each(|e| o.el(&e));
+        if get(command, b"$db").is_none() {
+            o.str("$db", cx.db);
+        }
+        o.end(d);
     }
-    o.end(d);
     let d = o.begin_el(DOC, b"serverInfo");
     o.str("host", &host());
     o.i32("port", cx.srv.port as i32);

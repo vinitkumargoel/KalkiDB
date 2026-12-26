@@ -86,6 +86,8 @@ thread_local! {
     /// May the filter being read have a $where? If not, why.
     static WHERE: Cell<Option<&'static str>> = const { Cell::new(Some(NO_WHERE)) };
 }
+/// How many names a path in a filter may have.
+const MAX_PARTS: usize = 180;
 pub const NO_WHERE: &str = "$where is not allowed in this context";
 fn with_where<T>(why: Option<&'static str>, f: impl FnOnce() -> T) -> T {
     let old = WHERE.replace(why);
@@ -156,7 +158,11 @@ fn level(f: &[u8], top: bool) -> Res<M> {
     for e in iter(f) {
         let k = key_str(e.key)?;
         if !k.starts_with('$') || matches!(k, "$ref" | "$id" | "$db") {
-            field(Path::new(k), &e, &mut v)?;
+            let path = Path::new(k);
+            if path.segs.len() > MAX_PARTS {
+                return err(5729100, "FieldPath is too long");
+            }
+            field(path, &e, &mut v)?;
             continue;
         }
         match k {

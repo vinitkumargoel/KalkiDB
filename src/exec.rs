@@ -1122,7 +1122,8 @@ impl Cursor {
             let same = *ver == Some(d.ver);
             let index = (q.asks & crate::meta::INDEX != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
             let (q, met) = (&*q, index.as_ref().map(|a| (&*d, &a[..])));
-            let mut take = |rid: u32, doc: &[u8], run: &mut Run| -> Res<bool> {
+            // `shown`: what the caller gets of the document
+            let mut take = |rid: u32, doc: &[u8], shown: &[u8], run: &mut Run| -> Res<bool> {
                 if *skip > 0 {
                     *skip -= 1;
                     return Ok(true);
@@ -1130,7 +1131,7 @@ impl Cursor {
                 if *left > 0 {
                     *left -= 1;
                 }
-                let more = if tell { crate::meta::with(told(q, met, run.score, rid, doc)?, || f(rid, doc))? } else { f(rid, doc)? };
+                let more = if tell { crate::meta::with(told(q, met, run.score, rid, doc)?, || f(rid, shown))? } else { f(rid, shown)? };
                 Ok(more && *left != 0)
             };
             if let Some(l) = list {
@@ -1160,7 +1161,7 @@ impl Cursor {
                         work::spend(1)?;
                         let met = if q.keys { key_met(&d, q, &scan.access, doc) } else { vec![] };
                         run.score = scan.hits.as_ref().and_then(|h| h.score(rid));
-                        if (same || matches(scan.again(&d, run, &q.filter), doc)?) && !take(rid, if q.keys { &met } else { doc }, run)? {
+                        if (same || matches(scan.again(&d, run, &q.filter), doc)?) && !take(rid, doc, if q.keys { &met } else { doc }, run)? {
                             go = false;
                             break;
                         }
@@ -1172,7 +1173,7 @@ impl Cursor {
                 }
             } else {
                 scan.dry = false;
-                go = scan.step(&c, &d, &db.log, &q.filter, run, &mut take)? && !scan.dry;
+                go = scan.step(&c, &d, &db.log, &q.filter, run, &mut |rid, doc, run| take(rid, doc, doc, run))? && !scan.dry;
                 if go && scan.done {
                     self.done = true;
                 }

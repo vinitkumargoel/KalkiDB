@@ -1244,7 +1244,8 @@ pub static GLOBALS: &[Spec] = &[
     f("printjson", 1, |_, _, _| Ok(Undef)),
     f("gc", 0, |_, _, _| Ok(Undef)),
     f("sleep", 1, |js, _, a| {
-        // in small steps, so that it can be ended
+        // on a thread of its own, as other clients would sleep too, and in small steps, so that it can be ended
+        crate::work::pool()?;
         let ms = js.to_number(a.at(js, 0))?.clamp(0.0, 1e9);
         let end = std::time::Instant::now() + std::time::Duration::from_millis(ms as u64);
         while std::time::Instant::now() < end {
