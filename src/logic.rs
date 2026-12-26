@@ -45,17 +45,17 @@ pub enum Rel {
     Cmp,
 }
 impl Rel {
-    pub fn of(self, x: &El, y: &El) -> V<'static> {
-        let o = x.cmp(y);
-        V::bool(match self {
+    /// Does it hold for values in this order? $cmp is true for what isn't equal.
+    #[inline]
+    pub fn holds(self, o: Ordering) -> bool {
+        match self {
             Rel::Eq => o == Ordering::Equal,
-            Rel::Ne => o != Ordering::Equal,
+            Rel::Ne | Rel::Cmp => o != Ordering::Equal,
             Rel::Gt => o == Ordering::Greater,
             Rel::Gte => o != Ordering::Less,
             Rel::Lt => o == Ordering::Less,
             Rel::Lte => o != Ordering::Greater,
-            Rel::Cmp => return V::i32(o as i32),
-        })
+        }
     }
 }
 fn compare(op: &'static Op, e: &El, r: Rel) -> Res<Ex> {
@@ -106,7 +106,7 @@ fn read_cond(op: &'static Op, e: &El) -> Res<Ex> {
     })
 }
 fn cond<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
-    let yes = f.args[0].eval(c)?.el().truthy();
+    let yes = f.args[0].test(c)?;
     f.args[if yes { 1 } else { 2 }].eval(c)
 }
 
@@ -203,7 +203,7 @@ fn switch<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     for b in f.args.chunks(2) {
         match b {
             [case, then] => {
-                if case.eval(c)?.el().truthy() {
+                if case.test(c)? {
                     return then.eval(c);
                 }
             }

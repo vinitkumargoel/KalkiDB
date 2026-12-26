@@ -3,11 +3,12 @@ use crate::bson::*;
 use crate::err::*;
 use crate::logic::Rel;
 pub use crate::num::{add, multiply, subtract};
-use crate::ops::{self, Call, array};
+use crate::ops::{self, Call, List, array};
 use crate::query::key_str;
 pub use crate::show::{dec_string, general, json, to_string};
 use crate::work;
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -380,7 +381,13 @@ fn resolve<'a>(e: El<'a>, segs: &[Box<[u8]>]) -> V<'a> {
     let Some((s, rest)) = segs.split_first() else { return V::of(e) };
     match e.t {
         DOC => get(e.v, s).map_or(V::missing(), |x| resolve(x, rest)),
-        ARRAY => V::array(iter(e.v).filter(|x| x.t == DOC).map(|x| resolve(x, segs)).filter(|v| v.t != MISSING)),
+        ARRAY => {
+            let mut o = List::new(e.v.len() / 2);
+            for v in iter(e.v).filter(|x| x.t == DOC).map(|x| resolve(x, segs)).filter(|v| v.t != MISSING) {
+                o.push(v.t, &v.b);
+            }
+            o.done()
+        }
         _ => V::missing(),
     }
 }
@@ -439,24 +446,87 @@ impl Ex {
     pub fn eval<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
         Ok(match self {
             Ex::Const(v) => V { t: v.t, b: Bytes::Borrowed(&v.b) },
-            Ex::Path(None, segs) => match &segs[..] {
-                [s] => get(c.root, s).map_or(V::missing(), V::of),
-                _ => resolve(El { t: DOC, key: b"", v: c.root }, segs),
-            },
-            Ex::Var(up, at, segs) => {
+            Ex::Call(f) => return f.eval(c),
+            Ex::Path(_, segs) | Ex::Var(_, _, segs) => resolve(self.base(c)?, segs),
+            _ => return self.build(c),
+        })
+    }
+    /// The value that a path starts from.
+    #[inline]
+    fn base<'a>(&'a self, c: &Ctx<'a>) -> Res<El<'a>> {
+        match self {
+            Ex::Path(None, _) => Ok(El { t: DOC, key: b"", v: c.root }),
+            Ex::Var(up, at, _) => {
                 let mut s = c.vars;
                 for _ in 0..*up {
                     s = s.and_then(|s| s.up);
                 }
-                let Some(v) = s.and_then(|s| s.vars.get(*at as usize)) else { return err(17276, "Use of undefined variable") };
-                resolve(v.el(), segs)
+                match s.and_then(|s| s.vars.get(*at as usize)) {
+                    Some(v) => Ok(v.el()),
+                    None => err(17276, "Use of undefined variable"),
+                }
             }
-            Ex::Path(Some(name), segs) => match c.given.iter().rev().find(|v| v.0 == name) {
-                Some((_, v)) => resolve(v.el(), segs),
-                None => return err(17276, format!("Use of undefined variable: {name}")),
+            Ex::Path(Some(name), _) => match c.given.iter().rev().find(|v| v.0 == name) {
+                Some((_, v)) => Ok(v.el()),
+                None => err(17276, format!("Use of undefined variable: {name}")),
             },
-            Ex::Compare(r, a) => r.of(&a[0].eval(c)?.el(), &a[1].eval(c)?.el()),
-            Ex::Call(f) => f.eval(c)?,
+            _ => Ok(El::MISSING),
+        }
+    }
+    /// The value for a look only: where it is if it exists already, otherwise in `hold`.
+    #[inline]
+    pub fn seen<'a, 't>(&'a self, c: &Ctx<'a>, hold: &'t mut V<'a>) -> Res<El<'t>> {
+        match self {
+            Ex::Const(v) => return Ok(v.el()),
+            Ex::Path(_, segs) | Ex::Var(_, _, segs) => {
+                let mut e = self.base(c)?;
+                let mut left = &segs[..];
+                while let Some((s, rest)) = left.split_first().filter(|_| e.t != ARRAY) {
+                    e = if e.t == DOC { get(e.v, s).unwrap_or(El::MISSING) } else { El::MISSING };
+                    left = rest;
+                }
+                if left.is_empty() {
+                    return Ok(e);
+                }
+                *hold = resolve(e, left);
+            }
+            _ => *hold = self.eval(c)?,
+        }
+        Ok(hold.el())
+    }
+    /// Is the value true?
+    pub fn test<'a>(&'a self, c: &Ctx<'a>) -> Res<bool> {
+        match self {
+            Ex::Compare(r, a) => Ok(r.holds(self.order(a, c)?)),
+            Ex::And(v) => {
+                for x in v {
+                    if !x.test(c)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Ex::Or(v) => {
+                for x in v {
+                    if x.test(c)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            x => Ok(x.seen(c, &mut V::missing())?.truthy()),
+        }
+    }
+    #[inline]
+    fn order<'a>(&'a self, a: &'a [Ex; 2], c: &Ctx<'a>) -> Res<Ordering> {
+        let (mut x, mut y) = (V::missing(), V::missing());
+        Ok(a[0].seen(c, &mut x)?.cmp(&a[1].seen(c, &mut y)?))
+    }
+    /// The kinds that make a new value.
+    fn build<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
+        Ok(match self {
+            Ex::Compare(Rel::Cmp, a) => V::i32(self.order(a, c)? as i32),
+            Ex::Compare(..) | Ex::And(_) | Ex::Or(_) => V::bool(self.test(c)?),
             Ex::Now => V::date(now()),
             Ex::Meta(name) => crate::meta::value(name)?,
             Ex::Js(f) => f.eval(c)?,
@@ -470,22 +540,7 @@ impl Ex {
                 V::own(DOC, o)
             }
             Ex::Arr(v) => array(ops::values(v, c)?)?,
-            Ex::And(v) => {
-                for x in v {
-                    if !x.eval(c)?.el().truthy() {
-                        return Ok(V::bool(false));
-                    }
-                }
-                V::bool(true)
-            }
-            Ex::Or(v) => {
-                for x in v {
-                    if x.eval(c)?.el().truthy() {
-                        return Ok(V::bool(true));
-                    }
-                }
-                V::bool(false)
-            }
+            _ => return self.eval(c),
         })
     }
     /// Writes the value as a field, unless there is none.

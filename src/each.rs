@@ -94,7 +94,7 @@ fn filter<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     for (i, x) in iter(&v.b).enumerate() {
         work::spend(20)?;
         let vars = [V::of(x), V::i32(i as i32)];
-        if f.args[1].eval(&c.with(&Scope::new(&vars, c)))?.el().truthy() {
+        if f.args[1].test(&c.with(&Scope::new(&vars, c)))? {
             o.push(x.t, x.v);
             if o.len() == max {
                 break;

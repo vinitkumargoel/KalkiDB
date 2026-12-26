@@ -42,6 +42,14 @@ pub fn nul(p: &[u8]) -> Option<usize> {
     if let Some(i) = p[..head].iter().position(|&b| b == 0) {
         return Some(i);
     }
+    // field names are short, so that a call often takes longer than looking at the first bytes here
+    if let Some(b) = p.first_chunk() {
+        let w = u64::from_le_bytes(*b);
+        let zeros = w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+        if zeros != 0 {
+            return Some(zeros.trailing_zeros() as usize / 8);
+        }
+    }
     // SAFETY: the pointer and length describe p.
     let r = unsafe { libc::memchr(p.as_ptr().cast(), 0, p.len()) };
     (!r.is_null()).then(|| r as usize - p.as_ptr() as usize)
@@ -202,7 +210,20 @@ pub fn is_empty(doc: &[u8]) -> bool {
 }
 
 /// Canonical type order, as MongoDB sorts values of different types.
+#[inline]
 pub fn class(t: u8) -> u8 {
+    static OF: [u8; 256] = {
+        let mut a = [0; 256];
+        let mut t = 0;
+        while t < 256 {
+            a[t] = class_of(t as u8);
+            t += 1;
+        }
+        a
+    };
+    OF[t as usize]
+}
+const fn class_of(t: u8) -> u8 {
     match t {
         MINKEY => 1,
         MISSING | UNDEF => 3,
@@ -344,7 +365,11 @@ impl<'a> El<'a> {
     pub fn items(&self) -> Iter<'a> {
         if self.t == ARRAY || self.t == DOC { iter(self.v) } else { Iter { rest: &[] } }
     }
+    #[inline]
     pub fn cmp(&self, o: &El) -> Ordering {
+        if self.t == I32 && o.t == I32 {
+            return (rd32(self.v) as i32).cmp(&(rd32(o.v) as i32));
+        }
         class(self.t).cmp(&class(o.t)).then_with(|| self.cmp_same(o))
     }
     /// Orders two values of the same class.
