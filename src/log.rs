@@ -1325,7 +1325,7 @@ mod tests {
         log.put_op(NOTE, 0, 0, &data(10), b'n' as u32, &[]).unwrap();
         log.sync();
         let before = log.last();
-        let (large, n) = (data(1 << 20), SEG as usize / (1 << 20) + 2);
+        let (large, n) = (data(SEG as usize / 64), 66);
         let mut g = log.group(n as u64 * rec_size(large.len() + 100), 1).unwrap();
         for i in 0..n {
             g.put(NOTE, 0, 0, &large, 0, b'n' as u32, &[], i + 1 == n);
