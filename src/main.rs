@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+mod acc;
 mod admin;
 mod agg;
 mod auth;
@@ -43,6 +44,7 @@ mod unicode;
 mod update;
 mod upkeep;
 mod users;
+mod window;
 mod work;
 
 use std::sync::Arc;

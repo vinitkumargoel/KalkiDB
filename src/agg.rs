@@ -1,27 +1,17 @@
 //! Aggregation pipelines. Documents are pushed through the stages one at a time.
+use crate::acc::{AccDef, St, accs};
 use crate::bson::*;
-use crate::dec::Dec;
 use crate::err::*;
 use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
-use crate::js_use;
 use crate::geonear::{self, GeoNear};
 use crate::project::Proj;
 use crate::query::{self, Cmp, M, P, Path, key_str};
 use crate::store::{Db, MAX_DOC};
+use crate::window::{Win, window, windows};
 use crate::work::{self, Mem};
-use std::cell::RefCell;
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
-#[derive(Clone)]
-pub struct AccDef {
-    name: String,
-    op: &'static str,
-    arg: Ex,
-    n: Option<Ex>,
-    sort: SortSpec,
-}
 #[derive(Clone)]
 pub enum Key {
     Ex(Ex),
@@ -35,16 +25,6 @@ pub struct Lookup {
     lets: Vec<(String, Ex)>,
     pipe: Vec<Stage>,
     to: Path,
-}
-#[derive(Clone)]
-pub struct Win {
-    to: Path,
-    acc: AccDef,
-    /// Rows relative to the current one; None is unbounded.
-    lo: Option<f64>,
-    hi: Option<f64>,
-    range: Option<i64>, // bounds are values of the sort field, in this unit
-    shift: Option<(i64, Ex)>,
 }
 #[derive(Clone)]
 pub enum Stage {
@@ -76,90 +56,7 @@ pub enum Stage {
 }
 
 const MAX_STAGES: usize = 1000;
-const ACCS: &[&str] = &[
-    "$sum",
-    "$avg",
-    "$min",
-    "$max",
-    "$first",
-    "$last",
-    "$push",
-    "$addToSet",
-    "$stdDevPop",
-    "$stdDevSamp",
-    "$mergeObjects",
-    "$count",
-    "$firstN",
-    "$lastN",
-    "$minN",
-    "$maxN",
-    "$top",
-    "$bottom",
-    "$topN",
-    "$bottomN",
-    "$accumulator",
-];
 
-fn acc(name: &str, e: &El) -> Res<AccDef> {
-    let one = if e.t == DOC { iter(e.v).next() } else { None };
-    let Some(a) = one else { return err(40234, format!("The field '{name}' must be an accumulator object")) };
-    if iter(e.v).count() != 1 {
-        return err(40238, format!("The field '{name}' must specify one accumulator"));
-    }
-    let k = key_str(a.key)?;
-    let Some(op) = ACCS.iter().find(|x| **x == k) else { return err(15952, format!("unknown group operator '{k}'")) };
-    let mut d = AccDef { name: name.into(), op, arg: Ex::Const(V::null()), n: None, sort: vec![] };
-    let part = |f: &str| match get(a.v, f.as_bytes()) {
-        Some(x) if a.t == DOC => expr::parse(&x),
-        _ => err(5787900, format!("Missing value for '{f}' in {k}")),
-    };
-    match *op {
-        "$count" => {
-            if a.t != DOC || !is_empty(a.v) {
-                return err(15955, "$count takes no arguments, i.e. $count:{}");
-            }
-            d.op = "$sum";
-            d.arg = Ex::Const(V::i32(1));
-        }
-        "$accumulator" => d.arg = Ex::Js(Box::new(js_use::Call::accumulator(&a)?)),
-        "$firstN" | "$lastN" | "$minN" | "$maxN" => {
-            d.arg = part("input")?;
-            d.n = Some(part("n")?);
-        }
-        "$top" | "$bottom" | "$topN" | "$bottomN" => {
-            d.arg = part("output")?;
-            if op.ends_with('N') {
-                d.n = Some(part("n")?);
-            }
-            d.sort = match get(a.v, b"sortBy") {
-                Some(s) => expr::parse_sort(&s)?,
-                None => return err(5788005, format!("Missing value for 'sortBy' in {k}")),
-            };
-        }
-        _ => {
-            if a.t == ARRAY && iter(a.v).count() != 1 {
-                return err(40237, format!("The {k} accumulator is a unary operator"));
-            }
-            d.arg = expr::parse(&if a.t == ARRAY { iter(a.v).next().unwrap() } else { a })?;
-        }
-    }
-    Ok(d)
-}
-fn accs(d: &[u8], skip: &[u8]) -> Res<Vec<AccDef>> {
-    iter(d)
-        .filter(|e| e.key != skip)
-        .map(|e| {
-            let n = key_str(e.key)?;
-            if n.contains('.') {
-                return err(40235, format!("The field name '{n}' cannot contain '.'"));
-            }
-            if n.starts_with('$') {
-                return err(40236, format!("The field name '{n}' cannot be an operator name"));
-            }
-            acc(n, &e)
-        })
-        .collect()
-}
 
 pub fn parse(p: &El) -> Res<Vec<Stage>> {
     if p.t != ARRAY {
@@ -189,10 +86,10 @@ fn count(v: &[Stage]) -> usize {
         .sum()
 }
 /// A path a stage writes to.
-fn place(p: &str) -> Res<Path> {
+pub fn place(p: &str) -> Res<Path> {
     Ok(Path { segs: expr::path_segs(p)?, s: p.into() })
 }
-fn want_doc<'a>(name: &str, e: &El<'a>) -> Res<&'a [u8]> {
+pub fn want_doc<'a>(name: &str, e: &El<'a>) -> Res<&'a [u8]> {
     if e.t == DOC { Ok(e.v) } else { err(PARSE, format!("{name} specification must be an object, got {}", type_name(e.t))) }
 }
 fn field_path(name: &str, e: Option<El>) -> Res<Path> {
@@ -257,8 +154,7 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
         },
         "$replaceWith" => Stage::Root(expr::parse(e)?),
         "$sortByCount" => {
-            let count = AccDef { name: "count".into(), op: "$sum", arg: Ex::Const(V::i32(1)), n: None, sort: vec![] };
-            v.push(Stage::Group(Key::Ex(expr::parse(e)?), vec![count]));
+            v.push(Stage::Group(Key::Ex(expr::parse(e)?), vec![AccDef::count("count")]));
             Stage::Sort(vec![(Path::new("count"), true)])
         }
         "$bucket" => {
@@ -273,7 +169,7 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
             }
             let out = match get(d, b"output") {
                 Some(o) if o.t == DOC => accs(o.v, b"")?,
-                _ => vec![AccDef { name: "count".into(), op: "$sum", arg: Ex::Const(V::i32(1)), n: None, sort: vec![] }],
+                _ => vec![AccDef::count("count")],
             };
             v.push(Stage::Group(Key::Bucket(expr::parse(&by)?, bounds, get(d, b"default").map(|x| V::new(x.t, x.v))), out));
             Stage::Sort(vec![(Path::new("_id"), false)])
@@ -350,293 +246,6 @@ fn other(stage: &str, e: Option<El>, pipe: &[Stage]) -> Res<String> {
         _ => err(PARSE, format!("{stage} must name the other collection of this database with a string")),
     }
 }
-fn window(e: &El, sort: &SortSpec) -> Res<Win> {
-    let to = place(key_str(e.key)?)?;
-    let d = want_doc("window function", e)?;
-    let win = get(d, b"window");
-    let Some(f) = iter(d).find(|x| x.key != b"window") else { return err(PARSE, format!("Expected a $-prefixed window function for {}", to.s)) };
-    let k = key_str(f.key)?;
-    let mut w = Win { to, acc: AccDef { name: String::new(), op: "$sum", arg: Ex::Const(V::null()), n: None, sort: vec![] }, lo: None, hi: None, range: None, shift: None };
-    if let Some(op) = ["$rank", "$denseRank", "$documentNumber"].iter().find(|n| **n == k) {
-        if sort.len() != 1 {
-            return err(5371602, format!("{k} must be specified with a top level sortBy expression with exactly one element"));
-        }
-        w.acc.op = op;
-        return Ok(w);
-    }
-    if k == "$shift" {
-        let Some(o) = get(f.v, b"output") else { return err(PARSE, "$shift requires an 'output' expression.") };
-        let def = get(f.v, b"default").map_or(Ok(Ex::Const(V::null())), |x| expr::parse(&x))?;
-        w.acc.arg = expr::parse(&o)?;
-        w.shift = Some((opt_int(f.v, "by", 0), def));
-        return Ok(w);
-    }
-    if k == "$accumulator" {
-        return err(PARSE, "Unrecognized window function, $accumulator");
-    }
-    let mut one = Vec::new();
-    let a = one.begin();
-    one.el(&f);
-    one.end(a);
-    w.acc = acc("w", &El { t: DOC, key: b"", v: &one })?;
-    if let Some(x) = win {
-        let docs = get(x.v, b"documents");
-        let Some(b) = docs.or(get(x.v, b"range")).filter(|b| b.t == ARRAY && iter(b.v).count() == 2) else { return err(PARSE, "Window bounds must be a 2-element array") };
-        let mut b = iter(b.v).map(|b| match b.as_str() {
-            Some("unbounded") => Ok(None),
-            Some("current") => Ok(Some(0.0)),
-            _ if b.is_num() => Ok(Some(b.as_f64())),
-            _ => err(PARSE, "Window bounds must be 'unbounded', 'current' or a number"),
-        });
-        w.lo = b.next().unwrap()?;
-        w.hi = b.next().unwrap()?;
-        if docs.is_none() {
-            if sort.len() != 1 {
-                return err(5339902, "Range-based bounds require sortBy a single field");
-            }
-            w.range = Some(match opt_str(x.v, "unit") {
-                None => 1,
-                Some("millisecond") => 1,
-                Some("second") => 1000,
-                Some("minute") => 60_000,
-                Some("hour") => 3_600_000,
-                Some("day") => 86_400_000,
-                Some("week") => 604_800_000,
-                Some(u) => return bad(format!("window unit '{u}' is not supported")),
-            });
-        }
-    }
-    Ok(w)
-}
-
-// ---- accumulators ----
-
-enum St {
-    /// Whole numbers, doubles and decimals are summed apart.
-    Num { i: i64, f: f64, err: f64, dec: Option<Dec>, kind: u8, n: u64 },
-    One(Option<V<'static>>),
-    List(Vec<V<'static>>),
-    Set(Vec<V<'static>>, HashMap<u64, u32>),
-    Dev(Vec<f64>),
-    Doc(Vec<u8>),
-    Top(Vec<(Vec<u8>, V<'static>)>, u64),
-    Js(RefCell<js_use::State>),
-}
-impl AccDef {
-    fn start(&self, id: &V) -> St {
-        match self.op {
-            "$sum" | "$avg" => St::Num { i: 0, f: 0.0, err: 0.0, dec: None, kind: I32, n: 0 },
-            "$accumulator" => St::Js(RefCell::new(self.js().start(id))),
-            "$min" | "$max" | "$first" | "$last" => St::One(None),
-            "$addToSet" => St::Set(vec![], HashMap::new()),
-            "$stdDevPop" | "$stdDevSamp" => St::Dev(vec![]),
-            "$mergeObjects" => St::Doc(EMPTY.to_vec()),
-            "$top" | "$bottom" | "$topN" | "$bottomN" => St::Top(vec![], 0),
-            _ => St::List(vec![]),
-        }
-    }
-    fn js(&self) -> &js_use::Call {
-        let Ex::Js(f) = &self.arg else { unreachable!() };
-        f
-    }
-    fn limit(&self) -> Res<usize> {
-        let Some(n) = &self.n else { return Ok(1) };
-        let v = n.run(EMPTY)?;
-        match v.el().as_i64() {
-            Some(n) if n > 0 => Ok(n as usize),
-            _ => err(5787908, format!("'n' must be greater than 0, found {}", expr::json(&v.el()))),
-        }
-    }
-    /// Takes in one document. Gives how much more memory that holds.
-    fn add(&self, s: &mut St, c: &Ctx, doc: &[u8]) -> Res<isize> {
-        if let St::One(Some(_)) = s
-            && self.op == "$first"
-        {
-            return Ok(0);
-        }
-        let v = self.arg.eval(c)?;
-        self.value(s, v, doc)
-    }
-    fn value(&self, s: &mut St, v: V, doc: &[u8]) -> Res<isize> {
-        const EACH: isize = 64;
-        let size = |v: &V| v.b.len() as isize + EACH;
-        let mut grew = 0;
-        match s {
-            St::Num { i, f, err, dec, kind, n } => {
-                let e = v.el();
-                match e.t {
-                    I32 | I64 => {
-                        let x = e.as_i64().unwrap();
-                        match i.checked_add(x) {
-                            Some(r) => *i = r,
-                            None => {
-                                *f += *i as f64 + x as f64;
-                                *i = 0;
-                                *kind = DOUBLE;
-                            }
-                        }
-                        if e.t == I64 && *kind == I32 {
-                            *kind = I64;
-                        }
-                    }
-                    DEC => *dec = Some(dec.unwrap_or(Dec::int(0)).add(e.as_dec())),
-                    DOUBLE => {
-                        // compensated, so that long sums keep their last digits
-                        let x = e.as_f64();
-                        let t = *f + x;
-                        if t.is_finite() {
-                            *err += if f.abs() >= x.abs() { (*f - t) + x } else { (x - t) + *f };
-                        }
-                        *f = t;
-                        *kind = DOUBLE;
-                    }
-                    _ => return Ok(0),
-                }
-                *n += 1;
-            }
-            St::One(o) => {
-                let better = match (self.op, &*o) {
-                    ("$min" | "$max", _) if v.is_nullish() => false,
-                    ("$min", Some(x)) => v.el().cmp(&x.el()) == Ordering::Less,
-                    ("$max", Some(x)) => v.el().cmp(&x.el()) == Ordering::Greater,
-                    ("$first", Some(_)) => false,
-                    _ => true,
-                };
-                if better {
-                    grew = size(&v) - o.as_ref().map_or(0, size);
-                    *o = Some(v.owned());
-                }
-            }
-            St::Set(l, h) => {
-                if v.t != MISSING {
-                    let k = v.el().hash();
-                    let seen = match h.get(&k) {
-                        // two values with one hash are next to impossible, but must not be taken for one
-                        Some(&i) => l[i as usize].el().same(&v.el()) || l.iter().any(|x| x.el().same(&v.el())),
-                        None => false,
-                    };
-                    if !seen {
-                        h.insert(k, l.len() as u32);
-                        grew = size(&v);
-                        l.push(v.owned());
-                    }
-                }
-            }
-            St::Dev(l) => {
-                if v.el().is_num() {
-                    l.push(v.el().as_f64());
-                    grew = 8;
-                }
-            }
-            St::Doc(d) => match v.t {
-                DOC => {
-                    work::spend((d.len() + v.b.len()) / 64)?;
-                    let new = expr::merge(d, &v.b);
-                    work::room(new.len())?;
-                    grew = new.len() as isize - d.len() as isize;
-                    *d = new;
-                }
-                NULL | MISSING | UNDEF => {}
-                _ => return err(40400, format!("$mergeObjects requires object inputs, but input {} is of type {}", expr::json(&v.el()), type_name(v.t))),
-            },
-            St::Top(l, seq) => {
-                let mut k = vec![];
-                sort_key(doc, &self.sort, &mut k)?;
-                *seq += 1;
-                k.extend_from_slice(&seq.to_be_bytes());
-                let n = self.limit()?;
-                let at = l.partition_point(|x| x.0 < k);
-                work::spend(l.len() / 8)?;
-                let held = |x: &(Vec<u8>, V)| x.0.len() as isize + size(&x.1);
-                let v = if v.t == MISSING { V::null() } else { v.owned() };
-                if self.op.starts_with("$top") {
-                    if at < n {
-                        l.insert(at, (k, v));
-                        grew = held(&l[at]) - l.get(n).map_or(0, held);
-                        l.truncate(n);
-                    }
-                } else if at > 0 || l.len() < n {
-                    l.insert(at, (k, v));
-                    grew = held(&l[at]);
-                    if l.len() > n {
-                        grew -= held(&l[0]);
-                        l.remove(0);
-                    }
-                }
-            }
-            St::Js(s) => grew = self.js().add(s.get_mut(), v)?,
-            St::List(l) => {
-                let v = if v.t != MISSING {
-                    v.owned()
-                } else if self.op == "$push" {
-                    return Ok(0);
-                } else {
-                    V::null()
-                };
-                grew = size(&v);
-                match self.op {
-                    "$push" => l.push(v),
-                    "$firstN" => {
-                        if l.len() < self.limit()? {
-                            l.push(v);
-                        } else {
-                            grew = 0;
-                        }
-                    }
-                    "$lastN" => {
-                        if l.len() == self.limit()? {
-                            work::spend(l.len() / 8)?;
-                            grew -= size(&l[0]);
-                            l.remove(0);
-                        }
-                        l.push(v);
-                    }
-                    _ => {
-                        if v.is_nullish() {
-                            return Ok(0);
-                        }
-                        work::spend(l.len() / 8)?;
-                        let min = self.op == "$minN";
-                        let at = l.partition_point(|x| (x.el().cmp(&v.el()) == Ordering::Greater) != min || x.el().same(&v.el()));
-                        l.insert(at, v);
-                        let n = self.limit()?;
-                        grew -= l.get(n).map_or(0, size);
-                        l.truncate(n);
-                    }
-                }
-            }
-        }
-        Ok(grew)
-    }
-    fn finish(&self, s: &St) -> Res<V<'static>> {
-        Ok(match s {
-            St::Js(s) => self.js().finish(&mut s.borrow_mut())?,
-            St::Num { i, f, err, dec, kind, n } => {
-                let total = *f + *err + *i as f64;
-                if let Some(d) = dec {
-                    let mut d = d.add(Dec::int(*i));
-                    if *kind == DOUBLE {
-                        d = d.add(Dec::from_f64_full(*f)).add(Dec::from_f64_full(*err));
-                    }
-                    return Ok(V::dec(if self.op == "$avg" { d.div(Dec::int(*n as i64)) } else { d }));
-                }
-                match (self.op, *kind) {
-                    ("$avg", _) if *n == 0 => V::null(),
-                    ("$avg", _) => V::f64(total / *n as f64),
-                    (_, DOUBLE) => V::f64(total),
-                    (_, I64) => V::i64(*i),
-                    _ => V::int(*i),
-                }
-            }
-            St::One(v) => v.clone().filter(|v| v.t != MISSING).unwrap_or(V::null()),
-            St::List(l) | St::Set(l, _) => V::array(l.iter().map(|v| V::of(v.el()))),
-            St::Dev(l) => expr::std_dev(l, self.op == "$stdDevSamp").map_or(V::null(), V::f64),
-            St::Doc(d) => V::new(DOC, d),
-            St::Top(l, _) if self.n.is_some() => V::array(l.iter().map(|v| V::of(v.1.el()))),
-            St::Top(l, _) => l.first().map_or(V::null(), |v| v.1.clone()),
-        })
-    }
-}
 
 // ---- running ----
 
@@ -696,7 +305,7 @@ pub struct Env<'a> {
     pub dbname: &'a str,
 }
 /// Looks at a document a stage made: later stages and clients must be able to handle it.
-fn made(doc: &[u8]) -> Res<()> {
+pub fn made(doc: &[u8]) -> Res<()> {
     work::spend(doc.len() / 64 + 1)?;
     work::room(doc.len())?;
     if too_deep(doc) {
@@ -933,7 +542,7 @@ impl Groups {
         new as usize
     }
 }
-type Sink<'s> = dyn FnMut(&[u8], &mut Option<Env>) -> Res<bool> + 's;
+pub type Sink<'s> = dyn FnMut(&[u8], &mut Option<Env>) -> Res<bool> + 's;
 impl Op {
     /// At the end of the input: gives out what a stage was holding.
     fn flush(&mut self, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
@@ -1058,98 +667,6 @@ pub fn set_path(doc: &[u8], segs: &[Box<[u8]>], v: Option<&El>, o: &mut Vec<u8>)
     o.end(d);
 }
 
-fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
-    let mut mem = Mem::default();
-    let mut rows: Vec<(Vec<u8>, Vec<u8>, usize)> = vec![];
-    for (i, d) in docs.iter().enumerate() {
-        let (mut p, mut k) = (vec![], vec![]);
-        let v = by.eval(&Ctx::new(d))?;
-        encode(&if v.t == MISSING { El { t: NULL, key: b"", v: b"" } } else { v.el() }, &mut p);
-        sort_key(d, sort, &mut k)?;
-        work::spend(d.len() / 64 + 1)?;
-        mem.grow((p.len() + k.len() + 80) as isize)?;
-        rows.push((p, k, i));
-    }
-    rows.sort();
-    let mut from = 0;
-    while from < rows.len() {
-        let len = rows[from..].iter().take_while(|r| r.0 == rows[from].0).count();
-        let part = &rows[from..from + len];
-        from += len;
-        let doc = |i: usize| &docs[part[i].2][..];
-        let mut cols: Vec<Vec<V>> = vec![];
-        let mut kept = Mem::default();
-        for w in out {
-            let mut col = vec![];
-            let at: Vec<f64> = match w.range {
-                Some(unit) => (0..len).map(|i| get_path(doc(i), sort[0].0.s.as_bytes()).map_or(f64::NAN, |e| if e.t == DATE { e.millis() as f64 } else { e.as_f64() } / unit as f64)).collect(),
-                None => vec![],
-            };
-            let (mut a, mut b, mut st) = (0, 0, w.acc.start(&V::null()));
-            let (mut rank, mut dense) = (0, 0);
-            for i in 0..len {
-                work::spend(1)?;
-                if i == 0 || part[i].1 != part[i - 1].1 {
-                    rank = i as i64 + 1;
-                    dense += 1;
-                }
-                match w.acc.op {
-                    "$documentNumber" => col.push(V::int(i as i64 + 1)),
-                    "$rank" => col.push(V::int(rank)),
-                    "$denseRank" => col.push(V::int(dense)),
-                    _ => {}
-                }
-                if w.acc.op.ends_with("ank") || w.acc.op == "$documentNumber" {
-                    continue;
-                }
-                if let Some((by, default)) = &w.shift {
-                    let j = (i as i64).saturating_add(*by);
-                    let v = if (0..len as i64).contains(&j) { w.acc.arg.run(doc(j as usize))? } else { default.run(EMPTY)? };
-                    kept.grow(v.b.len() as isize + 32)?;
-                    col.push(if v.t == MISSING { V::null() } else { v });
-                    continue;
-                }
-                // rows [lo, hi) of the window
-                let (lo, hi) = if w.range.is_some() {
-                    let down = if sort[0].1 { -1.0 } else { 1.0 };
-                    let x = at[i] * down;
-                    (w.lo.map_or(0, |l| at.partition_point(|y| y * down < x + l)), w.hi.map_or(len, |h| at.partition_point(|y| y * down <= x + h)))
-                } else {
-                    let lim = |x: f64| (i as f64 + x).clamp(0.0, len as f64) as usize;
-                    (w.lo.map_or(0, lim), w.hi.map_or(len, |h| lim(h + 1.0)))
-                };
-                if lo != a || hi < b {
-                    (a, b, st) = (lo, lo, w.acc.start(&V::null()));
-                }
-                while b < hi {
-                    let d = doc(b);
-                    w.acc.add(&mut st, &Ctx::new(d), d)?;
-                    work::spend(1)?;
-                    b += 1;
-                }
-                let v = w.acc.finish(&st)?;
-                work::spend(v.b.len() / 16)?;
-                work::room(v.b.len())?;
-                kept.grow(v.b.len() as isize + 32)?;
-                col.push(v);
-            }
-            cols.push(col);
-        }
-        for i in 0..len {
-            let mut d = doc(i).to_vec();
-            for (w, c) in out.iter().zip(&cols) {
-                let mut o = vec![];
-                set_path(&d, &w.to.segs, Some(&c[i].el()), &mut o);
-                d = o;
-            }
-            made(&d)?;
-            if !sink(&d, env)? {
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
-}
 
 impl Lookup {
     fn find(&self, doc: &[u8], env: &mut Env) -> Res<V<'static>> {
@@ -1186,14 +703,6 @@ impl Lookup {
 }
 impl Stage {
     fn bind(&mut self, vars: &[(String, V<'static>)]) {
-        let accs = |a: &mut Vec<AccDef>| {
-            a.iter_mut().for_each(|a| {
-                a.arg.bind(vars);
-                if let Some(n) = &mut a.n {
-                    n.bind(vars);
-                }
-            })
-        };
         match self {
             Stage::Match(m) => m.bind(vars),
             Stage::Project(p) => p.bind(vars),
@@ -1201,7 +710,7 @@ impl Stage {
                 match k {
                     Key::Ex(e) | Key::Bucket(e, ..) => e.bind(vars),
                 }
-                accs(a);
+                a.iter_mut().for_each(|a| a.bind(vars));
             }
             Stage::GeoNear(g) => g.bind(vars),
             Stage::Root(e) => e.bind(vars),
@@ -1215,7 +724,7 @@ impl Stage {
             Stage::Union(_, p) => p.iter_mut().for_each(|s| s.bind(vars)),
             Stage::Window { by, out, .. } => {
                 by.bind(vars);
-                out.iter_mut().for_each(|w| w.acc.arg.bind(vars));
+                out.iter_mut().for_each(|w| w.bind(vars));
             }
             _ => {}
         }
@@ -1251,8 +760,7 @@ fn deps(v: &[Stage]) -> Option<Vec<String>> {
                 let ok = match k {
                     Key::Ex(e) | Key::Bucket(e, ..) => e.deps(&mut o),
                 };
-                o.extend(a.iter().flat_map(|a| a.sort.iter().map(|s| s.0.s.clone())));
-                return (ok && a.iter().all(|a| a.arg.deps(&mut o))).then_some(o);
+                return (ok && a.iter().all(|a| a.deps(&mut o))).then_some(o);
             }
             _ => return None,
         }
