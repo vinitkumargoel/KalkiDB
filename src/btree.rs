@@ -396,6 +396,39 @@ impl Tree {
         }
         n.min(most)
     }
+    /// Roughly how many entries there are from lo up to hi, from the nodes on the way down to both.
+    pub fn guess(&self, lo: &[u8], hi: &[u8]) -> usize {
+        if lo >= hi {
+            return 0;
+        }
+        // what lies under one entry of a node on each level, judged by those in the middle: the last ones may be nearly empty
+        let (mut under, mut at) = (vec![], self.root);
+        loop {
+            let n = &self.nodes[at as usize];
+            under.push(n.n().max(1) as f64);
+            if n.leaf {
+                break;
+            }
+            at = n.child((n.n() - 1) / 2);
+        }
+        let mut all = 1.0;
+        for u in under.iter_mut().rev() {
+            (*u, all) = (all, all * *u);
+        }
+        let (mut a, mut b, mut sum) = (self.root, self.root, 0.0);
+        for u in &under {
+            let (l, r) = (&self.nodes[a as usize], &self.nodes[b as usize]);
+            if l.leaf {
+                sum += if a == b { r.lower(hi) as f64 - l.lower(lo) as f64 } else { (l.n() - l.lower(lo) + r.lower(hi)) as f64 };
+                break;
+            }
+            let (i, j) = (Self::descend(l, lo), Self::descend(r, hi));
+            let between = if a == b { j.saturating_sub(i + 1) } else { l.n() - 1 - i + j };
+            sum += between as f64 * u * (self.len as f64 / all);
+            (a, b) = (l.child(i), r.child(j));
+        }
+        (sum as usize).min(self.len)
+    }
     fn settle(&self, mut p: Pos) -> Pos {
         while p.i >= self.nodes[p.node as usize].n() {
             let next = self.nodes[p.node as usize].next;
@@ -628,6 +661,36 @@ mod tests {
             }
             same(&t2, &m);
             assert!(t2.nodes.len() - t2.free.len() <= 1, "nodes leak");
+        }
+    }
+    #[test]
+    fn guesses_how_many_there_are() {
+        let key = |n: u32| [&(n / 7).to_be_bytes()[..], &n.to_be_bytes()].concat();
+        let check = |t: &Tree, from: u32, to: u32| {
+            for (a, b) in [(0, 1), (0, 1000), (1, 2), (300, 301), (300, 330), (300, 600), (900, 1000), (990, 1000), (999, 1000)] {
+                let at = |x: u32| key(from + (to - from) / 1000 * x);
+                let (real, got) = (t.count(&at(a), &at(b), usize::MAX), t.guess(&at(a), &at(b)));
+                assert!(got <= real * 5 / 2 + 300 && real <= got * 5 / 2 + 300, "{got} for {real}, {a} to {b} of {from} to {to}");
+            }
+            assert_eq!((t.guess(&at_end(), &key(0)), t.guess(&key(5), &key(5))), (0, 0));
+        };
+        fn at_end() -> Vec<u8> {
+            vec![255; 8]
+        }
+        for n in [0, 5, 1000, 20_000, 100_000, 300_000] {
+            let keys: Vec<Vec<u8>> = (0..n).map(key).collect();
+            check(&Tree::build(&mut keys.iter().map(|k| &k[..])), 0, n.max(1000));
+            // in another order, and then without those at the front, as in a queue
+            let mut t = Tree::default();
+            (0..n).for_each(|i| {
+                t.insert(&key((i as u64 * 7919 % n as u64) as u32));
+            });
+            check(&t, 0, n.max(1000));
+            if n >= 20_000 {
+                (0..n / 2).for_each(|i| assert!(t.remove(&key(i))));
+                check(&t, n / 2, n);
+                check(&t, 0, n);
+            }
         }
     }
 }
