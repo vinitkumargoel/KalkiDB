@@ -1207,10 +1207,20 @@ impl<'a> Cx<'a> {
         }
     }
     /// Reads what a majority of the members has, once that includes `after`.
-    fn common_view(&mut self, after: u64, told: bool) -> Res<()> {
+    fn common_view(&mut self, mut after: u64, told: bool) -> Res<()> {
         let db = &self.srv.db;
-        if let Some(r) = self.srv.repl.as_ref().filter(|r| !r.several()) {
-            r.commit(self.srv);
+        if let Some(r) = &self.srv.repl {
+            if !r.several() {
+                r.commit(self.srv);
+            } else if told {
+                if !db.window.used() {
+                    self.run.heavy()?; // it waits for the others
+                    if db.window.opens(&db.log, &db.dir) {
+                        r.all_remember(self.srv);
+                    }
+                }
+                after = after.max(db.window.start());
+            }
         }
         let safe = db.committed.load(Acquire);
         if safe >= after
@@ -1218,7 +1228,9 @@ impl<'a> Cx<'a> {
             && let Some(snap) = db.log.snapshot(Some(safe))
         {
             db.sessions.promises.decided(db, snap.ts)?;
-            self.keep(&snap);
+            if told {
+                self.keep(&snap);
+            }
             self.run.view = Some(View { snap, txn: None, told });
             return Ok(());
         }

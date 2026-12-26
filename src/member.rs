@@ -30,6 +30,8 @@ pub struct Other {
     /// The last answer to a heartbeat, and the last heartbeat of its own, by the wall clock.
     pub answered: i64,
     pub called: i64,
+    /// The newest of this member's heartbeats that it has answered, as State counts them.
+    pub told: u64,
     pub role: Role,
     pub term: i64,
     pub applied: Stamp,
@@ -45,7 +47,7 @@ pub struct Other {
 }
 impl Other {
     pub fn new(id: i64, host: &str) -> Other {
-        Other { id, host: host.into(), heard: None, since: None, answered: 0, called: 0, role: Role::Unknown, term: -1, applied: NEVER, durable: NEVER, config: (-2, -1), elected: None, source: String::new(), ping: 0, message: String::new(), avoid: None }
+        Other { id, host: host.into(), heard: None, since: None, answered: 0, called: 0, told: 0, role: Role::Unknown, term: -1, applied: NEVER, durable: NEVER, config: (-2, -1), elected: None, source: String::new(), ping: 0, message: String::new(), avoid: None }
     }
     pub fn up(&self, within: Duration) -> bool {
         self.heard.is_some_and(|t| t.elapsed() < within)
@@ -226,7 +228,7 @@ impl Repl {
                 Ok((p, d)) => {
                     conn = Some(p);
                     if let Some(i) = i {
-                        st.others[i].answered = now_ms();
+                        (st.others[i].answered, st.others[i].told) = (now_ms(), seen);
                         let ms = start.elapsed().as_millis() as i64;
                         st.others[i].ping = if st.others[i].ping == 0 { ms } else { (st.others[i].ping * 4 + ms) / 5 };
                         let (v, t) = (opt_int(&d, "v", -2), opt_int(&d, "configTerm", -1));
@@ -269,6 +271,20 @@ impl Repl {
     pub fn beat_now(&self, st: &mut State) {
         st.beat += 1;
         self.beats.notify_all();
+    }
+
+    /// The first snapshot read in a while: every member that is up hears of it before the time is chosen, and remembers
+    /// everything from then on. So the session can go on at any of them, also if this one dies at once.
+    pub fn all_remember(&self, srv: &Server) {
+        let mut st = self.lock();
+        self.beat_now(&mut st);
+        let (beat, end) = (st.beat, Instant::now() + Duration::from_millis(500));
+        let waits = |st: &State| st.others.iter().enumerate().any(|(i, x)| Some(i) != st.me && x.told < beat && matches!(x.role, Role::Primary | Role::Secondary | Role::Recovering | Role::Rollback));
+        while waits(&st) && Instant::now() < end && !srv.quit.load(Acquire) {
+            st = self.news.wait_timeout(st, Duration::from_millis(1)).unwrap().0;
+        }
+        let far = st.others.iter().map(|x| x.applied.ts).max().unwrap_or(0).max(srv.db.log.last().ts);
+        srv.db.window.from(far);
     }
 
     // ---- elections ----

@@ -141,6 +141,8 @@ struct Kept {
     used: i64,
     /// When it was last heard that such reads happen: here, or at another member.
     asked: i64,
+    /// Members may not remember what was before this optime, so for a moment no older one is chosen.
+    from: Option<(u64, i64)>,
     /// What the file says.
     saved: Vec<(i64, u64)>,
 }
@@ -176,6 +178,25 @@ impl Window {
         w.asked = now;
         w.first(now, dir, || Some(snap.clone()));
         first && window() > 0
+    }
+    /// The next snapshot read is the first in a while, and is taken note of. Its time is still to be chosen.
+    pub fn opens(&self, log: &Arc<Log>, dir: &Path) -> bool {
+        let mut w = self.0.lock().unwrap();
+        let now = now_ms();
+        if window() == 0 || now - w.used <= window() {
+            return false;
+        }
+        (w.used, w.asked) = (now, now);
+        w.first(now, dir, || log.snapshot(None));
+        true
+    }
+    pub fn from(&self, ts: u64) {
+        self.0.lock().unwrap().from = Some((ts, now_ms()));
+    }
+    pub fn start(&self) -> u64 {
+        let mut w = self.0.lock().unwrap();
+        w.from = w.from.filter(|f| now_ms() - f.1 < 2000);
+        w.from.map_or(0, |f| f.0)
     }
     /// Another member has had such reads.
     pub fn follow(&self, log: &Arc<Log>, dir: &Path) {
