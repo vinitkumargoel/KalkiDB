@@ -16,6 +16,11 @@ What to know before you move an application over. [compatibility.md](compatibili
 
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds. A million of them with one extra index take 23 MB.
+- **New documents are refused when indexes fill the memory**, with code 146, instead of the system ending the server, which could then not start
+  again. The limit is three quarters of the machine's or container's memory and leaves at least 128 MB of it. `--memoryLimit <megabytes>` sets
+  another, and 0 turns it off. Reads, deletes and updates that need no more index memory go on. The log warns from 90% on. Only indexes and the
+  table of `_id`s count, not queries, so a limit close to the machine's memory can still be too much. Changes that a secondary copies are never refused.
+- **A damaged document keeps its data file.** The cleaner names it in the log and leaves the file as it is, until the document is replaced or deleted.
 - **Only sorts go to disk.** A sort that needs more than 100 MB, or more than an eighth of a small machine's memory, goes on in a file without a
   name in the data folder, unless `allowDiskUse` is false. On a `mongos` router it can't. Every other stage, such as `$group`, and the results of a pipeline
   that ends in one of these stages may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
