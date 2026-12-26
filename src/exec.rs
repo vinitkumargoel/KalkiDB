@@ -719,14 +719,15 @@ fn first_array(mut e: El, segs: &[Box<[u8]>]) -> Option<*const u8> {
     }
     (e.t == ARRAY).then_some(e.v.as_ptr())
 }
-/// Values at a path the way index keys see them, except that an array found at a position in another is opened as well.
+/// Values at a path the way index keys see them, except that an array found at a position in another is opened as well,
+/// and that an empty one has none.
 pub fn values(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El)) {
     at_path(v, segs, true, f)
 }
 fn at_path(v: &El, segs: &[Box<[u8]>], open: bool, f: &mut dyn FnMut(&El)) {
     match (segs.split_first(), v.t) {
         (None, ARRAY) => {
-            if is_empty(v.v) {
+            if is_empty(v.v) && !open {
                 f(&El { t: UNDEF, key: b"", v: b"" });
             }
             iter(v.v).for_each(|x| f(&x))
