@@ -72,7 +72,7 @@ fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.i64("size", size);
     o.i64("numObjects", n);
-    o.i32("millis", 0);
+    o.i64("millis", 0);
     if coll.is_some() {
         o.bool("estimate", guess);
     }

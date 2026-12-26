@@ -431,7 +431,7 @@ pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
 fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     cx.fields(&[("scale", "n")])?;
-    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64() as i64);
+    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64().min(if cx.name == "collStats" { i32::MAX as f64 } else { f64::MAX }) as i64);
     if scale < 1 {
         return bad(format!("BSON field 'scale' value must be >= 1, actual value '{scale}'"));
     }
@@ -446,6 +446,7 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             for k in ["size", "count", "numOrphanDocs", "storageSize", "totalSize", "nindexes", "totalIndexSize"] {
                 o.i32(k, 0);
             }
+            o.doc("indexDetails", EMPTY);
             o.doc("indexSizes", EMPTY);
             o.int("scaleFactor", scale);
         }
@@ -454,7 +455,7 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("scale", "n"), ("freeStorage", "f")])?;
-    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64() as i64);
+    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64().min(if cx.name == "collStats" { i32::MAX as f64 } else { f64::MAX }) as i64);
     if !(1..=1 << 50).contains(&scale) {
         return bad("Scale factor must be greater than zero and less than or equal to 2^50");
     }
@@ -1041,7 +1042,13 @@ fn check_view(cx: &Cx, ns: &str, v: &View, rule: collation::Rule) -> Res<()> {
     /// Follows everything a view reads, depth first.
     fn follow(cx: &Cx, ns: &str, v: &View, rule: collation::Rule, path: &mut Vec<String>, seen: &mut Vec<String>) -> Res<()> {
         let read = crate::cmd::reads(cx.db, &v.on, &El { t: ARRAY, key: b"", v: &v.pipeline })?;
-        let on = std::iter::once(v.on.clone()).chain(read.into_iter().map(|r| r.1).filter(|c| *c != v.on));
+        let on: Vec<String> = std::iter::once(v.on.clone()).chain(read.into_iter().map(|r| r.1).filter(|c| *c != v.on)).collect();
+        for n in &on {
+            let next = format!("{}.{n}", cx.db);
+            if next != ns && cx.srv.db.any(&next)?.is_some_and(|c| c.is_view() && !collation::same(c.rule, rule)) {
+                return err(167, format!("View {ns} has conflicting collation with view {next}"));
+            }
+        }
         for n in on {
             let next = format!("{}.{n}", cx.db);
             path.push(next.clone());
@@ -1049,14 +1056,11 @@ fn check_view(cx: &Cx, ns: &str, v: &View, rule: collation::Rule) -> Res<()> {
                 return err(5, format!("View cycle detected: {}", path.join(" => ")));
             }
             if path.len() > 22 {
-                return err(165, format!("View depth limit exceeded; maximum depth is 20: {}", path.join(" => ")));
+                return err(165, "View depth limit exceeded; maximum depth is 20");
             }
             if !seen.contains(&next)
                 && let Some(c) = cx.srv.db.any(&next)?.filter(|c| c.is_view())
             {
-                if !collation::same(c.rule, rule) {
-                    return err(167, format!("View {ns} has conflicting collation with view {next}"));
-                }
                 follow(cx, ns, c.options().view.as_ref().unwrap(), rule, path, seen)?;
                 seen.push(next);
             }
@@ -1310,6 +1314,9 @@ const INDEX_OPTIONS: &[&str] = &[
 ];
 fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
+    if cx.arg.as_str() == Some("system.profile") {
+        return err(73, format!("cannot write to {ns}"));
+    }
     if cx.arg.as_str().unwrap().starts_with("system.") && !crate::store::valid_ns(&ns) {
         return err(73, format!("Invalid system namespace: {ns}"));
     }
@@ -1348,6 +1355,15 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             options::engine(e.v, false)?;
         }
         crate::spec::check(s, &d)?;
+        if get(s, b"clustered").is_some() {
+            let on = have.as_ref().is_some_and(|c| c.options().clustered.is_some());
+            if !on || !is_id_key(&d.key_doc) {
+                return crate::spec::in_spec(s, err(6243700, "Cannot create index with option 'clustered' that does not match an existing clustered index"));
+            }
+            if d.v != 2 {
+                return crate::spec::in_spec(s, err(6100908, "Cannot create an index with the same key pattern as the collection's clusteredIndex but a different 'v' field"));
+            }
+        }
         if is_id_key(&d.key_doc) && !collation::same(d.rule, have.as_ref().and_then(|c| c.rule)) {
             return bad("The _id index must have the same collation as the collection.");
         }
@@ -1702,12 +1718,23 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         };
         let ix = d.idx.iter().find(|i| i.def.name == n).unwrap();
         // everything that can be refused comes before the first change
+        if let (crate::spec::Kind::Wild(_), Some(k)) = (&ix.def.kind, ["unique", "expireAfterSeconds"].iter().find(|k| part(k).is_some())) {
+            return err(67, format!("Index type 'wildcard' does not support the '{k}' option"));
+        }
         let ttl = part("expireAfterSeconds").map(|t| t.whole());
         if ttl.is_some_and(|t| t < 0) {
             return err(72, "TTL index 'expireAfterSeconds' option cannot be less than 0");
         }
         if part("prepareUnique").is_some_and(|p| p.truthy() && !ix.def.prepare) && ["expireAfterSeconds", "hidden", "unique"].iter().any(|k| part(k).is_some()) && !part("unique").is_some_and(|u| u.truthy()) {
             return err(72, "prepareUnique cannot be combined with any other modification.");
+        }
+        if part("forceNonUnique").is_some() {
+            if part("unique").is_some() {
+                return err(72, "collMod does not support 'unique' and 'forceNonUnique' options at the same time");
+            }
+            if !part("forceNonUnique").unwrap().truthy() {
+                return bad("'forceNonUnique: false' is not supported");
+            }
         }
         if let Some(u) = part("unique") {
             if !u.truthy() {
@@ -1742,7 +1769,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         };
         switch("hidden", &mut ix.def.hidden);
-        if !ix.def.unique {
+        if !ix.def.unique && part("forceNonUnique").is_none() {
             switch("prepareUnique", &mut ix.def.prepare);
         }
         if opt_bool(i.v, "unique", false) && !ix.def.unique {

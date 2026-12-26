@@ -420,7 +420,7 @@ impl Rules {
                 return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e));
             }
             (Matched::Keep, _) => return Ok(true),
-            (Matched::Replace, _) => Update::Replace(doc.to_vec()),
+            (Matched::Replace, _) => Update::Replace(doc.to_vec(), true),
             (Matched::Merge, _) => {
                 let mut o = Vec::with_capacity(doc.len() + 16);
                 let a = o.begin();

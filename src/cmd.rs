@@ -1987,6 +1987,12 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if !q.sort.is_empty() && (q.sort[0].0.s != "$natural" || q.sort[0].1) {
             return bad("cannot use tailable option with a sort other than {$natural: 1}");
         }
+        if q.filter.has_text() {
+            return bad("text and tailable cursor not allowed in same query");
+        }
+        if q.filter.near().is_some() {
+            return bad("Tailable cursors and geo $near cannot be used together");
+        }
         q.hint = Some(oplog::doc(|o| o.doc("", &oplog::doc(|o| o.i32("$natural", 1)))));
     }
     let batch = opt_int(b, "batchSize", 101);
@@ -2744,6 +2750,9 @@ fn writable(cx: &Cx) -> Res<()> {
     }
     // what a collection with a new shard key is called while it is filled
     let filling = mesh::part() == Part::Shard && name.starts_with("system.resharding.");
+    if matches!(name, "system.views" | "system.profile") {
+        return err(73, format!("cannot write to {}.{name}", cx.db));
+    }
     if name.starts_with("system.") && name != "system.js" && !filling {
         return err(73, format!("Invalid system namespace: {}.{name}", cx.db));
     }
@@ -2996,7 +3005,7 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
     let by = if cx.name.starts_with("find") { "findAndModify" } else { "update" };
     let new = u.upsert(&q.filter).map_err(|e| refused(e, by))?;
     let id = get(&new, b"_id").unwrap();
-    if id.t == ARRAY && matches!(u, Update::Replace(_)) {
+    if id.t == ARRAY && matches!(u, Update::Replace(..)) {
         return err(54, format!("Plan executor error during {by} :: caused by :: After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant."));
     }
     check_id(&id).map_err(|e| refused(e, by))?;
@@ -3091,6 +3100,9 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let Some(u) = get(s, at.u) else { return err(40414, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
             let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
             let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
+            if let Update::Replace(_, stamp) = &mut u {
+                *stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
+            }
             if constants.is_some() && !matches!(u, Update::Pipe(_)) {
                 return err(51198, "Constant values may only be specified for pipeline updates");
             }
@@ -3103,12 +3115,12 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                 _ if !opt_bool(s, "upsertSupplied", false) => None,
                 _ if !up => return err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation"),
                 None => return err(PARSE, "the parameter 'upsertSupplied' is set to 'true', but no document was supplied"),
-                Some(n) => Some(Update::Replace(n.v.to_vec())),
+                Some(n) => Some(Update::Replace(n.v.to_vec(), !opt_bool(cx.body, "bypassEmptyTsReplacement", false))),
             };
             if let Some(c) = coll.filter(|c| c.series) {
                 series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;
             }
-            if many && matches!(u, Update::Replace(_)) {
+            if many && matches!(u, Update::Replace(..)) {
                 return err(PARSE, "multi update is not supported for replacement-style update");
             }
             if up {
@@ -3353,7 +3365,7 @@ pub fn explained(cx: &Cx, name: &str, all: &[Vec<u8>]) -> Res<()> {
         let u = get(s, b"u").unwrap_or(El::MISSING);
         cx.vars(cx.body)?;
         let u = Update::parse(&u, get(s, b"arrayFilters"))?;
-        if opt_bool(s, "multi", false) && matches!(u, Update::Replace(_)) {
+        if opt_bool(s, "multi", false) && matches!(u, Update::Replace(..)) {
             return err(PARSE, "multi update is not supported for replacement-style update");
         }
     }
@@ -3369,6 +3381,9 @@ pub fn modification(cx: &Cx, b: &[u8]) -> Res<Option<Update>> {
         Some(u) => {
             let vars = cx.vars(b)?;
             let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
+            if let Update::Replace(_, stamp) = &mut u {
+                *stamp = !opt_bool(b, "bypassEmptyTsReplacement", false);
+            }
             u.bind(&vars);
             Some(u)
         }

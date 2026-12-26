@@ -102,7 +102,7 @@ pub fn marks(marks: u32) -> u32 {
 }
 /// The next changes come from this update.
 pub fn by(u: Option<&Update>) {
-    NOW.with_borrow_mut(|n| (n.replacement, n.touched) = (matches!(u, Some(Update::Replace(_))), u.map_or(vec![], Update::touched)));
+    NOW.with_borrow_mut(|n| (n.replacement, n.touched) = (matches!(u, Some(Update::Replace(..))), u.map_or(vec![], Update::touched)));
 }
 pub fn hidden(yes: bool) {
     NOW.with_borrow_mut(|n| n.hidden = yes);

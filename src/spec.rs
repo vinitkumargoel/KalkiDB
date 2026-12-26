@@ -56,7 +56,7 @@ pub fn in_spec<T>(d: &[u8], r: Res<T>) -> Res<T> {
             return e;
         }
         // MongoDB has filled in the version when it gets to these
-        let d = if e.code == 67 { with_version(d) } else { shown(d) };
+        let d = if matches!(e.code, 67 | 6243700) && !e.msg.starts_with("The 'unique' field is required") { with_version(d) } else { shown(d) };
         Err { msg: format!("Error in specification {d} :: caused by :: {}", e.msg), ..e }
     })
 }
@@ -67,7 +67,12 @@ fn wild(name: &str) -> Option<&str> {
 }
 /// Reads the key pattern of an index specification.
 pub fn fields(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
-    pattern(d, k).map_err(|e| Err { msg: format!("Error in specification {} :: caused by :: {}", shown(d), e.msg), ..e })
+    pattern(d, k).map_err(|e| {
+        // MongoDB has filled in the version when it gets to what the kind of index asks for
+        let late = ["text index ", "weight ", "default_language ", "language_override ", "bad textIndexVersion", "'text' fields ", "unsupported geo ", "Index type 'text' does not", "Invalid value for the geo ", "Invalid value for geo "];
+        let d = if late.iter().any(|s| e.msg.starts_with(s)) { with_version(d) } else { shown(d) };
+        Err { msg: format!("Error in specification {d} :: caused by :: {}", e.msg), ..e }
+    })
 }
 fn pattern(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
     let mut plugin: Option<&str> = None;
@@ -109,6 +114,9 @@ fn pattern(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
         }
         if all.is_some() && e.is_num() {
             wilds.push((i, checked));
+        }
+        if n == "_fts" && e.as_str() != Some("text") {
+            return refuse("Index key contains an illegal field name: '_fts'");
         }
         if key.iter().any(|(p, _): &(Path, bool)| p.s == n) {
             return bad(format!("Field '{n}' appears more than once in the key pattern"));
@@ -171,9 +179,17 @@ fn wildcard(d: &[u8], key: &[(Path, bool)], wilds: &[(usize, &str)]) -> Res<Wild
             let x = no_computed(p.v).and_then(|_| projection(p.v)).map_err(|e| {
                 let why = e.msg.strip_prefix("Invalid $project :: caused by :: ").unwrap_or(&e.msg);
                 Err { msg: format!("Failed to parse projection: wildcardProjection :: caused by :: {why}"), ..e }
-            })?;
+            });
+            let paths: Vec<_> = iter(p.v).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
+            if key.len() > 1
+                && x.as_ref().err().is_none_or(|e| matches!(e.code, 31249 | 31250))
+                && let Some((a, b)) = paths.iter().enumerate().find_map(|(i, a)| paths.iter().skip(i + 1).find(|b| under(a, b) || under(b, a)).map(|b| (a, b)))
+            {
+                return err(7246200, format!("Fields in Wildcard Projection cannot overlap, however '{a}' is overlapped with '{b}"));
+            }
+            let x = x?;
             // the other fields must be left out of it
-            let out = |n: &str| covers(p.v, n) == Cover::None && (!under(n, "_id") || get(p.v, b"_id").is_some() || get(p.v, b"_id").is_none() && includes(p.v));
+            let out = |n: &str| (covers(p.v, n) == Cover::None || includes(p.v) && covers(p.v, n) == Cover::Partly) && (!under(n, "_id") || get(p.v, b"_id").is_some() || get(p.v, b"_id").is_none() && includes(p.v));
             if let Some(n) = others.find(|n| !out(n)) {
                 let paths = || iter(p.v).map(|e| String::from_utf8_lossy(e.key).into_owned()).filter(|p| p != "_id");
                 if includes(p.v) {
@@ -294,13 +310,24 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
         return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {{ {} }}", format_args!("_id: {}", json(&e))));
     }
     let on_id = iter(k).count() == 1 && iter(k).next().is_some_and(|e| e.key == b"_id" && e.is_num() && e.as_f64().abs() == 1.0);
-    if on_id {
+    let clustered = get(d, b"clustered");
+    if let Some(e) = clustered {
+        if !e.truthy() {
+            return err(6492800, format!("Value '{}' for field 'clustered' is invalid", json(&e)));
+        }
+        if !def.unique {
+            return refuse("The 'unique' field is required when 'clustered' is specified");
+        }
+        if let Some(e) = iter(d).find(|e| !matches!(e.key, b"key" | b"name" | b"v" | b"clustered" | b"unique" | b"expireAfterSeconds" | b"collation")) {
+            return in_spec(d, err(197, format!("The field '{}' is not valid for a clustered index specification. Specification: {}", String::from_utf8_lossy(e.key), shown(d))));
+        }
+    } else if on_id {
         if let Some(e) = iter(d).find(|e| !matches!(e.key, b"key" | b"name" | b"v" | b"ns" | b"collation" | b"clustered" | b"originalSpec")) {
             return err(197, format!("The field '{}' is not valid for an _id index specification. Specification: {}", String::from_utf8_lossy(e.key), with_version(d)));
         }
-        if def.key[0].1 {
-            return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {}", shown(k)));
-        }
+    }
+    if on_id && def.key[0].1 {
+        return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {}", shown(k)));
     }
     match get(d, b"name") {
         Some(n) if n.t != STR => return err(TYPE, format!("The field 'name' must be a string, but got {}", type_name(n.t))),
@@ -338,8 +365,8 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
     if let Some(e) = get(d, b"hidden").filter(|e| e.t != BOOL) {
         return err(TYPE, format!("The field 'hidden' must be a bool, but got {}", type_name(e.t)));
     }
-    if get(d, b"clustered").is_some_and(|e| e.truthy()) && !def.unique {
-        return refuse("The 'unique' field is required when 'clustered' is specified");
+    if def.unique && def.prepare {
+        return refuse(format!("Invalid index specification {}; cannot create an index with the 'unique' option and the 'prepareUnique' option", shown(d)));
     }
     if get(d, b"weights").is_some() && !matches!(def.kind, Kind::Text(_)) {
         return refuse(format!("Invalid index specification {}; the field 'weights' can only be specified with text indexes", shown(d)));
@@ -420,6 +447,7 @@ fn plain<'a>(doc: &'a [u8], p: &Path) -> Option<El<'a>> {
     for s in &p.segs {
         match e.t {
             DOC => e = get(e.v, s).unwrap_or(El::MISSING),
+            ARRAY if s.iter().all(u8::is_ascii_digit) => e = get(e.v, s).unwrap_or(El::MISSING),
             ARRAY => return None,
             _ => return Some(El::MISSING),
         }

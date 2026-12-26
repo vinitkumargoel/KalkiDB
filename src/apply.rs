@@ -347,6 +347,9 @@ fn structure(cx: &mut Cx, db: &str, doc: &[u8], ui: Option<[u8; 16]>) -> Res<()>
             _ => body.el(&e),
         }
     }
+    if name == "collMod" && get(doc, b"dryRun").is_some_and(|e| e.truthy()) {
+        return err(72, "dry run mode is not applicable to oplog application or applyOps");
+    }
     let on = if name == "renameCollection" { "admin" } else { db };
     body.str("$db", on);
     body.end(d);

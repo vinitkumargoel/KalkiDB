@@ -995,6 +995,11 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         if c.is_empty() {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
         }
+        if let Some(n) = w.filter.near()
+            && let Kind::Geo(g) = &c[0].i.def.kind
+        {
+            g.holds(n)?;
+        }
     }
     // An index on arrays gives the order only when all of it is read, which may still be less than sorting what matches.
     if sorts && w.limit > 0 && !near && c.iter().any(|c| c.i.multikey) && c.iter().all(|c| c.sorted.is_none() && c.bound > 0) {

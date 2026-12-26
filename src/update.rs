@@ -41,7 +41,8 @@ pub struct Item {
 }
 pub enum Update {
     Ops { items: Vec<Item>, positional: bool, filters: Vec<(String, M)> },
-    Replace(Vec<u8>),
+    /// A whole new document. Empty timestamps in it get the time, unless the command says not to.
+    Replace(Vec<u8>, bool),
     Pipe(Vec<agg::Stage>),
 }
 
@@ -212,7 +213,7 @@ impl Update {
             return err(PARSE, "Update argument must be either an object or an array");
         }
         if !iter(u.v).next().is_some_and(|e| e.key.starts_with(b"$")) {
-            return Ok(Update::Replace(u.v.to_vec()));
+            return Ok(Update::Replace(u.v.to_vec(), true));
         }
         let mut items: Vec<Item> = vec![];
         let r = Self::ops(u, &filters, &mut items);
@@ -391,17 +392,17 @@ impl Update {
 
     /// Does it give the whole document, without computing it, and in other words than the old one?
     pub fn replaces(&self, old: &[u8]) -> bool {
-        matches!(self, Update::Replace(u) if u[..] != *old)
+        matches!(self, Update::Replace(u, _) if u[..] != *old)
     }
     /// The document after the update, and whether that counts as a change even if it is the same. `insert` is set
     /// when an upsert is making a new one.
     pub fn apply(&self, old: &[u8], filter: &M, insert: bool) -> Res<(Vec<u8>, bool)> {
         let mut forced;
         let new = match self {
-            Update::Replace(u) => {
+            Update::Replace(u, stamp) => {
                 // MongoDB compares before it puts _id in its place
                 forced = iter(u).next().is_some_and(|e| e.key != b"_id");
-                replaced(old, u)
+                replaced(old, u, *stamp)
             }
             Update::Pipe(p) => {
                 let new = agg::apply_update(p, old)?;
@@ -474,7 +475,7 @@ impl Update {
         if let Some(id) = id
             && !was.is_some_and(|w| (w.t, w.v) == (id.t, id.v) && !insert)
         {
-            if insert && id.t == ARRAY && !matches!(self, Update::Ops { .. }) && (new != old || matches!(self, Update::Replace(_))) {
+            if insert && id.t == ARRAY && !matches!(self, Update::Ops { .. }) && (new != old || matches!(self, Update::Replace(..))) {
                 return err(54, "After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant.");
             }
             if matches!(id.t, ARRAY | REGEX | UNDEF) {
@@ -485,7 +486,7 @@ impl Update {
                 return err(66, format!("After applying the update, the (immutable) field '_id' was found to have been altered to {}", shown(&id)));
             }
         }
-        if matches!(self, Update::Replace(_)) && !insert {
+        if matches!(self, Update::Replace(..)) && !insert {
             dollars(&new, None)?;
         }
         work::check()?;
@@ -501,7 +502,7 @@ impl Update {
     pub fn upsert(&self, filter: &M) -> Res<Vec<u8>> {
         let mut eq = vec![];
         filter.equalities(&mut eq);
-        if matches!(self, Update::Replace(_)) {
+        if matches!(self, Update::Replace(..)) {
             if let Some(e) = eq.iter().find(|e| e.0.starts_with("_id.")) {
                 return err(111, format!("field at '_id' must be exactly specified, field at sub-path '{}'found", e.0));
             }
@@ -533,14 +534,14 @@ impl Update {
     }
 }
 /// The replacement with an _id first, the old one if it brings none, and the time in empty timestamps.
-fn replaced(old: &[u8], u: &[u8]) -> Vec<u8> {
+fn replaced(old: &[u8], u: &[u8], stamp: bool) -> Vec<u8> {
     let mut o = Vec::with_capacity(u.len() + 20);
     let d = o.begin();
     if let Some(id) = get(u, b"_id").or(get(old, b"_id")) {
         o.el(&id);
     }
     for e in iter(u).filter(|e| e.key != b"_id") {
-        if e.t == TS && e.v == [0; 8] { o.raw(TS, e.key, &expr::stamp()) } else { o.el(&e) }
+        if stamp && e.t == TS && e.v == [0; 8] { o.raw(TS, e.key, &expr::stamp()) } else { o.el(&e) }
     }
     o.end(d);
     o

@@ -212,7 +212,12 @@ pub fn statement(cmd: &str, s: &[u8]) -> Res<()> {
     Ok(())
 }
 /// A number as C's %g writes it.
-fn shown(n: f64) -> String {
+pub fn shown(n: f64) -> String {
+    if n != 0.0 && n.abs() < 1e-4 {
+        let t = format!("{n:.5e}");
+        let (m, e) = t.split_once("e-").unwrap_or((&t, "0"));
+        return format!("{}e-{e:0>2}", m.trim_end_matches('0').trim_end_matches('.'));
+    }
     if n.abs() < 1e6 || !n.is_finite() {
         return n.to_string().to_lowercase();
     }
