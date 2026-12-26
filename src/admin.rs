@@ -1834,6 +1834,9 @@ pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> 
     if cx.run.sorts > 0 {
         o.bool("hasSortStage", true);
     }
+    if cx.run.spills > 0 {
+        o.bool("usedDisk", true);
+    }
     if matches!(cx.name, "find" | "getMore") {
         o.i32("nBatches", 1);
         if !cx.open {

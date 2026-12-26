@@ -742,9 +742,9 @@ impl Tree<'_> {
                     o.int("limitAmount", s.limit.max(1).saturating_add(s.skip));
                 }
                 o.str("type", if writes || s.sort.iter().any(|(p, _)| p.s.starts_with('\0')) { "default" } else { "simple" });
-                if self.ran.is_some() {
-                    o.bool("usedDisk", false);
-                    o.int("spills", 0);
+                if let Some((_, r)) = self.ran {
+                    o.bool("usedDisk", r.spills > 0);
+                    o.int("spills", r.spills as i64);
                 }
             };
             x = self.plain("SORT", &mut more, x);
@@ -1082,7 +1082,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                     r.keys += ranges.len() as u64; // the key after each range
                 }
             }
-            (cx.run.docs, cx.run.keys, cx.run.plan_detail, cx.run.filtered) = (r.docs, r.keys, r.plan_detail, r.filtered);
+            (cx.run.docs, cx.run.keys, cx.run.spills, cx.run.plan_detail, cx.run.filtered) = (r.docs, r.keys, r.spills, r.plan_detail, r.filtered);
         }
     }
     let plan = cx.run.plan_detail.clone();
