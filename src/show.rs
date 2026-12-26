@@ -1,6 +1,7 @@
 //! Values as text: for $toString, for messages and for explain.
 use crate::bson::*;
 use crate::date::{self, Zone};
+use std::fmt::Write as _;
 
 pub fn fmt_f64(d: f64) -> String {
     if d.is_nan() {
@@ -82,15 +83,29 @@ pub fn general(d: f64, digits: usize) -> String {
         }
         .into();
     }
-    let s = format!("{d:.*e}", digits - 1);
+    let mut s = String::with_capacity(32);
+    _ = write!(s, "{d:.*e}", digits - 1);
     let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
     let e: i32 = e.parse().unwrap_or(0);
     let trim = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() };
     if !(-4..digits as i32).contains(&e) {
         return format!("{}e{}{:02}", trim(m), if e < 0 { '-' } else { '+' }, e.abs());
     }
-    let s = format!("{d:.*}", (digits as i32 - 1 - e) as usize);
-    trim(&s)
+    // the same digits with the point elsewhere
+    let mut o = String::with_capacity(32);
+    if d.is_sign_negative() {
+        o.push('-');
+    }
+    if e < 0 {
+        o.push_str(&"0.0000"[..(1 - e) as usize]);
+    }
+    for (i, c) in m.chars().filter(char::is_ascii_digit).enumerate() {
+        if i as i32 == e + 1 && e >= 0 {
+            o.push('.');
+        }
+        o.push(c);
+    }
+    trim(&o)
 }
 fn write_json(e: &El, o: &mut String) {
     let head = |p: &[u8]| String::from_utf8_lossy(&p[..p.len().min(MAX_TEXT)]).into_owned();

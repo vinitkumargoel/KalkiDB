@@ -6,7 +6,7 @@ use crate::err::*;
 use crate::expr::{self, Ctx, Ex};
 use crate::ops::{Call, EMPTY_ARRAY, Op, Read, Wrong, fault, named};
 use crate::regex::Regex;
-use crate::string::{count, find, width};
+use crate::string::{add, count, find, width};
 use crate::work;
 use std::rc::Rc;
 
@@ -239,8 +239,14 @@ fn split<'a>(c: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
     let mut o = Vec::with_capacity(s.len() + s.len() / 2 + 64);
     let at = o.begin();
     let mut n = 0;
-    let mut put = |o: &mut Vec<u8>, s: &[u8]| {
-        put_text(o, &idx(n), s);
+    let mut put = |o: &mut Vec<u8>, from: usize, to: usize| {
+        let [a, b, c, d] = ((to - from) as u32 + 1).to_le_bytes();
+        match n {
+            0..10 => o.extend_from_slice(&[STR, b'0' + n as u8, 0, a, b, c, d]),
+            _ => o.raw(STR, &idx(n), &[a, b, c, d]),
+        }
+        add(o, s, from, to);
+        o.push(0);
         n += 1;
     };
     match by.t {
@@ -249,12 +255,12 @@ fn split<'a>(c: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
             if by.is_empty() {
                 return err(40087, "$split requires a non-empty separator");
             }
-            let mut rest = s;
-            while let Some(i) = find(rest, by) {
-                put(&mut o, &rest[..i]);
-                rest = &rest[i + by.len()..];
+            let mut last = 0;
+            while let Some(i) = find(&s[last..], by) {
+                put(&mut o, last, last + i);
+                last += i + by.len();
             }
-            put(&mut o, rest);
+            put(&mut o, last, s.len());
         }
         REGEX => {
             let mut made = None;
@@ -262,14 +268,14 @@ fn split<'a>(c: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
             let mut last = 0;
             each(r, text(c.name(), s)?, true, |m| {
                 let (from, to) = m[0].unwrap_or_default();
-                put(&mut o, &s[last.min(from)..from]);
+                put(&mut o, last.min(from), from);
                 // groups count as pieces too
-                m[1..].iter().for_each(|g| put(&mut o, g.map_or(b"", |(x, y)| &s[x..y])));
+                m[1..].iter().map(|g| g.unwrap_or((0, 0))).for_each(|(x, y)| put(&mut o, x, y));
                 last = to;
                 work::room(o.len())?;
                 Ok(true)
             })?;
-            put(&mut o, &s[last..]);
+            put(&mut o, last, s.len());
         }
         t => return err(40086, format!("$split requires an expression that evaluates to a string or regular expression as a second argument, found: {}", type_name(t))),
     }
@@ -313,8 +319,11 @@ fn replace<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>, all: bool) -> Res<bool
     let mut put = |from: usize, to: usize| {
         work::room(o.len() + from - last + with.len())?;
         work::spend(with.len() / 16 + 1)?;
-        o.extend_from_slice(&s[last..from]);
-        o.extend_from_slice(with);
+        add(o, s, last, from);
+        match with {
+            [b] => o.push(*b),
+            _ => o.extend_from_slice(with),
+        }
         last = to;
         Ok(all)
     };

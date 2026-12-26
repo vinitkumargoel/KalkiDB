@@ -1,7 +1,8 @@
 //! Regular expressions as PCRE2 reads them, which is what $regex promises: a parser for its syntax, and a backtracking
 //! machine whose stack is on the heap. It works on UTF-8 characters, \w and its kin know ASCII only unless the pattern
 //! begins with (*UCP), and a limit on steps stops patterns that would run away.
-use crate::string::{self, memchr};
+use crate::bson::memchr;
+use crate::string;
 use crate::unicode::{self as uni, Points};
 use crate::work;
 
@@ -189,6 +190,8 @@ pub struct Regex {
     least: usize,
     /// Bytes a match can start with; None when it may be empty.
     first: Option<Box<[bool; 256]>>,
+    /// The only one of those.
+    only: Option<u8>,
     /// A byte every match has.
     need: Option<u8>,
     /// Literal every match starts with, when the pattern is anchored at the start.
@@ -1703,6 +1706,19 @@ fn need(n: &N) -> Option<u8> {
     }
 }
 
+/// Can a character that begins with byte b be one of these?
+fn takes(one: One, b: u8, sets: &[Points]) -> bool {
+    match one {
+        _ if b >= 128 => true,
+        One::Byte(x) => x == b,
+        One::Two(x, y) => x == b || y == b,
+        One::Char(_) => false,
+        One::Any => true,
+        One::Line => b != b'\n',
+        One::Set(k) => uni::has(&sets[k as usize], b as u32),
+    }
+}
+
 // ---- the machine ----
 
 /// What the stack holds: ways to go on after a failure, and old values to put back on the way there.
@@ -2405,14 +2421,22 @@ impl Regex {
         let mut alts = vec![];
         let thens = prog.iter().any(|i| matches!(i, I::Then(_)));
         for i in 0..prog.len() {
-            let next = match prog.get(i + 1) {
+            // ends of groups take nothing
+            let after = prog[i + 1..].iter().find(|i| !matches!(i, I::Close(..)));
+            let next = match after {
                 Some(I::Byte(b)) => Some(*b),
                 Some(I::Lit(t)) => Some(t[0]),
                 _ => None,
             };
             match &mut prog[i] {
                 I::Call(g, to) => *to = if *g == 0 { 0 } else { begins[*g as usize] },
-                I::Star { next: n, .. } => *n = next,
+                I::Star { one, how, next: n, .. } => {
+                    *n = next;
+                    // what follows is nothing that the run takes, so there is no use in giving any of it back
+                    if *how == How::Greedy && p.nl == Nl::Lf && next.is_some_and(|b| !takes(*one, b, &p.sets)) {
+                        *how = How::Possessive;
+                    }
+                }
                 I::Alts(a) => {
                     *a = i as u32;
                     let mut at = i + 1;
@@ -2442,7 +2466,9 @@ impl Regex {
         let mut f = Box::new([false; 256]);
         let sets = p.sets.iter().map(|s| Set { low: [0, 64].map(|a| (a..a + 64).fold(0, |m, c| m | (uni::has(s, c) as u64) << (c - a))), all: s.clone() }).collect();
         let first = (!first(&n, &p.sets, &mut f) && f.contains(&false)).then_some(f);
+        let only = first.as_ref().filter(|f| f.iter().filter(|x| **x).count() == 1).and_then(|f| f.iter().position(|x| *x)).map(|c| c as u8);
         Ok(Regex {
+            only,
             tries: if verbs || p.nl != Nl::Lf { Tries::Everywhere } else { tries(&n, true) },
             need: if p.accepts { None } else { need(&n) },
             least: if p.accepts { 0 } else { least(&n) },
@@ -2515,9 +2541,10 @@ impl Regex {
                 }
             } else if let Some(f) = &self.first {
                 let was = i;
-                while i < b.len() && !f[b[i] as usize] {
-                    i += 1;
-                }
+                i = match self.only {
+                    Some(c) => memchr(c, &b[i..]).map_or(b.len(), |n| i + n),
+                    None => i + b[i..].iter().position(|&c| f[c as usize]).unwrap_or(b.len() - i),
+                };
                 m.steps += (i - was) / 16;
                 if i == b.len() {
                     break;

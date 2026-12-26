@@ -10,25 +10,32 @@ pub struct Md5 {
 }
 impl Md5 {
     pub fn new() -> Md5 {
-        Md5 { h: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476], buf: Vec::with_capacity(64), n: 0 }
+        Md5 { h: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476], buf: vec![], n: 0 }
     }
     fn block(h: &mut [u32; 4], p: &[u8]) {
-        const S: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
         static K: OnceLock<[u32; 64]> = OnceLock::new();
         let k = K.get_or_init(|| std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32));
         let w: [u32; 16] = std::array::from_fn(|i| u32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().unwrap()));
-        let [mut a, mut b, mut c, mut d] = *h;
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => (b & c | !b & d, i),
-                1 => (d & b | !d & c, 5 * i + 1),
-                2 => (b ^ c ^ d, 3 * i + 5),
-                _ => (c ^ (b | !d), 7 * i),
-            };
-            let x = a.wrapping_add(f).wrapping_add(k[i]).wrapping_add(w[g % 16]);
-            (a, d, c, b) = (d, c, b, b.wrapping_add(x.rotate_left(S[i / 16][i % 4])));
+        // four times 16 steps, which take the words in an order of their own; four steps in a row need no moves
+        #[inline(always)]
+        fn quarter(h: &mut [u32; 4], w: &[u32; 16], k: &[u32], at: [usize; 2], turn: [u32; 4], f: impl Fn(u32, u32, u32) -> u32) {
+            let [mut a, mut b, mut c, mut d] = *h;
+            let k: &[u32; 16] = k.try_into().unwrap();
+            let step = |a: u32, b: u32, x: u32, i: usize| b.wrapping_add(a.wrapping_add(k[i]).wrapping_add(w[(at[0] * i + at[1]) & 15]).wrapping_add(x).rotate_left(turn[i & 3]));
+            for i in [0, 4, 8, 12] {
+                a = step(a, b, f(b, c, d), i);
+                d = step(d, a, f(a, b, c), i + 1);
+                c = step(c, d, f(d, a, b), i + 2);
+                b = step(b, c, f(c, d, a), i + 3);
+            }
+            *h = [a, b, c, d];
         }
-        h.iter_mut().zip([a, b, c, d]).for_each(|(x, y)| *x = x.wrapping_add(y));
+        let mut x = *h;
+        quarter(&mut x, &w, &k[..16], [1, 0], [7, 12, 17, 22], |b, c, d| d ^ (b & (c ^ d)));
+        quarter(&mut x, &w, &k[16..32], [5, 1], [5, 9, 14, 20], |b, c, d| c ^ (d & (b ^ c)));
+        quarter(&mut x, &w, &k[32..48], [3, 5], [4, 11, 16, 23], |b, c, d| b ^ c ^ d);
+        quarter(&mut x, &w, &k[48..], [7, 0], [6, 10, 15, 21], |b, c, d| c ^ (b | !d));
+        h.iter_mut().zip(x).for_each(|(h, x)| *h = h.wrapping_add(x));
     }
     pub fn add(&mut self, mut p: &[u8]) {
         self.n += p.len() as u64;
@@ -61,10 +68,13 @@ impl Md5 {
     }
     pub fn done(mut self) -> [u8; 16] {
         let bits = self.n * 8;
-        let mut end = vec![0x80];
-        end.resize(1 + (119 - self.buf.len()) % 64, 0);
-        end.extend_from_slice(&bits.to_le_bytes());
-        self.add(&end);
+        // the rest, a one bit, and the length at the very end of a block
+        let (mut end, n) = ([0; 128], self.buf.len());
+        end[..n].copy_from_slice(&self.buf);
+        end[n] = 0x80;
+        let size = if n < 56 { 64 } else { 128 };
+        end[size - 8..size].copy_from_slice(&bits.to_le_bytes());
+        end[..size].chunks(64).for_each(|b| Self::block(&mut self.h, b));
         let mut o = [0; 16];
         o.chunks_mut(4).zip(self.h).for_each(|(c, x)| c.copy_from_slice(&x.to_le_bytes()));
         o

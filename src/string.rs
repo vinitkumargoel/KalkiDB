@@ -45,10 +45,17 @@ pub const OPS: &[Op] = &[
 
 // ---- bytes and characters ----
 
-pub fn memchr(b: u8, s: &[u8]) -> Option<usize> {
-    // SAFETY: the pointer and length describe s.
-    let r = unsafe { libc::memchr(s.as_ptr().cast(), b as i32, s.len()) };
-    (!r.is_null()).then(|| r as usize - s.as_ptr() as usize)
+/// Appends s[from..to]. Most pieces of texts are short, and 16 bytes at a time are copied without a call.
+#[inline]
+pub fn add(o: &mut Vec<u8>, s: &[u8], from: usize, to: usize) {
+    match s[from..].first_chunk::<16>() {
+        Some(w) if to <= from + 16 => {
+            let end = o.len() + to - from;
+            o.extend_from_slice(w);
+            o.truncate(end);
+        }
+        _ => o.extend_from_slice(&s[from..to]),
+    }
 }
 /// Where `s` is first found in `t`. Looks for the byte of `s` that is likely the rarest, which skips most of the text at
 /// once; where that one turns out to be common, the system's search does the rest without ever becoming slow.
@@ -230,57 +237,79 @@ fn cased<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>, change: fn(&mut [u8])) -
 fn read_substr(op: &'static Op, e: &El) -> Res<Ex> {
     ops::find("$substrBytes").unwrap_or(op).parse(e)
 }
+/// Where the part begins and how long it is, if those are the same for all documents and nothing is wrong with them.
+fn fixed(f: &Call) -> Option<(usize, usize)> {
+    let n = |i| usize::try_from(int(&f.constant(i)?)?).ok();
+    *f.keep(|| Some((n(1)?, n(2)?)))
+}
 fn substr_bytes<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>) -> Res<bool> {
-    let (v, from, len) = (f.args[0].eval(c)?, f.args[1].eval(c)?, f.args[2].eval(c)?);
-    let (v, from, len) = (v.el(), from.el(), len.el());
-    let s = as_text(&v)?;
+    let v = f.args[0].eval(c)?;
+    let e = v.el();
+    let (s, (from, len)) = match fixed(f) {
+        Some(b) => (as_text(&e)?, b),
+        None => {
+            let (from, len) = (f.args[1].eval(c)?, f.args[2].eval(c)?);
+            (as_text(&e)?, byte_range(&from.el(), &len.el())?)
+        }
+    };
+    let Some(&first) = s.get(from) else { return Ok(true) };
+    if inner(first) {
+        return err(28656, "$substrBytes:  Invalid range, starting index is a UTF-8 continuation byte.");
+    }
+    let end = from.saturating_add(len).min(s.len());
+    if s.get(end).is_some_and(|&b| inner(b)) {
+        return err(28657, "$substrBytes:  Invalid range, ending index is in the middle of a UTF-8 character.");
+    }
+    work::spend((end - from) / 16 + 1)?;
+    add(o, &s, from, end);
+    Ok(true)
+}
+/// A negative length means all of the rest.
+fn byte_range(from: &El, len: &El) -> Res<(usize, usize)> {
     if !from.is_num() {
         return err(16034, format!("$substrBytes:  starting index must be a numeric type (is BSON type {})", type_name(from.t)));
     }
     if !len.is_num() {
         return err(16035, format!("$substrBytes:  length must be a numeric type (is BSON type {})", type_name(len.t)));
     }
-    let from = long(&from)?;
+    let from = long(from)?;
     if from < 0 {
         return err(50752, format!("$substrBytes:  starting index must be non-negative (got: {from})"));
     }
-    let (from, len) = (from as usize, long(&len)?);
-    let Some(&first) = s.get(from) else { return Ok(true) };
-    if inner(first) {
-        return err(28656, "$substrBytes:  Invalid range, starting index is a UTF-8 continuation byte.");
-    }
-    let end = usize::try_from(len).map_or(s.len(), |n| from.saturating_add(n).min(s.len()));
-    if s.get(end).is_some_and(|&b| inner(b)) {
-        return err(28657, "$substrBytes:  Invalid range, ending index is in the middle of a UTF-8 character.");
-    }
-    work::spend((end - from) / 16 + 1)?;
-    o.extend_from_slice(&s[from..end]);
-    Ok(true)
+    Ok((from as usize, usize::try_from(long(len)?).unwrap_or(usize::MAX)))
 }
 fn substr_cp<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>) -> Res<bool> {
-    let (v, from, len) = (f.args[0].eval(c)?, f.args[1].eval(c)?, f.args[2].eval(c)?);
-    let v = v.el();
-    let s = as_text(&v)?;
-    let whole = |v: &V, what: &str, code: i32| {
-        let e = v.el();
+    let v = f.args[0].eval(c)?;
+    let e = v.el();
+    let (s, (from, len)) = match fixed(f) {
+        Some(b) => (as_text(&e)?, b),
+        None => {
+            let (from, len) = (f.args[1].eval(c)?, f.args[2].eval(c)?);
+            (as_text(&e)?, char_range(&from.el(), &len.el())?)
+        }
+    };
+    let from = skip(&s, 0, from, [34456, 34457])?;
+    let end = skip(&s, from, len, [34458, 34459])?;
+    work::spend(end / 16 + 1)?;
+    add(o, &s, from, end);
+    Ok(true)
+}
+fn char_range(from: &El, len: &El) -> Res<(usize, usize)> {
+    let whole = |e: &El, what: &str, code: i32| {
         if !e.is_num() {
             return err(code, format!("$substrCP: {what} must be a numeric type (is BSON type {})", type_name(e.t)));
         }
-        int(&e).map_or_else(|| err(code + 1, format!("$substrCP: {what} cannot be represented as a 32-bit integral value: {}", show(&e))), Ok)
+        int(e).map_or_else(|| err(code + 1, format!("$substrCP: {what} cannot be represented as a 32-bit integral value: {}", show(e))), Ok)
     };
-    let from = whole(&from, "starting index", 34450)?;
-    let len = whole(&len, "length", 34452)?;
+    let from = whole(from, "starting index", 34450)?;
+    let len = whole(len, "length", 34452)?;
     if len < 0 {
         return err(34454, "$substrCP: length must be a nonnegative integer.");
     }
     if from < 0 {
         return err(34455, "$substrCP: the starting index must be nonnegative integer.");
     }
-    let from = skip(&s, 0, from as usize, [34456, 34457])?;
-    let end = skip(&s, from, len as usize, [34458, 34459])?;
-    work::spend(end / 16 + 1)?;
-    o.extend_from_slice(&s[from..end]);
-    Ok(true)
+    Ok((from as usize, len as usize))
 }
 
 // ---- looking for text ----
@@ -288,50 +317,49 @@ fn substr_cp<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>) -> Res<bool> {
 fn read_index(op: &'static Op, e: &El) -> Res<Ex> {
     Ok(Call::new(op, list(op.name, e, 2, 4)?).fold())
 }
-/// The text, what to look for in it, and from where to where. None: there is no text.
-type Search<'a> = (V<'a>, V<'a>, usize, Option<usize>);
-fn search<'a>(f: &'a Call, c: &Ctx<'a>, code: i32) -> Res<Option<Search<'a>>> {
-    let op = f.name();
-    let text = |i: usize, what: &str| {
-        let v = f.args[i].eval(c)?;
-        if v.t == STR || i == 0 && v.is_nullish() { Ok(v) } else { err(code + i as i32, format!("{op} requires a string as the {what} argument, found: {}", type_name(v.t))) }
-    };
-    let place = |i: usize, what: &str| {
-        let Some(x) = f.args.get(i) else { return Ok(None) };
-        let v = x.eval(c)?;
-        let e = v.el();
-        // the missing space is MongoDB's
-        let Some(n) = int(&e) else { return err(40096, format!("{op}requires an integral {what} index, found a value of type: {}, with value: {}", type_name(e.t), show(&e))) };
-        usize::try_from(n).map_or_else(|_| err(40097, format!("{op} requires a nonnegative {what} index, found: {n}")), |n| Ok(Some(n)))
-    };
-    let s = text(0, "first")?;
+/// Gives `find` the text, what to look for in it, and from where to where. It gives the place, if there is one.
+#[inline]
+fn search<'a>(f: &'a Call, c: &Ctx<'a>, code: i32, find: impl FnOnce(&[u8], &[u8], usize, Option<usize>) -> Res<Option<usize>>) -> Res<V<'a>> {
+    let s = f.args[0].eval(c)?;
     if s.t != STR {
-        return Ok(None);
+        return if s.is_nullish() { Ok(V::null()) } else { no_text(f, code, "first", s.t) };
     }
-    let what = text(1, "second")?;
-    let from = place(2, "starting")?.unwrap_or(0);
-    let to = place(3, "ending")?;
+    let what = f.args[1].eval(c)?;
+    if what.t != STR {
+        return no_text(f, code + 1, "second", what.t);
+    }
+    let from = if f.args.len() > 2 { place(f, 2, c, "starting")? } else { 0 };
+    let to = if f.args.len() > 3 { Some(place(f, 3, c, "ending")?) } else { None };
     work::spend(s.b.len() / 16 + 1)?;
-    Ok(Some((s, what, from, to)))
+    Ok(V::i32(find(s.el().str_bytes(), what.el().str_bytes(), from, to)?.map_or(-1, |i| i as i32)))
+}
+#[cold]
+fn no_text<T>(f: &Call, code: i32, what: &str, t: u8) -> Res<T> {
+    err(code, format!("{} requires a string as the {what} argument, found: {}", f.name(), type_name(t)))
+}
+fn place<'a>(f: &'a Call, i: usize, c: &Ctx<'a>, what: &str) -> Res<usize> {
+    let (v, op) = (f.args[i].eval(c)?, f.name());
+    let e = v.el();
+    // the missing space is MongoDB's
+    let Some(n) = int(&e) else { return err(40096, format!("{op}requires an integral {what} index, found a value of type: {}, with value: {}", type_name(e.t), show(&e))) };
+    usize::try_from(n).or_else(|_| err(40097, format!("{op} requires a nonnegative {what} index, found: {n}")))
 }
 fn index_bytes<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
-    let Some((s, what, from, to)) = search(f, c, 40091)? else { return Ok(V::null()) };
-    let (s, what) = (s.el(), what.el());
-    let s = s.str_bytes();
-    let hit = s.get(from..to.map_or(s.len(), |t| t.min(s.len()))).and_then(|t| find(t, what.str_bytes()));
-    Ok(V::i32(hit.map_or(-1, |i| (from + i) as i32)))
+    search(f, c, 40091, |s, what, from, to| {
+        let part = s.get(from..to.map_or(s.len(), |t| t.min(s.len())));
+        Ok(part.and_then(|t| find(t, what)).map(|i| from + i))
+    })
 }
 fn index_cp<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
-    let Some((s, what, from, to)) = search(f, c, 40093)? else { return Ok(V::null()) };
-    let (s, what) = (s.el(), what.el());
-    let (s, what) = (s.str_bytes(), what.str_bytes());
-    if s.is_empty() && what.is_empty() && from == 0 {
-        return Ok(V::i32(0));
-    }
-    let begin = skip(s, 0, from, [40095; 2]).map_err(|e| fault(e.code, "$indexOfCP found bad UTF-8 in the input"))?;
-    // only where the text begins counts, not where it ends
-    let hit = find(&s[begin..], what).filter(|i| begin + i < s.len()).map(|i| from + count(&s[begin..begin + i]));
-    Ok(V::i32(hit.filter(|i| to.is_none_or(|t| *i < t)).map_or(-1, |i| i as i32)))
+    search(f, c, 40093, |s, what, from, to| {
+        if s.is_empty() && what.is_empty() && from == 0 {
+            return Ok(Some(0));
+        }
+        let begin = skip(s, 0, from, [40095; 2]).map_err(|e| fault(e.code, "$indexOfCP found bad UTF-8 in the input"))?;
+        // only where the text begins counts, not where it ends
+        let hit = find(&s[begin..], what).filter(|i| begin + i < s.len()).map(|i| from + count(&s[begin..begin + i]));
+        Ok(hit.filter(|i| to.is_none_or(|t| *i < t)))
+    })
 }
 
 // ---- trimming ----

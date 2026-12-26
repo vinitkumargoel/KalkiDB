@@ -37,13 +37,28 @@ pub fn rd64(p: &[u8]) -> u64 {
 /// Position of the first NUL byte.
 #[inline]
 pub fn nul(p: &[u8]) -> Option<usize> {
-    // Field names are short: a byte loop beats a memchr call.
-    let head = p.len().min(16);
-    if let Some(i) = p[..head].iter().position(|&b| b == 0) {
-        return Some(i);
+    memchr(0, p)
+}
+/// Position of the first byte b.
+#[inline]
+pub fn memchr(b: u8, p: &[u8]) -> Option<usize> {
+    // It is often near, as after field names and words, and then eight bytes at once beat a call. The lowest bit set in
+    // zeros() is that of the first zero byte.
+    let zeros = |w: u64| w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+    let mut at = 0;
+    while let Some(w) = p.get(at..at + 8).filter(|_| at < 16) {
+        let z = zeros(rd64(w) ^ u64::from_le_bytes([b; 8]));
+        if z != 0 {
+            return Some(at + z.trailing_zeros() as usize / 8);
+        }
+        at += 8;
     }
-    // SAFETY: the pointer and length describe p.
-    let r = unsafe { libc::memchr(p.as_ptr().cast(), 0, p.len()) };
+    let rest = &p[at..];
+    if rest.len() < 8 {
+        return rest.iter().position(|&x| x == b).map(|i| at + i);
+    }
+    // SAFETY: the pointer and length describe rest.
+    let r = unsafe { libc::memchr(rest.as_ptr().cast(), b as i32, rest.len()) };
     (!r.is_null()).then(|| r as usize - p.as_ptr() as usize)
 }
 
