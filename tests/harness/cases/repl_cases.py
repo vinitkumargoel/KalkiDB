@@ -1,4 +1,7 @@
 """Replica set commands, the oplog, members that aren't the primary, change streams and sharding commands."""
+import functools
+import itertools
+import random
 import re
 import time
 import pymongo
@@ -497,3 +500,173 @@ def crossing(x, end):
 for end in ("commit_transaction", "abort_transaction"):
     case(SH, f"a transaction over two shards: {end}", on="sharded", alone=True, call=lambda x, end=end: crossing(x, end))
 case(SH, "a change stream over two shards", on="sharded", call=lambda x: [e if isinstance(e, str) else (e["operationType"], e["documentKey"]) for e in follow(x, lambda d: [d.s.insert_one({"_id": i, "k": i}) for i in range(20)], scope="db", before=lambda d: d.client.admin.command("shardCollection", f"{d.name}.s", key={"_id": "hashed"}), wait=30)])
+
+
+def after(x, docs):
+    """The moment after a collection c with these documents was made."""
+    x.db.c.insert_many(docs)
+    t = x.db.command("ping")["operationTime"]
+    return Timestamp(t.time, t.inc + 1)
+
+
+# what a random story found first
+LONG = [{"_id": 1, "l": list(range(12))}]
+for name, change, start in (
+    ("an array of which every element changes", lambda d: d.c.update_one({"_id": 1}, {"$set": {"l.$[]": "s"}}), LONG),
+    ("an array of which most elements change", lambda d: d.c.update_one({"_id": 1}, {"$set": {"l.$[x]": "s"}}, array_filters=[{"x": {"$gt": 1}}]), LONG),
+    ("every element incremented", lambda d: d.c.update_one({"_id": 1}, {"$inc": {"l.$[]": 1}}), LONG),
+    ("a pipeline that turns an array round", lambda d: d.c.update_one({"_id": 1}, [{"$set": {"l": {"$reverseArray": "$l"}}}]), LONG),
+    ("a pipeline that changes much of a small document", lambda d: d.c.update_one({"_id": 1}, [{"$set": {"a": "0123456789", "b": "0123456789"}}]), [{"_id": 1, "x": 1}]),
+    ("a pipeline that changes little of a large document", lambda d: d.c.update_one({"_id": 1}, [{"$set": {"a": 1}}]), [{"_id": 1, "x": "x" * 100}]),
+    ("a pipeline that cuts an array", lambda d: d.c.update_one({"_id": 1}, [{"$set": {"l": {"$slice": ["$l", 9]}}}]), LONG),
+    ("a pipeline that cuts an array and changes the rest", lambda d: d.c.update_one({"_id": 1}, [{"$set": {"l": {"$concatArrays": [["n"], {"$slice": ["$l", 1, 8]}]}}}]), LONG),
+    ("update of many in the order of the index", lambda d: d.c.update_many({"_id": {"$gte": 0}}, {"$inc": {"m": 1}}), [{"_id": i} for i in (3, 1, 2)]),
+    ("a collection made in the middle of a transaction", lambda d: txn(d, lambda s: [d.c.insert_one({"_id": 9}, session=s), d.new.insert_one({"_id": 1}, session=s), d.c.insert_one({"_id": 10}, session=s), d.newer.insert_one({"_id": 1}, session=s)]), LONG),
+    ("dropDatabase after its last collection", lambda d: [d.client[d.name + "_2"].c.insert_one({"_id": 1}), d.client[d.name + "_2"].c.drop(), d.client.drop_database(d.name + "_2")], LONG),
+):
+    for o in {}, {"show_expanded_events": True}:
+        def f(x, change=change, start=start, o=o):
+            begin = after(x, start)
+            with x.clients[0].watch([{"$match": {"ns.db": {"$in": [x.name, x.name + "_2"]}}}], max_await_time_ms=300, start_at_operation_time=begin, **o) as s:
+                change(x.db)
+                x.db.c.insert_one({"_id": "the end"})
+                out = []
+                for e in s:
+                    if e.get("documentKey") == {"_id": "the end"}:
+                        return out
+                    out.append({k: v for k, v in tidy(e, x.name, {}).items() if k != "clusterTime"})
+        case(CS, f"{name}{', expanded' if o else ''}", call=f)
+
+
+# ---------------------------------------------------------------- random stories, read back in many ways
+def value(R, deep=0):
+    return R.choice([1, 2, 2.5, "s", "", None, True, [1, 2], [], {}, {"x": 1}, {"x": 1, "y": [1, {"z": 2}]}, [{"k": 1}, {"k": 2}], [[1, 2], [3]], "long " * 20] + ([] if deep else [[value(R, 1) for _ in range(R.randrange(6))], {k: value(R, 1) for k in R.sample("abcxyz", 3)}, list(range(R.randrange(12)))]))
+
+
+FIELDS = ["l", "l", "l", "a", "b", "a.b", "b.x", "a.0", "l", "l.1", "l.3.k", "l.0.k", "x.y.z", "12", "l.12", "n.1", "n.1.2"]
+
+
+def modification(R):
+    f, g = R.choice(FIELDS), R.choice(["a", "b", "q", "l.2.k"])
+    v = value(R)
+    many = [value(R, 1) for _ in range(R.randrange(4))]
+    return R.choice([
+        {"$set": {f: v}}, {"$set": {f: v, g: value(R)}}, {"$unset": {f: 1}}, {"$inc": {f: R.choice([0, 1])}}, {"$rename": {f: "r"}}, {"$min": {f: v}}, {"$bit": {f: {"or": 4}}}, {"$setOnInsert": {f: v}},
+        {"$push": {f: v}}, {"$push": {f: {"$each": many, "$position": R.randrange(4)}}}, {"$push": {f: {"$each": many, "$slice": R.choice([-3, 0, 2, 4, 6])}}}, {"$push": {f: {"$each": [3, 1], "$sort": R.choice([1, -1])}}},
+        {"$pop": {f: R.choice([1, -1])}}, {"$pull": {f: R.choice([1, {"k": 1}, {"$gte": 2}])}}, {"$addToSet": {f: v}}, {"$set": {"l.$[]": v}}, {"$unset": {"l.1": 1, "l.0.k": 1}}, {"$set": {"l.0.k": v, "l.2": 1}, "$unset": {"b": 1}},
+        *[[{"$set": {"l": {"$cond": [{"$isArray": "$l"}, {"$slice": ["$l", n]}, "$l"]}}}] for n in (1, 3, 6)], [{"$set": {g: "$a"}}, {"$unset": "b"}], [{"$set": {"l": {"$reverseArray": {"$cond": [{"$isArray": "$l"}, "$l", [1, 2]]}}}}], [{"$set": {"l": {"$concatArrays": [{"$cond": [{"$isArray": "$l"}, "$l", []]}, many]}}}], [{"$replaceWith": {"_id": "$_id", "l": "$l", "q": v}}], [{"$set": {"n": {"$setField": {"field": "p.q", "input": {}, "value": v}}}}]])
+
+
+def act(R, c, dbs, session=None):
+    """One random change, or a whole transaction."""
+    k, s = R.random(), {"session": session}
+    d = dbs[0] if R.random() < 0.85 else dbs[1]
+    t = d[R.choice("ccde")]
+    i, j = R.randrange(6), R.randrange(1, 4)
+    if k < 0.12:
+        return t.insert_one({"_id": R.choice([i, R.randrange(6, 1000)]), "a": value(R), "l": value(R)}, **s)
+    if k < 0.55:
+        return t.update_one({"_id": i}, modification(R), upsert=R.random() < 0.3, **s)
+    if k < 0.6:
+        return t.update_many({"_id": {"$lte": 5}}, {"$inc": {"m": 1}}, **s)
+    if k < 0.67:
+        return t.replace_one({"_id": i}, {"a": value(R), "l": value(R)}, upsert=R.random() < 0.5, **s)
+    if k < 0.73:
+        return t.delete_one({"_id": i}, **s)
+    if k < 0.78:
+        return t.find_one_and_update({"_id": i}, modification(R), **s)
+    if session:
+        return t.find_one({"_id": i}, **s)
+    if k < 0.88:
+        n, end = R.randrange(1, 7), R.random() < 0.8
+        return txn(dbs[0], lambda s: [act(R, c, dbs, s) for _ in range(n)], end)
+    if k < 0.90:
+        return t.drop()
+    if k < 0.93:
+        return t.rename(R.choice("cdef"), dropTarget=R.random() < 0.6)
+    if k < 0.95:
+        return d.create_collection(R.choice("cdef"), **R.choice([{}, {"changeStreamPreAndPostImages": {"enabled": True}}]))
+    if k < 0.97:
+        return d.command("collMod", t.name, changeStreamPreAndPostImages={"enabled": R.random() < 0.7})
+    if k < 0.99:
+        return t.create_index([(R.choice("abl"), 1)]) if R.random() < 0.7 else t.drop_indexes()
+    return c.drop_database(dbs[1].name)
+
+
+def attempt(f):
+    try:
+        f()
+        return "ok"
+    except pymongo.errors.PyMongoError as e:
+        return code_of(e)
+
+
+def code_of(e):
+    return getattr(e, "code", None) or type(e).__name__
+
+
+def reading(R, x, c, dbs, start):
+    """Reads the whole story once, with random options, leaving and coming back at random points."""
+    scope = R.choice(["c", "d", "db", "db", "all"])
+    target = {"db": dbs[0], "all": c}.get(scope) if scope in ("db", "all") else dbs[0][scope]
+    o = {**R.choice([{}, {"full_document": "updateLookup"}, {"full_document": "whenAvailable", "full_document_before_change": "whenAvailable"}, {"full_document_before_change": "whenAvailable"}]), **({"show_expanded_events": True} if R.random() < 0.4 else {})}
+    wanted = R.choice([None, None, None, {"operationType": {"$in": R.sample(["insert", "update", "replace", "delete", "drop", "rename", "create"], 3)}}, {"ns.coll": R.choice("cde")}, {"documentKey._id": {"$lt": R.randrange(1, 6)}}, {"fullDocument.a": {"$exists": True}}, {"updateDescription.updatedFields.l": {"$exists": True}}, {"updateDescription.removedFields": {"$ne": []}}, {"$expr": {"$gt": [{"$size": {"$ifNull": ["$updateDescription.truncatedArrays", []]}}, 0]}}, {"ns.db": dbs[1].name}, {"to.coll": "c"}])
+    pipeline = [{"$match": {"$or": [{"documentKey._id": "the end"}, {"operationType": "invalidate"}, wanted]}}] if wanted else []
+    if scope == "all":
+        pipeline.insert(0, {"$match": {"ns.db": {"$in": [d.name for d in dbs]}}})
+    pipeline += R.choice([[], [], [], [{"$project": {"fullDocument.l": 0}}], [{"$project": {"operationType": 1, "documentKey": 1, "ns": 1, "changed": {"$objectToArray": "$updateDescription.updatedFields"}}}], [{"$addFields": {"kind": {"$toUpper": "$operationType"}}}], [{"$unset": ["updateDescription", "wallTime"]}]])
+    out, at, end, breaks = [], {"start_at_operation_time": start}, time.time() + 12, R.choice([0, 0, 0.2, 0.5])
+    how = f"{scope} {sorted(o.items())} {pipeline} breaks={breaks}"
+    while time.time() < end:
+        try:
+            with target.watch(pipeline, max_await_time_ms=100, batch_size=R.choice([1, 2, 5, 100]), **o, **at) as s:
+                while time.time() < end:
+                    e = s.try_next()
+                    if e is None:
+                        if not s.alive:
+                            return how, out + ["ended by itself"]
+                        continue
+                    at = {"start_after": e["_id"]}
+                    if (e.get("documentKey") or {}).get("_id") == "the end":
+                        return how, out
+                    out.append({k: v for k, v in tidy(e, x.name, {}).items() if k != "clusterTime"})
+                    if e["operationType"] == "invalidate" or R.random() < breaks:
+                        break
+        except pymongo.errors.PyMongoError as e:
+            return how, out + [f"stopped: {code_of(e)}"]
+    return how, out + ["the last event is missing"]
+
+
+def settled(out):
+    """dropDatabase drops its collections in no fixed order, so drops that follow each other are sorted."""
+    done = []
+    for is_drop, run in itertools.groupby(out, lambda e: isinstance(e, dict) and e.get("operationType") == "drop"):
+        done += sorted(run, key=str) if is_drop else run
+    return done
+
+
+def story(x, seed):
+    """Random changes, then the streams that tell them. What each change answered is compared as well."""
+    R = random.Random(seed)
+    x.db.c.insert_many([{"_id": i, "a": i, "l": [i, {"k": i}, *range(i * 4)]} for i in range(4)])
+    c = x.clients[0]
+    dbs = [x.db, c[f"{x.name}_2"]]
+    try:
+        for d, n in (dbs[0], "d"), (dbs[1], "c"):
+            d.create_collection(n, changeStreamPreAndPostImages={"enabled": True})
+        t = x.db.command("ping")["operationTime"]
+        start = Timestamp(t.time, t.inc + 1)
+        did = [attempt(lambda: act(R, c, dbs)) for _ in range(R.randrange(5, 40))]
+        for n in "cd":
+            attempt(lambda: dbs[0][n].insert_one({"_id": "the end"}))
+        return [did, *([how, settled(out)] for how, out in (reading(R, x, c, dbs, start) for _ in range(4)))]
+    finally:
+        c.drop_database(dbs[1].name)
+
+
+def generate(seed):
+    """The number in the name repeats a story: story(x, number)."""
+    R = random.Random(seed)
+    while True:
+        n = R.randrange(10**9)
+        yield {"area": LARGE, "feature": CS, "name": f"random story {n}", "random": True, "on": "replset", "call": functools.partial(story, seed=n)}
