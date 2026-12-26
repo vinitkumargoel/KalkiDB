@@ -30,8 +30,8 @@ pub fn takes(kind: u8) -> bool {
     kind < 8 && IN_USE.load(Relaxed) & 1 << kind != 0
 }
 /// Of the compressors a client offers, those we use too.
-pub fn common<'a>(offered: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
-    offered.filter(|n| NAMES.iter().position(|x| x == n).is_some_and(|i| takes(i as u8))).collect()
+pub fn common<'a>(offered: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
+    offered.filter_map(|n| NAMES.iter().position(|x| *x == n).filter(|i| takes(*i as u8)).map(|i| NAMES[i])).collect()
 }
 pub fn count(kind: u8, packed: bool, before: usize, after: usize) {
     let [a, b] = &BYTES[kind as usize][packed as usize];

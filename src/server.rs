@@ -333,6 +333,9 @@ fn lock_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn drop_connections(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("hostAndPort", "a!")])?;
     for (i, h) in get(cx.body, b"hostAndPort").iter().flat_map(|a| a.items()).enumerate() {
+        if h.is_nullish() {
+            continue;
+        }
         let Some(s) = h.as_str() else { return err(TYPE, format!("BSON field 'dropConnections.hostAndPort.{i}' is the wrong type '{}', expected type 'string'", type_name(h.t))) };
         // [::1]:27017 has colons of its own
         let (name, port) = match s.rfind(']') {
@@ -350,7 +353,10 @@ fn drop_connections(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 /// Data files have one format, so all there is to do is to agree.
 fn set_version(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    cx.fields(&[("setFeatureCompatibilityVersion", "s!"), ("confirm", "f")])?;
+    if let Some(e) = get(cx.body, b"confirm").filter(|e| !e.is_nullish() && e.t != BOOL && !e.is_num()) {
+        return err(TYPE, format!("BSON field 'setFeatureCompatibilityVersion.confirm' is the wrong type '{}', expected types '[double, decimal, bool, int, long]'", type_name(e.t)));
+    }
+    cx.fields(&[("setFeatureCompatibilityVersion", "s!")])?;
     let v = cx.arg.as_str().unwrap_or("");
     if !matches!(v, "9.0" | "8.3" | "8.0") {
         return err(4926900, format!("Invalid feature compatibility version value '{v}'. Expected one of the following versions: ''9.0', '8.3', '8.0'."));

@@ -7,17 +7,17 @@ Every feature is run on SandpiperDB and on a real MongoDB 9.0.9, and the full an
 
 | Area | Works | Partly | Not yet | Cases passed |
 | --- | ---: | ---: | ---: | ---: |
-| Reading and writing | 12 | 1 | 0 | 355 of 359 |
-| Other commands | 68 | 10 | 0 | 1,579 of 1,609 |
-| Query and projection operators | 37 | 0 | 0 | 680 of 680 |
-| Update operators | 23 | 0 | 0 | 834 of 834 |
-| Aggregation stages | 43 | 0 | 0 | 601 of 601 |
+| Reading and writing | 12 | 1 | 0 | 363 of 366 |
+| Other commands | 68 | 10 | 0 | 1,599 of 1,629 |
+| Query and projection operators | 37 | 0 | 0 | 683 of 683 |
+| Update operators | 23 | 0 | 0 | 835 of 835 |
+| Aggregation stages | 43 | 0 | 0 | 609 of 609 |
 | Accumulators | 25 | 0 | 0 | 380 of 380 |
-| Window functions | 36 | 0 | 0 | 567 of 567 |
+| Window functions | 36 | 0 | 0 | 569 of 569 |
 | Expression operators | 170 | 0 | 0 | 4,102 of 4,102 |
 | Aggregation variables | 7 | 0 | 0 | 16 of 16 |
-| Index types and options | 13 | 5 | 0 | 487 of 495 |
-| Collection types, validation and collation | 16 | 2 | 0 | 535 of 540 |
+| Index types and options | 13 | 5 | 0 | 491 of 499 |
+| Collection types, validation and collation | 16 | 2 | 0 | 536 of 541 |
 | BSON types | 25 | 0 | 0 | 471 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
 | Large features and tools | 17 | 4 | 0 | 956 of 963 |

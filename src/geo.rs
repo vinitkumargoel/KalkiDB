@@ -1593,6 +1593,9 @@ pub struct Near {
     pub min: f64,
     pub max: f64,
 }
+fn without_first(d: &[u8]) -> Vec<u8> {
+    crate::oplog::doc(|o| iter(d).skip(1).for_each(|e| o.el(&e)))
+}
 impl Near {
     /// Reads a field's operators, of which one is a $near. `d` is the whole {$near: ..., $maxDistance: ...}.
     pub fn parse(path: crate::query::Path, d: &El) -> Res<Near> {
@@ -1601,6 +1604,9 @@ impl Near {
         let sphere_op = e.key == b"$nearSphere";
         if let Some(_) = get(e.v, b"$geometry") {
             if let Some(x) = iter(d.v).nth(1) {
+                if is_near(x.key) {
+                    return Near::parse(path, &El { v: &without_first(d.v), ..*d }); // the last one counts
+                }
                 if !matches!(x.key, b"$minDistance" | b"$maxDistance") {
                     return err(34413, format!("invalid argument in geo near query: {}", String::from_utf8_lossy(x.key)));
                 }
@@ -1629,6 +1635,9 @@ impl Near {
             }
             let Some(centre) = n else { return bad("$geometry is required for geo near query") };
             return Ok(Near { path, centre, spherical: true, legacy: false, min, max });
+        }
+        if iter(d.v).nth(1).is_some_and(|x| is_near(x.key)) {
+            return Near::parse(path, &El { v: &without_first(d.v), ..*d });
         }
         let mut n = Near::around(path, &e, sphere_op)?;
         for x in iter(d.v).skip(1) {

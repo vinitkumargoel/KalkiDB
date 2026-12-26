@@ -573,6 +573,7 @@ fn session(srv: &Server, addr: &str, client: IpAddr, server: IpAddr, user: Optio
         gone: Default::default(),
         apis: 0,
         met: true,
+        packs: vec![],
         last: Default::default(),
         exhaust: false,
         next: None,

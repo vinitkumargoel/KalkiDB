@@ -3,7 +3,7 @@ use crate::meta;
 use crate::admin::{VERSION, host};
 use crate::agg::Env;
 use crate::bson::*;
-use crate::cmd::{Cx, find_query, hint, open_agg};
+use crate::cmd::{Cx, find_query, hint, natural, open_agg};
 use crate::err::*;
 use crate::exec::{Cursor, Query, Run, find_any};
 use crate::expr::SortSpec;
@@ -372,6 +372,8 @@ struct Shape {
     skip: i64,
     /// The projection as it was given, and whether it only names whole fields.
     proj: Option<(Vec<u8>, bool)>,
+    /// The fields that the stages after an aggregate's plan read, if that is known.
+    needs: Option<Vec<u8>>,
     /// find's returnKey.
     keys: bool,
     /// find's min or max.
@@ -829,10 +831,13 @@ fn text_of(a: &Access) -> Option<&crate::text::Query> {
 // ---- the command ----
 
 pub fn explain(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if cx.arg.is_nullish() {
+        return err(40414, "BSON field 'explain.explain' is missing but a required field");
+    }
     if cx.arg.t != DOC {
         return err(TYPE, format!("BSON field 'explain.explain' is the wrong type '{}', expected type 'object'", type_name(cx.arg.t)));
     }
-    let run = match get(cx.body, b"verbosity") {
+    let run = match get(cx.body, b"verbosity").filter(|e| !e.is_nullish()) {
         None => true,
         Some(e) => match e.as_str() {
             None => return err(TYPE, format!("BSON field 'explain.verbosity' is the wrong type '{}', expected type 'string'", type_name(e.t))),
@@ -855,6 +860,9 @@ pub fn explain(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return err(73, format!("Mismatched $db in explain command. Expected {} but got {}", cx.db, e.as_str().unwrap_or("")));
         }
         return err(40413, format!("BSON field '{}.$db' is a duplicate field", String::from_utf8_lossy(name)));
+    }
+    if get(b, b"writeConcern").is_some() && name == b"aggregate" {
+        return err(9, "Aggregation explain does not support the 'writeConcern' option");
     }
     if get(b, b"explain").is_some() && name == b"aggregate" {
         return err(9, "The 'explain' option is illegal when an explain verbosity is also provided");
@@ -921,7 +929,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
     let mut c = cx.srv.db.any(&ns)?;
     crate::cmd::collate(name, b, c.as_deref())?;
     let doc = |b: &[u8], k: &str| get(b, k.as_bytes()).filter(|e| e.t == DOC).map_or(EMPTY.to_vec(), |e| e.v.to_vec());
-    let mut s = Shape { name: "", filter: NONE, sort: vec![], limit: 0, skip: 0, proj: None, keys: false, bounded: false, hinted: false, leaps: false, gives: false };
+    let mut s = Shape { name: "", filter: NONE, sort: vec![], limit: 0, skip: 0, proj: None, needs: None, keys: false, bounded: false, hinted: false, leaps: false, gives: false };
     let mut q = Query::default();
     // a query of a view is one of what the view reads
     let view = c.as_ref().is_some_and(|c| c.is_view());
@@ -938,7 +946,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         get(b, b"collation").iter().for_each(|e| body.el(e));
         body.end(d);
     }
-    let mut filter = EMPTY.to_vec();
+    let mut filter;
     let (mut n, mut rest) = (0, vec![]);
     let mut input = "$cursor";
     match if view { "aggregate" } else { name } {
@@ -972,6 +980,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         "findAndModify" | "findandmodify" => {
             q.filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
             (q.sort, q.hint) = (meta::knowing(meta::of_filter(&q.filter), || crate::cmd::sort(b, "sort"))?, hint(b)?);
+            natural(&q.sort, b)?;
             filter = doc(b, "query");
             s.gives = true;
             s.name = if opt_bool(b, "remove", false) { "DELETE" } else { "UPDATE" };
@@ -1012,9 +1021,16 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             }
             let all: Vec<Part> = stages.iter().map_while(|s| iter(s).next().filter(|e| e.key == b"$match").map(|e| Part::read(e.v))).collect();
             s.filter = Part::list(all, true);
+            filter = s.filter.doc();
             if let Some(cu) = &a.cursor {
                 (s.sort, s.limit, s.skip) = (cu.q.sort.clone(), cu.q.limit, cu.q.skip);
                 s.hinted = cu.q.hint.is_some();
+                s.needs = cu.q.fields.as_ref().filter(|f| !f.is_empty()).map(|f| crate::oplog::doc(|o| {
+                    f.iter().for_each(|f| o.i32(f, 1));
+                    if !f.iter().any(|f| f == "_id") {
+                        o.i32("_id", 0);
+                    }
+                }));
                 if a.covered {
                     let mut o = vec![];
                     let d = o.begin();
@@ -1129,12 +1145,20 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         if !quick && !matches!(stage, "EXPRESS_UPDATE" | "EXPRESS_DELETE") && !(c.is_none() && !s.name.is_empty()) {
             o.doc("parsedQuery", &s.filter.doc());
         }
-        o.bool("indexFilterSet", cx.run.filtered);
-        let shape = state::query_shape(&query::parse_filter(&filter).unwrap_or(M::True), &s.sort, s.proj.as_ref().map(|p| &p.0[..]), EMPTY);
+        // a count that reads no documents is not planned
+        let planned = stage != "RECORD_STORE_FAST_COUNT";
+        if planned {
+            o.bool("indexFilterSet", cx.run.filtered);
+        }
+        let needs = s.needs.as_deref().or(s.proj.as_ref().map(|p| &p.0[..]));
+        let rule = crate::collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc());
+        let shape = state::query_shape(&query::parse_filter(&filter).unwrap_or(M::True), &s.sort, needs, &rule);
         let indexes = c.as_ref().map_or(String::new(), |c| c.read().idx.iter().map(|i| &i.def.name[..]).collect::<Vec<_>>().join(","));
-        o.str("queryHash", &hash(&shape));
-        o.str("planCacheShapeHash", &hash(&shape));
-        o.str("planCacheKey", &hash(&format!("{shape} {indexes}")));
+        if planned {
+            o.str("queryHash", &hash(&shape));
+            o.str("planCacheShapeHash", &hash(&shape));
+            o.str("planCacheKey", &hash(&format!("{shape} {indexes}")));
+        }
         o.int("optimizationTimeMillis", 0);
         for k in ["maxIndexedOrSolutionsReached", "maxIndexedAndSolutionsReached", "maxScansToExplodeReached", "prunedSimilarIndexes"] {
             o.bool(k, false);
@@ -1183,6 +1207,9 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         rest.iter().enumerate().for_each(|(i, s)| o.raw(DOC, &idx(i + 1), s));
         o.end(a);
     }
+    if !coll.is_empty() || name == "aggregate" {
+        crate::seen::hash_of(b, &format!("{db}.{coll}")).iter().for_each(|h| o.str("queryShapeHash", h));
+    }
     let d = o.begin_el(DOC, b"command");
     iter(command).for_each(|e| o.el(&e));
     if get(command, b"$db").is_none() {
@@ -1193,6 +1220,12 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
     o.str("host", &host());
     o.i32("port", cx.srv.port as i32);
     o.str("version", VERSION);
+    o.end(d);
+    // the settings that say how a query runs
+    let d = o.begin_el(DOC, b"serverParameters");
+    for k in ["internalQueryFacetMaxOutputDocSizeBytes", "internalLookupStageIntermediateDocumentMaxSizeBytes", "internalQueryProhibitBlockingMergeOnMongoS", "internalQueryFrameworkControl", "internalQueryPlannerIgnoreIndexWithCollationForRegex"] {
+        crate::params::put(cx, k, o);
+    }
     o.end(d);
     Ok(())
 }

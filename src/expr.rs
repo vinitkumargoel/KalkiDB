@@ -77,6 +77,8 @@ thread_local! {
     static RND: Cell<u64> = const { Cell::new(0) };
     /// Is this for $redact, where $$ROOT is another document than $$CURRENT, and which has variables of its own?
     static APART: Cell<bool> = const { Cell::new(false) };
+    /// Are the values of a command's own variables being read?
+    static EARLY: Cell<bool> = const { Cell::new(false) };
     /// The time of the replica set when the command began; 0 on a single server.
     static CLUSTER: Cell<u64> = const { Cell::new(0) };
     /// The roles of the user whose command runs.
@@ -290,6 +292,24 @@ fn place(name: &str, segs: &[Box<[u8]>]) -> Option<Ex> {
         })
     })
 }
+/// Reads the values of a command's variables, for which the variables of the system aren't there yet.
+pub fn early<T>(f: impl FnOnce() -> T) -> T {
+    let was = EARLY.replace(true);
+    let t = f();
+    EARLY.set(was);
+    t
+}
+/// Where a path starts that names no variable: in a `CURRENT` around it, or in the document.
+fn current(segs: Vec<Box<[u8]>>) -> Ex {
+    if let Some(x) = place("CURRENT", &segs) {
+        return x;
+    }
+    match GIVEN.with_borrow(|g| g.iter().rfind(|n| n.0 == "CURRENT").map(|n| n.1.clone())) {
+        Some(Some(v)) => Ex::Const(resolve_v(v, &segs)),
+        Some(None) => Ex::Path(Some("CURRENT".into()), segs),
+        None => Ex::Path(None, segs),
+    }
+}
 fn variable(s: &str) -> Res<Ex> {
     let (name, rest) = s.split_once('.').map_or((s, None), |(a, b)| (a, Some(b)));
     if name.starts_with(|c: char| c.is_ascii() && !c.is_ascii_alphabetic()) {
@@ -307,7 +327,9 @@ fn variable(s: &str) -> Res<Ex> {
     let apart = APART.get();
     Ok(match name {
         "ROOT" if apart => Ex::Path(Some(name.into()), segs),
-        "ROOT" | "CURRENT" => Ex::Path(None, segs),
+        "ROOT" => Ex::Path(None, segs),
+        "CURRENT" => current(segs),
+        "NOW" | "CLUSTER_TIME" | "USER_ROLES" if EARLY.get() => return err(51144, format!("Builtin variable '$${name}' is not available")),
         "NOW" if segs.is_empty() => Ex::Now,
         "NOW" | "REMOVE" => Ex::Const(V::missing()),
         "CLUSTER_TIME" if CLUSTER.get() > 0 => Ex::Const(resolve_v(V::new(TS, &CLUSTER.get().to_le_bytes()), &segs)),
@@ -334,7 +356,7 @@ pub fn parse(e: &El) -> Res<Ex> {
                 Some("") => err(16872, "'$' by itself is not a valid FieldPath"),
                 Some(p) => {
                     let segs = path_segs(p)?;
-                    Ok(place("CURRENT", &segs).unwrap_or(Ex::Path(None, segs)))
+                    Ok(current(segs))
                 }
                 None => Ok(Ex::Const(V::new(e.t, e.v))),
             }

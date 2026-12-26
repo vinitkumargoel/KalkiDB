@@ -444,6 +444,17 @@ impl Catalog {
     pub fn secret(&self) -> [u8; 32] {
         *self.secret.get_or_init(random_bytes)
     }
+    /// Refuses the name of a collection whose database would be new, but for another one spelled with other capitals.
+    fn other_case(&self, ns: &str) -> Res<()> {
+        let db = ns.split_once('.').map_or(ns, |x| x.0);
+        let there = |n: &String| n.starts_with(db) && n.as_bytes().get(db.len()) == Some(&b'.');
+        if !self.colls.range(format!("{db}.")..).next().is_some_and(|(n, _)| there(n))
+            && let Some(d) = self.colls.values().map(|c| c.db_name()).find(|d| d.eq_ignore_ascii_case(db))
+        {
+            return err(13297, format!("db already exists with different case already have: [{d}] trying to create [{db}]"));
+        }
+        Ok(())
+    }
 }
 /// Profiler settings of one database.
 #[derive(Clone)]
@@ -1144,12 +1155,7 @@ impl Db {
         if let Some(c) = cat.colls.get(ns) {
             return Ok(c.clone());
         }
-        let db = ns.split_once('.').map_or(ns, |x| x.0);
-        if cat.colls.range(format!("{db}.")..).next().is_none_or(|(n, _)| !n.starts_with(db) || n.as_bytes().get(db.len()) != Some(&b'.'))
-            && let Some(d) = cat.colls.values().map(|c| c.db_name()).find(|d| d.eq_ignore_ascii_case(db))
-        {
-            return err(13297, format!("db already exists with different case already have: [{d}] trying to create [{db}]"));
-        }
+        cat.other_case(ns)?;
         let view = options.view.is_some();
         let c = self.alloc(&mut cat, ns, options);
         cat.colls.insert(ns.into(), c.clone());
@@ -1318,6 +1324,10 @@ impl Db {
             if c.is_view() {
                 return err(166, format!("Namespace {from} is a view, not a collection"));
             }
+            if self.catalog()?.colls.get(to).is_some_and(|c| c.is_view()) {
+                return err(48, format!("a view already exists with that name: {to}"));
+            }
+            self.catalog()?.other_case(to)?;
             let mut d = self.take(&c)?;
             if self.catalog()?.colls.get(to).is_some_and(|c| c.users.load(Acquire) > 0) {
                 drop(d);
@@ -1688,8 +1698,14 @@ impl Data {
     }
     /// Refuses an _id too long for the records of a clustered collection.
     pub fn fits(&self, id: &El) -> Res<()> {
-        if self.clustered.is_some() && id.v.len() > 8 << 20 {
-            return err(5894900, format!("Size of RecordId ({}) is above limit of 8388608 bytes", id.v.len()));
+        // a record's id is the type, the value and what ends it
+        let size = match id.t {
+            STR => id.v.len() - 3,
+            BIN => id.v.len() + 2,
+            _ => id.v.len(),
+        };
+        if self.clustered.is_some() && size > 8 << 20 {
+            return err(5894900, format!("Size of RecordId ({size}) is above limit of 8388608 bytes"));
         }
         Ok(())
     }
