@@ -1140,6 +1140,10 @@ fn relimit(cx: &Cx, c: &Coll) -> Res<()> {
     cx.srv.db.limit(c, (size.unwrap_or(s), m), true)
 }
 fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if cx.srv.auth && get(cx.body, b"viewOn").is_some() != get(cx.body, b"pipeline").is_some() {
+        return err(72, "Must specify both 'viewOn' and 'pipeline' when modifying a view and auth is enabled");
+    }
+    users::may_show(cx, cx.arg.as_str().unwrap_or(""))?;
     let (ns, b) = (cx.ns()?, cx.body);
     let Some(c) = cx.srv.db.any(&ns)? else { return err(NS_NOT_FOUND, format!("namespace does not exist: {ns}")) };
     let have = c.options();

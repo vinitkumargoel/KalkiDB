@@ -873,12 +873,26 @@ fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-/// The rights check for creating a collection: whoever may insert into it may also create it.
+/// The rights check for creating a collection: whoever may insert into it may also create it, unless it is a view.
 pub fn may_create(cx: &mut Cx, name: &str) -> Res<()> {
-    if cx.may(&On::Ns(cx.db, name), "insert") {
+    let view = get(cx.body, b"viewOn").is_some_and(|e| e.t == STR);
+    if view || !cx.may(&On::Ns(cx.db, name), "insert") {
+        cx.need(On::Ns(cx.db, name), "createCollection")?;
+    }
+    if opt_bool(cx.body, "capped", false) {
+        cx.need(On::Ns(cx.db, name), "convertToCapped")?;
+    }
+    may_show(cx, name)
+}
+/// A view lets others read what its maker may read. So who could read the view may only make or change it with the rights to
+/// read what it shows.
+pub fn may_show(cx: &mut Cx, name: &str) -> Res<()> {
+    let Some(on) = opt_str(cx.body, "viewOn").filter(|v| !v.is_empty()) else { return Ok(()) };
+    if !cx.srv.auth || !cx.may(&On::Ns(cx.db, name), "find") {
         return Ok(());
     }
-    cx.need(On::Ns(cx.db, name), "createCollection")
+    let p = get(cx.body, b"pipeline").filter(|p| p.t == ARRAY).unwrap_or(El::MISSING);
+    crate::cmd::reads(on, &p).iter().try_for_each(|(c, act)| cx.need(On::Ns(cx.db, c), act))
 }
 /// Reads a system collection with what an ordinary find, count or distinct would ask of it.
 pub fn stages(b: &[u8]) -> Res<V<'static>> {

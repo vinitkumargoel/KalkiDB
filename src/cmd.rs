@@ -339,7 +339,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "count" => Spec(count, Ns("find"), false),
         "distinct" => Spec(distinct, Ns("find"), false),
         "killCursors" => Spec(kill_cursors, Signed, false),
-        "commitTransaction" | "abortTransaction" => Spec(end_txn, None, false),
+        "commitTransaction" | "abortTransaction" => Spec(end_txn, Signed, false),
         "explain" => Spec(admin::explain, Signed, true),
         _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
     })
@@ -1509,6 +1509,21 @@ pub fn others(p: &El, out: &mut Vec<String>) {
         }
     }
 }
+fn first_stage<'a>(p: &El<'a>) -> &'a [u8] {
+    p.items().next().and_then(|s| s.items().next()).map_or(b"", |e| e.key)
+}
+/// The collections a pipeline on `from` reads, and the right that takes for each.
+pub fn reads(from: &str, p: &El) -> Vec<(String, &'static str)> {
+    let mut more = vec![];
+    others(p, &mut more);
+    let act = match first_stage(p) {
+        b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" | b"$querySettings" => None,
+        b"$collStats" => Some("collStats"),
+        b"$indexStats" => Some("indexStats"),
+        _ => Some("find"),
+    };
+    act.map(|a| (from.into(), a)).into_iter().chain(more.into_iter().map(|c| (c, "find"))).collect()
+}
 /// {"": {}}: a stage's argument when there is none.
 fn empty_element() -> Vec<u8> {
     let mut o = vec![];
@@ -1531,27 +1546,15 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let mut stages = agg::parse(&p)?;
     let ns = format!("{}.{}", cx.db, from.unwrap_or("$cmd.aggregate"));
     if srv.auth {
-        let first = p.items().next().and_then(|s| s.items().next().map(|e| e.key.to_vec())).unwrap_or_default();
-        match &first[..] {
+        let first = first_stage(&p);
+        match first {
             b"$listLocalSessions" | b"$listSessions" if stages.iter().any(|s| matches!(s, agg::Stage::Source(_, e) if get(e, b"").is_some_and(|e| opt_bool(e.v, "allUsers", false)))) => {
                 cx.need(On::Cluster, "listSessions")?;
             }
-            b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" => {}
             b"$querySettings" => cx.need(On::Cluster, "querySettings")?,
-            s => {
-                let act = if s == b"$collStats" {
-                    "collStats"
-                } else if s == b"$indexStats" {
-                    "indexStats"
-                } else {
-                    "find"
-                };
-                cx.needs.push((from.unwrap_or("").into(), act));
-            }
+            _ => {}
         }
-        let mut more = vec![];
-        others(&p, &mut more);
-        cx.needs.extend(more.into_iter().map(|c| (c, "find")));
+        cx.needs.extend(reads(from.unwrap_or(""), &p));
         for (c, act) in cx.needs.clone() {
             cx.need(On::Ns(cx.db, &c), act)?;
         }
