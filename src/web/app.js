@@ -233,8 +233,9 @@ async function loadColls(db) {
 }
 const kindOf = () => D.colls[S.db]?.find(c => c.name === S.coll)?.type || "collection";
 const planOf = (p, o = []) => { if (p && typeof p === "object") { if (p.stage) o.push(p); Object.values(p).forEach(x => planOf(x, o)) } return o };
+let asking = 0; // counts the loads of a collection, so that a late answer to an earlier one changes nothing
 const LOAD = {
-  documents: async () => {
+  documents: async (mine, sizes) => {
     D.rows = null; D.wrong = ""; D.plan = null; D.next = 0;
     let filter, sort;
     try { filter = parseDoc(S.filter, "A filter"); sort = parseDoc(S.sort, "A sort order") } catch (e) { D.wrong = `Can't read the filter or sort. ${e.message}`; return }
@@ -242,11 +243,13 @@ const LOAD = {
     // large documents fill a reply before it has 21 of them: the cursor then stays open, which tells that there are more
     const found = cmd(db, find).then(r => { if (Number(r.cursor.id)) may(cmd(db, { killCursors: find.find, cursors: [r.cursor.id] })); return r });
     try {
-      const [r, plan] = await Promise.all([found, asked ? may(look(S.db, { explain: find, verbosity: "queryPlanner" })) : null]);
+      // the rows wait for the sizes, so that they are drawn as soon as they can be clicked
+      const [r, plan] = await Promise.all([found, asked ? may(look(db, { explain: find, verbosity: "queryPlanner" })) : null, sizes]);
+      if (mine !== asking) return;
       D.rows = r.cursor.firstBatch;
       D.next = D.rows.length > 20 || Number(r.cursor.id) ? find.skip + Math.min(20, D.rows.length) : 0; // where the next page starts
       D.plan = planOf(plan?.queryPlanner?.winningPlan);
-    } catch (e) { if (e.code === "gone") throw e; D.wrong = e.code === 50 ? `This took longer than ${READ_TIME / 1000} seconds and was stopped. An index on the fields of the filter makes it faster.` : e.message }
+    } catch (e) { if (e.code === "gone") throw e; if (mine !== asking) return; D.wrong = e.code === 50 ? `This took longer than ${READ_TIME / 1000} seconds and was stopped. An index on the fields of the filter makes it faster.` : e.message }
   },
   pipeline: async () => {},
   indexes: async () => {
@@ -256,14 +259,17 @@ const LOAD = {
   details: async () => D.info = (await list(S.db, { listCollections: 1, filter: { name: S.coll }, cursor: {} }))[0],
 };
 async function loadColl() {
+  const mine = ++asking;
   if (!S.coll) return;
-  const at = ns(), stats = kindOf() === "view" ? null : await may(look(S.db, { collStats: S.coll }));
-  if (at !== ns()) return;
+  if (kindOf() === "view" && S.tab === "indexes") S.tab = "documents";
+  // the documents are asked for along with the sizes; the other tabs come after them, as Indexes shows them
+  const at = ns(), sizes = kindOf() === "view" ? null : may(look(S.db, { collStats: S.coll })), docs = S.tab === "documents" ? LOAD.documents(mine, sizes) : null;
+  const [stats] = await Promise.all([sizes, docs]);
+  if (mine !== asking || at !== ns()) return;
   D.stats = stats;
   const c = D.colls[S.db]?.find(c => c.name === S.coll);
   if (c && stats && c.type === "collection") c.count = stats.count;
-  if (kindOf() === "view" && S.tab === "indexes") S.tab = "documents";
-  await LOAD[S.tab]();
+  if (!docs) await LOAD[S.tab]();
 }
 
 // ---- screens: what each needs, and what it shows ----
