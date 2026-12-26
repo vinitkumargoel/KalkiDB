@@ -179,6 +179,64 @@ const tests = {
     await ended(p);
   },
 
+  async "screens that ask their questions together"() {
+    const server = await serve("--auth"), say = "a long password", boss = await open(server);
+    const signIn = async (p, user) => { await p.evaluate(([user, pwd]) => api("signin", { user, db: "admin", pwd }), [user, say]); await p.reload(); await p.waitForSelector(".who") };
+    await boss.waitForSelector("form");
+    await boss.fill("[name=pwd]", say);
+    await boss.click("form button.main");
+    await boss.waitForSelector(".tiles");
+    await boss.run(`{ insert: "c", documents: [{ _id: 1 }] }`, "shop");
+    await boss.run(`{ createUser: "low", pwd: "${say}", roles: [{ role: "read", db: "shop" }] }`);
+    await wait(6000);   // the server keeps a point of the past every 5 seconds
+    // the history is there after an Overview load, even when it comes after the numbers of now, which the page has had before
+    await boss.screen("connections");
+    await boss.reload();   // a page that has no history yet
+    await boss.screen("connections");
+    await boss.route("**/api/past", async r => { await wait(400); await r.continue() });
+    await boss.screen("overview");
+    const history = await boss.evaluate(() => D.live.length);
+    if (history < 2) throw Error(`only ${history} points of history: the past was lost`);   // the past, and what happened since Connections
+    await boss.unroute("**/api/past");
+    // the names are remembered, and read anew once a database has been made
+    await boss.screen("users");
+    await boss.screen("collections");
+    await boss.click("text=New collection");
+    await boss.fill("dialog [name=db]", "zoo");
+    await boss.fill("dialog [name=coll]", "owls");
+    await boss.click("dialog button.main");
+    await boss.toast("created");
+    await boss.screen("users");
+    same(await boss.evaluate(() => D.dbs), ["shop", "zoo", "admin", "config", "local"]);
+    await boss.screen("server");
+    await boss.waitForSelector("text=used by the database");
+    same(await boss.evaluate(async () => D.used === (await look("admin", { listDatabases: 1 })).totalSize), true);
+    // any one of the four that is refused is the screen's error
+    const { encode } = require("../src/web/bson.js"), refusal = Buffer.from(encode({ ok: 0, code: 13, errmsg: "no" }));
+    boss.refused = true;
+    for (const [path, holds] of [["past", ""], ["now", ""], ["look", "currentOp"], ["look", "top"]]) {
+      await boss.route("**/api/" + path, r => !r.request().postDataBuffer().includes(holds) ? r.continue() : path === "look" ? r.fulfill({ body: refusal }) : r.fulfill({ status: 403, body: "no" }));
+      await boss.screen("connections");
+      await boss.screen("overview");
+      same([path, holds, await boss.locator("main .say.bad").count(), await boss.locator(".tiles").count()], [path, holds, 1, 0]);
+      await boss.unroute("**/api/" + path);
+    }
+    await ended(boss);
+    // one who may see little sees the same refusals as ever, and Collections loads after Users has read the names
+    const p = await open(server);
+    p.refused = true;
+    await signIn(p, "low");
+    for (const s of ["overview", "users"]) { await p.screen(s); same([s, /Your user may not see this/.test(await p.innerText("main"))], [s, true]) }
+    await p.screen("server");
+    const shown = await p.innerText("main");
+    same([/Your user may see no more than this/.test(shown), /free of/.test(shown)], [true, true]);
+    await p.screen("collections");
+    await p.waitForSelector("tr[data-act=doc]");
+    await p.click("[role=tab]:text('Indexes')");
+    await p.waitForSelector("td:has-text('_id_')");
+    await ended(p);
+  },
+
   async "names and values can't become part of the page"() {
     const server = await serve(), p = await open(server), evil = `<img src=x onerror=alert(1)>"'&`;
     const doc = JSON.stringify({ [evil]: evil, a: { [evil]: [evil] } });
