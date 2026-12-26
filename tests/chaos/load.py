@@ -23,6 +23,11 @@ class Wrong(Exception):
     pass
 
 
+def only_read(e):
+    """The driver drops an empty recovery token, so another router cannot tell, with MongoDB neither, that a transaction has only read."""
+    return getattr(e, "code", None) == 50940
+
+
 class Worker:
     def __init__(self, uri, seed, n, stop, clock, opts):
         self.R, self.n, self.stop, self.clock, self.opts = random.Random(f"{seed}/{n}"), n, stop, clock, opts
@@ -136,8 +141,7 @@ class Worker:
         ok, e = self.transaction(body, abort=0.07)
         # A router may start a transaction at a time from before what others were told through another router.
         self.log.append(Txn(self.session, t0, time.time(), ok, ops, fresh=not self.opts["routers"]))
-        # The driver drops an empty token, so another router cannot tell, with MongoDB neither, that a transaction has only read.
-        if e and not (getattr(e, "code", None) == 50940 and all(o[0] == "r" for o in ops)):
+        if e and not (all(o[0] == "r" for o in ops) and only_read(e)):
             raise e
 
     def single(self, op, f, **o):
@@ -250,7 +254,7 @@ class Worker:
                 raise Wrong(f"accounts and ledger, two collections, are from different moments: {off}")
         if self.opts["ledger_audit"] or R.random() < 0.1:
             _, e = self.transaction(body)
-            if e:
+            if e and not only_read(e):
                 raise e
 
     def ticket(self):
@@ -276,8 +280,9 @@ class Worker:
                 raise Wrong(f"count {n} but {len(x)} found in the same transaction")
             if sorted(x + y) != list(range(TICKETS)):
                 raise Wrong(f"tickets missing or doubled inside a transaction: {sorted(collections.Counter(x + y).items() ^ dict.fromkeys(range(TICKETS), 1).items())[:6]}")
-        _, e = self.transaction(move if R.random() < 0.7 else look, abort=0.05)
-        if e:
+        what = move if R.random() < 0.7 else look
+        _, e = self.transaction(what, abort=0.05)
+        if e and not (what is look and only_read(e)):
             raise e
 
     def claim(self):
