@@ -508,6 +508,12 @@ impl Log {
                 }
                 file.set_len(pos)?;
             }
+            if let Some(n) = found.get(&(seq + 1)).filter(|n| !n.4) {
+                // The process ended before it had flushed this segment. What is written from now on is confirmed on its own flush, so
+                // a power cut must not take this one, and with it all that follows.
+                file.sync_all()?;
+                std::os::unix::fs::FileExt::write_all_at(&File::options().write(true).open(log.path(n.0))?, &[1], 40)?;
+            }
             before.extend(last.take().map(|x: (usize, u64, u64, File)| (x.0, x.1)));
             last = Some((slot, *seq, pos, file));
             if found.is_empty() {
@@ -568,6 +574,7 @@ impl Log {
         if let Some((slot, seq, pos, file)) = last {
             (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, pos, Arc::new(file));
             t.file.sync_all()?;
+            File::open(&log.dir)?.sync_all()?;
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
             let have = log.bytes(slot, from, pos).to_vec();
@@ -941,14 +948,10 @@ impl Log {
     /// Deletes retired segments that neither a snapshot nor a rollback to `safe` can need. Returns how many.
     pub fn drop_retired(&self, safe: u64) -> io::Result<usize> {
         let upto = self.oldest.load(Acquire).min(safe);
-        let go: Vec<usize> = {
-            let mut e = self.emptied.lock().unwrap();
-            let go = e.iter().filter(|x| x.1 <= upto).map(|x| x.0).collect();
-            e.retain(|x| x.1 > upto);
-            go
-        };
+        let go: Vec<usize> = self.emptied.lock().unwrap().iter().filter(|x| x.1 <= upto).map(|x| x.0).collect();
         for &slot in &go {
             self.release(slot)?;
+            self.emptied.lock().unwrap().retain(|x| x.0 != slot);
         }
         Ok(go.len())
     }
@@ -1087,7 +1090,8 @@ impl Log {
             self.push();
             let _still = self.push_lock.lock().unwrap();
             let mut t = self.tail.lock().unwrap();
-            if !t.left.is_empty() {
+            // (what is left may be empty: the segment was full, and the record that was to begin the next one was refused)
+            if !t.left.is_empty() && self.pushed.load(Acquire) < self.written() {
                 continue; // a segment filled up since the push
             }
             break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire), t.pushed_ts, (t.seq, t.pushed))
@@ -1195,11 +1199,14 @@ impl Log {
     /// Deletes a sealed segment nothing points into any more.
     pub fn release(&self, slot: usize) -> io::Result<()> {
         let _alone = self.reading.write().unwrap();
+        let seq = self.segs[slot].seq.swap(0, AcqRel);
+        if let Err(e) = self.write_list(None).and_then(|_| std::fs::remove_file(self.path(slot))) {
+            // Its records come back with a restart, so the deletions that belong to them have to stay.
+            self.segs[slot].seq.store(seq, Release);
+            return Err(e);
+        }
         self.marks.lock().unwrap().retain(|m| (m.1 / SEG) as usize != slot);
-        self.segs[slot].seq.store(0, Release);
         self.segs[slot].entries.store(0, Relaxed);
-        self.write_list(None)?;
-        std::fs::remove_file(self.path(slot))?;
         self.unmap(slot)?;
         self.tail.lock().unwrap().free.push(slot as u32);
         Ok(())

@@ -208,11 +208,16 @@ impl Pool {
         }
         g.2 += 1;
         drop(g);
+        _ = self.hire(srv); // without room for one more, an existing thread gets to it
+    }
+    /// One more thread, which has been counted already.
+    fn hire(self: &Arc<Pool>, srv: &Arc<Server>) -> io::Result<()> {
         let (p, s) = (self.clone(), srv.clone());
         let t = std::thread::Builder::new().name("pool".into()).stack_size(STACK).spawn(move || p.run(&s));
         if t.is_err() {
-            self.jobs.lock().unwrap().2 -= 1; // an existing thread gets to it
+            self.jobs.lock().unwrap().2 -= 1;
         }
+        t.map(|_| ())
     }
     fn run(&self, srv: &Server) {
         let _vital = Vital("pool");
@@ -236,6 +241,8 @@ impl Pool {
                 g.1 -= 1;
                 match g.0.pop_front() {
                     Some(j) => j,
+                    // the last one stays: there may be no memory for another when a command needs it
+                    None if g.2 == 1 => continue,
                     None => {
                         g.2 -= 1;
                         break;
@@ -1006,6 +1013,8 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         all[0].ep.ctl(libc::EPOLL_CTL_ADD, l.as_raw_fd(), libc::EPOLLIN, LISTENER + i as u64)?;
     }
     let pool = Arc::new(Pool::default());
+    pool.jobs.lock().unwrap().2 = 1;
+    pool.hire(&srv)?;
     {
         let all = all.clone();
         let _ = srv.bell.set(Box::new(move |every| {

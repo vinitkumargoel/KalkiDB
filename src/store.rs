@@ -687,6 +687,9 @@ pub struct Db {
     pub profiling: AtomicBool,
     pub started: std::time::Instant,
     pub cleaned: AtomicU64,
+    /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.
+    filed: AtomicU64,
+    behind: AtomicBool,
     /// Segments with damaged records, which the cleaner leaves where they are.
     hurt: Mutex<Vec<Hurt>>,
     /// Members that are making their first copy from this one, by their ids: the segment that each will read on from, and when
@@ -923,6 +926,8 @@ impl Db {
             profiling: AtomicBool::new(false),
             started: std::time::Instant::now(),
             cleaned: AtomicU64::new(0),
+            filed: AtomicU64::new(stored.ts),
+            behind: AtomicBool::new(false),
             hurt: Mutex::default(),
             copying: Mutex::default(),
             emptied: Mutex::default(),
@@ -1008,7 +1013,9 @@ impl Db {
         let mut said = oplog::commands();
         // each command is an entry of its own; the last one brings what changed
         let last = said.split_off(said.len().saturating_sub(1));
-        if let Some(note) = self.note_of(cat, last) {
+        let note = self.note_of(cat, last);
+        let said_so = note.is_some();
+        if let Some(note) = note {
             if validate(&note).is_err() {
                 return err(15, "these settings are nested too deeply to be stored");
             }
@@ -1024,8 +1031,9 @@ impl Db {
             self.noted(cat, &notes[notes.len() - 1], ts);
         }
         match self.store(cat, ts) {
-            Err(e) if self.log.replicated() => {
-                // it is in the log, from where a restart takes it
+            Err(e) if said_so => {
+                // it is in the log, from where a restart takes it: until the file is written the cleaner leaves it there
+                self.behind.store(true, Release);
                 eprintln!("the catalog's file is out of date: {}", e.msg);
                 self.version.fetch_add(1, Release);
                 Ok(())
@@ -1100,7 +1108,8 @@ impl Db {
     pub fn checkpoint(&self, cat: &Catalog, note: &[u8], ts: u64) {
         self.noted(cat, note, ts);
         if let Err(e) = self.store(cat, ts) {
-            // a restart takes it from the log
+            // a restart takes it from the log, where the cleaner leaves it until the file is written
+            self.behind.store(true, Release);
             eprintln!("the catalog's file is out of date: {}", e.msg);
             self.version.fetch_add(1, Release);
         }
@@ -1142,6 +1151,8 @@ impl Db {
             }
         }
         write_whole(&file, &[&o])?;
+        self.filed.store(ts, Release);
+        self.behind.store(false, Release);
         self.version.fetch_add(1, Release);
         Ok(())
     }
@@ -1510,7 +1521,11 @@ impl Db {
             let d = std::mem::take(&mut *c.write());
             d.ids.all().filter_map(|r| d.ids.off(r)).for_each(|off| self.log.dead(off));
         }
-        self.log.drop_retired(self.committed.load(Acquire))?;
+        if self.behind.load(Acquire) {
+            let cat = self.cat.read(None).unwrap();
+            _ = self.store(&cat, self.log.last().ts); // else the next round tries again
+        }
+        self.log.drop_retired(self.settled_to())?;
         if self.log.replicated() {
             let floor = self.log.floor().1;
             self.past.lock().unwrap().retain(|_, v| {
@@ -1538,6 +1553,10 @@ impl Db {
             }
         }
         Ok(())
+    }
+    /// The optime up to which nobody needs what the log has: no rollback goes there, and the catalog's file has it.
+    fn settled_to(&self) -> u64 {
+        self.committed.load(Acquire).min(if self.behind.load(Acquire) { self.filed.load(Acquire) } else { u64::MAX })
     }
     /// The segment with the oldest changes that are kept for their age.
     fn recent(&self) -> u64 {
@@ -1574,7 +1593,8 @@ impl Db {
         // the newest segments are the oplog
         let kept = if self.log.replicated() {
             let oplog = self.log.segs[active].seq.load(Relaxed).saturating_sub(self.oplog.load(Relaxed) / crate::log::SEG);
-            oplog.min(self.recent()).min(self.uncopied(oplog))
+            let noted = if self.behind.load(Acquire) { self.log.seek(self.filed.load(Acquire)).0.saturating_sub(1) } else { u64::MAX };
+            oplog.min(self.recent()).min(self.uncopied(oplog)).min(noted)
         } else {
             u64::MAX
         };
@@ -1677,7 +1697,7 @@ impl Db {
         self.log.sync();
         if self.log.replicated() {
             self.log.retire(slot);
-            self.log.drop_retired(self.committed.load(Acquire))?;
+            self.log.drop_retired(self.settled_to())?;
         } else {
             self.log.release(slot)?;
         }

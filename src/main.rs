@@ -168,7 +168,7 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --threads <n>      event loops (default: one per core)
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
   --memoryLimit <n>  megabytes that indexes may take before new documents are refused, 0 for any amount (default: three
-                     quarters of the machine's or container's memory)
+                     quarters of the machine's or container's memory, less if that is small)
   --auth             require users to sign in
   --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
                      opening it to other machines needs --auth

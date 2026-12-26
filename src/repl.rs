@@ -347,6 +347,7 @@ impl Repl {
         let p = log.put(NOTE, 0, 0, &oplog::notice("initiating set"));
         log.allow(None);
         p?;
+        log.sync(); // a member with a configuration but without a log would wait for a copy of the others' data
         st.starter = true;
         self.adopt(srv, st, c, Some(me))
     }

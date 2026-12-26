@@ -305,7 +305,8 @@ pub fn limit_indexes(bytes: u64) {
 pub fn indexed() -> (u64, u64) {
     let most = match MOST_INDEXED.load(Relaxed) {
         0 => {
-            let n = machine() / 4 * 3;
+            // what the server needs besides does not shrink with the machine
+            let n = (machine() / 4 * 3).min(machine().saturating_sub(128 << 20)).max(machine() / 4);
             MOST_INDEXED.store(n, Relaxed);
             n
         }
