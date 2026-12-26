@@ -42,6 +42,10 @@ impl Op {
     pub const fn lazy(name: &'static str, read: fn(&'static Op, &El) -> Res<Ex>, run: Lazy) -> Op {
         Op { name, read: Read::Own(read), run: Run::Lazy(run), pure: true }
     }
+    /// A list of arguments that are worked out one after the other, as far as they are needed.
+    pub const fn turns(name: &'static str, min: usize, max: usize, run: Lazy) -> Op {
+        Op { name, read: Read::List(min, max), run: Run::Lazy(run), pure: true }
+    }
     /// The same operator, which gives something else each time.
     pub const fn impure(self) -> Op {
         Op { name: self.name, read: self.read, run: self.run, pure: false }
@@ -54,8 +58,8 @@ impl Op {
     }
 }
 
-fn tables() -> [&'static [Op]; 3] {
-    [crate::logic::OPS, crate::each::OPS, crate::old::OPS]
+fn tables() -> [&'static [Op]; 6] {
+    [crate::logic::OPS, crate::each::OPS, crate::arrays::OPS, crate::sets::OPS, crate::objects::OPS, crate::old::OPS]
 }
 pub fn find(name: &str) -> Option<&'static Op> {
     tables().into_iter().flatten().find(|o| o.name == name)
@@ -186,6 +190,46 @@ pub fn named(op: &'static Op, e: &El, names: &[&'static str], wrong: fn(&'static
         None => Ok(c),
     }
 }
+/// The arguments with these names, not read yet: some operators look at all names before anything in them.
+pub fn parts<'x, const N: usize>(e: &El<'x>, names: [&str; N], unknown: impl Fn(&str) -> Err) -> Res<[Option<El<'x>>; N]> {
+    let mut o = [None; N];
+    for x in iter(e.v) {
+        let k = key_str(x.key)?;
+        let Some(i) = names.iter().position(|n| *n == k) else { return Err(unknown(k)) };
+        o[i] = Some(x);
+    }
+    Ok(o)
+}
+/// Reads the arguments of an operator that can do its work in parts, like a sum of sums. Constant arguments next to each
+/// other become one, all of them when their order does not matter, and it takes over the arguments of its own kind.
+pub fn joined(op: &'static Op, e: &El, any_order: bool) -> Res<Ex> {
+    fn settle(op: &'static Op, fixed: &mut Vec<Ex>, o: &mut Vec<Ex>) {
+        match fixed.len() {
+            0 | 1 => o.append(fixed),
+            _ => o.push(Call::new(op, std::mem::take(fixed)).fold()),
+        }
+    }
+    let args = list(op.name, e, 0, MANY)?;
+    if args.iter().all(|x| matches!(x, Ex::Const(_))) {
+        return Ok(Call::new(op, args).fold());
+    }
+    let (mut o, mut fixed, mut left) = (vec![], vec![], args);
+    left.reverse();
+    while let Some(x) = left.pop() {
+        match x {
+            Ex::Const(_) => fixed.push(x),
+            Ex::Call(c) if std::ptr::eq(c.op, op) => left.extend(c.args.into_iter().rev()),
+            x => {
+                if !any_order {
+                    settle(op, &mut fixed, &mut o);
+                }
+                o.push(x);
+            }
+        }
+    }
+    settle(op, &mut fixed, &mut o);
+    Ok(Ex::Call(Box::new(Call::new(op, o))))
+}
 /// An error to give back from `wrong`.
 pub fn fault(code: i32, msg: impl Into<String>) -> Err {
     Err { code, msg: msg.into(), extra: vec![] }
@@ -194,6 +238,54 @@ pub fn fault(code: i32, msg: impl Into<String>) -> Err {
 // ---- making values ----
 
 pub const EMPTY_ARRAY: V<'static> = V { t: ARRAY, b: Bytes::Borrowed(EMPTY) };
+/// An array that is written item by item.
+pub struct List {
+    b: Vec<u8>,
+    n: usize,
+}
+impl List {
+    /// An array of about so many bytes.
+    pub fn new(size: usize) -> List {
+        let mut b = Vec::with_capacity(size + 5);
+        b.begin();
+        List { b, n: 0 }
+    }
+    pub fn len(&self) -> usize {
+        self.n
+    }
+    #[inline]
+    pub fn push(&mut self, t: u8, v: &[u8]) {
+        self.b.raw(if t == MISSING { NULL } else { t }, &idx(self.n), v);
+        self.n += 1;
+    }
+    /// Starts an item that is an array or a document. Its bytes follow, up to `close`.
+    pub fn open(&mut self, t: u8) -> usize {
+        self.n += 1;
+        self.b.begin_el(t, &idx(self.n - 1))
+    }
+    pub fn bytes(&mut self) -> &mut Vec<u8> {
+        &mut self.b
+    }
+    pub fn close(&mut self, at: usize) -> Res<()> {
+        self.b.end(at);
+        work::room(self.b.len())
+    }
+    /// Works out an expression as the next item.
+    pub fn eval<'a>(&mut self, x: &'a Ex, c: &Ctx<'a>) -> Res<()> {
+        if let Ex::Obj(_) = x {
+            self.n += 1;
+            return x.put(c, &idx(self.n - 1), &mut self.b);
+        }
+        let v = x.eval(c)?;
+        work::room(self.b.len() + v.b.len())?;
+        self.push(v.t, &v.b);
+        Ok(())
+    }
+    pub fn done(mut self) -> V<'static> {
+        self.b.end(0);
+        V::own(ARRAY, self.b)
+    }
+}
 /// An array of computed values, within the limits on work and size.
 pub fn array<'x>(items: impl IntoIterator<Item = V<'x>>) -> Res<V<'static>> {
     let mut o = Vec::new();

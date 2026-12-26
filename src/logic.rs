@@ -7,8 +7,8 @@ use crate::query::key_str;
 use std::cmp::Ordering;
 
 pub const OPS: &[Op] = &[
-    Op::own("$literal", |_, e| Ok(Ex::Const(V::new(e.t, e.v))), unused),
-    Op::own("$const", |_, e| Ok(Ex::Const(V::new(e.t, e.v))), unused),
+    Op::own("$literal", |_, e| expr::constant(e), unused),
+    Op::own("$const", |_, e| expr::constant(e), unused),
     Op::own("$and", and, unused),
     Op::own("$or", or, unused),
     Op::list("$not", 1, 1, |_, a| Ok(V::bool(!a[0].el().truthy()))),
@@ -225,9 +225,10 @@ fn read_let(op: &'static Op, e: &El) -> Res<Ex> {
     }
     let (mut names, mut args) = (vec![], vec![]);
     for x in iter(vars.v) {
-        names.push(var_name(key_str(x.key)?)?.to_string());
+        names.push(key_str(x.key)?.to_string());
         args.push(parse(&x)?);
     }
+    names.iter().try_for_each(|n| var_name(n).map(drop))?;
     args.push(expr::scoped(names, || parse(&body))?);
     Ok(Ex::Call(Box::new(Call::new(op, args))))
 }

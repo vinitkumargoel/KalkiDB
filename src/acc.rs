@@ -196,12 +196,7 @@ impl AccDef {
                 _ => err(if fixed(n) { 7548606 } else { 7548607 }, "parameter 'n' must be coercible to a positive 64-bit integer"),
             };
         }
-        in_range(&e)?;
-        match e.as_i64() {
-            Some(n) if n > 0 => Ok(n as usize),
-            Some(n) => err(5787908, format!("'n' must be greater than 0, found {n}")),
-            None => err(if e.is_num() { 5787903 } else { 5787902 }, format!("Value for 'n' must be of integral type, but found {}", show(&e))),
-        }
+        many(&e)
     }
     /// Takes in one document. Gives how much more memory that holds.
     #[inline]
@@ -438,6 +433,15 @@ impl AccDef {
             (_, Some(v)) => V::array(v.into_iter().map(V::f64)),
             (_, None) => V::array(self.ps.iter().map(|_| V::null())),
         }
+    }
+}
+/// The 'n' of $firstN and others like it.
+pub fn many(e: &El) -> Res<usize> {
+    in_range(e)?;
+    match e.as_i64() {
+        Some(n) if n > 0 => Ok(n as usize),
+        Some(n) => err(5787908, format!("'n' must be greater than 0, found {n}")),
+        None => err(if e.is_num() { 5787903 } else { 5787902 }, format!("Value for 'n' must be of integral type, but found {}", show(e))),
     }
 }
 /// Refuses numbers that are too large for a long.

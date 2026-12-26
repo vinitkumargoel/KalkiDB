@@ -4,6 +4,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, SortSpec};
 use crate::query::{self, M, Path, key_str, seg_index};
+use crate::sorting;
 use crate::work;
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -370,33 +371,8 @@ impl Update {
             Some(x) => query::whole(&x).map(Some).or_else(|_| bad(format!("The value for {k} must be an integer value{text} type: {}", type_name(x.t)))),
         };
         let slice = int("$slice", " but was given")?;
-        let sort = get(e.v, b"$sort").map(|s| Self::order(&s)).transpose()?;
+        let sort = get(e.v, b"$sort").map(|s| sorting::read(&s)).transpose()?;
         Ok(Op::Push { each: vals(), slice, sort, pos: int("$position", ", not of")? })
-    }
-    fn order(s: &El) -> Res<SortSpec> {
-        let unit = |x: &El| x.is_num() && x.as_f64().abs() == 1.0;
-        if s.is_num() {
-            return if unit(s) { expr::parse_sort(s) } else { bad("The $sort element value must be either 1 or -1") };
-        }
-        if s.t != DOC {
-            return bad("The $sort is invalid: use 1/-1 to sort the whole element, or {field:1/-1} to sort embedded fields");
-        }
-        if is_empty(s.v) {
-            return bad("The sort pattern is empty when it should be a set of fields.");
-        }
-        for x in iter(s.v) {
-            let k = key_str(x.key)?;
-            if !unit(&x) {
-                return bad("The sort element value must be either 1 or -1");
-            }
-            if k.is_empty() {
-                return bad("The sort field cannot be empty");
-            }
-            if k.split('.').any(str::is_empty) {
-                return bad(format!("The sort field is a dotted field but has an empty part: {k}"));
-            }
-        }
-        expr::parse_sort(s)
     }
 
     /// The document after the update, and whether that counts as a change even if it is the same. `insert` is set
@@ -964,7 +940,7 @@ impl Op {
                 };
                 v.splice(at..at, each.iter().map(V::el));
                 if let Some(s) = sort {
-                    v.sort_by(|a, b| expr::cmp_spec(a, b, s));
+                    v = sorting::sorted(v, s);
                 }
                 match slice {
                     Some(n) if *n >= 0 => v.truncate(*n as usize),

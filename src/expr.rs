@@ -8,7 +8,6 @@ use crate::query::key_str;
 pub use crate::show::{dec_string, general, json, to_string};
 use crate::work;
 use std::cell::{Cell, RefCell};
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -132,6 +131,14 @@ pub fn folding<T>(part: &str, f: impl FnOnce() -> Res<T>) -> Res<T> {
         }
         (_, t) => t,
     }
+}
+/// Notes an error in a constant part.
+pub fn failed(e: Err) {
+    FAULT.with_borrow_mut(|f| {
+        if matches!(f, Fold::Fine) {
+            *f = Fold::Failed(e);
+        }
+    });
 }
 /// Reads expressions that may never be worked out, so that an error in a constant part does not matter yet.
 pub fn ignored<T>(f: impl FnOnce() -> T) -> T {
@@ -293,8 +300,21 @@ pub fn parse(e: &El) -> Res<Ex> {
                 None => err(168, format!("Unrecognized expression '{name}'")),
             }
         }
-        _ => Ok(Ex::Const(V::new(e.t, e.v))),
+        _ => constant(e),
     }
+}
+/// A value as it is.
+pub fn constant(e: &El) -> Res<Ex> {
+    fn check(e: &El) -> Res<()> {
+        match e.t {
+            DOC | ARRAY => iter(e.v).try_for_each(|x| check(&x)),
+            // old UUIDs and hashes have one length
+            BIN if matches!(e.v[4], 3 | 5) && e.v.len() != 21 => err(PARSE, format!("BinData subtype {} requires exactly 16 bytes as an expression literal", e.v[4])),
+            _ => Ok(()),
+        }
+    }
+    check(e)?;
+    Ok(Ex::Const(V::new(e.t, e.v)))
 }
 fn object(e: &El) -> Res<Ex> {
     let mut o: Vec<(Box<[u8]>, Ex)> = vec![];
@@ -346,21 +366,6 @@ fn resolve_v<'a>(v: V<'a>, segs: &[Box<[u8]>]) -> V<'a> {
     }
 }
 
-/// Orders whole values by a sort spec.
-pub fn cmp_spec(a: &El, b: &El, spec: &SortSpec) -> Ordering {
-    for (p, desc) in spec {
-        let o = if p.segs.is_empty() {
-            a.cmp(b)
-        } else {
-            let null = |v: V<'static>| if v.t == MISSING { V::null() } else { v };
-            null(resolve(*a, &p.segs).owned()).el().cmp(&null(resolve(*b, &p.segs).owned()).el())
-        };
-        if o != Ordering::Equal {
-            return if *desc { o.reverse() } else { o };
-        }
-    }
-    Ordering::Equal
-}
 /// b's fields over a's, keeping a's order.
 pub fn merge(a: &[u8], b: &[u8]) -> Vec<u8> {
     use std::collections::HashMap;
@@ -400,11 +405,7 @@ impl Ex {
         match self.run(EMPTY) {
             Ok(v) => Ex::Const(v),
             Err(e) => {
-                FAULT.with_borrow_mut(|f| {
-                    if matches!(f, Fold::Fine) {
-                        *f = Fold::Failed(e);
-                    }
-                });
+                failed(e);
                 self
             }
         }

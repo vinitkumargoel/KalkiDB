@@ -3,13 +3,12 @@ use crate::bson::*;
 use crate::date::{self, Zone};
 use crate::dec::{Dec, Round};
 use crate::err::*;
-use crate::expr::{Ctx, Ex, merge};
+use crate::expr::{Ctx, Ex};
 use crate::num::{add, arith, multiply};
 use crate::ops::{Call, EMPTY_ARRAY, MANY, Op, Wrong, array, fault, list, named};
 use crate::regex::Regex;
 use crate::show::{json, to_string};
 use crate::work;
-use std::cmp::Ordering;
 
 pub const OPS: &[Op] = &[
     Op::list("$add", 0, MANY, plain),
@@ -56,27 +55,6 @@ pub const OPS: &[Op] = &[
     Op::list("$toDecimal", 1, 1, plain),
     Op::list("$type", 1, 1, plain),
     Op::list("$isNumber", 1, 1, plain),
-    Op::list("$size", 1, 1, plain),
-    Op::list("$arrayElemAt", 2, 2, plain),
-    Op::list("$slice", 2, 3, plain),
-    Op::list("$concatArrays", 0, MANY, plain),
-    Op::list("$in", 2, 2, plain),
-    Op::list("$isArray", 1, 1, plain),
-    Op::list("$range", 2, 3, plain),
-    Op::list("$reverseArray", 1, 1, plain),
-    Op::list("$indexOfArray", 2, 4, plain),
-    Op::list("$arrayToObject", 1, 1, plain),
-    Op::list("$objectToArray", 1, 1, plain),
-    Op::list("$first", 1, 1, plain),
-    Op::list("$last", 1, 1, plain),
-    Op::list("$setUnion", 0, MANY, plain),
-    Op::list("$setIntersection", 0, MANY, plain),
-    Op::list("$setDifference", 2, 2, plain),
-    Op::list("$setEquals", 2, MANY, plain),
-    Op::list("$setIsSubset", 2, 2, plain),
-    Op::list("$anyElementTrue", 1, 1, plain),
-    Op::list("$allElementsTrue", 1, 1, plain),
-    Op::list("$mergeObjects", 0, MANY, plain),
     Op::list("$binarySize", 1, 1, plain),
     Op::list("$bsonSize", 1, 1, plain),
     Op::list("$bitAnd", 0, MANY, plain),
@@ -116,14 +94,8 @@ pub const OPS: &[Op] = &[
     Op::lazy("$replaceOne", read_named, call_named),
     Op::lazy("$replaceAll", read_named, call_named),
     Op::lazy("$convert", read_named, call_named),
-    Op::lazy("$zip", read_named, call_named),
-    Op::lazy("$firstN", read_named, call_named),
-    Op::lazy("$lastN", read_named, call_named),
     Op::lazy("$minN", read_named, call_named),
     Op::lazy("$maxN", read_named, call_named),
-    Op::lazy("$getField", read_named, call_named),
-    Op::lazy("$setField", read_named, call_named),
-    Op::lazy("$unsetField", read_named, call_named),
 ];
 
 fn plain<'a>(c: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
@@ -148,13 +120,7 @@ fn read_part(op: &'static Op, e: &El) -> Res<Ex> {
 }
 const PART: &[&str] = &["date", "|", "timezone"];
 fn read_named(op: &'static Op, e: &El) -> Res<Ex> {
-    if op.name == "$getField" && !(e.t == DOC && get(e.v, b"field").is_some()) {
-        return Ok(Ex::Call(Box::new(Call::new(op, vec![crate::expr::parse(e)?, Ex::Path(None, vec![])]))));
-    }
-    let mut c = named(op, e, names(op.name), wrong)?;
-    if op.name == "$getField" && !c.has(1) {
-        c = Call::new(op, vec![c.args.swap_remove(0), Ex::Path(None, vec![])]);
-    }
+    let c = named(op, e, names(op.name), wrong)?;
     Ok(c.fold())
 }
 fn names(op: &str) -> &'static [&'static str] {
@@ -182,14 +148,8 @@ const NAMED: &[(&str, &[&str])] = &[
     ("$replaceOne", &["input", "find", "replacement"]),
     ("$replaceAll", &["input", "find", "replacement"]),
     ("$convert", &["input", "to", "|", "onError", "onNull", "format", "base", "byteOrder"]),
-    ("$zip", &["inputs", "|", "useLongestLength", "defaults"]),
-    ("$firstN", &["input", "n"]),
-    ("$lastN", &["input", "n"]),
     ("$minN", &["input", "n"]),
     ("$maxN", &["input", "n"]),
-    ("$getField", &["field", "|", "input"]),
-    ("$setField", &["field", "input", "value"]),
-    ("$unsetField", &["field", "input"]),
 ];
 
 fn type_err<T>(op: &str, what: &str, e: &El) -> Res<T> {
@@ -405,7 +365,6 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
         })
     };
     let float = |x: f64| if a.iter().any(|x| x.t == DEC) { V::dec(Dec::from_f64(x)) } else { V::f64(x) };
-    let arr = |i: usize| -> Res<El<'_>> { if a[i].t == ARRAY { Ok(a[i].el()) } else { err(17124, format!("The argument to {op} must be an array, but was of type: {}", type_name(a[i].t))) } };
     let string = |i: usize| -> Res<&str> { a[i].el().as_str().map_or_else(|| err(34471, format!("{op} requires a string argument, found: {}", type_name(a[i].t))), |s| Ok(unsafe { &*(s as *const str) })) };
     Ok(match op {
         "$add" => {
@@ -657,199 +616,6 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
         }
         "$type" => V::str(type_name(a[0].t)),
         "$isNumber" => V::bool(e(0).is_num()),
-        "$isArray" => V::bool(a[0].t == ARRAY),
-        "$size" => V::i32(iter(arr(0)?.v).count() as i32),
-        "$arrayElemAt" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            let v: Vec<El> = arr(0)?.items().collect();
-            let Some(i) = e(1).as_i64() else { return err(28690, "$arrayElemAt's second argument must be a numeric value representable as a 32-bit integer") };
-            let i = if i < 0 { i + v.len() as i64 } else { i };
-            usize::try_from(i).ok().and_then(|i| v.get(i)).map_or(V::missing(), |x| own(*x).owned())
-        }
-        "$first" | "$last" => {
-            if null0() {
-                return Ok(V::null());
-            }
-            let mut it = arr(0)?.items();
-            if op == "$first" { it.next() } else { it.last() }.map_or(V::missing(), |x| own(x).owned())
-        }
-        "$slice" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            let v: Vec<El> = arr(0)?.items().collect();
-            let ints: Option<Vec<i64>> = a[1..].iter().map(|x| x.el().as_i64()).collect();
-            let Some(n) = ints else { return err(28725, "Second argument to $slice must be a numeric value representable as a 32-bit integer") };
-            let len = v.len() as i64;
-            let (st, cnt) = if n.len() == 1 {
-                if n[0] < 0 { ((len + n[0]).max(0), len) } else { (0, n[0]) }
-            } else {
-                if n[1] <= 0 {
-                    return err(28729, format!("Third argument to $slice must be positive: {}", n[1]));
-                }
-                (if n[0] < 0 { (len + n[0]).max(0) } else { n[0].min(len) }, n[1])
-            };
-            array(v.into_iter().skip(st as usize).take(cnt as usize).map(own))?
-        }
-        "$concatArrays" => {
-            if any_null() {
-                return Ok(V::null());
-            }
-            for i in 0..a.len() {
-                if a[i].t != ARRAY {
-                    return err(28664, format!("$concatArrays only supports arrays, not {}", type_name(a[i].t)));
-                }
-            }
-            array(a.iter().flat_map(|x| iter(&x.b)).map(own))?
-        }
-        "$in" => {
-            if a[1].t != ARRAY {
-                return err(40081, format!("$in requires an array as a second argument, found: {}", type_name(a[1].t)));
-            }
-            V::bool(iter(&a[1].b).any(|x| x.cmp(&e(0)) == Ordering::Equal))
-        }
-        "$range" => {
-            let v: Option<Vec<i64>> = a.iter().map(|x| x.el().as_i64()).collect();
-            let Some(v) = v else { return err(34443, "$range requires numeric arguments") };
-            let step = v.get(2).copied().unwrap_or(1);
-            if step == 0 {
-                return err(34449, "$range requires a non-zero step value");
-            }
-            let n = ((v[1] - v[0]) as f64 / step as f64).ceil().max(0.0);
-            if n > 1e6 {
-                return err(292, "$range would produce too large an array");
-            }
-            array((0..n as i64).map(|i| V::int(v[0] + i * step)))?
-        }
-        "$reverseArray" => {
-            if null0() {
-                return Ok(V::null());
-            }
-            let v: Vec<El> = arr(0)?.items().collect();
-            array(v.into_iter().rev().map(own))?
-        }
-        "$indexOfArray" => {
-            if null0() {
-                return Ok(V::null());
-            }
-            let (from, to) = (index_arg(op, a, 2, 0)?, index_arg(op, a, 3, usize::MAX)?);
-            let hit = arr(0)?.items().enumerate().find(|(i, x)| *i >= from && *i < to && x.cmp(&e(1)) == Ordering::Equal);
-            V::i32(hit.map_or(-1, |x| x.0 as i32))
-        }
-        "$objectToArray" => {
-            if null0() {
-                return Ok(V::null());
-            }
-            if a[0].t != DOC {
-                return err(40390, format!("$objectToArray requires a document input, found: {}", type_name(a[0].t)));
-            }
-            array(iter(&a[0].b).map(|x| {
-                let mut o = Vec::new();
-                let d = o.begin();
-                o.raw(STR, b"k", &V::str_bytes(x.key).b);
-                o.raw(x.t, b"v", x.v);
-                o.end(d);
-                V::own(DOC, o)
-            }))?
-        }
-        "$arrayToObject" => {
-            if null0() {
-                return Ok(V::null());
-            }
-            let mut m: Vec<(&[u8], El)> = vec![];
-            let mut at: std::collections::HashMap<&[u8], usize> = Default::default();
-            for x in arr(0)?.items() {
-                let kv = if x.t == ARRAY {
-                    let p: Vec<El> = iter(x.v).collect();
-                    (p.len() == 2).then(|| (p[0], p[1]))
-                } else if x.t == DOC && iter(x.v).count() == 2 {
-                    get(x.v, b"k").zip(get(x.v, b"v"))
-                } else {
-                    None
-                };
-                let Some((k, v)) = kv.filter(|kv| kv.0.t == STR) else {
-                    return err(40392, "$arrayToObject requires an array of key-value pairs, with keys of type string");
-                };
-                let k = k.str_bytes();
-                if k.contains(&0) {
-                    return err(4940400, "Key field cannot contain an embedded null byte");
-                }
-                match at.entry(k) {
-                    std::collections::hash_map::Entry::Occupied(i) => m[*i.get()].1 = v,
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(m.len());
-                        m.push((k, v));
-                    }
-                }
-            }
-            let mut o = Vec::new();
-            let d = o.begin();
-            m.iter().for_each(|(k, v)| o.raw(v.t, k, v.v));
-            o.end(d);
-            V::own(DOC, o)
-        }
-        "$mergeObjects" => {
-            let mut o = EMPTY.to_vec();
-            for x in flat(a) {
-                if x.is_nullish() {
-                    continue;
-                }
-                if x.t != DOC {
-                    return err(40400, format!("$mergeObjects requires object inputs, but input {} is of type {}", json(&x), type_name(x.t)));
-                }
-                work::room(o.len() + x.v.len())?;
-                work::spend((o.len() + x.v.len()) / 16)?;
-                o = merge(&o, x.v);
-            }
-            V::own(DOC, o)
-        }
-        "$setUnion" | "$setIntersection" | "$setDifference" | "$setEquals" | "$setIsSubset" => {
-            if any_null() && !matches!(op, "$setEquals" | "$setIsSubset") {
-                return Ok(V::null());
-            }
-            for x in a {
-                if x.t != ARRAY {
-                    return err(17043, format!("All operands of {op} must be arrays. One argument is of type: {}", type_name(x.t)));
-                }
-            }
-            work::room(a.iter().map(|x| x.b.len()).sum())?;
-            let sets: Vec<Vec<El>> = a.iter().map(sorted_set).collect();
-            let has = |s: &[El], x: &El| s.binary_search_by(|y| y.cmp(x)).is_ok();
-            match op {
-                "$setUnion" => {
-                    let mut v: Vec<El> = sets.into_iter().flatten().collect();
-                    v.sort_by(|x, y| x.cmp(y));
-                    v.dedup_by(|x, y| x.same(y));
-                    array(v.into_iter().map(own))?
-                }
-                "$setIntersection" => match sets.split_last() {
-                    None => EMPTY_ARRAY,
-                    Some((f, r)) => array(f.iter().filter(|x| r.iter().all(|s| has(s, x))).map(|x| own(*x)))?,
-                },
-                "$setDifference" => {
-                    // in the order of the first array, each value once
-                    let mut first = vec![true; sets[0].len()];
-                    let mut seen: Vec<El> = vec![];
-                    for x in iter(&a[0].b) {
-                        let at = sets[0].binary_search_by(|y| y.cmp(&x)).unwrap();
-                        if std::mem::take(&mut first[at]) && !has(&sets[1], &x) {
-                            seen.push(x);
-                        }
-                    }
-                    array(seen.into_iter().map(own))?
-                }
-                "$setIsSubset" => V::bool(sets[0].iter().all(|x| has(&sets[1], x))),
-                _ => V::bool(sets.windows(2).all(|w| w[0].len() == w[1].len() && w[0].iter().zip(&w[1]).all(|(x, y)| x.same(y)))),
-            }
-        }
-        "$anyElementTrue" | "$allElementsTrue" => {
-            if a[0].t != ARRAY {
-                return err(17041, format!("{op}'s argument must be an array, but is {}", type_name(a[0].t)));
-            }
-            V::bool(if op == "$anyElementTrue" { iter(&a[0].b).any(|x| El::truthy(&x)) } else { iter(&a[0].b).all(|x| El::truthy(&x)) })
-        }
         "$binarySize" => match a[0].t {
             BIN => V::i32(rd32(&a[0].b) as i32),
             STR => V::i32(a[0].b.len() as i32 - 5),
@@ -1125,36 +891,7 @@ fn call_named<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
                 Ok(v) => v,
             }
         }
-        "$zip" => {
-            let v = a.get("inputs")?;
-            let longest = El::truthy(&a.get("useLongestLength")?.el());
-            let defaults = a.get("defaults")?;
-            if v.t != ARRAY {
-                return if v.is_nullish() { Ok(NULL) } else { err(34461, "inputs must be an array of expressions") };
-            }
-            let mut cols: Vec<Vec<El>> = vec![];
-            for x in iter(&v.b) {
-                if x.is_nullish() {
-                    return Ok(NULL);
-                }
-                if x.t != ARRAY {
-                    return err(34468, format!("$zip found a non-array expression in input: {}", json(&x)));
-                }
-                cols.push(iter(x.v).collect());
-            }
-            let n = cols.iter().map(Vec::len);
-            let n = if longest { n.max() } else { n.min() }.unwrap_or(0);
-            let df: Vec<El> = defaults.el().items().collect();
-            let (mut rows, mut size) = (vec![], 0);
-            for i in 0..n {
-                let row = array(cols.iter().enumerate().map(|(k, c)| c.get(i).or(df.get(k)).map_or(V::null(), |x| own(*x))))?;
-                size += row.b.len();
-                work::room(size)?;
-                rows.push(row);
-            }
-            array(rows)?
-        }
-        "$firstN" | "$lastN" | "$minN" | "$maxN" => {
+        "$minN" | "$maxN" => {
             let v = a.get("input")?;
             let Some(n) = a.int("n", 0)?.filter(|n| *n > 0) else { return err(5787908, format!("'n' must be greater than 0 for {op}")) };
             if v.t != ARRAY {
@@ -1162,50 +899,10 @@ fn call_named<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
             }
             let mut x: Vec<El> = iter(&v.b).collect();
             let n = n as usize;
-            match op {
-                "$firstN" => x.truncate(n),
-                "$lastN" => drop(x.drain(..x.len().saturating_sub(n))),
-                _ => {
-                    x.retain(|e| !e.is_nullish());
-                    x.sort_by(|p, q| if op == "$minN" { p.cmp(q) } else { q.cmp(p) });
-                    x.truncate(n);
-                }
-            }
+            x.retain(|e| !e.is_nullish());
+            x.sort_by(|p, q| if op == "$minN" { p.cmp(q) } else { q.cmp(p) });
+            x.truncate(n);
             array(x.into_iter().map(own))?
-        }
-        "$getField" | "$setField" | "$unsetField" => {
-            let f = a.get("field")?;
-            let Some(f) = f.el().as_str().map(str::to_string) else { return err(3041704, format!("{op} requires 'field' to evaluate to type String")) };
-            let input = match a.opt("input")? {
-                Some(i) => i,
-                None => V::null(),
-            };
-            if f.contains('\0') && op == "$setField" {
-                return err(5654600, format!("{op} requires a field name without NUL bytes"));
-            }
-            if input.t != DOC {
-                return Ok(if op == "$getField" { V::missing() } else { NULL });
-            }
-            if op == "$getField" {
-                return Ok(get(&input.b, f.as_bytes()).map_or(V::missing(), |x| V::of(x).owned()));
-            }
-            let v = if op == "$setField" { a.get("value")? } else { V::missing() };
-            let mut o = Vec::new();
-            let d = o.begin();
-            let mut done = v.t == MISSING;
-            for x in iter(&input.b) {
-                if x.key != f.as_bytes() {
-                    o.el(&x);
-                } else if !done {
-                    o.raw(v.t, x.key, &v.b);
-                    done = true;
-                }
-            }
-            if !done {
-                o.raw(v.t, f.as_bytes(), &v.b);
-            }
-            o.end(d);
-            V::own(DOC, o)
         }
         _ => return err(1, format!("{op} has no implementation")),
     })

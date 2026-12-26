@@ -136,7 +136,7 @@ pub fn operator(field: &str, a: &El) -> Res<Option<AccDef>> {
     }
     .map(Some)
 }
-fn few(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
+pub fn few(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
     if a.t != DOC {
         return err(if matches!(op, Op::MinN | Op::MaxN) { 5787900 } else { 5787801 }, format!("specification must be an object; found {name}: {}", json(a)));
     }
