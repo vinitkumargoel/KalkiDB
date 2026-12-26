@@ -409,6 +409,16 @@ def everything_at_once_five_members(cx):
 @test("Replication")
 def unconfirmed_writes_are_rolled_back(cx):
     """Writes only the cut-off primary has are undone when it comes back, on every kind of object; majority reads and streams never saw them."""
+    return rolled_back(cx)
+
+
+@test("Replication")
+def unconfirmed_writes_and_a_crash(cx):
+    """The same, and it was killed with them on its disk. Alone again, it must not take them for what a majority has."""
+    return rolled_back(cx, crash=True)
+
+
+def rolled_back(cx, crash=False):
     rs, bad = cx.set(3), []
     c = rs.client(w="majority")
     c.app.c.insert_many([{"_id": i, "v": 0, "u": i} for i in range(50)])
@@ -435,6 +445,19 @@ def unconfirmed_writes_are_rolled_back(cx):
     if (e := stream.try_next()):
         bad.append(f"a change stream shows a write that no majority has: {streams.brief(e)}")
     others = [s for s in rs.servers if s is not p]
+    if crash:
+        p.kill()
+        p.start()
+        r = p.client(readConcernLevel="majority", readPreference="secondaryPreferred").app.c
+        end = time.time() + 3
+        while time.time() < end:
+            try:
+                if list(r.find({"v": 1}).max_time_ms(500)):
+                    bad.append("after a restart, a majority read shows writes that no majority has")
+                    break
+            except PyMongoError:
+                pass  # it may well say that it does not know
+            time.sleep(0.1)
     q = rs.primary(among=others)
     new = q.client(w=1).app
     new.command("insert", "c", documents=[{"_id": 200, "v": 2, "u": 100}], writeConcern={"w": 2, "wtimeout": 10000})  # u: 100 also in the lost branch
