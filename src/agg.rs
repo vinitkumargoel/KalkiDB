@@ -134,6 +134,10 @@ pub trait Step: Send + Sync {
     fn deps(&self, _out: &mut Vec<String>) -> bool {
         false
     }
+    /// What `$meta` in later stages wants to know of the documents.
+    fn asks(&self) -> u8 {
+        0
+    }
     /// The rights it needs: database, collection and action.
     fn needs(&self, _at: &At, _out: &mut Vec<Need>) {}
     /// The one path it writes, when it changes nothing else.
@@ -332,7 +336,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             buf.clear();
             g.write(doc, buf);
             made(buf)?;
-            feed(rest, buf, out, env)
+            g.telling(doc, || feed(rest, buf, out, env))
         }
         (Stage::Root(e, what), _) => {
             let v = e.eval(&Ctx::new(doc))?;
@@ -340,7 +344,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                 return not_root(&v, what, e, doc);
             }
             made(&v.b)?;
-            feed(rest, &v.b, out, env)
+            meta::anew(|| feed(rest, &v.b, out, env))
         }
         (Stage::Skip(_), Work::Left(left)) => {
             if *left > 0 {
@@ -481,7 +485,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Window { .. }, Work::Docs(v, _)) => {
             mem.grow(doc.len() as isize + 64)?;
-            v.push(doc.to_vec());
+            v.push(held(doc));
             Ok(true)
         }
         (Stage::Sample(k), Work::Docs(v, seen)) => {
@@ -923,7 +927,9 @@ impl Agg {
             coll = find(env, &v.on)?;
         }
         // What the query engine can do itself: filter, order, skip and limit.
-        let mut q = Query { hint, ..Default::default() };
+        let metas = stages.iter().map(|s| if let Stage::Step(s) = s { s.asks() } else { 0 }).fold(0, |a, b| a | b);
+        stages.retain(|s| !matches!(s, Stage::Step(s) if s.asks() != 0));
+        let mut q = Query { hint, metas, ..Default::default() };
         let mut f = vec![];
         while let Some(Stage::Match(_)) = stages.first() {
             let Stage::Match(m) = stages.remove(0) else { unreachable!() };
@@ -1045,16 +1051,24 @@ impl Agg {
                 while !cu.done && !pipe.closed && more(&pipe.out) {
                     let mut part = vec![];
                     let mut n = 0;
+                    let told = cu.tells();
                     cu.each(env.db, env.run, &mut |_, d| {
                         part.extend_from_slice(d);
+                        if told {
+                            meta::keep_apart(&mut part);
+                        }
                         n += 1;
                         Ok(n < 256 && part.len() < 1 << 20)
                     })?;
                     let mut o = 0;
                     while o < part.len() {
-                        let n = rd32(&part[o..]) as usize;
+                        let mut n = rd32(&part[o..]) as usize;
+                        if told {
+                            n += rd32(&part[o + n..]) as usize;
+                        }
                         let mut e = Some(env.again());
-                        if !pipe.feed(&part[o..o + n], &mut e)? {
+                        let one = &part[o..o + n];
+                        if !(if told { meta::give(one, |d| pipe.feed(d, &mut e)) } else { pipe.feed(one, &mut e) })? {
                             break;
                         }
                         o += n;

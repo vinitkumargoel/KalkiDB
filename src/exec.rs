@@ -108,10 +108,12 @@ pub struct Query {
     pub keys: bool,
     /// find's min and max; either may be empty.
     pub bounds: Option<Box<[Vec<u8>; 2]>>,
+    /// What `$meta` wants to know of each document.
+    pub metas: u8,
 }
 impl Default for Query {
     fn default() -> Query {
-        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None }
+        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None, metas: 0 }
     }
 }
 
@@ -564,6 +566,42 @@ fn only_id(doc: &[u8]) -> Vec<u8> {
     o.end(at);
     o
 }
+/// What `$meta` can say of a document a query found.
+fn told(q: &Query, met: Option<(&Data, &[Access])>, score: Option<f64>, rid: u32, doc: &[u8]) -> Res<Vec<u8>> {
+    use crate::meta::{DISTANCE, RECORD, SORT_KEY};
+    let mut o = vec![];
+    let at = o.begin();
+    if let Some(s) = score {
+        o.f64("textScore", s);
+        o.f64("score", s);
+    }
+    if q.metas & DISTANCE != 0
+        && let Some((d, place)) = q.filter.near().and_then(|n| n.closest(doc))
+    {
+        o.f64("geoNearDistance", d);
+        o.raw(place.t, b"geoNearPoint", place.v);
+    }
+    if let Some((d, a)) = met {
+        // collections are kept in the order of _id, where MongoDB reads its index
+        let by_id = matches!((a, &q.sort[..]), ([Access::Scan { .. }], [(p, _)]) if p.s == "_id");
+        let key = if by_id { only_id(doc) } else { key_met(d, a, doc) };
+        if key.len() > EMPTY.len() {
+            o.doc("indexKey", &key);
+        }
+    }
+    if q.metas & RECORD != 0 {
+        o.i64("recordId", rid as i64 + 1);
+    }
+    if q.metas & SORT_KEY != 0 && !q.sort.is_empty() {
+        let mut key = vec![];
+        let mut known = o.clone();
+        known.end(at);
+        crate::meta::with(known, || crate::meta::sort_values(doc, &q.sort, &mut key))?;
+        o.extend_from_slice(&key);
+    }
+    o.end(at);
+    Ok(o)
+}
 /// The key by which a plan meets a document.
 fn key_met(d: &Data, a: &[Access], doc: &[u8]) -> Vec<u8> {
     a.iter()
@@ -699,6 +737,17 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
         o.extend(k.iter().map(|b| if *desc { !b } else { *b }));
     }
     Ok(())
+}
+/// The value a document sorts by at one path: of an array the lowest item, or the highest when descending.
+pub fn sort_value(doc: &[u8], (p, desc): &(Path, bool)) -> V<'static> {
+    let mut best: Option<V<'static>> = None;
+    at_path(&El { t: DOC, key: b"", v: doc }, &p.segs, false, &mut |e| {
+        let e = if e.t == MISSING { &El { t: NULL, key: b"", v: b"" } } else { e };
+        if best.as_ref().is_none_or(|b| if *desc { e.cmp(&b.el()).is_gt() } else { e.cmp(&b.el()).is_lt() }) {
+            best = Some(V::of(*e).owned());
+        }
+    });
+    best.unwrap_or_else(V::null)
 }
 /// The array a path runs into first, by address.
 fn first_array(mut e: El, segs: &[Box<[u8]>]) -> Option<*const u8> {
@@ -979,7 +1028,12 @@ impl Cursor {
         // a snapshot from before the drop goes on
         self.c.drop.load(Acquire) && run.view.as_ref().is_none_or(|v| v.snap.ts >= self.c.gone.load(Acquire))
     }
+    /// Does `$meta` have anything to give for the documents this finds?
+    pub fn tells(&self) -> bool {
+        self.q.metas != 0 || self.q.filter.has_text()
+    }
     fn sort(&mut self, db: &Db, run: &mut Run) -> Res<()> {
+        let tell = self.tells() && self.q.sort.iter().any(|(p, _)| p.s.starts_with('\0'));
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
         let mut v: Vec<(Box<[u8]>, u32)> = vec![];
         let (mut mem, mut k, mut held) = (0, vec![], crate::work::Mem::default());
@@ -991,10 +1045,11 @@ impl Cursor {
             let d = c.look()?;
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
-            scan.step(c, &d, &db.log, &q.filter, run, &mut |rid, doc, _| {
+            scan.step(c, &d, &db.log, &q.filter, run, &mut |rid, doc, run| {
                 k.clear();
                 match near {
                     Some(n) => n.sort_key(doc, &mut k),
+                    None if tell => crate::meta::with(told(q, None, run.score, rid, doc)?, || sort_key(doc, &q.sort, &mut k))?,
                     None => sort_key(doc, &q.sort, &mut k)?,
                 }
                 if worst.as_ref().is_some_and(|w| k[..] > w[..]) {
@@ -1031,6 +1086,7 @@ impl Cursor {
     /// Gives matching documents to f until it says stop or the query ends (then `done` is set).
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
         let mut go = true;
+        let tell = self.tells();
         while go && !self.done {
             if self.gone(run) {
                 return err(KILLED, "query plan killed :: collection dropped");
@@ -1040,7 +1096,9 @@ impl Cursor {
             let d = c.look()?;
             let Cursor { skip, left, q, scan, list, ver, .. } = self;
             let same = *ver == Some(d.ver);
-            let mut take = |rid: u32, doc: &[u8], _: &mut Run| -> Res<bool> {
+            let index = (q.metas & crate::meta::INDEX_KEY != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
+            let (q, met) = (&*q, index.as_ref().map(|a| (&*d, &a[..])));
+            let mut take = |rid: u32, doc: &[u8], run: &mut Run| -> Res<bool> {
                 if *skip > 0 {
                     *skip -= 1;
                     return Ok(true);
@@ -1048,7 +1106,8 @@ impl Cursor {
                 if *left > 0 {
                     *left -= 1;
                 }
-                Ok(f(rid, doc)? && *left != 0)
+                let more = if tell { crate::meta::with(told(q, met, run.score, rid, doc)?, || f(rid, doc))? } else { f(rid, doc)? };
+                Ok(more && *left != 0)
             };
             if let Some(l) = list {
                 let mut n = 0;

@@ -16,6 +16,7 @@ use crate::follow::{self, Stream, Tap};
 use crate::hash::crc32c;
 use crate::log::PUT;
 use crate::member::Owed;
+use crate::meta;
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::oplog;
 use crate::options::{Options, invalid};
@@ -1483,12 +1484,23 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
                 (Some(-1), _) => Ok(true),
                 _ if e.is_num() => err(15975, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"),
                 (_, DOC) => match get(e.v, b"$meta") {
-                    Some(m) if iter(e.v).count() == 1 => err(31138, format!("Illegal $meta sort: $meta: {}", expr::json(&m))),
+                    Some(_) if iter(e.v).count() == 1 => Ok(true),
                     _ => err(17312, "$meta is the only expression supported by $sort right now"),
                 },
                 _ => err(15974, format!("Illegal key in $sort specification: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))),
             };
-            iter(s.v).map(|e| Ok((query::Path::new(query::key_str(e.key)?), dir(&e)?))).collect()
+            // no document has a random number, so it changes nothing
+            fn meta<'a>(e: &El<'a>) -> Option<El<'a>> {
+                (e.t == DOC).then(|| get(e.v, b"$meta")).flatten()
+            }
+            iter(s.v)
+                .filter(|e| meta(e).is_none_or(|m| m.as_str() != Some("randVal")))
+                .map(|e| {
+                    let down = dir(&e)?;
+                    let by = meta(&e).map_or_else(|| Ok(query::Path::new(query::key_str(e.key)?)), |m| meta::sort_path(&m))?;
+                    Ok((by, down))
+                })
+                .collect()
         }
         None => Ok(vec![]),
         Some(s) if s.t == NULL => Ok(vec![]),
@@ -1526,20 +1538,28 @@ fn field_path(s: &str) -> Res<()> {
     }
     Ok(())
 }
-pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
-    find_options(b)?;
-    let vars = cx.vars(b)?;
-    let filter = cx.filter(get(b, b"filter"))?;
-    let proj = match get(b, b"projection") {
+fn projection(b: &[u8], vars: &[(String, V<'static>)]) -> Res<Option<Proj>> {
+    match get(b, b"projection") {
         Some(p) if p.t == DOC && !is_empty(p.v) => {
             let mut p = expr::folding("", || Proj::parse(p.v, true))?;
             if !vars.is_empty() {
-                p.bind(&vars);
+                p.bind(vars);
             }
-            Some(p)
+            Ok(Some(p))
         }
-        _ => None,
-    };
+        _ => Ok(None),
+    }
+}
+pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
+    find_options(b)?;
+    let vars = cx.vars(b)?;
+    let text = get(b, b"filter").is_some_and(|f| f.t == DOC && meta::searches(f.v));
+    let text = if text { meta::TEXT } else { 0 };
+    let filter = meta::knowing(text, || cx.filter(get(b, b"filter")))?;
+    let near = if filter.near().is_some() { meta::GEO } else { 0 };
+    let (sort, by) = meta::knowing(text | near, || meta::asking(|| sort(b, "sort")))?;
+    let sorted = if sort.is_empty() { 0 } else { meta::SORTED };
+    let (proj, metas) = meta::knowing(text | near | sorted | meta::FIND, || meta::asking(|| projection(b, &vars)))?;
     if filter.computes() && proj.as_ref().is_some_and(Proj::positional) {
         return err(224, "$expr is not allowed in this context");
     }
@@ -1556,7 +1576,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds }, proj.filter(|_| !keys)))
+    Ok((Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, metas: metas | by }, proj.filter(|_| !keys)))
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -1610,7 +1630,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let (a, ns) = open_agg(cx, &all)?;
         return open_cursor(cx, Kind::Agg(Box::new(a)), ns, opt_int(b, "batchSize", 101).max(0) as usize, opt_bool(b, "singleBatch", false), false, o);
     }
-    if let Some(id) = plain_id(b).filter(|_| cx.run.view.is_none() && !coll.as_ref().is_some_and(|c| c.series)) {
+    if let Some(id) = plain_id(b).filter(|_| !opt_doc(b, "projection").windows(5).any(|w| w == b"$meta")).filter(|_| cx.run.view.is_none() && !coll.as_ref().is_some_and(|c| c.series)) {
         let proj = match get(b, b"projection") {
             Some(p) if p.t == DOC && !is_empty(p.v) => Some(expr::folding("", || Proj::parse(p.v, true))?),
             _ => None,

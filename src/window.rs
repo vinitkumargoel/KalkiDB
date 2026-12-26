@@ -8,6 +8,7 @@ use crate::err::*;
 use crate::exec::sort_key;
 use crate::expr::{Ctx, Ex, SortSpec, add, multiply, subtract};
 use crate::heap;
+use crate::meta;
 use crate::slide::{Pair, Slide, pair};
 use crate::window_parse::{Bound, Fun, Rows, Win, array_partition};
 use crate::work::{self, Mem};
@@ -23,13 +24,15 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
     let mut rows: Vec<Row> = Vec::with_capacity(docs.len());
     for (i, d) in docs.iter().enumerate() {
         let (mut p, mut k) = (vec![], vec![]);
-        let v = by.eval(&Ctx::new(d))?;
-        match v.t {
-            ARRAY => return array_partition(),
-            MISSING => encode(&V::null().el(), &mut p),
-            _ => encode(&v.el(), &mut p),
-        }
-        sort_key(d, sort, &mut k)?;
+        meta::give(d, |d| {
+            let v = by.eval(&Ctx::new(d))?;
+            match v.t {
+                ARRAY => return array_partition(),
+                MISSING => encode(&V::null().el(), &mut p),
+                _ => encode(&v.el(), &mut p),
+            }
+            sort_key(d, sort, &mut k)
+        })?;
         work::spend(d.len() / 64 + 1)?;
         mem.grow((p.len() + k.len() + 80) as isize)?;
         rows.push((p, k, i));
@@ -51,7 +54,7 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
                 d = o;
             }
             made(&d)?;
-            if !sink(&d, env)? {
+            if !meta::give(p.held(i), |_| sink(&d, env))? {
                 return Ok(());
             }
         }
@@ -104,10 +107,15 @@ struct Part<'d> {
 }
 impl<'d> Part<'d> {
     fn doc(&self, i: usize) -> &'d [u8] {
+        let d = self.held(i);
+        &d[..rd32(d) as usize]
+    }
+    /// The same with what is known of it.
+    fn held(&self, i: usize) -> &'d [u8] {
         &self.docs[self.rows[i].2]
     }
     fn eval(&self, e: &'d Ex, i: usize) -> Res<V<'d>> {
-        e.eval(&Ctx::new(self.doc(i)))
+        meta::give(self.held(i), |_| e.eval(&Ctx::new(self.doc(i))))
     }
 }
 /// What a function remembers between rows.

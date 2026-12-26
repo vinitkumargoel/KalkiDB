@@ -1,20 +1,40 @@
 //! What stages know about a document that is not in it, which `$meta` gives: scores.
+use crate::agg::{Env, Sink, Stage, Step};
 use crate::bson::*;
 use crate::err::*;
-use crate::expr::Ex;
+use crate::expr::{Ex, SortSpec};
 use crate::query::Path;
+use crate::work::Mem;
 use std::cell::{Cell, RefCell};
 
 pub const SCORE: u8 = 1;
 pub const DETAILS: u8 = 2;
+pub const TEXT: u8 = 4;
+pub const GEO: u8 = 8;
+/// There is a `$sort` before.
+pub const SORTED: u8 = 16;
+/// Nothing but a `$match` came before.
+pub const FRESH: u8 = 32;
+/// This is a find.
+pub const FIND: u8 = 64;
+/// What a query is asked to say of each document it finds, besides scores of `$text`.
+pub const RECORD: u8 = 1;
+pub const INDEX_KEY: u8 = 2;
+pub const SORT_KEY: u8 = 4;
+pub const DISTANCE: u8 = 8;
+pub const TEXT_SCORE: u8 = 16;
+pub const UNSORTED: &str = "cannot use sortKey $meta projection without a sort";
 /// Starts the name of a sort key that is not a field. No field name has it.
 const MARK: u8 = 0;
+const FOREIGN: &[u8] = b"foreign";
 
 thread_local! {
     /// What is known of the document now going through the stages: `{score, scoreDetails}`, or no bytes at all.
     static NOW: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
     /// What the stages parsed so far tell the next one.
     static KNOWN: Cell<u8> = const { Cell::new(0) };
+    /// What the parts parsed so far ask for.
+    static ASKED: Cell<u8> = const { Cell::new(0) };
 }
 
 // ---- parsing ----
@@ -32,24 +52,51 @@ pub fn knowing<T>(what: u8, f: impl FnOnce() -> T) -> T {
     KNOWN.set(was);
     t
 }
+/// Gives also what the part it parses asks for.
+pub fn asking<T>(f: impl FnOnce() -> Res<T>) -> Res<(T, u8)> {
+    let was = ASKED.replace(0);
+    let t = f();
+    let asked = ASKED.replace(was);
+    Ok((t?, asked))
+}
+pub fn ask(what: u8) {
+    ASKED.set(ASKED.get() | what);
+}
+/// Does a filter hold a `$text`? It gives scores, also to the filter itself.
+pub fn searches(filter: &[u8]) -> bool {
+    iter(filter).any(|e| match e.t {
+        _ if e.key == b"$text" => true,
+        ARRAY => iter(e.v).any(|x| x.t == DOC && searches(x.v)),
+        _ => false,
+    })
+}
 fn missing<T>(what: &str) -> Res<T> {
     err(40218, format!("query requires {what} metadata, but it is not available"))
 }
-const NAMES: [&str; 9] = ["score", "scoreDetails", "randVal", "recordId", "indexKey", "searchHighlights", "searchScoreDetails", "searchSequenceToken", "timeseriesBucketMinTime"];
+const NAMES: [&str; 14] = ["timeseriesBucketMaxTime", "textScore", "geoNearDistance", "geoNearPoint", "sortKey", "score", "scoreDetails", "randVal", "recordId", "indexKey", "searchHighlights", "searchScoreDetails", "searchSequenceToken", "timeseriesBucketMinTime"];
 /// The argument of a `$meta` expression.
 pub fn parse(e: &El) -> Res<Ex> {
     let Some(name) = e.as_str() else { return err(17307, "$meta only supports string arguments") };
     match name {
-        "score" if known() & SCORE == 0 => return missing("score"),
+        "score" if known() & (SCORE | TEXT) == 0 => return missing("score"),
         "scoreDetails" if known() & DETAILS == 0 => return missing("scoreDetails"),
-        "textScore" => return missing("text score"),
+        "textScore" if known() & TEXT == 0 => return missing("text score"),
         "searchScore" => return missing("$search score"),
         "vectorSearchScore" => return missing("$vectorSearch score"),
-        "geoNearDistance" => return missing("$geoNear distance"),
-        "geoNearPoint" => return missing("$geoNear point"),
+        "geoNearDistance" if known() & GEO == 0 => return missing("$geoNear distance"),
+        "geoNearPoint" if known() & GEO == 0 => return missing("$geoNear point"),
+        "geoNearDistance" | "geoNearPoint" => ask(DISTANCE),
+        "textScore" => ask(TEXT_SCORE),
         "searchRootDocumentId" => return missing("$search root document id"),
         "stream" => return err(9692105, "Unsupported $meta field: stream"),
-        "sortKey" => return Ok(Ex::Const(V::own(ARRAY, EMPTY.to_vec()))),
+        "sortKey" if known() & SORTED == 0 && known() & (FIND | FRESH) != 0 => {
+            let place = if known() & FIND != 0 { "" } else { "Failed to determine whether query system can provide a DISTINCT_SCAN grouping :: caused by :: " };
+            return err(2, format!("{place}{UNSORTED}"));
+        }
+        "sortKey" if known() & SORTED == 0 => return Ok(Ex::Const(V::own(ARRAY, EMPTY.to_vec()))),
+        "sortKey" => ask(SORT_KEY),
+        "recordId" => ask(RECORD),
+        "indexKey" => ask(INDEX_KEY),
         _ => {}
     }
     match NAMES.iter().find(|n| **n == name) {
@@ -59,8 +106,14 @@ pub fn parse(e: &El) -> Res<Ex> {
 }
 /// The sort key for `{field: {$meta: ...}}`.
 pub fn sort_path(m: &El) -> Res<Path> {
+    let by = |s: &str| Ok(Path { s: s.into(), segs: vec![s.as_bytes().into()] });
     match m.as_str() {
-        Some("score") if known() & SCORE != 0 => Ok(Path { s: "\0score".into(), segs: vec![b"\0score"[..].into()] }),
+        Some("score") if known() & (SCORE | TEXT) != 0 => by("\0score"),
+        Some("textScore") if known() & TEXT != 0 => by("\0textScore"),
+        Some("geoNearDistance") if known() & GEO != 0 => {
+            ask(DISTANCE);
+            by("\0geoNearDistance")
+        }
         Some("score") => missing("score"),
         Some("textScore") => missing("text score"),
         Some("searchScore") => missing("$search score"),
@@ -80,8 +133,14 @@ pub fn value(name: &str) -> Res<V<'static>> {
     let v = NOW.with_borrow(|m| get(m, name.as_bytes()).map(|e| V::of(e).owned()));
     match v {
         None if matches!(name, "score" | "scoreDetails") => missing(name),
+        None if name == "textScore" && foreign() => missing("text score"),
+        None if name.starts_with("geoNear") && foreign() => missing(if name == "geoNearPoint" { "$geoNear point" } else { "$geoNear distance" }),
         v => Ok(v.unwrap_or(V::new(MISSING, b""))),
     }
+}
+/// Did the document come from the collection of a `$unionWith`?
+fn foreign() -> bool {
+    NOW.with_borrow(|m| get(m, FOREIGN).is_some())
 }
 /// The value to sort by when the name is one from `sort_path`.
 pub fn sorted_by(seg: &[u8]) -> Option<V<'static>> {
@@ -111,5 +170,117 @@ pub fn keep_apart(o: &mut Vec<u8>) {
     keep(o);
     if o.len() == had {
         o.extend_from_slice(EMPTY);
+    }
+}
+/// Runs the stages that follow with more known of the document.
+pub fn also<T>(more: impl FnOnce(&mut Vec<u8>), f: impl FnOnce() -> T) -> T {
+    let mut o = vec![];
+    let a = o.begin();
+    NOW.with_borrow(|m| if !m.is_empty() { iter(m).for_each(|e| o.el(&e)) });
+    more(&mut o);
+    o.end(a);
+    with(o, f)
+}
+/// The same with less: a new document is no record.
+pub fn anew<T>(f: impl FnOnce() -> T) -> T {
+    let mut o = vec![];
+    let record = |e: &El| e.key == b"recordId";
+    if !NOW.with_borrow(|m| !m.is_empty() && iter(m).any(|e| record(&e))) {
+        return f();
+    }
+    let a = o.begin();
+    NOW.with_borrow(|m| iter(m).filter(|e| !record(e)).for_each(|e| o.el(&e)));
+    o.end(a);
+    with(o, f)
+}
+/// The values a document was sorted by.
+pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
+    let a = o.begin_el(ARRAY, b"sortKey");
+    for (i, one) in sort.iter().enumerate() {
+        match one.0.segs.first().and_then(|s| sorted_by(s)) {
+            Some(v) => {
+                let v = v.el();
+                o.raw(if v.t == MISSING { NULL } else { v.t }, i.to_string().as_bytes(), v.v);
+            }
+            None => {
+                let v = crate::exec::sort_value(doc, one);
+                o.raw(v.t, i.to_string().as_bytes(), &v.b);
+            }
+        }
+    }
+    o.end(a);
+    Ok(())
+}
+
+/// The first of a pipeline's stages when others ask for things that only the query knows.
+#[derive(Clone)]
+pub struct Asks(pub u8);
+impl Step for Asks {
+    fn copy(&self) -> Box<dyn Step> {
+        Box::new(self.clone())
+    }
+    fn each(&mut self, doc: &[u8], _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
+        sink(doc, env)
+    }
+    fn asks(&self) -> u8 {
+        self.0
+    }
+}
+/// Comes last in the pipeline of a `$unionWith`, whose documents have no scores to give.
+#[derive(Clone)]
+struct Foreign;
+impl Step for Foreign {
+    fn copy(&self) -> Box<dyn Step> {
+        Box::new(self.clone())
+    }
+    fn each(&mut self, doc: &[u8], _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
+        also(|o| o.bool("foreign", true), || sink(doc, env))
+    }
+}
+/// Follows a sort when a later stage asks for its key.
+#[derive(Clone)]
+struct SortKey(SortSpec);
+impl Step for SortKey {
+    fn copy(&self) -> Box<dyn Step> {
+        Box::new(self.clone())
+    }
+    fn each(&mut self, doc: &[u8], _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
+        let mut key = vec![];
+        sort_values(doc, &self.0, &mut key)?;
+        also(|o| o.extend_from_slice(&key), || sink(doc, env))
+    }
+}
+/// Puts these stages in place.
+pub fn place(v: &mut Vec<Stage>, asked: u8) {
+    let near = matches!(v.first(), Some(Stage::GeoNear(_)));
+    for s in v.iter_mut() {
+        let Stage::Union(_, pipe) = s else { continue };
+        place(pipe, asked & (RECORD | INDEX_KEY));
+        if asked & (DISTANCE | TEXT_SCORE) != 0 {
+            pipe.push(Stage::Step(Box::new(Foreign)));
+        }
+    }
+    // the first sort that MongoDB's query engine makes stays, and that of $geoNear is one
+    if asked & SORT_KEY != 0 && !near {
+        let mut i = 0;
+        while i < v.len() {
+            if let Stage::Sort(s) | Stage::Window { by: Ex::Const(_), sort: s, .. } = &v[i] {
+                let key = SortKey(s.clone());
+                i += 1;
+                while matches!(v.get(i), Some(Stage::Limit(_) | Stage::Skip(_))) {
+                    i += 1;
+                }
+                v.insert(i, Stage::Step(Box::new(key)));
+            }
+            i += 1;
+        }
+    }
+    if asked & (DISTANCE | SORT_KEY) != 0
+        && let Some(Stage::GeoNear(g)) = v.first_mut()
+    {
+        g.tell = true;
+    }
+    if asked & (RECORD | INDEX_KEY) != 0 && !v.first().is_some_and(Stage::source) {
+        v.insert(0, Stage::Step(Box::new(Asks(asked & (RECORD | INDEX_KEY)))));
     }
 }

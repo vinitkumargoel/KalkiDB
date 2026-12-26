@@ -57,13 +57,15 @@ fn shown(name: &str) -> &str {
 }
 
 pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
-    let mut v = expr::folding("Failed to optimize pipeline", || meta::knowing(0, || parse_in(p, at, In::Top)))?;
+    let read = || meta::knowing(meta::FRESH, || parse_in(p, at, In::Top));
+    let (mut v, asked) = expr::folding("Failed to optimize pipeline", || meta::asking(read))?;
     // each stage calls the next, so their number is also a depth
     if count(&v) > MAX_STAGES {
         return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
     }
     slots::mark(p, &mut v)?;
     optimize(&mut v);
+    meta::place(&mut v, asked);
     Ok(v)
 }
 fn count(v: &[Stage]) -> usize {
@@ -87,6 +89,21 @@ fn items<'a>(p: &El<'a>) -> Res<Vec<El<'a>>> {
     iter(p.v).map(one).collect()
 }
 /// Reads stages, and gives their names too.
+/// What `$meta` may ask for after a stage.
+fn know(name: &str, s: Option<&Stage>) {
+    use meta::*;
+    let was = known();
+    set_known(match name {
+        "$match" if matches!(s, Some(Stage::Match(m)) if m.has_text()) => was | TEXT,
+        "$match" => was,
+        "$unionWith" => was,
+        "$sort" | "$setWindowFields" => (was | SORTED) & !FRESH,
+        "$geoNear" => (was | GEO | SORTED) & !FRESH,
+        // the new documents have none of these, but asking is no error
+        "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet" => was & (TEXT | GEO) | SORTED,
+        _ => was & !FRESH,
+    });
+}
 fn read_all<'a>(list: &[El<'a>], at: &At, at_stage: &dyn Fn(usize)) -> Res<(Vec<Stage>, Vec<&'a str>)> {
     let (mut v, mut all) = (vec![], vec![]);
     for (i, e) in list.iter().enumerate() {
@@ -99,9 +116,7 @@ fn read_all<'a>(list: &[El<'a>], at: &At, at_stage: &dyn Fn(usize)) -> Res<(Vec<
         } else {
             read(name, e, at, &mut v)?;
         }
-        if matches!(name, "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet") {
-            meta::set_known(0);
-        }
+        know(name, v.last());
     }
     Ok((v, all))
 }
@@ -609,10 +624,12 @@ fn lookup(e: &El, at: &At) -> Res<Stage> {
     }
     let lets = expr::ignored(|| variables(get(d, b"let")))?;
     // it is worked out for each document, so an error in a constant part shows only then
-    let pipe = given.map_or(Ok(vec![]), |p| expr::giving(lets.iter().map(|l| &l.0[..]), || expr::ignored(|| nested(NAME, &p, from, at, In::Lookup))))?;
+    let inner = |p| expr::giving(lets.iter().map(|l| &l.0[..]), || expr::ignored(|| nested(NAME, &p, from, at, In::Lookup)));
+    let (mut pipe, asked) = given.map_or(Ok((vec![], 0)), |p| meta::asking(|| inner(p)))?;
     if local.is_some() && matches!(pipe.first(), Some(Stage::GeoNear(_))) {
         return err(40603, geonear::LATE); // the match on foreignField goes before it
     }
+    meta::place(&mut pipe, asked);
     Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to })))
 }
 /// A pipeline on another collection, which may only be left out when the pipeline brings its own documents.
@@ -639,10 +656,11 @@ fn union(e: &El, at: &At) -> Res<Stage> {
         return err(PARSE, format!("{NAME} stage without explicit collection must have a pipeline with $documents as first stage"));
     }
     let from = from.map(|s| named(NAME, s, at)).transpose()?;
-    let mut stages = pipe.map_or(Ok(vec![]), |p| nested(NAME, &p, from, at, In::Union))?;
+    let (mut stages, asked) = pipe.map_or(Ok((vec![], 0)), |p| meta::asking(|| nested(NAME, &p, from, at, In::Union)))?;
     if let Some(p) = &pipe {
         slots::mark(p, &mut stages)?;
     }
+    meta::place(&mut stages, asked);
     Ok(Stage::Union(from.unwrap_or("").into(), stages))
 }
 fn facet(e: &El, at: &At) -> Res<Stage> {
@@ -661,7 +679,10 @@ fn facet(e: &El, at: &At) -> Res<Stage> {
     }
     let one = |p: El| {
         let of = At { db: at.db, coll: at.coll.or(Some("")) };
-        let v = expr::folding("Failed to optimize pipeline", || meta::knowing(meta::known(), || parse_in(&p, &of, In::Facet)))?;
+        let read = || meta::knowing(meta::known() & !meta::FRESH, || parse_in(&p, &of, In::Facet));
+        let (mut v, asked) = expr::folding("Failed to optimize pipeline", || meta::asking(read))?;
+        meta::place(&mut v, asked & meta::SORT_KEY);
+        meta::ask(asked & !meta::SORT_KEY);
         Ok((key_str(p.key)?.to_string(), v))
     };
     Ok(Stage::Facet(iter(e.v).map(one).collect::<Res<_>>()?))
