@@ -1,4 +1,9 @@
-# SandpiperDB
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
+    <img src="docs/brand/logo-light.svg" alt="SandpiperDB" height="150">
+  </picture>
+</h1>
 
 A small, fast database that speaks the MongoDB 9.0 protocol, written in Rust. Its only libraries are `libc` and, for encrypted connections, `rustls`.
 MongoDB's own drivers, `mongosh`, `mongodump` and `mongorestore` work with it.
