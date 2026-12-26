@@ -1498,9 +1498,10 @@ impl Db {
             let mut held = 0;
             for c in all {
                 if c.read().extra.is_some() {
-                    let mut d = c.write();
-                    d.trim(&self.log);
-                    held += d.extra.as_ref().map_or(0, |x| x.mem());
+                    while c.write().trim(&self.log) {
+                        std::thread::sleep(Duration::from_micros(200)); // lets those in who wait for the collection
+                    }
+                    held += c.read().extra.as_ref().map_or(0, |x| x.mem());
                 }
             }
             self.window.trim(held, &self.dir);
@@ -1828,11 +1829,15 @@ impl Data {
         }
         self.extra = Some(x);
     }
-    /// Forgets versions no snapshot needs any more.
-    pub fn trim(&mut self, log: &Log) {
-        if self.extra.as_mut().is_some_and(|x| x.trim(log.oldest())) {
+    /// Forgets some of the versions no snapshot needs any more. True when there are more of them.
+    pub fn trim(&mut self, log: &Log) -> bool {
+        let Some(x) = &mut self.extra else { return false };
+        let oldest = log.oldest();
+        if x.trim(oldest) {
             self.extra = None;
+            return false;
         }
+        x.stale(oldest)
     }
     /// Remembers what a record held until now, for the snapshots that are open.
     #[cold]
