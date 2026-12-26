@@ -521,11 +521,20 @@ class Cursor {
     return this.docs && this.at < this.docs.length ? this.value(this.docs[this.at++]) : null;
   }
   async toArray() {
-    let all = [];
+    let all = [], copied = false;
     while (await this.hasNext()) {
       const some = this.at ? this.docs.slice(this.at) : this.docs;
       this.at = this.docs.length;
-      all = all.length ? all.concat(some) : some;
+      if (!all.length) all = some;
+      else {
+        // the first batch is the cursor's own array: add to a copy of it
+        if (!copied) {
+          all = all.slice();
+          copied = true;
+        }
+        // one by one: concat for each batch copies all again, and push(...some) overflows the stack
+        for (const d of some) all.push(d);
+      }
     }
     return this.maps.length ? all.map((d) => this.value(d)) : all;
   }

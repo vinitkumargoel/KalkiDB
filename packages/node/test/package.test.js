@@ -102,6 +102,24 @@ test("cursors", async () => {
   assert.ok((await c.find({ g: 1 }).explain()).queryPlanner);
 });
 
+test("toArray over many batches", async () => {
+  await c.insertMany(Array.from({ length: 1000 }, (_, _id) => ({ _id })));
+  const ids = async (cursor) => (await cursor.toArray()).map((d) => d._id);
+  const from = (n) => Array.from({ length: 1000 - n }, (_, i) => n + i);
+  // the cursor's own first batch stays as it was
+  const whole = c.find().batchSize(3);
+  await whole.hasNext();
+  const first = whole.docs;
+  assert.deepEqual(await ids(whole), from(0));
+  assert.equal(first.length, 3);
+  const cursor = c.find().batchSize(10);
+  for (let i = 0; i < 14; i++) await cursor.next();
+  assert.deepEqual(await ids(cursor), from(14));
+  assert.deepEqual(await cursor.toArray(), []);
+  assert.deepEqual(await c.find().batchSize(3).map((d) => d._id).toArray(), from(0));
+  assert.deepEqual(await c.find({ _id: -1 }).batchSize(3).toArray(), []);
+});
+
 test("the program goes on while a long query runs", async () => {
   await c.insertOne({});
   let ticks = 0;
