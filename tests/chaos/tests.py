@@ -1099,7 +1099,19 @@ def shards_and_routers_die(cx):
             s.power_cut(cx.R)
         else:
             s.kill()
+        bad, t = [], None
         if cx.R.random() < 0.4:
-            move(cx, rs)
+            def go():
+                try:
+                    move(cx, rs)
+                except Exception as e:
+                    bad.append(e)
+            t = threading.Thread(target=go)  # it waits for whoever is down
+            t.start()
+            time.sleep(cx.R.random() * 0.5)
         s.start()
+        if t:
+            t.join()
+        if bad:
+            raise bad[0]
     return cx.storm(cx.sharded(disk_mb=1500), trouble, watch=3, every=(0.5, 2), processes=2)

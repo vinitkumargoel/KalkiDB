@@ -121,7 +121,9 @@ pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         work::look()?;
     }
     if let Some(e) = &s.failed {
-        return Err(e.clone());
+        // it was somebody else who could not be reached: asking this server again would not help
+        let away = mesh::lost(e.code) || mesh::deposed(e.code);
+        return Err(if away { Err { code: 125, ..e.clone() } } else { e.clone() });
     }
     if s.done && !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");
