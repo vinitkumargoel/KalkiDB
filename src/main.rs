@@ -118,6 +118,7 @@ mod redact;
 mod regex;
 mod repl;
 mod replay;
+mod restore;
 mod rights;
 mod round;
 mod route;
@@ -173,6 +174,10 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
                      opening it to other machines needs --auth
   --networkMessageCompressors <names>  how messages may be compressed for clients that ask for it (default: snappy,zstd,zlib), or disabled
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
+
+Undoing a mistake (docs/backups.md):
+  sandpiperdb restore --backup <dir> --changes <dir> --before <moment> --dbpath <new dir>
+                     makes a new data directory out of a backup and the changes that a later one holds, up to a moment
 
 Replica sets (transactions and change streams need one, if only of one member):
   --replSet <name>   be a member of the replica set with this name; replSetInitiate starts it
@@ -256,6 +261,9 @@ fn root_user() -> Option<(String, String)> {
     }
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("restore") {
+        return restore::command(std::env::args().skip(2));
+    }
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let root = root_user();
     auth |= root.is_some();

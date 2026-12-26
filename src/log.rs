@@ -359,7 +359,15 @@ fn write_list_to(dir: &Path, end: (u64, u64), seqs: impl Iterator<Item = u64>) -
 impl Log {
     /// Opens the directory and hands every intact record, oldest first, to `replay`. With `cut`, everything from the first
     /// record newer than that optime on is taken out of the log and given to `gone` instead.
-    pub fn open(dir: &str, cut: Option<u64>, mut replay: impl FnMut(&Log, u64, &Rec), mut gone: impl FnMut(&Rec)) -> io::Result<Log> {
+    pub fn open(dir: &str, cut: Option<u64>, replay: impl FnMut(&Log, u64, &Rec), gone: impl FnMut(&Rec)) -> io::Result<Log> {
+        Log::read(dir, false, cut, replay, gone)
+    }
+    /// Opens the directory for reading, and changes nothing in it. A group cut short at the end is still there, but not counted
+    /// in last(). Nothing may be written to this log.
+    pub fn look(dir: &str) -> io::Result<Log> {
+        Log::read(dir, true, None, |_, _, _| {}, |_| {})
+    }
+    fn read(dir: &str, only: bool, cut: Option<u64>, mut replay: impl FnMut(&Log, u64, &Rec), mut gone: impl FnMut(&Rec)) -> io::Result<Log> {
         let dir = PathBuf::from(dir);
         // SAFETY: reserves address space only.
         let base = unsafe { libc::mmap(std::ptr::null_mut(), SEG as usize * SLOTS, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
@@ -371,7 +379,7 @@ impl Log {
         for e in std::fs::read_dir(&dir)? {
             let path = e?.path();
             let Some(slot) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".seg")).and_then(|n| n.parse::<usize>().ok()) else { continue };
-            let file = File::options().read(true).write(true).open(&path)?;
+            let file = File::options().read(true).write(!only).open(&path)?;
             let len = file.metadata()?.len();
             let mut h = [0u8; SHDR as usize];
             if slot < SLOTS && len >= SHDR {
@@ -381,7 +389,9 @@ impl Log {
                 if len > SHDR && h.iter().any(|&b| b != 0) {
                     return Err(io::Error::other(format!("{} is not a SandpiperDB segment", path.display())));
                 }
-                std::fs::remove_file(&path)?; // created just before a crash, never used
+                if !only {
+                    std::fs::remove_file(&path)?; // created just before a crash, never used
+                }
                 continue;
             }
             taken[slot] = true;
@@ -499,7 +509,9 @@ impl Log {
                     // Power was lost before this segment reached the disk: nothing after it was promised to anyone.
                     eprintln!("recovery: dropping writes that had not reached the disk after segment {slot:05} byte {pos}");
                     for (_, (s, ..)) in std::mem::take(&mut found) {
-                        std::fs::remove_file(log.path(s))?;
+                        if !only {
+                            std::fs::remove_file(log.path(s))?;
+                        }
                         taken[s] = false;
                     }
                 }
@@ -507,7 +519,7 @@ impl Log {
             if is_last {
                 reached(*seq, pos)?;
             }
-            if pos < len {
+            if pos < len && !only {
                 if is_last && log.bytes(slot, pos, len).iter().any(|&b| b != 0) {
                     eprintln!("recovery: dropping a write cut short at segment {slot:05} byte {pos}");
                     // Whole records behind it mean more than a torn last write: keep the bytes for someone to look at.
@@ -525,7 +537,7 @@ impl Log {
                 break;
             }
         }
-        if cut_at.is_none() && !group.is_empty() {
+        if cut_at.is_none() && !group.is_empty() && !only {
             eprintln!("recovery: dropping a transaction whose commit was cut short");
             cut_at = Some(group[0]);
         }
@@ -568,7 +580,7 @@ impl Log {
             reached(0, 0)?;
         }
         // new records go behind its last one
-        let last = last.map(|(slot, seq, pos, file)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, file, pos)?))).transpose()?;
+        let last = last.filter(|_| !only).map(|(slot, seq, pos, file)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, file, pos)?))).transpose()?;
         log.marks = Mutex::new(marks);
         for a in [&log.ts, &log.safe_ts] {
             a.store(newest.ts, Relaxed);

@@ -65,7 +65,7 @@ pub struct Mark {
 fn repl<'a>(cx: &Cx<'a>) -> Res<&'a Arc<Repl>> {
     cx.srv.repl.as_ref().map_or_else(|| err(76, crate::repl::NONE), Ok)
 }
-enum Place {
+pub enum Place {
     Here((u64, u64)),
     /// The log no longer goes back that far.
     Gone,
@@ -73,7 +73,7 @@ enum Place {
     Differs,
 }
 /// Finds the end of the record with this optime.
-fn place(log: &Log, after: &Stamp) -> Place {
+pub fn place(log: &Log, after: &Stamp) -> Place {
     let (seq, before) = log.bottom();
     let mut at = log.seek(after.ts.saturating_sub(1));
     if at.0 <= seq {

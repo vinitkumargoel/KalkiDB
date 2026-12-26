@@ -155,7 +155,7 @@ A single server passes all our tests that kill it, cut its power, fill its disk 
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
-- [Backups](docs/backups.md): copying the data while it is in use, and restoring it
+- [Backups](docs/backups.md): copying the data while it is in use, restoring it, and undoing a mistake
 - [Limits](docs/limits.md): what differs from MongoDB
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests
 - How it works inside: [transactions and replication](docs/replication.md), [sharding](docs/sharding.md)
