@@ -30,6 +30,7 @@ mod query;
 mod regex;
 mod repl;
 mod rights;
+mod search;
 mod server;
 mod session;
 mod shape;

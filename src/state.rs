@@ -103,6 +103,7 @@ fn shape(m: &M, types: bool, o: &mut String) {
         M::Or(v) => write!(o, "or({})", list(v)),
         M::Not(m) => write!(o, "not({})", filter_shape(m, types)),
         M::Sample(_) => write!(o, "sample"),
+        M::Text(_) => write!(o, "text"),
         M::Expr(e) => write!(o, "expr({})", without_values(e, types)),
         M::Path(p, x) => {
             let _ = write!(o, "{:?}:", p.s);
@@ -406,7 +407,7 @@ pub fn count_settings() -> [i64; 3] {
 }
 /// The shape of a whole query. Values in stages other than $match count, because some of them say what a stage does.
 fn command_shape(name: &str, b: &[u8], db: &str) -> Res<String> {
-    let filter = |k: &str| crate::query::parse(opt_doc(b, k)).map(|m| filter_shape(&m, true));
+    let filter = |k: &str| crate::query::parse_find(opt_doc(b, k)).map(|m| filter_shape(&m, true));
     let mut o = format!("{name} {db}.{}", get(b, name.as_bytes()).map_or(String::new(), |e| json(&e)));
     match name {
         "find" => o += &filter("filter")?,
@@ -416,7 +417,7 @@ fn command_shape(name: &str, b: &[u8], db: &str) -> Res<String> {
                 let Some(e) = s.items().next() else { continue };
                 let _ = write!(o, "|{}", String::from_utf8_lossy(e.key));
                 match e.key {
-                    b"$match" if e.t == DOC => o += &filter_shape(&crate::query::parse(e.v)?, true),
+                    b"$match" if e.t == DOC => o += &filter_shape(&crate::query::parse_find(e.v)?, true),
                     b"$limit" | b"$skip" | b"$sample" => {}
                     _ => o += &json(&e),
                 }

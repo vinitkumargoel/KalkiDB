@@ -1688,6 +1688,16 @@ fn winning(p: Option<&Plan>, s: &Shape, c: Option<&Coll>, ran: Option<(i64, &Run
                 o.str("direction", if *back { "backward" } else { "forward" });
                 fetch = !covered;
             }
+            Access::Text(s) => {
+                o.str("stage", "TEXT_MATCH");
+                o.doc("indexPrefix", &s.prefix);
+                o.str("indexName", &s.name);
+                if let Some(q) = s.find.query() {
+                    o.doc("parsedTextQuery", &q.explain());
+                }
+                o.i32("textIndexVersion", s.find.version());
+                fetch = !matches!(s.rest, M::True);
+            }
             Access::Or(_) => o.str("stage", "OR"),
         }
         if let Some((_, r)) = ran {

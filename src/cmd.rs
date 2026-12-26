@@ -17,6 +17,7 @@ use crate::query::{self, M};
 use crate::oplog;
 use crate::repl::{self, Repl};
 use crate::rights::{self, On, Priv};
+use crate::search::absent;
 use crate::server;
 use crate::session::{self, Concern, W};
 use crate::shape;
@@ -1000,7 +1001,7 @@ impl<'a> Cx<'a> {
         if e.t != DOC {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }
-        let mut m = query::parse(e.v)?;
+        let mut m = query::parse_find(e.v)?;
         if m.has_expr() {
             let vars = self.vars(self.body)?;
             if !vars.is_empty() {
@@ -1306,6 +1307,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (q, proj) = find_query(cx, b)?;
     let single = opt_bool(b, "singleBatch", false);
     let batch = opt_int(b, "batchSize", 101);
+    absent(&q.filter, coll.as_ref(), &ns)?;
     let Some(coll) = coll else {
         cx.run.plan.push_str("EOF");
         return open_cursor(cx, Kind::List(vec![], 0), ns, 0, true, false, o);
@@ -1693,6 +1695,7 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     collate("count", cx.body, coll.as_deref())?;
     let filter = cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body), ..Default::default() };
+    absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     let n = match coll {
         Some(c) if c.is_view() => {
             let (mut n, most) = (-q.skip, if q.limit > 0 { q.limit } else { i64::MAX });
@@ -1717,6 +1720,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("distinct", cx.body, coll.as_deref())?;
     let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body), fields: Some(vec![key.into()]), ..Default::default() };
+    absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
     let (mut out, mut size) = (vec![], 0);
@@ -2116,7 +2120,9 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             }
             loop {
                 let (mut hits, mut modified) = (0, 0);
-                if let Some(c) = find_coll(&cx.srv.db, &cx.run, ns)? {
+                let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
+                absent(&q.filter, coll.as_ref(), ns)?;
+                if let Some(c) = coll {
                     let db = &cx.srv.db;
                     if many {
                         if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
@@ -2229,7 +2235,9 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             collate(name, s, find_coll(&cx.srv.db, &cx.run, ns)?.as_deref())?;
             let q = Query { filter: cx.filter(get(s, q))?, hint: hint(s), ..Default::default() };
             let db = &cx.srv.db;
-            let Some(c) = find_coll(db, &cx.run, ns)? else { return Ok(()) };
+            let coll = find_coll(db, &cx.run, ns)?;
+            absent(&q.filter, coll.as_ref(), ns)?;
+            let Some(c) = coll else { return Ok(()) };
             if !many {
                 *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old))?.is_some() as i64;
                 return Ok(());
@@ -2327,7 +2335,9 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     loop {
         let mark = o.len();
         let mut hit = false;
-        if let Some(c) = find_coll(&cx.srv.db, &cx.run, &ns)? {
+        let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
+        absent(&q.filter, coll.as_ref(), &ns)?;
+        if let Some(c) = coll {
             let db = &cx.srv.db;
             hit = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                 o.truncate(mark); // it may have had to wait and start over

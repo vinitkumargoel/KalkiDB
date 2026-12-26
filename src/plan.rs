@@ -4,6 +4,7 @@ use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::index::*;
 use crate::query::{Cmp, M, P, Path};
+use crate::search::{self, Search};
 use crate::spec::{Cover, Kind, Wild, wild_path};
 use crate::store::{Data, id_key};
 use crate::work;
@@ -30,6 +31,8 @@ pub enum Access {
         on_key: Option<Box<M>>,
         key_doc: Vec<u8>,
     },
+    /// The documents a $text finds.
+    Text(Box<Search>),
     /// One plan per $or branch.
     Or(Vec<Access>),
 }
@@ -51,7 +54,7 @@ struct Iv {
     lo: (Vec<u8>, bool),
     hi: (Vec<u8>, bool),
 }
-fn after(p: &[u8]) -> Vec<u8> {
+pub fn after(p: &[u8]) -> Vec<u8> {
     let mut v = p.to_vec();
     while let Some(b) = v.pop() {
         if b < 255 {
@@ -162,7 +165,7 @@ fn wordy(m: &M) -> bool {
     }
 }
 /// Does `m` (a condition every result meets) guarantee `want`?
-fn implies(all: &[M], want: &M) -> bool {
+pub fn implies(all: &[M], want: &M) -> bool {
     match want {
         M::True => true,
         M::And(v) => v.iter().all(|w| implies(all, w)),
@@ -241,7 +244,7 @@ pub fn filter_fields(m: &M, out: &mut Vec<String>) -> bool {
             out.push(p.s.clone());
             !matches!(x, P::Exists | P::Elem(_) | P::Size(_)) && !matches!(x, P::Type(t) if t.contains(&NULL))
         }
-        M::Expr(_) | M::Sample(_) => false,
+        M::Expr(_) | M::Sample(_) | M::Text(_) => false,
     }
 }
 
@@ -587,6 +590,21 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let ready = |access, sorted| Ok(Choice::Ready(Plan { access, sorted }));
     let all = w.filter.conjuncts();
     let natural = w.sort.first().filter(|s| s.0.s == "$natural").map(|s| s.1);
+    let text = w.filter.has_text();
+    if text {
+        if natural.is_some() {
+            return bad("text expression not allowed with $natural sort order");
+        }
+        if w.hint.is_some() {
+            return bad("text and hint not allowed in same query");
+        }
+        if let Some(M::Text(f)) = all.iter().find(|m| matches!(m, M::Text(_))) {
+            return match search::plan(d, f, all) {
+                Some(s) => ready(Access::Text(Box::new(s)), w.sort.is_empty()),
+                None => err(291, "error enumerating plans for query: planner returned error :: caused by :: failed to use text index to satisfy $text query (if text index is compound, are equality predicates given for all prefix fields?)"),
+            };
+        }
+    }
     let mut ps = vec![];
     preds(all, &mut ps);
     let by_id = |ps: &[Pred]| -> Option<Access> {
@@ -634,6 +652,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         return ready(Access::Scan { back }, true);
     }
     if hinted.as_deref().is_none_or(|h| h == "_id_")
+        && !text
         && (w.only.is_none() || all.len() == 1 || may("_id_", &crate::store::id_key()))
         && let Some(Access::Ids(mut v)) = by_id(&ps)
     {
@@ -663,7 +682,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let sorts = !w.sort.is_empty();
     if hinted.is_none() {
         c.retain(|c| c.bound > 0 || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w));
-    } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed)) {
+    } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Text(_))) {
         return err(291, "error enumerating plans for query: planner returned error :: caused by :: No query solutions");
     } else if c.is_empty() {
         // the hinted index exists but may leave rows out: read all of it, as MongoDB does
@@ -672,6 +691,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         }
     }
     let best = match c.len() {
+        _ if text => None,
         0 => None,
         1 => c.pop(),
         _ => {
@@ -696,6 +716,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if best.as_ref().is_none_or(|b| b.bound == 0) && hinted.is_none() {
         for m in all {
             let M::Or(v) = m else { continue };
+            if text && !m.has_text() {
+                continue;
+            }
             if v.len() > 1000 || w.filter.weight() > 5000 {
                 continue; // planning would cost more than it saves
             }
@@ -705,6 +728,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 Access::Ids(v) => v.len(),
                 _ => 0,
             };
+            let rest = || all.iter().filter(|x| matches!(x, M::Or(_)) && !std::ptr::eq(*x, m)).cloned();
             for b in v {
                 work::spend(1000)?;
                 if subs.iter().map(size).sum::<usize>() > 4 * MAX_RANGES {
@@ -720,6 +744,11 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                         subs.extend(v);
                         found += 1;
                     }
+                    Choice::Ready(Plan { access: Access::Text(mut s), .. }) => {
+                        s.rest = M::And(std::iter::once(s.rest).chain(rest()).collect());
+                        subs.push(Access::Text(s));
+                        found += 1;
+                    }
                     Choice::Ready(p) => {
                         subs.push(p.access);
                         found += 1;
@@ -730,6 +759,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 return ready(Access::Or(subs), !sorts);
             }
         }
+    }
+    if text {
+        return err(291, "error processing query: planner returned error :: caused by :: Failed to produce a solution for TEXT under OR - other non-TEXT clauses under OR have to be indexed as well.");
     }
     let Some(b) = best else { return ready(Access::Scan { back: false }, !sorts) };
     let covered = covers(b.i, w);
@@ -795,6 +827,7 @@ impl Access {
             Access::Ids(_) => "IXSCAN { _id: 1 }".into(),
             Access::Scan { .. } => "COLLSCAN".into(),
             Access::Index { key_doc, .. } => format!("IXSCAN {}", crate::expr::json(&El { t: DOC, key: b"", v: key_doc })),
+            Access::Text(s) => format!("IXSCAN {}", crate::expr::json(&El { t: DOC, key: b"", v: &s.key_doc })),
             Access::Or(v) => v.iter().map(Access::summary).collect::<Vec<_>>().join(", "),
         }
     }
