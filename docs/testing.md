@@ -27,6 +27,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |
 | `tests/faults.py` | faults that once hid damage, lost confirmed writes or kept a server from starting: damaged records, a catalog or a segment that was not flushed, unreadable pages, memory running out, a first copy that never ended |
 | `tests/expire.py` | expired documents (TTL) must go, and only they, while other work, transactions and a shutdown go on |
+| `tests/sweep.py` | makes every system call on the database directory fail in turn (`sweep.c`), once and for good, and checks after a restart that what was confirmed is there and what was refused is not |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
@@ -49,6 +50,25 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/driverspecs/run.py` | runs the tests that all of MongoDB's drivers share, with retries and failures made on purpose ([how](../tests/driverspecs/README.md)) |
 | `tests/documentdb/sql.py` | sends the 37,000 commands of DocumentDB's SQL tests to SandpiperDB and MongoDB and compares the answers |
 | `tests/harness/speed.py` | compares the speed and memory of two builds, or of a build and MongoDB, with one kind of query at a time and under load |
+
+## Checks on every change
+
+GitHub runs [these](../.github/workflows/checks.yml) for each pull request and each change to `main`: `cargo test --workspace`, `tests/sweep.py`, `tests/disk.py`
+with `fail` and `damage`, and a minute of `tests/crash.py`. The other tests need MongoDB, hours or root, so run those that fit your change yourself.
+
+To run the sweep, which takes about five minutes on four cores:
+
+```bash
+cargo build --features tiny-segments
+cc -shared -fPIC -O2 -o target/sweep.so tests/sweep.c -ldl
+python3 tests/sweep.py target/debug/sandpiperdb target/sweep.so 21000
+```
+
+It prints each failure that broke a promise in a form that repeats it alone. `new` is the situation it happened in:
+
+```bash
+ONLY="fsync directory:6:5:1" python3 tests/sweep.py target/debug/sandpiperdb target/sweep.so 21000 new
+```
 
 ## The last full run
 
