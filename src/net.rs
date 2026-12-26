@@ -20,7 +20,7 @@ const WAKE: u64 = u64::MAX;
 /// Listeners' tokens start here; below are the connections, by descriptor.
 const LISTENER: u64 = 1 << 32;
 /// Regular expressions and nested documents recurse.
-const STACK: usize = 16 << 20;
+pub const STACK: usize = 16 << 20;
 const MAX_POOL: usize = 128;
 /// The same in a sharded cluster, where most of them only wait for other servers, and while there are transactions: when all
 /// threads waited for one of these to end, the command that ends it would need another.

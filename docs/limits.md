@@ -20,6 +20,10 @@ What to know before you move an application over. [compatibility.md](compatibili
   name in the data folder, unless `allowDiskUse` is false. On a `mongos` router it can't. Every other stage, such as `$group`, and the results of a pipeline
   that ends in one of these stages may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
   The memory goes back to the system about a second after the query.
+- **A large `$group` or `$count` uses more than one core**, up to half of the machine's for all of them together, so that short commands beside
+  them keep the others. It does so when it reads a whole collection of 16,000 documents or more, and only `$match`, `$project`, `$set`, `$unset`,
+  `$unwind` or `$replaceRoot` come before it. It stays on one core when an index is read, in snapshots and transactions, on capped collections, inside
+  `$facet`, with JavaScript, with `$top`, `$bottom` and their kind, and once its groups go to disk.
 - No compression of data files.
 - At most 512 GB of data files.
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the

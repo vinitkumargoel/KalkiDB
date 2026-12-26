@@ -142,6 +142,10 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
 pub fn set_cluster_time(ts: u64) {
     CLUSTER.set(ts);
 }
+/// That time, for another thread that works for the command.
+pub fn cluster_time() -> u64 {
+    CLUSTER.get()
+}
 pub fn set_roles(v: Option<Arc<V<'static>>>) {
     ROLES.set(v);
 }
@@ -696,6 +700,10 @@ impl Ex {
             Ex::Call(f) => f.args.iter().collect(),
             Ex::Js(f) => f.args().into_iter().flatten().collect(),
         }
+    }
+    /// Is there JavaScript in it?
+    pub fn scripts(&self) -> bool {
+        matches!(self, Ex::Js(_)) || self.parts().into_iter().any(Ex::scripts)
     }
     /// Replaces variables with fixed values, before a sub-pipeline runs.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
