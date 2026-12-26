@@ -3,9 +3,11 @@ use crate::admin;
 use crate::agg::{self, Agg, Env};
 use crate::auth::{self, Scram};
 use crate::bson::*;
+use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, check_live};
 use crate::expr;
+use crate::options::{Options, invalid};
 use crate::project::Proj;
 use crate::query::{self, M};
 use crate::rights::{self, On, Priv};
@@ -15,6 +17,7 @@ use crate::tls::Tls;
 use crate::update::{Update, new_oid};
 use crate::users;
 use crate::work;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*};
@@ -174,6 +177,8 @@ pub struct Cur {
     light: bool,
     plan: String,
     command: Vec<u8>,
+    /// The collation it compares with.
+    rule: Rule,
 }
 
 /// One command on its way through.
@@ -191,6 +196,8 @@ pub struct Cx<'a> {
     pub ns: Option<String>,
     pub command: Option<Vec<u8>>,
     pub lsn: u64,
+    /// The reply is complete, with its "ok".
+    ok: bool,
     pub stats: &'a Stats,
     /// What an aggregation reads, for its cursor.
     needs: Vec<(String, &'static str)>,
@@ -390,7 +397,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, ns: None, command: None, lsn: 0, stats, needs: vec![] };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, ns: None, command: None, lsn: 0, ok: false, stats, needs: vec![] };
     let profiling = srv.db.profiling.load(Relaxed);
     let start = (profiling || pooled).then(Instant::now);
     let op = if pooled {
@@ -427,7 +434,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             Some(e)
         }
         Ok(()) => {
-            o.f64("ok", 1.0);
+            if !cx.ok {
+                o.f64("ok", 1.0);
+            }
             None
         }
     };
@@ -550,7 +559,6 @@ impl<'a> Cx<'a> {
         }
         for e in iter(self.body) {
             match e.key {
-                b"collation" => simple(&e)?,
                 b"readConcern" if e.t == DOC => match opt_str(e.v, "level") {
                     Some(l @ ("snapshot" | "linearizable")) => return err(123, format!("node needs to be a replica set member to use readConcern: {l}")),
                     None | Some("local" | "available" | "majority") => {}
@@ -619,7 +627,7 @@ impl<'a> Cx<'a> {
                     }
                 }
                 b"limit" | b"sampleId" if !update => {}
-                b"collation" => simple(&e)?,
+                b"collation" => {}
                 k => return err(40415, format!("BSON field '{0}.{0}s.{1}' is an unknown field.", self.name, String::from_utf8_lossy(k))),
             }
         }
@@ -665,7 +673,27 @@ fn options(name: &str) -> Option<&'static [&'static str]> {
         "getMore" => &["collection", "batchSize"],
         "killCursors" => &["cursors"],
         "explain" => &["verbosity"],
-        "create" => &["capped", "size", "max", "validator", "validationLevel", "validationAction", "indexOptionDefaults", "viewOn", "pipeline", "collation", "timeseries", "clusteredIndex", "expireAfterSeconds", "changeStreamPreAndPostImages", "storageEngine", "idIndex", "encryptedFields", "temp", "flags", "autoIndexId"],
+        "create" => &[
+            "capped",
+            "size",
+            "max",
+            "validator",
+            "validationLevel",
+            "validationAction",
+            "indexOptionDefaults",
+            "viewOn",
+            "pipeline",
+            "collation",
+            "timeseries",
+            "clusteredIndex",
+            "expireAfterSeconds",
+            "changeStreamPreAndPostImages",
+            "storageEngine",
+            "idIndex",
+            "encryptedFields",
+            "temp",
+            "flags",
+        ],
         "createIndexes" => &["indexes", "commitQuorum", "ignoreUnknownIndexOptions"],
         "dropIndexes" | "deleteIndexes" => &["index"],
         "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun"],
@@ -701,10 +729,21 @@ pub fn known(name: &str, body: &[u8]) -> Res<()> {
         None => Ok(()),
     }
 }
-pub fn simple(e: &El) -> Res<()> {
-    if e.t == DOC && !is_empty(e.v) && opt_str(e.v, "locale") != Some("simple") {
-        return err(115, "collations other than 'simple' are not supported");
+/// The collation a command or statement asks for. None: it leaves that to the collection.
+pub fn collation(name: &str, d: &[u8]) -> Res<Option<Rule>> {
+    match get(d, b"collation") {
+        None => Ok(None),
+        Some(e) if e.t == DOC && is_empty(e.v) => Ok(None),
+        Some(e) if e.t == DOC => collation::read(e.v).map(Some),
+        Some(e) => err(TYPE, format!("BSON field '{name}.collation' is the wrong type '{}', expected type 'object'", type_name(e.t))),
     }
+}
+/// Makes comparisons follow the collation that `d` asks for, or else the collection's own.
+pub fn collate(name: &str, d: &[u8], c: Option<&Coll>) -> Res<()> {
+    collation::set(match collation(name, d)? {
+        Some(r) => r,
+        None => c.and_then(|c| c.rule),
+    });
     Ok(())
 }
 /// The commands of MongoDB's stable API that exist here.
@@ -776,18 +815,35 @@ fn plain_id(b: &[u8]) -> Option<El<'_>> {
 fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (srv, b) = (cx.srv, cx.body);
     let ns = cx.ns()?;
-    let coll = srv.db.coll(&ns)?;
-    if coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
+    let coll = srv.db.any(&ns)?;
+    collate("find", b, coll.as_deref())?;
+    if coll.as_ref().is_some_and(|c| c.is_view()) || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
+        for k in ["min", "max", "returnKey", "showRecordId"] {
+            if get(b, k.as_bytes()).is_some_and(|e| if e.t == DOC { !is_empty(e.v) } else { e.truthy() }) {
+                return err(168, format!("Option {k} not supported in aggregation."));
+            }
+        }
+        if opt_bool(b, "tailable", false) {
+            return err(168, "Tailable cursors are not supported in aggregation.");
+        }
         let p = users::stages(b)?;
         let mut all = vec![];
         let d = all.begin();
         all.str("aggregate", cx.arg.as_str().unwrap());
         all.raw(ARRAY, b"pipeline", &p.b);
+        for k in ["collation", "hint", "let"] {
+            if let Some(e) = get(b, k.as_bytes()) {
+                all.el(&e);
+            }
+        }
+        if let Some(s) = get(b, b"sort").filter(|s| s.t == DOC && get(s.v, b"$natural").is_some()) {
+            all.doc("hint", s.v);
+        }
         all.end(d);
         let (a, ns) = open_agg(cx, &all)?;
         return open_cursor(cx, Kind::Agg(Box::new(a)), ns, opt_int(b, "batchSize", 101).max(0) as usize, opt_bool(b, "singleBatch", false), false, o);
     }
-    if let Some(id) = plain_id(b) {
+    if let Some(id) = plain_id(b).filter(|_| !coll.as_ref().is_some_and(|c| c.series)) {
         let proj = match get(b, b"projection") {
             Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
             _ => None,
@@ -845,8 +901,15 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         light,
         plan: String::new(),
         command: vec![],
+        rule: collation::current(),
     });
     let c = o.begin_el(DOC, b"cursor");
+    let lists = cx.name.starts_with("list"); // these say it in another order
+    let at = o.len() + 4;
+    if lists {
+        o.i64("id", 0);
+        o.str("ns", &cur.ns);
+    }
     let a = o.begin_el(ARRAY, b"firstBatch");
     let more = batch == 0 && !single && !matches!(&cur.kind, Kind::List(v, _) if v.is_empty()) || cur.fill(cx, batch, o)?;
     o.end(a);
@@ -863,8 +926,12 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         }
         cx.srv.cursors.lock().unwrap().insert(id, cur);
     }
-    o.i64("id", id);
-    o.str("ns", &ns);
+    if lists {
+        o[at..at + 8].copy_from_slice(&id.to_le_bytes());
+    } else {
+        o.i64("id", id);
+        o.str("ns", &ns);
+    }
     o.end(c);
     Ok(())
 }
@@ -950,6 +1017,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.run.budget = i64::MAX;
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
+    collation::set(cur.rule);
     let c = o.begin_el(DOC, b"cursor");
     let a = o.begin_el(ARRAY, b"nextBatch");
     let more = cur.fill(cx, batch, o)?;
@@ -992,7 +1060,7 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 
 /// Collections an aggregation reads besides its own, for the rights check.
-fn others(p: &El, out: &mut Vec<String>) {
+pub fn others(p: &El, out: &mut Vec<String>) {
     for s in p.items() {
         for e in s.items() {
             match e.key {
@@ -1023,6 +1091,13 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let srv = cx.srv;
     let from = get(body, b"aggregate").and_then(|e| e.as_str());
     let p = get(body, b"pipeline").unwrap_or(El::MISSING);
+    let coll = from.map_or(Ok(None), |n| srv.db.any(&format!("{}.{n}", cx.db)))?;
+    if let Some(v) = coll.as_deref().filter(|c| c.is_view())
+        && collation("aggregate", body)?.is_some_and(|r| !collation::same(r, v.rule))
+    {
+        return err(167, "Cannot override a view's default collation");
+    }
+    collate("aggregate", body, coll.as_deref())?;
     let mut stages = agg::parse(&p)?;
     let ns = format!("{}.{}", cx.db, from.unwrap_or("$cmd.aggregate"));
     if srv.auth {
@@ -1080,10 +1155,33 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub fn list(d: &[u8]) -> Docs<'_> {
     Docs::Seq(d)
 }
+/// Gives f the documents of a view that match, until it says stop.
+fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {
+    cx.run.heavy()?;
+    let mut env = Env { db: &cx.srv.db, run: &mut cx.run, dbname: cx.db };
+    let mut a = Agg::open(&mut env, cx.arg.as_str(), vec![agg::Stage::Match(m)], hint(cx.body), &mut |_, _| Ok(vec![]))?;
+    while let Some(d) = a.next(&mut env, 100)? {
+        if !f(d)? {
+            break;
+        }
+        a.took();
+    }
+    Ok(())
+}
 fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let coll = cx.srv.db.any(&cx.ns()?)?;
+    collate("count", cx.body, coll.as_deref())?;
     let filter = cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body), ..Default::default() };
-    let n = match cx.srv.db.coll(&cx.ns()?)? {
+    let n = match coll {
+        Some(c) if c.is_view() => {
+            let (mut n, most) = (-q.skip, if q.limit > 0 { q.limit } else { i64::MAX });
+            through(cx, q.filter, &mut |_| {
+                n += 1;
+                Ok(n < most)
+            })?;
+            n.max(0)
+        }
         Some(c) => exec::count(&cx.srv.db, &c, q, &mut cx.run)?,
         None => users::system(cx, cx.arg.as_str().unwrap())?.map_or(0, |d| list(&d).filter(|d| q.filter.matches(d)).count() as i64),
     };
@@ -1092,6 +1190,8 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(key) = opt_str(cx.body, "key") else { return err(40414, "BSON field 'distinct.key' is missing but a required field") };
+    let coll = cx.srv.db.any(&cx.ns()?)?;
+    collate("distinct", cx.body, coll.as_deref())?;
     let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body), fields: Some(vec![key.into()]), ..Default::default() };
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
@@ -1110,7 +1210,10 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         });
         if size > MAX_DOC { err(17217, "distinct too big, 16mb cap") } else { Ok(true) }
     };
-    if let Some(c) = cx.srv.db.coll(&cx.ns()?)? {
+    let view = coll.as_ref().is_some_and(|c| c.is_view());
+    if view {
+        through(cx, q.filter, &mut |d| take(d))?;
+    } else if let Some(c) = coll {
         Cursor::open(&cx.srv.db, c, q, &mut cx.run)?.each(&cx.srv.db, &mut cx.run, &mut |_, d| take(d))?;
     } else if let Some(all) = users::system(cx, cx.arg.as_str().unwrap())? {
         list(&all).filter(|d| q.filter.matches(d)).try_for_each(|d| take(d).map(|_| ()))?;
@@ -1121,6 +1224,10 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(17217, "distinct too big, 16mb cap");
     }
     o.raw(ARRAY, b"values", &v.b);
+    if view {
+        o.i32("ok", 1);
+        cx.ok = true;
+    }
     Ok(())
 }
 
@@ -1191,6 +1298,49 @@ fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
 fn writable(name: &str) -> Res<()> {
     if name.starts_with("system.") { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
 }
+/// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
+fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
+    if !c.choosy.load(Acquire) {
+        return Ok(Cow::Borrowed(doc));
+    }
+    let o = c.options();
+    let doc = match &o.series {
+        Some(s) => Cow::Owned(s.arrange(doc)?),
+        None => Cow::Borrowed(doc),
+    };
+    if !unchecked {
+        o.admit(&doc, old, &c.ns)?;
+    }
+    Ok(doc)
+}
+/// Refuses the changes a time series does not take: it has too many documents to look at each one's measurements.
+fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, upsert: bool) -> Res<()> {
+    let o = c.options();
+    let Some(s) = &o.series else { return Ok(()) };
+    let Some(u) = u else { return Ok(()) };
+    if !multi {
+        return invalid("Cannot perform a non-multi update on a time-series collection");
+    }
+    if upsert {
+        return invalid("Cannot perform an upsert on a time-series collection");
+    }
+    if u.t == ARRAY {
+        return invalid("Cannot perform an update on a time-series collection using a pipeline update");
+    }
+    if !query::is_ops(u) {
+        return invalid("Cannot perform an update on a time-series collection using a replacement document");
+    }
+    let Some(meta) = &s.meta else { return invalid(format!("Cannot perform an {name} on a time-series collection that does not have a metaField")) };
+    let mut f = vec![];
+    crate::plan::filter_fields(m, &mut f);
+    if m.has_expr() || f.iter().any(|f| !s.is_meta(f)) {
+        return invalid(format!("Cannot perform an update or delete on a time-series collection when querying on a field that is not the metaField '{meta}'"));
+    }
+    if u.items().flat_map(|x| x.items()).any(|x| !s.is_meta(&String::from_utf8_lossy(x.key))) {
+        return invalid(format!("Cannot perform an update on a time-series collection which updates a field that is not the metaField '{meta}'"));
+    }
+    Ok(())
+}
 fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     if let Some(r) = users::write(cx, o) {
@@ -1203,16 +1353,26 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut errs = WriteErrors::default();
     let (mut n, mut buf) = (0, vec![]);
     let db = &cx.srv.db;
-    let mut c = db.coll(&ns)?.map_or_else(|| db.create(&ns, None), Ok)?;
+    let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);
+    let mut c = match db.any(&ns)? {
+        Some(c) => c,
+        None => db.create(&ns, Options::default())?,
+    };
+    if c.is_view() {
+        for (i, _) in docs.by_ref().take(if ordered { 1 } else { usize::MAX }) {
+            errs.add(i, db.coll(&ns).err().unwrap())?;
+        }
+        while docs.next().is_some() {}
+    }
     'all: while docs.peek().is_some() {
         let mut d = c.change()?;
         if c.drop.load(Acquire) {
             drop(d);
-            c = db.create(&ns, None)?;
+            c = db.create(&ns, Options::default())?;
             continue;
         }
         for (i, doc) in docs.by_ref().take(64) {
-            let r = ready(doc, stamp, &mut buf).and_then(|x| d.insert(&db.log, &c, x));
+            let r = ready(doc, stamp, &mut buf).and_then(|x| fit(&c, x, None, unchecked)).and_then(|x| d.insert(&db.log, &c, &x));
             match r {
                 Ok(_) => n += 1,
                 Err(e) => {
@@ -1235,19 +1395,29 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 struct Changed {
     modified: bool,
 }
-fn put(db: &Db, c: &Coll, d: &mut Data, rid: u32, old: &[u8], new: &[u8]) -> Res<Changed> {
+/// Stores a document's new version. `by`: the command, and whether it may leave documents invalid.
+fn put(db: &Db, c: &Coll, d: &mut Data, rid: u32, old: &[u8], new: &[u8], by: (&str, bool)) -> Res<Changed> {
     if new == old {
         return Ok(Changed { modified: false });
     }
-    d.replace(&db.log, c, rid, new)?;
+    let new = fit(c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
+    d.replace(&db.log, c, rid, &new)?;
     Ok(Changed { modified: true })
+}
+fn refused(e: Err, by: &str) -> Err {
+    if e.code != 121 {
+        return e;
+    }
+    Err { msg: format!("Plan executor error during {by} :: caused by :: {}", e.msg), ..e }
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
 fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
     let db = &cx.srv.db;
     let new = u.upsert(&q.filter)?;
     check_id(&get(&new, b"_id").unwrap())?;
-    let c = db.coll(ns)?.map_or_else(|| db.create(ns, None), Ok)?;
+    let c = db.coll(ns)?.map_or_else(|| db.create(ns, Options::default()), Ok)?;
+    let by = if cx.name == "update" { "update" } else { "findAndModify" };
+    let new = fit(&c, &new, None, opt_bool(cx.body, "bypassDocumentValidation", false)).map_err(|e| refused(e, by))?.into_owned();
     let mut d = c.change()?;
     check_live(&c)?;
     if exec::exists_locked(db, &d, q, &mut cx.run)? {
@@ -1280,6 +1450,9 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let r = loop {
             let before = cx.run.changes;
             let mut one = || -> Res<()> {
+                let coll = cx.srv.db.coll(&ns)?;
+                collate("update.updates", s, coll.as_deref())?;
+                let by = ("update", opt_bool(cx.body, "bypassDocumentValidation", false));
                 let vars = cx.vars(cx.body)?;
                 let mut filter = cx.filter(get(s, b"q"))?;
                 if !vars.is_empty() {
@@ -1297,6 +1470,9 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 u.bind(&vars);
                 let many = opt_bool(s, "multi", false);
                 let up = opt_bool(s, "upsert", false);
+                if let Some(c) = coll.filter(|c| c.series) {
+                    series(&c, "update", &filter, get(s, b"u").as_ref(), many, up)?;
+                }
                 if many && matches!(u, Update::Replace(_)) {
                     return err(PARSE, "multi update is not supported for replacement-style update");
                 }
@@ -1312,14 +1488,14 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                             let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
                             exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
                                 let (new, wrote) = u.apply(old, &q.filter, false)?;
-                                modified += (put(db, &c, d, rid, old, &new)?.modified | wrote) as i64;
+                                modified += (put(db, &c, d, rid, old, &new, by)?.modified | wrote) as i64;
                                 hits += 1;
                                 Ok(())
                             })
                             .inspect_err(|_| n += hits)?;
                         } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                             let (new, wrote) = u.apply(old, &q.filter, false)?;
-                            Ok(put(db, &c, d, rid, old, &new)?.modified | wrote)
+                            Ok(put(db, &c, d, rid, old, &new, by)?.modified | wrote)
                         })? {
                             hits = 1;
                             modified += x as i64;
@@ -1385,6 +1561,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let r = loop {
             let before = cx.run.changes;
             let mut one = || -> Res<()> {
+                collate("delete.deletes", s, cx.srv.db.coll(&ns)?.as_deref())?;
                 let q = Query { filter: cx.filter(get(s, b"q"))?, hint: hint(s), ..Default::default() };
                 let limit = match get(s, b"limit").and_then(|l| l.as_i64()) {
                     Some(l @ (0 | 1)) => l,
@@ -1427,7 +1604,13 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (b, ns) = (cx.body, cx.ns()?);
     let name = cx.arg.as_str().unwrap();
     writable(name)?;
+    let coll = cx.srv.db.coll(&ns)?;
+    collate("findAndModify", b, coll.as_deref())?;
+    let by = ("findAndModify", opt_bool(b, "bypassDocumentValidation", false));
     let filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
+    if let Some(c) = coll.filter(|c| c.series) {
+        series(&c, "update", &filter, get(b, b"update").as_ref(), false, false)?;
+    }
     let (remove, new, up) = (opt_bool(b, "remove", false), opt_bool(b, "new", false), opt_bool(b, "upsert", false));
     let u = match get(b, b"update") {
         Some(_) if remove => return err(PARSE, "Cannot specify both an update and remove=true"),
@@ -1470,7 +1653,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 let (doc, _) = u.apply(old, &q.filter, false)?;
                 o.raw(DOC, b"value", &[]);
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
-                put(db, &c, d, rid, old, &doc)?;
+                put(db, &c, d, rid, old, &doc, by)?;
                 Ok(())
             })?
             .is_some();

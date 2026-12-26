@@ -1,5 +1,6 @@
 //! Runs queries: cursors over a plan, and the writes that start from a query.
 use crate::bson::*;
+use crate::collation;
 use crate::err::*;
 use crate::expr;
 use crate::index::NO_RID;
@@ -567,9 +568,13 @@ pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
 pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Data, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
     // Straight to one document: the common case.
     if let Some(id) = single_id(&q.filter) {
+        let mut d = c.change()?;
+        if d.loose || !collation::same(d.rule, collation::current()) {
+            drop(d);
+            return change_first(db, c, q, run, f);
+        }
         run.plan.clear();
         run.plan.push_str("IDHACK");
-        let mut d = c.change()?;
         check_live(c)?;
         run.keys += 1;
         let Some(rid) = d.find_id(&db.log, &id) else { return Ok(None) };
@@ -582,6 +587,9 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         run.changes += 1;
         return Ok(Some(r));
     }
+    change_first(db, c, q, run, f)
+}
+fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Data, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
     loop {
         let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), fields: None };
         let mut cu = Cursor::open(db, c.clone(), q2, run)?;
@@ -695,6 +703,7 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 pub fn begin(run: &mut Run, body: &[u8]) {
+    collation::set(None);
     expr::set_now(now_ms());
     let ms = opt_int(body, "maxTimeMS", 0);
     if ms > 0 {

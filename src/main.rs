@@ -16,6 +16,7 @@ mod index;
 mod lock;
 mod log;
 mod net;
+mod options;
 mod plan;
 mod project;
 mod query;

@@ -1,9 +1,10 @@
 //! Chooses how a query reaches its documents: by _id, through an index, or by reading the collection.
 use crate::bson::*;
+use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::index::*;
 use crate::query::{Cmp, M, P, Path};
-use crate::store::Data;
+use crate::store::{Data, id_key};
 use crate::work;
 
 /// Half-open range of index keys.
@@ -78,12 +79,17 @@ impl Iv {
     }
 }
 
-/// Index ranges for one test, or None when it does not narrow the index.
-fn bounds(p: &P) -> Option<Vec<Iv>> {
+/// Does how it compares depend on a collation?
+pub fn worded(v: &V) -> bool {
+    matches!(v.t, STR | SYMBOL) || matches!(v.t, DOC | ARRAY)
+}
+/// Index ranges for one test, or None when it does not narrow the index. `rule` is the index's collation.
+fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
+    let same = collation::same(rule, collation::current());
     Some(match p {
         P::Cmp(c, v) => {
             let e = v.el();
-            if matches!(v.t, ARRAY | MINKEY | MAXKEY | UNDEF | REGEX) {
+            if matches!(v.t, ARRAY | MINKEY | MAXKEY | UNDEF | REGEX) || !same && worded(v) {
                 return None;
             }
             if *c == Cmp::Eq {
@@ -101,18 +107,18 @@ fn bounds(p: &P) -> Option<Vec<Iv>> {
             }]
         }
         P::In(v, r) => {
-            if !r.is_empty() || v.iter().any(|v| matches!(v.t, ARRAY | MINKEY | MAXKEY | UNDEF | REGEX)) {
+            if !r.is_empty() || v.iter().any(|v| matches!(v.t, ARRAY | MINKEY | MAXKEY | UNDEF | REGEX) || !same && worded(v)) {
                 return None;
             }
             v.iter().map(|v| Iv::point(&v.el())).collect()
         }
         P::Regex(r, _) => match &r.prefix {
-            Some(s) => {
-                let mut k = Iv::point(&V::str(s).el()).lo.0;
+            Some(s) if rule.is_none() => {
+                let mut k = collation::under(None, || Iv::point(&V::str(s).el())).lo.0;
                 k.truncate(k.len() - 2);
                 vec![Iv { lo: (k.clone(), true), hi: (k, true) }]
             }
-            None => vec![Iv::class(15)],
+            _ => vec![Iv::class(15)],
         },
         P::Type(t) => {
             if t.iter().any(|t| matches!(*t, ARRAY | NULL | UNDEF)) {
@@ -142,6 +148,18 @@ fn both(a: Vec<Iv>, b: &[Iv]) -> Vec<Iv> {
     out
 }
 
+/// Does a filter compare strings?
+fn wordy(m: &M) -> bool {
+    match m {
+        M::And(v) | M::Or(v) => v.iter().any(wordy),
+        M::Not(m) => wordy(m),
+        M::Path(_, P::Cmp(_, v)) => worded(v),
+        M::Path(_, P::In(v, _)) => v.iter().any(worded),
+        M::Path(_, P::Elem(m)) => wordy(m),
+        M::Expr(_) => true,
+        _ => false,
+    }
+}
 /// Does `m` (a condition every result meets) guarantee `want`?
 fn implies(all: &[M], want: &M) -> bool {
     match want {
@@ -227,7 +245,8 @@ struct Cand<'a> {
 const MAX_RANGES: usize = 5000;
 
 fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Path, bool)]) -> Option<Cand<'a>> {
-    if i.def.partial.as_ref().is_some_and(|(_, m)| !implies(all, m)) {
+    let same = collation::same(i.def.rule, collation::current());
+    if i.def.partial.as_ref().is_some_and(|(_, m)| !implies(all, m) || !same && wordy(m)) {
         return None;
     }
     let mut fields: Vec<Option<Vec<Iv>>> = vec![];
@@ -237,7 +256,7 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
         let mut iv: Option<Vec<Iv>> = None;
         let mut elem = false;
         for (_, p, e) in ps.iter().filter(|p| p.0 == path.s && !shared) {
-            let Some(b) = bounds(p) else { continue };
+            let Some(b) = bounds(p, i.def.rule) else { continue };
             iv = Some(match iv {
                 None => b,
                 // conditions on one array may be met by different items, unless one $elemMatch holds both
@@ -364,7 +383,7 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[(String, &P, bool)], sort: &[(Pa
     // Does walking the index give the wanted order?
     let fixed = |n: usize| single.get(n) == Some(&true);
     let mut sorted = None;
-    if !i.multikey && !i.cut {
+    if !i.multikey && !i.cut && same {
         let mut back = None;
         let mut n = 0;
         let ok = sort.iter().all(|(p, desc)| {
@@ -425,15 +444,30 @@ pub struct Want<'a> {
 }
 
 pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
+    let c = pick(d, w)?;
+    // a clustered collection is read along its _ids
+    if d.clustered.is_some()
+        && let Choice::Ready(Plan { access: Access::Scan { back }, sorted }) = c
+    {
+        if !d.by_id.as_ref().is_some_and(|i| i.done()) {
+            return Ok(Choice::NeedById);
+        }
+        let access = Access::Index { name: "_id_".into(), ranges: vec![(vec![], vec![255; 8])], back, dedup: false, covered: false, on_key: None, key_doc: id_key() };
+        return Ok(Choice::Ready(Plan { access, sorted }));
+    }
+    Ok(c)
+}
+fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let ready = |access, sorted| Ok(Choice::Ready(Plan { access, sorted }));
     let all = w.filter.conjuncts();
     let natural = w.sort.first().filter(|s| s.0.s == "$natural").map(|s| s.1);
     let mut ps = vec![];
     preds(all, &mut ps);
     let by_id = |ps: &[(String, &P, bool)]| -> Option<Access> {
-        ps.iter().filter(|p| p.0 == "_id" && !p.2).find_map(|p| match p.1 {
-            P::Cmp(Cmp::Eq, v) if v.t != REGEX && v.t != ARRAY => Some(Access::Ids(vec![v.clone()])),
-            P::In(v, r) if r.is_empty() && !v.iter().any(|v| v.t == ARRAY || v.t == REGEX) => Some(Access::Ids(v.clone())),
+        let same = collation::same(d.rule, collation::current());
+        ps.iter().filter(|p| p.0 == "_id" && !p.2 && !d.loose).find_map(|p| match p.1 {
+            P::Cmp(Cmp::Eq, v) if v.t != REGEX && v.t != ARRAY && (same || !worded(v)) => Some(Access::Ids(vec![v.clone()])),
+            P::In(v, r) if r.is_empty() && !v.iter().any(|v| v.t == ARRAY || v.t == REGEX || !same && worded(v)) => Some(Access::Ids(v.clone())),
             _ => None,
         })
     };
@@ -441,7 +475,15 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
     if let Some(h) = w.hint {
         let found = match (h.t, h.as_str()) {
             (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: opt_int(h.v, "$natural", 1) < 0 }, w.sort.is_empty()),
-            (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &crate::store::id_key() }) => "_id_".to_string(),
+            (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &id_key() }) => "_id_".to_string(),
+            (_, Some(s)) if d.clustered.is_some() => (if d.clustered.as_deref() == Some(s) {
+                "_id_"
+            } else if d.ready().any(|i| i.def.name == s && !i.def.hidden) {
+                s
+            } else {
+                ""
+            })
+            .to_string(),
             (DOC, _) => d.ready().find(|i| El { t: DOC, key: b"", v: &i.def.key_doc }.same(h) && !i.def.hidden).map_or(String::new(), |i| i.def.name.clone()),
             (_, Some(s)) if s == "_id_" || d.ready().any(|i| i.def.name == s && !i.def.hidden) => s.to_string(),
             _ => String::new(),
@@ -472,7 +514,7 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         return ready(Access::Ids(v), sorted);
     }
     // _id order or ranges use an index built on first need
-    let wants_id = hinted.as_deref() == Some("_id_") || ps.iter().any(|p| p.0 == "_id" && bounds(p.1).is_some()) || w.sort.first().is_some_and(|s| s.0.s == "_id");
+    let wants_id = hinted.as_deref() == Some("_id_") || ps.iter().any(|p| p.0 == "_id" && bounds(p.1, d.rule).is_some()) || w.sort.first().is_some_and(|s| s.0.s == "_id");
     if wants_id && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
         return Ok(Choice::NeedById);
     }

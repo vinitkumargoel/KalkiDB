@@ -5,10 +5,12 @@
 use crate::auth::{self, Cred, Mech};
 use crate::bson::*;
 use crate::btree::Tree;
+use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::index::*;
 use crate::lock::{Lock, Reading, Writing};
 use crate::log::{DEL, Log, PUT};
+use crate::options::Options;
 use crate::work;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -27,6 +29,13 @@ pub struct Coll {
     pub uuid: [u8; 16],
     /// Most bytes and documents a capped collection keeps.
     pub capped: Option<(i64, i64)>,
+    options: RwLock<Arc<Options>>,
+    /// How strings compare unless a command says otherwise.
+    pub rule: Rule,
+    /// Is it a time series?
+    pub series: bool,
+    /// Is there more to a write here than storing the document: a validator, or measurements to arrange?
+    pub choosy: AtomicBool,
     data: Lock<Data>,
     /// The finished indexes as the catalog stores them.
     defs: Mutex<Vec<Vec<u8>>>,
@@ -40,6 +49,12 @@ pub struct Data {
     pub bytes: u64,
     /// Ordered _id index, built the first time a query wants _id order or a range of _ids.
     pub by_id: Option<Box<Index>>,
+    /// How _ids compare.
+    pub rule: Rule,
+    /// Several documents may have the same _id: those of a time series.
+    pub loose: bool,
+    /// Documents are read in the order of their _ids.
+    pub clustered: Option<String>,
     /// Counts changes, so work done under a read lock can tell whether it is stale.
     pub ver: u64,
     first: u32,
@@ -85,10 +100,30 @@ fn or_move<T>(got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
     }
 }
 impl Coll {
-    fn new(id: u32, ns: &str, uuid: [u8; 16], capped: Option<(i64, i64)>, data: Data) -> Coll {
-        let c = Coll { id, ns: ns.into(), uuid, capped, data: Lock::new(data), defs: Mutex::default(), drop: AtomicBool::new(false) };
+    fn new(id: u32, ns: &str, uuid: [u8; 16], options: Arc<Options>, data: Data) -> Coll {
+        let choosy = AtomicBool::new(options.check.is_some() || options.series.is_some());
+        let data = Data { rule: options.rule, loose: options.series.is_some(), clustered: options.clustered.clone(), ..data };
+        let c = Coll {
+            id,
+            ns: ns.into(),
+            uuid,
+            capped: options.capped,
+            rule: options.rule,
+            series: options.series.is_some(),
+            options: RwLock::new(options),
+            choosy,
+            data: Lock::new(data),
+            defs: Mutex::default(),
+            drop: AtomicBool::new(false),
+        };
         c.note(&c.read());
         c
+    }
+    pub fn options(&self) -> Arc<Options> {
+        self.options.read().unwrap().clone()
+    }
+    pub fn is_view(&self) -> bool {
+        self.id == 0
     }
     /// Waits as long as it takes. Only for the pool and background threads.
     pub fn read(&self) -> Reading<'_, Data> {
@@ -112,10 +147,7 @@ impl Coll {
         o.i64("id", self.id as i64);
         o.str("ns", &self.ns);
         o.raw(BIN, b"uuid", &[&[16, 0, 0, 0, 4][..], &self.uuid].concat());
-        if let Some((s, m)) = self.capped {
-            o.i64("size", s);
-            o.i64("max", m);
-        }
+        o.doc("options", &self.options().to_doc());
         let a = o.begin_el(ARRAY, b"idx");
         self.defs.lock().unwrap().iter().enumerate().for_each(|(i, d)| o.raw(DOC, &idx(i), d));
         o.end(a);
@@ -126,9 +158,12 @@ impl Coll {
     pub fn from_entry(e: &[u8]) -> Res<(Coll, Vec<Def>)> {
         let Some(ns) = opt_str(e, "ns") else { return bad("a collection has no name") };
         let uuid = get(e, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
-        let capped = get(e, b"size").map(|s| (s.as_i64().unwrap_or(0), opt_int(e, "max", 0)));
+        let mut options = Options::parse(opt_doc(e, "options"), ns)?;
+        if let Some(s) = get(e, b"size") {
+            options.capped = Some((s.as_i64().unwrap_or(0), opt_int(e, "max", 0))); // as catalogs had it at first
+        }
         let defs = get(e, b"idx").iter().flat_map(|i| i.items()).map(|i| Def::parse(i.v)).collect::<Res<_>>()?;
-        Ok((Coll::new(opt_int(e, "id", 0) as u32, ns, uuid, capped, Data::default()), defs))
+        Ok((Coll::new(opt_int(e, "id", 0) as u32, ns, uuid, Arc::new(options), Data::default()), defs))
     }
     /// Keeps what the catalog will say about the indexes up to date. Call after changing them, with the data locked.
     pub fn note(&self, d: &Data) {
@@ -388,7 +423,8 @@ impl Db {
                 let at = match r.kind {
                     PUT => {
                         log.info(off).live.fetch_add(r.size as u32, Relaxed);
-                        Some((get(r.data, b"_id").map_or(0, |e| e.hash()), off))
+                        let hash = collation::under(d.rule, || get(r.data, b"_id").map_or(0, |e| e.hash()));
+                        Some((hash, off))
                     }
                     _ => {
                         log.info(off).tomb.fetch_add(r.size as u32, Relaxed);
@@ -409,7 +445,8 @@ impl Db {
                     loop {
                         let Some((id, defs)) = work.lock().unwrap().pop() else { return };
                         let mut d = by_id[&id].write();
-                        d.ids.recovered(&log);
+                        let rule = d.rule;
+                        collation::under(rule, || d.ids.recovered(&log));
                         d.bytes = d.ids.loc.iter().filter(|&&l| l != 0).map(|&l| log.rec((l & ((1 << 36) - 1)) << 3).data.len() as u64).sum();
                         for def in defs {
                             match d.build(&log, def, &by_id[&id].ns, &mut || Ok(())) {
@@ -477,7 +514,18 @@ impl Db {
     pub fn change_catalog(&self) -> Writing<'_, Catalog> {
         self.cat.write(None).unwrap()
     }
+    /// The collection of this name; asking for a view is an error.
     pub fn coll(&self, ns: &str) -> Res<Option<Arc<Coll>>> {
+        match self.any(ns)? {
+            Some(c) if c.is_view() => err(166, format!("Namespace {ns} is a view, not a collection")),
+            c => Ok(c),
+        }
+    }
+    /// The collection or view of this name.
+    pub fn any(&self, ns: &str) -> Res<Option<Arc<Coll>>> {
+        if ns.ends_with(".system.views") {
+            return Ok(None); // its documents come from the catalog
+        }
         // each thread keeps the collections it found until the catalog changes
         thread_local! {
             static SEEN: std::cell::RefCell<(u64, HashMap<String, Arc<Coll>>)> = std::cell::RefCell::default();
@@ -512,7 +560,7 @@ impl Db {
         let b = s.f_frsize as u64;
         ((s.f_blocks - s.f_bfree) as u64 * b, s.f_blocks as u64 * b)
     }
-    pub fn create(&self, ns: &str, capped: Option<(i64, i64)>) -> Res<Arc<Coll>> {
+    pub fn create(&self, ns: &str, options: Options) -> Res<Arc<Coll>> {
         if !valid_ns(ns) {
             return err(73, format!("Invalid namespace specified '{ns}'"));
         }
@@ -526,24 +574,59 @@ impl Db {
         let mut uuid: [u8; 16] = random_bytes();
         uuid[6] = uuid[6] & 0x0F | 0x40;
         uuid[8] = uuid[8] & 0x3F | 0x80;
-        let c = Arc::new(Coll::new(cat.next, ns, uuid, capped, Data::default()));
-        cat.next += 1;
+        // a view has no records, so it needs no number
+        let id = if options.view.is_some() { 0 } else { cat.next };
+        let c = Arc::new(Coll::new(id, ns, uuid, Arc::new(options), Data::default()));
+        cat.next += (id != 0) as u32;
         cat.colls.insert(ns.into(), c.clone());
+        // the first view of a database brings the collection that lists them
+        let list = format!("{}.system.views", c.db_name());
+        let listed = !c.is_view() || cat.colls.contains_key(&list);
+        if !listed {
+            let v = Coll::new(cat.next, &list, uuid.map(|b| b ^ 0x55), Default::default(), Data::default());
+            cat.next += 1;
+            cat.colls.insert(list.clone(), Arc::new(v));
+        }
         // On disk before any document that names it.
         if let Err(e) = self.save(&cat) {
             cat.colls.remove(ns);
+            if !listed {
+                cat.colls.remove(&list);
+            }
             return Err(e);
         }
         Ok(c)
     }
+    /// Gives a collection or view other options.
+    pub fn alter(&self, c: &Coll, change: impl FnOnce(&mut Options) -> Res<()>) -> Res<()> {
+        let cat = self.change_catalog();
+        if c.drop.load(Acquire) {
+            return err(crate::exec::MOVED, "");
+        }
+        let old = c.options();
+        let mut new = (*old).clone();
+        change(&mut new)?;
+        c.choosy.store(new.check.is_some() || new.series.is_some(), Release);
+        *c.options.write().unwrap() = Arc::new(new);
+        self.save(&cat).inspect_err(|_| {
+            c.choosy.store(old.check.is_some() || old.series.is_some(), Release);
+            *c.options.write().unwrap() = old;
+        })
+    }
     pub fn drop_coll(&self, ns: &str) -> Res<Option<usize>> {
         let mut cat = self.change_catalog();
         let Some(c) = cat.colls.remove(ns) else { return Ok(None) };
+        let mut views = vec![];
+        if c.name() == "system.views" {
+            let all: Vec<String> = cat.colls.values().filter(|v| v.is_view() && v.db_name() == c.db_name()).map(|v| v.ns.clone()).collect();
+            views.extend(all.iter().filter_map(|n| cat.colls.remove(n)));
+        }
         if let Err(e) = self.save(&cat) {
             cat.colls.insert(ns.into(), c);
+            cat.colls.extend(views.into_iter().map(|v| (v.ns.clone(), v)));
             return Err(e);
         }
-        let n = c.defs.lock().unwrap().len() + 1;
+        let n = c.defs.lock().unwrap().len() + !(c.is_view() || c.series || c.options().clustered.is_some()) as usize;
         self.discard(c);
         Ok(Some(n))
     }
@@ -568,6 +651,9 @@ impl Db {
         }
         loop {
             let Some(c) = self.catalog()?.colls.get(from).cloned() else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
+            if c.is_view() {
+                return err(166, format!("Namespace {from} is a view, not a collection"));
+            }
             let mut d = c.write();
             if !c.drop.load(Acquire) {
                 return self.move_to(&c, &mut d, to, replace);
@@ -588,7 +674,7 @@ impl Db {
         }
         let old = cat.colls.remove(to);
         let here = cat.colls.remove(&c.ns);
-        let new = Arc::new(Coll::new(c.id, to, c.uuid, c.capped, std::mem::take(d)));
+        let new = Arc::new(Coll::new(c.id, to, c.uuid, c.options(), std::mem::take(d)));
         cat.colls.insert(to.into(), new.clone());
         if let Err(e) = self.save(&cat) {
             cat.colls.remove(to);
@@ -721,7 +807,7 @@ fn dup(ns: &str, i: &Def, doc: &[u8]) -> Err {
     Err { code: DUP, msg, extra }
 }
 fn id_def() -> Def {
-    Def { name: "_id_".into(), key: vec![(crate::query::Path::new("_id"), false)], key_doc: id_key(), unique: true, sparse: false, partial: None, ttl: None, hidden: false }
+    Def { name: "_id_".into(), key: vec![(crate::query::Path::new("_id"), false)], key_doc: id_key(), unique: true, ..Default::default() }
 }
 pub fn id_key() -> Vec<u8> {
     let mut o = Vec::new();
@@ -743,9 +829,16 @@ impl Data {
     pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
         self.ids.off(rid).map(|o| log.rec(o).data)
     }
+    /// Compares _ids the way this collection does.
+    fn by_rule<T>(&self, f: impl FnOnce() -> T) -> T {
+        if collation::same(self.rule, collation::current()) { f() } else { collation::under(self.rule, f) }
+    }
+    fn id_def(&self) -> Def {
+        Def { unique: !self.loose, rule: self.rule, ..id_def() }
+    }
     /// The document with this _id.
     pub fn find_id(&self, log: &Log, id: &El) -> Option<u32> {
-        self.ids.find(log, id, id.hash())
+        self.by_rule(|| self.ids.find(log, id, id.hash()))
     }
     /// Refuses keys another document already has in a unique index.
     fn check_unique(i: &Index, k: &Keys, me: u32, ns: &str, doc: &[u8]) -> Res<()> {
@@ -779,9 +872,14 @@ impl Data {
     /// Stores a new document, which must have an _id.
     pub fn insert(&mut self, log: &Log, c: &Coll, doc: &[u8]) -> Res<u32> {
         let id = get(doc, b"_id").unwrap();
-        let hash = id.hash();
-        if self.find_id(log, &id).is_some() {
-            return Err(dup(&c.ns, &id_def(), doc));
+        let hash = self.by_rule(|| id.hash());
+        if !self.loose && self.by_rule(|| self.ids.find(log, &id, hash)).is_some() {
+            let mut e = dup(&c.ns, &self.id_def(), doc);
+            if self.clustered.is_some() {
+                e.msg = e.msg.replacen(" index: _id_", "", 1) + " found value: {}";
+                e.extra.doc("foundValue", EMPTY);
+            }
+            return Err(e);
         }
         let rid = self.ids.next_rid();
         if rid == NO_RID {
@@ -792,6 +890,9 @@ impl Data {
             let k = i.keys(doc)?;
             Self::check_unique(i, &k, rid, &c.ns, doc)?;
             keys.push(k);
+        }
+        if self.clustered.is_some() && id.v.len() > 8 << 20 {
+            return err(5894900, format!("Size of RecordId ({}) is above limit of 8388608 bytes", id.v.len()));
         }
         Self::storable(doc)?;
         let off = log.put(PUT, c.id, rid, doc)?;
@@ -873,7 +974,8 @@ impl Data {
             }
         }
         self.bytes -= old.len() as u64;
-        self.ids.remove(rid, get(old, b"_id").map_or(0, |e| e.hash()));
+        let hash = self.by_rule(|| get(old, b"_id").map_or(0, |e| e.hash()));
+        self.ids.remove(rid, hash);
         self.busy = false;
         if self.ids.count == 0 {
             // an empty index can forget what it once held
@@ -1029,11 +1131,12 @@ impl Coll {
                 Some(i) if i.done() => return Ok(()),
                 Some(_) => {}
                 None if d.ids.count <= 2000 => {
-                    d.by_id = Some(Box::new(d.build(log, id_def(), "", tick)?));
+                    d.by_id = Some(Box::new(d.build(log, d.id_def(), "", tick)?));
                     return Ok(());
                 }
                 None => {
-                    d.by_id = Some(Box::new(Index { upto: 0, ..Index::new(id_def()) }));
+                    let def = d.id_def();
+                    d.by_id = Some(Box::new(Index { upto: 0, ..Index::new(def) }));
                     drop(d);
                     let r = self.fill(log, "_id_", |d, _| d.by_id.as_deref_mut(), tick);
                     if r.is_err() {

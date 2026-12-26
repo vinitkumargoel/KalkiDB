@@ -11,8 +11,9 @@
 use crate::bson::*;
 use crate::err::*;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::sync::Mutex;
 
 static DATA: &[u8] = include_bytes!("collation.bin");
 
@@ -339,7 +340,9 @@ fn find_locale(name: &str) -> Found {
     let record = |t: &str| typed(line, t).or_else(|| typed(root, t));
     let mut found = parts.join("_");
     let ty = [&ty[..], if ty.starts_with("search") { "search" } else { "" }, default].into_iter().find(|t| !t.is_empty() && record(t).is_some()).unwrap();
-    if ty != default {
+    if found == "zh" && ty == "stroke" {
+        found = "zh_Hant".into(); // whose own order it is
+    } else if ty != default {
         found = format!("{found}@collation={ty}");
     }
     match record(ty).unwrap() {
@@ -368,6 +371,78 @@ fn wrong_type<T>(e: &El, want: &str) -> Res<T> {
 }
 fn not_valid<T>(v: &str, field: &str) -> Res<T> {
     bad(format!("Enumeration value '{v}' for field 'collation.{field}' is not a valid value."))
+}
+
+/// A collation in force; None compares strings by their bytes.
+pub type Rule = Option<&'static Collation>;
+thread_local! {
+    static NOW: Cell<Rule> = const { Cell::new(None) };
+}
+/// The collation comparisons on this thread follow. A command sets it when it starts.
+#[inline]
+pub fn current() -> Rule {
+    NOW.get()
+}
+pub fn set(r: Rule) {
+    NOW.set(r);
+}
+/// Runs f with comparisons following r, whatever collation the command has: indexes and _ids have their own.
+#[inline]
+pub fn under<T>(r: Rule, f: impl FnOnce() -> T) -> T {
+    struct Back(Rule);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            NOW.set(self.0);
+        }
+    }
+    let _back = Back(NOW.replace(r));
+    f()
+}
+/// Do two collations order all strings the same way?
+#[inline]
+pub fn same(a: Rule, b: Rule) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => std::ptr::eq(a, b),
+        _ => false,
+    }
+}
+/// The collation a BSON document describes. Each one is kept for good, as there are only so many, so that comparing two is
+/// comparing addresses.
+pub fn read(doc: &[u8]) -> Res<Rule> {
+    static ALL: Mutex<Vec<&'static Collation>> = Mutex::new(vec![]);
+    let Some(c) = Collation::parse(doc)? else { return Ok(None) };
+    let mut all = ALL.lock().unwrap();
+    if let Some(x) = all.iter().find(|x| ***x == c) {
+        return Ok(Some(x));
+    }
+    let c: &'static Collation = Box::leak(Box::new(c));
+    all.push(c);
+    Ok(Some(c))
+}
+
+/// What a new collection's collation is: what is not given is as in English, not as the language has it.
+pub fn of_collection(doc: &[u8]) -> Res<Rule> {
+    if opt_str(doc, "locale").is_none_or(|l| l == "simple") {
+        return read(doc);
+    }
+    let mut o = Vec::with_capacity(200);
+    let d = o.begin();
+    let given = |k: &str| get(doc, k.as_bytes()).filter(|e| !e.is_nullish());
+    let known = ["locale", "caseLevel", "caseFirst", "strength", "numericOrdering", "alternate", "maxVariable", "normalization"];
+    for k in known {
+        match (given(k), k) {
+            (Some(e), _) => o.el(&e),
+            (None, "caseFirst") => o.str(k, "off"),
+            (None, "strength") => o.i32(k, 3),
+            (None, "alternate") => o.str(k, "non-ignorable"),
+            (None, "maxVariable") => o.str(k, "punct"),
+            _ => o.bool(k, false),
+        }
+    }
+    iter(doc).filter(|e| !known.iter().any(|k| k.as_bytes() == e.key)).for_each(|e| o.el(&e));
+    o.end(d);
+    read(&o)
 }
 
 impl Collation {
@@ -1472,6 +1547,10 @@ mod tests {
             let (name, default) = (w.next().unwrap(), w.next().unwrap());
             for (ty, _) in w.chain(root.split(' ').skip(1)).filter_map(|t| t.split_once('=')).filter(|t| t.1 != "255") {
                 let locale = if ty == default { name.into() } else { format!("{name}@collation={ty}") };
+                if locale == "zh@collation=stroke" {
+                    assert!(parse(&locale, |_| ()).is_err()); // its name is zh_Hant
+                    continue;
+                }
                 let c = parse(&locale, |_| ()).unwrap().unwrap();
                 let texts = ["ch", "cH", "c\u{327}h", "ll", "aa", "dž", "가힣", "ㄱ", "ー", "ナー", "\u{f71}\u{301}\u{f72}", "ក្ក", "l·l", "👩\u{200d}👧", "中", "\u{fdd0}A", "\u{10ffff}", "a\0b", "ffi", "عربي"];
                 for a in texts {
