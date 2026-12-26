@@ -103,6 +103,7 @@ pub fn reaches(p: &El) -> bool {
             b"$group" => return e.items().next().is_some() && get(e.v, b"_id").is_some_and(|k| new(&k)) && new_accs(e.items().filter(|x| x.key != b"_id")),
             b"$bucket" => return get(e.v, b"groupBy").is_some_and(|k| new(&k)) && get(e.v, b"output").is_none_or(|o| new_accs(o.items())),
             b"$sortByCount" => return new(&e),
+            b"$count" => return true,
             _ => false,
         };
         if !ok {

@@ -373,6 +373,8 @@ impl<'a> El<'a> {
             30 => rd32(self.v).cmp(&rd32(o.v)).then_with(|| self.v[4..].cmp(&o.v[4..])),
             45 => (rd64(self.v) as i64).cmp(&(rd64(o.v) as i64)),
             47 => rd64(self.v).cmp(&rd64(o.v)),
+            // null and the like: comparing no bytes at no address is slow on some processors (100 ns)
+            _ if self.v.is_empty() || o.v.is_empty() => self.v.len().cmp(&o.v.len()),
             _ => self.v.cmp(o.v),
         }
     }
