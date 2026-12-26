@@ -115,6 +115,8 @@ pub struct Tls {
 #[derive(Clone)]
 struct Loaded {
     config: Arc<ServerConfig>,
+    /// The same for browsers, which are not asked for a certificate.
+    web: Arc<ServerConfig>,
     /// For connections this server opens, to other members of its replica set.
     out: Arc<ClientConfig>,
     check: Arc<dyn ClientCertVerifier>,
@@ -293,13 +295,19 @@ fn load(o: &Options) -> Result<Loaded, String> {
         .with_custom_certificate_verifier(others)
         .with_client_auth_cert(shown, shown_key)
         .map_err(|e| format!("{}: {e}", if o.member.is_empty() { &o.cert } else { &o.member }))?;
+    let web = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&versions)
+        .map_err(|e| format!("--tlsDisabledProtocols: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(chain.clone(), own.clone_key())
+        .map_err(|e| format!("{}: {e}", o.cert))?;
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&versions)
         .map_err(|e| format!("--tlsDisabledProtocols: {e}"))?
         .with_client_cert_verifier(asked)
         .with_single_cert(chain, own)
         .map_err(|e| format!("{}: {e}", o.cert))?;
-    Ok(Loaded { config: Arc::new(config), out: Arc::new(out), check, subject: about.name, expires: about.end })
+    Ok(Loaded { config: Arc::new(config), web: Arc::new(web), out: Arc::new(out), check, subject: about.name, expires: about.end })
 }
 fn in_time(path: &str, c: &Cert) -> Result<(), String> {
     let now = crate::exec::now_ms();
@@ -377,8 +385,15 @@ pub struct Secure {
 const CHUNK: usize = 256 << 10;
 impl Secure {
     pub fn new(t: &Tls) -> io::Result<Secure> {
+        Secure::with(t, |l| &l.config)
+    }
+    /// For a browser, which needs no certificate of its own.
+    pub fn web(t: &Tls) -> io::Result<Secure> {
+        Secure::with(t, |l| &l.web)
+    }
+    fn with(t: &Tls, which: fn(&Loaded) -> &Arc<ServerConfig>) -> io::Result<Secure> {
         let n = t.now.read().unwrap().clone();
-        let mut conn = ServerConnection::new(n.config).map_err(io::Error::other)?;
+        let mut conn = ServerConnection::new(which(&n).clone()).map_err(io::Error::other)?;
         conn.set_buffer_limit(Some(CHUNK));
         Ok(Secure { conn, check: n.check, ready: false })
     }

@@ -53,6 +53,7 @@ mod graph;
 mod guard;
 mod hash;
 mod heap;
+mod held;
 mod hyperbolic;
 mod ids;
 mod index;
@@ -98,6 +99,7 @@ mod pull;
 mod quad;
 mod quad_fn;
 mod query;
+mod recent;
 mod redact;
 mod regex;
 mod repl;
@@ -134,6 +136,7 @@ mod update;
 mod upkeep;
 mod users;
 mod vector;
+mod web;
 mod window;
 mod window_parse;
 mod work;
@@ -150,6 +153,8 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --threads <n>      event loops (default: one per core)
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
   --auth             require users to sign in
+  --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
+                     opening it to other machines needs --auth
   --networkMessageCompressors <names>  how messages may be compressed for clients that ask for it (default: snappy,zstd,zlib), or disabled
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
 
@@ -176,7 +181,12 @@ Encrypted connections:
   --tlsAllowInvalidCertificates             let in clients whose certificate does not hold
   --tlsDisabledProtocols <list>             TLS1_2 or TLS1_3; older ones are always off
   --tlsLogVersions <list>                   note clients that use TLS1_2 or TLS1_3 in the log
-  The older names of these options (--sslMode requireSSL, --sslPEMKeyFile and so on) work too.";
+  The older names of these options (--sslMode requireSSL, --sslPEMKeyFile and so on) work too.
+
+Environment:
+  SANDPIPERDB_ROOT_USERNAME, SANDPIPERDB_ROOT_PASSWORD
+                     turn on --auth, and make this user, who may do everything, when there are no users yet;
+                     SANDPIPERDB_ROOT_PASSWORD_FILE names a file with the password instead";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
@@ -219,8 +229,21 @@ fn parsed(dir: &str, port: u16, bind: &str, auth: bool, tls: &tls::Options) -> V
     o.end(all);
     o
 }
+/// The first user, as the environment names them.
+fn root_user() -> Option<(String, String)> {
+    let get = |k: &str| std::env::var(format!("SANDPIPERDB_ROOT_{k}")).ok().filter(|v| !v.is_empty());
+    let file = get("PASSWORD_FILE").map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| fail(format!("SANDPIPERDB_ROOT_PASSWORD_FILE {f}: {e}"))).trim_end_matches(['\r', '\n']).to_string());
+    match (get("USERNAME"), get("PASSWORD").or(file)) {
+        (Some(n), Some(p)) => Some((n, p)),
+        (None, None) => None,
+        _ => fail("SANDPIPERDB_ROOT_USERNAME and SANDPIPERDB_ROOT_PASSWORD have to be set together"),
+    }
+}
 fn main() {
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
+    let root = root_user();
+    auth |= root.is_some();
+    let mut dash = None;
     let mut key = false;
     let mut max = None;
     let mut tls = tls::Options::default();
@@ -252,6 +275,7 @@ fn main() {
                 }
             }
             "--auth" => auth = true,
+            "--dashboard" => dash = Some(val()),
             "--shardsvr" => part(mesh::Part::Shard),
             "--configsvr" => part(mesh::Part::Config),
             "--configdb" => {
@@ -331,6 +355,13 @@ fn main() {
         let c = srv.db.catalog().unwrap();
         (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())
     };
+    if let Some((name, pw)) = root.filter(|_| !srv.settled.load(Relaxed)) {
+        if srv.repl.is_some() {
+            fail("SANDPIPERDB_ROOT_USERNAME can't make a user in a replica set: run rs.initiate() from this machine, then create the user");
+        }
+        web::make_root(&srv, &name, &pw).unwrap_or_else(|e| fail(format!("SANDPIPERDB_ROOT_USERNAME: {}", e.msg)));
+        server::say('I', "ACCESS", &format!("made the first user, {name}"));
+    }
     let msg = format!(
         "sandpiperdb {}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
         env!("CARGO_PKG_VERSION"),
@@ -338,6 +369,16 @@ fn main() {
         if auth { "" } else { ", no sign-in required" }
     );
     server::say('I', "CONTROL", &msg);
+    let given = dash.is_some();
+    // (a server in a sharded cluster has none unless it is asked for)
+    let at = dash.or_else(|| port.checked_add(1000).filter(|_| role == mesh::Part::None).map(|p| format!("127.0.0.1:{p}"))).filter(|a| a != "off");
+    if let Some(at) = at {
+        match web::listen(&at, auth).and_then(|l| web::start(&srv, l)) {
+            Err(e) if given => fail(format!("--dashboard {at}: {e}")),
+            Err(e) => server::say('I', "CONTROL", &format!("no dashboard: {at}: {e}. --dashboard names another address")),
+            Ok(()) => {}
+        }
+    }
     let end = net::serve(srv, &bind, threads, parsed);
     own_dir.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
     if let Err(e) = end {
