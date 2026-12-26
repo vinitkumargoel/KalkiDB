@@ -114,6 +114,7 @@ class Side:
         self.process, self.port, self.auth, self.name, self.case = process, process.port, pair.auth, db, case
         self.ca, self.client_pem = pair.ca, pair.client_pem
         self.wires, self.replies, self.threads, self.clients = {}, {}, {}, []
+        self.open = {}   # transactions that the case has used
         self.timeout = case.get("timeout", 60)
     def close(self):
         for t, _ in self.threads.values(): t.join(1)
@@ -135,6 +136,7 @@ class Side:
         return v
     def send(self, cmd, wire=None):
         cmd = self.fill(cmd); cmd = {**cmd, "$db": cmd.get("$db", self.name)}
+        if {"autocommit", "lsid", "txnNumber"} <= cmd.keys(): self.open[repr((cmd["lsid"], cmd["txnNumber"]))] = {k: cmd[k] for k in ("lsid", "txnNumber", "autocommit")}
         return (wire or self.wire()).run(cmd)
     def must(self, cmd):
         r = self.send(cmd)
@@ -195,6 +197,7 @@ class Side:
             out.append(f"{name} ({c['type']}) {text(c['options'])}\n  indexes: {sorted(map(text, ix))}\n  documents: {sorted(map(text, docs))}")
         return Answer("ok", "\n".join(sorted(out)))
     def drop(self):
+        for t in list(self.open.values()): self.send({"abortTransaction": 1, **t, "$db": "admin"})   # one left open would hold up the drop; for one that has ended this is refused
         names = [self.name]
         if "@db_" in repr(self.case): names = [d["name"] for d in self.send({"listDatabases": 1, "nameOnly": True, "$db": "admin"}).get("databases", []) if d["name"].startswith(self.name)]
         for n in names:

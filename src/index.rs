@@ -1,6 +1,7 @@
 //! Per-collection indexes: record ids to log offsets, _id to record id, and ordered secondary indexes.
 use crate::bson::*;
 use crate::btree::Tree;
+use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::log::Log;
 use crate::query::{self, M, Path, key_str, seg_index};
@@ -25,6 +26,8 @@ struct Part {
 pub struct Ids {
     pub loc: Vec<u64>,
     free: Vec<u32>,
+    /// Another member chose the record ids, so `free` has yet to be worked out.
+    loose: bool,
     parts: Vec<Part>,
     pub count: usize,
 }
@@ -75,18 +78,26 @@ impl Ids {
     }
     /// The record id the next new document will get. Freed ids are reused only once they are plentiful, so that small
     /// collections list in insertion order.
-    pub fn next_rid(&self) -> u32 {
+    pub fn next_rid(&mut self) -> u32 {
+        if self.loose {
+            self.loose = false;
+            self.free = (0..self.loc.len() as u32).rev().filter(|&r| self.loc[r as usize] == 0).collect();
+        }
         match self.free.last() {
             Some(&r) if self.free.len() > 1024 + self.count / 4 => r,
             _ => self.loc.len() as u32,
         }
     }
-    /// Adds a document stored at off under next_rid().
+    /// Adds a document stored at off, under next_rid() or an id chosen elsewhere.
     pub fn add(&mut self, rid: u32, hash: u64, off: u64) {
         if rid as usize == self.loc.len() {
             self.loc.push(0);
-        } else {
+        } else if self.free.last() == Some(&rid) {
             self.free.pop();
+        } else {
+            self.loose = true;
+            self.free = vec![];
+            self.loc.resize(self.loc.len().max(rid as usize + 1), 0);
         }
         self.loc[rid as usize] = split(hash).0 << OFF_BITS | off >> 3;
         self.link(rid, split(hash).1);
@@ -133,7 +144,9 @@ impl Ids {
         }
         p.count -= 1;
         self.loc[rid as usize] = 0;
-        self.free.push(rid);
+        if !self.loose {
+            self.free.push(rid);
+        }
         self.count -= 1;
         if self.count == 0 {
             *self = Ids::default();
@@ -185,6 +198,7 @@ impl Part {
 /// Longest key stored whole; longer ones end in a hash of the rest, which keeps equality but not order.
 pub const MAX_KEY: usize = 1024;
 
+#[derive(Default)]
 pub struct Def {
     pub name: String,
     pub key: Vec<(Path, bool)>,
@@ -196,6 +210,8 @@ pub struct Def {
     pub partial: Option<(Vec<u8>, M)>,
     pub ttl: Option<i64>,
     pub hidden: bool,
+    /// How strings compare in it.
+    pub rule: Rule,
 }
 impl Def {
     pub fn parse(d: &[u8]) -> Res<Def> {
@@ -229,7 +245,12 @@ impl Def {
         }
         let auto = || iter(k.v).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), crate::expr::to_string(&e).unwrap_or_default())).collect::<Vec<_>>().join("_");
         let name = opt_str(d, "name").map(str::to_string).unwrap_or_else(auto).replace('\0', "");
-        for (o, what) in [("collation", "collation"), ("wildcardProjection", "wildcardProjection")] {
+        let rule = match get(d, b"collation") {
+            None => None,
+            Some(c) if c.t == DOC => collation::read(c.v)?,
+            Some(c) => return err(TYPE, format!("The field 'collation' must be an object, but got {}", type_name(c.t))),
+        };
+        for (o, what) in [("wildcardProjection", "wildcardProjection")] {
             if let Some(c) = get(d, o.as_bytes())
                 && !(c.t == DOC && opt_str(c.v, "locale") == Some("simple"))
                 && c.truthy()
@@ -239,7 +260,7 @@ impl Def {
         }
         let partial = match get(d, b"partialFilterExpression") {
             None => None,
-            Some(p) if p.t == DOC => Some((p.v.to_vec(), query::parse(p.v)?)),
+            Some(p) if p.t == DOC => Some((p.v.to_vec(), collation::under(rule, || query::parse(p.v))?)),
             Some(_) => return err(TYPE, "The field 'partialFilterExpression' must be an object"),
         };
         let sparse = opt_bool(d, "sparse", false);
@@ -254,7 +275,7 @@ impl Def {
         if ttl.is_some() && key.len() > 1 {
             return err(67, "TTL indexes are single-field indexes, compound indexes do not support TTL");
         }
-        Ok(Def { name, key, key_doc: k.v.to_vec(), unique: opt_bool(d, "unique", false), prepare: opt_bool(d, "prepareUnique", false), sparse, partial, ttl, hidden: opt_bool(d, "hidden", false) })
+        Ok(Def { name, key, key_doc: k.v.to_vec(), unique: opt_bool(d, "unique", false), prepare: opt_bool(d, "prepareUnique", false), sparse, partial, ttl, hidden: opt_bool(d, "hidden", false), rule })
     }
     pub fn to_doc(&self) -> Vec<u8> {
         let mut o = Vec::new();
@@ -279,6 +300,9 @@ impl Def {
         }
         if let Some(t) = self.ttl {
             o.int("expireAfterSeconds", t);
+        }
+        if let Some(c) = self.rule {
+            o.doc("collation", &c.to_doc());
         }
         o.end(d);
         o
@@ -362,6 +386,15 @@ impl Index {
             self.tree.insert(key);
         }
     }
+    /// Records under a key.
+    pub fn holders(&self, key: &[u8]) -> Vec<u32> {
+        let (mut b, mut p, mut v) = (vec![], self.tree.seek(key), vec![]);
+        while self.tree.read(p, &mut b) && b.starts_with(key) && b.len() == key.len() + 4 {
+            v.push(u32::from_be_bytes(b[key.len()..].try_into().unwrap()));
+            p = self.tree.next(p);
+        }
+        v
+    }
     /// Folds in what a document's keys said about types and shape.
     pub fn note(&mut self, k: &Keys) {
         self.multikey |= k.multikey;
@@ -392,6 +425,9 @@ impl Index {
 }
 impl Def {
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
+        if collation::same(self.rule, collation::current()) { self.make(doc) } else { collation::under(self.rule, || self.make(doc)) }
+    }
+    fn make(&self, doc: &[u8]) -> Res<Keys> {
         let mut k = Keys { seen: vec![0; self.key.len()], ..Default::default() };
         if self.partial.as_ref().is_some_and(|(_, m)| !m.matches(doc)) {
             return Ok(k);
@@ -459,6 +495,7 @@ impl Def {
                     DOUBLE => SEEN_F64,
                     NULL => SEEN_NULL,
                     MISSING => SEEN_MISSING,
+                    STR if self.rule.is_some() => SEEN_OTHER,
                     STR | OID | BOOL | DATE | MINKEY | MAXKEY => 0,
                     _ => SEEN_OTHER,
                 };
@@ -521,6 +558,6 @@ pub fn cut_key(k: &mut Vec<u8>) {
 
 /// Every key a compound sort could give a document whose sort fields share an array.
 pub fn sort_keys(doc: &[u8], sort: &[(Path, bool)]) -> Res<Vec<Vec<u8>>> {
-    let d = Def { name: String::new(), key: sort.to_vec(), key_doc: vec![], unique: false, prepare: false, sparse: false, partial: None, ttl: None, hidden: false };
+    let d = Def { key: sort.to_vec(), rule: collation::current(), ..Default::default() };
     Ok(d.keys(doc)?.v)
 }

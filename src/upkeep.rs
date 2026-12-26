@@ -5,6 +5,7 @@ use crate::err::*;
 use crate::exec::check_live;
 use crate::hash::{Md5, hex};
 use crate::index::{Def, Index};
+use crate::options::Options;
 use crate::rights::On;
 use crate::store::{Coll, Data, valid_ns};
 use std::sync::Arc;
@@ -127,20 +128,27 @@ fn the(cx: &Cx, code: i32, msg: impl Fn(&str) -> String) -> Res<Arc<Coll>> {
     cx.srv.db.coll(&ns)?.map_or_else(|| err(code, msg(&ns)), Ok)
 }
 fn re_index(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if cx.srv.repl.is_some() {
+        return err(20, "reIndex is only allowed on a standalone mongod instance.");
+    }
     let c = the(cx, NS_NOT_FOUND, |_| "collection does not exist".into())?;
     rebuild(cx, &c)?;
     let d = c.read();
-    let n = d.ready().count() as i32 + 1;
-    o.i32("nIndexesWas", n);
-    o.i32("nIndexes", n);
-    let all = [crate::admin::id_spec()].into_iter().chain(d.ready().map(|i| i.def.to_doc()));
-    o.raw(ARRAY, b"indexes", &V::array(all.map(|x| V::own(DOC, x))).b);
+    let all = specs(&c, &d);
+    o.i32("nIndexesWas", all.len() as i32);
+    o.i32("nIndexes", all.len() as i32);
+    o.raw(ARRAY, b"indexes", &V::array(all.into_iter().map(|x| V::own(DOC, x))).b);
     Ok(())
+}
+/// The indexes of a collection. Clustered and time series ones have none on _id.
+fn specs(c: &Coll, d: &Data) -> Vec<Vec<u8>> {
+    let own = (d.clustered.is_none() && !d.loose).then(|| crate::admin::id_spec(c.rule));
+    own.into_iter().chain(d.ready().map(|i| i.def.to_doc())).collect()
 }
 /// Builds the indexes of a collection again from its documents.
 fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     let log = &cx.srv.db.log;
-    let mut d = c.write();
+    let mut d = cx.srv.db.take(c)?;
     check_live(c)?;
     if let Some(i) = d.idx.iter().find(|i| !i.done()) {
         return err(12586, format!("cannot perform operation: an index build is currently running: {}", i.def.name));
@@ -148,6 +156,7 @@ fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     let new = d.idx.iter().map(|i| d.build(log, Def::parse(&i.def.to_doc())?, &c.ns, &mut || cx.run.tick(0))).collect::<Res<Vec<_>>>()?;
     d.idx = new;
     d.by_id = None;
+    c.altered.store(log.last().ts, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 /// The size of a capped collection to be.
@@ -171,7 +180,7 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let Some(c) = db.coll(&ns)? else { return Ok(()) };
     let mut d = c.write();
     check_live(&c)?;
-    d.trim(&db.log, &c)
+    d.evict(&db.log, &c)
 }
 fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     for (k, e) in [(cx.name, Some(cx.arg)), ("toCollection", get(cx.body, b"toCollection"))] {
@@ -203,7 +212,7 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
         (if left < 0 { at + 1 } else { at }, d.ids.loc.len() as u32)
     };
-    let c = db.create(&new, Some((size, 0)))?;
+    let c = db.create(&new, Options { capped: Some((size, 0)), ..Options::default() })?;
     while rid < end {
         cx.run.tick(0)?;
         let mut part: Vec<Vec<u8>> = vec![];
@@ -237,7 +246,7 @@ fn db_hash(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let start = std::time::Instant::now();
     let (mut all, mut list) = (Md5::new(), vec![]);
     for c in crate::admin::colls(db, cx.db)? {
-        if !only.is_empty() && !only.contains(&c.name()) || c.name() == "system.profile" {
+        if !only.is_empty() && !only.contains(&c.name()) || c.name() == "system.profile" || c.is_view() {
             continue;
         }
         let mut m = Md5::new();
@@ -415,19 +424,19 @@ fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-/// Looks at every document and every key. Returns how many keys each index has, _id first, and what is wrong.
+/// Looks at every document and every key. Returns how many keys each index has, as in `specs`, and what is wrong.
 pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
     let log = &cx.srv.db.log;
     let mut errors = vec![];
     for rid in 0..d.ids.loc.len() as u32 {
         let Some(doc) = d.doc(log, rid) else { continue };
         cx.run.tick(1)?;
-        let ok = validate(doc, 0).is_some_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
+        let ok = validate(doc, 0).is_ok_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
         if !ok {
             errors.push(format!("record {rid} is damaged or cannot be found by its _id"));
         }
     }
-    let mut keys = vec![d.ids.count];
+    let mut keys = if d.clustered.is_none() && !d.loose { vec![d.ids.count] } else { vec![] };
     for i in d.ready() {
         // every key an index should have, and no others
         let (mut n, mut b) = (0, vec![]);
@@ -467,15 +476,22 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(72, "Running the validate command with { metadata: true } is not supported with any other options");
     }
     let c = the(cx, NS_NOT_FOUND, |n| format!("Collection '{n}' does not exist to validate."))?;
-    let (mut keys, mut errors) = if meta { (vec![0; c.read().ready().count() + 1], vec![]) } else { check(cx, &c.read())? };
+    let (mut keys, mut errors) = if meta { (vec![0; specs(&c, &c.read()).len()], vec![]) } else { check(cx, &c.read())? };
     let broken = !errors.is_empty();
     if repair && broken {
         rebuild(cx, &c)?;
         (keys, errors) = check(cx, &c.read())?;
     }
     let d = c.read();
-    let ids = [crate::admin::id_spec()].into_iter().chain(d.ready().map(|i| i.def.to_doc()));
-    let names: Vec<(String, Vec<u8>, bool)> = ids.zip([false].into_iter().chain(d.ready().map(|i| i.multikey))).map(|(s, m)| (opt_str(&s, "name").unwrap_or("").into(), s, m)).collect();
+    let multi = |n: &str| d.ready().any(|i| i.def.name == n && i.multikey);
+    let names: Vec<(String, Vec<u8>, bool)> = specs(&c, &d)
+        .into_iter()
+        .map(|s| {
+            let n = opt_str(&s, "name").unwrap_or("").to_string();
+            let m = multi(&n);
+            (n, s, m)
+        })
+        .collect();
     o.bool("valid", errors.is_empty());
     o.bool("repaired", broken && errors.is_empty());
     o.str("repairMode", if repair { "FixErrors" } else if multikey { "AdjustMultikey" } else { "None" });
