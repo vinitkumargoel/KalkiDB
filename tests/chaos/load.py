@@ -255,15 +255,17 @@ class Worker:
 
     def ticket(self):
         """Tickets move between two collections by delete and insert, or change their number: each exists exactly once."""
-        R = self.R
+        R, wrote = self.R, []
         i = R.randrange(TICKETS)
 
         def move(s):
+            wrote.clear()
             a, b = self.coll("app.here", wc=None), self.coll("app.there", wc=None)
             if R.random() < 0.5:
                 a, b = b, a
             d = a.find_one_and_delete({"t": i}, session=s)
             if d:
+                wrote.append(d)
                 d["moves"] += 1
                 if R.random() < 0.3:
                     d["_id"] = f"{i}/{next(self.values)}"
@@ -277,7 +279,8 @@ class Worker:
             if sorted(x + y) != list(range(TICKETS)):
                 raise Wrong(f"tickets missing or doubled inside a transaction: {sorted(collections.Counter(x + y).items() ^ dict.fromkeys(range(TICKETS), 1).items())[:6]}")
         _, e = self.transaction(move if R.random() < 0.7 else look, abort=0.05)
-        if e:
+        # as for the lists: nobody else can tell about a transaction that has only read
+        if e and (wrote or getattr(e, "code", None) != 50940):
             raise e
 
     def claim(self):
