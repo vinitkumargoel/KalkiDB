@@ -30,7 +30,7 @@ def plain(v):
     if isinstance(v, (list, tuple)): return [plain(x) for x in v]
     if isinstance(v, dict): return {k: plain(x) for k, x in v.items()}
     if isinstance(v, Decimal128): v = v.to_decimal()
-    if isinstance(v, str): return v.lower()  # the same to some collations
+    if isinstance(v, str): return v.lower().replace("\0", "")  # the same to some collations
     if isinstance(v, bool) or not isinstance(v, (int, float, decimal.Decimal)): return repr(v)
     return "nan" if v != v else decimal.Decimal(v)
 
