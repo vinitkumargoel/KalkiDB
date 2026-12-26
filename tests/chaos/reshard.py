@@ -134,6 +134,35 @@ def a_database_moves_between_read_and_write(cx):
 
 
 @test("Sharding")
+def what_one_shard_has_shown_the_other_shows(cx):
+    """A transaction writes to both shards. Once a linearizable read has seen it on one, the next one sees it on the other."""
+    rs = cx.sharded()
+    c = rs.client(w="majority")
+    rs.admin({"shardCollection": "app.t", "key": {"k": 1}})
+    rs.admin({"split": "app.t", "middle": {"k": 0}})
+    rs.admin({"moveChunk": "app.t", "find": {"k": 0}, "to": "shard1"})
+    c.app.t.insert_many([{"_id": i, "k": i, "n": 0} for i in (-1, 1)])
+
+    def write(s, c, R, i):
+        with c.start_session() as t, t.start_transaction():
+            for k in R.sample((-1, 1), 2):
+                c.app.t.update_one({"k": k}, {"$inc": {"n": 1}}, session=t)
+
+    def read(s, c, R, i):
+        t = c.app.get_collection("t", read_concern=ReadConcern("linearizable"))
+        a, b = R.sample((-1, 1), 2)
+        x, y = t.find_one({"k": a})["n"], t.find_one({"k": b})["n"]
+        assert x <= y, f"{x} on one shard, and then only {y} on the other"
+
+    s = Crowd(cx, rs, [(write, 2), (read, 4)], fine=BUSY)
+    end = time.time() + cx.seconds
+    while time.time() < end and not s.bad:
+        time.sleep(0.1)
+    cx.note.append(str(dict(s.count)))
+    return s.end()
+
+
+@test("Sharding")
 def snapshots_while_pieces_move(cx):
     """Money goes from account to account over both shards while pieces move. Every snapshot shows all of it, and the same each time it is read."""
     rs = cx.sharded()
