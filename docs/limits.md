@@ -4,8 +4,8 @@ What to know before you move an application over. [compatibility.md](compatibili
 
 ## Clusters
 
-- **Sharding is switched off.** The code is here, but tests showed that a confirmed write can be lost when a chunk moves to another shard, so
-  the server refuses the options for it until that is fixed ([sharding.md](sharding.md)). Its cases count as not passed in [compatibility.md](compatibility.md).
+- **Sharding is new.** It works and passes tests that kill servers while chunks move, but it had faults that lost writes until shortly before,
+  and nobody has used it for real yet. [sharding.md](sharding.md) says how it works and where it differs.
 - **Replica sets** work (`--replSet`, with `--keyFile` when users sign in), but a MongoDB server cannot be a member of one.
   [replication.md](replication.md) lists where they differ. After a failover, a snapshot session may be refused as too old,
   which MongoDB would go on with.

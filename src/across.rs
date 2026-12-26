@@ -296,5 +296,5 @@ fn ask(cx: &Cx, m: &Mesh, at: &str, num: i64, shards: &[String], _: &mut Vec<u8>
 }
 /// Does the transaction have to be run again as a whole after this?
 pub fn transient(code: i32) -> bool {
-    code == STALE || again(code) || mesh::lost(code) || code == 133
+    code == STALE || again(code) || txn::transient(code) || mesh::lost(code) || code == 133
 }

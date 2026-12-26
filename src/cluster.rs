@@ -1442,7 +1442,21 @@ fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let from = c.shard.to_string();
     let now = opt_bool(cx.body, "waitForDelete", false) || opt_bool(cx.body, "_waitForDelete", false);
-    let mark = give(&boss, &t, ns, c, to, now)?;
+    let min = t.key.bound(&c.min);
+    let end = Instant::now() + mesh::PATIENCE;
+    let mut r = give(&boss, &t, ns, c, to, now);
+    while let Err(e) = &r
+        && (mesh::lost(e.code) || mesh::deposed(e.code) || e.code == 117 || e.code == 125 && e.msg.starts_with(moving::AWAY))
+        && cx.srv.db.log.can_write()
+        && Instant::now() < end
+    {
+        // a shard died, and most come back or have another primary soon; should the chunk have moved after all, it stays there
+        std::thread::sleep(Duration::from_millis(200));
+        work::look()?;
+        let t = boss.sharded(ns)?;
+        r = give(&boss, &t, ns, t.at(&min), to, now);
+    }
+    let mark = r?;
     drop(one);
     if now && !mark.is_empty() {
         let q = doc(|o| {
