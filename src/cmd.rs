@@ -569,6 +569,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
                 Some(t) if txn::again(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
                 _ => "",
             };
+            let label = if label.is_empty() && matches!(e.code, 280 | 286) { "NonResumableChangeStreamError" } else { label };
             if !label.is_empty() {
                 e.extra.raw(ARRAY, b"errorLabels", &V::array([V::str(label)]).b);
             }
@@ -1288,13 +1289,18 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.end(c);
         return Ok(());
     }
-    for k in ["tailable"] {
-        if get(b, k.as_bytes()).is_some_and(|e| if e.t == DOC { !is_empty(e.v) } else { e.truthy() }) {
-            return err(115, format!("find option '{k}' is not supported"));
-        }
-    }
-    let (q, proj) = find_query(cx, b)?;
+    let (mut q, proj) = find_query(cx, b)?;
     let single = opt_bool(b, "singleBatch", false);
+    let tail = opt_bool(b, "tailable", false);
+    if tail {
+        if single {
+            return bad("cannot use tailable option with the 'singleBatch' option");
+        }
+        if !q.sort.is_empty() && (q.sort[0].0.s != "$natural" || q.sort[0].1) {
+            return bad("cannot use tailable option with a sort other than {$natural: 1}");
+        }
+        q.hint = Some(oplog::doc(|o| o.doc("", &oplog::doc(|o| o.i32("$natural", 1)))));
+    }
     let batch = opt_int(b, "batchSize", 101);
     let Some(coll) = coll else {
         cx.run.plan.push_str("EOF");
@@ -1304,12 +1310,19 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none() && !q.keys;
     let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run)?;
     cu.rids = rids;
+    if tail {
+        cu.follow()?;
+    }
     open_cursor(cx, Kind::Find(Box::new(cu), proj), ns, batch as usize, single, light, o)
 }
 /// Writes the first batch and keeps the cursor when there may be more.
 pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bool, light: bool, o: &mut Vec<u8>) -> Res<()> {
     let keep = opt_bool(cx.body, "noCursorTimeout", false);
-    let tails = matches!(&kind, Kind::Agg(a) if a.tails());
+    let tails = match &kind {
+        Kind::Agg(a) => a.tails(),
+        Kind::Find(c, _) => c.follows(),
+        _ => false,
+    };
     let mut cur = Box::new(Cur {
         kind,
         ns,
@@ -1603,6 +1616,12 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
                 cx.need(On::Cluster, "listSessions")?;
             }
             b"$currentOp" | b"$documents" | b"$listLocalSessions" | b"$listSessions" => {}
+            b"$changeStream" if from.is_none() => {
+                let on = if cx.db == "admin" { On::Db("") } else { On::Db(cx.db) };
+                cx.need(on, "changeStream")?;
+                let on = if cx.db == "admin" { On::Db("") } else { On::Db(cx.db) };
+                cx.need(on, "find")?;
+            }
             b"$querySettings" => cx.need(On::Cluster, "querySettings")?,
             s => {
                 let act = if s == b"$collStats" {
@@ -1613,6 +1632,9 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
                     "find"
                 };
                 cx.needs.push((from.unwrap_or("").into(), act));
+                if s == b"$changeStream" {
+                    cx.needs.push((from.unwrap_or("").into(), "changeStream"));
+                }
             }
         }
         let mut more = vec![];
@@ -1638,6 +1660,15 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     if let Some(agg::Stage::Source(n, e)) = stages.first()
         && n == "$changeStream"
     {
+        if let Some(n) = from.filter(|n| n.starts_with("system.")) {
+            return err(73, format!("$changeStream may not be opened on the internal {}.{n} collection", cx.db));
+        }
+        if coll.as_deref().is_some_and(Coll::is_view) {
+            return err(166, format!("Namespace {ns} is a view, not a collection"));
+        }
+        if let Some(l) = opt_str(opt_doc(body, "readConcern"), "level").filter(|l| *l != "majority") {
+            return err(72, format!("Command aggregate does not support {{ readConcern: {{ level: \"{l}\", provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage $changeStream cannot run with a readConcern other than 'majority'. Current readConcern: {l}"));
+        }
         let s = Stream::open(&srv.db, cx.db, from, &get(e, b"").unwrap())?;
         follow::check_stages(&p)?;
         stages.remove(0);

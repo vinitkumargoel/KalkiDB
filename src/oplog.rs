@@ -58,6 +58,8 @@ struct Note {
     /// Set with stmt when the record itself must tell a retry apart: UPSERT or MODIFY.
     marks: u32,
     replacement: bool,
+    /// The newest record gives a whole document.
+    whole: bool,
     /// The paths an update by operators writes to.
     touched: Vec<Touched>,
     hidden: bool,
@@ -105,9 +107,15 @@ pub fn describe(old: Option<&[u8]>, new: Option<&[u8]>, images: bool) {
         n.before.clear();
         n.images = images;
         n.update = old.is_some() && new.is_some();
+        n.whole = n.replacement;
         if let (Some(a), Some(b), false) = (old, new, n.replacement) {
             let on: Vec<&Touched> = n.touched.iter().collect();
             diff(a, b, (!on.is_empty()).then_some((&on[..], 0)), &mut n.diff);
+            if on.is_empty() && n.diff.len() + 15 > b.len() {
+                // a pipeline's change that takes more room than the document, by MongoDB's count
+                n.whole = true;
+                n.diff.clear();
+            }
         }
         if let Some(a) = old.filter(|_| images || n.marks & MODIFY != 0) {
             n.before.extend_from_slice(a);
@@ -139,7 +147,7 @@ pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
             DEL => DELETE,
             NOTE => COMMAND,
             _ if !n.update => INSERT,
-            _ if n.replacement => REPLACE,
+            _ if n.whole => REPLACE,
             _ => UPDATE,
         } as u32;
         if n.images && kind != NOTE {
@@ -290,10 +298,12 @@ fn diff_array(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
         o.i32("l", n as i32);
     }
     let mut olds = iter(old);
+    let written = |i: usize| on.is_none_or(|(list, d)| list.iter().any(|t| t.0.get(d).is_none_or(|s| *s.as_ref() == *idx(i) || s.first() == Some(&b'$'))));
     for (i, e) in iter(new).enumerate() {
         match olds.next() {
             Some(w) if w.t == e.t && w.v == e.v => {}
             Some(w) if let How::Inside(b) = how(&w, &e, on) => o.raw(DOC, &[b"s", &idx(i)[..]].concat(), &b),
+            None if e.t == NULL && !written(i) => {} // filled up to the place that was written
             _ => o.raw(e.t, &[b"u", &idx(i)[..]].concat(), e.v),
         }
     }
@@ -377,7 +387,13 @@ pub fn noop(d: &[u8]) -> Vec<u8> {
     doc(|o| o.doc("n", d))
 }
 pub fn indexed(c: &Coll, def: &[u8]) {
-    about(c, "createIndexes", None, |o| iter(def).for_each(|e| o.el(&e)));
+    about(c, "createIndexes", None, |o| {
+        // MongoDB has the options between the version and the key
+        let last = |e: &El| matches!(e.key, b"key" | b"name");
+        iter(def).filter(|e| e.key == b"v").for_each(|e| o.el(&e));
+        iter(def).filter(|e| e.key != b"v" && !last(e)).for_each(|e| o.el(&e));
+        iter(def).filter(last).for_each(|e| o.el(&e));
+    });
 }
 pub fn unindexed(c: &Coll, def: &[u8]) {
     about(c, "dropIndexes", Some(def.to_vec()), |o| o.str("index", opt_str(def, "name").unwrap_or("")));

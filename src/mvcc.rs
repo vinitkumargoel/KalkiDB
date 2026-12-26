@@ -225,10 +225,11 @@ impl<'a> Seen<'a> {
         v.dedup();
         v
     }
-    /// One past the last record id there may be a document at, not counting the transaction's own new ones.
-    pub fn end(&self) -> u32 {
-        let past = self.d.extra.iter().flat_map(|x| x.past.keys()).max().map_or(0, |m| m + 1);
-        past.max(self.d.ids.loc.len() as u32)
+    /// The places (see Ids) between which there may be documents, not counting the transaction's own new ones.
+    pub fn span(&self) -> (i64, i64) {
+        let ids = &self.d.ids;
+        let past = self.d.extra.iter().flat_map(|x| x.past.keys()).filter(|r| **r < FIRST_NEW).map(|r| ids.from_start(*r));
+        past.fold((0, ids.len() as i64), |(a, z), p| (a.min(p), z.max(p + 1)))
     }
     pub fn count(&self) -> i64 {
         // each record that differs counts as in this view instead of as it is now

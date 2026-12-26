@@ -182,6 +182,7 @@ fn main() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
     }
     db.oplog.store(oplog << 20, Release);
+    repl.iter().for_each(|r| r.limit(&db));
     state::load(&db).unwrap_or_else(|e| fail(format!("{dir}: {}", e.msg)));
     let srv = Arc::new(cmd::Server::new(db, repl, auth, port, tls, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64)));
     let (n, docs) = {

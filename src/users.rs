@@ -784,7 +784,7 @@ fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         let Some(ns) = opt_str(cx.body, k).filter(|n| !n.is_empty()) else { return Ok(None) };
         let Some(c) = cx.srv.db.coll(ns)? else { return Ok(Some(vec![])) };
         let d = c.read();
-        let all = (0..d.ids.loc.len() as u32).filter_map(|r| d.doc(&cx.srv.db.log, r));
+        let all = d.ids.all().filter_map(|r| d.doc(&cx.srv.db.log, r));
         Ok(Some(all.filter(|x| db.is_empty() || opt_str(x, "db") == Some(&db)).map(<[u8]>::to_vec).collect()))
     };
     let (users, roles) = (docs("tempUsersCollection")?, docs("tempRolesCollection")?);

@@ -97,6 +97,9 @@ fn start_session(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
+    if let Some(t) = get(cx.body, b"topologyVersion").filter(|t| t.t != DOC) {
+        return err(TYPE, format!("BSON field '{}.topologyVersion' is the wrong type '{}', expected type 'object'", cx.name, type_name(t.t)));
+    }
     if let Some(c) = get(cx.body, b"client").filter(|c| c.t == DOC && c.v.len() <= 512) {
         cx.srv.introduce(&cx.sess.who, c.v);
     }
@@ -892,6 +895,9 @@ fn check_view(cx: &Cx, ns: &str, v: &View, rule: collation::Rule) -> Res<()> {
 }
 fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
+    if ns == "local.oplog.rs" && cx.srv.db.log.replicated() {
+        return err(5255000, "can't drop live oplog while replicating");
+    }
     if cx.db == "admin" && users::SYSTEM.contains(&cx.arg.as_str().unwrap()) {
         return err(20, format!("cannot drop system collection {ns}"));
     }

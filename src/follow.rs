@@ -487,12 +487,12 @@ impl Stream {
                     if e.t != DOC {
                         wrong("object")?;
                     }
-                    let Some(d) = get(e.v, b"_data") else { return err(40414, format!("BSON field '$changeStream.{key}._data' is missing but a required field")) };
+                    let Some(d) = get(e.v, b"_data") else { return err(40647, format!("Bad resume token: _data of missing or of wrong type. Expected string, got {}", crate::expr::json(&e))) };
                     let Some(d) = d.as_str() else { return bad("Bad resume token: _data of missing or of wrong type") };
                     if d.len() % 2 != 0 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return err(9, "resume token string was not a valid hex string");
                     }
-                    let Some(t) = Token::read(d) else { return err(BAD_TOKEN, "Invalid resume token: it was not made by this server") };
+                    let Some(t) = Token::read(d) else { return err(50811, "KeyString format error: the resume token was not made by this server") };
                     if t.end && e.key == b"resumeAfter" {
                         return err(BAD_TOKEN, "Attempting to resume a change stream using 'resumeAfter' is not allowed from an invalidate notification. Use 'startAfter' instead.");
                     }
@@ -759,7 +759,9 @@ pub fn split(event: &[u8], skip: u32) -> Res<Vec<Vec<u8>>> {
     let Some(token) = Token::of(event) else { return err(280, "the event has no resume token") };
     let mut parts: Vec<Vec<El>> = vec![vec![]];
     let mut size = 0;
-    for e in iter(event).filter(|e| e.key != b"_id") {
+    let mut all: Vec<El> = iter(event).filter(|e| e.key != b"_id").collect();
+    all.sort_by_key(|e| (e.key.len() + e.v.len(), e.key)); // small fields first, as MongoDB does
+    for e in all {
         let n = e.key.len() + e.v.len() + 2;
         if size + n > crate::store::MAX_DOC - 512 && !parts.last().unwrap().is_empty() {
             parts.push(vec![]);

@@ -22,16 +22,26 @@ struct Part {
     used: u32,
     count: u32,
 }
-/// `loc[rid]` is 28 bits of _id hash << 36 | offset / 8, or 0 when the id is unused.
+/// Where each record is, by record id. Ids go up from `base`; in a capped collection they are never used twice, and go on at 0
+/// when they reach LIMIT, so that their order from `base` on is always the order of insertion.
+/// `loc[place]` is 28 bits of _id hash << 36 | offset / 8, or 0 when the id is unused.
 #[derive(Default)]
 pub struct Ids {
-    pub loc: Vec<u64>,
+    loc: Vec<u64>,
+    /// The id at place 0. It is 0 unless the collection is capped.
+    base: u32,
+    /// Places at the front that are known to be unused (capped collections only).
+    skip: usize,
+    /// The collection is capped.
+    pub up: bool,
     free: Vec<u32>,
     /// Another member chose the record ids, so `free` has yet to be worked out.
     loose: bool,
     parts: Vec<Part>,
     pub count: usize,
 }
+/// Record ids are below this.
+const LIMIT: u32 = crate::mvcc::FIRST_NEW;
 fn split(hash: u64) -> (u64, usize) {
     (hash >> OFF_BITS, (hash >> 28) as usize % PARTS)
 }
@@ -39,16 +49,47 @@ fn ctrl(tag: u64) -> u8 {
     0x80 | (tag >> 21) as u8
 }
 impl Ids {
+    /// How many places there are; some may be unused.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.loc.len()
+    }
+    /// A record's place. Beyond len() when it has none.
+    #[inline]
+    pub fn place(&self, rid: u32) -> usize {
+        if rid >= LIMIT {
+            usize::MAX
+        } else if rid >= self.base {
+            (rid - self.base) as usize
+        } else {
+            rid as usize + (LIMIT - self.base) as usize
+        }
+    }
+    /// The record id at a place, which may lie before the first one or after the last.
+    #[inline]
+    pub fn at(&self, place: i64) -> u32 {
+        (self.base as i64 + place).rem_euclid(LIMIT as i64) as u32
+    }
+    /// place(), but negative for what went out of a capped collection.
+    pub fn from_start(&self, rid: u32) -> i64 {
+        let p = self.place(rid);
+        if self.up && p < usize::MAX && p > self.len() && LIMIT as usize - p < p - self.len() { p as i64 - LIMIT as i64 } else { p.min(i64::MAX as usize) as i64 }
+    }
+    /// All record ids in order, those of unused places too.
+    pub fn all(&self) -> impl DoubleEndedIterator<Item = u32> + use<> {
+        let (base, n) = (self.base as u64, self.len() as u64);
+        (base..base + n).map(|r| if r >= LIMIT as u64 { (r - LIMIT as u64) as u32 } else { r as u32 })
+    }
     /// Has the processor fetch the entry of a record that is needed soon.
     #[inline]
     pub fn soon(&self, rid: u32) {
-        if let Some(l) = self.loc.get(rid as usize) {
+        if let Some(l) = self.loc.get(self.place(rid)) {
             crate::log::prefetch(l);
         }
     }
     #[inline]
     pub fn off(&self, rid: u32) -> Option<u64> {
-        match self.loc.get(rid as usize) {
+        match self.loc.get(self.place(rid)) {
             Some(&l) if l != 0 => Some((l & OFF_MASK) << 3),
             _ => None,
         }
@@ -69,7 +110,7 @@ impl Ids {
             }
             if c == want {
                 let rid = p.rids[i];
-                let l = self.loc[rid as usize];
+                let l = self.loc[self.place(rid)];
                 if l >> OFF_BITS == tag && get(log.rec((l & OFF_MASK) << 3).data, b"_id").is_some_and(|e| e.same(id)) {
                     return Some(rid);
                 }
@@ -78,57 +119,102 @@ impl Ids {
         }
     }
     /// The record id the next new document will get. Freed ids are reused only once they are plentiful, so that small
-    /// collections list in insertion order.
-    pub fn next_rid(&mut self) -> u32 {
-        if self.loose {
+    /// collections list in insertion order. None: there are none left.
+    pub fn next_rid(&mut self) -> Option<u32> {
+        if self.loose && !self.up {
             self.loose = false;
             self.free = (0..self.loc.len() as u32).rev().filter(|&r| self.loc[r as usize] == 0).collect();
         }
         match self.free.last() {
-            Some(&r) if self.free.len() > 1024 + self.count / 4 => r,
-            _ => self.loc.len() as u32,
+            Some(&r) if self.free.len() > 1024 + self.count / 4 => Some(r),
+            _ => (self.loc.len() < LIMIT as usize - 1).then(|| self.at(self.loc.len() as i64)),
         }
+    }
+    /// The oldest document of a capped collection.
+    pub fn oldest(&mut self) -> Option<u32> {
+        while *self.loc.get(self.skip)? == 0 {
+            self.skip += 1;
+        }
+        Some(self.at(self.skip as i64))
+    }
+    /// Forgets the unused places at the front of a capped collection, once they are many.
+    fn trim(&mut self, least: usize) {
+        if self.oldest().is_none() || self.skip > least.max(self.loc.len() / 2) {
+            self.base = self.at(self.skip as i64);
+            self.loc.drain(..std::mem::take(&mut self.skip));
+        }
+    }
+    /// Makes room for a record id chosen elsewhere, and returns its place.
+    fn widen(&mut self, rid: u32) -> usize {
+        let p = self.place(rid);
+        if p < self.loc.len() {
+            self.skip = self.skip.min(p);
+            return p;
+        }
+        let (on, back) = (p - self.loc.len(), LIMIT as usize - p);
+        if back < on {
+            // before the first one
+            self.loc.splice(..0, std::iter::repeat_n(0, back));
+            (self.base, self.skip) = (rid, 0);
+            return 0;
+        }
+        if on > 1 << 20 {
+            // the log still has some of the first ones of a capped collection, long gone, beside the newest
+            self.trim(0);
+            if self.loc.is_empty() {
+                self.base = rid;
+            }
+        }
+        let p = self.place(rid);
+        self.loc.resize(p + 1, 0);
+        p
     }
     /// Adds a document stored at off, under next_rid() or an id chosen elsewhere.
     pub fn add(&mut self, rid: u32, hash: u64, off: u64) {
-        if rid as usize == self.loc.len() {
+        let p = self.place(rid);
+        let p = if p == self.loc.len() {
             self.loc.push(0);
+            p
         } else if self.free.last() == Some(&rid) {
             self.free.pop();
+            p
         } else {
             self.loose = true;
             self.free = vec![];
-            self.loc.resize(self.loc.len().max(rid as usize + 1), 0);
-        }
-        self.loc[rid as usize] = split(hash).0 << OFF_BITS | off >> 3;
+            self.widen(rid)
+        };
+        self.loc[p] = split(hash).0 << OFF_BITS | off >> 3;
         self.link(rid, split(hash).1);
     }
     fn link(&mut self, rid: u32, part: usize) {
         if self.parts.is_empty() {
             self.parts.resize_with(PARTS, Part::default);
         }
-        let p = &mut self.parts[part];
+        let mut p = std::mem::take(&mut self.parts[part]);
         if (p.used + 1) as usize * 5 > p.ctrl.len() * 4 {
             let mut cap = 8usize;
             while (p.count + 1) as usize * 8 > cap * 5 {
                 cap *= 2;
             }
-            let old = std::mem::replace(p, Part { ctrl: vec![0; cap].into(), rids: vec![0; cap].into(), used: 0, count: 0 });
+            let old = std::mem::replace(&mut p, Part { ctrl: vec![0; cap].into(), rids: vec![0; cap].into(), used: 0, count: 0 });
             for (i, &c) in old.ctrl.iter().enumerate() {
                 if c & 0x80 != 0 {
-                    p.put(self.loc[old.rids[i] as usize] >> OFF_BITS, old.rids[i]);
+                    p.put(self.loc[self.place(old.rids[i])] >> OFF_BITS, old.rids[i]);
                 }
             }
         }
-        p.put(self.loc[rid as usize] >> OFF_BITS, rid);
+        p.put(self.loc[self.place(rid)] >> OFF_BITS, rid);
+        self.parts[part] = p;
         self.count += 1;
     }
     /// The document moved to a new place in the log.
     pub fn moved(&mut self, rid: u32, off: u64) {
-        let l = &mut self.loc[rid as usize];
+        let p = self.place(rid);
+        let l = &mut self.loc[p];
         *l = *l & !OFF_MASK | off >> 3;
     }
     pub fn remove(&mut self, rid: u32, hash: u64) {
+        let at = self.place(rid);
         let (tag, p) = split(hash);
         let p = &mut self.parts[p];
         let mask = p.ctrl.len() - 1;
@@ -144,36 +230,43 @@ impl Ids {
             p.ctrl[i] = GONE;
         }
         p.count -= 1;
-        self.loc[rid as usize] = 0;
-        if !self.loose {
-            self.free.push(rid);
-        }
+        self.loc[at] = 0;
         self.count -= 1;
         if self.count == 0 {
-            *self = Ids::default();
+            *self = if self.up { Ids { base: self.at(self.len() as i64), up: true, ..Ids::default() } } else { Ids::default() };
+        } else if self.up {
+            self.trim(1024);
+        } else if !self.loose {
+            self.free.push(rid);
         }
     }
     /// Recovery: remembers where rid's newest version is, before any lookup table exists.
     pub fn recover(&mut self, rid: u32, at: Option<(u64, u64)>) -> Option<u64> {
-        let r = rid as usize;
-        if r >= self.loc.len() {
-            self.loc.resize(r + 1, 0);
-        }
         let old = self.off(rid);
-        self.loc[r] = at.map_or(0, |(hash, off)| split(hash).0 << OFF_BITS | off >> 3);
+        if at.is_some() || old.is_some() {
+            let p = self.widen(rid);
+            self.loc[p] = at.map_or(0, |(hash, off)| split(hash).0 << OFF_BITS | off >> 3);
+        }
         old
     }
     /// Recovery: builds the lookup tables once every record has been read.
-    pub fn recovered(&mut self, log: &Log) {
+    pub fn recovered(&mut self, log: &Log, capped: bool) {
+        self.up = capped;
         while self.loc.last() == Some(&0) {
             self.loc.pop();
         }
-        for rid in 0..self.loc.len() as u32 {
+        if capped {
+            self.trim(0);
+        } else {
+            self.loc.splice(..0, std::iter::repeat_n(0, std::mem::take(&mut self.base) as usize));
+        }
+        for rid in self.all() {
             match self.off(rid) {
                 Some(off) => {
                     let h = get(log.rec(off).data, b"_id").map_or(0, |e| e.hash());
                     self.link(rid, split(h).1);
                 }
+                None if capped => {}
                 None => self.free.push(rid),
             }
         }
@@ -581,4 +674,40 @@ pub fn cut_key(k: &mut Vec<u8>) {
 pub fn sort_keys(doc: &[u8], sort: &[(Path, bool)]) -> Res<Vec<Vec<u8>>> {
     let d = Def { key: sort.to_vec(), rule: collation::current(), ..Default::default() };
     Ok(d.keys(doc)?.v)
+}
+#[cfg(test)]
+mod ids_tests {
+    use super::*;
+    /// A capped collection's ids stay in order while its oldest go, also when they begin again at 0.
+    #[test]
+    fn in_order_for_ever() {
+        for start in [0, LIMIT - 3000] {
+            let mut d = Ids { base: start, up: true, ..Ids::default() };
+            let mut want = std::collections::VecDeque::new();
+            for n in 0..20_000u64 {
+                let rid = d.next_rid().unwrap();
+                assert_eq!(rid, ((start as u64 + n) % LIMIT as u64) as u32);
+                d.add(rid, n.wrapping_mul(0x9E37_79B9_7F4A_7C15), (n + 1) * 8);
+                want.push_back((rid, n));
+                if want.len() > 700 {
+                    let (rid, n) = want.pop_front().unwrap();
+                    assert_eq!(d.oldest(), Some(rid));
+                    d.remove(rid, n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    assert_eq!(d.off(rid), None);
+                    assert!(d.from_start(rid) <= 1024);
+                }
+            }
+            let have: Vec<(u32, u64)> = d.all().filter_map(|r| Some((r, d.off(r)? / 8 - 1))).collect();
+            assert_eq!(have, want.iter().copied().collect::<Vec<_>>());
+            assert!(d.len() < 3000);
+            // read back in any order, with ids long gone in between
+            let mut e = Ids::default();
+            e.recover(5, Some((1, 8)));
+            e.recover(5, None);
+            for (rid, n) in want.iter().rev().chain(want.iter()) {
+                e.recover(*rid, Some((0, (n + 1) * 8)));
+            }
+            assert!(e.len() < 1 << 21 && want.iter().all(|(rid, n)| e.off(*rid) == Some((n + 1) * 8)));
+        }
+    }
 }

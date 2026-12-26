@@ -72,7 +72,6 @@ pub struct Data {
     pub clustered: Option<String>,
     /// Counts changes, so work done under a read lock can tell whether it is stale.
     pub ver: u64,
-    first: u32,
     /// What open snapshots and transactions need to know. None on a server that has none.
     pub extra: Option<Box<Extra>>,
     /// Set while records and indexes disagree.
@@ -475,6 +474,8 @@ pub struct Db {
     pub committed: AtomicU64,
     /// Bytes of log to keep as the oplog.
     pub oplog: AtomicU64,
+    /// Changes newer than this many seconds are kept too, however many there are.
+    pub hours: AtomicU64,
     cat: Lock<Catalog>,
     /// Changes whenever the catalog does; lets threads keep their own collection lookups.
     pub version: AtomicU64,
@@ -607,7 +608,7 @@ impl Db {
         cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         // what is left belongs to dropped collections
         for (_, d) in seen.into_values() {
-            (0..d.loc.len() as u32).filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
+            d.all().filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
         }
         // Rebuild lookup tables and indexes, one collection per core at a time.
         let work = Mutex::new(defs);
@@ -619,8 +620,8 @@ impl Db {
                         let Some((id, defs)) = work.lock().unwrap().pop() else { return };
                         let mut d = by_id[&id].write();
                         let rule = d.rule;
-                        collation::under(rule, || d.ids.recovered(&log));
-                        d.bytes = d.ids.loc.iter().filter(|&&l| l != 0).map(|&l| log.rec((l & ((1 << 36) - 1)) << 3).data.len() as u64).sum();
+                        collation::under(rule, || d.ids.recovered(&log, by_id[&id].capped.is_some()));
+                        d.bytes = d.ids.all().filter_map(|r| d.ids.off(r)).map(|o| log.rec(o).data.len() as u64).sum();
                         for def in defs {
                             match d.build(&log, def, &by_id[&id].ns, &mut || Ok(())) {
                                 Ok(i) => d.idx.push(i),
@@ -645,6 +646,7 @@ impl Db {
             sessions,
             committed: AtomicU64::new(0),
             oplog: AtomicU64::new(1 << 30),
+            hours: AtomicU64::new(0),
             cat: Lock::new(cat),
             version: AtomicU64::new(1),
             window: Default::default(),
@@ -999,7 +1001,9 @@ impl Db {
                 let all: Vec<String> = cat.colls.values().filter(|v| v.is_view() && v.db_name() == c.db_name()).map(|v| v.ns.clone()).collect();
                 views.extend(all.iter().filter_map(|n| cat.colls.remove(n)));
             }
-            oplog::dropped(&c, d.ids.count);
+            if !c.is_view() {
+                oplog::dropped(&c, d.ids.count);
+            }
             if let Err(e) = self.save(&cat) {
                 cat.colls.insert(ns.into(), c.clone());
                 cat.colls.extend(views.into_iter().map(|v| (v.ns.clone(), v)));
@@ -1130,11 +1134,7 @@ impl Db {
         };
         for c in gone {
             let d = std::mem::take(&mut *c.write());
-            for rid in 0..d.ids.loc.len() as u32 {
-                if let Some(off) = d.ids.off(rid) {
-                    self.log.dead(off);
-                }
-            }
+            d.ids.all().filter_map(|r| d.ids.off(r)).for_each(|off| self.log.dead(off));
         }
         self.log.drop_retired(self.committed.load(Acquire))?;
         if self.log.replicated() {
@@ -1165,10 +1165,17 @@ impl Db {
         }
         Ok(())
     }
+    /// The segment with the oldest changes that are kept for their age.
+    fn recent(&self) -> u64 {
+        match self.hours.load(Relaxed) {
+            0 => u64::MAX,
+            h => self.log.seek(((crate::exec::now_ms() / 1000).max(0) as u64).saturating_sub(h) << 32).0.saturating_sub(1),
+        }
+    }
     fn victim(&self) -> Option<usize> {
         let active = self.log.active_slot();
         // the newest segments are the oplog
-        let kept = if self.log.replicated() { self.log.segs[active].seq.load(Relaxed).saturating_sub(self.oplog.load(Relaxed) / crate::log::SEG) } else { u64::MAX };
+        let kept = if self.log.replicated() { self.log.segs[active].seq.load(Relaxed).saturating_sub(self.oplog.load(Relaxed) / crate::log::SEG).min(self.recent()) } else { u64::MAX };
         let (used, live) = self.log.usage();
         let mut best: Option<(f64, usize)> = None;
         let mut oldest = (u64::MAX, 0);
@@ -1461,10 +1468,8 @@ impl Data {
             return Err(self.taken(&c.ns, doc));
         }
         Self::key_claimed(&self.extra, me, || self.by_rule(|| id_key_of(&id)))?;
-        let rid = at.unwrap_or_else(|| self.ids.next_rid());
-        if rid >= crate::mvcc::FIRST_NEW {
-            return err(1, "the collection has reached 4 billion documents");
-        }
+        self.ids.up = c.capped.is_some();
+        let Some(rid) = at.or_else(|| self.ids.next_rid()) else { return err(1, "the collection has reached 4 billion documents") };
         let mut keys = Vec::with_capacity(self.idx.len() + 1);
         let extra = std::mem::take(&mut self.extra);
         let r: Res<()> = self.trees(rid).try_for_each(|i| {
@@ -1502,11 +1507,9 @@ impl Data {
     pub fn evict(&mut self, log: &Log, c: &Coll) -> Res<()> {
         if let Some((size, max)) = c.capped {
             while self.ids.count > 1 && (self.bytes as i64 > size || max > 0 && self.ids.count as i64 > max) {
-                while self.ids.off(self.first).is_none() {
-                    self.first = if self.first as usize >= self.ids.loc.len() { 0 } else { self.first + 1 };
-                }
+                let oldest = self.ids.oldest().unwrap();
                 oplog::hidden(true);
-                let r = self.remove(log, c, self.first);
+                let r = self.remove(log, c, oldest);
                 oplog::hidden(false);
                 r?;
             }
@@ -1642,7 +1645,7 @@ impl Data {
         // keys back to back in one buffer, then an order over them
         let mut buf: Vec<u8> = Vec::new();
         let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count); // first 8 bytes, start / 4, length
-        for rid in 0..self.ids.loc.len() as u32 {
+        for rid in self.ids.all() {
             if rid % 4096 == 0 {
                 tick()?;
             }
@@ -1684,15 +1687,16 @@ impl Coll {
     fn fill(&self, log: &Log, name: &str, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
         loop {
             let mut d = self.write();
-            let end = d.ids.loc.len() as u32;
+            let end = d.ids.len() as u32;
             let gone = || err(27, format!("index {name} was dropped while it was built"));
             let Some(i) = pick(&mut d, name) else { return gone() };
             let from = i.upto;
             let def = std::mem::replace(&mut i.def, id_def());
-            let to = end.min(from + 1024);
+            // the front of a capped collection may go between two rounds, so that takes one
+            let to = if d.ids.up { end } else { end.min(from + 1024) };
             let mut keys = vec![];
             let mut r = Ok(());
-            for rid in from..to {
+            for rid in (from..to).map(|p| d.ids.at(p as i64)) {
                 if let Some(off) = d.ids.off(rid + 8) {
                     log.soon(off);
                 }
