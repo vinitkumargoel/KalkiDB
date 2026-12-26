@@ -905,7 +905,7 @@ pub fn may_show(cx: &mut Cx, name: &str) -> Res<()> {
         return Ok(());
     }
     let p = get(cx.body, b"pipeline").filter(|p| p.t == ARRAY).unwrap_or(El::MISSING);
-    crate::cmd::reads(on, &p).iter().try_for_each(|(c, act)| cx.need(On::Ns(cx.db, c), act))
+    crate::cmd::reads(cx.db, on, &p)?.iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
 }
 /// Reads a system collection with what an ordinary find, count or distinct would ask of it.
 pub fn stages(b: &[u8]) -> Res<V<'static>> {

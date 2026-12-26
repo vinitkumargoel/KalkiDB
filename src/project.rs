@@ -34,7 +34,7 @@ pub struct Proj {
 
 fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
     if path.len() > 400 && path.split('.').count() > 200 {
-        return err(15, "FieldPath is too deep");
+        return err(15, "FieldPath is too long");
     }
     names(path)?;
     let (whole, mut n, mut p) = (path, n, path);
@@ -57,17 +57,57 @@ fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
     n.push((p.as_bytes().into(), c));
     Ok(())
 }
+/// Says that an error is about a stage's argument.
+fn invalid(stage: &str, mut e: Err) -> Err {
+    // what documents carry is looked at when the whole pipeline is known
+    if e.code != 40218 {
+        e.msg.insert_str(0, &format!("Invalid {stage} :: caused by :: "));
+    }
+    e
+}
+/// Collects the paths $addFields sets, with their values.
+fn added<'a>(d: &'a [u8], pre: &str, whole: &El, out: &mut Vec<(String, El<'a>)>) -> Res<()> {
+    for e in iter(d) {
+        let k = key_str(e.key)?;
+        let nested = !pre.is_empty();
+        if nested && k.contains('.') {
+            return err(40183, format!("cannot use dotted field name '{k}' in a sub object: {}", expr::json(&El { key: b"", ..*whole })));
+        }
+        let p = format!("{pre}{k}");
+        names(&p)?;
+        let fields = if e.t == DOC { iter(e.v).count() } else { 0 };
+        let computes = fields > 0 && iter(e.v).any(|x| x.key.starts_with(b"$"));
+        if computes && fields > 1 {
+            let of = |e: &El| expr::json(&El { key: b"", ..*e });
+            return err(40181, format!("an expression specification must contain exactly one field, the name of the expression. Found {fields} fields in {}, while parsing object {}", of(&e), of(whole)));
+        }
+        if fields > 0 && !computes {
+            added(e.v, &format!("{p}."), whole, out)?;
+            continue;
+        }
+        work::spend(1 + out.len() / 8)?;
+        let below = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.is_empty() || r.starts_with('.'));
+        if let Some((q, _)) = out.iter().find(|(q, _)| below(&p, q) || below(q, &p)) {
+            let whole = expr::json(&El { key: b"", ..*whole });
+            return err(40176, format!("specification contains two conflicting paths. Cannot specify both '{p}' and '{q}': {whole}"));
+        }
+        out.push((p, e));
+    }
+    Ok(())
+}
+/// What is said about names that cannot be in a path.
+pub const USE: &str = "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not";
 /// Checks the names in a path.
-fn names(path: &str) -> Res<()> {
-    const USE: &str = "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not";
+pub fn names(path: &str) -> Res<()> {
     if path.is_empty() {
         return err(40352, "FieldPath cannot be constructed with empty string");
     }
     if path.ends_with('.') {
         return err(40353, "FieldPath must not end with a '.'.");
     }
-    match path.split('.').find(|s| s.is_empty() || s.starts_with('$')) {
+    match path.split('.').find(|s| s.is_empty() || s.starts_with('$') || s.contains('\0')) {
         Some("") => err(15998, format!("{USE} be empty strings.")),
+        Some(s) if s.contains('\0') => err(16411, format!("{USE} contain '{s}'.")),
         Some(s) => err(16410, format!("{USE} start with '$', given '{s}'.")),
         None => Ok(()),
     }
@@ -101,6 +141,9 @@ impl Spec {
             {
                 self.first(&e, k, path)?;
                 continue;
+            }
+            if !self.find && k.ends_with(".$") {
+                return err(31324, "Cannot use positional projection in aggregation projection");
             }
             names(k)?;
             match e.t {
@@ -191,6 +234,9 @@ impl Spec {
             self.elem = true;
             return self.put(k, p, Child::Elem(query::elem(&f)?));
         }
+        if f.key == b"$elemMatch" {
+            return err(168, "Cannot use $elemMatch in this context");
+        }
         if self.excluding {
             return err(31252, "Cannot use expression other than $meta in exclusion projection");
         }
@@ -256,35 +302,32 @@ impl Spec {
 }
 
 impl Proj {
-    pub fn add_fields(d: &El) -> Res<Proj> {
+    /// `stage` is the name to use in messages.
+    pub fn add_fields(d: &El, stage: &str) -> Res<Proj> {
         if d.t != DOC {
-            return err(40272, format!("$addFields specification stage must be an object, got {}", type_name(d.t)));
+            return err(40272, format!("{stage} specification stage must be an object, got {}", type_name(d.t)));
         }
+        let mut all = vec![];
         let mut n = vec![];
-        fn go(d: &[u8], pre: &str, n: &mut Node) -> Res<()> {
-            for e in iter(d) {
-                let p = format!("{pre}{}", key_str(e.key)?);
-                if e.t == DOC && !is_empty(e.v) && !iter(e.v).next().unwrap().key.starts_with(b"$") {
-                    go(e.v, &format!("{p}."), n)?;
-                } else {
-                    put(n, &p, Child::Expr(expr::parse(&e)?))?;
-                }
-            }
-            Ok(())
-        }
-        go(d.v, "", &mut n)?;
+        added(d.v, "", d, &mut all).and_then(|_| all.iter().try_for_each(|(p, e)| put(&mut n, p, Child::Expr(expr::parse(e)?)))).map_err(|e| invalid(stage, e))?;
         Ok(Proj { mode: Mode::Add, n, first: false })
     }
     pub fn unset(e: &El) -> Res<Proj> {
-        let mut n = vec![];
-        let one = [*e];
-        let v: Vec<El> = if e.t == ARRAY { iter(e.v).collect() } else { one.to_vec() };
-        for x in v {
-            match x.as_str() {
-                Some(s) => put(&mut n, s, Child::Drop)?,
-                None => return err(31002, "$unset specification must be a string or an array containing only string values"),
-            }
+        const WANT: &str = "$unset specification must be a string or an array";
+        let v = match e.t {
+            STR => vec![*e],
+            ARRAY if is_empty(e.v) => return err(31119, format!("{WANT} with at least one field")),
+            ARRAY => iter(e.v).collect(),
+            _ => return err(31002, WANT),
+        };
+        if v.iter().any(|x| x.t != STR) {
+            return err(31120, format!("{WANT} containing only string values"));
         }
+        if v.iter().any(|x| x.str_bytes().contains(&0)) {
+            return err(9527900, "illegal embedded NUL byte");
+        }
+        let mut n = vec![];
+        v.iter().try_for_each(|x| put(&mut n, key_str(x.str_bytes())?, Child::Drop)).map_err(|e| invalid("$unset", e))?;
         Ok(Proj { mode: Mode::Exclude, n, first: false })
     }
     /// `find` allows $slice, $elemMatch and positional projections.
@@ -293,11 +336,8 @@ impl Proj {
             return err(51272, "Invalid $project :: caused by :: projection specification must have at least one field");
         }
         let mut c = Spec { find, ..Default::default() };
-        c.doc(d, "").map_err(|mut e| {
-            if !find {
-                e.msg.insert_str(0, "Invalid $project :: caused by :: ");
-            }
-            e
+        c.doc(d, "").map_err(|e| {
+            if find { e } else { invalid("$project", e) }
         })?;
         let include = c.including || !c.excluding && (c.id == Some(true) || c.elem && !c.slice);
         let mut n = c.n;
@@ -318,7 +358,7 @@ impl Proj {
         let from = o.len();
         self.node(&self.n, doc, &Ctx::new(doc), at, o)?;
         if too_deep(&o[from..]) {
-            return err(15, "the projection makes a document that is nested too deeply");
+            return err(15, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
         }
         work::check()
     }
@@ -477,6 +517,26 @@ impl Proj {
             })
         }
         self.mode == Mode::Include && go(&self.n, "", out)
+    }
+    /// Is the value at a path the same after this projection?
+    pub fn keeps(&self, path: &str) -> bool {
+        let (mut n, mut top) = (&self.n, true);
+        for s in path.split('.') {
+            match n.iter().find(|x| *x.0 == *s.as_bytes()) {
+                None => return self.mode != Mode::Include,
+                Some((_, Child::Keep)) => return self.mode == Mode::Include && top,
+                Some((_, Child::Sub(x))) => (n, top) = (x, false),
+                _ => return false,
+            }
+        }
+        false
+    }
+    /// Leaves out the computed fields of an inclusion that nobody reads.
+    pub fn prune(&mut self, read: &[String]) {
+        if self.mode == Mode::Include {
+            let wanted = |k: &[u8]| read.iter().any(|r| r.split('.').next().is_some_and(|r| r.as_bytes() == k));
+            self.n.retain(|(k, c)| !matches!(c, Child::Expr(_)) || wanted(k));
+        }
     }
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         fn go(n: &mut Node, vars: &[(String, V<'static>)]) {

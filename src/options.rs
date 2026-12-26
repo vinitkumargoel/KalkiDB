@@ -313,7 +313,8 @@ pub fn pipeline(cmd: &str, e: &El, ns: &str) -> Res<Vec<u8>> {
         Ok(())
     }
     writes(ns, e)?;
-    crate::agg::parse(e)?;
+    let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
+    crate::stage::parse(e, &crate::stage::At { db, coll: Some(name) })?;
     Ok(e.v.to_vec())
 }
 impl Options {

@@ -93,9 +93,8 @@ Run it with `tests/bench/run.py`; its first lines say how.
   [docs/replication.md](docs/replication.md) lists where they differ from MongoDB's. A MongoDB server cannot be a member of one.
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds and 45 MB.
-- **Stages:** `$merge`, `$out`, `$graphLookup`, `$bucketAuto`. **Accumulators:** `$median`, `$percentile`.
-- **Indexes:** geo. So `$near` and `$geoNear`, which demand a geo index, give an error; `$geoWithin` and `$geoIntersects`
-  work. Text search works, but not yet its scores.
+- **Indexes:** geo. So `$near` and `$geoNear`, which demand a geo index, give an error; `$geoWithin` and `$geoIntersects` work.
+  Text search works, but not yet its scores.
 - `$exp`, `$ln`, `$log`, `$log10` and `$pow` of Decimal128 values are worked out at double precision; everything else is exact.
 - No compression of data files.
 - **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,
