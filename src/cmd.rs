@@ -3030,6 +3030,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             c
         }
     };
+    let stamp = stamp && !c.series;
     let view = cx.run.view.clone();
     // taken from docs, and to be stored one by one
     let mut left: VecDeque<(usize, &[u8])> = VecDeque::new();
