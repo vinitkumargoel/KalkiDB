@@ -281,6 +281,40 @@ const tests = {
     await ended(p);
   },
 
+  async "an answer that comes late changes nothing"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    for (const c of ["a_first", "b_slow", "c_last"]) await p.run(`{ insert: "${c}", documents: [{ _id: 1, of: "${c}" }] }`, "shop");
+    await p.screen("collections");
+    await p.waitForSelector("td:has-text('a_first')");
+    // the find of b_slow is answered after the person has gone on to c_last
+    await p.route("**/api/command", async r => { const body = r.request().postDataBuffer(); if (body.includes("find") && body.includes("b_slow")) await wait(1000); await r.continue() });
+    const slow = r => { const body = r.postDataBuffer(); return !!body && body.includes("find") && body.includes("b_slow") };
+    const asked = p.waitForRequest(slow), answered = p.waitForResponse(r => slow(r.request()));
+    await p.click(".tree [title=b_slow]");
+    await asked;
+    await p.click(".tree [title=c_last]");
+    await p.waitForSelector("td:has-text('c_last')");
+    await (await answered).finished();
+    await wait(200);
+    await p.click("tr[data-act=doc]");
+    same(/of: "(\w+)"/.exec(await p.inputValue("#doc"))[1], "c_last");
+    // the same for an error: a filter that is wrong for one collection says nothing on the next
+    await p.unroute("**/api/command");
+    await p.click("[data-act=close]");
+    await p.route("**/api/command", async r => { if (!slow(r.request())) return r.continue(); await wait(1000); await r.fulfill({ status: 403, body: "late refusal" }) });
+    p.refused = true;
+    const refused = p.waitForResponse(r => slow(r.request())), sent = p.waitForRequest(slow);
+    await p.click(".tree [title=b_slow]");
+    await sent;
+    await p.click(".tree [title=c_last]");
+    await p.waitForSelector("td:has-text('c_last')");
+    await (await refused).finished();
+    await wait(200);
+    same(await p.evaluate(() => [D.wrong, D.rows.map(d => d.get("of"))]), ["", ["c_last"]]);
+    await ended(p);
+  },
+
   async "names and values can't become part of the page"() {
     const server = await serve(), p = await open(server), evil = `<img src=x onerror=alert(1)>"'&`;
     const doc = JSON.stringify({ [evil]: evil, a: { [evil]: [evil] } });
