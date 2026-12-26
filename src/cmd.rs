@@ -1304,10 +1304,9 @@ impl<'a> Cx<'a> {
         check::statement(self.name, s)
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
-        let one = |e: El, had: &[(String, V<'static>)]| -> Res<(String, V<'static>)> {
+        let one = |e: El| -> Res<(String, V<'static>)> {
             let k = expr::var_name(query::key_str(e.key)?).map_err(|e| e.inside("Invalid 'let' parameter"))?;
-            let mut x = expr::parse(&e)?;
-            x.bind(had);
+            let x = expr::parse(&e)?;
             let mut read = vec![];
             if !x.deps(&mut read) || !read.is_empty() {
                 return err(4890500, "Command let Expression tried to access a field, but this is not allowed because Command let Expressions run before the query examines any documents.");
@@ -1317,10 +1316,10 @@ impl<'a> Cx<'a> {
         // each may use the ones before it
         let mut v: Vec<(String, V<'static>)> = vec![];
         for e in get(from, b"let").iter().flat_map(|l| l.items()) {
-            expr::set_given(v.iter().map(|v| v.0.clone()).collect());
-            v.push(one(e, &v)?);
+            expr::set_known(&v);
+            v.push(one(e)?);
         }
-        expr::set_given(v.iter().map(|v| v.0.clone()).collect());
+        expr::set_known(&v);
         Ok(v)
     }
     pub fn filter(&self, e: Option<El>) -> Res<M> {
@@ -1985,14 +1984,16 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     }
     collate("aggregate", body, coll.as_deref())?;
     let at = At { db: cx.db, coll: from };
-    let mut stages = stage::parse(&p, &at)?;
+    // MongoDB looks at the names of the stages first
+    let vars = cx.vars(body);
+    let read = stage::parse(&p, &at);
+    if !matches!(&read, Err(e) if matches!(e.code, 40323 | 40324)) {
+        vars?;
+    }
+    let mut stages = read?;
     let ns = at.ns();
     if srv.auth {
         may_run(cx, &stages, &at)?;
-    }
-    let vars = cx.vars(body)?;
-    if !vars.is_empty() {
-        agg::bind(&mut stages, &vars);
     }
     if let Some(agg::Stage::Source(n, _)) = stages.first()
         && n == "$changeStream"

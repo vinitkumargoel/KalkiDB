@@ -196,7 +196,7 @@ impl<'a> Spec<'a> {
             }
         }
         if self.f.t != DOC {
-            return parse(format!("Argument to $shift must be an object, but got {}", type_name(self.f.t)));
+            return parse("Argument to $shift must be an object");
         }
         let (mut by, mut default, mut output) = (None, V::null(), None);
         for x in iter(self.f.v) {
@@ -213,9 +213,9 @@ impl<'a> Spec<'a> {
         if self.sort.is_empty() {
             return parse("'$shift' requires a sortBy");
         }
+        let Some(output) = output else { return parse("$shift requires an 'output' expression.") };
         let Some(by) = by else { return parse("$shift requires 'by' as an integer value.") };
         let Some(n) = by.as_i64().filter(|n| i32::try_from(*n).is_ok()) else { return parse(format!("'$shift:by' field must be an integer, but found  by: {}", json(&by))) };
-        let Some(output) = output else { return parse("$shift requires an 'output' expression.") };
         w.acc.arg = output;
         w.fun = Fun::Shift(n, default);
         Ok(())
@@ -230,7 +230,9 @@ impl<'a> Spec<'a> {
         let d = self.f.v;
         let (input, n, alpha) = (get(d, b"input"), get(d, b"N"), get(d, b"alpha"));
         let (Some(input), true, true) = (input, iter(d).count() == 2, n.is_some() != alpha.is_some()) else {
-            return parse("$expMovingAvg sub object must have exactly two fields: An 'input' field, and either an 'N' field or an 'alpha' field");
+            let other = iter(d).any(|x| !matches!(x.key, b"input" | b"N" | b"alpha"));
+            let first = if other && input.is_some() && n.is_none() && alpha.is_none() { "Got unrecognized field in $expMovingAvg" } else { "" };
+            return parse(format!("{first}$expMovingAvg sub object must have exactly two fields: An 'input' field, and either an 'N' field or an 'alpha' field"));
         };
         let weight = if let Some(n) = n {
             if !n.is_num() {

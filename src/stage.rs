@@ -445,13 +445,17 @@ fn group(e: &El) -> Res<Stage> {
         }
     }
     rest.end(a);
-    let out = accs(&rest, b"")?;
+    let out = accs(&rest)?;
     match key {
         Some(k) => Ok(Stage::Group(k, out)),
         None => err(15955, "a group specification must include an _id"),
     }
 }
 fn group_key(e: &El) -> Res<Key> {
+    let made = e.t == DOC && !iter(e.v).next().is_none_or(|x| x.key.starts_with(b"$"));
+    if made && iter(e.v).any(|x| x.is_num() || x.t == BOOL) {
+        return err(17390, "$group does not support inclusion-style expressions");
+    }
     let whole = Key::Ex(expr::parse(e)?);
     let mut fields = iter(if e.t == DOC { e.v } else { EMPTY });
     let (Some(x), None) = (fields.next(), fields.next()) else { return check_key(e, whole) };
@@ -466,9 +470,6 @@ fn check_key(e: &El, k: Key) -> Res<Key> {
         return Ok(k);
     }
     for x in iter(e.v) {
-        if x.is_num() || x.t == BOOL {
-            return err(17390, "$group does not support inclusion-style expressions");
-        }
         let name = key_str(x.key)?;
         if name.contains('.') {
             return err(16412, format!("{USE} contain '.', given '{name}'."));
@@ -502,7 +503,7 @@ fn bucket(e: &El) -> Res<Stage> {
                 if get(x.v, b"_id").is_some() {
                     return err(15948, "a group's _id may only be specified once");
                 }
-                out = accs(x.v, b"")?;
+                out = accs(x.v)?;
             }
             k => return err(40197, format!("Unrecognized option to $bucket: {k}.")),
         }
@@ -518,7 +519,7 @@ fn bucket(e: &El) -> Res<Stage> {
 }
 /// Is this a path or an operator, and not just a value?
 pub fn computed(e: &El) -> bool {
-    e.as_str().is_some_and(|s| s.len() > 1 && s.starts_with('$')) || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))
+    e.as_str().is_some_and(|s| s.starts_with('$')) || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))
 }
 fn boundaries(e: &El) -> Res<Vec<V<'static>>> {
     if e.t != ARRAY {

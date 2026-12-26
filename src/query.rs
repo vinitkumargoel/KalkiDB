@@ -124,10 +124,13 @@ fn unordered(m: M) -> Res<M> {
 }
 /// The filter of a $match, which takes a $text.
 pub fn parse_match(f: &[u8]) -> Res<M> {
-    unordered(parse_query(f)?)
+    unordered(one_order(level(f, true)?, false)?)
 }
 /// The filter of a query, which may have one $near or one $text.
 pub fn parse_query(f: &[u8]) -> Res<M> {
+    one_order(level(f, true)?, true)
+}
+fn one_order(m: M, near: bool) -> Res<M> {
     /// Counts the $near that every result must meet; any other is an error.
     fn nears(m: &M) -> Res<usize> {
         match m {
@@ -138,11 +141,10 @@ pub fn parse_query(f: &[u8]) -> Res<M> {
             _ => Ok(0),
         }
     }
-    let m = level(f, true)?;
     if m.texts() > 1 {
         return bad("Too many text expressions");
     }
-    if nears(&m)? > 1 { bad("Too many geoNear expressions") } else { Ok(m) }
+    if near && nears(&m)? > 1 { bad("Too many geoNear expressions") } else { Ok(m) }
 }
 /// Operators that stand where a field name could; $expr and others only work on whole documents.
 const PLAIN: [&str; 11] = ["$and", "$or", "$nor", "$expr", "$comment", "$sampleRate", "$alwaysTrue", "$alwaysFalse", "$jsonSchema", "$where", "$text"];

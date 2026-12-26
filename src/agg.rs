@@ -936,7 +936,7 @@ impl Agg {
             && acc.iter().all(|a| a.op == crate::acc::Op::Sum && matches!(&a.arg, Ex::Const(v) if v.el().is_int()))
         {
             let n = crate::exec::total(env.db, &c, env.run)?;
-            let id = id.clone();
+            let id = if id.t == MISSING { V::null() } else { id.clone() };
             let mut d = vec![];
             if n > 0 {
                 let x = d.begin();

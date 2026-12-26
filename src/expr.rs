@@ -65,7 +65,7 @@ thread_local! {
     /// The roles of the user whose command runs.
     static ROLES: RefCell<Option<Arc<V<'static>>>> = const { RefCell::new(None) };
     /// Names of the variables the caller will give values.
-    static GIVEN: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
+    static GIVEN: RefCell<Vec<(String, Option<V<'static>>)>> = const { RefCell::new(vec![]) };
     /// The variables of the operators around the expression being read.
     static SCOPES: RefCell<Vec<Vec<Named>>> = const { RefCell::new(vec![]) };
     /// The first error in working out a constant part, which counts only once everything is read.
@@ -97,13 +97,17 @@ pub fn set_roles(v: Option<Arc<V<'static>>>) {
 }
 /// Says which variables have values in the expressions read from now on.
 pub fn set_given(names: Vec<String>) {
-    GIVEN.set(names);
+    GIVEN.set(names.into_iter().map(|n| (n, None)).collect());
+}
+/// The same for variables whose values are known, which take their place.
+pub fn set_known(vars: &[(String, V<'static>)]) {
+    GIVEN.set(vars.iter().map(|(n, v)| (n.clone(), Some(v.clone()))).collect());
 }
 /// Reads expressions that may use these variables too.
 pub fn giving<'x, T>(names: impl IntoIterator<Item = &'x str>, f: impl FnOnce() -> T) -> T {
     let had = GIVEN.with_borrow_mut(|g| {
         let n = g.len();
-        g.extend(names.into_iter().map(String::from));
+        g.extend(names.into_iter().map(|n| (n.to_string(), None)));
         n
     });
     let t = f();
@@ -286,8 +290,11 @@ fn variable(s: &str) -> Res<Ex> {
         "JS_SCOPE" | "IS_MR" => Ex::Meta(if name == "IS_MR" { "$$IS_MR" } else { "$$JS_SCOPE" }),
         "SEARCH_META" => return err(6347902, "Can't access $$SEARCH_META without a $search stage earlier in the pipeline"),
         "DESCEND" | "PRUNE" | "KEEP" if apart => Ex::Const(resolve_v(V::str(&name.to_lowercase()), &segs)),
-        _ if GIVEN.with_borrow(|g| g.iter().any(|n| n == name)) => Ex::Path(Some(name.into()), segs),
-        _ => return err(17276, format!("Use of undefined variable: {name}")),
+        _ => match GIVEN.with_borrow(|g| g.iter().rfind(|n| n.0 == name).map(|n| n.1.clone())) {
+            Some(Some(v)) => Ex::Const(resolve_v(v, &segs)),
+            Some(None) => Ex::Path(Some(name.into()), segs),
+            None => return err(17276, format!("Use of undefined variable: {name}")),
+        },
     })
 }
 pub fn parse(e: &El) -> Res<Ex> {
