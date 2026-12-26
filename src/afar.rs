@@ -5,6 +5,7 @@ use crate::bson::*;
 use crate::cmd::Session;
 use crate::err::*;
 use crate::oplog::doc;
+use crate::options::Series;
 use crate::router::{self, command};
 use crate::bson::random_bytes;
 
@@ -24,7 +25,7 @@ impl Drop for Temp {
         }
     }
 }
-fn listed(db: &str, coll: &str) -> Res<Option<Vec<u8>>> {
+pub fn listed(db: &str, coll: &str) -> Res<Option<Vec<u8>>> {
     let d = command(db, |o| {
         o.i32("listCollections", 1);
         o.doc("filter", &doc(|o| o.str("name", coll)));
@@ -45,7 +46,7 @@ fn put_concern(o: &mut Vec<u8>) {
 }
 impl Temp {
     /// Makes a collection with the options and indexes of the one it is to replace.
-    pub fn new(db: &str, coll: &str, prefix: &str) -> Res<Temp> {
+    pub fn new(db: &str, coll: &str, series: Option<&[u8]>, prefix: &str) -> Res<Temp> {
         let ns = format!("{db}.{coll}");
         if router::shard_key(&ns)?.is_some() {
             return err(28769, format!("namespace '{ns}' is sharded so it can't be used for $out"));
@@ -55,10 +56,26 @@ impl Temp {
         if opt_bool(options, "capped", false) {
             return err(17152, format!("namespace '{ns}' is capped so it can't be used for $out"));
         }
+        let made = match (series, &old) {
+            (Some(s), None) => {
+                Series::out(s, &ns)?;
+                Some(s)
+            }
+            (Some(_), Some(d)) if opt_str(d, "type") == Some("view") => return err(166, format!("Namespace {ns} is a view, not a collection")),
+            (Some(s), Some(_)) => {
+                let Some(have) = get(options, b"timeseries") else { return err(7268700, "Cannot create a time-series collection from a non time-series collection or view.") };
+                Series::parse(have.v, &ns)?.agrees(s, &ns)?;
+                None
+            }
+            (None, _) => None,
+        };
         let name = format!("{prefix}{}", crate::txn::hex(&random_bytes::<16>()));
         command(db, |o| {
             o.str("create", &name);
             iter(options).filter(|e| e.key != b"uuid").for_each(|e| o.el(&e));
+            if let Some(s) = made {
+                o.doc("timeseries", s);
+            }
         })?;
         let t = Temp { db: db.into(), name };
         let specs: Vec<V> = indexes(db, coll)?.unwrap_or_default().iter().filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::new(DOC, d)).collect();

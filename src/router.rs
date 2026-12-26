@@ -17,7 +17,7 @@ use crate::shard::MOVES;
 use crate::shard::{put_majority, shards_in};
 use crate::stage::{self, At};
 use crate::update::Update;
-use crate::{across, cluster, collation, guard, rights, work};
+use crate::{across, cluster, collation, guard, meta, rights, work};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -123,6 +123,8 @@ fn far_off(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         "count" => r.count(o),
         "distinct" => r.distinct(o),
         "aggregate" => r.aggregate(local, o),
+        // the shards give the documents, and the scripts run here
+        "mapReduce" | "mapreduce" => local(r.cx, o),
         "insert" | "update" | "delete" => r.write_command(o),
         "findAndModify" | "findandmodify" => r.modify(o),
         "create" => r.create(o),
@@ -234,21 +236,50 @@ pub fn put_common(o: &mut Vec<u8>, db: &str) {
 
 // ---- several shards' cursors as one ----
 
+fn put_asks(o: &mut Vec<u8>, asks: u8) {
+    if asks & !HERE != 0 {
+        o.i32("_asks", (asks & !HERE) as i32);
+    }
+}
 /// How the documents of several shards are put in one order.
 #[derive(Default)]
 struct By {
     sort: SortSpec,
     /// By how far they are from a place, instead.
     near: Option<Near>,
+    /// What the shards have to tell of each document for `$meta`, and here the values it is sorted by.
+    asks: u8,
 }
+/// Only a router knows the final order.
+const HERE: u8 = meta::SORT | meta::UNSORTED;
 impl From<SortSpec> for By {
     fn from(sort: SortSpec) -> By {
-        By { sort, near: None }
+        By { sort, near: None, asks: 0 }
     }
 }
 impl By {
     fn is_empty(&self) -> bool {
         self.sort.is_empty() && self.near.is_none()
+    }
+    fn tagged(&self) -> bool {
+        self.asks & !HERE != 0
+    }
+    /// Runs `f` on a document as the client is to see it, while what is known of it is at hand.
+    fn see<T>(&self, d: &[u8], f: impl FnOnce(&[u8]) -> Res<T>) -> Res<T> {
+        if self.asks == 0 {
+            return f(d);
+        }
+        let (d, mut m) = if self.tagged() { meta::untag(d) } else { (d.to_vec(), vec![]) };
+        if self.asks & meta::SORT != 0 && !self.sort.is_empty() {
+            let known = m.clone();
+            if m.is_empty() {
+                m.extend_from_slice(EMPTY);
+            }
+            m.pop();
+            meta::with(known, || meta::sorted(&d, &self.sort, &mut m))?;
+            m.end(0);
+        }
+        meta::with(m, || f(&d))
     }
     fn key(&self, d: &[u8], k: &mut Vec<u8>) -> Res<()> {
         match &self.near {
@@ -331,7 +362,7 @@ impl Arm {
             let mut k = std::mem::take(&mut self.key);
             k.clear();
             if let Some(d) = self.head() {
-                sort.key(d, &mut k)?;
+                sort.see(d, |d| sort.key(d, &mut k))?;
             }
             self.key = k;
         }
@@ -371,7 +402,7 @@ impl Merge {
             if self.skip > 0 {
                 self.skip -= 1;
             } else {
-                go = f(a.head().unwrap())?;
+                go = self.sort.see(a.head().unwrap(), |d| f(d))?;
                 if self.left > 0 {
                     self.left -= 1;
                 }
@@ -416,11 +447,19 @@ impl Merge {
         }
         Ok(())
     }
+    /// Are its documents followed by what is known of them?
+    pub fn tagged(&self) -> bool {
+        self.sort.asks != 0
+    }
     /// For a pipeline that goes on here.
     pub fn fill(&mut self, out: &mut Vec<u8>) -> Res<Step> {
         let mut n = 0;
+        let tagged = self.tagged();
         let more = self.each(100_000, None, &mut |d| {
             out.extend_from_slice(d);
+            if tagged {
+                meta::keep_apart(out);
+            }
             n += 1;
             Ok(n < 256 && out.len() < 1 << 20)
         })?;
@@ -651,7 +690,8 @@ impl<'a> R<'a, '_> {
             }
             // sorting may need fields that the client does not want to see
             let near = q.filter.near().filter(|_| q.sort.is_empty()).cloned();
-            let late = (!q.sort.is_empty() || near.is_some()) && proj.is_some();
+            let asks = if proj.is_some() || q.sort.iter().any(|s| s.0.s.starts_with('\0')) { meta::asked() } else { 0 };
+            let late = (!q.sort.is_empty() || near.is_some() || asks != 0) && proj.is_some();
             if q.sort.iter().any(|s| s.0.s.starts_with('$')) {
                 return err(238, "this sort is not supported over several shards");
             }
@@ -663,9 +703,10 @@ impl<'a> R<'a, '_> {
                 if q.limit > 0 {
                     o.i64("limit", q.limit + q.skip);
                 }
+                put_asks(o, asks);
             });
             let to: Vec<(&str, Vec<u8>)> = to.iter().map(|s| (&s[..], body.clone())).collect();
-            let g = open(self.m, &to, By { sort: q.sort.clone(), near }, q.skip, q.limit, false)?;
+            let g = open(self.m, &to, By { sort: q.sort.clone(), near, asks }, q.skip, q.limit, false)?;
             Ok((g, if late { proj.clone() } else { None }))
         })
         .map_or_else(|e| if e.code == ELSEWHERE { Ok((None, None)) } else { Err(e) }, |(g, p)| Ok((Some(g), p)))?;
@@ -886,7 +927,8 @@ fn stage_of(s: &[u8]) -> (&str, El<'_>) {
     iter(s).next().map_or(("", El::MISSING), |e| (std::str::from_utf8(e.key).unwrap_or(""), e))
 }
 fn parsed(db: &str, coll: &str, all: &[Vec<u8>]) -> Res<Vec<Stage>> {
-    stage::parse(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) })
+    // the whole was checked before it was cut, so a part may ask for anything
+    meta::knowing(!HERE | meta::SORT, || stage::parse_rest(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) }))
 }
 /// Stages that look at one document at a time and read nothing else.
 fn alone(name: &str) -> bool {
@@ -1137,11 +1179,13 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
             o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
         }
     };
+    let asks = meta::asked();
     let body = |p: &[Vec<u8>]| {
         doc(|o| {
             o.str("aggregate", at);
             o.raw(ARRAY, b"pipeline", &V::array(p.iter().map(|s| V::new(DOC, s))).b);
             o.doc("cursor", EMPTY);
+            put_asks(o, asks);
             lets(o);
             r.stamp(o);
             put_common(o, db);
@@ -1153,7 +1197,7 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
             let mut f = vec![];
             for s in p {
                 match stage_of(s) {
-                    ("$match", e) if e.t == DOC => f.push(crate::query::parse(e.v)?),
+                    ("$match", e) if e.t == DOC => f.push(crate::query::parse_filter(e.v)?),
                     _ => break,
                 }
             }
@@ -1170,7 +1214,7 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
             all &= x.home.is_none() || x.sharded().is_none() && x.seat() == to[0] && r.table.is_none() && x.table.is_none();
         }
         if all {
-            let g = open(m, &[(&to[0], body(p))], vec![], 0, 0, false)?;
+            let g = open(m, &[(&to[0], body(p))], By { asks: asks & !HERE, ..By::default() }, 0, 0, false)?;
             return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![]).leading(true));
         }
     }
@@ -1185,7 +1229,7 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
         return Ok(Agg::over(vec![], here).leading(true));
     }
     let b = body(&there);
-    let g = open(m, &to.iter().map(|s| (&s[..], b.clone())).collect::<Vec<_>>(), sort, 0, 0, false)?;
+    let g = open(m, &to.iter().map(|s| (&s[..], b.clone())).collect::<Vec<_>>(), By { sort, near: None, asks }, 0, 0, false)?;
     // MongoDB has a shard do the last half of these, which orders the fields of the answer in another way
     let lead = p.iter().any(|s| matches!(stage_of(s).0, "$out" | "$merge" | "$unionWith"));
     Ok(Agg::follow(Tap::Far(Box::new(g)), here).leading(lead))
@@ -2397,7 +2441,7 @@ impl<'a> R<'a, '_> {
         let q = ["filter", "query"].iter().find_map(|k| get(&inner, k.as_bytes())).filter(|e| e.t == DOC).map(|e| e.v.to_vec());
         let q = q.or_else(|| ["updates", "deletes"].iter().find_map(|k| get(&inner, k.as_bytes())).and_then(|a| a.items().next()).map(|s| opt_doc(s.v, "q").to_vec()));
         let q = q.or_else(|| get(&inner, b"pipeline").and_then(|a| a.items().next()).and_then(|s| get(s.v, b"$match")).filter(|e| e.t == DOC).map(|e| e.v.to_vec()));
-        let m = crate::query::parse(q.as_deref().unwrap_or(EMPTY))?;
+        let m = crate::query::parse_filter(q.as_deref().unwrap_or(EMPTY))?;
         let (names, all) = repeat(self.m, &[&ns], true, || {
             let r = self.route(&ns)?;
             if r.home.is_none() {

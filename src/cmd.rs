@@ -294,6 +294,8 @@ pub struct Cur {
     view: Option<View>,
     /// The time of that, or the one that all shards read at.
     at: Option<u64>,
+    /// Its documents tell a router what `$meta` asks for.
+    tells: bool,
     /// The transaction it was opened in.
     txn: Option<i64>,
     /// The collation it compares with.
@@ -697,7 +699,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    meta::set_asked(0);
+    // what a router wants to know of each document
+    meta::set_asked(if mesh::part() == Part::Shard { opt_int(body, "_asks", 0) as u8 } else { 0 });
     let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
@@ -1826,6 +1829,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         command: vec![],
         at: if router::on() { router::moment() } else { cx.run.view.as_ref().filter(|v| v.txn.is_none()).map(|v| v.snap.ts) },
         view: cx.run.view.clone().filter(|v| v.txn.is_none()),
+        tells: mesh::part() == Part::Shard && get(cx.body, b"_asks").is_some(),
         txn: txn_number(cx.body),
         rule: collation::current(),
         held: vec![],
@@ -1902,6 +1906,7 @@ impl Cur {
             _ => 53,
         };
         let start = o.len();
+        let tells = self.tells;
         let full = |o: &[u8], doc: usize| o.len() - start + doc + head > BATCH_BYTES;
         let mut i = 0;
         if n == 0 {
@@ -1932,6 +1937,9 @@ impl Cur {
                         o.i64("$recordId", rid as i64 + 1);
                         o.end(at);
                     }
+                    if tells {
+                        meta::tag(o, at, &meta::now());
+                    }
                     if i > 0 && full(&o[..before], o.len() - at) {
                         left = o.split_off(at);
                         o.truncate(before);
@@ -1946,6 +1954,7 @@ impl Cur {
             Kind::Agg(a) => {
                 let cmd = if cx.name == "getMore" { "getMore" } else { "aggregate" };
                 let mut env = Env::new(cx.srv, &mut cx.run, &self.db);
+                a.tells = tells;
                 loop {
                     if i >= n {
                         break !a.finished();
@@ -1955,6 +1964,10 @@ impl Cur {
                         break true;
                     }
                     o.raw(DOC, &idx(i), d);
+                    if tells {
+                        let at = o.len() - d.len();
+                        meta::tag(o, at, a.known());
+                    }
                     a.took();
                     i += 1;
                 }

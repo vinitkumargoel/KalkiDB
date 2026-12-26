@@ -366,6 +366,9 @@ impl Fusion {
             Some(d) => Agg::over(d, p.pipe.clone()),
             None if p.far.is_some() => {
                 let (list, vars) = &**p.far.as_ref().unwrap();
+                if !self.rank {
+                    meta::set_asked(meta::asked() | meta::SCORE | meta::DETAILS);
+                }
                 crate::router::other(env.dbname, &self.coll, list.clone(), vars)?
             }
             None => Agg::open(env, Some(&self.coll), p.pipe.clone(), None, &mut |_, _| Ok(vec![]))?,

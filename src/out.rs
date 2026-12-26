@@ -84,7 +84,7 @@ impl Out {
             return err(OFFLOAD, ""); // it will wait for the disk
         }
         if router::on() {
-            self.far = Some(crate::afar::Temp::new(&self.db, &self.coll, TEMP)?);
+            self.far = Some(crate::afar::Temp::new(&self.db, &self.coll, self.series.as_deref(), TEMP)?);
             return Ok(());
         }
         let db = &env.srv.db;

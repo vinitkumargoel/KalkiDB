@@ -900,6 +900,8 @@ pub struct Agg {
     done: bool,
     /// Its answer names the cursor before the documents, as MongoDB's does when a shard gave it.
     pub lead: bool,
+    /// What is known of each document stays with it.
+    pub tells: bool,
 }
 type Source<'s> = dyn FnMut(&str, &El) -> Res<Vec<u8>> + 's;
 
@@ -912,7 +914,17 @@ impl Agg {
         if let (Some(t), Some(Stage::Split(n))) = (&token, stages.last_mut()) {
             *n = t.fragment;
         }
-        Agg { cursor: None, token, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, lead: false, asks: meta::asked() }
+        Agg { cursor: None, token, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false, asks: meta::asked() }
+    }
+    /// Runs more stages after its own.
+    pub fn then(mut self, more: Vec<Stage>, env: &mut Env) -> Res<Agg> {
+        let mut p = Pipe::new(more);
+        if let Some(Op { s: Stage::Step(s), .. }) = p.ops.last_mut() {
+            s.open(env)?;
+        }
+        self.pipe.ops.append(&mut p.ops);
+        self.aside = true;
+        Ok(self)
     }
     /// Does it go on for ever? With the lookups of a change stream, a batch takes longer.
     pub fn tails(&self) -> bool {
@@ -934,7 +946,7 @@ impl Agg {
     }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
-        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false, lead: false, asks: meta::asked() };
+        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false, asks: meta::asked() };
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
         }
@@ -1054,7 +1066,7 @@ impl Agg {
     }
     /// Runs stages on these documents.
     pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, tap: None, dry: false, token: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false, lead: false, asks: meta::asked() }
+        Agg { cursor: None, tap: None, dry: false, token: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false, lead: false, tells: false, asks: meta::asked() }
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
@@ -1080,11 +1092,17 @@ impl Agg {
             while !end && more(&pipe.out) {
                 let mut part = vec![];
                 let step = tap.fill(env, &mut part)?;
+                let tagged = matches!(tap, Tap::Far(m) if m.tagged());
                 let mut o = 0;
                 let mut e = Some(env.again());
                 while o < part.len() && !pipe.closed {
-                    let n = rd32(&part[o..]) as usize;
-                    pipe.feed(&part[o..o + n], &mut e)?;
+                    let mut n = rd32(&part[o..]) as usize;
+                    if tagged {
+                        n += rd32(&part[o + n..]) as usize;
+                        meta::give(&part[o..o + n], |d| pipe.feed(d, &mut e))?;
+                    } else {
+                        pipe.feed(&part[o..o + n], &mut e)?;
+                    }
                     o += n;
                 }
                 match step {
@@ -1142,6 +1160,7 @@ impl Agg {
     pub fn next(&mut self, env: &mut Env, ahead: usize) -> Res<Option<&[u8]>> {
         self.dry = false;
         meta::set_asked(self.asks);
+        self.pipe.out.meta = self.tells;
         while self.pos >= self.pipe.out.buf.len() {
             if self.done || self.dry {
                 self.token = self.tap.as_ref().and_then(Tap::token);
@@ -1165,9 +1184,19 @@ impl Agg {
         }
         Ok(Some(d))
     }
+    /// What is known of the document that next() gave.
+    pub fn known(&self) -> &[u8] {
+        let d = &self.pipe.out.buf[self.pos..];
+        let m = &d[rd32(d) as usize..];
+        let m = &m[..rd32(m) as usize];
+        if is_empty(m) { &[] } else { m }
+    }
     /// Moves past what next() gave.
     pub fn took(&mut self) {
         self.pos += rd32(&self.pipe.out.buf[self.pos..]) as usize;
+        if self.tells {
+            self.pos += rd32(&self.pipe.out.buf[self.pos..]) as usize;
+        }
         self.given += 1;
     }
     pub fn all(&mut self, env: &mut Env, o: &mut Vec<u8>) -> Res<()> {

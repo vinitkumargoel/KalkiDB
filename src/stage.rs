@@ -79,7 +79,11 @@ pub fn beyond_update(p: &El) -> Option<String> {
     found
 }
 pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
-    let mut v = meta::knowing(0, || parse_in(p, at, In::Top))?;
+    meta::knowing(0, || parse_rest(p, at))
+}
+/// The same for the end of a longer pipeline, whose documents carry what meta::known() says.
+pub fn parse_rest(p: &El, at: &At) -> Res<Vec<Stage>> {
+    let mut v = parse_in(p, at, In::Top)?;
     // each stage calls the next, so their number is also a depth
     if count(&v) > MAX_STAGES {
         return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));

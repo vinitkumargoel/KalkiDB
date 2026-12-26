@@ -163,6 +163,21 @@ pub fn give<T>(held: &[u8], f: impl FnOnce(&[u8]) -> T) -> T {
     let meta = if meta.len() > EMPTY.len() { meta.to_vec() } else { vec![] };
     with(meta, || f(doc))
 }
+/// The field in which a shard's documents carry this to a router: always the last.
+const FIELD: &str = "$meta";
+/// Adds it to the document that begins at `at` and ends `o`.
+pub fn tag(o: &mut Vec<u8>, at: usize, what: &[u8]) {
+    o.pop();
+    o.doc(FIELD, if what.is_empty() { EMPTY } else { what });
+    o.end(at);
+}
+/// Takes a document and what a shard knows of it apart.
+pub fn untag(d: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let Some(e) = iter(d).last().filter(|e| e.key == FIELD.as_bytes() && e.t == DOC) else { return (d.to_vec(), vec![]) };
+    let mut o = d[..d.len() - 1 - e.v.len() - FIELD.len() - 2].to_vec();
+    o.end(0);
+    (o, if is_empty(e.v) { vec![] } else { e.v.to_vec() })
+}
 /// Like `keep`, but writes an empty document when nothing is known.
 pub fn keep_apart(o: &mut Vec<u8>) {
     let had = o.len();
