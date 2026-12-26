@@ -22,9 +22,9 @@ What to know before you move an application over. [compatibility.md](compatibili
   The memory goes back to the system about a second after the query.
 - No compression of data files.
 - At most 512 GB of data files.
-- **Going back to an older version** works while the format of the data files is the same, as it is in all versions so far. Data files say
-  which format and features they need, and a version that doesn't know them refuses to start, says so, and leaves the data as it is.
-  Versions from before December 27, 2026 don't look at that.
+- **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they
+  need, and a version that doesn't know them refuses to start, says so, and leaves the data as it is.
+  Versions from before December 27, 2026 open older data only until a newer version has written to it. They then say that a file "is not a SandpiperDB segment".
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
   database alone loses nothing that was answered.
 
