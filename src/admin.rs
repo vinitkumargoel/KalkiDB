@@ -366,7 +366,10 @@ fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let free = opt_int(cx.body, "freeStorage", 0) != 0;
     let size = |n: i64| n as f64 / scale as f64;
     let (mut n, mut objs, mut data, mut store, mut idxs, mut isize) = (0, 0, 0, 0, 0, 0);
-    for c in colls(&cx.srv.db, cx.db)? {
+    let views = users::views(&*cx.srv.db.catalog()?, cx.db);
+    objs += views.len() as i64;
+    data += views.iter().map(|v| v.len() as i64).sum::<i64>();
+    for c in colls(&cx.srv.db, cx.db)?.into_iter().filter(|c| !c.is_view()) {
         let d = c.read();
         n += 1;
         objs += d.ids.count as i64;
@@ -378,7 +381,7 @@ fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.str("db", cx.db);
     o.i64("collections", n);
-    o.i64("views", 0);
+    o.i64("views", views.len() as i64);
     o.i64("objects", objs);
     o.f64("avgObjSize", if objs > 0 { data as f64 / objs as f64 } else { 0.0 });
     o.f64("dataSize", size(data));
@@ -526,6 +529,10 @@ fn need_coll(cx: &Cx, what: &str) -> Res<Arc<Coll>> {
 }
 fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
+    let wrap = opt_bool(cx.body, "includeIndexBuildInfo", false);
+    if wrap && opt_bool(cx.body, "includeBuildUUIDs", false) {
+        return err(72, "The includeBuildUUIDs flag and includeBuildIndexInfo flag cannot both be set to true");
+    }
     if let Some(name) = cx.arg.as_str().filter(|n| cx.db == "admin" && users::SYSTEM.contains(n)) {
         let mut v = vec![id_spec(None)];
         v.extend(users::system_index(name));
@@ -555,6 +562,15 @@ fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     };
     v.extend(c.look()?.ready().map(|i| i.def.to_doc()));
+    if wrap {
+        for x in &mut v {
+            let mut o = vec![];
+            let d = o.begin();
+            o.doc("spec", x);
+            o.end(d);
+            *x = o;
+        }
+    }
     open_cursor(cx, Kind::List(v, 0), c.ns.clone(), batch, false, true, o)
 }
 /// The documents of $collStats, $indexStats and $currentOp.

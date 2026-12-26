@@ -219,14 +219,13 @@ fn described(cx: &Cx) -> Res<Option<(String, Vec<u8>)>> {
     };
     let (order, proj, coll) = (opt_doc(cx.body, "sort"), opt_doc(cx.body, "projection"), opt_doc(cx.body, "collation"));
     let rule = if is_empty(coll) { coll_of(cx)?.and_then(|c| c.rule) } else { collation::read(coll)? };
-    let coll = if opt_str(coll, "locale") == Some("simple") { EMPTY } else { coll };
     let s = query_shape(&cx.filter(Some(q))?, &sort(cx.body, "sort")?, Some(proj), &rule.map_or(EMPTY.to_vec(), |r| r.to_doc()));
     let mut o = vec![];
     o.doc("query", q.v);
     o.doc("sort", order);
     o.doc("projection", proj);
-    if !is_empty(coll) {
-        o.doc("collation", coll);
+    if let Some(r) = rule.filter(|_| !is_empty(coll)) {
+        o.doc("collation", &r.to_doc());
     }
     Ok(Some((s, o)))
 }
@@ -548,9 +547,14 @@ fn save_settings(cx: &Cx, all: Settings) -> Res<()> {
     put_settings(all);
     Ok(())
 }
+/// Refuses a command that MongoDB leaves to replica sets.
+fn of_a_set(cx: &Cx, why: &str) -> Res<()> {
+    if cx.srv.repl.is_some() { Ok(()) } else { err(20, format!("{} {why}", cx.name)) }
+}
 fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("settings", "o!")])?;
     let (hash, query) = named(cx)?;
+    of_a_set(cx, "can only run on replica sets or sharded clusters")?;
     let new = setting_fields(opt_doc(cx.body, "settings"))?;
     if new.is_empty() {
         return err(8727502, "settings field in setQuerySettings command cannot be empty");
@@ -580,6 +584,7 @@ fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn remove_settings(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (hash, _) = named(cx)?;
+    of_a_set(cx, "can only run on replica sets or sharded clusters")?;
     let _one = CHANGE.lock().unwrap();
     let mut all = SETTING_LIST.read().unwrap().clone();
     if all.remove(&hash).is_some() {
@@ -771,6 +776,7 @@ fn block_writes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if !REASONS.contains(&reason) {
         return bad(format!("Enumeration value '{reason}' for field 'setUserWriteBlockMode.reason' is not a valid value."));
     }
+    of_a_set(cx, "cannot be run on standalones")?;
     let _one = CHANGE.lock().unwrap();
     let now = in_use(BLOCK).then(|| BLOCKED.read().unwrap().clone());
     if let Some(now) = now.as_ref().filter(|n| *n != reason) {

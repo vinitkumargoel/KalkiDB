@@ -33,6 +33,8 @@ enum Kind {
     Hint,
     /// Not to be left empty
     Must(u8),
+    /// The size of the first batch, in a document
+    Batch,
     /// The oldest options of find
     Old(u8),
 }
@@ -65,6 +67,10 @@ fn kind(cmd: &str, e: &El) -> Option<Kind> {
         ("getMore", b"batchSize") => Count("[long, int, decimal, double]"),
         ("killCursors", b"cursors") if e.t == NULL => Must(ARRAY),
         ("killCursors", b"cursors") => Of(I64),
+        ("listDatabases", b"nameOnly") => Lax("[int, decimal, long, double, bool]"),
+        ("listCollections", b"nameOnly" | b"authorizedCollections") | ("listDatabases", b"authorizedDatabases") => Bool,
+        ("listCollections" | "listIndexes", b"cursor") => Batch,
+        ("listIndexes", b"includeBuildUUIDs" | b"includeIndexBuildInfo") => Lax(NUMS),
         _ => return None,
     })
 }
@@ -91,6 +97,11 @@ fn value(at: &str, name: &str, k: Kind, e: &El) -> Res<()> {
             e.items().try_for_each(|x| is(&format!("{at}.{}", String::from_utf8_lossy(x.key)), &x, t))
         }
         Must(t) => is(at, e, t),
+        Batch if e.t != DOC => is(at, e, DOC),
+        Batch => e.items().try_for_each(|x| match x.key {
+            b"batchSize" => value(&format!("{at}.batchSize"), "batchSize", Count("[int, double, decimal, long]"), &x),
+            k => err(40415, format!("BSON field '{at}.{}' is an unknown field.", String::from_utf8_lossy(k))),
+        }),
         _ => Ok(()),
     }
 }
@@ -126,7 +137,7 @@ fn fits(k: &Kind, e: &El) -> bool {
         Kind::Must(t) | Kind::Old(t) => e.t == *t,
         Kind::Hint => matches!(e.t, DOC | STR),
         Kind::Count(_) => e.t == I32 && e.as_i64().is_some_and(|n| n >= 0),
-        Kind::Of(_) => false,
+        Kind::Of(_) | Kind::Batch => false,
     }
 }
 /// Checks the parts of one statement of an update or delete. A filter of a wrong type must not count as an empty one.

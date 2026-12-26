@@ -1087,7 +1087,7 @@ fn options(name: &str) -> Option<&'static [&'static str]> {
         "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun"],
         "renameCollection" => &["to", "dropTarget", "stayTemp"],
         "listCollections" => &["filter", "nameOnly", "authorizedCollections", "cursor"],
-        "listIndexes" => &["cursor"],
+        "listIndexes" => &["cursor", "includeBuildUUIDs", "includeIndexBuildInfo"],
         "listDatabases" => &["filter", "nameOnly", "authorizedDatabases"],
         "compact" => &["force", "freeSpaceTargetMB", "dryRun"],
         "collStats" => &["scale"],
@@ -1433,7 +1433,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     work::pin();
     cx.run.budget = i64::MAX;
-    cx.srv.db.coll(&cur.ns)?; // counts for top
+    cx.srv.db.any(&cur.ns)?; // counts for top
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
     if cur.view.is_some() {
