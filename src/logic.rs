@@ -1,7 +1,7 @@
 //! Operators that choose between values or give them names: $cond, $ifNull, $switch, $let and $literal; and the comparisons.
 use crate::bson::*;
 use crate::err::*;
-use crate::expr::{self, Ctx, Ex, Scope, parse, var_name};
+use crate::expr::{self, Ctx, Ex, Named, Scope, parse, var_name};
 use crate::ops::{Call, Op, list, named, values};
 use crate::query::key_str;
 use std::cmp::Ordering;
@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 pub const OPS: &[Op] = &[
     Op::own("$literal", |_, e| expr::constant(e), unused),
     Op::own("$const", |_, e| expr::constant(e), unused),
+    Op::own("$expr", |_, e| parse(e), unused),
     Op::own("$and", and, unused),
     Op::own("$or", or, unused),
     Op::list("$not", 1, 1, |_, a| Ok(V::bool(!a[0].el().truthy()))),
@@ -164,8 +165,13 @@ fn read_switch(op: &'static Op, e: &El) -> Res<Ex> {
                 for b in iter(x.v) {
                     any = true;
                     // nothing after a branch that is always taken counts, not even its errors
-                    let (case, then) = if done { expr::ignored(|| read_branch(&b))? } else { read_branch(&b)? };
-                    match case.constant().map(|c| c.truthy()) {
+                    let ((case, then), wrong) = expr::trying(|| read_branch(&b))?;
+                    let known = case.constant().map(|c| c.truthy());
+                    // a branch that is never taken matters no more
+                    if let Some(e) = wrong.filter(|_| !done && known != Some(false)) {
+                        expr::failed(e);
+                    }
+                    match known {
                         _ if done => {}
                         Some(false) => {}
                         Some(true) => {
@@ -220,7 +226,7 @@ fn read_let(op: &'static Op, e: &El) -> Res<Ex> {
     }
     let Some(vars) = get(e.v, b"vars") else { return err(16876, "Missing 'vars' parameter to $let") };
     let Some(body) = get(e.v, b"in") else { return err(16877, "Missing 'in' parameter to $let") };
-    if vars.t != DOC {
+    if !matches!(vars.t, DOC | ARRAY) {
         return err(10065, "invalid parameter: expected an object (vars)");
     }
     let (mut names, mut args) = (vec![], vec![]);
@@ -228,8 +234,18 @@ fn read_let(op: &'static Op, e: &El) -> Res<Ex> {
         names.push(key_str(x.key)?.to_string());
         args.push(parse(&x)?);
     }
-    names.iter().try_for_each(|n| var_name(n).map(drop))?;
-    args.push(expr::scoped(names, || parse(&body))?);
+    names.iter().try_for_each(|n: &String| var_name(n).map(drop))?;
+    let known = names.into_iter().zip(&args).map(|(name, x)| Named { name, value: x.constant().map(|c| V::new(c.t, c.v)), used: false });
+    let (body, vars) = expr::within(known.collect(), || parse(&body));
+    let body = body?;
+    if let Ex::Const(_) = body {
+        return Ok(body);
+    }
+    // what nothing asks for is not worked out
+    for (x, _) in args.iter_mut().zip(vars).filter(|x| !x.1.used) {
+        *x = Ex::Const(V::missing());
+    }
+    args.push(body);
     Ok(Ex::Call(Box::new(Call::new(op, args))))
 }
 fn run_let<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {

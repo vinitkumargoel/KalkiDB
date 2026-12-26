@@ -65,10 +65,17 @@ thread_local! {
     static ROLES: RefCell<Option<Arc<V<'static>>>> = const { RefCell::new(None) };
     /// Names of the variables the caller will give values.
     static GIVEN: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
-    /// Names of the variables of the operators around the expression being read.
-    static SCOPES: RefCell<Vec<Vec<String>>> = const { RefCell::new(vec![]) };
+    /// The variables of the operators around the expression being read.
+    static SCOPES: RefCell<Vec<Vec<Named>>> = const { RefCell::new(vec![]) };
     /// The first error in working out a constant part, which counts only once everything is read.
     static FAULT: RefCell<Fold> = const { RefCell::new(Fold::Off) };
+}
+/// A variable that an operator defines.
+pub struct Named {
+    pub name: String,
+    /// Its value if that is known already. It stands for the variable then.
+    pub value: Option<V<'static>>,
+    pub used: bool,
 }
 enum Fold {
     Off,
@@ -104,10 +111,23 @@ pub fn giving<'x, T>(names: impl IntoIterator<Item = &'x str>, f: impl FnOnce() 
 }
 /// Reads an expression in which an operator defines these variables.
 pub fn scoped<T>(names: Vec<String>, f: impl FnOnce() -> T) -> T {
-    SCOPES.with_borrow_mut(|s| s.push(names));
+    within(names.into_iter().map(|name| Named { name, value: None, used: false }).collect(), f).0
+}
+/// The same with what is known about the variables, and learned about them.
+pub fn within<T>(vars: Vec<Named>, f: impl FnOnce() -> T) -> (T, Vec<Named>) {
+    SCOPES.with_borrow_mut(|s| s.push(vars));
     let t = f();
-    SCOPES.with_borrow_mut(|s| s.pop());
-    t
+    (t, SCOPES.with_borrow_mut(|s| s.pop()).unwrap_or_default())
+}
+/// Reads something that may turn out not to matter: an error in a constant part comes along.
+pub fn trying<T>(f: impl FnOnce() -> Res<T>) -> Res<(T, Option<Err>)> {
+    if FAULT.with_borrow(|f| matches!(f, Fold::Ignore)) {
+        return Ok((f()?, None));
+    }
+    let was = FAULT.replace(Fold::Fine);
+    let t = f();
+    let found = FAULT.replace(was);
+    Ok((t?, if let Fold::Failed(e) = found { Some(e) } else { None }))
 }
 /// Reads expressions, and gives an error in working out their constant parts if nothing else is wrong.
 /// Inside another call of this it is that one's to give.
@@ -227,9 +247,18 @@ fn var_rest(s: &str) -> Res<&str> {
     }
     Ok(s)
 }
-/// The place of a variable among the operators around.
-fn place(name: &str) -> Option<(u32, u32)> {
-    SCOPES.with_borrow(|s| s.iter().rev().enumerate().find_map(|(up, v)| Some((up as u32, v.iter().rposition(|n| n == name)? as u32))))
+/// A path from a variable of the operators around, if there is one with this name.
+fn place(name: &str, segs: &[Box<[u8]>]) -> Option<Ex> {
+    SCOPES.with_borrow_mut(|s| {
+        s.iter_mut().rev().enumerate().find_map(|(up, v)| {
+            let at = v.iter().rposition(|n| n.name == name)?;
+            if let Some(x) = &v[at].value {
+                return Some(Ex::Const(resolve_v(x.clone(), segs)));
+            }
+            v[at].used = true;
+            Some(Ex::Var(up as u32, at as u32, segs.to_vec()))
+        })
+    })
 }
 fn variable(s: &str) -> Res<Ex> {
     let (name, rest) = s.split_once('.').map_or((s, None), |(a, b)| (a, Some(b)));
@@ -242,8 +271,8 @@ fn variable(s: &str) -> Res<Ex> {
         Some("") => return err(40353, "FieldPath must not end with a '.'."),
         Some(r) => path_segs(r)?,
     };
-    if let Some((up, at)) = place(name) {
-        return Ok(Ex::Var(up, at, segs));
+    if let Some(x) = place(name, &segs) {
+        return Ok(x);
     }
     let apart = APART.get();
     Ok(match name {
@@ -271,7 +300,7 @@ pub fn parse(e: &El) -> Res<Ex> {
                 Some("") => err(16872, "'$' by itself is not a valid FieldPath"),
                 Some(p) => {
                     let segs = path_segs(p)?;
-                    Ok(place("CURRENT").map_or_else(|| Ex::Path(None, segs.clone()), |(up, at)| Ex::Var(up, at, segs.clone())))
+                    Ok(place("CURRENT", &segs).unwrap_or(Ex::Path(None, segs)))
                 }
                 None => Ok(Ex::Const(V::new(e.t, e.v))),
             }
@@ -346,15 +375,12 @@ pub fn parse_sort(e: &El) -> Res<SortSpec> {
     }
     iter(e.v).map(|x| Ok((crate::query::Path::new(key_str(x.key)?), dir(&x)?))).collect()
 }
-/// Resolves a path the way expressions do: arrays map over their documents.
+/// Resolves a path the way expressions do: arrays map over their documents, but not over arrays in them.
 fn resolve<'a>(e: El<'a>, segs: &[Box<[u8]>]) -> V<'a> {
     let Some((s, rest)) = segs.split_first() else { return V::of(e) };
     match e.t {
         DOC => get(e.v, s).map_or(V::missing(), |x| resolve(x, rest)),
-        ARRAY => V::array(iter(e.v).filter_map(|x| {
-            let v = resolve(x, segs);
-            (v.t != MISSING && !(x.t == ARRAY && is_empty(&v.b))).then_some(v)
-        })),
+        ARRAY => V::array(iter(e.v).filter(|x| x.t == DOC).map(|x| resolve(x, segs)).filter(|v| v.t != MISSING)),
         _ => V::missing(),
     }
 }

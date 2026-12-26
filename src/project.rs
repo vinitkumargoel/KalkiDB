@@ -60,7 +60,7 @@ fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
 /// Says that an error is about a stage's argument.
 fn invalid(stage: &str, mut e: Err) -> Err {
     // what documents carry is looked at when the whole pipeline is known
-    if !matches!(e.code, 40218 | 10071200) {
+    if !matches!(e.code, 40218 | 6347902 | 10071200) {
         e.msg.insert_str(0, &format!("Invalid {stage} :: caused by :: "));
     }
     e
