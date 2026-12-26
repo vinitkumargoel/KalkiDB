@@ -3,9 +3,14 @@ usage: run.py <results.jsonl> <round> sandpiperdb <our binary>
        run.py <results.jsonl> <round> mongodb <folder with MongoDB's root file system>
        run.py <results.jsonl> <round> documentdb <Docker image, such as ghcr.io/documentdb/documentdb/documentdb-local:latest>
        run.py <results.jsonl> <round> documentdb-tuned <Docker image>     with PostgreSQL's shared_buffers at a quarter of the memory
+       run.py <results.jsonl> <round> sqlite <sqlite.c, built>     a table with a column for each field and the random ids that the others get;
+                                                          sqlite-integer: with whole numbers as ids, its best case; sqlite-json: binary JSON documents
+SQLite has no server: it runs in the threads of sqlite.c, on all four CPUs, so nothing is sent anywhere. Its first lines say how to build it.
 The server gets CPUs 0-1 and the load generator CPUs 2-3 of the same machine. Build the generator first: cc -O2 -pthread -o load load.c
-All three confirm writes the same way: a power cut may lose the last 100 ms, except in "insertj", where a write is on disk before the answer.
-DocumentDB would by default put every write on disk first, so its synchronous_commit is off outside "insertj"."""
+The servers confirm writes the same way: a power cut may lose the last 100 ms, except in "insertj", where a write is on disk before the answer.
+DocumentDB would by default put every write on disk first, so its synchronous_commit is off outside "insertj".
+SQLite has synchronous = normal outside "insertj", where a power cut may lose what was written since its last checkpoint, and full in it.
+Workloads whose name ends in 1 have a single connection. "start" is the time from starting the program with 1M documents to its first answer."""
 import json, os, shutil, socket, subprocess, sys, time
 import pymongo
 out, rnd, name, where = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
@@ -57,10 +62,26 @@ class DocumentDB:
     def loaded(self): self.sql("vacuum analyze")   # its own background job would do this a minute later, in the middle of the measurements
     def stop(self): self.docker("rm", "-f", self.id)
 
+def sqlite():
+    """All workloads on SQLite, each in a new process that opens the database."""
+    d = os.environ.get("DATA", "/tmp/bench-data"); shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
+    env = {**os.environ, "PRAGMAS": "pragma mmap_size = 2147418112"}   # the largest there is; reads were a quarter faster with it, writes about the same
+    for w, secs, j in [("load", 0, 0), ("open", 0, 0), ("read", 4, 0), ("read1", 2, 0), ("scan", 3, 0), ("scan1", 2, 0), ("index", 0, 0), ("query", 4, 0), ("query1", 2, 0), ("group", 3, 0), ("group1", 2, 0), ("drop", 0, 0),
+                       ("insert", 4, 0), ("insertj", 4, 1), ("update", 4, 0), ("mixed", 4, 0), ("insert1", 2, 0), ("insertj1", 2, 1), ("update1", 2, 0), ("mixed1", 2, 0)]:
+        if only and w not in only and w not in ("load", "index", "drop"): continue
+        threads = 1 if w[-1] == "1" or w in ("load", "open", "index", "drop") else 4   # loading with several threads was no faster
+        r = subprocess.run([where, d + "/db", {"sqlite-integer": "integer", "sqlite-json": "json"}.get(name, "columns"), w.rstrip("1j"), str(threads), str(secs), str(NDOCS), str(j)], capture_output=True, text=True, env=env)
+        if r.returncode: print(w, "FAILED", r.stderr[-300:]); break
+        x = json.loads(r.stdout); x["mem"] = {"own": x.pop("own"), "VmRSS": x.pop("rss")}
+        if w == "load": os.sync(); x["disk"] = sum(os.stat(f"{d}/{f}").st_blocks * 512 for f in os.listdir(d))
+        with open(out, "a") as f: f.write(json.dumps({"round": rnd, "server": name, "w": {"open": "start"}.get(w, w), **x}) + "\n")
+        print(rnd, name, w, x.get("ops_s", x["secs"]), "p50", x.get("p50_us"), "p99", x.get("p99_us"), "own MB", round(x["mem"]["own"] / 1024, 1), flush=True)
+if name.startswith("sqlite"): sqlite(); sys.exit()
+
 d = os.environ.get("DATA", "/tmp/bench-data") if name != "mongodb" else where + "/data/bench"
 if name.startswith("documentdb"): subprocess.run(["docker", "run", "--rm", "--user", "0", "-v", f"{os.path.dirname(d)}:/mnt", "--entrypoint", "rm", where, "-rf", f"/mnt/{os.path.basename(d)}"], check=True)
 shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
-if name == "sandpiperdb": server = Program([where, "--port", str(port), "--dbpath", d, "--threads", "2"])
+if name == "sandpiperdb": ours = [where, "--port", str(port), "--dbpath", d, "--threads", "2"]; server = Program(ours)
 elif name == "mongodb": server = Program(["chroot", where, "/usr/bin/mongod", "--dbpath", "/data/bench", "--port", str(port), "--bind_ip", "127.0.0.1"])
 else: server = DocumentDB(where, name.endswith("tuned"))
 for _ in range(300):
@@ -90,9 +111,8 @@ def generate(w, conns, threads, secs, j):
     for x in wires: x.close()
     return r
 
-try:
-    rec("idle")
-    for w, conns, threads, secs, j in [("load", 8, 2, 0, 0), ("ping", 64, 2, 2, 0), ("read", 64, 2, 4, 0), ("read1", 1, 1, 2, 0), ("scan", 2, 1, 3, 0), ("index", 0, 0, 0, 0), ("query", 64, 2, 4, 0), ("group", 16, 2, 3, 0), ("drop", 0, 0, 0, 0), ("insert", 64, 2, 4, 0), ("insertj", 64, 2, 4, 1), ("update", 64, 2, 4, 0), ("mixed", 64, 2, 4, 0)]:
+def workloads(todo):
+    for w, conns, threads, secs, j in todo:
         if only and w not in only and w != "load": continue
         if w == "drop": client().bench.docs.drop_indexes(); continue
         if w == "index":
@@ -104,5 +124,21 @@ try:
         if j: server.durable(False)
         if w == "load": server.loaded(); os.sync(); x["disk"] = disk()
         rec(w, **x)
+def start():
+    """How long a start with 1M documents takes, until a document is found by _id."""
+    global server
+    server.stop(); shutil.rmtree(d); os.makedirs(d); server = Program(ours); wire().close(); generate("load", 8, 2, 0, 0); server.stop()
+    t = time.time(); server = Program(ours); w = wire(); need = w.run({"find": "docs", "filter": {}, "limit": 1, "$db": "bench"}); secs = time.time() - t
+    assert need["cursor"]["firstBatch"]; rec("start", secs=round(secs, 4))
+def wire():
+    while True:
+        try: return Wire(port)
+        except Exception: time.sleep(.001)
+
+try:
+    rec("idle")
+    workloads([("load", 8, 2, 0, 0), ("ping", 64, 2, 2, 0), ("read", 64, 2, 4, 0), ("read1", 1, 1, 2, 0), ("scan", 2, 1, 3, 0), ("scan1", 1, 1, 2, 0), ("index", 0, 0, 0, 0), ("query", 64, 2, 4, 0), ("query1", 1, 1, 2, 0), ("group", 16, 2, 3, 0), ("group1", 1, 1, 2, 0), ("drop", 0, 0, 0, 0), ("insert", 64, 2, 4, 0), ("insertj", 64, 2, 4, 1), ("update", 64, 2, 4, 0), ("mixed", 64, 2, 4, 0)])
     time.sleep(1); rec("end", disk=disk())
+    workloads([("insert1", 1, 1, 2, 0), ("insertj1", 1, 1, 2, 1), ("update1", 1, 1, 2, 0), ("mixed1", 1, 1, 2, 0)])
+    if name == "sandpiperdb" and not only: start()
 finally: server.stop()

@@ -82,6 +82,20 @@ MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the sam
 
 [All results and how they were measured](docs/benchmarks.md)
 
+### Or SQLite?
+
+SQLite runs inside your program, so there is no server to talk to. Which one is faster depends on how you use it:
+
+| Compared with SQLite 3.54.1 | SandpiperDB is |
+| --- | --- |
+| Many clients inserting or updating at once | **3 to 8 times as fast** |
+| Reads by id, many at once | a third as fast |
+| Reads by id, one at a time | a seventeenth as fast |
+| Own memory, 1M documents | 22 MB, where SQLite uses 2.5 MB |
+
+Take SandpiperDB when several programs or machines share the data, many clients write, or you need users, replicas or change streams.
+Take SQLite for an app on a phone or desktop, or one program that mostly reads. [The full comparison](docs/sqlite.md)
+
 ## What works
 
 | | What you can use | What differs |
@@ -114,6 +128,7 @@ A single server passes all our tests that kill it, cut its power, fill its disk 
 
 - [Compatibility](docs/compatibility.md): what works, feature by feature
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
+- [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
 - [Limits](docs/limits.md): what differs from MongoDB
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests
 - How it works inside: [transactions and replication](docs/replication.md), [sharding](docs/sharding.md)

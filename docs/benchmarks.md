@@ -42,6 +42,8 @@ DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 w
 - Through one Node.js process the difference is small (from 11% slower to 75% faster in a benchmark of one application),
   because the driver is the bottleneck.
 
+SQLite is a library, not a server, so it has [a page of its own](sqlite.md).
+
 ## Run it yourself
 
 `tests/bench/run.py` runs one round of one server; its first lines say how. The charts in the README are drawn by `tools/readme_chart.py`
