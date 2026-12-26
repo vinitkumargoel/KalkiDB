@@ -309,7 +309,7 @@ struct Cand<'a> {
 }
 const MAX_RANGES: usize = 5000;
 /// How many keys to count at most before a sort is chosen or avoided.
-const LOOK: usize = 20_000;
+const LOOK: usize = 5_000;
 
 /// The ways an index can serve a query.
 fn candidates<'a>(i: &'a Index, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Vec<Cand<'a>> {

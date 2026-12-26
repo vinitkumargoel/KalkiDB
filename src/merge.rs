@@ -99,7 +99,7 @@ impl Merge {
             if c.drop.load(Acquire) {
                 continue; // it was dropped meanwhile, which is as if it never was
             }
-            let which = self.r.index(&d)?;
+            let which = self.r.index(Some(&c), &d)?;
             for _ in 0..MANY {
                 let (doc, vars) = match again.take() {
                     Some(x) => x,
@@ -218,7 +218,10 @@ impl Rules {
         }
     }
     /// The index that keeps the fields unique; None for the one on _id, which is always there.
-    fn index(&self, d: &Data) -> Res<Option<usize>> {
+    fn index(&self, c: Option<&Arc<Coll>>, d: &Data) -> Res<Option<usize>> {
+        if c.is_some_and(|c| c.series) {
+            return err(1074330, "Cannot find index to verify that join fields will be unique: Timeseries collections cannot have unique indexes ");
+        }
         if let [p] = &self.on[..]
             && p.s == "_id"
         {
@@ -363,7 +366,7 @@ impl Step for Merge {
         let none = Data::default();
         let d = c.as_ref().map(|c| c.look()).transpose()?;
         let d = d.as_deref().unwrap_or(&none);
-        let i = self.r.index(d)?;
+        let i = self.r.index(c.as_ref(), d)?;
         self.r.nulls = self.r.nulls.or(Some(!i.and_then(|i| d.idx.get(i)).is_some_and(|i| i.def.sparse)));
         Ok(())
     }
