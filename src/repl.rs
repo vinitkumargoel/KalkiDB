@@ -173,6 +173,8 @@ pub struct Repl {
     several: AtomicBool,
     /// Transactions are to be ended, now that this member is no longer primary.
     purge: AtomicBool,
+    /// It became primary, and may have to clear away what others left.
+    sweep: AtomicBool,
     /// Keeps readable what a majority has.
     pub base: Mutex<Option<Snap>>,
     /// Where members that copy from this one will go on.
@@ -216,6 +218,8 @@ impl Repl {
             crate::pull::make_way(Path::new(dir), kept.copying)?;
         }
         let cut = kept.cut;
+        // from the start: what is on this disk alone says nothing about a majority
+        let several = kept.config.as_ref().is_some_and(|c| c.members.len() > 1);
         let st = State {
             kept,
             me: None,
@@ -246,8 +250,9 @@ impl Repl {
             beats: Condvar::new(),
             told: Condvar::new(),
             moves: AtomicU64::new(0),
-            several: AtomicBool::new(false),
+            several: AtomicBool::new(several),
             purge: AtomicBool::new(false),
+            sweep: AtomicBool::new(false),
             base: Mutex::default(),
             marks: Mutex::default(),
             counter: AtomicU64::new(0),
@@ -317,6 +322,10 @@ impl Repl {
         while !srv.quit.load(Acquire) {
             if self.purge.swap(false, AcqRel) {
                 srv.db.sessions.kill(&srv.db, None);
+            }
+            if self.sweep.swap(false, AcqRel) {
+                let srv = srv.clone();
+                _ = std::thread::Builder::new().name("sweep".into()).spawn(move || crate::out::sweep(&srv.db));
             }
             let wait = self.look(srv);
             let st = self.lock();
@@ -510,6 +519,7 @@ impl Repl {
             Ok(p) => {
                 st.elected = Some((p.ts, now_ms()));
                 self.moves.fetch_add(1, AcqRel);
+                self.sweep.store(true, Release);
                 log.ask_sync(log.written());
                 eprintln!("replication: primary in term {term}");
                 self.beat_now(st);
@@ -547,6 +557,11 @@ impl Repl {
         if srv.db.committed.fetch_max(safe, AcqRel) < safe {
             srv.ring();
         }
+    }
+    /// Where the primary is, when this member knows of one.
+    pub fn primary_host(&self) -> Option<String> {
+        let st = self.lock();
+        Some(st.kept.config.as_ref()?.members.get(st.primary?)?.host.clone())
     }
     pub fn primary(&self) -> bool {
         self.lock().role == Role::Primary

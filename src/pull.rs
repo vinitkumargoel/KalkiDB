@@ -386,6 +386,8 @@ impl Repl {
                     if order(&last) < order(&after) {
                         return err(1, format!("it is behind this member, at {:?}", order(&last)));
                     }
+                    // it has got further since, but whether from where this member is has not been looked at
+                    continue;
                 }
                 Some("gone") => {
                     let mut st = self.lock();
