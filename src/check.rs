@@ -59,6 +59,7 @@ fn kind(cmd: &str, e: &El) -> Option<Kind> {
         ("find", b"limit" | b"skip" | b"batchSize") => Count("[decimal, int, long, double]"),
         ("find", b"filter" | b"projection" | b"sort" | b"collation" | b"min" | b"max") => Old(DOC),
         ("find", b"oplogReplay") => Old(BOOL),
+        ("planCacheClearFilters" | "planCacheSetFilter", _) => return None,
         (_, b"let" | b"collation") => Doc,
         ("aggregate", b"allowDiskUse") => Strict,
         ("aggregate", b"bypassDocumentValidation") => Lax("[decimal, long, int, bool, double]"),
@@ -79,8 +80,7 @@ fn kind(cmd: &str, e: &El) -> Option<Kind> {
         ("getMore", b"getMore") => Must(I64),
         ("getMore", b"collection") => Must(STR),
         ("getMore", b"batchSize") => Count("[long, int, decimal, double]"),
-        ("killCursors", b"cursors") if e.t == NULL => Must(ARRAY),
-        ("killCursors", b"cursors") => Of(I64),
+        ("killCursors", b"cursors") => Must(ARRAY),
         ("listDatabases", b"nameOnly") => Lax("[int, decimal, long, double, bool]"),
         ("listCollections", b"nameOnly" | b"authorizedCollections") | ("listDatabases", b"authorizedDatabases") => Bool,
         ("listCollections" | "listIndexes", b"cursor") => Batch,
@@ -377,7 +377,7 @@ pub fn hello(cmd: &str, body: &[u8]) -> Res<()> {
             b"loadBalanced" => is(&at(), &e, BOOL)?,
             b"compression" => {
                 is(&at(), &e, ARRAY)?;
-                if let Some(x) = e.items().find(|x| x.t != STR) {
+                if let Some(x) = e.items().find(|x| x.t != STR && !x.is_nullish()) {
                     is(&format!("{}.{}", at(), String::from_utf8_lossy(x.key)), &x, STR)?;
                 }
             }

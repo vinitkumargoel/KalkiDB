@@ -75,6 +75,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "collMod" => Spec(coll_mod, Ns("collMod"), true),
         "renameCollection" => Spec(rename, Signed, true),
         "validate" => Spec(crate::upkeep::validate_coll, Ns("validate"), true),
+        "setIndexCommitQuorum" => Spec(set_quorum, Ns("createIndex"), true),
         "compact" => Spec(compact, Ns("compact"), true),
         "fsync" => Spec(fsync, Cluster("fsync"), true),
         "fsyncUnlock" => Spec(fsync_unlock, Cluster("unlock"), false),
@@ -136,7 +137,11 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         _ => {}
     }
-    let common = get(cx.body, b"compression").map_or(vec![], |c| compress::common(c.items().filter_map(|x| x.as_str())));
+    // without the field a client hears again what was agreed on
+    if let Some(c) = get(cx.body, b"compression").filter(|c| !c.is_nullish()) {
+        cx.sess.packs = compress::common(c.items().filter_map(|x| x.as_str()));
+    }
+    let common = cx.sess.packs.clone();
     if !common.is_empty() {
         o.raw(ARRAY, b"compression", &V::array(common.into_iter().map(V::str)).b);
     }
@@ -425,7 +430,7 @@ pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
 fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     cx.fields(&[("scale", "n")])?;
-    let scale = get(cx.body, b"scale").map_or(1, |s| s.as_f64() as i64);
+    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64() as i64);
     if scale < 1 {
         return bad(format!("BSON field 'scale' value must be >= 1, actual value '{scale}'"));
     }
@@ -447,12 +452,12 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    cx.fields(&[("scale", "n"), ("freeStorage", "n")])?;
-    let scale = get(cx.body, b"scale").map_or(1, |s| s.as_f64() as i64);
+    cx.fields(&[("scale", "n"), ("freeStorage", "f")])?;
+    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64() as i64);
     if !(1..=1 << 50).contains(&scale) {
         return bad("Scale factor must be greater than zero and less than or equal to 2^50");
     }
-    let free = opt_int(cx.body, "freeStorage", 0) != 0;
+    let free = opt_bool(cx.body, "freeStorage", false);
     let size = |n: i64| n as f64 / scale as f64;
     let (mut n, mut objs, mut data, mut store, mut idxs, mut isize) = (0, 0, 0, 0, 0, 0);
     let views = users::views(&*cx.srv.db.catalog()?, cx.db);
@@ -514,7 +519,8 @@ fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let filter = listed(cx)?;
     let name_only = opt_bool(cx.body, "nameOnly", false);
     let mut sizes: std::collections::BTreeMap<String, i64> = Default::default();
-    sizes.insert("admin".into(), 0); // it always holds the users
+    // these are always there: for the users, the cluster's settings, and what this server alone knows
+    sizes.extend(["admin", "config", "local"].map(|n| (n.to_string(), 0)));
     let list: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().cloned().collect();
     for c in list {
         let d = c.read();
@@ -939,6 +945,34 @@ fn kill_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("info", "attempting to kill op");
     Ok(())
 }
+/// Checks how many members have to be ready before an index build ends.
+fn quorum(cx: &Cx, q: &El) -> Res<()> {
+    match q.as_str() {
+        Some("") => err(PARSE, "commitQuorum can't be an empty string"),
+        Some(_) => Ok(()),
+        None if !q.is_num() => err(TYPE, format!("BSON field '{}.commitQuorum' is the wrong type '{}', expected types '[long, decimal, int, string, double]'", cx.name, type_name(q.t))),
+        None if !(0..=50).contains(&(q.as_f64() as i64)) => err(PARSE, "commitQuorum has to be a non-negative number and not greater than 50"),
+        None => Ok(()),
+    }
+}
+/// setIndexCommitQuorum: an index build ends within its own command here, so there is never one that waits for members.
+fn set_quorum(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let ns = cx.ns()?;
+    cx.fields(&[("indexNames", "a!")])?;
+    let names: Vec<El> = get(cx.body, b"indexNames").iter().flat_map(|l| l.items()).collect();
+    if let Some((i, e)) = names.iter().enumerate().find(|(_, e)| e.t != STR) {
+        return err(TYPE, format!("BSON field 'setIndexCommitQuorum.indexNames.{i}' is the wrong type '{}', expected type 'string'", type_name(e.t)));
+    }
+    let Some(q) = get(cx.body, b"commitQuorum").filter(|q| !q.is_nullish()) else { return err(40414, "BSON field 'setIndexCommitQuorum.commitQuorum' is missing but a required field") };
+    quorum(cx, &q)?;
+    if cx.srv.db.coll(&ns)?.is_none() {
+        return err(NS_NOT_FOUND, format!("Collection '{ns}' was not found."));
+    }
+    if names.is_empty() {
+        return err(27, format!("Cannot set a new commit quorum on an index build in collection '{ns}' without providing any indexes."));
+    }
+    err(27, format!("Cannot find an index build on collection '{ns}' with the provided index names"))
+}
 fn compact(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("force", "b"), ("dryRun", "b"), ("freeSpaceTargetMB", "n")])?;
     if get(cx.body, b"freeSpaceTargetMB").is_some_and(|t| t.is_num() && t.whole() < 1) {
@@ -947,7 +981,7 @@ fn compact(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     need_coll(cx, "collection does not exist: ")?;
     let before = cx.srv.db.log.usage().0;
     cx.srv.db.tidy()?;
-    o.i64("bytesFreed", before.saturating_sub(cx.srv.db.log.usage().0) as i64);
+    o.int("bytesFreed", before.saturating_sub(cx.srv.db.log.usage().0) as i64);
     Ok(())
 }
 
@@ -1148,9 +1182,8 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
     if d.unique {
         return invalid("Unique indexes are not supported on time-series collections");
     }
-    let meta = d.key.iter().all(|(p, _)| t.is_meta(&p.s));
-    if d.sparse && !meta {
-        return invalid("Sparse indexes are not supported on time-series measurements");
+    if d.partial.is_some() && d.rule.is_some() {
+        return err(85, "On a time-series collection, partialFilterExpression and collation arguments are incompatible");
     }
     let mut f = vec![];
     let on_meta = d.partial.as_ref().is_some_and(|(_, m)| crate::plan::filter_fields(m, &mut f) && f.iter().all(|f| t.is_meta(f)));
@@ -1173,7 +1206,7 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
 }
 /// Is there already an index like this one? Some(true): the very same; an error: one that clashes.
 fn compare(have: &Def, new: &Def) -> Res<bool> {
-    let ident = |d: &Def| (d.shape(), d.partial.as_ref().map(|p| p.0.clone()), d.unique, d.sparse, d.rule.map(|r| r as *const _));
+    let ident = |d: &Def| (d.shape(), d.partial.as_ref().map(|p| crate::explain::normal(&p.0)), d.unique, d.sparse, d.rule.map(|r| r as *const _));
     let words = |d: &Def| {
         let mut o = vec![];
         if let crate::spec::Kind::Text(t) = &d.kind {
@@ -1244,7 +1277,7 @@ const INDEX_OPTIONS: &[&str] = &[
 fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     if cx.arg.as_str().unwrap().starts_with("system.") && !crate::store::valid_ns(&ns) {
-        return err(73, format!("cannot create an index on {ns}"));
+        return err(73, format!("Invalid system namespace: {ns}"));
     }
     let db = &cx.srv.db;
     let specs: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == 16 { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
@@ -1274,9 +1307,12 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             Err(e) if e.code == 2 && e.msg.starts_with("Field 'locale'") => {
                 return bad(format!("failed to add collation information to index spec for index creation: {} :: caused by :: {}", crate::spec::with_version(s), e.msg));
             }
-            Err(e) if matches!(e.code, 14 | 67 | 2) => return crate::spec::in_spec(s, Err(e)),
+            Err(e) if matches!(e.code, 14 | 67 | 2) && !e.msg.starts_with("TTL indexes are single-field") => return crate::spec::in_spec(s, Err(e)),
             d => d?,
         };
+        if let Some(e) = get(s, b"storageEngine").filter(|e| e.t == DOC) {
+            options::engine(e.v, false)?;
+        }
         crate::spec::check(s, &d)?;
         if d.key_doc == id_key() && !collation::same(d.rule, have.as_ref().and_then(|c| c.rule)) {
             return bad("The _id index must have the same collation as the collection.");
@@ -1286,14 +1322,8 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     let txn = cx.run.view.as_ref().and_then(|v| v.txn.clone());
-    if let Some(q) = get(cx.body, b"commitQuorum").filter(|q| q.t != NULL) {
-        match (q.as_str(), q.is_num()) {
-            (Some(""), _) => return err(PARSE, "commitQuorum can't be an empty string"),
-            (Some(_), _) => {}
-            (_, true) if !(0..=50).contains(&(q.as_f64() as i64)) => return err(PARSE, "commitQuorum has to be a non-negative number and not greater than 50"),
-            (_, true) => {}
-            _ => return err(TYPE, format!("BSON field 'createIndexes.commitQuorum' is the wrong type '{}', expected types '[long, decimal, int, string, double]'", type_name(q.t))),
-        }
+    if let Some(q) = get(cx.body, b"commitQuorum").filter(|q| !q.is_nullish()) {
+        quorum(cx, &q)?;
         if cx.srv.repl.is_none() {
             return bad("Standalones can't specify commitQuorum");
         }
@@ -1693,9 +1723,9 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 // ---- profiler ----
 
 fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    cx.fields(&[("profile", "n"), ("slowms", "n"), ("sampleRate", "n")])?;
+    cx.fields(&[("profile", "n!"), ("slowms", "n"), ("sampleRate", "n")])?;
     let level = cx.arg.as_i64().unwrap_or(-1);
-    let asked = |k: &str| get(cx.body, k.as_bytes()).is_some();
+    let asked = |k: &str| cx.has(k);
     let steers = asked("slowms") || asked("sampleRate");
     let fresh = Profile { level: 0, slow_ms: 100, sample: 1.0, filter: None };
     let was;
@@ -1704,7 +1734,7 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if steers {
             cx.need(On::Cluster, "enableProfiler")?; // these also steer the server's own slow query log
         }
-        let filter = match get(cx.body, b"filter") {
+        let filter = match get(cx.body, b"filter").filter(|f| !f.is_nullish()) {
             Some(f) if f.t == DOC => Some(Some((f.v.to_vec(), query::parse(f.v)?))),
             Some(f) if f.as_str() == Some("unset") => Some(None),
             Some(_) => return bad("Expected an object, or the string 'unset'."),

@@ -262,10 +262,17 @@ fn next_cluster_mode(cx: &Cx, p: &Param, e: &El) -> Res<V<'static>> {
     }
     Ok(V::str(STEPS[i]))
 }
+/// Writes one down with its value.
+pub fn put(cx: &Cx, name: &str, o: &mut Vec<u8>) {
+    if let Some(p) = find(name) {
+        let v = value(cx, p);
+        o.raw(v.t, name.as_bytes(), &v.b);
+    }
+}
 pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let how = if cx.arg.t == DOC { cx.arg.v } else { EMPTY };
     let (mut all, mut details, mut at) = (cx.arg.as_str() == Some("*"), false, None);
-    for e in iter(how) {
+    for e in iter(how).filter(|e| !e.is_nullish()) {
         let key = String::from_utf8_lossy(e.key);
         match &*key {
             "showDetails" | "allParameters" if !e.is_num() && e.t != BOOL => {
@@ -273,6 +280,7 @@ pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
             "showDetails" => details = e.truthy(),
             "allParameters" => all = e.truthy(),
+            "setAt" if e.t != STR => return err(TYPE, format!("BSON field 'getParameter.setAt' is the wrong type '{}', expected type 'string'", type_name(e.t))),
             "setAt" => match e.as_str() {
                 Some("startup") => at = Some('s'),
                 Some("runtime") => at = Some('r'),

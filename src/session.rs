@@ -358,6 +358,9 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
 /// The list of sessions a command names, checked.
 fn named<'a>(cx: &Cx<'a>, of: &str) -> Res<Vec<El<'a>>> {
     let first = of.split('.').next().unwrap();
+    if cx.arg.is_nullish() {
+        return err(40414, format!("BSON field '{first}.{}' is missing but a required field", cx.name));
+    }
     if cx.arg.t != ARRAY {
         return err(TYPE, format!("BSON field '{first}.{}' is the wrong type '{}', expected type 'array'", cx.name, type_name(cx.arg.t)));
     }
@@ -433,10 +436,20 @@ pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             check_id(&l, &format!("{of}.lsid"))?;
             let Some(u) = get(l.v, b"uid").filter(|u| u.t == BIN && u.v.len() == 37) else { return err(40414, format!("BSON field '{of}.lsid.uid' is missing but a required field")) };
             who.push((u.v[5..].to_vec(), Some(raw_id(&l).to_vec())));
-        } else if let Some(u) = get(s.v, b"uid").filter(|u| u.t == BIN && u.v.len() == 37) {
+        } else if let Some(u) = get(s.v, b"uid").filter(|u| u.t == BIN) {
+            if u.v.len() != 37 {
+                return err(12, format!("Unsupported SHA256Block hash length: {}", u.v.len() - 5));
+            }
             who.push((u.v[5..].to_vec(), None));
         }
         // the users and roles of a pattern say in whose name to kill, not what
+        for (list, name) in [("users", "user"), ("roles", "role")].iter().filter(|_| pattern) {
+            for x in get(s.v, list.as_bytes()).filter(|l| l.t == ARRAY).iter().flat_map(|l| l.items()).filter(|x| x.t == DOC) {
+                if let Some(k) = [*name, "db"].iter().find(|k| get(x.v, k.as_bytes()).is_none()) {
+                    return err(40414, format!("BSON field '{of}.{list}.{k}' is missing but a required field"));
+                }
+            }
+        }
     }
     if who.is_empty() && !(all.is_empty() || pattern) {
         return Ok(());

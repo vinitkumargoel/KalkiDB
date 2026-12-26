@@ -136,14 +136,20 @@ fn shape(m: &M, types: bool, o: &mut String) {
         M::Not(m) => write!(o, "not({})", filter_shape(m, types)),
         M::Sample(_) => write!(o, "sample"),
         M::Text(_) | M::Part(_) => write!(o, "text"),
-        M::Expr(e) => write!(o, "expr({})", without_values(e, types)),
+        // only a comparison with a constant can use an index, so only that says more
+        M::Expr(e) if !types => match &**e {
+            Ex::Compare(rel, x) if matches!(&**x, [Ex::Path(None, _), Ex::Const(_)] | [Ex::Const(_), Ex::Path(None, _)]) => write!(o, "expr {rel:?} {}", without_values(&format!("{x:?}"), false)),
+            _ => write!(o, "expr"),
+        },
+        M::Expr(e) => write!(o, "expr({})", without_values(&format!("{e:?}"), types)),
         M::Where(_) => write!(o, "where"),
-        M::Schema(_) => write!(o, "schema"),
+        M::Schema(s) => write!(o, "schema({})", without_values(&format!("{s:?}"), types)),
         M::Near(n) => write!(o, "{:?}:near {} {}", n.path.s, n.spherical, n.legacy),
         M::Path(p, x) => {
             let _ = write!(o, "{:?}:", p.s);
             match x {
                 P::Cmp(c, v) => write!(o, "{c:?} {}", value(v.t)),
+                P::In(v, r) if v.len() == 1 && r.is_empty() => write!(o, "{:?} {}", crate::query::Cmp::Eq, value(v[0].t)),
                 P::In(..) => write!(o, "in"),
                 P::Exists => write!(o, "exists"),
                 P::Type(_) => write!(o, "type"),
@@ -162,9 +168,8 @@ fn filter_shape(m: &M, types: bool) -> String {
     shape(m, types, &mut o);
     o
 }
-/// An expression as Rust shows it, with the bytes of each constant (`V { t: 2, b: [..] }`) cut out.
-fn without_values(e: &Ex, types: bool) -> String {
-    let all = format!("{e:?}");
+/// Something as Rust shows it, with the bytes of each constant (`V { t: 2, b: [..] }`) cut out.
+fn without_values(all: &str, types: bool) -> String {
     let mut parts = all.split("V { t: ");
     let mut o = parts.next().unwrap_or("").to_string();
     for p in parts {
@@ -207,7 +212,19 @@ pub fn query_shape(filter: &M, sort: &[(crate::query::Path, bool)], proj: Option
     for (p, down) in sort {
         let _ = write!(o, "|{}{:?}", if *down { '-' } else { '+' }, p.s);
     }
-    o + "|" + &text(proj.unwrap_or(EMPTY)) + "|" + &text(collation)
+    o + "|" + &needed(proj.unwrap_or(EMPTY)) + "|" + &text(collation)
+}
+/// The fields a projection asks for, in one order. One that leaves fields out needs the whole document, like none at all.
+fn needed(proj: &[u8]) -> String {
+    let plain = |e: &El| e.is_num() || e.t == BOOL;
+    if iter(proj).all(|e| plain(&e) && (!e.truthy() || e.key == b"_id")) && !iter(proj).any(|e| e.key == b"_id" && e.truthy()) {
+        return String::new();
+    }
+    let id = El { t: BOOL, key: b"_id", v: &[1] };
+    let id = Some(id).filter(|_| get(proj, b"_id").is_none());
+    let mut all: Vec<String> = iter(proj).chain(id).filter(|e| !plain(e) || e.truthy()).map(|e| format!("{:?}{}", String::from_utf8_lossy(e.key), if plain(&e) { String::new() } else { crate::seen::without_constants(&e) })).collect();
+    all.sort_unstable();
+    all.join(",")
 }
 /// The same, of its parts as a command gives them.
 pub fn shape_of(filter: &M, order: &[u8], proj: &[u8], collation: &[u8]) -> String {
@@ -243,25 +260,34 @@ pub fn allowed(c: &Coll, q: &Query, run: &mut Run) -> Option<(Arc<Vec<V<'static>
 fn coll_of(cx: &Cx) -> Res<Option<Arc<Coll>>> {
     match cx.arg.as_str() {
         None => err(73, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
+        Some("") if cx.name != "planCacheClear" => err(73, format!("Invalid namespace specified '{}'", cx.db)),
         Some("") => err(73, format!("Invalid namespace specified: {}", cx.db)),
         Some(_) => cx.srv.db.coll(&cx.ns()?),
     }
 }
 /// The shape a command describes with query, sort, projection and collation, and those as they are listed.
 fn described(cx: &Cx) -> Res<Option<(String, Vec<u8>)>> {
-    for (i, k) in ["query", "sort", "projection", "collation"].iter().enumerate() {
-        if get(cx.body, k.as_bytes()).is_some_and(|e| e.t != DOC) {
-            return bad(format!("{} field {k} must be an object", if i == 0 { "required" } else { "optional" }));
-        }
-    }
-    let Some(q) = get(cx.body, b"query") else {
-        if ["sort", "projection", "collation"].iter().any(|k| get(cx.body, k.as_bytes()).is_some()) {
+    let given = |k: &str| get(cx.body, k.as_bytes()).filter(|e| cx.name != "planCacheClear" || !e.is_nullish());
+    let Some(q) = given("query") else {
+        if ["sort", "projection", "collation"].iter().any(|k| given(k).is_some()) {
             return bad("sort, projection, or collation provided without query");
         }
         return Ok(None);
     };
+    if !matches!(q.t, DOC | ARRAY) {
+        return bad("required field query must be an object");
+    }
+    let q = El { t: DOC, ..q };
+    for k in ["sort", "projection", "collation"] {
+        match given(k) {
+            Some(e) if e.t != DOC => return bad(format!("optional field {k} must be an object")),
+            Some(e) if k == "collation" && is_empty(e.v) => return bad("optional field collation cannot be an empty object"),
+            _ => {}
+        }
+    }
     let (order, proj, coll) = (opt_doc(cx.body, "sort"), opt_doc(cx.body, "projection"), opt_doc(cx.body, "collation"));
     let rule = if is_empty(coll) { coll_of(cx)?.and_then(|c| c.rule) } else { collation::read(coll)? };
+    crate::cmd::projection(cx.body, &[])?;
     let s = query_shape(&cx.filter(Some(q))?, &sort(cx.body, "sort")?, Some(proj), &rule.map_or(EMPTY.to_vec(), |r| r.to_doc()));
     let mut o = vec![];
     o.doc("query", q.v);

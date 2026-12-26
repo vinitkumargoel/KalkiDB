@@ -258,6 +258,8 @@ pub struct Session {
     pub apis: u8,
     /// It has said hello. Only then may a client say what it is.
     pub met: bool,
+    /// The ways to compress messages that it and this server both know.
+    pub packs: Vec<&'static str>,
     /// The session of its newest command, and when that was noted.
     pub last: ([u8; 16], i64),
 }
@@ -1037,7 +1039,9 @@ impl<'a> Cx<'a> {
                 _ => Ok(format!("{}.{c}", self.db)),
             },
             Some(c) if !c.is_empty() => Ok(format!("{}.{c}", self.db)),
-            Some(_) => err(73, format!("Invalid namespace specified '{}.'", self.db)),
+            Some(_) if matches!(self.name, "killCursors" | "collStats" | "setIndexCommitQuorum" | "createIndexes" | "dropIndexes") => err(73, format!("Invalid namespace specified: {}", self.db)),
+            Some(_) => err(73, format!("Invalid namespace specified '{}{}'", self.db, if self.name == "validate" { "" } else { "." })),
+            None if matches!(self.name, "killCursors" | "collStats" | "setIndexCommitQuorum" | "createIndexes" | "dropIndexes" | "validate") => err(73, format!("Collection name has invalid type {}", type_name(self.arg.t))),
             None => err(73, format!("collection name has invalid type {}", type_name(self.arg.t))),
         }
     }
@@ -1411,6 +1415,11 @@ impl<'a> Cx<'a> {
                 b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
                 b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1", self.name)),
+                b"txnNumber" | b"autocommit" | b"startTransaction" if e.is_nullish() => {}
+                b"txnNumber" if e.t != I64 => return err(TYPE, format!("BSON field '{}.txnNumber' is the wrong type '{}', expected type 'long'", self.name, type_name(e.t))),
+                b"autocommit" | b"startTransaction" if e.t != BOOL => return err(TYPE, format!("BSON field '{}.{}' is the wrong type '{}', expected type 'bool'", self.name, String::from_utf8_lossy(e.key), type_name(e.t))),
+                b"autocommit" if !self.has("txnNumber") => return err(72, "'autocommit' field requires a transaction number to also be specified"),
+                b"startTransaction" if !self.has("autocommit") => return err(72, "'startTransaction' field requires 'autocommit' field to also be specified"),
                 b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() => return err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
                 b"apiVersion" => self.asks.api = true,
                 b"autocommit" => self.asks.txn |= 1,
@@ -1430,6 +1439,10 @@ impl<'a> Cx<'a> {
             }
         }
         Ok(())
+    }
+    /// Is this field there, and not null?
+    pub fn has(&self, key: &str) -> bool {
+        get(self.body, key.as_bytes()).is_some_and(|e| !e.is_nullish())
     }
     /// The documents of a write, and how many there are.
     pub fn docs(&self, name: &str) -> Res<(Docs<'a>, usize)> {
@@ -1497,11 +1510,15 @@ impl<'a> Cx<'a> {
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
         let one = |e: El| -> Res<(String, V<'static>)> {
-            let k = expr::var_name(query::key_str(e.key)?).map_err(|e| e.inside("Invalid 'let' parameter"))?;
-            let x = expr::parse(&e)?;
+            let k = query::key_str(e.key)?;
+            if matches!(k, "NOW" | "CLUSTER_TIME" | "JS_SCOPE" | "IS_MR" | "USER_ROLES") {
+                return err(4738901, format!("Attempt to set internal constant: {k}"));
+            }
+            let k = expr::var_name(k).map_err(|e| e.inside("Invalid 'let' parameter"))?;
+            let x = if matches!(self.name, "find" | "aggregate" | "explain") { expr::early(|| expr::parse(&e))? } else { expr::parse(&e)? };
             let mut read = vec![];
             if !x.deps(&mut read) || !read.is_empty() {
-                return err(4890500, "Command let Expression tried to access a field, but this is not allowed because Command let Expressions run before the query examines any documents.");
+                return err(4890500, "Command let Expression tried to access a field, but this is not allowed becauseCommand let Expressions run before the query examines any documents.");
             }
             Ok((k.to_string(), x.run(EMPTY)?))
         };
@@ -1580,6 +1597,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
             "temp",
             "flags",
         ],
+        "setIndexCommitQuorum" => &["indexNames", "commitQuorum"],
         "createIndexes" => &["indexes", "commitQuorum", "ignoreUnknownIndexOptions", "collectionUUID"],
         "dropIndexes" | "deleteIndexes" => &["index", "collectionUUID"],
         "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun", "collectionUUID"],
@@ -1663,6 +1681,16 @@ pub fn hint(d: &[u8]) -> Res<Option<Vec<u8>>> {
     o.end(a);
     Ok(Some(o))
 }
+/// A sort by $natural leaves no choice for a hint.
+pub fn natural(sort: &expr::SortSpec, d: &[u8]) -> Res<()> {
+    let Some((_, back)) = sort.first().filter(|s| s.0.s == "$natural") else { return Ok(()) };
+    let Some(h) = get(d, b"hint").filter(|h| !(h.t == DOC && is_empty(h.v))) else { return Ok(()) };
+    match get(h.v, b"$natural").filter(|_| h.t == DOC) {
+        None => bad("index hint not allowed with $natural sort order"),
+        Some(n) if (n.as_f64() < 0.0) != *back => bad("$natural hint must be in the same direction as $natural sort order"),
+        _ => Ok(()),
+    }
+}
 pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
     match get(d, key.as_bytes()) {
         Some(s) if s.t == DOC && iter(s.v).any(|e| e.key == b"$natural") => {
@@ -1727,7 +1755,7 @@ fn field_path(s: &str) -> Res<()> {
     }
     Ok(())
 }
-fn projection(b: &[u8], vars: &[(String, V<'static>)]) -> Res<Option<Proj>> {
+pub fn projection(b: &[u8], vars: &[(String, V<'static>)]) -> Res<Option<Proj>> {
     match get(b, b"projection") {
         Some(p) if p.t == DOC && !is_empty(p.v) => {
             let mut p = expr::folding("", || Proj::parse(p.v, true))?;
@@ -1755,6 +1783,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
         return err(224, "$expr is not allowed in this context");
     }
     let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0));
+    natural(&sort, b)?;
     let keys = opt_bool(b, "returnKey", false);
     let fields = proj.as_ref().filter(|_| !keys).and_then(|p| p.covered_fields());
     let bounds = match ["min", "max"].map(|k| opt_doc(b, k)) {
@@ -2197,7 +2226,7 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let ids = get(cx.body, b"cursors").filter(|e| e.t != NULL);
     let Some(all) = &ids else { return err(40414, "BSON field 'killCursors.cursors' is missing but a required field") };
-    if let Some(e) = all.items().find(|e| e.t != I64) {
+    if let Some(e) = all.items().find(|e| e.t != I64 && !e.is_nullish()) {
         return err(TYPE, format!("BSON field 'killCursors.cursors.{}' is the wrong type '{}', expected type 'long'", String::from_utf8_lossy(e.key), type_name(e.t)));
     }
     if cx.srv.auth {
@@ -2206,8 +2235,7 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             cx.need(On::Ns(cx.db, cx.arg.as_str().unwrap_or("")), "killAnyCursor")?;
         }
     }
-    for e in ids.iter().flat_map(|e| e.items()) {
-        let id = e.as_i64().unwrap_or(0);
+    for id in ids.iter().flat_map(|e| e.items()).filter_map(|e| e.as_i64()) {
         let mut all = cx.srv.cursors.lock().unwrap();
         if all.get(&id).is_some_and(|c| c.ns == ns) {
             let c = all.remove(&id);
@@ -2813,7 +2841,7 @@ fn no_expr(filter: &M) -> Res<()> {
 /// The sort of a statement that changes one document.
 fn first_by(d: &[u8]) -> Res<expr::SortSpec> {
     match get(d, b"sort") {
-        Some(s) if s.t == DOC && !iter(s.v).any(|e| e.t == DOC && get(e.v, b"$meta").is_some()) => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
+        Some(s) if s.t == DOC && !iter(s.v).any(|e| e.t == DOC || e.key == b"$natural") => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
         _ => sort(d, "sort"),
     }
 }
@@ -2935,6 +2963,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                 no_expr(&filter)?;
             }
             let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(s)))?;
+            natural(&sort, s)?;
             let q = Query { filter, hint: hint(s)?, sort, asks, ..Default::default() };
             if many && !q.sort.is_empty() {
                 return err(PARSE, "Cannot specify sort with multi=true");
@@ -3114,7 +3143,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if i == 0 && all.peek().is_none() && !many {
             work::lone();
         }
-        if let Err(e) = cx.meant("collectionUUID", &ns).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n)) {
+        if let Err(e) = cx.meant("collectionUUID", &ns).and_then(|_| cx.vars(cx.body)).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n)) {
             errs.add(i, e)?;
             if ordered {
                 break;
@@ -3135,6 +3164,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
     collate("findAndModify", b, coll.as_deref())?;
     let by = ("findAndModify", opt_bool(b, "bypassDocumentValidation", false));
+    cx.vars(b)?;
     let filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
     if let Some(c) = coll.filter(|c| c.series) {
         series(&c, "update", &filter, get(b, b"update").as_ref(), false, false)?;
@@ -3171,6 +3201,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         no_expr(&filter)?;
     }
     let (sort, more) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(b)))?;
+    natural(&sort, b)?;
     let q = Query { filter, sort, hint: hint(b)?, asks: asked | more, ..Default::default() };
     if cx.srv.db.log.replicated() {
         oplog::by(u.as_ref());

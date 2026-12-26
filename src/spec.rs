@@ -165,8 +165,10 @@ fn wildcard(d: &[u8], key: &[(Path, bool)], wilds: &[(usize, &str)]) -> Res<Wild
         None if base.is_empty() => Some((vec![], projection(EMPTY)?)),
         None => None,
         Some(p) => {
-            no_computed(p.v)?;
-            let x = projection(p.v)?;
+            let x = no_computed(p.v).and_then(|_| projection(p.v)).map_err(|e| {
+                let why = e.msg.strip_prefix("Invalid $project :: caused by :: ").unwrap_or(&e.msg);
+                Err { msg: format!("Failed to parse projection: wildcardProjection :: caused by :: {why}"), ..e }
+            })?;
             // the other fields must be left out of it
             let out = |n: &str| covers(p.v, n) == Cover::None && (!under(n, "_id") || get(p.v, b"_id").is_some() || get(p.v, b"_id").is_none() && includes(p.v));
             if let Some(n) = others.find(|n| !out(n)) {
@@ -175,7 +177,7 @@ fn wildcard(d: &[u8], key: &[(Path, bool)], wilds: &[(usize, &str)]) -> Res<Wild
                     let with = paths().find(|p| under(n, p) || under(p, n)).unwrap_or_default();
                     return err(7246208, format!("Index Key and Wildcard Projection cannot contain overlapping fields, however '{n}' index field is overlapping with '{with}' wildcardProjection path"));
                 }
-                return err(if paths().any(|p| under(&p, n)) { 7246209 } else { 7246210 }, format!("wildcardProjection paths must exclude all regular index fields, however '{n}'is not excluded"));
+                return err(7246209, format!("wildcardProjection paths must exclude all regular index fields, however '{n}'is not excluded"));
             }
             Some((p.v.to_vec(), x))
         }
@@ -188,8 +190,17 @@ fn includes(p: &[u8]) -> bool {
 }
 fn no_computed(p: &[u8]) -> Res<()> {
     for e in iter(p) {
+        if e.key.ends_with(b".$") {
+            return err(31324, "Cannot use positional projection in aggregation projection");
+        }
+        if e.t == DOC && get(e.v, b"$elemMatch").is_some() {
+            return err(168, "Cannot use $elemMatch in this context");
+        }
+        if e.t == DOC && is_empty(e.v) {
+            return err(51270, format!("Invalid empty sub-projection: {}", String::from_utf8_lossy(e.key)));
+        }
         if let Some(s) = e.key.split(|b| *b == b'.').find(|s| s.starts_with(b"$")) {
-            return err(16410, format!("FieldPath field names may not start with '$', given '{}'.", String::from_utf8_lossy(s)));
+            return err(16410, format!("Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not start with '$', given '{}'.", String::from_utf8_lossy(s)));
         }
         if e.t == DOC && !is_empty(e.v) && iter(e.v).next().is_some_and(|f| !f.key.starts_with(b"$")) {
             no_computed(e.v)?;
@@ -217,16 +228,22 @@ pub enum Cover {
     Partly,
     Full,
 }
-/// Are the values at a path among those that a wildcardProjection lets through?
-fn covers(proj: &[u8], path: &str) -> Cover {
-    fn flat(d: &[u8], pre: &str, out: &mut Vec<(String, bool)>) {
+/// The paths that a projection names, in order, and whether it keeps them.
+pub fn flat(proj: &[u8]) -> Vec<(String, bool)> {
+    fn add(d: &[u8], pre: &str, out: &mut Vec<(String, bool)>) {
         for e in iter(d) {
             let p = format!("{pre}{}", String::from_utf8_lossy(e.key));
-            if e.t == DOC { flat(e.v, &format!("{p}."), out) } else { out.push((p, e.truthy())) }
+            if e.t == DOC { add(e.v, &format!("{p}."), out) } else { out.push((p, e.truthy())) }
         }
     }
     let mut all = vec![];
-    flat(proj, "", &mut all);
+    add(proj, "", &mut all);
+    all.sort();
+    all
+}
+/// Are the values at a path among those that a wildcardProjection lets through?
+fn covers(proj: &[u8], path: &str) -> Cover {
+    let all = flat(proj);
     if under(path, "_id") {
         return if all.iter().any(|(p, yes)| *yes && (under(path, p) || p == "_id")) { Cover::Full } else { Cover::None };
     }
@@ -260,12 +277,15 @@ impl Wild {
 pub fn check(d: &[u8], def: &Def) -> Res<()> {
     match refused(d, def) {
         // these are only met when the index is made
-        Err(e) if !matches!(e.code, 197 | 16764 | 31303 | 13103) && !e.msg.starts_with("The index name") => in_spec(d, Err(e)),
+        Err(e) if !matches!(e.code, 197 | 16764 | 31303 | 13103) && !["The index name", "The field 'key' for an _id"].iter().any(|s| e.msg.starts_with(s)) => in_spec(d, Err(e)),
         r => r,
     }
 }
 fn refused(d: &[u8], def: &Def) -> Res<()> {
     let k = opt_doc(d, "key");
+    if let Some(e) = iter(k).next().filter(|e| iter(k).count() == 1 && e.key == b"_id" && e.t == DOUBLE && e.as_f64().trunc() != e.as_f64() && e.as_f64().trunc().abs() == 1.0) {
+        return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {{ {} }}", format_args!("_id: {}", json(&e))));
+    }
     let on_id = iter(k).count() == 1 && iter(k).next().is_some_and(|e| e.key == b"_id" && e.is_num() && e.as_f64().abs() == 1.0);
     if on_id {
         if let Some(e) = iter(d).find(|e| !matches!(e.key, b"key" | b"name" | b"v" | b"ns" | b"collation" | b"clustered" | b"originalSpec")) {
@@ -283,13 +303,14 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
         Some(n) if n.as_str() == Some("_id_") && !on_id => return bad(format!("The index name '_id_' is reserved for the _id index, which must have key pattern {{_id: 1}}, found key: {}", shown(k))),
         _ => {}
     }
-    for o in ["unique", "sparse", "background", "prepareUnique"] {
+    for o in ["unique", "sparse", "background", "prepareUnique", "dropDups"] {
         if let Some(e) = get(d, o.as_bytes()).filter(|e| !e.is_num() && e.t != BOOL) {
             return err(TYPE, format!("The field '{o} has value {o}: {}, which is not convertible to bool", json(&e)));
         }
     }
     match get(d, b"v") {
         Some(v) if !v.is_num() => return err(TYPE, format!("The field 'v' must be a number, but got {}", type_name(v.t))),
+        Some(v) if v.as_f64().trunc() != v.as_f64() => return bad(format!("Index version must be representable as a 32-bit integer, but got {}", json(&v))),
         Some(v) if !matches!(v.as_i64(), Some(1 | 2)) => return refuse(format!("Invalid index specification {}; cannot create an index with v={}", shown(d), json(&v))),
         _ => {}
     }
@@ -326,7 +347,8 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
         }
         Kind::Wild(_) => {
             if let Some(o) = [("unique", def.unique), ("sparse", def.sparse), ("expireAfterSeconds", def.ttl.is_some())].iter().find(|o| o.1) {
-                return refuse(format!("Index type 'wildcard' does not support the '{}' option", o.0));
+                let why = if o.0 == "expireAfterSeconds" { "cannot make a TTL index :: caused by :: " } else { "" };
+                return refuse(format!("{why}Index type 'wildcard' does not support the '{}' option", o.0));
             }
         }
         Kind::Text(_) | Kind::Geo(_) if def.rule.is_some() && iter(k).any(|e| matches!(e.as_str(), Some("text" | "2d"))) => {

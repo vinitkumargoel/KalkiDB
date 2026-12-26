@@ -363,8 +363,8 @@ impl Who {
             if e.t != DOC {
                 return bad(format!("{what} must be either a string or an object"));
             }
-            if let Some(x) = iter(e.v).find(|x| x.key != b"db" && x.key != field.as_bytes()) {
-                return bad(format!("{what} contains an unknown field named: '{}'", String::from_utf8_lossy(x.key)));
+            if let Some(x) = iter(e.v).find(|x| x.key != b"db" && x.key != field.as_bytes()).filter(|_| field == "user") {
+                return bad(format!("{what} contains an unknown field named: '{}", String::from_utf8_lossy(x.key)));
             }
             let part = |k: &str| opt_str(e.v, k).map_or_else(|| bad(format!("{what} must contain a field named: {k}")), |s| Ok(s.to_string()));
             Ok((part(field)?, part("db")?))
