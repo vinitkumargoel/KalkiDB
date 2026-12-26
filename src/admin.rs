@@ -4,14 +4,14 @@ use crate::bson::*;
 use crate::check;
 use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, Who, op_kind, open_cursor, shown};
 use crate::err::*;
-use crate::exec::{self, find_any, Query, Run, check_live, now_ms};
+use crate::exec::{find_any, check_live, now_ms};
 use crate::gate;
 use crate::{collation, compress};
 use crate::expr::json;
 use crate::index::Def;
 use crate::oplog;
 use crate::options::{self, Check, Options, View, invalid};
-use crate::query::{self, M};
+use crate::query;
 use crate::rights::{self, On};
 use crate::seen;
 use crate::server::say;
@@ -2401,45 +2401,4 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     o.str("user", &cx.sess.users.first().map_or(String::new(), |u| format!("{}@{}", u.0, u.1)));
     o.end(d);
     o
-}
-
-// ---- in the background ----
-
-/// Deletes documents whose TTL index says they are over.
-pub fn expire(db: &Db) {
-    status::note(Event::TtlPass, 1);
-    let start = std::time::Instant::now();
-    crate::expr::set_now(now_ms());
-    let Ok(cat) = db.catalog() else { return };
-    let all: Vec<Arc<Coll>> = cat.colls.values().cloned().collect();
-    drop(cat);
-    for c in all.into_iter().filter(|c| !state::blocked(&c.ns)) {
-        crate::work::begin(false, None, vec![]);
-        let due: Vec<(String, i64, Vec<M>)> = c.read().ready().filter_map(|i| Some((i.def.key[0].0.s.clone(), i.def.ttl?, i.def.partial.iter().map(|p| p.1.clone()).collect()))).collect();
-        let kept = c.options();
-        let own = kept.expire.map(|t| (kept.series.as_ref().map_or("_id".to_string(), |s| s.time.clone()), t, vec![]));
-        for (field, secs, mut f) in due.into_iter().chain(own) {
-            let mut run = Run::default();
-            let due = match &kept.series {
-                Some(s) if s.time == field => s.due(secs),
-                _ => now_ms() - secs * 1000,
-            };
-            f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(due))));
-            let q = Query { filter: M::And(f), ..Default::default() };
-            let gone = exec::change_many(db, &c, q, &mut run, &mut |d, rid, old| {
-                let keys = |d: &exec::Target| d.d.ready().map(|i| i.tree.len).sum::<usize>();
-                let was = keys(d);
-                d.remove(rid, old)?;
-                status::note(Event::TtlDeleted, 1);
-                status::note(Event::TtlKeysDeleted, (was - keys(d)) as u64 + 1); // and the _id
-                Ok(())
-            });
-            status::note(Event::TtlKeysSeen, run.keys);
-            status::note(Event::TtlDocsSeen, run.docs);
-            if let Err(e) = gone.or_else(|e| if e.code == exec::MOVED { Ok(()) } else { Err(e) }) {
-                say('W', "INDEX", &format!("ttl: {}: {}", c.ns, e.msg));
-            }
-        }
-    }
-    status::note(Event::TtlTime, start.elapsed().as_micros() as u64);
 }

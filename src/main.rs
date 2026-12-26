@@ -53,6 +53,7 @@ pub mod c;
 pub mod embed;
 mod err;
 mod exec;
+mod expire;
 mod explain;
 mod fail;
 mod failpoint;
