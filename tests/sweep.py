@@ -214,8 +214,8 @@ def attempt(name, fail=None, seen=None):
         try:
             s = Server(home, port, in_set, fail, seen)
             states = work(s, state, killed, bool(fail) and fail.endswith(":1")) if s.up else [state]
-            if s.p.poll() is not None: did = "stopped"
             hit = s.failed(); s.stop()
+            if s.p.returncode: did = "stopped"
             s = Server(home, port, in_set)
             if not s.up: raise Wrong("does not start again")
             if wrong := differs(s.state(), *states): raise Wrong(f"after a restart: {wrong}")
