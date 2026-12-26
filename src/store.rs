@@ -25,10 +25,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a network thread waits for a lock before the command moves to the pool.
 const PATIENCE: Duration = Duration::from_millis(2);
+/// How long a job of many steps waits for others to have their turn before it goes on.
+const TURN: Duration = Duration::from_millis(100);
+/// How long one such step may keep a collection locked, about.
+const STEP: Duration = Duration::from_millis(2);
+/// Collections up to this size are indexed in one step.
+const SMALL: (usize, u64) = (2000, 16 << 20);
 pub const MAX_DOC: usize = 16_777_216;
 
 pub struct Coll {
@@ -175,6 +181,20 @@ fn or_move<T>(got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
         work::look()?;
     }
 }
+/// The time a job of many steps has had a collection locked.
+pub struct Step(Instant, u32);
+impl Step {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Step {
+        Step(Instant::now(), 0)
+    }
+    /// Is the step long enough, after one more document of this size? The clock costs something too, so small ones are counted first.
+    #[inline]
+    pub fn over(&mut self, size: usize) -> bool {
+        self.1 += 1;
+        (size > 4096 || self.1 % 16 == 0) && self.0.elapsed() > STEP
+    }
+}
 impl Coll {
     pub fn new(id: u32, ns: &str, uuid: [u8; 16], options: Arc<Options>, data: Data) -> Coll {
         let choosy = AtomicBool::new(options.check.is_some() || options.series.is_some() || options.images);
@@ -251,6 +271,10 @@ impl Coll {
             drop(d);
             let _ = gate::wait(false);
         }
+    }
+    /// Between two steps of a long job, with the collection unlocked: lets those who wait for it go first.
+    pub fn give_way(&self) {
+        self.data.give_way(TURN);
     }
     /// For commands, wherever they run.
     pub fn look(&self) -> Res<Reading<'_, Data>> {
@@ -2154,6 +2178,7 @@ type Pick = for<'a> fn(&'a mut Data, &str) -> Option<&'a mut Index>;
 impl Coll {
     /// Fills an index that is already in place, a few records per lock, while reads and writes go on.
     fn fill(&self, log: &Log, name: &str, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+        let mut seen = u32::MAX;
         loop {
             let mut d = self.write();
             let end = d.ids.len() as u32;
@@ -2161,21 +2186,32 @@ impl Coll {
             let Some(i) = pick(&mut d, name) else { return gone() };
             let from = i.upto;
             let def = std::mem::replace(&mut i.def, id_def());
+            // twice what was added since the last round, at least: whoever is let in may add more, and the end has to come
+            let least = end.saturating_sub(seen).saturating_mul(2);
+            seen = end;
             // the front of a capped collection may go between two rounds, so that takes one
-            let to = if d.ids.up { end } else { end.min(from + 1024) };
-            let mut keys = vec![];
+            let (mut to, mut step) = (if d.ids.up { end } else { end.min(from.saturating_add(least.max(1024))) }, Step::new());
+            let (mut keys, mut many) = (vec![], 0);
             let mut r = Ok(());
-            for rid in (from..to).map(|p| d.ids.at(p as i64)) {
+            for p in from..to {
+                let rid = d.ids.at(p as i64);
                 if let Some(off) = d.ids.off(rid + 8) {
                     log.soon(off);
                 }
                 let Some(doc) = d.doc(log, rid) else { continue };
                 match def.keys(doc) {
-                    Ok(k) => keys.push((rid, k)),
+                    Ok(k) => {
+                        many += k.v.len();
+                        keys.push((rid, k));
+                    }
                     Err(e) => {
                         r = Err(e);
                         break;
                     }
+                }
+                if (step.over(doc.len()) || many > 2000) && p + 1 - from >= least && !d.ids.up {
+                    to = p + 1;
+                    break;
                 }
             }
             keys.sort_unstable_by(|a, b| a.1.v.first().cmp(&b.1.v.first())); // neighbours go to the same part of the tree
@@ -2205,6 +2241,7 @@ impl Coll {
             drop(d);
             r?;
             tick()?;
+            self.give_way();
         }
     }
     /// Adds an index, unless it is there already (false). `compare` says whether an existing one is the same (true) or clashes (an error).
@@ -2230,7 +2267,7 @@ impl Coll {
             }
             if !wait {
                 note(Event::Build, 1);
-                if d.ids.count <= 2000 {
+                if d.ids.count <= SMALL.0 && d.bytes <= SMALL.1 {
                     let i = d.build(log, def, &self.ns, tick).map_err(failed)?;
                     note(Event::KeysSorted, i.tree.len as u64);
                     note(Event::BytesSorted, i.tree.mem() as u64);
@@ -2259,7 +2296,7 @@ impl Coll {
             match &d.by_id {
                 Some(i) if i.done() => return Ok(()),
                 Some(_) => {}
-                None if d.ids.count <= 2000 => {
+                None if d.ids.count <= SMALL.0 && d.bytes <= SMALL.1 => {
                     d.by_id = Some(Box::new(d.build(log, d.id_def(), "", tick)?));
                     return Ok(());
                 }
