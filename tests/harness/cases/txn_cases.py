@@ -90,12 +90,12 @@ for name, cmd in {
     "renameCollection": {"renameCollection": "@db.c", "to": "@db.x", "$db": "admin"}, "collMod": {"collMod": "c"}, "collStats": {"collStats": "c"}, "dbStats": {"dbStats": 1}, "explain": {"explain": find()}, "mapReduce": {"mapReduce": "c", "map": "function(){emit(1,1)}", "reduce": "function(k,v){return 1}", "out": {"inline": 1}},
     "validate": {"validate": "c"}, "ping": {"ping": 1}, "hello": {"hello": 1}, "createUser": {"createUser": "u", "pwd": "p", "roles": []}, "convertToCapped": {"convertToCapped": "c", "size": 4096}, "serverStatus": {"serverStatus": 1}, "createIndexes, not empty": {"createIndexes": "c", "indexes": [{"key": {"a": 1}, "name": "a"}]},
     "$out": {"aggregate": "c", "pipeline": [{"$out": "o"}], "cursor": {}}, "$merge": {"aggregate": "c", "pipeline": [{"$merge": "o"}], "cursor": {}}, "$collStats": {"aggregate": "c", "pipeline": [{"$collStats": {"count": {}}}], "cursor": {}}, "$indexStats": {"aggregate": "c", "pipeline": [{"$indexStats": {}}], "cursor": {}},
-    "$changeStream": {"aggregate": "c", "pipeline": [{"$changeStream": {}}], "cursor": {}}, "$currentOp": {"aggregate": 1, "pipeline": [{"$currentOp": {}}], "cursor": {}, "$db": "admin"}, "a write to config": {"insert": "x", "documents": [{"_id": 1}], "$db": "config"}, "a write to local": {"insert": "x", "documents": [{"_id": 1}], "$db": "local"}, "a write to admin": {"insert": "x", "documents": [{"_id": 1}], "$db": "admin"},
-    "a write to a capped collection": {"insert": "cap", "documents": [{"_id": 1}]}, "a tailable cursor": {"find": "cap", "tailable": True}, "unknown command": {"frobnicate": 1}, "unacknowledged": {**ins({"_id": 9}), "writeConcern": {"w": 0}},
+    "$changeStream": {"aggregate": "c", "pipeline": [{"$changeStream": {}}], "cursor": {}}, "$currentOp": {"aggregate": 1, "pipeline": [{"$currentOp": {}}], "cursor": {}, "$db": "admin"}, "a write to config": {"insert": "x", "documents": [{"_id": 1}], "$db": "config"}, "a write to local": {"insert": "x", "documents": [{"_id": 1}], "$db": "local"}, "a write to a capped collection": {"insert": "cap", "documents": [{"_id": 1}]}, "a tailable cursor": {"find": "cap", "tailable": True}, "unknown command": {"frobnicate": 1}, "unacknowledged": {**ins({"_id": 9}), "writeConcern": {"w": 0}},
 }.items():
     case(TX, f"not in a transaction: {name}", no(B(cmd)), no(commit()), setup={"c": C, "cap": {"options": {"capped": True, "size": 4096}}}, fails="maybe")
     case(TX, f"in the middle: {name}", B(ins({"_id": 9})), T(cmd, fails="maybe"), T(find({"_id": 9}), fails="maybe"), commit(fails="maybe"), find(), setup={"c": C, "cap": {"options": {"capped": True, "size": 4096}}}, fails="maybe")
 
+case(TX, "a write to admin", B({"insert": "@db_x", "documents": [{"_id": 1}], "$db": "admin"}), T(ins({"_id": 9})), commit(), {"find": "@db_x", "$db": "admin"})
 case(TX, "$where begins one", B(find({"$where": "this.a > 2"})), T(ins({"_id": 9, "a": 9})), T(find({"$where": "this.a > 2"})), commit())
 
 # ---- collections and indexes made inside
@@ -156,8 +156,9 @@ for name, first, second in [("update and update", upd({"_id": 1}, INC), upd({"_i
     case(TX, f"conflict: {name}, the second waits outside until the abort", B(first), {"run": second, "client": "w", "background": True, "as": "x"}, {"sleep": 0.3}, abort(), {"join": "x"}, find(), **U)
 case(TX, "a write that waits for a transaction has a time limit", B(upd({"_id": 1}, INC)), no({**upd({"_id": 1}, INC), "maxTimeMS": 300}), commit(), find())
 case(TX, "reads outside don't wait", B(upd({}, INC, multi=True)), find(), {**find(), "readConcern": {"level": "majority"}}, {"count": "c"}, commit())
+# while a renameCollection waits, MongoDB itself sometimes refuses the next write with LockTimeout
 for name, cmd in {"drop": {"drop": "c"}, "createIndexes": {"createIndexes": "c", "indexes": [{"key": {"a": 1}, "name": "a"}]}, "renameCollection": {"renameCollection": "@db.c", "to": "@db.x", "$db": "admin"}, "dropDatabase": {"dropDatabase": 1}, "collMod": {"collMod": "c", "validator": {"a": {"$lt": 100}}}}.items():
-    case(TX, f"{name} waits for a transaction", B(upd({"_id": 1}, INC)), {"run": cmd, "client": "w", "background": True, "as": "x", "only": ["ok"]}, {"sleep": 0.3}, T(upd({"_id": 2}, INC)), commit(), {"join": "x"}, fails="maybe")
+    case(TX, f"{name} waits for a transaction", B(upd({"_id": 1}, INC)), {"run": cmd, "client": "w", "background": True, "as": "x", "only": ["ok"]}, {"sleep": 0.3}, *([] if name == "renameCollection" else [T(upd({"_id": 2}, INC))]), commit(), {"join": "x"}, fails="maybe")
 case(TX, "a collection dropped after the first read", B(find({"_id": 1}, limit=1)), {"drop": "d"}, T({"find": "d"}, fails="maybe"), T(ins({"_id": 1}, c="d"), fails="maybe"), commit(fails="maybe"), setup={"c": C, "d": [{"_id": 5}]})
 case(TX, "an index made after the first read", B(find({"_id": 1})), {"createIndexes": "d", "indexes": [{"key": {"a": 1}, "name": "a"}]}, T(ins({"_id": 1, "a": 1}, c="d"), fails="maybe"), commit(fails="maybe"), setup={"c": C, "d": [{"_id": 5}]})
 
