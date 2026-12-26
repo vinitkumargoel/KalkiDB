@@ -1,7 +1,7 @@
 //! Where each document of a collection is: record id to place in the log, and _id to record id.
 //!
-//! Every document has an entry in both, so their size decides what a collection costs in memory: about 8.5 bytes a document
-//! while its data lies together, 9.5 when it is spread out.
+//! Every document has an entry in both, so their size decides what a collection costs in memory: about 9 bytes a document
+//! while its data lies together, 10 when it is spread out.
 use crate::bson::*;
 use crate::log::{Log, prefetch};
 
@@ -150,7 +150,7 @@ impl Places {
 /// How many bits of an _id's hash are kept.
 const BITS: u32 = 30;
 /// Most entries of a page that can be split.
-const FULL: usize = 192;
+const FULL: usize = 384;
 /// How far from its place an entry is looked for one by one.
 const NEAR: usize = 80;
 /// Most bits that the list of pages goes by.
@@ -206,7 +206,7 @@ impl Pool {
 #[derive(Default)]
 struct Page {
     /// The first blocks, here to be found without another look into memory, and the rest. All are full but the last.
-    first: [u32; 4],
+    first: [u32; 8],
     rest: Option<Box<Vec<u32>>>,
     n: u32,
     depth: u8,
@@ -379,7 +379,7 @@ impl Page {
         }
         self.n -= 1;
         if (n - 1) % per == 0 {
-            pool.free.push(self.rest.as_mut().and_then(|r| r.pop()).unwrap_or(self.first[(n - 1) / per % 4]));
+            pool.free.push(self.rest.as_mut().and_then(|r| r.pop()).unwrap_or(self.first[((n - 1) / per).min(7)]));
         }
     }
 }
