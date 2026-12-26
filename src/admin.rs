@@ -443,7 +443,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             cx.need(On::Db(cx.db), "listCollections")?;
         }
     }
-    let filter = cx.filter(get(cx.body, b"filter"))?;
+    let filter = cx.filter(get(cx.body, b"filter").filter(|f| f.t != NULL))?;
     let mut v = vec![];
     for c in colls(&cx.srv.db, cx.db)? {
         if own && !rights::any_on(&cx.sess.privs, &On::Ns(cx.db, c.name())) {
@@ -1020,6 +1020,18 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     let txn = cx.run.view.as_ref().and_then(|v| v.txn.clone());
+    if let Some(q) = get(cx.body, b"commitQuorum").filter(|q| q.t != NULL) {
+        match (q.as_str(), q.is_num()) {
+            (Some(""), _) => return err(PARSE, "commitQuorum can't be an empty string"),
+            (Some(_), _) => {}
+            (_, true) if !(0..=50).contains(&(q.as_f64() as i64)) => return err(PARSE, "commitQuorum has to be a non-negative number and not greater than 50"),
+            (_, true) => {}
+            _ => return err(TYPE, format!("BSON field 'createIndexes.commitQuorum' is the wrong type '{}', expected types '[long, decimal, int, string, double]'", type_name(q.t))),
+        }
+        if cx.srv.repl.is_none() {
+            return bad("Standalones can't specify commitQuorum");
+        }
+    }
     let made = txn.is_some() || db.coll(&ns)?.is_none();
     let c = cx.coll_or_new(&ns)?;
     if let Some(t) = &txn
@@ -1164,6 +1176,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 return invalid(format!("option not supported on a view: {k}"));
             }
             "validator" | "validationLevel" | "validationAction" | "changeStreamPreAndPostImages" if kind == "timeseries" => return invalid(format!("option not supported on a time-series collection: {k}")),
+            "expireAfterSeconds" if e.t != STR && !e.is_num() => return err(TYPE, format!("BSON field 'collMod.expireAfterSeconds' is the wrong type '{}', expected types '[string, long]'", type_name(e.t))),
             "expireAfterSeconds" if kind == "collection" && have.clustered.is_none() => return invalid("'expireAfterSeconds' option is only supported on collections clustered by _id"),
             _ => {}
         }

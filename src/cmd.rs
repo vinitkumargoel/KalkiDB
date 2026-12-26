@@ -18,6 +18,7 @@ use crate::repl::{self, Repl};
 use crate::rights::{self, On, Priv};
 use crate::server;
 use crate::session::{self, Concern, W};
+use crate::shape;
 use crate::state;
 use crate::status::{self, Event, Stats};
 use crate::store::{Catalog, Coll, Db, MAX_DOC};
@@ -701,6 +702,11 @@ impl<'a> Cx<'a> {
         match self.arg.as_str() {
             Some(c) if c.contains('\0') => err(73, "namespaces cannot have embedded null characters"),
             Some(c) if c.starts_with('.') => err(73, format!("Collection names cannot start with '.': {c}")),
+            Some(c) if c.contains('$') => match self.name {
+                "find" | "distinct" => err(73, format!("Invalid collection name specified '{}.{c}'", self.db)),
+                "update" | "delete" | "findAndModify" | "findandmodify" => err(73, format!("Invalid collection name: {c}")),
+                _ => Ok(format!("{}.{c}", self.db)),
+            },
             Some(c) if !c.is_empty() => Ok(format!("{}.{c}", self.db)),
             Some(_) => err(73, format!("Invalid namespace specified '{}.'", self.db)),
             None => err(73, format!("collection name has invalid type {}", type_name(self.arg.t))),
@@ -933,7 +939,13 @@ impl<'a> Cx<'a> {
         }
         match get(self.body, name.as_bytes()) {
             Some(e) if e.t == ARRAY => {
-                if let Some(x) = iter(e.v).find(|x| x.t != DOC) {
+                for (i, x) in iter(e.v).enumerate() {
+                    if *x.key != *idx(i) {
+                        return bad(format!("BSON array field '{}.{name}' has an invalid index field name: '{}', expected '{i}'", self.name, String::from_utf8_lossy(x.key)));
+                    }
+                    if x.t == DOC {
+                        continue;
+                    }
                     return err(TYPE, format!("BSON field '{}.{name}.{}' is the wrong type '{}', expected type 'object'", self.name, String::from_utf8_lossy(x.key), type_name(x.t)));
                 }
                 some(Docs::Array(iter(e.v)), iter(e.v).count())
@@ -946,33 +958,27 @@ impl<'a> Cx<'a> {
     fn many(&mut self, name: &str) -> Res<Docs<'a>> {
         let (d, n) = self.docs(name)?;
         self.check_stmts(n)?;
+        self.docs(name)?.0.try_for_each(|s| shape::statement(self.name, s))?;
         let by_id = |s: &[u8]| iter(opt_doc(s, "q")).any(|e| e.key == b"_id" && !query::is_ops(&e) && e.t != REGEX);
         if n > 1000 || n > 1 && !self.docs(name)?.0.all(by_id) {
             self.run.heavy()?;
         }
         Ok(d)
     }
-    /// Checks what one statement of an update or delete asks for.
-    fn statement(&self, s: &[u8]) -> Res<()> {
-        let update = self.name == "update";
-        for e in iter(s) {
-            match e.key {
-                b"q" | b"hint" => {}
-                b"u" | b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sampleId" if update => {}
-                b"sort" if update => {
-                    if opt_bool(s, "multi", false) {
-                        return err(PARSE, "Cannot specify sort with multi=true");
-                    }
-                }
-                b"limit" | b"sampleId" if !update => {}
-                b"collation" => {}
-                k => return err(40415, format!("BSON field '{0}.{0}s.{1}' is an unknown field.", self.name, String::from_utf8_lossy(k))),
-            }
-        }
-        Ok(())
-    }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
-        get(from, b"let").iter().flat_map(|l| l.items()).map(|e| Ok((query::key_str(e.key)?.to_string(), expr::parse(&e)?.run(EMPTY)?))).collect()
+        let one = |e: El| {
+            let k = query::key_str(e.key)?;
+            if !k.starts_with(|c: char| c.is_ascii_lowercase() || !c.is_ascii()) {
+                return err(PARSE, format!("Invalid 'let' parameter :: caused by :: '{k}' starts with an invalid character for a user variable name"));
+            }
+            let x = expr::parse(&e)?;
+            let mut read = vec![];
+            if !x.deps(&mut read) || !read.is_empty() {
+                return err(4890500, "Command let Expression tried to access a field, but this is not allowed because Command let Expressions run before the query examines any documents.");
+            }
+            Ok((k.to_string(), x.run(EMPTY)?))
+        };
+        get(from, b"let").iter().flat_map(|l| l.items()).map(one).collect()
     }
     pub fn filter(&self, e: Option<El>) -> Res<M> {
         let Some(e) = e else { return Ok(M::True) };
@@ -1063,16 +1069,23 @@ fn unknown<T>(name: &str, k: &[u8]) -> Res<T> {
 /// A misspelled option must not be passed over: a find whose filter is ignored finds everything.
 pub fn known(name: &str, body: &[u8]) -> Res<()> {
     let Some(o) = options(name) else { return Ok(()) };
-    match iter(body).skip(1).find(|e| !generic(e.key) && !o.iter().any(|x| x.as_bytes() == e.key)) {
-        Some(e) => unknown(name, e.key),
-        None => Ok(()),
+    let name = if name == "findandmodify" { "findAndModify" } else { name };
+    for e in iter(body).skip(1) {
+        if e.key == b"maxTimeMS" {
+            shape::time_limit(name, &e)?;
+        } else if generic(e.key) || o.iter().any(|x| x.as_bytes() == e.key) {
+            shape::field(name, &e)?;
+        } else {
+            return unknown(name, e.key);
+        }
     }
+    Ok(())
 }
 /// The collation a command or statement asks for. None: it leaves that to the collection.
 pub fn collation(name: &str, d: &[u8]) -> Res<Option<Rule>> {
     match get(d, b"collation") {
         None => Ok(None),
-        Some(e) if e.t == DOC && is_empty(e.v) => Ok(None),
+        Some(e) if e.t == NULL || e.t == DOC && is_empty(e.v) => Ok(None),
         Some(e) if e.t == DOC => collation::read(e.v).map(Some),
         Some(e) => err(TYPE, format!("BSON field '{name}.collation' is the wrong type '{}', expected type 'object'", type_name(e.t))),
     }
@@ -1113,7 +1126,17 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
             if iter(s.v).count() > 32 {
                 return err(13103, "too many compound keys");
             }
-            expr::parse_sort(&s).or_else(|e| bad(e.msg.replace("$sort key ordering", "Failed to parse sort: sort key ordering")))
+            let dir = |e: &El| match (e.as_i64(), e.t) {
+                (Some(1), _) => Ok(false),
+                (Some(-1), _) => Ok(true),
+                _ if e.is_num() => err(15975, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"),
+                (_, DOC) => match get(e.v, b"$meta") {
+                    Some(m) if iter(e.v).count() == 1 => err(31138, format!("Illegal $meta sort: $meta: {}", expr::json(&m))),
+                    _ => err(17312, "$meta is the only expression supported by $sort right now"),
+                },
+                _ => err(15974, format!("Illegal key in $sort specification: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))),
+            };
+            iter(s.v).map(|e| Ok((query::Path::new(query::key_str(e.key)?), dir(&e)?))).collect()
         }
         None => Ok(vec![]),
         Some(s) if s.t == NULL => Ok(vec![]),
@@ -1123,33 +1146,10 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
 
 // ---- reading ----
 
-/// Checks the types and ranges of find's options.
+/// Checks what the types of find's options do not say.
 fn find_options(b: &[u8]) -> Res<()> {
-    for e in iter(b).skip(1) {
-        let k = || String::from_utf8_lossy(e.key).into_owned();
-        match e.key {
-            b"filter" | b"sort" | b"projection" | b"collation" | b"min" | b"max" => {
-                if e.t != DOC {
-                    return err(TYPE, format!("Expected field {} to be of type object", k()));
-                }
-            }
-            b"limit" | b"skip" | b"batchSize" if e.t != NULL => {
-                if !e.is_num() {
-                    return err(TYPE, format!("BSON field 'find.{}' is the wrong type '{}', expected types '[decimal, int, long, double]'", k(), type_name(e.t)));
-                }
-                if e.as_f64() <= -1.0 {
-                    return bad(format!("BSON field '{}' value must be >= 0, actual value '{}'", k(), e.as_f64() as i64));
-                }
-            }
-            b"let" | b"readConcern" if !matches!(e.t, DOC | NULL) => return err(TYPE, format!("BSON field 'find.{}' is the wrong type '{}', expected type 'object'", k(), type_name(e.t))),
-            b"singleBatch" | b"allowDiskUse" | b"noCursorTimeout" | b"tailable" | b"awaitData" | b"allowPartialResults" | b"returnKey" | b"showRecordId" if e.t != BOOL => {
-                return err(TYPE, format!("Field '{}' should be a boolean value, but found: {}", k(), type_name(e.t)));
-            }
-            b"oplogReplay" if e.t != BOOL => return err(TYPE, "Expected field oplogReplay to be of type bool"),
-            b"hint" if !matches!(e.t, DOC | STR) => return err(PARSE, "Hint must be a string or an object"),
-            b"writeConcern" if e.t == DOC => return err(72, "Command does not support writeConcern"),
-            _ => {}
-        }
+    if get(b, b"writeConcern").is_some_and(|e| e.t == DOC) {
+        return err(72, "Command does not support writeConcern");
     }
     if opt_bool(b, "awaitData", false) && !opt_bool(b, "tailable", false) {
         return err(PARSE, "Cannot set 'awaitData' without also setting 'tailable'");
@@ -1420,7 +1420,16 @@ impl Cur {
     }
 }
 fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let Some(id) = cx.arg.as_i64() else { return err(TYPE, "BSON field 'getMore.getMore' is the wrong type, expected type 'long'") };
+    let id = match cx.arg {
+        e if e.t == I64 => e.as_i64().unwrap(),
+        e if e.t == NULL => return err(40414, "BSON field 'getMore.getMore' is missing but a required field"),
+        e => return err(TYPE, format!("BSON field 'getMore.getMore' is the wrong type '{}', expected type 'long'", type_name(e.t))),
+    };
+    match opt_str(cx.body, "collection") {
+        Some("") => return err(73, "Collection names cannot be empty"),
+        Some(_) => {}
+        None => return err(40414, "BSON field 'getMore.collection' is missing but a required field"),
+    }
     let batch = match opt_int(cx.body, "batchSize", 0) {
         0 => usize::MAX,
         n if n < 0 => return bad("Batch size for getMore must be nonnegative"),
@@ -1492,7 +1501,11 @@ fn end_txn(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (mut gone, mut none) = (vec![], vec![]);
     let ns = cx.ns()?;
-    let ids = get(cx.body, b"cursors");
+    let ids = get(cx.body, b"cursors").filter(|e| e.t != NULL);
+    let Some(all) = &ids else { return err(40414, "BSON field 'killCursors.cursors' is missing but a required field") };
+    if let Some(e) = all.items().find(|e| e.t != I64) {
+        return err(TYPE, format!("BSON field 'killCursors.cursors.{}' is the wrong type '{}', expected type 'long'", String::from_utf8_lossy(e.key), type_name(e.t)));
+    }
     if cx.srv.auth {
         let foreign = |id: i64| cx.srv.cursors.lock().unwrap().get(&id).is_some_and(|c| c.owner != cx.sess.users);
         if ids.iter().flat_map(|e| e.items()).any(|e| foreign(e.as_i64().unwrap_or(0))) {
@@ -1606,7 +1619,16 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return admin::explain_of(cx, cx.body, true, o);
     }
     let Some(c) = get(cx.body, b"cursor").filter(|c| c.t == DOC) else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
-    let batch = opt_int(c.v, "batchSize", 101).max(0);
+    let batch = opt_int(c.v, "batchSize", 101);
+    match (cx.arg.as_str(), cx.arg.as_i64()) {
+        (Some(_), _) => _ = cx.ns()?,
+        (_, Some(1)) => {}
+        _ if !cx.arg.is_num() => return err(73, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
+        _ => return bad("Invalid command format: the 'aggregate' field must specify a collection name or 1"),
+    }
+    if get(cx.body, b"pipeline").is_none() {
+        return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
+    }
     let (a, ns) = open_agg(cx, cx.body)?;
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
 }
@@ -1628,6 +1650,14 @@ fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> 
     Ok(())
 }
 fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if let Some(l) = get(cx.body, b"limit") {
+        if !l.is_num() {
+            return bad("limit value is not a valid number");
+        }
+        if l.as_i64().is_none() {
+            return err(PARSE, format!("Expected an integer: limit: {}", expr::json(&l)));
+        }
+    }
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("count", cx.body, coll.as_deref())?;
     let filter = cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?;
@@ -1650,6 +1680,10 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(key) = opt_str(cx.body, "key") else { return err(40414, "BSON field 'distinct.key' is missing but a required field") };
+    if key.contains('\0') {
+        return err(9527900, "illegal embedded NUL byte");
+    }
+    field_path(key)?;
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("distinct", cx.body, coll.as_deref())?;
     let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body), fields: Some(vec![key.into()]), ..Default::default() };
@@ -1968,7 +2002,6 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.need(On::Ns(cx.db, name), "insert")?;
     }
     for (i, s) in cx.many("updates")?.enumerate() {
-        cx.statement(s)?;
         cx.parts += 1;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
@@ -2010,7 +2043,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 let Some(u) = get(s, b"u") else { return err(40414, "BSON field 'update.updates.u' is missing but a required field") };
                 let mut u = Update::parse(&u, get(s, b"arrayFilters"))?;
                 let mut vars = vars;
-                if let Some(c) = get(s, b"c") {
+                if let Some(c) = get(s, b"c").filter(|c| c.t != NULL) {
                     if !matches!(u, Update::Pipe(_)) {
                         return err(51198, "Constant values may only be specified for pipeline updates");
                     }
@@ -2107,7 +2140,6 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut n = 0i64;
     let mut errs = WriteErrors::default();
     for (i, s) in cx.many("deletes")?.enumerate() {
-        cx.statement(s)?;
         cx.parts += 1;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
@@ -2130,11 +2162,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             let mut one = || -> Res<()> {
                 collate("delete.deletes", s, find_coll(&cx.srv.db, &cx.run, &ns)?.as_deref())?;
                 let q = Query { filter: cx.filter(get(s, b"q"))?, hint: hint(s), ..Default::default() };
-                let limit = match get(s, b"limit").and_then(|l| l.as_i64()) {
-                    Some(l @ (0 | 1)) => l,
-                    Some(l) => return err(PARSE, format!("The limit field in delete objects must be 0 or 1. Got {l}")),
-                    None => return err(40414, "BSON field 'delete.deletes.limit' is missing but a required field"),
-                };
+                let limit = opt_int(s, "limit", 0); // MongoDB takes what isn't a number for 0
                 let db = &cx.srv.db;
                 let Some(c) = find_coll(db, &cx.run, &ns)? else { return Ok(()) };
                 if limit == 1 {
