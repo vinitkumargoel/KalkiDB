@@ -208,7 +208,7 @@ impl Moving {
         }
         let mut v = self.any();
         let d = v.el().as_f64();
-        if self.decs == 0 && self.doubles == 0 && v.t == DOUBLE && d.abs() < 9223372036854775808.0 {
+        if self.decs == 0 && self.doubles == 0 && v.t == DOUBLE && self.sum.kind != DEC && (-9223372036854775808.0..9223372036854775808.0).contains(&d) {
             v = V::i64(d.round() as i64); // only whole numbers are left
         }
         if v.t == I64 { V::int(v.el().as_i64().unwrap_or(0)) } else { v }
