@@ -1773,14 +1773,16 @@ pub fn each<T>(cx: &mut Cx, s: &[u8], run: impl FnOnce(&mut Cx) -> Res<T>, did: 
     cx.run.docs += before.1;
     r
 }
+/// The collection that an explained command is about.
+fn explained<'a>(cx: &Cx<'a>) -> Option<&'a str> {
+    if cx.name == "explain" { iter(cx.arg.v).next().and_then(|e| e.as_str()) } else { None }
+}
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
     let ms = took.as_millis() as i64;
     // MongoDB leaves out what is about no collection
-    let explained = if cx.name == "explain" { iter(cx.arg.v).next().and_then(|e| e.as_str()) } else { None };
-    let of = cx.arg.as_str().or(explained);
-    let whole = cx.ns.is_none() && of.is_none();
+    let whole = cx.ns.is_none() && cx.arg.as_str().or(explained(cx)).is_none();
     let known = cx.name == "dbStats" || cx.name == "aggregate";
     if p.level == 0 || matches!(cx.name, "profile" | "getMore") && cx.ns.is_none() || whole && !known || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
         return;
@@ -1801,11 +1803,17 @@ pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> 
     let d = o.begin();
     o.raw(OID, b"_id", &crate::update::new_oid());
     o.str("op", op_kind(cx.name));
-    o.str("ns", &cx.ns.clone().unwrap_or_else(|| of.map_or_else(|| if known { format!("{}{}", cx.db, if cx.name == "aggregate" { ".$cmd.aggregate" } else { "" }) } else { format!("{}.$cmd", cx.db) }, |c| format!("{}.{c}", cx.db))));
+    let about = || match (cx.arg.as_str().or(explained(cx)), cx.name) {
+        (Some(c), _) => format!("{}.{c}", cx.db),
+        (None, "dbStats") => cx.db.to_string(),
+        (None, "aggregate") => format!("{}.$cmd.aggregate", cx.db),
+        _ => format!("{}.$cmd", cx.db),
+    };
+    o.str("ns", &cx.ns.clone().unwrap_or_else(about));
     o.bool("isFromPriorityPortConnection", false);
     let mut c = shown(cx.name, cx.command.as_deref().unwrap_or(cx.body)).to_vec();
     // the comment of what is explained is told as that of the command too
-    if let Some(e) = get(cx.arg.v, b"comment").filter(|_| explained.is_some() && get(cx.body, b"comment").is_none()) {
+    if let Some(e) = get(cx.arg.v, b"comment").filter(|_| explained(cx).is_some() && get(cx.body, b"comment").is_none()) {
         c = crate::oplog::doc(|o| iter(&c).chain([e]).for_each(|e| o.el(&e)));
     }
     o.doc("command", &c);
