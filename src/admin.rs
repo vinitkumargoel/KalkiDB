@@ -1099,6 +1099,9 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let specs: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == 16 { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
     let lax = opt_bool(cx.body, "ignoreUnknownIndexOptions", false);
     let have = db.coll(&ns)?;
+    if have.is_none() && opt_bool(cx.body, "_there", false) {
+        return err(NS_NOT_FOUND, format!("ns does not exist: {ns}"));
+    }
     // an index compares strings as its collection does, unless it says otherwise
     let specs: Vec<Vec<u8>> = specs
         .into_iter()

@@ -2,6 +2,7 @@
 use crate::bson::rd32;
 use crate::member::Owed;
 use crate::err::Err;
+use crate::mesh::Part;
 use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle};
 use crate::status::Stats;
 use crate::tls::Secure;
@@ -21,6 +22,8 @@ const LISTENER: u64 = 1 << 32;
 /// Regular expressions and nested documents recurse.
 const STACK: usize = 16 << 20;
 const MAX_POOL: usize = 128;
+/// The same in a sharded cluster, where most of them only wait for other servers.
+const MAX_WAITERS: usize = 4096;
 
 /// How a connection talks.
 enum Line {
@@ -191,7 +194,7 @@ impl Pool {
     fn give(self: &Arc<Pool>, srv: &Arc<Server>, j: Job) {
         let mut g = self.jobs.lock().unwrap();
         g.0.push_back(j);
-        if g.0.len() <= g.1 || g.2 >= MAX_POOL {
+        if g.0.len() <= g.1 || g.2 >= if crate::mesh::part() == Part::None { MAX_POOL } else { MAX_WAITERS } {
             self.more.notify_one();
             return;
         }
@@ -940,6 +943,14 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         std::thread::Builder::new().name("replication".into()).stack_size(STACK).spawn(move || {
             let _vital = Vital("replication");
             srv.repl.as_ref().unwrap().run(&srv)
+        })?;
+    }
+    if let Some(m) = &srv.mesh {
+        let (srv, part) = (srv.clone(), m.part);
+        std::thread::Builder::new().name("sharding".into()).stack_size(STACK).spawn(move || match part {
+            Part::Shard => crate::shard::run(&srv),
+            Part::Config => crate::cluster::run(&srv),
+            _ => crate::router::chores(),
         })?;
     }
     {

@@ -65,7 +65,7 @@ fn set_use(what: u8, on: bool) {
 }
 
 /// Does an aggregation write what it finds to a collection?
-fn puts_out(body: &[u8]) -> bool {
+pub fn puts_out(body: &[u8]) -> bool {
     get(body, b"pipeline").is_some_and(|p| p.items().any(|s| iter(s.v).any(|e| matches!(e.key, b"$out" | b"$merge"))))
 }
 /// While fsync holds the lock.
@@ -135,7 +135,7 @@ fn shape(m: &M, types: bool, o: &mut String) {
         M::Or(v) => write!(o, "or({})", list(v)),
         M::Not(m) => write!(o, "not({})", filter_shape(m, types)),
         M::Sample(_) => write!(o, "sample"),
-        M::Text(_) => write!(o, "text"),
+        M::Text(_) | M::Part(_) => write!(o, "text"),
         M::Expr(e) => write!(o, "expr({})", without_values(e, types)),
         M::Path(p, x) => {
             let _ = write!(o, "{:?}:", p.s);
@@ -336,8 +336,23 @@ static CHANGE: Mutex<()> = Mutex::new(());
 const PARAMETERS: &str = "config.clusterParameters";
 const SECTIONS: &str = "config.user_writes_critical_sections";
 
+/// The documents of a collection of the server's own that come out of a pipeline.
+pub fn rows(db: &Db, ns: &str, stages: Vec<crate::agg::Stage>) -> Res<Vec<Vec<u8>>> {
+    let (dbname, coll) = ns.split_once('.').unwrap_or((ns, ""));
+    let (mut run, mut o, mut v) = (Run::default(), vec![], vec![]);
+    let mut env = crate::agg::Env { db, run: &mut run, dbname };
+    crate::agg::Agg::open(&mut env, Some(coll), stages, None, &mut |_, _| Ok(vec![]))?.all(&mut env, &mut o)?;
+    crate::agg::each_doc(&o, |_, d| v.push(d.to_vec()));
+    Ok(v)
+}
+/// The document with this _id.
+pub fn one(db: &Db, ns: &str, id: &str) -> Res<Option<Vec<u8>>> {
+    let Some(c) = db.coll(ns)? else { return Ok(None) };
+    let d = c.look()?;
+    Ok(d.find_id(&db.log, &V::str(id).el()).and_then(|rid| d.doc(&db.log, rid)).map(<[u8]>::to_vec))
+}
 /// Stores the document with this _id, or takes it away.
-fn keep(db: &Db, ns: &str, id: &str, doc: Option<&[u8]>) -> Res<()> {
+pub fn keep(db: &Db, ns: &str, id: &str, doc: Option<&[u8]>) -> Res<()> {
     let c = match db.coll(ns)? {
         Some(c) => c,
         None if doc.is_none() => return Ok(()),
@@ -354,11 +369,7 @@ fn keep(db: &Db, ns: &str, id: &str, doc: Option<&[u8]>) -> Res<()> {
 }
 /// Reads what an earlier run of the server kept.
 pub fn load(db: &Db) -> Res<()> {
-    let one = |ns: &str, id: &str| -> Res<Option<Vec<u8>>> {
-        let Some(c) = db.coll(ns)? else { return Ok(None) };
-        let d = c.look()?;
-        Ok(d.find_id(&db.log, &V::str(id).el()).and_then(|rid| d.doc(&db.log, rid)).map(<[u8]>::to_vec))
-    };
+    let one = |ns: &str, id: &str| one(db, ns, id);
     for p in CLUSTER_TABLE.lines() {
         let name = p.split(' ').next().unwrap();
         if let Some(d) = one(PARAMETERS, name)?

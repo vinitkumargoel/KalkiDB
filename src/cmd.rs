@@ -6,12 +6,14 @@ use crate::auth::{self, Scram};
 use crate::bson::*;
 use crate::bulk;
 use crate::check;
+use crate::cluster;
 use crate::compress;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
 use crate::log::PUT;
 use crate::member::Owed;
+use crate::mesh::{self, Mesh, Part};
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::expr;
 use crate::explain;
@@ -24,6 +26,7 @@ use crate::query::{self, M};
 use crate::oplog;
 use crate::repl::{self, Repl};
 use crate::rights::{self, On, Priv};
+use crate::{router, shard};
 use crate::search::absent;
 use crate::server;
 use crate::session::{self, Concern, W};
@@ -106,13 +109,15 @@ pub struct Server {
     pub refused: AtomicI64,
     /// What autoCompact asked for: megabytes to win and whether once only.
     pub compacting: Mutex<Option<(i64, bool)>>,
+    /// The sharded cluster it belongs to.
+    pub mesh: Option<Mesh>,
 }
 impl Server {
     /// This server's name and port, as replies give them.
     pub fn host(&self) -> String {
         format!("{}:{}", admin::host(), self.port)
     }
-    pub fn new(db: Arc<Db>, repl: Option<Arc<Repl>>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64) -> Server {
+    pub fn new(db: Arc<Db>, repl: Option<Arc<Repl>>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64, mesh: Option<Mesh>) -> Server {
         let settled = AtomicBool::new(db.catalog().is_ok_and(|c| !c.users.is_empty()));
         Server {
             settled,
@@ -137,6 +142,7 @@ impl Server {
             max_conns,
             refused: AtomicI64::new(0),
             compacting: Mutex::default(),
+            mesh,
         }
     }
     /// Has the commands that wait for news look again.
@@ -246,6 +252,8 @@ pub struct Session {
 }
 
 pub enum Kind {
+    /// Cursors of other servers, and a projection still to be done.
+    Far(Box<router::Merge>, Option<Proj>),
     Find(Box<Cursor>, Option<Proj>),
     Agg(Box<Agg>),
     List(Vec<Vec<u8>>, usize),
@@ -370,7 +378,7 @@ pub enum Need {
     Db(&'static str),
     Cluster(&'static str),
 }
-type Run1 = fn(&mut Cx, &mut Vec<u8>) -> Res<()>;
+pub type Run1 = fn(&mut Cx, &mut Vec<u8>) -> Res<()>;
 /// A command: what runs it, what it takes to be allowed, and whether it always leaves the network thread.
 pub struct Spec(pub Run1, pub Need, pub bool);
 
@@ -390,7 +398,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "killCursors" => Spec(kill_cursors, Signed, false),
         "commitTransaction" | "abortTransaction" => Spec(end_txn, Signed, false),
         "explain" => Spec(explain::explain, Signed, true),
-        _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
+        _ => return cluster::spec(name).or_else(|| shard::spec(name)).or_else(|| router::spec(name)).or_else(|| users::spec(name)).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
     })
 }
 
@@ -657,11 +665,20 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         None
     };
     USED.with_borrow_mut(|u| *u = None);
+    let part = mesh::part();
+    if part == Part::Router {
+        mesh::listen();
+    }
     exec::begin(&mut cx.run, body);
     let replicated = srv.db.log.replicated();
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
     let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
+        match part {
+            Part::None | Part::Config => {}
+            Part::Router => return router::run(&mut cx, sp.0, o),
+            Part::Shard => shard::enter(&mut cx)?,
+        }
         loop {
             // a collection that was dropped or renamed in between is looked up again
             match sp.0(&mut cx, o) {
@@ -672,6 +689,12 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     });
     // a limit met where no error could be returned: what was found so far is not the answer
     let r = r.and_then(|_| work::check());
+    let r = if part == Part::Shard {
+        drop(shard::leave());
+        r.map_err(|e| shard::explained(&cx, e))
+    } else {
+        r
+    };
     drop(op);
     let moved = matches!(&r, Err(e) if matches!(e.code, OFFLOAD | LATER));
     // Some(true): in a transaction, Some(false): a write that may be sent again
@@ -844,6 +867,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             o.end(d);
             o.raw(TS, b"operationTime", &ts.to_le_bytes());
         }
+    }
+    if part == Part::Router {
+        mesh::put_times(o);
     }
     match owes {
         Some(w) => Ran::Owes(cx.lsn, w),
@@ -1100,7 +1126,7 @@ impl<'a> Cx<'a> {
         (Instant::now() < until).then(|| Err { code: LATER, msg: String::new(), extra: vec![] })
     }
     /// The number of a statement in its retryable write.
-    fn stmt(&self, i: usize) -> i32 {
+    pub fn stmt(&self, i: usize) -> i32 {
         match get(self.body, b"stmtIds") {
             Some(a) if a.t == ARRAY => iter(a.v).nth(i).and_then(|e| e.as_i64()).unwrap_or(i as i64) as i32,
             _ => opt_int(self.body, "stmtId", 0) as i32 + i as i32,
@@ -1195,7 +1221,7 @@ impl<'a> Cx<'a> {
                 b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
                 b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1", self.name)),
-                b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() => return err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
+                b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() => return err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
                 b"apiVersion" => self.asks.api = true,
                 b"autocommit" => self.asks.txn |= 1,
                 b"startTransaction" => self.asks.txn |= 2,
@@ -1205,7 +1231,7 @@ impl<'a> Cx<'a> {
                 }
                 b"writeConcern" => {
                     let c = Concern::parse(&e, self.name)?;
-                    if self.srv.repl.is_none() {
+                    if self.srv.repl.is_none() && !router::on() {
                         c.alone()?;
                     }
                     self.concern = Some(c);
@@ -1258,7 +1284,7 @@ impl<'a> Cx<'a> {
         Ok(d)
     }
     /// Checks what one statement of an update or delete asks for.
-    fn statement(&self, s: &[u8]) -> Res<()> {
+    pub fn statement(&self, s: &[u8]) -> Res<()> {
         let update = self.name == "update";
         for e in iter(s) {
             match e.key {
@@ -1307,7 +1333,7 @@ impl<'a> Cx<'a> {
             }
             m = m.with_expr_hints();
         }
-        Ok(m)
+        Ok(shard::narrow(m))
     }
 }
 /// Does this filter name one document's _id?
@@ -1377,7 +1403,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "connectionStatus" => &["showPrivileges"],
         "fsync" => &["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"],
         "ping" | "drop" | "dropDatabase" | "endSessions" | "refreshSessions" | "fsyncUnlock" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
-        _ => return users::options(name).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
+        _ => return cluster::options(name).or_else(|| shard::options(name)).or_else(|| users::options(name)).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
     })
 }
 fn takes(name: &str, k: &[u8]) -> bool {
@@ -1573,7 +1599,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let (a, ns) = open_agg(cx, &all)?;
         return open_cursor(cx, Kind::Agg(Box::new(a)), ns, opt_int(b, "batchSize", 101).max(0) as usize, opt_bool(b, "singleBatch", false), false, o);
     }
-    if let Some(id) = plain_id(b).filter(|_| cx.run.view.is_none() && !coll.as_ref().is_some_and(|c| c.series)) {
+    if let Some(id) = plain_id(b).filter(|_| cx.run.view.is_none() && !shard::narrowed() && !coll.as_ref().is_some_and(|c| c.series)) {
         let proj = match get(b, b"projection") {
             Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
             _ => None,
@@ -1630,6 +1656,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     let tails = match &kind {
         Kind::Agg(a) => a.tails(),
         Kind::Find(c, _) => c.follows(),
+        Kind::Far(m, _) => m.tails(),
         _ => false,
     };
     let mut cur = Box::new(Cur {
@@ -1665,7 +1692,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         }
     }
     let a = o.begin_el(ARRAY, b"firstBatch");
-    let more = batch == 0 && !single && !matches!(&cur.kind, Kind::List(v, _) if v.is_empty()) || cur.fill(cx, batch, o)?;
+    let more = batch == 0 && !single && !matches!(&cur.kind, Kind::List(v, _) if v.is_empty()) || cur.fill(cx, batch, None, o)?;
     o.end(a);
     let resume = if let Kind::Agg(a) = &cur.kind { a.token() } else { None };
     let mut id = 0;
@@ -1716,7 +1743,7 @@ impl Cur {
         self.owner == users
     }
     /// Adds up to n documents to the array being written. False at the end.
-    fn fill(&mut self, cx: &mut Cx, n: usize, o: &mut Vec<u8>) -> Res<bool> {
+    fn fill(&mut self, cx: &mut Cx, n: usize, wait: Option<i64>, o: &mut Vec<u8>) -> Res<bool> {
         let start = o.len();
         let mut i = 0;
         if n == 0 {
@@ -1759,6 +1786,12 @@ impl Cur {
                     i += 1;
                 }
             }
+            Kind::Far(m, p) => m.each(n, wait, &mut |d| {
+                o.raw(DOC, &idx(i), &[]);
+                exec::emit(d, p, &M::True, o)?;
+                i += 1;
+                Ok(i < n && o.len() - start < BATCH_BYTES)
+            })?,
             Kind::List(v, at) => {
                 while i < n && *at < v.len() && o.len() - start < BATCH_BYTES {
                     o.raw(DOC, &idx(i), &v[*at]);
@@ -1843,7 +1876,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     collation::set(cur.rule);
     let c = o.begin_el(DOC, b"cursor");
     let a = o.begin_el(ARRAY, b"nextBatch");
-    let more = cur.fill(cx, batch, o)?;
+    let more = cur.fill(cx, batch, wait.map(|w| w.as_millis() as i64), o)?;
     o.end(a);
     if let Kind::Agg(a) = &cur.kind {
         if let Some(t) = a.token() {
@@ -2024,6 +2057,10 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         let hint = opt_doc(body, "hint");
         let t = follow::Oplog::open(&srv.db, first, opt_int(hint, "$natural", 1) < 0, opt_bool(body, "tailable", false))?;
         return Ok((Agg::follow(Tap::Oplog(t), stages), ns));
+    }
+    shard::reads(cx.db, &p)?;
+    if made.is_none() && shard::narrowed() {
+        stages.insert(0, agg::Stage::Match(shard::narrow(M::True)));
     }
     let mut env = Env { db: &srv.db, run: &mut cx.run, dbname: cx.db };
     let a = Agg::open(&mut env, from, stages, hint(body), &mut |_, _| Ok(made.take().unwrap_or_default()))?;
@@ -2444,6 +2481,7 @@ fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], by: (&str, bool)) -> Re
         return Ok(Changed { modified: false });
     }
     let new = fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
+    shard::stays(&d.c.ns, old, &new)?;
     d.replace(rid, old, &new)?;
     Ok(Changed { modified: true })
 }

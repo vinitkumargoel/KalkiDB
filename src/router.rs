@@ -1,0 +1,1983 @@
+//! The router of a sharded cluster (--configdb): it keeps no data. Each command goes to the shards that have what it is about,
+//! and their answers become one.
+use crate::agg::{self, Agg, Env, Stage};
+use crate::bson::*;
+use crate::cmd::{self, Cx, Kind, Run1};
+use crate::err::*;
+use crate::exec::{self, sort_key};
+use crate::expr::{self, SortSpec};
+use crate::follow::{Step, Tap};
+use crate::mesh::{self, Mesh, Part, Prefer, Set};
+use crate::oplog::doc;
+use crate::query::M;
+use crate::route::{Key, Route, STALE, Table};
+use crate::shard::{put_majority, shards_in};
+use crate::update::Update;
+use crate::{cluster, collation, work};
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const LONG: Duration = Duration::from_secs(24 * 3600);
+const STALE_DB: i32 = 249;
+/// A view's shard says so when it does not have all that the view stands for.
+pub const ELSEWHERE: i32 = 169;
+
+/// Commands that a router answers by itself.
+fn own(name: &str) -> bool {
+    matches!(
+        name,
+        "hello" | "isMaster" | "ismaster" | "ping" | "buildInfo" | "buildinfo" | "getParameter" | "setParameter" | "connectionStatus" | "startSession" | "endSessions" | "refreshSessions" | "killSessions" | "killAllSessions"
+            | "killAllSessionsByPattern" | "whatsmyuri" | "getLog" | "hostInfo" | "getCmdLineOpts" | "listCommands" | "logout" | "saslStart" | "saslContinue" | "authenticate" | "currentOp" | "killOp" | "serverStatus" | "features"
+            | "shutdown" | "logRotate" | "connPoolStats" | "killCursors" | "getMore" | "rotateCertificates" | "dropConnections" | "bulkWrite"
+    )
+}
+pub fn on() -> bool {
+    mesh::part() == Part::Router
+}
+/// Runs a command that came to a router.
+pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
+    if cx.name == "getMore" || cx.name == "bulkWrite" {
+        cx.run.heavy()?;
+        keep_options(cx);
+        return local(cx, o);
+    }
+    if own(cx.name) {
+        return local(cx, o);
+    }
+    cx.run.heavy()?;
+    keep_options(cx);
+    let mut r = R { m: cx.srv.mesh.as_ref().unwrap(), cx };
+    match r.cx.name {
+        "find" => r.find(local, o),
+        "count" => r.count(o),
+        "distinct" => r.distinct(o),
+        "aggregate" => r.aggregate(local, o),
+        "insert" | "update" | "delete" => r.write_command(o),
+        "findAndModify" | "findandmodify" => r.modify(o),
+        "create" => r.create(o),
+        "drop" => r.drop(o),
+        "dropDatabase" => r.drop_database(o),
+        "createIndexes" => r.create_indexes(o),
+        "dropIndexes" | "deleteIndexes" => r.drop_indexes(o),
+        "collMod" => r.everywhere(o, true),
+        "listIndexes" | "dataSize" | "planCacheListFilters" => r.at_seat(o),
+        "validate" => r.validate(o),
+        "collStats" | "collstats" => r.coll_stats(o),
+        "dbStats" | "dbstats" => r.db_stats(o),
+        "listCollections" => r.list_collections(o),
+        "listDatabases" => r.list_databases(o),
+        "convertToCapped" | "cloneCollectionAsCapped" => r.at_seat(o),
+        "renameCollection" => r.rename(o),
+        "explain" => r.explain(o),
+        "isdbgrid" => {
+            o.i32("isdbgrid", 1);
+            o.str("hostname", &crate::admin::host());
+            Ok(())
+        }
+        "flushRouterConfig" => {
+            r.m.routes.write().unwrap().clear();
+            o.bool("flushed", true);
+            Ok(())
+        }
+        "netstat" => Ok(()),
+        "getShardVersion" => r.version(o),
+        "replSetGetStatus" => err(6, "replSetGetStatus is not supported through mongos"),
+        "replSetGetConfig" | "replSetInitiate" | "replSetReconfig" | "replSetStepDown" | "applyOps" | "top" | "profile" | "fsync" | "fsyncUnlock" | "compact" | "reIndex" => err(115, format!("{} is not supported through a router: send it to the shard", r.cx.name)),
+        n if cluster::theirs(n) || to_config(n) => r.ask_config(o),
+        n => err(59, format!("no such cmd: {n}")),
+    }
+}
+/// Commands about users and settings of the cluster, which the config servers keep.
+fn to_config(n: &str) -> bool {
+    matches!(
+        n,
+        "createUser" | "updateUser" | "dropUser" | "dropAllUsersFromDatabase" | "grantRolesToUser" | "revokeRolesFromUser" | "usersInfo" | "createRole" | "updateRole" | "dropRole" | "dropAllRolesFromDatabase" | "grantRolesToRole"
+            | "revokeRolesFromRole" | "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "rolesInfo" | "getDefaultRWConcern" | "setDefaultRWConcern" | "getClusterParameter" | "setClusterParameter"
+    )
+}
+
+thread_local! {
+    /// What the running command says of its session and of how it reads, for commands that it leads to.
+    static OPTIONS: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
+}
+fn keep_options(cx: &Cx) {
+    let kept = options();
+    let more = cx.name == "getMore";
+    let mut o = vec![];
+    for e in iter(cx.body) {
+        match e.key {
+            b"lsid" | b"txnNumber" | b"autocommit" | b"$readPreference" | b"comment" => o.el(&e),
+            b"readConcern" if e.t == DOC => {
+                let at = opt_str(e.v, "level") == Some("snapshot") && get(e.v, b"atClusterTime").is_none() && get(cx.body, b"autocommit").is_none();
+                let d = o.begin_el(DOC, b"readConcern");
+                iter(e.v).filter(|x| !(at && x.key == b"afterClusterTime")).for_each(|x| o.el(&x));
+                if at && mesh::clock() > 0 {
+                    // the same moment on all shards
+                    o.raw(TS, b"atClusterTime", &mesh::clock().to_le_bytes());
+                }
+                o.end(d);
+            }
+            _ => {}
+        }
+    }
+    if !more || kept.is_empty() {
+        OPTIONS.set(o);
+    }
+}
+pub fn options() -> Vec<u8> {
+    OPTIONS.with_borrow(Clone::clone)
+}
+pub fn set_options(o: Vec<u8>) {
+    OPTIONS.set(o);
+}
+fn put_common(o: &mut Vec<u8>, db: &str) {
+    let now = mesh::clock();
+    if now > 0 {
+        let d = o.begin_el(DOC, b"$clusterTime");
+        o.raw(TS, b"clusterTime", &now.to_le_bytes());
+        let g = o.begin_el(DOC, b"signature");
+        o.raw(BIN, b"hash", &[&[20, 0, 0, 0, 0][..], &[0; 20]].concat());
+        o.i64("keyId", 0);
+        o.end(g);
+        o.end(d);
+    }
+    o.str("$db", db);
+}
+
+// ---- several shards' cursors as one ----
+
+struct Arm {
+    set: Arc<Set>,
+    host: String,
+    id: i64,
+    buf: Vec<u8>,
+    pos: usize,
+    key: Vec<u8>,
+}
+pub struct Merge {
+    arms: Vec<Arm>,
+    db: String,
+    coll: String,
+    sort: SortSpec,
+    skip: i64,
+    /// Documents still to give; -1: no limit.
+    left: i64,
+    /// The first arm to look at next, where the order does not matter.
+    turn: usize,
+    /// It goes on when all has been given.
+    tail: bool,
+    options: Vec<u8>,
+}
+/// Cursors at shards that nobody will ask any more.
+static DEAD: Mutex<Vec<(Arc<Set>, String, String, String, i64)>> = Mutex::new(vec![]);
+impl Drop for Merge {
+    fn drop(&mut self) {
+        let mut d = DEAD.lock().unwrap_or_else(|e| e.into_inner());
+        d.extend(self.arms.iter().filter(|a| a.id != 0).map(|a| (a.set.clone(), a.host.clone(), self.db.clone(), self.coll.clone(), a.id)));
+    }
+}
+/// What a router does by itself, for as long as it runs: it ends cursors that were given up.
+pub fn chores() {
+    while !crate::stopped() {
+        std::thread::sleep(Duration::from_millis(100));
+        for (set, host, db, coll, id) in std::mem::take(&mut *DEAD.lock().unwrap()) {
+            work::begin(false, None, vec![]);
+            let d = doc(|o| {
+                o.str("killCursors", &coll);
+                o.raw(ARRAY, b"cursors", &V::array([V::i64(id)]).b);
+                o.str("$db", &db);
+            });
+            let _ = set.send(&host, &d, &[]).and_then(|s| s.answer(Duration::from_secs(5)));
+        }
+    }
+}
+impl Arm {
+    fn head(&self) -> Option<&[u8]> {
+        self.buf.get(self.pos..).filter(|b| !b.is_empty()).map(|b| &b[..rd32(b) as usize])
+    }
+    fn load(&mut self, d: &[u8], sort: &SortSpec) -> Res<()> {
+        let c = opt_doc(d, "cursor");
+        self.id = opt_int(c, "id", 0);
+        self.buf.clear();
+        self.pos = 0;
+        get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).for_each(|e| self.buf.extend_from_slice(e.v));
+        self.rekey(sort)
+    }
+    fn rekey(&mut self, sort: &SortSpec) -> Res<()> {
+        if !sort.is_empty() {
+            let mut k = std::mem::take(&mut self.key);
+            k.clear();
+            if let Some(d) = self.head() {
+                sort_key(d, sort, &mut k)?;
+            }
+            self.key = k;
+        }
+        Ok(())
+    }
+}
+impl Merge {
+    /// Gives documents to `f` until it says stop. False: all have been given.
+    pub fn each(&mut self, n: usize, wait: Option<i64>, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<bool> {
+        let mut asked = false;
+        loop {
+            if self.left == 0 {
+                self.arms.iter_mut().for_each(|a| (a.buf.clear(), a.pos = 0).0);
+                return Ok(false);
+            }
+            let sorted = !self.sort.is_empty();
+            let empty = |a: &Arm| a.head().is_none() && a.id != 0;
+            if if sorted { self.arms.iter().any(empty) } else { self.arms.iter().all(|a| a.head().is_none()) && self.arms.iter().any(empty) } {
+                if self.tail && asked {
+                    return Ok(true);
+                }
+                asked = true;
+                self.fetch(n, wait)?;
+                continue;
+            }
+            let i = if sorted {
+                self.arms.iter().enumerate().filter(|a| a.1.head().is_some()).min_by(|a, b| a.1.key.cmp(&b.1.key)).map(|x| x.0)
+            } else {
+                let k = self.arms.len();
+                (0..k).map(|i| (i + self.turn) % k).find(|&i| self.arms[i].head().is_some())
+            };
+            let Some(i) = i else { return Ok(false) };
+            self.turn = i;
+            let a = &mut self.arms[i];
+            let mut go = true;
+            let size = a.head().unwrap().len();
+            if self.skip > 0 {
+                self.skip -= 1;
+            } else {
+                go = f(a.head().unwrap())?;
+                if self.left > 0 {
+                    self.left -= 1;
+                }
+            }
+            a.pos += size;
+            a.rekey(&self.sort)?;
+            if !go {
+                return Ok(self.left != 0 && self.arms.iter().any(|a| a.id != 0 || a.head().is_some()));
+            }
+        }
+    }
+    /// Asks those that have nothing left here for their next batches, all at once.
+    fn fetch(&mut self, n: usize, wait: Option<i64>) -> Res<()> {
+        let body = |id: i64| {
+            doc(|o| {
+                o.i64("getMore", id);
+                o.str("collection", &self.coll);
+                if n < 100_000 {
+                    o.i64("batchSize", n as i64);
+                }
+                if let Some(w) = wait.filter(|_| self.tail) {
+                    o.i64("maxTimeMS", w);
+                }
+                for e in elements(&self.options) {
+                    if matches!(e.key, b"lsid" | b"txnNumber" | b"autocommit" | b"comment") {
+                        o.el(&e);
+                    }
+                }
+                put_common(o, &self.db);
+            })
+        };
+        let sent: Vec<(usize, Res<mesh::Sent>)> = self.arms.iter().enumerate().filter(|(_, a)| a.id != 0 && a.head().is_none()).map(|(i, a)| (i, a.set.send(&a.host, &body(a.id), &[]))).collect();
+        for (i, s) in sent {
+            let d = match s.and_then(|s| s.answer(LONG)).and_then(mesh::good) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.arms[i].id = 0;
+                    return Err(e);
+                }
+            };
+            self.arms[i].load(&d, &self.sort)?;
+        }
+        Ok(())
+    }
+    /// For a pipeline that goes on here.
+    pub fn fill(&mut self, out: &mut Vec<u8>) -> Res<Step> {
+        let mut n = 0;
+        let more = self.each(100_000, None, &mut |d| {
+            out.extend_from_slice(d);
+            n += 1;
+            Ok(n < 256 && out.len() < 1 << 20)
+        })?;
+        Ok(if !more { Step::End } else if n == 0 { Step::Dry } else { Step::More })
+    }
+    pub fn tails(&self) -> bool {
+        self.tail
+    }
+}
+// ---- finding the shards ----
+
+struct R<'a, 'b> {
+    m: &'a Mesh,
+    cx: &'b mut Cx<'a>,
+}
+fn again(code: i32) -> bool {
+    matches!(code, STALE | STALE_DB)
+}
+/// The place of a namespace, as this router knows it.
+fn route(m: &Mesh, ns: &str) -> Res<Arc<Route>> {
+    if let Some(r) = m.routes.read().unwrap().get(ns) {
+        return Ok(r.clone());
+    }
+    let d = m.config()?.ask(
+        &doc(|o| {
+            o.str("_routing", ns);
+            put_majority(o);
+            o.str("$db", "admin");
+        }),
+        mesh::PATIENCE,
+    )?;
+    m.learn(&shards_in(&d))?;
+    let r = Arc::new(Route::read(ns, &d)?);
+    if r.home.is_some() {
+        m.routes.write().unwrap().insert(ns.into(), r.clone());
+    }
+    Ok(r)
+}
+/// Runs `f` again when the router's knowledge was out of date, or, where that does no harm, when a shard got a new primary.
+fn repeat<T>(m: &Mesh, ns: &[&str], safe: bool, mut f: impl FnMut() -> Res<T>) -> Res<T> {
+    let end = Instant::now() + mesh::PATIENCE;
+    let mut tries = 0;
+    loop {
+        match f() {
+            Err(e) if again(e.code) && Instant::now() < end => {
+                ns.iter().for_each(|n| m.forget(n));
+                if let Some(n) = opt_str(&doc(|o| o.extend_from_slice(&e.extra)), "ns") {
+                    m.forget(n);
+                }
+            }
+            Err(e) if safe && (mesh::lost(e.code) || mesh::deposed(e.code)) && Instant::now() < end => {}
+            r => return r,
+        }
+        work::look()?;
+        tries += 1;
+        if tries > 1 {
+            std::thread::sleep(Duration::from_millis(5 * tries.min(20)));
+        }
+    }
+}
+/// Copies a command's fields without some of them.
+fn copy(o: &mut Vec<u8>, body: &[u8], without: &[&str]) {
+    for e in iter(body) {
+        if !matches!(e.key, b"$db" | b"$clusterTime" | b"shardVersion" | b"databaseVersion" | b"maxTimeMS" | b"readConcern") && !without.iter().any(|w| w.as_bytes() == e.key) {
+            o.el(&e);
+        }
+    }
+    if let Some(c) = options_of("readConcern") {
+        o.raw(DOC, b"readConcern", &c);
+    }
+    if !without.contains(&"maxTimeMS")
+        && let Some(l) = work::left()
+    {
+        o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
+    }
+}
+fn options_of(k: &str) -> Option<Vec<u8>> {
+    OPTIONS.with_borrow(|v| elements(v).find(|e| e.key == k.as_bytes()).map(|e| e.v.to_vec()))
+}
+/// Puts a shard's answer into the router's, without what is about that one server.
+fn pass_on(d: &[u8], o: &mut Vec<u8>) {
+    for e in iter(d) {
+        if !matches!(e.key, b"ok" | b"$clusterTime" | b"operationTime" | b"electionId" | b"opTime" | b"lastCommittedOpTime" | b"$configTime" | b"$topologyTime" | b"commitQuorum") {
+            o.el(&e);
+        }
+    }
+}
+
+impl<'a> R<'a, '_> {
+    fn in_txn(&self) -> bool {
+        get(self.cx.body, b"autocommit").is_some()
+    }
+    fn route(&self, ns: &str) -> Res<Arc<Route>> {
+        route(self.m, ns)
+    }
+    /// The command as it goes to a shard.
+    fn body(&self, r: &Route, without: &[&str], f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        doc(|o| {
+            copy(o, self.cx.body, without);
+            f(o);
+            r.stamp(o);
+            put_common(o, self.cx.db);
+        })
+    }
+    /// Sends commands to several shards at once and gives their answers, in the same order.
+    fn all(&self, to: &[(&str, Vec<u8>)], reads: bool) -> Vec<Res<Vec<u8>>> {
+        send_all(self.m, to, reads)
+    }
+    fn all_good(&self, to: &[(&str, Vec<u8>)], reads: bool) -> Res<Vec<Vec<u8>>> {
+        self.all(to, reads).into_iter().map(|r| r.and_then(mesh::good)).collect()
+    }
+    fn one(&self, to: &str, body: Vec<u8>, reads: bool) -> Res<Vec<u8>> {
+        self.all(&[(to, body)], reads).pop().unwrap().and_then(mesh::good)
+    }
+}
+fn send_all(m: &Mesh, to: &[(&str, Vec<u8>)], reads: bool) -> Vec<Res<Vec<u8>>> {
+    let sent: Vec<Res<mesh::Sent>> = to.iter().map(|(s, b)| start(m, s, b, &[], reads)).collect();
+    sent.into_iter().map(|s| s.and_then(|s| s.answer(LONG))).collect()
+}
+fn start(m: &Mesh, shard: &str, body: &[u8], seqs: &[(&str, &[u8])], reads: bool) -> Res<mesh::Sent> {
+    let set = m.set(shard)?;
+    let end = Instant::now() + mesh::PATIENCE;
+    let host = if reads && get(body, b"autocommit").is_none() { set.member(&Prefer::of(body), end)? } else { set.primary(end)? };
+    set.send(&host, body, seqs)
+}
+/// Opens a cursor at each of these shards.
+fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: SortSpec, skip: i64, limit: i64, tail: bool) -> Res<Merge> {
+    let mut g = Merge { arms: vec![], db: String::new(), coll: String::new(), sort, skip, left: if limit > 0 { limit } else { -1 }, turn: 0, tail, options: options() };
+    let sent: Vec<(Arc<Set>, Res<mesh::Sent>)> = to.iter().map(|(s, b)| Ok((m.set(s)?, start(m, s, b, &[], true)))).collect::<Res<_>>()?;
+    let mut bad = None;
+    for (set, s) in sent {
+        let host = s.as_ref().map_or(String::new(), |s| s.host.clone());
+        match s.and_then(|s| s.answer(LONG)).and_then(mesh::good) {
+            Ok(d) => {
+                let c = opt_doc(&d, "cursor");
+                if let Some((db, coll)) = opt_str(c, "ns").and_then(|n| n.split_once('.')) {
+                    (g.db, g.coll) = (db.into(), coll.into());
+                }
+                let mut a = Arm { set, host, id: 0, buf: vec![], pos: 0, key: vec![] };
+                a.load(&d, &g.sort)?;
+                g.arms.push(a);
+            }
+            Err(e) => _ = bad.get_or_insert(e),
+        }
+    }
+    // the others' cursors end with `g`
+    bad.map_or(Ok(g), Err)
+}
+
+// ---- reading ----
+
+impl<'a> R<'a, '_> {
+    fn find(&mut self, local: Run1, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.ns()?;
+        let b = self.cx.body;
+        let r = self.route(&ns)?;
+        if r.home.is_none() {
+            return local(self.cx, o);
+        }
+        let (q, proj) = cmd::find_query(self.cx, b)?;
+        cmd::known("find", b)?;
+        let batch = opt_int(b, "batchSize", 101).max(0) as usize;
+        let single = opt_bool(b, "singleBatch", false);
+        let rule = self.rule(b)?;
+        collation::set(rule);
+        let safe = !self.in_txn();
+        let (g, proj) = repeat(self.m, &[&ns], safe, || {
+            let r = self.route(&ns)?;
+            let to: Vec<String> = match r.sharded() {
+                None => vec![r.seat().into()],
+                Some(t) => t.aim(&q.filter).iter().map(|s| s.to_string()).collect(),
+            };
+            if let [one] = &to[..] {
+                let g = open(self.m, &[(one, self.body(&r, &[], |_| ()))], vec![], 0, 0, opt_bool(b, "tailable", false))?;
+                return Ok((g, None));
+            }
+            // sorting may need fields that the client does not want to see
+            let late = !q.sort.is_empty() && proj.is_some();
+            if q.sort.iter().any(|s| s.0.s.starts_with('$')) {
+                return err(238, "this sort is not supported over several shards");
+            }
+            let mut without = vec!["skip", "limit", "singleBatch"];
+            if late {
+                without.push("projection");
+            }
+            let body = self.body(&r, &without, |o| {
+                if q.limit > 0 {
+                    o.i64("limit", q.limit + q.skip);
+                }
+            });
+            let to: Vec<(&str, Vec<u8>)> = to.iter().map(|s| (&s[..], body.clone())).collect();
+            let g = open(self.m, &to, q.sort.clone(), q.skip, q.limit, false)?;
+            Ok((g, if late { proj.clone() } else { None }))
+        })
+        .or_else(|e| if e.code == ELSEWHERE { err(ELSEWHERE, e.msg) } else { Err(e) })
+        .or_else(|e| if e.code == ELSEWHERE { Err(e) } else { Err(e) })
+        .map_or_else(|e| if e.code == ELSEWHERE { Ok((None, None)) } else { Err(e) }, |(g, p)| Ok((Some(g), p)))?;
+        let Some(g) = g else {
+            // a view whose documents are on several shards
+            let p = crate::users::stages(b)?;
+            let (c, vars) = (self.cx.arg.as_str().unwrap().to_string(), get(b, b"let").map_or(vec![], |l| l.v.to_vec()));
+            let rest = doc(|o| {
+                for k in ["collation", "let"] {
+                    if let Some(e) = get(b, k.as_bytes()) {
+                        o.el(&e);
+                    }
+                }
+            });
+            let stages: Vec<Vec<u8>> = iter(&p.b).map(|e| e.v.to_vec()).collect();
+            let _ = vars;
+            let a = far(self.cx.srv, self.cx.db, &c, stages, &rest, &[])?;
+            return cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), ns, batch, single, false, o);
+        };
+        cmd::open_cursor(self.cx, Kind::Far(Box::new(g), proj), ns, batch, single, false, o)
+    }
+    fn rule(&self, b: &[u8]) -> Res<collation::Rule> {
+        Ok(cmd::collation(self.cx.name, b)?.flatten())
+    }
+    fn count(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.ns()?;
+        let b = self.cx.body;
+        let m = self.cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
+        let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0).abs());
+        collation::set(self.rule(b)?);
+        let n = repeat(self.m, &[&ns], !self.in_txn(), || {
+            let r = self.route(&ns)?;
+            if r.home.is_none() {
+                return Ok(0);
+            }
+            let to: Vec<&str> = match r.sharded() {
+                None => vec![r.seat()],
+                Some(t) => t.aim(&m),
+            };
+            if to.len() == 1 {
+                return Ok(opt_int(&self.one(to[0], self.body(&r, &[], |_| ()), true)?, "n", 0));
+            }
+            let body = self.body(&r, &["skip", "limit"], |o| {
+                if limit > 0 {
+                    o.i64("limit", limit.saturating_add(skip));
+                }
+            });
+            let to: Vec<_> = to.into_iter().map(|s| (s, body.clone())).collect();
+            let n: i64 = self.all_good(&to, true)?.iter().map(|d| opt_int(d, "n", 0)).sum();
+            let n = (n - skip).max(0);
+            Ok(if limit > 0 { n.min(limit) } else { n })
+        });
+        let n = match n {
+            Err(e) if e.code == ELSEWHERE => {
+                let mut p = vec![doc(|o| o.doc("$match", opt_doc(b, "query")))];
+                if skip > 0 {
+                    p.push(doc(|o| o.i64("$skip", skip)));
+                }
+                if limit > 0 {
+                    p.push(doc(|o| o.i64("$limit", limit)));
+                }
+                p.push(doc(|o| o.str("$count", "n")));
+                let c = self.cx.arg.as_str().unwrap().to_string();
+                let d = all_of(self.cx, &c, p, b)?;
+                d.first().map_or(0, |d| opt_int(d, "n", 0))
+            }
+            r => r?,
+        };
+        o.int("n", n);
+        Ok(())
+    }
+    fn distinct(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.ns()?;
+        let b = self.cx.body;
+        let Some(key) = opt_str(b, "key") else { return err(40414, "BSON field 'distinct.key' is missing but a required field") };
+        let m = self.cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
+        collation::set(self.rule(b)?);
+        let r = repeat(self.m, &[&ns], !self.in_txn(), || {
+            let r = self.route(&ns)?;
+            if r.home.is_none() {
+                return Ok(V::array([]));
+            }
+            let to: Vec<&str> = match r.sharded() {
+                None => vec![r.seat()],
+                Some(t) => t.aim(&m),
+            };
+            let body = self.body(&r, &[], |_| ());
+            let to: Vec<_> = to.into_iter().map(|s| (s, body.clone())).collect();
+            let all = self.all_good(&to, true)?;
+            let mut v: Vec<V> = all.iter().filter_map(|d| get(d, b"values")).flat_map(|a| a.items()).map(|e| V::new(e.t, e.v)).collect();
+            if all.len() > 1 {
+                v.sort_by(|a, b| a.el().cmp(&b.el()));
+                v.dedup_by(|a, b| a.el().same(&b.el()));
+            }
+            Ok(V::array(v))
+        });
+        let v = match r {
+            Err(e) if e.code == ELSEWHERE => {
+                let p = vec![doc(|o| o.doc("$match", opt_doc(b, "query"))), doc(|o| o.doc("$project", &doc(|o| o.i32(key, 1))))];
+                let c = self.cx.arg.as_str().unwrap().to_string();
+                let path = crate::query::Path::new(key);
+                let mut v: Vec<V> = vec![];
+                for d in all_of(self.cx, &c, p, b)? {
+                    exec::values(&El { t: DOC, key: b"", v: &d }, &path.segs, &mut |x| {
+                        if x.t != MISSING && x.t != UNDEF {
+                            v.push(V::new(x.t, x.v));
+                        }
+                    });
+                }
+                v.sort_by(|a, b| a.el().cmp(&b.el()));
+                v.dedup_by(|a, b| a.el().same(&b.el()));
+                V::array(v)
+            }
+            r => r?,
+        };
+        o.raw(ARRAY, b"values", &v.b);
+        Ok(())
+    }
+    fn aggregate(&mut self, local: Run1, o: &mut Vec<u8>) -> Res<()> {
+        let b = self.cx.body;
+        if opt_bool(b, "explain", false) {
+            return self.explain(o);
+        }
+        let Some(c) = get(b, b"cursor").filter(|c| c.t == DOC) else { return local(self.cx, o) };
+        let batch = opt_int(c.v, "batchSize", 101).max(0) as usize;
+        let (Some(coll), Some(p)) = (self.cx.arg.as_str(), get(b, b"pipeline").filter(|p| p.t == ARRAY)) else { return local(self.cx, o) };
+        let ns = self.cx.ns()?;
+        // what is wrong with it is said here
+        let stages = agg::parse(&p)?;
+        collation::set(self.rule(b)?);
+        if matches!(stages.first(), Some(Stage::Source(n, _)) if !matches!(&n[..], "$changeStream" | "$collStats" | "$indexStats")) {
+            return local(self.cx, o);
+        }
+        let list: Vec<Vec<u8>> = p.items().map(|e| e.v.to_vec()).collect();
+        let rest = doc(|o| {
+            for e in iter(b).skip(1) {
+                if !matches!(e.key, b"pipeline" | b"cursor" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"readConcern" | b"$readPreference" | b"$db" | b"$clusterTime" | b"maxTimeMS" | b"comment" | b"explain") {
+                    o.el(&e);
+                }
+            }
+        });
+        let a = far(self.cx.srv, self.cx.db, coll, list, &rest, &[])?;
+        cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), ns, batch, false, false, o)
+    }
+}
+/// All that a pipeline on a collection of this command's database gives.
+fn all_of(cx: &mut Cx, coll: &str, p: Vec<Vec<u8>>, body: &[u8]) -> Res<Vec<Vec<u8>>> {
+    let rest = doc(|o| {
+        for k in ["collation", "let"] {
+            if let Some(e) = get(body, k.as_bytes()) {
+                o.el(&e);
+            }
+        }
+    });
+    let mut a = far(cx.srv, cx.db, coll, p, &rest, &[])?;
+    let mut o = vec![];
+    a.all(&mut Env { db: &cx.srv.db, run: &mut cx.run, dbname: cx.db }, &mut o)?;
+    let mut v = vec![];
+    agg::each_doc(&o, |_, d| v.push(d.to_vec()));
+    Ok(v)
+}
+
+// ---- pipelines ----
+
+fn stage_of(s: &[u8]) -> (&str, El<'_>) {
+    iter(s).next().map_or(("", El::MISSING), |e| (std::str::from_utf8(e.key).unwrap_or(""), e))
+}
+fn parsed(all: &[Vec<u8>]) -> Res<Vec<Stage>> {
+    agg::parse(&V::array(all.iter().map(|s| V::new(DOC, s))).el())
+}
+/// Stages that look at one document at a time and read nothing else.
+fn alone(name: &str) -> bool {
+    matches!(name, "$match" | "$project" | "$addFields" | "$set" | "$unset" | "$replaceRoot" | "$replaceWith" | "$unwind" | "$redact")
+}
+/// How a pipeline is divided: what the shards do, how their results are ordered, and what is left to do here.
+type Split = (Vec<Vec<u8>>, SortSpec, Vec<Stage>);
+fn split(p: &[Vec<u8>]) -> Res<Split> {
+    let mut i = 0;
+    while i < p.len() && alone(stage_of(&p[i]).0) {
+        i += 1;
+    }
+    let mut there = p[..i].to_vec();
+    let Some(s) = p.get(i) else { return Ok((there, vec![], vec![])) };
+    let (name, arg) = stage_of(s);
+    // the documents that a $skip and a $limit after this one leave need no more than so many from each shard
+    let most = |from: usize| {
+        let mut skip = 0;
+        for s in &p[from..] {
+            match stage_of(s) {
+                ("$skip", n) => skip += n.as_i64()?,
+                ("$limit", n) => return Some(n.as_i64()?.saturating_add(skip)),
+                _ => return None,
+            }
+        }
+        None
+    };
+    let limit = |n: i64| doc(|o| o.i64("$limit", n));
+    match name {
+        "$sort" => {
+            there.push(s.clone());
+            there.extend(most(i + 1).map(limit));
+            let Some(Stage::Sort(sort)) = agg::parse(&V::array([V::new(DOC, s)]).el())?.pop() else { return Ok((there, vec![], vec![])) };
+            if sort.iter().any(|s| s.0.s.starts_with('$')) {
+                there.truncate(i);
+                return Ok((there, vec![], parsed(&p[i..])?));
+            }
+            Ok((there, sort, parsed(&p[i + 1..])?))
+        }
+        "$limit" | "$skip" | "$sample" => {
+            if name == "$sample" {
+                there.push(s.clone());
+            } else {
+                there.extend(most(i).map(limit));
+            }
+            Ok((there, vec![], parsed(&p[i..])?))
+        }
+        "$count" => {
+            there.push(s.clone());
+            let f = arg.as_str().unwrap_or("");
+            let mut here = vec![
+                doc(|o| {
+                    let g = o.begin_el(DOC, b"$group");
+                    o.raw(NULL, b"_id", b"");
+                    let s = o.begin_el(DOC, f.as_bytes());
+                    o.str("$sum", &format!("${f}"));
+                    o.end(s);
+                    o.end(g);
+                }),
+                doc(|o| o.doc("$project", &doc(|o| o.i32("_id", 0)))),
+            ];
+            here.extend_from_slice(&p[i + 1..]);
+            Ok((there, vec![], parsed(&here)?))
+        }
+        "$group" | "$sortByCount" => match halves(name, &arg) {
+            Some((a, b)) => {
+                there.push(a);
+                let mut here = b;
+                here.extend_from_slice(&p[i + 1..]);
+                Ok((there, vec![], parsed(&here)?))
+            }
+            None => Ok((there, vec![], parsed(&p[i..])?)),
+        },
+        _ => Ok((there, vec![], parsed(&p[i..])?)),
+    }
+}
+/// A $group as one that each shard does and one that puts their groups together.
+fn halves(name: &str, arg: &El) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+    let one = |o: &mut Vec<u8>, f: &str, op: &str, e: &El| {
+        let d = o.begin_el(DOC, f.as_bytes());
+        o.raw(e.t, op.as_bytes(), e.v);
+        o.end(d);
+    };
+    if name == "$sortByCount" {
+        let first = doc(|o| {
+            let g = o.begin_el(DOC, b"$group");
+            o.raw(arg.t, b"_id", arg.v);
+            one(o, "count", "$sum", &V::i32(1).el());
+            o.end(g);
+        });
+        let second = doc(|o| {
+            let g = o.begin_el(DOC, b"$group");
+            o.str("_id", "$_id");
+            one(o, "count", "$sum", &V::str("$count").el());
+            o.end(g);
+        });
+        return Some((first, vec![second, doc(|o| o.doc("$sort", &doc(|o| o.i32("count", -1))))]));
+    }
+    if arg.t != DOC {
+        return None;
+    }
+    let (mut a, mut b, mut c) = (vec![], vec![], vec![]);
+    let mut again = false;
+    for e in iter(arg.v) {
+        let f = std::str::from_utf8(e.key).ok()?;
+        if f == "_id" {
+            a.el(&e);
+            b.str("_id", "$_id");
+            continue;
+        }
+        let x = e.items().next().filter(|_| e.t == DOC)?;
+        let path = |s: &str| V::str(&format!("${f}{s}"));
+        match x.key {
+            b"$sum" if x.t != ARRAY => {
+                a.el(&e);
+                one(&mut b, f, "$sum", &path("").el());
+                c.i32(f, 1);
+            }
+            b"$count" => {
+                a.el(&e);
+                one(&mut b, f, "$sum", &path("").el());
+                c.i32(f, 1);
+            }
+            b"$min" | b"$max" if x.t != ARRAY => {
+                a.el(&e);
+                one(&mut b, f, std::str::from_utf8(x.key).ok()?, &path("").el());
+                c.i32(f, 1);
+            }
+            b"$avg" if x.t != ARRAY => {
+                again = true;
+                let (s, n) = (format!("{f}__s"), format!("{f}__n"));
+                one(&mut a, &s, "$sum", &x);
+                let counts = doc(|o| {
+                    let l = o.begin_el(ARRAY, b"$cond");
+                    one(o, "0", "$isNumber", &x);
+                    o.i32("1", 1);
+                    o.i32("2", 0);
+                    o.end(l);
+                });
+                one(&mut a, &n, "$sum", &El { t: DOC, key: b"", v: &counts });
+                one(&mut b, &s, "$sum", &path("__s").el());
+                one(&mut b, &n, "$sum", &path("__n").el());
+                let d = c.begin_el(DOC, f.as_bytes());
+                let l = c.begin_el(ARRAY, b"$cond");
+                c.str("0", &format!("${n}"));
+                let q = c.begin_el(DOC, b"1");
+                c.raw(ARRAY, b"$divide", &V::array([V::str(&format!("${s}")), V::str(&format!("${n}"))]).b);
+                c.end(q);
+                c.raw(NULL, b"2", b"");
+                c.end(l);
+                c.end(d);
+            }
+            _ => return None,
+        }
+    }
+    let wrap = |k: &str, v: &[u8]| {
+        doc(|o| {
+            let d = o.begin_el(DOC, k.as_bytes());
+            o.extend_from_slice(v);
+            o.end(d);
+        })
+    };
+    let mut here = vec![wrap("$group", &b)];
+    if again {
+        here.push(wrap("$project", &c));
+    }
+    Some((wrap("$group", &a), here))
+}
+/// A pipeline on a collection of the cluster, or on a view. `rest`: the command's other fields; `vars`: variables that the
+/// stages may use.
+pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &[u8], vars: &[(String, V<'static>)]) -> Res<Agg> {
+    let m = srv.mesh.as_ref().unwrap();
+    let safe = options_of("autocommit").is_none();
+    let mut coll = coll.to_string();
+    let mut depth = 0;
+    let mut apart = false;
+    loop {
+        let ns = format!("{db}.{coll}");
+        let raw = V::array(p.iter().map(|s| V::new(DOC, s)));
+        let mut names = vec![];
+        cmd::others(&raw.el(), &mut names);
+        let others: Vec<String> = names.iter().map(|n| format!("{db}.{n}")).collect();
+        let mut all: Vec<&str> = others.iter().map(|s| &s[..]).collect();
+        all.push(&ns);
+        let r = repeat(m, &all, safe, || once(m, db, &coll, &ns, &others, &p, rest, vars, apart));
+        match r {
+            Err(e) if e.code == ELSEWHERE => {
+                depth += 1;
+                if depth > 21 {
+                    return err(165, "View depth too deep or view cycle detected; maximum depth is 20");
+                }
+                let d = doc(|o| o.extend_from_slice(&e.extra));
+                match get(&d, b"resolvedView").filter(|v| v.t == DOC) {
+                    Some(v) => {
+                        coll = opt_str(v.v, "ns").and_then(|n| n.split_once('.')).map_or("", |x| x.1).into();
+                        let mut all: Vec<Vec<u8>> = get(v.v, b"pipeline").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect();
+                        all.append(&mut p);
+                        p = all;
+                    }
+                    None => apart = true,
+                }
+            }
+            r => return r,
+        }
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn once(m: &Mesh, db: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8>], rest: &[u8], vars: &[(String, V<'static>)], apart: bool) -> Res<Agg> {
+    let r = route(m, ns)?;
+    if r.home.is_none() {
+        let mut s = parsed(p)?;
+        agg::bind(&mut s, vars);
+        return Ok(Agg::over(vec![], s));
+    }
+    let lets = |o: &mut Vec<u8>| {
+        copy_rest(o, rest, vars);
+        for e in OPTIONS.with_borrow(|v| elements(v).map(|e| (e.t, e.key.to_vec(), e.v.to_vec())).collect::<Vec<_>>()) {
+            o.raw(e.0, &e.1, &e.2);
+        }
+        if let Some(l) = work::left() {
+            o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
+        }
+    };
+    let body = |p: &[Vec<u8>]| {
+        doc(|o| {
+            o.str("aggregate", coll);
+            o.raw(ARRAY, b"pipeline", &V::array(p.iter().map(|s| V::new(DOC, s))).b);
+            o.doc("cursor", EMPTY);
+            lets(o);
+            r.stamp(o);
+            put_common(o, db);
+        })
+    };
+    let to: Vec<String> = match r.sharded() {
+        None => vec![r.seat().into()],
+        Some(t) => {
+            let mut f = vec![];
+            for s in p {
+                match stage_of(s) {
+                    ("$match", e) if e.t == DOC => f.push(crate::query::parse(e.v)?),
+                    _ => break,
+                }
+            }
+            let mut f = M::And(f);
+            f.bind(vars);
+            t.aim(&f).iter().map(|s| s.to_string()).collect()
+        }
+    };
+    // one shard may have all that it takes
+    if to.len() == 1 && !apart {
+        let mut all = true;
+        for n in others {
+            let x = route(m, n)?;
+            all &= x.home.is_none() || x.sharded().is_none() && x.seat() == to[0] && r.table.is_none() && x.table.is_none();
+        }
+        if all {
+            let g = open(m, &[(&to[0], body(p))], vec![], 0, 0, false)?;
+            return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![]));
+        }
+    }
+    let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(&p[1..])?) } else { split(p)? };
+    agg::bind(&mut here, vars);
+    let b = body(&there);
+    let g = open(m, &to.iter().map(|s| (&s[..], b.clone())).collect::<Vec<_>>(), sort, 0, 0, false)?;
+    Ok(Agg::follow(Tap::Far(Box::new(g)), here))
+}
+/// The options of an aggregate, with variables as constants.
+fn copy_rest(o: &mut Vec<u8>, rest: &[u8], vars: &[(String, V<'static>)]) {
+    for e in iter(rest).filter(|e| e.key != b"let" || vars.is_empty()) {
+        o.el(&e);
+    }
+    if !vars.is_empty() {
+        let l = o.begin_el(DOC, b"let");
+        for e in get(rest, b"let").iter().flat_map(|l| l.items()).filter(|e| !vars.iter().any(|v| v.0.as_bytes() == e.key)) {
+            o.el(&e);
+        }
+        for (n, v) in vars {
+            let d = o.begin_el(DOC, n.as_bytes());
+            o.raw(v.t, b"$literal", &v.b);
+            o.end(d);
+        }
+        o.end(l);
+    }
+}
+/// What a stage such as $lookup reads of another collection.
+pub fn other(db: &str, coll: &str, p: Vec<Vec<u8>>, vars: &[(String, V<'static>)]) -> Res<Agg> {
+    let rest = collation::current().map_or(EMPTY.to_vec(), |r| doc(|o| o.doc("collation", &r.to_doc())));
+    far(mesh::srv().unwrap(), db, coll, p, &rest, vars)
+}
+
+// ---- writing ----
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Act {
+    Insert,
+    Update,
+    Delete,
+}
+impl Act {
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Act::Insert => ("insert", "documents"),
+            Act::Update => ("update", "updates"),
+            Act::Delete => ("delete", "deletes"),
+        }
+    }
+}
+/// What became of the statements of a write.
+#[derive(Default)]
+pub struct Outcome {
+    pub n: i64,
+    pub modified: i64,
+    pub made: Vec<(usize, V<'static>)>,
+    pub errors: Vec<(usize, Err)>,
+    concern: Option<Vec<u8>>,
+    retried: Vec<i32>,
+}
+/// Where a statement has to go.
+enum Goal {
+    One(String),
+    /// Documents on all of these.
+    Each(Vec<String>),
+    /// One document that may be on any of them.
+    Search(Vec<String>),
+    Fail(Err),
+}
+fn goal(t: &Table, act: Act, s: &[u8], m: impl Fn(&[u8]) -> Res<M>) -> Goal {
+    let find = || -> Res<Goal> {
+        if act == Act::Insert {
+            return Ok(Goal::One(t.at(&t.key.of(s)?).shard.to_string()));
+        }
+        let m = m(s)?;
+        let many = if act == Act::Update { opt_bool(s, "multi", false) } else { opt_int(s, "limit", 0) != 1 };
+        let to: Vec<String> = t.aim(&m).iter().map(|s| s.to_string()).collect();
+        let up = act == Act::Update && opt_bool(s, "upsert", false);
+        if up && many && !t.pinned(&m) {
+            return err(61, "An upsert on a sharded collection must contain the shard key and have the simple collation when {multi: true}");
+        }
+        Ok(if to.len() == 1 && (!up || t.pinned(&m)) { Goal::One(to.into_iter().next().unwrap()) } else if many { Goal::Each(to) } else { Goal::Search(to) })
+    };
+    find().unwrap_or_else(Goal::Fail)
+}
+impl<'a> R<'a, '_> {
+    fn write_command(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.ns()?;
+        let act = match self.cx.name {
+            "insert" => Act::Insert,
+            "update" => Act::Update,
+            _ => Act::Delete,
+        };
+        let (docs, n) = self.cx.docs(act.names().1)?;
+        self.cx.check_stmts(n)?;
+        let mut all = vec![];
+        for d in docs {
+            if act != Act::Insert {
+                self.cx.statement(d)?;
+            }
+            all.push(d);
+        }
+        let r = write(self.cx, &ns, act, &all, 0)?;
+        self.cx.parts = n as u64;
+        self.cx.did = match act {
+            Act::Insert => [r.n, 0, 0],
+            Act::Update => [r.made.len() as i64, r.n - r.made.len() as i64, 0],
+            Act::Delete => [0, 0, r.n],
+        };
+        let quiet = self.cx.silent();
+        if act == Act::Update {
+            o.int("nModified", if quiet { 0 } else { r.modified });
+        }
+        o.int("n", if quiet { 0 } else { r.n });
+        if !r.made.is_empty() && !quiet {
+            let a = o.begin_el(ARRAY, b"upserted");
+            for (i, (at, id)) in r.made.iter().enumerate() {
+                let d = o.begin_el(DOC, &idx(i));
+                o.i32("index", *at as i32);
+                o.raw(id.t, b"_id", &id.b);
+                o.end(d);
+            }
+            o.end(a);
+        }
+        if !r.errors.is_empty() && !quiet {
+            let a = o.begin_el(ARRAY, b"writeErrors");
+            for (i, (at, e)) in r.errors.iter().enumerate() {
+                let d = o.begin_el(DOC, &idx(i));
+                o.i32("index", *at as i32);
+                o.i32("code", e.code);
+                o.extend_from_slice(&e.extra);
+                o.str("errmsg", &e.msg);
+                o.end(d);
+            }
+            o.end(a);
+        }
+        self.finish(&r, o);
+        Ok(())
+    }
+    fn finish(&self, r: &Outcome, o: &mut Vec<u8>) {
+        if let Some(c) = &r.concern {
+            o.doc("writeConcernError", c);
+        }
+        if !r.retried.is_empty() {
+            o.raw(ARRAY, b"retriedStmtIds", &V::array(r.retried.iter().map(|n| V::i32(*n))).b);
+        }
+    }
+}
+/// Fields of a write command that say how all of its statements are carried out.
+fn put_how(cx: &Cx, o: &mut Vec<u8>) {
+    for e in iter(cx.body) {
+        if matches!(e.key, b"let" | b"bypassDocumentValidation" | b"bypassEmptyTsReplacement" | b"writeConcern" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"readConcern") && !(cx.name == "bulkWrite" && e.key == b"let") {
+            o.el(&e);
+        }
+    }
+    if let Some(l) = work::left() {
+        o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
+    }
+}
+/// Makes sure that a database has its place before something is written to it.
+fn have_db(m: &Mesh, ns: &str) -> Res<()> {
+    if route(m, ns)?.home.is_some() {
+        return Ok(());
+    }
+    let db = ns.split('.').next().unwrap();
+    m.config()?
+        .ask(
+            &doc(|o| {
+                o.str("_createDatabase", db);
+                put_majority(o);
+                o.str("$db", "admin");
+            }),
+            mesh::PATIENCE,
+        )
+        .map(|_| ())
+}
+/// Carries out statements, of which the first is number `from` in its command.
+pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res<Outcome> {
+    let m = cx.srv.mesh.as_ref().unwrap();
+    let ordered = cx.ordered();
+    let mut out = Outcome::default();
+    let mut todo: Vec<(usize, std::borrow::Cow<[u8]>)> = vec![];
+    for (i, d) in all.iter().enumerate() {
+        let mut buf = vec![];
+        if act == Act::Insert && get(d, b"_id").is_none() {
+            let r = cmd::ready(d, false, &mut buf);
+            match r {
+                Ok(_) => {}
+                Err(e) => {
+                    out.errors.push((from + i, e));
+                    if ordered {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            todo.push((i, buf.into()));
+        } else {
+            todo.push((i, (*d).into()));
+        }
+    }
+    if act == Act::Insert || all.iter().any(|s| opt_bool(s, "upsert", false)) {
+        have_db(m, ns)?;
+    }
+    let retry = get(cx.body, b"txnNumber").is_some() && get(cx.body, b"autocommit").is_none();
+    let filter = |s: &[u8]| -> Res<M> {
+        let rule = cmd::collation(act.names().0, s)?.flatten();
+        collation::set(rule);
+        let mut f = cx.filter(get(s, b"q"))?;
+        if f.has_expr() {
+            f.bind(&cx.vars(cx.body)?);
+        }
+        Ok(f)
+    };
+    let end = Instant::now() + mesh::PATIENCE;
+    // which shards have done a statement for many documents already
+    let mut done: std::collections::HashMap<usize, Vec<String>> = Default::default();
+    while !todo.is_empty() {
+        work::look()?;
+        let r = route(m, ns)?;
+        if r.home.is_none() {
+            break; // there is nothing to change
+        }
+        let aim = |s: &[u8]| match r.sharded() {
+            None => Goal::One(r.seat().into()),
+            Some(t) => goal(t, act, s, &filter),
+        };
+        let mut lots: Vec<(String, Vec<usize>)> = vec![];
+        let mut searches = vec![];
+        let mut gone = vec![];
+        let mut put = |s: String, k: usize| match lots.iter_mut().find(|l| l.0 == s) {
+            Some(l) => l.1.push(k),
+            None => lots.push((s, vec![k])),
+        };
+        let mut last: Option<String> = None;
+        for (k, (i, d)) in todo.iter().enumerate() {
+            let g = aim(d);
+            if ordered {
+                // what goes to one shard goes there together, up to the first that does not
+                match (&last, &g) {
+                    (None, Goal::One(s)) => last = Some(s.clone()),
+                    (Some(a), Goal::One(b)) if a == b => {}
+                    (None, _) => {}
+                    _ => break,
+                }
+            }
+            match g {
+                Goal::One(s) => put(s, k),
+                Goal::Each(v) => {
+                    let had = done.get(i);
+                    let left: Vec<String> = v.into_iter().filter(|s| !had.is_some_and(|h| h.contains(s))).collect();
+                    if left.is_empty() {
+                        gone.push(k);
+                    }
+                    left.into_iter().for_each(|s| put(s, k));
+                }
+                Goal::Search(v) => searches.push((k, v)),
+                Goal::Fail(e) => {
+                    out.errors.push((from + i, e));
+                    gone.push(k);
+                }
+            }
+            if ordered && last.is_none() {
+                break;
+            }
+        }
+        // each shard gets its lot
+        let mut sent = vec![];
+        for (s, ks) in &lots {
+            let docs: Vec<u8> = ks.iter().flat_map(|&k| todo[k].1.iter().copied()).collect();
+            let body = doc(|o| {
+                o.str(act.names().0, ns.split_once('.').map_or("", |x| x.1));
+                o.bool("ordered", ordered);
+                put_how(cx, o);
+                if get(cx.body, b"txnNumber").is_some() {
+                    o.raw(ARRAY, b"stmtIds", &V::array(ks.iter().map(|&k| V::i32(cx.stmt(from + todo[k].0)))).b);
+                }
+                r.stamp(o);
+                put_common(o, ns.split('.').next().unwrap());
+            });
+            sent.push(start(m, s, &body, &[(act.names().1, &docs)], false));
+        }
+        let mut stale = false;
+        for ((s, ks), r) in lots.iter().zip(sent) {
+            let d = match r.and_then(|r| r.answer(LONG)).and_then(mesh::good) {
+                Err(e) if again(e.code) && Instant::now() < end => {
+                    stale = true;
+                    continue;
+                }
+                Err(e) if retry && (mesh::lost(e.code) || mesh::deposed(e.code)) && Instant::now() < end => {
+                    stale = true;
+                    continue;
+                }
+                Err(e) if mesh::lost(e.code) && sent_nothing(&lots, &out) => return Err(labelled(e, retry)),
+                Err(e) if mesh::lost(e.code) => {
+                    for &k in ks {
+                        out.errors.push((from + todo[k].0, e.clone()));
+                        gone.push(k);
+                        if ordered {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+                Ok(d) => d,
+            };
+            out.n += opt_int(&d, "n", 0);
+            out.modified += opt_int(&d, "nModified", 0);
+            for e in get(&d, b"upserted").iter().flat_map(|a| a.items()) {
+                let id = get(e.v, b"_id").unwrap_or(El::MISSING);
+                out.made.push((from + todo[ks[opt_int(e.v, "index", 0) as usize]].0, V::new(id.t, id.v)));
+            }
+            let mut first = None;
+            for e in get(&d, b"writeErrors").iter().flat_map(|a| a.items()) {
+                let at = opt_int(e.v, "index", 0) as usize;
+                first.get_or_insert(at);
+                let mut extra = vec![];
+                iter(e.v).filter(|x| !matches!(x.key, b"index" | b"code" | b"errmsg")).for_each(|x| extra.el(&x));
+                out.errors.push((from + todo[ks[at]].0, Err { code: opt_int(e.v, "code", 8) as i32, msg: opt_str(e.v, "errmsg").unwrap_or("").into(), extra }));
+            }
+            if let Some(c) = get(&d, b"writeConcernError").filter(|c| c.t == DOC) {
+                out.concern.get_or_insert(c.v.to_vec());
+            }
+            out.retried.extend(get(&d, b"retriedStmtIds").iter().flat_map(|a| a.items()).filter_map(|e| e.as_i64()).map(|n| n as i32));
+            for (j, &k) in ks.iter().enumerate() {
+                if ordered && first.is_some_and(|f| j > f) {
+                    break;
+                }
+                done.entry(todo[k].0).or_default().push(s.clone());
+                gone.push(k);
+            }
+        }
+        for (k, shards) in searches {
+            let (i, d) = &todo[k];
+            match one_of(cx, m, ns, act, d, from + i, &r, &shards, &mut out) {
+                Ok(()) => gone.push(k),
+                Err(e) if again(e.code) && Instant::now() < end => stale = true,
+                Err(e) if retry && (mesh::lost(e.code) || mesh::deposed(e.code)) && Instant::now() < end => stale = true,
+                Err(e) if cmd::ends_all(&e) || mesh::lost(e.code) => return Err(labelled(e, retry)),
+                Err(e) => {
+                    out.errors.push((from + i, e));
+                    gone.push(k);
+                }
+            }
+        }
+        if stale {
+            m.forget(ns);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // a statement for many documents stays until every shard it is for has done it
+        let r = route(m, ns)?;
+        let open: Vec<bool> = (0..todo.len())
+            .map(|k| {
+                if !gone.contains(&k) {
+                    return true;
+                }
+                let (i, d) = &todo[k];
+                let many = act != Act::Insert && if act == Act::Update { opt_bool(d, "multi", false) } else { opt_int(d, "limit", 0) != 1 };
+                stale && many && r.sharded().is_some_and(|t| if let Goal::Each(v) = goal(t, act, d, &filter) { v.iter().any(|s| !done.get(i).is_some_and(|h| h.contains(s))) } else { false }) && !out.errors.iter().any(|e| e.0 == from + i)
+            })
+            .collect();
+        let mut it = open.iter();
+        todo.retain(|_| *it.next().unwrap());
+        if ordered && !out.errors.is_empty() {
+            break;
+        }
+    }
+    out.errors.sort_by_key(|e| e.0);
+    out.made.sort_by_key(|e| e.0);
+    Ok(out)
+}
+fn sent_nothing(lots: &[(String, Vec<usize>)], out: &Outcome) -> bool {
+    lots.len() == 1 && out.n == 0 && out.errors.is_empty()
+}
+/// Says that the client may send the command again.
+fn labelled(mut e: Err, retry: bool) -> Err {
+    if retry && get(&doc(|o| o.extend_from_slice(&e.extra)), b"errorLabels").is_none() {
+        e.extra.raw(ARRAY, b"errorLabels", &V::array([V::str("RetryableWriteError")]).b);
+    }
+    e
+}
+/// A filter that also names one document.
+fn and_this(q: &[u8], key: &Key, d: &[u8]) -> Vec<u8> {
+    doc(|o| {
+        let a = o.begin_el(ARRAY, b"$and");
+        o.doc("0", q);
+        let x = o.begin_el(DOC, b"1");
+        if let Some(id) = get(d, b"_id") {
+            o.el(&id);
+        }
+        for ((p, _), e) in key.fields.iter().zip(key.values(d).unwrap_or_default()) {
+            if p.s != "_id" {
+                let y = o.begin_el(DOC, p.s.as_bytes());
+                o.raw(if e.t == MISSING { NULL } else { e.t }, b"$eq", e.v);
+                o.end(y);
+            }
+        }
+        o.end(x);
+        o.end(a);
+    })
+}
+/// Has a shard carried out this statement before? Then it is asked again.
+fn did_before(cx: &Cx, m: &Mesh, shards: &[&str], stmt: i32) -> Res<Option<String>> {
+    if get(cx.body, b"txnNumber").is_none() || get(cx.body, b"autocommit").is_some() {
+        return Ok(None);
+    }
+    let b = doc(|o| {
+        o.i32("_carriedOut", stmt);
+        for k in ["lsid", "txnNumber"] {
+            if let Some(e) = get(cx.body, k.as_bytes()) {
+                o.el(&El { key: if k == "lsid" { b"session" } else { b"number" }, ..e });
+            }
+        }
+        put_common(o, "admin");
+    });
+    let to: Vec<_> = shards.iter().map(|s| (*s, b.clone())).collect();
+    for (s, r) in shards.iter().zip(send_all(m, &to, false)) {
+        if opt_bool(&r.and_then(mesh::good)?, "yes", false) {
+            return Ok(Some(s.to_string()));
+        }
+    }
+    Ok(None)
+}
+/// Finds the document that a statement for one of them is about. None: there is none.
+fn seek(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q: &[u8], how: &[u8]) -> Res<Option<(String, Vec<u8>)>> {
+    let (db, coll) = ns.split_once('.').unwrap();
+    let b = doc(|o| {
+        o.str("find", coll);
+        o.doc("filter", q);
+        o.i32("limit", 1);
+        for e in iter(how).filter(|e| matches!(e.key, b"sort" | b"collation" | b"hint")) {
+            o.el(&e);
+        }
+        for e in iter(cx.body).filter(|e| matches!(e.key, b"let" | b"lsid" | b"comment") || get(cx.body, b"autocommit").is_some() && matches!(e.key, b"txnNumber" | b"autocommit" | b"startTransaction" | b"readConcern")) {
+            o.el(&e);
+        }
+        r.stamp(o);
+        put_common(o, db);
+    });
+    let to: Vec<_> = shards.iter().map(|s| (&s[..], b.clone())).collect();
+    let sort = cmd::sort(how, "sort")?;
+    let mut best: Option<(Vec<u8>, String, Vec<u8>)> = None;
+    for (s, d) in shards.iter().zip(send_all(m, &to, false)) {
+        let d = mesh::good(d?)?;
+        if let Some(x) = get(opt_doc(&d, "cursor"), b"firstBatch").and_then(|a| a.items().next()) {
+            let mut k = vec![];
+            sort_key(x.v, &sort, &mut k)?;
+            if best.as_ref().is_none_or(|b| k < b.0) {
+                best = Some((k, s.clone(), x.v.to_vec()));
+            }
+        }
+    }
+    Ok(best.map(|b| (b.1, b.2)))
+}
+/// An update or delete of one document whose shard is not known from its filter.
+#[allow(clippy::too_many_arguments)]
+fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, shards: &[String], out: &mut Outcome) -> Res<()> {
+    let t = r.sharded().unwrap();
+    let (db, coll) = ns.split_once('.').unwrap();
+    let send = |to: &str, name: &str, list: &str, stmt: &[u8]| {
+        let b = doc(|o| {
+            o.str(name, coll);
+            put_how(cx, o);
+            if get(cx.body, b"txnNumber").is_some() {
+                o.raw(ARRAY, b"stmtIds", &V::array([V::i32(cx.stmt(i))]).b);
+            }
+            r.stamp(o);
+            put_common(o, db);
+        });
+        let d = start(m, to, &b, &[(list, stmt)], false)?.answer(LONG).and_then(mesh::good)?;
+        match get(&d, b"writeErrors").and_then(|a| a.items().next()) {
+            Some(e) => {
+                let mut extra = vec![];
+                iter(e.v).filter(|x| !matches!(x.key, b"index" | b"code" | b"errmsg")).for_each(|x| extra.el(&x));
+                Err(Err { code: opt_int(e.v, "code", 8) as i32, msg: opt_str(e.v, "errmsg").unwrap_or("").into(), extra })
+            }
+            None => Ok(d),
+        }
+    };
+    let mut take = |d: &[u8]| {
+        out.n += opt_int(d, "n", 0);
+        out.modified += opt_int(d, "nModified", 0);
+        if let Some(e) = get(d, b"upserted").and_then(|a| a.items().next()).and_then(|e| get(e.v, b"_id")) {
+            out.made.push((i, V::new(e.t, e.v)));
+        }
+        if let Some(c) = get(d, b"writeConcernError").filter(|c| c.t == DOC) {
+            out.concern.get_or_insert(c.v.to_vec());
+        }
+        out.retried.extend(get(d, b"retriedStmtIds").iter().flat_map(|a| a.items()).filter_map(|e| e.as_i64()).map(|n| n as i32));
+    };
+    let (name, list) = act.names();
+    if let Some(at) = did_before(cx, m, &t.owners(), cx.stmt(i))? {
+        take(&send(&at, name, list, s)?);
+        return Ok(());
+    }
+    let q = opt_doc(s, "q");
+    loop {
+        work::look()?;
+        let Some((at, d)) = seek(cx, m, r, ns, shards, q, s)? else {
+            if !(act == Act::Update && opt_bool(s, "upsert", false)) {
+                return Ok(());
+            }
+            // the document that comes of it says where it goes
+            let new = made_of(cx, s)?;
+            let at = t.at(&t.key.of(&new)?).shard.to_string();
+            let d = send(&at, "insert", "documents", &new)?;
+            if opt_int(&d, "n", 0) == 1 {
+                let id = get(&new, b"_id").unwrap();
+                out.n += 1;
+                out.made.push((i, V::new(id.t, id.v)));
+                if let Some(c) = get(&d, b"writeConcernError").filter(|c| c.t == DOC) {
+                    out.concern.get_or_insert(c.v.to_vec());
+                }
+            }
+            return Ok(());
+        };
+        let this = doc(|o| {
+            o.doc("q", &and_this(q, &t.key, &d));
+            iter(s).filter(|e| !matches!(e.key, b"q" | b"upsert" | b"sort")).for_each(|e| o.el(&e));
+        });
+        let d = send(&at, name, list, &this)?;
+        if opt_int(&d, "n", 0) > 0 {
+            take(&d);
+            return Ok(());
+        }
+        // someone else changed it first
+    }
+}
+/// The document that an upsert makes.
+fn made_of(cx: &Cx, s: &[u8]) -> Res<Vec<u8>> {
+    let mut u = Update::parse(&get(s, b"u").or_else(|| get(s, b"update")).unwrap_or(El::MISSING), get(s, b"arrayFilters"))?;
+    let mut vars = cx.vars(cx.body)?;
+    for e in get(s, b"c").iter().flat_map(|c| c.items()) {
+        vars.push((crate::query::key_str(e.key)?.to_string(), V::new(e.t, e.v)));
+    }
+    u.bind(&vars);
+    let mut f = cx.filter(get(s, b"q").or_else(|| get(s, b"query")))?;
+    f.bind(&vars);
+    u.upsert(&f)
+}
+impl<'a> R<'a, '_> {
+    fn modify(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.ns()?;
+        let b = self.cx.body;
+        let up = opt_bool(b, "upsert", false);
+        if up {
+            have_db(self.m, &ns)?;
+        }
+        collation::set(self.rule(b)?);
+        let m = self.cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
+        let retry = get(b, b"txnNumber").is_some() && !self.in_txn();
+        let q = opt_doc(b, "query");
+        let d = repeat(self.m, &[&ns], retry, || {
+            let r = self.route(&ns)?;
+            if r.home.is_none() {
+                return Ok(doc(|o| {
+                    let l = o.begin_el(DOC, b"lastErrorObject");
+                    o.i32("n", 0);
+                    if !opt_bool(b, "remove", false) {
+                        o.bool("updatedExisting", false);
+                    }
+                    o.end(l);
+                    o.raw(NULL, b"value", b"");
+                }));
+            }
+            let Some(t) = r.sharded() else { return self.one(r.seat(), self.body(&r, &[], |_| ()), false) };
+            let to: Vec<String> = t.aim(&m).iter().map(|s| s.to_string()).collect();
+            if to.len() == 1 && (!up || t.pinned(&m)) {
+                return self.one(&to[0], self.body(&r, &[], |_| ()), false);
+            }
+            if let Some(at) = did_before(self.cx, self.m, &t.owners(), self.cx.stmt(0))? {
+                return self.one(&at, self.body(&r, &[], |_| ()), false);
+            }
+            loop {
+                work::look()?;
+                let Some((at, d)) = seek(self.cx, self.m, &r, &ns, &to, q, b)? else {
+                    if !up {
+                        // it says so in the usual words
+                        return self.one(&to[0], self.body(&r, &[], |_| ()), false);
+                    }
+                    let new = made_of(self.cx, b)?;
+                    let at = t.at(&t.key.of(&new)?).shard.to_string();
+                    let id = get(&new, b"_id").unwrap();
+                    // by its _id, so that it is this document that the shard makes
+                    let whole = doc(|o| o.raw(id.t, b"_id", id.v));
+                    return self.one(
+                        &at,
+                        self.body(&r, &["query", "sort", "update", "arrayFilters", "collation", "hint"], |o| {
+                            o.doc("query", &whole);
+                            o.doc("update", &new);
+                        }),
+                        false,
+                    );
+                };
+                let body = self.body(&r, &["query", "sort", "upsert"], |o| o.doc("query", &and_this(q, &t.key, &d)));
+                let a = self.one(&at, body, false)?;
+                if opt_int(opt_doc(&a, "lastErrorObject"), "n", 0) > 0 {
+                    return Ok(a);
+                }
+            }
+        })
+        .map_err(|e| if mesh::lost(e.code) { labelled(e, retry) } else { e })?;
+        pass_on(&d, o);
+        Ok(())
+    }
+}
+
+// ---- collections, indexes and what is known of them ----
+
+impl<'a> R<'a, '_> {
+    fn ask_config(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let b = self.cx.body;
+        if let Some(l) = cluster::options(self.cx.name) {
+            if self.cx.db != "admin" {
+                return err(13, format!("{} may only be run against the admin database.", self.cx.name));
+            }
+            if let Some(e) = iter(b).skip(1).find(|e| !cmd::generic(e.key) && !l.iter().any(|x| x.as_bytes() == e.key)) {
+                return err(40415, format!("BSON field '{}.{}' is an unknown field.", self.cx.name, String::from_utf8_lossy(e.key)));
+            }
+        }
+        let body = doc(|o| {
+            copy(o, b, &["lsid", "txnNumber", "$readPreference"]);
+            put_common(o, self.cx.db);
+        });
+        let set = self.m.config()?;
+        let end = Instant::now() + mesh::PATIENCE;
+        let d = loop {
+            // sent again only if it never left
+            match set.primary(end).and_then(|h| set.send(&h, &body, &[])) {
+                Ok(s) => break s.answer(LONG).and_then(mesh::good)?,
+                Err(e) if mesh::lost(e.code) && Instant::now() < end => std::thread::sleep(Duration::from_millis(30)),
+                Err(e) => return Err(e),
+            }
+        };
+        // the router has seen what it changed
+        if let Some(n) = self.cx.arg.as_str() {
+            self.m.forget(n);
+            let pre = format!("{n}.");
+            self.m.routes.write().unwrap().retain(|k, _| !k.starts_with(&pre));
+        }
+        pass_on(&d, o);
+        Ok(())
+    }
+    /// Has the config servers do something that a client's command comes down to.
+    fn config(&self, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
+        let d = doc(|o| {
+            f(o);
+            put_majority(o);
+            o.str("$db", "admin");
+        });
+        let set = self.m.config()?;
+        let end = Instant::now() + mesh::PATIENCE;
+        set.send(&set.primary(end)?, &d, &[])?.answer(LONG).and_then(mesh::good)
+    }
+    /// Sends the command to one shard that has the collection.
+    fn at_seat(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = match self.cx.arg.as_str() {
+            Some(n) if self.cx.name == "dataSize" => n.to_string(),
+            _ => self.cx.ns()?,
+        };
+        let name = self.cx.name;
+        let d = repeat(self.m, &[&ns], name != "convertToCapped", || {
+            let r = self.route(&ns)?;
+            if r.home.is_none() {
+                return if name == "listIndexes" { err(NS_NOT_FOUND, format!("ns does not exist: {ns}")) } else { err(NS_NOT_FOUND, format!("Database {} doesn't exist", self.cx.db)) };
+            }
+            if r.sharded().is_some() && name.contains("apped") {
+                return err(20, "can't convert a sharded collection to a capped one");
+            }
+            let at = r.table.as_ref().map_or(r.seat(), |t| t.owners()[0]);
+            self.one(at, self.body(&r, &[], |_| ()), true)
+        })?;
+        if let Some(c) = get(&d, b"cursor").filter(|c| c.t == DOC && opt_int(c.v, "id", 0) != 0) {
+            // all of it at once is easier than a cursor there
+            let docs = get(c.v, b"firstBatch");
+            let _ = docs;
+            return err(1, "the list is too long for one batch");
+        }
+        pass_on(&d, o);
+        Ok(())
+    }
+    fn create(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.ns()?;
+        have_db(self.m, &ns)?;
+        let d = repeat(self.m, &[&ns], true, || {
+            let r = self.route(&ns)?;
+            self.one(r.table.as_ref().map_or(r.seat(), |t| t.owners()[0]), self.body(&r, &[], |_| ()), false)
+        })?;
+        pass_on(&d, o);
+        Ok(())
+    }
+    fn drop(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.ns()?;
+        let d = repeat(self.m, &[&ns], false, || {
+            let r = self.route(&ns)?;
+            if r.home.is_none() {
+                return Ok(EMPTY.to_vec());
+            }
+            if r.table.is_some() {
+                self.config(|o| o.str("_drop", &ns))?;
+                self.m.forget(&ns);
+                return Ok(doc(|o| o.str("ns", &ns)));
+            }
+            self.one(r.seat(), self.body(&r, &[], |_| ()), false)
+        })?;
+        pass_on(&d, o);
+        Ok(())
+    }
+    fn drop_database(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        self.cx.fields(&[(self.cx.name, "n!")])?;
+        if matches!(self.cx.db, "admin" | "config") {
+            return err(20, format!("Cannot drop '{}' database", self.cx.db));
+        }
+        let db = self.cx.db.to_string();
+        self.config(|o| o.str("_dropDatabase", &db))?;
+        let pre = format!("{db}.");
+        self.m.routes.write().unwrap().retain(|k, _| *k != db && !k.starts_with(&pre));
+        let _ = o;
+        Ok(())
+    }
+    fn rename(&mut self, _: &mut Vec<u8>) -> Res<()> {
+        self.cx.fields(&[(self.cx.name, "s!"), ("to", "s!")])?;
+        let (from, to) = (self.cx.arg.as_str().unwrap_or("").to_string(), opt_str(self.cx.body, "to").unwrap_or("").to_string());
+        let replace = opt_bool(self.cx.body, "dropTarget", false);
+        if let Some((db, _)) = to.split_once('.')
+            && db != from.split('.').next().unwrap()
+        {
+            have_db(self.m, &to)?;
+        }
+        self.config(|o| {
+            o.str("_rename", &from);
+            o.str("to", &to);
+            o.bool("dropTarget", replace);
+        })?;
+        self.m.forget(&from);
+        self.m.forget(&to);
+        Ok(())
+    }
+    /// Sends the command to every shard that has the collection. `raw`: and shows what each of them said.
+    fn everywhere(&mut self, o: &mut Vec<u8>, show: bool) -> Res<()> {
+        let ns = self.cx.ns()?;
+        let d = repeat(self.m, &[&ns], true, || {
+            let r = self.route(&ns)?;
+            if r.home.is_none() {
+                return err(NS_NOT_FOUND, format!("ns does not exist: {ns}"));
+            }
+            if r.table.is_none() {
+                return Ok(vec![(r.seat().to_string(), self.one(r.seat(), self.body(&r, &[], |_| ()), false)?)]);
+            }
+            // also those that have no chunk of it now, but may get one that is on its way
+            let body = self.body(&r, &[], |o| o.bool("_there", true));
+            let shards = self.m.shards();
+            let to: Vec<_> = shards.iter().map(|s| (&s[..], body.clone())).collect();
+            let mut all = vec![];
+            for (s, d) in shards.iter().zip(self.all(&to, false)) {
+                match d.and_then(mesh::good) {
+                    Err(e) if e.code == NS_NOT_FOUND && !r.table.as_ref().unwrap().owners().contains(&&s[..]) => {}
+                    d => all.push((s.clone(), d?)),
+                }
+            }
+            Ok(all)
+        })?;
+        let _ = show;
+        if d.len() == 1 && self.route(&ns)?.table.is_none() {
+            pass_on(&d[0].1, o);
+            return Ok(());
+        }
+        let x = o.begin_el(DOC, b"raw");
+        for (s, d) in &d {
+            let at = self.m.set(s)?.at();
+            let y = o.begin_el(DOC, at.as_bytes());
+            pass_on(d, o);
+            o.f64("ok", 1.0);
+            o.end(y);
+        }
+        o.end(x);
+        Ok(())
+    }
+    fn create_indexes(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.ns()?;
+        have_db(self.m, &ns)?;
+        if let Some(t) = self.route(&ns)?.sharded() {
+            let (docs, _) = self.cx.docs("indexes")?;
+            for s in docs {
+                let k = opt_doc(s, "key");
+                if (opt_bool(s, "unique", false) || opt_bool(s, "prepareUnique", false)) && !cluster::prefixes(&t.key.doc, k) {
+                    let j = |d: &[u8]| expr::json(&El { t: DOC, key: b"", v: d });
+                    return err(67, format!("cannot create index with 'unique' or 'prepareUnique' option over {} with shard key pattern {}", j(k), j(&t.key.doc)));
+                }
+            }
+        }
+        self.everywhere(o, true)
+    }
+    fn drop_indexes(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.ns()?;
+        let r = self.route(&ns)?;
+        if let Some(t) = r.sharded() {
+            let bare = doc(|o| {
+                o.str("listIndexes", self.cx.arg.as_str().unwrap_or(""));
+                r.stamp(o);
+                put_common(o, self.cx.db);
+            });
+            let list = self.one(t.owners()[0], bare, false).unwrap_or_default();
+            let all: Vec<Vec<u8>> = get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect();
+            let which = get(self.cx.body, b"index").unwrap_or(El::MISSING);
+            let named = |i: &[u8], e: &El| match e.t {
+                DOC => opt_doc(i, "key") == e.v,
+                _ => opt_str(i, "name") == e.as_str(),
+            };
+            let goes = |i: &[u8]| opt_str(i, "name") != Some("_id_") && (named(i, &which) || which.t == ARRAY && which.items().any(|e| named(i, &e)));
+            let serves = |i: &&Vec<u8>| cluster::serves(i, &t.key.doc);
+            let only_id = iter(&t.key.doc).count() == 1 && get(&t.key.doc, b"_id").is_some_and(|e| e.t != STR);
+            if which.as_str() != Some("*") && !only_id && all.iter().filter(serves).any(|i| goes(i)) && !all.iter().filter(serves).any(|i| !goes(i)) {
+                return err(370, "Cannot drop the only compatible index for this collection's shard key");
+            }
+        }
+        self.everywhere(o, true)
+    }
+    fn list_collections(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let db = self.cx.db.to_string();
+        let r = self.route(&db)?;
+        if r.home.is_none() {
+            return cmd::open_cursor(self.cx, Kind::List(vec![], 0), format!("{db}.$cmd.listCollections"), 0, true, false, o);
+        }
+        let g = repeat(self.m, &[&db], true, || {
+            let r = self.route(&db)?;
+            open(self.m, &[(r.seat(), self.body(&r, &[], |_| ()))], vec![], 0, 0, false)
+        })?;
+        let n = get(opt_doc(self.cx.body, "cursor"), b"batchSize").and_then(|e| e.as_i64()).map_or(usize::MAX, |n| n.max(0) as usize);
+        cmd::open_cursor(self.cx, Kind::Far(Box::new(g), None), format!("{db}.$cmd.listCollections"), n, false, false, o)
+    }
+    fn list_databases(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let b = self.cx.body;
+        // every shard knows some; the filter is for the whole
+        let ask = doc(|o| {
+            o.i32("listDatabases", 1);
+            put_common(o, "admin");
+        });
+        self.route("config")?;
+        let mut shards = self.m.shards();
+        shards.push("config".into());
+        let to: Vec<_> = shards.iter().map(|s| (&s[..], ask.clone())).collect();
+        let mut all: std::collections::BTreeMap<String, (i64, bool, Vec<u8>)> = Default::default();
+        for (s, d) in shards.iter().zip(repeat(self.m, &[], true, || self.all_good(&to, true))?) {
+            for e in get(&d, b"databases").iter().flat_map(|a| a.items()) {
+                let n = opt_str(e.v, "name").unwrap_or("");
+                if n == "local" || matches!(n, "admin" | "config") != (s == "config") {
+                    continue;
+                }
+                let x = all.entry(n.into()).or_insert((0, true, vec![]));
+                x.0 += opt_int(e.v, "sizeOnDisk", 0);
+                x.1 &= opt_bool(e.v, "empty", false);
+                x.2.i64(s, opt_int(e.v, "sizeOnDisk", 0));
+            }
+        }
+        let f = crate::query::parse(opt_doc(b, "filter"))?;
+        let names = opt_bool(b, "nameOnly", false);
+        let mut total = 0;
+        let a = o.begin_el(ARRAY, b"databases");
+        let mut i = 0;
+        for (n, (size, empty, per)) in &all {
+            let d = doc(|o| {
+                o.str("name", n);
+                if !names {
+                    o.i64("sizeOnDisk", *size);
+                    o.bool("empty", *empty);
+                    let s = o.begin_el(DOC, b"shards");
+                    o.extend_from_slice(per);
+                    o.end(s);
+                }
+            });
+            if f.matches(&d) {
+                o.raw(DOC, &idx(i), &d);
+                total += size;
+                i += 1;
+            }
+        }
+        o.end(a);
+        if !names {
+            o.i64("totalSize", total);
+            o.i64("totalSizeMb", total >> 20);
+        }
+        Ok(())
+    }
+    fn coll_stats(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.ns()?;
+        let (r, all) = self.of_owners(&ns)?;
+        o.bool("sharded", r.sharded().is_some());
+        if all.len() == 1 {
+            pass_on(&all[0].1, o);
+        } else {
+            o.str("ns", &ns);
+            for k in ["count", "size", "storageSize", "totalIndexSize", "totalSize", "freeStorageSize", "numOrphanDocs"] {
+                o.int(k, all.iter().map(|d| opt_int(&d.1, k, 0)).sum());
+            }
+            let (n, size) = (all.iter().map(|d| opt_int(&d.1, "count", 0)).sum::<i64>(), all.iter().map(|d| opt_int(&d.1, "size", 0)).sum::<i64>());
+            o.int("avgObjSize", if n > 0 { size / n } else { 0 });
+            o.int("nindexes", all.iter().map(|d| opt_int(&d.1, "nindexes", 0)).max().unwrap_or(0));
+        }
+        if let Some(t) = r.sharded() {
+            o.int("nchunks", t.chunks.len() as i64);
+        }
+        let s = o.begin_el(DOC, b"shards");
+        for (n, d) in &all {
+            let x = o.begin_el(DOC, n.as_bytes());
+            pass_on(d, o);
+            o.end(x);
+        }
+        o.end(s);
+        Ok(())
+    }
+    /// What each shard that has a part of a collection answers to the command.
+    fn of_owners(&self, ns: &str) -> Res<(Arc<Route>, Vec<(String, Vec<u8>)>)> {
+        repeat(self.m, &[ns], true, || {
+            let r = self.route(ns)?;
+            if r.home.is_none() {
+                return err(NS_NOT_FOUND, format!("Database [{}] not found.", self.cx.db));
+            }
+            let to: Vec<&str> = r.table.as_ref().map_or_else(|| vec![r.seat()], |t| t.owners());
+            let body = self.body(&r, &[], |_| ());
+            let all = self.all_good(&to.iter().map(|s| (*s, body.clone())).collect::<Vec<_>>(), true)?;
+            Ok((r.clone(), to.iter().map(|s| s.to_string()).zip(all).collect()))
+        })
+    }
+    fn validate(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.ns()?;
+        let (_, all) = self.of_owners(&ns)?;
+        o.bool("valid", all.iter().all(|d| opt_bool(&d.1, "valid", false)));
+        let s = o.begin_el(DOC, b"raw");
+        for (n, d) in &all {
+            let x = o.begin_el(DOC, self.m.set(n)?.at().as_bytes());
+            pass_on(d, o);
+            o.end(x);
+        }
+        o.end(s);
+        Ok(())
+    }
+    fn db_stats(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        self.route(self.cx.db)?;
+        let shards = self.m.shards();
+        let body = doc(|o| {
+            copy(o, self.cx.body, &[]);
+            put_common(o, self.cx.db);
+        });
+        let all = repeat(self.m, &[], true, || self.all_good(&shards.iter().map(|s| (&s[..], body.clone())).collect::<Vec<_>>(), true))?;
+        let r = o.begin_el(DOC, b"raw");
+        for (n, d) in shards.iter().zip(&all) {
+            let x = o.begin_el(DOC, self.m.set(n)?.at().as_bytes());
+            pass_on(d, o);
+            o.end(x);
+        }
+        o.end(r);
+        o.str("db", self.cx.db);
+        for k in ["collections", "views", "objects", "avgObjSize", "dataSize", "storageSize", "totalFreeStorageSize", "indexes", "indexSize", "indexFreeStorageSize", "indexTotalSize", "totalSize", "scaleFactor", "fsUsedSize", "fsTotalSize"] {
+            if all.iter().any(|d| get(d, k.as_bytes()).is_some()) {
+                let sum: f64 = all.iter().map(|d| get(d, k.as_bytes()).map_or(0.0, |e| e.as_f64())).sum();
+                let n: f64 = all.iter().map(|d| get(d, b"objects").map_or(0.0, |e| e.as_f64())).sum();
+                let size: f64 = all.iter().map(|d| get(d, b"dataSize").map_or(0.0, |e| e.as_f64())).sum();
+                match k {
+                    "avgObjSize" => o.f64(k, if n > 0.0 { size / n } else { 0.0 }),
+                    "scaleFactor" => o.int(k, opt_int(&all[0], k, 1)),
+                    _ => o.f64(k, sum),
+                }
+            }
+        }
+        Ok(())
+    }
+    fn version(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let ns = self.cx.arg.as_str().unwrap_or("").to_string();
+        self.m.forget(&ns);
+        let r = self.route(&ns)?;
+        let Some(t) = &r.table else { return err(118, format!("Collection {ns} is not sharded.")) };
+        o.raw(TS, b"version", &t.chunks.iter().map(|c| c.at).max().unwrap_or(0).to_le_bytes());
+        o.raw(OID, b"versionEpoch", &t.epoch);
+        Ok(())
+    }
+    fn explain(&mut self, o: &mut Vec<u8>) -> Res<()> {
+        let b = self.cx.body;
+        let inner = if self.cx.name == "aggregate" { b.to_vec() } else { opt_doc(b, "explain").to_vec() };
+        let Some(first) = iter(&inner).next() else { return bad("explain needs a command") };
+        let ns = format!("{}.{}", self.cx.db, first.as_str().unwrap_or(""));
+        let q = ["filter", "query"].iter().find_map(|k| get(&inner, k.as_bytes())).filter(|e| e.t == DOC).map(|e| e.v.to_vec());
+        let q = q.or_else(|| ["updates", "deletes"].iter().find_map(|k| get(&inner, k.as_bytes())).and_then(|a| a.items().next()).map(|s| opt_doc(s.v, "q").to_vec()));
+        let q = q.or_else(|| get(&inner, b"pipeline").and_then(|a| a.items().next()).and_then(|s| get(s.v, b"$match")).filter(|e| e.t == DOC).map(|e| e.v.to_vec()));
+        let m = crate::query::parse(q.as_deref().unwrap_or(EMPTY))?;
+        let (names, all) = repeat(self.m, &[&ns], true, || {
+            let r = self.route(&ns)?;
+            if r.home.is_none() {
+                return err(NS_NOT_FOUND, format!("Database {} does not exist", self.cx.db));
+            }
+            let to: Vec<String> = r.sharded().map_or_else(|| vec![r.seat().to_string()], |t| t.aim(&m).iter().map(|s| s.to_string()).collect());
+            let body = self.body(&r, &[], |_| ());
+            let all = self.all_good(&to.iter().map(|s| (&s[..], body.clone())).collect::<Vec<_>>(), true)?;
+            Ok((to, all))
+        })?;
+        if first.key == b"aggregate" && all.len() > 1 {
+            let s = o.begin_el(DOC, b"shards");
+            for (n, d) in names.iter().zip(&all) {
+                let x = o.begin_el(DOC, n.as_bytes());
+                pass_on(d, o);
+                o.end(x);
+            }
+            o.end(s);
+            return Ok(());
+        }
+        let put = |o: &mut Vec<u8>, k: &str, part: &str| {
+            let a = o.begin_el(ARRAY, k.as_bytes());
+            for (i, (n, d)) in names.iter().zip(&all).enumerate() {
+                let x = o.begin_el(DOC, &idx(i));
+                o.str("shardName", n);
+                iter(opt_doc(d, part)).for_each(|e| o.el(&e));
+                o.end(x);
+            }
+            o.end(a);
+        };
+        let stage = if all.len() == 1 { "SINGLE_SHARD" } else { "SHARD_MERGE" };
+        let p = o.begin_el(DOC, b"queryPlanner");
+        o.i32("mongosPlannerVersion", 1);
+        let w = o.begin_el(DOC, b"winningPlan");
+        o.str("stage", stage);
+        put(o, "shards", "queryPlanner");
+        o.end(w);
+        o.end(p);
+        if get(&all[0], b"executionStats").is_some() {
+            let e = o.begin_el(DOC, b"executionStats");
+            for k in ["nReturned", "executionTimeMillis", "totalKeysExamined", "totalDocsExamined"] {
+                let v = all.iter().map(|d| opt_int(opt_doc(d, "executionStats"), k, 0));
+                o.int(k, if k == "executionTimeMillis" { v.max().unwrap_or(0) } else { v.sum() });
+            }
+            let x = o.begin_el(DOC, b"executionStages");
+            o.str("stage", stage);
+            put(o, "shards", "executionStats");
+            o.end(x);
+            o.end(e);
+        }
+        for k in ["serverInfo", "serverParameters", "command"] {
+            if let Some(e) = get(&all[0], k.as_bytes()) {
+                o.el(&e);
+            }
+        }
+        Ok(())
+    }
+}
+/// Commands that only a router knows.
+pub fn spec(name: &str) -> Option<crate::cmd::Spec> {
+    use crate::cmd::{Need, Spec};
+    fn never(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+        err(59, format!("no such command: '{}'", cx.name))
+    }
+    if !on() {
+        return None;
+    }
+    let need = match name {
+        "isdbgrid" | "netstat" => Need::None,
+        "flushRouterConfig" => Need::Cluster("flushRouterConfig"),
+        "getShardVersion" => Need::Cluster("getShardVersion"),
+        n if cluster::theirs(n) => Need::Cluster("listShards"),
+        _ => return None,
+    };
+    Some(Spec(never, need, true))
+}

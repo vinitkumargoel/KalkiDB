@@ -1,0 +1,295 @@
+//! Where the documents of a sharded cluster are: each database has a home shard, and the documents of a sharded collection
+//! are in chunks, which are ranges of its shard key.
+use crate::bson::*;
+use crate::collation;
+use crate::err::*;
+use crate::hash::Md5;
+use crate::oplog::doc;
+use crate::plan;
+use crate::query::{M, Path};
+use std::sync::Arc;
+
+/// The router's idea of where the documents are is out of date.
+pub const STALE: i32 = 13388;
+
+pub struct Home {
+    pub name: String,
+    pub primary: String,
+    pub uuid: Vec<u8>,
+    pub ver: i64,
+}
+pub struct Chunk {
+    /// Its lower bound as a key; the next chunk's is its upper one.
+    pub lo: Vec<u8>,
+    pub min: Vec<u8>,
+    pub max: Vec<u8>,
+    pub shard: Arc<str>,
+    /// The version it got when it last changed.
+    pub at: u64,
+}
+pub struct Table {
+    /// Its document in config.collections.
+    pub doc: Vec<u8>,
+    pub uuid: Vec<u8>,
+    pub epoch: Vec<u8>,
+    /// Goes up with each move of a chunk.
+    pub version: u64,
+    pub key: Key,
+    pub unique: bool,
+    /// It is not sharded, but does not live on the database's home shard.
+    pub whole: bool,
+    pub chunks: Vec<Chunk>,
+}
+pub struct Route {
+    pub ns: String,
+    pub home: Option<Home>,
+    pub table: Option<Table>,
+}
+
+/// A shard key: fields, and which of them is hashed.
+#[derive(Clone)]
+pub struct Key {
+    pub doc: Vec<u8>,
+    pub fields: Vec<(Path, bool)>,
+}
+/// The number MongoDB puts in place of a value in a hashed index or shard key.
+pub fn hash_of(e: &El) -> i64 {
+    fn go(h: &mut Md5, e: &El, named: bool) {
+        let kind: i32 = match e.t {
+            MINKEY => -1,
+            MISSING | NULL => 5,
+            UNDEF => 0,
+            t => class(t) as i32,
+        };
+        h.add(&kind.to_le_bytes());
+        if named {
+            h.add(e.key);
+            h.add(&[0]);
+        }
+        match e.t {
+            DOC | ARRAY => {
+                iter(e.v).for_each(|x| go(h, &x, true));
+                h.add(&[0; 4]); // the end of a document counts as an element without a type
+            }
+            _ if e.is_num() => {
+                let n = e.as_f64();
+                let n = if e.is_int() { e.as_i64().unwrap_or(0) } else if n.is_nan() { 0 } else { n as i64 };
+                h.add(&n.to_le_bytes());
+            }
+            _ => h.add(e.v),
+        }
+    }
+    let mut h = Md5::new();
+    h.add(&0i32.to_le_bytes());
+    go(&mut h, e, false);
+    i64::from_le_bytes(h.done()[..8].try_into().unwrap())
+}
+impl Key {
+    pub fn parse(d: &[u8]) -> Key {
+        Key { doc: d.to_vec(), fields: iter(d).map(|e| (Path::new(&String::from_utf8_lossy(e.key)), e.t == STR)).collect() }
+    }
+    pub fn hashed(&self) -> bool {
+        self.fields.iter().any(|f| f.1)
+    }
+    /// The key's values in a document.
+    pub fn values<'a>(&self, d: &'a [u8]) -> Res<Vec<El<'a>>> {
+        let mut out = vec![];
+        for (p, _) in &self.fields {
+            let mut e = El { t: DOC, key: b"", v: d };
+            for s in &p.segs {
+                e = if e.t == DOC { get(e.v, s).unwrap_or(El::MISSING) } else { El::MISSING };
+                if e.t == ARRAY {
+                    return err(61, format!("Shard key cannot contain array values or array descendants, but {} has them in {}", p.s, crate::expr::json(&El { t: DOC, key: b"", v: d })));
+                }
+            }
+            out.push(e);
+        }
+        Ok(out)
+    }
+    fn put(&self, i: usize, e: &El, o: &mut Vec<u8>) {
+        if self.fields[i].1 { encode(&V::i64(hash_of(e)).el(), o) } else { encode(e, o) }
+    }
+    /// The place of a document in the order of the shard key.
+    pub fn of(&self, d: &[u8]) -> Res<Vec<u8>> {
+        let v = self.values(d)?;
+        Ok(collation::under(None, || {
+            let mut o = Vec::with_capacity(32);
+            v.iter().enumerate().for_each(|(i, e)| self.put(i, e, &mut o));
+            o
+        }))
+    }
+    /// The same for the bound of a chunk, which has the hash in place of a value.
+    pub fn bound(&self, d: &[u8]) -> Vec<u8> {
+        collation::under(None, || {
+            let mut o = vec![];
+            iter(d).for_each(|e| encode(&e, &mut o));
+            o
+        })
+    }
+    /// The bound of a chunk that begins with this document's key.
+    pub fn bound_of(&self, d: &[u8]) -> Res<Vec<u8>> {
+        let v = self.values(d)?;
+        Ok(doc(|o| {
+            for ((p, h), e) in self.fields.iter().zip(&v) {
+                match e.t {
+                    _ if *h => o.i64(&p.s, hash_of(e)),
+                    MISSING => o.raw(NULL, p.s.as_bytes(), b""),
+                    t => o.raw(t, p.s.as_bytes(), e.v),
+                }
+            }
+        }))
+    }
+    /// The bound below or above everything.
+    pub fn end(&self, max: bool) -> Vec<u8> {
+        doc(|o| self.fields.iter().for_each(|(p, _)| o.raw(if max { MAXKEY } else { MINKEY }, p.s.as_bytes(), b"")))
+    }
+    /// The key alone, out of a document.
+    pub fn cut(&self, d: &[u8], o: &mut Vec<u8>) {
+        for (p, _) in &self.fields {
+            if let Some(e) = get_path(d, p.s.as_bytes()) {
+                o.raw(e.t, p.s.as_bytes(), e.v);
+            }
+        }
+    }
+    /// The parts of its order a filter can match in. None: all of it.
+    pub fn ranges(&self, m: &M) -> Option<Vec<plan::Range>> {
+        let same = collation::same(None, collation::current());
+        let mut pre: Vec<Vec<u8>> = vec![vec![]];
+        for (n, (p, hashed)) in self.fields.iter().enumerate() {
+            let points = plan::values_of(m, &p.s).filter(|v| v.iter().all(|v| v.t != ARRAY && (same || !plan::worded(v))));
+            if let Some(v) = points
+                && v.len() * pre.len() <= 1000
+            {
+                pre = pre
+                    .iter()
+                    .flat_map(|b| {
+                        v.iter().map(|v| {
+                            let mut b = b.clone();
+                            collation::under(None, || self.put(n, &v.el(), &mut b));
+                            b
+                        })
+                    })
+                    .collect();
+                continue;
+            }
+            let r = if *hashed { None } else { plan::ranges_of(m, &p.s) };
+            return match r {
+                Some(r) if r.len() * pre.len() <= 1000 => Some(pre.iter().flat_map(|b| r.iter().map(|(lo, hi)| ([&b[..], lo].concat(), [&b[..], hi].concat()))).collect()),
+                _ if n == 0 => None,
+                _ => Some(pre.into_iter().map(|b| (b.clone(), plan::after(&b))).collect()),
+            };
+        }
+        Some(pre.into_iter().map(|b| (b.clone(), plan::after(&b))).collect())
+    }
+}
+impl Table {
+    pub fn at(&self, key: &[u8]) -> &Chunk {
+        &self.chunks[self.chunks.partition_point(|c| *c.lo <= *key).max(1) - 1]
+    }
+    /// The shards that have chunks, in order.
+    pub fn owners(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self.chunks.iter().map(|c| &*c.shard).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+    /// The shards that can have documents a filter matches.
+    pub fn aim(&self, m: &M) -> Vec<&str> {
+        let Some(r) = self.key.ranges(m) else { return self.owners() };
+        let mut v: Vec<&str> = vec![];
+        for (lo, hi) in &r {
+            let i = self.chunks.partition_point(|c| c.lo <= *lo).max(1) - 1;
+            v.extend(self.chunks[i..].iter().enumerate().take_while(|(n, c)| *n == 0 || c.lo < *hi).map(|(_, c)| &*c.shard));
+        }
+        v.sort_unstable();
+        v.dedup();
+        if v.is_empty() {
+            v.push(&self.chunks[0].shard); // it says that there is nothing
+        }
+        v
+    }
+    /// Does the filter say which one document it is about, as far as finding its shard goes?
+    pub fn pinned(&self, m: &M) -> bool {
+        self.key.fields.iter().all(|(p, _)| plan::values_of(m, &p.s).is_some_and(|v| v.len() == 1))
+    }
+}
+impl Route {
+    /// Reads the answer to _routing.
+    pub fn read(ns: &str, d: &[u8]) -> Res<Route> {
+        let home = get(d, b"db").filter(|e| e.t == DOC).map(|e| {
+            let v = opt_doc(e.v, "version");
+            Home { name: opt_str(e.v, "_id").unwrap_or("").into(), primary: opt_str(e.v, "primary").unwrap_or("").into(), uuid: get(v, b"uuid").map_or(vec![], |u| u.v.to_vec()), ver: opt_int(v, "lastMod", 1) }
+        });
+        let table = match get(d, b"coll").filter(|e| e.t == DOC) {
+            None => None,
+            Some(c) => {
+                let key = Key::parse(opt_doc(c.v, "key"));
+                let mut names: Vec<Arc<str>> = vec![];
+                let mut chunks = vec![];
+                for e in get(d, b"chunks").iter().flat_map(|a| a.items()) {
+                    let s = opt_str(e.v, "shard").unwrap_or("");
+                    let shard = match names.iter().find(|n| ***n == *s) {
+                        Some(n) => n.clone(),
+                        None => {
+                            names.push(s.into());
+                            names.last().unwrap().clone()
+                        }
+                    };
+                    let (min, max) = (opt_doc(e.v, "min").to_vec(), opt_doc(e.v, "max").to_vec());
+                    chunks.push(Chunk { lo: key.bound(&min), min, max, shard, at: get(e.v, b"lastmod").filter(|t| t.t == TS).map_or(0, |t| rd64(t.v)) });
+                }
+                chunks.sort_by(|a, b| a.lo.cmp(&b.lo));
+                // read while they changed, two of them may overlap or leave a gap
+                let whole = chunks.first().is_some_and(|c| iter(&c.min).all(|e| e.t == MINKEY)) && chunks.last().is_some_and(|c| iter(&c.max).all(|e| e.t == MAXKEY)) && chunks.windows(2).all(|w| w[0].max == w[1].min);
+                if !whole {
+                    return err(STALE, format!("no chunks are known of {ns}"));
+                }
+                let version = chunks.iter().map(|c| c.at >> 32).max().unwrap();
+                let flag = |k| opt_bool(c.v, k, false);
+                Some(Table { uuid: get(c.v, b"uuid").map_or(vec![], |u| u.v.to_vec()), epoch: get(c.v, b"lastmodEpoch").map_or(vec![], |u| u.v.to_vec()), version, key, unique: flag("unique"), whole: flag("unsplittable"), chunks, doc: c.v.to_vec() })
+            }
+        };
+        Ok(Route { ns: ns.into(), home, table })
+    }
+    /// Says in a command which state of things the router went by.
+    pub fn stamp(&self, o: &mut Vec<u8>) {
+        if self.home.as_ref().is_some_and(|h| h.uuid.is_empty()) {
+            return; // the config servers move nothing
+        }
+        if let Some(t) = &self.table {
+            let d = o.begin_el(DOC, b"shardVersion");
+            o.raw(OID, b"e", &t.epoch);
+            o.i64("v", t.version as i64);
+            o.end(d);
+        } else if let Some(h) = &self.home {
+            let d = o.begin_el(DOC, b"databaseVersion");
+            o.raw(BIN, b"uuid", &h.uuid);
+            o.i64("lastMod", h.ver);
+            o.end(d);
+        }
+    }
+    /// Is the collection split over shards, so that it has a shard key?
+    pub fn sharded(&self) -> Option<&Table> {
+        self.table.as_ref().filter(|t| !t.whole)
+    }
+    /// The one shard that has all of a collection that is not sharded.
+    pub fn seat(&self) -> &str {
+        match &self.table {
+            Some(t) => &t.chunks[0].shard,
+            None => self.home.as_ref().map_or("", |h| &h.primary),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The values are those of convertShardKeyToHashed.
+    #[test]
+    fn hashes_like_mongodb() {
+        assert_eq!(hash_of(&V::i32(1).el()), 5902408780260971510);
+        assert_eq!(hash_of(&V::i64(1).el()), 5902408780260971510);
+        assert_eq!(hash_of(&V::f64(1.7).el()), 5902408780260971510);
+        assert_eq!(hash_of(&V::str("abc").el()), 8478485326885698097);
+        assert_eq!(hash_of(&V::null().el()), 2338878944348059895);
+    }
+}

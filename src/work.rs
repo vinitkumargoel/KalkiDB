@@ -44,6 +44,10 @@ pub fn pin() {
 pub fn movable() -> bool {
     MOVABLE.get()
 }
+/// For commands that ask other servers: the network threads must not wait for those.
+pub fn pool() -> Res<()> {
+    if movable() { err(OFFLOAD, "") } else { Ok(()) }
+}
 /// Work done by the running command so far.
 #[inline]
 pub fn done() -> i64 {

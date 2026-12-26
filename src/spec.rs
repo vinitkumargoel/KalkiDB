@@ -324,7 +324,7 @@ fn partial(p: &[u8], m: &M) -> Res<()> {
             M::Not(m) if matches!(**m, M::Or(_)) => Some("$nor".into()),
             M::Not(_) => Some("$not".into()),
             M::Sample(_) => Some("$sampleRate".into()),
-            M::Text(_) => Some("$text".into()),
+            M::Text(_) | M::Part(_) => Some("$text".into()),
             M::Path(p, x) => {
                 let op = match x {
                     P::Mod(..) => "mod",

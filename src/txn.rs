@@ -146,6 +146,12 @@ impl Sessions {
             }
         }
     }
+    /// Did this statement of a retryable write come through?
+    pub fn has(&self, k: &Key, num: i64, stmt: i32) -> bool {
+        let Some(s) = self.part(k).lock().unwrap().get(k).cloned() else { return false };
+        let s = s.lock().unwrap();
+        s.num == num && matches!(&s.kind, Kind::Writes(v) if v.iter().any(|d| d.stmt == stmt))
+    }
     /// Is some transaction open?
     pub fn open(&self) -> bool {
         self.parts.iter().any(|p| p.lock().unwrap().values().any(|s| s.lock().unwrap().began.is_some()))
@@ -415,7 +421,7 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
         return err(UNAUTHORIZED, format!("{} may only be run against the admin database.", cx.name));
     }
     if !ends {
-        if matches!(cx.db, "config" | "local") {
+        if cx.db == "local" || cx.db == "config" && crate::mesh::part() != crate::mesh::Part::Config {
             return no(format!("Cannot run command against the '{}' database in a transaction.", cx.db));
         }
         if get(b, b"writeConcern").is_some() {

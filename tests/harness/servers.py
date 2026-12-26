@@ -143,7 +143,14 @@ class Lab:
         for i, s in enumerate(shards): initiate([s], f"shard{i}")
         router = self.add("mongodb-router", [*mongodb.program("mongos"), "--port", "{port}", "--bind_ip", "127.0.0.1", "--configdb", f"config/127.0.0.1:{config.port}"])
         for i, s in enumerate(shards): command(router, {"addShard": f"shard{i}/127.0.0.1:{s.port}"})
-        return Pair(self.sandpiper("ours-router"), router)
+        return Pair(self.our_cluster(), router)
+    def our_cluster(self):
+        config = self.sandpiper("ours-config", "--configsvr", "--replSet", "config"); initiate([config], "config", configsvr=True)
+        shards = [self.sandpiper(f"ours-shard{i}", "--shardsvr", "--replSet", f"shard{i}", "--setParameter", "orphanCleanupDelaySecs=1") for i in range(2)]
+        for i, s in enumerate(shards): initiate([s], f"shard{i}")
+        router = self.add("ours-router", [self.binary, "--port", "{port}", "--configdb", f"config/127.0.0.1:{config.port}"])
+        for i, s in enumerate(shards): command(router, {"addShard": f"shard{i}/127.0.0.1:{s.port}"})
+        return router
     def make_auth(self):
         if not self.ca: self.certificates()
         pair = Pair(*self.both("auth", "--auth", "--tlsMode", "preferTLS", "--tlsCertificateKeyFile", self.server_pem, "--tlsCAFile", self.ca, "--tlsAllowConnectionsWithoutCertificates"), auth=True, ca=self.ca, client_pem=self.client_pem)

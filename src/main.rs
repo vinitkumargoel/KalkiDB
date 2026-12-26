@@ -7,6 +7,7 @@ mod bson;
 mod btree;
 mod bulk;
 mod check;
+mod cluster;
 mod cmd;
 mod collation;
 mod compress;
@@ -25,6 +26,8 @@ mod index;
 mod lock;
 mod log;
 mod member;
+mod mesh;
+mod moving;
 mod mvcc;
 mod net;
 mod oplog;
@@ -39,10 +42,13 @@ mod regex;
 mod repl;
 mod replay;
 mod rights;
+mod route;
+mod router;
 mod search;
 mod server;
 mod session;
 mod shape;
+mod shard;
 mod spec;
 mod state;
 mod status;
@@ -74,6 +80,11 @@ Replica sets (transactions and change streams need one, if only of one member):
   --replSet <name>   be a member of the replica set with this name; replSetInitiate starts it
   --keyFile <file>   the secret by which the members know each other, the same for all; turns on --auth
   --oplogSize <n>    megabytes of changes kept for other members and change streams (default: 990)
+
+Sharded clusters (each shard and the config servers are replica sets; clients talk to a router):
+  --shardsvr         with --replSet: this set is to be a shard, which addShard makes it
+  --configsvr        with --replSet: this set keeps what the cluster knows about itself
+  --configdb <set/host:port,...>  be a router, for the cluster that these config servers belong to; it keeps no data
 
 Encrypted connections:
   --tlsMode <mode>   disabled, allowTLS, preferTLS (both: plain and encrypted ones) or requireTLS (default: disabled)
@@ -137,6 +148,7 @@ fn main() {
     let mut max = None;
     let mut tls = tls::Options::default();
     let (mut set, mut oplog) = (None, 990u64);
+    let (mut role, mut config) = (mesh::Part::None, None);
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut seen = std::collections::HashSet::new();
     let mut args = std::env::args().skip(1);
@@ -145,6 +157,7 @@ fn main() {
         if k != "--setParameter" && !seen.insert(k.clone()) {
             fail(format!("{k} is given twice"));
         }
+        let mut part = |p| if std::mem::replace(&mut role, p) != mesh::Part::None { fail("only one of --shardsvr, --configsvr and --configdb can be given") };
         let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| fail(format!("{k} needs a value")));
         match &k[..] {
             "--dbpath" => dir = val(),
@@ -158,6 +171,12 @@ fn main() {
                 }
             }
             "--auth" => auth = true,
+            "--shardsvr" => part(mesh::Part::Shard),
+            "--configsvr" => part(mesh::Part::Config),
+            "--configdb" => {
+                part(mesh::Part::Router);
+                config = Some(mesh::Set::new("config", &val()).unwrap_or_else(|e| fail(format!("--configdb {}", e.msg))));
+            }
             "--keyFile" => {
                 auth::read_key(&val()).unwrap_or_else(|e| fail(e));
                 (auth, key) = (true, true);
@@ -172,6 +191,19 @@ fn main() {
     }
     if auth && set.is_some() && !key {
         fail("--keyFile is required when --auth is used with --replSet: with it, the members of the set sign in to each other");
+    }
+    match role {
+        mesh::Part::Shard | mesh::Part::Config if set.is_none() => fail("--shardsvr and --configsvr need --replSet"),
+        mesh::Part::Router if set.is_some() => fail("--configdb and --replSet cannot be given together: a router keeps no data"),
+        mesh::Part::Router if seen.contains("--dbpath") => fail("--configdb and --dbpath cannot be given together: a router keeps no data"),
+        _ => {}
+    }
+    let mut own_dir = None;
+    if role == mesh::Part::Router {
+        // its few files are gone when it ends
+        dir = std::env::temp_dir().join(format!("sandpiperdb-router-{}-{port}", std::process::id())).to_string_lossy().into_owned();
+        own_dir = Some(dir.clone());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     let mut files = 1024;
     // SAFETY: simple process settings; the handler only sets a flag.
@@ -204,7 +236,10 @@ fn main() {
     db.oplog.store(oplog << 20, Release);
     repl.iter().for_each(|r| r.limit(&db));
     state::load(&db).unwrap_or_else(|e| fail(format!("{dir}: {}", e.msg)));
-    let srv = Arc::new(cmd::Server::new(db, repl, auth, port, tls, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64)));
+    let srv = Arc::new(cmd::Server::new(db, repl, auth, port, tls, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64), (role != mesh::Part::None).then(|| mesh::Mesh::new(role, config))));
+    if role != mesh::Part::None {
+        mesh::meet(&srv);
+    }
     let (n, docs) = {
         let c = srv.db.catalog().unwrap();
         (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())
@@ -216,7 +251,9 @@ fn main() {
         if auth { "" } else { ", no sign-in required" }
     );
     server::say('I', "CONTROL", &msg);
-    if let Err(e) = net::serve(srv, &bind, threads, parsed) {
+    let end = net::serve(srv, &bind, threads, parsed);
+    own_dir.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
+    if let Err(e) = end {
         fail(format!("{bind}:{port}: {e}"));
     }
 }

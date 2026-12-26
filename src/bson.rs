@@ -110,6 +110,10 @@ pub fn iter(doc: &[u8]) -> Iter<'_> {
     let n = doc.first_chunk().map_or(0, |n| u32::from_le_bytes(*n) as usize);
     Iter { rest: doc.get(4..n.wrapping_sub(1)).unwrap_or(&[]) }
 }
+/// The same for elements that have no document around them.
+pub fn elements(p: &[u8]) -> Iter<'_> {
+    Iter { rest: p }
+}
 impl<'a> Iterator for Iter<'a> {
     type Item = El<'a>;
     #[inline]

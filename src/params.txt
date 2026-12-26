@@ -56,6 +56,7 @@ minSnapshotHistoryWindowInSeconds i sre 300 >=0
 notablescan b sre false
 opensslCipherConfig s s HIGH:!EXPORT:!aNULL@STRENGTH
 opensslCipherSuiteConfig s s -
+orphanCleanupDelaySecs i sre 900 >=0
 periodicNoopIntervalSecs i s 10
 planCacheSize s sr 5%
 quiet b sr false

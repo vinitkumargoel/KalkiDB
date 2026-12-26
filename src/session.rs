@@ -29,6 +29,9 @@ fn provenance(of: &str, e: &El) -> Res<()> {
 
 /// Commands that write, and so take a write concern.
 pub fn writes(name: &str) -> bool {
+    if crate::mesh::part() != crate::mesh::Part::None && (name.starts_with('_') || crate::cluster::theirs(name)) {
+        return true;
+    }
     matches!(
         name,
         "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "aggregate" | "applyOps" | "appendOplogNote"

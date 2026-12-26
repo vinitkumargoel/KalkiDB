@@ -70,16 +70,36 @@ impl Peer {
     /// The same, for as long as `go` says so.
     pub fn call_while(&mut self, body: &[u8], most: Duration, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
         let end = Instant::now() + most;
-        let mut m = Vec::with_capacity(body.len() + 21);
-        m.extend_from_slice(&(body.len() as u32 + 21).to_le_bytes());
+        self.send(body, &[], most)?;
+        let d = self.recv(end, go)?;
+        if get(&d, b"ok").is_some_and(|k| k.truthy()) {
+            return Ok(d);
+        }
+        err(opt_int(&d, "code", 8) as i32, opt_str(&d, "errmsg").unwrap_or("failed"))
+    }
+    /// Sends a command, with lists of documents beside it.
+    pub fn send(&mut self, body: &[u8], seqs: &[(&str, &[u8])], most: Duration) -> Res<()> {
+        let more: usize = seqs.iter().map(|(k, d)| k.len() + d.len() + 6).sum();
+        let mut m = Vec::with_capacity(body.len() + 21 + more);
+        m.extend_from_slice(&((body.len() + 21 + more) as u32).to_le_bytes());
         m.extend_from_slice(&1u32.to_le_bytes());
         m.extend_from_slice(&0u32.to_le_bytes());
         m.extend_from_slice(&2013u32.to_le_bytes());
         m.extend_from_slice(&[0; 5]);
         m.extend_from_slice(body);
+        for (k, d) in seqs {
+            m.push(1);
+            m.extend_from_slice(&((k.len() + d.len() + 5) as u32).to_le_bytes());
+            m.extend_from_slice(k.as_bytes());
+            m.push(0);
+            m.extend_from_slice(d);
+        }
         self.line.sock().set_write_timeout(Some(most)).or_else(lost)?;
         self.line.sock().set_read_timeout(Some(most)).or_else(lost)?; // a handshake reads as well
-        self.line.write(&m).or_else(lost)?;
+        self.line.write(&m).or_else(lost)
+    }
+    /// Waits for the answer to what was sent, whatever it says.
+    pub fn recv(&mut self, end: Instant, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
         let mut head = [0; 21];
         self.fill(&mut head, end, go)?;
         let len = rd32(&head) as usize;
@@ -91,10 +111,15 @@ impl Peer {
         if validate(&d, 0).map_or(0, <[u8]>::len) != d.len() {
             return err(UNREACHABLE, "the answer is damaged");
         }
-        if get(&d, b"ok").is_some_and(|k| k.truthy()) {
-            return Ok(d);
-        }
-        err(opt_int(&d, "code", 8) as i32, opt_str(&d, "errmsg").unwrap_or("failed"))
+        Ok(d)
+    }
+    /// Is an idle connection still open, with nothing in it?
+    pub fn quiet(&mut self) -> bool {
+        let s = self.line.sock();
+        let _ = s.set_nonblocking(true);
+        let r = s.peek(&mut [0]);
+        let _ = s.set_nonblocking(false);
+        matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     }
     fn fill(&mut self, mut b: &mut [u8], end: Instant, go: &dyn Fn() -> bool) -> Res<()> {
         while !b.is_empty() {

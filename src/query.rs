@@ -42,6 +42,8 @@ pub enum M {
     Sample(f64),
     /// $text, answered through the collection's text index.
     Text(std::sync::Arc<Find>),
+    /// The part of a sharded collection that a command may see.
+    Part(crate::shard::Piece),
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Path {
@@ -514,6 +516,7 @@ impl M {
             M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| expr::truthy(&v.el())),
             M::Sample(r) => expr::random() < *r,
             M::Text(f) => root.t == DOC && f.score(root.v).is_some(),
+            M::Part(p) => p.matches(root.v),
         }
     }
     /// Tests an array's item. A filter on fields reads an item that is an array as if it were a document.

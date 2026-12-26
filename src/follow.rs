@@ -258,6 +258,8 @@ fn entries(db: &Db, names: &mut Reader, log: &Log, group: &[At], out: &mut Vec<V
 pub enum Tap {
     Oplog(Oplog),
     Stream(Box<Stream>),
+    /// Other servers.
+    Far(Box<crate::router::Merge>),
 }
 pub enum Step {
     /// There may be more at once.
@@ -272,6 +274,7 @@ impl Tap {
         match self {
             Tap::Oplog(x) => x.fill(env, out),
             Tap::Stream(x) => x.fill(env, out),
+            Tap::Far(m) => m.fill(out),
         }
     }
     pub fn token(&self) -> Option<Token> {
@@ -281,6 +284,7 @@ impl Tap {
         match self {
             Tap::Oplog(x) => x.tail,
             Tap::Stream(_) => true,
+            Tap::Far(m) => m.tails(),
         }
     }
 }
@@ -405,7 +409,7 @@ impl Token {
         }
         s + "04"
     }
-    fn read(s: &str) -> Option<Token> {
+    pub fn read(s: &str) -> Option<Token> {
         let s = s.strip_prefix("82")?.strip_suffix("04")?;
         let (ts, rest) = s.split_at_checked(16)?;
         let mut t = Token::before(u64::from_str_radix(ts, 16).ok()?);

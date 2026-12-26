@@ -282,7 +282,7 @@ pub fn filter_fields(m: &M, out: &mut Vec<String>) -> bool {
             out.push(p.s.clone());
             !matches!(x, P::Exists | P::Elem(_) | P::Size(_)) && !matches!(x, P::Type(t) if t.contains(&NULL))
         }
-        M::Expr(_) | M::Sample(_) | M::Text(_) => false,
+        M::Expr(_) | M::Sample(_) | M::Text(_) | M::Part(_) => false,
     }
 }
 
@@ -1065,4 +1065,21 @@ impl Access {
             Access::Or(v) => v.iter().map(Access::summary).collect::<Vec<_>>().join(", "),
         }
     }
+}
+/// The only values a filter allows a path to have. None: it says nothing of the kind.
+pub fn values_of(m: &M, path: &str) -> Option<Vec<V<'static>>> {
+    let mut ps = vec![];
+    preds(m.conjuncts(), &mut ps);
+    ps.iter().filter(|p| p.path == path && p.elem.is_none()).find_map(|p| match p.p {
+        P::Cmp(Cmp::Eq, v) => Some(vec![v.clone().owned()]),
+        P::In(v, r) if r.is_empty() => Some(v.iter().map(|v| v.clone().owned()).collect()),
+        _ => None,
+    })
+}
+/// The ranges, as keys, in which a filter allows a path's value to be, where that is no array.
+pub fn ranges_of(m: &M, path: &str) -> Option<Vec<Range>> {
+    let mut ps = vec![];
+    preds(m.conjuncts(), &mut ps);
+    let all = ps.iter().filter(|p| p.path == path && p.elem.is_none()).filter_map(|p| bounds(p.p, None)).reduce(|a, b| both(a, &b))?;
+    Some(all.iter().map(|i| i.range(false)).collect())
 }
