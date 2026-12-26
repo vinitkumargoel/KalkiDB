@@ -115,7 +115,9 @@ pub fn describe(old: Option<&[u8]>, new: Option<&[u8]>, images: bool) {
         if let (Some(a), Some(b), false) = (old, new, n.replacement) {
             let on: Vec<&Touched> = n.touched.iter().collect();
             diff(a, b, (!on.is_empty()).then_some((&on[..], 0)), &mut n.diff);
-            if on.is_empty() && n.diff.len() + 15 > b.len() {
+            // a pipeline that gives the same document again counts as one that takes its _id away
+            let size = if a == b { 19 } else { n.diff.len() };
+            if on.is_empty() && size + 15 >= b.len() {
                 // a pipeline's change that takes more room than the document, by MongoDB's count
                 n.whole = true;
                 n.diff.clear();
@@ -254,8 +256,27 @@ fn how(w: &El, n: &El, on: On) -> How {
 /// The difference between two versions of a document in the oplog's own form: d (removed), u (changed), i (new) and s<field>
 /// for a difference inside a field.
 pub fn diff(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
-    let d = o.begin();
     let (mut gone, mut changed, mut made, mut inner) = (vec![], vec![], vec![], vec![]);
+    if on.is_none() {
+        // as MongoDB does it: a field that isn't where it was, compared with its neighbours, counts as removed and made again
+        let mut news = iter(new).peekable();
+        for w in iter(old) {
+            match news.next_if(|n| n.key == w.key) {
+                Some(n) if w.t == n.t && w.v == n.v => {}
+                Some(n) => match how(&w, &n, on) {
+                    How::Inside(b) => inner.push((n.key, b)),
+                    How::Whole => changed.push(n),
+                },
+                None => gone.push(w),
+            }
+        }
+        made.extend(news);
+        if !gone.is_empty() {
+            let back: std::collections::HashSet<&[u8]> = made.iter().map(|n| n.key).collect();
+            gone.retain(|w| !back.contains(w.key));
+        }
+        return put(gone, changed, made, inner, o);
+    }
     // both versions mostly have the same fields in the same order
     let mut olds = iter(old);
     let mut ahead: Vec<El> = vec![];
@@ -279,13 +300,15 @@ pub fn diff(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
             },
         }
     }
-    if on.is_some() {
-        // operators go through their paths in order
-        inner.sort_by(|a, b| seg_cmp(a.0, b.0));
-        changed.sort_by(|a, b| seg_cmp(a.key, b.key));
-    }
+    // operators go through their paths in order
+    inner.sort_by(|a, b| seg_cmp(a.0, b.0));
+    changed.sort_by(|a, b| seg_cmp(a.key, b.key));
     gone.extend(ahead);
     gone.extend(olds);
+    put(gone, changed, made, inner, o)
+}
+fn put(gone: Vec<El>, changed: Vec<El>, made: Vec<El>, inner: Vec<(&[u8], Vec<u8>)>, o: &mut Vec<u8>) {
+    let d = o.begin();
     if !gone.is_empty() {
         let x = o.begin_el(DOC, b"d");
         gone.iter().for_each(|e| o.raw(BOOL, e.key, &[0]));

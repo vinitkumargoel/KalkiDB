@@ -1223,7 +1223,7 @@ pub fn total(db: &Db, c: &Coll, run: &Run) -> Res<i64> {
 /// A collection's data on its way to be changed: for good, or as part of a transaction.
 pub struct Target<'a> {
     pub d: &'a mut Data,
-    db: &'a Db,
+    pub db: &'a Db,
     pub c: &'a Coll,
     view: Option<&'a View>,
 }
