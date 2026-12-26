@@ -2752,8 +2752,9 @@ struct Changed {
     modified: bool,
 }
 /// Stores a document's new version. `by`: the command, and whether it may leave documents invalid.
-fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], by: (&str, bool)) -> Res<Changed> {
-    if new == old {
+/// `wrote`: it counts as a change even when the document is the same. The oplog and change streams then tell it.
+fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], wrote: bool, by: (&str, bool)) -> Res<Changed> {
+    if new == old && !(wrote && d.db.log.replicated()) {
         return Ok(Changed { modified: false });
     }
     let new = fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
@@ -2914,7 +2915,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         let mut changed = 0;
                         exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
                             let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
-                            changed += (put(d, rid, old, &new, by)?.modified | wrote) as i64;
+                            changed += (put(d, rid, old, &new, wrote, by)?.modified | wrote) as i64;
                             hits += 1;
                             Ok(())
                         })
@@ -2922,7 +2923,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         modified = changed;
                     } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                         let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
-                        Ok(put(d, rid, old, &new, by)?.modified | wrote)
+                        Ok(put(d, rid, old, &new, wrote, by)?.modified | wrote)
                     })
                     .map_err(|e| refused(e, by.0))?
                     {
@@ -3163,10 +3164,10 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     exec::emit(old, &proj, &q.filter, o)?;
                     return d.remove(rid, old);
                 };
-                let (doc, _) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
+                let (doc, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                 o.raw(DOC, b"value", &[]);
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
-                put(d, rid, old, &doc, by)?;
+                put(d, rid, old, &doc, wrote, by)?;
                 Ok(())
             })
             .map_err(|e| refused(e, by.0))?
