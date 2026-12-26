@@ -175,6 +175,8 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --bind_ip <addr>   addresses to listen on, separated by commas (default: 127.0.0.1; 0.0.0.0 for every one)
   --threads <n>      event loops (default: one per core)
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
+  --memoryLimit <n>  megabytes that indexes may take before new documents are refused, 0 for any amount (default: three
+                     quarters of the machine's or container's memory, less if that is small)
   --auth             require users to sign in
   --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
                      opening it to other machines needs --auth
@@ -222,6 +224,25 @@ Environment:
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Relaxed);
+}
+/// A page of a mapped file could not be read. Says which, and lets the signal end the process, as nobody can go on without it.
+/// Only what a signal handler may do: no memory, no locks.
+extern "C" fn on_bad_page(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    use std::io::Write;
+    let mut buf = [0u8; 256];
+    let mut left = &mut buf[..];
+    // SAFETY: the kernel hands over a valid siginfo_t.
+    let addr = unsafe { (*info).si_addr() } as usize;
+    let _ = match log::place_of(addr) {
+        Some((slot, at)) => writeln!(left, "fatal: data file {slot:05}.seg can't be read at byte {at}: the disk failed there, or the file was cut short"),
+        None => writeln!(left, "fatal: memory at {addr:#x} can't be read"),
+    };
+    let n = 256 - left.len();
+    // SAFETY: plain system calls. The instruction runs again once this returns, and the signal then does what it does by default.
+    unsafe {
+        libc::write(2, buf.as_ptr().cast(), n);
+        libc::signal(libc::SIGBUS, libc::SIG_DFL);
+    }
 }
 /// Has the process been asked to stop?
 pub fn stopped() -> bool {
@@ -323,6 +344,7 @@ fn main() {
             "--bind_ip" => bind = val(),
             "--threads" => threads = val().parse().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| fail("--threads needs a number from 1")),
             "--maxConns" => max = Some(val().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--maxConns needs a number from 1"))),
+            "--memoryLimit" => work::limit_indexes(val().parse::<u64>().ok().filter(|n| *n < 1 << 40).unwrap_or_else(|| fail("--memoryLimit needs a number of megabytes")) << 20),
             "--networkMessageCompressors" => {
                 if !compress::choose(&val()) {
                     fail("--networkMessageCompressors takes snappy, zstd and zlib, separated by commas, or disabled");
@@ -375,12 +397,16 @@ fn main() {
         let _ = std::fs::remove_dir_all(&dir);
     }
     let mut files = 1024;
-    // SAFETY: simple process settings; the handler only sets a flag.
+    // SAFETY: simple process settings; the handlers do only what they may.
     unsafe {
         for s in [libc::SIGTERM, libc::SIGINT] {
             libc::signal(s, on_signal as *const () as libc::sighandler_t);
         }
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut a: libc::sigaction = std::mem::zeroed();
+        a.sa_sigaction = on_bad_page as *const () as libc::sighandler_t;
+        a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
         // few arenas: idle memory in each would add up
         libc::mallopt(libc::M_ARENA_MAX, 4);
         let mut r: libc::rlimit = std::mem::zeroed();

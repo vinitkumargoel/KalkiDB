@@ -1694,15 +1694,15 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (was, before) = ({ let d = c.read(); d.ready().count() + (d.clustered.is_none() && !d.loose) as usize }, c.read_defs());
     // in a list, "*" means all of them when it comes first, and nothing elsewhere
     let all = which.as_str() == Some("*") || which.t == ARRAY && iter(which.v).next().is_some_and(|e| e.as_str() == Some("*"));
+    let mut d = cx.srv.db.take(&c)?;
+    let mut gone = vec![];
     {
-        let mut d = c.write();
         check_live(&c)?;
         let one = [which];
         let list: Vec<El> = if which.t == ARRAY { iter(which.v).collect() } else { one.to_vec() };
         if all && !list.iter().any(|e| e.as_str() == Some("_id_")) {
-            d.idx.retain(|i| !i.done());
+            gone.extend(d.ready().map(|i| i.def.name.clone()));
         } else {
-            let mut gone = vec![];
             for e in list {
                 if let Some(name) = &d.clustered
                     && (e.as_str() == Some(name) || e.t == DOC && is_id_key(e.v))
@@ -1719,10 +1719,18 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 }
                 gone.extend(same.iter().map(|i| i.name.clone()));
             }
-            d.idx.retain(|i| !gone.contains(&i.def.name));
         }
-        c.note(&d);
     }
+    // with their places, as they come back when the catalog can't be written
+    let (mut out, mut i) = (vec![], 0);
+    while i < d.idx.len() {
+        if d.idx[i].done() && gone.contains(&d.idx[i].def.name) {
+            out.push((i, d.idx.remove(i)));
+        } else {
+            i += 1;
+        }
+    }
+    c.note(&d);
     let after = c.read_defs();
     before.iter().filter(|d| !after.contains(d)).for_each(|d| oplog::unindexed(&c, d));
     if before.len() == after.len() {
@@ -1733,7 +1741,12 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return Ok(());
     }
     let cat = cx.srv.db.change_catalog();
-    cx.srv.db.save(&cat)?;
+    if let Err(e) = cx.srv.db.save(&cat) {
+        out.into_iter().rev().for_each(|(i, x)| d.idx.insert(i, x));
+        c.note(&d);
+        return Err(e);
+    }
+    drop(d);
     c.altered.store(cx.srv.db.log.last().ts, Release);
     o.int("nIndexesWas", was as i64);
     if all {
@@ -2042,10 +2055,12 @@ fn index_change(cx: &mut Cx, c: &Coll, i: &El) -> Res<Option<(String, Vec<u8>)>>
     Ok((!is_empty(&did)).then_some((n, did)))
 }
 fn change_index(cx: &Cx, c: &Coll, name: &str, did: &[u8]) -> Res<()> {
+    let mut d = cx.srv.db.take(c)?;
+    let was;
     {
-        let mut d = cx.srv.db.take(c)?;
         check_live(c)?;
         let Some(ix) = d.idx.iter_mut().find(|i| i.def.name == name) else { return err(27, format!("cannot find index {name} for ns {}", c.ns)) };
+        was = (ix.def.ttl, ix.def.hidden, ix.def.prepare, ix.def.unique);
         for e in iter(did) {
             match e.key {
                 b"expireAfterSeconds_new" => ix.def.ttl = Some(e.whole()),
@@ -2064,7 +2079,12 @@ fn change_index(cx: &Cx, c: &Coll, name: &str, did: &[u8]) -> Res<()> {
         c.note(&d);
     }
     let cat = cx.srv.db.change_catalog();
-    cx.srv.db.save(&cat)?;
+    if let Err(e) = cx.srv.db.save(&cat) {
+        d.idx.iter_mut().filter(|i| i.def.name == name).for_each(|i| (i.def.ttl, i.def.hidden, i.def.prepare, i.def.unique) = was);
+        c.note(&d);
+        return Err(e);
+    }
+    drop(d);
     c.altered.store(cx.srv.db.log.last().ts, Release);
     Ok(())
 }

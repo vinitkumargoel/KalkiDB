@@ -293,7 +293,11 @@ pub fn machine() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
         // SAFETY: plain queries.
-        let all = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * libc::sysconf(libc::_SC_PAGESIZE) as u64 };
+        let all = unsafe {
+            let mut r: libc::rlimit = std::mem::zeroed();
+            let most = if libc::getrlimit(libc::RLIMIT_DATA, &mut r) == 0 { r.rlim_cur as u64 } else { u64::MAX };
+            most.min(libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * libc::sysconf(libc::_SC_PAGESIZE) as u64)
+        };
         let group = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
         group.iter().filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok()).fold(all, u64::min)
     })
@@ -328,6 +332,72 @@ fn limits_of(line: &str) -> Vec<String> {
         _ => return vec![],
     };
     std::path::Path::new(path).ancestors().map(|p| format!("{root}{}/{file}", p.display().to_string().trim_end_matches('/'))).collect()
+}
+/// What all indexes and lookup tables hold.
+static INDEXED: AtomicUsize = AtomicUsize::new(0);
+/// What they may hold, in bytes. 0: not decided yet.
+static MOST_INDEXED: AtomicU64 = AtomicU64::new(0);
+/// Sets how much memory indexes may take before documents that need more are refused. 0: any amount.
+pub fn limit_indexes(bytes: u64) {
+    MOST_INDEXED.store(if bytes == 0 { u64::MAX } else { bytes }, Relaxed);
+}
+/// Bytes held by indexes and lookup tables, and how many they may hold. They are built again at every start, so what has
+/// grown beyond the memory there is would keep the server from starting.
+pub fn indexed() -> (u64, u64) {
+    let most = match MOST_INDEXED.load(Relaxed) {
+        0 => {
+            // what the server needs besides does not shrink with the machine
+            let n = (machine() / 4 * 3).min(machine().saturating_sub(128 << 20)).max(machine() / 4);
+            MOST_INDEXED.store(n, Relaxed);
+            n
+        }
+        n => n,
+    };
+    (INDEXED.load(Relaxed) as u64, most)
+}
+/// Memory that indexes do not take yet.
+pub fn spare() -> usize {
+    machine().saturating_sub(indexed().0) as usize
+}
+#[inline]
+pub fn crowded() -> bool {
+    let (n, most) = indexed();
+    n >= most
+}
+/// Refuses what would make the indexes grow once they take all the memory they may.
+#[inline]
+pub fn grow() -> Res<()> {
+    if crowded() { no_room() } else { Ok(()) }
+}
+#[cold]
+fn no_room() -> Res<()> {
+    let (n, most) = indexed();
+    err(146, format!("The indexes take {} MB of memory, and the limit is {} MB: delete documents or indexes, or start the server with a higher --memoryLimit", n >> 20, most >> 20))
+}
+/// The part of INDEXED that one index or table has reported.
+#[derive(Default)]
+pub struct Share(usize);
+impl Share {
+    /// Reports what it holds now, unless that has hardly changed: all threads count in one place.
+    #[inline]
+    pub fn now(&mut self, n: usize) {
+        if n.abs_diff(self.0) >= 1 << 14 {
+            self.set(n);
+        }
+    }
+    fn set(&mut self, n: usize) {
+        if n > self.0 {
+            INDEXED.fetch_add(n - self.0, Relaxed);
+        } else {
+            INDEXED.fetch_sub(self.0 - n, Relaxed);
+        }
+        self.0 = n;
+    }
+}
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.set(0);
+    }
 }
 /// Memory held by a part of a command, given back when it goes.
 #[derive(Default)]

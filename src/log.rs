@@ -35,7 +35,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
@@ -469,6 +469,13 @@ fn write_list_to(dir: &Path, end: (u64, u64), seqs: impl Iterator<Item = u64>) -
     std::fs::rename(&new, dir.join("list"))?;
     File::open(dir)?.sync_all()
 }
+/// Where the newest log's files are mapped, for place_of().
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
+/// The slot and the position in its file that an address belongs to. Fit for a signal handler: it takes no lock and no memory.
+pub fn place_of(addr: usize) -> Option<(usize, usize)> {
+    let at = addr.checked_sub(Some(MAPPED.load(Relaxed)).filter(|&b| b != 0)?)?;
+    (at < SEG as usize * SLOTS).then_some((at / SEG as usize, at % SEG as usize))
+}
 
 impl Log {
     /// A log without any files yet. Reserves address space only.
@@ -478,6 +485,7 @@ impl Log {
         if base == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
+        MAPPED.store(base as usize, Relaxed);
         let segs = (0..SLOTS).map(|_| SegInfo::default()).collect();
         Ok(Log {
             roomy: crate::work::machine() / 2,
@@ -640,6 +648,12 @@ impl Log {
                 }
                 file = log.own_file(slot, file, pos)?;
             }
+            if let Some(n) = found.get(&(seq + 1)).filter(|n| !n.3.safe && !only) {
+                // The process ended before it had flushed this segment. What is written from now on is confirmed on its own flush, so
+                // a power cut must not take this one, and with it all that follows.
+                file.sync_all()?;
+                std::os::unix::fs::FileExt::write_all_at(&File::options().write(true).open(log.path(n.0))?, &[1], 40)?;
+            }
             before.extend(last.take().map(|x: (usize, u64, u64, File)| (x.0, x.1)));
             last = Some((slot, *seq, pos, file));
             if found.is_empty() {
@@ -701,6 +715,7 @@ impl Log {
         if let Some((slot, seq, pos, file)) = last {
             (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, pos, Arc::new(file));
             t.file.sync_all()?;
+            File::open(&log.dir)?.sync_all()?;
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
             let (have, old) = (log.bytes(slot, from, pos).to_vec(), log.format(slot) < FORMAT);
@@ -773,15 +788,8 @@ impl Log {
     fn format(&self, slot: usize) -> u8 {
         self.bytes(slot, 25, 26)[0]
     }
-    /// The record at pos when it is whole and its checksum holds.
-    fn valid(&self, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
-        let old = match self.segs[slot].sums.load(Relaxed) {
-            0 => self.format(slot) < 2,
-            n => n == 1,
-        };
-        self.valid_by(if old { fold_1 } else { fold }, slot, pos, len)
-    }
-    fn valid_by(&self, fold: Fold, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
+    /// The record at pos when its sizes make sense. What it holds has not been looked at.
+    fn shaped(&self, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
         if pos + RHDR as u64 > len {
             return None;
         }
@@ -793,14 +801,44 @@ impl Log {
             return None;
         }
         let r = self.rec(slot as u64 * SEG + pos);
-        if a >> 28 & OP != 0 && r.tail.len() < STAMP {
-            return None;
-        }
+        (a >> 28 & OP == 0 || r.tail.len() >= STAMP).then_some(r)
+    }
+    /// The record at pos when it is whole and its checksum holds.
+    fn valid(&self, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
+        let old = match self.segs[slot].sums.load(Relaxed) {
+            0 => self.format(slot) < 2,
+            n => n == 1,
+        };
+        self.valid_by(if old { fold_1 } else { fold }, slot, pos, len)
+    }
+    fn valid_by(&self, fold: Fold, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
+        let r = self.shaped(slot, pos, len)?;
+        // SAFETY: inside the file, as shaped() found.
+        let h = unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG + pos), RHDR) };
+        let a = rd32(h);
         let mut sum = checksum(fold, a, r.coll, r.rid, r.data);
         if let Some(s) = r.stamp() {
             sum ^= sum_extras(fold, r.extras()) ^ sum_stamp(fold, &s.bytes());
         }
         (sum == rd32(&h[12..])).then_some(r)
+    }
+    /// Is the record at off as it was written? For whoever makes a copy, which gets a checksum of its own.
+    pub fn intact(&self, off: u64) -> bool {
+        let slot = (off / SEG) as usize;
+        self.valid(slot, off % SEG, self.segs[slot].used.load(Acquire) as u64).is_some()
+    }
+    /// rec() for walking through a segment that may be damaged. None: there is no telling where the next record begins.
+    pub fn step(&self, off: u64) -> Option<Rec<'_>> {
+        let slot = (off / SEG) as usize;
+        self.shaped(slot, off % SEG, self.segs[slot].used.load(Acquire) as u64)
+    }
+    /// The first damaged record of a segment.
+    pub fn damage(&self, slot: usize) -> Option<u64> {
+        let (mut off, end) = (Log::first(slot), self.end(slot));
+        while off < end && self.intact(off) {
+            off += self.rec(off).size;
+        }
+        (off < end).then_some(off)
     }
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
@@ -1080,14 +1118,10 @@ impl Log {
     /// Deletes retired segments that neither a snapshot nor a rollback to `safe` can need. Returns how many.
     pub fn drop_retired(&self, safe: u64) -> io::Result<usize> {
         let upto = self.oldest.load(Acquire).min(safe);
-        let go: Vec<usize> = {
-            let mut e = self.emptied.lock().unwrap();
-            let go = e.iter().filter(|x| x.1 <= upto).map(|x| x.0).collect();
-            e.retain(|x| x.1 > upto);
-            go
-        };
+        let go: Vec<usize> = self.emptied.lock().unwrap().iter().filter(|x| x.1 <= upto).map(|x| x.0).collect();
         for &slot in &go {
             self.release(slot)?;
+            self.emptied.lock().unwrap().retain(|x| x.0 != slot);
         }
         Ok(go.len())
     }
@@ -1231,7 +1265,8 @@ impl Log {
             self.push();
             let _still = self.push_lock.lock().unwrap();
             let mut t = self.tail.lock().unwrap();
-            if !t.left.is_empty() {
+            // (what is left may be empty: the segment was full, and the record that was to begin the next one was refused)
+            if !t.left.is_empty() && self.pushed.load(Acquire) < self.written() {
                 continue; // a segment filled up since the push
             }
             break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire), t.pushed_ts, (t.seq, t.pushed))
@@ -1365,11 +1400,14 @@ impl Log {
     /// Deletes a sealed segment nothing points into any more.
     pub fn release(&self, slot: usize) -> io::Result<()> {
         let _alone = self.reading.write().unwrap();
+        let seq = self.segs[slot].seq.swap(0, AcqRel);
+        if let Err(e) = self.write_list(None).and_then(|_| std::fs::remove_file(self.path(slot))) {
+            // Its records come back with a restart, so the deletions that belong to them have to stay.
+            self.segs[slot].seq.store(seq, Release);
+            return Err(e);
+        }
         self.marks.lock().unwrap().retain(|m| (m.1 / SEG) as usize != slot);
-        self.segs[slot].seq.store(0, Release);
         self.segs[slot].entries.store(0, Relaxed);
-        self.write_list(None)?;
-        std::fs::remove_file(self.path(slot))?;
         self.unmap(slot)?;
         self.tail.lock().unwrap().free.push(slot as u32);
         Ok(())

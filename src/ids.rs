@@ -2,6 +2,7 @@
 //!
 //! Every document has an entry in both, so their size decides what a collection costs in memory: about 9 bytes a document
 //! while its data lies together, 10 when it is spread out.
+use crate::work::Share;
 use crate::bson::*;
 use crate::log::{Log, prefetch};
 
@@ -404,6 +405,9 @@ pub struct Ids {
     pages: Vec<Page>,
     pool: Pool,
     pub count: usize,
+    /// Documents added and removed since `share` was brought up to date.
+    steps: usize,
+    share: Share,
 }
 /// The part of a hash that is kept.
 #[inline(always)]
@@ -571,6 +575,16 @@ impl Ids {
         }
         let p = &mut self.pages[at];
         p.add(&mut self.pool, h & ((1 << p.bits().0) - 1), rid);
+        self.tally();
+    }
+    /// Adding up what the table holds takes a while, so that is done once it can have changed by a few percent.
+    #[inline]
+    fn tally(&mut self) {
+        self.steps += 1;
+        if self.steps > 1024.max(self.count / 64) {
+            self.steps = 0;
+            self.share.now(self.mem());
+        }
     }
     /// Splits the page for h. False: it has to grow instead.
     fn split(&mut self, at: usize, h: u64) -> bool {
@@ -602,6 +616,7 @@ impl Ids {
         p.remove(&mut self.pool, h & ((1 << p.bits().0) - 1), rid);
         self.loc.set(self.place(rid), None);
         self.count -= 1;
+        self.tally();
         if self.count == 0 {
             *self = if self.up { Ids { base: self.at(self.len() as i64), up: true, ..Ids::default() } } else { Ids::default() };
         } else if self.up {
@@ -657,6 +672,8 @@ impl Ids {
     pub fn join(&mut self, t: Ids) {
         debug_assert_eq!(self.count, t.count);
         (self.free, self.dir, self.depth, self.pages, self.pool, self.count) = (t.free, t.dir, t.depth, t.pages, t.pool, t.count);
+        self.steps = 0;
+        self.share.now(self.mem());
     }
     pub fn mem(&self) -> usize {
         let pages = self.pages.capacity() * size_of::<Page>() + self.pages.iter().map(|p| p.rest.as_ref().map_or(0, |r| size_of::<Vec<u32>>() + r.capacity() * 4)).sum::<usize>() + self.pool.mem();

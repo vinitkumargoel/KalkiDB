@@ -1132,7 +1132,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     // _id order or ranges use an index built on first need
     let wants_id = hinted.as_deref() == Some("_id_") || ps.iter().any(|p| p.path == "_id" && bounds(p.p, d.rule).is_some()) || w.sort.first().is_some_and(|s| s.0.s == "_id");
-    if wants_id && (w.only.is_none() || may("_id_", &crate::store::id_key())) && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
+    if wants_id && (w.only.is_none() || may("_id_", &crate::store::id_key())) && !crate::work::crowded() && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
         return Ok(Choice::NeedById);
     }
     let wild = d.ready().find_map(|i| match &i.def.kind {

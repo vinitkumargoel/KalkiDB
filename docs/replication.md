@@ -17,6 +17,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **Records without a trailer** are copies the cleaner moved. They are not in the oplog.
 - **Catalog changes** are records too: MongoDB's command for the oplog, and the catalog entry it led to for other members.
 - **Size:** the cleaner leaves the newest `--oplogSize` megabytes of segments alone. That is the oplog.
+  While a new member makes its first copy, the log from where that has got to is kept too, up to 8 GB more.
 
 ## Transactions
 
@@ -88,7 +89,9 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 2. A member never votes twice in a term, and never forgets a vote (on disk before the answer).
 3. The log of a member is a prefix of the primary's log up to its last common optime, in the same order.
 4. A transaction is visible as a whole or not at all: to snapshots, to secondaries, after a crash and after a rollback.
-5. A segment is deleted only if no snapshot, no uncommitted copy and no first sync still needs it.
+5. A segment is deleted only if no snapshot and no uncommitted copy still needs it. For a first sync it is kept as well, but only as long as that
+   takes up to 8 GB more than the oplog, the disk has room, and the new member has asked for something in the last ten minutes. After that
+   the first sync starts over.
 
 ## Not the same as MongoDB
 
