@@ -88,7 +88,7 @@ fn refused(name: &str, at: &At) -> Res<Stage> {
         }
         "$shardedDataDistribution" => err(6789101, format!("The {name} stage can only be run on router")),
         "$setMetadata" | "$mergeCursors" | "$queue" | "$setVariableFromSubPipeline" => internal(name),
-        n if n.starts_with("$_internal") => internal(n),
+        n if n.starts_with("$_internal") && n != "$_internalLimit" => internal(n),
         n => err(40324, format!("Unrecognized pipeline stage name: '{n}'")),
     }
 }
@@ -347,21 +347,33 @@ fn stats(ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8
     if let Some(k) = ["storageStats", "count", "queryExecStats"].iter().find(|k| c.is_none() && has(k)) {
         return err(NS_NOT_FOUND, format!("Unable to retrieve {k} in $collStats stage :: caused by :: Collection [{ns}] not found."));
     }
+    if has("operationStats") {
+        return err(9, "BSON field '$collStats.operationStats' is an unknown field.");
+    }
     let d = o.begin();
     o.str("ns", ns);
     o.str("host", host);
     o.date("localTime", now_ms());
     if has("latencyStats") {
-        // times are kept for the server as a whole, not for each collection
-        let histograms = opt_bool(opt_doc(want, "latencyStats"), "histograms", false);
+        let used = c.as_ref().map_or([0; 15], |c| c.used());
         let x = o.begin_el(DOC, b"latencyStats");
-        for k in ["commands", "reads", "writes", "transactions"] {
+        // the kinds of crate::store::USES
+        for (k, kinds) in [("commands", &[][..]), ("reads", &[0, 1, 5]), ("writes", &[2, 3, 4, 6]), ("transactions", &[])] {
+            let sum = |i: usize| kinds.iter().map(|k| used[2 * k + i]).sum::<u64>() as i64;
             let y = o.begin_el(DOC, k.as_bytes());
-            if histograms {
-                o.raw(ARRAY, b"histogram", EMPTY);
+            if opt_bool(opt_doc(want, "latencyStats"), "histograms", false) {
+                let took = c.as_ref().filter(|_| !kinds.is_empty()).map(|c| c.took(k == "writes")).unwrap_or_default();
+                let z = o.begin_el(ARRAY, b"histogram");
+                for (i, (micros, n)) in took.into_iter().enumerate() {
+                    let e = o.begin_el(DOC, &idx(i));
+                    o.i64("micros", micros as i64);
+                    o.i64("count", n as i64);
+                    o.end(e);
+                }
+                o.end(z);
             }
-            o.i64("latency", 0);
-            o.i64("ops", 0);
+            o.i64("latency", sum(1));
+            o.i64("ops", sum(0));
             o.i64("queryableEncryptionLatencyMicros", 0);
             o.end(y);
         }
@@ -383,8 +395,9 @@ fn stats(ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8
         if has("queryExecStats") {
             let x = o.begin_el(DOC, b"queryExecStats");
             let y = o.begin_el(DOC, b"collectionScans");
-            o.i64("total", 0);
-            o.i64("nonTailable", 0);
+            let n = c.used()[14] as i64;
+            o.i64("total", n);
+            o.i64("nonTailable", n);
             o.end(y);
             o.end(x);
         }

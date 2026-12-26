@@ -30,6 +30,8 @@ pub struct Proj {
     n: Node,
     /// There is a `a.$`: the first array on that path keeps only the item that matched.
     pub first: bool,
+    /// Computed fields that come last even if the document has them, see move_last.
+    last: Vec<Box<[u8]>>,
 }
 
 fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
@@ -315,7 +317,7 @@ impl Proj {
         let mut all = vec![];
         let mut n = vec![];
         added(d.v, "", d, &mut all).and_then(|_| all.iter().try_for_each(|(p, e)| put(&mut n, p, Child::Expr(expr::parse(e)?)))).map_err(|e| invalid(stage, e))?;
-        Ok(Proj { mode: Mode::Add, n, first: false })
+        Ok(Proj { mode: Mode::Add, n, first: false, last: vec![] })
     }
     pub fn unset(e: &El) -> Res<Proj> {
         const WANT: &str = "$unset specification must be a string or an array";
@@ -333,7 +335,7 @@ impl Proj {
         }
         let mut n = vec![];
         v.iter().try_for_each(|x| put(&mut n, key_str(x.str_bytes())?, Child::Drop)).map_err(|e| invalid("$unset", e))?;
-        Ok(Proj { mode: Mode::Exclude, n, first: false })
+        Ok(Proj { mode: Mode::Exclude, n, first: false, last: vec![] })
     }
     /// `find` allows $slice, $elemMatch and positional projections.
     pub fn parse(d: &[u8], find: bool) -> Res<Proj> {
@@ -352,7 +354,7 @@ impl Proj {
         if include && c.id.is_none() && !n.iter().any(|x| &*x.0 == b"_id") {
             n.insert(0, (b"_id"[..].into(), Child::Keep));
         }
-        Ok(Proj { mode: if include { Mode::Include } else { Mode::Exclude }, n, first: c.first })
+        Ok(Proj { mode: if include { Mode::Include } else { Mode::Exclude }, n, first: c.first, last: vec![] })
     }
     pub fn positional(&self) -> bool {
         self.first
@@ -371,6 +373,7 @@ impl Proj {
         let start = o.begin();
         // fields that are only computed come after the others, wherever the document has them
         let computed = |x: &(Box<[u8]>, Child)| self.mode == Mode::Include && matches!(x.1, Child::Expr(_) | Child::Elem(_));
+        let last = |k: &[u8]| !self.last.is_empty() && self.last.iter().any(|l| **l == *k) && std::ptr::eq(n, &self.n);
         let mut left = n.iter().filter(|x| !computed(x)).count();
         let mut fields = iter(doc);
         while (left > 0 || self.mode != Mode::Include)
@@ -390,7 +393,7 @@ impl Proj {
                 Child::Keep => o.el(&e),
                 Child::Drop => {}
                 Child::Expr(x) => {
-                    if self.mode != Mode::Include {
+                    if self.mode != Mode::Include && !last(e.key) {
                         x.put(c, e.key, o)?;
                     }
                 }
@@ -431,7 +434,7 @@ impl Proj {
                 work::spend(4 + doc.len() / 256)?;
             }
             match ch {
-                Child::Expr(x) if self.mode == Mode::Include || matches!(ch, Child::Expr(_)) && get(doc, k).is_none() => {
+                Child::Expr(x) if self.mode == Mode::Include || get(doc, k).is_none() || last(k) => {
                     x.put(c, k, o)?;
                 }
                 Child::Elem(m) if self.mode == Mode::Include => {
@@ -518,6 +521,60 @@ impl Proj {
             })
         }
         self.mode == Mode::Include && go(&self.n, "", out)
+    }
+    /// Is it an inclusion, which keeps nothing else?
+    pub fn includes(&self) -> bool {
+        self.mode == Mode::Include
+    }
+    /// An inclusion of these fields and _id.
+    pub fn only(names: &[String]) -> Proj {
+        let id = Some("_id").filter(|i| !names.iter().any(|n| n == i));
+        let n = id.into_iter().chain(names.iter().map(String::as_str)).map(|k| (k.as_bytes().into(), Child::Keep)).collect();
+        Proj { mode: Mode::Include, n, first: false, last: vec![] }
+    }
+    /// Adds the paths it computes. False: it is a kind of projection that only a find has.
+    pub fn computed(&self, out: &mut Vec<String>) -> bool {
+        fn go(n: &Node, pre: &str, out: &mut Vec<String>) -> bool {
+            n.iter().all(|(k, c)| {
+                let p = format!("{pre}{}", String::from_utf8_lossy(k));
+                match c {
+                    Child::Expr(_) => {
+                        out.push(p);
+                        true
+                    }
+                    Child::Sub(s) => go(s, &format!("{p}."), out),
+                    Child::Keep | Child::Drop => true,
+                    _ => false,
+                }
+            })
+        }
+        go(&self.n, "", out)
+    }
+    /// Adds the fields that its expressions read.
+    pub fn reads(&self, out: &mut Vec<String>) -> bool {
+        fn go(n: &Node, out: &mut Vec<String>) -> bool {
+            n.iter().all(|(_, c)| match c {
+                Child::Expr(x) => x.deps(out),
+                Child::Sub(s) => go(s, out),
+                _ => true,
+            })
+        }
+        go(&self.n, out)
+    }
+    /// Computed fields other than these come after all others, also where the document has them.
+    pub fn move_last(&mut self, but: &[String]) {
+        if self.mode == Mode::Add {
+            let last = self.n.iter().filter(|(k, c)| matches!(c, Child::Expr(_)) && &**k != b"_id" && !but.iter().any(|b| b.as_bytes() == &**k));
+            self.last = last.map(|x| x.0.clone()).collect();
+        }
+    }
+    /// The path that the value at a path after this projection has before it, if it is only a copy.
+    pub fn origin(&self, path: &str) -> Option<String> {
+        let (top, rest) = path.split_at(path.find('.').unwrap_or(path.len()));
+        match self.n.iter().find(|x| *x.0 == *top.as_bytes()) {
+            Some((_, Child::Expr(Ex::Path(None, p)))) if p.len() == 1 => std::str::from_utf8(&p[0]).ok().map(|k| format!("{k}{rest}")),
+            _ => self.keeps(path).then(|| path.to_string()),
+        }
     }
     /// Is the value at a path the same after this projection?
     pub fn keeps(&self, path: &str) -> bool {

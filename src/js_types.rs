@@ -520,7 +520,7 @@ pub fn shell_text(js: &mut Js, v: Val) -> R<String> {
         I32 => format!("NumberInt({})", rd32(&b) as i32),
         I64 => {
             let n = rd64(&b) as i64;
-            if n.abs() < 1 << 31 { format!("NumberLong({n})") } else { format!("NumberLong(\"{n}\")") }
+            if n.unsigned_abs() < 1 << 31 { format!("NumberLong({n})") } else { format!("NumberLong(\"{n}\")") }
         }
         DEC => format!("NumberDecimal(\"{}\")", expr::dec_string(&b)),
         OID => format!("ObjectId(\"{}\")", hex(&b)),
@@ -669,7 +669,8 @@ pub fn uuid(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     }
     let s = js.display(a.at(js, 0))?;
     match unhex(&s.replace('-', "")).filter(|b| b.len() == 16) {
-        Some(b) => bin(js, 4, &b),
+        // the server's engine writes them in the older subtype
+        Some(b) => bin(js, 3, &b),
         None => js.mongo_error(207, format!("Invalid UUID string: {s}")),
     }
 }

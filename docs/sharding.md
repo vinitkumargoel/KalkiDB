@@ -1,5 +1,10 @@
 # Sharding: how it works
 
+**Switched off for now: it is not safe.** A write that was confirmed just before its chunk moves to another shard can be lost, without any server
+failing, and chunks stop moving after a shard has changed its primary. The server refuses `--shardsvr`, `--configsvr` and `--configdb` until this is fixed.
+Only for tests on data that you can lose, set the environment variable `SANDPIPERDB_UNSAFE_SHARDING=1`. Single servers and replica sets
+don't move chunks and are not affected.
+
 A sharded cluster is one program in three parts, as in MongoDB: shards (`--shardsvr --replSet <name>`), config servers
 (`--configsvr --replSet <name>`) and routers (`--configdb <name>/<host>`). A router keeps no data and needs no `--dbpath`. Shards and
 config servers are ordinary replica sets, so everything in [replication.md](replication.md) holds for each of them.

@@ -21,8 +21,18 @@ static FACTORIALS: LazyLock<[Fraction; 14]> = LazyLock::new(|| {
         fraction(f)
     })
 });
+/// Every second of them, from 1/2! and from 1/3!
+static EVEN: LazyLock<[Fraction; 6]> = LazyLock::new(|| std::array::from_fn(|i| FACTORIALS[2 * i]));
+static UNEVEN: LazyLock<[Fraction; 6]> = LazyLock::new(|| std::array::from_fn(|i| FACTORIALS[2 * i + 1]));
 /// 2^(i/256)
 static POWERS: LazyLock<[Quad; STEPS]> = LazyLock::new(|| std::array::from_fn(|i| long(step(i).mul(LN2), ONE, |i| i)));
+/// A number near one divided by each 256th from 3/4 to 3/2, and the logarithm of the 256th that belongs to it.
+static LOGS: LazyLock<[Pair; 193]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let by = Quad::from_f64((262144.0 / (192 + i) as f64).round() / 1024.0);
+        (by, by.ln_slowly().neg())
+    })
+});
 static ANGLES: LazyLock<[Quad; STEPS + 1]> = LazyLock::new(|| {
     // the angle whose tangent is i/256, from the one before
     let (mut sum, mut last) = (ZERO, ZERO);
@@ -63,11 +73,27 @@ fn long(x: Quad, first: Quad, d: impl Fn(i64) -> i64) -> Quad {
 fn fraction(x: Quad) -> Fraction {
     if x.below(-192) { [0; 3] } else { down(x.m, -x.e as u32) }
 }
-/// a + b z + c z^2 .., or a - b z + c z^2 .. for numbers that get smaller.
-fn series<'a>(z: Quad, c: impl DoubleEndedIterator<Item = &'a Fraction>, turns: bool) -> Quad {
+fn wide(x: &Fraction) -> u128 {
+    (x[2] as u128) << 64 | x[1] as u128
+}
+/// The first 128 bits of a product, the last ones a little too low.
+fn high(x: u128, y: u128) -> u128 {
+    let (x1, x0, y1, y0) = (x >> 64, x as u64 as u128, y >> 64, y as u64 as u128);
+    x1 * y1 + (x1 * y0 >> 64) + (x0 * y1 >> 64)
+}
+/// a + b z + c z^2 .., or a - b z + c z^2 .. for numbers that get smaller. The last `short` count so little that two words
+/// are enough for them.
+#[inline]
+fn series<const N: usize>(z: Quad, c: &[Fraction; N], short: usize, turns: bool) -> Quad {
     let z = fraction(z);
-    let mut sum = [0; 3];
-    for k in c.rev() {
+    let (z2, mut two) = (wide(&z), 0u128);
+    let (first, last) = c.split_at(N - short);
+    for k in last.iter().rev() {
+        let more = high(z2, two);
+        two = if turns { wide(k).wrapping_sub(more) } else { wide(k).wrapping_add(more) };
+    }
+    let mut sum = [0, two as u64, (two >> 64) as u64];
+    for k in first.iter().rev() {
         let more = top(&z, &sum);
         sum = if turns { minus(*k, more) } else { plus(*k, more).0 };
     }
@@ -76,15 +102,16 @@ fn series<'a>(z: Quad, c: impl DoubleEndedIterator<Item = &'a Fraction>, turns: 
 /// For numbers up to 1/256.
 fn small_atan(x: Quad) -> Quad {
     let z = x.mul(x);
-    x.sub(x.mul(z).mul(series(z, ODD.iter(), true)))
+    x.sub(x.mul(z).mul(series(z, &ODD, 8, true)))
 }
 /// The sine and cosine of a number up to 1, or the hyperbolic ones.
+#[inline(always)]
 fn pair(x: Quad, circle: bool) -> Pair {
-    let i = if x.below(-9) { 0 } else { ((x.abs().f64() * STEPS as f64).round() as usize).min(STEPS) };
+    let i = if x.below(-9) { 0 } else { ((x.abs().f64() * STEPS as f64 + 0.5) as usize).min(STEPS) };
     let r = x.abs().sub(step(i));
     let z = r.mul(r);
-    let c = z.mul(series(z, FACTORIALS.iter().step_by(2).take(6), circle)).signed(circle);
-    let s = r.mul(z).mul(series(z, FACTORIALS.iter().skip(1).step_by(2).take(6), circle)).signed(circle);
+    let c = z.mul(series(z, &EVEN, 4, circle)).signed(circle);
+    let s = r.mul(z).mul(series(z, &UNEVEN, 4, circle)).signed(circle);
     let (s, c) = (r.add(s), ONE.add(c));
     let (s, c) = if i == 0 {
         (s, c)
@@ -108,34 +135,42 @@ impl Quad {
             n = n.saturating_sub(1);
             r = self.sub(ln(n));
         }
-        let x = ONE.add(r).add(r.mul(r).mul(series(r, FACTORIALS.iter(), false)));
+        let x = ONE.add(r).add(r.mul(r).mul(series(r, &FACTORIALS, 11, false)));
         let x = x.mul(POWERS[(n & 255) as usize]);
         Quad { e: x.e + (n >> 8) as i32, ..x }
     }
     /// The logarithm of 1 + x, exact for the smallest x too.
     pub fn ln_1p(self) -> Quad {
-        if !self.below(-8) {
+        if !self.below(-7) {
             return ONE.add(self).ln();
         }
         // 2 (s + s^3/3 + s^5/5 ..)
         let s = self.div(self.add(ONE.twice()));
         let z = s.mul(s);
-        s.add(s.mul(z).mul(series(z, ODD.iter().take(10), false))).twice()
+        s.add(s.mul(z).mul(series(z, &ODD, 8, false))).twice()
     }
     /// The logarithm of a number above zero.
     pub fn ln(self) -> Quad {
-        // between 3/4 and 3/2
-        let k = if self.m[2] >> 62 == 3 { self.e } else { self.e - 1 };
-        let m = Quad { e: self.e - k, ..self };
-        let d = m.sub(ONE);
-        let l = if d.below(-8) {
-            d.ln_1p()
-        } else {
-            let y = Quad::from_f64(m.f64().ln());
-            let t = m.mul(y.neg().exp()).sub(ONE);
-            y.add(t).sub(t.mul(t).half())
-        };
+        if self.neg || self.is_zero() {
+            return Quad::from_f64(self.f64().ln()); // not a number, and out of reach of all others
+        }
+        let (k, m) = self.about_one();
+        // times a number that brings it next to 1
+        let (by, l) = &LOGS[((m.f64() - 0.75) * 256.0 + 0.5) as usize];
+        let l = m.mul(*by).sub(ONE).ln_1p().add(*l);
         if k == 0 { l } else { LN2.mul(Quad::int(k as i64)).add(l) }
+    }
+    /// The same from a guess, to make the table with.
+    fn ln_slowly(self) -> Quad {
+        let (k, m) = self.about_one();
+        let y = Quad::from_f64(m.f64().ln());
+        let t = m.mul(y.neg().exp()).sub(ONE);
+        LN2.mul(Quad::int(k as i64)).add(y).add(t.sub(t.mul(t).half()))
+    }
+    /// It is the second, which is between 3/4 and 3/2, times 2 to the power of the first.
+    fn about_one(self) -> (i32, Quad) {
+        let k = if self.m[2] >> 62 == 3 { self.e } else { self.e - 1 };
+        (k, Quad { e: self.e - k, ..self })
     }
     /// This one and the next two are for numbers up to 1.
     pub fn sin(self) -> Quad {
@@ -167,7 +202,7 @@ impl Quad {
     pub fn atan(self) -> Quad {
         let x = self.abs();
         let turned = x.size(&ONE).is_gt();
-        let i = if x.below(-9) || x.e > 64 { 0 } else { (if turned { 1.0 / x.f64() } else { x.f64() } * STEPS as f64).round() as usize };
+        let i = if x.below(-9) || x.e > 64 { 0 } else { (if turned { 1.0 / x.f64() } else { x.f64() } * STEPS as f64 + 0.5) as usize };
         let c = step(i);
         let r = match (turned, i) {
             (false, 0) => small_atan(x),

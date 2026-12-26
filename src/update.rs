@@ -454,13 +454,13 @@ impl Update {
                 let cx = Cx { root: old, filters, insert, forced: Cell::new(false) };
                 edit(&cx, None, old, false, &list, 0, &mut o)?;
                 forced = cx.forced.get();
+                if list.iter().any(|i| i.segs[0].starts_with(b"$")) && !insert {
+                    dollars(&o, Some(old))?;
+                }
                 if let Some(id) = get(old, b"_id")
                     && get(&o, b"_id").is_none_or(|x| (x.t, x.v) != (id.t, id.v))
                 {
                     return fixed_id(old, &o, &list);
-                }
-                if list.iter().any(|i| i.segs[0].starts_with(b"$")) && !insert {
-                    dollars(&o, Some(old))?;
                 }
                 o
             }

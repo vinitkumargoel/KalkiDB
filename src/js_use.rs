@@ -57,7 +57,7 @@ impl Call {
         let body = match body.t {
             CODE => V::new(CODE, body.v),
             _ => match expr::parse(&body)? {
-                Ex::Const(v) => v,
+                Ex::Const(v) if !matches!(body.t, DOC | ARRAY) || body.t == DOC && is_empty(body.v) || get(body.v, b"$literal").is_some() => v,
                 _ => return err(31432, "The body function must be a constant expression"),
             },
         };

@@ -355,6 +355,9 @@ fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
             n => Stage::Limit(n),
         },
         "$skip" => Stage::Skip(amount(e, name, 5107200)?),
+        // they only say where MongoDB may not rearrange a pipeline or splits it between shards
+        "$_internalInhibitOptimization" | "$_internalSplitPipeline" if e.t == DOC => Stage::Skip(0),
+        "$_internalInhibitOptimization" | "$_internalSplitPipeline" => return err(TYPE, format!("{name} must take a nested object but found: {}", shown_field(e))),
         "$count" => Stage::Count(count_name(e)?),
         "$unwind" => unwind(e)?,
         "$replaceRoot" => {

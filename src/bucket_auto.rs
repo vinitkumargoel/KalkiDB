@@ -6,6 +6,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::meta;
 use crate::expr::{self, Ctx, Ex};
+use crate::heap;
 use crate::query::key_str;
 use crate::round::Rounder;
 use crate::stage::computed;
@@ -163,9 +164,9 @@ impl Step for BucketAuto {
     }
     fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
         let mut rows = std::mem::take(&mut self.rows);
-        rows.sort_by(|a, b| {
+        heap::sort(&mut rows, &|a: &usize, b: &usize| {
             work::more(1);
-            self.key(*a).cmp(&self.key(*b))
+            self.key(*a).cmp(&self.key(*b)).is_lt()
         });
         work::check()?;
         self.rows = rows;

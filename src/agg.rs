@@ -149,9 +149,13 @@ pub trait Step: Send + Sync {
     }
     /// The rights it needs: database, collection and action.
     fn needs(&self, _at: &At, _out: &mut Vec<Need>) {}
-    /// The one path it writes, when it changes nothing else.
+    /// The one path it writes, when it gives every document it gets and changes nothing else.
     fn writes(&self) -> Option<&str> {
         None
+    }
+    /// Does it only leave out documents and fields?
+    fn takes_away(&self) -> bool {
+        false
     }
 }
 pub type Need = (String, String, &'static str);
@@ -394,11 +398,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Sort(spec), Work::Sort { v, n, top }) => {
             let mut k = vec![];
-            match &spec[..] {
-                // an _id that is an array counts as a whole
-                [(p, down)] if p.s == "_id" => encode_dir(&get(doc, b"_id").unwrap_or(El { t: NULL, key: b"", v: b"" }), *down, &mut k),
-                _ => sort_key(doc, spec, &mut k)?,
-            }
+            order_key(doc, spec, &mut k)?;
             *n += 1;
             mem.grow((k.len() + doc.len() + 80) as isize)?;
             v.push((k, *n, held(doc)));
@@ -879,6 +879,15 @@ impl Stage {
         self.needs_db() || matches!(self, Stage::Unwind { .. } | Stage::Facet(_))
     }
 }
+/// The key a document has among others in a sort.
+pub fn order_key(doc: &[u8], by: &[(Path, bool)], k: &mut Vec<u8>) -> Res<()> {
+    match by {
+        // an _id that is an array counts as a whole
+        [(p, down)] if p.s == "_id" => encode_dir(&get(doc, b"_id").unwrap_or(El { t: NULL, key: b"", v: b"" }), *down, k),
+        _ => sort_key(doc, by, k)?,
+    }
+    Ok(())
+}
 /// Fields the pipeline reads from the documents it is given; None when it may need them whole. With `unwind` it looks past
 /// that stage too, which an index can't stand in for.
 fn deps(v: &[Stage], unwind: bool) -> Option<Vec<String>> {
@@ -904,6 +913,19 @@ fn deps(v: &[Stage], unwind: bool) -> Option<Vec<String>> {
         }
     }
     None
+}
+
+/// Is the result the same whatever the order of the documents is?
+fn any_order(v: &[Stage]) -> bool {
+    for s in v {
+        match s {
+            Stage::Match(_) | Stage::Project(_) | Stage::Unwind { index: None, .. } => {}
+            Stage::Count(_) => return true,
+            Stage::Group(_, a) => return a.iter().all(|a| matches!(a.op, crate::acc::Op::Sum | crate::acc::Op::Avg | crate::acc::Op::Min | crate::acc::Op::Max)),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// A pipeline being run.
@@ -1010,6 +1032,7 @@ impl Agg {
             let mut all = parse(&p, &At { db: env.dbname, coll: Some(&v.on) })?;
             all.append(&mut stages);
             stages = all;
+            crate::optimize::optimize(&mut stages);
             a.aside = stages.iter().any(Stage::aside);
             coll = find(env, &v.on)?;
         }
@@ -1079,7 +1102,14 @@ impl Agg {
         }
         // Equalities on computed constants inside $expr can use an index too.
         q.filter = q.filter.with_expr_hints();
-        q.fields = deps(&stages, false);
+        q.fields = deps(&stages, false).or_else(|| crate::optimize::wanted(&stages));
+        if q.any_order() {
+            // MongoDB reads the documents then: an index may only be read in their place where nobody can see it
+            q.fields = q.fields.filter(|_| any_order(&stages));
+        } else {
+            // what an index alone answers has null for missing fields, as in MongoDB
+            q.nulls = true;
+        }
         a.pipe = Pipe::new(stages);
         let cu = Cursor::open(env.db, c, q, env.run)?;
         a.covered = matches!(cu.plan.access, crate::plan::Access::Index { covered: true, .. });

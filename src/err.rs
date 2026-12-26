@@ -27,6 +27,10 @@ impl Err {
         self.msg = format!("{what} :: caused by :: {}", self.msg);
         self
     }
+    /// The same for documents that cannot be put in order, which is known as soon as the cursor is opened.
+    pub fn sorting(self, cmd: &str, ns: &str) -> Err {
+        if self.msg.starts_with("cannot sort with keys") { self.during(cmd, ns) } else { self }
+    }
     fn because(mut self, f: impl Fn() -> String) -> Err {
         // a document that cannot be sent is found only when it is
         let sending = self.msg.starts_with("cannot convert document to BSON");

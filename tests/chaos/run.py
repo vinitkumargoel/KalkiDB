@@ -4,6 +4,7 @@ usage: run.py [--server <binary>] [--only <text>] [--seed n] [--seconds n] [--jo
 downloads must pass every test, which is how the tests themselves are tested. Prints one JSON object per test; exit code 1 if any failed.
 Needs root on Linux with iptables, ext4 and loop devices. KEEP=1 keeps the servers' files and logs."""
 import argparse, json, os, subprocess, sys, time, traceback
+os.environ["SANDPIPERDB_UNSAFE_SHARDING"] = "1"   # the server refuses to shard without it, for now
 from concurrent.futures import ThreadPoolExecutor
 
 

@@ -25,18 +25,18 @@ some options are refused or some answers differ. What isn't supported is refused
 | Reading and writing | 12 | 1 | 0 | 355 of 359 |
 | Other commands | 68 | 10 | 0 | 1,579 of 1,609 |
 | Query and projection operators | 37 | 0 | 0 | 680 of 680 |
-| Update operators | 22 | 1 | 0 | 831 of 834 |
-| Aggregation stages | 39 | 4 | 0 | 586 of 590 |
+| Update operators | 23 | 0 | 0 | 834 of 834 |
+| Aggregation stages | 43 | 0 | 0 | 599 of 599 |
 | Accumulators | 25 | 0 | 0 | 380 of 380 |
 | Window functions | 36 | 0 | 0 | 567 of 567 |
-| Expression operators | 166 | 4 | 0 | 4,096 of 4,102 |
-| Aggregation variables | 6 | 0 | 1 | 14 of 16 |
+| Expression operators | 170 | 0 | 0 | 4,102 of 4,102 |
+| Aggregation variables | 7 | 0 | 0 | 16 of 16 |
 | Index types and options | 13 | 5 | 0 | 486 of 494 |
-| Collection types, validation and collation | 16 | 2 | 0 | 535 of 540 |
+| Collection types, validation and collation | 16 | 2 | 0 | 536 of 540 |
 | BSON types | 25 | 0 | 0 | 471 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 16 | 5 | 0 | 949 of 955 |
-| **Total** | **524** | **33** | **1** | **12,320 of 12,391** |
+| Large features and tools | 17 | 3 | 1 | 874 of 962 |
+| **Total** | **535** | **22** | **1** | **12,270 of 12,407** |
 
 ## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 
@@ -89,10 +89,11 @@ Run it with `tests/bench/run.py`; its first lines say how.
 
 ## What it doesn't do
 
-- **Replica sets and sharded clusters** work (`--replSet`; `--shardsvr`, `--configsvr` and `--configdb`; `--keyFile` when users sign in), but
-  a MongoDB server cannot be a member of one. [docs/replication.md](docs/replication.md) and [docs/sharding.md](docs/sharding.md) say how
-  they work and where they differ. After a failover, a snapshot session may be refused as too old, which MongoDB would go on with.
-  Time series collections can't be sharded.
+- **Sharding is switched off.** The code is here, but tests showed that a confirmed write can be lost when a chunk moves to another shard, so
+  the server refuses the options for it until that is fixed ([docs/sharding.md](docs/sharding.md)). Its cases count as not passed above.
+- **Replica sets** work (`--replSet`, with `--keyFile` when users sign in), but a MongoDB server cannot be a member of one.
+  [docs/replication.md](docs/replication.md) lists where they differ. After a failover, a snapshot session may be refused as too old,
+  which MongoDB would go on with.
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds and 45 MB.
 - **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
@@ -124,6 +125,7 @@ Run it with `tests/bench/run.py`; its first lines say how.
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
+| `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](tests/harness/README.md)) |
