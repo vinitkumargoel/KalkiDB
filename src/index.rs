@@ -341,7 +341,12 @@ impl Def {
         }
         let ttl = spec::ttl(d, iter(k.v).count())?;
         let text = matches!(kind, Kind::Text(_));
-        let key_doc = if let Kind::Text(t) = &kind { t.spec.key.clone() } else { k.v.to_vec() };
+        let key_doc = match &kind {
+            Kind::Text(t) => t.spec.key.clone(),
+            // the index on _id, however its 1 is written
+            _ if iter(k.v).count() == 1 && get(k.v, b"_id").is_some_and(|e| e.is_num() && e.as_f64() == 1.0) => crate::store::id_key(),
+            _ => k.v.to_vec(),
+        };
         let flag = |k| opt_bool(d, k, false);
         Ok(Def { name, key, key_doc, unique: flag("unique"), prepare: flag("prepareUnique"), sparse, partial, ttl, hidden: flag("hidden"), rule, kind, v: opt_int(d, "v", 2) as i32, extra: spec::extras(d, text) })
     }
@@ -350,7 +355,13 @@ impl Def {
         let mut o = vec![];
         encode(&El { t: DOC, key: b"", v: &self.key_doc }, &mut o);
         match &self.kind {
-            Kind::Wild(w) => o.extend(w.proj.iter().flat_map(|p| &p.0)),
+            Kind::Wild(w) => {
+                let mut all: Vec<_> = w.proj.iter().flat_map(|p| spec::flat(&p.0)).collect();
+                if all.len() > 1 {
+                    all.retain(|(p, yes)| *yes || *p != *"_id"); // it is left out unless named
+                }
+                o.extend(all.into_iter().flat_map(|(p, yes)| [p.as_bytes(), &[0, yes as u8]].concat()));
+            }
             _ => {}
         }
         o
@@ -358,9 +369,6 @@ impl Def {
     pub fn to_doc(&self) -> Vec<u8> {
         let mut o = Vec::new();
         let d = o.begin();
-        o.i32("v", self.v.max(1));
-        o.doc("key", &self.key_doc);
-        o.str("name", &self.name);
         if self.unique && self.name != "_id_" {
             o.bool("unique", true);
         }
@@ -397,6 +405,20 @@ impl Def {
             }
             _ => {}
         }
+        o.end(d);
+        // MongoDB lists the options in this order, whatever order they were given in
+        const ORDER: [&[u8]; 21] = [
+            b"background", b"unique", b"hidden", b"partialFilterExpression", b"sparse", b"expireAfterSeconds", b"storageEngine", b"weights", b"default_language", b"language_override", b"textIndexVersion", b"2dsphereIndexVersion",
+            b"bits", b"min", b"max", b"bucketSize", b"collation", b"coarsestIndexedLevel", b"finestIndexedLevel", b"wildcardProjection", b"prepareUnique",
+        ];
+        let mut all: Vec<El> = iter(&o).collect();
+        all.sort_by_key(|e| ORDER.iter().position(|k| *k == e.key));
+        let mut o = Vec::with_capacity(o.len() + 64);
+        let d = o.begin();
+        o.i32("v", self.v.max(1));
+        o.doc("key", &self.key_doc);
+        o.str("name", &self.name);
+        all.iter().for_each(|e| o.el(e));
         o.end(d);
         o
     }

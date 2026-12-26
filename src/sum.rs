@@ -185,7 +185,12 @@ impl Moving {
         } else if add {
             self.sum.add(e);
         } else {
-            self.sum.add(&multiply(e, &V::i32(-1).el()).el());
+            if e.t == I64 && e.as_i64() == Some(i64::MIN) {
+                self.sum.add(&V::i64(i64::MAX).el()); // its opposite takes two steps
+                self.sum.add(&V::i64(1).el());
+            } else {
+                self.sum.add(&multiply(e, &V::i32(-1).el()).el());
+            }
         }
         true
     }

@@ -916,11 +916,15 @@ impl Log {
     pub fn dead(&self, off: u64) {
         self.info(off).live.fetch_sub(self.rec(off).size as u32, Relaxed);
     }
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
     /// Is the disk so full that only the spare space is left?
     pub fn tight(&self) -> bool {
         self.tight_for(0)
     }
-    fn tight_for(&self, more: u64) -> bool {
+    /// The same once `more` bytes have been written.
+    pub fn tight_for(&self, more: u64) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let Ok(p) = std::ffi::CString::new(self.dir.as_os_str().as_bytes()) else { return false };
         // SAFETY: a plain C struct filled in by the call.

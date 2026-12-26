@@ -318,8 +318,7 @@ pub fn opt_bool(doc: &[u8], key: &str, default: bool) -> bool {
     get(doc, key.as_bytes()).map_or(default, |e| e.truthy())
 }
 pub fn opt_int(doc: &[u8], key: &str, default: i64) -> i64 {
-    // a fraction is cut off
-    get(doc, key.as_bytes()).and_then(|e| e.as_i64().or_else(|| e.is_num().then(|| e.as_f64() as i64))).unwrap_or(default)
+    get(doc, key.as_bytes()).filter(|e| e.is_num()).map_or(default, |e| e.whole())
 }
 pub fn opt_str<'a>(doc: &'a [u8], key: &str) -> Option<&'a str> {
     get(doc, key.as_bytes()).and_then(|e| e.as_str())
@@ -439,6 +438,15 @@ impl<'a> El<'a> {
             DEC => Dec::read(self.v).to_i64().filter(|x| x.1).map(|x| x.0),
             _ => None,
         }
+    }
+    /// A number as the options of commands take it: a double loses its fraction, a decimal is rounded (halves to even), NaN is 0 and
+    /// what is out of range becomes the nearest end of it.
+    pub fn whole(&self) -> i64 {
+        if self.t == DEC {
+            let d = Dec::read(self.v).round(0, crate::dec::Round::Even);
+            return d.to_i64().map_or_else(|| d.to_f64() as i64, |x| x.0);
+        }
+        self.as_i64().unwrap_or_else(|| self.as_f64() as i64)
     }
     /// A number as a decimal; doubles keep their first 15 digits.
     pub fn as_dec(&self) -> Dec {

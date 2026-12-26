@@ -124,6 +124,10 @@ fn unordered(m: M) -> Res<M> {
     }
     Ok(m)
 }
+/// Refuses a $near.
+pub fn unordered_too(m: &M) -> Res<()> {
+    if m.has_near() { unordered(m.clone()).map(|_| ()) } else { Ok(()) }
+}
 /// The filter of a $match, which takes a $text.
 pub fn parse_match(f: &[u8]) -> Res<M> {
     unordered(one_order(level(f, true)?, false)?)
@@ -146,6 +150,9 @@ fn one_order(m: M, near: bool) -> Res<M> {
     if m.texts() > 1 {
         return bad("Too many text expressions");
     }
+    if near && m.has_text() && m.has_near() {
+        return bad("text and geoNear not allowed in same query");
+    }
     if near && nears(&m)? > 1 { bad("Too many geoNear expressions") } else { Ok(m) }
 }
 /// Operators that stand where a field name could; $expr and others only work on whole documents.
@@ -155,6 +162,9 @@ fn level(f: &[u8], top: bool) -> Res<M> {
     for e in iter(f) {
         let k = key_str(e.key)?;
         if !k.starts_with('$') || matches!(k, "$ref" | "$id" | "$db") {
+            if k.len() > 400 && k.split('.').count() > 200 {
+                return err(5729100, "FieldPath is too long");
+            }
             field(Path::new(k), &e, &mut v)?;
             continue;
         }
@@ -603,6 +613,16 @@ fn word(p: &[u8]) -> u64 {
 }
 
 /// What $elemMatch asks of an item.
+/// The same in a projection, where fewer conditions may stand.
+pub fn shown_elem(x: &El) -> Res<M> {
+    if get(x.v, b"$where").is_some() {
+        return bad(NO_WHERE);
+    }
+    if get(x.v, b"$jsonSchema").is_some() {
+        return err(224, "$jsonSchema is not allowed in this context");
+    }
+    unordered(elem(x)?)
+}
 pub fn elem(x: &El) -> Res<M> {
     if iter(x.v).next().is_some_and(|f| is_ops_loose(x) && !PLAIN.iter().any(|p| p.as_bytes() == f.key)) {
         let mut inner = vec![];
@@ -1006,6 +1026,27 @@ impl M {
             M::Not(m) if items => !m.takes(e, true),
             M::Path(p, pred) if items && p.segs.is_empty() => pred.test(e),
             m => m.test(e),
+        }
+    }
+    /// Can it be seen from the filter alone that no document matches?
+    pub fn never(&self) -> bool {
+        match self {
+            M::False => true,
+            M::And(v) => v.iter().any(M::never),
+            M::Or(v) => !v.is_empty() && v.iter().all(M::never),
+            M::Path(_, P::In(v, r)) => v.is_empty() && r.is_empty(),
+            M::Not(m) => m.always(),
+            _ => false,
+        }
+    }
+    /// Can it be seen that every document matches?
+    fn always(&self) -> bool {
+        match self {
+            M::True => true,
+            M::And(v) => v.iter().all(M::always),
+            M::Or(v) => v.iter().any(M::always),
+            M::Not(m) => m.never(),
+            _ => false,
         }
     }
     /// Fields with a fixed value, which an upsert starts from.

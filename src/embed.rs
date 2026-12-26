@@ -465,7 +465,7 @@ impl Seat {
         srv.clients.lock().unwrap().insert(id, who.clone());
         srv.conns.fetch_add(1, Relaxed);
         let here = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let sess = Session { id, who, client: here, server: here, local: true, cert: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, scram: None, gone: Arc::default(), apis: 0, met: false, last: Default::default() };
+        let sess = Session { id, who, client: here, server: here, local: true, cert: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, scram: None, gone: Arc::default(), apis: 0, packs: vec![], met: false, last: Default::default() };
         Ok(Seat { sess, stats: srv.thread_stats(), counter: store::new_counter(), stack: Stack::new()? })
     }
 }

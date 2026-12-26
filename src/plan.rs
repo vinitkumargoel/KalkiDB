@@ -105,8 +105,14 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
     Some(match p {
         P::Cmp(c, v) => {
             let e = v.el();
-            if matches!(v.t, MINKEY | MAXKEY | UNDEF | REGEX) || !same && worded(v) {
+            if matches!(v.t, UNDEF | REGEX) || !same && worded(v) {
                 return None;
+            }
+            if matches!(v.t, MINKEY | MAXKEY) {
+                // these compare with values of every type
+                let below = matches!(c, Cmp::Lt | Cmp::Lte) == (v.t == MINKEY);
+                let own = vec![Iv::point(&e)];
+                return Some(if *c == Cmp::Eq || below { own } else if matches!(c, Cmp::Gt | Cmp::Lt) { others(own) } else { others(vec![]) });
             }
             if *c == Cmp::Eq {
                 return Some(equal(v));
@@ -157,7 +163,7 @@ fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {
         M::Not(m) if !i.cut => {
             let (p, x) = alone(m)?;
             // the keys left out must be those of this very value
-            let own = |v: &V| !matches!(v.t, ARRAY | REGEX) && !(arrays && v.t == NULL);
+            let own = |v: &V| !matches!(v.t, ARRAY | REGEX | MINKEY | MAXKEY) && !(arrays && v.t == NULL);
             let exact = match x {
                 P::Cmp(_, v) => own(v),
                 P::In(v, r) => r.is_empty() && v.iter().all(own),
@@ -878,8 +884,17 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         if w.bounds.is_some() && h.t == DOC && get(h.v, b"$natural").is_some() {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: min and max are incompatible with $natural");
         }
+        if h.t == DOC {
+            let same: Vec<_> = d.ready().filter(|i| El { t: DOC, key: b"", v: &i.def.key_doc }.same(h) && !i.def.hidden).collect();
+            if let [a, b, ..] = same[..] {
+                let show = |i: &Index| {
+                    let j = |d: &[u8]| crate::expr::json(&El { t: DOC, key: b"", v: d });
+                    format!("kp: {}{} name: '({}, )' io: {}", j(&i.def.key_doc), if i.def.sparse { " sparse" } else { "" }, i.def.name, j(&i.def.to_doc()))
+                };
+                return err(27, format!("error enumerating plans for query: planner returned error :: caused by :: Hint matched multiple indexes, must hint by index name. Matched: {} and {}", show(a), show(b)));
+            }
+        }
         let found = match (h.t, h.as_str()) {
-            (DOC, _) if natural.is_some_and(|b| get(h.v, b"$natural").is_some_and(|n| n.as_f64() < 0.0) != b) && get(h.v, b"$natural").is_some() => return bad("the hint and the sort ask for different $natural orders"),
             (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: natural.unwrap_or(opt_int(h.v, "$natural", 1) < 0) }, w.sort.is_empty() || natural.is_some()),
             (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &id_key() }) => "_id_".to_string(),
             (_, Some(s)) if d.clustered.is_some() => (if d.clustered.as_deref() == Some(s) {
@@ -907,6 +922,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     if hinted.as_deref().is_none_or(|h| h == "_id_")
         && !text
+        && w.filter.near().is_none()
         && (w.only.is_none() || all.len() == 1 || may("_id_", &crate::store::id_key()))
         && let Some(Access::Ids(mut v)) = by_id(&ps)
     {
@@ -978,6 +994,12 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         c.retain(|c| c.near.is_some());
         if c.is_empty() {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
+        }
+        if let (Some(n), Kind::Geo(g)) = (w.filter.near(), &c[0].i.def.kind)
+            && let Geo::Flat { grid, .. } = &**g
+            && ![n.centre.xy[0], n.centre.xy[1]].iter().all(|x| (grid.min..=grid.max).contains(x))
+        {
+            return err(16433, format!("point not in interval of [ {}, {} ] :: caused by :: {{ 0: {:?}, 1: {:?} }}", grid.min, grid.max, n.centre.xy[0], n.centre.xy[1]));
         }
     }
     // An index on arrays gives the order only when all of it is read, which may still be less than sorting what matches.
@@ -1099,7 +1121,10 @@ fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choi
     let why = "error enumerating plans for query: planner returned error :: caused by :: ";
     let Some(name) = hint else { return err(291, format!("{why}When using min()/max() a hint of which index to use must be provided")) };
     let Some(i) = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).find(|i| i.def.name == name) else { return Ok(Choice::NeedById) };
-    if !matches!(i.def.kind, Kind::Plain | Kind::Hashed) || b.iter().any(|b| !is_empty(b) && !iter(b).map(|e| e.key).eq(iter(&i.def.key_doc).map(|e| e.key))) {
+    if !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Geo(_)) || b.iter().any(|b| !is_empty(b) && !iter(b).map(|e| e.key).eq(iter(&i.def.key_doc).map(|e| e.key))) {
+        return err(51174, format!("{why}The index chosen is not compatible with min/max"));
+    }
+    if !collation::same(i.def.rule, collation::current()) && b.iter().flat_map(|b| iter(b)).any(|e| matches!(e.t, STR | DOC | ARRAY)) {
         return err(51174, format!("{why}The index chosen is not compatible with min/max"));
     }
     let key = |b: &[u8]| {
@@ -1353,7 +1378,7 @@ impl Shown {
             },
             _ => return false,
         };
-        let plain = |v: &V| v.t != ARRAY && (not || v.t != NULL);
+        let plain = |v: &V| !matches!(v.t, ARRAY | MINKEY | MAXKEY) && (not || v.t != NULL);
         if !match x {
             P::Cmp(_, v) => plain(v),
             P::In(v, r) => r.is_empty() && v.iter().all(plain),

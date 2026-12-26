@@ -98,6 +98,12 @@ fn role_names(e: &El, db: &str) -> Res<Vec<Name>> {
             }
             _ => return bad("Role name must be either a document or string"),
         };
+        if x.1.contains('.') {
+            return err(73, format!("'.' is an invalid character in a db name: {}", x.1));
+        }
+        if x.1.len() > 63 {
+            return err(73, format!("db name must be at most 63 characters, found: {}", x.1.len()));
+        }
         if !v.contains(&x) {
             v.push(x);
         }
@@ -108,6 +114,9 @@ fn role_names(e: &El, db: &str) -> Res<Vec<Name>> {
 fn roles_of(cx: &mut Cx, act: &str) -> Res<Option<Vec<Name>>> {
     let Some(r) = field(cx, "roles", ARRAY)? else { return Ok(None) };
     let list = role_names(&r, cx.db)?;
+    if cx.name.starts_with("grantRolesTo") && list.iter().any(|r| r.1.contains('\0')) {
+        return err(73, "namespace cannot have embedded null characters");
+    }
     for (_, db) in &list {
         // "" would ask for the right on every database, which is not what a missing name means
         cx.need(On::Db(if db.is_empty() { "admin" } else { db }), act)?;
@@ -192,10 +201,10 @@ fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         if first && cx.srv.settled.load(Relaxed) {
             return err(UNAUTHORIZED, "Command createUser requires authentication"); // someone else was first
         }
+        known(cat, &roles)?;
         if cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
             return err(51003, format!("User \"{name}@{}\" already exists", cx.db));
         }
-        known(cat, &roles)?;
         cat.users.push(User { id: new_id(), db: cx.db.into(), name, sha1, sha256, roles, custom, limits: limits.unwrap_or_default(), late: false });
         Ok(())
     })
@@ -297,7 +306,7 @@ fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn drop_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
     accounts(cx, |cat| {
-        let Some(i) = cat.users.iter().position(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
+        let Some(i) = cat.users.iter().position(|u| u.db == cx.db && u.name == name) else { return err(11, format!("User '{name}@{}' not found", cx.db)) };
         cat.users.remove(i);
         Ok(())
     })
@@ -322,7 +331,7 @@ fn user_roles(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     accounts(cx, |cat| {
         if !cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
-            return no_user(&name, cx.db);
+            return err(11, format!("Could not find user \"{name}\" for db \"{}\"", cx.db));
         }
         known(cat, &list)?;
         let u = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name).unwrap();
@@ -363,10 +372,13 @@ impl Who {
             if e.t != DOC {
                 return bad(format!("{what} must be either a string or an object"));
             }
-            if let Some(x) = iter(e.v).find(|x| x.key != b"db" && x.key != field.as_bytes()) {
-                return bad(format!("{what} contains an unknown field named: '{}'", String::from_utf8_lossy(x.key)));
+            if let Some(x) = iter(e.v).find(|x| x.key != b"db" && x.key != field.as_bytes()).filter(|_| field == "user") {
+                return bad(format!("{what} contains an unknown field named: '{}", String::from_utf8_lossy(x.key)));
             }
-            let part = |k: &str| opt_str(e.v, k).map_or_else(|| bad(format!("{what} must contain a field named: {k}")), |s| Ok(s.to_string()));
+            let part = |k: &str| match get(e.v, k.as_bytes()) {
+                None => bad(format!("{what} must contain a field named: {k}")),
+                Some(x) => x.as_str().map_or_else(|| bad(format!("{what} must contain a string field named: {k}. But, has type {}", type_name(x.t))), |s| Ok(s.to_string())),
+            };
             Ok((part(field)?, part("db")?))
         };
         Ok(match cx.arg.t {

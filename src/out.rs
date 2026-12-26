@@ -8,7 +8,7 @@ use crate::index::Def;
 use crate::oplog;
 use crate::options::{Options, Series};
 use crate::own::own;
-use crate::stage::{At, fields, named};
+use crate::stage::{At, choice, fields, named};
 use crate::store::{Coll, Db, MAX_DOC, valid_db};
 use crate::work::{self, Mem};
 use std::sync::Arc;
@@ -82,6 +82,20 @@ impl Out {
                 fields(NAME, e.v, &[("coll", "s!"), ("db", "s!"), ("timeseries", "o")])?;
                 if let Some(t) = get(e.v, b"timeseries").filter(|t| t.t == DOC) {
                     fields("$out.timeseries", t.v, &[("timeField", "s!"), ("metaField", "s"), ("granularity", "s"), ("bucketMaxSpanSeconds", "t"), ("bucketRoundingSeconds", "t")])?;
+                    if let Some(g) = opt_str(t.v, "granularity") {
+                        choice("$out.timeseries.granularity", g, &["seconds", "minutes", "hours"])?;
+                    }
+                    for k in ["bucketMaxSpanSeconds", "bucketRoundingSeconds"] {
+                        let Some(n) = get(t.v, k.as_bytes()).filter(|n| !n.is_nullish()) else { continue };
+                        if !n.is_num() {
+                            return err(TYPE, format!("BSON field '$out.timeseries.{k}' is the wrong type '{}', expected types '[long, double, decimal, int]'", type_name(n.t)));
+                        }
+                        match n.whole() {
+                            s @ ..1 => return bad(format!("BSON field '{k}' value must be >= 1, actual value '{s}'")),
+                            s @ 31_536_001.. => return bad(format!("BSON field '{k}' value must be <= 31536000, actual value '{s}'")),
+                            _ => {}
+                        }
+                    }
                     series = Some(t.v.to_vec());
                 }
                 (opt_str(e.v, "db").unwrap_or(""), opt_str(e.v, "coll"))

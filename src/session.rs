@@ -22,6 +22,7 @@ fn document(name: &str, e: &El) -> Res<()> {
 }
 fn provenance(of: &str, e: &El) -> Res<()> {
     match e.as_str() {
+        None if e.is_nullish() => Ok(()),
         Some("clientSupplied" | "implicitDefault" | "customDefault" | "getLastErrorDefaults" | "internalWriteDefault") => Ok(()),
         Some(p) => bad(format!("Enumeration value '{p}' for field '{of}.provenance' is not a valid value.")),
         None => wrong(&format!("{of}.provenance"), e, "string"),
@@ -62,16 +63,10 @@ pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
         match x.key {
             b"id" | b"txnUUID" | b"uid" if x.t != BIN => return wrong(&field(&key), &x, "binData"),
             b"id" | b"txnUUID" => {
-                if x.v[4] != 4 {
-                    return err(TYPE, format!("BSON field '{}' is the wrong binData type '{}', expected type 'UUID'", field(&key), subtype(x.v[4])));
-                }
-                if x.v.len() != 21 {
-                    return err(207, "uuid must be a 16-byte binary field with UUID (4) subtype");
-                }
+                check_uuid(&x, &field(&key))?;
                 *(if x.key == b"id" { &mut id } else { &mut inner }) = true;
             }
-            b"uid" if x.v.len() != 37 => return err(12, format!("Unsupported SHA256Block hash length: {}", x.v.len() - 5)),
-            b"uid" => {}
+            b"uid" => check_uid(&x, &field(&key))?,
             b"txnNumber" if x.t != I64 => return wrong(&field("txnNumber"), &x, "long"),
             b"txnNumber" => inner = true,
             _ => return stray(&format!("{name}.lsid"), &x),
@@ -89,15 +84,41 @@ fn subtype(t: u8) -> &'static str {
     match t {
         0 => "general",
         1 => "function",
-        2 => "binary(deprecated)",
+        2 => "byte(deprecated)",
         3 => "UUID(deprecated)",
         5 => "MD5",
         6 => "encrypt",
         7 => "column",
         8 => "sensitive",
         9 => "vector",
-        _ => "user",
+        128.. => "Custom",
+        _ => "invalid",
     }
+}
+/// Checks a required name.
+fn named_by(d: &El, k: &str, at: &str) -> Res<()> {
+    match get(d.v, k.as_bytes()).filter(|e| !e.is_nullish()) {
+        None => err(40414, format!("BSON field '{at}.{k}' is missing but a required field")),
+        Some(e) if e.t != STR => err(TYPE, format!("BSON field '{at}.{k}' is the wrong type '{}', expected type 'string'", type_name(e.t))),
+        _ => Ok(()),
+    }
+}
+/// Checks the digest that stands for a session's user.
+fn check_uid(e: &El, at: &str) -> Res<()> {
+    if e.t != BIN {
+        return err(TYPE, format!("BSON field '{at}' is the wrong type '{}', expected type 'binData'", type_name(e.t)));
+    }
+    if e.v[4] != 0 {
+        return err(TYPE, format!("BSON field '{at}' is the wrong binData type '{}', expected type 'general'", subtype(e.v[4])));
+    }
+    if e.v.len() != 37 { err(12, format!("Unsupported SHA256Block hash length: {}", e.v.len() - 5)) } else { Ok(()) }
+}
+/// Checks binary data that has to be a UUID.
+pub fn check_uuid(e: &El, at: &str) -> Res<()> {
+    if e.v[4] != 4 {
+        return err(TYPE, format!("BSON field '{at}' is the wrong binData type '{}', expected type 'UUID'", subtype(e.v[4])));
+    }
+    if e.v.len() != 21 { err(207, "uuid must be a 16-byte binary field with UUID (4) subtype") } else { Ok(()) }
 }
 
 /// Checks the cluster time a client passes along. 
@@ -126,6 +147,7 @@ pub fn check_id(e: &El, at: &str) -> Res<()> {
     for x in iter(e.v) {
         match x.key {
             b"id" => id = Some(x).filter(|x| x.t != NULL),
+            b"uid" if x.t != NULL => check_uid(&x, &format!("{at}.uid"))?,
             b"uid" | b"txnNumber" | b"txnUUID" => {}
             k => return err(40415, format!("BSON field '{at}.{}' is an unknown field.", String::from_utf8_lossy(k))),
         }
@@ -134,13 +156,7 @@ pub fn check_id(e: &El, at: &str) -> Res<()> {
     if id.t != BIN {
         return err(TYPE, format!("BSON field '{at}.id' is the wrong type '{}', expected type 'binData'", type_name(id.t)));
     }
-    if id.v[4] != 4 {
-        return err(TYPE, format!("BSON field '{at}.id' is the wrong binData type '{}', expected type 'UUID'", subtype(id.v[4])));
-    }
-    if id.v.len() != 21 {
-        return err(207, "uuid must be a 16-byte binary field with UUID (4) subtype");
-    }
-    Ok(())
+    check_uuid(&id, &format!("{at}.id"))
 }
 
 // ---- write concerns ----
@@ -183,7 +199,8 @@ impl Concern {
                 b"w" => {
                     c.from = "clientSupplied";
                     c.w = match x.t {
-                        _ if x.is_num() => match x.as_f64() as i64 {
+                        _ if x.is_num() && x.as_f64().is_nan() => return err(PARSE, "w cannot be NaN"),
+                        _ if x.is_num() => match x.whole() {
                             n if (0..=50).contains(&n) => W::N(n),
                             n => return err(PARSE, format!("w has to be a non-negative number and not greater than 50; found: {n}")),
                         },
@@ -192,9 +209,9 @@ impl Concern {
                         DOC if is_empty(x.v) => return err(PARSE, "tagged write concern requires tags"),
                         DOC => W::Tags(
                             x.items()
-                                .map(|t| match t.as_i64() {
-                                    Some(n) => Ok((String::from_utf8_lossy(t.key).into_owned(), n)),
-                                    None => err(PARSE, format!("tags must be a single level document with only number values; found: {}", type_name(t.t))),
+                                .map(|t| {
+                                    let key = String::from_utf8_lossy(t.key);
+                                    if t.is_num() { Ok((key.into(), t.whole())) } else { err(PARSE, format!("tags must be a single level document with only number values; found: {key}: {}", expr::json(&t))) }
                                 })
                                 .collect::<Res<_>>()?,
                         ),
@@ -203,8 +220,8 @@ impl Concern {
                 }
                 b"j" => c.j = flag(&x)?,
                 b"fsync" => fsync = flag(&x)?,
-                b"wtimeout" if x.is_num() && x.as_f64().abs() > i32::MAX as f64 => return err(PARSE, "wtimeout must be a 32-bit integer"),
-                b"wtimeout" => c.most = x.as_i64().unwrap_or(0).clamp(-1, i32::MAX as i64),
+                b"wtimeout" if x.is_num() && x.as_f64() > i32::MAX as f64 => return err(PARSE, "wtimeout must be a 32-bit integer"),
+                b"wtimeout" => c.most = if x.is_num() { x.whole().clamp(-1, i32::MAX as i64) } else { 0 },
                 b"provenance" => provenance("WriteConcernOptions", &x)?,
                 b"getLastError" | b"wOpTime" | b"wElectionId" => {}
                 _ => return stray("WriteConcernOptions", &x),
@@ -213,7 +230,7 @@ impl Concern {
         if fsync && c.j {
             return err(PARSE, "fsync and j options cannot be used together");
         }
-        if !writes(cmd) {
+        if !writes(cmd) || cmd == "setClusterParameter" {
             return err(72, "Command does not support writeConcern");
         }
         c.j |= fsync;
@@ -279,7 +296,7 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
     document(cx.name, e)?;
     let of = "readConcern";
     let (mut level, mut after, mut at) = ("local", false, false);
-    for x in iter(e.v).filter(|x| !x.is_nullish()) {
+    for x in iter(e.v).filter(|x| !x.is_nullish() || matches!(x.key, b"afterClusterTime" | b"atClusterTime")) {
         match x.key {
             b"level" => match x.as_str() {
                 Some(l @ ("local" | "available" | "majority" | "linearizable" | "snapshot")) => level = l,
@@ -291,10 +308,11 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
                 if x.t != TS {
                     return err(TYPE, format!("\"{key}\" had the wrong type. Expected 17, found {}", type_name(x.t)));
                 }
-                if rd64(x.v) == 0 {
+                let at_time = x.key[1] == b't';
+                if rd64(x.v) == 0 || at_time && rd64(x.v) >> 32 == 0 {
                     return err(72, format!("{key} cannot be a null timestamp"));
                 }
-                *(if x.key[1] == b'f' { &mut after } else { &mut at }) = true;
+                *(if at_time { &mut at } else { &mut after }) = true;
             }
             b"afterOpTime" if x.t != DOC => return err(10065, "invalid parameter: expected an object (afterOpTime)"),
             b"afterOpTime" if get(x.v, b"ts").is_none() => return missing("OpTimeBase.ts"),
@@ -331,6 +349,11 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
         let what = if reads(name) { "read concern snapshot not supported" } else { "read concern not supported" };
         return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {what}", shown()));
     }
+    if level != "local"
+        && let Some(s) = crate::stage::local_only(cx.body).filter(|_| name == "aggregate")
+    {
+        return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: Aggregation stage {s} cannot run with a readConcern other than 'local'. Current readConcern: {level}", shown()));
+    }
     if level == "linearizable"
         && let Some(s) = crate::stage::stores(cx.body).filter(|_| name == "aggregate")
     {
@@ -359,6 +382,9 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
 /// The list of sessions a command names, checked.
 fn named<'a>(cx: &Cx<'a>, of: &str) -> Res<Vec<El<'a>>> {
     let first = of.split('.').next().unwrap();
+    if cx.arg.is_nullish() {
+        return err(40414, format!("BSON field '{first}.{}' is missing but a required field", cx.name));
+    }
     if cx.arg.t != ARRAY {
         return err(TYPE, format!("BSON field '{first}.{}' is the wrong type '{}', expected type 'array'", cx.name, type_name(cx.arg.t)));
     }
@@ -425,19 +451,31 @@ pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
         if !pattern {
             for k in ["user", "db"] {
-                if opt_str(s.v, k).is_none() {
-                    return err(40414, format!("BSON field '{of}.{k}' is missing but a required field"));
-                }
+                named_by(s, k, &of.to_string())?;
             }
             who.push((txn::user(opt_str(s.v, "user").unwrap(), opt_str(s.v, "db").unwrap()), None));
         } else if let Some(l) = get(s.v, b"lsid") {
             check_id(&l, &format!("{of}.lsid"))?;
             let Some(u) = get(l.v, b"uid").filter(|u| u.t == BIN && u.v.len() == 37) else { return err(40414, format!("BSON field '{of}.lsid.uid' is missing but a required field")) };
             who.push((u.v[5..].to_vec(), Some(raw_id(&l).to_vec())));
-        } else if let Some(u) = get(s.v, b"uid").filter(|u| u.t == BIN && u.v.len() == 37) {
+        } else if let Some(u) = get(s.v, b"uid") {
+            check_uid(&u, &format!("{of}.uid"))?;
             who.push((u.v[5..].to_vec(), None));
         }
         // the users and roles of a pattern say in whose name to kill, not what
+        for (list, name) in [("users", "user"), ("roles", "role")].iter().filter(|_| pattern) {
+            let Some(l) = get(s.v, list.as_bytes()) else { continue };
+            if l.t != ARRAY {
+                return err(TYPE, format!("BSON field '{of}.{list}' is the wrong type '{}', expected type 'array'", type_name(l.t)));
+            }
+            for x in l.items() {
+                if x.t != DOC {
+                    return err(TYPE, format!("BSON field '{of}.{list}.{}' is the wrong type '{}', expected type 'object'", String::from_utf8_lossy(x.key), type_name(x.t)));
+                }
+                named_by(&x, name, &format!("{of}.{list}"))?;
+                named_by(&x, "db", &format!("{of}.{list}"))?;
+            }
+        }
     }
     if who.is_empty() && !(all.is_empty() || pattern) {
         return Ok(());
