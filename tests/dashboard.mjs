@@ -237,6 +237,50 @@ const tests = {
     await ended(p);
   },
 
+  async "large documents can all be reached, page by page"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async () => { for (let i = 0; i < 40; i++) await cmd("shop", { insert: "big", documents: [{ _id: i, pad: "x".repeat(1e6) }] }) });
+    await p.screen("collections");
+    const range = () => p.evaluate(() => [...document.querySelectorAll("main .help")].map(e => e.textContent).find(t => /^Documents \d/.test(t)));
+    const ids = () => p.evaluate(() => D.rows.slice(0, 20).map(d => Number(d.get("_id"))));
+    const press = async which => {
+      const was = await range();
+      await p.click(`button:text('${which}')`);
+      await p.waitForFunction(was => [...document.querySelectorAll("main .help")].some(e => /^Documents \d/.test(e.textContent) && e.textContent !== was), was);
+    };
+    await p.waitForSelector("tr[data-act=doc]");
+    const pages = [await ids()], ranges = [await range()];
+    while (await p.isEnabled("button:text('Next')")) { await press("Next"); pages.push(await ids()); ranges.push(await range()) }
+    same(pages.flat(), Array.from({ length: 40 }, (_, i) => i));
+    same(ranges, ["Documents 1 to 16", "Documents 17 to 32", "Documents 33 to 40"]);
+    for (let i = pages.length - 2; i >= 0; i--) { await press("Previous"); same([await range(), await ids()], [ranges[i], pages[i]]) }
+    same(await p.isEnabled("button:text('Previous')"), false);
+    // no cursor is left open on the server
+    same(await p.evaluate(async () => Number((await look("admin", { serverStatus: 1 })).metrics.cursor.open.total)), 0);
+    await ended(p);
+  },
+
+  async "a double click on Next goes one page on"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "c", documents: [${Array.from({ length: 50 }, (_, i) => `{ _id: ${i} }`)}] }`, "shop");
+    await p.screen("collections");
+    await p.waitForSelector("text=Documents 1 to 20");
+    await p.route("**/api/command", async r => { await wait(300); await r.continue() });   // both clicks come before the answer
+    await p.dblclick("button:text('Next')");
+    await wait(1000);
+    await p.waitForSelector("text=Documents 21 to 40");
+    await p.click("button:text('Next')");
+    await p.waitForSelector("text=Documents 41 to 50");
+    same(await p.isEnabled("button:text('Next')"), false);
+    await p.click("button:text('Previous')");
+    await p.waitForSelector("text=Documents 21 to 40");
+    await p.click("button:text('Previous')");
+    await p.waitForSelector("text=Documents 1 to 20");
+    await ended(p);
+  },
+
   async "names and values can't become part of the page"() {
     const server = await serve(), p = await open(server), evil = `<img src=x onerror=alert(1)>"'&`;
     const doc = JSON.stringify({ [evil]: evil, a: { [evil]: [evil] } });
