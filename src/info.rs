@@ -55,6 +55,7 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
         }
         "$listLocalSessions" if at.coll.is_some() => return err(73, format!("{name} must be run against the database with {{aggregate: 1}}, not a collection")),
         "$listSessions" if at.db != "config" || at.coll != Some("system.sessions") => return err(73, format!("{name} may only be run against config.system.sessions")),
+        "$changeStream" if !crate::repl::in_a_set() => return err(40573, "The $changeStream stage is only supported on replica sets or mongos"),
         "$listLocalSessions" | "$listSessions" | "$changeStream" => {}
         "$changeStreamSplitLargeEvent" if e.t != DOC || !is_empty(e.v) => return err(7182800, "$changeStreamSplitLargeEvent spec should be an empty object"),
         "$changeStreamSplitLargeEvent" => return Ok(Stage::Split(0)),

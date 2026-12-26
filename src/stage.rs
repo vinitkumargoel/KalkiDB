@@ -38,7 +38,7 @@ impl In {
 }
 const MAX_STAGES: usize = 1000;
 /// Stages that make their own documents, and so come first.
-const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog"];
+const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream"];
 /// Those of them that no collection is needed for.
 const ALONE: &[&str] = &["$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog"];
 
@@ -116,6 +116,7 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
 /// Checks what may come first and last.
 fn placed(all: &[&str], at: &At) -> Res<()> {
     match (all.first(), at.coll) {
+        (Some(&"$changeStream"), _) => {}
         (None, None) => return err(73, "{aggregate: 1} is not valid for an empty pipeline."),
         (Some(n), None) if !ALONE.contains(n) && *n != "$listCatalog" => return err(73, format!("{{aggregate: 1}} is not valid for '{}'; a collection is required.", shown(n))),
         (Some(n), Some(c)) if ALONE.contains(n) && !(*n == "$listSessions" && c == "system.sessions") => {
