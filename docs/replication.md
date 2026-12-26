@@ -22,7 +22,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 
 - A transaction reads as of one optime, the snapshot. Its own writes stay in memory, in an overlay per collection.
 - While a snapshot is open, each write also notes which record it replaced and when (`Data::past`). Old versions are still in the log,
-  so this costs a few bytes, and it is dropped when the last snapshot that needs it closes.
+  so this costs a few bytes, and it is dropped when the last snapshot that needs it closes: a few thousand notes at a time, so that
+  a long history does not shut the collection while it is forgotten.
 - Snapshot reads keep a snapshot open for `minSnapshotHistoryWindowInSeconds`, so that later reads can ask for the same moment. A file lists
   these; a start finds the versions replaced since in the log again. Members tell each other that there are such reads, and then all keep
   snapshots, so a session can go on at the next primary. The first such read in a while waits until the others have heard, and only then chooses its
