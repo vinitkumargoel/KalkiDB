@@ -567,7 +567,14 @@ pub fn entered(cx: &mut Cx) -> Res<()> {
         NOW.with_borrow_mut(|n| (n.only, n.route) = (Some(Piece::Own(r.clone(), me, None)), Some(r)));
         return Ok(());
     }
-    if NOW.with_borrow(|n| n.route.as_ref().is_some_and(|r| r.since(&n.me) > v.snap.ts)) && (cx.held.is_some() || given) {
+    let came = NOW.with_borrow(|n| n.route.as_ref().map_or(0, |r| r.since(&n.me)));
+    let began = get(cx.body, b"_began").filter(|t| t.t == TS).map_or(u64::MAX, |t| rd64(t.v));
+    if came > began {
+        let show = |t: u64| format!("Timestamp({}, {})", t >> 32, t as u32);
+        let ns = NOW.with_borrow(|n| n.ns.clone());
+        return err(272, format!("Collection {ns} has undergone a catalog change operation at time {} and no longer satisfies the requirements for the current transaction which requires {}. Transaction will be aborted.", show(came), show(began)));
+    }
+    if came > v.snap.ts && (cx.held.is_some() || given) {
         return err(246, "Unable to read from a snapshot due to pending collection catalog changes: some of the data came to this shard after that time");
     }
     Ok(())

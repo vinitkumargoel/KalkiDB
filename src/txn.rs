@@ -665,7 +665,7 @@ pub fn leave(mut h: Held, name: &str, failed: Option<i32>, moved: bool) {
 }
 /// The label that tells a driver to run the whole transaction again.
 pub fn transient(code: i32) -> bool {
-    matches!(code, CONFLICT | NO_TXN | 24 | 246 | SNAPSHOT_GONE | 91 | 189 | 11600 | 11602 | NOT_PRIMARY | 13436 | 13435)
+    matches!(code, CONFLICT | NO_TXN | 24 | 246 | 272 | SNAPSHOT_GONE | 91 | 189 | 11600 | 11602 | NOT_PRIMARY | 13436 | 13435)
 }
 /// The label that tells a driver to send the same write again.
 pub fn again(code: i32) -> bool {

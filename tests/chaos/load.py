@@ -15,7 +15,7 @@ LISTS = ["app.la0", "app.la1", "other.la2"]  # lists live in several collections
 ACCOUNTS, MONEY, TICKETS = 40, 1000, 60
 MAJORITY = WriteConcern("majority", wtimeout=6000, j=True)
 # What a server in trouble may answer. Anything else is a failure of the test, whatever is going on.
-TROUBLE = {6, 7, 9001, 24, 50, 64, 79, 89, 91, 100, 112, 133, 134, 136, 175, 189, 237, 246, 251, 262, 290, 11600, 11601, 11602, 10107, 13435, 13436, 43}
+TROUBLE = {6, 7, 9001, 24, 50, 64, 79, 89, 91, 100, 112, 133, 134, 136, 175, 189, 237, 246, 251, 262, 272, 290, 11600, 11601, 11602, 10107, 13435, 13436, 43}
 DISK = {8, 14031, 12, 39, 74, 1}  # with a full or failing disk, also these
 
 

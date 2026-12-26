@@ -36,6 +36,8 @@ pub struct Txn {
     shards: Vec<Shard>,
     /// What the first statement on each shard says about reading.
     concern: Vec<u8>,
+    /// The cluster time when it began here.
+    began: u64,
     used: Instant,
 }
 #[derive(Default)]
@@ -94,7 +96,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
                 o.raw(TS, b"atClusterTime", &mesh::clock().to_le_bytes());
             }
         });
-        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, used: Instant::now() }));
+        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, began: mesh::clock(), used: Instant::now() }));
         all.lock().unwrap().insert(key, t.clone());
         NOW.set(Some(t));
         return txn::fits(cx);
@@ -179,6 +181,10 @@ pub fn dress<'a>(shard: &str, body: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
             if !is_empty(&t.concern) {
                 o.doc("readConcern", &t.concern);
             }
+        }
+        // what it has read on one shard must not have come to another one since, where it might have changed again
+        if t.began > 0 {
+            o.raw(TS, b"_began", &t.began.to_le_bytes());
         }
     });
     (d.into(), first)

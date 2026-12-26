@@ -167,8 +167,9 @@ fn new_uuid() -> Vec<u8> {
 fn name_of(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+/// A cluster time that nobody has had yet: whatever began before this is told apart from what comes after it.
 fn now_ts(srv: &Server) -> u64 {
-    srv.db.log.clock().max(1 << 32)
+    srv.db.log.tick().max(1 << 32)
 }
 
 /// The primary of the config servers at work.

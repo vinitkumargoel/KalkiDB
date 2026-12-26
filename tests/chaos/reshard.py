@@ -62,6 +62,45 @@ def moving(cx, rs, count, name, every=0.2, may=()):
     time.sleep(cx.R.uniform(0, every))
 
 
+
+@test("Sharding")
+def a_piece_moves_between_read_and_write(cx):
+    """Transactions read a number and write the next one, with every read concern. None may write over what another one wrote
+    after a piece has moved."""
+    rs = cx.sharded()
+    c, bad = rs.client(w="majority"), []
+    rs.admin({"shardCollection": "app.h", "key": {"_id": 1}})
+    c.app.h.insert_many([{"_id": i, "n": 0} for i in range(8)])
+    rs.admin({"split": "app.h", "middle": {"_id": 4}})
+    sure, maybe = collections.Counter(), collections.Counter()
+
+    def count(s, c, R, i):
+        id_ = R.randrange(8)
+        with c.start_session() as t:
+            t.start_transaction(read_concern=ReadConcern(R.choice(["local", "majority", "snapshot"])))
+            n = c.app.h.find_one({"_id": id_}, session=t)["n"]
+            time.sleep(R.choice([0, 0, 0.02, 0.1]))
+            c.app.h.update_one({"_id": id_}, {"$set": {"n": n + 1}}, session=t)
+            try:
+                t.commit_transaction()
+            except PyMongoError as e:
+                if not e.has_error_label("TransientTransactionError"):
+                    maybe[id_] += 1
+                raise
+        sure[id_] += 1  # each thread counts between two steps of the others
+
+    s = Crowd(cx, rs, [(count, 8)], fine=BUSY)
+    end = time.time() + cx.seconds
+    while time.time() < end and not s.bad:
+        moving(cx, rs, s.count, "app.h", every=0.05)
+    bad += s.end()
+    for d in c.app.h.find():
+        if not sure[d["_id"]] <= d["n"] <= sure[d["_id"]] + maybe[d["_id"]]:
+            bad.append(f"{d}, but {sure[d['_id']]} transactions confirmed the next number, and {maybe[d['_id']]} may have")
+    cx.note.append(str(dict(s.count)))
+    return bad
+
+
 @test("Sharding")
 def snapshots_while_pieces_move(cx):
     """Money goes from account to account over both shards while pieces move. Every snapshot shows all of it, and the same each time it is read."""
