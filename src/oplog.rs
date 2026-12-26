@@ -4,7 +4,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::log::{DEL, Log, NOTE, Rec};
 use crate::store::Coll;
-use crate::update::{Touched, Update, seg_cmp};
+use crate::update::{Adds, Touched, Update, seg_cmp};
 use std::cell::{Cell, RefCell};
 
 // The low byte of a trailer's flags is the operation, as the letter the oplog uses.
@@ -247,8 +247,13 @@ fn how(w: &El, n: &El, on: On) -> How {
     };
     let part: Vec<&Touched> = list.iter().filter(|t| t.0.get(d).is_some_and(|s| **s == *n.key || s.first() == Some(&b'$') && n.key.iter().all(u8::is_ascii_digit))).copied().collect();
     if let Some(t) = part.iter().find(|t| t.0.len() == d + 1) {
-        // elements added at the end are told one by one
-        let grown = t.1 && n.t == ARRAY && n.v[4..].starts_with(&w.v[4..w.v.len() - 1]);
+        // elements added at the end are told one by one, but not when $push adds the first ones, or was told this very place
+        let end = match t.1 {
+            Adds::No => false,
+            Adds::Set => true,
+            Adds::Push(at) => !is_empty(w.v) && at.is_none_or(|p| p > iter(w.v).count() as i64),
+        };
+        let grown = end && n.t == ARRAY && n.v[4..].starts_with(&w.v[4..w.v.len() - 1]);
         if !grown {
             return How::Whole;
         }

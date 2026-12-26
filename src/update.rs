@@ -173,13 +173,27 @@ fn top_name<'a>(f: &El<'a>, name: &mut Option<&'a str>) -> Res<()> {
 }
 
 /// A path that an update by operators writes to, and whether it only adds to an array there.
-pub type Touched = (Segs, bool);
+pub type Touched = (Segs, Adds);
+/// Which elements a path's operator can add to an array, for which the oplog tells no more than those.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Adds {
+    No,
+    /// $addToSet, at the end
+    Set,
+    /// $push without $sort, and its $position
+    Push(Option<i64>),
+}
 impl Update {
     /// The paths it writes to, as written: with $ and $[] in them.
     pub fn touched(&self) -> Vec<Touched> {
         let Update::Ops { items, .. } = self else { return vec![] };
-        let to = |i: &Item| if let Op::Rename(to) = &i.op { Some((to.segs.clone(), false)) } else { None };
-        items.iter().flat_map(|i| [Some((i.segs.clone(), matches!(i.op, Op::Push { .. } | Op::AddToSet(_)))), to(i)]).flatten().collect()
+        let to = |i: &Item| if let Op::Rename(to) = &i.op { Some((to.segs.clone(), Adds::No)) } else { None };
+        let adds = |op: &Op| match op {
+            Op::AddToSet(_) => Adds::Set,
+            Op::Push { sort: None, pos, .. } => Adds::Push(*pos),
+            _ => Adds::No,
+        };
+        items.iter().flat_map(|i| [Some((i.segs.clone(), adds(&i.op))), to(i)]).flatten().collect()
     }
     /// Gives a pipeline its variables.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
