@@ -91,10 +91,12 @@ for name, cmd in {
     "validate": {"validate": "c"}, "ping": {"ping": 1}, "hello": {"hello": 1}, "createUser": {"createUser": "u", "pwd": "p", "roles": []}, "convertToCapped": {"convertToCapped": "c", "size": 4096}, "serverStatus": {"serverStatus": 1}, "createIndexes, not empty": {"createIndexes": "c", "indexes": [{"key": {"a": 1}, "name": "a"}]},
     "$out": {"aggregate": "c", "pipeline": [{"$out": "o"}], "cursor": {}}, "$merge": {"aggregate": "c", "pipeline": [{"$merge": "o"}], "cursor": {}}, "$collStats": {"aggregate": "c", "pipeline": [{"$collStats": {"count": {}}}], "cursor": {}}, "$indexStats": {"aggregate": "c", "pipeline": [{"$indexStats": {}}], "cursor": {}},
     "$changeStream": {"aggregate": "c", "pipeline": [{"$changeStream": {}}], "cursor": {}}, "$currentOp": {"aggregate": 1, "pipeline": [{"$currentOp": {}}], "cursor": {}, "$db": "admin"}, "a write to config": {"insert": "x", "documents": [{"_id": 1}], "$db": "config"}, "a write to local": {"insert": "x", "documents": [{"_id": 1}], "$db": "local"}, "a write to admin": {"insert": "x", "documents": [{"_id": 1}], "$db": "admin"},
-    "a write to a capped collection": {"insert": "cap", "documents": [{"_id": 1}]}, "a tailable cursor": {"find": "cap", "tailable": True}, "unknown command": {"frobnicate": 1}, "a $where": find({"$where": "true"}), "unacknowledged": {**ins({"_id": 9}), "writeConcern": {"w": 0}},
+    "a write to a capped collection": {"insert": "cap", "documents": [{"_id": 1}]}, "a tailable cursor": {"find": "cap", "tailable": True}, "unknown command": {"frobnicate": 1}, "unacknowledged": {**ins({"_id": 9}), "writeConcern": {"w": 0}},
 }.items():
     case(TX, f"not in a transaction: {name}", no(B(cmd)), no(commit()), setup={"c": C, "cap": {"options": {"capped": True, "size": 4096}}}, fails="maybe")
     case(TX, f"in the middle: {name}", B(ins({"_id": 9})), T(cmd, fails="maybe"), T(find({"_id": 9}), fails="maybe"), commit(fails="maybe"), find(), setup={"c": C, "cap": {"options": {"capped": True, "size": 4096}}}, fails="maybe")
+
+case(TX, "$where begins one", B(find({"$where": "this.a > 2"})), T(ins({"_id": 9, "a": 9})), T(find({"$where": "this.a > 2"})), commit())
 
 # ---- collections and indexes made inside
 case(TX, "create a collection and an index", B({"create": "n"}), T({"createIndexes": "n", "indexes": [{"key": {"a": 1}, "name": "a", "unique": True}]}), T(ins({"_id": 1, "a": 1}, c="n")), {"find": "n"}, commit(), {"find": "n", "hint": "a"}, {"listIndexes": "n"})
@@ -176,8 +178,20 @@ case(TX, "the client goes away and another goes on", B(ins({"_id": 9})), {**comm
 case(TX, "ends after transactionLifetimeLimitSeconds", {"run": {"setParameter": 1, "transactionLifetimeLimitSeconds": 1, "$db": "admin"}, "only": ["ok"]}, B(upd({"_id": 1}, INC)), {"sleep": 3}, no(commit()), upd({"_id": 1}, INC), find(), {"run": {"setParameter": 1, "transactionLifetimeLimitSeconds": 60, "$db": "admin"}, "only": ["ok"]}, alone=True)
 case(TX, "waits for a structure change at most maxTransactionLockRequestTimeoutMillis", B(ins({"_id": 1}, c="d")), {"run": {"drop": "d"}, "client": "w", "background": True, "as": "x", "only": ["ok"]}, {"sleep": 0.3}, B(ins({"_id": 2}, c="d"), s="t", fails="maybe"), commit(), {"join": "x"}, sessions="st", setup={"c": C, "d": []}, fails="maybe")
 
+# ---- a unique value that somebody else's open transaction moves or frees
+SOME = {"partialFilterExpression": {"on": True}}
+SWAP = {"update": "c", "updates": [{"q": {"_id": 0}, "u": {"$set": {"u": 90}}}, {"q": {"_id": 1}, "u": {"$set": {"u": 0}}}, {"q": {"_id": 0}, "u": {"$set": {"u": 1}}}]}
+for kind, more in ("unique", {}), ("unique among some", SOME):
+    held = {"c": {"docs": [{"_id": i, "u": i, "on": True} for i in range(3)] + [{"_id": 9, "on": True}], "indexes": [{"key": {"u": 1}, "name": "u_1", "unique": True, **more}]}}
+    for what, first in ("swapped", SWAP), ("moved away", upd({"_id": 1}, {"$set": {"u": 50}})), ("deleted", dele({"_id": 1})), ("taken", ins({"_id": 5, "u": 7, "on": True})):
+        v = 7 if what == "taken" else 1
+        for how, second in ("an insert", ins({"_id": 6, "u": v, "on": True})), ("an update", upd({"_id": 9}, {"$set": {"u": v}})), ("a replacement", upd({"_id": 9}, {"_id": 9, "u": v, "on": True})):
+            for end in commit, abort:
+                case(TX, f"{kind} value {what} by another transaction, then {how} in one, {end.__name__}", B(first, s="t"), B(second, fails="maybe"), end(s="t"), commit(fails="maybe"), {**second, "maxTimeMS": 5000}, sessions="st", setup=held, fails="maybe")
+                case(TX, f"{kind} value {what} by another transaction, then {how} without one, {end.__name__}", B(first, s="t"), {**second, "maxTimeMS": 200}, end(s="t"), {**second, "maxTimeMS": 5000}, sessions="t", setup=held, fails="maybe")
+
 # ---- sizes
-case(TX, "more than 16 MB in one", B(ins(*[{"_id": 100 + i, "p": "x" * 1_000_000} for i in range(12)])), T(ins(*[{"_id": 200 + i, "p": "y" * 1_000_000} for i in range(12)])), {"count": "c"}, commit(), {"aggregate": "c", "pipeline": [{"$group": {"_id": {"$strLenBytes": {"$ifNull": ["$p", ""]}}, "n": {"$sum": 1}}}, {"$sort": {"_id": 1}}], "cursor": {}}, state=False)
+case(TX, "more than 16 MB in one", B(ins(*[{"_id": 100 + i, "p": "x" * 1_000_000} for i in range(12)])), T(ins(*[{"_id": 200 + i, "p": "y" * 1_000_000} for i in range(12)])), {"count": "c", "query": {"_id": {"$gte": 0}}}, commit(), {"aggregate": "c", "pipeline": [{"$group": {"_id": {"$strLenBytes": {"$ifNull": ["$p", ""]}}, "n": {"$sum": 1}}}, {"$sort": {"_id": 1}}], "cursor": {}}, state=False)
 case(TX, "ten thousand changes in one", B(ins(*[{"_id": 1000 + i} for i in range(5000)])), T(upd({"_id": {"$gte": 1000}}, {"$set": {"z": 1}}, multi=True)), T(dele({"_id": {"$gte": 5000}})), commit(), {"count": "c", "query": {"z": 1}}, state=False)
 case(TX, "after a kill: committed stays, open is gone", B(ins({"_id": 9})), commit(wc={"w": "majority", "j": True}), B(ins({"_id": 10}), 2), {"restart": "kill"}, {"run": {"hello": 1}, "until": {"isWritablePrimary": True}, "only": ["isWritablePrimary"]}, find(), commit(1), no(commit(2)), alone=True)
 case(TX, "in serverStatus", {"run": {"serverStatus": 1, "$db": "admin"}, "only": ["transactions.currentOpen", "transactions.currentPrepared"]}, B(find()), {"run": {"serverStatus": 1, "$db": "admin"}, "only": ["transactions.currentOpen", "transactions.currentActive", "transactions.currentInactive"]}, commit(), {"run": {"serverStatus": 1, "$db": "admin"}, "only": ["transactions.currentOpen"]}, alone=True)
@@ -266,6 +280,7 @@ def generate(seed):
     rnd = random.Random(seed)
     while True:
         yield interleaving(rnd)
+        yield across(rnd)
 
 
 def interleaving(R):
@@ -302,3 +317,68 @@ def interleaving(R):
     steps += [abort(n[s], s) for s in names if n[s]]
     start = [{"run": {"startSession": 1}, "as": s, "only": ["ok"]} for s in names]
     return {"area": LARGE, "feature": TX, "name": "random interleaving", "random": True, "on": "replset", "unordered": True, "setup": {"c": {"docs": [{"_id": i, "a": i} for i in range(5)], "indexes": [{"key": {"a": 1}, "name": "a_1"}, {"key": {"u": 1}, "name": "u_1", "unique": True, "sparse": True}]}}, "steps": [*start, *steps]}
+
+
+UNIQUE = [{"key": {"u": 1}, "name": "u_1", "unique": True}]
+
+
+def across(R):
+    """Transactions over collections with unique values: taken, freed, moved and swapped, in each other's way and in their own."""
+    names, n, opened, ids = "stv", dict.fromkeys("stv", 0), dict.fromkeys("stv", False), iter(range(100, 10**6))
+    places = ["c", "d", "e", "e", "new"]  # c: one unique value; d: two fields together; e: unique among some and in an array; new: isn't there yet
+    small = lambda: R.randrange(7)
+
+    def doc(c, id_=None):
+        d = {"_id": id_ if id_ is not None else R.choice([small(), next(ids)]), "u": small()}
+        return {"c": d, "d": {**d, "k": R.randrange(2)}, "e": {**d, "on": R.random() < 0.6, "t": R.sample(range(12), R.randrange(1, 4))}, "new": d}[c]
+
+    def query():
+        return R.choice([lambda: {"_id": small()}, lambda: {"u": small()}, lambda: {"u": {"$gte": small()}}, lambda: {"_id": {"$in": [small(), small()]}}])()
+
+    def change(c):
+        kinds = [{"$set": {"u": small()}}, {"$inc": {"u": R.choice([1, -1, 20])}}, {"$unset": {"u": 1}}, {"$set": {"p": small()}}, [{"$set": {"u": {"$add": [{"$ifNull": ["$u", 0]}, 1]}}}]]
+        return R.choice(kinds + {"d": [{"$set": {"k": R.randrange(2)}}, {"$set": {"k": R.randrange(2), "u": small()}}], "e": [{"$set": {"on": R.random() < 0.5}}, {"$push": {"t": R.randrange(12)}}, {"$pull": {"t": R.randrange(12)}}]}.get(c, []))
+
+    def read():
+        c = R.choice(places)
+        hint = {"hint": {"c": "u_1", "d": "k_1_u_1", "e": "t_1"}[c]} if c != "new" and R.random() < 0.3 else {}
+        both = {"aggregate": "c", "pipeline": [{"$lookup": {"from": "d", "localField": "u", "foreignField": "u", "as": "d", "pipeline": [{"$sort": {"_id": 1}}]}}, {"$sort": {"_id": 1}}], "cursor": {}}
+        return R.choice([find(query(), find=c, **hint), find({}, find=c, **hint), {"distinct": c, "key": "u", "query": query()}, both])
+
+    def write():
+        c, one = R.choice(places), {R.choice(["_id", "u"]): small()}
+        id_, v = small(), small()
+        return R.choice([
+            lambda: ins(doc(c), c=c), lambda: ins(doc(c), c=c), lambda: {**ins(*[doc(c) for _ in range(3)], c=c), "ordered": R.random() < 0.5},
+            lambda: {**upd({"_id": small()}, change(c)), "update": c}, lambda: {**upd({"_id": small()}, change(c)), "update": c},
+            lambda: {**upd({"_id": {"$lt": small()}}, change(c), multi=True), "update": c},
+            lambda: {**upd({"u": v}, {"$set": {"p": small()}}, upsert=True), "update": c},
+            lambda: {**upd({"_id": id_}, doc(c, id_), upsert=R.random() < 0.5), "update": c},
+            lambda: {**dele(one, 1), "delete": c}, lambda: {**dele({"_id": small()}, 0), "delete": c},
+            lambda: fam({"_id": small()}, findAndModify=c, update=change(c), new=R.random() < 0.5), lambda: fam({"_id": small()}, findAndModify=c, remove=True),
+            # two documents exchange their unique values by way of a third one
+            lambda: {"update": c, "updates": [{"q": {"_id": 0}, "u": {"$set": {"u": 90}}}, {"q": {"_id": 1}, "u": {"$set": {"u": 0}}}, {"q": {"_id": 0}, "u": {"$set": {"u": 1}}}]},
+        ])()
+    steps = []
+    for _ in range(R.randrange(8, 32)):
+        s, k = R.choice(names), R.random()
+        if k < 0.1:
+            steps.append(read())
+        elif k < 0.2:
+            steps.append({**write(), "maxTimeMS": 200} if any(opened.values()) else write())  # with one open it might have to wait
+        elif not opened[s]:
+            n[s] += 1
+            opened[s] = True
+            cmd = read() if R.random() < 0.4 else write()
+            steps.append(B({**cmd, "readConcern": {"level": R.choice(["snapshot", "snapshot", "majority", "local"])}} if R.random() < 0.7 else cmd, n[s], s))
+        elif k < 0.8:
+            steps.append(T(read() if R.random() < 0.35 else write(), n[s], s))
+        else:
+            steps.append((commit if R.random() < 0.8 else abort)(n[s], s))
+            opened[s] = False
+    steps += [commit(n[s], s) for s in names if opened[s]]
+    setup = {"c": {"docs": [{"_id": i, "u": i} for i in range(5)], "indexes": UNIQUE},
+             "d": {"docs": [{"_id": i, "k": i % 2, "u": i // 2} for i in range(5)], "indexes": [{"key": {"k": 1, "u": 1}, "name": "k_1_u_1", "unique": True}]},
+             "e": {"docs": [{"_id": i, "u": i, "on": i < 3, "t": [i, i + 6]} for i in range(5)], "indexes": [{"key": {"u": 1}, "name": "u_1", "unique": True, "partialFilterExpression": {"on": True}}, {"key": {"t": 1}, "name": "t_1", "unique": True}]}}
+    start = [{"run": {"startSession": 1}, "as": s, "only": ["ok"]} for s in names]
+    return {"area": LARGE, "feature": TX, "name": "random transactions over collections with unique values", "random": True, "on": "replset", "unordered": True, "setup": setup, "steps": [*start, *steps]}
