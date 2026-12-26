@@ -231,6 +231,33 @@ const tests = {
     await ended(p);
   },
 
+  async "slow queries, running operations and the past"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 20000 }, (_, i) => `{ _id: ${i}, city: "c${i % 500}", pad: "${"x".repeat(60)}" }`)}] }`, "shop");
+    await p.evaluate(() => own("limit", { ms: 1 }));
+    for (let i = 0; i < 3; i++) await p.run(`{ find: "orders", filter: { city: "c${i}" } }`, "shop");
+    await p.screen("slow-queries");
+    await p.click("tr[data-act=slow]:has-text('Add an index')");
+    await p.waitForSelector("text=This index would help");
+    await p.shot("slow-query");
+    await p.click("button:text('Create')");
+    await p.waitForFunction(async () => (await list("shop", { listIndexes: "orders" })).some(i => i.name === "city_1"));
+    // one that would never end
+    const other = await open(server), endless = other.run(`{ find: "orders", filter: { $where: "while (true) {}" } }`, "shop").catch(e => e.message);
+    await p.screen("connections");
+    await p.click("[data-act=stop]");
+    await p.shot("stop");
+    await p.click("dialog button.danger, dialog button.main");
+    await p.toast("Operation stopped");
+    same(/interrupted/.test(await endless), true);
+    await ended(other);
+    await p.screen("overview");
+    await wait(5500);
+    for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
+    await ended(p);
+  },
+
   async "a replica set"() {
     const server = await serve("--replSet", "r"), p = await open(server);
     await p.waitForSelector("main .head h1");

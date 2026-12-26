@@ -1,7 +1,7 @@
 # The dashboard
 
-A web page that the server itself serves, at <http://localhost:28017>: 1000 above the database's port. It works in current versions of Chrome,
-Edge, Firefox and Safari, on phones too.
+A web page that the server itself serves, at <http://localhost:28017>: 1000 above the database's port. It needs a browser from 2024 or
+later, and also fits a phone. So far it has been tested in Chromium only.
 
 | Screen | What it shows and does |
 | --- | --- |
