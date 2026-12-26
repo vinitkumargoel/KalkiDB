@@ -132,6 +132,8 @@ pub struct State {
     /// The last sign of life from a primary, and how long this member does without one before it stands for election.
     pub heard: Instant,
     pub patience: Duration,
+    /// The set was started here, by this very process.
+    pub starter: bool,
     /// A newer configuration, from another member.
     pub offer: Option<Config>,
     /// Host of the member it copies from, and of the one that replSetSyncFrom has named.
@@ -219,6 +221,7 @@ impl Repl {
             others: vec![],
             heard: Instant::now(),
             patience: Duration::from_secs(10),
+            starter: false,
             offer: None,
             source: None,
             asked: None,
@@ -395,15 +398,16 @@ impl Repl {
             return Duration::from_millis(100);
         }
         st.takeover = None;
-        // a set that has never had a primary need not wait for one
-        let patience = if st.kept.term == 0 || c.voters() == 1 { Duration::ZERO } else { st.patience };
+        // Whoever started the set becomes its first primary, as people expect: they go on there with creating a user. The others
+        // give it time.
+        let patience = if st.kept.term == 0 && st.starter || c.voters() == 1 { Duration::ZERO } else { st.patience };
         let due = st.heard + patience;
         if due > now {
             return (due - now).min(Duration::from_secs(1));
         }
         st.heard = now;
         st.patience = Duration::from_millis(limit.as_millis() as u64 / 4).min(Duration::from_secs(1)) + random_ms(limit.as_millis().min(1500) as i64 / 3);
-        let again = st.patience;
+        let again = if st.kept.term == 0 && st.starter { Duration::from_millis(50) } else { st.patience };
         drop(st);
         if !self.stand(srv, true, "there is no primary") { if c.voters() == 1 { Duration::from_secs(1) } else { again.min(Duration::from_millis(200)) } } else { Duration::ZERO }
     }
@@ -705,13 +709,6 @@ pub fn is_self(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-/// Members talk to each other without encryption so far, which this server may be told to refuse.
-fn encrypted(cx: &Cx, c: &Config) -> Res<()> {
-    if c.members.len() > 1 && cx.srv.tls.as_ref().is_some_and(|t| t.required()) {
-        return err(115, "members of a replica set cannot use TLS among themselves yet, and --tlsMode requireTLS allows nothing else");
-    }
-    Ok(())
-}
 impl Repl {
     /// Are all the members of a first configuration there, and without one of their own?
     fn quorum(&self, c: &Config, me: usize) -> Res<()> {
@@ -787,7 +784,6 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if !c.members[me].electable() {
         return err(INVALID, format!("This node, {}, with _id MemberId({}) is not electable under the new configuration with {{version: {}, term: {}}} for replica set {}", c.members[me].host, c.members[me].id, c.version, c.term, c.name));
     }
-    encrypted(cx, &c)?;
     r.quorum(&c, me)?;
     let mut st = r.lock();
     if st.kept.config.is_some() {
@@ -798,6 +794,7 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let p = log.put(NOTE, 0, 0, &oplog::notice("initiating set"));
     log.allow(None);
     p?;
+    st.starter = true;
     r.adopt(cx.srv, &mut st, c, Some(me))
 }
 pub fn get_config(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -843,7 +840,6 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     c.id = c.id.or(old.id);
     c.may_follow(&old, force)?;
-    encrypted(cx, &c)?;
     let Some(me) = r.find_me(cx.srv, &c) else {
         return err(74, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
     };
@@ -1130,7 +1126,7 @@ pub fn maintenance(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     match (cx.arg.truthy(), st.role) {
         (_, Role::Primary) => return err(NOT_SECONDARY, "primaries can't modify maintenance mode"),
         (true, _) => st.maintenance += 1,
-        (false, _) if st.maintenance == 0 => return err(1, "already out of maintenance mode"),
+        (false, _) if st.maintenance == 0 => return err(96, "already out of maintenance mode"),
         (false, _) => st.maintenance -= 1,
     }
     r.changed(cx.srv);

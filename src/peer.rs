@@ -7,13 +7,37 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 pub const UNREACHABLE: i32 = 6;
-/// The largest answer taken from another member.
 /// How often a wait looks whether it still makes sense.
 const LOOK: Duration = Duration::from_millis(50);
+/// The largest answer taken from another member.
 const MOST: usize = 128 << 20;
 
 pub struct Peer {
-    sock: TcpStream,
+    line: Line,
+}
+enum Line {
+    Plain(TcpStream),
+    Tls(Box<crate::tls::Line>),
+}
+impl Line {
+    fn sock(&self) -> &TcpStream {
+        match self {
+            Line::Plain(s) => s,
+            Line::Tls(s) => &s.sock,
+        }
+    }
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Line::Plain(s) => s.read(b),
+            Line::Tls(s) => s.read(b),
+        }
+    }
+    fn write(&mut self, b: &[u8]) -> std::io::Result<()> {
+        match self {
+            Line::Plain(s) => s.write_all(b),
+            Line::Tls(s) => s.write_all(b).and_then(|_| s.flush()),
+        }
+    }
 }
 fn lost<T>(e: std::io::Error) -> Res<T> {
     err(UNREACHABLE, e.to_string())
@@ -26,7 +50,13 @@ impl Peer {
             match TcpStream::connect_timeout(&a, most) {
                 Ok(sock) => {
                     let _ = sock.set_nodelay(true);
-                    return Ok(Peer { sock });
+                    let line = match crate::tls::dial(&h, sock).or_else(|e| err(UNREACHABLE, e))? {
+                        Ok(t) => Line::Tls(Box::new(t)),
+                        Err(sock) => Line::Plain(sock),
+                    };
+                    let mut p = Peer { line };
+                    crate::auth::join(&mut |b| p.call(b, most))?;
+                    return Ok(p);
                 }
                 Err(e) => last = Some(e),
             }
@@ -47,8 +77,9 @@ impl Peer {
         m.extend_from_slice(&2013u32.to_le_bytes());
         m.extend_from_slice(&[0; 5]);
         m.extend_from_slice(body);
-        self.sock.set_write_timeout(Some(most)).or_else(lost)?;
-        self.sock.write_all(&m).or_else(lost)?;
+        self.line.sock().set_write_timeout(Some(most)).or_else(lost)?;
+        self.line.sock().set_read_timeout(Some(most)).or_else(lost)?; // a handshake reads as well
+        self.line.write(&m).or_else(lost)?;
         let mut head = [0; 21];
         self.fill(&mut head, end, go)?;
         let len = rd32(&head) as usize;
@@ -74,8 +105,8 @@ impl Peer {
             if !go() {
                 return err(UNREACHABLE, "no longer needed");
             }
-            self.sock.set_read_timeout(Some(left.min(LOOK))).or_else(lost)?;
-            match self.sock.read(b) {
+            self.line.sock().set_read_timeout(Some(left.min(LOOK))).or_else(lost)?;
+            match self.line.read(b) {
                 Ok(0) => return err(UNREACHABLE, "connection closed"),
                 Ok(n) => b = &mut b[n..],
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted | std::io::ErrorKind::TimedOut) => {}

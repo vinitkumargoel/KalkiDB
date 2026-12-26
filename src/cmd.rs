@@ -796,6 +796,10 @@ impl<'a> Cx<'a> {
     fn refresh(&mut self) -> Res<()> {
         let v = self.srv.db.version.load(Acquire);
         if self.sess.ver != v {
+            if self.sess.ids.iter().any(auth::is_member) {
+                (self.sess.privs, self.sess.ver) = (rights::all(), v);
+                return Ok(());
+            }
             let cat = self.srv.db.catalog()?;
             let s = &mut *self.sess;
             s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
@@ -833,8 +837,13 @@ impl<'a> Cx<'a> {
             Need::Signed => Ok(()),
             Need::Ns(a) => self.need(On::Ns(self.db, c), a),
             Need::Db(a) => self.need(On::Db(self.db), a),
+            Need::Cluster("replSetConfigure" | "replSetGetStatus") if self.first()? => Ok(()),
             Need::Cluster(a) => self.need(On::Cluster, a),
         }
+    }
+    /// From this very machine, while there is no user yet who could sign in, a server can be set up.
+    pub fn first(&self) -> Res<bool> {
+        Ok(self.srv.auth && self.sess.local && self.sess.users.is_empty() && crate::params::on("enableLocalhostAuthBypass") && self.srv.db.catalog()?.users.is_empty())
     }
     /// What only members of a replica set look at: the session, cluster times, and which version to read.
     fn member(&mut self) -> Res<()> {

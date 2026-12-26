@@ -1,13 +1,14 @@
 //! Encrypted connections: the settings, the certificates and the names in clients' certificates. The rustls library does
 //! the protocol and the cryptography.
 use crate::cmd::Server;
-use rustls::client::danger::HandshakeSignatureValid;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig, ServerConnection, SignatureScheme, SupportedProtocolVersion};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig, ServerConnection, SignatureScheme, StreamOwned, SupportedProtocolVersion};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -38,6 +39,8 @@ pub struct Tls {
 #[derive(Clone)]
 struct Loaded {
     config: Arc<ServerConfig>,
+    /// For connections this server opens, to other members of its replica set.
+    out: Arc<ClientConfig>,
     check: Arc<dyn ClientCertVerifier>,
     subject: String,
     expires: i64,
@@ -67,6 +70,33 @@ impl ClientCertVerifier for Lenient {
     }
 }
 
+/// The same for the certificates of other members.
+#[derive(Debug)]
+struct Trusting(Arc<WebPkiServerVerifier>);
+impl ServerCertVerifier for Trusting {
+    fn verify_server_cert(&self, _: &CertificateDer, _: &[CertificateDer], _: &ServerName, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+        self.0.verify_tls12_signature(m, c, d)
+    }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+        self.0.verify_tls13_signature(m, c, d)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+/// How this server encrypts the connections it opens. Not set: it does not.
+static OUT: RwLock<Option<Arc<ClientConfig>>> = RwLock::new(None);
+pub type Line = StreamOwned<ClientConnection, TcpStream>;
+/// Encrypts a connection to another member, if the settings say so. The handshake comes with the first message.
+pub fn dial(host: &str, sock: TcpStream) -> Result<Result<Line, TcpStream>, String> {
+    let Some(c) = OUT.read().unwrap().clone() else { return Ok(Err(sock)) };
+    let name = ServerName::try_from(host.to_string()).map_err(|e| format!("{host}: {e}"))?;
+    Ok(Ok(StreamOwned::new(ClientConnection::new(c, name).map_err(|e| e.to_string())?, sock)))
+}
+
 fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
     let v = CertificateDer::pem_file_iter(path).and_then(|i| i.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{path}: {e}"))?;
     if v.is_empty() { Err(format!("{path}: no certificate in this file")) } else { Ok(v) }
@@ -82,10 +112,13 @@ fn load(o: &Options) -> Result<Loaded, String> {
     for c in certs(&o.ca)? {
         roots.add(c).map_err(|e| format!("{}: {e}", o.ca))?;
     }
-    let mut check = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone());
+    let roots = Arc::new(roots);
+    let mut check = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone());
+    let mut others = WebPkiServerVerifier::builder_with_provider(roots, provider.clone());
     if !o.crl.is_empty() {
         let v = CertificateRevocationListDer::pem_file_iter(&o.crl).and_then(|i| i.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{}: {e}", o.crl))?;
-        check = check.with_crls(v);
+        check = check.with_crls(v.clone());
+        others = others.with_crls(v);
     }
     if o.optional {
         check = check.allow_unauthenticated();
@@ -100,13 +133,22 @@ fn load(o: &Options) -> Result<Loaded, String> {
     }
     let (subject, expires) = describe(&chain[0]).ok_or_else(|| format!("{}: the certificate cannot be read", o.cert))?;
     let asked: Arc<dyn ClientCertVerifier> = if o.invalid { Arc::new(Lenient(check.clone())) } else { check.clone() };
+    let others = others.build().map_err(|e| e.to_string())?;
+    let others: Arc<dyn ServerCertVerifier> = if o.invalid { Arc::new(Trusting(others)) } else { others };
+    let out = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&versions)
+        .map_err(|e| format!("--tlsDisabledProtocols: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(others)
+        .with_client_auth_cert(chain.clone(), key.clone_key())
+        .map_err(|e| format!("{}: {e}", o.cert))?;
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&versions)
         .map_err(|e| format!("--tlsDisabledProtocols: {e}"))?
         .with_client_cert_verifier(asked)
         .with_single_cert(chain, key)
         .map_err(|e| format!("{}: {e}", o.cert))?;
-    Ok(Loaded { config: Arc::new(config), check, subject, expires })
+    Ok(Loaded { config: Arc::new(config), out: Arc::new(out), check, subject, expires })
 }
 impl Tls {
     /// None when connections are not to be encrypted.
@@ -125,11 +167,17 @@ impl Tls {
             return Err("--tlsMode needs --tlsCAFile: without it there is nothing to check clients' certificates against".into());
         }
         let now = RwLock::new(load(&opts)?);
+        if opts.mode != "allowTLS" {
+            *OUT.write().unwrap() = Some(now.read().unwrap().out.clone());
+        }
         Ok(Some(Tls { opts, now, done: Default::default() }))
     }
     /// Reads the files again, for new connections. Keeps what it has when they do not hold.
     pub fn reload(&self) -> Result<(), String> {
         let l = load(&self.opts)?;
+        if self.opts.mode != "allowTLS" {
+            *OUT.write().unwrap() = Some(l.out.clone());
+        }
         *self.now.write().unwrap() = l;
         Ok(())
     }
