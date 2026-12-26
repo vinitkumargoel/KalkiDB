@@ -4,6 +4,7 @@ use crate::agg::{self, Agg, Env};
 use crate::apply;
 use crate::auth::{self, Scram};
 use crate::bson::*;
+use crate::check;
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, check_live};
 use crate::expr;
@@ -332,7 +333,7 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     // A bug in one command must not take the others down: it fails alone, unless it was changing data, when the
     // collection's lock refuses to go on (see Coll::write).
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &parsed {
-        Some((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, o),
+        Some((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, op == 2013, o),
         None => {
             write_error(&Err { code: 22, msg: "the message holds a document that is damaged or nested too deeply".into(), extra: vec![] }, o);
             Some(0)
@@ -406,7 +407,8 @@ fn parse_message(op: u32, m: &[u8]) -> Option<Parsed<'_>> {
 }
 
 /// Runs a command into the reply document being built. None: it has to move to a pool thread.
-fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &[(&str, &[u8])], pooled: bool, o: &mut Vec<u8>) -> Option<u64> {
+/// `strict`: it came as MongoDB's present kind of message.
+fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &[(&str, &[u8])], pooled: bool, strict: bool, o: &mut Vec<u8>) -> Option<u64> {
     let mark = o.len();
     let fail = |e: &Err, o: &mut Vec<u8>| {
         o.truncate(mark);
@@ -417,7 +419,15 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     // the old form wraps the command: {$query: {...}}
     let Some(arg) = first else { return fail(&Err { code: PARSE, msg: "no command given".into(), extra: vec![] }, o) };
     let name = std::str::from_utf8(arg.key).unwrap_or("?");
-    let db = opt_str(body, "$db").unwrap_or("admin");
+    let named = get(body, b"$db");
+    // the old message has no such field
+    if strict && named.is_none() {
+        return fail(&Err { code: 40414, msg: format!("BSON field '{name}.$db' is missing but a required field"), extra: vec![] }, o);
+    }
+    if let Some(Err(e)) = named.map(|e| check::option(name, &e, body)) {
+        return fail(&e, o);
+    }
+    let db = named.and_then(|e| e.as_str()).unwrap_or("admin");
     // a dot here would name another database's collections, past the rights check
     if !crate::store::valid_db(db) {
         return fail(&Err { code: 73, msg: format!("Invalid database name: '{}'", &db[..(0..=db.len().min(80)).rev().find(|&i| db.is_char_boundary(i)).unwrap()]), extra: vec![] }, o);
@@ -668,7 +678,9 @@ impl<'a> Cx<'a> {
         if let Some((k, _)) = self.seqs.iter().find(|s| !takes(self.name, s.0.as_bytes())) {
             return unknown(self.name, k.as_bytes());
         }
+        check::once(self.name, self.body)?;
         for e in iter(self.body) {
+            check::option(self.name, &e, self.body)?;
             match e.key {
                 b"collation" => simple(&e)?,
                 b"readConcern" if e.t == DOC => match opt_str(e.v, "level") {
@@ -676,6 +688,7 @@ impl<'a> Cx<'a> {
                     None | Some("local" | "available" | "majority") => {}
                     Some(l) => return bad(format!("Enumeration value '{l}' for field 'readConcern.level' is not a valid value.")),
                 },
+                b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" if e.t == NULL => {}
                 b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
                 b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1", self.name)),
@@ -719,7 +732,10 @@ impl<'a> Cx<'a> {
     /// The statements of an update or delete. After the first change a command has to stay on its thread, so a list
     /// that may take long moves to the pool before it starts.
     fn many(&mut self, name: &str) -> Res<Docs<'a>> {
-        let (d, n) = self.docs(name)?;
+        let (mut d, n) = self.docs(name)?;
+        // all of them before the first one changes anything
+        d.try_for_each(|s| self.statement(s))?;
+        let (d, _) = self.docs(name)?;
         let by_id = |s: &[u8]| iter(opt_doc(s, "q")).any(|e| e.key == b"_id" && !query::is_ops(&e) && e.t != REGEX);
         if n > 1000 || n > 1 && !self.docs(name)?.0.all(by_id) {
             self.run.heavy()?;
@@ -728,6 +744,7 @@ impl<'a> Cx<'a> {
     }
     /// Checks what one statement of an update or delete asks for.
     fn statement(&self, s: &[u8]) -> Res<()> {
+        check::statement(self.name, s)?;
         let update = self.name == "update";
         for e in iter(s) {
             match e.key {
@@ -769,20 +786,20 @@ pub fn generic(k: &[u8]) -> bool {
     matches!(
         k,
         b"$db" | b"lsid" | b"$clusterTime" | b"$readPreference" | b"readConcern" | b"writeConcern" | b"maxTimeMS" | b"comment" | b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" | b"txnNumber" | b"autocommit" | b"startTransaction"
-    ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData" | b"includeQueryStatsMetrics")
+    ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData") || check::internal(k)
 }
 /// The options of a command, for those whose options MongoDB checks. None: it takes whatever it is given.
 fn options(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay"],
+        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay", "includeQueryStatsMetrics"],
         "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
         "update" => &["updates", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
         "delete" => &["deletes", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
-        "aggregate" => &["pipeline", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation"],
+        "aggregate" => &["pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation"],
         "findAndModify" | "findandmodify" => &["query", "update", "remove", "sort", "new", "fields", "upsert", "arrayFilters", "hint", "collation", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement"],
-        "count" => &["query", "limit", "skip", "hint", "collation", "fields"],
-        "distinct" => &["key", "query", "collation", "hint"],
-        "getMore" => &["collection", "batchSize"],
+        "count" => &["query", "includeQueryStatsMetrics", "limit", "skip", "hint", "collation", "fields"],
+        "distinct" => &["key", "includeQueryStatsMetrics", "query", "collation", "hint"],
+        "getMore" => &["collection", "batchSize", "includeQueryStatsMetrics"],
         "killCursors" => &["cursors"],
         "explain" => &["verbosity"],
         "create" => &["capped", "size", "max", "validator", "validationLevel", "validationAction", "indexOptionDefaults", "viewOn", "pipeline", "collation", "timeseries", "clusteredIndex", "expireAfterSeconds", "changeStreamPreAndPostImages", "storageEngine", "idIndex", "encryptedFields", "temp", "flags", "autoIndexId"],
@@ -866,10 +883,10 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     };
     let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0));
     if skip < 0 {
-        return err(51024, format!("BSON field 'skip' value must be >= 0, actual value '{skip}'"));
+        return bad(format!("BSON field 'skip' value must be >= 0, actual value '{skip}'"));
     }
     if limit < 0 {
-        return err(51024, format!("BSON field 'limit' value must be >= 0, actual value '{limit}'"));
+        return bad(format!("BSON field 'limit' value must be >= 0, actual value '{limit}'"));
     }
     let fields = proj.as_ref().and_then(|p| p.covered_fields());
     Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b), fields, proj: state::projection(b) }, proj))
@@ -940,7 +957,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let single = opt_bool(b, "singleBatch", false);
     let batch = opt_int(b, "batchSize", 101);
     if batch < 0 {
-        return err(51024, format!("BSON field 'batchSize' value must be >= 0, actual value '{batch}'"));
+        return bad(format!("BSON field 'batchSize' value must be >= 0, actual value '{batch}'"));
     }
     let Some(coll) = coll else {
         cx.run.plan.push_str("EOF");
@@ -1435,7 +1452,6 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.need(On::Ns(cx.db, name), "insert")?;
     }
     for (i, s) in cx.many("updates")?.enumerate() {
-        cx.statement(s)?;
         cx.parts += 1;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
@@ -1542,7 +1558,6 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut n = 0i64;
     let mut errs = WriteErrors::default();
     for (i, s) in cx.many("deletes")?.enumerate() {
-        cx.statement(s)?;
         cx.parts += 1;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());

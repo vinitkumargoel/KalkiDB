@@ -355,12 +355,12 @@ thread_local! {
     pub static NEXT_UUID: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
 }
 pub fn valid_db(db: &str) -> bool {
-    !db.is_empty() && db.len() <= 63 && !db.contains(['/', '\\', '.', ' ', '"', '*', '<', '>', ':', '|', '?', '\0']) && (!db.contains('$') || db == "$external")
+    !db.is_empty() && db.len() <= 63 && !db.contains(['/', '\\', '.', ' ', '"', '\0'])
 }
 pub fn valid_ns(ns: &str) -> bool {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
     let system = name.starts_with("system.") && name != "system.profile";
-    valid_db(db) && db != "$external" && !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
+    valid_db(db) && !db.contains('$') && !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
 }
 pub fn put_roles(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
     let a = o.begin_el(ARRAY, key.as_bytes());

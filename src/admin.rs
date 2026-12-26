@@ -2,6 +2,7 @@
 use crate::agg::Env;
 use crate::auth::{self, Scram, X509};
 use crate::bson::*;
+use crate::check;
 use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, Who, find_query, hint, op_kind, open_agg, open_cursor, shown};
 use crate::err::*;
 use crate::exec::{self, Cursor, Query, Run, check_live, now_ms};
@@ -98,7 +99,8 @@ fn end_all_sessions(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
-    if let Some(c) = get(cx.body, b"client").filter(|c| c.t == DOC && c.v.len() <= 512) {
+    check::hello(cx.name, cx.body)?;
+    if let Some(c) = get(cx.body, b"client") {
         cx.srv.introduce(&cx.sess.who, c.v);
     }
     if opt_bool(cx.body, "helloOk", false) {
@@ -118,6 +120,7 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         status::note(Event::MechsAsked, 1);
         let name = match u.t {
             STR => u.as_str().unwrap_or("").to_string(),
+            DOC if opt_str(u.v, "user").is_none() => return bad("UserName must contain a field named: user"),
             DOC => format!("{}.{}", opt_str(u.v, "db").unwrap_or(""), opt_str(u.v, "user").unwrap_or("")),
             t => return err(TYPE, format!("BSON field '{}.saslSupportedMechs' is the wrong type '{}', expected types '[string, object]'", cx.name, type_name(t))),
         };
@@ -125,13 +128,13 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.raw(ARRAY, b"saslSupportedMechs", &V::array(m.into_iter().map(V::str)).b);
     }
     // the first sign-in step may ride along; when it fails the client goes the long way
-    if let Some(s) = get(cx.body, b"speculativeAuthenticate") {
+    if let Some(s) = get(cx.body, b"speculativeAuthenticate").filter(|s| s.t != NULL) {
         if s.t != DOC {
             return err(TYPE, format!("BSON field '{}.speculativeAuthenticate' is the wrong type '{}', expected type 'object'", cx.name, type_name(s.t)));
         }
         let s = s.v;
         match iter(s).next().map(|e| e.key) {
-            None => return bad("Cannot specify an empty speculativeAuthenticate"),
+            None => return bad(format!("{}.speculativeAuthenticate must be a non-empty Object", cx.name)),
             Some(b"saslStart" | b"authenticate") => {}
             Some(k) => return err(51769, format!("Unknown speculativeAuthenticate command '{}'", String::from_utf8_lossy(k))),
         }

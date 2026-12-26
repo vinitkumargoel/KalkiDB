@@ -5,6 +5,7 @@ mod apply;
 mod auth;
 mod bson;
 mod btree;
+mod check;
 mod cmd;
 mod date;
 mod dec;
