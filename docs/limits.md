@@ -23,6 +23,8 @@ What to know before you move an application over. [compatibility.md](compatibili
 
 ## Features
 
+- **The dashboard** shows one server. It has no alerts, no restore button and no view across a cluster, and forgets its history when the server
+  restarts. [dashboard.md](dashboard.md) says what it keeps.
 - **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,
   `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.
 - **There is no cache of plans**: each query is planned anew. `$planCacheStats` lists the queries that several indexes could

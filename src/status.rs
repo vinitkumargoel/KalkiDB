@@ -350,6 +350,14 @@ fn catalog(srv: &Server, all: bool, v: &mut HashMap<&str, V<'static>>) -> Res<()
     }
     Ok(())
 }
+/// One counter, of all threads together.
+pub fn count(srv: &Server, what: usize) -> u64 {
+    srv.retired.0[what].load(Relaxed) + srv.stats.lock().unwrap().iter().map(|s| s.0[what].load(Relaxed)).sum::<u64>()
+}
+/// How often these commands ran.
+pub fn ran(srv: &Server, names: &[&str]) -> u64 {
+    names.iter().filter_map(|c| server::place(c)).map(|i| count(srv, EACH + 2 * i)).sum()
+}
 pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let srv = cx.srv;
     let up = srv.db.started.elapsed();
@@ -362,7 +370,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i64("uptimeEstimate", up.as_secs() as i64);
     o.date("localTime", now_ms());
 
-    let n = |what: usize| srv.retired.0[what].load(Relaxed) + srv.stats.lock().unwrap().iter().map(|s| s.0[what].load(Relaxed)).sum::<u64>();
+    let n = |what: usize| count(srv, what);
     let event = |e: Event| EVENTS[e as usize].load(Relaxed);
     let none = get(cx.body, b"none").is_some_and(|e| e.truthy());
     let wants = |name: &str| get(cx.body, name.as_bytes()).map_or(!none, |e| e.truthy());
@@ -434,8 +442,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for (i, k) in ["metrics/document/inserted", "metrics/document/updated", "metrics/document/deleted", "metrics/document/returned"].into_iter().enumerate() {
         put(k, n(DOCS + i) as i64);
     }
-    let ran = |names: &[&str]| names.iter().filter_map(|c| server::place(c)).map(|i| n(EACH + 2 * i) as i64).sum::<i64>();
-    let (reads, writes) = (ran(READS), ran(WRITES));
+    let (reads, writes) = (ran(srv, READS) as i64, ran(srv, WRITES) as i64);
     // no command waits for a ticket, so all of the time is working time
     for (k, n) in [
         ("opLatencies/commands/latency", n(TIME) as i64),

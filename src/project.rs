@@ -24,6 +24,12 @@ enum Mode {
     Exclude,
     Add,
 }
+/// What a projection does with a field of the document itself.
+pub enum Top<'a> {
+    Keep,
+    Drop,
+    Compute(&'a Ex),
+}
 #[derive(Debug, Clone)]
 pub struct Proj {
     mode: Mode,
@@ -539,6 +545,16 @@ impl Proj {
             })
         }
         self.mode == Mode::Include && go(&self.n, "", out)
+    }
+    /// Its rules, if none is about what is inside a field.
+    pub fn top(&self) -> Option<Vec<(&[u8], Top<'_>)>> {
+        let rule = |c| match c {
+            &Child::Keep => Some(Top::Keep),
+            &Child::Drop => Some(Top::Drop),
+            Child::Expr(x) => Some(Top::Compute(x)),
+            _ => None,
+        };
+        self.n.iter().map(|(k, c)| Some((&**k, rule(c)?))).collect()
     }
     /// Is it an inclusion, which keeps nothing else?
     pub fn includes(&self) -> bool {

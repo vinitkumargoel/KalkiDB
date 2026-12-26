@@ -1907,7 +1907,7 @@ const SEEKS: [&str; 11] = ["find", "aggregate", "getMore", "count", "distinct", 
 const PASSED: [&str; 14] = ["profile", "ping", "listCollections", "listDatabases", "hello", "isMaster", "ismaster", "buildInfo", "buildinfo", "serverStatus", "endSessions", "killOp", "currentOp", "whatsmyuri"];
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
-    record(cx, op_kind(cx.name), took, len, failed);
+    note_entry(cx, op_kind(cx.name), took, len, failed);
 }
 /// Records one operation of a bulkWrite, given as it was sent: `s` is the statement of the command it stands for.
 pub fn profile_bulk(cx: &mut Cx, ns: &str, name: &str, op: &[u8], s: &[u8], took: Duration, failed: Option<&Err>, did: [i64; 3], nmod: i64, seen: [u64; 2]) {
@@ -1916,24 +1916,41 @@ pub fn profile_bulk(cx: &mut Cx, ns: &str, name: &str, op: &[u8], s: &[u8], took
     let _ = cx.within(db, name, coll.el(), s, |x| {
         (x.did, x.nmod, x.told) = (did, nmod, Some([seen[0] as i64, seen[1] as i64, 0, 0, 0, 0]));
         x.command = Some(op.to_vec());
-        record(x, "bulkWrite", took, 0, failed);
+        note_entry(x, "bulkWrite", took, 0, failed);
         Ok(())
     });
 }
-fn record(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>) {
+fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>) {
     let part = matches!(cx.name, "update" | "delete");
-    let keyed = crate::work::keys();
     if PASSED.contains(&cx.name) || part && cx.command.is_none() {
         return;
     }
     let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
-    let was = cx.told.unwrap_or_default();
-    let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.nmod - was[5]);
-    let did = [cx.did[0] - was[2], cx.did[1] - was[3], cx.did[2] - was[4]];
     let ms = took.as_millis() as i64;
     if p.level == 0 || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
         return;
     }
+    let o = entry(cx, op, took, len, failed);
+    if p.filter.as_ref().is_some_and(|(_, m)| !m.matches(&o)) {
+        return;
+    }
+    let ns = format!("{}.system.profile", cx.db);
+    let db = &cx.srv.db;
+    // Losing a profile entry must not fail the command it describes.
+    crate::work::pin(); // the command is over: it cannot move to the pool any more
+    let _ = db.coll(&ns).and_then(|c| c.map_or(Ok(0), |c| c.write().insert(&db.log, &c, &o)));
+    crate::work::keys(); // the entry's own don't count for the next statement
+}
+/// What the profiler says of a finished command.
+pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> Vec<u8> {
+    entry(cx, op_kind(cx.name), took, len, failed)
+}
+fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>) -> Vec<u8> {
+    let keyed = crate::work::keys();
+    let was = cx.told.unwrap_or_default();
+    let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.nmod - was[5]);
+    let did = [cx.did[0] - was[2], cx.did[1] - was[3], cx.did[2] - was[4]];
+    let ms = took.as_millis() as i64;
     let mut o = vec![];
     let d = o.begin();
     o.raw(OID, b"_id", &crate::update::new_oid());
@@ -2052,15 +2069,7 @@ fn record(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err
     put_users(&mut o, "allUsers", &cx.sess.users);
     o.str("user", &cx.sess.users.first().map_or(String::new(), |u| format!("{}@{}", u.0, u.1)));
     o.end(d);
-    if p.filter.as_ref().is_some_and(|(_, m)| !m.matches(&o)) {
-        return;
-    }
-    let ns = format!("{}.system.profile", cx.db);
-    let db = &cx.srv.db;
-    // Losing a profile entry must not fail the command it describes.
-    crate::work::pin(); // the command is over: it cannot move to the pool any more
-    let _ = db.coll(&ns).and_then(|c| c.map_or(Ok(0), |c| c.write().insert(&db.log, &c, &o)));
-    crate::work::keys(); // the entry's own don't count for the next statement
+    o
 }
 
 // ---- in the background ----

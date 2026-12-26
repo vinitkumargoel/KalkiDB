@@ -253,7 +253,7 @@ impl Pool {
     }
 }
 /// Gives memory that big queries used back to the system.
-fn trim() {
+pub fn trim() {
     // SAFETY: a plain call.
     unsafe { libc::malloc_trim(0) };
 }
