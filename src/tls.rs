@@ -1,16 +1,17 @@
 //! Encrypted connections: the settings, the certificates and the names in clients' certificates. The rustls library does
 //! the protocol and the cryptography.
 use crate::cmd::Server;
-use rustls::client::danger::HandshakeSignatureValid;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig, ServerConnection, SignatureScheme, SupportedProtocolVersion};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig, ServerConnection, SignatureScheme, StreamOwned, SupportedProtocolVersion};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Arc, RwLock};
 
 /// How many clients have to encrypt: the values of tlsMode and those of its older name, sslMode.
@@ -37,7 +38,7 @@ pub struct Options {
     pub optional: bool,
     /// Clients may come with a certificate that does not hold, but cannot sign in with it.
     pub invalid: bool,
-    /// Accepted for its name's sake: this server never looks at the host names of clients.
+    /// The certificates of other members may be for another host name.
     pub hosts: bool,
     /// Lists of VERSIONS: switched off, and noted in the log
     pub off: Option<String>,
@@ -114,6 +115,8 @@ pub struct Tls {
 #[derive(Clone)]
 struct Loaded {
     config: Arc<ServerConfig>,
+    /// For connections this server opens, to other members of its replica set.
+    out: Arc<ClientConfig>,
     check: Arc<dyn ClientCertVerifier>,
     subject: String,
     expires: i64,
@@ -141,6 +144,39 @@ impl ClientCertVerifier for Lenient {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.supported_verify_schemes()
     }
+}
+
+/// The same for the certificates of other members: all of them, or only those that are for another host name.
+#[derive(Debug)]
+struct Trusting(Arc<WebPkiServerVerifier>, bool);
+impl ServerCertVerifier for Trusting {
+    fn verify_server_cert(&self, c: &CertificateDer, rest: &[CertificateDer], name: &ServerName, ocsp: &[u8], now: UnixTime) -> Result<ServerCertVerified, Error> {
+        use rustls::CertificateError::*;
+        match self.0.verify_server_cert(c, rest, name, ocsp, now) {
+            Err(Error::InvalidCertificate(NotValidForName | NotValidForNameContext { .. })) => Ok(ServerCertVerified::assertion()),
+            Err(_) if self.1 => Ok(ServerCertVerified::assertion()),
+            r => r,
+        }
+    }
+    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+        self.0.verify_tls12_signature(m, c, d)
+    }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+        self.0.verify_tls13_signature(m, c, d)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+/// How this server encrypts the connections it opens, and whether it does: not with allowTLS.
+static OUT: RwLock<Option<Arc<ClientConfig>>> = RwLock::new(None);
+static ENCRYPTS: AtomicBool = AtomicBool::new(false);
+pub type Line = StreamOwned<ClientConnection, TcpStream>;
+/// Encrypts a connection to another member, if the settings say so. The handshake comes with the first message.
+pub fn dial(host: &str, sock: TcpStream) -> Result<Result<Line, TcpStream>, String> {
+    let Some(c) = OUT.read().unwrap().clone().filter(|_| ENCRYPTS.load(Relaxed)) else { return Ok(Err(sock)) };
+    let name = ServerName::try_from(host.to_string()).map_err(|e| format!("{host}: {e}"))?;
+    Ok(Ok(StreamOwned::new(ClientConnection::new(c, name).map_err(|e| e.to_string())?, sock)))
 }
 
 fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
@@ -205,9 +241,9 @@ fn load(o: &Options) -> Result<Loaded, String> {
     if !o.member.is_empty() {
         let c = describe(&certs(&o.member)?[0]).ok_or_else(|| format!("{}: the certificate cannot be read", o.member))?;
         in_time(&o.member, &c)?;
-        key(&o.member, &o.member_password)?;
     }
-    let mut roots = RootCertStore::empty();
+    let (mut roots, mut servers) = (RootCertStore::empty(), RootCertStore::empty());
+    let (shown, shown_key) = if o.member.is_empty() { (chain.clone(), own.clone_key()) } else { (certs(&o.member)?, key(&o.member, &o.member_password)?) };
     let ca = if !o.member_ca.is_empty() { o.member_ca.clone() } else if !o.ca.is_empty() { o.ca.clone() } else { system_ca()? };
     let list = certs(&ca)?;
     if o.ca.is_empty() && o.member_ca.is_empty() {
@@ -218,14 +254,22 @@ fn load(o: &Options) -> Result<Loaded, String> {
         }
     }
     if !o.member_ca.is_empty() && !o.ca.is_empty() {
-        certs(&o.ca)?; // it has to be there, though no connection leads from here to where it would count
+        // the certificates of other members are checked against the general one, as they are servers then
+        for c in certs(&o.ca)? {
+            servers.add(c).map_err(|e| format!("{}: {e}", o.ca))?;
+        }
+    } else {
+        servers = roots.clone();
     }
-    let mut check = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone());
+    let roots = Arc::new(roots);
+    let mut check = WebPkiClientVerifier::builder_with_provider(roots, provider.clone());
+    let mut others = WebPkiServerVerifier::builder_with_provider(Arc::new(servers), provider.clone());
     if !o.crl.is_empty() {
         let v = CertificateRevocationListDer::pem_file_iter(&o.crl).and_then(|i| i.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{}: {e}", o.crl))?;
         if v.is_empty() {
             return Err(format!("{}: no list of revoked certificates in this file", o.crl));
         }
+        others = others.with_crls(v.clone()).enforce_revocation_expiration();
         check = check.with_crls(v).enforce_revocation_expiration();
     }
     if o.optional {
@@ -240,13 +284,22 @@ fn load(o: &Options) -> Result<Loaded, String> {
         versions.push(&rustls::version::TLS12);
     }
     let asked: Arc<dyn ClientCertVerifier> = if o.invalid { Arc::new(Lenient(check.clone())) } else { check.clone() };
+    let others = others.build().map_err(|e| e.to_string())?;
+    let others: Arc<dyn ServerCertVerifier> = if o.invalid || o.hosts { Arc::new(Trusting(others, o.invalid)) } else { others };
+    let out = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&versions)
+        .map_err(|e| format!("--tlsDisabledProtocols: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(others)
+        .with_client_auth_cert(shown, shown_key)
+        .map_err(|e| format!("{}: {e}", if o.member.is_empty() { &o.cert } else { &o.member }))?;
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&versions)
         .map_err(|e| format!("--tlsDisabledProtocols: {e}"))?
         .with_client_cert_verifier(asked)
         .with_single_cert(chain, own)
         .map_err(|e| format!("{}: {e}", o.cert))?;
-    Ok(Loaded { config: Arc::new(config), check, subject: about.name, expires: about.end })
+    Ok(Loaded { config: Arc::new(config), out: Arc::new(out), check, subject: about.name, expires: about.end })
 }
 fn in_time(path: &str, c: &Cert) -> Result<(), String> {
     let now = crate::exec::now_ms();
@@ -280,12 +333,15 @@ impl Tls {
             return Err("--tlsMode needs --tlsCAFile: without it there is nothing to check clients' certificates against".into());
         }
         let now = RwLock::new(load(&opts)?);
+        *OUT.write().unwrap() = Some(now.read().unwrap().out.clone());
         let mode = AtomicU8::new(MODES.iter().position(|m| *m == opts.mode).unwrap_or(0) as u8);
+        ENCRYPTS.store(mode.load(Relaxed) > 1, Relaxed);
         Ok(Some(Tls { opts, mode, now, done: Default::default() }))
     }
     /// Reads the files again, for new connections. Keeps what it has when they do not hold.
     pub fn reload(&self) -> Result<(), String> {
         let l = load(&self.opts)?;
+        *OUT.write().unwrap() = Some(l.out.clone());
         *self.now.write().unwrap() = l;
         Ok(())
     }
@@ -300,6 +356,7 @@ impl Tls {
     }
     pub fn set_mode(&self, m: usize) {
         self.mode.store(m as u8, Relaxed);
+        ENCRYPTS.store(m > 1, Relaxed);
     }
     /// Would a member of the server's own cluster have this name? They share its organization, unit and domain.
     pub fn is_member(&self, name: &str) -> bool {

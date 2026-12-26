@@ -112,13 +112,6 @@ pub fn parse(f: &[u8]) -> Res<M> {
     let m = unordered(level(f, true)?)?;
     if m.has_text() { bad("$text is not allowed in this context") } else { Ok(m) }
 }
-/// The filter of a $match, where $text may stand.
-pub fn parse_match(f: &[u8]) -> Res<M> {
-    one_text(unordered(level(f, true)?)?)
-}
-fn one_text(m: M) -> Res<M> {
-    if m.texts() > 1 { bad("Too many text expressions") } else { Ok(m) }
-}
 fn unordered(m: M) -> Res<M> {
     if m.has_near() {
         return err(
@@ -128,7 +121,11 @@ fn unordered(m: M) -> Res<M> {
     }
     Ok(m)
 }
-/// The filter of a query, which may have one $near.
+/// The filter of a $match, which takes a $text.
+pub fn parse_match(f: &[u8]) -> Res<M> {
+    unordered(parse_query(f)?)
+}
+/// The filter of a query, which may have one $near or one $text.
 pub fn parse_query(f: &[u8]) -> Res<M> {
     /// Counts the $near that every result must meet; any other is an error.
     fn nears(m: &M) -> Res<usize> {
@@ -141,7 +138,10 @@ pub fn parse_query(f: &[u8]) -> Res<M> {
         }
     }
     let m = level(f, true)?;
-    if nears(&m)? > 1 { bad("Too many geoNear expressions") } else { one_text(m) }
+    if m.texts() > 1 {
+        return bad("Too many text expressions");
+    }
+    if nears(&m)? > 1 { bad("Too many geoNear expressions") } else { Ok(m) }
 }
 /// Operators that stand where a field name could; $expr and others only work on whole documents.
 const PLAIN: [&str; 11] = ["$and", "$or", "$nor", "$expr", "$comment", "$sampleRate", "$alwaysTrue", "$alwaysFalse", "$jsonSchema", "$where", "$text"];
@@ -670,7 +670,10 @@ impl P {
             P::Exists => e.t != MISSING,
             P::Type(ts) => ts.contains(&e.t) && e.t != MISSING,
             P::Size(n) => e.t == ARRAY && iter(e.v).count() as i64 == *n,
-            P::Mod(d, r) => e.is_num() && truncated(e).is_ok_and(|i| i.checked_rem(*d).unwrap_or(0) == *r),
+            P::Mod(d, r) => {
+                let i = if e.t == DEC { e.as_dec().to_i64().map(|x| x.0) } else { truncated(e).ok().filter(|_| e.is_num()) };
+                i.is_some_and(|i| i.checked_rem(*d).unwrap_or(0) == *r)
+            }
             P::Regex(r, val) => match e.t {
                 STR | SYMBOL => e.as_str().is_some_and(|s| r.is_match(s)),
                 REGEX => e.v == &val.b[..],

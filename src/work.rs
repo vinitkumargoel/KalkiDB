@@ -40,6 +40,10 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
 pub fn serial() -> u64 {
     SERIAL.get()
 }
+/// The time the running command has left, if there is a limit.
+pub fn left() -> Option<std::time::Duration> {
+    ENDS.with_borrow(|e| e.0.map(|t| t.saturating_duration_since(Instant::now())))
+}
 /// From here on the command cannot start over on another thread.
 pub fn pin() {
     MOVABLE.set(false);

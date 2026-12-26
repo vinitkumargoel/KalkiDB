@@ -1,5 +1,7 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
 use crate::bson::rd32;
+use crate::member::Owed;
+use crate::err::Err;
 use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle};
 use crate::status::Stats;
 use crate::tls::Secure;
@@ -44,6 +46,8 @@ struct Conn {
     held: Mem,
     /// A command that waits for news, and until when.
     sleeps: Option<Box<(Vec<u8>, Instant)>>,
+    /// The last reply in `out` waits until other members have its write.
+    owes: Option<Box<Owed>>,
     /// The session's flag that tells a running command its client has left.
     gone: Arc<AtomicBool>,
 }
@@ -101,7 +105,7 @@ impl Conn {
     }
 }
 /// Ends the process when a thread it cannot do without ends in a panic. A restart recovers; half a server would not.
-struct Vital(&'static str);
+pub struct Vital(pub &'static str);
 impl Drop for Vital {
     fn drop(&mut self) {
         if std::thread::panicking() {
@@ -141,6 +145,7 @@ struct Back {
     close: bool,
     /// It waits for news instead.
     sleeps: Option<Box<(Vec<u8>, Instant)>>,
+    owes: Option<Box<Owed>>,
 }
 struct Job {
     worker: Arc<Worker>,
@@ -212,12 +217,14 @@ impl Pool {
             let Job { worker, fd, mut sess, msg, until } = job;
             let mut out = vec![];
             let r = handle(srv, &mut sess, &stats, &msg, true, until, &mut out);
-            let (lsn, close) = match r {
-                Outcome::Done(l) => (l, false),
-                _ => (0, !matches!(r, Outcome::Later(_))),
-            };
-            let sleeps = if let Outcome::Later(t) = r { Some(Box::new((msg, t))) } else { None };
-            worker.inbox.lock().unwrap().push(Back { fd, sess, out, lsn, close, sleeps });
+            let (mut lsn, mut close, mut sleeps, mut owes) = (0, false, None, None);
+            match r {
+                Outcome::Done(l) => lsn = l,
+                Outcome::Owes(l, w) => (lsn, owes) = (l, Some(w)),
+                Outcome::Later(t) => sleeps = Some(Box::new((msg, t))),
+                _ => close = true,
+            }
+            worker.inbox.lock().unwrap().push(Back { fd, sess, out, lsn, close, sleeps, owes });
             worker.ring();
         }
         srv.retire(&stats);
@@ -257,6 +264,8 @@ struct Loop {
     parked: Vec<usize>,
     /// Connections whose command waits for news.
     asleep: Vec<usize>,
+    /// Connections whose reply waits for other members.
+    owed: Vec<usize>,
     all: Vec<Arc<Worker>>,
     rounds: u32,
 }
@@ -281,9 +290,10 @@ impl Loop {
         self.srv.clients.lock().unwrap().remove(&c.sess.as_ref().unwrap().id);
         self.conns[fd] = None;
         self.parked.retain(|p| *p != fd);
-        let n = self.asleep.len();
+        let n = self.asleep.len() + self.owed.len();
         self.asleep.retain(|p| *p != fd);
-        self.srv.asleep.fetch_sub(n - self.asleep.len(), SeqCst);
+        self.owed.retain(|p| *p != fd);
+        self.srv.asleep.fetch_sub(n - self.asleep.len() - self.owed.len(), SeqCst);
         self.srv.conns.fetch_sub(1, Relaxed);
         self.me.conns.fetch_sub(1, Relaxed);
     }
@@ -292,11 +302,45 @@ impl Loop {
             self.close(fd);
         }
     }
+    /// Keeps the reply just added to a connection's output until other members have its write. `by`: how far that moved it.
+    fn owe(&mut self, fd: usize, mut w: Box<Owed>, by: isize) {
+        (w.at, w.doc) = (w.at.wrapping_add_signed(by), w.doc.wrapping_add_signed(by));
+        self.conns[fd].as_mut().unwrap().owes = Some(w);
+        self.owed.push(fd);
+        self.me.asleep.store(true, SeqCst);
+        self.srv.asleep.fetch_add(1, SeqCst);
+        self.me.rung.store(true, SeqCst); // it may be there by now
+    }
+    /// Lets go the replies whose writes have got as far as asked, or no longer can.
+    fn settle(&mut self, all: bool) {
+        let now = Instant::now();
+        for fd in std::mem::take(&mut self.owed) {
+            let Some(c) = &mut self.conns[fd] else { continue };
+            let Some(w) = c.owes.take() else { continue };
+            let late = w.until.is_some_and(|t| t <= now);
+            let r = if all || late { self.srv.repl.as_ref().unwrap().settled(&self.srv, &w) } else { None };
+            match r {
+                None if !late => {
+                    c.owes = Some(w);
+                    self.owed.push(fd);
+                    continue;
+                }
+                None => w.fail(&Err { code: 64, msg: "waiting for replication timed out".into(), extra: vec![] }, &mut c.out),
+                Some(Err(e)) => w.fail(&e, &mut c.out),
+                Some(Ok(())) => {}
+            }
+            self.srv.asleep.fetch_sub(1, SeqCst);
+            if c.wait == 0 {
+                self.drain(fd);
+            }
+        }
+    }
     /// Handles whole messages in p until one leaves for the pool. Returns the bytes used.
     fn consume(&mut self, fd: usize, p: &[u8]) -> (usize, Next) {
         let mut used = 0;
         let start = self.out.len();
         let mut wait = 0;
+        let mut owes = None;
         let c = self.conns[fd].as_mut().unwrap();
         while p.len() - used >= 16 {
             let len = rd32(&p[used..]) as usize;
@@ -313,6 +357,12 @@ impl Loop {
                 Outcome::Done(lsn) => {
                     c.sess = Some(sess);
                     wait = wait.max(lsn);
+                }
+                Outcome::Owes(lsn, w) => {
+                    c.sess = Some(sess);
+                    wait = wait.max(lsn);
+                    owes = Some(w);
+                    break;
                 }
                 Outcome::Offload => {
                     self.pool.give(&self.srv, Job { worker: self.me.clone(), fd, sess, msg: m.to_vec(), until: None });
@@ -334,12 +384,19 @@ impl Loop {
             }
         }
         if self.out.len() > start {
-            if wait > self.srv.db.log.synced() {
+            let late = wait > self.srv.db.log.synced();
+            if late || owes.is_some() {
+                let by = c.out.len() as isize - start as isize;
                 c.out.extend_from_slice(&self.out[start..]);
-                c.wait = wait;
                 self.out.truncate(start);
-                self.parked.push(fd);
-                self.srv.db.log.ask_sync(wait);
+                if late {
+                    c.wait = wait;
+                    self.parked.push(fd);
+                    self.srv.db.log.ask_sync(wait);
+                }
+                if let Some(w) = owes {
+                    self.owe(fd, w, by);
+                }
             } else {
                 self.sends.push((fd, start, self.out.len()));
             }
@@ -414,6 +471,9 @@ impl Loop {
         loop {
             self.srv.db.log.push();
             let Some(c) = &mut self.conns[fd] else { return };
+            if c.owes.is_some() {
+                return; // settle() goes on from here
+            }
             while c.sent < c.out.len() || c.unsent() {
                 let out = std::mem::take(&mut c.out);
                 let r = c.send(&out[c.sent..]);
@@ -453,7 +513,7 @@ impl Loop {
                 c.out.extend_from_slice(&self.out[mark..]);
                 self.out.truncate(mark);
             }
-            if c.wait > 0 || c.sess.is_none() && c.out.is_empty() {
+            if c.wait > 0 || c.owes.is_some() || c.sess.is_none() && c.out.is_empty() {
                 return;
             }
         }
@@ -516,13 +576,17 @@ impl Loop {
                 self.me.rung.store(true, SeqCst);
                 continue;
             }
+            let by = c.out.len() as isize;
             c.out.extend_from_slice(&b.out);
             if c.wait == 0 && b.lsn > self.srv.db.log.synced() {
                 self.parked.push(b.fd);
                 self.srv.db.log.ask_sync(b.lsn);
             }
             c.wait = c.wait.max(if b.lsn > self.srv.db.log.synced() { b.lsn } else { 0 });
-            if c.wait == 0 {
+            let go = c.wait == 0;
+            if let Some(w) = b.owes {
+                self.owe(b.fd, w, by);
+            } else if go {
                 self.drain(b.fd);
             }
         }
@@ -553,6 +617,17 @@ impl Loop {
                     self.close(fd);
                     continue;
                 }
+                Outcome::Owes(lsn, w) => {
+                    c.sess = Some(sess);
+                    let by = c.out.len() as isize;
+                    c.out.extend_from_slice(&out);
+                    if lsn > self.srv.db.log.synced() {
+                        c.wait = lsn;
+                        self.parked.push(fd);
+                        self.srv.db.log.ask_sync(lsn);
+                    }
+                    self.owe(fd, w, by);
+                }
                 Outcome::Done(lsn) => {
                     c.sess = Some(sess);
                     c.out.extend_from_slice(&out);
@@ -574,14 +649,15 @@ impl Loop {
     }
     /// Milliseconds until the first waiting command's time is up.
     fn patience(&self) -> i32 {
-        if self.asleep.is_empty() {
+        if self.asleep.is_empty() && self.owed.is_empty() {
             return -1;
         }
         if self.me.rung.load(SeqCst) {
             return 0;
         }
         let first = self.asleep.iter().filter_map(|&fd| Some(self.conns[fd].as_ref()?.sleeps.as_ref()?.1)).min();
-        first.map_or(0, |t| t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as i32 + 1)
+        let owed = self.owed.iter().filter_map(|&fd| self.conns[fd].as_ref()?.owes.as_ref()?.until).min();
+        first.into_iter().chain(owed).min().map_or(60_000, |t| t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as i32 + 1)
     }
     /// Hands quiet connections to the loop with the fewest. New ones go there anyway, but when many clients leave and
     /// others come at the same moment, the counts they are placed by are out of date.
@@ -683,10 +759,11 @@ impl Loop {
                     self.flush();
                 }
             }
-            if !self.asleep.is_empty() {
+            if !self.asleep.is_empty() || !self.owed.is_empty() {
                 let all = me.rung.swap(false, SeqCst);
+                self.settle(all);
                 self.look_again(all);
-                if self.asleep.is_empty() {
+                if self.asleep.is_empty() && self.owed.is_empty() {
                     me.asleep.store(false, SeqCst);
                 }
             }
@@ -748,7 +825,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         gone: gone.clone(),
         apis: 0,
     };
-    let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, sleeps: None, dead: false, held: Mem::default(), gone };
+    let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, sleeps: None, owes: None, dead: false, held: Mem::default(), gone };
     let w = all.iter().min_by_key(|w| w.conns.load(Relaxed)).unwrap();
     w.conns.fetch_add(1, Relaxed);
     w.moved.lock().unwrap().push((c.sock.as_raw_fd() as usize, Box::new(c)));
@@ -841,7 +918,7 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
     }
     let mut hands = vec![];
     for (i, me) in all.iter().enumerate() {
-        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], asleep: vec![], all: all.clone(), rounds: 0 };
+        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], asleep: vec![], owed: vec![], all: all.clone(), rounds: 0 };
         let listeners = if i == 0 { std::mem::take(&mut listeners) } else { vec![] };
         hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listeners))?);
     }

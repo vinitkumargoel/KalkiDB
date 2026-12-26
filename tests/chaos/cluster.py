@@ -1,7 +1,7 @@
 """Starts servers and replica sets, ours or MongoDB's, and does to them what machines and networks do: kills, power cuts,
 failing and full disks, pauses and network splits. Needs root on Linux: every server runs under its own group, so
 iptables can cut single links, and gets its own small file system when a test wants to cut its power."""
-import atexit, ctypes, errno, fcntl, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import atexit, ctypes, errno, fcntl, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time, urllib.parse
 import pymongo
 from pymongo.errors import PyMongoError
 
@@ -145,6 +145,18 @@ def _sync_range(fd, at, n):
     _libc.sync_file_range(fd, ctypes.c_int64(at), ctypes.c_int64(n), 7)
 
 
+def key_file(text="c2FuZHBpcGVyIGtleSBmaWxlIGZvciB0ZXN0cw==", mode=0o400):
+    """The path of a key file with this text."""
+    path = tempfile.mktemp(prefix="key", dir=ROOT)
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, mode)
+    return path
+
+
+USER = ("admin", "a long password")  # the first user of every set with a key file
+
+
 class Server:
     """binary is ours, or the folder of an unpacked MongoDB image."""
 
@@ -161,7 +173,20 @@ class Server:
         self.dir = f"{ROOT}/{self.name}/data"
         os.makedirs(self.dir, exist_ok=True)
         self.process = self._client = None
+        self.user = USER if "--keyFile" in self.args else None
         _servers.append(self)
+
+    @property
+    def signed(self):
+        return dict(username=self.user[0], password=self.user[1]) if self.user else {}
+
+    def stranger(self, cmd, db="admin", user=None):
+        """Sends a command without signing in, or as another user."""
+        w = Wire(self.port, user, timeout=20)
+        try:
+            return w.run({**cmd, "$db": db})
+        finally:
+            w.close()
 
     def command(self):
         net = ["--port", str(self.port), "--bind_ip", "127.0.0.1"]
@@ -188,9 +213,9 @@ class Server:
             try:
                 with socket.create_connection(("127.0.0.1", self.port), 1):
                     pass
-                self.client().admin.command("ping")
+                self.stranger({"ping": 1})
                 return
-            except (OSError, PyMongoError):
+            except (OSError, Lost):
                 time.sleep(0.05)
         raise RuntimeError(f"{self.name} did not answer within {seconds} s: {self.tail()}")
 
@@ -205,14 +230,14 @@ class Server:
     def client(self, **o):
         """A connection to this very server, whatever its state in the set."""
         if o:
-            return pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, **{"serverSelectionTimeoutMS": 5000, **o})
+            return pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, **{"serverSelectionTimeoutMS": 5000, **self.signed, **o})
         if self._client is None:
-            self._client = pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, serverSelectionTimeoutMS=3000, socketTimeoutMS=60000)
+            self._client = pymongo.MongoClient("127.0.0.1", self.port, directConnection=True, serverSelectionTimeoutMS=3000, socketTimeoutMS=60000, **self.signed)
         return self._client
 
     def raw(self, cmd, db="admin"):
         """Sends a command exactly as given: a driver puts its own session into it. An error is an answer here, a lost connection raises Lost."""
-        w = Wire(self.port, timeout=20)
+        w = Wire(self.port, self.user, timeout=20)
         try:
             return w.run({**cmd, "$db": db})
         finally:
@@ -270,12 +295,26 @@ class ReplicaSet:
         extra = members or [{} for _ in range(n)]
         self.settings = {"electionTimeoutMillis": 1500, "heartbeatIntervalMillis": 300, "catchUpTimeoutMillis": 5000, **(settings or {})}
         self.config = {"_id": name, **({"configsvr": True} if "--configsvr" in args else {}), "version": 1, "members": [{"_id": i, "host": s.address, **extra[i]} for i, s in enumerate(self.servers)], "settings": self.settings}
-        self.servers[0].client().admin.command("replSetInitiate", self.config)
+        self.first_steps(self.servers[0].stranger)
         self.wait_healthy()
+
+    def first_steps(self, ask):
+        """What the first administrator does, on the same machine and before there is any user."""
+        r = ask({"replSetInitiate": self.config})
+        if not r["ok"]:
+            raise RuntimeError(f"replSetInitiate: {r}")
+        if self.servers[0].user:
+            end = time.time() + 40
+            while not ask({"hello": 1})["isWritablePrimary"] and time.time() < end:
+                time.sleep(0.05)
+            r = ask({"createUser": USER[0], "pwd": USER[1], "roles": ["root"]})
+            if not r["ok"]:
+                raise RuntimeError(f"the first user: {r}")
 
     @property
     def uri(self):
-        return f"mongodb://{','.join(s.address for s in self.servers)}/?replicaSet={self.name}"
+        who = "{}:{}@".format(*map(urllib.parse.quote, USER)) if self.servers[0].user else ""
+        return f"mongodb://{who}{','.join(s.address for s in self.servers)}/?replicaSet={self.name}" + ("&authSource=admin" if who else "")
 
     def client(self, **o):
         return pymongo.MongoClient(self.uri, **{"serverSelectionTimeoutMS": 20000, **o})

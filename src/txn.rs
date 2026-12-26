@@ -103,6 +103,53 @@ impl Sessions {
             if let Kind::Writes(v) = &mut st.kind { v.push(d) } else { st.kind = Kind::Writes(vec![d]) }
         }
     }
+    /// What is known of the sessions, for a member that begins with a copy of this one's data. Without it, that member would
+    /// carry out a repeated write a second time.
+    pub fn export(&self) -> Vec<u8> {
+        let mut o = vec![];
+        for p in &self.parts {
+            let all: Vec<(Key, Shared)> = p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect();
+            for (k, s) in all {
+                let s = s.lock().unwrap();
+                let mut one = |done: &[Done]| {
+                    for d in done {
+                        o.extend_from_slice(&k);
+                        o.extend_from_slice(&s.num.to_le_bytes());
+                        o.extend_from_slice(&d.ts.to_le_bytes());
+                        o.extend_from_slice(&d.flags.to_le_bytes());
+                        o.extend_from_slice(&d.stmt.to_le_bytes());
+                    }
+                };
+                match &s.kind {
+                    Kind::Writes(v) => one(v),
+                    Kind::Committed(ts) => one(&[Done { stmt: 0, ts: *ts, flags: TXN }]),
+                    _ => {}
+                }
+            }
+        }
+        oplog::doc(|d| d.raw(BIN, b"sessions", &[&(o.len() as u32).to_le_bytes()[..], &[0], &o].concat()))
+    }
+    /// Reads back what export() wrote.
+    pub fn take_in(&self, d: &[u8]) {
+        for r in get(d, b"sessions").and_then(|s| s.v.get(5..)).unwrap_or(&[]).chunks_exact(72) {
+            let st = self.get(r.first_chunk().unwrap());
+            let mut st = st.lock().unwrap();
+            let num = rd64(&r[48..]) as i64;
+            if num > st.num {
+                (st.num, st.kind) = (num, Kind::None);
+            }
+            let d = Done { ts: rd64(&r[56..]), flags: rd32(&r[64..]), stmt: rd32(&r[68..]) as i32 };
+            match &mut st.kind {
+                _ if d.flags & TXN != 0 => st.kind = Kind::Committed(d.ts),
+                Kind::Writes(v) => v.push(d),
+                k => *k = Kind::Writes(vec![d]),
+            }
+        }
+    }
+    /// Is some transaction open?
+    pub fn open(&self) -> bool {
+        self.parts.iter().any(|p| p.lock().unwrap().values().any(|s| s.lock().unwrap().began.is_some()))
+    }
     /// Ends transactions that have been open too long and forgets idle sessions.
     pub fn expire(&self, db: &Db) {
         let life = Duration::from_secs(LIFETIME.load(Relaxed));
@@ -519,7 +566,7 @@ pub fn commit(h: &mut Held) -> Res<u64> {
         _ => return err(NO_TXN, "Transaction has been aborted."),
     };
     let c = o.view.txn.as_ref().unwrap();
-    match c.commit(&h.db, o.view.snap.ts) {
+    match c.commit(&h.db, o.view.snap.ts, &h.part) {
         Ok(ts) => {
             h.db.sessions.committed.fetch_add(1, Relaxed);
             // one that only read is done when what it read is safe
@@ -585,6 +632,9 @@ impl Changes {
     pub fn make(&self, db: &Db, ns: &str, options: crate::options::Options) -> Res<Arc<Coll>> {
         let c = db.alloc_private(ns, options)?;
         self.made.lock().unwrap().insert(ns.into(), c.clone());
+        let mut b = self.begun.lock().unwrap();
+        let n = b.len();
+        b.insert(c.id, (self.ops.lock().unwrap().len(), n));
         Ok(c)
     }
     /// Lets go of everything the transaction has claimed.
@@ -613,8 +663,10 @@ impl Changes {
         db.ended.notify_all();
     }
     /// Makes the changes real, all at one optime. Nothing has changed when it fails.
-    fn commit(&self, db: &Db, ts: u64) -> Res<u64> {
-        let made: Vec<Arc<Coll>> = self.made.lock().unwrap().values().cloned().collect();
+    fn commit(&self, db: &Db, ts: u64, who: &SessionPart) -> Res<u64> {
+        let mut made: Vec<Arc<Coll>> = self.made.lock().unwrap().values().cloned().collect();
+        let begun = self.begun.lock().unwrap().clone();
+        made.sort_by_key(|m| begun.get(&m.id).copied());
         if self.ops.lock().unwrap().is_empty() && made.is_empty() {
             self.settle(db);
             return Ok(0);
@@ -655,15 +707,17 @@ impl Changes {
             }
             for m in &made {
                 c.colls.insert(m.ns.clone(), m.clone());
+                oplog::after_writes(begun.get(&m.id).map_or(0, |x| x.0));
                 oplog::created(m);
                 m.read_defs().iter().for_each(|d| oplog::indexed(m, d));
             }
+            oplog::after_writes(0);
             note = db.note(&c).unwrap_or_default();
             cat = Some(c);
         }
         work::check()?;
         // Sizes first: once the first record is written there is no way back.
-        let (mut size, mut entries, mut fill) = (rec_size(note.len() + 24), 1u32, note.len());
+        let (mut size, mut entries, mut fill) = (rec_size(note.len() + who.len() + 24), 1u32, note.len());
         let mut entry = vec![];
         for op in ops.iter() {
             let n = match &op.kind {
@@ -695,7 +749,7 @@ impl Changes {
             })
         };
         if !note.is_empty() {
-            g.put(NOTE, 0, 0, &note, 0, oplog::COMMAND as u32 | TXN, &[], ops.is_empty());
+            g.put(NOTE, 0, 0, &note, 0, oplog::COMMAND as u32 | TXN | oplog::SESSION, who, ops.is_empty());
         }
         let mut real: HashMap<(u32, u32), u32> = HashMap::new();
         for (n, op) in ops.iter().enumerate() {

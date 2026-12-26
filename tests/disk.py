@@ -60,12 +60,13 @@ def full():
     no_panic("full")
 
 def fail():
+    so = os.environ.get("FAILSO", here + "/fail.so"); assert os.path.exists(so), f"build {so} first, see fail.c"
     seen = {"stopped": 0, "refused": 0, "never happened": 0}
     for r in range(N):
         data = f"{root}/f{r}"; call = R.choice(["pwrite", "fsync", "fdatasync", "fallocate", "ftruncate", "mmap", "rename"])
         which = R.randrange({"pwrite": 400, "fdatasync": 40, "mmap": 1500, "fallocate": 60}.get(call, 12)); many = R.choice([1, 1, 5, 10**9]); err = R.choice([5, 28]) if call != "mmap" else 12
         what = f"{call}:{which}:{err}:{many}"
-        p, c, why = start(data, LD_PRELOAD=os.environ.get("FAILSO", here + "/fail.so"), FAIL=what)
+        p, c, why = start(data, LD_PRELOAD=so, FAIL=what)
         if not p: assert "fatal" in why or "rror" in why or "ailed" in why, (what, why); seen["stopped"] += 1; have = [{} for _ in range(4)]
         else:
             have, open_, refused = [{} for _ in range(4)], [{} for _ in range(4)], [0]
@@ -95,6 +96,7 @@ def fail():
                 want, now = have[t].get(i), got.get(i); assert now == want or i in open_[t] and now == open_[t][i], (what, i, want and want[0], now and now[0])
         if got: valid(c)
         stop(p, c); shutil.rmtree(data)
+    assert seen["never happened"] < N, "no call ever failed"
     print("fail: OK", N, "rounds", seen)
 
 def damage():

@@ -12,9 +12,15 @@ use std::sync::atomic::Ordering::*;
 
 pub const HISTORY_LOST: i32 = 286;
 const BAD_TOKEN: i32 = 260;
+/// The log has moved past a reader that is open.
+fn overtaken<T>() -> Res<T> {
+    err(136, "Error in $cursor stage :: caused by :: CollectionScan died due to position in capped collection being deleted.")
+}
 /// How much is made ready at once: records, and bytes of documents.
 const AHEAD: usize = 256;
 const AHEAD_BYTES: usize = 1 << 20;
+/// Not one command of a record but whatever it holds.
+const ALL: u32 = u32::MAX;
 
 /// A place in the log. It moves over whole groups only: a transaction whose end has not been written yet is not there.
 pub struct Reader {
@@ -36,11 +42,13 @@ impl Reader {
     pub fn after(db: &Db, ts: u64) -> Res<Reader> {
         let mut r = Reader { at: db.log.seek(ts), after: ts, names: HashMap::new(), version: 0 };
         let (seq, before) = db.log.floor();
-        if r.at.0 < seq {
+        if r.at.0 <= seq {
             if before > ts {
                 return err(HISTORY_LOST, "Resume of change stream was not possible, as the resume point may no longer be in the oplog.");
             }
-            r.at = db.log.first_of(seq);
+            if r.at.0 < seq {
+                r.at = db.log.first_of(seq);
+            }
         }
         Ok(r)
     }
@@ -83,7 +91,7 @@ impl Reader {
             group.clear();
             go
         });
-        if !there { err(HISTORY_LOST, "Resume of change stream was not possible, as the resume point may no longer be in the oplog.") } else { Ok(()) }
+        if !there { overtaken() } else { Ok(()) }
     }
     /// A collection as it was called at an optime.
     fn name(&mut self, db: &Db, id: u32, ts: u64) -> Option<Arc<Named>> {
@@ -139,6 +147,9 @@ fn entries(db: &Db, names: &mut Reader, log: &Log, group: &[At], out: &mut Vec<V
     let recs: Vec<Rec> = group.iter().map(|a| log.rec(a.off)).collect();
     let ts = |r: &Rec| r.stamp().unwrap().ts;
     let mut prev = 0u64;
+    // commands of a transaction, each with the number of its writes that came before
+    let mut late: VecDeque<(usize, Vec<u8>)> = VecDeque::new();
+    let mut writes = 0;
     for part in recs.chunk_by(|a, b| ts(a) == ts(b)) {
         let s = part.last().unwrap().stamp().unwrap();
         let mut ops: Vec<Vec<u8>> = vec![];
@@ -160,21 +171,38 @@ fn entries(db: &Db, names: &mut Reader, log: &Log, group: &[At], out: &mut Vec<V
                     }));
                 }
                 for c in get(r.data, b"cmds").iter().flat_map(|c| c.items()) {
-                    ops.push(oplog::doc(|o| {
+                    let d = oplog::doc(|o| {
                         o.str("op", "c");
-                        iter(c.v).for_each(|e| o.el(&e));
-                    }));
+                        iter(c.v).filter(|e| e.key != b"at").for_each(|e| o.el(&e));
+                        if get(opt_doc(c.v, "o"), b"dropDatabase").is_some() {
+                            o.bool("fromMigrate", false);
+                        }
+                    });
+                    late.push_back((opt_int(c.v, "at", 0) as usize, d));
+                }
+                if f & TXN == 0 {
+                    ops.extend(late.drain(..).map(|x| x.1));
                 }
                 continue;
             }
+            while let Some((_, d)) = late.pop_front_if(|x| x.0 <= writes) {
+                ops.push(d);
+            }
+            writes += 1;
             let n = names.name(db, r.coll, s.ts);
             ops.push(oplog::doc(|o| {
                 put_op(r, f, &p, n.as_deref(), o);
+                if f & (MODIFY | STATEMENT) == MODIFY | STATEMENT && f as u8 != INSERT {
+                    o.str("needsRetryImage", if f & oplog::AFTER != 0 { "postImage" } else { "preImage" });
+                }
                 if let Some(i) = p.stmt.filter(|_| part.len() > 1 && f & TXN == 0) {
                     o.i32("stmtId", i);
                 }
             }));
             stmt = p.stmt;
+        }
+        if s.ts == ts(recs.last().unwrap()) {
+            ops.extend(late.drain(..).map(|x| x.1));
         }
         let txn = s.flags & TXN != 0;
         if ops.is_empty() && !txn {
@@ -425,7 +453,7 @@ pub struct Stream {
     /// Events up to here have been given, or are not wanted.
     from: Token,
     /// Records read and not yet looked at, and the optime of their group.
-    todo: VecDeque<(At, u64, i64)>,
+    todo: VecDeque<(At, u64, i64, u32)>,
     /// The optime of the last record looked at, and how many events there have been at it.
     count: (u64, u32),
     /// Up to here everything has been given or passed over.
@@ -534,10 +562,20 @@ impl Stream {
                 // all of a transaction happens at the moment of its last record
                 let last = log.rec(group[group.len() - 1].off).stamp().unwrap();
                 let txn = last.flags & TXN != 0;
-                for a in group {
-                    let s = log.rec(a.off).stamp().unwrap();
-                    todo.push_back((*a, if txn { last.ts } else { s.ts }, last.wall));
+                // a transaction's commands go between its writes
+                let mut late: VecDeque<(i64, u32)> = VecDeque::new();
+                for (n, a) in group.iter().enumerate() {
+                    let r = log.rec(a.off);
+                    if txn && r.kind == NOTE {
+                        late.extend(get(r.data, b"cmds").iter().flat_map(|c| c.items()).enumerate().map(|(i, c)| (opt_int(c.v, "at", 0), i as u32)));
+                        continue;
+                    }
+                    while let Some((_, i)) = late.pop_front_if(|x| x.0 < n as i64) {
+                        todo.push_back((group[0], last.ts, last.wall, i));
+                    }
+                    todo.push_back((*a, if txn { last.ts } else { r.stamp().unwrap().ts }, last.wall, ALL));
                 }
+                late.into_iter().for_each(|(_, i)| todo.push_back((group[0], last.ts, last.wall, i)));
                 todo.len() < AHEAD
             })?;
         }
@@ -557,11 +595,11 @@ impl Stream {
                 if out.len() - start > AHEAD_BYTES || self.ended {
                     break;
                 }
-                let Some((a, ts, wall)) = self.todo.pop_front() else { break };
+                let Some((a, ts, wall, which)) = self.todo.pop_front() else { break };
                 if log.info(a.off).seq.load(Acquire) != a.seq {
-                    return err(HISTORY_LOST, "Resume of change stream was not possible, as the resume point may no longer be in the oplog.");
+                    return overtaken();
                 }
-                self.record(env.db, &log.rec(a.off), ts, wall, out, &mut looks)?;
+                self.record(env.db, &log.rec(a.off), (ts, wall, which), out, &mut looks)?;
             }
         }
         if !looks.is_empty() {
@@ -586,11 +624,11 @@ impl Stream {
         if t < self.from && !(self.from.fragment > 0 && Token { fragment: 0, ..self.from } == t) || t == self.from { None } else { Some(t) }
     }
     /// The events that one record stands for.
-    fn record(&mut self, db: &Db, r: &Rec, ts: u64, wall: i64, out: &mut Vec<u8>, looks: &mut Vec<(usize, String, V<'static>)>) -> Res<()> {
+    fn record(&mut self, db: &Db, r: &Rec, (ts, wall, which): (u64, i64, u32), out: &mut Vec<u8>, looks: &mut Vec<(usize, String, V<'static>)>) -> Res<()> {
         let flags = r.stamp().unwrap().flags;
         let p = oplog::parts(flags, r.extras());
         if r.kind == NOTE {
-            for c in get(r.data, b"cmds").iter().flat_map(|c| c.items()) {
+            for (_, c) in get(r.data, b"cmds").iter().flat_map(|c| c.items()).enumerate().filter(|(i, _)| which == ALL || *i == which as usize) {
                 let t = self.next(ts);
                 self.command(c.v, ts, t, wall, &p, flags, out)?;
             }
