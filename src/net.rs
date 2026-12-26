@@ -823,6 +823,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         ver: 0,
         scram: None,
         gone: gone.clone(),
+        apis: 0,
     };
     let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, sleeps: None, owes: None, dead: false, held: Mem::default(), gone };
     let w = all.iter().min_by_key(|w| w.conns.load(Relaxed)).unwrap();

@@ -223,6 +223,8 @@ pub struct Session {
     pub scram: Option<Scram>,
     /// Raised when the client leaves while a command of its runs.
     pub gone: Arc<AtomicBool>,
+    /// Which versions of the API its commands asked for: 1 for version 1, 2 for none.
+    pub apis: u8,
 }
 
 pub enum Kind {
@@ -241,6 +243,9 @@ pub struct Cur {
     /// The id of the session it was opened in.
     pub session: Option<Vec<u8>>,
     pub used: Instant,
+    born: Instant,
+    /// Batches so far. 0: it was never kept.
+    batches: u32,
     pub keep: bool,
     light: bool,
     /// It goes on when all has been given; and a getMore waits for more.
@@ -294,6 +299,17 @@ pub struct Cx<'a> {
     pub until: Option<Instant>,
     /// What an aggregation reads, for its cursor.
     needs: Vec<(String, &'static str)>,
+    /// What serverStatus counts of its options.
+    asks: Asks,
+}
+#[derive(Default)]
+struct Asks {
+    /// Version 1 of the API.
+    api: bool,
+    /// The options of a transaction: 1 for any statement, 2 for the first one.
+    txn: u8,
+    /// The readConcern, if it has one.
+    concern: Option<usize>,
 }
 
 pub enum Outcome {
@@ -558,7 +574,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![] };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
     let profiling = srv.db.profiling.load(Relaxed);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
@@ -650,7 +666,33 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         _ => (5, 0),
     };
     stats.add(status::OPS + k, cx.parts.max(1));
-    stats.command(name, failed.is_some());
+    // what isn't well formed was never the command it names
+    match &failed {
+        Some(e) if matches!(e.code, TYPE | 40413..=40415) => stats.add(status::FAILED, 1),
+        _ => stats.command(name, failed.is_some()),
+    }
+    if name != "explain" {
+        stats.add(status::SCANS, cx.run.scans);
+        stats.add(status::SORTS, cx.run.sorts);
+    }
+    if sort == 1 && k != 4 {
+        // only the first statement of a transaction says how all of it reads
+        let level = cx.asks.concern.filter(|_| cx.asks.txn != 1).unwrap_or(0);
+        stats.add(status::LEVEL + level + if cx.asks.txn > 0 { status::IN_TXN } else { 0 }, 1);
+    }
+    if cx.sess.apis != 3 {
+        let api = if cx.asks.api { 1 } else { 2 };
+        if cx.sess.apis & api == 0 && failed.is_none() {
+            cx.sess.apis |= api;
+            status::note_api(cx.sess.who.app(), api);
+        }
+    }
+    match &failed {
+        Some(e) if e.code == TIMEOUT && get(body, b"maxTimeMS").is_none() => status::note(Event::DefaultTimeout, 1),
+        Some(e) if e.code == CONFLICT => status::note(Event::Conflict, 1),
+        Some(e) if e.code == INTERRUPTED && cx.sess.gone.load(Relaxed) => status::note(Event::Left, 1),
+        _ => {}
+    }
     if sort > 0 {
         for (i, n) in cx.did.into_iter().enumerate().filter(|x| x.1 > 0) {
             stats.add(status::DOCS + i, n as u64);
@@ -798,7 +840,7 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![] };
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() };
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -1059,13 +1101,19 @@ impl<'a> Cx<'a> {
             check::option(self.name, &e, self.body)?;
             match e.key {
                 b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" if e.t == NULL => {}
-                b"readConcern" => session::read_concern(self, &e)?,
+                b"readConcern" => {
+                    session::read_concern(self, &e)?;
+                    self.asks.concern = status::read_level(e.v);
+                }
                 b"lsid" => session::check_own(self, &e)?,
                 b"$clusterTime" => session::cluster_time(self.name, &e)?,
                 b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
                 b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1", self.name)),
                 b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() => return err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
+                b"apiVersion" => self.asks.api = true,
+                b"autocommit" => self.asks.txn |= 1,
+                b"startTransaction" => self.asks.txn |= 2,
                 b"bypassDocumentValidation" if e.truthy() && self.name != "bulkWrite" => {
                     let c = self.arg.as_str().unwrap_or("");
                     self.need(On::Ns(self.db, c), "bypassDocumentValidation")?;
@@ -1505,6 +1553,8 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         needs: vec![],
         session: get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v.to_vec()),
         used: Instant::now(),
+        born: Instant::now(),
+        batches: 0,
         keep,
         light: light || tails,
         tails,
@@ -1541,11 +1591,11 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         if cx.srv.db.profiling.load(Relaxed) {
             cur.command = shown(cx.name, cx.body);
         }
+        cur.batches = 1;
         cx.srv.cursors.lock().unwrap().insert(id, cur);
-        cx.stats.add(status::LONG_CURSORS, 1);
+        cx.stats.add(status::CURSORS, 1);
         cx.open = true;
     }
-    cx.stats.add(status::CURSORS, 1);
     if let Some(t) = resume {
         t.put("postBatchResumeToken", o);
     }
@@ -1566,6 +1616,13 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
 /// The number of the transaction a command belongs to.
 fn txn_number(b: &[u8]) -> Option<i64> {
     get(b, b"autocommit").and_then(|_| get(b, b"txnNumber")).and_then(|n| n.as_i64())
+}
+impl Drop for Cur {
+    fn drop(&mut self) {
+        if self.batches > 0 {
+            status::cursor_ends(self.born.elapsed().as_secs(), self.batches > 1);
+        }
+    }
 }
 impl Cur {
     pub fn owned_by(&self, users: &[(String, String)]) -> bool {
@@ -1692,6 +1749,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.srv.db.any(&cur.ns)?; // counts for top
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
+    cur.batches += 1;
     if cur.view.is_some() {
         cx.run.view = cur.view.clone();
     }
