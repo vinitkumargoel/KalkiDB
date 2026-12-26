@@ -32,6 +32,9 @@ One line for each test that is expected to fail: the suite, who fails it, and it
 - `mongodb`: MongoDB 9.0.9 fails it too. The test asks for something that only DocumentDB or FerretDB does, or for another version of MongoDB.
 - `ours`: SandpiperDB differs. [docs/compatibility.md](../../docs/compatibility.md) lists the features behind them.
 
+The four tests of `test_changeStream_early_start_cluster_scope` only fail in a whole run: they ask for all changes since the beginning, and by then
+the server has let go of the oldest, as it keeps 990 MB of them. On their own they pass.
+
 After a fix, take the lines out that the run names. To write the list anew after changing the commit of a suite, do a whole run on each server with
 `--remember`, first with `--mongodb` and then without. Look at what is new before you commit it: this list must not hide a bug.
 
