@@ -49,11 +49,12 @@ fn passes(m: &M, s: &Stage) -> bool {
     if !reads(m, &mut paths) {
         return matches!(s, Stage::Sort(_)) && !matches!(m, M::Near(_) | M::Sample(_));
     }
-    let free = |written: &str| !paths.iter().any(|p| meet(p, written));
+    // what is written below a field may replace an array or a value there, and with it all of its other fields
+    let free = |written: &str| !paths.iter().any(|p| p.split('.').next() == written.split('.').next());
     match s {
         Stage::Sort(_) | Stage::Union(..) => true,
         Stage::Project(p) => paths.iter().all(|x| p.keeps(x)),
-        Stage::Unwind { path, index, .. } => free(&path.s) && index.as_ref().is_none_or(|p| free(&p.s)),
+        Stage::Unwind { path, index, .. } => !paths.iter().any(|p| meet(p, &path.s)) && index.as_ref().is_none_or(|p| free(&p.s)),
         Stage::Lookup(l) => free(&l.to.s),
         Stage::Step(s) => s.writes().is_some_and(free),
         _ => false,

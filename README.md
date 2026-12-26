@@ -98,6 +98,8 @@ Run it with `tests/bench/run.py`; its first lines say how.
   MongoDB's own storage engine and locks. The log goes to standard error, so there is no log rotation.
 - `$exp`, `$ln`, `$log`, `$log10` and `$pow` of Decimal128 values are worked out at double precision; everything else is exact.
 - No compression of data files.
+- **Nothing is spilled to disk.** A stage that sorts or groups may hold 512 MB, and all of them a third of the machine's memory; past that
+  the query fails, also with `allowDiskUse`. The memory goes back to the system about a second after the query.
 - **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,
   `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.
 - At most 512 GB of data files.
