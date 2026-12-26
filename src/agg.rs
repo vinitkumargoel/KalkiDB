@@ -322,19 +322,7 @@ fn most(rest: &[Stage]) -> usize {
 }
 /// Pushes one document into the stages. False: no more are wanted.
 fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res<bool> {
-    if ops.first().is_some_and(|o| o.fast.is_some()) && fed(ops, doc)? {
-        match ops.iter_mut().find(|o| !matches!(o.s, Stage::Project(_))) {
-            Some(Op { s: Stage::Group(key, _), w: Work::Groups(g), mem, .. }) => out.full |= settle(key, g, mem, env)?,
-            // no lock is held while there is a $facet
-            Some(Op { w: Work::Facet(p), .. }) => {
-                for p in p {
-                    if let Some(Op { s: Stage::Group(key, _), w: Work::Groups(g), mem, .. }) = p.ops.first_mut() {
-                        settle(key, g, mem, env)?;
-                    }
-                }
-            }
-            _ => {}
-        }
+    if ops.first().is_some_and(|o| o.fast.is_some()) && fed(ops, doc, out, env)? {
         return Ok(true);
     }
     let Some((op, rest)) = ops.split_first_mut() else {
@@ -560,9 +548,10 @@ fn may_spill(run: &Run) -> bool {
     run.on_disk && !crate::router::on()
 }
 /// Takes a document through the projections and the $group or $facet that come first. False: that has to be done one by one.
-fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
+fn fed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res<bool> {
     let Some(f) = ops[0].fast.take() else { return Ok(false) };
     work::spend(1)?;
+    let full = std::cell::Cell::new(false);
     let done = match ops.iter_mut().find(|o| !matches!(o.s, Stage::Project(_))) {
         Some(to) => {
             let to = std::cell::RefCell::new(to);
@@ -572,7 +561,9 @@ fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
                 let mut to = to.borrow_mut();
                 let to = if let Work::Facet(p) = &mut to.w { &mut p[i].ops[0] } else { &mut **to };
                 let Op { w: Work::Groups(g), mem, .. } = to else { return Ok(()) };
-                mem.grow(f(g, &groups[i].0, &groups[i].1)?)
+                mem.grow(f(g, &groups[i].0, &groups[i].1)?)?;
+                full.set(full.get() | g.full(mem));
+                Ok(())
             };
             let mut one = |i: usize, id: V, c: &Ctx| {
                 let mut id = Some(id);
@@ -583,7 +574,7 @@ fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
                     i,
                     &mut |g, key, accs| {
                         let id = if first(g, key) { None } else { Some(value(0)).map(|v| if v.t == MISSING { V::null() } else { v }) };
-                        g.add_values(id, accs, &|n| value(n + 1))
+                        g.add_values(id, accs, |n| value(n + 1))
                     },
                     &f.groups,
                 )
@@ -592,6 +583,22 @@ fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
         None => Ok(false),
     };
     ops[0].fast = Some(f);
+    if full.get() {
+        for o in ops.iter_mut() {
+            match o {
+                Op { s: Stage::Group(key, _), w: Work::Groups(g), mem, .. } => out.full |= settle(key, g, mem, env)?,
+                // no lock is held while there is a $facet
+                Op { w: Work::Facet(p), .. } => {
+                    for Op { s, w, mem, .. } in p.iter_mut().filter_map(|p| p.ops.first_mut()) {
+                        if let (Stage::Group(key, _), Work::Groups(g)) = (s, w) {
+                            settle(key, g, mem, env)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     done
 }
 pub type Sink<'s> = dyn FnMut(&[u8], &mut Option<Env>) -> Res<bool> + 's;

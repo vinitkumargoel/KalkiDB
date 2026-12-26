@@ -66,7 +66,7 @@ impl Groups {
     }
     /// The same with what gives the value for each accumulator.
     #[inline(always)]
-    pub fn add_values<'v>(&mut self, id: Option<V>, accs: &[AccDef], value: &dyn Fn(usize) -> V<'v>) -> Res<isize> {
+    pub fn add_values<'v>(&mut self, id: Option<V>, accs: &[AccDef], value: impl Fn(usize) -> V<'v>) -> Res<isize> {
         if let Some(id) = id.as_ref().filter(|id| self.away(id)) {
             return self.put(id, accs, &|i| Ok(value(i)), EMPTY);
         }
