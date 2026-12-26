@@ -975,7 +975,7 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
 }
 /// Is there already an index like this one? Some(true): the very same; an error: one that clashes.
 fn compare(have: &Def, new: &Def) -> Res<bool> {
-    let ident = |d: &Def| (d.key_doc.clone(), d.partial.as_ref().map(|p| p.0.clone()), d.unique, d.sparse, d.rule.map(|r| r as *const _));
+    let ident = |d: &Def| (d.shape(), d.partial.as_ref().map(|p| p.0.clone()), d.unique, d.sparse, d.rule.map(|r| r as *const _));
     let (same, opts) = (ident(have) == ident(new), have.ttl == new.ttl);
     let show = |d: &Def| json(&El { t: DOC, key: b"", v: &d.to_doc() });
     let both = || format!("Requested index: {}, existing index: {}", show(new), show(have));
@@ -1029,10 +1029,22 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if let Some(e) = iter(s).find(|e| !lax && !INDEX_OPTIONS.contains(&&String::from_utf8_lossy(e.key)[..])) {
             return err(197, format!("The field '{}' is not valid for an index specification", String::from_utf8_lossy(e.key)));
         }
-        if opt_str(s, "name").is_none() {
-            return err(PARSE, "The 'name' field is a required property of an index specification");
+        for k in ["key", "name"] {
+            match (k, get(s, k.as_bytes())) {
+                (_, None) => return err(PARSE, format!("The '{k}' field is a required property of an index specification")),
+                ("key", Some(e)) if e.t != DOC => return err(TYPE, format!("The field 'key' must be an object, but got {}", type_name(e.t))),
+                ("name", Some(e)) if e.t != STR => return err(TYPE, format!("The field 'name' must be a string, but got {}", type_name(e.t))),
+                _ => {}
+            }
+        }
+        if get(s, b"collation").is_some_and(|c| c.t == DOC && is_empty(c.v)) {
+            return bad("The field 'collation' cannot be an empty object.");
         }
         let d = Def::parse(s)?;
+        crate::spec::check(s, &d)?;
+        if d.key_doc == id_key() && !collation::same(d.rule, have.as_ref().and_then(|c| c.rule)) {
+            return bad("The _id index must have the same collation as the collection.");
+        }
         if let Some(t) = have.as_ref().and_then(|c| c.options().series.clone()) {
             series_index(&d, &t)?;
         }
@@ -1066,6 +1078,9 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 return err(15, "the index specification is nested too deeply");
             }
             let name = new.name.clone();
+            if c.read().ready().count() + own >= 64 && !c.read().ready().map(|i| compare(&i.def, &new)).collect::<Res<Vec<bool>>>()?.contains(&true) {
+                return err(67, format!("add index fails, too many indexes for {ns} key:{}", json(&El { t: DOC, key: b"", v: &new.key_doc })));
+            }
             if c.build_index(&db.log, new, compare, &mut || cx.run.tick(0))? {
                 mine.push(name);
             }
@@ -1089,12 +1104,16 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.int("numIndexesBefore", before as i64);
     o.int("numIndexesAfter", after as i64);
-    o.bool("createdCollectionAutomatically", made);
+    if before != after || made {
+        o.bool("createdCollectionAutomatically", made);
+    }
     if before != after && cx.srv.repl.is_some() {
         o.str("commitQuorum", "votingMembers");
     }
     if before == after {
         o.str("note", "all indexes already exist");
+    } else if after - before < specs.len() {
+        o.str("note", "index already exists");
     }
     Ok(())
 }
@@ -1128,10 +1147,15 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 {
                     return err(5979800, "It is illegal to drop the clusteredIndex");
                 }
-                if e.as_str() == Some("_id_") || e.t == DOC && e.v == id_key() {
+                if e.as_str() == Some("_id_") || e.t == DOC && e.same(&El { t: DOC, key: b"", v: &id_key() }) {
                     return err(72, "cannot drop _id index");
                 }
-                gone.extend(find_index(&d, &e));
+                let same: Vec<&Def> = d.ready().map(|i| &i.def).filter(|i| if e.t == DOC { e.same(&El { t: DOC, key: b"", v: &i.key_doc }) } else { e.as_str() == Some(&i.name) }).collect();
+                if same.len() > 1 {
+                    let list: Vec<String> = same.iter().map(|i| json(&El { t: DOC, key: b"", v: &i.to_doc() })).collect();
+                    return err(181, format!("{} indexes found for key: {}, identify by name instead. Conflicting indexes: {}", same.len(), json(&e), list.join(", ")));
+                }
+                gone.extend(same.iter().map(|i| i.name.clone()));
             }
             d.idx.retain(|i| !gone.contains(&i.def.name));
         }
