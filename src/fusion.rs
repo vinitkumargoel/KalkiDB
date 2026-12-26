@@ -221,6 +221,7 @@ fn inputs(name: &str, d: &[u8], at: &At) -> Res<Vec<Input>> {
     for p in iter(d) {
         let own = key_text(&p)?;
         plain_name(name, own)?;
+        crate::stage::short(&p, 7749501)?;
         let mut pipe = pipeline(&p, at).map_err(|e| if e.code == TYPE { e.inside("Error parsing $rankFusion/$scoreFusion.input.pipelines") } else { e })?;
         let sort = pipe.iter().rev().find_map(|s| if let Stage::Sort(s) = s { Some(s.clone()) } else { None });
         crate::optimize::optimize(&mut pipe);
@@ -307,7 +308,7 @@ fn weights(name: &str, d: &[u8], to: &mut [Input]) -> Res<()> {
             return err(12559401, format!("{name}'s pipeline weight must be non-negative, but given {} for pipeline '{n}'.", expr::general(x, 6)));
         }
         if let Some(i) = to.iter_mut().find(|i| i.name == *n) {
-            i.weight = x;
+            i.weight = x + 0.0; // not -0
         }
     }
     if wrong.is_empty() {

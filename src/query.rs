@@ -155,6 +155,9 @@ fn level(f: &[u8], top: bool) -> Res<M> {
     for e in iter(f) {
         let k = key_str(e.key)?;
         if !k.starts_with('$') || matches!(k, "$ref" | "$id" | "$db") {
+            if k.len() > 400 && k.split('.').count() > 200 {
+                return err(5729100, "FieldPath is too long");
+            }
             field(Path::new(k), &e, &mut v)?;
             continue;
         }
@@ -609,7 +612,10 @@ pub fn elem(x: &El) -> Res<M> {
         field(Path::this(), x, &mut inner)?;
         return Ok(M::And(inner));
     }
-    Ok(M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), level(x.v, false)?]))
+    if get(x.v, b"$where").is_some() {
+        return bad(NO_WHERE);
+    }
+    unordered(M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), level(x.v, false)?]))
 }
 
 pub fn seg_index(s: &[u8]) -> Option<usize> {

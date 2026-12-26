@@ -35,9 +35,6 @@ pub struct Proj {
 }
 
 fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
-    if path.len() > 400 && path.split('.').count() > 200 {
-        return err(15, "FieldPath is too long");
-    }
     names(path)?;
     let (whole, mut n, mut p) = (path, n, path);
     let c = loop {
@@ -106,6 +103,9 @@ pub fn names(path: &str) -> Res<()> {
     }
     if path.ends_with('.') {
         return err(40353, "FieldPath must not end with a '.'.");
+    }
+    if path.len() > 400 && path.split('.').count() > 200 {
+        return err(15, "FieldPath is too long");
     }
     match path.split('.').find(|s| s.is_empty() || s.starts_with('$') || s.contains('\0')) {
         Some("") => err(15998, format!("{USE} be empty strings.")),

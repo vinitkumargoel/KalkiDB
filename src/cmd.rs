@@ -1706,7 +1706,7 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
             if iter(s.v).count() > 32 {
                 return err(13103, "too many compound keys");
             }
-            let one = |e: &El| match (e.as_i64(), e.t) {
+            let one = |e: &El| match (e.is_num().then(|| e.whole()), e.t) {
                 (Some(1), _) => Ok((query::Path::new(query::key_str(e.key)?), false)),
                 (Some(-1), _) => Ok((query::Path::new(query::key_str(e.key)?), true)),
                 _ if e.is_num() => err(15975, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"),
@@ -1717,7 +1717,12 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
                 },
                 _ => err(15974, format!("Illegal key in $sort specification: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))),
             };
-            iter(s.v).map(|e| one(&e)).collect()
+            let mut v = vec![];
+            for e in iter(s.v) {
+                v.push(one(&e)?);
+                stage::once(&v)?;
+            }
+            Ok(v)
         }
         None => Ok(vec![]),
         Some(s) if s.t == NULL => Ok(vec![]),
@@ -1744,6 +1749,9 @@ fn field_path(s: &str) -> Res<()> {
     }
     if s.ends_with('.') {
         return err(40353, "FieldPath must not end with a '.'.");
+    }
+    if s.len() > 400 && s.split('.').count() > 200 {
+        return err(15, "FieldPath is too long");
     }
     for part in s.split('.') {
         if part.is_empty() {
@@ -2383,11 +2391,14 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
     }
     if opt_bool(cx.body, "explain", false) {
+        if get(cx.body, b"writeConcern").is_some() {
+            return err(9, "Aggregation explain does not support the 'writeConcern' option");
+        }
         return explain::explain_of(cx, cx.body, true, o);
     }
     match (cx.arg.as_str(), cx.arg.as_i64()) {
         (Some(_), _) => _ = cx.ns()?,
-        (_, Some(1)) => {}
+        _ if cx.arg.is_num() && (cx.arg.as_f64() == 1.0) => {}
         _ if !cx.arg.is_num() => return err(73, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
         _ => return bad("Invalid command format: the 'aggregate' field must specify a collection name or 1"),
     }
@@ -2427,6 +2438,10 @@ fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> 
     }
     Ok(())
 }
+/// count and distinct look up $$NOW and its like only once they run, and have none.
+fn no_builtin(e: Err, cmd: &str, ns: &str) -> Err {
+    if e.code == 51144 { e.during(cmd, ns) } else { e }
+}
 fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(l) = get(cx.body, b"limit") {
         if !l.is_num() {
@@ -2436,9 +2451,10 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return err(PARSE, format!("Expected an integer: limit: {}", expr::json(&l)));
         }
     }
-    let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
+    let ns = cx.ns()?;
+    let coll = find_any(&cx.srv.db, &cx.run, &ns)?;
     collate("count", cx.body, coll.as_deref())?;
-    let filter = cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?;
+    let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))).map_err(|e| no_builtin(e, "count", &ns))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, ..Default::default() };
     absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     let n = match coll {
@@ -2462,9 +2478,11 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if key.contains('\0') {
         return err(9527900, "illegal embedded NUL byte");
     }
-    let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
+    let ns = cx.ns()?;
+    let coll = find_any(&cx.srv.db, &cx.run, &ns)?;
     collate("distinct", cx.body, coll.as_deref())?;
-    let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))?, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
+    let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))).map_err(|e| no_builtin(e, "distinct", &ns))?;
+    let q = Query { filter, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
     absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();

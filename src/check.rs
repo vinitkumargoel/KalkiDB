@@ -299,33 +299,37 @@ fn whole_ms(at: &str, name: &str, e: &El) -> Res<i64> {
 }
 fn read_preference(d: &[u8]) -> Res<()> {
     const MODES: [&str; 5] = ["primary", "primaryPreferred", "secondary", "secondaryPreferred", "nearest"];
-    let Some(m) = get(d, b"mode") else { return absent("readPreference.mode") };
+    let there = |k: &str| get(d, k.as_bytes()).filter(|e| !e.is_nullish());
+    let Some(m) = there("mode") else { return absent("readPreference.mode") };
     is("readPreference.mode", &m, STR)?;
     let mode = m.as_str().unwrap_or("");
     if !MODES.contains(&mode) {
         return bad(format!("Enumeration value '{mode}' for field 'readPreference.mode' is not a valid value."));
     }
     let primary = mode == "primary";
-    if let Some(t) = get(d, b"tags") {
+    if let Some(t) = there("tags") {
         is("readPreference.tags", &t, ARRAY)?;
         if primary && t.items().any(|x| x.t != DOC || !is_empty(x.v)) {
             return bad("Only empty tags are allowed with primary read preference");
         }
     }
-    if let Some(s) = get(d, b"maxStalenessSeconds") {
+    if let Some(s) = there("maxStalenessSeconds") {
         if !s.is_num() {
             return wrong("readPreference.maxStalenessSeconds", s.t, "s '[long, int, decimal, double]'");
         }
-        match s.as_i64().unwrap_or(0) {
+        match s.whole() {
             n if n < 0 => return bad("maxStalenessSeconds must be a non-negative integer"),
             1.. if primary => return bad("maxStalenessSeconds can not be set for the primary mode"),
             1..90 => return err(160, "maxStalenessSeconds value cannot be less than 90"),
             _ => {}
         }
     }
-    if let Some(h) = get(d, b"hedge") {
+    if let Some(h) = there("hedge") {
         is("readPreference.hedge", &h, DOC)?;
-        if let Some(on) = get(h.v, b"enabled") {
+        if let Some(x) = iter(h.v).find(|x| x.key != b"enabled") {
+            return err(40415, format!("BSON field 'readPreference.hedge.{}' is an unknown field.", String::from_utf8_lossy(x.key)));
+        }
+        if let Some(on) = get(h.v, b"enabled").filter(|e| !e.is_nullish()) {
             is("readPreference.hedge.enabled", &on, BOOL)?;
             if primary && on.truthy() {
                 return err(72, "cannot enable hedging for $readPreference mode \"primaryOnly\"");

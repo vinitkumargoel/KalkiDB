@@ -22,6 +22,7 @@ fn document(name: &str, e: &El) -> Res<()> {
 }
 fn provenance(of: &str, e: &El) -> Res<()> {
     match e.as_str() {
+        None if e.is_nullish() => Ok(()),
         Some("clientSupplied" | "implicitDefault" | "customDefault" | "getLastErrorDefaults" | "internalWriteDefault") => Ok(()),
         Some(p) => bad(format!("Enumeration value '{p}' for field '{of}.provenance' is not a valid value.")),
         None => wrong(&format!("{of}.provenance"), e, "string"),
@@ -329,6 +330,11 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
     if !free && name != "setDefaultRWConcern" && (level != "local" && !(name == "mapReduce" && level == "available") && !reads(name) || snapshot && name == "count") {
         let what = if reads(name) { "read concern snapshot not supported" } else { "read concern not supported" };
         return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {what}", shown()));
+    }
+    if level != "local"
+        && let Some(s) = crate::stage::local_only(cx.body).filter(|_| name == "aggregate")
+    {
+        return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: Aggregation stage {s} cannot run with a readConcern other than 'local'. Current readConcern: {level}", shown()));
     }
     if level == "linearizable"
         && let Some(s) = crate::stage::stores(cx.body).filter(|_| name == "aggregate")

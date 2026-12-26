@@ -280,7 +280,8 @@ fn described(cx: &Cx) -> Res<Option<(String, Vec<u8>)>> {
     let q = El { t: DOC, ..q };
     for k in ["sort", "projection", "collation"] {
         match given(k) {
-            Some(e) if e.t != DOC => return bad(format!("optional field {k} must be an object")),
+            // an array is a document too, with its places for names
+            Some(e) if !matches!(e.t, DOC | ARRAY) => return bad(format!("optional field {k} must be an object")),
             Some(e) if k == "collation" && is_empty(e.v) => return bad("optional field collation cannot be an empty object"),
             _ => {}
         }
@@ -355,9 +356,8 @@ fn list_filters(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn clear_filters(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let c = coll_of(cx)?;
+    let Some(c) = coll_of(cx)? else { return Ok(()) };
     let one = described(cx)?;
-    let Some(c) = c else { return Ok(()) };
     let mut all = FILTER_LIST.write().unwrap();
     match one {
         None => drop(all.remove(&c.id)),

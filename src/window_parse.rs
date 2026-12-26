@@ -98,6 +98,7 @@ pub fn stage(e: &El) -> Res<Stage> {
     }
     let (mut by, mut sort, mut out) = (Ex::Const(V::null()), vec![], None);
     for x in iter(e.v) {
+        crate::stage::single("$setWindowFields", e.v, &x)?;
         match key_str(x.key)? {
             "partitionBy" => by = partition(&x)?,
             "sortBy" | "output" if x.t == NULL => {}
@@ -108,7 +109,8 @@ pub fn stage(e: &El) -> Res<Stage> {
         }
     }
     let Some(out) = out else { return err(40414, "BSON field '$setWindowFields.output' is missing but a required field") };
-    let out = iter(out.v).map(|x| window(&x, &sort)).collect::<Res<Vec<Win>>>()?;
+    let sorted = get(e.v, b"sortBy").is_some_and(|s| s.t == DOC);
+    let out = iter(out.v).map(|x| window(&x, sorted, &sort)).collect::<Res<Vec<Win>>>()?;
     let inside = |a: &Win, b: &Win| b.to.segs.starts_with(&a.to.segs);
     if out.iter().enumerate().any(|(i, a)| out[..i].iter().any(|b| inside(a, b) || inside(b, a))) {
         return err(6307900, "$setWindowFields 'output' specification contains two conflicting paths");
@@ -129,7 +131,7 @@ pub fn array_partition<T>() -> Res<T> {
 }
 
 /// One field of 'output'.
-fn window(e: &El, sort: &SortSpec) -> Res<Win> {
+fn window(e: &El, sorted: bool, sort: &SortSpec) -> Res<Win> {
     if e.key.is_empty() {
         return err(40352, "FieldPath cannot be constructed with empty string");
     }
@@ -147,7 +149,7 @@ fn window(e: &El, sort: &SortSpec) -> Res<Win> {
     let key = Ex::Path(None, sort.first().map_or(vec![], |s| s.0.segs.clone()));
     let acc = AccDef::new("", Op::Push, Ex::Const(V::null()));
     let mut w = Win { to, acc, fun: Fun::Acc, rows: Rows::Docs(None, None), range: None, key };
-    let f = Spec { name: key_str(f.key)?, f, all: *e, sort };
+    let f = Spec { name: key_str(f.key)?, f, all: *e, sorted, sort };
     match f.name {
         "$rank" | "$denseRank" | "$documentNumber" => f.rank(&mut w)?,
         "$shift" => f.shift(&mut w)?,
@@ -165,6 +167,8 @@ struct Spec<'a> {
     f: El<'a>,
     /// All of {$function: argument, window: ...}.
     all: El<'a>,
+    /// Is there a sortBy? It may be empty.
+    sorted: bool,
     sort: &'a SortSpec,
 }
 impl<'a> Spec<'a> {
@@ -404,7 +408,7 @@ impl<'a> Spec<'a> {
         let (lo, hi) = two(e, "documents", number)?;
         let at = |v: &V| v.el().as_i64().unwrap_or(0);
         w.rows = Rows::Docs(lo.number().as_ref().map(at), hi.number().as_ref().map(at));
-        if self.sort.is_empty() && w.rows != Rows::Docs(None, None) {
+        if !self.sorted && w.rows != Rows::Docs(None, None) {
             return err(5339901, "Document-based bounds require a sortBy");
         }
         Ok(())

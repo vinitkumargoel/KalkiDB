@@ -19,7 +19,12 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
     match name {
         "$collStats" => {
             coll_stats(e)?;
-            return Ok(of_coll(What::Coll(e.v.to_vec())));
+            // a null stands for nothing, and what it names may still come
+            let mut want = vec![];
+            let a = want.begin();
+            iter(e.v).filter(|x| !x.is_nullish()).for_each(|x| want.el(&x));
+            want.end(a);
+            return Ok(of_coll(What::Coll(want)));
         }
         "$indexStats" if e.t != DOC || !is_empty(e.v) => return err(28803, "The $indexStats stage specification must be an empty object"),
         "$indexStats" => return Ok(of_coll(What::Indexes)),
@@ -42,16 +47,16 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
             if e.t != DOC {
                 return err(7746800, "$querySettings stage expects a document as argument");
             }
-            fields(name, e.v, &[("showDebugQueryShape", "b")])?;
+            flags(name, e.v, &["showDebugQueryShape"])?;
         }
         "$listClusterCatalog" => {
-            if e.t != DOC {
-                return err(9621302, format!("The $listClusterCatalog stage specification must be an object. Found {}", type_name(e.t)));
-            }
-            fields(name, e.v, &[("shards", "b"), ("tracked", "b"), ("balancingConfiguration", "b")])?;
             if at.coll.is_some() {
                 return err(9621301, "The $listClusterCatalog stage must run on a database, not a collection.");
             }
+            if e.t != DOC {
+                return err(9621302, format!("The $listClusterCatalog stage specification must be an object. Found {}", type_name(e.t)));
+            }
+            flags(name, e.v, &["shards", "tracked", "balancingConfiguration"])?;
         }
         "$listLocalSessions" | "$listSessions" => {
             session_owners(name, e)?;
@@ -102,6 +107,12 @@ fn admin_only(name: &str, at: &At) -> Res<()> {
 fn flag(e: &El, name: &str) -> Res<()> {
     if e.t == BOOL { Ok(()) } else { err(TYPE, format!("Field '{name}' should be a boolean value, but found: {}", type_name(e.t))) }
 }
+/// A document that holds nothing else.
+fn flags(name: &str, d: &[u8], known: &[&str]) -> Res<()> {
+    let want: Vec<(&str, &str)> = known.iter().map(|k| (*k, "t")).collect();
+    fields(name, d, &want)?;
+    iter(d).try_for_each(|e| flag(&e, key_str(e.key)?))
+}
 fn all_nodes(name: &str, d: &[u8]) -> Res<()> {
     if opt_bool(d, "targetAllNodes", false) { err(PARSE, format!("{name} supports targetAllNodes parameter only for sharded clusters")) } else { Ok(()) }
 }
@@ -121,14 +132,17 @@ fn coll_stats(e: &El) -> Res<()> {
     fields("$collStats.latencyStats", latency, &[("histograms", "b")])?;
     let storage = opt_doc(e.v, "storageStats");
     fields("$collStats.storageStats", storage, &[("scale", "ndouble, long, decimal, int"), ("verbose", "b"), ("waitForLock", "b"), ("numericOnly", "b")])?;
-    if let Some(n) = get(storage, b"scale").filter(|n| n.is_num() && n.as_f64() < 1.0) {
-        return bad(format!("BSON field 'scale' value must be >= 1, actual value '{}'", n.as_f64() as i64));
+    if let Some(n) = get(storage, b"scale").filter(|n| n.is_num() && n.whole() < 1) {
+        return bad(format!("BSON field 'scale' value must be >= 1, actual value '{}'", n.whole()));
     }
     all_nodes(NAME, e.v)
 }
 fn plan_cache(e: &El) -> Res<()> {
     if e.t != DOC {
         return err(PARSE, format!("$planCacheStats value must be an object. Found: {}", type_name(e.t)));
+    }
+    if iter(e.v).count() > 1 {
+        return err(PARSE, "$planCacheStats parameters object may contain at most one field.");
     }
     for x in iter(e.v) {
         if x.key != b"allHosts" {
@@ -166,13 +180,15 @@ fn session_owners(name: &str, e: &El) -> Res<()> {
     }
     fields(name, e.v, &[("allUsers", "b"), ("users", "a")])?;
     let users = get(e.v, b"users").filter(|u| u.t == ARRAY);
-    for u in users.iter().flat_map(|u| u.items()) {
+    let mut named = false;
+    for u in users.iter().flat_map(|u| u.items()).filter(|u| !u.is_nullish()) {
+        named = true;
         if u.t != DOC {
             return err(TYPE, format!("BSON field '{name}.users.{}' is the wrong type '{}', expected type 'object'", key_str(u.key)?, type_name(u.t)));
         }
         fields(&format!("{name}.users"), u.v, &[("user", "s!"), ("db", "s!")])?;
     }
-    if opt_bool(e.v, "allUsers", false) && users.is_some_and(|u| !is_empty(u.v)) {
+    if opt_bool(e.v, "allUsers", false) && named {
         return err(12, format!("{name} may not specify {{allUsers:true}} and {{users:[...]}} at the same time"));
     }
     Ok(())
@@ -287,6 +303,25 @@ struct OfColl {
 fn of_coll(what: What) -> Stage {
     Stage::Step(Box::new(OfColl { what, ns: String::new() }))
 }
+impl OfColl {
+    /// The collection. Of a view only what needs no documents can be told, and the indexes of what it shows.
+    fn coll(&self, e: &Env) -> Res<Option<Arc<Coll>>> {
+        let c = e.db.any(&self.ns)?;
+        match &self.what {
+            _ if !c.as_ref().is_some_and(|c| c.is_view()) => Ok(c),
+            What::Coll(want) if ["storageStats", "count", "queryExecStats"].iter().all(|k| get(want, k.as_bytes()).is_none()) => Ok(c),
+            What::Plans => Ok(c),
+            What::Indexes => {
+                let mut c = c;
+                while let Some(v) = c.as_ref().and_then(|c| c.options().view.clone()) {
+                    c = e.db.any(&format!("{}.{}", e.dbname, v.on))?;
+                }
+                Ok(c)
+            }
+            _ => e.db.coll(&self.ns),
+        }
+    }
+}
 impl Step for OfColl {
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
@@ -311,7 +346,7 @@ impl Step for OfColl {
     }
     fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
         let Some(e) = env.as_mut() else { return Ok(()) };
-        let (c, host) = (e.db.coll(&self.ns)?, e.srv.host());
+        let (c, host) = (self.coll(e)?, e.srv.host());
         let mut o = vec![];
         match (&self.what, c) {
             (What::Coll(want), None) if self.ns == "local.oplog.rs" && e.db.log.replicated() => log_stats(e.db, &host, want, &mut o),
@@ -334,7 +369,7 @@ fn log_stats(db: &crate::store::Db, host: &str, want: &[u8], o: &mut Vec<u8>) {
     o.date("localTime", now_ms());
     if get(want, b"storageStats").is_some() {
         let x = o.begin_el(DOC, b"storageStats");
-        admin::log_stats(db, opt_int(opt_doc(want, "storageStats"), "scale", 1), o);
+        admin::log_stats(db, admin::scale(opt_doc(want, "storageStats")), o);
         o.end(x);
     }
     if get(want, b"count").is_some() {
@@ -383,7 +418,7 @@ fn stats(ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8
         if has("storageStats") {
             let mut all = vec![];
             let a = all.begin();
-            admin::stats_of(c, opt_int(opt_doc(want, "storageStats"), "scale", 1), &mut all);
+            admin::stats_of(c, admin::scale(opt_doc(want, "storageStats")), &mut all);
             all.end(a);
             let x = o.begin_el(DOC, b"storageStats");
             iter(&all).filter(|e| e.key != b"ns").for_each(|e| o.el(&e));
@@ -419,7 +454,9 @@ fn indexes(c: &Coll, host: &str, start: i64, o: &mut Vec<u8>) {
         o.doc("spec", spec);
         o.end(x);
     };
-    one("_id_", &crate::store::id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &admin::id_spec(c.rule));
+    if c.options().series.is_none() {
+        one("_id_", &crate::store::id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &admin::id_spec(c.rule));
+    }
     for i in d.ready() {
         one(&i.def.name, &i.def.key_doc, i.uses.load(Relaxed), i.since, &i.def.to_doc());
     }

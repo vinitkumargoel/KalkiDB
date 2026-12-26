@@ -427,10 +427,14 @@ pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
     o.int("totalSize", used as i64 / scale);
     o.int("scaleFactor", scale);
 }
+/// What sizes are divided by.
+pub fn scale(d: &[u8]) -> i64 {
+    get(d, b"scale").filter(El::is_num).map_or(1, |s| s.whole().min(i32::MAX as i64))
+}
 fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     cx.fields(&[("scale", "n")])?;
-    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64() as i64);
+    let scale = scale(cx.body);
     if scale < 1 {
         return bad(format!("BSON field 'scale' value must be >= 1, actual value '{scale}'"));
     }

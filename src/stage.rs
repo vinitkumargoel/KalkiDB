@@ -40,6 +40,8 @@ impl In {
     }
 }
 const MAX_STAGES: usize = 1000;
+/// How many may wait for one another, pipelines within pipelines included.
+const MAX_DEPTH: usize = 3000;
 /// Stages that make their own documents, and so come first.
 const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream"];
 /// Those of them that no collection is needed for.
@@ -49,6 +51,7 @@ const ALONE: &[&str] = &["$currentOp", "$documents", "$listLocalSessions", "$lis
 fn shown(name: &str) -> &str {
     match name {
         "$querySettings" => "$_internalListQuerySettings",
+        "$listClusterCatalog" => "$_internalListCollections",
         "$unset" => "$project",
         "$count" | "$sortByCount" | "$bucket" => "$group",
         "$replaceWith" => "$replaceRoot",
@@ -85,17 +88,29 @@ pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
 pub fn parse_rest(p: &El, at: &At) -> Res<Vec<Stage>> {
     let read = || parse_in(p, at, In::Top);
     let (mut v, asked) = expr::folding("Failed to optimize pipeline", || meta::asking(read))?;
+    short(p, 7749501)?;
+    if deep(&v) > crate::agg::NESTED {
+        return crate::agg::too_deep();
+    }
     // each stage calls the next, so their number is also a depth
-    if count(&v) > MAX_STAGES {
-        return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
+    if count(&v) > MAX_DEPTH {
+        return err(7749501, format!("Pipelines within pipelines may be no longer than {MAX_DEPTH} stages together."));
     }
     slots::mark(p, &mut v)?;
     optimize(&mut v);
     meta::place(&mut v, asked);
     Ok(v)
 }
+/// How far down pipelines go within one another; those of a $facet count as its own.
+fn deep(v: &[Stage]) -> usize {
+    v.iter().map(|s| s.inner().iter().map(|p| deep(p)).max().map_or(0, |n| n + usize::from(!matches!(s, Stage::Facet(_))))).max().unwrap_or(0)
+}
 fn count(v: &[Stage]) -> usize {
-    v.iter().map(|s| 1 + s.inner().iter().map(|p| count(p)).sum::<usize>()).sum()
+    v.len() + v.iter().flat_map(|s| s.inner()).map(|p| count(p)).max().unwrap_or(0)
+}
+/// Refuses a pipeline with too many stages.
+pub fn short(p: &El, code: i32) -> Res<()> {
+    if p.items().nth(MAX_STAGES).is_some() { err(code, format!("Pipeline length must be no longer than {MAX_STAGES} stages.")) } else { Ok(()) }
 }
 /// The one field of each item of a pipeline.
 fn items<'a>(p: &El<'a>) -> Res<Vec<El<'a>>> {
@@ -148,6 +163,13 @@ fn read_all<'a>(list: &[El<'a>], at: &At, at_stage: &dyn Fn(usize)) -> Res<(Vec<
 }
 pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
     let list = items(p)?;
+    if part != In::Top {
+        short(p, if matches!(part, In::Lookup | In::Union) { 12788402 } else { 7749501 })?;
+    }
+    if part == In::Facet && at.coll == Some("") {
+        // a stage for no collection has no complaint of its own here
+        list.iter().try_for_each(|e| if ALONE.contains(&key_str(e.key)?) { part.refuse(shown(key_str(e.key)?)) } else { Ok(()) })?;
+    }
     let (v, all) = crate::slots::reading(p, matches!(part, In::Top | In::Union), |at_stage| read_all(&list, at, at_stage))?;
     if part == In::Fusion {
         return Ok(v);
@@ -156,6 +178,9 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
         && let Some(n) = all.iter().find(|n| matches!(**n, "$out" | "$merge") || part == In::Facet && (FIRST.contains(n) || matches!(**n, "$facet" | "$geoNear" | "$changeStreamSplitLargeEvent")))
     {
         return part.refuse(if FIRST.contains(n) { shown(n) } else { n });
+    }
+    if part == In::Facet {
+        list.iter().try_for_each(within_facet)?;
     }
     placed(&all, at)?;
     let text = |s: &Stage| matches!(s, Stage::Match(m) if m.has_text());
@@ -167,6 +192,21 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
     }
     geonear::placed(&v).map_err(|e| if part == In::Lookup { at.running(e) } else { e })?;
     Ok(v)
+}
+/// What a $facet can't hold, its $lookup and $unionWith can't either.
+fn within_facet(e: &El) -> Res<()> {
+    let of = key_str(e.key)?;
+    if !matches!(of, "$lookup" | "$unionWith") || e.t != DOC {
+        return Ok(());
+    }
+    for x in get(e.v, b"pipeline").iter().flat_map(|p| p.items()).flat_map(|s| iter(s.v)) {
+        let n = key_str(x.key)?;
+        if FIRST.contains(&n) || matches!(n, "$facet" | "$geoNear") {
+            return In::Facet.refuse(&format!("{} inside of {of}", shown(n)));
+        }
+        within_facet(&x)?;
+    }
+    Ok(())
 }
 /// Checks what may come first and last.
 fn placed(all: &[&str], at: &At) -> Res<()> {
@@ -233,6 +273,18 @@ pub fn stores(cmd: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// A stage that tells of this server alone, for which only a "local" read makes sense.
+pub fn local_only(cmd: &[u8]) -> Option<&'static str> {
+    const NAMES: [&str; 4] = ["$currentOp", "$listClusterCatalog", "$listLocalSessions", "$planCacheStats"];
+    fn seek(p: El) -> Option<&'static str> {
+        p.items().filter(|s| s.t == DOC).flat_map(|s| iter(s.v)).find_map(|e| match e.key {
+            b"$facet" if e.t == DOC => iter(e.v).filter(|p| p.t == ARRAY).find_map(seek),
+            k => NAMES.iter().find(|n| n.as_bytes() == k).copied(),
+        })
+    }
+    get(cmd, b"pipeline").filter(|p| p.t == ARRAY).and_then(seek)
+}
+
 // ---- parts of a stage's argument ----
 
 /// Checks the fields of a document a stage takes. Each is wanted as s text, o object, a array, b true or false, n number (with the
@@ -242,6 +294,7 @@ pub fn fields(at: &str, d: &[u8], want: &[(&str, &str)]) -> Res<()> {
     for e in iter(d) {
         let k = key_str(e.key)?;
         let Some((_, t)) = want.iter().find(|w| w.0 == k) else { return err(40415, format!("BSON field '{}' is an unknown field.", name(k))) };
+        single(&name(""), d, &e)?;
         let (ok, types) = match t.as_bytes()[0] {
             _ if matches!(e.t, NULL | UNDEF) => continue,
             b's' => (e.t == STR, " 'string'"),
@@ -262,6 +315,11 @@ pub fn fields(at: &str, d: &[u8], want: &[(&str, &str)]) -> Res<()> {
         None => Ok(()),
     }
 }
+/// Refuses a field that comes twice. A null doesn't count, it says the same as no field.
+pub fn single(at: &str, d: &[u8], e: &El) -> Res<()> {
+    let there = |x: &El| x.key == e.key && !matches!(x.t, NULL | UNDEF);
+    if there(e) && iter(d).filter(there).count() > 1 { err(40413, format!("BSON field '{at}.{}' is a duplicate field", String::from_utf8_lossy(e.key))) } else { Ok(()) }
+}
 /// A list of texts. Nulls in it count as not there.
 pub fn texts<'a>(at: &str, e: &El<'a>) -> Res<Vec<&'a str>> {
     let one = |x: El<'a>| x.as_str().map_or_else(|| err(TYPE, format!("BSON field '{at}.{}' is the wrong type '{}', expected type 'string'", String::from_utf8_lossy(x.key), type_name(x.t))), Ok);
@@ -281,6 +339,13 @@ pub fn constant(e: &El) -> Res<Option<V<'static>>> {
     let mut reads = vec![];
     if x.deps(&mut reads) && reads.is_empty() { x.run(EMPTY).map(Some) } else { Ok(None) }
 }
+/// Refuses a field to sort by that was there before.
+pub fn once(v: &[(Path, bool)]) -> Res<()> {
+    match v.split_last() {
+        Some((n, before)) if before.iter().any(|b| b.0.s == n.0.s) => err(7472500, format!("$sort key must not contain duplicate keys (duplicate: '{}')", n.0.s)),
+        _ => Ok(()),
+    }
+}
 /// The fields to sort by.
 pub fn sort_spec(e: &El) -> Res<SortSpec> {
     let mut v = vec![];
@@ -297,12 +362,13 @@ pub fn sort_spec(e: &El) -> Res<SortSpec> {
         if !k.is_num() {
             return err(15974, format!("Illegal key in $sort specification: {}", shown_field(&k)));
         }
-        let down = match k.as_f64().trunc() {
-            1.0 => false,
-            -1.0 => true,
+        let down = match k.whole() {
+            1 => false,
+            -1 => true,
             _ => return err(15975, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"),
         };
         v.push((path(key_str(k.key)?)?, down));
+        once(&v)?;
     }
     if v.len() > 32 {
         return err(13103, "too many compound keys");
@@ -468,6 +534,9 @@ fn unwind(e: &El) -> Res<Stage> {
     }
     let Some(s) = from.filter(|s| !s.is_empty()) else { return err(28812, "no path specified to $unwind stage") };
     let Some(p) = s.strip_prefix('$') else { return err(28818, format!("path option to $unwind stage should be prefixed with a '$': {s}")) };
+    if p.contains('\0') {
+        return err(16419, "field path must not contain embedded null characters");
+    }
     Ok(Stage::Unwind { path: path(p)?, index, keep })
 }
 fn group(e: &El) -> Res<Stage> {
@@ -536,7 +605,7 @@ fn bucket(e: &El) -> Res<Stage> {
             }
             "boundaries" => bounds = Some(boundaries(&x)?),
             "default" => match constant(&x)? {
-                Some(v) => default = Some(v),
+                Some(v) => default = Some(as_default(&x, v)),
                 None => return err(40195, format!("The $bucket 'default' field must be a constant expression, but found: {}.", plain(&x))),
             },
             "output" if x.t != DOC => return err(40196, format!("The $bucket 'output' field must be an object, but found type: {}.", type_name(x.t))),
@@ -558,6 +627,20 @@ fn bucket(e: &El) -> Res<Stage> {
     }
     Ok(Stage::Group(Key::Bucket(by, bounds, default), out))
 }
+/// MongoDB hands the default on in a form that turns code into text and wraps the lowest and highest value.
+fn as_default(given: &El, v: V<'static>) -> V<'static> {
+    match given.t {
+        CODE => V::new(STR, given.v),
+        MINKEY | MAXKEY => {
+            let mut d = vec![];
+            let a = d.begin();
+            d.raw(given.t, b"", b"");
+            d.end(a);
+            V::new(DOC, &d)
+        }
+        _ => v,
+    }
+}
 /// Is this a path or an operator, and not just a value?
 pub fn computed(e: &El) -> bool {
     e.as_str().is_some_and(|s| s.starts_with('$')) || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))
@@ -570,6 +653,7 @@ fn boundaries(e: &El) -> Res<Vec<V<'static>>> {
     for x in iter(e.v) {
         match constant(&x)? {
             Some(c) => v.push(c),
+            _ if x.as_str().is_some_and(|s| s.starts_with("$$")) => return err(40191, format!("The $bucket 'boundaries' field must be an array of constant values, but found value: {}.", expr::json(&El { key: b"", ..x }))),
             None => return err(40191, format!("The $bucket 'boundaries' field must be an array of constant values, but found value: {}.", expr::json(&El { key: b"", ..x }))),
         }
     }
