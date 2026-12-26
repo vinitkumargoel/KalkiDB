@@ -10,6 +10,9 @@
 //! The file "list" names the segments there must be and how far the log had certainly got. It is replaced when a segment
 //! is completed or deleted and when the server stops. The segments left over can't tell by themselves that one is lost.
 //!
+//! A backup shares the files of full segments through hard links. So a file may be written to only while it has a single name:
+//! while it is being filled. What has to change an older one, such as a rollback, puts a new file in its place.
+//!
 //! Files are mapped read-only. The part being written is plain memory (the window) lying over its place in the map, so a
 //! record can be read at its offset at once. push() writes the window to the file, many records per call, and lays the
 //! file back over each full chunk. Writing through the map instead would cost a page fault per page and an interrupt to
@@ -18,11 +21,12 @@ use crate::bson::{hash_bytes, rd32, rd64};
 use crate::err::{Res, err};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
@@ -332,8 +336,24 @@ pub fn prefetch<T>(p: *const T) {
 fn private(p: &std::path::Path) -> io::Result<File> {
     std::os::unix::fs::OpenOptionsExt::mode(File::options().read(true).write(true).create(true).truncate(true), 0o600).open(p)
 }
+/// Copies the first `len` bytes of a file.
+fn copy_start(from: &File, mut to: &File, len: u64) -> io::Result<()> {
+    if io::copy(&mut from.take(len), &mut to)? == len { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
+}
 fn check(r: i32) -> io::Result<()> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Puts the file "list" into a directory, in the place of the one there.
+fn write_list_to(dir: &Path, end: (u64, u64), seqs: impl Iterator<Item = u64>) -> io::Result<()> {
+    let mut b: Vec<u8> = [end.0, end.1].into_iter().chain(seqs).flat_map(u64::to_le_bytes).collect();
+    b.extend(hash_bytes(2, &b).to_le_bytes());
+    let new = dir.join("list.new");
+    let mut f = private(&new)?;
+    f.write_all(&b)?;
+    f.sync_all()?;
+    std::fs::rename(&new, dir.join("list"))?;
+    File::open(dir)?.sync_all()
 }
 
 impl Log {
@@ -421,7 +441,7 @@ impl Log {
         let (mut unmarked, mut marks, mut newest) = (0, vec![], NEVER);
         let mut cut_at = None;
         for (i, seq) in seqs.iter().enumerate() {
-            let Some((slot, file, len, _, _, inside, start)) = found.remove(seq) else { break };
+            let Some((slot, mut file, len, _, _, inside, start)) = found.remove(seq) else { break };
             log.map(slot, &file, 0, SEG)?;
             log.segs[slot].seq.store(*seq, Relaxed);
             if !inside {
@@ -497,7 +517,7 @@ impl Log {
                         eprintln!("recovery: intact records followed it; they were not on disk when the server stopped, or the file was damaged later. Saved as {}", to.display());
                     }
                 }
-                file.set_len(pos)?;
+                file = log.own_file(slot, file, pos)?;
             }
             before.extend(last.take().map(|x: (usize, u64, u64, File)| (x.0, x.1)));
             last = Some((slot, *seq, pos, file));
@@ -539,8 +559,7 @@ impl Log {
                 log.segs[slot].seq.store(0, Relaxed);
                 log.unmap(slot)?;
             }
-            let file = File::options().read(true).write(true).open(log.path(to))?;
-            file.set_len(pos)?;
+            let file = log.own_file(to, File::options().read(true).write(true).open(log.path(to))?, pos)?;
             log.segs[to].used.store(pos as u32, Relaxed);
             marks.retain(|m| if (m.1 / SEG) as usize == to { m.1 < off } else { taken[(m.1 / SEG) as usize] });
             last = Some((to, rest[0].1, pos, file));
@@ -548,6 +567,8 @@ impl Log {
         if last.is_none() {
             reached(0, 0)?;
         }
+        // new records go behind its last one
+        let last = last.map(|(slot, seq, pos, file)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, file, pos)?))).transpose()?;
         log.marks = Mutex::new(marks);
         for a in [&log.ts, &log.safe_ts] {
             a.store(newest.ts, Relaxed);
@@ -571,6 +592,24 @@ impl Log {
             (t.window, t.pushed) = (SEG.min(from + CHUNK), pos);
         }
         Ok(log)
+    }
+    /// Cuts the file of a segment to `len` bytes, for writing on from there. If a backup has the file too, this one gets its own.
+    fn own_file(&self, slot: usize, file: File, len: u64) -> io::Result<File> {
+        let m = file.metadata()?;
+        if m.nlink() < 2 {
+            if m.len() != len {
+                file.set_len(len)?;
+            }
+            return Ok(file);
+        }
+        let new = self.dir.join("segment.new");
+        let own = private(&new)?;
+        copy_start(&file, &own, len)?;
+        own.sync_all()?;
+        std::fs::rename(&new, self.path(slot))?;
+        File::open(&self.dir)?.sync_all()?;
+        self.map(slot, &own, 0, SEG)?;
+        Ok(own)
     }
     fn path(&self, slot: usize) -> PathBuf {
         self.dir.join(format!("{slot:05}.seg"))
@@ -1050,6 +1089,10 @@ impl Log {
     }
     /// Puts everything written so far on disk. A failed flush ends the process: the data's state is unknown after it.
     pub fn sync(&self) {
+        self.sync_to();
+    }
+    /// The same. Returns how far the log is on disk for certain: sequence number, position.
+    fn sync_to(&self) -> (u64, u64) {
         let _one = self.sync_lock.lock().unwrap();
         let (sealed, active, dir, upto, ts, at) = loop {
             self.push();
@@ -1062,7 +1105,7 @@ impl Log {
         };
         let stopping = self.stop.load(Relaxed);
         if at.0 == 0 || self.synced() >= upto && sealed.is_empty() && !stopping {
-            return;
+            return at;
         }
         let mark = !sealed.is_empty() || stopping;
         let run = || -> io::Result<()> {
@@ -1090,6 +1133,39 @@ impl Log {
         // whoever flushed, those that wait for it hear of it from the sync thread
         drop(self.want.lock().unwrap());
         self.wake.notify_one();
+        at
+    }
+    /// Puts the log as it is now into another directory of the same file system, without holding up writes: links to the full
+    /// segments, which no longer change, and a copy of the newest one up to the last record on disk. `catalog` adds the catalog
+    /// that goes with exactly these records. `still` is a lock on `reading`. Returns the bytes in all, and how many were copied.
+    pub fn copy_to_dir(&self, to: &Path, still: RwLockReadGuard<()>, catalog: impl FnOnce() -> io::Result<()>) -> io::Result<(u64, u64)> {
+        let end = self.sync_to();
+        catalog()?;
+        if end.0 == 0 {
+            return Ok((0, 0)); // nothing was ever written
+        }
+        let (mut seqs, mut bytes, mut newest) = (vec![], 0, None);
+        for (slot, s) in self.segs.iter().enumerate() {
+            let seq = s.seq.load(Acquire);
+            if seq == end.0 {
+                newest = Some((slot, File::open(self.path(slot))?));
+            } else if seq != 0 && seq < end.0 {
+                let file = to.join(format!("{slot:05}.seg"));
+                std::fs::hard_link(self.path(slot), &file)?;
+                bytes += file.metadata()?.len();
+            } else {
+                continue;
+            }
+            seqs.push(seq);
+        }
+        // an open file can be read to its end even if the cleaner deletes it meanwhile
+        drop(still);
+        let Some((slot, file)) = newest else { return Err(io::Error::other(format!("segment number {} is gone", end.0))) };
+        let new = private(&to.join(format!("{slot:05}.seg")))?;
+        copy_start(&file, &new, end.1)?;
+        new.sync_all()?;
+        write_list_to(to, end, seqs.into_iter())?;
+        Ok((bytes + end.1, end.1))
     }
     /// The last flush, for a server that stops in good order.
     pub fn close(&self) {
@@ -1101,14 +1177,7 @@ impl Log {
         let mut listed = self.listed.lock().unwrap();
         let end = end.map_or(*listed, |e| e.max(*listed));
         let seqs = self.segs.iter().map(|s| s.seq.load(Acquire)).filter(|&s| s != 0 && s <= end.0);
-        let mut b: Vec<u8> = [end.0, end.1].into_iter().chain(seqs).flat_map(u64::to_le_bytes).collect();
-        b.extend(hash_bytes(2, &b).to_le_bytes());
-        let new = self.dir.join("list.new");
-        let mut f = private(&new)?;
-        f.write_all(&b)?;
-        f.sync_all()?;
-        std::fs::rename(&new, self.dir.join("list"))?;
-        File::open(&self.dir)?.sync_all()?;
+        write_list_to(&self.dir, end, seqs)?;
         *listed = end;
         Ok(())
     }
@@ -1335,6 +1404,50 @@ mod tests {
         assert_eq!((before, after), (2, 3));
         drop(log);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A backup shares files with the log it was made of. Whichever of the two is rolled back, the other must not notice.
+    #[test]
+    fn a_rollback_leaves_backups_alone() {
+        let root = std::env::temp_dir().join(format!("sandpiperdb-shared-{}", std::process::id()));
+        let (here, there) = (root.join("data"), root.join("backup"));
+        [&here, &there].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+        let open = |dir: &Path, cut: Option<u64>| {
+            let n = std::cell::Cell::new(0);
+            let log = Log::open(dir.to_str().unwrap(), cut, |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
+            log.replicate();
+            log.allow(Some(1));
+            (log, n.get())
+        };
+        let files = |dir: &Path| {
+            let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "seg")).collect();
+            v.sort();
+            v.iter().map(|p| hash_bytes(0, &std::fs::read(p).unwrap())).collect::<Vec<_>>()
+        };
+        let mut data = vec![0; SEG as usize / 8];
+        let n = data.len() as u32;
+        data[..4].copy_from_slice(&n.to_le_bytes());
+        let (log, _) = open(&here, None);
+        let times: Vec<u64> = (0..20).map(|_| log.put_op(NOTE, 0, 0, &data, b'n' as u32, &[]).unwrap().ts).collect();
+        let (all, copied) = log.copy_to_dir(&there, log.reading.read().unwrap(), || Ok(())).unwrap();
+        assert!(copied < SEG && all > 2 * SEG, "{copied} of {all} bytes were copied");
+        log.close();
+        drop(log);
+        // the first segment has the third record, and both directories have the segment
+        for (one, other) in [(&here, &there), (&there, &here)] {
+            let before = files(other);
+            let (log, n) = open(one, Some(times[2]));
+            assert_eq!(n, 3);
+            (0..3).for_each(|_| _ = log.put_op(NOTE, 0, 0, &data, b'n' as u32, &[]).unwrap());
+            log.close();
+            drop(log);
+            assert_eq!(open(one, None).1, 6);
+            assert!(files(other) == before, "a rollback in {} changed {}", one.display(), other.display());
+            if other == &there {
+                assert_eq!(open(other, None).1, 20);
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A group of records that goes on in a second segment, of which only the beginning has reached the files.

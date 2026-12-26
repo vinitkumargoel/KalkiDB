@@ -1,4 +1,6 @@
-"""Files copied while the server is locked, and defaults for all clients that outlive a primary."""
+"""Backups under load, files copied while the server is locked, and defaults for all clients that outlive a primary."""
+import hashlib
+import os
 import shutil
 import threading
 import time
@@ -142,9 +144,131 @@ def killed_while_locked(cx):
     return bad
 
 
+def digests(folder):
+    return {f: hashlib.sha256(open(f"{folder}/{f}", "rb").read()).hexdigest() for f in sorted(os.listdir(folder))}
+
+
+class Churn(threading.Thread):
+    """Replaces large documents, so that segments fill and are cleaned, and changes the catalog all the time."""
+
+    def __init__(self, server):
+        super().__init__(daemon=True)
+        self.c, self.stop, self.bad, self.n = server.client(retryWrites=False), False, [], 0
+        self.start()
+
+    def run(self):
+        db = self.c.churn
+        while not self.stop:
+            i = self.n = self.n + 1
+            try:
+                for j in range(5):
+                    db.large.replace_one({"_id": (i * 5 + j) % 40}, {"n": i, "x": os.urandom(1000) * 300}, upsert=True)
+                k = db[f"k{i % 5}"]
+                k.drop()
+                # the same value twice, which a backup must not have together with the index
+                k.insert_many([{"_id": 1, "u": i}, {"_id": 2, "u": i}])
+                k.delete_one({"_id": 2})
+                k.create_index("u", unique=True)
+                k.drop_indexes()
+                k.insert_one({"_id": 3, "u": i})
+            except PyMongoError as e:
+                self.bad.append(f"changing the catalog failed: {e!r}"[:300])
+
+    def end(self):
+        self.stop = True
+        self.join(30)
+        return self.bad
+
+
+@test("Other admin commands", "Commands")
+def backups_under_load(cx):
+    """createBackup while clients write. It holds what was confirmed before, writes go on, and nothing that happens to the server later shows in it."""
+    bad, kept, slow, n, end = [], [], 0, 0, time.time() + cx.seconds
+    s = cx.alone().servers[0]
+    w, churn = Counting(s), Churn(s)
+
+    def look(other, least, most, files):
+        if digests(other.dir) != files:
+            return [f"the files of a backup changed afterwards: {[f for f, d in digests(other.dir).items() if files.get(f) != d]}"]
+        other.start()
+        found = w.check(other, least, most)
+        c = other.client()
+        found += [f"churn.{x} is damaged in the backup" for x in c.churn.list_collection_names() if not c.churn.command("validate", x, full=True)["valid"]]
+        other.kill()
+        shutil.rmtree(other.dir)
+        return found
+
+    while time.time() < end and not bad:
+        n += 1
+        time.sleep(cx.R.uniform(0.2, 1.5))
+        other = Server(cx.binary)
+        if cx.R.random() < 0.5:
+            os.rmdir(other.dir)  # an empty directory will do as well as none
+        least, begin = list(w.confirmed), time.time()
+        r = s.raw({"createBackup": 1, "backupDir": other.dir})
+        slow = max(slow, time.time() - begin)
+        if r["ok"] != 1:
+            return bad + [f"createBackup answers {r}"]
+        kept.append((other, least, list(w.confirmed), digests(other.dir)))
+        if len(kept) > 4:
+            bad += look(*kept.pop(cx.R.randrange(len(kept))))
+    bad += w.end() + churn.end()
+    s.kill()  # the start after it must not touch what backups share
+    s.start()
+    for k in kept:
+        bad += look(*k)
+    cx.note.append(f"{n} backups, {sum(w.confirmed)} writes, {churn.n} rounds of other changes; the slowest backup took {slow:.2f} s")
+    return bad
+
+
+@test("Other admin commands", "Commands")
+def backups_refused(cx):
+    """What createBackup must not do: write over something, or leave half a backup behind."""
+    s, bad = cx.alone().servers[0], []
+    s.client().app.c.insert_one({"_id": 1})
+    base = os.path.dirname(s.dir)
+    os.makedirs(f"{base}/full/x")
+    os.makedirs(f"{base}/cut.partial")
+    open(f"{base}/file", "w").close()
+    asks = {"no path": {}, "a number": {"backupDir": 1}, "an empty path": {"backupDir": ""}, "a relative path": {"backupDir": "backup"}, "a path that ends in ..": {"backupDir": f"{base}/.."},
+            "the root": {"backupDir": "/"}, "a full directory": {"backupDir": f"{base}/full"}, "the data directory": {"backupDir": s.dir}, "a file": {"backupDir": f"{base}/file"},
+            "a missing parent": {"backupDir": f"{base}/no/backup"}, "a name of a data file": {"backupDir": f"{s.dir}/00009.seg"}, "another file system": {"backupDir": f"/dev/shm/backup-{os.getpid()}"},
+            "a backup cut short": {"backupDir": f"{base}/cut"}, "an unknown option": {"backupDir": f"{base}/backup", "nope": 1}}
+    before = sorted(os.walk(base))
+    for name, ask in asks.items():
+        r = s.raw({"createBackup": 1, **ask})
+        if r["ok"] != 0 or r["code"] == 1:
+            bad.append(f"{name}: {r}")
+    if s.raw({"createBackup": 1, "backupDir": f"{base}/backup"}, "app").get("code") != 13:
+        bad.append("it runs in a database other than admin")
+    if sorted(os.walk(base)) != before or any("backup-" in f for f in os.listdir("/dev/shm")):
+        bad.append(f"something was left behind: {sorted(os.walk(base))}")
+    # inside the data directory, also while fsync holds its lock
+    s.raw({"fsync": 1, "lock": True})
+    r = s.raw({"createBackup": 1, "backupDir": f"{s.dir}/backup1"})
+    s.raw({"fsyncUnlock": 1})
+    if r["ok"] != 1:
+        bad.append(f"inside the data directory: {r}")
+    s.kill()
+    s.start()
+    if s.client().app.c.count_documents({}) != 1:
+        bad.append("the server lost its document")
+    return bad
+
+
+@test("Replication")
+def a_member_from_a_backup(cx):
+    """A new member that starts on a backup of another one, made under load. It must catch up from there."""
+    return new_members(cx, True)
+
+
 @test("Replication")
 def a_member_from_copied_files(cx):
     """The usual way to add a member to a big set: lock a secondary, copy its files, unlock, start a new member on them. It must catch up from there."""
+    return new_members(cx, False)
+
+
+def new_members(cx, backup):
     rs, n = cx.set(3), []
 
     def trouble(rs):
@@ -152,15 +276,20 @@ def a_member_from_copied_files(cx):
             return time.sleep(0.3)
         source = cx.R.choice(rs.secondaries() or [rs.primary()])
         new = Server(cx.binary, rs.args, None, f"{rs.name}-copy{len(rs.servers)}-{source.group}")
-        r = source.raw({"fsync": 1, "lock": True})
-        if r["ok"] != 1:
-            raise RuntimeError(f"lock on a secondary answers {r}")
-        try:
-            copy_files(source, new)
-        finally:
-            r = source.raw({"fsyncUnlock": 1})
-        if r["ok"] != 1:
-            raise RuntimeError(f"unlock on a secondary answers {r}")
+        if backup:
+            r = source.raw({"createBackup": 1, "backupDir": new.dir})
+            if r["ok"] != 1:
+                raise RuntimeError(f"createBackup on a secondary answers {r}")
+        else:
+            r = source.raw({"fsync": 1, "lock": True})
+            if r["ok"] != 1:
+                raise RuntimeError(f"lock on a secondary answers {r}")
+            try:
+                copy_files(source, new)
+            finally:
+                r = source.raw({"fsyncUnlock": 1})
+            if r["ok"] != 1:
+                raise RuntimeError(f"unlock on a secondary answers {r}")
         new.start()
         if rs.net:
             rs.net.join([*rs.servers, new])

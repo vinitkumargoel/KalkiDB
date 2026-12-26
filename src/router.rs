@@ -157,7 +157,7 @@ fn far_off(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
         "netstat" => Ok(()),
         "getShardVersion" => r.version(o),
         "replSetGetStatus" => err(0, "replSetGetStatus is not supported through mongos"),
-        "replSetGetConfig" | "replSetInitiate" | "replSetReconfig" | "replSetStepDown" | "applyOps" | "top" | "profile" | "fsync" | "fsyncUnlock" | "compact" | "reIndex" => {
+        "replSetGetConfig" | "replSetInitiate" | "replSetReconfig" | "replSetStepDown" | "applyOps" | "top" | "profile" | "fsync" | "fsyncUnlock" | "createBackup" | "compact" | "reIndex" => {
             err(115, format!("{} is not supported through a router: send it to the shard", r.cx.name))
         }
         n if cluster::theirs(n) || to_config(n) => r.ask_config(o),
