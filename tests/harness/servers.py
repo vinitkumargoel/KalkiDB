@@ -128,6 +128,9 @@ class Lab:
         pair = Pair(*self.both("replset", "--replSet", "rs", "--oplogSize", "990"))
         if "--replSet" in self.flags: initiate([pair.ours])
         initiate([pair.real]); return pair
+    def make_testing(self):
+        """Sets of one that take the commands meant for tests, such as configureFailPoint."""
+        pair = Pair(*self.both("testing", "--replSet", "rs", "--setParameter", "enableTestCommands=1")); initiate([pair.ours]); initiate([pair.real]); return pair
     def make_replset3(self):
         real = [self.mongod(f"mongodb-member{i}", "--replSet", "rs", "--oplogSize", "990") for i in range(3)]; initiate(real)
         if "--replSet" not in self.flags: return Pair(self.sandpiper("ours-member"), real[0])

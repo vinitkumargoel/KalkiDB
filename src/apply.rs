@@ -60,7 +60,7 @@ fn apply_ops(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     done.iter().enumerate().for_each(|(i, ok)| x.raw(BOOL, &idx(i), &[*ok as u8]));
     x.end(a);
     match r {
-        Err(e) if done.last() == Some(&false) && e.code != UNAUTHORIZED => Err(Err { extra: x, ..e }),
+        Err(e) if done.contains(&false) && e.code != UNAUTHORIZED => Err(Err { extra: x, ..e }),
         Err(e) => Err(e),
         Ok(()) => {
             o.extend_from_slice(&x);
@@ -120,8 +120,10 @@ fn permit(cx: &mut Cx, e: &[u8]) -> Res<()> {
     };
     acts.iter().try_for_each(|a| cx.need(On::Ns(db, name), a))
 }
-/// Runs the entries in order, up to the first that fails, noting for each whether it went well.
+/// Runs the entries in order, up to the first that can't be run, noting for each whether it went well. What finds nothing to
+/// change only makes the whole fail at its end.
 fn run(cx: &mut Cx, list: &El, done: &mut Vec<bool>) -> Res<()> {
+    let mut trouble = Ok(());
     for e in list.items() {
         if opt_str(e.v, "op") == Some("n") {
             continue;
@@ -134,9 +136,12 @@ fn run(cx: &mut Cx, list: &El, done: &mut Vec<bool>) -> Res<()> {
             }
         };
         done.push(r.is_ok());
-        r?;
+        match r {
+            Err(e) if e.code == 8 => trouble = Err(e),
+            r => r?,
+        }
     }
-    Ok(())
+    trouble
 }
 fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     let (op, ns) = (opt_str(e, "op").unwrap_or(""), opt_str(e, "ns").unwrap_or(""));
@@ -210,7 +215,7 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         ("d", None) => Ok(()),
         // `b` asks for an upsert
         (_, None) if opt_bool(e, "b", false) => {
-            let old = crate::oplog::doc(|o| o.el(&id));
+            let old = if get(doc, b"_id").is_some() { EMPTY.to_vec() } else { crate::oplog::doc(|o| o.el(&id)) };
             let new = changed(&old, doc)?;
             ready(&new, false, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ())
         }
@@ -250,6 +255,14 @@ fn changed(old: &[u8], u: &[u8]) -> Res<Vec<u8>> {
     let d = x.begin();
     iter(u).filter(|e| e.key != b"$v").for_each(|e| x.el(&e));
     x.end(d);
+    match iter(&x).next() {
+        None => return Ok(old.to_vec()),
+        // only a document with an _id takes the place of another
+        Some(e) if !e.key.starts_with(b"$") && get(&x, b"_id").is_none() => {
+            return err(PARSE, format!("Unknown modifier: {}. Expected a valid update modifier or pipeline-style update specified as an array", key_str(e.key)?));
+        }
+        _ => {}
+    }
     Ok(Update::parse(&El { t: DOC, key: b"", v: &x }, None)?.apply(old, &M::True, false)?.0)
 }
 /// Writes the fields of `old` as a difference changes them: d takes fields away, u changes them, i adds them at the end, and s

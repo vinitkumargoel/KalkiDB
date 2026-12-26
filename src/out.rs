@@ -167,6 +167,9 @@ impl Out {
             }
         }
         env.run.changes += self.n as u64;
+        if self.n > 0 {
+            *env.run.stored.get_or_insert(0) += self.n as i64;
+        }
         self.waiting.clear();
         self.n = 0;
         env.run.tick(0)

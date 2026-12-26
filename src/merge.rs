@@ -403,8 +403,9 @@ impl Rules {
     }
     /// Writes one document. False: there was none to match it, which only matters when that is refused.
     #[allow(clippy::too_many_arguments)]
-    fn put(&self, env: &Env, c: &Coll, d: &mut Data, which: Option<usize>, pipe: Option<&[Stage]>, doc: &[u8], vars: Option<&[u8]>) -> Res<bool> {
+    fn put(&self, env: &mut Env, c: &Coll, d: &mut Data, which: Option<usize>, pipe: Option<&[Stage]>, doc: &[u8], vars: Option<&[u8]>) -> Res<bool> {
         let log = &env.db.log;
+        env.run.stored.get_or_insert(0);
         if let Matched::Pipe(p) = &self.matched {
             let none = |n: &str| vars.and_then(|d| get(d, n.as_bytes())).is_none();
             if let Some((n, _)) = self.lets.iter().find(|(n, _)| none(n) && uses(&El { t: ARRAY, key: b"", v: p }, &format!("$${n}"))) {
@@ -416,7 +417,9 @@ impl Rules {
                 return Ok(false);
             }
             let mut buf = vec![];
-            return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e));
+            store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e))?;
+            *env.run.stored.get_or_insert(0) += 1;
+            return Ok(true);
         };
         let u = match (&self.matched, pipe) {
             (Matched::Fail, _) => {

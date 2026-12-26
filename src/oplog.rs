@@ -474,11 +474,16 @@ pub fn kept<'a>(r: &Rec<'a>) -> &'a [u8] {
 }
 pub fn indexed(c: &Coll, def: &[u8]) {
     about(c, "createIndexes", None, |o| {
-        // MongoDB has the options between the version and the key
-        let last = |e: &El| matches!(e.key, b"key" | b"name");
+        // MongoDB has these options between the version and the key
+        let first = |e: &El| matches!(e.key, b"unique" | b"hidden");
         iter(def).filter(|e| e.key == b"v").for_each(|e| o.el(&e));
-        iter(def).filter(|e| e.key != b"v" && !last(e)).for_each(|e| o.el(&e));
-        iter(def).filter(last).for_each(|e| o.el(&e));
+        iter(def).filter(first).for_each(|e| o.el(&e));
+        for e in iter(def).filter(|e| e.key != b"v" && !first(e)) {
+            match e.key {
+                b"2dsphereIndexVersion" => o.i64("2dsphereIndexVersion", e.as_i64().unwrap_or(0)),
+                _ => o.el(&e),
+            }
+        }
     });
 }
 pub fn unindexed(c: &Coll, def: &[u8]) {

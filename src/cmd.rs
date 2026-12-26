@@ -802,6 +802,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     let (some, mut halt) = (std::cell::OnceCell::new(), Halt::No);
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
+        if opt_bool(body, "apiStrict", false) && opt_str(body, "apiVersion") == Some("1") && !STABLE.contains(&name) {
+            return fail(&not_stable(name), o);
+        }
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
     let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
@@ -944,6 +947,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             }
             if let Some(w) = cx.fault.concern.take().filter(|_| session::writes(name) && (name != "aggregate" || agg_writes(body))) {
                 o.doc("writeConcernError", &w);
+                if !cx.ok {
+                    o.f64("ok", 1.0);
+                    cx.ok = true;
+                }
                 if let Some(l) = &cx.fault.labels {
                     if l.len() > EMPTY.len() {
                         o.raw(ARRAY, b"errorLabels", l);
@@ -1031,7 +1038,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         "create" | "collMod" | "compact" | "killCursors" => Some(7),
         "listIndexes" | "collStats" | "explain" | "planCacheClear" => Some(8),
         "createIndexes" | "dropIndexes" | "deleteIndexes" | "reIndex" => Some(9),
-        "mapReduce" | "mapreduce" => Some(5),
+        "mapReduce" | "mapreduce" => Some(8),
         _ => (sort > 0).then(|| [2, 0, 3, 4, 1, 5 + (sort == 2) as usize, 5][k]),
     };
     if let Some(kind) = kind {
@@ -1041,7 +1048,11 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         {
             _ = srv.db.any(&ns); // it may be new
         }
-        let each = if matches!(kind, 3 | 4) { cx.parts.max(1) } else { 1 };
+        let each = match kind {
+            3 | 4 => cx.parts.max(1),
+            _ if name.starts_with("map") => 2, // MongoDB counts the aggregate that it runs too
+            _ => 1,
+        };
         USED.with_borrow(|u| {
             let Some(u) = u else { return };
             u.count(kind, each, start.filter(|_| weight > 0).map(|t| (t.elapsed().as_micros() as u64, weight)));
@@ -1635,7 +1646,7 @@ impl<'a> Cx<'a> {
                 b"$clusterTime" => session::cluster_time(self.name, &e)?,
                 b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
-                b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1. Information on supported commands and migrations in API Version 1 can be found at https://dochub.mongodb.org/core/manual-versioned-api.", self.name)),
+                b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return Err(not_stable(self.name)),
                 b"txnNumber" | b"autocommit" | b"startTransaction" if e.is_nullish() => {}
                 b"txnNumber" if e.t != I64 => return err(TYPE, format!("BSON field '{}.txnNumber' is the wrong type '{}', expected type 'long'", self.name, type_name(e.t))),
                 b"autocommit" | b"startTransaction" if e.t != BOOL => return err(TYPE, format!("BSON field '{}.{}' is the wrong type '{}', expected type 'bool'", self.name, String::from_utf8_lossy(e.key), type_name(e.t))),
@@ -2126,8 +2137,8 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.run.plan.push_str("IDHACK");
         if let Some(coll) = coll {
             let d = coll.look()?;
-            cx.run.keys = 1;
             if let Some(rid) = d.find_id(&srv.db.log, &id) {
+                cx.run.keys = 1;
                 o.raw(DOC, b"0", &[]);
                 let doc = d.doc(&srv.db.log, rid).unwrap();
                 exec::emit(doc, &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
@@ -3295,10 +3306,13 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
         cx.run.changes += 1;
         return Ok(Some(new));
     }
+    let looked = (cx.run.keys, cx.run.docs);
     loop {
         let mut d = c.change()?;
         check_live(&c)?;
-        if exec::exists_locked(db, &c, &d, q, &mut cx.run)? {
+        let there = exec::exists_locked(db, &c, &d, q, &mut cx.run)?;
+        (cx.run.keys, cx.run.docs) = looked; // this second look is our own
+        if there {
             oplog::marks(was); // it will be changed instead
             return Ok(None);
         }
@@ -3323,6 +3337,10 @@ pub struct Wrote {
     pub modified: i64,
     /// The _id of the document an upsert made.
     pub made: Option<V<'static>>,
+}
+fn not_stable(name: &str) -> Err {
+    let msg = format!("Provided apiStrict:true, but the command {name} is not in API Version 1. Information on supported commands and migrations in API Version 1 can be found at https://dochub.mongodb.org/core/manual-versioned-api.");
+    Err { code: 323, msg, extra: vec![] }
 }
 /// What a command calls the parts of an update or delete.
 pub struct Names {

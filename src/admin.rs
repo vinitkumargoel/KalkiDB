@@ -2059,7 +2059,8 @@ const SEEKS: [&str; 11] = ["find", "aggregate", "getMore", "count", "distinct", 
 const PASSED: [&str; 14] = ["profile", "ping", "listCollections", "listDatabases", "hello", "isMaster", "ismaster", "buildInfo", "buildinfo", "serverStatus", "endSessions", "killOp", "currentOp", "whatsmyuri"];
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
-    note_entry(cx, op_kind(cx.name), took, len, failed);
+    let op = if cx.run.stored.is_some() { "insert" } else { op_kind(cx.name) };
+    note_entry(cx, op, took, len, failed);
 }
 /// Records one operation of a bulkWrite, given as it was sent: `s` is the statement of the command it stands for.
 pub fn profile_bulk(cx: &mut Cx, ns: &str, name: &str, op: &[u8], s: &[u8], took: Duration, failed: Option<&Err>, did: [i64; 3], nmod: i64, seen: [u64; 2]) {
@@ -2144,10 +2145,15 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     if cx.run.sorts > 0 {
         o.bool("hasSortStage", true);
     }
-    if seeks && matches!(cx.name, "find" | "getMore") {
+    if let Some(n) = cx.run.stored {
+        o.int("ninserted", n);
+    }
+    // MongoDB runs these as an aggregate on the collection under the view
+    let viewed = matches!(cx.name, "find" | "count" | "distinct") && cx.ns().ok().and_then(|ns| cx.srv.db.any(&ns).ok().flatten()).is_some_and(|c| c.is_view());
+    if seeks && matches!(cx.name, "find" | "getMore") && !viewed {
         o.i32("nBatches", 1);
     }
-    if seeks && matches!(cx.name, "find" | "getMore" | "aggregate") && !cx.open {
+    if seeks && (viewed || matches!(cx.name, "find" | "getMore" | "aggregate")) && !cx.open {
         o.bool("cursorExhausted", true);
     }
     let given = !matches!(cx.name, "insert" | "delete" | "update");
@@ -2167,13 +2173,13 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
         _ => {}
     }
     let new = matches!(cx.name, "insert" | "update") || modifies && !removes;
-    if new && did[0] + nmod > 0 {
+    if new && did[0] + nmod > 0 || cx.run.stored > Some(0) {
         o.int("keysInserted", keyed[0]);
     }
     if new && nmod > 0 || did[2] > 0 {
         o.int("keysDeleted", keyed[1]);
     }
-    if seeks && given {
+    if seeks && given && !matches!(cx.name, "mapReduce" | "mapreduce") {
         o.int("nreturned", cx.nret);
     }
     if seeks && !matches!(&cx.run.plan[..], "" | "IDHACK" | "EOF") {

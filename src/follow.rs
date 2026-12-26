@@ -863,6 +863,7 @@ impl Stream {
         let whole = Place { db: dbname, coll: None };
         let mut at = Place { db: dbname, coll: Some(coll) };
         let mut to = None;
+        let between;
         let (mut name, always) = match first.key {
             b"create" => ("create", false),
             b"createIndexes" => ("createIndexes", false),
@@ -876,6 +877,12 @@ impl Stream {
             b"renameCollection" => {
                 at = place(coll);
                 to = opt_str(cmd, "to").map(place);
+                ("rename", true)
+            }
+            // MongoDB copies into a new collection, which then takes the place of the old one
+            b"convertToCapped" => {
+                between = format!("tmp{:05}.convertToCapped.{coll}", ts % 100_000);
+                (at, to) = (Place { db: dbname, coll: Some(&between) }, Some(at));
                 ("rename", true)
             }
             _ => return Ok(()),

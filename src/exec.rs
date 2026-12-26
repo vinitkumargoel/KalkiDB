@@ -40,6 +40,8 @@ pub struct Run {
     /// Plans that go through a whole collection, and sorts that had to see everything first.
     pub scans: u64,
     pub sorts: u64,
+    /// How many documents $out or $merge added, once one of them has written any.
+    pub stored: Option<i64>,
     pub plan: String,
     pub plan_detail: Option<Plan>,
     /// A snapshot to read, instead of the newest versions.
@@ -57,7 +59,7 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None }
     }
 }
 impl Run {
@@ -1302,8 +1304,8 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         run.plan.clear();
         run.plan.push_str("IDHACK");
         check_live(c)?;
-        run.keys += 1;
         let Some(rid) = d.find_id(&db.log, &id) else { return Ok(None) };
+        run.keys += 1;
         run.docs += 1;
         let doc = d.doc(&db.log, rid).unwrap();
         if !matches!(q.filter, M::Path(..)) && !matches(&q.filter, doc)? {

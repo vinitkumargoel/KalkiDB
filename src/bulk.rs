@@ -154,9 +154,9 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let ns = names[at];
         let from = i;
         let (start, seen) = (profiled.then(Instant::now), [cx.run.keys, cx.run.docs]);
-        let told = |cx: &mut Cx, name, e: Option<&Err>, did, nmod| {
+        let note = |cx: &mut Cx, name, e: Option<&Err>, did, nmod| {
             if let Some(t) = start {
-                crate::admin::profile_bulk(cx, ns, name, s, &statement(does, s), t.elapsed(), e, did, nmod, seen);
+                crate::admin::profile_bulk(cx, ns, name, &told(s), &statement(does, s), t.elapsed(), e, did, nmod, seen);
             }
         };
         match does {
@@ -168,7 +168,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     let doc = V::array(ops[i..i + run].iter().map(|x| V::new(DOC, x.2)));
                     let mut o = vec![];
                     let d = o.begin();
-                    o.str("insert", ns.split_once('.').map_or(ns, |x| x.1));
+                    o.i32("insert", at as i32);
                     o.raw(ARRAY, b"documents", &doc.b);
                     o.end(d);
                     crate::admin::profile_bulk(cx, ns, "insert", &o, &o, start.unwrap().elapsed(), None, [all.inserted - was, 0, 0], 0, seen);
@@ -180,7 +180,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     Ok(w) => (w, Ok(())),
                     Err(e) => (Default::default(), Err(e)),
                 };
-                told(cx, "update", r.as_ref().err(), if w.made.is_some() { [1, 0, 0] } else { [0, w.n, 0] }, w.modified);
+                note(cx, "update", r.as_ref().err(), if w.made.is_some() { [1, 0, 0] } else { [0, w.n, 0] }, w.modified);
                 all.add(does, i, w.n, w.modified, w.made, r)?;
                 i += 1;
             }
@@ -191,7 +191,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 } else {
                     cmd::delete_one(cx, ns, s, (AT.name, AT.q), opt_bool(s, "multi", false), i, &mut n)
                 };
-                told(cx, "delete", r.as_ref().err(), [0, 0, n], 0);
+                note(cx, "delete", r.as_ref().err(), [0, 0, n], 0);
                 all.add(does, i, n, 0, None, r)?;
                 i += 1;
             }
@@ -237,6 +237,19 @@ fn spread(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &m
         }
     }
     Ok(())
+}
+/// An update or delete as the profiler shows it: MongoDB writes it anew, with what was not said.
+fn told(s: &[u8]) -> Vec<u8> {
+    crate::oplog::doc(|o| {
+        let some = |o: &mut Vec<u8>, names: &[&str]| names.iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
+        some(o, &["update", "delete", "filter"]);
+        o.bool("multi", opt_bool(s, "multi", false));
+        some(o, &["updateMods"]);
+        if get(s, b"update").is_some() {
+            o.bool("upsert", opt_bool(s, "upsert", false));
+        }
+        iter(s).filter(|e| !matches!(e.key, b"update" | b"delete" | b"filter" | b"multi" | b"updateMods" | b"upsert")).for_each(|e| o.el(&e));
+    })
 }
 /// An operation as a statement of the command it stands for.
 fn statement(does: Does, s: &[u8]) -> Vec<u8> {
