@@ -129,6 +129,52 @@ test("the program goes on while a long query runs", async () => {
   assert.ok(ticks > 15, `${ticks} ticks`);
 });
 
+test("the program goes on during many short commands", async (t) => {
+  await c.insertOne({ _id: 1 });
+  let n = 0;
+  const timer = setInterval(() => n++, 5);
+  t.after(() => clearInterval(timer));
+  const refused = () => c.insertOne({ _id: 1 }).catch((e) => assert.equal(e.code, 11000));
+  for (const f of [() => c.findOne({ _id: 1 }), refused, () => Promise.all([refused(), c.findOne({ _id: 1 })])]) {
+    n = 0;
+    for (const end = Date.now() + 300; Date.now() < end; ) await f();
+    assert.ok(n > 15, `${n} ticks`);
+  }
+  // a test's clock, which nobody moves, does not stop it
+  t.mock.timers.enable({ apis: ["setImmediate", "setTimeout", "Date"] });
+  for (let i = 0; i < 2000; i++) await c.findOne({ _id: 1 });
+});
+
+test("answers come in the order of the calls", async (t) => {
+  await c.insertOne({ _id: -1, n: 0 }); // makes the collection, which a thread does
+  const all = Array.from({ length: 5000 }, (_, i) => i);
+  let turns = 0;
+  const turn = () => (turns++, (immediate = setImmediate(turn)));
+  let immediate = setImmediate(turn);
+  t.after(() => clearImmediate(immediate));
+  for (const f of [(i) => c.findOne({ _id: i }), (i) => assert.rejects(c.findOne({ $no: i })), (i) => c.insertOne({ _id: i })]) {
+    const order = [];
+    turns = 0;
+    await Promise.all(all.map((i) => f(i).then(() => order.push(i))));
+    assert.deepEqual(order, all);
+    assert.ok(turns > 0);
+  }
+  // they are carried out in that order, too
+  assert.deepEqual((await c.find({ _id: { $gte: 0 } }, { hint: { $natural: 1 } }).toArray()).map((d) => d._id), all);
+  const before = await Promise.all(all.map((i) => c.findOneAndUpdate({ _id: -1 }, { $inc: { n: 1 } })));
+  assert.deepEqual(before.map((d) => d.n), all);
+});
+
+test("a transaction that waits for a timer, and one that waits for it", () => {
+  // in a process of its own, which can be stopped if it hangs; it ends without closing
+  const code = `const { MongoClient } = require(${JSON.stringify(path.join(__dirname, ".."))});
+    (async () => { const client = await MongoClient.connect(${JSON.stringify(`${dir}/x`)}, { transactions: true }); const c = client.db("a").collection("b"); await c.insertOne({ _id: 1, n: 0 });
+      const add = (wait) => client.withSession((session) => session.withTransaction(async () => { await c.updateOne({ _id: 1 }, { $inc: { n: 1 } }, { session }); if (wait) await new Promise((yes) => setTimeout(yes, 20)); }));
+      await Promise.all([add(true), add(false)]); console.log((await c.findOne()).n); })()`;
+  const r = spawnSync(process.execPath, ["-e", code], { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" });
+  assert.deepEqual([r.stdout, r.stderr, r.status], ["2\n", "", 0]);
+});
+
 test("on disk", async () => {
   await client.db("shore").collection("birds", { writeConcern: { j: true } }).insertOne({ _id: 1 });
   assert.equal((await client.db("admin").command({ serverStatus: 1 })).wiredTiger.cache["tracked dirty bytes in the cache"], 0);

@@ -2,6 +2,8 @@
 "use strict";
 const { EventEmitter } = require("node:events");
 const { randomUUID } = require("node:crypto");
+const { performance } = require("node:perf_hooks");
+const { setImmediate } = require("node:timers"); // the real one, also where tests put others in its place later
 const BSON = require("bson");
 const addon = require("./sandpiperdb.node");
 
@@ -12,6 +14,23 @@ const MOST = 100_000;
 const MUCH = 47_000_000;
 const SERIALIZE = ["ignoreUndefined", "serializeFunctions", "checkKeys"];
 const DESERIALIZE = ["promoteLongs", "promoteValues", "promoteBuffers", "useBigInt64", "bsonRegExp", "raw"];
+
+// Quick commands are answered at once, and awaiting such answers alone never gets to timers and sockets. So this many
+// milliseconds after the first command of a turn of the event loop, the answers wait for the next turn, all for the same promise, which keeps
+// their order.
+const TURN = 2;
+const now = performance.now.bind(performance);
+let began; // when this turn had its first command
+let turn; // resolves in the next one
+const begin = () => {
+  if (began !== undefined) return;
+  began = now();
+  setImmediate(() => (began = undefined)).unref();
+};
+const nextTurn = () => (turn ??= new Promise((yes) => setImmediate(() => {
+  turn = undefined;
+  yes();
+})));
 
 class MongoError extends Error {
   constructor(message, more) {
@@ -117,8 +136,10 @@ class MongoClient extends EventEmitter {
     const session = options?.session;
     if (session) session.apply(this, command);
     const sent = BSON.serialize(command, SERIALIZE.some((n) => options?.[n] !== undefined) ? { ...this.write, ...pick(options, SERIALIZE) } : this.write);
+    begin();
     let reply = list ? addon.call(this.#handle, sent, list.name, list.docs) : addon.call(this.#handle, sent);
     if (!(reply instanceof Uint8Array)) reply = await reply;
+    else if (turn || now() - began > TURN) await nextTurn();
     const read = DESERIALIZE.some((n) => options?.[n] !== undefined) ? { ...this.read, ...pick(options, DESERIALIZE) } : this.read;
     if (read.raw) read.fieldsAsRaw = { firstBatch: true, nextBatch: true };
     const r = BSON.deserialize(reply, read);
