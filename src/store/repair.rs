@@ -199,7 +199,9 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
         let mut d = c.write();
         d.ids = seen.remove(id).unwrap_or_default();
         let rule = d.rule;
-        collation::under(rule, || d.ids.recovered(&old.log, c.capped.is_some()));
+        d.ids.recovered(c.capped.is_some());
+        let (table, _) = collation::under(rule, || d.ids.table(&old.log));
+        d.ids.join(table);
         if !d.loose {
             // an old version that came back, because what replaced it or its removal is lost, may be in the way of a newer one
             for rid in d.ids.all() {

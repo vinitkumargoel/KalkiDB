@@ -25,6 +25,9 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **A `$lookup` without an index** on the foreign field makes a temporary table once it has gone through the other collection about 16 times. The table takes 8 bytes for each value of
   the field, more for arrays, as long as the query runs; if that is too much, it goes through the collection each time. What others add or change there may be missed for 50 ms, or for ten times as long as making the
   table took, but never past the end of the batch. Transactions, snapshot reads, views, clustered collections and equalities inside `$expr` do without the table. An index is still better when few documents are joined.
+- **Replies that clients read too slowly** wait in memory, at most a sixth of the machine's (and at least 64 MB) for all clients together. Past that the
+  connections of the slowest readers are closed, and the log names them: first who has kept the most memory for the longest time, where all
+  that have waited for ten seconds count as equally slow. One client alone is never closed for this. `--replyMemory` sets another limit, in megabytes.
 - No compression of data files.
 - At most 512 GB of data files.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they

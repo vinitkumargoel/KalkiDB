@@ -269,6 +269,12 @@ static HELD: AtomicUsize = AtomicUsize::new(0);
 /// Memory of one stage that is worth handing back to the system.
 const MUCH: usize = 16 << 20;
 static WAS_BIG: AtomicBool = AtomicBool::new(false);
+/// This much was in use and no longer is.
+pub fn freed(n: usize) {
+    if n > MUCH {
+        WAS_BIG.store(true, Relaxed);
+    }
+}
 /// Has a command used much memory since this was last asked? Not as long as one still does: handing memory back takes
 /// long when much is in use, and whoever needs some has to wait meanwhile.
 pub fn was_big() -> bool {
