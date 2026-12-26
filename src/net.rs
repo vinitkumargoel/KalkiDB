@@ -3,6 +3,7 @@ use crate::bson::rd32;
 use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle};
 use crate::err::Err;
 use crate::member::Owed;
+use crate::mesh::Part;
 use crate::status::Stats;
 use crate::tls::Secure;
 use crate::work::Mem;
@@ -21,6 +22,9 @@ const LISTENER: u64 = 1 << 32;
 /// Regular expressions and nested documents recurse.
 const STACK: usize = 16 << 20;
 const MAX_POOL: usize = 128;
+/// The same in a sharded cluster, where most of them only wait for other servers, and while there are transactions: when all
+/// threads waited for one of these to end, the command that ends it would need another.
+const MAX_WAITERS: usize = 4096;
 
 /// How a connection talks.
 enum Line {
@@ -191,7 +195,7 @@ impl Pool {
     fn give(self: &Arc<Pool>, srv: &Arc<Server>, j: Job) {
         let mut g = self.jobs.lock().unwrap();
         g.0.push_back(j);
-        if g.0.len() <= g.1 || g.2 >= MAX_POOL {
+        if g.0.len() <= g.1 || g.2 >= if crate::mesh::part() == Part::None && !crate::work::claims() { MAX_POOL } else { MAX_WAITERS } {
             self.more.notify_one();
             return;
         }
@@ -881,6 +885,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         privs: vec![],
         roles: None,
         ver: 0,
+        acts: false,
         scram: None,
         gone: gone.clone(),
         apis: 0,
@@ -957,6 +962,18 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         std::thread::Builder::new().name("replication".into()).stack_size(STACK).spawn(move || {
             let _vital = Vital("replication");
             srv.repl.as_ref().unwrap().run(&srv)
+        })?;
+    }
+    if let Some(m) = &srv.mesh {
+        let (srv, part) = (srv.clone(), m.part);
+        std::thread::Builder::new().name("sharding".into()).stack_size(STACK).spawn(move || match part {
+            Part::Shard => crate::shard::run(&srv),
+            Part::Config => {
+                let s = srv.clone();
+                std::thread::Builder::new().name("balancer".into()).spawn(move || crate::balance::run(&s)).expect("no thread");
+                crate::cluster::run(&srv)
+            }
+            _ => crate::router::chores(),
         })?;
     }
     {

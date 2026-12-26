@@ -150,6 +150,7 @@ struct Input {
     pipe: Vec<Stage>,
     /// What the documents are ranked by; those alike share a rank.
     sort: Option<SortSpec>,
+    far: crate::agg::Far,
 }
 #[derive(Clone)]
 struct Fusion {
@@ -222,7 +223,7 @@ fn inputs(name: &str, d: &[u8], at: &At) -> Res<Vec<Input>> {
         let mut pipe = pipeline(&p, at).map_err(|e| if e.code == TYPE { e.inside("Error parsing $rankFusion/$scoreFusion.input.pipelines") } else { e })?;
         let sort = pipe.iter().rev().find_map(|s| if let Stage::Sort(s) = s { Some(s.clone()) } else { None });
         crate::optimize::optimize(&mut pipe);
-        all.push(Input { name: own.into(), weight: 1.0, pipe, sort });
+        all.push(Input { name: own.into(), weight: 1.0, pipe, sort, far: crate::agg::far(Some(p)) });
     }
     if all.is_empty() {
         return bad("A hybrid scoring stage should be run with at least one pipeline.");
@@ -367,6 +368,10 @@ impl Fusion {
         let (n, p) = (self.inputs.len(), &self.inputs[i]);
         let mut a = match self.fed.take() {
             Some(d) => Agg::over(d, p.pipe.clone()),
+            None if p.far.is_some() => {
+                let (list, vars, _) = &**p.far.as_ref().unwrap();
+                crate::router::other(env.dbname, &self.coll, list.clone(), vars, if self.rank { 0 } else { meta::SCORE | meta::DETAILS | meta::TEXT })?
+            }
             None => Agg::open(env, Some(&self.coll), p.pipe.clone(), None, &mut |_, _| Ok(vec![]))?,
         };
         let (mut count, mut rank, mut last) = (0, 0, vec![]);
@@ -462,7 +467,10 @@ impl Step for Fusion {
         Box::new(self.clone())
     }
     fn bind(&mut self, vars: &[(String, V<'static>)]) {
-        self.inputs.iter_mut().for_each(|i| crate::agg::bind(&mut i.pipe, vars));
+        for i in &mut self.inputs {
+            crate::agg::bind(&mut i.pipe, vars);
+            i.far.iter_mut().for_each(|f| f.1.extend(vars.iter().cloned()));
+        }
         // the pipelines' own names hide others
         let left: Vec<_> = vars.iter().filter(|v| !self.inputs.iter().any(|i| i.name == v.0)).cloned().collect();
         self.combine.bind(&left);

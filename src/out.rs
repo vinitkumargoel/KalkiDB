@@ -1,14 +1,16 @@
 //! $out: puts the documents into a new collection, which then takes the place of the one named.
+use crate::afar;
 use crate::agg::{Env, Need, Sink, Step, docs, fits};
 use crate::bson::*;
 use crate::cmd::ready;
 use crate::err::*;
 use crate::index::Def;
+use crate::oplog;
 use crate::options::{Options, Series};
 use crate::stage::{At, fields, named};
 use crate::store::{Coll, Db, MAX_DOC, valid_db};
 use crate::work::{self, Mem};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const NAME: &str = "$out";
 /// What the names of the collections being filled begin with, after the database.
@@ -23,6 +25,8 @@ pub struct Out {
     /// For a time series.
     series: Option<Vec<u8>>,
     temp: Option<Temp>,
+    /// The same at a router.
+    far: Option<crate::afar::Temp>,
     waiting: Vec<u8>,
     n: usize,
 }
@@ -30,11 +34,32 @@ pub struct Out {
 struct Temp {
     db: Arc<Db>,
     c: Arc<Coll>,
+    _live: Live,
+}
+struct Live(String);
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.lock().unwrap().retain(|n| *n != self.0);
+    }
 }
 impl Drop for Temp {
     fn drop(&mut self) {
         if let Err(e) = self.db.drop_coll(&self.c.ns) {
             eprintln!("could not drop {}: {}", self.c.ns, e.msg);
+        }
+    }
+}
+/// The collections that are being filled here now.
+static LIVE: Mutex<Vec<String>> = Mutex::new(vec![]);
+/// Drops what an $out left behind that did not come to its end, because its server crashed or is not primary any more.
+pub fn sweep(db: &Db) {
+    let made = |ns: &str| ns.split_once('.').and_then(|(_, c)| c.strip_prefix(TEMP)).is_some_and(|x| matches!(x.len(), 32 | 36) && x.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
+    let all: Vec<String> = db.catalog().map(|c| c.colls.keys().filter(|ns| made(ns)).map(|ns| ns.to_string()).collect()).unwrap_or_default();
+    for ns in all {
+        if !LIVE.lock().unwrap().contains(&ns)
+            && let Err(e) = db.drop_coll(&ns)
+        {
+            eprintln!("could not drop {ns}: {}", e.msg);
         }
     }
 }
@@ -70,7 +95,7 @@ impl Out {
         }
         named(NAME, coll, at)?;
         check_target("Can't $out", (17385, 31321), db, coll)?;
-        Ok(Out { db: db.into(), coll: coll.into(), series, temp: None, waiting: vec![], n: 0 })
+        Ok(Out { db: db.into(), coll: coll.into(), series, temp: None, far: None, waiting: vec![], n: 0 })
     }
     fn ns(&self) -> String {
         format!("{}.{}", self.db, self.coll)
@@ -79,6 +104,10 @@ impl Out {
     fn begin(&mut self, env: &mut Env) -> Res<()> {
         if work::movable() {
             return err(OFFLOAD, ""); // it will wait for the disk
+        }
+        if afar::on() {
+            self.far = Some(crate::afar::Temp::new(&self.db, &self.coll, self.series.as_deref(), TEMP)?);
+            return Ok(());
         }
         let db = &env.srv.db;
         env.run.free(&self.ns())?;
@@ -100,21 +129,34 @@ impl Out {
         id[6] = id[6] & 0x0F | 0x40;
         id[8] = id[8] & 0x3F | 0x80;
         let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        let c = db.create(&format!("{}.{TEMP}{}-{}-{}-{}-{}", self.db, &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]), options)?;
+        let name = format!("{}.{TEMP}{}-{}-{}-{}-{}", self.db, &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+        let live = Live(name.clone());
+        LIVE.lock().unwrap().push(name);
+        let c = db.create(&live.0, options)?;
         env.run.changes += 1;
-        self.temp = Some(Temp { db: db.clone(), c: c.clone() });
+        self.temp = Some(Temp { db: db.clone(), c: c.clone(), _live: live });
         if let Some(d) = first {
             c.build_index(&db.log, Def::parse(&d)?, |_, _| Ok(false), &mut || Ok(()))?;
         }
-        if let Some(old) = old {
-            let defs: Vec<Vec<u8>> = old.look()?.ready().map(|i| i.def.to_doc()).collect();
-            for d in defs {
-                c.build_index(&db.log, Def::parse(&d)?, |_, _| Ok(false), &mut || Ok(()))?;
-            }
+        let defs: Vec<Vec<u8>> = old.iter().map(|old| Ok(old.look()?.ready().map(|i| i.def.to_doc()).collect::<Vec<_>>())).collect::<Res<Vec<_>>>()?.concat();
+        for d in &defs {
+            c.build_index(&db.log, Def::parse(d)?, |_, _| Ok(false), &mut || Ok(()))?;
+        }
+        if db.log.replicated() && !defs.is_empty() {
+            defs.iter().for_each(|d| oplog::indexed(&c, d));
+            db.save(&db.change_catalog())?;
         }
         Ok(())
     }
     fn write(&mut self, env: &mut Env) -> Res<()> {
+        if let Some(t) = &mut self.far {
+            if self.n > 0 {
+                t.add(docs(&self.waiting))?;
+            }
+            self.waiting.clear();
+            self.n = 0;
+            return Ok(());
+        }
         let Some(t) = &self.temp else { return Ok(()) };
         {
             let mut d = t.c.change()?;
@@ -132,11 +174,11 @@ impl Out {
 }
 impl Step for Out {
     fn copy(&self) -> Box<dyn Step> {
-        Box::new(Out { db: self.db.clone(), coll: self.coll.clone(), series: self.series.clone(), temp: None, waiting: vec![], n: 0 })
+        Box::new(Out { db: self.db.clone(), coll: self.coll.clone(), series: self.series.clone(), temp: None, far: None, waiting: vec![], n: 0 })
     }
     fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
         let Some(env) = env else { return Ok(true) };
-        if self.temp.is_none() {
+        if self.temp.is_none() && self.far.is_none() {
             self.begin(env)?;
         }
         fits(doc)?;
@@ -145,7 +187,8 @@ impl Step for Out {
         }
         self.waiting.extend_from_slice(doc);
         self.n += 1;
-        if self.n >= MANY || self.waiting.len() >= MUCH {
+        let many = if self.far.is_some() { 1000 } else { MANY };
+        if self.n >= many || self.waiting.len() >= MUCH {
             mem.set(self.waiting.capacity())?;
             self.write(env)?;
         }
@@ -153,10 +196,13 @@ impl Step for Out {
     }
     fn end(&mut self, _: &mut Mem, _: &mut Sink, env: &mut Option<Env>) -> Res<()> {
         let Some(env) = env else { return Ok(()) };
-        if self.temp.is_none() {
+        if self.temp.is_none() && self.far.is_none() {
             self.begin(env)?;
         }
         self.write(env)?;
+        if let Some(t) = self.far.take() {
+            return t.done(&self.coll).map_err(|e| e.inside("Failed to rename temporary $out collection"));
+        }
         let to = self.ns();
         env.run.free(&to)?;
         if let Some(t) = &self.temp {

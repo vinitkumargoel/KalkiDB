@@ -25,7 +25,10 @@ fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
         return false;
     }
     let m = if go.len() == 1 { go.into_iter().next().unwrap_or(M::True) } else { M::And(go) };
-    if let Stage::Union(_, p) = &mut v[i - 1] {
+    if let Stage::Union(_, p, far) = &mut v[i - 1] {
+        if far.is_some() {
+            return false; // that part goes to the shards as it was given
+        }
         p.push(Stage::Match(m.clone()));
         optimize(p);
     }

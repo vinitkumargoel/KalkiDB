@@ -60,6 +60,8 @@ pub struct Coll {
     pub gone: AtomicU64,
     /// How many wait to drop or rename it.
     pub wanted: AtomicUsize,
+    /// Transactions with changes to it that have promised to commit. It gets no index until then: they could not keep to that.
+    pub promised: AtomicU32,
 }
 /// Commands that used a collection and the microseconds they took, two numbers for each of the kinds in USES.
 pub type Uses = [AtomicU64; 14];
@@ -146,6 +148,7 @@ impl Coll {
             altered: AtomicU64::new(0),
             gone: AtomicU64::new(0),
             wanted: AtomicUsize::new(0),
+            promised: AtomicU32::new(0),
             uses: Mutex::default(),
         };
         c.note(&c.read());
@@ -552,7 +555,7 @@ impl Drop for Waits<'_> {
     }
 }
 pub struct Db {
-    dir: PathBuf,
+    pub dir: PathBuf,
     /// Held while tidy() is at work.
     tidying: Mutex<()>,
     pub log: Arc<Log>,
@@ -607,7 +610,7 @@ pub fn valid_db(db: &str) -> bool {
 }
 pub fn valid_ns(ns: &str) -> bool {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    let system = name.starts_with("system.") && !matches!(name, "system.profile" | "system.js");
+    let system = name.starts_with("system.") && !matches!(name, "system.profile" | "system.js") && !(name.starts_with("system.resharding.") && crate::mesh::part() == crate::mesh::Part::Shard);
     valid_db(db) && !db.contains('$') && !name.is_empty() && !name.starts_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
 }
 /// Refuses names no collection may have.
@@ -1638,9 +1641,7 @@ impl Data {
     /// The last look at a document before it is stored.
     pub fn storable(doc: &[u8]) -> Res<()> {
         Self::acceptable(doc)?;
-        work::check()?; // a filter that gave up may have led here
-        work::pin();
-        Ok(())
+        work::check() // a filter that gave up may have led here
     }
     /// Refuses an _id too long for the records of a clustered collection.
     pub fn fits(&self, id: &El) -> Res<()> {
@@ -1717,7 +1718,7 @@ impl Data {
     /// Stores a new document, which must have an _id. WAIT: a transaction is in the way.
     pub fn insert(&mut self, log: &Log, c: &Coll, doc: &[u8]) -> Res<u32> {
         if log.replicated() {
-            oplog::describe(None, Some(doc), false);
+            oplog::describe(c, None, Some(doc), false);
         }
         self.insert_by(log, c, doc, 0, None, |k, r, d| log.put(k, c.id, r, d))
     }
@@ -1763,6 +1764,7 @@ impl Data {
         r?;
         self.fits(&id)?;
         Self::storable(doc)?;
+        work::change()?;
         Ok((rid, hash, keys))
     }
     /// Makes a document in the log part of the collection.
@@ -1829,7 +1831,7 @@ impl Data {
     pub fn replace(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8]) -> Res<()> {
         self.claimed(rid, 0)?;
         if log.replicated() {
-            oplog::describe(self.doc(log, rid), Some(doc), c.images());
+            oplog::describe(c, self.doc(log, rid), Some(doc), c.images());
         }
         self.replace_by(log, c, rid, doc, 0, |k, r, d| log.put(k, c.id, r, d))
     }
@@ -1865,6 +1867,7 @@ impl Data {
         self.extra = extra;
         r?;
         Self::storable(doc)?;
+        work::change()?;
         let p = put(PUT, rid, doc)?;
         self.busy = true;
         self.ids.moved(rid, p.off);
@@ -1902,14 +1905,14 @@ impl Data {
             return self.remove_by(log, rid, &[], |k, r, d| log.put(k, c.id, r, d));
         }
         let old = self.doc(log, rid).unwrap();
-        oplog::describe(Some(old), None, c.images());
+        oplog::describe(c, Some(old), None, c.images());
         self.remove_by(log, rid, &only_id(&get(old, b"_id").unwrap()), |k, r, d| log.put(k, c.id, r, d))
     }
     /// `what` goes into the log: {_id: ...} where others need to know, or nothing.
     pub fn remove_by(&mut self, log: &Log, rid: u32, what: &[u8], mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
         let keys = self.keys_of(log, rid)?;
         work::check()?;
-        work::pin();
+        work::change()?;
         let p = put(DEL, rid, what)?;
         self.leave(log, rid, keys, p);
         Ok(())
@@ -1922,13 +1925,13 @@ impl Data {
             self.claimed(rid, 0)?;
             let old = self.doc(log, rid).unwrap();
             let what = only_id(&get(old, b"_id").unwrap());
-            oplog::describe(Some(old), None, false);
+            oplog::describe(c, Some(old), None, false);
             let (flags, extras) = oplog::noted(DEL, |f, e| (f, e.to_vec()));
             size += rec_size(what.len() + extras.len() + 24);
             all.push((rid, what, flags, extras, self.keys_of(log, rid)?));
         }
         work::check()?;
-        work::pin();
+        work::change()?;
         let mut g = log.group(size, 1)?;
         let n = all.len();
         for (i, (rid, what, flags, extras, keys)) in all.into_iter().enumerate() {
@@ -2092,7 +2095,7 @@ impl Coll {
             if self.drop.load(Acquire) {
                 return err(crate::exec::MOVED, "");
             }
-            let mut wait = false;
+            let mut wait = self.promised.load(Acquire) > 0;
             for i in &d.idx {
                 if compare(&i.def, &def)? {
                     if i.done() {

@@ -122,7 +122,7 @@ pub struct Series {
 }
 const SPANS: [(&str, i64); 3] = [("seconds", 3600), ("minutes", 86400), ("hours", 2592000)];
 impl Series {
-    fn parse(d: &[u8], ns: &str) -> Res<Series> {
+    pub fn parse(d: &[u8], ns: &str) -> Res<Series> {
         const AT: &str = "create.timeseries";
         let (mut time, mut meta, mut granularity, mut span, mut round, mut fixed) = (None, None, None, None, None, true);
         for e in iter(d) {

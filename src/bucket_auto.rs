@@ -4,6 +4,7 @@ use crate::acc_parse::plain_accs;
 use crate::agg::{Env, Sink, Step, made};
 use crate::bson::*;
 use crate::err::*;
+use crate::meta;
 use crate::expr::{self, Ctx, Ex};
 use crate::query::key_str;
 use crate::round::Rounder;
@@ -20,6 +21,8 @@ pub struct BucketAuto {
     reads: Option<Vec<String>>,
     /// For each document two that follow one another: its value under "" and what the output needs of it.
     held: Vec<u8>,
+    /// The output asks for what `$meta` knows, which is held after each document.
+    asks: bool,
     rows: Vec<usize>,
 }
 impl BucketAuto {
@@ -53,7 +56,7 @@ impl BucketAuto {
         let (Some(by), Some(buckets)) = (by, buckets) else { return err(40246, "$bucketAuto requires 'groupBy' and 'buckets' to be specified") };
         let mut reads = vec![];
         let part = out.iter().all(|a| a.deps(&mut reads));
-        Ok(BucketAuto { by, buckets, out, round, reads: part.then_some(reads), held: vec![], rows: vec![] })
+        Ok(BucketAuto { by, buckets, out, round, reads: part.then_some(reads), held: vec![], asks: e.v.windows(5).any(|w| w == b"$meta"), rows: vec![] })
     }
     fn key(&self, row: usize) -> El<'_> {
         iter(doc_at(&self.held, row)).next().unwrap_or(El::MISSING)
@@ -103,7 +106,12 @@ impl BucketAuto {
             for r in &inside {
                 work::spend(1)?;
                 let doc = self.doc(*r);
-                a.add(&mut s, &Ctx::new(doc), doc)?;
+                if self.asks {
+                    let what = doc_at(&self.held, r + rd32(&self.held[*r..]) as usize + doc.len());
+                    meta::with(if is_empty(what) { vec![] } else { what.to_vec() }, || a.add(&mut s, &Ctx::new(doc), doc))?;
+                } else {
+                    a.add(&mut s, &Ctx::new(doc), doc)?;
+                }
             }
             let v = a.finish(&mut s)?;
             o.raw(v.t, a.name.as_bytes(), &v.b);
@@ -146,6 +154,9 @@ impl Step for BucketAuto {
                 iter(doc).filter(|e| wanted(e.key)).for_each(|e| self.held.el(&e));
                 self.held.end(d);
             }
+        }
+        if self.asks {
+            meta::keep_apart(&mut self.held);
         }
         mem.grow((self.held.len() - had + 8) as isize)?;
         Ok(true)

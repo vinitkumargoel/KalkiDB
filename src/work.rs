@@ -21,10 +21,20 @@ thread_local! {
     /// The command is on a network thread and has changed nothing yet.
     static MOVABLE: Cell<bool> = const { Cell::new(false) };
     static ENDS: RefCell<Ends> = const { RefCell::new((None, vec![])) };
+    /// The command makes one change at most.
+    static LONE: Cell<bool> = const { Cell::new(false) };
+    /// It is counted in ROUND.
+    static ROUNDS: Cell<bool> = const { Cell::new(false) };
     /// Counts the commands this thread has started, from a number of the thread's own.
     static SERIAL: Cell<u64> = Cell::new(THREADS.fetch_add(1 << 40, Relaxed));
 }
 static THREADS: AtomicU64 = AtomicU64::new(0);
+/// Commands on network threads that are in the middle of several changes. They cannot move any more, and must not come upon
+/// what a transaction has claimed either: the command that ends the transaction may have to come through the same thread. So
+/// while there are transactions, such commands move to the pool before their first change, and a transaction begins only when
+/// those that did not have ended.
+static ROUND: AtomicUsize = AtomicUsize::new(0);
+static OPEN: AtomicUsize = AtomicUsize::new(0);
 type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
 /// Starts the account of a command. Any of the flags ends it early.
@@ -33,8 +43,65 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
     SPENT.set(0);
     STOP.set(0);
     MOVABLE.set(movable);
+    LONE.set(false);
+    end();
     ENDS.set((deadline, flags));
     SERIAL.set(SERIAL.get() + 1);
+}
+/// The command is over.
+#[inline]
+pub fn end() {
+    if ROUNDS.replace(false) {
+        ROUND.fetch_sub(1, SeqCst);
+    }
+}
+/// The command will make one change at most, so that it waits before that or not at all.
+pub fn lone() {
+    LONE.set(true);
+}
+/// The command is about to change something, outside a transaction.
+#[inline]
+pub fn change() -> Res<()> {
+    if MOVABLE.get() {
+        if !LONE.get() {
+            ROUNDS.set(true);
+            ROUND.fetch_add(1, SeqCst);
+            if OPEN.load(SeqCst) > 0 {
+                end();
+                return err(OFFLOAD, "");
+            }
+        }
+        MOVABLE.set(false);
+    }
+    Ok(())
+}
+/// Are there transactions?
+pub fn claims() -> bool {
+    OPEN.load(Relaxed) > 0
+}
+/// Exists as long as a transaction that may claim something.
+pub struct Claims(());
+impl Claims {
+    pub fn new() -> Claims {
+        OPEN.fetch_add(1, SeqCst);
+        while ROUND.load(SeqCst) > ROUNDS.get() as usize {
+            std::thread::sleep(std::time::Duration::from_micros(20));
+        }
+        Claims(())
+    }
+}
+impl Drop for Claims {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, SeqCst);
+    }
+}
+/// Runs something that has to be done even if the command is to stop, but not for longer than this.
+pub fn aside<T>(most: std::time::Duration, f: impl FnOnce() -> T) -> T {
+    let was = (STOP.replace(0), ENDS.replace((Some(Instant::now() + most), vec![])));
+    let r = f();
+    STOP.set(was.0);
+    ENDS.set(was.1);
+    r
 }
 /// Tells commands apart.
 pub fn serial() -> u64 {
@@ -51,6 +118,10 @@ pub fn pin() {
 /// May the command still start over on another thread?
 pub fn movable() -> bool {
     MOVABLE.get()
+}
+/// For commands that ask other servers: the network threads must not wait for those.
+pub fn pool() -> Res<()> {
+    if movable() { err(OFFLOAD, "") } else { Ok(()) }
 }
 /// Work done by the running command so far.
 #[inline]

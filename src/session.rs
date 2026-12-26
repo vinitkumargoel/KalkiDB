@@ -30,6 +30,9 @@ fn provenance(of: &str, e: &El) -> Res<()> {
 
 /// Commands that write, and so take a write concern.
 pub fn writes(name: &str) -> bool {
+    if crate::mesh::part() != crate::mesh::Part::None && (name.starts_with('_') || crate::cluster::theirs(name)) {
+        return true;
+    }
     matches!(
         name,
         "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "aggregate" | "applyOps" | "appendOplogNote"
@@ -313,7 +316,7 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
             "Specifying a timestamp for readConcern snapshot in a causally consistent session is not allowed. See https://docs.mongodb.com/manual/core/read-isolation-consistency-recency/#causal-consistency",
         );
     }
-    let (name, set) = (cx.name, cx.srv.repl.is_some());
+    let (name, set) = (cx.name, cx.srv.repl.is_some() || crate::router::on());
     // a transaction reads by the concern its first command brings, whichever that is
     let free = get(cx.body, b"autocommit").is_some();
     let shown = || {

@@ -1,13 +1,16 @@
 //! The mapReduce command: a pipeline of $match, $sort and $limit, then a stage that runs the scripts, then perhaps $out or
 //! $merge.
+use crate::afar::listed;
 use crate::agg::{Agg, ByHash, Env, Sink, Stage, Step, bind, made};
 use crate::bson::*;
 use crate::check;
+use crate::collation;
 use crate::cmd::{Cx, collate};
 use crate::err::*;
 use crate::exec::find_any;
 use crate::js::Func;
 use crate::rights::On;
+use crate::router;
 use crate::stage::{self, At};
 use crate::work::Mem;
 
@@ -295,7 +298,8 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     }
     let ns = format!("{}.{coll}", cx.db);
     let c = find_any(&cx.srv.db, &cx.run, &ns)?;
-    if c.as_ref().is_some_and(|c| c.is_view()) {
+    let far = if router::on() { listed(cx.db, coll)? } else { None };
+    if c.as_ref().is_some_and(|c| c.is_view()) || far.as_ref().is_some_and(|d| opt_str(d, "type") == Some("view")) {
         return err(166, "mapReduce on a view is not supported");
     }
     let limit = given("limit").map(|e| e.as_f64() as i64);
@@ -308,13 +312,18 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
         allowed(cx, &to, &field("out"))?;
     }
     collate("mapReduce", body, c.as_deref())?;
+    if let Some(r) = far.as_ref().and_then(|d| get(opt_doc(d, "options"), b"collation")).filter(|_| get(body, b"collation").is_none()) {
+        collation::set(collation::of_collection(r.v)?);
+    }
     let at = At { db: cx.db, coll: Some(coll) };
     let mut stages: Vec<Vec<u8>> = vec![];
     stages.extend(given("query").filter(|e| !is_empty(e.v)).map(|e| doc("$match", &e)));
     stages.extend(given("sort").filter(|e| !is_empty(e.v)).map(|e| doc("$sort", &e)));
     stages.extend(limit.map(|n| doc("$limit", &V::i64(n).el())));
     let parse = |v: &[Vec<u8>]| stage::parse(&V::array(v.iter().map(|s| V::new(DOC, s))).el(), &at);
+    let before = stages.len();
     let mut run = parse(&stages).map_err(|e| e.inside(INTERNAL))?;
+    let own = run.len();
     stages.extend(shown(&map.0, &reduce.0, finalize.as_ref().map(|f| &f.0[..])));
     let last = (!inline).then(|| store(&to, &reduce.0, finalize.as_ref().map(|f| &f.0[..])));
     run.push(Stage::Step(Box::new(Reduce { map, reduce, finalize, scope, find: Default::default(), groups: vec![], size: 0 })));
@@ -325,7 +334,12 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     }
     bind(&mut run, &[]);
     let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
-    let agg = Agg::open(&mut env, Some(coll), run, None, &mut |_, _| Ok(vec![]))?;
+    let agg = if router::on() {
+        stages.truncate(before);
+        router::other(cx.db, coll, std::mem::take(&mut stages), &[], 0)?.then(run.split_off(own), &mut env)?
+    } else {
+        Agg::open(&mut env, Some(coll), run, None, &mut |_, _| Ok(vec![]))?
+    };
     let mut o = vec![];
     if to.other {
         let d = o.begin();
@@ -337,7 +351,8 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
 }
 /// May the results go where they are to go?
 fn allowed(cx: &mut Cx, to: &Target, out: &El) -> Res<()> {
-    if out.t == DOC && get(out.v, b"sharded").is_some() {
+    let sharded = to.mode != Mode::Replace && router::on() && router::shard_key(&format!("{}.{}", to.db, to.coll))?.is_some();
+    if out.t == DOC && get(out.v, b"sharded").is_some() && !sharded {
         let why = if to.mode == Mode::Replace {
             "Combination of 'out.sharded' and 'replace' output mode is not supported. Cannot replace an existing sharded collection or create a new sharded collection. Please create the sharded collection first and use a different output mode or consider using an unsharded collection."
         } else {
@@ -355,7 +370,8 @@ fn allowed(cx: &mut Cx, to: &Target, out: &El) -> Res<()> {
         cx.need(On::Ns(to.db, to.coll), act)?;
     }
     let ns = format!("{}.{}", to.db, to.coll);
-    if find_any(&cx.srv.db, &cx.run, &ns)?.is_some_and(|c| c.is_view()) {
+    let far = router::on() && listed(to.db, to.coll)?.is_some_and(|d| opt_str(&d, "type") == Some("view"));
+    if far || find_any(&cx.srv.db, &cx.run, &ns)?.is_some_and(|c| c.is_view()) {
         return err(166, format!("Namespace {ns} is a view, not a collection"));
     }
     Ok(())

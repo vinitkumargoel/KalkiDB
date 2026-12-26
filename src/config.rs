@@ -1,6 +1,7 @@
 //! The configuration of a replica set: read, checked as MongoDB does, and written back with every default filled in.
 use crate::bson::*;
 use crate::err::*;
+use crate::mesh::{Part, part};
 
 pub const INVALID: i32 = 93;
 pub const INCOMPATIBLE: i32 = 103;
@@ -37,6 +38,8 @@ pub struct Config {
     /// Named write concerns: for each tag, on how many of its values a write has to be.
     pub modes: Vec<(String, Vec<(String, i64)>)>,
     pub id: Option<[u8; 12]>,
+    /// It is the set of a cluster's config servers.
+    pub keeps: bool,
 }
 
 fn no<T>(m: impl Into<String>) -> Res<T> {
@@ -168,6 +171,9 @@ impl Config {
     /// Reads and checks a configuration.
     pub fn parse(d: &[u8]) -> Res<Config> {
         let c = Config::read(d)?;
+        if part() == Part::Config && !c.keeps {
+            return no("Nodes started with the --configsvr flag must have configsvr:true in their config");
+        }
         c.check()?;
         Ok(c)
     }
@@ -187,6 +193,7 @@ impl Config {
             takeover: 30_000,
             modes: vec![],
             id: None,
+            keeps: false,
         };
         for k in ["_id", "members"] {
             if get(d, k.as_bytes()).is_none() {
@@ -201,7 +208,8 @@ impl Config {
                 b"protocolVersion" => _ = number(&e, "protocolVersion", 1, 1)?,
                 b"writeConcernMajorityJournalDefault" => c.journal = flag(&e, "ReplSetConfig.writeConcernMajorityJournalDefault")?,
                 b"configsvr" => {
-                    if flag(&e, "ReplSetConfig.configsvr")? {
+                    c.keeps = flag(&e, "ReplSetConfig.configsvr")?;
+                    if c.keeps && part() != Part::Config {
                         return no("Nodes being used for config servers must be started with the --configsvr flag");
                     }
                 }
@@ -333,6 +341,9 @@ impl Config {
         }
         o.end(a);
         o.i64("protocolVersion", 1);
+        if self.keeps {
+            o.bool("configsvr", true);
+        }
         o.bool("writeConcernMajorityJournalDefault", self.journal);
         let s = o.begin_el(DOC, b"settings");
         o.bool("chainingAllowed", self.chaining);

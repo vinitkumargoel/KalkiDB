@@ -1,5 +1,5 @@
 """The tests. Each is a function (cx) that returns a list of problems; cx.sets makes replica sets that are removed afterwards."""
-import os, random, threading, time, uuid
+import itertools, os, random, threading, time, uuid
 from datetime import datetime, timezone
 import pymongo
 from bson import Binary, Int64, Timestamp
@@ -1006,6 +1006,62 @@ def readers_that_the_log_overtakes(cx):
         if code != want or labels != (["NonResumableChangeStreamError"] if want == 286 else []):
             bad.append(f"{name}: " + (f"no error, goes on with {seen}" if code is None else f"error {code} {labels}") + f", where MongoDB says {want}")
     return bad
+
+
+# ---- waiting for transactions
+@test("Transactions")
+def writes_wait_for_transactions(cx):
+    """Writes that have changed something already come upon what a transaction holds. The command that ends the transaction must get
+    through at once, on whatever connection, and also when hundreds wait."""
+    rs = cx.set(1)
+    each = 20
+    cs = [rs.client(maxPoolSize=1) for _ in range(2 * each)]
+    cs[0].app.w.insert_many([{"_id": i, "v": 0} for i in range(each * 10)])
+    for c in cs:
+        c.admin.command("ping")
+    bad, end = [], time.time() + cx.seconds
+    kinds = itertools.cycle(["insert", "many", "several", "crowd"])
+    want = 0
+    while time.time() < end and not bad:
+        kind, open_ = next(kinds), []
+        for i in range(each):
+            s = cs[i].start_session()
+            s.start_transaction()
+            cs[i].app.w.insert_one({"_id": f"{kind}{i}"}, session=s)
+            cs[i].app.w.update_one({"_id": i * 10 + 5}, {"$inc": {"v": 1}}, session=s)
+            open_.append(s)
+            want += 1
+
+        def go(i):
+            c = cs[each + i % each] if kind != "crowd" else rs.client(maxPoolSize=1)
+            try:
+                if kind == "insert":
+                    c.app.w.insert_many([{"_id": f"before{i}"}, {"_id": f"{kind}{i}"}])
+                elif kind == "many":
+                    c.app.w.update_many({"_id": {"$gte": i * 10, "$lt": i * 10 + 10}}, {"$inc": {"v": 1}})
+                elif kind == "several":
+                    c.app.command({"update": "w", "updates": [{"q": {"_id": i * 10 + k}, "u": {"$inc": {"v": 1}}} for k in (4, 5)]})
+                else:
+                    c.app.w.update_one({"_id": 5}, {"$inc": {"v": 1}})
+                    c.close()
+            except pymongo.errors.BulkWriteError as e:
+                if kind != "insert" or e.details["writeErrors"][0]["code"] != 11000:
+                    bad.append(f"{kind}: {e}")
+        n = 200 if kind == "crowd" else each
+        want += {"insert": 0, "many": each * 10, "several": each * 2, "crowd": n}[kind]
+        ts = [threading.Thread(target=go, args=(i,)) for i in range(n)]
+        [t.start() for t in ts]
+        time.sleep(0.4)
+        t0 = time.time()
+        # reads all, so that it needs a thread of its own
+        list(cs[0].app.w.aggregate([{"$lookup": {"from": "w", "localField": "no", "foreignField": "none", "as": "a"}}, {"$count": "n"}], session=open_[0]))
+        [s.commit_transaction() for s in open_]
+        [t.join() for t in ts]
+        if time.time() - t0 > 10:
+            bad.append(f"{kind}: {time.time() - t0:.0f} s until all could go on")
+        cs[0].app.w.delete_many({"_id": {"$type": "string"}})
+    got = sum(d["v"] for d in cs[0].app.w.find())
+    return bad + ([f"counted {got}, not {want}"] if got != want and not bad else [])
 
 
 # ---- transactions over several shards

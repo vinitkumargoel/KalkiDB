@@ -147,6 +147,9 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(r) => r.hello(cx.srv, old, o),
         None => {
             o.bool(if old { "ismaster" } else { "isWritablePrimary" }, true);
+            if crate::router::on() {
+                o.str("msg", "isdbgrid");
+            }
             let d = o.begin_el(DOC, b"topologyVersion");
             o.raw(OID, b"processId", &*ALONE);
             o.i64("counter", 0);
@@ -536,15 +539,17 @@ fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
+/// Checks the right to list collections. True: only those that the user has some right on.
+pub fn sees_own(cx: &mut Cx) -> Res<bool> {
+    if cx.may(&On::Db(cx.db), "listCollections") {
+        return Ok(false);
+    }
+    let own = opt_bool(cx.body, "nameOnly", false) && opt_bool(cx.body, "authorizedCollections", false) && rights::any_in(&cx.sess.privs, cx.db);
+    if own { Ok(true) } else { cx.need(On::Db(cx.db), "listCollections").map(|_| false) }
+}
 fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let name_only = opt_bool(cx.body, "nameOnly", false);
-    let mut own = false;
-    if !cx.may(&On::Db(cx.db), "listCollections") {
-        own = name_only && opt_bool(cx.body, "authorizedCollections", false) && rights::any_in(&cx.sess.privs, cx.db);
-        if !own {
-            cx.need(On::Db(cx.db), "listCollections")?;
-        }
-    }
+    let own = sees_own(cx)?;
     let filter = cx.filter(get(cx.body, b"filter").filter(|f| f.t != NULL))?;
     let mut v = vec![];
     for c in colls(&cx.srv.db, cx.db)? {
@@ -1052,8 +1057,12 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(TYPE, "BSON field 'renameCollection.dropTarget' is the wrong type, expected types '[bool, binData]'");
     }
     let (from, to) = (cx.arg.as_str().unwrap_or(""), opt_str(cx.body, "to").unwrap_or(""));
+    may_rename(cx)?;
+    cx.srv.db.rename(from, to, opt_bool(cx.body, "dropTarget", false))
+}
+pub fn may_rename(cx: &mut Cx) -> Res<()> {
     let split = |n: &str| n.split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
-    let ((fd, fc), (td, tc)) = (split(from), split(to));
+    let ((fd, fc), (td, tc)) = (split(cx.arg.as_str().unwrap_or("")), split(opt_str(cx.body, "to").unwrap_or("")));
     let replace = opt_bool(cx.body, "dropTarget", false);
     if fd == td && cx.may(&On::Db(&fd), "renameCollectionSameDB") {
         // it must not turn a collection the user cannot read into one that they can
@@ -1069,7 +1078,7 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if replace {
         cx.need(On::Ns(&td, &tc), "dropCollection")?;
     }
-    cx.srv.db.rename(from, to, replace)
+    Ok(())
 }
 /// Refuses the kinds of index a time series does not take.
 fn series_index(d: &Def, t: &options::Series) -> Res<()> {
@@ -1180,13 +1189,16 @@ const INDEX_OPTIONS: &[&str] = &[
 ];
 fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
-    if cx.arg.as_str().unwrap().starts_with("system.") {
+    if cx.arg.as_str().unwrap().starts_with("system.") && !crate::store::valid_ns(&ns) {
         return err(73, format!("cannot create an index on {ns}"));
     }
     let db = &cx.srv.db;
     let specs: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == 16 { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
     let lax = opt_bool(cx.body, "ignoreUnknownIndexOptions", false);
     let have = db.coll(&ns)?;
+    if have.is_none() && opt_bool(cx.body, "_there", false) {
+        return err(NS_NOT_FOUND, format!("ns does not exist: {ns}"));
+    }
     // an index compares strings as its collection does, unless it says otherwise
     let specs: Vec<Vec<u8>> = specs
         .into_iter()
@@ -1503,7 +1515,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let mark;
     {
-        let mut d = c.write();
+        let mut d = cx.srv.db.take(&c)?;
         check_live(&c)?;
         let by = match (get(i.v, b"name"), get(i.v, b"keyPattern")) {
             (Some(n), None) => n,

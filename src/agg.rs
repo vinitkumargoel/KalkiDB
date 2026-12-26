@@ -68,6 +68,15 @@ pub struct Lookup {
     pub lets: Vec<(String, Ex)>,
     pub pipe: Vec<Stage>,
     pub to: Path,
+    pub far: Far,
+}
+/// At a router: a pipeline as it was given, for the shards, the values of variables around it, and what `$meta` asks for behind it.
+pub type Far = Option<Box<(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8)>>;
+pub fn far(p: Option<El>) -> Far {
+    if !crate::router::on() || p.as_ref().and_then(|p| p.items().next()).is_some_and(|s| get(s.v, b"$documents").is_some()) {
+        return None;
+    }
+    Some(Box::new((p.iter().flat_map(|p| p.items()).map(|s| s.v.to_vec()).collect(), vec![], 0)))
 }
 #[derive(Clone)]
 pub enum Stage {
@@ -94,7 +103,7 @@ pub enum Stage {
     },
     Sample(usize),
     GeoNear(Box<GeoNear>),
-    Union(String, Vec<Stage>),
+    Union(String, Vec<Stage>, Far),
     /// $changeStreamSplitLargeEvent; how many parts of the first event the client has already.
     Split(u32),
     /// A first stage that makes its own documents from what the command knows: name and argument.
@@ -601,10 +610,19 @@ impl Op {
                     }
                 }
             }
-            (Stage::Union(from, pipe), _) => {
+            (Stage::Union(from, pipe, far), _) => {
                 let _deep = Deep::enter()?;
                 let e = env.as_mut().unwrap();
-                let mut a = Agg::open(e, Some(from), pipe.clone(), None, &mut nothing)?;
+                let mut a = match far {
+                    Some(f) => {
+                        let mut a = crate::router::other(e.dbname, from, f.0.clone(), &f.1, f.2)?;
+                        return a.run(e, &mut |d, e| {
+                            let mut e = Some(e.again());
+                            if f.2 & (meta::GEO | meta::TEXT) != 0 { meta::also(meta::foreign, || sink(d, &mut e)) } else { sink(d, &mut e) }
+                        });
+                    }
+                    None => Agg::open(e, Some(from), pipe.clone(), None, &mut nothing)?,
+                };
                 a.run(e, &mut |d, e| sink(d, &mut Some(e.again())))?;
             }
             _ => {}
@@ -704,7 +722,6 @@ pub fn set_path(doc: &[u8], segs: &[Box<[u8]>], v: Option<&El>, o: &mut Vec<u8>)
     o.end(d);
 }
 
-
 /// Counts the pipelines that wait for one another on this thread: views may hold more of them than their text shows.
 struct Deep;
 thread_local! {
@@ -728,6 +745,9 @@ impl Lookup {
     /// The pipeline that finds the documents for this one.
     fn open(&self, doc: &[u8], env: &mut Env) -> Res<Agg> {
         work::spend(200)?;
+        if let Some(f) = &self.far {
+            return self.open_far(f, doc, env);
+        }
         let mut pipe = self.pipe.clone();
         if !self.lets.is_empty() {
             let vars = self.lets.iter().map(|(n, e)| Ok((n.clone(), e.run(doc)?))).collect::<Res<Vec<_>>>()?;
@@ -748,6 +768,33 @@ impl Lookup {
             pipe.insert(at, Stage::Match(M::Path(f.clone(), p)));
         }
         Agg::open(env, Some(&self.from), pipe, None, &mut nothing)
+    }
+    /// The same at a router, which has the shards look.
+    fn open_far(&self, f: &(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8), doc: &[u8], env: &mut Env) -> Res<Agg> {
+        let mut vars = f.1.clone();
+        for (n, e) in &self.lets {
+            vars.push((n.clone(), e.run(doc)?));
+        }
+        let mut pipe = f.0.clone();
+        if let (Some(l), Some(f)) = (&self.local, &self.foreign) {
+            let mut v = vec![];
+            values(&El { t: DOC, key: b"", v: doc }, &l.segs, &mut |x| match x.t {
+                MISSING | UNDEF => {}
+                _ => v.push(V::new(x.t, x.v)),
+            });
+            if v.is_empty() {
+                v.push(V::null());
+            }
+            let eq = |x: &V| crate::oplog::doc(|o| o.doc(&f.s, &crate::oplog::doc(|o| o.raw(x.t, b"$eq", &x.b))));
+            let m = match &v[..] {
+                [x] => eq(x),
+                // a regular expression among them stands for itself
+                v if v.iter().any(|x| x.t == REGEX) => crate::oplog::doc(|o| o.raw(ARRAY, b"$or", &V::array(v.iter().map(|x| V::own(DOC, eq(x)))).b)),
+                v => crate::oplog::doc(|o| o.doc(&f.s, &crate::oplog::doc(|o| o.raw(ARRAY, b"$in", &V::array(v.iter().map(|x| V::new(x.t, &x.b))).b)))),
+            };
+            pipe.insert(0, crate::oplog::doc(|o| o.doc("$match", &m)));
+        }
+        crate::router::other(env.dbname, &self.from, pipe, &vars, 0)
     }
     fn find(&self, doc: &[u8], env: &mut Env) -> Res<V<'static>> {
         let _deep = Deep::enter()?;
@@ -771,7 +818,7 @@ impl Stage {
     pub fn inner(&self) -> Vec<&[Stage]> {
         match self {
             Stage::Lookup(l) => vec![&l.pipe],
-            Stage::Union(_, p) => vec![p],
+            Stage::Union(_, p, _) => vec![p],
             Stage::Facet(f) => f.iter().map(|x| &x.1[..]).collect(),
             _ => vec![],
         }
@@ -779,7 +826,7 @@ impl Stage {
     pub fn inner_mut(&mut self) -> Vec<&mut Vec<Stage>> {
         match self {
             Stage::Lookup(l) => vec![&mut l.pipe],
-            Stage::Union(_, p) => vec![p],
+            Stage::Union(_, p, _) => vec![p],
             Stage::Facet(f) => f.iter_mut().map(|x| &mut x.1).collect(),
             _ => vec![],
         }
@@ -804,9 +851,13 @@ impl Stage {
                 // names the inner stage defines itself hide the outer ones
                 let left: Vec<_> = vars.iter().filter(|v| !l.lets.iter().any(|x| x.0 == v.0)).cloned().collect();
                 l.pipe.iter_mut().for_each(|s| s.bind(&left));
+                l.far.iter_mut().for_each(|f| f.1.extend(left.iter().cloned()));
             }
             Stage::Facet(f) => f.iter_mut().for_each(|x| x.1.iter_mut().for_each(|s| s.bind(vars))),
-            Stage::Union(_, p) => p.iter_mut().for_each(|s| s.bind(vars)),
+            Stage::Union(_, p, far) => {
+                p.iter_mut().for_each(|s| s.bind(vars));
+                far.iter_mut().for_each(|f| f.1.extend(vars.iter().cloned()));
+            }
             Stage::Window { by, out, .. } => {
                 by.bind(vars);
                 out.iter_mut().for_each(|w| w.bind(vars));
@@ -871,6 +922,10 @@ pub struct Agg {
     pos: usize,
     given: usize,
     done: bool,
+    /// Its answer names the cursor before the documents, as MongoDB's does when a shard gave it.
+    pub lead: bool,
+    /// What is known of each document stays with it.
+    pub tells: bool,
 }
 type Source<'s> = dyn FnMut(&str, &El) -> Res<Vec<u8>> + 's;
 
@@ -883,7 +938,17 @@ impl Agg {
         if let (Some(t), Some(Stage::Split(n))) = (&token, stages.last_mut()) {
             *n = t.fragment;
         }
-        Agg { cursor: None, token, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false }
+        Agg { cursor: None, token, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+    }
+    /// Runs more stages after its own.
+    pub fn then(mut self, more: Vec<Stage>, env: &mut Env) -> Res<Agg> {
+        let mut p = Pipe::new(more);
+        if let Some(Op { s: Stage::Step(s), .. }) = p.ops.last_mut() {
+            s.open(env)?;
+        }
+        self.pipe.ops.append(&mut p.ops);
+        self.aside = true;
+        Ok(self)
     }
     /// Does it go on for ever? With the lookups of a change stream, a batch takes longer.
     pub fn tails(&self) -> bool {
@@ -893,11 +958,19 @@ impl Agg {
         self.token
     }
     pub fn invalidated(&self) -> bool {
-        matches!(&self.tap, Some(Tap::Stream(s)) if s.ended)
+        match &self.tap {
+            Some(Tap::Stream(s)) => s.ended,
+            Some(Tap::Flow(f)) => f.ended,
+            _ => false,
+        }
+    }
+    /// Is an empty batch news for the router that waits for it?
+    pub fn tells(&mut self, sent: bool) -> bool {
+        if let Some(Tap::Stream(s)) = &mut self.tap { s.tells(sent) } else { false }
     }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
-        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false };
+        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false };
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
         }
@@ -912,7 +985,11 @@ impl Agg {
             a.pipe = Pipe::new(stages);
             return Ok(a);
         }
-        let find = |env: &Env, n: &str| crate::exec::find_any(env.db, env.run, &format!("{}.{n}", env.dbname));
+        let find = |env: &Env, n: &str| {
+            let ns = format!("{}.{n}", env.dbname);
+            crate::shard::all_here(&ns)?;
+            crate::exec::find_any(env.db, env.run, &ns)
+        };
         let mut coll = from.map(|n| find(env, n)).transpose()?.flatten();
         let mut asks = asked(&mut stages);
         if let (Some(Stage::Match(m)), Some(n)) = (stages.first(), from) {
@@ -928,7 +1005,9 @@ impl Agg {
             if depth > 20 {
                 return err(165, "View depth too deep or view cycle detected; maximum depth is 20");
             }
-            let mut all = parse(&El { t: ARRAY, key: b"", v: &v.pipeline }, &At { db: env.dbname, coll: Some(&v.on) })?;
+            let p = El { t: ARRAY, key: b"", v: &v.pipeline };
+            crate::shard::reads(env.dbname, &p)?;
+            let mut all = parse(&p, &At { db: env.dbname, coll: Some(&v.on) })?;
             all.append(&mut stages);
             stages = all;
             a.aside = stages.iter().any(Stage::aside);
@@ -1007,9 +1086,12 @@ impl Agg {
         a.cursor = Some(cu);
         Ok(a)
     }
+    pub fn leading(self, lead: bool) -> Agg {
+        Agg { lead, ..self }
+    }
     /// Runs stages on these documents.
     pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, tap: None, dry: false, token: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false }
+        Agg { cursor: None, tap: None, dry: false, token: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false, lead: false, tells: false }
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
@@ -1035,11 +1117,17 @@ impl Agg {
             while !end && more(&pipe.out) {
                 let mut part = vec![];
                 let step = tap.fill(env, &mut part)?;
+                let tagged = matches!(tap, Tap::Far(m) if m.tagged());
                 let mut o = 0;
                 let mut e = Some(env.again());
                 while o < part.len() && !pipe.closed {
-                    let n = rd32(&part[o..]) as usize;
-                    pipe.feed(&part[o..o + n], &mut e)?;
+                    let mut n = rd32(&part[o..]) as usize;
+                    if tagged {
+                        n += rd32(&part[o + n..]) as usize;
+                        meta::give(&part[o..o + n], |d| pipe.feed(d, &mut e))?;
+                    } else {
+                        pipe.feed(&part[o..o + n], &mut e)?;
+                    }
                     o += n;
                 }
                 match step {
@@ -1097,6 +1185,7 @@ impl Agg {
     /// The next result, or None at the end.
     pub fn next(&mut self, env: &mut Env, ahead: usize) -> Res<Option<&[u8]>> {
         self.dry = false;
+        self.pipe.out.meta = self.tells;
         while self.pos >= self.pipe.out.buf.len() {
             if self.done || self.dry {
                 self.token = self.tap.as_ref().and_then(Tap::token);
@@ -1111,15 +1200,28 @@ impl Agg {
         let d = &d[..rd32(d) as usize];
         if self.token.is_some() {
             let Some(t) = Token::of(d) else {
-                return err(280, "Encountered an event whose _id field, which contains the resume token, was modified by the pipeline. Modifying the _id field of an event makes it impossible to resume the stream from that point. Only transformations that retain the unmodified _id field are allowed.");
+                return err(
+                    280,
+                    "Encountered an event whose _id field, which contains the resume token, was modified by the pipeline. Modifying the _id field of an event makes it impossible to resume the stream from that point. Only transformations that retain the unmodified _id field are allowed.",
+                );
             };
             self.token = Some(t);
         }
         Ok(Some(d))
     }
+    /// What is known of the document that next() gave.
+    pub fn known(&self) -> &[u8] {
+        let d = &self.pipe.out.buf[self.pos..];
+        let m = &d[rd32(d) as usize..];
+        let m = &m[..rd32(m) as usize];
+        if is_empty(m) { &[] } else { m }
+    }
     /// Moves past what next() gave.
     pub fn took(&mut self) {
         self.pos += rd32(&self.pipe.out.buf[self.pos..]) as usize;
+        if self.tells {
+            self.pos += rd32(&self.pipe.out.buf[self.pos..]) as usize;
+        }
         self.given += 1;
     }
     pub fn all(&mut self, env: &mut Env, o: &mut Vec<u8>) -> Res<()> {

@@ -430,6 +430,10 @@ pub fn admits(cat: &Catalog, u: &User, client: IpAddr, server: IpAddr) -> bool {
     };
     fits(&u.limits) && rights::closure(cat, &u.roles).iter().all(|r| rights::role(cat, r).is_none_or(|r| fits(&r.limits)))
 }
+/// Makes a connection one of a member again.
+pub fn be_member(s: &mut Session) {
+    (s.users, s.ids, s.ver) = (vec![(MEMBER.0.into(), MEMBER.1.into())], vec![MEMBER_ID], 0);
+}
 /// Records that a user has proved who they are.
 pub fn signed_in(cat: &Catalog, sess: &mut Session, who: (String, String)) -> Res<()> {
     if (&who.0[..], &who.1[..]) == MEMBER && !keys().is_empty() && sess.ids.iter().all(is_member) {

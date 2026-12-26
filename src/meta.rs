@@ -131,14 +131,14 @@ pub fn value(name: &str) -> Res<V<'static>> {
     }
     let v = NOW.with_borrow(|m| get(m, name.as_bytes()).map(|e| V::of(e).owned()));
     match v {
-        None if matches!(name, "score" | "scoreDetails") && foreign() => missing(name),
-        None if name == "textScore" && foreign() => missing("text score"),
-        None if name.starts_with("geoNear") && foreign() => missing(if name == "geoNearPoint" { "$geoNear point" } else { "$geoNear distance" }),
+        None if matches!(name, "score" | "scoreDetails") && is_foreign() => missing(name),
+        None if name == "textScore" && is_foreign() => missing("text score"),
+        None if name.starts_with("geoNear") && is_foreign() => missing(if name == "geoNearPoint" { "$geoNear point" } else { "$geoNear distance" }),
         v => Ok(v.unwrap_or(V::new(MISSING, b""))),
     }
 }
 /// Did the document come from the collection of a `$unionWith`?
-fn foreign() -> bool {
+fn is_foreign() -> bool {
     NOW.with_borrow(|m| get(m, FOREIGN).is_some())
 }
 /// The value to sort by when the name is one from `sort_path`.
@@ -170,6 +170,21 @@ pub fn give<T>(held: &[u8], f: impl FnOnce(&[u8]) -> T) -> T {
     let (doc, meta) = held.split_at(rd32(held) as usize);
     let meta = if meta.len() > EMPTY.len() { meta.to_vec() } else { vec![] };
     with(meta, || f(doc))
+}
+/// The field in which a shard's documents carry this to a router: always the last.
+const FIELD: &str = "$meta";
+/// Adds it to the document that begins at `at` and ends `o`.
+pub fn tag(o: &mut Vec<u8>, at: usize, what: &[u8]) {
+    o.pop();
+    o.doc(FIELD, if what.is_empty() { EMPTY } else { what });
+    o.end(at);
+}
+/// Takes a document and what a shard knows of it apart.
+pub fn untag(d: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let Some(e) = iter(d).last().filter(|e| e.key == FIELD.as_bytes() && e.t == DOC) else { return (d.to_vec(), vec![]) };
+    let mut o = d[..d.len() - 1 - e.v.len() - FIELD.len() - 2].to_vec();
+    o.end(0);
+    (o, if is_empty(e.v) { vec![] } else { e.v.to_vec() })
 }
 /// Like `keep`, but writes an empty document when nothing is known.
 pub fn keep_apart(o: &mut Vec<u8>) {
@@ -245,7 +260,11 @@ impl Step for Asks {
         self.0
     }
 }
-/// Comes last in the pipeline of a `$unionWith`, whose documents have no scores to give.
+/// Marks a document of a `$unionWith`, which has no scores to give.
+pub fn foreign(o: &mut Vec<u8>) {
+    o.bool("foreign", true);
+}
+/// Comes last in the pipeline of a `$unionWith`.
 #[derive(Clone)]
 struct Foreign;
 impl Step for Foreign {
@@ -253,7 +272,7 @@ impl Step for Foreign {
         Box::new(self.clone())
     }
     fn each(&mut self, doc: &[u8], _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
-        also(|o| o.bool("foreign", true), || sink(doc, env))
+        also(foreign, || sink(doc, env))
     }
 }
 /// Follows a sort when a later stage asks for its key.
@@ -273,7 +292,8 @@ impl Step for SortKey {
 pub fn place(v: &mut Vec<Stage>, asked: u8) {
     let near = matches!(v.first(), Some(Stage::GeoNear(_)));
     for s in v.iter_mut() {
-        let Stage::Union(_, pipe) = s else { continue };
+        let Stage::Union(_, pipe, far) = s else { continue };
+        far.iter_mut().for_each(|f| f.2 = asked & (RECORD | INDEX | GEO | TEXT));
         place(pipe, asked & (RECORD | INDEX));
         if asked & (GEO | TEXT) != 0 {
             pipe.push(Stage::Step(Box::new(Foreign)));

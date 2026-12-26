@@ -462,6 +462,15 @@ WRITES = {
 }
 for name, cmd in WRITES.items():
     sh(f"over two shards: {name}", *SPLIT, *MOVE, cmd, {"run": {"find": "s"}, "all": True, "unordered": True}, setup=S)
+WORDS = {**S, "s": {**S["s"], "docs": [{**d, "t": "cat dog" if d["k"] % 3 else "cat"} for d in S["s"]["docs"]], "indexes": [*S["s"].get("indexes", []), {"key": {"t": "text"}, "name": "t"}]}}
+CAT, SCORE = {"$text": {"$search": "cat dog"}}, {"$meta": "textScore"}
+MR = {"mapReduce": "s", "map": "function() { emit(this.g, this.v) }", "reduce": "function(k, v) { return Array.sum(v) }"}
+for name, cmds in {
+    "find sorted by text score": [{"find": "s", "filter": CAT, "projection": {"s": SCORE}, "sort": {"x": SCORE, "_id": 1}, "limit": 40}], "the values it is sorted by": [{"find": "s", "projection": {"k": {"$meta": "sortKey"}}, "sort": {"g": 1, "_id": -1}, "limit": 20}],
+    "text score after a sort": [{"aggregate": "s", "pipeline": [{"$match": CAT}, {"$sort": {"x": SCORE, "_id": 1}}, {"$limit": 40}, {"$project": {"s": SCORE, "k": {"$meta": "sortKey"}}}], "cursor": {}}], "groups by text score": [{"aggregate": "s", "pipeline": [{"$match": CAT}, {"$group": {"_id": SCORE, "n": {"$sum": 1}}}, {"$sort": {"_id": 1}}], "cursor": {}}], "$bucketAuto of text scores": [{"aggregate": "s", "pipeline": [{"$match": CAT}, {"$bucketAuto": {"groupBy": "$_id", "buckets": 2, "output": {"n": {"$max": SCORE}}}}], "cursor": {}}],
+    "mapReduce": [{**MR, "query": {"g": 1}, "out": {"inline": 1}}], "mapReduce to a collection": [{**MR, "out": "o"}, {**MR, "out": {"reduce": "o"}}, {"run": {"find": "o"}, "all": True, "unordered": True}],
+}.items():
+    sh(f"over two shards: {name}", *SPLIT, *MOVE, *cmds, setup=WORDS, state=False)
 sh("hashed shard key", adm({"shardCollection": "@db.s", "key": {"_id": "hashed"}, "numInitialChunks": 4}, only=["ok", "collectionsharded"]), {"insert": "s", "documents": DOCS}, {"run": {"find": "s"}, "all": True, "unordered": True}, {"find": "s", "filter": {"_id": 17}}, setup={}, state=False)
 sh("compound and unique shard keys", adm({"shardCollection": "@db.s", "key": {"g": 1, "k": 1}, "unique": True}, only=["ok"]), {"insert": "s", "documents": [{"_id": 1, "g": 1, "k": 1}, {"_id": 2, "g": 1, "k": 1}]}, {"createIndexes": "s", "indexes": [{"key": {"v": 1}, "name": "v", "unique": True}]}, {"createIndexes": "s", "indexes": [{"key": {"g": 1, "k": 1, "v": 1}, "name": "gkv", "unique": True}]}, setup={}, state=False)
 for name, cmd in {

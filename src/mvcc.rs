@@ -38,26 +38,32 @@ pub struct Extra {
 enum What {
     Version(u32),
     Removed(u64, u32),
-    Freed(Vec<u8>),
+    Freed(Vec<u8>, u64),
 }
 impl Extra {
     /// Remembers what was at rid until ts.
     pub fn replaced(&mut self, rid: u32, ts: u64, off: u64) {
         self.past.entry(rid).or_default().push(Old { until: ts, off });
-        self.order.push_back((ts, What::Version(rid)));
+        self.then(ts, What::Version(rid));
+    }
+    /// A transaction over several shards counts as committed some time before its records. What it replaced is kept a little
+    /// longer than need be, for the queue is in order.
+    fn then(&mut self, ts: u64, what: What) {
+        let last = self.order.back().map_or(0, |x| x.0);
+        self.order.push_back((ts.max(last), what));
     }
     pub fn removed(&mut self, hash: u64, rid: u32, ts: u64) {
         self.removed.entry(hash).or_default().push(rid);
-        self.order.push_back((ts, What::Removed(hash, rid)));
+        self.then(ts, What::Removed(hash, rid));
     }
     pub fn freed(&mut self, key: Vec<u8>, ts: u64) {
         self.freed.insert(key.clone(), ts);
-        self.order.push_back((ts, What::Freed(key)));
+        self.then(ts, What::Freed(key, ts));
     }
     /// Forgets versions replaced at or before `oldest`. True when nothing is left.
     pub fn trim(&mut self, oldest: u64) -> bool {
         while self.order.front().is_some_and(|x| x.0 <= oldest) {
-            let (ts, what) = self.order.pop_front().unwrap();
+            let (_, what) = self.order.pop_front().unwrap();
             match what {
                 What::Version(rid) => {
                     let v = self.past.get_mut(&rid).unwrap();
@@ -73,7 +79,7 @@ impl Extra {
                         self.removed.remove(&hash);
                     }
                 }
-                What::Freed(k) => {
+                What::Freed(k, ts) => {
                     if self.freed.get(&k) == Some(&ts) {
                         self.freed.remove(&k);
                     }
@@ -133,6 +139,10 @@ struct Kept {
     snaps: VecDeque<(i64, Snap)>,
     /// The newest snapshot read here.
     used: i64,
+    /// When it was last heard that such reads happen: here, or at another member.
+    asked: i64,
+    /// Members may not remember what was before this optime, so for a moment no older one is chosen.
+    from: Option<(u64, i64)>,
     /// What the file says.
     saved: Vec<(i64, u64)>,
 }
@@ -161,15 +171,42 @@ impl Window {
         self.0.lock().unwrap().snaps.extend(snaps);
     }
     /// Everything since the oldest snapshot stays readable, so one now and then is enough. True for the first read in a while.
-    pub fn keep(&self, snap: &Snap) -> bool {
+    pub fn keep(&self, snap: &Snap, dir: &Path) -> bool {
         let mut w = self.0.lock().unwrap();
         let now = now_ms();
         let first = now - std::mem::replace(&mut w.used, now) > window();
-        w.add(now, || Some(snap.clone()));
+        w.asked = now;
+        w.first(now, dir, || Some(snap.clone()));
         first && window() > 0
     }
+    /// The next snapshot read is the first in a while, and is taken note of. Its time is still to be chosen.
+    pub fn opens(&self, log: &Arc<Log>, dir: &Path) -> bool {
+        let mut w = self.0.lock().unwrap();
+        let now = now_ms();
+        if window() == 0 || now - w.used <= window() {
+            return false;
+        }
+        (w.used, w.asked) = (now, now);
+        w.first(now, dir, || log.snapshot(None));
+        true
+    }
+    pub fn from(&self, ts: u64) {
+        self.0.lock().unwrap().from = Some((ts, now_ms()));
+    }
+    pub fn start(&self) -> u64 {
+        let mut w = self.0.lock().unwrap();
+        w.from = w.from.filter(|f| now_ms() - f.1 < 2000);
+        w.from.map_or(0, |f| f.0)
+    }
     /// Another member has had such reads.
-    pub fn follow(&self, log: &Arc<Log>) {
+    pub fn follow(&self, log: &Arc<Log>, dir: &Path) {
+        let mut w = self.0.lock().unwrap();
+        let now = now_ms();
+        w.asked = now;
+        w.first(now, dir, || log.snapshot(None));
+    }
+    /// A shard may be asked for a time that another one or a router chose, so it always remembers the last seconds.
+    pub fn go_along(&self, log: &Arc<Log>) {
         self.0.lock().unwrap().add(now_ms(), || log.snapshot(None));
     }
     /// Were there such reads here lately?
@@ -181,24 +218,42 @@ impl Window {
         let mut w = self.0.lock().unwrap();
         let old = now_ms() - window();
         let mut n = w.snaps.iter().take_while(|x| x.0 < old).count();
+        if w.asked < old {
+            // nobody reads such things: all but the last that reaches back far enough
+            let enough = now_ms() - window() / 16;
+            n = n.max(w.snaps.iter().filter(|x| x.0 < enough).count().saturating_sub(1));
+        }
         if held > HISTORY {
             n = n.max(w.snaps.len().div_ceil(2));
         }
-        let list: Vec<(i64, u64)> = w.snaps.iter().skip(n).map(|x| (x.0, x.1.ts)).collect();
-        if list != w.saved {
-            // before they are closed: the file must not name one whose versions may be gone
-            let b: Vec<u8> = list.iter().flat_map(|x| [x.0 as u64, x.1]).flat_map(u64::to_le_bytes).collect();
-            let r = write_whole(&dir.join("snapshots"), &[&hash_bytes(5, &b).to_le_bytes(), &b]);
-            if let Err(e) = r {
-                eprintln!("cannot note which snapshots are open: {e}");
-                return;
-            }
-            w.saved = list;
+        // before they are closed: the file must not name one whose versions may be gone
+        if w.save(n, dir) {
+            w.snaps.drain(..n);
         }
-        w.snaps.drain(..n);
     }
 }
 impl Kept {
+    /// Writes down which snapshots there are, but for the first `n`.
+    fn save(&mut self, n: usize, dir: &Path) -> bool {
+        let list: Vec<(i64, u64)> = self.snaps.iter().skip(n).map(|x| (x.0, x.1.ts)).collect();
+        if list != self.saved {
+            let b: Vec<u8> = list.iter().flat_map(|x| [x.0 as u64, x.1]).flat_map(u64::to_le_bytes).collect();
+            if let Err(e) = write_whole(&dir.join("snapshots"), &[&hash_bytes(5, &b).to_le_bytes(), &b]) {
+                eprintln!("cannot note which snapshots are open: {e}");
+                return false;
+            }
+            self.saved = list;
+        }
+        true
+    }
+    /// The first one is noted at once: all that is written from now on stays readable, also if the server stops soon.
+    fn first(&mut self, now: i64, dir: &Path, snap: impl FnOnce() -> Option<Snap>) {
+        let none = self.snaps.is_empty();
+        self.add(now, snap);
+        if none && !self.snaps.is_empty() {
+            self.save(0, dir);
+        }
+    }
     fn add(&mut self, now: i64, snap: impl FnOnce() -> Option<Snap>) {
         let apart = window() / 16;
         if apart > 0 && self.snaps.back().is_none_or(|(t, _)| now - t > apart || now < *t) {
@@ -216,6 +271,7 @@ pub struct View {
 }
 /// The open changes of one transaction.
 pub struct Changes {
+    _claims: crate::work::Claims,
     pub id: u64,
     /// By collection id. Replaced as a whole on a write, so that a running read keeps what it began with.
     pub over: Mutex<HashMap<u32, Arc<Overlay>>>,
@@ -302,7 +358,7 @@ fn conflict<T>() -> Res<T> {
 }
 impl Changes {
     pub fn new(id: u64) -> Changes {
-        Changes { id, over: Mutex::default(), made: Mutex::default(), begun: Mutex::default(), used: Mutex::default(), ops: Mutex::default(), held: Mutex::default() }
+        Changes { _claims: crate::work::Claims::new(), id, over: Mutex::default(), made: Mutex::default(), begun: Mutex::default(), used: Mutex::default(), ops: Mutex::default(), held: Mutex::default() }
     }
     pub fn over(&self, coll: u32) -> Option<Arc<Overlay>> {
         self.over.lock().unwrap().get(&coll).cloned()
@@ -405,8 +461,9 @@ impl Changes {
         let rid = FIRST_NEW + self.over(c.id).map_or(0, |o| o.made);
         let (add, _) = self.check(d, log, c, ts, rid, None, doc)?;
         Data::storable(doc)?;
+        crate::work::pin();
         self.hold(doc.len() * 2)?;
-        crate::oplog::describe(None, Some(doc), false);
+        crate::oplog::describe(c, None, Some(doc), false);
         let new: Arc<[u8]> = doc.into();
         let hash = d.by_rule(|| get(doc, b"_id").unwrap().hash());
         self.claim(d, rid, &add, &[]);
@@ -424,8 +481,9 @@ impl Changes {
         self.may_claim(d, log, c, ts, rid)?;
         let (add, lose) = self.check(d, log, c, ts, rid, Some(old), doc)?;
         Data::storable(doc)?;
+        crate::work::pin();
         self.hold(doc.len() * 2)?;
-        crate::oplog::describe(Some(old), Some(doc), c.images());
+        crate::oplog::describe(c, Some(old), Some(doc), c.images());
         let new: Arc<[u8]> = doc.into();
         self.claim(d, rid, &add, &lose);
         self.change(c, |o| {
@@ -445,7 +503,7 @@ impl Changes {
         for i in d.idx.iter().filter(|i| i.def.unique) {
             lose.extend(i.keys(old)?.v.iter().map(|k| unique_key(&i.def.name, k)));
         }
-        crate::oplog::describe(Some(old), None, c.images());
+        crate::oplog::describe(c, Some(old), None, c.images());
         self.claim(d, rid, &[], &lose);
         self.change(c, |o| {
             o.count -= 1;

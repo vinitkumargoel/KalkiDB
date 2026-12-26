@@ -4,7 +4,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::log::{DEL, Log, NOTE, Rec};
 use crate::store::Coll;
-use crate::update::{Touched, Update, seg_cmp};
+use crate::update::{Adds, Touched, Update, seg_cmp};
 use std::cell::{Cell, RefCell};
 
 // The low byte of a trailer's flags is the operation, as the letter the oplog uses.
@@ -34,6 +34,8 @@ pub const MODIFY: u32 = 1 << 13;
 pub const AFTER: u32 = 1 << 15;
 /// The record holds the document before the change, or is the one after it, for change streams.
 pub const IMAGES: u32 = 1 << 16;
+/// The shard key's fields and _id of a document in a sharded collection: of an update, what they were before.
+pub const KEYED: u32 = 1 << 17;
 /// Part of a transaction.
 pub const TXN: u32 = 1 << 14;
 
@@ -68,6 +70,7 @@ struct Note {
     update: bool,
     diff: Vec<u8>,
     before: Vec<u8>,
+    key: Vec<u8>,
     images: bool,
     /// Commands the next change of the catalog stands for.
     commands: Vec<Command>,
@@ -105,8 +108,10 @@ pub fn hidden(yes: bool) {
     NOW.with_borrow_mut(|n| n.hidden = yes);
 }
 /// Describes the change about to be written. `images`: change streams may ask how the document was before and after it.
-pub fn describe(old: Option<&[u8]>, new: Option<&[u8]>, images: bool) {
+pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) {
+    let key = old.or(new).and_then(|d| crate::shard::document_key(&c.ns, d)).unwrap_or_default();
     NOW.with_borrow_mut(|n| {
+        n.key = key;
         n.diff.clear();
         n.before.clear();
         n.images = images;
@@ -153,9 +158,9 @@ pub fn commands() -> Vec<Command> {
 pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
     NOW.with_borrow(|n| {
         let mut flags = match kind {
-            DEL if n.hidden => HIDDEN,
-            DEL => DELETE,
             NOTE => COMMAND,
+            _ if n.hidden => HIDDEN,
+            DEL => DELETE,
             _ if !n.update => INSERT,
             _ if n.whole => REPLACE,
             _ => UPDATE,
@@ -163,10 +168,10 @@ pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
         if n.images && kind != NOTE {
             flags |= IMAGES;
         }
-        if n.session.is_none() && n.diff.is_empty() && n.before.is_empty() {
+        if n.session.is_none() && n.diff.is_empty() && n.before.is_empty() && n.key.is_empty() {
             return f(flags, &[]);
         }
-        let mut b = Vec::with_capacity(64 + n.diff.len() + n.before.len());
+        let mut b = Vec::with_capacity(64 + n.diff.len() + n.before.len() + n.key.len());
         if let Some(s) = &n.session {
             flags |= SESSION;
             b.extend_from_slice(s);
@@ -175,7 +180,7 @@ pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
                 b.extend_from_slice(&i.to_le_bytes());
             }
         }
-        for (bit, d) in [(DIFF, &n.diff), (BEFORE, &n.before)] {
+        for (bit, d) in [(DIFF, &n.diff), (BEFORE, &n.before), (KEYED, &n.key)] {
             if !d.is_empty() {
                 flags |= bit;
                 b.extend_from_slice(d);
@@ -192,6 +197,7 @@ pub struct Parts<'a> {
     pub stmt: Option<i32>,
     pub diff: Option<&'a [u8]>,
     pub before: Option<&'a [u8]>,
+    pub key: Option<&'a [u8]>,
 }
 pub fn parts(flags: u32, mut p: &[u8]) -> Parts<'_> {
     let mut o = Parts::default();
@@ -213,6 +219,7 @@ pub fn parts(flags: u32, mut p: &[u8]) -> Parts<'_> {
     };
     o.diff = doc(DIFF);
     o.before = doc(BEFORE);
+    o.key = doc(KEYED);
     o
 }
 
@@ -233,13 +240,22 @@ fn how(w: &El, n: &El, on: On) -> How {
     }
     let mut b = vec![];
     let Some((list, d)) = on else {
-        if n.t == DOC { diff(w.v, n.v, None, &mut b) } else { diff_array(w.v, n.v, None, &mut b) }
+        if n.t == DOC {
+            diff(w.v, n.v, None, &mut b)
+        } else {
+            diff_array(w.v, n.v, None, &mut b)
+        }
         return if b.len() < n.v.len() { How::Inside(b) } else { How::Whole };
     };
     let part: Vec<&Touched> = list.iter().filter(|t| t.0.get(d).is_some_and(|s| **s == *n.key || s.first() == Some(&b'$') && n.key.iter().all(u8::is_ascii_digit))).copied().collect();
     if let Some(t) = part.iter().find(|t| t.0.len() == d + 1) {
-        // elements added at the end are told one by one
-        let grown = t.1 && n.t == ARRAY && n.v[4..].starts_with(&w.v[4..w.v.len() - 1]);
+        // elements added at the end are told one by one, but not when $push adds the first ones, or was told this very place
+        let end = match t.1 {
+            Adds::No => false,
+            Adds::Set => true,
+            Adds::Push(at) => !is_empty(w.v) && at.is_none_or(|p| p > iter(w.v).count() as i64),
+        };
+        let grown = end && n.t == ARRAY && n.v[4..].starts_with(&w.v[4..w.v.len() - 1]);
         if !grown {
             return How::Whole;
         }
@@ -250,7 +266,11 @@ fn how(w: &El, n: &El, on: On) -> How {
     if n.t == ARRAY && part.iter().any(|t| t.0[d + 1].starts_with(b"$")) && iter(w.v).zip(iter(n.v)).filter(|(a, b)| a.t != b.t || a.v != b.v).nth(1).is_some() {
         return How::Whole;
     }
-    if n.t == DOC { diff(w.v, n.v, Some((&part, d + 1)), &mut b) } else { diff_array(w.v, n.v, Some((&part, d + 1)), &mut b) }
+    if n.t == DOC {
+        diff(w.v, n.v, Some((&part, d + 1)), &mut b)
+    } else {
+        diff_array(w.v, n.v, Some((&part, d + 1)), &mut b)
+    }
     How::Inside(b)
 }
 /// The difference between two versions of a document in the oplog's own form: d (removed), u (changed), i (new) and s<field>
@@ -391,11 +411,10 @@ pub fn renamed(c: &Coll, to: &str, over: Option<&Coll>) {
     let cmd = doc(|o| {
         o.str("renameCollection", &c.ns);
         o.str("to", to);
-        match over {
-            Some(old) => uuid(o, "dropTarget", &old.uuid),
-            None => {}
-        }
         o.bool("stayTemp", false);
+        if let Some(old) = over {
+            uuid(o, "dropTarget", &old.uuid);
+        }
     });
     let old = over.map(|c| doc(|o| o.int("numRecords", c.read().ids.count as i64)));
     command(c.db_name(), cmd, Some(c.uuid), old);
@@ -420,6 +439,9 @@ pub fn catalog_note(cmds: &[Command], delta: &[u8]) -> Vec<u8> {
             o.end(d);
         }
         o.end(a);
+        if NOW.with_borrow(|n| n.hidden) {
+            o.bool("quiet", true);
+        }
         iter(delta).for_each(|e| o.el(&e));
     })
 }
@@ -429,6 +451,10 @@ pub fn notice(msg: &str) -> Vec<u8> {
 }
 pub fn noop(d: &[u8]) -> Vec<u8> {
     doc(|o| o.doc("n", d))
+}
+/// The document in the record of a retryable write, which may have come from another shard.
+pub fn kept<'a>(r: &Rec<'a>) -> &'a [u8] {
+    if r.kind == NOTE { opt_doc(r.data, "d") } else { r.data }
 }
 pub fn indexed(c: &Coll, def: &[u8]) {
     about(c, "createIndexes", None, |o| {

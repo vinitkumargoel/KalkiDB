@@ -1,7 +1,7 @@
 //! Reads pipelines: what each stage takes, and where it may stand.
 use crate::acc::AccDef;
 use crate::acc_parse::accs;
-use crate::agg::{Key, Lookup, Need, Stage};
+use crate::agg::{Key, Lookup, Need, Stage, far};
 use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ex, SortSpec};
@@ -79,7 +79,11 @@ pub fn beyond_update(p: &El) -> Option<String> {
     found
 }
 pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
-    let read = || meta::knowing(meta::FRESH, || parse_in(p, at, In::Top));
+    meta::knowing(meta::FRESH, || parse_rest(p, at))
+}
+/// The same for the end of a longer pipeline, whose documents carry what meta::known() says.
+pub fn parse_rest(p: &El, at: &At) -> Res<Vec<Stage>> {
+    let read = || parse_in(p, at, In::Top);
     let (mut v, asked) = expr::folding("Failed to optimize pipeline", || meta::asking(read))?;
     // each stage calls the next, so their number is also a depth
     if count(&v) > MAX_STAGES {
@@ -211,7 +215,7 @@ pub fn rights(v: &[Stage], at: &At, out: &mut Vec<Need>) {
     for s in v {
         match s {
             Stage::Lookup(l) => rights(&l.pipe, &At { coll: Some(&l.from), ..*at }, out),
-            Stage::Union(from, p) => rights(p, &At { coll: Some(from), ..*at }, out),
+            Stage::Union(from, p, _) => rights(p, &At { coll: Some(from), ..*at }, out),
             Stage::Facet(f) => f.iter().for_each(|x| rights(&x.1, &At { coll: None, ..*at }, out)),
             Stage::Step(s) => s.needs(at, out),
             _ => {}
@@ -649,7 +653,7 @@ fn lookup(e: &El, at: &At) -> Res<Stage> {
         return err(40603, geonear::LATE); // the match on foreignField goes before it
     }
     meta::place(&mut pipe, asked);
-    Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to })))
+    Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to, far: far(given) })))
 }
 /// A pipeline on another collection, which may only be left out when the pipeline brings its own documents.
 fn nested(stage: &str, p: &El, from: Option<&str>, at: &At, part: In) -> Res<Vec<Stage>> {
@@ -680,7 +684,7 @@ fn union(e: &El, at: &At) -> Res<Stage> {
         slots::mark(p, &mut stages)?;
     }
     meta::place(&mut stages, asked);
-    Ok(Stage::Union(from.unwrap_or("").into(), stages))
+    Ok(Stage::Union(from.unwrap_or("").into(), stages, far(pipe)))
 }
 fn facet(e: &El, at: &At) -> Res<Stage> {
     if e.t != DOC || is_empty(e.v) {

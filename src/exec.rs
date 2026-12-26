@@ -595,7 +595,7 @@ fn told(q: &Query, met: Option<(&Data, &[Access])>, score: Option<f64>, rid: u32
         let key = match a {
             [Access::Ids(_)] => vec![],
             _ if by_id => only_id(doc),
-            _ => key_met(d, a, doc),
+            _ => key_met(d, q, a, doc),
         };
         if key.len() > EMPTY.len() {
             o.doc("indexKey", &key);
@@ -615,7 +615,7 @@ fn told(q: &Query, met: Option<(&Data, &[Access])>, score: Option<f64>, rid: u32
     Ok(o)
 }
 /// The key by which a plan meets a document.
-fn key_met(d: &Data, a: &[Access], doc: &[u8]) -> Vec<u8> {
+fn key_met(d: &Data, q: &Query, a: &[Access], doc: &[u8]) -> Vec<u8> {
     a.iter()
         .find_map(|a| match a {
             Access::Ids(_) => Some(only_id(doc)),
@@ -626,7 +626,8 @@ fn key_met(d: &Data, a: &[Access], doc: &[u8]) -> Vec<u8> {
             }
             _ => None,
         })
-        .unwrap_or(EMPTY.to_vec())
+        // a scan that was chosen over a range of ids
+        .unwrap_or_else(|| if q.hint.is_none() && by_id(&q.filter) { only_id(doc) } else { EMPTY.to_vec() })
 }
 /// Is this a collection of the server itself, which notablescan leaves alone?
 fn ours(ns: &str) -> bool {
@@ -1159,7 +1160,7 @@ impl Cursor {
                     if let Some(doc) = doc_of(rid) {
                         work::spend(1)?;
                         run.docs += scan.access.iter().any(|a| matches!(a, Access::Index { covered: true, .. })) as u64;
-                        let met = if q.keys { key_met(&d, &scan.access, doc) } else { vec![] };
+                        let met = if q.keys { key_met(&d, q, &scan.access, doc) } else { vec![] };
                         run.score = scan.hits.as_ref().and_then(|h| h.score(rid));
                         if (same || matches(scan.again(&d, run, &q.filter), doc)?) && !take(rid, if q.keys { &met } else { doc }, run)? {
                             go = false;

@@ -49,6 +49,8 @@ pub enum M {
     Sample(f64),
     /// $text, answered through the collection's text index.
     Text(std::sync::Arc<Find>),
+    /// The part of a sharded collection that a command may see.
+    Part(crate::shard::Piece),
     Schema(Box<Schema>),
     Where(Func),
     /// Only where a query can also order by distance.
@@ -763,6 +765,7 @@ impl M {
             M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| expr::truthy(&v.el())),
             M::Sample(r) => expr::random() < *r,
             M::Text(f) => root.t == DOC && f.score(root.v).is_some(),
+            M::Part(p) => p.matches(root.v),
             M::Schema(s) => s.test(root),
             M::Where(f) => root.t == DOC && f.test(root.v).is_ok_and(|b| b),
             M::Near(n) => n.wanted(root.v).is_some(),

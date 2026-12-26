@@ -209,15 +209,12 @@ fn new_id() -> [u8; 16] {
 fn no_user<T>(name: &str, db: &str) -> Res<T> {
     err(11, format!("User {name}@{db} not found"))
 }
-fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let name = named(cx)?;
+/// Checks the rights for updateUser. Gives the new roles.
+fn may_update(cx: &mut Cx, name: &str) -> Res<Option<Vec<Name>>> {
     let has = |k: &str| get(cx.body, k.as_bytes()).is_some_and(|e| e.t != NULL);
-    if !["pwd", "customData", "roles", "mechanisms", "authenticationRestrictions"].iter().any(|k| has(k)) {
-        return bad("Must specify at least one field to update in updateUser");
-    }
-    let (pwd, custom, new_roles, mechs_only) = (has("pwd"), has("customData"), has("roles"), has("mechanisms") && !has("pwd"));
+    let (pwd, custom, new_roles) = (has("pwd") || has("mechanisms"), has("customData"), has("roles"));
     let own = cx.sess.users.iter().any(|u| u.0 == name && u.1 == cx.db);
-    if (pwd || mechs_only) && !(own && cx.may(&On::Db(cx.db), "changeOwnPassword")) {
+    if pwd && !(own && cx.may(&On::Db(cx.db), "changeOwnPassword")) {
         cx.need(On::Db(cx.db), "changePassword")?;
     }
     if new_roles {
@@ -227,6 +224,45 @@ fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if custom && !(own && cx.may(&On::Db(cx.db), "changeOwnCustomData")) {
         cx.need(On::Db(cx.db), "changeCustomData")?;
     }
+    Ok(roles)
+}
+/// Checks the rights that a command about users looks into by itself, for a member that will not run it.
+pub fn may(cx: &mut Cx) -> Res<()> {
+    match cx.name {
+        "updateUser" => {
+            let name = named(cx)?;
+            may_update(cx, &name).map(|_| ())
+        }
+        // (who may still make the first user is told that this is not the primary)
+        "grantRolesToUser" | "revokeRolesFromUser" if !nobody(cx) => roles_of(cx, if cx.name.starts_with("grant") { "grantRole" } else { "revokeRole" }).map(|_| ()),
+        "usersInfo" => {
+            let who = Who::of(cx)?;
+            may_see(cx, &who, false)
+        }
+        _ => Ok(()),
+    }
+}
+fn may_see(cx: &mut Cx, who: &Who, more: bool) -> Res<()> {
+    match who {
+        Who::All(Some(db)) => cx.need(On::Db(db), "viewUser")?,
+        Who::All(None) => cx.need(On::Cluster, "viewUser")?,
+        Who::These(list) => {
+            for n in list {
+                if more || !cx.sess.users.contains(n) {
+                    cx.need(On::Db(&n.1), "viewUser")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let name = named(cx)?;
+    let has = |k: &str| get(cx.body, k.as_bytes()).is_some_and(|e| e.t != NULL);
+    if !["pwd", "customData", "roles", "mechanisms", "authenticationRestrictions"].iter().any(|k| has(k)) {
+        return bad("Must specify at least one field to update in updateUser");
+    }
+    let roles = may_update(cx, &name)?;
     let limits = limits(cx)?;
     let custom = field(cx, "customData", DOC)?;
     let mechs = mechanisms(cx)?;
@@ -390,17 +426,7 @@ fn users_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (secrets, limits, custom) = (flag(cx, "showCredentials", false)?, flag(cx, "showAuthenticationRestrictions", false)?, flag(cx, "showCustomData", true)?);
     let whole = flag(cx, "showPrivileges", false)? || limits;
     let who = Who::of(cx)?;
-    match &who {
-        Who::All(Some(db)) => cx.need(On::Db(db), "viewUser")?,
-        Who::All(None) => cx.need(On::Cluster, "viewUser")?,
-        Who::These(list) => {
-            for n in list {
-                if secrets || limits || !cx.sess.users.contains(n) {
-                    cx.need(On::Db(&n.1), "viewUser")?;
-                }
-            }
-        }
-    }
+    may_see(cx, &who, secrets || limits)?;
     if whole && (matches!(who, Who::All(_)) || get(cx.body, b"filter").is_some()) {
         return err(20, "Privilege or restriction details require exact-match usersInfo queries");
     }

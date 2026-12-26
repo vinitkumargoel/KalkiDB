@@ -147,6 +147,9 @@ class Pieces:
                 bad.append(f"{n}: {len(wrong)} documents differ from what was confirmed, like {wrong[0]}"[:900])
             if len([i for i in there if i >= KEYS]) != KEYS:
                 bad.append(f"{n}: still documents are gone")
+        # a cursor that a killed router left behind keeps what it may still read, for ten minutes
+        for s in self.rs.sets[:2] if self.dying else []:
+            s.primary().client().admin.command("killAllSessions", [])
         # each document lies on one shard only, once what moved away is cleaned up
         for n in NAMES:
             end = time.time() + 40
@@ -157,7 +160,8 @@ class Pieces:
                 if not both and sum(map(len, on)) == want:
                     break
                 if time.time() > end:
-                    bad.append(f"{n}: {len(both)} documents are on both shards, {sum(map(len, on))} on the shards and {want} through the router")
+                    left = [(s.name, list(s.primary().client().config.rangeDeletions.find()), s.primary().client().admin.command("serverStatus")["metrics"]["cursor"]["open"]) for s in self.rs.sets[:2]]
+                    bad.append(f"{n}: {len(both)} documents are on both shards, {sum(map(len, on))} on the shards and {want} through the router; still to clean and open cursors: {left}")
                     break
                 time.sleep(0.5)
             for s in self.rs.sets[:2]:
