@@ -66,6 +66,18 @@ pub fn names() -> &'static [&'static str] {
 pub fn place(name: &str) -> Option<usize> {
     names().binary_search(&name).ok()
 }
+/// The same, without a search for the most frequent ones.
+pub fn hot(name: &str) -> Option<usize> {
+    static HOT: LazyLock<[Option<usize>; 5]> = LazyLock::new(|| ["find", "insert", "update", "delete", "getMore"].map(place));
+    match name {
+        "find" => HOT[0],
+        "insert" => HOT[1],
+        "update" => HOT[2],
+        "delete" => HOT[3],
+        "getMore" => HOT[4],
+        _ => place(name),
+    }
+}
 /// Is this a command for the admin database alone?
 pub fn admin_only(name: &str) -> bool {
     static NAMES: LazyLock<Vec<bool>> = LazyLock::new(|| TABLE.lines().map(|l| l.split_once(' ').is_some_and(|(_, r)| r.starts_with('a'))).collect());

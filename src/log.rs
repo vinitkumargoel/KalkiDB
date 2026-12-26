@@ -1329,6 +1329,7 @@ impl Log {
         if at.0 == 0 || self.synced() >= upto && sealed.is_empty() && !stopping {
             return at;
         }
+        let _work = crate::waits::work(crate::waits::Work::Flush);
         let mark = !sealed.is_empty() || stopping;
         let run = || -> io::Result<()> {
             for (f, next) in sealed {

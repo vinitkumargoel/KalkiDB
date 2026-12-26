@@ -23,6 +23,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/audit.py` | the serious bugs that an audit of the source found: memory and time that nothing counted, depth, rights, and what sets and clusters lost |
 | `tests/dashboard.mjs` | uses the dashboard in a browser: every screen, both themes, desktop to phone, values that try to become part of the page |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
+| `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
 | `tests/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |
 | `tests/faults.py` | faults that once hid damage, lost confirmed writes or kept a server from starting: damaged records, a catalog or a segment that was not flushed, unreadable pages, memory running out, a first copy that never ended |

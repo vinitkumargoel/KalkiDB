@@ -9,7 +9,7 @@ use crate::query::{Cmp, M, P, Path};
 use crate::server::say;
 use crate::status::{self, Event};
 use crate::store::{Coll, Db, Step};
-use crate::{gate, params, state, work};
+use crate::{gate, params, state, waits, work};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -120,6 +120,7 @@ impl Job {
 /// Deletes all that is due. The rules take turns, so that a large collection does not keep the others waiting.
 fn pass(db: &Db, over: &Arc<AtomicBool>) {
     status::note(Event::TtlPass, 1);
+    let _work = waits::work(waits::Work::Expire);
     crate::expr::set_now(now_ms());
     let Ok(cat) = db.catalog() else { return };
     let all: Vec<Arc<Coll>> = cat.colls.values().cloned().collect();

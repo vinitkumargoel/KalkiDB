@@ -153,6 +153,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 ## Learn more
 
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
+- [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
 - [Compatibility](docs/compatibility.md): what works, feature by feature
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
 - [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means

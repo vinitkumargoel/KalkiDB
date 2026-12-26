@@ -47,6 +47,7 @@ use crate::txn::{self, Held};
 use crate::update::{Update, new_oid};
 use crate::upkeep;
 use crate::users;
+use crate::waits;
 use crate::work;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -76,8 +77,8 @@ pub struct OpInfo {
     pub ns: String,
     pub command: Vec<u8>,
     pub killed: Arc<AtomicBool>,
-    /// Does it wait for a transaction to end?
-    pub waits: Arc<AtomicBool>,
+    /// What it waits for now.
+    pub waits: Arc<waits::Now>,
     /// The plan and the description of the cursor it reads on with.
     pub cursor: Mutex<(String, Vec<u8>)>,
 }
@@ -876,6 +877,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
+    let before = waits::begin(name);
     let start = (profiling || weight > 0).then(Instant::now);
     let about = crate::recent::clock();
     let op = if pooled {
@@ -887,7 +889,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         let ns = format!("{db}.{}", coll.unwrap_or(whole));
         let command = shown(name, body);
         cx.run.gone = matches!(name, "find" | "getMore" | "aggregate" | "count" | "distinct" | "explain" | "validate").then(|| cx.sess.gone.clone());
-        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now(), kind: op_kind(name), ns, command, killed, waits: work::waits(), cursor: Mutex::default() };
+        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now().checked_sub(before).unwrap_or_else(Instant::now), kind: op_kind(name), ns, command, killed, waits: waits::show(), cursor: Mutex::default() };
         srv.ops.lock().unwrap().insert(id, Arc::new(i));
         Some(Listed(srv, id))
     } else {
@@ -949,7 +951,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let mut unmet = false;
     let failed = match r {
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
-        Err(e) if e.code == LATER => return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster")),
+        Err(e) if e.code == LATER => {
+            waits::over();
+            return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster"));
+        }
         Err(e) => {
             // a command that got as far as running waits for its concern even so
             let short = match (&cx.concern, &srv.repl) {
@@ -1129,11 +1134,12 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         stats.add(status::TIMEOUTS, 1);
     }
     if profiling && !crate::gate::shut() {
-        admin::profile(&mut cx, start.unwrap().elapsed(), o.len() - mark, failed.as_ref());
+        admin::profile(&mut cx, start.unwrap().elapsed() + before, o.len() - mark, failed.as_ref());
     }
-    if let Some(took) = crate::recent::slow_since(about, start) {
+    if let Some(took) = crate::recent::slow_since(about, start, before) {
         crate::recent::keep(&mut cx, took, o.len() - mark, failed.as_ref());
     }
+    waits::over();
     let exact = opt_str(opt_doc(body, "readConcern"), "level") == Some("linearizable");
     if !several && (exact || cx.concern.as_ref().is_some_and(|c| c.j || c.majority())) {
         cx.lsn = srv.db.log.written();
@@ -1162,7 +1168,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             }
             let until = (concern.most > 0).then(|| Instant::now() + Duration::from_millis(concern.most as u64));
             cx.lsn = if concern.j && !concern.majority() { now } else { 0 };
-            let w = Owed { ts: srv.db.log.last().ts, term: r.term(), concern, until, at: 0, doc: 0, whole: exact, retry: txn == Some(false) || ends };
+            let w = Owed { ts: srv.db.log.last().ts, term: r.term(), concern, until, at: 0, doc: 0, whole: exact, retry: txn == Some(false) || ends, since: Instant::now(), tail: None };
             if !matches!(r.settled(srv, &w), Some(Ok(()))) {
                 srv.db.log.ask_sync(srv.db.log.written());
                 owes = Some(Box::new(w));
@@ -1195,6 +1201,15 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if part == Part::Router {
         mesh::put_times(o);
     }
+    if (cx.lsn > 0 || owes.is_some()) && crate::recent::watched() {
+        // the reply is held back until the write is safe, by a thread that no longer has the command
+        let ns = cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd"), |c| format!("{db}.{c}")));
+        let tail = waits::Tail { name: name.into(), ns, who: cx.sess.who.clone() };
+        match &mut owes {
+            Some(w) => w.tail = Some(tail),
+            None => waits::set_tail(tail),
+        }
+    }
     match owes {
         Some(w) => Ran::Owes(cx.lsn, w),
         None => Ran::Done(cx.lsn),
@@ -1216,6 +1231,7 @@ struct Listed<'a>(&'a Server, i64);
 impl Drop for Listed<'_> {
     fn drop(&mut self) {
         self.0.ops.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        waits::hide();
     }
 }
 pub fn op_kind(name: &str) -> &'static str {
@@ -1457,6 +1473,7 @@ impl<'a> Cx<'a> {
             {
                 if t > log.ts.load(Acquire) {
                     if !log.can_write() {
+                        waits::sleeps(waits::Why::Members);
                         return Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
                     }
                     txn::reach(self.srv, t, "afterClusterTime")?;
@@ -1515,6 +1532,7 @@ impl<'a> Cx<'a> {
             return Ok(());
         }
         db.log.ask_sync(db.log.written());
+        waits::sleeps(waits::Why::Members);
         Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
     }
     /// Must clients name a version of the API, and has this one not? Other members of a cluster need not.
