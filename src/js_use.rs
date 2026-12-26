@@ -107,7 +107,7 @@ impl Call {
                 _ => constant(&x).or_else(|e| if e.code == 0 { err(4544701, format!("$accumulator '{k}' must be a constant expression")) } else { Err(e) })?,
             };
             let Some(s) = source(&v.el()) else { return err(4544702, format!("$accumulator '{k}' must be a String or Code")) };
-            *to = Some(Func::new(&s));
+            *to = Some(Func::new(&s)).filter(|_| !s.is_empty() || k == "finalize");
         }
         let need = |code: i32, k: &str| Err { code, msg: format!("$accumulator missing required argument '{k}'"), extra: vec![] };
         let init = init.ok_or_else(|| need(4544707, "init"))?;

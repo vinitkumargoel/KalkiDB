@@ -1,5 +1,6 @@
 //! Aggregation pipelines. Documents are pushed through the stages one at a time.
-use crate::acc::{AccDef, St, accs};
+use crate::acc::{AccDef, St};
+use crate::acc_parse::accs;
 use crate::bson::*;
 use crate::err::*;
 use crate::exec::{Cursor, Query, Run, sort_key, values};
@@ -8,7 +9,8 @@ use crate::geonear::{self, GeoNear};
 use crate::project::Proj;
 use crate::query::{self, Cmp, M, P, Path, key_str};
 use crate::store::{Db, MAX_DOC};
-use crate::window::{Win, window, windows};
+use crate::window::windows;
+use crate::window_parse::{self, Win};
 use crate::work::{self, Mem};
 use std::collections::HashMap;
 
@@ -59,6 +61,11 @@ const MAX_STAGES: usize = 1000;
 
 
 pub fn parse(p: &El) -> Res<Vec<Stage>> {
+    let mut v = parse_part(p)?;
+    crate::slots::mark(p, &mut v)?;
+    Ok(v)
+}
+fn parse_part(p: &El) -> Res<Vec<Stage>> {
     if p.t != ARRAY {
         return err(TYPE, "'pipeline' option must be specified as an array");
     }
@@ -99,7 +106,8 @@ fn field_path(name: &str, e: Option<El>) -> Res<Path> {
     }
 }
 fn sub(e: Option<El>, inside: &str) -> Res<Vec<Stage>> {
-    let v = e.map_or(Ok(vec![]), |p| parse(&p))?;
+    let read = if inside == "$unionWith" { parse } else { parse_part };
+    let v = e.map_or(Ok(vec![]), |p| read(&p))?;
     if inside == "$facet" && v.iter().any(|s| matches!(s, Stage::GeoNear(_))) {
         return err(40600, "$geoNear is not allowed to be used within a $facet stage");
     }
@@ -200,14 +208,7 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
             }
             Stage::Facet(iter(d).map(|x| Ok((key_str(x.key)?.to_string(), sub(Some(x), name)?))).collect::<Res<_>>()?)
         }
-        "$setWindowFields" => {
-            let d = want_doc(name, e)?;
-            let sort = get(d, b"sortBy").map_or(Ok(vec![]), |s| expr::parse_sort(&s))?;
-            let by = get(d, b"partitionBy").map_or(Ok(Ex::Const(V::null())), |x| expr::parse(&x))?;
-            let Some(o) = get(d, b"output").filter(|o| o.t == DOC) else { return err(PARSE, "$setWindowFields requires an 'output' object") };
-            let out = iter(o.v).map(|x| window(&x, &sort)).collect::<Res<_>>()?;
-            Stage::Window { by, sort, out }
-        }
+        "$setWindowFields" => window_parse::stage(e)?,
         "$sample" => match get(want_doc(name, e)?, b"size").filter(|s| s.is_num()) {
             Some(n) if n.as_f64() > 0.0 => Stage::Sample(n.as_i64().unwrap_or(1) as usize),
             _ => return err(28747, "size argument to $sample must be a positive integer"),
@@ -250,7 +251,7 @@ fn other(stage: &str, e: Option<El>, pipe: &[Stage]) -> Res<String> {
 // ---- running ----
 
 #[derive(Default)]
-struct Hash64(u64);
+pub struct Hash64(u64);
 impl std::hash::Hasher for Hash64 {
     fn write(&mut self, _: &[u8]) {}
     fn write_u64(&mut self, x: u64) {
@@ -260,7 +261,7 @@ impl std::hash::Hasher for Hash64 {
         self.0
     }
 }
-type ByHash = HashMap<u64, u32, std::hash::BuildHasherDefault<Hash64>>;
+pub type ByHash = HashMap<u64, u32, std::hash::BuildHasherDefault<Hash64>>;
 #[derive(Default)]
 struct Groups {
     find: ByHash,
@@ -556,11 +557,11 @@ impl Op {
                 sink(buf, env)?;
             }
             (Stage::Group(_, accs), Work::Groups(g)) => {
-                for (id, _, st) in g.list {
+                for (id, _, mut st) in g.list {
                     buf.clear();
                     let d = buf.begin();
                     buf.raw(id.t, b"_id", &id.b);
-                    for (a, s) in accs.iter().zip(&st) {
+                    for (a, s) in accs.iter().zip(&mut st) {
                         let v = a.finish(s)?;
                         buf.raw(v.t, a.name.as_bytes(), &v.b);
                         work::room(buf.len())?;
@@ -832,7 +833,7 @@ impl Agg {
         if matches!(q.filter, M::True)
             && q.hint.is_none()
             && let Some(Stage::Group(Key::Ex(Ex::Const(id)), acc)) = stages.first()
-            && acc.iter().all(|a| a.op == "$sum" && matches!(&a.arg, Ex::Const(v) if v.el().is_int()))
+            && acc.iter().all(|a| a.op == crate::acc::Op::Sum && matches!(&a.arg, Ex::Const(v) if v.el().is_int()))
         {
             let n = c.look()?.ids.count as i64;
             let id = id.clone();

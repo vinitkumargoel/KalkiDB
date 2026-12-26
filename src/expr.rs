@@ -423,6 +423,9 @@ fn type_err<T>(op: &str, what: &str, e: &El) -> Res<T> {
 pub fn add(a: &El, b: &El) -> V<'static> {
     arith(a, b, i64::checked_add, |x, y| x + y, Dec::add)
 }
+pub fn subtract(a: &El, b: &El) -> V<'static> {
+    arith(a, b, i64::checked_sub, |x, y| x - y, Dec::sub)
+}
 pub fn multiply(a: &El, b: &El) -> V<'static> {
     arith(a, b, i64::checked_mul, |x, y| x * y, Dec::mul)
 }
