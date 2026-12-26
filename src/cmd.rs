@@ -850,9 +850,9 @@ impl<'a> Cx<'a> {
         d
     }
     fn did(&mut self, i: usize) {
-        let n = self.stmt(i);
-        if let Some(h) = &mut self.held {
-            h.did(n);
+        if self.held.is_some() {
+            let n = self.stmt(i);
+            self.held.as_mut().unwrap().did(n);
         }
     }
     /// How an answer to a write begins.
