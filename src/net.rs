@@ -275,6 +275,12 @@ fn read_spare(sock: &TcpStream, v: &mut Vec<u8>, want: usize) -> io::Result<usiz
     }
 }
 
+/// Connections a loop may have to look out for messages instead of sleeping, and for how long it does.
+const FEW: usize = 4;
+const LINGER: Duration = Duration::from_micros(50);
+/// A flush that takes longer is not for a network thread, for a while.
+const SLOW: Duration = Duration::from_millis(2);
+const REST: Duration = Duration::from_secs(1);
 /// One event loop with its connections.
 struct Loop {
     me: Arc<Worker>,
@@ -298,6 +304,19 @@ struct Loop {
     owed: Vec<usize>,
     all: Vec<Arc<Worker>>,
     rounds: u32,
+    /// Times in a row that looking for the next message before sleeping was in vain.
+    vain: u32,
+    /// This thread leaves flushing to the other one until then, because the disk was slow.
+    slow: Option<Instant>,
+}
+/// Flushes for one of few connections. Waking the thread that does it for many costs a client that writes alone more than it
+/// gains. The others wait meanwhile, so a slow disk is left to that thread.
+fn sync_alone(log: &crate::log::Log, slow: &mut Option<Instant>) {
+    let t = Instant::now();
+    if slow.is_none_or(|s| s <= t) {
+        log.sync();
+        *slow = (t.elapsed() > SLOW).then(|| t + REST);
+    }
 }
 /// What handling a connection's input led to.
 enum Next {
@@ -424,6 +443,9 @@ impl Loop {
             }
         }
         if self.out.len() > start {
+            if wait > self.srv.db.log.synced() && self.srv.repl.is_none() && self.me.conns.load(Relaxed) <= FEW && self.parked.is_empty() {
+                sync_alone(&self.srv.db.log, &mut self.slow);
+            }
             let late = wait > self.srv.db.log.synced();
             if late || owes.is_some() {
                 let by = c.out.len() as isize - start as isize;
@@ -445,6 +467,24 @@ impl Loop {
             self.sleep(fd, s);
         }
         (used, Next::Go)
+    }
+    /// Few clients that wait for each answer send the next message at once. Seeing it without having slept saves much of
+    /// its time, but costs that of a processor: it is only done while it helps.
+    fn linger(&mut self, evs: &mut [libc::epoll_event]) -> usize {
+        if self.me.conns.load(Relaxed) > FEW || self.rounds == 0 || self.vain >= 3 && self.rounds % 64 != 0 {
+            return 0;
+        }
+        let t = Instant::now();
+        while t.elapsed() < LINGER {
+            if let Ok(r) = self.me.ep.wait(evs, 0)
+                && !r.is_empty()
+            {
+                self.vain = 0;
+                return r.len();
+            }
+        }
+        self.vain += 1;
+        0
     }
     fn read(&mut self, fd: usize) -> Next {
         let c = self.conns[fd].as_mut().unwrap();
@@ -794,10 +834,13 @@ impl Loop {
         let mut evs = vec![libc::epoll_event { events: 0, u64: 0 }; 256];
         let me = self.me.clone();
         loop {
-            let ready = match me.ep.wait(&mut evs, self.patience()) {
-                Ok(r) => r,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+            let ready = match self.linger(&mut evs) {
+                0 => match me.ep.wait(&mut evs, self.patience()) {
+                    Ok(r) => r,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                },
+                n => &evs[..n],
             };
             if self.srv.quit.load(Acquire) {
                 return Ok(());
@@ -998,7 +1041,7 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
     }
     let mut hands = vec![];
     for (i, me) in all.iter().enumerate() {
-        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], asleep: vec![], calm: vec![], turn: 0, first: Instant::now(), owed: vec![], all: all.clone(), rounds: 0 };
+        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], asleep: vec![], calm: vec![], turn: 0, first: Instant::now(), owed: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None };
         let listeners = if i == 0 { std::mem::take(&mut listeners) } else { vec![] };
         hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listeners))?);
     }
