@@ -14,8 +14,10 @@ What to know before you move an application over. [compatibility.md](compatibili
 
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds and 45 MB.
-- **Nothing is spilled to disk.** A stage that sorts or groups may hold 512 MB, and all of them a third of the machine's memory; past that
-  the query fails, also with `allowDiskUse`. The memory goes back to the system about a second after the query.
+- **Only sorts go to disk.** A sort that needs more than 100 MB, or more than an eighth of a small machine's memory, goes on in a file without a
+  name in the data folder, unless `allowDiskUse` is false. On a `mongos` router it can't. Every other stage, such as `$group`, and the results of a pipeline
+  that ends in one of these stages may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
+  The memory goes back to the system about a second after the query.
 - No compression of data files.
 - At most 512 GB of data files.
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
