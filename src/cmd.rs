@@ -209,8 +209,8 @@ impl Server {
                     return stop();
                 }
             }
-            crate::recent::tick(self);
             crate::unread::tidy();
+            crate::recent::tick(self);
             if crate::gate::shut() {
                 continue;
             }
