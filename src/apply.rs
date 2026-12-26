@@ -4,6 +4,7 @@ use crate::cmd::{Cx, Need, Spec, ready, spec as command};
 use crate::err::*;
 use crate::exec::MOVED;
 use crate::expr::json;
+use crate::mvcc::WAIT;
 use crate::query::{M, key_str};
 use crate::rights::On;
 use crate::store::{Coll, NEXT_UUID};
@@ -194,17 +195,24 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     }
     let rid = d.find_id(log, &id);
     let mut buf = vec![];
-    match (op, rid) {
-        ("i", None) => d.insert(log, &c, ready(doc, false, &mut buf)?).map(|_| ())?,
-        ("i", Some(rid)) => d.replace(log, &c, rid, ready(doc, false, &mut buf)?)?,
-        ("d", Some(rid)) => d.remove(log, &c, rid)?,
-        ("d", None) => {}
+    let r = match (op, rid) {
+        ("i", None) => ready(doc, false, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ()),
+        ("i", Some(rid)) => ready(doc, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x)),
+        ("d", Some(rid)) => d.remove(log, &c, rid),
+        ("d", None) => Ok(()),
         (_, None) => return trouble(),
         (_, Some(rid)) => {
             let new = changed(d.doc(log, rid).unwrap(), doc)?;
-            d.replace(log, &c, rid, ready(&new, false, &mut buf)?)?;
+            ready(&new, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x))
         }
+    };
+    if matches!(&r, Err(e) if e.code == WAIT) {
+        // an open transaction changed it: try again when that has ended
+        drop(d);
+        cx.srv.db.wait()?;
+        return err(MOVED, "");
     }
+    r?;
     cx.run.changes += 1;
     Ok(())
 }

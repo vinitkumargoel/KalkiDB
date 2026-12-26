@@ -3,7 +3,7 @@ use crate::auth::{Mech, X509};
 use crate::bson::*;
 use crate::cmd::{Cx, generic};
 use crate::err::*;
-use crate::tls;
+use crate::{mvcc, tls, txn};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{LazyLock, RwLock};
@@ -94,6 +94,13 @@ impl Param {
         let was = self.get();
         if self.name == "notablescan" {
             NO_SCAN.store(v.el().truthy(), Relaxed);
+        }
+        let n = v.el().as_i64().unwrap_or(0);
+        match self.name {
+            "transactionLifetimeLimitSeconds" => txn::LIFETIME.store(n as u64, Relaxed),
+            "maxTransactionLockRequestTimeoutMillis" => txn::LOCK_WAIT.store(n, Relaxed),
+            "minSnapshotHistoryWindowInSeconds" => mvcc::WINDOW.store(n as u64, Relaxed),
+            _ => {}
         }
         SET.write().unwrap().insert(self.name, v);
         was

@@ -4,10 +4,12 @@ use crate::auth::{self, Scram, X509};
 use crate::bson::*;
 use crate::check;
 use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, Who, find_query, hint, op_kind, open_agg, open_cursor, shown};
+use crate::collation;
 use crate::err::*;
-use crate::exec::{self, Cursor, Query, Run, check_live, now_ms};
+use crate::exec::{self, find_any, Cursor, Query, Run, check_live, now_ms};
 use crate::expr::json;
 use crate::index::Def;
+use crate::options::{self, Check, Options, View, invalid};
 use crate::plan::{Access, Plan};
 use crate::query::{self, M};
 use crate::rights::{self, On};
@@ -16,6 +18,7 @@ use crate::state;
 use crate::status::{self, Event};
 use crate::store::{Coll, Data, Db, Profile, id_key, put_roles};
 use crate::users;
+use crate::{repl, session, txn};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering::*};
 use std::time::Duration;
@@ -28,10 +31,10 @@ pub fn spec(name: &str) -> Option<Spec> {
     Some(match name {
         "hello" | "isMaster" | "ismaster" => Spec(hello, None, false),
         "ping" => Spec(nothing, None, false),
-        "refreshSessions" | "abortTransaction" | "commitTransaction" => Spec(nothing, Signed, false),
+        "refreshSessions" => Spec(session::refresh, Signed, false),
         "startSession" => Spec(start_session, Signed, false),
-        "endSessions" | "killSessions" => Spec(end_sessions, Signed, false),
-        "killAllSessions" => Spec(end_all_sessions, Cluster("killAnySession"), false),
+        "endSessions" | "killSessions" => Spec(session::end, Signed, false),
+        "killAllSessions" | "killAllSessionsByPattern" => Spec(session::end_all, Cluster("killAnySession"), false),
         "saslStart" => Spec(sasl_start, None, false),
         "saslContinue" => Spec(sasl_continue, None, false),
         "authenticate" => Spec(authenticate, None, false),
@@ -39,7 +42,19 @@ pub fn spec(name: &str) -> Option<Spec> {
         "logout" => Spec(logout, Signed, false),
         "whatsmyuri" => Spec(whatsmyuri, Signed, false),
         "connectionStatus" => Spec(connection_status, None, false),
-        "replSetGetStatus" => Spec(repl_status, Cluster("replSetGetStatus"), false),
+        "replSetGetStatus" => Spec(repl::status, Cluster("replSetGetStatus"), false),
+        "replSetInitiate" => Spec(repl::initiate, Cluster("replSetConfigure"), true),
+        "replSetReconfig" => Spec(repl::reconfig, Cluster("replSetConfigure"), true),
+        "replSetGetConfig" => Spec(repl::get_config, Cluster("replSetGetConfig"), false),
+        "replSetStepDown" => Spec(repl::stepdown, Cluster("replSetStateChange"), true),
+        "replSetStepUp" => Spec(repl::stepup, Cluster("replSetStateChange"), true),
+        "replSetFreeze" => Spec(repl::freeze, Cluster("replSetStateChange"), false),
+        "replSetMaintenance" => Spec(repl::maintenance, Cluster("replSetStateChange"), false),
+        "replSetSyncFrom" => Spec(repl::sync_from, Cluster("replSetStateChange"), false),
+        "replSetAbortPrimaryCatchUp" => Spec(repl::abort_catch_up, Cluster("replSetStateChange"), false),
+        "replSetResizeOplog" => Spec(repl::resize_oplog, Cluster("replSetResizeOplog"), false),
+        "replSetGetRBID" => Spec(repl::rollback_id, Cluster("internal"), false),
+        "_isSelf" => Spec(repl::is_self, None, false),
         "listDatabases" => Spec(list_databases, Signed, true),
         "listCollections" => Spec(list_collections, Signed, false),
         "listIndexes" => Spec(list_indexes, Ns("listIndexes"), false),
@@ -78,23 +93,6 @@ fn start_session(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("timeoutMinutes", 30);
     Ok(())
 }
-/// Closes the cursors of the sessions named. Users reach only their own.
-fn end_sessions(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    if cx.arg.t != ARRAY {
-        return err(TYPE, format!("BSON field '{0}.{0}' is the wrong type '{1}', expected type 'array'", cx.name, type_name(cx.arg.t)));
-    }
-    let ids: Vec<&[u8]> = cx.arg.items().filter_map(|s| get(s.v, b"id")).map(|e| e.v).collect();
-    if !ids.is_empty() {
-        cx.srv.cursors.lock().unwrap().retain(|_, c| !(c.owned_by(&cx.sess.users) && c.session.as_ref().is_some_and(|s| ids.contains(&&s[..]))));
-    }
-    Ok(())
-}
-fn end_all_sessions(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let who: Vec<(&str, &str)> = cx.arg.items().map(|u| (opt_str(u.v, "user").unwrap_or(""), opt_str(u.v, "db").unwrap_or(""))).collect();
-    cx.srv.cursors.lock().unwrap().retain(|_, c| c.session.is_none() || !who.is_empty() && !who.iter().any(|(u, d)| c.owned_by(&[(u.to_string(), d.to_string())])));
-    Ok(())
-}
-
 // ---- connection and sign-in ----
 
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -103,10 +101,30 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(c) = get(cx.body, b"client") {
         cx.srv.introduce(&cx.sess.who, c.v);
     }
+    let (seen, most) = (get(cx.body, b"topologyVersion").filter(|e| e.t == DOC), get(cx.body, b"maxAwaitTimeMS").and_then(|e| e.as_i64()));
+    match (seen, most) {
+        (Some(_), None) => return err(31368, "A request with a 'topologyVersion' must include 'maxAwaitTimeMS'"),
+        (None, Some(_)) => return err(31368, "A request with 'maxAwaitTimeMS' must include a 'topologyVersion'"),
+        (Some(_), Some(m)) if m < 0 => return err(31373, "maxAwaitTimeMS must be a non-negative integer"),
+        (Some(v), Some(m)) => {
+            // tells of a change as soon as there is one
+            if let Some(r) = &cx.srv.repl
+                && get(v.v, b"processId").is_some_and(|p| p.v == r.process)
+                && opt_int(v.v, "counter", -1) == r.counter.load(Acquire) as i64
+                && let Some(wait) = cx.later(Duration::from_millis(m as u64))
+            {
+                return Err(wait);
+            }
+        }
+        _ => {}
+    }
     if opt_bool(cx.body, "helloOk", false) {
         o.bool("helloOk", true);
     }
-    o.bool(if old { "ismaster" } else { "isWritablePrimary" }, true);
+    match &cx.srv.repl {
+        Some(r) => r.hello(cx.srv, old, o),
+        None => o.bool(if old { "ismaster" } else { "isWritablePrimary" }, true),
+    }
     o.i32("maxBsonObjectSize", crate::store::MAX_DOC as i32);
     o.i32("maxMessageSizeBytes", crate::cmd::MAX_MSG as i32);
     o.i32("maxWriteBatchSize", 100_000);
@@ -263,9 +281,6 @@ fn connection_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 pub fn host() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map_or("localhost".into(), |s| s.trim().into())
-}
-fn repl_status(_: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    err(76, "not running with --replSet")
 }
 fn fsync(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if opt_bool(cx.body, "lock", false) {
@@ -450,30 +465,29 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut x = vec![];
         let d = x.begin();
         x.str("name", c.name());
-        x.str("type", "collection");
+        let kept = c.options();
+        x.str("type", kept.kind());
         if !name_only {
-            let p = x.begin_el(DOC, b"options");
-            if let Some((s, m)) = c.capped {
-                x.bool("capped", true);
-                x.int("size", s);
-                if m > 0 {
-                    x.int("max", m);
-                }
-            }
-            x.end(p);
+            x.doc("options", &kept.to_doc());
             let i = x.begin_el(DOC, b"info");
-            x.bool("readOnly", false);
-            x.raw(BIN, b"uuid", &[&[16, 0, 0, 0, 4][..], &c.uuid].concat());
+            x.bool("readOnly", c.is_view());
+            if !c.is_view() {
+                x.raw(BIN, b"uuid", &[&[16, 0, 0, 0, 4][..], &c.uuid].concat());
+            }
             x.end(i);
-            x.doc("idIndex", &id_spec());
+            if kept.kind() == "collection" && kept.clustered.is_none() {
+                x.doc("idIndex", &id_spec(c.rule));
+            }
         }
         x.end(d);
         if filter.matches(&x) {
             v.push(x);
         }
     }
-    if cx.db == "admin" {
-        for n in users::system_names(&*cx.srv.db.catalog()?).into_iter().filter(|n| !own || rights::any_on(&cx.sess.privs, &On::Ns("admin", n))) {
+    {
+        let cat = cx.srv.db.catalog()?;
+        let names = if cx.db == "admin" { users::system_names(&cat) } else { vec![] };
+        for n in names.into_iter().filter(|n| !own || rights::any_on(&cx.sess.privs, &On::Ns(cx.db, n))) {
             let mut x = vec![];
             let d = x.begin();
             x.str("name", n);
@@ -483,7 +497,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 let i = x.begin_el(DOC, b"info");
                 x.bool("readOnly", false);
                 x.end(i);
-                x.doc("idIndex", &id_spec());
+                x.doc("idIndex", &id_spec(None));
             }
             x.end(d);
             if filter.matches(&x) {
@@ -494,12 +508,15 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     open_cursor(cx, Kind::List(v, 0), format!("{}.$cmd.listCollections", cx.db), batch, false, true, o)
 }
-pub fn id_spec() -> Vec<u8> {
+pub fn id_spec(rule: collation::Rule) -> Vec<u8> {
     let mut o = Vec::new();
     let d = o.begin();
     o.i32("v", 2);
     o.doc("key", &id_key());
     o.str("name", "_id_");
+    if let Some(c) = rule {
+        o.doc("collation", &c.to_doc());
+    }
     o.end(d);
     o
 }
@@ -510,12 +527,33 @@ fn need_coll(cx: &Cx, what: &str) -> Res<Arc<Coll>> {
 fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     if let Some(name) = cx.arg.as_str().filter(|n| cx.db == "admin" && users::SYSTEM.contains(n)) {
-        let mut v = vec![id_spec()];
+        let mut v = vec![id_spec(None)];
         v.extend(users::system_index(name));
         return open_cursor(cx, Kind::List(v, 0), format!("admin.{name}"), batch, false, true, o);
     }
     let c = need_coll(cx, "ns does not exist: ")?;
-    let mut v = vec![id_spec()];
+    let kept = c.options();
+    let mut v = match &kept.clustered {
+        _ if c.series => vec![],
+        None => vec![id_spec(c.rule)],
+        Some(name) => {
+            let mut o = vec![];
+            let d = o.begin();
+            o.i32("v", 2);
+            o.doc("key", &id_key());
+            o.str("name", name);
+            o.bool("unique", true);
+            if let Some(t) = kept.expire {
+                o.int("expireAfterSeconds", t);
+            }
+            if let Some(c) = c.rule {
+                o.doc("collation", &c.to_doc());
+            }
+            o.bool("clustered", true);
+            o.end(d);
+            vec![o]
+        }
+    };
     v.extend(c.look()?.ready().map(|i| i.def.to_doc()));
     open_cursor(cx, Kind::List(v, 0), c.ns.clone(), batch, false, true, o)
 }
@@ -560,7 +598,7 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
                 o.end(x);
             };
             let start = now_ms() - cx.srv.db.started.elapsed().as_millis() as i64;
-            one("_id_", &id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &id_spec());
+            one("_id_", &id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &id_spec(c.rule));
             for i in d.ready() {
                 one(&i.def.name, &i.def.key_doc, i.uses.load(Relaxed), i.since, &i.def.to_doc());
             }
@@ -574,6 +612,9 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
             for i in ops(cx, all) {
                 op_doc(&i, &me, &mut o);
             }
+            if opt_bool(e.v, "idleSessions", true) {
+                idle_docs(cx, all, &me, &mut o);
+            }
         }
         _ => {}
     }
@@ -581,6 +622,34 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
 }
 fn ops(cx: &Cx, all: bool) -> Vec<Arc<OpInfo>> {
     cx.srv.ops.lock().unwrap().values().filter(|i| all || !cx.srv.auth || i.users == cx.sess.users).cloned().collect()
+}
+/// The open transactions that wait for their client.
+fn idle_docs(cx: &Cx, all: bool, me: &str, o: &mut Vec<u8>) {
+    let mine = txn::user_of(&cx.sess.users);
+    for (k, num, since) in cx.srv.db.sessions.idle() {
+        if !all && cx.srv.auth && k[16..] != mine[..] {
+            continue;
+        }
+        let d = o.begin();
+        o.str("type", "idleSession");
+        o.str("host", me);
+        o.str("desc", "inactive transaction");
+        let s = o.begin_el(DOC, b"lsid");
+        o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &k[..16]].concat());
+        o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &k[16..]].concat());
+        o.end(s);
+        let t = o.begin_el(DOC, b"transaction");
+        let p = o.begin_el(DOC, b"parameters");
+        o.i64("txnNumber", num);
+        o.i32("txnRetryCounter", 0);
+        o.bool("autocommit", false);
+        o.end(p);
+        o.i64("timeOpenMicros", since.elapsed().as_micros() as i64);
+        o.end(t);
+        o.bool("waitingForLock", false);
+        o.bool("active", false);
+        o.end(d);
+    }
 }
 /// Starts the description of a connection, up to the time.
 fn who_doc(id: i64, who: &Who, active: bool, start: i64, me: &str, o: &mut Vec<u8>) {
@@ -726,26 +795,83 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     users::may_create(cx, cx.arg.as_str().unwrap_or(""))?;
     let ns = cx.ns()?;
     let b = cx.body;
-    for k in ["viewOn", "timeseries", "clusteredIndex", "encryptedFields", "expireAfterSeconds", "changeStreamPreAndPostImages"] {
-        if get(b, k.as_bytes()).is_some_and(|e| !(e.t == DOC && !iter(e.v).any(|x| x.truthy()))) {
-            return err(115, format!("create option '{k}' is not supported"));
+    let new = Options::parse(b, &ns)?;
+    let db = &cx.srv.db;
+    if let Some(v) = &new.view {
+        check_view(cx, &ns, v, new.rule)?;
+    }
+    let txn = cx.run.view.as_ref().and_then(|v| v.txn.clone());
+    if let Some(c) = find_any(db, &cx.run, &ns)? {
+        if txn.is_some() {
+            return err(48, format!("Collection {ns} already exists."));
         }
+        let have = c.options();
+        let shown = |o: &Options| json(&El { t: DOC, key: b"", v: &o.to_doc() });
+        let exists = |how: String| err(48, format!("namespace '{ns}' already exists, but {how}"));
+        return match (&have.view, &new.view) {
+            (Some(_), None) => exists("is a view".into()),
+            (None, Some(_)) => exists("is a collection".into()),
+            (Some(a), Some(b)) if a.on != b.on => exists(format!("is a view on {}.{} rather than {}.{}", cx.db, a.on, cx.db, b.on)),
+            (Some(a), Some(b)) if a.pipeline != b.pipeline => {
+                let j = |p: &[u8]| json(&El { t: DOC, key: b"", v: p });
+                exists(format!("with pipeline {} rather than {}", j(&a.pipeline), j(&b.pipeline)))
+            }
+            _ if have.to_doc() == new.to_doc() => Ok(()),
+            _ => exists(format!("with different options: {}, requested: {}", shown(&have), shown(&new))),
+        };
     }
-    if get(b, b"validator").is_some_and(|v| v.t == DOC && !is_empty(v.v)) {
-        return err(115, "document validation is not supported");
-    }
-    let capped = if opt_bool(b, "capped", false) {
-        match get(b, b"size").and_then(|s| s.as_i64()) {
-            Some(s) if s > 0 => Some((s.max(4096), opt_int(b, "max", 0))),
-            _ => return err(72, "the 'size' field is required when 'capped' is true"),
+    if let Some(t) = txn {
+        if new.view.is_some() || new.series.is_some() {
+            return err(263, format!("Cannot create a {} in a multi-document transaction.", if new.view.is_some() { "view" } else { "time-series collection" }));
         }
-    } else {
-        None
-    };
-    if cx.srv.db.coll(&ns)?.is_some_and(|c| c.capped != capped) {
-        return err(48, format!("namespace {ns} already exists, but with different options"));
+        return t.make(db, &ns, new).map(|_| ());
     }
-    cx.srv.db.create(&ns, capped).map(|_| ())
+    let series = new.series.clone();
+    let c = db.create(&ns, new)?;
+    if let Some(s) = series.filter(|s| s.meta.is_some()) {
+        // the index MongoDB gives them
+        let mut d = vec![];
+        let a = d.begin();
+        let k = d.begin_el(DOC, b"key");
+        d.i32(s.meta.as_deref().unwrap(), 1);
+        d.i32(&s.time, 1);
+        d.end(k);
+        d.str("name", &format!("{}_1_{}_1", s.meta.as_deref().unwrap(), s.time));
+        d.end(a);
+        c.build_index(&db.log, Def::parse(&d)?, compare, &mut || Ok(()))?;
+        db.save(&db.change_catalog())?;
+    }
+    Ok(())
+}
+/// Refuses a view that would lead back to itself or sort strings another way than what it is on.
+fn check_view(cx: &Cx, ns: &str, v: &View, rule: collation::Rule) -> Res<()> {
+    /// Follows everything a view reads, depth first.
+    fn follow(cx: &Cx, ns: &str, v: &View, rule: collation::Rule, path: &mut Vec<String>, seen: &mut Vec<String>) -> Res<()> {
+        let mut on = vec![v.on.clone()];
+        crate::cmd::others(&El { t: ARRAY, key: b"", v: &v.pipeline }, &mut on);
+        for n in on {
+            let next = format!("{}.{n}", cx.db);
+            path.push(next.clone());
+            if next == ns {
+                return err(5, format!("View cycle detected: {}", path.join(" => ")));
+            }
+            if path.len() > 22 {
+                return err(165, format!("View depth limit exceeded; maximum depth is 20: {}", path.join(" => ")));
+            }
+            if !seen.contains(&next)
+                && let Some(c) = cx.srv.db.any(&next)?.filter(|c| c.is_view())
+            {
+                if !collation::same(c.rule, rule) {
+                    return err(167, format!("View {ns} has conflicting collation with view {next}"));
+                }
+                follow(cx, ns, c.options().view.as_ref().unwrap(), rule, path, seen)?;
+                seen.push(next);
+            }
+            path.pop();
+        }
+        Ok(())
+    }
+    follow(cx, ns, v, rule, &mut vec![ns.to_string(), ns.to_string()], &mut vec![])
 }
 fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
@@ -757,7 +883,9 @@ fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if let Some(n) = cx.srv.db.drop_coll(&ns)? {
         let own = cx.arg.as_str() == Some("system.profile"); // MongoDB gives this one no index
-        o.int("nIndexesWas", if own { 0 } else { n as i64 });
+        if n > 0 {
+            o.int("nIndexesWas", if own { 0 } else { n as i64 });
+        }
         o.str("ns", &ns);
     }
     Ok(())
@@ -797,9 +925,40 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     cx.srv.db.rename(from, to, replace)
 }
+/// Refuses the kinds of index a time series does not take.
+fn series_index(d: &Def, t: &options::Series) -> Res<()> {
+    if d.key_doc == id_key() {
+        return bad("The index name '_id_' is reserved for the _id index, which must have key pattern {_id: 1}, found key: { control.min._id: 1, control.max._id: 1 }");
+    }
+    if d.unique {
+        return invalid("Unique indexes are not supported on time-series collections");
+    }
+    let meta = d.key.iter().all(|(p, _)| t.is_meta(&p.s));
+    if d.sparse && !meta {
+        return invalid("Sparse indexes are not supported on time-series measurements");
+    }
+    let mut f = vec![];
+    let on_meta = d.partial.as_ref().is_some_and(|(_, m)| crate::plan::filter_fields(m, &mut f) && f.iter().all(|f| t.is_meta(f)));
+    if d.ttl.is_some() && (!on_meta || d.key[0].0.s != t.time) {
+        return invalid("TTL indexes on time-series collections require a partialFilterExpression on the metaField");
+    }
+    for e in iter(&d.key_doc).filter(|e| e.as_str() == Some("hashed")) {
+        if !t.is_meta(&String::from_utf8_lossy(e.key)) {
+            let k = json(&El { t: DOC, key: b"", v: &d.key_doc });
+            return err(
+                67,
+                format!(
+                    "BadValue: Invalid index spec for time-series collection: {k}. Indexes on measurement fields must be ascending or descending (numbers only), or '2dsphere': {}: \"hashed\"",
+                    String::from_utf8_lossy(e.key)
+                ),
+            );
+        }
+    }
+    Ok(())
+}
 /// Is there already an index like this one? Some(true): the very same; an error: one that clashes.
 fn compare(have: &Def, new: &Def) -> Res<bool> {
-    let ident = |d: &Def| (d.key_doc.clone(), d.partial.as_ref().map(|p| p.0.clone()), d.unique, d.sparse);
+    let ident = |d: &Def| (d.key_doc.clone(), d.partial.as_ref().map(|p| p.0.clone()), d.unique, d.sparse, d.rule.map(|r| r as *const _));
     let (same, opts) = (ident(have) == ident(new), have.ttl == new.ttl);
     let show = |d: &Def| json(&El { t: DOC, key: b"", v: &d.to_doc() });
     let both = || format!("Requested index: {}, existing index: {}", show(new), show(have));
@@ -833,6 +992,22 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let db = &cx.srv.db;
     let specs: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == 16 { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
     let lax = opt_bool(cx.body, "ignoreUnknownIndexOptions", false);
+    let have = db.coll(&ns)?;
+    // an index compares strings as its collection does, unless it says otherwise
+    let specs: Vec<Vec<u8>> = specs
+        .into_iter()
+        .map(|s| match have.as_ref().and_then(|c| c.rule).filter(|_| get(s, b"collation").is_none()) {
+            None => s.to_vec(),
+            Some(r) => {
+                let mut o = vec![];
+                let d = o.begin();
+                iter(s).for_each(|e| o.el(&e));
+                o.doc("collation", &r.to_doc());
+                o.end(d);
+                o
+            }
+        })
+        .collect();
     for s in &specs {
         if let Some(e) = iter(s).find(|e| !lax && !INDEX_OPTIONS.contains(&&String::from_utf8_lossy(e.key)[..])) {
             return err(197, format!("The field '{}' is not valid for an index specification", String::from_utf8_lossy(e.key)));
@@ -840,14 +1015,28 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if opt_str(s, "name").is_none() {
             return err(PARSE, "The 'name' field is a required property of an index specification");
         }
-        Def::parse(s)?;
+        let d = Def::parse(s)?;
+        if let Some(t) = have.as_ref().and_then(|c| c.options().series.clone()) {
+            series_index(&d, &t)?;
+        }
     }
-    let made = db.coll(&ns)?.is_none();
-    let c = db.create(&ns, None)?;
-    let before = c.read().ready().count() + 1;
+    let txn = cx.run.view.as_ref().and_then(|v| v.txn.clone());
+    let made = txn.is_some() || db.coll(&ns)?.is_none();
+    let c = cx.coll_or_new(&ns)?;
+    if let Some(t) = &txn
+        && (!t.made.lock().unwrap().contains_key(&ns) || t.over(c.id).is_some_and(|o| !o.docs.is_empty()))
+    {
+        return err(263, format!("Cannot create new indexes on existing collection {ns} in a multi-document transaction."));
+    }
+    if txn.is_none() {
+        drop(db.take(&c)?); // what open transactions have written was not checked against a new index
+    }
+    let kept = c.options();
+    let own = (!c.series && kept.clustered.is_none()) as usize; // the index on _id
+    let before = c.read().ready().count() + own;
     let mut mine = vec![];
-    let build = || {
-        for s in specs {
+    let mut build = || {
+        for s in &specs {
             let new = Def::parse(s)?;
             if new.key_doc == id_key() {
                 continue;
@@ -864,7 +1053,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 mine.push(name);
             }
         }
-        db.save(&db.change_catalog())
+        if txn.is_some() { Ok(()) } else { db.save(&db.change_catalog()) }
     };
     if let Err(e) = build() {
         // all of them or none
@@ -873,10 +1062,16 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         c.note(&d);
         return Err(e);
     }
-    let after = c.read().ready().count() + 1;
+    let after = c.read().ready().count() + own;
+    if txn.is_none() && after != before {
+        c.altered.store(db.log.last().ts, Release);
+    }
     o.int("numIndexesBefore", before as i64);
     o.int("numIndexesAfter", after as i64);
     o.bool("createdCollectionAutomatically", made);
+    if before != after && cx.srv.repl.is_some() {
+        o.str("commitQuorum", "votingMembers");
+    }
     if before == after {
         o.str("note", "all indexes already exist");
     }
@@ -894,6 +1089,7 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if !matches!(which.t, STR | DOC | ARRAY) || which.items().any(|e| which.t == ARRAY && e.t != STR) {
         return err(TYPE, format!("BSON field 'dropIndexes.index' is the wrong type '{}', expected types '[string, object]'", type_name(which.t)));
     }
+    drop(cx.srv.db.take(&c)?); // open transactions that wrote here end first
     let was;
     let all = which.as_str() == Some("*") || which.t == ARRAY && iter(which.v).any(|e| e.as_str() == Some("*"));
     {
@@ -907,6 +1103,11 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         } else {
             let mut gone = vec![];
             for e in list {
+                if let Some(name) = &d.clustered
+                    && (e.as_str() == Some(name) || e.t == DOC && e.v == id_key())
+                {
+                    return err(5979800, "It is illegal to drop the clusteredIndex");
+                }
                 if e.as_str() == Some("_id_") || e.t == DOC && e.v == id_key() {
                     return err(72, "cannot drop _id index");
                 }
@@ -918,6 +1119,7 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let cat = cx.srv.db.change_catalog();
     cx.srv.db.save(&cat)?;
+    c.altered.store(cx.srv.db.log.last().ts, Release);
     o.int("nIndexesWas", was as i64);
     if all {
         o.str("msg", "non-_id indexes dropped for collection");
@@ -938,16 +1140,76 @@ fn relimit(cx: &Cx, c: &Coll) -> Res<()> {
     cx.srv.db.limit(c, (size.unwrap_or(s), m), true)
 }
 fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let c = need_coll(cx, "ns does not exist: ")?;
-    for k in ["validator", "viewOn", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages"] {
-        if get(cx.body, k.as_bytes()).is_some_and(|e| if e.t == DOC { iter(e.v).any(|x| x.truthy()) } else { e.truthy() }) {
-            return err(115, format!("collMod option '{k}' is not supported"));
+    let (ns, b) = (cx.ns()?, cx.body);
+    let Some(c) = cx.srv.db.any(&ns)? else { return err(NS_NOT_FOUND, format!("namespace does not exist: {ns}")) };
+    let have = c.options();
+    let kind = have.kind();
+    for e in iter(b).skip(1).filter(|e| e.t != NULL) {
+        let k = String::from_utf8_lossy(e.key);
+        match &k[..] {
+            "viewOn" | "pipeline" if kind != "view" => return invalid(format!("option only supported on a view: {k}")),
+            "timeseries" if kind != "timeseries" => return invalid(format!("option only supported on a time-series collection: {k}")),
+            "index" | "validator" | "validationLevel" | "validationAction" | "expireAfterSeconds" | "changeStreamPreAndPostImages" | "cappedSize" | "cappedMax" if kind == "view" => {
+                return invalid(format!("option not supported on a view: {k}"));
+            }
+            "validator" | "validationLevel" | "validationAction" | "changeStreamPreAndPostImages" if kind == "timeseries" => return invalid(format!("option not supported on a time-series collection: {k}")),
+            "expireAfterSeconds" if kind == "collection" && have.clustered.is_none() => return invalid("'expireAfterSeconds' option is only supported on collections clustered by _id"),
+            _ => {}
         }
     }
     cx.fields(&[("index", "o"), ("dryRun", "f"), ("cappedSize", "n"), ("cappedMax", "n")])?;
-    let dry = opt_bool(cx.body, "dryRun", false);
-    if dry && get(opt_doc(cx.body, "index"), b"unique").is_none() {
+    let dry = opt_bool(b, "dryRun", false);
+    if dry && get(opt_doc(b, "index"), b"unique").is_none() {
         return err(72, "dry run mode requires an valid index modification.");
+    }
+    const C: &str = "collMod";
+    let opt = |k: &str| get(b, k.as_bytes()).filter(|e| e.t != NULL);
+    if ["validator", "validationLevel", "validationAction", "changeStreamPreAndPostImages", "timeseries", "expireAfterSeconds", "viewOn", "pipeline"].iter().any(|k| opt(k).is_some()) {
+        let mut new = (*have).clone();
+        if let Some(e) = opt("validator") {
+            if e.t != DOC {
+                return options::wrong(C, "validator", &e, "object");
+            }
+            new.check = Check::parse(e.v, c.rule).map_err(|e| Err { msg: format!("Parsing of collection validator failed :: caused by :: {}", e.msg), ..e })?;
+        }
+        if let Some(e) = opt("validationLevel") {
+            new.level = Some(options::level(C, &e)?);
+        }
+        if let Some(e) = opt("validationAction") {
+            new.action = Some(options::action(C, &e)?);
+        }
+        if ["validator", "validationLevel", "validationAction"].iter().any(|k| opt(k).is_some()) {
+            new.level.get_or_insert(options::Level::Strict);
+            new.action.get_or_insert(options::Action::Error);
+        }
+        if let Some(e) = opt("changeStreamPreAndPostImages") {
+            new.images = options::images(C, &e)?;
+        }
+        if let Some(e) = opt("expireAfterSeconds") {
+            new.expire = options::expiry(&e, "clusteredIndex::expireAfterSeconds")?;
+        }
+        if let Some(e) = opt("timeseries") {
+            if e.t != DOC {
+                return options::wrong(C, "timeseries", &e, "object");
+            }
+            new.series = Some(have.series.as_ref().unwrap().change(e.v)?);
+        }
+        if let Some(v) = &mut new.view {
+            if let Some(e) = opt("viewOn") {
+                v.on = options::view_on(C, &e)?;
+            }
+            v.pipeline = opt("pipeline").map_or(Ok(EMPTY.to_vec()), |e| options::pipeline(C, &e, &ns))?;
+            check_view(cx, &ns, v, c.rule)?;
+        }
+        drop(cx.srv.db.take(&c)?); // what open transactions have written followed the old options
+        cx.srv.db.alter(&c, |o| {
+            *o = new;
+            Ok(())
+        })?;
+        c.altered.store(cx.srv.db.log.last().ts, Release);
+    }
+    if c.is_view() {
+        return Ok(());
     }
     relimit(cx, &c)?;
     let Some(c) = cx.srv.db.coll(&c.ns)? else { return Ok(()) };
@@ -1035,7 +1297,9 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         c.note(&d);
     }
     let cat = cx.srv.db.change_catalog();
-    cx.srv.db.save(&cat)
+    cx.srv.db.save(&cat)?;
+    c.altered.store(cx.srv.db.log.last().ts, Release);
+    Ok(())
 }
 
 // ---- profiler ----
@@ -1065,7 +1329,7 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         // made here, because a command being recorded may run on a thread that must not make it
         let ns = format!("{}.system.profile", cx.db);
         if level > 0 && cx.srv.db.coll(&ns)?.is_none() {
-            cx.srv.db.create(&ns, Some((1 << 20, 0)))?;
+            cx.srv.db.create(&ns, Options { capped: Some((1 << 20, 0)), ..Default::default() })?;
         }
         let mut all = cx.srv.db.profiles.write().unwrap();
         let p = all.entry(cx.db.into()).or_insert(fresh);
@@ -1174,7 +1438,6 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
     let Some(first) = iter(b).next() else { return bad("nothing to explain") };
     let name = query::key_str(first.key)?;
     crate::cmd::known(name, b)?;
-    get(b, b"collation").map_or(Ok(()), |c| crate::cmd::simple(&c))?;
     let coll = first.as_str().unwrap_or("");
     let ns = format!("{}.{coll}", cx.db);
     let acts: &[&str] = match name {
@@ -1190,6 +1453,8 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
     cx.run.settings = state::settings_for(name, b, cx.db);
     let start = std::time::Instant::now();
     let mut n = 0;
+    let c = cx.srv.db.any(&ns)?;
+    crate::cmd::collate(name, b, c.as_deref())?;
     let (mut proj, mut q) = (None, Query::default());
     let mut agg = None;
     match name {
@@ -1210,6 +1475,7 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
                 _ => cx.docs(k)?.0.next().map(<[u8]>::to_vec),
             };
             let s = s.unwrap_or(EMPTY.to_vec());
+            crate::cmd::collate(name, &s, c.as_deref())?;
             q.filter = cx.filter(get(&s, b"q"))?;
             q.hint = hint(&s);
         }
@@ -1228,7 +1494,6 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
         }
         _ => return err(59, format!("Explain failed due to unknown command: {name}")),
     }
-    let c = cx.srv.db.coll(&ns)?;
     let mut shape = Shape { sort: q.sort.clone(), limit: q.limit, skip: q.skip, proj: proj.as_ref().map(|p| p.covered_fields().is_some()), unproject: false };
     if let Some((_, info)) = &agg {
         if let Some((_, sort, limit, skip, _, fields)) = info {
@@ -1339,11 +1604,22 @@ fn winning(p: Option<&Plan>, s: &Shape, c: Option<&Coll>, ran: Option<(i64, &Run
             o.end(d);
         });
     }
+    let clustered = c.is_some_and(|c| c.options().clustered.is_some());
     let leaf = |a: &Access| -> (bool, Vec<u8>) {
         let mut o = vec![];
         let d = o.begin();
         let mut fetch = true;
         match a {
+            Access::Index { name, back, ranges, .. } if clustered && name == "_id_" => {
+                let all = matches!(&ranges[..], [(lo, _)] if lo.is_empty());
+                o.str("stage", if all { "COLLSCAN" } else { "CLUSTERED_IXSCAN" });
+                o.str("direction", if *back { "backward" } else { "forward" });
+                fetch = false;
+            }
+            Access::Ids(v) if clustered => {
+                o.str("stage", if v.len() == 1 { "EXPRESS_CLUSTERED_IXSCAN" } else { "CLUSTERED_IXSCAN" });
+                fetch = false;
+            }
             Access::Ids(v) if v.len() == 1 => {
                 o.str("stage", "IDHACK");
                 fetch = false;
@@ -1429,14 +1705,15 @@ pub fn expire(db: &Db) {
     for c in all.into_iter().filter(|c| !state::blocked(&c.ns)) {
         crate::work::begin(false, None, vec![]);
         let due: Vec<(String, i64, Vec<M>)> = c.read().ready().filter_map(|i| Some((i.def.key[0].0.s.clone(), i.def.ttl?, i.def.partial.iter().map(|p| p.1.clone()).collect()))).collect();
-        for (field, secs, mut f) in due {
+        let kept = c.options();
+        let own = kept.expire.map(|t| (kept.series.as_ref().map_or("_id".to_string(), |s| s.time.clone()), t, vec![]));
+        for (field, secs, mut f) in due.into_iter().chain(own) {
             let mut run = Run::default();
             f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(now_ms() - secs * 1000))));
             let q = Query { filter: M::And(f), ..Default::default() };
-            let c2 = c.clone();
-            if let Err(e) = exec::change_many(db, &c, q, &mut run, &mut |d, rid, _| {
+            if let Err(e) = exec::change_many(db, &c, q, &mut run, &mut |d, rid, old| {
                 status::note(Event::TtlDeleted, 1);
-                d.remove(&db.log, &c2, rid)
+                d.remove(rid, old)
             })
                 && e.code != exec::MOVED
             {
