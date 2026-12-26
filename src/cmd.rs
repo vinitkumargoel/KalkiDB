@@ -9,6 +9,7 @@ use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::expr;
+use crate::explain;
 use crate::hash::crc32c;
 use crate::options::{Options, invalid};
 use crate::params;
@@ -338,7 +339,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "distinct" => Spec(distinct, Ns("find"), false),
         "killCursors" => Spec(kill_cursors, Signed, false),
         "commitTransaction" | "abortTransaction" => Spec(end_txn, None, false),
-        "explain" => Spec(admin::explain, Signed, true),
+        "explain" => Spec(explain::explain, Signed, true),
         _ => return users::spec(name).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| admin::spec(name)),
     })
 }
@@ -1024,7 +1025,7 @@ pub fn generic(k: &[u8]) -> bool {
     ) || matches!(k, b"stmtId" | b"$configTime" | b"$topologyTime" | b"$queryOptions" | b"$audit" | b"$client" | b"help" | b"clientOperationKey" | b"mayBypassWriteBlocking" | b"maxTimeMSOpOnly" | b"rawData" | b"includeQueryStatsMetrics")
 }
 /// The options of a command, for those whose options MongoDB checks. None: it takes whatever it is given.
-fn options(name: &str) -> Option<&'static [&'static str]> {
+pub fn options(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay"],
         "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
@@ -1649,7 +1650,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
 }
 fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if opt_bool(cx.body, "explain", false) {
-        return admin::explain_of(cx, cx.body, true, o);
+        return explain::explain_of(cx, cx.body, true, o);
     }
     let Some(c) = get(cx.body, b"cursor").filter(|c| c.t == DOC) else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
     let batch = opt_int(c.v, "batchSize", 101);
@@ -1724,25 +1725,33 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
     let (mut out, mut size) = (vec![], 0);
+    let mut add = |v: &El| {
+        let l = set.entry(v.hash()).or_default();
+        if !l.iter().any(|x| x.el().same(v)) {
+            l.push(V::new(v.t, v.v));
+            out.push(V::new(v.t, v.v));
+            size += v.v.len() + 3;
+        }
+        if size > MAX_DOC { err(17217, "distinct too big, 16mb cap") } else { Ok(true) }
+    };
     let mut take = |d: &[u8]| {
+        let mut r = Ok(true);
         exec::values(&El { t: DOC, key: b"", v: d }, &path.segs, &mut |v| {
-            if v.t == MISSING || v.t == UNDEF {
-                return;
-            }
-            let l = set.entry(v.hash()).or_default();
-            if !l.iter().any(|x| x.el().same(v)) {
-                l.push(V::new(v.t, v.v));
-                out.push(V::new(v.t, v.v));
-                size += v.v.len() + 3;
+            if v.t != MISSING && v.t != UNDEF && r.is_ok() {
+                r = add(v);
             }
         });
-        if size > MAX_DOC { err(17217, "distinct too big, 16mb cap") } else { Ok(true) }
+        r
     };
     let view = coll.as_ref().is_some_and(|c| c.is_view());
     if view {
         through(cx, q.filter, &mut |d| take(d))?;
     } else if let Some(c) = coll {
-        Cursor::open(&cx.srv.db, c, q, &mut cx.run)?.each(&cx.srv.db, &mut cx.run, &mut |_, d| take(d))?;
+        let mut cu = Cursor::open(&cx.srv.db, c.clone(), q, &mut cx.run)?;
+        match crate::distinct::leap(&c, &cu.plan, &cu.q.filter, key, &mut cx.run)? {
+            Some((l, _)) => l.walk(&cx.srv.db, &c, &cu.q.filter, &mut cx.run, &mut add)?,
+            None => cu.each(&cx.srv.db, &mut cx.run, &mut |_, d| take(d))?,
+        }
     } else if let Some(all) = users::system(cx, cx.arg.as_str().unwrap())? {
         list(&all).filter(|d| q.filter.matches(d)).try_for_each(|d| take(d).map(|_| ()))?;
     }

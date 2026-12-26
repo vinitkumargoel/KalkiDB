@@ -153,7 +153,8 @@ struct Filter {
 /// By the number of their collection, so that they end with it.
 static FILTER_LIST: RwLock<BTreeMap<u32, Vec<Filter>>> = RwLock::new(BTreeMap::new());
 
-fn query_shape(filter: &M, sort: &[(crate::query::Path, bool)], proj: Option<&[u8]>, collation: &[u8]) -> String {
+/// The shape of a query without the values in it.
+pub fn query_shape(filter: &M, sort: &[(crate::query::Path, bool)], proj: Option<&[u8]>, collation: &[u8]) -> String {
     let text = |d: &[u8]| if is_empty(d) { String::new() } else { json(&El { t: DOC, key: b"", v: d }) };
     let mut o = filter_shape(filter, false);
     for (p, down) in sort {

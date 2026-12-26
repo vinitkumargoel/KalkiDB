@@ -81,7 +81,7 @@ fn tree(f: &[u8]) -> Res<M> {
         }
         match k {
             "$and" => v.extend(list(&e)?),
-            "$or" => v.push(M::Or(list(&e)?)),
+            "$or" => v.push(one_of(list(&e)?)),
             "$nor" => {
                 let all = M::Or(list(&e)?);
                 if all.has_text() {
@@ -104,6 +104,39 @@ fn tree(f: &[u8]) -> Res<M> {
         1 => v.pop().unwrap(),
         _ => M::And(v),
     })
+}
+/// An $or, which is an $in when it only lists values of one field.
+fn one_of(v: Vec<M>) -> M {
+    let value = |m: &M| match m {
+        M::Path(_, P::Cmp(Cmp::Eq, v)) => v.t != ARRAY,
+        M::Path(_, P::Regex(..)) => true,
+        _ => false,
+    };
+    let same = |m: &M| matches!((m, &v[0]), (M::Path(p, _), M::Path(q, _)) if p == q);
+    if v.len() < 2 || !v.iter().all(|m| value(m) && same(m)) {
+        return M::Or(v);
+    }
+    let (mut vals, mut res, mut path) = (vec![], vec![], None);
+    for m in v {
+        match m {
+            M::Path(p, P::Cmp(_, v)) => {
+                vals.push(v);
+                path = Some(p);
+            }
+            M::Path(p, P::Regex(r, v)) => {
+                res.push(*r);
+                vals.push(v);
+                path = Some(p);
+            }
+            _ => {}
+        }
+    }
+    M::Path(path.unwrap(), among(vals, res))
+}
+fn among(mut vals: Vec<V<'static>>, res: Vec<Regex>) -> P {
+    vals.sort_by(|a, b| a.el().cmp(&b.el()));
+    vals.dedup_by(|a, b| a.el().same(&b.el()));
+    P::In(vals, res)
 }
 fn list(e: &El) -> Res<Vec<M>> {
     let k = key_str(e.key)?;
@@ -177,9 +210,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                         vals.push(V::new(i.t, i.v));
                     }
                 }
-                vals.sort_by(|a, b| a.el().cmp(&b.el()));
-                vals.dedup_by(|a, b| a.el().same(&b.el()));
-                let p = P::In(vals, res);
+                let p = among(vals, res);
                 if k == "$nin" {
                     v.push(not(p));
                     continue;

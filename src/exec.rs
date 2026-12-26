@@ -963,7 +963,10 @@ fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn
             hit = rid;
             Ok(false)
         }) {
-            Err(e) if e.code == KILLED => continue, // its index was dropped: plan again
+            Err(e) if e.code == KILLED => {
+                plan_again(c, run, e)?;
+                continue;
+            }
             r => r?,
         };
         if hit == NO_RID {
@@ -1023,6 +1026,14 @@ fn matches(m: &M, doc: &[u8]) -> Res<bool> {
 pub fn check_live(c: &Coll) -> Res<()> {
     if c.drop.load(Acquire) { err(MOVED, "the collection was dropped") } else { Ok(()) }
 }
+/// After a plan has lost its index a write makes another one, unless the collection itself is gone.
+fn plan_again(c: &Coll, run: &Run, e: Err) -> Res<()> {
+    match c.drop.load(Acquire) {
+        true if run.view.is_none() => check_live(c),
+        true => Err(e),
+        false => Ok(()),
+    }
+}
 /// The command should look its collection up again.
 pub const MOVED: i32 = -2;
 /// An index or collection a query was using is gone.
@@ -1052,7 +1063,10 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut 
             rids.push(rid);
             Ok(true)
         }) {
-            Err(e) if e.code == KILLED => rids.clear(), // its index was dropped: plan again
+            Err(e) if e.code == KILLED => {
+                plan_again(c, run, e)?;
+                rids.clear();
+            }
             r => break r?,
         };
     }

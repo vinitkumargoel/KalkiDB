@@ -1,6 +1,6 @@
 """Random documents with arrays in arrays, random indexes and filters: an index must find what a scan finds.
 usage: indexscan.py <port> [seconds] [seed]"""
-import random, sys, time, pymongo
+import bson, random, sys, time, pymongo
 port, secs, seed = int(sys.argv[1]), float(sys.argv[2]) if len(sys.argv) > 2 else 20, int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6)
 R = random.Random(seed); c = pymongo.MongoClient("127.0.0.1", port).indexscan[f"c{seed}"]
 PATHS = ["a", "b", "a.x", "a.y", "a.x.z", "b.x", "a.0", "a.x.0"]
@@ -9,13 +9,13 @@ def val(d=0):
     k = R.random()
     if k < .45: return num()
     if k < .5: return None
-    if k < .55: return R.choice("ab")
+    if k < .55: return R.choice(["a", "ab", "b", bson.Regex("^a")])
     if d > 3: return 1
     if k < .78: return [val(d + 1) for _ in range(R.randrange(4))]
     return {f: val(d + 1) for f in "xyz" if R.random() < .6}
-def ops(): return {o: num() for o in R.sample(["$gt", "$gte", "$lt", "$lte", "$eq", "$ne"], R.choice([1, 2, 2]))} if R.random() < .85 else R.choice([{"$in": [num(), None]}, {"$in": [num(), num()]}, {"$exists": R.random() < .5}, {"$size": 2}, {"$not": {"$gt": num()}}])
+def ops(): return {o: num() for o in R.sample(["$gt", "$gte", "$lt", "$lte", "$eq", "$ne"], R.choice([1, 2, 2]))} if R.random() < .85 else R.choice([{"$in": [num(), None]}, {"$in": [num(), num()]}, {"$exists": R.random() < .5}, {"$size": 2}, {"$regex": R.choice(["^a", "^b", "a"])}, {"$in": [num(), bson.Regex("^a")]}, {"$eq": [num(), num()]}, {"$eq": []}, {"$in": [[num()], None]}, {"$not": {"$gt": num()}}])
 def elem(d=0):
-    if R.random() < .4: return {"$elemMatch": ops()}
+    if R.random() < .4: return {"$elemMatch": {"$elemMatch": ops()} if R.random() < .15 else ops()}
     f = {R.choice(["x", "y", "x.z", "z"]): elem(d + 1) if d < 2 and R.random() < .25 else cond(d + 1) for _ in range(R.choice([1, 2]))}
     return {"$elemMatch": f}
 def cond(d=0):
