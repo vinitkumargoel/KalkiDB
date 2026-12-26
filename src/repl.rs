@@ -209,6 +209,7 @@ impl Repl {
     /// Reads what this member knew when it stopped. The second part is what Db::open has to undo.
     pub fn load(dir: &str, name: &str) -> io::Result<(Repl, Option<u64>)> {
         own().in_a_set.store(true, Relaxed);
+        crate::log::readable(Path::new(dir))?; // before make_way()
         let path = Path::new(dir).join("replset");
         let kept = Kept::read(&path)?;
         if let Some(c) = kept.config.as_ref().filter(|c| c.name != name) {
@@ -310,6 +311,7 @@ impl Repl {
     }
     /// The name of the replica set that the data in a directory belongs to.
     pub fn known(dir: &str) -> io::Result<Option<String>> {
+        crate::log::readable(Path::new(dir))?;
         Ok(Kept::read(&Path::new(dir).join("replset"))?.config.map(|c| c.name))
     }
     /// For a database inside an application: makes it the primary of a set in which it is alone, which needs no thread that
