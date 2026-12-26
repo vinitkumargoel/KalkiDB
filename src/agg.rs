@@ -1,30 +1,74 @@
 //! Aggregation pipelines. Documents are pushed through the stages one at a time.
-use crate::acc::{AccDef, St, accs};
+use crate::acc::{AccDef, St};
 use crate::bson::*;
+use crate::cmd::Server;
 use crate::err::*;
 use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
-use crate::geonear::{self, GeoNear};
+use crate::geonear::GeoNear;
 use crate::project::Proj;
-use crate::query::{self, Cmp, M, P, Path, key_str};
+use crate::query::{Cmp, M, P, Path};
+use crate::stage::{At, parse};
 use crate::store::{Db, MAX_DOC};
-use crate::window::{Win, window, windows};
+use crate::window::{Win, windows};
 use crate::work::{self, Mem};
 use std::collections::HashMap;
 
 #[derive(Clone)]
 pub enum Key {
     Ex(Ex),
+    /// Fields with an expression each. All are in every group: what is missing is null.
+    Doc(Vec<(Box<[u8]>, Ex)>),
     Bucket(Ex, Vec<V<'static>>, Option<V<'static>>),
+}
+impl Key {
+    fn exprs(&self) -> impl Iterator<Item = &Ex> {
+        let (one, all) = match self {
+            Key::Ex(e) | Key::Bucket(e, ..) => (Some(e), &[][..]),
+            Key::Doc(v) => (None, &v[..]),
+        };
+        one.into_iter().chain(all.iter().map(|x| &x.1))
+    }
+    fn bind(&mut self, vars: &[(String, V<'static>)]) {
+        match self {
+            Key::Ex(e) | Key::Bucket(e, ..) => e.bind(vars),
+            Key::Doc(v) => v.iter_mut().for_each(|x| x.1.bind(vars)),
+        }
+    }
+    fn of(&self, c: &Ctx) -> Res<V<'static>> {
+        let v = match self {
+            Key::Ex(e) => e.eval(c)?.owned(),
+            Key::Doc(parts) => {
+                let mut o = vec![];
+                let d = o.begin();
+                for (k, e) in parts {
+                    let v = e.eval(c)?;
+                    o.raw(if v.t == MISSING { NULL } else { v.t }, k, &v.b);
+                }
+                o.end(d);
+                V::own(DOC, o)
+            }
+            Key::Bucket(e, bounds, default) => {
+                let v = e.eval(c)?;
+                let k = bounds.partition_point(|b| b.el().cmp(&v.el()).is_le());
+                match default {
+                    _ if v.t != MISSING && k > 0 && k < bounds.len() => bounds[k - 1].clone(),
+                    Some(d) => d.clone(),
+                    None => return err(7158303, "$switch could not find a matching branch for an input, and no default was specified."),
+                }
+            }
+        };
+        Ok(if v.t == MISSING { V::null() } else { v })
+    }
 }
 #[derive(Clone)]
 pub struct Lookup {
-    from: String,
-    local: Option<Path>,
-    foreign: Option<Path>,
-    lets: Vec<(String, Ex)>,
-    pipe: Vec<Stage>,
-    to: Path,
+    pub from: String,
+    pub local: Option<Path>,
+    pub foreign: Option<Path>,
+    pub lets: Vec<(String, Ex)>,
+    pub pipe: Vec<Stage>,
+    pub to: Path,
 }
 #[derive(Clone)]
 pub enum Stage {
@@ -40,7 +84,8 @@ pub enum Stage {
         index: Option<Path>,
         keep: bool,
     },
-    Root(Ex),
+    /// The expression, and what messages call it.
+    Root(Ex, &'static str),
     Lookup(Box<Lookup>),
     Facet(Vec<(String, Vec<Stage>)>),
     Window {
@@ -51,40 +96,48 @@ pub enum Stage {
     Sample(usize),
     GeoNear(Box<GeoNear>),
     Union(String, Vec<Stage>),
-    /// A first stage that makes its own documents: name and argument.
+    /// A first stage that makes its own documents from what the command knows: name and argument.
     Source(String, Vec<u8>),
+    Step(Box<dyn Step>),
+}
+/// A stage with a file of its own.
+pub trait Step: Send + Sync {
+    fn copy(&self) -> Box<dyn Step>;
+    /// Gives variables their values.
+    fn bind(&mut self, _vars: &[(String, V<'static>)]) {}
+    /// Takes a document. False: no more are wanted.
+    fn each(&mut self, doc: &[u8], mem: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool>;
+    /// Gives out what is left at the end of the input.
+    fn end(&mut self, _mem: &mut Mem, _sink: &mut Sink, _env: &mut Option<Env>) -> Res<()> {
+        Ok(())
+    }
+    /// Does it make its own documents, instead of reading the collection's?
+    fn source(&self) -> bool {
+        false
+    }
+    /// Tells it the collection it runs on.
+    fn place(&mut self, _ns: &str) {}
+    /// Must no lock be held on the collection being read?
+    fn aside(&self) -> bool {
+        false
+    }
+    /// Adds the fields it reads; false when it may need whole documents.
+    fn deps(&self, _out: &mut Vec<String>) -> bool {
+        false
+    }
+    /// The rights it needs: database, collection and action.
+    fn needs(&self, _at: &At, _out: &mut Vec<Need>) {}
+    fn inner(&self) -> &[Stage] {
+        &[]
+    }
+}
+pub type Need = (String, String, &'static str);
+impl Clone for Box<dyn Step> {
+    fn clone(&self) -> Self {
+        self.copy()
+    }
 }
 
-const MAX_STAGES: usize = 1000;
-
-
-pub fn parse(p: &El) -> Res<Vec<Stage>> {
-    if p.t != ARRAY {
-        return err(TYPE, "'pipeline' option must be specified as an array");
-    }
-    let mut v = vec![];
-    for (i, s) in iter(p.v).enumerate() {
-        let one = if s.t == DOC { iter(s.v).next() } else { return err(TYPE, "Each element of the 'pipeline' array must be an object") };
-        let Some(e) = one.filter(|_| iter(s.v).count() == 1) else { return err(40323, "A pipeline stage specification object must contain exactly one field.") };
-        stage(key_str(e.key)?, &e, i, &mut v)?;
-    }
-    geonear::placed(&v)?;
-    // each stage calls the next, so their number is also a depth
-    if count(&v) > MAX_STAGES {
-        return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
-    }
-    Ok(v)
-}
-fn count(v: &[Stage]) -> usize {
-    v.iter()
-        .map(|s| match s {
-            Stage::Lookup(l) => 1 + count(&l.pipe),
-            Stage::Union(_, p) => 1 + count(p),
-            Stage::Facet(f) => 1 + f.iter().map(|x| count(&x.1)).sum::<usize>(),
-            _ => 1,
-        })
-        .sum()
-}
 /// A path a stage writes to.
 pub fn place(p: &str) -> Res<Path> {
     Ok(Path { segs: expr::path_segs(p)?, s: p.into() })
@@ -92,161 +145,6 @@ pub fn place(p: &str) -> Res<Path> {
 pub fn want_doc<'a>(name: &str, e: &El<'a>) -> Res<&'a [u8]> {
     if e.t == DOC { Ok(e.v) } else { err(PARSE, format!("{name} specification must be an object, got {}", type_name(e.t))) }
 }
-fn field_path(name: &str, e: Option<El>) -> Res<Path> {
-    match e.and_then(|e| e.as_str()).and_then(|s| s.strip_prefix('$')) {
-        Some(s) if !s.is_empty() && !s.starts_with('$') => place(s),
-        _ => err(28818, format!("path option to {name} stage should be prefixed with a '$'")),
-    }
-}
-fn sub(e: Option<El>, inside: &str) -> Res<Vec<Stage>> {
-    let v = e.map_or(Ok(vec![]), |p| parse(&p))?;
-    if inside == "$facet" && v.iter().any(|s| matches!(s, Stage::GeoNear(_))) {
-        return err(40600, "$geoNear is not allowed to be used within a $facet stage");
-    }
-    if v.iter().any(|s| matches!(s, Stage::Facet(_)) && inside == "$facet" || matches!(s, Stage::Source(n, _) if n != "$documents")) {
-        return err(40600, format!("a stage is not allowed to be used within a {inside} stage"));
-    }
-    Ok(v)
-}
-fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
-    crate::status::stage(name);
-    let s = match name {
-        "$match" => Stage::Match(query::parse(if e.t == DOC { e.v } else { return err(15959, "the match filter must be an expression in an object") })?),
-        "$project" => Stage::Project(Proj::parse(if e.t == DOC { e.v } else { return err(15969, "$project specification must be an object") }, false)?),
-        "$addFields" | "$set" => Stage::Project(Proj::add_fields(e)?),
-        "$unset" => Stage::Project(Proj::unset(e)?),
-        "$group" => {
-            let d = want_doc(name, e)?;
-            let Some(id) = get(d, b"_id") else { return err(15955, "a group specification must include an _id") };
-            Stage::Group(Key::Ex(expr::parse(&id)?), accs(d, b"_id")?)
-        }
-        "$sort" => {
-            if e.t != DOC {
-                return err(15973, "the $sort key specification must be an object");
-            }
-            if is_empty(e.v) {
-                return err(15976, "$sort stage must have at least one sort key");
-            }
-            Stage::Sort(expr::parse_sort(e)?)
-        }
-        "$limit" | "$skip" => {
-            let Some(n) = e.as_i64().filter(|_| e.is_num()) else { return err(5107201, format!("invalid argument to {name} stage: Expected a number in: {name}: {}", expr::json(e))) };
-            if n < 0 {
-                return err(5107201, format!("invalid argument to {name} stage: Expected a non-negative number in: {name}: {n}"));
-            }
-            if n == 0 && name == "$limit" {
-                return err(15958, "the limit must be positive");
-            }
-            if name == "$limit" { Stage::Limit(n) } else { Stage::Skip(n) }
-        }
-        "$count" => match e.as_str() {
-            Some(s) if !s.is_empty() && !s.starts_with('$') && !s.contains(['.', '\0']) => Stage::Count(s.into()),
-            _ => return err(40156, "the count field must be a non-empty string that does not start with '$' or contain '.'"),
-        },
-        "$unwind" => match e.t {
-            STR => Stage::Unwind { path: field_path(name, Some(*e))?, index: None, keep: false },
-            DOC => Stage::Unwind { path: field_path(name, get(e.v, b"path"))?, index: opt_str(e.v, "includeArrayIndex").map(place).transpose()?, keep: opt_bool(e.v, "preserveNullAndEmptyArrays", false) },
-            _ => return err(15981, format!("expected either a string or an object as specification for $unwind stage, got {}", type_name(e.t))),
-        },
-        "$replaceRoot" => match get(want_doc(name, e)?, b"newRoot") {
-            Some(r) => Stage::Root(expr::parse(&r)?),
-            None => return err(40414, "BSON field '$replaceRoot.newRoot' is missing but a required field"),
-        },
-        "$replaceWith" => Stage::Root(expr::parse(e)?),
-        "$sortByCount" => {
-            v.push(Stage::Group(Key::Ex(expr::parse(e)?), vec![AccDef::count("count")]));
-            Stage::Sort(vec![(Path::new("count"), true)])
-        }
-        "$bucket" => {
-            let d = want_doc(name, e)?;
-            let (Some(by), Some(b)) = (get(d, b"groupBy"), get(d, b"boundaries").filter(|b| b.t == ARRAY)) else { return err(40198, "$bucket requires 'groupBy' and 'boundaries' to be specified.") };
-            let bounds: Vec<V> = iter(b.v).map(|x| V::new(x.t, x.v)).collect();
-            if bounds.len() < 2 {
-                return err(40192, "The $bucket 'boundaries' field must have at least 2 values");
-            }
-            if bounds.windows(2).any(|w| w[0].el().cmp(&w[1].el()).is_ge()) {
-                return err(40194, "The 'boundaries' option to $bucket must be sorted in ascending order");
-            }
-            let out = match get(d, b"output") {
-                Some(o) if o.t == DOC => accs(o.v, b"")?,
-                _ => vec![AccDef::count("count")],
-            };
-            v.push(Stage::Group(Key::Bucket(expr::parse(&by)?, bounds, get(d, b"default").map(|x| V::new(x.t, x.v))), out));
-            Stage::Sort(vec![(Path::new("_id"), false)])
-        }
-        "$lookup" => {
-            let d = want_doc(name, e)?;
-            let Some(to) = opt_str(d, "as") else { return err(PARSE, "must specify 'as' field for a $lookup") };
-            let path = |k| opt_str(d, k).map(Path::new);
-            let (local, foreign) = (path("localField"), path("foreignField"));
-            let pipe = get(d, b"pipeline");
-            if local.is_some() != foreign.is_some() || local.is_none() && pipe.is_none() {
-                return err(PARSE, "$lookup requires either 'pipeline' or both 'localField' and 'foreignField' to be specified");
-            }
-            let mut lets = vec![];
-            for x in get(d, b"let").iter().flat_map(|l| l.items()) {
-                lets.push((key_str(x.key)?.to_string(), expr::parse(&x)?));
-            }
-            let (pipe, to) = (sub(pipe, "$lookup")?, place(to)?);
-            if local.is_some() && matches!(pipe.first(), Some(Stage::GeoNear(_))) {
-                return err(40603, geonear::LATE); // the match on foreignField goes before it
-            }
-            Stage::Lookup(Box::new(Lookup { from: other(name, get(d, b"from"), &pipe)?, local, foreign, lets, pipe, to }))
-        }
-        "$facet" => {
-            let d = want_doc(name, e)?;
-            if is_empty(d) {
-                return err(40169, "the $facet specification must be a non-empty object");
-            }
-            Stage::Facet(iter(d).map(|x| Ok((key_str(x.key)?.to_string(), sub(Some(x), name)?))).collect::<Res<_>>()?)
-        }
-        "$setWindowFields" => {
-            let d = want_doc(name, e)?;
-            let sort = get(d, b"sortBy").map_or(Ok(vec![]), |s| expr::parse_sort(&s))?;
-            let by = get(d, b"partitionBy").map_or(Ok(Ex::Const(V::null())), |x| expr::parse(&x))?;
-            let Some(o) = get(d, b"output").filter(|o| o.t == DOC) else { return err(PARSE, "$setWindowFields requires an 'output' object") };
-            let out = iter(o.v).map(|x| window(&x, &sort)).collect::<Res<_>>()?;
-            Stage::Window { by, sort, out }
-        }
-        "$sample" => match get(want_doc(name, e)?, b"size").filter(|s| s.is_num()) {
-            Some(n) if n.as_f64() > 0.0 => Stage::Sample(n.as_i64().unwrap_or(1) as usize),
-            _ => return err(28747, "size argument to $sample must be a positive integer"),
-        },
-        "$geoNear" => Stage::GeoNear(Box::new(GeoNear::parse(e)?)),
-        "$unionWith" => match e.t {
-            STR => Stage::Union(e.as_str().unwrap_or("").into(), vec![]),
-            _ => {
-                let d = want_doc(name, e)?;
-                let pipe = sub(get(d, b"pipeline"), name)?;
-                Stage::Union(other(name, get(d, b"coll"), &pipe)?, pipe)
-            }
-        },
-        "$collStats" | "$indexStats" | "$currentOp" | "$documents" | "$listLocalSessions" | "$listSessions" | "$querySettings" => {
-            if at != 0 {
-                return err(40602, format!("{name} is only valid as the first stage in a pipeline."));
-            }
-            Stage::Source(name.into(), {
-                let mut o = Vec::new();
-                let d = o.begin();
-                o.raw(e.t, b"", e.v);
-                o.end(d);
-                o
-            })
-        }
-        _ => return err(40324, format!("Unrecognized pipeline stage name: '{name}'")),
-    };
-    v.push(s);
-    Ok(())
-}
-/// The other collection a stage names. It may only be missing when the pipeline brings its own documents.
-fn other(stage: &str, e: Option<El>, pipe: &[Stage]) -> Res<String> {
-    match e {
-        Some(e) if e.as_str().is_some_and(|s| !s.is_empty()) => Ok(e.as_str().unwrap_or("").into()),
-        None if matches!(pipe.first(), Some(Stage::Source(..))) => Ok(String::new()),
-        _ => err(PARSE, format!("{stage} must name the other collection of this database with a string")),
-    }
-}
-
 // ---- running ----
 
 #[derive(Default)]
@@ -300,16 +198,25 @@ struct Pipe {
     closed: bool,
 }
 pub struct Env<'a> {
+    pub srv: &'a Server,
     pub db: &'a Db,
     pub run: &'a mut Run,
     pub dbname: &'a str,
+}
+impl<'a> Env<'a> {
+    pub fn new(srv: &'a Server, run: &'a mut Run, dbname: &'a str) -> Env<'a> {
+        Env { srv, db: &srv.db, run, dbname }
+    }
+    fn again(&mut self) -> Env<'_> {
+        Env { srv: self.srv, db: self.db, run: self.run, dbname: self.dbname }
+    }
 }
 /// Looks at a document a stage made: later stages and clients must be able to handle it.
 pub fn made(doc: &[u8]) -> Res<()> {
     work::spend(doc.len() / 64 + 1)?;
     work::room(doc.len())?;
     if too_deep(doc) {
-        return err(15, "a document made by the pipeline is nested too deeply");
+        return err(15, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
     }
     Ok(())
 }
@@ -377,12 +284,9 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             made(buf)?;
             feed(rest, buf, out, env)
         }
-        (Stage::Root(e), _) => {
+        (Stage::Root(e, what), _) => {
             let v = e.eval(&Ctx::new(doc))?;
-            if v.t != DOC {
-                return err(40228, format!("'newRoot' expression must evaluate to an object, but resulting value was: {}", if v.t == MISSING { "MISSING".into() } else { expr::json(&v.el()) }));
-            }
-            made(&v.b)?;
+            root(&v, what, doc)?;
             feed(rest, &v.b, out, env)
         }
         (Stage::Skip(_), Work::Left(left)) => {
@@ -406,19 +310,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Group(key, accs), Work::Groups(g)) => {
             let c = Ctx::new(doc);
-            let id = match key {
-                Key::Ex(e) => e.eval(&c)?,
-                Key::Bucket(e, bounds, default) => {
-                    let v = e.eval(&c)?;
-                    let k = bounds.partition_point(|b| b.el().cmp(&v.el()).is_le());
-                    match default {
-                        _ if v.t != MISSING && k > 0 && k < bounds.len() => V::of(bounds[k - 1].el()),
-                        Some(d) => V::of(d.el()),
-                        None => return err(40066, "$switch could not find a matching branch for an input, and no default was specified."),
-                    }
-                }
-            };
-            let id = if id.t == MISSING { V::null() } else { id };
+            let id = key.of(&c)?;
             let (had, size) = (g.list.len(), id.b.len());
             let i = g.slot(id, accs);
             let mut grew = if g.list.len() > had { size + 100 + accs.len() * std::mem::size_of::<St>() } else { 0 } as isize;
@@ -442,45 +334,43 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             Ok(true)
         }
         (Stage::Unwind { path, index, keep }, _) => {
-            let v = get_path(doc, path.s.as_bytes());
-            let mut give = |x: Option<El>, i: Option<i64>, buf: &mut Vec<u8>| {
+            let v = under(doc, &path.segs);
+            // the document with the item in place of the array, or without the field, or as it was
+            let mut give = |x: Option<Option<&El>>, i: Option<i64>| {
+                let mut one = |d: &[u8]| {
+                    work::spend(d.len() / 64)?;
+                    feed(rest, d, out, env)
+                };
                 buf.clear();
-                set_path(doc, &path.segs, x.as_ref(), buf);
+                match x {
+                    Some(x) => set_path(doc, &path.segs, x, buf),
+                    None if index.is_none() => return one(doc),
+                    None => buf.extend_from_slice(doc),
+                }
                 if let Some(p) = index {
-                    let mut b = Vec::new();
+                    let mut b = Vec::with_capacity(buf.len() + 16);
                     set_path(buf, &p.segs, Some(&i.map_or(V::null(), V::i64).el()), &mut b);
                     *buf = b;
                     made(buf)?;
                 }
-                work::spend(buf.len() / 64)?;
-                feed(rest, buf, out, env)
+                one(buf)
             };
             match v {
                 Some(a) if a.t == ARRAY && !is_empty(a.v) => {
                     for (i, x) in iter(a.v).enumerate() {
-                        if !give(Some(x), Some(i as i64), buf)? {
+                        if !give(Some(Some(&x)), Some(i as i64))? {
                             return Ok(false);
                         }
                     }
                     Ok(true)
                 }
-                Some(a) if a.t == ARRAY => {
-                    if *keep {
-                        give(None, None, buf)
-                    } else {
-                        Ok(true)
-                    }
-                }
-                Some(a) if !a.is_nullish() => give(Some(a), None, buf),
-                a => {
-                    if *keep {
-                        give(a, None, buf)
-                    } else {
-                        Ok(true)
-                    }
-                }
+                Some(a) if a.t == ARRAY && *keep => give(Some(None), None),
+                Some(a) if a.t != ARRAY && !a.is_nullish() || *keep => give(None, None),
+                None if *keep => give(None, None),
+                _ => Ok(true),
             }
         }
+        (Stage::Step(s), _) => s.each(doc, mem, &mut |d, env| feed(rest, d, out, env), env),
         (Stage::Lookup(l), _) => {
             let found = l.find(doc, env.as_mut().unwrap())?;
             buf.clear();
@@ -547,7 +437,8 @@ impl Op {
     /// At the end of the input: gives out what a stage was holding.
     fn flush(&mut self, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
         let buf = &mut self.buf;
-        match (&self.s, std::mem::replace(&mut self.w, Work::None)) {
+        match (&mut self.s, std::mem::replace(&mut self.w, Work::None)) {
+            (Stage::Step(s), _) => s.end(&mut self.mem, sink, env)?,
             (Stage::Count(f), Work::Left(n)) if n > 0 => {
                 buf.clear();
                 let d = buf.begin();
@@ -611,7 +502,7 @@ impl Op {
             }
             (Stage::Union(from, pipe), _) => {
                 let e = env.as_mut().unwrap();
-                let mut a = Agg::open(e, Some(from), pipe.clone(), None, &mut |_, _| err(40602, "not a source"))?;
+                let mut a = Agg::open(e, Some(from), pipe.clone(), None, &mut nothing)?;
                 let mut docs = vec![];
                 a.all(e, &mut docs)?; // `a` keeps them accounted for
                 let mut o = 0;
@@ -627,6 +518,21 @@ impl Op {
         }
         Ok(())
     }
+}
+/// The value at a path, which arrays end.
+fn under<'a>(doc: &'a [u8], segs: &[Box<[u8]>]) -> Option<El<'a>> {
+    let (last, first) = segs.split_last()?;
+    let d = first.iter().try_fold(doc, |d, s| get(d, s).filter(|e| e.t == DOC).map(|e| e.v))?;
+    get(d, last)
+}
+/// Checks what is to take a document's place.
+fn root(v: &V, what: &str, doc: &[u8]) -> Res<()> {
+    if v.t == DOC {
+        return made(&v.b);
+    }
+    let shown = if v.t == MISSING { "MISSING".into() } else { expr::json(&v.el()) };
+    let from = expr::json(&El { t: DOC, key: b"", v: doc });
+    err(40228, format!("{what} must evaluate to an object, but resulting value was: {shown}. Type of resulting value: '{}'. Input document: {from}", type_name(v.t)))
 }
 pub fn each_doc(mut d: &[u8], mut f: impl FnMut(usize, &[u8])) {
     let mut i = 0;
@@ -688,7 +594,7 @@ impl Lookup {
             let p = if v.len() == 1 && v[0].t != REGEX { P::Cmp(Cmp::Eq, v.pop().unwrap()) } else { P::In(v, vec![]) };
             pipe.insert(0, Stage::Match(M::Path(f.clone(), p)));
         }
-        let mut a = Agg::open(env, Some(&self.from), pipe, None, &mut |_, _| err(40602, "not a source"))?;
+        let mut a = Agg::open(env, Some(&self.from), pipe, None, &mut nothing)?;
         let mut o = vec![];
         a.all(env, &mut o)?;
         let mut arr = Vec::with_capacity(o.len() + 16);
@@ -701,19 +607,36 @@ impl Lookup {
         Ok(V::own(ARRAY, arr))
     }
 }
+/// Pipelines inside others have no stages that need the command.
+fn nothing(_: &str, _: &El) -> Res<Vec<u8>> {
+    Ok(vec![])
+}
 impl Stage {
+    /// The pipelines it holds.
+    pub fn inner(&self) -> Vec<&[Stage]> {
+        match self {
+            Stage::Lookup(l) => vec![&l.pipe],
+            Stage::Union(_, p) => vec![p],
+            Stage::Facet(f) => f.iter().map(|x| &x.1[..]).collect(),
+            Stage::Step(s) => vec![s.inner()],
+            _ => vec![],
+        }
+    }
+    /// Does it make its own documents?
+    pub fn source(&self) -> bool {
+        matches!(self, Stage::Source(..)) || matches!(self, Stage::Step(s) if s.source())
+    }
     fn bind(&mut self, vars: &[(String, V<'static>)]) {
         match self {
             Stage::Match(m) => m.bind(vars),
             Stage::Project(p) => p.bind(vars),
             Stage::Group(k, a) => {
-                match k {
-                    Key::Ex(e) | Key::Bucket(e, ..) => e.bind(vars),
-                }
+                k.bind(vars);
                 a.iter_mut().for_each(|a| a.bind(vars));
             }
             Stage::GeoNear(g) => g.bind(vars),
-            Stage::Root(e) => e.bind(vars),
+            Stage::Root(e, _) => e.bind(vars),
+            Stage::Step(s) => s.bind(vars),
             Stage::Lookup(l) => {
                 l.lets.iter_mut().for_each(|x| x.1.bind(vars));
                 // names the inner stage defines itself hide the outer ones
@@ -732,6 +655,7 @@ impl Stage {
     fn needs_db(&self) -> bool {
         match self {
             Stage::Lookup(_) | Stage::Union(..) => true,
+            Stage::Step(s) => s.aside(),
             Stage::Facet(f) => f.iter().any(|x| x.1.iter().any(Stage::needs_db)),
             _ => false,
         }
@@ -757,11 +681,10 @@ fn deps(v: &[Stage]) -> Option<Vec<String>> {
             Stage::Sort(s) => o.extend(s.iter().map(|x| x.0.s.clone())),
             Stage::Project(p) => return p.deps(&mut o).then_some(o),
             Stage::Group(k, a) => {
-                let ok = match k {
-                    Key::Ex(e) | Key::Bucket(e, ..) => e.deps(&mut o),
-                };
+                let ok = k.exprs().all(|e| e.deps(&mut o));
                 return (ok && a.iter().all(|a| a.deps(&mut o))).then_some(o);
             }
+            Stage::Step(s) => return s.deps(&mut o).then_some(o),
             _ => return None,
         }
     }
@@ -787,17 +710,14 @@ impl Agg {
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
         let mut a = Agg { cursor: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false };
-        if let Some(Stage::Source(n, e)) = stages.first() {
-            a.input = if n == "$documents" {
-                let v = expr::parse(&get(e, b"").unwrap())?.run(EMPTY)?;
-                if v.t != ARRAY {
-                    return err(5858203, "$documents requires an array of documents");
-                }
-                iter(&v.b).filter(|x| x.t == DOC).flat_map(|x| x.v.to_vec()).collect()
-            } else {
-                source(n, &get(e, b"").unwrap())?
-            };
-            stages.remove(0);
+        if stages.first().is_some_and(Stage::source) {
+            if let Some(Stage::Source(n, e)) = stages.first() {
+                a.input = source(n, &get(e, b"").unwrap_or(El::MISSING))?;
+                stages.remove(0);
+            }
+            if let Some(Stage::Step(s)) = stages.first_mut() {
+                s.place(&format!("{}.{}", env.dbname, from.unwrap_or("$cmd.aggregate")));
+            }
             a.pipe = Pipe::new(stages);
             return Ok(a);
         }
@@ -884,7 +804,7 @@ impl Agg {
         if !input.is_empty() {
             let docs = std::mem::take(input);
             let mut o = 0;
-            let mut e = Some(Env { db: env.db, run: env.run, dbname: env.dbname });
+            let mut e = Some(env.again());
             while o < docs.len() {
                 let n = rd32(&docs[o..]) as usize;
                 if !pipe.feed(&docs[o..o + n], &mut e)? {
@@ -907,7 +827,7 @@ impl Agg {
                     let mut o = 0;
                     while o < part.len() {
                         let n = rd32(&part[o..]) as usize;
-                        let mut e = Some(Env { db: env.db, run: env.run, dbname: env.dbname });
+                        let mut e = Some(env.again());
                         if !pipe.feed(&part[o..o + n], &mut e)? {
                             break;
                         }
@@ -920,7 +840,7 @@ impl Agg {
             end = cu.done || pipe.closed;
         }
         if end {
-            let mut e = Some(Env { db: env.db, run: env.run, dbname: env.dbname });
+            let mut e = Some(env.again());
             pipe.finish(&mut e)?;
             self.done = true;
             self.cursor = None;
@@ -962,10 +882,11 @@ impl Agg {
 // ---- update pipelines ----
 
 pub fn parse_update(u: &El) -> Res<Vec<Stage>> {
+    let at = At { db: "", coll: Some("") };
     for s in iter(u.v) {
         let k = iter(s.v).next().map_or(&b""[..], |e| e.key);
         if s.t == DOC && !matches!(k, b"$set" | b"$addFields" | b"$unset" | b"$project" | b"$replaceRoot" | b"$replaceWith") {
-            if let Err(e) = parse(u)
+            if let Err(e) = parse(u, &at)
                 && matches!(e.code, 40323 | 40324)
             {
                 return Err(e); // no stage at all
@@ -973,7 +894,7 @@ pub fn parse_update(u: &El) -> Res<Vec<Stage>> {
             return err(72, format!("{} is not allowed to be used within an update", String::from_utf8_lossy(k)));
         }
     }
-    parse(u)
+    parse(u, &at)
 }
 /// The document that the stages make, without an _id if they drop it.
 pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
@@ -982,12 +903,9 @@ pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
         let mut o = Vec::with_capacity(d.len() + 64);
         match s {
             Stage::Project(p) => p.apply(&d, &M::True, &mut o)?,
-            Stage::Root(e) => {
+            Stage::Root(e, what) => {
                 let v = e.run(&d)?;
-                if v.t != DOC {
-                    return err(40228, format!("'newRoot' expression must evaluate to an object, but resulting value was: {}", expr::json(&v.el())));
-                }
-                made(&v.b)?;
+                root(&v, what, &d)?;
                 o = v.b.into_owned();
             }
             _ => {}

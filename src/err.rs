@@ -9,7 +9,11 @@ pub struct Err {
 impl Err {
     /// Says which command met the error while it ran.
     pub fn during(self, cmd: &str, ns: &str) -> Err {
-        self.because(|| format!("Executor error during {cmd} command: {ns}"))
+        self.because(|| match cmd {
+            "getMore" => "Executor error during getMore".into(),
+            "find" => format!("Executor error during find command: {ns}"),
+            _ => format!("Executor error during {cmd} command on namespace: {ns}"),
+        })
     }
     /// The same for a command that writes.
     pub fn writing(self, cmd: &str) -> Err {

@@ -57,6 +57,15 @@ impl<'a> Ctx<'a> {
 thread_local! {
     static NOW: Cell<i64> = const { Cell::new(0) };
     static RND: Cell<u64> = const { Cell::new(0) };
+    /// Is $$ROOT another document than $$CURRENT in what is being parsed?
+    static APART: Cell<bool> = const { Cell::new(false) };
+}
+/// Parses expressions for `run_within`.
+pub fn apart<T>(f: impl FnOnce() -> T) -> T {
+    let was = APART.replace(true);
+    let t = f();
+    APART.set(was);
+    t
 }
 /// Fixes $$NOW for the command that is starting.
 pub fn set_now(ms: i64) {
@@ -235,10 +244,11 @@ pub fn parse(e: &El) -> Res<Ex> {
                 let (name, rest) = v.split_once('.').unwrap_or((v, ""));
                 let segs = if rest.is_empty() { vec![] } else { path_segs(rest)? };
                 return Ok(match name {
+                    "ROOT" if APART.get() => Ex::Path(Some(name.into()), segs),
                     "ROOT" | "CURRENT" => Ex::Path(None, segs),
                     "NOW" => Ex::Now,
                     "REMOVE" => Ex::Const(V::missing()),
-                    "DESCEND" | "PRUNE" | "KEEP" => Ex::Const(V::str(name)),
+                    "DESCEND" | "PRUNE" | "KEEP" => Ex::Const(resolve_v(V::str(&name.to_lowercase()), &segs)),
                     "" => return err(PARSE, "empty variable names are not allowed"),
                     _ => Ex::Path(Some(name.into()), segs),
                 });
@@ -1888,6 +1898,12 @@ impl Ex {
         Ok(self.eval(&Ctx::new(doc))?.owned())
     }
     /// Replaces variables with fixed values, before a sub-pipeline runs.
+    /// Runs on a document inside another one, which is $$ROOT.
+    pub fn run_within(&self, doc: &[u8], root: &[u8]) -> Res<V<'static>> {
+        let vars = [("ROOT", V::of(El { t: DOC, key: b"", v: root }))];
+        let within = Scope { vars: &vars, up: None };
+        Ok(self.eval(&Ctx { root: doc, vars: Some(&within) })?.owned())
+    }
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         let each = |v: &mut Vec<Ex>| v.iter_mut().for_each(|x| x.bind(vars));
         match self {

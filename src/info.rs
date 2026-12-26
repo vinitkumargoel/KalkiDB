@@ -1,0 +1,368 @@
+//! Stages that tell about the server and its collections, $documents, and what is said about stages that are not for here.
+use crate::admin;
+use crate::agg::{Env, Need, Sink, Stage, Step, made};
+use crate::bson::*;
+use crate::err::*;
+use crate::exec::now_ms;
+use crate::expr::{self, Ex};
+use crate::query::key_str;
+use crate::stage::{At, choice, fields};
+use crate::store::Coll;
+use crate::work::Mem;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+
+const NOT_HERE: &str = "requires additional configuration. Please connect to Atlas or an AtlasCLI local deployment to enable.";
+const MORE: &str = "For more information on how to connect, see https://dochub.mongodb.org/core/atlas-cli-deploy-local-reqs.";
+
+pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
+    match name {
+        "$collStats" => {
+            coll_stats(e)?;
+            return Ok(of_coll(What::Coll(e.v.to_vec())));
+        }
+        "$indexStats" if e.t != DOC || !is_empty(e.v) => return err(28803, "The $indexStats stage specification must be an empty object"),
+        "$indexStats" => return Ok(of_coll(What::Indexes)),
+        "$planCacheStats" => {
+            plan_cache(e)?;
+            return Ok(of_coll(What::Plans));
+        }
+        "$listCatalog" => {
+            if e.t != DOC || !is_empty(e.v) {
+                return err(6200600, "The $listCatalog stage specification must be an empty object");
+            }
+            if at.coll.is_some() {
+                return Ok(of_coll(What::Catalog));
+            }
+            admin_only("Collectionless $listCatalog", at)?;
+        }
+        "$currentOp" => current_op(e, at)?,
+        "$queryStats" => query_stats(e, at)?,
+        "$querySettings" => {
+            if e.t != DOC {
+                return err(7746800, "$querySettings stage expects a document as argument");
+            }
+            fields(name, e.v, &[("showDebugQueryShape", "b")])?;
+        }
+        "$listClusterCatalog" => {
+            if e.t != DOC {
+                return err(9621302, format!("The $listClusterCatalog stage specification must be an object. Found {}", type_name(e.t)));
+            }
+            fields(name, e.v, &[("shards", "b"), ("tracked", "b"), ("balancingConfiguration", "b")])?;
+            if at.coll.is_some() {
+                return err(9621301, "The $listClusterCatalog stage must run on a database, not a collection.");
+            }
+        }
+        "$listLocalSessions" | "$listSessions" => {}
+        _ => return refused(name, at),
+    }
+    let mut o = vec![];
+    let d = o.begin();
+    o.raw(e.t, b"", e.v);
+    o.end(d);
+    Ok(Stage::Source(name.into(), o))
+}
+/// What a server on its own says to stages it does not have.
+fn refused(name: &str, at: &At) -> Res<Stage> {
+    match name {
+        "$search" | "$searchMeta" | "$searchBeta" | "$vectorSearch" => err(31082, format!("Using $search and $vectorSearch aggregation stages {NOT_HERE}{MORE}")),
+        "$listSearchIndexes" => err(31082, format!("Using Atlas Search Database Commands and the $listSearchIndexes aggregation stage {NOT_HERE} {MORE}")),
+        "$changeStream" => err(40573, "The $changeStream stage is only supported on replica sets or mongos"),
+        "$changeStreamSplitLargeEvent" => err(20, format!("{name} can only be used in a $changeStream pipeline")),
+        "$listSampledQueries" | "$_analyzeShardKeyReadWriteDistribution" => err(20, format!("{name} is not supported on a standalone mongod")),
+        "$listMqlEntities" => err(224, format!("{name} is not allowed with the current configuration. You may need to enable the corresponding feature flag")),
+        "$listExtensions" => {
+            admin_only(name, at)?;
+            Ok(Stage::Step(Box::new(Given(vec![]))))
+        }
+        "$shardedDataDistribution" => err(6789101, format!("The {name} stage can only be run on router")),
+        "$setMetadata" | "$mergeCursors" | "$queue" | "$setVariableFromSubPipeline" => internal(name),
+        n if n.starts_with("$_internal") => internal(n),
+        n => err(40324, format!("Unrecognized pipeline stage name: '{n}'")),
+    }
+}
+fn internal<T>(name: &str) -> Res<T> {
+    err(5491300, format!("{name}' is not allowed in user requests"))
+}
+fn admin_only(name: &str, at: &At) -> Res<()> {
+    if at.db == "admin" && at.coll.is_none() { Ok(()) } else { err(73, format!("{name} must be run against the 'admin' database with {{aggregate: 1}}")) }
+}
+/// Options that are true or false.
+fn flag(e: &El, name: &str) -> Res<()> {
+    if e.t == BOOL { Ok(()) } else { err(TYPE, format!("Field '{name}' should be a boolean value, but found: {}", type_name(e.t))) }
+}
+fn all_nodes(name: &str, d: &[u8]) -> Res<()> {
+    if opt_bool(d, "targetAllNodes", false) { err(PARSE, format!("{name} supports targetAllNodes parameter only for sharded clusters")) } else { Ok(()) }
+}
+fn coll_stats(e: &El) -> Res<()> {
+    const NAME: &str = "$collStats";
+    if e.t != DOC {
+        return err(5447000, format!("$collStats must take a nested object but found: {}", expr::json(e)));
+    }
+    fields(NAME, e.v, &[("latencyStats", "o"), ("storageStats", "o"), ("count", "o"), ("queryExecStats", "o"), ("operationStats", "o"), ("targetAllNodes", "b")])?;
+    for k in ["count", "queryExecStats", "operationStats"] {
+        if !is_empty(opt_doc(e.v, k)) {
+            return err(31170, format!("expected an empty object, but got {}", expr::json(&El { key: b"", ..get(e.v, k.as_bytes()).unwrap_or(El::MISSING) })));
+        }
+    }
+    let latency = opt_doc(e.v, "latencyStats");
+    get(latency, b"histograms").map_or(Ok(()), |h| flag(&h, "histograms"))?;
+    fields("$collStats.latencyStats", latency, &[("histograms", "b")])?;
+    let storage = opt_doc(e.v, "storageStats");
+    fields("$collStats.storageStats", storage, &[("scale", "ndouble, long, decimal, int"), ("verbose", "b"), ("waitForLock", "b"), ("numericOnly", "b")])?;
+    if let Some(n) = get(storage, b"scale").filter(|n| n.is_num() && n.as_f64() < 1.0) {
+        return bad(format!("BSON field 'scale' value must be >= 1, actual value '{}'", n.as_f64() as i64));
+    }
+    all_nodes(NAME, e.v)
+}
+fn plan_cache(e: &El) -> Res<()> {
+    if e.t != DOC {
+        return err(PARSE, format!("$planCacheStats value must be an object. Found: {}", type_name(e.t)));
+    }
+    for x in iter(e.v) {
+        if x.key != b"allHosts" {
+            return err(PARSE, format!("$planCacheStats parameters object may contain only 'allHosts' field. Found: {}", key_str(x.key)?));
+        }
+        if x.t != BOOL {
+            return err(13111, format!("wrong type for field (allHosts) {} != bool", type_name(x.t)));
+        }
+        if x.truthy() {
+            return err(4503200, "$planCacheStats stage supports allHosts parameter only for sharded clusters");
+        }
+    }
+    Ok(())
+}
+fn current_op(e: &El, at: &At) -> Res<()> {
+    const NAME: &str = "$currentOp";
+    if e.t != DOC {
+        return err(TYPE, format!("$currentOp options must be specified in an object, but found: {}", type_name(e.t)));
+    }
+    for x in iter(e.v) {
+        match key_str(x.key)? {
+            "allUsers" if x.t != BOOL => return err(TYPE, format!("The 'allUsers' parameter of the $currentOp stage must be a boolean value, but found: {}", type_name(x.t))),
+            "allUsers" => {}
+            k @ ("idleConnections" | "idleSessions" | "localOps" | "truncateOps" | "idleCursors" | "targetAllNodes") => flag(&x, k)?,
+            k => return err(40415, format!("BSON field '$currentOp.{k}' is an unknown field.")),
+        }
+    }
+    admin_only(NAME, at)?;
+    all_nodes(NAME, e.v)
+}
+fn query_stats(e: &El, at: &At) -> Res<()> {
+    const NAME: &str = "$queryStats";
+    admin_only(NAME, at)?;
+    if e.t != DOC {
+        return err(PARSE, format!("$queryStats value must be an object. Found: {}", type_name(e.t)));
+    }
+    fields(NAME, e.v, &[("transformIdentifiers", "o")])?;
+    let Some(t) = get(e.v, b"transformIdentifiers").filter(|t| t.t == DOC) else { return Ok(()) };
+    const INSIDE: &str = "$queryStats.transformIdentifiers";
+    fields(INSIDE, t.v, &[("algorithm", "s!"), ("hmacKey", "t")])?;
+    choice(&format!("{INSIDE}.algorithm"), opt_str(t.v, "algorithm").unwrap_or(""), &["hmac-sha-256"])?;
+    match get(t.v, b"hmacKey") {
+        None => err(PARSE, "The 'hmacKey' parameter of the $queryStats stage must be specified when applying the hmac-sha-256 algorithm"),
+        Some(k) if k.t != BIN => err(TYPE, format!("BSON field '{INSIDE}.hmacKey' is the wrong type '{}', expected type 'binData'", type_name(k.t))),
+        Some(k) if k.v.get(4) != Some(&8) => err(TYPE, format!("BSON field '{INSIDE}.hmacKey' is the wrong binData type '{}', expected type 'sensitive'", bin_name(k.v))),
+        Some(_) => Ok(()),
+    }
+}
+fn bin_name(v: &[u8]) -> &'static str {
+    match v.get(4) {
+        Some(0) => "general",
+        Some(1) => "function",
+        Some(2) => "byte",
+        Some(3) => "olduuid",
+        Some(4) => "UUID",
+        Some(5) => "MD5",
+        Some(6) => "encrypt",
+        Some(7) => "bsonColumn",
+        _ => "Custom",
+    }
+}
+
+/// Documents made before the pipeline runs.
+#[derive(Clone)]
+pub struct Given(pub Vec<u8>);
+impl Step for Given {
+    fn copy(&self) -> Box<dyn Step> {
+        Box::new(self.clone())
+    }
+    fn source(&self) -> bool {
+        true
+    }
+    fn each(&mut self, _: &[u8], _: &mut Mem, _: &mut Sink, _: &mut Option<Env>) -> Res<bool> {
+        Ok(true)
+    }
+    fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
+        for d in crate::cmd::list(&std::mem::take(&mut self.0)) {
+            if !sink(d, env)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// $documents: an expression that makes a list.
+#[derive(Clone)]
+pub struct Documents(pub Ex);
+impl Step for Documents {
+    fn copy(&self) -> Box<dyn Step> {
+        Box::new(self.clone())
+    }
+    fn bind(&mut self, vars: &[(String, V<'static>)]) {
+        self.0.bind(vars);
+    }
+    fn source(&self) -> bool {
+        true
+    }
+    fn each(&mut self, _: &[u8], _: &mut Mem, _: &mut Sink, _: &mut Option<Env>) -> Res<bool> {
+        Ok(true)
+    }
+    fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
+        let v = self.0.run(EMPTY)?;
+        if v.t != ARRAY {
+            return err(5858203, format!("an array is expected in $documents, but the expression evaluated to {}", type_name(v.t)));
+        }
+        for x in iter(&v.b) {
+            if x.t != DOC {
+                let shown = expr::json(&El { key: b"", ..x });
+                return err(
+                    40228,
+                    format!("elements within the array passed to $documents must evaluate to an object, but resulting value was: {shown}. Type of resulting value: '{}'. Input document: {{_tempDocumentsField: {shown}}}", type_name(x.t)),
+                );
+            }
+            made(x.v)?;
+            if !sink(x.v, env)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Stages about one collection.
+#[derive(Clone)]
+enum What {
+    Coll(Vec<u8>),
+    Indexes,
+    Plans,
+    Catalog,
+}
+#[derive(Clone)]
+struct OfColl {
+    what: What,
+    /// The collection, once the stage knows where it runs.
+    ns: String,
+}
+fn of_coll(what: What) -> Stage {
+    Stage::Step(Box::new(OfColl { what, ns: String::new() }))
+}
+impl Step for OfColl {
+    fn copy(&self) -> Box<dyn Step> {
+        Box::new(self.clone())
+    }
+    fn source(&self) -> bool {
+        true
+    }
+    fn place(&mut self, ns: &str) {
+        self.ns = ns.into();
+    }
+    fn needs(&self, at: &At, out: &mut Vec<Need>) {
+        let act = match self.what {
+            What::Coll(_) => "collStats",
+            What::Indexes => "indexStats",
+            What::Plans => "planCacheRead",
+            What::Catalog => "listCollections",
+        };
+        out.push((at.db.into(), at.coll.unwrap_or("").into(), act));
+    }
+    fn each(&mut self, _: &[u8], _: &mut Mem, _: &mut Sink, _: &mut Option<Env>) -> Res<bool> {
+        Ok(true)
+    }
+    fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
+        let Some(e) = env.as_mut() else { return Ok(()) };
+        let (c, host) = (e.db.coll(&self.ns)?, e.srv.host());
+        let mut o = vec![];
+        match (&self.what, c) {
+            (What::Coll(want), c) => stats(&self.ns, &host, want, c, &mut o)?,
+            (What::Indexes, Some(c)) => {
+                let start = now_ms() - e.db.started.elapsed().as_millis() as i64;
+                indexes(&c, &host, start, &mut o);
+            }
+            (What::Catalog, Some(c)) => admin::catalog_doc(&c, &mut o),
+            (What::Plans, None) => return err(50933, format!("collection '{}' does not exist", self.ns)),
+            _ => {} // plans are made anew for each query
+        }
+        Given(o).end(&mut Mem::default(), sink, env)
+    }
+}
+fn stats(ns: &str, host: &str, want: &[u8], c: Option<Arc<Coll>>, o: &mut Vec<u8>) -> Res<()> {
+    let has = |k: &str| get(want, k.as_bytes()).is_some_and(|e| e.t == DOC);
+    if let Some(k) = ["storageStats", "count", "queryExecStats"].iter().find(|k| c.is_none() && has(k)) {
+        return err(NS_NOT_FOUND, format!("Unable to retrieve {k} in $collStats stage :: caused by :: Collection [{ns}] not found."));
+    }
+    let d = o.begin();
+    o.str("ns", ns);
+    o.str("host", host);
+    o.date("localTime", now_ms());
+    if has("latencyStats") {
+        // times are kept for the server as a whole, not for each collection
+        let histograms = opt_bool(opt_doc(want, "latencyStats"), "histograms", false);
+        let x = o.begin_el(DOC, b"latencyStats");
+        for k in ["commands", "reads", "writes", "transactions"] {
+            let y = o.begin_el(DOC, k.as_bytes());
+            if histograms {
+                o.raw(ARRAY, b"histogram", EMPTY);
+            }
+            o.i64("latency", 0);
+            o.i64("ops", 0);
+            o.i64("queryableEncryptionLatencyMicros", 0);
+            o.end(y);
+        }
+        o.end(x);
+    }
+    if let Some(c) = &c {
+        if has("storageStats") {
+            let mut all = vec![];
+            let a = all.begin();
+            admin::stats_of(c, opt_int(opt_doc(want, "storageStats"), "scale", 1), &mut all);
+            all.end(a);
+            let x = o.begin_el(DOC, b"storageStats");
+            iter(&all).filter(|e| e.key != b"ns").for_each(|e| o.el(&e));
+            o.end(x);
+        }
+        if has("count") {
+            o.int("count", c.look()?.ids.count as i64);
+        }
+        if has("queryExecStats") {
+            let x = o.begin_el(DOC, b"queryExecStats");
+            let y = o.begin_el(DOC, b"collectionScans");
+            o.i64("total", 0);
+            o.i64("nonTailable", 0);
+            o.end(y);
+            o.end(x);
+        }
+    }
+    o.end(d);
+    Ok(())
+}
+fn indexes(c: &Coll, host: &str, start: i64, o: &mut Vec<u8>) {
+    let d = c.read();
+    let mut one = |name: &str, key: &[u8], ops: u64, since: i64, spec: &[u8]| {
+        let x = o.begin();
+        o.str("name", name);
+        o.doc("key", key);
+        o.str("host", host);
+        let a = o.begin_el(DOC, b"accesses");
+        o.i64("ops", ops as i64);
+        o.date("since", since);
+        o.end(a);
+        o.doc("spec", spec);
+        o.end(x);
+    };
+    one("_id_", &crate::store::id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &admin::id_spec());
+    for i in d.ready() {
+        one(&i.def.name, &i.def.key_doc, i.uses.load(Relaxed), i.since, &i.def.to_doc());
+    }
+}
