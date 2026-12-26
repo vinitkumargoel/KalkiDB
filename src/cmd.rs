@@ -1183,6 +1183,10 @@ impl<'a> Cx<'a> {
             if level == "linearizable" && !log.can_write() {
                 return err(NOT_PRIMARY, "cannot satisfy linearizable read concern on non-primary node");
             }
+            if level == "linearizable" {
+                // a transaction may be there already on another shard, where somebody has seen it
+                self.srv.db.sessions.promises.decided(&self.srv.db, log.last().ts)?;
+            }
             if shared && level == "majority" && !get(self.body, b"pipeline").and_then(|p| p.items().next()).is_some_and(|s| get(s.v, b"$changeStream").is_some()) {
                 if after > log.last().ts && log.can_write() {
                     txn::reach(self.srv, after, "afterClusterTime")?;

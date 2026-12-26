@@ -50,6 +50,21 @@ pub fn clock() -> u64 {
         None => CLOCK.load(Relaxed),
     }
 }
+/// The same for a moment that must not be long past. A router that has just started asks for it.
+pub fn now() -> Res<u64> {
+    if clock() == 0
+        && let Some(m) = srv().and_then(|s| s.mesh.as_ref())
+    {
+        m.config()?.ask(
+            &doc(|o| {
+                o.i32("ping", 1);
+                o.str("$db", "admin");
+            }),
+            PATIENCE,
+        )?;
+    }
+    Ok(clock())
+}
 pub fn hear(t: u64) {
     match srv().filter(|_| part() != Part::Router) {
         Some(s) => s.db.log.advance(t),

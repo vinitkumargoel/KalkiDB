@@ -58,6 +58,8 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 
 - Every message carries the newest cluster time its sender knows, clients included. So all clocks are at least as far as what anyone has seen.
 - **Transactions** open on a shard with the first statement that goes there. A `snapshot` transaction reads at one time everywhere.
+- A transaction with another read concern sees each shard as it is when it gets there. So a shard refuses it (272 MigrationConflict, to be tried again) when
+  something came there after the transaction began: it may have read the same document elsewhere, before others changed it.
 - When a transaction wrote on several shards, one of them sees it through (two-phase commit). The others promise, which their majority has on disk. Then the
   one in charge writes down that it is committed, and at which time. That note alone decides. A shard that promised and hears nothing asks; without a note
   the answer is no, for good.

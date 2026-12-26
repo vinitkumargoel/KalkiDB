@@ -36,6 +36,8 @@ pub struct Txn {
     shards: Vec<Shard>,
     /// What the first statement on each shard says about reading.
     concern: Vec<u8>,
+    /// The cluster time when it began here.
+    began: u64,
     used: Instant,
 }
 #[derive(Default)]
@@ -86,15 +88,16 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
             }
         }
         let rc = opt_doc(cx.body, "readConcern");
-        let whole = opt_str(rc, "level") == Some("snapshot") && get(rc, b"atClusterTime").is_none() && mesh::clock() > 0;
+        let whole = opt_str(rc, "level") == Some("snapshot") && get(rc, b"atClusterTime").is_none();
+        let now = mesh::now()?;
         let concern = doc(|o| {
             iter(rc).filter(|x| !(whole && x.key == b"afterClusterTime")).for_each(|x| o.el(&x));
             if whole {
                 // the same moment on all shards
-                o.raw(TS, b"atClusterTime", &mesh::clock().to_le_bytes());
+                o.raw(TS, b"atClusterTime", &now.to_le_bytes());
             }
         });
-        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, used: Instant::now() }));
+        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, began: now, used: Instant::now() }));
         all.lock().unwrap().insert(key, t.clone());
         NOW.set(Some(t));
         return txn::fits(cx);
@@ -180,6 +183,13 @@ pub fn dress<'a>(shard: &str, body: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
                 o.doc("readConcern", &t.concern);
             }
         }
+        // what it has read on one shard must not have come to another one since, where it might have changed again
+        if t.began > 0 {
+            o.raw(TS, b"_began", &t.began.to_le_bytes());
+        }
+        if !first || t.shards.len() > 1 {
+            o.bool("_open", true);
+        }
     });
     (d.into(), first)
 }
@@ -188,6 +198,10 @@ pub fn undo(shard: &str, code: i32) {
     if let Some(t) = now().filter(|_| again(code)) {
         t.lock().unwrap().shards.retain(|s| s.name != shard);
     }
+}
+/// Is this a statement of a transaction that has something open on a shard already?
+pub fn begun() -> bool {
+    now().is_some_and(|t| !t.lock().unwrap().shards.is_empty())
 }
 /// Where to ask later what became of it: empty when it has only read.
 pub fn put_token(o: &mut Vec<u8>) {

@@ -178,6 +178,8 @@ struct Now {
     passes: Vec<Pass>,
 }
 thread_local! {
+    /// Does it belong to a transaction that has something open on a shard already?
+    static OPEN: Cell<bool> = const { Cell::new(false) };
     static NOW: RefCell<Now> = RefCell::default();
     static ON: Cell<bool> = const { Cell::new(false) };
     /// Does the running statement change all documents that match?
@@ -326,6 +328,17 @@ impl Shard {
         }
         self.slots.write().unwrap().entry(ns.into()).or_default().clone()
     }
+    /// A database went somewhere else, or may have, and with it all that has no shard key: what is known of its collections is old.
+    fn renew(&self, ns: &str) {
+        if ns.contains('.') {
+            return;
+        }
+        for (_, slot) in self.slots.read().unwrap().iter().filter(|(n, _)| n.strip_prefix(ns).is_some_and(|x| x.starts_with('.'))) {
+            let mut s = slot.st.lock().unwrap();
+            s.route = None;
+            s.news += 1;
+        }
+    }
     /// Asks the config servers where a namespace is. `known`: the change of its place that this shard has been told of.
     pub fn ask(&self, srv: &Server, ns: &str, known: Option<&str>, ends: Ends) -> Res<(Route, Option<String>)> {
         let me = self.name(srv)?;
@@ -333,6 +346,9 @@ impl Shard {
         let d = m.config()?.ask(
             &doc(|o| {
                 o.str("_routing", ns);
+                if OPEN.get() {
+                    o.bool("now", true);
+                }
                 if srv.db.log.can_write() {
                     o.bool("sure", true);
                 }
@@ -388,7 +404,7 @@ impl Shard {
     }
     /// Does a query still go by a time when this range was this shard's?
     pub fn in_use(&self, ns: &str, me: &str, lo: &[u8], hi: &[u8]) -> bool {
-        let mine = |r: &Arc<Route>| r.table.as_ref().is_some_and(|t| t.chunks.iter().any(|c| *c.shard == *me && *c.lo < *hi && *t.key.bound(&c.max) > *lo));
+        let mine = |r: &Arc<Route>| r.table.as_ref().map_or_else(|| r.home.as_ref().is_some_and(|h| h.primary == me), |t| t.chunks.iter().any(|c| *c.shard == *me && *c.lo < *hi && *t.key.bound(&c.max) > *lo));
         let slot = self.slot(ns);
         let mut s = slot.st.lock().unwrap();
         s.route = s.route.take().filter(|r| !mine(r));
@@ -426,6 +442,7 @@ impl Shard {
                 let id = s.block.as_ref().unwrap().id.clone();
                 drop(s);
                 let r = self.ask(srv, ns, None, Ends::Any)?.0;
+                self.renew(ns);
                 s = slot.st.lock().unwrap();
                 if s.block.as_ref().is_some_and(|b| b.id == id) {
                     (s.block, s.told, s.route, s.term) = (None, None, Some(Arc::new(r)), srv.repl.as_ref().map_or(0, |r| r.term()));
@@ -481,9 +498,9 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         ON.set(true);
         NOW.set(Now { ns: ns.clone(), only: Some(Piece::Ranges(k, all, own)), ..Default::default() });
     }
-    if let Some(u) = get(b, b"_uuid").filter(|e| e.t == BIN && e.v.len() == 21) {
-        crate::store::NEXT_UUID.set(u.v[5..].try_into().ok());
-    }
+    // an earlier command on this thread may have gone elsewhere before it made its collection
+    crate::store::NEXT_UUID.set(get(b, b"_uuid").filter(|e| e.t == BIN && e.v.len() == 21).and_then(|u| u.v[5..].try_into().ok()));
+    OPEN.set(opt_bool(b, "_open", false));
     let (sv, dv) = (get(b, b"shardVersion").filter(|e| e.t == DOC), get(b, b"databaseVersion").filter(|e| e.t == DOC));
     if sv.is_none() && dv.is_none() {
         return Ok(());
@@ -509,7 +526,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
             passes.extend(m.shard.pass(srv, n, writes)?);
         }
     }
-    let least = if primary { 0 } else { state::one(&srv.db, SEEN, &ns)?.map_or(0, |d| opt_int(&d, "v", 0)) };
+    let least = if primary { 0 } else { state::one(&srv.db, SEEN, if dv.is_some() { cx.db } else { &ns })?.map_or(0, |d| opt_int(&d, "v", 0)) };
     // looked at first: when a mark goes, what was known of the chunks goes before that
     let slot = m.shard.slot(&ns);
     let came = slot.came.load(Acquire);
@@ -519,7 +536,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         let r = m.shard.known(srv, &ns)?;
         let fits = match (&sv, &dv, &r.table) {
             (Some(v), _, Some(t)) => get(v.v, b"e").is_some_and(|e| e.v == t.epoch) && opt_int(v.v, "v", -1) == t.version as i64 && (primary || t.version as i64 >= least),
-            (None, Some(v), None) => r.home.as_ref().is_some_and(|h| h.primary == me && get(v.v, b"uuid").is_some_and(|u| u.v == h.uuid) && opt_int(v.v, "lastMod", -1) == h.ver),
+            (None, Some(v), None) => r.home.as_ref().is_some_and(|h| h.primary == me && get(v.v, b"uuid").is_some_and(|u| u.v == h.uuid) && opt_int(v.v, "lastMod", -1) == h.ver && (primary || h.ver >= least)),
             _ => false,
         };
         if fits {
@@ -567,7 +584,14 @@ pub fn entered(cx: &mut Cx) -> Res<()> {
         NOW.with_borrow_mut(|n| (n.only, n.route) = (Some(Piece::Own(r.clone(), me, None)), Some(r)));
         return Ok(());
     }
-    if NOW.with_borrow(|n| n.route.as_ref().is_some_and(|r| r.since(&n.me) > v.snap.ts)) && (cx.held.is_some() || given) {
+    let came = NOW.with_borrow(|n| n.route.as_ref().map_or(0, |r| r.since(&n.me)));
+    let began = get(cx.body, b"_began").filter(|t| t.t == TS).map_or(u64::MAX, |t| rd64(t.v));
+    if came > began {
+        let show = |t: u64| format!("Timestamp({}, {})", t >> 32, t as u32);
+        let ns = NOW.with_borrow(|n| n.ns.clone());
+        return err(272, format!("Collection {ns} has undergone a catalog change operation at time {} and no longer satisfies the requirements for the current transaction which requires {}. Transaction will be aborted.", show(came), show(began)));
+    }
+    if came > v.snap.ts && (cx.held.is_some() || given) {
         return err(246, "Unable to read from a snapshot due to pending collection catalog changes: some of the data came to this shard after that time");
     }
     Ok(())
@@ -646,7 +670,9 @@ fn unblock(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             })),
         )?;
     }
-    let slot = cx.srv.mesh.as_ref().unwrap().shard.slot(ns);
+    let shard = &cx.srv.mesh.as_ref().unwrap().shard;
+    shard.renew(ns);
+    let slot = shard.slot(ns);
     let mut s = slot.st.lock().unwrap();
     s.route = None;
     s.news += 1;
@@ -793,6 +819,10 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
             && let Some(c) = srv.db.coll(ns)?
             && get(d, b"uuid").is_some_and(|u| u.v[5..] == c.uuid)
         {
+            // queries that began before the move may still read it
+            if m.shard.in_use(ns, &me, &[], &[]) {
+                return Ok(());
+            }
             srv.db.drop_coll(ns)?;
         }
         return state::keep(&srv.db, RANGES, id, None);

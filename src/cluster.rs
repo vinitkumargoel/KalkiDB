@@ -167,8 +167,9 @@ fn new_uuid() -> Vec<u8> {
 fn name_of(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+/// A cluster time that nobody has had yet: whatever began before this is told apart from what comes after it.
 fn now_ts(srv: &Server) -> u64 {
-    srv.db.log.clock().max(1 << 32)
+    srv.db.log.tick().max(1 << 32)
 }
 
 /// The primary of the config servers at work.
@@ -571,6 +572,9 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if rows(srv, "ddl", &doc(|o| o.str("wait", ns)))?.first().is_some() {
         // what was decided about it has yet to be carried out
+        if opt_bool(cx.body, "now", false) {
+            return err(272, format!("{ns} is being changed, and that may have to wait for this very transaction"));
+        }
         cx.run.heavy()?;
         let end = Instant::now() + SHORT;
         while rows(srv, "ddl", &doc(|o| o.str("wait", ns)))?.first().is_some() {
@@ -1749,8 +1753,9 @@ fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     op.fetch(&fetch)?;
     op.still()?;
     let v = opt_doc(&db, "version");
-    let new = database(cx.srv, name, to, opt_int(v, "lastMod", 1) + 1, get(v, b"uuid").map_or(&[], |u| u.v));
-    op.commit(&[set("databases", &with_id(name), &new)], None)?;
+    let next = opt_int(v, "lastMod", 1) + 1;
+    let new = database(cx.srv, name, to, next, get(v, b"uuid").map_or(&[], |u| u.v));
+    op.commit(&[set("databases", &with_id(name), &new)], Some(next as u64))?;
     for (coll, _) in &views {
         let _ = boss.ask(
             &from,

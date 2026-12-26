@@ -205,7 +205,7 @@ fn doc(name: &str, e: &El) -> Vec<u8> {
     o
 }
 /// $function on a script.
-fn call(o: &mut Vec<u8>, name: &str, body: &str, args: impl FnOnce(&mut Vec<u8>)) {
+fn call(o: &mut Vec<u8>, name: &str, body: &str, scope: &[u8], args: impl FnOnce(&mut Vec<u8>)) {
     let v = o.begin_el(DOC, name.as_bytes());
     let f = o.begin_el(DOC, b"$function");
     o.str("body", body);
@@ -213,11 +213,14 @@ fn call(o: &mut Vec<u8>, name: &str, body: &str, args: impl FnOnce(&mut Vec<u8>)
     args(o);
     o.end(a);
     o.str("lang", "js");
+    if !is_empty(scope) {
+        o.doc("_scope", scope);
+    }
     o.end(f);
     o.end(v);
 }
 /// The stage that stores the results, as a document.
-fn store(t: &Target, reduce: &str, finalize: Option<&str>) -> Vec<u8> {
+fn store(t: &Target, reduce: &str, finalize: Option<&str>, scope: &[u8]) -> Vec<u8> {
     let mut o = vec![];
     let all = o.begin();
     if t.mode == Mode::Replace {
@@ -237,7 +240,7 @@ fn store(t: &Target, reduce: &str, finalize: Option<&str>) -> Vec<u8> {
             let a = o.begin_el(ARRAY, b"whenMatched");
             let s = o.begin_el(DOC, b"0");
             let p = o.begin_el(DOC, b"$project");
-            call(&mut o, "value", reduce, |o| {
+            call(&mut o, "value", reduce, scope, |o| {
                 o.str("0", "$_id");
                 let v = o.begin_el(ARRAY, b"1");
                 o.str("0", "$value");
@@ -249,7 +252,7 @@ fn store(t: &Target, reduce: &str, finalize: Option<&str>) -> Vec<u8> {
             if let Some(f) = finalize {
                 let s = o.begin_el(DOC, b"1");
                 let p = o.begin_el(DOC, b"$project");
-                call(&mut o, "value", f, |o| {
+                call(&mut o, "value", f, scope, |o| {
                     o.str("0", "$_id");
                     o.str("1", "$value");
                 });
@@ -325,12 +328,13 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     let mut run = parse(&stages).map_err(|e| e.inside(INTERNAL))?;
     let own = run.len();
     stages.extend(shown(&map.0, &reduce.0, finalize.as_ref().map(|f| &f.0[..])));
-    let last = (!inline).then(|| store(&to, &reduce.0, finalize.as_ref().map(|f| &f.0[..])));
+    let store = |scope: &[u8]| (!inline).then(|| store(&to, &reduce.0, finalize.as_ref().map(|f| &f.0[..]), scope));
+    let (last, plain) = (store(&scope), store(EMPTY));
     run.push(Stage::Step(Box::new(Reduce { map, reduce, finalize, scope, find: Default::default(), groups: vec![], size: 0 })));
     if let Some(l) = last {
         let end = parse(std::slice::from_ref(&l)).map_err(|e| e.inside(INTERNAL))?;
         run.extend(end.into_iter().filter(|_| !dry));
-        stages.push(l);
+        stages.extend(plain);
     }
     bind(&mut run, &[]);
     let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
@@ -412,7 +416,7 @@ fn shown(map: &str, reduce: &str, finalize: Option<&str>) -> Vec<Vec<u8>> {
     v.extend(finalize.map(|f| {
         make("$project", &|o| {
             o.bool("_id", true);
-            call(o, "value", f, |o| {
+            call(o, "value", f, EMPTY, |o| {
                 o.str("0", "$_id");
                 o.str("1", "$value");
             });

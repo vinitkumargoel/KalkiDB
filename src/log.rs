@@ -846,6 +846,12 @@ impl Log {
     pub fn clock(&self) -> u64 {
         self.tail.lock().unwrap().clock
     }
+    /// Moves the clock on by one, to a time that no record will have.
+    pub fn tick(&self) -> u64 {
+        let mut t = self.tail.lock().unwrap();
+        t.clock += 1;
+        t.clock
+    }
     /// Moves the clock on to a time heard of elsewhere, so that later writes have later optimes.
     pub fn advance(&self, ts: u64) {
         let mut t = self.tail.lock().unwrap();

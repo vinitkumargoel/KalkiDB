@@ -159,9 +159,10 @@ impl Take {
             self.stopped()?;
             std::thread::sleep(Duration::from_millis(10));
         }
+        // what an earlier move left here may be on its way out, with the collection
+        let one = cleaning.lock().unwrap();
         make(&self.from, own, &self.ns, &self.into, &self.uuid)?;
         if self.into == self.ns {
-            let _one = cleaning.lock().unwrap();
             let Some(one) = get(&self.range, b"ranges").and_then(|a| a.items().next()) else { return bad("a move needs a range") };
             let (min, max) = (opt_doc(one.v, "min"), opt_doc(one.v, "max"));
             let key = Key::parse(opt_doc(&self.range, "key"));
@@ -195,6 +196,7 @@ impl Take {
                 }
             }
         }
+        drop(one);
         let from = self.from.primary(Instant::now() + mesh::PATIENCE)?;
         let ask = |body: &[u8], most: Duration| self.from.send(&from, body, &[])?.answer(most).and_then(mesh::good);
         let (dbname, coll) = self.split();
@@ -376,6 +378,10 @@ impl Take {
                 o.end(w);
                 o.str("$db", db);
             });
+            if mesh::srv().unwrap().db.coll(&self.into)?.is_none_or(|c| self.uuid.get(5..) != Some(&c.uuid[..])) {
+                // an insert would make another one
+                return err(INTERRUPTED, format!("{} was dropped while documents came in", self.into));
+            }
             let h = own.hosts()[0].clone();
             own.send(&h, &body, &[("documents", now)])?.answer(LONG).and_then(mesh::good).and_then(shard::no_write_error).map_err(|e| if e.code == 11000 { Err { code: 125, ..e } } else { e })?;
             let mut s = self.st.lock().unwrap();

@@ -69,7 +69,9 @@ impl Call {
             Some(l) if l.as_str() != Some("js") => return err(31419, "Currently the only supported language specifier is 'js'."),
             _ => {}
         }
-        Ok(Call::Function(Func::new(&src), args))
+        // what a mapReduce stores its results with sees the global variables of that command
+        let f = part("_scope").filter(|s| s.t == DOC).map_or_else(|| Func::new(&src), |s| Func::scoped(&src, s.v));
+        Ok(Call::Function(f, args))
     }
     pub fn accumulator(e: &El) -> Res<Call> {
         if e.t != DOC {
