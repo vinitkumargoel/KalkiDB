@@ -222,6 +222,8 @@ impl Applier {
                 continue;
             }
             let to = Arc::new(Coll::new(id, &new.ns, c.uuid, options, std::mem::take(&mut **d)));
+            to.born.store(if new.ns == c.ns { c.born.load(Acquire) } else { ts }, Release);
+            to.altered.store(c.altered.load(Acquire), Release);
             if cat.colls.get(&c.ns).is_some_and(|x| Arc::ptr_eq(x, &c)) {
                 cat.colls.remove(&c.ns);
             }

@@ -85,7 +85,7 @@ impl Check {
             return bad(format!("{op} is not allowed in this context"));
         }
         // a condition that can't be worked out is one that documents do not meet
-        let m = collation::under(rule, || crate::expr::ignored(|| query::parse(d)))?;
+        let m = collation::under(rule, || crate::expr::ignored(|| crate::expr::to_store(|| query::parse(d))))?;
         repeats(d, false)?;
         Ok(Some(Arc::new(Check { doc: d.to_vec(), m })))
     }

@@ -98,12 +98,16 @@ impl Func {
             return refused(src, "ok message : 'none'", "file : 'none', line : 0, column : 0");
         }
         let helper = |line: u32, col: u32| format!("file : 'common:parseHelper', line : {line}, column : {col}\nvalue@common:parseHelper:{line}:{col}\n");
-        let text = match as_function(src) {
+        let text = as_function(src);
+        work::check()?;
+        let text = match text {
             Ok(t) => t,
             Err(b) if b.msg.is_empty() => return refused(src, "e-compile message : 'can't access property \"type\", parseTree.body[lastStatement] is undefined'", &helper(30, 33)),
             Err(b) => return refused(src, &format!("e-compile message : '{}'", b.msg), &helper(18, 34)),
         };
-        let (m, plain) = match compile(&text, false) {
+        let made = compile(&text, false);
+        work::check()?;
+        let (m, plain) = match made {
             Ok(m) => m,
             Err(mut b) => {
                 // MongoDB puts the source in parentheses, so that is what follows its end
@@ -331,6 +335,7 @@ impl<'d> Js<'d> {
         vm.temp.clear();
         vm.joining.clear();
         vm.jobs.clear();
+        vm.jobs.shrink_to(1024);
         (vm.doc, vm.ended, vm.nest) = (Undef, Undef, 0);
         (vm.in_native, vm.quiet, vm.began) = (false, false, None);
         if vm.stack.capacity() > 1 << 16 {
@@ -357,12 +362,17 @@ pub fn stored(doc: &[u8], scope: &mut Vec<u8>) -> Res<()> {
     match v.t {
         CODEWS => return err(4546000, format!("BSON type 'CodeWithScope' not supported in system.js scripts. As an alternative use 'Code'. Script _id value: '{name}'")),
         // code that cannot be read is left out
-        CODE if as_function(&String::from_utf8_lossy(v.str_bytes())).ok().and_then(|t| compile(&t, false).ok()).is_none() => {}
+        CODE if as_function(&String::from_utf8_lossy(v.str_bytes())).ok().and_then(|t| compile(&t, false).ok()).is_none() => work::check()?,
         _ => scope.raw(v.t, name.as_bytes(), v.v),
     }
     Ok(())
 }
 
+/// Throws what is wrong with a program, if it was read to there and not given up.
+fn mistake<T>(js: &mut Js, b: Bad) -> R<T> {
+    work::check()?;
+    js.throw(Class::SyntaxError, b.msg)
+}
 /// The value of an expression in text.
 pub fn value_of(js: &mut Js, src: &str) -> R<Val> {
     js.work(src.len())?;
@@ -372,14 +382,14 @@ pub fn value_of(js: &mut Js, src: &str) -> R<Val> {
             js.vm.rooted |= !plain;
             js.evaluate(m)
         }
-        Err(b) => js.throw(Class::SyntaxError, b.msg),
+        Err(b) => mistake(js, b),
     }
 }
 /// Stored code, as a function that can be called.
 pub fn code_value(js: &mut Js, src: &str) -> R<Val> {
     match as_function(src) {
         Ok(t) => value_of(js, &t),
-        Err(b) => js.throw(Class::SyntaxError, b.msg),
+        Err(b) => mistake(js, b),
     }
 }
 /// eval: runs a program where it sees global variables only. Its value is that of the last statement, if that is an
@@ -389,7 +399,7 @@ pub fn eval(js: &mut Js, this: Val, src: &str) -> R<Val> {
     let parsed = Parser::new(text).and_then(|mut p| p.program());
     let body = match parsed {
         Ok(f) => f.body,
-        Err(b) => return js.throw(Class::SyntaxError, b.msg),
+        Err(b) => return mistake(js, b),
     };
     let Some(last) = body.last() else { return Ok(Undef) };
     let at = last.pos as usize;
@@ -406,8 +416,12 @@ const DEEPEST: usize = 150;
 const BAD: &str = "e-runtime message : '";
 
 pub fn to_bson(js: &mut Js, v: Val) -> R<V<'static>> {
+    to_bson_at(js, v, 0)
+}
+/// The same for a value that lies this deep in another.
+fn to_bson_at(js: &mut Js, v: Val, depth: usize) -> R<V<'static>> {
     let mut o = vec![];
-    write(js, b"", v, None, 0, &mut o)?;
+    write(js, b"", v, None, depth, &mut o)?;
     let t = o[0];
     if matches!(t, DBPTR | CODEWS) {
         let e: Stop = Err { code: 10206, msg: format!("can't append type from: {t}"), extra: vec![] }.into();
@@ -508,7 +522,7 @@ fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &m
             if s == Undef {
                 o.raw(CODE, name, &c);
             } else {
-                let s = to_bson(js, s)?;
+                let s = to_bson_at(js, s, depth + 1)?;
                 let mut b = ((4 + c.len() + s.b.len()) as u32).to_le_bytes().to_vec();
                 b.extend_from_slice(&c);
                 b.extend_from_slice(&s.b);

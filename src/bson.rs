@@ -219,7 +219,7 @@ fn check(p: &[u8], depth: usize, sent: bool) -> Result<&[u8], Fault> {
             DOC | ARRAY => e.v,
             CODEWS => scope(e.v).ok_or(Fault::Broken)?.1,
             BOOL if e.v[0] > 1 => return Err(Fault::Broken),
-            BIN if sent && e.v[4] == 7 && !column(&e.v[5..]) => return Err(Fault::Column(String::from_utf8_lossy(e.key).into_owned())),
+            BIN if sent && e.v[4] == 7 && !column(&e.v[5..], depth) => return Err(Fault::Column(String::from_utf8_lossy(e.key).into_owned())),
             _ => continue,
         };
         // the inner size must fill the element exactly
@@ -249,16 +249,17 @@ pub fn code_of<'a>(e: &El<'a>) -> (&'a [u8], El<'a>) {
     let (code, inner) = scope(e.v).unwrap_or((b"\x01\0\0\0\0", EMPTY));
     (&code[4..code.len() - 1], El { t: DOC, key: b"", v: inner })
 }
-/// Is this a column of values, in the compressed form that time series buckets have?
+/// Is this a column of values, in the compressed form that time series buckets have? `depth`: of the document that has it.
+/// The documents in it may have columns again.
 #[cold]
-fn column(mut p: &[u8]) -> bool {
+fn column(mut p: &[u8], depth: usize) -> bool {
     // a value as it is, without a name
-    fn plain(p: &[u8]) -> Option<&[u8]> {
+    fn plain(p: &[u8], depth: usize) -> Option<&[u8]> {
         let (&t, v) = p.split_first()?;
         let v = v.strip_prefix(&[0])?;
         let n = val_size(t, v)?;
         let ok = match t {
-            DOC | ARRAY => check(&v[..n], 1, true).is_ok_and(|d| d.len() == n),
+            DOC | ARRAY => check(&v[..n], depth + 1, true).is_ok_and(|d| d.len() == n),
             BOOL => v[0] < 2,
             CODEWS => scope(&v[..n]).is_some(),
             _ => true,
@@ -276,17 +277,17 @@ fn column(mut p: &[u8]) -> bool {
             Some(0x80..=0xEF) => blocks(p),
             // documents taken apart: one to go by, then blocks for each of its fields
             Some(0xF0..=0xF2) => (|| {
-                let d = check(&p[1..], 1, true).ok()?;
+                let d = check(&p[1..], depth + 1, true).ok()?;
                 let mut q = &p[1 + d.len()..];
                 loop {
                     match q.first()? {
                         0 => return Some(&q[1..]),
                         0x80..=0xEF => q = blocks(q)?,
-                        _ => q = plain(q)?,
+                        _ => q = plain(q, depth)?,
                     }
                 }
             })(),
-            _ => plain(p),
+            _ => plain(p, depth),
         };
         match rest {
             Some(r) => p = r,
@@ -1120,6 +1121,24 @@ impl<'a> V<'a> {
 #[cfg(test)]
 mod get_tests {
     use super::*;
+    /// Columns in the documents of columns count as depth, like documents in documents.
+    #[test]
+    fn columns_in_columns_end_somewhere() {
+        let nest = |levels: usize| {
+            let mut d = EMPTY.to_vec();
+            for _ in 0..levels {
+                let column = [&[DOC, 0], &d[..], &[0]].concat();
+                d.clear();
+                let x = d.begin();
+                d.raw(BIN, b"c", &[&(column.len() as u32).to_le_bytes()[..], &[7], &column].concat());
+                d.end(x);
+            }
+            d
+        };
+        assert!(validate_sent(&nest(50)).is_ok());
+        assert!(validate_sent(&nest(DEEPEST + 1)).is_err());
+        assert!(validate_sent(&nest(5000)).is_err());
+    }
     /// get() finds what a look at each field finds, whatever the names, and also in documents that are cut or damaged.
     #[test]
     fn finds_what_is_there() {

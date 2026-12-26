@@ -15,7 +15,7 @@ use crate::query;
 use crate::route::{Key, Route, STALE, Table};
 use crate::shard::{self, put_majority};
 use crate::{state, work};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -96,23 +96,46 @@ pub fn theirs(name: &str) -> bool {
 
 // ---- one change at a time ----
 
-static BUSY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// What is held, and by how many that share it. 0: by one alone.
+static BUSY: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 static IDLE: Condvar = Condvar::new();
 /// The right to change a namespace.
 pub struct Hold(String);
 impl Hold {
     pub fn new(ns: &str) -> Res<Hold> {
+        Hold::get(ns, false)
+    }
+    /// Keeps a database where it is while one of its collections changes. Others may do the same. Comes before the hold on
+    /// the collection.
+    pub fn share(ns: &str) -> Res<Hold> {
+        Hold::get(ns.split('.').next().unwrap(), true)
+    }
+    fn get(ns: &str, share: bool) -> Res<Hold> {
         let mut b = BUSY.lock().unwrap();
-        while !b.get_or_insert_default().insert(ns.into()) {
-            b = IDLE.wait_timeout(b, Duration::from_millis(50)).unwrap().0;
-            work::look()?;
+        loop {
+            let all = b.get_or_insert_default();
+            match all.get_mut(ns) {
+                None => _ = all.insert(ns.into(), share as usize),
+                Some(n) if share && *n > 0 => *n += 1,
+                Some(_) => {
+                    b = IDLE.wait_timeout(b, Duration::from_millis(50)).unwrap().0;
+                    work::look()?;
+                    continue;
+                }
+            }
+            return Ok(Hold(ns.into()));
         }
-        Ok(Hold(ns.into()))
     }
 }
 impl Drop for Hold {
     fn drop(&mut self) {
-        BUSY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().remove(&self.0);
+        let mut b = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        let all = b.get_or_insert_default();
+        match all.get_mut(&self.0) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => _ = all.remove(&self.0),
+        }
+        drop(b);
         IDLE.notify_all();
     }
 }
@@ -398,6 +421,8 @@ impl Op<'_> {
                 o.str("from", &t.from);
                 if let Some(n) = &t.into {
                     o.str("into", n);
+                    // the others that this copy is put together from
+                    o.raw(ARRAY, b"donors", &V::array(all.iter().filter(|x| x.to == t.to && x.into == t.into).map(|x| V::str(&x.from))).b);
                 }
                 o.raw(BIN, b"uuid", &t.uuid);
                 o.doc("_range", &t.range);
@@ -809,21 +834,34 @@ fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec<u8>> {
     if name == "config" {
         return Ok(database(boss.srv, name, "config", 1, &[]));
     }
-    let _one = Hold::new(name)?;
     let shards = boss.shards()?;
     if let Some(p) = primary
         && !shards.iter().any(|s| s.0 == p)
     {
         return err(70, format!("Shard {p} not found"));
     }
+    let end = Instant::now() + SHORT / 2;
+    let _one = loop {
+        // one that is there needs no waiting for the end of a long change
+        if let Some(d) = boss.one("databases", name)? {
+            return match primary {
+                Some(p) if opt_str(&d, "primary") != Some(p) => err(48, format!("Database {name} could not be created :: caused by :: database already exists with options {}", json(&El { t: DOC, key: b"", v: &d }))),
+                _ => Ok(d),
+            };
+        }
+        let one = Hold::new(name)?;
+        // While the last database of this name is still being dropped, that would take what is written to a new one.
+        if boss.one("databases", name)?.is_none() && boss.rows("ddl", &doc(|o| o.str("wait", name)))?.is_empty() {
+            break one;
+        }
+        drop(one);
+        if Instant::now() > end {
+            return err(215, format!("Database {name} is being dropped, and a shard could not be reached for that yet"));
+        }
+        work::look()?;
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let all = boss.rows("databases", EMPTY)?;
-    if let Some(d) = all.iter().find(|d| opt_str(d, "_id") == Some(name)) {
-        let have = opt_str(d, "primary").unwrap_or("");
-        return match primary {
-            Some(p) if p != have => err(48, format!("Database {name} could not be created :: caused by :: database already exists with options {}", json(&El { t: DOC, key: b"", v: d }))),
-            _ => Ok(d.clone()),
-        };
-    }
     if let Some(d) = all.iter().find_map(|d| opt_str(d, "_id").filter(|n| n.eq_ignore_ascii_case(name))) {
         return err(13297, format!("db already exists with different case already have: [{d}] trying to create [{name}]"));
     }
@@ -996,8 +1034,9 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let count = opt_int(b, "numInitialChunks", 0);
     let boss = Boss::new(cx.srv)?;
-    let db = have_db(&boss, dbname, None)?;
-    let _one = Hold::new(ns)?;
+    have_db(&boss, dbname, None)?;
+    let _locks = (Hold::share(ns)?, Hold::new(ns)?);
+    let Some(db) = boss.one("databases", dbname)? else { return err(26, format!("Database {dbname} was dropped meanwhile")) };
     let route = boss.route(ns)?;
     if let Some(t) = route.sharded() {
         if t.key.doc == k && t.unique == unique {
@@ -1654,6 +1693,7 @@ fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let boss = Boss::new(cx.srv)?;
     // always in the same order, so that two of them do not wait for each other
     let (a, b) = if from < to { (from, to) } else { (to, from) };
+    let _dbs = (Hold::share(a)?, Hold::share(b)?);
     let _locks = (Hold::new(a)?, Hold::new(b)?);
     let (rf, rt) = (boss.route(from)?, boss.route(to)?);
     if from.split('.').next() != to.split('.').next() {
@@ -1830,6 +1870,8 @@ fn redo(boss: &Boss, ns: &str, k: &[u8], unique: bool, whole: bool, places: &dyn
     let d = decision(&op.id, "name", ns, &into, &uuid, &all_shards(boss)?, &[ns], "");
     decide(op, boss, w, d)
 }
+/// How many chunks resharding may be told to begin with.
+const MOST_CHUNKS: i64 = 10_000;
 fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     check_ns(ns)?;
@@ -1841,8 +1883,15 @@ fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             return err(238, format!("reshardCollection does not support {o}"));
         }
     }
+    let chunks = match get(cx.body, b"numInitialChunks").filter(|e| !e.is_nullish()) {
+        None => None,
+        Some(e) => match e.as_i64() {
+            Some(n) if (1..=MOST_CHUNKS).contains(&n) => Some(n as usize),
+            _ => return bad(format!("numInitialChunks must be a whole number from 1 to {MOST_CHUNKS}, not {}", json(&e))),
+        },
+    };
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new(ns)?;
+    let _locks = (Hold::share(ns)?, Hold::new(ns)?);
     let t = boss.sharded(ns)?;
     if t.key.doc == k && !opt_bool(cx.body, "forceRedistribution", false) {
         return Ok(());
@@ -1869,11 +1918,10 @@ fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             )?;
         }
     }
-    let n = opt_int(cx.body, "numInitialChunks", 0) as usize;
     let shards = usable(&boss)?;
     let owners: Vec<String> = t.owners().iter().map(|s| s.to_string()).collect();
     redo(&boss, ns, k, opt_bool(cx.body, "unique", false), false, &|key| {
-        let n = if n > 0 { n } else { shards.len() };
+        let n = chunks.unwrap_or(shards.len());
         let parts = if key.hashed() && key.fields[0].1 { hashed_parts(key, n) } else { sampled(&boss, ns, &owners, key, n)? };
         let c = parts.len();
         Ok(parts.into_iter().enumerate().map(|(i, (a, b))| (a, b, shards[i * shards.len() / c].clone())).collect())
@@ -1920,7 +1968,7 @@ fn whole(cx: &mut Cx, to: Option<&str>, sharded: bool) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
     check_ns(ns)?;
     let boss = Boss::new(cx.srv)?;
-    let _one = Hold::new(ns)?;
+    let _locks = (Hold::share(ns)?, Hold::new(ns)?);
     let r = boss.route(ns)?;
     let Some(home) = &r.home else { return err(26, format!("Database {} not found", ns.split('.').next().unwrap())) };
     if sharded != r.sharded().is_some() {
@@ -2158,7 +2206,7 @@ pub fn run(srv: &Arc<Server>) {
                 // whoever decided it may be at it; a copy bears the name of what it is a copy of
                 let b = BUSY.lock().unwrap();
                 let own = opt_str(&d, "ns").and_then(|n| n.split_once(".system.resharding.")).map(|x| format!("{}.", x.0));
-                if b.as_ref().is_some_and(|b| b.iter().any(|h| names.contains(h) || own.as_ref().is_some_and(|o| h.starts_with(o)))) {
+                if b.as_ref().is_some_and(|b| b.keys().any(|h| names.contains(h) || own.as_ref().is_some_and(|o| h.starts_with(o)))) {
                     continue;
                 }
             }

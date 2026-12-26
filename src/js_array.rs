@@ -226,6 +226,7 @@ pub(super) fn index_of(js: &mut Js, this: Val, a: &Args, nan: bool) -> R<Option<
         }
         match item(js, o, i)? {
             Some(v) => {
+                js.vm.fits(0)?; // strings in pieces are put together to compare them
                 if js.strict_eq(v, x) || nan && matches!((v, x), (Num(p), Num(q)) if p.is_nan() && q.is_nan()) {
                     return Ok(Some(i));
                 }
@@ -270,7 +271,7 @@ pub(super) fn join_items(js: &mut Js, o: Id, sep: &Text) -> R<Val> {
         if let Some(v) = item(js, o, i)?
             && !matches!(v, Undef | Null)
         {
-            let s = js.to_string(v)?;
+            let s = js.holding(b.bytes(), |js| js.to_string(v))?;
             b.text(js.flat(s));
         }
         b.check(js)?;

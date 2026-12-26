@@ -132,6 +132,9 @@ impl<'a> Js<'a> {
             self.keep(v);
             lits.push(v);
         }
+        // programs stay until the query ends
+        let ops: usize = m.codes.iter().map(|c| size_of_val(&c.ops[..]) + size_of_val(&c.pos[..]) + 200).sum();
+        self.vm.hold_bytes(m.src.len() + ops + (m.names.len() + m.lits.len()) * 40);
         self.vm.mods.push(Arc::new(Loaded { m: m.clone(), keys, lits: lits.into() }));
         Ok(self.vm.mods.len() as u32 - 1)
     }

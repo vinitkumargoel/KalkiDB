@@ -3720,12 +3720,13 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Checks what one statement of an update or delete asks for.
 pub fn statement(name: &str, s: &[u8]) -> Res<()> {
     let update = name == "update";
+    let multi = update && opt_bool(s, "multi", false);
     for e in iter(s) {
         match e.key {
             b"q" | b"hint" => {}
             b"u" | b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sampleId" if update => {}
             b"sort" if update => {
-                if opt_bool(s, "multi", false) {
+                if multi {
                     return err(PARSE, "Cannot specify sort with multi=true");
                 }
             }
