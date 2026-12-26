@@ -315,7 +315,7 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
             "Specifying a timestamp for readConcern snapshot in a causally consistent session is not allowed. See https://docs.mongodb.com/manual/core/read-isolation-consistency-recency/#causal-consistency",
         );
     }
-    let (name, set) = (cx.name, cx.srv.repl.is_some());
+    let (name, set) = (cx.name, cx.srv.repl.is_some() || crate::router::on());
     // a transaction reads by the concern its first command brings, whichever that is
     let free = get(cx.body, b"autocommit").is_some();
     if !free && name != "setDefaultRWConcern" && (level != "local" && !reads(name) || snapshot && name == "count") {

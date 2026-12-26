@@ -36,6 +36,14 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
     ENDS.set((deadline, flags));
     SERIAL.set(SERIAL.get() + 1);
 }
+/// Runs something that has to be done even if the command is to stop, but not for longer than this.
+pub fn aside<T>(most: std::time::Duration, f: impl FnOnce() -> T) -> T {
+    let was = (STOP.replace(0), ENDS.replace((Some(Instant::now() + most), vec![])));
+    let r = f();
+    STOP.set(was.0);
+    ENDS.set(was.1);
+    r
+}
 /// Tells commands apart.
 pub fn serial() -> u64 {
     SERIAL.get()

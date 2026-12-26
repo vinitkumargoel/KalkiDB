@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 mod acc;
+mod across;
 mod acc_parse;
 mod admin;
 mod agg;
@@ -60,6 +61,7 @@ mod params;
 mod percentile;
 mod peer;
 mod plan;
+mod prepare;
 mod project;
 mod pull;
 mod query;

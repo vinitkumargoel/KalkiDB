@@ -2,10 +2,11 @@
 use crate::bson::*;
 use crate::cmd::Cx;
 use crate::err::*;
-use crate::log::{NOTE, Stamp, rec_size};
+use crate::log::{NOTE, Snap, Stamp, rec_size};
 use crate::mvcc::{CONFLICT, Change, Changes, View};
 use crate::oplog::{self, SessionPart, TXN};
 use crate::repl;
+use crate::shard::Pass;
 use crate::store::{Changing, Coll, Db};
 use crate::work;
 use std::collections::HashMap;
@@ -38,32 +39,35 @@ pub struct Done {
     pub flags: u32,
 }
 #[derive(Default)]
-enum Kind {
+pub enum Kind {
     #[default]
     None,
     Writes(Vec<Done>),
     Open(Box<Open>),
+    /// It has promised to commit if it is told to, and waits for that. See `prepare`.
+    Prepared(Box<Open>),
     Committed(u64),
     Aborted,
 }
-struct Open {
-    view: View,
-    started: Instant,
-    /// Set by whoever wants it to end while a statement of it runs.
-    level: String,
+pub struct Open {
+    pub view: View,
+    pub started: Instant,
+    pub level: String,
+    /// Keep the collections it wrote to on this shard.
+    pub passes: Vec<Pass>,
 }
-struct State {
-    num: i64,
-    kind: Kind,
+pub struct State {
+    pub num: i64,
+    pub kind: Kind,
     /// A command of the session is running and has taken `kind` along.
-    busy: bool,
+    pub busy: bool,
     /// When its open transaction began.
     began: Option<Instant>,
     /// Its transaction is to end as soon as the running command does.
-    doomed: bool,
-    used: Instant,
+    pub doomed: bool,
+    pub used: Instant,
 }
-type Shared = Arc<Mutex<State>>;
+pub type Shared = Arc<Mutex<State>>;
 #[derive(Default)]
 pub struct Sessions {
     parts: [Mutex<HashMap<Key, Shared>>; 16],
@@ -71,12 +75,13 @@ pub struct Sessions {
     pub started: AtomicU64,
     pub committed: AtomicU64,
     pub aborted: AtomicU64,
+    pub promises: crate::prepare::Promises,
 }
 impl Sessions {
     fn part(&self, k: &Key) -> &Mutex<HashMap<Key, Shared>> {
         &self.parts[(k[0] ^ k[7]) as usize % 16]
     }
-    fn get(&self, k: &Key) -> Shared {
+    pub fn get(&self, k: &Key) -> Shared {
         self.part(k).lock().unwrap().entry(*k).or_insert_with(|| Arc::new(Mutex::new(State { num: -1, kind: Kind::None, busy: false, began: None, doomed: false, used: Instant::now() }))).clone()
     }
     /// Takes note of a write that another member made, or that the log holds from earlier.
@@ -146,22 +151,37 @@ impl Sessions {
             }
         }
     }
+    /// A number for a transaction, by which others know its claims.
+    pub fn id(&self) -> u64 {
+        self.next.fetch_add(1, Relaxed) + 1
+    }
     /// Did this statement of a retryable write come through?
     pub fn has(&self, k: &Key, num: i64, stmt: i32) -> bool {
         let Some(s) = self.part(k).lock().unwrap().get(k).cloned() else { return false };
         let s = s.lock().unwrap();
         s.num == num && matches!(&s.kind, Kind::Writes(v) if v.iter().any(|d| d.stmt == stmt))
     }
+    /// May the session's transaction write to this place already?
+    pub fn passed(&self, k: &Key, num: i64, slot: &Arc<crate::shard::Slot>) -> bool {
+        let Some(s) = self.part(k).lock().unwrap().get(k).cloned() else { return false };
+        let s = s.lock().unwrap();
+        s.num == num && matches!(&s.kind, Kind::Open(o) if o.passes.iter().any(|p| p.of(slot)))
+    }
+    /// Those that `which` picks.
+    pub fn pick(&self, which: impl Fn(&State) -> bool) -> Vec<(Key, Shared)> {
+        let all = self.parts.iter().flat_map(|p| p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect::<Vec<_>>());
+        all.filter(|(_, s)| which(&s.lock().unwrap())).collect()
+    }
     /// Is some transaction open?
     pub fn open(&self) -> bool {
-        self.parts.iter().any(|p| p.lock().unwrap().values().any(|s| s.lock().unwrap().began.is_some()))
+        self.parts.iter().any(|p| p.lock().unwrap().values().any(|s| s.lock().unwrap().alive()))
     }
     /// Ends transactions that have been open too long and forgets idle sessions.
     pub fn expire(&self, db: &Db) {
         let life = Duration::from_secs(LIFETIME.load(Relaxed));
         self.end(db, |_, s| s.began.is_some_and(|t| t.elapsed() > life));
         for p in &self.parts {
-            p.lock().unwrap().retain(|_, s| Arc::strong_count(s) > 1 || s.lock().unwrap().used.elapsed() < IDLE);
+            p.lock().unwrap().retain(|_, s| Arc::strong_count(s) > 1 || s.lock().unwrap().used.elapsed() < IDLE || s.lock().unwrap().alive());
         }
     }
     /// Aborts the open transactions that `which` picks, unless a statement of theirs is running. Returns how many.
@@ -189,6 +209,9 @@ impl Sessions {
     /// Aborts what the given sessions have open (None: all sessions), when they are killed or this member stops being primary.
     pub fn kill(&self, db: &Db, which: Option<&dyn Fn(&Key) -> bool>) {
         self.end(db, |k, _| which.is_none_or(|w| w(k)));
+        if which.is_none() {
+            crate::prepare::put_by(db);
+        }
     }
     /// Forgets a session its client has ended. An open transaction goes on until it is committed or its time is up, as in MongoDB.
     pub fn forget(&self, k: &Key) {
@@ -253,7 +276,17 @@ impl Sessions {
         (all, open, idle)
     }
 }
-fn abort(db: &Db, o: &Open) {
+impl State {
+    /// Whoever had taken `kind` along is through.
+    pub fn done(&mut self) {
+        (self.busy, self.used) = (false, Instant::now());
+        self.began = if let Kind::Open(o) = &self.kind { Some(o.started) } else { None };
+    }
+    fn alive(&self) -> bool {
+        self.began.is_some() || matches!(self.kind, Kind::Prepared(_))
+    }
+}
+pub fn abort(db: &Db, o: &Open) {
     o.view.txn.as_ref().unwrap().settle(db);
     db.sessions.aborted.fetch_add(1, Relaxed);
 }
@@ -312,6 +345,12 @@ impl Held {
     pub fn part(&self) -> &SessionPart {
         &self.part
     }
+    /// The transaction keeps these until it ends.
+    pub fn keep(&mut self, p: Vec<Pass>) {
+        if let Kind::Open(o) = &mut self.kind {
+            o.passes.extend(p);
+        }
+    }
     /// What this statement did, when it has been carried out before.
     pub fn done(&self, stmt: i32) -> Option<Done> {
         if let Kind::Writes(v) = &self.kind { v.iter().find(|d| d.stmt == stmt).copied() } else { None }
@@ -335,8 +374,8 @@ fn in_txn(name: &str) -> bool {
     retryable(name) || matches!(name, "find" | "aggregate" | "distinct" | "getMore" | "killCursors" | "create" | "createIndexes" | "commitTransaction" | "abortTransaction")
 }
 
-/// Takes the session of a command that has a transaction number, and opens the transaction with its first statement.
-pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
+/// What a command says of its session: that and the user, the number, whether it is a transaction's, and whether that begins.
+pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     let b = cx.body;
     let num = get(b, b"txnNumber");
     let (auto, start) = (get(b, b"autocommit"), opt_bool(b, "startTransaction", false));
@@ -373,20 +412,26 @@ pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
     } else if !retryable(cx.name) {
         return if in_txn(cx.name) || repl::about_data(cx.name) { err(50768, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
     }
+    Ok(Some((key(cx, lsid.v)?, num, txn, start)))
+}
+/// Takes the session of a command that has a transaction number, and opens the transaction with its first statement.
+pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
+    let Some((k, num, txn, start)) = asked(cx)? else { return Ok(None) };
     if !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");
     }
-    let k = key(cx, lsid.v)?;
     let db = cx.srv.db.clone();
     let state = db.sessions.get(&k);
+    let first = if start { Some(at_start(cx)?) } else { None };
     loop {
         let s = state.lock().unwrap();
-        if s.busy {
+        // one that has promised to commit is about to end
+        if s.busy || matches!(s.kind, Kind::Prepared(_)) {
             drop(s);
             db.wait()?;
             continue;
         }
-        return take(cx, db, state.clone(), s, k, num, txn, start).map(Some);
+        return take(cx, db, state.clone(), s, k, num, txn, first).map(Some);
     }
 }
 /// Refuses what cannot run inside a transaction, though its command can. The transaction does not survive that.
@@ -445,7 +490,7 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
     Ok(())
 }
 #[allow(clippy::too_many_arguments)]
-fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<State>, k: Key, num: i64, txn: bool, start: bool) -> Res<Held> {
+fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<State>, k: Key, num: i64, txn: bool, start: Option<(Snap, String)>) -> Res<Held> {
     let name = |n: i64| format!("Cannot start {} {num} on session {} because a newer {} {n} has already started on this session.", if txn { "transaction" } else { "retryable write" }, hex(&k[..16]), "transaction");
     if num < s.num {
         return err(225, name(s.num));
@@ -460,22 +505,19 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         }
         Held { db: db.clone(), state: state.clone(), was, kind, part }
     };
-    if start {
+    if let Some((snap, level)) = start {
         if num == s.num {
             return err(117, "Only servers in a sharded cluster can start a new transaction at the active transaction number");
         }
-        let (ts, level) = snapshot_of(cx)?;
-        let Some(snap) = db.log.snapshot(ts) else { return err(SNAPSHOT_GONE, "Read timestamp is older than the oldest available timestamp.") };
         let was = (s.num, matches!(s.kind, Kind::None));
         if let Kind::Open(o) = std::mem::take(&mut s.kind) {
             abort(&db, &o); // a new transaction ends the one before it
         }
         s.num = num;
-        let id = db.sessions.next.fetch_add(1, Relaxed) + 1;
-        let view = View { snap, txn: Some(Arc::new(Changes::new(id))) };
+        let view = View { snap, txn: Some(Arc::new(Changes::new(db.sessions.id()))) };
         cx.run.view = Some(view.clone());
         db.sessions.started.fetch_add(1, Relaxed);
-        return Ok(held(&mut s, Kind::Open(Box::new(Open { view, started: Instant::now(), level })), Some(was)));
+        return Ok(held(&mut s, Kind::Open(Box::new(Open { view, started: Instant::now(), level, passes: vec![] })), Some(was)));
     }
     if txn {
         if num > s.num || matches!(s.kind, Kind::None | Kind::Writes(_)) {
@@ -505,6 +547,27 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
             err(217, format!("Incomplete history detected for transaction {num}: the number was used by a transaction"))
         }
     }
+}
+/// What a new transaction will read, and how it calls that.
+fn at_start(cx: &mut Cx) -> Res<(Snap, String)> {
+    let (ts, level) = snapshot_of(cx)?;
+    let snap = snapshot(cx, ts)?;
+    if ts.is_some() {
+        cx.keep(&snap);
+    }
+    Ok((snap, level))
+}
+/// Opens a snapshot for reading: what has been promised for a time up to it is decided first.
+pub fn snapshot(cx: &Cx, at: Option<u64>) -> Res<Snap> {
+    let db = &cx.srv.db;
+    db.sessions.promises.known(at)?;
+    let Some(snap) = db.log.snapshot(at) else {
+        // so that the next one finds it
+        db.window.follow(&db.log);
+        return err(SNAPSHOT_GONE, "Read timestamp is older than the oldest available timestamp.");
+    };
+    db.sessions.promises.decided(db, snap.ts)?;
+    Ok(snap)
 }
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
@@ -572,7 +635,7 @@ pub fn commit(h: &mut Held) -> Res<u64> {
         _ => return err(NO_TXN, "Transaction has been aborted."),
     };
     let c = o.view.txn.as_ref().unwrap();
-    match c.commit(&h.db, o.view.snap.ts, &h.part) {
+    match c.commit(&h.db, o.view.snap.ts, &h.part, None) {
         Ok(ts) => {
             h.db.sessions.committed.fetch_add(1, Relaxed);
             // one that only read is done when what it read is safe
@@ -669,7 +732,8 @@ impl Changes {
         db.ended.notify_all();
     }
     /// Makes the changes real, all at one optime. Nothing has changed when it fails.
-    fn commit(&self, db: &Db, ts: u64, who: &SessionPart) -> Res<u64> {
+    /// `at`: the time all shards agreed on. This transaction has promised that nothing here would be in the way.
+    pub fn commit(&self, db: &Db, ts: u64, who: &SessionPart, at: Option<u64>) -> Res<u64> {
         let mut made: Vec<Arc<Coll>> = self.made.lock().unwrap().values().cloned().collect();
         let begun = self.begun.lock().unwrap().clone();
         made.sort_by_key(|m| begun.get(&m.id).copied());
@@ -690,7 +754,7 @@ impl Changes {
             if c.drop.load(Acquire) {
                 return err(CONFLICT, format!("collection {} was dropped", c.ns));
             }
-            if c.altered.load(Acquire) > ts && !self.made.lock().unwrap().contains_key(&c.ns) {
+            if at.is_none() && c.altered.load(Acquire) > ts && !self.made.lock().unwrap().contains_key(&c.ns) {
                 return err(CONFLICT, format!("Caused by :: the indexes of {} have changed :: Please retry your operation or multi-document transaction.", c.ns));
             }
         }
@@ -762,7 +826,10 @@ impl Changes {
             let i = place[&op.coll];
             let (c, d) = (colls[i], &mut data[i].1);
             let rid = real.get(&(op.coll, op.rid)).copied().unwrap_or(op.rid);
-            let mut put = |k: u32, r: u32, p: &[u8]| Ok(g.put(k, c.id, r, p, entry[n], op.flags | TXN, &op.extras, n + 1 == ops.len()));
+            let mut put = |k: u32, r: u32, p: &[u8]| {
+                let p = g.put(k, c.id, r, p, entry[n], op.flags | TXN, &op.extras, n + 1 == ops.len());
+                Ok(crate::log::Place { ts: at.unwrap_or(p.ts), ..p })
+            };
             match &op.kind {
                 Change::Insert(doc) => {
                     let r = sure(d.insert_by(&db.log, c, doc, self.id, None, &mut put));

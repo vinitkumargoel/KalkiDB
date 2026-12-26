@@ -45,10 +45,29 @@ thread_local! {
 /// The newest cluster time this process has heard of, where it has no log to keep that.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 pub fn clock() -> u64 {
-    CLOCK.load(Relaxed)
+    match srv().filter(|_| part() != Part::Router) {
+        Some(s) => s.db.log.clock(),
+        None => CLOCK.load(Relaxed),
+    }
 }
 pub fn hear(t: u64) {
-    CLOCK.fetch_max(t, Relaxed);
+    match srv().filter(|_| part() != Part::Router) {
+        Some(s) => s.db.log.advance(t),
+        None => _ = CLOCK.fetch_max(t, Relaxed),
+    }
+}
+/// Adds the time that the other side shall not be behind of.
+pub fn put_clock(o: &mut Vec<u8>) {
+    let now = clock();
+    if now > 0 {
+        let d = o.begin_el(DOC, b"$clusterTime");
+        o.raw(TS, b"clusterTime", &now.to_le_bytes());
+        let g = o.begin_el(DOC, b"signature");
+        o.raw(BIN, b"hash", &[&[20, 0, 0, 0, 0][..], &[0; 20]].concat());
+        o.i64("keyId", 0);
+        o.end(g);
+        o.end(d);
+    }
 }
 /// Begins to listen for operation times. Returns what was heard so far.
 pub fn listen() -> u64 {
@@ -68,13 +87,7 @@ pub fn put_times(o: &mut Vec<u8>) {
     if now == 0 {
         return;
     }
-    let d = o.begin_el(DOC, b"$clusterTime");
-    o.raw(TS, b"clusterTime", &now.to_le_bytes());
-    let g = o.begin_el(DOC, b"signature");
-    o.raw(BIN, b"hash", &[&[20, 0, 0, 0, 0][..], &[0; 20]].concat());
-    o.i64("keyId", 0);
-    o.end(g);
-    o.end(d);
+    put_clock(o);
     o.raw(TS, b"operationTime", &(if op == 0 { now } else { op }).to_le_bytes());
 }
 
@@ -126,6 +139,8 @@ pub struct Sent {
     set: Arc<Set>,
     pub host: String,
     peer: Option<Peer>,
+    /// It opens a transaction there.
+    pub first: bool,
 }
 impl Sent {
     /// Waits for the answer, which may say that the command failed. `most` counts from now.
@@ -141,6 +156,9 @@ impl Sent {
             }
         };
         note(&d);
+        if self.first {
+            crate::across::undo(&self.set.id, opt_int(&d, "code", 0) as i32);
+        }
         if deposed(opt_int(&d, "code", 0) as i32) {
             self.set.forget(&self.host);
         }
@@ -323,7 +341,7 @@ impl Set {
         };
         let mut p = self.take(host, Duration::from_secs(5)).map_err(fail)?;
         p.send(body, seqs, Duration::from_secs(60)).map_err(fail)?;
-        Ok(Sent { set: self.clone(), host: host.into(), peer: Some(p) })
+        Ok(Sent { set: self.clone(), host: host.into(), peer: Some(p), first: false })
     }
     /// Runs a command at the primary, and again when that changes meanwhile: only for commands that may run twice.
     pub fn ask(self: &Arc<Set>, body: &[u8], most: Duration) -> Res<Vec<u8>> {
@@ -350,11 +368,12 @@ pub struct Mesh {
     /// A router's knowledge of namespaces.
     pub routes: RwLock<HashMap<String, Arc<Route>>>,
     pub shard: crate::shard::Shard,
+    pub txns: crate::across::Txns,
 }
 impl Mesh {
     pub fn new(part: Part, config: Option<Set>) -> Mesh {
         be(part);
-        Mesh { part, config: RwLock::new(config.map(Arc::new)), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default() }
+        Mesh { part, config: RwLock::new(config.map(Arc::new)), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default() }
     }
     pub fn config(&self) -> Res<Arc<Set>> {
         self.config.read().unwrap().clone().map_or_else(|| err(94, "this server has not been added to a sharded cluster yet"), Ok)

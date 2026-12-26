@@ -847,6 +847,10 @@ impl Log {
         let mut t = self.tail.lock().unwrap();
         t.clock = t.clock.max(ts);
     }
+    /// The first optime that no record and no snapshot has had yet.
+    pub fn ahead(&self) -> u64 {
+        self.tail.lock().unwrap().last.ts + 1
+    }
     /// Opens a snapshot of now, or of an earlier optime for which one is open already (or that is the newest).
     pub fn snapshot(self: &Arc<Log>, at: Option<u64>) -> Option<Snap> {
         let t = self.tail.lock().unwrap();

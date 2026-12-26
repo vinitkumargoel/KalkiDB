@@ -26,6 +26,8 @@ pub struct Chunk {
     pub shard: Arc<str>,
     /// The version it got when it last changed.
     pub at: u64,
+    /// When it came to its shard. What was there before cannot be read there.
+    pub since: u64,
 }
 pub struct Table {
     /// Its document in config.collections.
@@ -186,6 +188,10 @@ impl Table {
     pub fn at(&self, key: &[u8]) -> &Chunk {
         &self.chunks[self.chunks.partition_point(|c| *c.lo <= *key).max(1) - 1]
     }
+    /// When the last of its chunks came to a shard.
+    pub fn since(&self, shard: &str) -> u64 {
+        self.chunks.iter().filter(|c| *c.shard == *shard).map(|c| c.since).max().unwrap_or(0)
+    }
     /// The shards that have chunks, in order.
     pub fn owners(&self) -> Vec<&str> {
         let mut v: Vec<&str> = self.chunks.iter().map(|c| &*c.shard).collect();
@@ -235,8 +241,9 @@ impl Route {
                             names.last().unwrap().clone()
                         }
                     };
+                    let time = |k: &str| get(e.v, k.as_bytes()).filter(|t| t.t == TS).map_or(0, |t| rd64(t.v));
                     let (min, max) = (opt_doc(e.v, "min").to_vec(), opt_doc(e.v, "max").to_vec());
-                    chunks.push(Chunk { lo: key.bound(&min), min, max, shard, at: get(e.v, b"lastmod").filter(|t| t.t == TS).map_or(0, |t| rd64(t.v)) });
+                    chunks.push(Chunk { lo: key.bound(&min), min, max, shard, at: time("lastmod"), since: time("onCurrentShardSince") });
                 }
                 chunks.sort_by(|a, b| a.lo.cmp(&b.lo));
                 // read while they changed, two of them may overlap or leave a gap

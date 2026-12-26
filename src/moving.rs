@@ -67,7 +67,6 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let own = shard::own_set(cx.srv)?;
     // a small part of the server for the thread, which may outlive the command
-    let db = cx.srv.db.clone();
     let mut all = m.shard.takes.lock().unwrap();
     all.retain(|_, t| {
         let s = t.st.lock().unwrap();

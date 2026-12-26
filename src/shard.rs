@@ -36,6 +36,10 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "_take" => &["id", "op", "into", "from", "uuid", "shards", "_range"],
         "_taken" => &["upto", "most", "stop"],
         "_carriedOut" => &["session", "number"],
+        "_commit" => &["session", "shards"],
+        "_prepare" => &["by", "term"],
+        "_decide" => &["at", "term"],
+        "_outcome" => &[],
         "shardingState" => &[],
         _ => return None,
     })
@@ -51,6 +55,10 @@ pub fn spec(name: &str) -> Option<Spec> {
         "_take" => Spec(crate::moving::take, Need::Cluster("internal"), true),
         "_taken" => Spec(crate::moving::taken, Need::Cluster("internal"), true),
         "_carriedOut" => Spec(carried_out, Need::Cluster("internal"), false),
+        "_commit" => Spec(crate::prepare::commit, Need::Cluster("internal"), true),
+        "_prepare" => Spec(crate::prepare::prepare, Need::Cluster("internal"), true),
+        "_decide" => Spec(crate::prepare::decide, Need::Cluster("internal"), true),
+        "_outcome" => Spec(crate::prepare::outcome, Need::Cluster("internal"), true),
         "shardingState" => Spec(sharding_state, Need::Cluster("shardingState"), false),
         _ => return None,
     })
@@ -89,6 +97,11 @@ struct Block {
 }
 /// The right of a running command to be here. A change of place waits for those who write.
 pub struct Pass(Arc<Slot>);
+impl Pass {
+    pub fn of(&self, s: &Arc<Slot>) -> bool {
+        Arc::ptr_eq(&self.0, s)
+    }
+}
 impl Drop for Pass {
     fn drop(&mut self) {
         let mut s = self.0.st.lock().unwrap_or_else(|e| e.into_inner());
@@ -293,12 +306,24 @@ impl Shard {
         };
         work::pool()?;
         let r = Arc::new(self.ask(srv, ns, known.as_deref(), true)?.0);
+        let since = r.table.as_ref().map_or(0, |t| self.name(srv).map_or(0, |me| t.since(&me)));
+        if since > srv.db.log.last().ts && srv.db.log.can_write() {
+            // a transaction that begins now reads at a time when the chunks are here
+            srv.db.log.advance(since);
+            crate::txn::reach(srv, since, "since")?;
+        }
         let mut s = slot.st.lock().unwrap();
         // a change of place that began or ended meanwhile makes this old
         if s.told == known {
             (s.route, s.term) = (Some(r.clone()), term);
         }
         Ok(r)
+    }
+    /// For a transaction from before this member was primary, whose place nothing can have changed.
+    pub fn hold(&self, ns: &str) -> Pass {
+        let slot = self.slot(ns);
+        slot.st.lock().unwrap().writers += 1;
+        Pass(slot)
     }
     fn stale(&self, ns: &str) {
         self.slot(ns).st.lock().unwrap().route = None;
@@ -359,8 +384,6 @@ pub fn shards_in(d: &[u8]) -> Vec<(String, String)> {
 /// Checks that a command's router knows where things are, before the command runs.
 pub fn enter(cx: &mut Cx) -> Res<()> {
     let b = cx.body;
-    let quiet = opt_bool(b, "_quiet", false);
-    crate::oplog::hidden(quiet);
     let ns = match cx.arg.as_str() {
         Some(c) => format!("{}.{c}", cx.db),
         // what is explained names it
@@ -388,12 +411,23 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     let m = srv.mesh.as_ref().unwrap();
     let me = m.shard.name(srv)?;
     let writes = session::writes(cx.name) && (cx.name != "aggregate" || state::puts_out(b));
-    let mut passes = vec![];
-    if dv.is_some() {
-        passes.extend(m.shard.pass(srv, cx.db, writes)?);
-    }
-    passes.extend(m.shard.pass(srv, &ns, writes)?);
     let primary = srv.db.log.can_write();
+    let txn = get(b, b"autocommit").is_some();
+    if !primary && (writes || txn) {
+        return err(NOT_PRIMARY, "not primary");
+    }
+    let session = match (get(b, b"lsid").filter(|s| s.t == DOC), get(b, b"txnNumber").and_then(|n| n.as_i64())) {
+        (Some(s), Some(n)) if txn => Some((crate::txn::key(cx, s.v)?, n)),
+        _ => None,
+    };
+    // whoever wants to change its place waits for the transaction, so this must not wait for that
+    let there = |ns: &str| session.as_ref().is_some_and(|(k, n)| srv.db.sessions.passed(k, *n, &m.shard.slot(ns)));
+    let mut passes = vec![];
+    for n in [cx.db, &ns].into_iter().skip(dv.is_none() as usize) {
+        if !there(n) {
+            passes.extend(m.shard.pass(srv, n, writes)?);
+        }
+    }
     let least = if primary { 0 } else { state::one(&srv.db, SEEN, &ns)?.map_or(0, |d| opt_int(&d, "v", 0)) };
     let mut asked = false;
     let route = loop {
@@ -417,6 +451,21 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     ON.set(true);
     let only = if route.sharded().is_some() && m.shard.mixed(srv, &ns)? { Some(Piece::Own(route.clone(), me.clone())) } else { None };
     NOW.set(Now { ns, route: Some(route), me, routed: true, only, passes });
+    Ok(())
+}
+/// The second half of that, once it is known which moment the command reads.
+pub fn entered(cx: &mut Cx) -> Res<()> {
+    crate::oplog::hidden(opt_bool(cx.body, "_quiet", false));
+    if !ON.get() {
+        return Ok(());
+    }
+    if let Some(h) = cx.held.as_mut().filter(|h| h.in_txn()) {
+        h.keep(NOW.with_borrow_mut(|n| std::mem::take(&mut n.passes)));
+    }
+    let Some(v) = &cx.run.view else { return Ok(()) };
+    if NOW.with_borrow(|n| n.route.as_ref().and_then(|r| r.table.as_ref()).is_some_and(|t| t.since(&n.me) > v.snap.ts)) && (cx.held.is_some() || get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_some()) {
+        return err(246, "Unable to read from a snapshot due to pending collection catalog changes: some of the data came to this shard after that time");
+    }
     Ok(())
 }
 
@@ -530,6 +579,12 @@ pub fn run(srv: &Arc<Server>) {
         if !srv.db.log.can_write() {
             since.clear();
             continue;
+        }
+        if let Err(e) = crate::prepare::tend(srv)
+            && !mesh::lost(e.code)
+            && !mesh::deposed(e.code)
+        {
+            crate::server::say('W', "SHARDING", &format!("transactions over several shards: {}", e.msg));
         }
         let Ok(all) = ranges(srv, "") else { continue };
         for d in all {

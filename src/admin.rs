@@ -1432,7 +1432,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let mark;
     {
-        let mut d = c.write();
+        let mut d = cx.srv.db.take(&c)?;
         check_live(&c)?;
         let by = match (get(i.v, b"name"), get(i.v, b"keyPattern")) {
             (Some(n), None) => n,

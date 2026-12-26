@@ -421,7 +421,10 @@ impl Repl {
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
-                to.run(db, &recs[done..done + n])?;
+                {
+                    let _here = db.sessions.promises.copying.lock().unwrap();
+                    to.run(db, &recs[done..done + n])?;
+                }
                 done += n;
                 self.applied(srv);
             }

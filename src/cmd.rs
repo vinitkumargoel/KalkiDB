@@ -321,7 +321,7 @@ pub struct Cx<'a> {
     /// What the command waits for before it answers.
     pub concern: Option<Concern>,
     /// Some statement of a write failed, though the command did not.
-    failed: bool,
+    pub failed: bool,
     /// Statements that had been carried out before.
     retried: Vec<i32>,
     /// The command may wait for news until then; None: this is its first run.
@@ -692,11 +692,11 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let replicated = srv.db.log.replicated();
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
-    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
+    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
         match part {
             Part::None | Part::Config => {}
             Part::Router => return router::run(&mut cx, sp.0, o),
-            Part::Shard => shard::enter(&mut cx)?,
+            Part::Shard => shard::entered(&mut cx)?,
         }
         loop {
             // a collection that was dropped or renamed in between is looked up again
@@ -717,7 +717,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     drop(op);
     let moved = matches!(&r, Err(e) if matches!(e.code, OFFLOAD | LATER));
     // Some(true): in a transaction, Some(false): a write that may be sent again
-    let txn = if replicated { get(body, b"txnNumber").map(|_| get(body, b"autocommit").is_some()) } else { None };
+    let txn = if replicated || part == Part::Router && get(body, b"autocommit").is_some() { get(body, b"txnNumber").map(|_| get(body, b"autocommit").is_some()) } else { None };
     if let Some(h) = cx.held.take() {
         txn::leave(h, name, r.as_ref().err().map(|e| e.code).or(cx.failed.then_some(1)), moved);
     }
@@ -728,12 +728,12 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Err(e) => {
             let mut e = in_script(e, name, &cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
             let label = match txn {
-                Some(true) if if op_ends(name) { matches!(e.code, txn::NO_TXN | CONFLICT) } else { txn::transient(e.code) } => "TransientTransactionError",
+                Some(true) if if op_ends(name) { matches!(e.code, txn::NO_TXN | CONFLICT) } else { txn::transient(e.code) || part == Part::Router && crate::across::transient(e.code) } => "TransientTransactionError",
                 Some(t) if txn::again(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
                 _ => "",
             };
             let label = if label.is_empty() && matches!(e.code, 280 | 286) { "NonResumableChangeStreamError" } else { label };
-            if !label.is_empty() {
+            if !label.is_empty() && !(part == Part::Router && get(&oplog::doc(|o| o.extend_from_slice(&e.extra)), b"errorLabels").is_some()) {
                 e.extra.raw(ARRAY, b"errorLabels", &V::array([V::str(label)]).b);
             }
             if matches!(e.code, NOT_PRIMARY | 13435 | 13436 | 11602 | 189)
@@ -1089,12 +1089,14 @@ impl<'a> Cx<'a> {
                 return self.common_view(after);
             }
             if let Some(t) = get(rc, b"afterClusterTime").filter(|e| e.t == TS).map(|e| rd64(e.v))
-                && t > log.ts.load(Acquire)
             {
-                if !log.can_write() {
-                    return Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
+                if t > log.ts.load(Acquire) {
+                    if !log.can_write() {
+                        return Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
+                    }
+                    txn::reach(self.srv, t, "afterClusterTime")?;
                 }
-                txn::reach(self.srv, t, "afterClusterTime")?;
+                self.srv.db.sessions.promises.decided(&self.srv.db, t)?;
             }
             if opt_str(rc, "level") == Some("snapshot") {
                 if !matches!(self.name, "find" | "aggregate" | "distinct") {
@@ -1104,7 +1106,7 @@ impl<'a> Cx<'a> {
                 if several && at.is_none() {
                     return self.common_view(after);
                 }
-                let Some(snap) = log.snapshot(at) else { return err(txn::SNAPSHOT_GONE, "Read timestamp is older than the oldest available timestamp.") };
+                let snap = txn::snapshot(self, at)?;
                 self.keep(&snap);
                 self.run.view = Some(View { snap, txn: None });
             }
@@ -1112,7 +1114,7 @@ impl<'a> Cx<'a> {
         Ok(())
     }
     /// Later commands may ask for the same moment again, also at another member.
-    fn keep(&self, snap: &crate::log::Snap) {
+    pub fn keep(&self, snap: &crate::log::Snap) {
         if self.srv.db.window.keep(snap)
             && let Some(r) = self.srv.repl.as_ref().filter(|r| r.several())
         {
@@ -1127,6 +1129,7 @@ impl<'a> Cx<'a> {
             && safe > 0
             && let Some(snap) = db.log.snapshot(Some(safe))
         {
+            db.sessions.promises.decided(db, snap.ts)?;
             self.keep(&snap);
             self.run.view = Some(View { snap, txn: None });
             return Ok(());
@@ -1197,7 +1200,7 @@ impl<'a> Cx<'a> {
         self.concern.as_ref().is_some_and(|c| c.w == W::N(0) && !c.j)
     }
     fn in_txn(&self) -> bool {
-        self.held.as_ref().is_some_and(|h| h.in_txn())
+        self.held.as_ref().is_some_and(|h| h.in_txn()) || crate::across::on()
     }
     /// Does a write stop at the first statement that fails?
     pub fn ordered(&self) -> bool {

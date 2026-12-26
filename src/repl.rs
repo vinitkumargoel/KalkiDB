@@ -494,8 +494,17 @@ impl Repl {
         let log = &srv.db.log;
         let r = self.keep(&next).and_then(|_| {
             st.kept = next;
+            let shard = crate::mesh::part() == crate::mesh::Part::Shard;
+            let _still = shard.then(|| srv.db.sessions.promises.copying.lock().unwrap());
+            if shard {
+                crate::prepare::reopen(srv)?;
+            }
             log.allow(Some(term as u32));
-            log.put(NOTE, 0, 0, &oplog::notice("new primary"))
+            let p = log.put(NOTE, 0, 0, &oplog::notice("new primary"))?;
+            if shard {
+                srv.db.sessions.promises.reigns(p.ts);
+            }
+            Ok(p)
         });
         match r {
             Ok(p) => {

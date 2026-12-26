@@ -38,26 +38,32 @@ pub struct Extra {
 enum What {
     Version(u32),
     Removed(u64, u32),
-    Freed(Vec<u8>),
+    Freed(Vec<u8>, u64),
 }
 impl Extra {
     /// Remembers what was at rid until ts.
     pub fn replaced(&mut self, rid: u32, ts: u64, off: u64) {
         self.past.entry(rid).or_default().push(Old { until: ts, off });
-        self.order.push_back((ts, What::Version(rid)));
+        self.then(ts, What::Version(rid));
+    }
+    /// A transaction over several shards counts as committed some time before its records. What it replaced is kept a little
+    /// longer than need be, for the queue is in order.
+    fn then(&mut self, ts: u64, what: What) {
+        let last = self.order.back().map_or(0, |x| x.0);
+        self.order.push_back((ts.max(last), what));
     }
     pub fn removed(&mut self, hash: u64, rid: u32, ts: u64) {
         self.removed.entry(hash).or_default().push(rid);
-        self.order.push_back((ts, What::Removed(hash, rid)));
+        self.then(ts, What::Removed(hash, rid));
     }
     pub fn freed(&mut self, key: Vec<u8>, ts: u64) {
         self.freed.insert(key.clone(), ts);
-        self.order.push_back((ts, What::Freed(key)));
+        self.then(ts, What::Freed(key, ts));
     }
     /// Forgets versions replaced at or before `oldest`. True when nothing is left.
     pub fn trim(&mut self, oldest: u64) -> bool {
         while self.order.front().is_some_and(|x| x.0 <= oldest) {
-            let (ts, what) = self.order.pop_front().unwrap();
+            let (_, what) = self.order.pop_front().unwrap();
             match what {
                 What::Version(rid) => {
                     let v = self.past.get_mut(&rid).unwrap();
@@ -73,7 +79,7 @@ impl Extra {
                         self.removed.remove(&hash);
                     }
                 }
-                What::Freed(k) => {
+                What::Freed(k, ts) => {
                     if self.freed.get(&k) == Some(&ts) {
                         self.freed.remove(&k);
                     }

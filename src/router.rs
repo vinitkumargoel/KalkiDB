@@ -14,7 +14,7 @@ use crate::route::{Key, Route, STALE, Table};
 use crate::shard::{put_majority, shards_in};
 use crate::stage::{self, At};
 use crate::update::Update;
-use crate::{cluster, collation, work};
+use crate::{across, cluster, collation, work};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +38,19 @@ pub fn on() -> bool {
 }
 /// Runs a command that came to a router.
 pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
+    if get(cx.body, b"autocommit").is_some() {
+        cx.run.heavy()?;
+    }
+    across::enter(cx)?;
+    let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
+    let r = if ends { across::end(cx, cx.srv.mesh.as_ref().unwrap(), o) } else { go(cx, local, o) };
+    if r.is_ok() {
+        across::put_token(o);
+    }
+    across::leave(cx, matches!(&r, Err(e) if !matches!(e.code, OFFLOAD | LATER)) || cx.failed);
+    r
+}
+fn go(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
     if cx.name == "getMore" || cx.name == "bulkWrite" {
         cx.run.heavy()?;
         keep_options(cx);
@@ -132,17 +145,8 @@ pub fn options() -> Vec<u8> {
 pub fn set_options(o: Vec<u8>) {
     OPTIONS.set(o);
 }
-fn put_common(o: &mut Vec<u8>, db: &str) {
-    let now = mesh::clock();
-    if now > 0 {
-        let d = o.begin_el(DOC, b"$clusterTime");
-        o.raw(TS, b"clusterTime", &now.to_le_bytes());
-        let g = o.begin_el(DOC, b"signature");
-        o.raw(BIN, b"hash", &[&[20, 0, 0, 0, 0][..], &[0; 20]].concat());
-        o.i64("keyId", 0);
-        o.end(g);
-        o.end(d);
-    }
+pub fn put_common(o: &mut Vec<u8>, db: &str) {
+    mesh::put_clock(o);
     o.str("$db", db);
 }
 
@@ -182,6 +186,9 @@ impl Drop for Merge {
 pub fn chores() {
     while !crate::stopped() {
         std::thread::sleep(Duration::from_millis(100));
+        if let Some(m) = mesh::srv().and_then(|s| s.mesh.as_ref()) {
+            m.txns.expire();
+        }
         for (set, host, db, coll, id) in std::mem::take(&mut *DEAD.lock().unwrap()) {
             work::begin(false, None, vec![]);
             let d = doc(|o| {
@@ -315,7 +322,7 @@ struct R<'a, 'b> {
     m: &'a Mesh,
     cx: &'b mut Cx<'a>,
 }
-fn again(code: i32) -> bool {
+pub fn again(code: i32) -> bool {
     matches!(code, STALE | STALE_DB)
 }
 /// The place of a namespace, as this router knows it.
@@ -380,7 +387,7 @@ fn options_of(k: &str) -> Option<Vec<u8>> {
     OPTIONS.with_borrow(|v| elements(v).find(|e| e.key == k.as_bytes()).map(|e| e.v.to_vec()))
 }
 /// Puts a shard's answer into the router's, without what is about that one server.
-fn pass_on(d: &[u8], o: &mut Vec<u8>) {
+pub fn pass_on(d: &[u8], o: &mut Vec<u8>) {
     for e in iter(d) {
         if !matches!(e.key, b"ok" | b"$clusterTime" | b"operationTime" | b"electionId" | b"opTime" | b"lastCommittedOpTime" | b"$configTime" | b"$topologyTime" | b"commitQuorum") {
             o.el(&e);
@@ -415,7 +422,7 @@ impl<'a> R<'a, '_> {
         self.all(&[(to, body)], reads).pop().unwrap().and_then(mesh::good)
     }
 }
-fn send_all(m: &Mesh, to: &[(&str, Vec<u8>)], reads: bool) -> Vec<Res<Vec<u8>>> {
+pub fn send_all(m: &Mesh, to: &[(&str, Vec<u8>)], reads: bool) -> Vec<Res<Vec<u8>>> {
     let sent: Vec<Res<mesh::Sent>> = to.iter().map(|(s, b)| start(m, s, b, &[], reads)).collect();
     sent.into_iter().map(|s| s.and_then(|s| s.answer(LONG))).collect()
 }
@@ -423,7 +430,14 @@ fn start(m: &Mesh, shard: &str, body: &[u8], seqs: &[(&str, &[u8])], reads: bool
     let set = m.set(shard)?;
     let end = Instant::now() + mesh::PATIENCE;
     let host = if reads && get(body, b"autocommit").is_none() { set.member(&Prefer::of(body), end)? } else { set.primary(end)? };
-    set.send(&host, body, seqs)
+    let (body, first) = across::dress(shard, body);
+    let mut s = set.send(&host, &body, seqs)?;
+    s.first = first;
+    Ok(s)
+}
+/// Learns which shards there are.
+pub fn know_shards(m: &Mesh) -> Res<()> {
+    route(m, "admin").map(|_| ())
 }
 /// Opens a cursor at each of these shards.
 fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: SortSpec, skip: i64, limit: i64, tail: bool) -> Res<Merge> {
@@ -1044,6 +1058,7 @@ impl<'a> R<'a, '_> {
             }
             o.end(a);
         }
+        self.cx.failed |= !r.errors.is_empty();
         if !r.errors.is_empty() && !quiet {
             let a = o.begin_el(ARRAY, b"writeErrors");
             for (i, (at, e)) in r.errors.iter().enumerate() {

@@ -60,6 +60,8 @@ pub struct Coll {
     pub gone: AtomicU64,
     /// How many wait to drop or rename it.
     pub wanted: AtomicUsize,
+    /// Transactions with changes to it that have promised to commit. It gets no index until then: they could not keep to that.
+    pub promised: AtomicU32,
 }
 /// Commands that used a collection and the microseconds they took, two numbers for each of the kinds in USES.
 pub type Uses = [AtomicU64; 14];
@@ -146,6 +148,7 @@ impl Coll {
             altered: AtomicU64::new(0),
             gone: AtomicU64::new(0),
             wanted: AtomicUsize::new(0),
+            promised: AtomicU32::new(0),
             uses: Mutex::default(),
         };
         c.note(&c.read());
@@ -2087,7 +2090,7 @@ impl Coll {
             if self.drop.load(Acquire) {
                 return err(crate::exec::MOVED, "");
             }
-            let mut wait = false;
+            let mut wait = self.promised.load(Acquire) > 0;
             for i in &d.idx {
                 if compare(&i.def, &def)? {
                     if i.done() {

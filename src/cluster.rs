@@ -483,7 +483,7 @@ fn put_routing(srv: &Server, ns: &str, o: &mut Vec<u8>) -> Res<()> {
         let a = o.begin_el(ARRAY, b"chunks");
         for (i, d) in rows(srv, "chunks", &of_uuid(&uuid))?.iter().enumerate() {
             let x = o.begin_el(DOC, &idx(i));
-            for k in ["min", "max", "shard", "lastmod"] {
+            for k in ["min", "max", "shard", "lastmod", "onCurrentShardSince"] {
                 if let Some(e) = get(d, k.as_bytes()) {
                     o.el(&e);
                 }
