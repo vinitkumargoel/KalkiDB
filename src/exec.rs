@@ -116,6 +116,12 @@ pub struct Query {
     /// What `$meta` wants to know of each document.
     pub asks: u8,
 }
+impl Query {
+    /// Does it leave all to the server: which documents, in what order and how to find them?
+    pub fn any_order(&self) -> bool {
+        matches!(self.filter, M::True) && self.sort.is_empty() && self.hint.is_none() && self.bounds.is_none()
+    }
+}
 impl Default for Query {
     fn default() -> Query {
         Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None, asks: 0 }
@@ -469,7 +475,6 @@ impl Scan {
                             fake.clear();
                             let s = fake.begin();
                             let mut o = 0;
-                            let mut id = None;
                             for (n, (path, desc)) in ix.def.key.iter().enumerate() {
                                 let from = fake.len();
                                 let Some((used, missing)) = ix.readable(n, nulls).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
@@ -479,12 +484,7 @@ impl Scan {
                                 o += used;
                                 if missing && !nulls && fake[from] == NULL {
                                     fake.truncate(from);
-                                } else if path.s == "_id" && n > 0 {
-                                    id = Some(from..fake.len());
                                 }
-                            }
-                            if let Some(r) = id {
-                                fake[s + 4..r.end].rotate_right(r.len()); // first, as in documents
                             }
                             fake.end(s);
                             if *covered {
@@ -509,12 +509,12 @@ impl Scan {
     }
 }
 
-/// The document that a key makes up, where missing fields are null and paths are put back into documents.
+/// The document that a key makes up, where missing fields are null and paths are put back into documents. Its fields are in
+/// the order of the index, as in MongoDB.
 fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> bool {
     let s = o.begin();
-    let (mut at, mut id, mut nested) = (0, None, false);
+    let (mut at, mut nested) = (0, false);
     for (n, (path, desc)) in ix.def.key.iter().enumerate() {
-        let from = o.len();
         nested |= path.segs.len() > 1;
         match ix.readable(n, true).and_then(|(num, _)| decode(&key[at..], *desc, num, path.s.as_bytes(), o)) {
             Some(used) => at += used,
@@ -523,22 +523,12 @@ fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &m
                 let Some(v) = ix.def.values_of(doc(), key) else { return false };
                 o.truncate(s + 4);
                 for (e, (path, _)) in iter(&v).zip(&ix.def.key) {
-                    let from = o.len();
                     if matches!(e.t, MISSING | UNDEF) { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
-                    if path.s == "_id" {
-                        id = Some(from..o.len());
-                    }
                 }
                 nested |= ix.def.key.iter().any(|(p, _)| p.segs.len() > 1);
                 break;
             }
         }
-        if path.s == "_id" {
-            id = Some(from..o.len());
-        }
-    }
-    if let Some(r) = id.filter(|r| r.start > s + 4) {
-        o[s + 4..r.end].rotate_right(r.len()); // first, as in documents
     }
     o.end(s);
     if nested {

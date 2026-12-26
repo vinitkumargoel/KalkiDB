@@ -859,6 +859,19 @@ fn deps(v: &[Stage], unwind: bool) -> Option<Vec<String>> {
     None
 }
 
+/// Is the result the same whatever the order of the documents is?
+fn any_order(v: &[Stage]) -> bool {
+    for s in v {
+        match s {
+            Stage::Match(_) | Stage::Project(_) | Stage::Unwind { index: None, .. } => {}
+            Stage::Count(_) => return true,
+            Stage::Group(_, a) => return a.iter().all(|a| matches!(a.op, crate::acc::Op::Sum | crate::acc::Op::Avg | crate::acc::Op::Min | crate::acc::Op::Max)),
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// A pipeline being run.
 pub struct Agg {
     pub cursor: Option<Cursor>,
@@ -1005,7 +1018,14 @@ impl Agg {
         }
         // Equalities on computed constants inside $expr can use an index too.
         q.filter = q.filter.with_expr_hints();
-        q.fields = deps(&stages, false);
+        q.fields = deps(&stages, false).or_else(|| crate::optimize::wanted(&stages));
+        if q.any_order() {
+            // MongoDB reads the documents then: an index may only be read in their place where nobody can see it
+            q.fields = q.fields.filter(|_| any_order(&stages));
+        } else {
+            // what an index alone answers has null for missing fields, as in MongoDB
+            q.nulls = true;
+        }
         a.pipe = Pipe::new(stages);
         let cu = Cursor::open(env.db, c, q, env.run)?;
         a.covered = matches!(cu.plan.access, crate::plan::Access::Index { covered: true, .. });

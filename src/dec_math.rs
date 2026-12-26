@@ -34,6 +34,20 @@ fn with_sign(x: Dec, neg: bool) -> Dec {
         Nan => Nan,
     }
 }
+/// The same as Dec::order, but the numbers here mostly are of very different sizes: then their lengths are enough.
+fn order(x: Dec, y: Dec) -> Ordering {
+    if let (Num { neg: a, coef: cx @ 1.., exp: ex }, Num { neg: b, coef: cy @ 1.., exp: ey }) = (x, y)
+        && a == b
+    {
+        // this many digits, or one more
+        let place = |c: u128, exp: i32| exp + ((128 - c.leading_zeros() as i32) * 1233 >> 12);
+        let (px, py) = (place(cx, ex), place(cy, ey));
+        if (px - py).abs() > 1 {
+            return if a { py.cmp(&px) } else { px.cmp(&py) };
+        }
+    }
+    x.order(y)
+}
 fn negative(x: Dec) -> bool {
     matches!(x, Inf(true) | Num { neg: true, .. })
 }
@@ -282,8 +296,8 @@ pub fn exp(x: Dec) -> Dec {
         Nan => Nan,
         Inf(neg) => if neg { num(0, 0) } else { x },
         _ if x.is_zero() => num(1, 0),
-        _ if x.order(num(15000, 0)).is_gt() => Inf(false),
-        _ if x.order(num(15000, 0).neg()).is_lt() => num(0, EMIN),
+        _ if order(x, num(15000, 0)).is_gt() => Inf(false),
+        _ if order(x, num(15000, 0).neg()).is_lt() => num(0, EMIN),
         _ => {
             let (high, low) = two_parts(x);
             let far = Quad::int(11000);
@@ -302,8 +316,8 @@ fn exp2(x: Dec) -> Dec {
         Nan => Nan,
         Inf(neg) => if neg { num(0, 0) } else { x },
         _ if x.is_zero() => num(1, 0),
-        _ if x.order(far).is_gt() => Inf(false),
-        _ if x.order(far.neg()).is_lt() => num(0, EMIN),
+        _ if order(x, far).is_gt() => Inf(false),
+        _ if order(x, far.neg()).is_lt() => num(0, EMIN),
         _ => {
             let (high, low) = two_parts(x);
             let raised = |high: Quad| {
@@ -325,7 +339,7 @@ fn exp10(x: Dec) -> Dec {
         Nan => Nan,
         Inf(neg) => if neg { num(0, 0) } else { x },
         _ if x.is_zero() => num(0, 0),
-        _ if size.order(num(6400, 0)).is_gt() => if negative(x) { num(0, EMIN) } else { Inf(false) },
+        _ if order(size, num(6400, 0)).is_gt() => if negative(x) { num(0, EMIN) } else { Inf(false) },
         _ => {
             let whole = with_sign(size.round(0, Round::Even), negative(x));
             let r = dec(near(x.sub(whole)).mul(LN10).exp().near());
@@ -337,10 +351,10 @@ fn exp10(x: Dec) -> Dec {
 /// The logarithm in binary digits, and how many times ln(10) is missing.
 fn ln_quad(x: Dec) -> (Quad, i64) {
     const FAR: i32 = 4464;
-    if x.order(num(1, FAR)).is_gt() {
+    if order(x, num(1, FAR)).is_gt() {
         return (near(x.mul(num(1, -FAR))).ln().near(), FAR as i64);
     }
-    if x.order(num(1, -FAR)).is_lt() {
+    if order(x, num(1, -FAR)).is_lt() {
         return (near(x.mul(num(1, FAR))).ln().near(), -FAR as i64);
     }
     let q = near(x);
@@ -368,28 +382,28 @@ pub fn log10(x: Dec) -> Dec {
 /// x^y, for any two numbers. MongoDB has the library's own functions for 10 and 2.
 pub fn pow(x: Dec, y: Dec) -> Dec {
     let one = num(1, 0);
-    if x.order(num(10, 0)).is_eq() {
+    if order(x, num(10, 0)).is_eq() {
         return exp10(y);
     }
-    if x.order(num(2, 0)).is_eq() {
+    if order(x, num(2, 0)).is_eq() {
         return exp2(y);
     }
-    if y.is_zero() || x.order(one).is_eq() {
+    if y.is_zero() || order(x, one).is_eq() {
         return one;
     }
     if x == Nan || y == Nan {
         return Nan;
     }
-    let big = if negative(y) { x.abs().order(one).is_lt() } else { x.abs().order(one).is_gt() };
+    let big = if negative(y) { order(x.abs(), one).is_lt() } else { order(x.abs(), one).is_gt() };
     if let Inf(_) = y {
-        return match x.abs().order(one) {
+        return match order(x.abs(), one) {
             Ordering::Equal => one,
             _ if big => Inf(false),
             _ => num(0, 0),
         };
     }
     let whole = y.round(0, Round::Even);
-    let is_whole = whole.order(y).is_eq();
+    let is_whole = order(whole, y).is_eq();
     let odd = is_whole && matches!(whole, Num { coef, exp: 0, .. } if coef & 1 == 1);
     if matches!(x, Inf(_)) || x.is_zero() {
         return with_sign(if big { Inf(false) } else { num(0, 0) }, odd && negative(x));
@@ -582,9 +596,11 @@ pub fn tan(x: Dec) -> Dec {
 }
 
 /// Is a number too small to be worked with in binary digits?
-fn tiny(x: Dec) -> bool {
-    size(&near(x), &near(TINY)).is_lt()
+fn tiny(q: &Quad) -> bool {
+    size(q, &KNOWN.0).is_lt()
 }
+/// TINY and 0.7
+static KNOWN: LazyLock<(Quad, Quad)> = LazyLock::new(|| (near(TINY), near(num(7, -1))));
 /// sqrt(1 - x^2) for a number near 1 or -1.
 fn beside(x: Dec) -> Quad {
     near(fma(x, x, num(1, 0).neg())).neg().sqrt().near()
@@ -592,19 +608,19 @@ fn beside(x: Dec) -> Quad {
 /// For numbers from -1 to 1, like the next one.
 pub fn asin(x: Dec) -> Dec {
     let Num { neg, .. } = x else { return Nan };
-    if tiny(x) {
+    let q = near(x);
+    if tiny(&q) {
         return fma(x, TINY, x);
     }
-    let q = near(x);
-    dec(if size(&q, &near(num(7, -1))).is_le() { q.asin().near() } else { beside(x).acos().near().signed(neg) })
+    dec(if size(&q, &KNOWN.1).is_le() { q.asin().near() } else { beside(x).acos().near().signed(neg) })
 }
 pub fn acos(x: Dec) -> Dec {
     let Num { neg, .. } = x else { return Nan };
-    if tiny(x) {
+    let q = near(x);
+    if tiny(&q) {
         return PI_1_2;
     }
-    let q = near(x);
-    if size(&q, &near(num(7, -1))).is_le() {
+    if size(&q, &KNOWN.1).is_le() {
         return dec(q.acos().near());
     }
     if !neg && size(&q, &ONE).is_ge() {
@@ -618,8 +634,10 @@ pub fn atan(x: Dec) -> Dec {
         Nan => Nan,
         Inf(neg) => dec(HALF_PI.near()).mul(with_sign(num(1, 0), neg)),
         _ if x.is_zero() => x,
-        _ if tiny(x) => fma(x, TINY, x),
-        _ => dec(near(x).atan().near()),
+        _ => {
+            let q = near(x);
+            if tiny(&q) { fma(x, TINY, x) } else { dec(q.atan().near()) }
+        }
     }
 }
 /// The angle of the point (x, y).
@@ -635,9 +653,9 @@ pub fn atan2(y: Dec, x: Dec) -> Dec {
         _ if x.is_zero() => PI_1_2,
         _ => {
             let z = y.div(x);
-            if z.abs().order(num(1, 36)).is_gt() {
+            if order(z.abs(), num(1, 36)).is_gt() {
                 PI_1_2
-            } else if z.abs().order(num(1, -36)).is_lt() {
+            } else if order(z.abs(), num(1, -36)).is_lt() {
                 if !left {
                     return z;
                 }
@@ -663,7 +681,7 @@ fn hyperbolic(x: Dec, sine: bool) -> Dec {
     let neg = sine && negative(x);
     let Num { .. } = x else { return if x == Nan { Nan } else { Inf(neg) } };
     let (q, half, one) = (near(x), num(5, -1), num(1, 0));
-    if size(&q, &near(TINY)).is_le() {
+    if size(&q, &KNOWN.0).is_le() {
         return if sine { fma(x, TINY, x) } else { one.add(TINY) };
     }
     if size(&q, &ONE).is_le() {
@@ -696,8 +714,10 @@ pub fn tanh(x: Dec) -> Dec {
         Nan => Nan,
         Inf(neg) => Num { neg, coef: 1, exp: 0 },
         _ if x.is_zero() => x,
-        _ if tiny(x) => fma(x, TINY, x),
-        _ => dec(near(x).tanh().near()),
+        _ => {
+            let q = near(x);
+            if tiny(&q) { fma(x, TINY, x) } else { dec(q.tanh().near()) }
+        }
     }
 }
 /// ln(2x) for a number with a large exponent.
@@ -726,7 +746,7 @@ pub fn asinh(x: Dec) -> Dec {
 /// For numbers from 1.
 pub fn acosh(x: Dec) -> Dec {
     match x {
-        Num { .. } if x.order(num(103125, -5)).is_lt() => dec(near(fma(x, x, num(1, 0).neg()).sqrt()).asinh().near()),
+        Num { .. } if order(x, num(103125, -5)).is_lt() => dec(near(fma(x, x, num(1, 0).neg()).sqrt()).asinh().near()),
         Num { coef, exp, .. } if exp > 34 => ln_twice(coef, exp),
         Num { .. } => dec(near(x).acosh().near()),
         _ => x,
@@ -808,5 +828,31 @@ mod tests {
                 atan2(d(x), d(y));
             }
         }
+    }
+}
+#[cfg(test)]
+mod timing {
+    use super::*;
+    #[test]
+    fn timing() {
+        let v: Vec<Dec> = (0..1000u128).map(|i| num(1_000_000_000_123 + i * 48_123_456_777, -12)).collect();
+        let small: Vec<Dec> = (0..1000u128).map(|i| num(1_123 + i * 998_456_777, -12)).collect();
+        let q: Vec<Quad> = v.iter().map(|x| near(*x)).collect();
+        let s: Vec<Quad> = small.iter().map(|x| near(*x)).collect();
+        fn t<T: Copy, R>(name: &str, v: &[T], f: impl Fn(T) -> R) {
+            for x in v { std::hint::black_box(f(*x)); }
+            let t = std::time::Instant::now();
+            for _ in 0..50 { for x in v { std::hint::black_box(f(std::hint::black_box(*x))); } }
+            println!("{name:10} {:6.0} ns", t.elapsed().as_nanos() as f64 / 50.0 / v.len() as f64);
+        }
+        t("near", &v, near); t("exact", &v, exact);
+        t("order far", &v, |x| x.order(num(1, 4464))); t("order", &v, |x| x.order(num(15000, 0))); t("cmp_f64", &small, |x| x.cmp_f64(1.0)); t("two_parts", &v, two_parts); t("ln_quad", &v, ln_quad); t("fma", &small, |x| fma(x, x, num(1, 0).neg())); t("dmul", &v, |x| x.mul(num(1234567, -5))); t("dadd", &v, |x| x.add(num(1234567, -5))); t("ddiv", &v, |x| num(1, 0).div(x)); t("beside", &small, beside); t("ln_two", &v, ln_two); t("quarters", &small, |x| { let Num { neg, coef, exp } = x else { panic!() }; quarters(neg, coef, exp) });
+        for x in [1.5, 3.0] { let y = num((x * 10.0) as u128, -1); t("pow", &v, |x| pow(x, y)); }
+        let r: Vec<Quad> = q.iter().map(|x| x.ln().near()).collect();
+        t("dec", &r, dec);
+        t("mul", &q, |x| x.mul(LN2)); t("add", &q, |x| x.add(LN2)); t("sub", &q, |x| x.sub(LN2)); t("div", &q, |x| LN2.div(x)); t("round", &q, |x| x.round(113)); t("sqrt", &q, |x| x.sqrt());t("size", &q, |x| x.size(&LN2));
+        t("Qexp", &s, |x| x.exp()); t("Qln", &q, |x| x.ln()); t("Qpair", &s, |x| x.sin());  t("Qatan", &s, |x| x.atan()); t("Qasin", &s, |x| x.asin()); t("Qtanh", &s, |x| x.tanh());
+        for (n, f) in [("exp", exp as fn(Dec) -> Dec), ("sin", sin), ("cosh", cosh), ("tanh", tanh), ("tan", tan), ("atan", atan), ("asin", asin), ("acos", acos), ("asinh", asinh), ("atanh", atanh)] { t(n, &small, f); }
+        for (n, f) in [("ln", ln as fn(Dec) -> Dec), ("log10", log10), ("sqrt", sqrt), ("acosh", acosh)] { t(n, &v, f); }
     }
 }
