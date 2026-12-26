@@ -292,7 +292,7 @@ pub struct Cur {
     now: i64,
     /// It goes on when all has been given; and a getMore waits for more.
     tails: bool,
-    waits: bool,
+    pub waits: bool,
     plan: String,
     command: Vec<u8>,
     /// The snapshot it reads, unless that is its transaction's.
