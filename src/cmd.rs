@@ -1768,7 +1768,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     let c = o.begin_el(DOC, b"cursor");
     let (ns, time) = (cur.ns.clone(), cur.at);
     let bulk = cx.name == "bulkWrite";
-    let lead = cx.name.starts_with("list") || bulk; // these name the cursor before its documents, as in MongoDB
+    let lead = cx.name.starts_with("list") || bulk || matches!(&cur.kind, Kind::Agg(a) if a.lead); // these name the cursor before its documents, as in MongoDB
     let mut at = 0;
     if lead {
         o.i64("id", 0);
@@ -2137,6 +2137,14 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let a = Agg::open(&mut env, from, stages, hint(body)?, &mut |_, _| Ok(made.take().unwrap_or_default()))?;
     Ok((a, ns))
 }
+/// $out and $merge can't go with a linearizable read.
+pub fn exact_out(b: &[u8]) -> Res<()> {
+    let out = get(b, b"pipeline").and_then(|p| p.items().filter_map(|s| iter(s.v).next()).find(|s| matches!(s.key, b"$out" | b"$merge")).map(|s| String::from_utf8_lossy(s.key).into_owned()));
+    match out.filter(|_| opt_str(opt_doc(b, "readConcern"), "level") == Some("linearizable")) {
+        Some(s) => err(72, format!("Command aggregate does not support {{ readConcern: {{ level: \"linearizable\", provenance: \"clientSupplied\" }} }} :: caused by :: {s} cannot be used with a 'linearizable' read concern level")),
+        None => Ok(()),
+    }
+}
 fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"pipeline").is_none() {
         return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
@@ -2158,6 +2166,7 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(TYPE, "cursor field must be missing or an object");
     }
     stage::fields("cursor", c.v, &[("batchSize", "nint, double, decimal, long")])?;
+    exact_out(cx.body)?;
     let batch = opt_int(c.v, "batchSize", 101);
     if batch < 0 {
         return bad(format!("BSON field 'batchSize' value must be >= 0, actual value '{batch}'"));
@@ -2692,6 +2701,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             }
             u.bind(&vars);
             let many = opt_bool(s, "multi", false);
+            shard::many(many);
             let up = opt_bool(s, "upsert", false);
             if let Some(c) = coll.filter(|c| c.series) {
                 series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;

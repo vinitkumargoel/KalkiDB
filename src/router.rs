@@ -10,7 +10,8 @@ use crate::follow::{Step, Tap};
 use crate::mesh::{self, Mesh, Part, Prefer, Set};
 use crate::mvcc::CONFLICT;
 use crate::oplog::doc;
-use crate::query::M;
+use crate::geo::Near;
+use crate::query::{M, Path};
 use crate::route::{Key, Route, STALE, Table};
 use crate::shard::MOVES;
 use crate::shard::{put_majority, shards_in};
@@ -83,7 +84,7 @@ pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
     across::enter(cx)?;
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
     let r = if ends { across::end(cx, cx.srv.mesh.as_ref().unwrap(), o) } else { go(cx, local, o) };
-    if r.is_ok() {
+    if r.is_ok() && get(cx.body, b"autocommit").is_some() {
         across::put_token(o);
     }
     across::leave(cx, matches!(&r, Err(e) if !matches!(e.code, OFFLOAD | LATER)) || cx.failed);
@@ -233,6 +234,30 @@ pub fn put_common(o: &mut Vec<u8>, db: &str) {
 
 // ---- several shards' cursors as one ----
 
+/// How the documents of several shards are put in one order.
+#[derive(Default)]
+struct By {
+    sort: SortSpec,
+    /// By how far they are from a place, instead.
+    near: Option<Near>,
+}
+impl From<SortSpec> for By {
+    fn from(sort: SortSpec) -> By {
+        By { sort, near: None }
+    }
+}
+impl By {
+    fn is_empty(&self) -> bool {
+        self.sort.is_empty() && self.near.is_none()
+    }
+    fn key(&self, d: &[u8], k: &mut Vec<u8>) -> Res<()> {
+        match &self.near {
+            Some(n) => encode(&V::f64(n.closest(d).map_or(f64::INFINITY, |x| x.0)).el(), k),
+            None => sort_key(d, &self.sort, k)?,
+        }
+        Ok(())
+    }
+}
 struct Arm {
     set: Arc<Set>,
     host: String,
@@ -245,7 +270,7 @@ pub struct Merge {
     arms: Vec<Arm>,
     db: String,
     coll: String,
-    sort: SortSpec,
+    sort: By,
     skip: i64,
     /// Documents still to give; -1: no limit.
     left: i64,
@@ -293,7 +318,7 @@ impl Arm {
     fn head(&self) -> Option<&[u8]> {
         self.buf.get(self.pos..).filter(|b| !b.is_empty()).map(|b| &b[..rd32(b) as usize])
     }
-    fn load(&mut self, d: &[u8], sort: &SortSpec) -> Res<()> {
+    fn load(&mut self, d: &[u8], sort: &By) -> Res<()> {
         let c = opt_doc(d, "cursor");
         self.id = opt_int(c, "id", 0);
         self.buf.clear();
@@ -301,12 +326,12 @@ impl Arm {
         get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).for_each(|e| self.buf.extend_from_slice(e.v));
         self.rekey(sort)
     }
-    fn rekey(&mut self, sort: &SortSpec) -> Res<()> {
+    fn rekey(&mut self, sort: &By) -> Res<()> {
         if !sort.is_empty() {
             let mut k = std::mem::take(&mut self.key);
             k.clear();
             if let Some(d) = self.head() {
-                sort_key(d, sort, &mut k)?;
+                sort.key(d, &mut k)?;
             }
             self.key = k;
         }
@@ -492,7 +517,7 @@ pub fn options_of(k: &str) -> Option<Vec<u8>> {
 /// Puts a shard's answer into the router's, without what is about that one server.
 pub fn pass_on(d: &[u8], o: &mut Vec<u8>) {
     for e in iter(d) {
-        if !matches!(e.key, b"ok" | b"$clusterTime" | b"operationTime" | b"electionId" | b"opTime" | b"lastCommittedOpTime" | b"$configTime" | b"$topologyTime" | b"commitQuorum") {
+        if !matches!(e.key, b"ok" | b"$clusterTime" | b"operationTime" | b"electionId" | b"opTime" | b"lastCommittedOpTime" | b"$configTime" | b"$topologyTime" | b"commitQuorum" | b"recoveryToken") {
             o.el(&e);
         }
     }
@@ -574,8 +599,8 @@ pub fn know_shards(m: &Mesh) -> Res<()> {
     route(m, "admin").map(|_| ())
 }
 /// Opens a cursor at each of these shards.
-fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: SortSpec, skip: i64, limit: i64, tail: bool) -> Res<Merge> {
-    let mut g = Merge { arms: vec![], db: String::new(), coll: String::new(), sort, skip, left: if limit > 0 { limit } else { -1 }, turn: 0, tail, options: options() };
+fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: impl Into<By>, skip: i64, limit: i64, tail: bool) -> Res<Merge> {
+    let mut g = Merge { arms: vec![], db: String::new(), coll: String::new(), sort: sort.into(), skip, left: if limit > 0 { limit } else { -1 }, turn: 0, tail, options: options() };
     let sent: Vec<(Arc<Set>, Res<mesh::Sent>)> = to.iter().map(|(s, b)| Ok((m.set(s)?, start(m, s, b, &[], true)))).collect::<Res<_>>()?;
     let mut bad = None;
     for (set, s) in sent {
@@ -625,7 +650,8 @@ impl<'a> R<'a, '_> {
                 return Ok((g, None));
             }
             // sorting may need fields that the client does not want to see
-            let late = !q.sort.is_empty() && proj.is_some();
+            let near = q.filter.near().filter(|_| q.sort.is_empty()).cloned();
+            let late = (!q.sort.is_empty() || near.is_some()) && proj.is_some();
             if q.sort.iter().any(|s| s.0.s.starts_with('$')) {
                 return err(238, "this sort is not supported over several shards");
             }
@@ -639,7 +665,7 @@ impl<'a> R<'a, '_> {
                 }
             });
             let to: Vec<(&str, Vec<u8>)> = to.iter().map(|s| (&s[..], body.clone())).collect();
-            let g = open(self.m, &to, q.sort.clone(), q.skip, q.limit, false)?;
+            let g = open(self.m, &to, By { sort: q.sort.clone(), near }, q.skip, q.limit, false)?;
             Ok((g, if late { proj.clone() } else { None }))
         })
         .map_or_else(|e| if e.code == ELSEWHERE { Ok((None, None)) } else { Err(e) }, |(g, p)| Ok((Some(g), p)))?;
@@ -790,6 +816,7 @@ impl<'a> R<'a, '_> {
         }
         let Some(c) = get(b, b"cursor").filter(|c| c.t == DOC) else { return local(self.cx, o) };
         let batch = opt_int(c.v, "batchSize", 101).max(0) as usize;
+        cmd::exact_out(b)?;
         if let Some(p) = get(b, b"pipeline").filter(|p| p.t == ARRAY)
             && let Some(e) = p.items().next().and_then(|s| get(s.v, b"$changeStream"))
         {
@@ -858,8 +885,8 @@ fn all_of(cx: &mut Cx, coll: &str, p: Vec<Vec<u8>>, body: &[u8]) -> Res<Vec<Vec<
 fn stage_of(s: &[u8]) -> (&str, El<'_>) {
     iter(s).next().map_or(("", El::MISSING), |e| (std::str::from_utf8(e.key).unwrap_or(""), e))
 }
-fn parsed(db: &str, all: &[Vec<u8>]) -> Res<Vec<Stage>> {
-    stage::parse(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some("") })
+fn parsed(db: &str, coll: &str, all: &[Vec<u8>]) -> Res<Vec<Stage>> {
+    stage::parse(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) })
 }
 /// Stages that look at one document at a time and read nothing else.
 fn alone(name: &str) -> bool {
@@ -867,7 +894,7 @@ fn alone(name: &str) -> bool {
 }
 /// How a pipeline is divided: what the shards do, how their results are ordered, and what is left to do here.
 type Split = (Vec<Vec<u8>>, SortSpec, Vec<Stage>);
-fn split(db: &str, p: &[Vec<u8>]) -> Res<Split> {
+fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
     let mut i = 0;
     while i < p.len() && alone(stage_of(&p[i]).0) {
         i += 1;
@@ -892,12 +919,37 @@ fn split(db: &str, p: &[Vec<u8>]) -> Res<Split> {
         "$sort" => {
             there.push(s.clone());
             there.extend(most(i + 1).map(limit));
-            let Some(Stage::Sort(sort)) = parsed(db, &p[i..=i])?.pop() else { return Ok((there, vec![], vec![])) };
+            let Some(Stage::Sort(sort)) = parsed(db, coll, &p[i..=i])?.pop() else { return Ok((there, vec![], vec![])) };
             if sort.iter().any(|s| s.0.s.starts_with('$')) {
                 there.truncate(i);
-                return Ok((there, vec![], parsed(db, &p[i..])?));
+                return Ok((there, vec![], parsed(db, coll, &p[i..])?));
             }
-            Ok((there, sort, parsed(db, &p[i + 1..])?))
+            Ok((there, sort, parsed(db, coll, &p[i + 1..])?))
+        }
+        "$geoNear" => {
+            let limit = most(i + 1).map(limit);
+            let by = |f: &str| vec![(Path::new(f), false)];
+            match opt_str(arg.v, "distanceField") {
+                Some(f) => {
+                    there.push(s.clone());
+                    there.extend(limit);
+                    Ok((there, by(f), parsed(db, coll, &p[i + 1..])?))
+                }
+                None => {
+                    // it is told for the order alone
+                    let f = "how far away this is";
+                    there.push(doc(|o| {
+                        let g = o.begin_el(DOC, b"$geoNear");
+                        iter(arg.v).for_each(|e| o.el(&e));
+                        o.str("distanceField", f);
+                        o.end(g);
+                    }));
+                    there.extend(limit);
+                    let mut here = vec![doc(|o| o.str("$unset", f))];
+                    here.extend_from_slice(&p[i + 1..]);
+                    Ok((there, by(f), parsed(db, coll, &here)?))
+                }
+            }
         }
         "$limit" | "$skip" | "$sample" => {
             if name == "$sample" {
@@ -905,7 +957,7 @@ fn split(db: &str, p: &[Vec<u8>]) -> Res<Split> {
             } else {
                 there.extend(most(i).map(limit));
             }
-            Ok((there, vec![], parsed(db, &p[i..])?))
+            Ok((there, vec![], parsed(db, coll, &p[i..])?))
         }
         "$count" => {
             there.push(s.clone());
@@ -922,18 +974,18 @@ fn split(db: &str, p: &[Vec<u8>]) -> Res<Split> {
                 doc(|o| o.doc("$project", &doc(|o| o.i32("_id", 0)))),
             ];
             here.extend_from_slice(&p[i + 1..]);
-            Ok((there, vec![], parsed(db, &here)?))
+            Ok((there, vec![], parsed(db, coll, &here)?))
         }
         "$group" | "$sortByCount" => match halves(name, &arg) {
             Some((a, b)) => {
                 there.push(a);
                 let mut here = b;
                 here.extend_from_slice(&p[i + 1..]);
-                Ok((there, vec![], parsed(db, &here)?))
+                Ok((there, vec![], parsed(db, coll, &here)?))
             }
-            None => Ok((there, vec![], parsed(db, &p[i..])?)),
+            None => Ok((there, vec![], parsed(db, coll, &p[i..])?)),
         },
-        _ => Ok((there, vec![], parsed(db, &p[i..])?)),
+        _ => Ok((there, vec![], parsed(db, coll, &p[i..])?)),
     }
 }
 /// A $group as one that each shard does and one that puts their groups together.
@@ -1033,6 +1085,7 @@ fn halves(name: &str, arg: &El) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
 pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &[u8], vars: &[(String, V<'static>)]) -> Res<Agg> {
     let m = srv.mesh.as_ref().unwrap();
     let safe = options_of("autocommit").is_none();
+    let named = coll.to_string();
     let mut coll = coll.to_string();
     let mut depth = 0;
     // what is written goes to its own place
@@ -1045,7 +1098,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
         let others: Vec<String> = names.iter().map(|n| format!("{db}.{n}")).collect();
         let mut all: Vec<&str> = others.iter().map(|s| &s[..]).collect();
         all.push(&ns);
-        let r = repeat(m, &all, safe, || once(m, db, &coll, &ns, &others, &p, rest, vars, apart));
+        let r = repeat(m, &all, safe, || once(m, db, &coll, &named, &ns, &others, &p, rest, vars, apart));
         match r {
             Err(e) if e.code == ELSEWHERE => {
                 depth += 1;
@@ -1068,10 +1121,10 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
     }
 }
 #[allow(clippy::too_many_arguments)]
-fn once(m: &Mesh, db: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8>], rest: &[u8], vars: &[(String, V<'static>)], apart: bool) -> Res<Agg> {
+fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8>], rest: &[u8], vars: &[(String, V<'static>)], apart: bool) -> Res<Agg> {
     let r = placed(m, ns)?;
     if r.home.is_none() {
-        let mut s = parsed(db, p)?;
+        let mut s = parsed(db, coll, p)?;
         agg::bind(&mut s, vars);
         return Ok(Agg::over(vec![], s));
     }
@@ -1086,7 +1139,7 @@ fn once(m: &Mesh, db: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8
     };
     let body = |p: &[Vec<u8>]| {
         doc(|o| {
-            o.str("aggregate", coll);
+            o.str("aggregate", at);
             o.raw(ARRAY, b"pipeline", &V::array(p.iter().map(|s| V::new(DOC, s))).b);
             o.doc("cursor", EMPTY);
             lets(o);
@@ -1118,14 +1171,24 @@ fn once(m: &Mesh, db: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8
         }
         if all {
             let g = open(m, &[(&to[0], body(p))], vec![], 0, 0, false)?;
-            return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![]));
+            return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![]).leading(true));
         }
     }
-    let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, &p[1..])?) } else { split(db, p)? };
+    let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
     agg::bind(&mut here, vars);
+    if let Some(Stage::Step(s)) = here.first_mut()
+        && there.is_empty()
+        && s.source()
+    {
+        // it reads what it needs by itself
+        s.place(ns);
+        return Ok(Agg::over(vec![], here).leading(true));
+    }
     let b = body(&there);
     let g = open(m, &to.iter().map(|s| (&s[..], b.clone())).collect::<Vec<_>>(), sort, 0, 0, false)?;
-    Ok(Agg::follow(Tap::Far(Box::new(g)), here))
+    // MongoDB has a shard do the last half of these, which orders the fields of the answer in another way
+    let lead = p.iter().any(|s| matches!(stage_of(s).0, "$out" | "$merge" | "$unionWith"));
+    Ok(Agg::follow(Tap::Far(Box::new(g)), here).leading(lead))
 }
 /// The options of an aggregate, with variables as constants.
 fn copy_rest(o: &mut Vec<u8>, rest: &[u8], vars: &[(String, V<'static>)]) {

@@ -883,6 +883,8 @@ pub struct Agg {
     pos: usize,
     given: usize,
     done: bool,
+    /// Its answer names the cursor before the documents, as MongoDB's does when a shard gave it.
+    pub lead: bool,
 }
 type Source<'s> = dyn FnMut(&str, &El) -> Res<Vec<u8>> + 's;
 
@@ -895,7 +897,7 @@ impl Agg {
         if let (Some(t), Some(Stage::Split(n))) = (&token, stages.last_mut()) {
             *n = t.fragment;
         }
-        Agg { cursor: None, token, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false }
+        Agg { cursor: None, token, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, lead: false }
     }
     /// Does it go on for ever? With the lookups of a change stream, a batch takes longer.
     pub fn tails(&self) -> bool {
@@ -917,7 +919,7 @@ impl Agg {
     }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
-        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false };
+        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false, lead: false };
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
         }
@@ -1028,9 +1030,12 @@ impl Agg {
         a.cursor = Some(cu);
         Ok(a)
     }
+    pub fn leading(self, lead: bool) -> Agg {
+        Agg { lead, ..self }
+    }
     /// Runs stages on these documents.
     pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, tap: None, dry: false, token: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false }
+        Agg { cursor: None, tap: None, dry: false, token: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false, lead: false }
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {

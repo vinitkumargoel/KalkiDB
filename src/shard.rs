@@ -169,6 +169,8 @@ struct Now {
     /// Its place among the shards, where the collection has a shard key.
     route: Option<Arc<Route>>,
     me: String,
+    /// It may be sent again, or is part of a transaction.
+    again: bool,
     /// It came through a router, which knows nothing of the collections that views stand for.
     routed: bool,
     only: Option<Piece>,
@@ -178,6 +180,8 @@ struct Now {
 thread_local! {
     static NOW: RefCell<Now> = RefCell::default();
     static ON: Cell<bool> = const { Cell::new(false) };
+    /// Does the running statement change all documents that match?
+    static MANY: Cell<bool> = const { Cell::new(false) };
 }
 /// Forgets the last command's place.
 pub fn leave() -> Vec<Pass> {
@@ -199,6 +203,9 @@ pub fn narrow(m: M) -> M {
 pub fn narrowed() -> bool {
     ON.get() && NOW.with_borrow(|n| !matches!(n.only, None | Some(Piece::Own(_, _, Some(_)))))
 }
+pub fn many(on: bool) {
+    MANY.set(on);
+}
 /// Refuses a new version of a document that belongs to another shard.
 pub fn stays(ns: &str, old: &[u8], new: &[u8]) -> Res<()> {
     if !ON.get() {
@@ -206,9 +213,21 @@ pub fn stays(ns: &str, old: &[u8], new: &[u8]) -> Res<()> {
     }
     NOW.with_borrow(|n| {
         let Some(t) = n.route.as_ref().filter(|_| n.ns == ns).and_then(|r| r.sharded()) else { return Ok(()) };
-        let k = t.key.of(new)?;
+        let k = match t.key.of(new) {
+            Err(e) if e.code == 61 => {
+                let p = t.key.fields.iter().find(|(p, _)| crate::bson::get_path(new, p.s.as_bytes()).is_none_or(|e| e.t == ARRAY)).map_or("", |(p, _)| &p.s);
+                return err(54, format!("After applying the update to the document, the field '{p}' was found to be an array or array descendant."));
+            }
+            k => k?,
+        };
         if t.key.of(old).is_ok_and(|o| o == k) {
             return Ok(());
+        }
+        if MANY.get() {
+            return err(72, "Multi-update operations are not allowed when updating the shard key field.");
+        }
+        if n.routed && !n.again {
+            return err(20, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.");
         }
         if *t.at(&k).shard != *n.me {
             return Err(moves(old, new));
@@ -520,7 +539,8 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         Some(_) => Some(Piece::Own(route.clone(), me.clone(), Some((slot, came)))),
         None => None,
     };
-    NOW.set(Now { ns, route: Some(route), me, routed: true, only, counts: cx.name == "count", passes });
+    MANY.set(false);
+    NOW.set(Now { ns, route: Some(route), me, routed: true, again: get(b, b"txnNumber").is_some(), only, counts: cx.name == "count", passes });
     Ok(())
 }
 /// The second half of that, once it is known which moment the command reads.

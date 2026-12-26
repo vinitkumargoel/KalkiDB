@@ -1091,7 +1091,7 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let uuid = get(opt_doc(&now, "info"), b"uuid").map_or(vec![], |u| u.v.to_vec());
     let shards: Vec<String> = usable(&boss)?;
     let op = boss.begin(ns, vec![home.clone()])?;
-    let parts = if key.hashed() && empty && key.fields[0].1 { hashed_parts(&key, if count > 0 { count as usize } else { shards.len() }.clamp(1, 8192)) } else { vec![(key.end(false), key.end(true))] };
+    let parts = if key.hashed() && empty && key.fields[0].1 { hashed_parts(&key, shards.len().clamp(1, 8192)) } else { vec![(key.end(false), key.end(true))] };
     let n = parts.len();
     let at = |i: usize| if n == 1 { home.clone() } else { shards[i * shards.len() / n].clone() };
     if n > 1 {

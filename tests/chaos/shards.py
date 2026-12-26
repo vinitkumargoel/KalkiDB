@@ -157,7 +157,8 @@ class Pieces:
                 if not both and sum(map(len, on)) == want:
                     break
                 if time.time() > end:
-                    bad.append(f"{n}: {len(both)} documents are on both shards, {sum(map(len, on))} on the shards and {want} through the router")
+                    left = [(s.name, list(s.primary().client().config.rangeDeletions.find()), s.primary().client().admin.command("serverStatus")["metrics"]["cursor"]["open"]) for s in self.rs.sets[:2]]
+                    bad.append(f"{n}: {len(both)} documents are on both shards, {sum(map(len, on))} on the shards and {want} through the router; still to clean and open cursors: {left}")
                     break
                 time.sleep(0.5)
             for s in self.rs.sets[:2]:
