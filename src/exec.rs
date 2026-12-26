@@ -554,7 +554,7 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
                 None => add(&El::MISSING),
             }
         } else {
-            values(&root, &p.segs, &mut add);
+            at_path(&root, &p.segs, false, &mut add);
         }
         let k = best.unwrap_or(vec![5]);
         o.extend(k.iter().map(|b| if *desc { !b } else { *b }));
@@ -571,8 +571,11 @@ fn first_array(mut e: El, segs: &[Box<[u8]>]) -> Option<*const u8> {
     }
     (e.t == ARRAY).then_some(e.v.as_ptr())
 }
-/// Values at a path the way index keys see them.
+/// Values at a path the way index keys see them, except that an array found at a position in another is opened as well.
 pub fn values(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El)) {
+    at_path(v, segs, true, f)
+}
+fn at_path(v: &El, segs: &[Box<[u8]>], open: bool, f: &mut dyn FnMut(&El)) {
     match (segs.split_first(), v.t) {
         (None, ARRAY) => {
             if is_empty(v.v) {
@@ -582,20 +585,20 @@ pub fn values(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El)) {
         }
         (None, _) => f(v),
         (Some((s, rest)), DOC) => match get(v.v, s) {
-            Some(e) => values(&e, rest, f),
+            Some(e) => at_path(&e, rest, open, f),
             None => f(&El::MISSING),
         },
         (Some((s, rest)), ARRAY) => {
             if let Some(e) = crate::query::seg_index(s).and_then(|i| iter(v.v).nth(i)) {
-                if rest.is_empty() {
-                    return f(&e); // an array in an array counts as one value
+                if rest.is_empty() && !open {
+                    return f(&e); // it counts as one value
                 }
-                return values(&e, rest, f);
+                return at_path(&e, rest, open, f);
             }
             let mut any = false;
             for x in iter(v.v) {
                 any = true;
-                if x.t == DOC { values(&x, segs, f) } else { f(&El::MISSING) }
+                if x.t == DOC { at_path(&x, segs, open, f) } else { f(&El::MISSING) }
             }
             if !any {
                 f(&El::MISSING);
