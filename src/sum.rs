@@ -120,6 +120,19 @@ impl Sum {
         }
         self.n += 1;
     }
+    /// Does it hold whole numbers only, and so small a sum that a `Few` can come on top?
+    pub fn exact(&self) -> bool {
+        !self.wide && self.dec.is_none() && self.int.unsigned_abs() <= Few::MOST
+    }
+    /// Adds what others have added up. It gives what adding the numbers one by one does, if the sum is `exact`.
+    pub fn join(&mut self, f: &Few) {
+        debug_assert!(self.exact());
+        self.int += f.sum;
+        self.n += f.n;
+        if f.long && self.kind == I32 {
+            self.kind = I64;
+        }
+    }
     /// Memory next to the value itself.
     pub fn held(&self) -> usize {
         self.dec.is_some() as usize * std::mem::size_of::<Dec>()
@@ -166,6 +179,36 @@ impl Sum {
             (I32 | I64, Some(i)) if whole => V::f64(i as f64 / self.n as f64),
             _ => V::f64(self.f64() / self.n as f64),
         }
+    }
+}
+
+/// A sum of some whole numbers, whose order does not matter: however they are added up, no step is too large for a double.
+#[derive(Default)]
+pub struct Few {
+    sum: i64,
+    /// Of the numbers without their signs.
+    size: u64,
+    n: u64,
+    long: bool,
+}
+impl Few {
+    const MOST: u64 = TWO53 / 2;
+    /// Adds a number, and passes over other values. False: it takes a `Sum`, which has to see all numbers one by one.
+    #[inline]
+    pub fn add(&mut self, e: &El) -> bool {
+        let x = match e.t {
+            I32 => rd32(e.v) as i32 as i64,
+            I64 => rd64(e.v) as i64,
+            _ => return !e.is_num(),
+        };
+        self.size = self.size.saturating_add(x.unsigned_abs());
+        if self.size > Few::MOST {
+            return false;
+        }
+        self.sum += x;
+        self.n += 1;
+        self.long |= e.t == I64;
+        true
     }
 }
 

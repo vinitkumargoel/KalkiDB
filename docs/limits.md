@@ -29,6 +29,10 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **Replies that clients read too slowly** wait in memory, at most a sixth of the machine's (and at least 64 MB) for all clients together. Past that the
   connections of the slowest readers are closed, and the log names them: first who has kept the most memory for the longest time, where all
   that have waited for ten seconds count as equally slow. One client alone is never closed for this. `--replyMemory` sets another limit, in megabytes.
+- **A large `$group` or `$count` uses more than one core**, up to half of the machine's for all of them together, so that short commands beside
+  them keep the others. It does so when it reads a whole collection of 16,000 documents or more, and only `$match`, `$project`, `$set`, `$unset`,
+  `$unwind` or `$replaceRoot` come before it. It stays on one core when an index is read, in snapshots and transactions, on capped collections, inside
+  `$facet`, with JavaScript, with `$top`, `$bottom` and their kind, and once its groups go to disk.
 - No compression of data files.
 - At most 512 GB of data files.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they

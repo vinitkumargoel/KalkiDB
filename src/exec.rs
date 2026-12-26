@@ -188,6 +188,8 @@ pub struct Scan {
     by_id: bool,
     /// Will the documents be put in another order?
     sorts: bool,
+    /// Where a scan of the whole collection ends, if not with the collection.
+    end: usize,
     /// What a $text has found.
     hits: Option<Box<Hits>>,
     asked: Asked,
@@ -223,7 +225,7 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), hits: None, asked: Asked::default(), most: CHUNK, among: None }
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, among: None }
     }
     /// The filter for documents found before: a $text need not be evaluated again as long as nothing has changed.
     fn again<'a>(&'a self, d: &Data, run: &Run, m: &'a M) -> &'a M {
@@ -418,7 +420,7 @@ impl Scan {
                 Access::Scan { back } if !d.ids.up && !self.tail => {
                     // at.rid is the record looked at last
                     const AHEAD: usize = 8;
-                    let (ids, end) = (&d.ids, d.ids.len() as i64);
+                    let (ids, end) = (&d.ids, d.ids.len().min(self.end) as i64);
                     let step = if *back { -1 } else { 1 };
                     let mut place = if at.begun { ids.place(at.rid) as i64 + step } else if *back { end - 1 } else { 0 };
                     let just = m.just();
@@ -1331,6 +1333,29 @@ impl Cursor {
         run.saw(&self.plan);
         used(&*c.look()?, &self.plan.access);
         Ok(())
+    }
+    /// How many places there are to look at, if it is going to read a whole collection in the order of the records and nothing
+    /// else: then parts of it can be read at the same time, see `only`.
+    pub fn places(&self, run: &Run) -> Res<Option<usize>> {
+        let Cursor { scan, list, rings, skip, left, rids, .. } = self;
+        let plain = matches!(scan.access[..], [Access::Scan { back: false }]) && list.is_none() && rings.is_none() && !scan.tail && !scan.keys && !scan.sorts;
+        let fresh = !scan.at.begun && scan.among.is_none() && scan.branch == 0 && !scan.done && !self.done;
+        let all = *skip == 0 && *left == -1 && !rids && !self.tells();
+        if plain && fresh && all && run.view.is_none() && self.c.capped.is_none() { Ok(Some(self.c.look()?.ids.len())) } else { Ok(None) }
+    }
+    /// Another one that finds the same, for another thread.
+    pub fn again(&self) -> Cursor {
+        let q = Query { filter: self.q.filter.clone(), ..Query::default() };
+        Cursor { quick: self.quick.clone(), scan: Scan::new(Access::Scan { back: false }, &q), rids: false, skip: 0, left: -1, c: self.c.clone(), q, plan: self.plan.clone(), rings: None, list: None, more: false, ver: None, done: false }
+    }
+    /// Has it read these places next, and then end. False: the collection ends before them.
+    pub fn only(&mut self, from: usize, to: usize) -> Res<bool> {
+        if from >= self.c.look()?.ids.len() {
+            return Ok(false);
+        }
+        let at = if from == 0 { At::default() } else { At { begun: true, rid: from as u32 - 1, ..At::default() } };
+        (self.scan.at, self.scan.end, self.scan.branch, self.scan.done, self.done) = (at, to, 0, false, false);
+        Ok(true)
     }
     /// Stays open at the end, for the documents that come later. An empty collection has no end to wait at.
     pub fn follow(&mut self) -> Res<()> {

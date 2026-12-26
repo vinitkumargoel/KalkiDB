@@ -76,14 +76,18 @@ impl Groups {
         }
         Ok(grew)
     }
+    /// Are there groups on disk?
+    pub fn spilled(&self) -> bool {
+        self.most != u64::MAX
+    }
     /// Is the group with this id on disk, or would be?
     #[inline(always)]
     fn away(&self, id: &V) -> bool {
         self.most != u64::MAX && id.el().hash() > self.most
     }
-    /// Where the group with this id is, or the first one, and the bytes it took if it is new.
+    /// Where the group with this id is, or the first one, and the bytes it took if it is new. It must not be `away`.
     #[inline(always)]
-    fn place(&mut self, id: Option<V>, accs: &[AccDef]) -> (usize, isize) {
+    pub fn place(&mut self, id: Option<V>, accs: &[AccDef]) -> (usize, isize) {
         let Some(id) = id else { return (0, 0) };
         let (had, size) = (self.list.len(), Group::bare(&id, accs.len()));
         let i = self.slot(id, accs);
