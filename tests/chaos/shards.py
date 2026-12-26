@@ -1,5 +1,6 @@
 """Sharded collections without transactions: pieces move and split, and servers die, while clients write and read."""
 import collections
+import os
 import random
 import threading
 import time
@@ -258,4 +259,80 @@ def writes_repeated_after_their_piece_moved(cx):
         got = list(c.app.r.find({"k": {"$gte": at}}).sort("k"))
         if got != want:
             bad.append(f"after {turn + 1} moves the repeats changed {[b for b in got if b not in want][:4]}, gone {[a['_id'] for a in want if a['_id'] not in {b['_id'] for b in got}]}")
+    return bad
+
+
+@test("Sharding")
+def reads_go_around_members_that_do_not_answer(cx):
+    """Secondaries of a shard freeze or are killed: reads through routers go on elsewhere, and only the first may wait for them."""
+    rs, bad, real = cx.sharded(members=3, extra=[{}, *[{"votes": 0, "priority": 0}] * 2]), [], os.path.isdir(cx.binary)
+    rs.spread("app.near")
+    c = rs.client(w="majority")
+    c.app.near.insert_many([{"_id": i} for i in range(100)])
+    rs.wait_healthy()
+    first, others = rs.sets[0].primary(), rs.sets[0].secondaries()
+    modes = ["primaryPreferred", "secondaryPreferred", "nearest", "secondary"]
+
+    def reads(what, router, mode, seconds, limits):
+        """limits: for the slowest read, and for the slowest after the first of them that took long."""
+        took, end = [], time.time() + seconds
+        try:
+            with router.client(readPreference=mode, socketTimeoutMS=30000, retryReads=False) as k:
+                while time.time() < end:
+                    t = time.time()
+                    n = len(list(k.app.near.find({})))
+                    took.append(time.time() - t)
+                    if n != 100:
+                        bad.append(f"{what}, {mode}: {n} documents of 100")
+                        return
+                    time.sleep(0.01)
+        except PyMongoError as e:
+            bad.append(f"{what}, {mode}: after {len(took)} reads {str(e)[:200]}")
+            return
+        took = sorted(took + [0])  # there may be a single one
+        cx.note.append(f"{what}, {mode}: {len(took)} reads, median {took[len(took) // 2] * 1000:.1f} ms, slowest {took[-1] * 1000:.0f} and {took[-2] * 1000:.0f} ms")
+        if not real and (took[-1] > limits[0] or took[-2] > limits[1]):
+            bad.append(cx.note[-1])
+
+    def everybody(what, router, seconds, limits, modes=modes):
+        ts = [threading.Thread(target=reads, args=(f"{what}, {router.name}", router, m, seconds, limits)) for m in modes]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+
+    a, b = rs.routers
+    for how, down, up in (("frozen", lambda s: s.pause(), lambda s: s.resume()), ("killed", lambda s: s.kill(), lambda s: s.start())):
+        everybody("all well", a, 1, (1, 1))
+        down(others[0])
+        everybody(f"one {how}", a, 9, (0.6, 0.6))  # long enough for it to be asked again
+        b.kill()
+        b.start()  # it knows nobody yet, nor who is primary
+        everybody(f"one {how}", b, 2, (2.7, 0.6))
+        down(others[1])
+        everybody(f"both {how}", a, 9, (2.7, 0.6), modes[:3])
+        t = time.time()
+        try:
+            with a.client(readPreference="secondary", retryReads=False) as k:
+                list(k.app.near.find({}, max_time_ms=1000))
+            bad.append(f"both {how}: a secondary was read from")
+        except PyMongoError as e:
+            if time.time() - t > 5:
+                bad.append(f"both {how}: it took {time.time() - t:.1f} s to say {e}")
+        [up(s) for s in others]
+        rs.wait_healthy()
+        # they are read from again before long, each of them
+        count = lambda: [s.client().admin.command("serverStatus")["opcounters"]["query"] for s in others]
+        time.sleep(1)
+        before, end = count(), time.time() + 20
+        with a.client(readPreference="secondary") as k:
+            while min(n - m for m, n in zip(before, count())) < 5 and time.time() < end:
+                list(k.app.near.find({}))
+                time.sleep(0.02)
+        if time.time() >= end:
+            bad.append(f"after {how}: {before} reads, then {count()}")
+    if rs.sets[0].primary() is not first:
+        return bad + ["the shard got another primary"]
+    first.kill()  # nobody else may be elected
+    others[0].pause()
+    everybody("no primary, one frozen", a, 9, (2.7, 0.6))
+    rs.heal()
     return bad
