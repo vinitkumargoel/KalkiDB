@@ -170,15 +170,15 @@ fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if !first {
         cx.need(On::Db(cx.db), "createUser")?;
     }
-    if cx.db == "local" {
-        return bad("Cannot create users in the local database");
-    }
     if cx.db == "$external" && cx.srv.tls.as_ref().is_some_and(|t| t.is_member(&name)) {
         return bad("Cannot create an x.509 user with a subjectname that would be recognized as an internal cluster member");
     }
     let Some(r) = field(cx, "roles", ARRAY)? else { return missing(cx, "roles") };
     let roles = if first { role_names(&r, cx.db)? } else { roles_of(cx, "grantRole")?.unwrap_or_default() };
     let limits = if first { get(cx.body, b"authenticationRestrictions").map(|e| auth::limits(cx.name, &e).and_then(|l| auth::ranges_valid(&l).map(|_| l))).transpose()? } else { limits(cx)? };
+    if cx.db == "local" {
+        return bad("Cannot create users in the local database");
+    }
     let custom = field(cx, "customData", DOC)?.map_or(vec![], |c| c.v.to_vec());
     let mechs = mechanisms(cx)?;
     let creds = password(cx, &name, mechs.as_deref())?;

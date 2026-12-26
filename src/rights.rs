@@ -267,6 +267,8 @@ pub enum On<'a> {
     /// The database as a whole; "" asks for a right that covers every database.
     Db(&'a str),
     Cluster,
+    /// Everything there is, which takes a right on any resource
+    All,
 }
 impl Target {
     fn covers(&self, on: &On) -> bool {

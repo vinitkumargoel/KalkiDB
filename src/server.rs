@@ -148,12 +148,12 @@ fn log_rotate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 
 fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("version", VERSION);
+    o.raw(ARRAY, b"versionArray", &V::array(VERSION.split('.').map(|x| V::i32(x.parse().unwrap_or(0))).chain([V::i32(0)])).b);
     o.str("gitVersion", concat!("sandpiperdb-", env!("CARGO_PKG_VERSION")));
     o.raw(ARRAY, b"modules", EMPTY);
     o.str("allocator", "system");
     o.str("javascriptEngine", "none");
     o.str("sysinfo", "deprecated");
-    o.raw(ARRAY, b"versionArray", &V::array(VERSION.split('.').map(|x| V::i32(x.parse().unwrap_or(0))).chain([V::i32(0)])).b);
     let d = o.begin_el(DOC, b"openssl");
     o.str("running", "rustls");
     o.str("compiled", "rustls");

@@ -744,7 +744,6 @@ impl<'a> Cx<'a> {
     }
     /// Checks what one statement of an update or delete asks for.
     fn statement(&self, s: &[u8]) -> Res<()> {
-        check::statement(self.name, s)?;
         let update = self.name == "update";
         for e in iter(s) {
             match e.key {
@@ -760,7 +759,7 @@ impl<'a> Cx<'a> {
                 k => return err(40415, format!("BSON field '{0}.{0}s.{1}' is an unknown field.", self.name, String::from_utf8_lossy(k))),
             }
         }
-        Ok(())
+        check::statement(self.name, s)
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
         get(from, b"let").iter().flat_map(|l| l.items()).map(|e| Ok((query::key_str(e.key)?.to_string(), expr::parse(&e)?.run(EMPTY)?))).collect()

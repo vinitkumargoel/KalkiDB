@@ -192,6 +192,10 @@ fn shown(n: f64) -> String {
 /// Checks one option of a command.
 pub fn option(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
     let k = e.key;
+    // what nearly every command brings, as it should be
+    if matches!((k, e.t), (b"$db", STR) | (b"lsid" | b"$clusterTime" | b"filter", DOC) | (b"documents" | b"updates" | b"deletes", ARRAY)) {
+        return Ok(());
+    }
     let at = || format!("{cmd}.{}", String::from_utf8_lossy(k));
     let none = matches!(e.t, NULL | UNDEF);
     match k {

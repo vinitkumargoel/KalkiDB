@@ -19,7 +19,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "dbHash" | "dbhash" => Spec(db_hash, Db("dbHash"), true),
         "filemd5" => Spec(file_md5, Signed, true),
         "validateDBMetadata" => Spec(metadata, Signed, true),
-        "dbCheck" => Spec(db_check, Db("dbCheck"), true),
+        "dbCheck" => Spec(db_check, Signed, true),
         "autoCompact" => Spec(auto_compact, Cluster("compact"), false),
         _ => return Option::None,
     })
@@ -376,6 +376,7 @@ fn metadata(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Compares the documents of collections with their indexes. What it finds goes to the server's log, as MongoDB's goes to
 /// its health log.
 fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.need(On::All, "dbCheck")?;
     if !cx.arg.is_num() && cx.arg.t != STR {
         return err(TYPE, format!("BSON field '.dbCheck' is the wrong type '{}', expected types '[decimal, int, double, long]'", type_name(cx.arg.t)));
     }

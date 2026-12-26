@@ -11,7 +11,7 @@ use crate::update::Update;
 use std::sync::Arc;
 
 pub fn spec(name: &str) -> Option<Spec> {
-    (name == "applyOps").then_some(Spec(apply_ops, Need::Signed, true))
+    (name == "applyOps").then_some(Spec(apply_ops, Need::Cluster("applyOps"), true))
 }
 
 const OPS: [&str; 6] = ["i", "u", "d", "c", "n", "xi"];
@@ -43,6 +43,10 @@ fn apply_ops(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let arg = cx.arg;
     check(&arg)?;
+    if arg.items().next().is_none() {
+        cx.need(On::All, "anyAction")?;
+    }
+    arg.items().try_for_each(|e| permit(cx, e.v))?;
     let mut done = vec![];
     let r = run(cx, &arg, &mut done);
     let n = done.len() as i64;
@@ -91,11 +95,29 @@ fn check(list: &El) -> Res<()> {
     }
     Ok(())
 }
+/// Asks for the rights that an entry takes. The commands inside others ask for theirs when they run.
+fn permit(cx: &mut Cx, e: &[u8]) -> Res<()> {
+    let op = opt_str(e, "op").unwrap_or("");
+    if op == "n" {
+        return cx.need(On::Cluster, "appendOplogNote");
+    }
+    if get(e, b"ui").is_some() {
+        cx.need(On::Cluster, "useUUID")?;
+        cx.need(On::Cluster, "forceUUID")?;
+    }
+    let (db, name) = opt_str(e, "ns").and_then(|n| n.split_once('.')).unwrap_or(("", ""));
+    let acts = match op {
+        "i" => &["insert"][..],
+        "u" => &["update", "insert"],
+        "d" => &["remove"],
+        _ => &[],
+    };
+    acts.iter().try_for_each(|a| cx.need(On::Ns(db, name), a))
+}
 /// Runs the entries in order, up to the first that fails, noting for each whether it went well.
 fn run(cx: &mut Cx, list: &El, done: &mut Vec<bool>) -> Res<()> {
     for e in list.items() {
         if opt_str(e.v, "op") == Some("n") {
-            cx.need(On::Cluster, "appendOplogNote")?;
             continue;
         }
         cx.run.tick(0)?;
@@ -126,20 +148,13 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     let ui = match get(e, b"ui") {
         None => None,
         Some(u) => match u.v.get(5..).map(<[u8; 16]>::try_from) {
-            Some(Ok(id)) if u.t == BIN && u.v[4] == 4 => {
-                cx.need(On::Cluster, "useUUID")?;
-                cx.need(On::Cluster, "forceUUID")?;
-                Some(id)
-            }
+            Some(Ok(id)) if u.t == BIN && u.v[4] == 4 => Some(id),
             _ => return err(TYPE, "BSON field 'OplogEntryBase.ui' must be a UUID"),
         },
     };
-    let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
+    let db = ns.split_once('.').map_or(ns, |n| n.0);
     if op == "c" {
         return structure(cx, db, doc, ui);
-    }
-    for act in if op == "d" { &["remove"][..] } else { &["insert", "update"] } {
-        cx.need(On::Ns(db, name), act)?;
     }
     let trouble = || err(8, "applyOps had one or more errors applying ops");
     let c = match ui {
@@ -279,7 +294,10 @@ fn structure(cx: &mut Cx, db: &str, doc: &[u8], ui: Option<[u8; 16]>) -> Res<()>
     let Some(first) = iter(doc).next() else { return Ok(()) };
     let name = key_str(first.key)?;
     match name {
-        "applyOps" => return run(cx, &first, &mut vec![]),
+        "applyOps" => {
+            first.items().try_for_each(|e| permit(cx, e.v))?;
+            return run(cx, &first, &mut vec![]);
+        }
         "createIndexes" | "startIndexBuild" | "commitIndexBuild" | "abortIndexBuild" => return err(115, format!("The {name} operation is not supported in applyOps mode")),
         "commitTransaction" | "abortTransaction" => return err(if name == "commitTransaction" { 50987 } else { 50972 }, format!("{name} is only used internally by secondaries.")),
         "importCollection" => return err(40414, "BSON field 'importCollectionOplogEntry.catalogEntry' is missing but a required field"),
