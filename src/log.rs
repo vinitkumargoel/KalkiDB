@@ -33,7 +33,7 @@ const RHDR: usize = 16;
 const RESTORE: &str = "Restore a backup, or delete the file \"list\" to go on without what is lost";
 const MAGIC: &[u8; 8] = b"SPDBSEG1";
 /// The window grows and shrinks by this much.
-const CHUNK: u64 = SEG / 64;
+const CHUNK: u64 = SEG / 128;
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
 const SPARE: u64 = 2 * SEG;
 pub const PUT: u32 = 1;
@@ -647,7 +647,12 @@ impl Log {
     /// Has the processor fetch the start of a record that is needed soon.
     #[inline]
     pub fn soon(&self, off: u64) {
-        (0..4).for_each(|i| prefetch(self.addr(off).wrapping_add(i * 64)));
+        self.near(off, 4);
+    }
+    /// The same for so many cache lines of it.
+    #[inline]
+    pub fn near(&self, off: u64, lines: usize) {
+        (0..lines).for_each(|i| prefetch(self.addr(off).wrapping_add(i * 64)));
     }
     pub fn info(&self, off: u64) -> &SegInfo {
         &self.segs[(off / SEG) as usize]
@@ -1121,8 +1126,9 @@ impl Log {
             self.wake.notify_one();
         }
     }
-    /// Flushes when asked, and every 100 ms anyway. `done` runs after each asked-for flush.
+    /// Flushes when asked, and every 100 ms anyway. `done` runs after each flush, also after those of other threads.
     pub fn sync_loop(&self, done: impl Fn()) {
+        let mut told = 0;
         while !self.stop.load(Relaxed) {
             let g = self.want.lock().unwrap();
             if *g <= self.synced() {
@@ -1132,6 +1138,11 @@ impl Log {
             }
             if self.synced() < self.written() {
                 self.sync();
+            }
+            // another thread's flush may have been the one that somebody waits for
+            let now = self.synced();
+            if now != told {
+                told = now;
                 done();
             }
         }
