@@ -5,6 +5,8 @@ mod auth;
 mod bson;
 mod btree;
 mod cmd;
+mod compress;
+mod config;
 mod date;
 mod dec;
 mod err;
@@ -14,18 +16,24 @@ mod hash;
 mod index;
 mod lock;
 mod log;
+mod mvcc;
 mod net;
 mod params;
+mod oplog;
+mod peer;
 mod plan;
 mod project;
 mod query;
 mod regex;
+mod repl;
 mod rights;
 mod server;
+mod session;
 mod state;
 mod status;
 mod store;
 mod tls;
+mod txn;
 mod update;
 mod upkeep;
 mod users;
@@ -43,6 +51,10 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
   --auth             require users to sign in
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
+
+Replica sets (transactions and change streams need one, if only of one member):
+  --replSet <name>   be a member of the replica set with this name; replSetInitiate starts it
+  --oplogSize <n>    megabytes of changes kept for other members and change streams (default: 990)
 
 Encrypted connections:
   --tlsMode <mode>   disabled, allowTLS, preferTLS (both: plain and encrypted ones) or requireTLS (default: disabled)
@@ -98,6 +110,7 @@ fn main() {
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let mut max = None;
     let mut tls = tls::Options::default();
+    let (mut set, mut oplog) = (None, 990u64);
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -111,6 +124,8 @@ fn main() {
             "--maxConns" => max = Some(val().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--maxConns needs a number from 1"))),
             "--auth" => auth = true,
             "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
+            "--replSet" => set = Some(val()).filter(|s| !s.is_empty()),
+            "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--oplogSize needs a number of megabytes")),
             "--tlsMode" => tls.mode = val(),
             "--tlsCertificateKeyFile" => tls.cert = val(),
             "--tlsCAFile" => tls.ca = val(),
@@ -151,9 +166,18 @@ fn main() {
     let parsed = parsed(&dir, port, &bind, auth, &tls);
     let tls = tls::Tls::new(tls).unwrap_or_else(|e| fail(e));
     let start = std::time::Instant::now();
-    let db = store::Db::open(&dir).unwrap_or_else(|e| fail(format!("{dir}: {e}")));
+    let bad = |e: std::io::Error| -> ! { fail(format!("{dir}: {e}")) };
+    let (repl, cut) = match set.map(|s| repl::Repl::load(&dir, &s).unwrap_or_else(|e| bad(e))) {
+        Some((r, cut)) => (Some(Arc::new(r)), cut),
+        None => (None, None),
+    };
+    let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
+    if cut.is_some() {
+        repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
+    }
+    db.oplog.store(oplog << 20, Release);
     state::load(&db).unwrap_or_else(|e| fail(format!("{dir}: {}", e.msg)));
-    let srv = Arc::new(cmd::Server::new(db, auth, port, tls, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64)));
+    let srv = Arc::new(cmd::Server::new(db, repl, auth, port, tls, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64)));
     let (n, docs) = {
         let c = srv.db.catalog().unwrap();
         (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())

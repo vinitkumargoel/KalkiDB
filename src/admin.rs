@@ -4,7 +4,7 @@ use crate::auth::{self, Scram, X509};
 use crate::bson::*;
 use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, Who, find_query, hint, op_kind, open_agg, open_cursor, shown};
 use crate::err::*;
-use crate::exec::{self, Cursor, Query, Run, check_live, now_ms};
+use crate::exec::{self, find_coll, Cursor, Query, Run, check_live, now_ms};
 use crate::expr::json;
 use crate::index::Def;
 use crate::plan::{Access, Plan};
@@ -15,6 +15,7 @@ use crate::state;
 use crate::status::{self, Event};
 use crate::store::{Coll, Data, Db, Profile, id_key, put_roles};
 use crate::users;
+use crate::{repl, session, txn};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering::*};
 use std::time::Duration;
@@ -27,10 +28,10 @@ pub fn spec(name: &str) -> Option<Spec> {
     Some(match name {
         "hello" | "isMaster" | "ismaster" => Spec(hello, None, false),
         "ping" => Spec(nothing, None, false),
-        "refreshSessions" | "abortTransaction" | "commitTransaction" => Spec(nothing, Signed, false),
+        "refreshSessions" => Spec(session::refresh, Signed, false),
         "startSession" => Spec(start_session, Signed, false),
-        "endSessions" | "killSessions" => Spec(end_sessions, Signed, false),
-        "killAllSessions" => Spec(end_all_sessions, Cluster("killAnySession"), false),
+        "endSessions" | "killSessions" => Spec(session::end, Signed, false),
+        "killAllSessions" | "killAllSessionsByPattern" => Spec(session::end_all, Cluster("killAnySession"), false),
         "saslStart" => Spec(sasl_start, None, false),
         "saslContinue" => Spec(sasl_continue, None, false),
         "authenticate" => Spec(authenticate, None, false),
@@ -38,7 +39,19 @@ pub fn spec(name: &str) -> Option<Spec> {
         "logout" => Spec(logout, Signed, false),
         "whatsmyuri" => Spec(whatsmyuri, Signed, false),
         "connectionStatus" => Spec(connection_status, None, false),
-        "replSetGetStatus" => Spec(repl_status, Cluster("replSetGetStatus"), false),
+        "replSetGetStatus" => Spec(repl::status, Cluster("replSetGetStatus"), false),
+        "replSetInitiate" => Spec(repl::initiate, Cluster("replSetConfigure"), true),
+        "replSetReconfig" => Spec(repl::reconfig, Cluster("replSetConfigure"), true),
+        "replSetGetConfig" => Spec(repl::get_config, Cluster("replSetGetConfig"), false),
+        "replSetStepDown" => Spec(repl::stepdown, Cluster("replSetStateChange"), true),
+        "replSetStepUp" => Spec(repl::stepup, Cluster("replSetStateChange"), true),
+        "replSetFreeze" => Spec(repl::freeze, Cluster("replSetStateChange"), false),
+        "replSetMaintenance" => Spec(repl::maintenance, Cluster("replSetStateChange"), false),
+        "replSetSyncFrom" => Spec(repl::sync_from, Cluster("replSetStateChange"), false),
+        "replSetAbortPrimaryCatchUp" => Spec(repl::abort_catch_up, Cluster("replSetStateChange"), false),
+        "replSetResizeOplog" => Spec(repl::resize_oplog, Cluster("replSetResizeOplog"), false),
+        "replSetGetRBID" => Spec(repl::rollback_id, Cluster("internal"), false),
+        "_isSelf" => Spec(repl::is_self, None, false),
         "listDatabases" => Spec(list_databases, Signed, true),
         "listCollections" => Spec(list_collections, Signed, false),
         "listIndexes" => Spec(list_indexes, Ns("listIndexes"), false),
@@ -77,23 +90,6 @@ fn start_session(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("timeoutMinutes", 30);
     Ok(())
 }
-/// Closes the cursors of the sessions named. Users reach only their own.
-fn end_sessions(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    if cx.arg.t != ARRAY {
-        return err(TYPE, format!("BSON field '{0}.{0}' is the wrong type '{1}', expected type 'array'", cx.name, type_name(cx.arg.t)));
-    }
-    let ids: Vec<&[u8]> = cx.arg.items().filter_map(|s| get(s.v, b"id")).map(|e| e.v).collect();
-    if !ids.is_empty() {
-        cx.srv.cursors.lock().unwrap().retain(|_, c| !(c.owned_by(&cx.sess.users) && c.session.as_ref().is_some_and(|s| ids.contains(&&s[..]))));
-    }
-    Ok(())
-}
-fn end_all_sessions(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let who: Vec<(&str, &str)> = cx.arg.items().map(|u| (opt_str(u.v, "user").unwrap_or(""), opt_str(u.v, "db").unwrap_or(""))).collect();
-    cx.srv.cursors.lock().unwrap().retain(|_, c| c.session.is_none() || !who.is_empty() && !who.iter().any(|(u, d)| c.owned_by(&[(u.to_string(), d.to_string())])));
-    Ok(())
-}
-
 // ---- connection and sign-in ----
 
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -101,10 +97,30 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(c) = get(cx.body, b"client").filter(|c| c.t == DOC && c.v.len() <= 512) {
         cx.srv.introduce(&cx.sess.who, c.v);
     }
+    let (seen, most) = (get(cx.body, b"topologyVersion").filter(|e| e.t == DOC), get(cx.body, b"maxAwaitTimeMS").and_then(|e| e.as_i64()));
+    match (seen, most) {
+        (Some(_), None) => return err(31368, "A request with a 'topologyVersion' must include 'maxAwaitTimeMS'"),
+        (None, Some(_)) => return err(31368, "A request with 'maxAwaitTimeMS' must include a 'topologyVersion'"),
+        (Some(_), Some(m)) if m < 0 => return err(31373, "maxAwaitTimeMS must be a non-negative integer"),
+        (Some(v), Some(m)) => {
+            // tells of a change as soon as there is one
+            if let Some(r) = &cx.srv.repl
+                && get(v.v, b"processId").is_some_and(|p| p.v == r.process)
+                && opt_int(v.v, "counter", -1) == r.counter.load(Acquire) as i64
+                && let Some(wait) = cx.later(Duration::from_millis(m as u64))
+            {
+                return Err(wait);
+            }
+        }
+        _ => {}
+    }
     if opt_bool(cx.body, "helloOk", false) {
         o.bool("helloOk", true);
     }
-    o.bool(if old { "ismaster" } else { "isWritablePrimary" }, true);
+    match &cx.srv.repl {
+        Some(r) => r.hello(cx.srv, old, o),
+        None => o.bool(if old { "ismaster" } else { "isWritablePrimary" }, true),
+    }
     o.i32("maxBsonObjectSize", crate::store::MAX_DOC as i32);
     o.i32("maxMessageSizeBytes", crate::cmd::MAX_MSG as i32);
     o.i32("maxWriteBatchSize", 100_000);
@@ -250,9 +266,6 @@ fn connection_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 pub fn host() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map_or("localhost".into(), |s| s.trim().into())
-}
-fn repl_status(_: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    err(76, "not running with --replSet")
 }
 fn fsync(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if opt_bool(cx.body, "lock", false) {
@@ -561,6 +574,9 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
             for i in ops(cx, all) {
                 op_doc(&i, &me, &mut o);
             }
+            if opt_bool(e.v, "idleSessions", true) {
+                idle_docs(cx, all, &me, &mut o);
+            }
         }
         _ => {}
     }
@@ -568,6 +584,34 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
 }
 fn ops(cx: &Cx, all: bool) -> Vec<Arc<OpInfo>> {
     cx.srv.ops.lock().unwrap().values().filter(|i| all || !cx.srv.auth || i.users == cx.sess.users).cloned().collect()
+}
+/// The open transactions that wait for their client.
+fn idle_docs(cx: &Cx, all: bool, me: &str, o: &mut Vec<u8>) {
+    let mine = txn::user_of(&cx.sess.users);
+    for (k, num, since) in cx.srv.db.sessions.idle() {
+        if !all && cx.srv.auth && k[16..] != mine[..] {
+            continue;
+        }
+        let d = o.begin();
+        o.str("type", "idleSession");
+        o.str("host", me);
+        o.str("desc", "inactive transaction");
+        let s = o.begin_el(DOC, b"lsid");
+        o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &k[..16]].concat());
+        o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &k[16..]].concat());
+        o.end(s);
+        let t = o.begin_el(DOC, b"transaction");
+        let p = o.begin_el(DOC, b"parameters");
+        o.i64("txnNumber", num);
+        o.i32("txnRetryCounter", 0);
+        o.bool("autocommit", false);
+        o.end(p);
+        o.i64("timeOpenMicros", since.elapsed().as_micros() as i64);
+        o.end(t);
+        o.bool("waitingForLock", false);
+        o.bool("active", false);
+        o.end(d);
+    }
 }
 /// Starts the description of a connection, up to the time.
 fn who_doc(id: i64, who: &Who, active: bool, start: i64, me: &str, o: &mut Vec<u8>) {
@@ -729,6 +773,12 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     } else {
         None
     };
+    if cx.run.view.is_some() {
+        if find_coll(&cx.srv.db, &cx.run, &ns)?.is_some() {
+            return err(48, format!("Collection {ns} already exists."));
+        }
+        return cx.run.view.as_ref().unwrap().txn.as_ref().unwrap().make(&cx.srv.db, &ns, capped).map(|_| ());
+    }
     if cx.srv.db.coll(&ns)?.is_some_and(|c| c.capped != capped) {
         return err(48, format!("namespace {ns} already exists, but with different options"));
     }
@@ -829,8 +879,17 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         Def::parse(s)?;
     }
-    let made = db.coll(&ns)?.is_none();
-    let c = db.create(&ns, None)?;
+    let own = cx.run.view.as_ref().and_then(|v| v.txn.clone());
+    let made = own.is_some() || db.coll(&ns)?.is_none();
+    let c = cx.coll_or_new(&ns)?;
+    if let Some(t) = &own
+        && (!t.made.lock().unwrap().contains_key(&ns) || t.over(c.id).is_some_and(|o| !o.docs.is_empty()))
+    {
+        return err(263, format!("Cannot create new indexes on existing collection {ns} in a multi-document transaction."));
+    }
+    if own.is_none() {
+        drop(db.take(&c)?); // what open transactions have written was not checked against a new index
+    }
     let before = c.read().ready().count() + 1;
     let mut mine = vec![];
     let build = || {
@@ -851,7 +910,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 mine.push(name);
             }
         }
-        db.save(&db.change_catalog())
+        if own.is_some() { Ok(()) } else { db.save(&db.change_catalog()) }
     };
     if let Err(e) = build() {
         // all of them or none
@@ -861,9 +920,15 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return Err(e);
     }
     let after = c.read().ready().count() + 1;
+    if own.is_none() && after != before {
+        c.altered.store(db.log.last().ts, Release);
+    }
     o.int("numIndexesBefore", before as i64);
     o.int("numIndexesAfter", after as i64);
     o.bool("createdCollectionAutomatically", made);
+    if before != after && cx.srv.repl.is_some() {
+        o.str("commitQuorum", "votingMembers");
+    }
     if before == after {
         o.str("note", "all indexes already exist");
     }
@@ -881,6 +946,7 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if !matches!(which.t, STR | DOC | ARRAY) || which.items().any(|e| which.t == ARRAY && e.t != STR) {
         return err(TYPE, format!("BSON field 'dropIndexes.index' is the wrong type '{}', expected types '[string, object]'", type_name(which.t)));
     }
+    drop(cx.srv.db.take(&c)?); // open transactions that wrote here end first
     let was;
     let all = which.as_str() == Some("*") || which.t == ARRAY && iter(which.v).any(|e| e.as_str() == Some("*"));
     {
@@ -905,6 +971,7 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let cat = cx.srv.db.change_catalog();
     cx.srv.db.save(&cat)?;
+    c.altered.store(cx.srv.db.log.last().ts, Release);
     o.int("nIndexesWas", was as i64);
     if all {
         o.str("msg", "non-_id indexes dropped for collection");
@@ -1420,10 +1487,9 @@ pub fn expire(db: &Db) {
             let mut run = Run::default();
             f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(now_ms() - secs * 1000))));
             let q = Query { filter: M::And(f), ..Default::default() };
-            let c2 = c.clone();
-            if let Err(e) = exec::change_many(db, &c, q, &mut run, &mut |d, rid, _| {
+            if let Err(e) = exec::change_many(db, &c, q, &mut run, &mut |d, rid, old| {
                 status::note(Event::TtlDeleted, 1);
-                d.remove(&db.log, &c2, rid)
+                d.remove(rid, old)
             })
                 && e.code != exec::MOVED
             {
