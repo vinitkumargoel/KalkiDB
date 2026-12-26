@@ -1,15 +1,16 @@
 //! $out: puts the documents into a new collection, which then takes the place of the one named.
+use crate::afar;
 use crate::agg::{Env, Need, Sink, Step, docs, fits};
 use crate::bson::*;
 use crate::cmd::ready;
 use crate::err::*;
 use crate::index::Def;
+use crate::oplog;
 use crate::options::{Options, Series};
-use crate::router;
 use crate::stage::{At, fields, named};
 use crate::store::{Coll, Db, MAX_DOC, valid_db};
 use crate::work::{self, Mem};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const NAME: &str = "$out";
 /// What the names of the collections being filled begin with, after the database.
@@ -33,11 +34,32 @@ pub struct Out {
 struct Temp {
     db: Arc<Db>,
     c: Arc<Coll>,
+    _live: Live,
+}
+struct Live(String);
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.lock().unwrap().retain(|n| *n != self.0);
+    }
 }
 impl Drop for Temp {
     fn drop(&mut self) {
         if let Err(e) = self.db.drop_coll(&self.c.ns) {
             eprintln!("could not drop {}: {}", self.c.ns, e.msg);
+        }
+    }
+}
+/// The collections that are being filled here now.
+static LIVE: Mutex<Vec<String>> = Mutex::new(vec![]);
+/// Drops what an $out left behind that did not come to its end, because its server crashed or is not primary any more.
+pub fn sweep(db: &Db) {
+    let made = |ns: &str| ns.split_once('.').and_then(|(_, c)| c.strip_prefix(TEMP)).is_some_and(|x| matches!(x.len(), 32 | 36) && x.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
+    let all: Vec<String> = db.catalog().map(|c| c.colls.keys().filter(|ns| made(ns)).map(|ns| ns.to_string()).collect()).unwrap_or_default();
+    for ns in all {
+        if !LIVE.lock().unwrap().contains(&ns)
+            && let Err(e) = db.drop_coll(&ns)
+        {
+            eprintln!("could not drop {ns}: {}", e.msg);
         }
     }
 }
@@ -83,7 +105,7 @@ impl Out {
         if work::movable() {
             return err(OFFLOAD, ""); // it will wait for the disk
         }
-        if router::on() {
+        if afar::on() {
             self.far = Some(crate::afar::Temp::new(&self.db, &self.coll, self.series.as_deref(), TEMP)?);
             return Ok(());
         }
@@ -107,22 +129,27 @@ impl Out {
         id[6] = id[6] & 0x0F | 0x40;
         id[8] = id[8] & 0x3F | 0x80;
         let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        let c = db.create(&format!("{}.{TEMP}{}-{}-{}-{}-{}", self.db, &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]), options)?;
+        let name = format!("{}.{TEMP}{}-{}-{}-{}-{}", self.db, &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+        let live = Live(name.clone());
+        LIVE.lock().unwrap().push(name);
+        let c = db.create(&live.0, options)?;
         env.run.changes += 1;
-        self.temp = Some(Temp { db: db.clone(), c: c.clone() });
+        self.temp = Some(Temp { db: db.clone(), c: c.clone(), _live: live });
         if let Some(d) = first {
             c.build_index(&db.log, Def::parse(&d)?, |_, _| Ok(false), &mut || Ok(()))?;
         }
-        if let Some(old) = old {
-            let defs: Vec<Vec<u8>> = old.look()?.ready().map(|i| i.def.to_doc()).collect();
-            for d in defs {
-                c.build_index(&db.log, Def::parse(&d)?, |_, _| Ok(false), &mut || Ok(()))?;
-            }
+        let defs: Vec<Vec<u8>> = old.iter().map(|old| Ok(old.look()?.ready().map(|i| i.def.to_doc()).collect::<Vec<_>>())).collect::<Res<Vec<_>>>()?.concat();
+        for d in &defs {
+            c.build_index(&db.log, Def::parse(d)?, |_, _| Ok(false), &mut || Ok(()))?;
+        }
+        if db.log.replicated() && !defs.is_empty() {
+            defs.iter().for_each(|d| oplog::indexed(&c, d));
+            db.save(&db.change_catalog())?;
         }
         Ok(())
     }
     fn write(&mut self, env: &mut Env) -> Res<()> {
-        if let Some(t) = &self.far {
+        if let Some(t) = &mut self.far {
             if self.n > 0 {
                 t.add(docs(&self.waiting))?;
             }

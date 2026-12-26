@@ -11,6 +11,7 @@ use crate::options::Options;
 use crate::out::check_target;
 use crate::query::{M, Path};
 use crate::stage::{At, choice, fields, named, path, variables};
+use crate::oplog;
 use crate::store::{Coll, Data, valid_db};
 use crate::update::Update;
 use crate::work::{self, Mem};
@@ -90,7 +91,7 @@ impl Merge {
             agg::bind(&mut p, &self.r.vars);
             self.pipe = Some(p);
         }
-        if crate::router::on() {
+        if crate::afar::on() {
             return self.write_far();
         }
         env.run.free(&self.r.ns())?;
@@ -197,7 +198,7 @@ impl Rules {
             return Ok(());
         }
         self.seen = true;
-        let key = crate::router::shard_key(&self.ns())?;
+        let key = crate::afar::shard_key(&self.ns())?;
         if !self.named {
             if let Some(k) = &key {
                 self.on = iter(k).map(|e| path(std::str::from_utf8(e.key).unwrap_or(""))).collect::<Res<_>>()?;
@@ -409,6 +410,9 @@ impl Rules {
         let Some(old) = d.doc(log, rid) else { return Ok(false) };
         let (new, _) = u.apply(old, &M::True, false).map_err(|e| self.failed(e))?;
         if new != old {
+            if log.replicated() {
+                oplog::by(Some(&u));
+            }
             store(c, d, log, Some((rid, old)), &new, env.run.unchecked).map_err(|e| self.failed(e))?;
         }
         Ok(true)
@@ -479,7 +483,7 @@ impl Step for Merge {
         self.r.vars.extend(vars.iter().filter(|v| v.0 != "new" && !self.r.lets.iter().any(|l| l.0 == v.0)).cloned());
     }
     fn open(&mut self, env: &mut Env) -> Res<()> {
-        if crate::router::on() {
+        if crate::afar::on() {
             return self.r.look_far();
         }
         let c = env.db.coll(&self.r.ns())?;
@@ -492,7 +496,7 @@ impl Step for Merge {
     }
     fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
         let Some(env) = env else { return Ok(true) };
-        if crate::router::on() {
+        if crate::afar::on() {
             self.r.look_far()?;
         }
         self.r.check(doc)?;

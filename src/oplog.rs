@@ -383,11 +383,10 @@ pub fn renamed(c: &Coll, to: &str, over: Option<&Coll>) {
     let cmd = doc(|o| {
         o.str("renameCollection", &c.ns);
         o.str("to", to);
-        match over {
-            Some(old) => uuid(o, "dropTarget", &old.uuid),
-            None => {}
-        }
         o.bool("stayTemp", false);
+        if let Some(old) = over {
+            uuid(o, "dropTarget", &old.uuid);
+        }
     });
     let old = over.map(|c| doc(|o| o.int("numRecords", c.read().ids.count as i64)));
     command(c.db_name(), cmd, Some(c.uuid), old);

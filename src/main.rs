@@ -285,6 +285,9 @@ fn main() {
     db.oplog.store(oplog << 20, Release);
     repl.iter().for_each(|r| r.limit(&db));
     state::load(&db).unwrap_or_else(|e| fail(format!("{dir}: {}", e.msg)));
+    if repl.is_none() {
+        out::sweep(&db);
+    }
     let srv = Arc::new(cmd::Server::new(db, repl, auth, port, tls, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64), (role != mesh::Part::None).then(|| mesh::Mesh::new(role, config))));
     if role != mesh::Part::None {
         mesh::meet(&srv);

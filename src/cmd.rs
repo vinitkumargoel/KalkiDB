@@ -2294,6 +2294,8 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if batch < 0 {
         return bad(format!("BSON field 'batchSize' value must be >= 0, actual value '{batch}'"));
     }
+    let stores = get(cx.body, b"pipeline").and_then(|p| iter(p.v).last()).and_then(|s| iter(s.v).next()).is_some_and(|e| matches!(e.key, b"$out" | b"$merge"));
+    let _away = stores.then(|| crate::afar::Away::new(cx)).flatten();
     let (a, ns) = open_agg(cx, cx.body)?;
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
 }
