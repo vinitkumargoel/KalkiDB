@@ -122,6 +122,11 @@ impl Query {
         matches!(self.filter, M::True) && self.sort.is_empty() && self.hint.is_none() && self.bounds.is_none()
     }
 }
+impl Query {
+    fn sorts_by_id(&self) -> bool {
+        matches!(&self.sort[..], [(p, _)] if p.s == "_id")
+    }
+}
 impl Default for Query {
     fn default() -> Query {
         Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None, asks: 0 }
@@ -167,6 +172,8 @@ pub struct Scan {
     dry: bool,
     nulls: bool,
     keys: bool,
+    /// Is it a scan in place of the index on _id?
+    by_id: bool,
     /// Will the documents be put in another order?
     sorts: bool,
     /// What a $text has found.
@@ -181,7 +188,7 @@ impl Scan {
             _ => None,
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
-        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, sorts: !q.sort.is_empty(), hits: None }
+        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), hits: None }
     }
     /// The filter for documents found before: a $text need not be evaluated again as long as nothing has changed.
     fn again<'a>(&'a self, d: &Data, run: &Run, m: &'a M) -> &'a M {
@@ -301,7 +308,7 @@ impl Scan {
         let exact = m.has_expr(); // expressions can fail, and then the query does
         // costly filters and stages look at fewer documents per lock
         let mut left = CHUNK;
-        let (nulls, keys) = (self.nulls, self.keys);
+        let (nulls, keys, by_id) = (self.nulls, self.keys, self.by_id);
         let per = 1 + m.weight() as i64 / 64;
         let (from, mut paid) = (work::done(), 0);
         let mut buf = Vec::new();
@@ -327,7 +334,7 @@ impl Scan {
                     return Ok(true);
                 }
                 if keys {
-                    return f(rid, &by.map_or(EMPTY.to_vec(), |(i, k)| i.def.values_of(doc, k).unwrap_or(EMPTY.to_vec())), run);
+                    return f(rid, &by.map_or_else(|| if by_id { only_id(doc) } else { EMPTY.to_vec() }, |(i, k)| i.def.values_of(doc, k).unwrap_or(EMPTY.to_vec())), run);
                 }
                 f(rid, doc, run)
             };
@@ -463,11 +470,8 @@ impl Scan {
                         let mut go = true;
                         if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
                             fake.clear();
-                            let mut doc = || {
-                                run.docs += 1;
-                                d.doc(log, rid).unwrap()
-                            };
-                            if !from_key(ix, &buf[..buf.len() - 4], &mut doc, &mut fake) {
+                            // MongoDB can take all of it from the key, so this does not count as looking at the document
+                            if !from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake) {
                                 return err(KILLED, "query plan killed :: the index no longer covers the query");
                             }
                             go = give(rid, &fake, run, &mut self.seen, None)?;
@@ -617,7 +621,7 @@ fn key_met(d: &Data, q: &Query, a: &[Access], doc: &[u8]) -> Vec<u8> {
             _ => None,
         })
         // a scan that was chosen over a range of ids
-        .unwrap_or_else(|| if q.hint.is_none() && by_id(&q.filter) { only_id(doc) } else { EMPTY.to_vec() })
+        .unwrap_or_else(|| if q.hint.is_none() && (by_id(&q.filter) || q.sorts_by_id()) { only_id(doc) } else { EMPTY.to_vec() })
 }
 /// Is this a collection of the server itself, which notablescan leaves alone?
 fn ours(ns: &str) -> bool {
@@ -1056,6 +1060,7 @@ impl Cursor {
         let Cursor { scan, q, c, ver, .. } = self;
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
         let mut same = true;
+        let keys = std::mem::take(&mut scan.keys); // the order is that of the documents
         while !scan.done {
             let d = c.look()?;
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
@@ -1089,6 +1094,7 @@ impl Cursor {
             drop(d);
             run.tick((run.docs + run.keys - looked) as i64)?;
         }
+        scan.keys = keys;
         if !same {
             *ver = None;
         }
@@ -1149,7 +1155,6 @@ impl Cursor {
                     };
                     if let Some(doc) = doc_of(rid) {
                         work::spend(1)?;
-                        run.docs += scan.access.iter().any(|a| matches!(a, Access::Index { covered: true, .. })) as u64;
                         let met = if q.keys { key_met(&d, q, &scan.access, doc) } else { vec![] };
                         run.score = scan.hits.as_ref().and_then(|h| h.score(rid));
                         if (same || matches(scan.again(&d, run, &q.filter), doc)?) && !take(rid, if q.keys { &met } else { doc }, run)? {

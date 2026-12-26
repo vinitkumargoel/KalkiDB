@@ -569,6 +569,9 @@ impl Options {
             "collection"
         }
     }
+    pub fn validates(&self) -> bool {
+        self.check.is_some()
+    }
     /// Checks a document about to be stored; `old` is the one it replaces.
     pub fn admit(&self, doc: &[u8], old: Option<&[u8]>, ns: &str) -> Res<()> {
         let Some(c) = &self.check else { return Ok(()) };

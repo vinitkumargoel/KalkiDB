@@ -95,7 +95,7 @@ fn segments(path: &str) -> Res<Segs> {
     }
     let v = split(path);
     if v.len() > 255 {
-        return err(15, "FieldPath is too long");
+        return err(10396001, "Field paths cannot contain more than 255 '.'");
     }
     Ok(v)
 }
@@ -389,6 +389,10 @@ impl Update {
         Ok(Op::Push { each: vals(), slice, sort, pos: int("$position", ", not of")? })
     }
 
+    /// Does it give the whole document, without computing it, and in other words than the old one?
+    pub fn replaces(&self, old: &[u8]) -> bool {
+        matches!(self, Update::Replace(u) if u[..] != *old)
+    }
     /// The document after the update, and whether that counts as a change even if it is the same. `insert` is set
     /// when an upsert is making a new one.
     pub fn apply(&self, old: &[u8], filter: &M, insert: bool) -> Res<(Vec<u8>, bool)> {

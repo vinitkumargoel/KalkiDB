@@ -41,6 +41,10 @@ enum Rule {
     /// Encrypted, and of these types before.
     Encrypted(Option<Vec<u8>>),
 }
+/// Refuses names that no field can have.
+fn whole_name(s: &[u8]) -> Res<()> {
+    if s.contains(&0) { err(9867600, "Field name can't contain null bytes") } else { Ok(()) }
+}
 #[derive(Debug, Clone)]
 enum Need {
     Names(Vec<Box<[u8]>>),
@@ -362,6 +366,7 @@ pub fn parse(d: &[u8], top: bool) -> Res<Schema> {
             if let Some(x) = iter(e.v).find(|x| x.t != STR) {
                 return wrong(&e, &format!("must be an array of strings, but found an element of type: {}", type_name(x.t)));
             }
+            iter(e.v).try_for_each(|x| whole_name(x.str_bytes()))?;
             let v = names(&e);
             if v.len() != iter(e.v).count() {
                 return unfit(&e, "array cannot contain duplicate values");
@@ -430,6 +435,7 @@ pub fn parse(d: &[u8], top: bool) -> Res<Schema> {
                         if y.t != STR {
                             return err(TYPE, format!("array '{name}' in $jsonSchema keyword 'dependencies' can only contain strings, but found element of type: {}", type_name(y.t)));
                         }
+                        whole_name(y.str_bytes())?;
                         if !sorted.insert(y.str_bytes()) {
                             return err(PARSE, format!("array '{name}' in $jsonSchema keyword 'dependencies' contains duplicate element: {}", y.as_str().unwrap_or("")));
                         }

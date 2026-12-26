@@ -99,6 +99,10 @@ fn added<'a>(d: &'a [u8], pre: &str, whole: &El, out: &mut Vec<(String, El<'a>)>
 }
 /// What is said about names that cannot be in a path.
 pub const USE: &str = "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not";
+/// Is this one of the names in a reference to another document, which may stand in a path?
+pub fn dbref(name: &str) -> bool {
+    matches!(name, "$id" | "$ref" | "$db")
+}
 /// Checks the names in a path.
 pub fn names(path: &str) -> Res<()> {
     if path.is_empty() {
@@ -107,7 +111,7 @@ pub fn names(path: &str) -> Res<()> {
     if path.ends_with('.') {
         return err(40353, "FieldPath must not end with a '.'.");
     }
-    match path.split('.').find(|s| s.is_empty() || s.starts_with('$') || s.contains('\0')) {
+    match path.split('.').find(|s| s.is_empty() || s.starts_with('$') && !dbref(s) || s.contains('\0')) {
         Some("") => err(15998, format!("{USE} be empty strings.")),
         Some(s) if s.contains('\0') => err(16411, format!("{USE} contain '{s}'.")),
         Some(s) => err(16410, format!("{USE} start with '$', given '{s}'.")),
@@ -196,6 +200,9 @@ impl Spec {
     }
     /// `path.$`
     fn first(&mut self, e: &El, k: &str, path: &str) -> Res<()> {
+        if path.is_empty() {
+            return err(5392900, format!("Projection on field {k} is invalid"));
+        }
         match e.t {
             DOC => return err(31271, "positional projection cannot be used with an expression or sub object"),
             BOOL => {}
@@ -236,7 +243,7 @@ impl Spec {
                 return err(31255, "Cannot specify positional operator and $elemMatch.");
             }
             self.elem = true;
-            return self.put(k, p, Child::Elem(query::elem(&f)?));
+            return self.put(k, p, Child::Elem(query::elem_shown(&f)?));
         }
         if f.key == b"$elemMatch" {
             return err(168, "Cannot use $elemMatch in this context");
@@ -464,8 +471,14 @@ impl Proj {
                     Some(at) if firsts(s) => (Some(matched(e, at)?), None),
                     _ => (None, at),
                 };
+                let still = slices(s);
                 for x in one.is_none().then(|| iter(e.v)).into_iter().flatten().chain(one) {
                     let len = o.len();
+                    if still && x.t == ARRAY {
+                        o.raw(x.t, &idx(i), x.v);
+                        i += 1;
+                        continue;
+                    }
                     o.raw(x.t, &idx(i), &[]);
                     if self.sub(s, &x, c, at, len, o)? {
                         i += 1;
@@ -629,6 +642,14 @@ fn firsts(n: &Node) -> bool {
     n.iter().any(|(_, c)| match c {
         Child::First => true,
         Child::Sub(s) => firsts(s),
+        _ => false,
+    })
+}
+/// Is a $slice all there is below? It does not look into arrays that stand in arrays.
+fn slices(n: &Node) -> bool {
+    n.iter().all(|(_, c)| match c {
+        Child::Slice(..) => true,
+        Child::Sub(s) => slices(s),
         _ => false,
     })
 }

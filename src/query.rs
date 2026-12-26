@@ -612,6 +612,17 @@ pub fn elem(x: &El) -> Res<M> {
     Ok(M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), level(x.v, false)?]))
 }
 
+/// The same in a projection, where less is allowed.
+pub fn elem_shown(x: &El) -> Res<M> {
+    if iter(x.v).any(|f| f.key == b"$where") {
+        return bad(NO_WHERE);
+    }
+    if iter(x.v).any(|f| f.key == b"$jsonSchema") {
+        return err(224, "$jsonSchema is not allowed in this context");
+    }
+    unordered(elem(x)?)
+}
+
 pub fn seg_index(s: &[u8]) -> Option<usize> {
     if s.is_empty() || s.len() > 9 || s.len() > 1 && s[0] == b'0' || !s.iter().all(u8::is_ascii_digit) {
         return None;
@@ -837,6 +848,24 @@ impl M {
             M::Expr(_) => true,
             M::And(v) | M::Or(v) => v.iter().any(M::computes),
             M::Not(m) => m.computes(),
+            _ => false,
+        }
+    }
+    /// Gives every $where these global variables.
+    pub fn stock(&mut self, scope: &[u8]) {
+        match self {
+            M::Where(f) => f.stock(scope),
+            M::And(v) | M::Or(v) => v.iter_mut().for_each(|m| m.stock(scope)),
+            M::Not(m) => m.stock(scope),
+            _ => {}
+        }
+    }
+    /// Is there a $where in it?
+    pub fn scripts(&self) -> bool {
+        match self {
+            M::Where(_) => true,
+            M::And(v) | M::Or(v) => v.iter().any(M::scripts),
+            M::Not(m) => m.scripts(),
             _ => false,
         }
     }

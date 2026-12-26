@@ -87,6 +87,12 @@ impl Func {
             Err(f) => Ok(Func(f)),
         }
     }
+    /// Gives a $where the global variables that the database's system.js holds.
+    pub fn stock(&mut self, scope: &[u8]) {
+        if let Some(i) = Arc::get_mut(&mut self.0) {
+            i.scope = scope.into();
+        }
+    }
     fn of(src: &str, what: &'static str) -> Res<Func> {
         if src.is_empty() {
             return refused(src, "ok message : 'none'", "file : 'none', line : 0, column : 0");
@@ -342,6 +348,20 @@ impl<'d> Js<'d> {
     }
 }
 // ---- code from text ----
+
+/// Adds what one document of system.js defines to the global variables that scripts see.
+pub fn stored(doc: &[u8], scope: &mut Vec<u8>) -> Res<()> {
+    let id = get(doc, b"_id").unwrap_or(El::MISSING);
+    let Some(name) = id.as_str() else { return err(10209, format!("name has to be a string: _id: {}", crate::expr::json(&El { key: b"", ..id }))) };
+    let Some(v) = get(doc, b"value") else { return err(10210, "value has to be set") };
+    match v.t {
+        CODEWS => return err(4546000, format!("BSON type 'CodeWithScope' not supported in system.js scripts. As an alternative use 'Code'. Script _id value: '{name}'")),
+        // code that cannot be read is left out
+        CODE if as_function(&String::from_utf8_lossy(v.str_bytes())).ok().and_then(|t| compile(&t, false).ok()).is_none() => {}
+        _ => scope.raw(v.t, name.as_bytes(), v.v),
+    }
+    Ok(())
+}
 
 /// The value of an expression in text.
 pub fn value_of(js: &mut Js, src: &str) -> R<Val> {

@@ -230,7 +230,7 @@ pub fn path_segs(p: &str) -> Res<Vec<Box<[u8]>>> {
         if s.is_empty() {
             return err(15998, format!("{HINT} FieldPath field names may not be empty strings."));
         }
-        if s.starts_with('$') {
+        if s.starts_with('$') && !crate::project::dbref(s) {
             return err(16410, format!("{HINT} FieldPath field names may not start with '$', given '{s}'."));
         }
         if s.contains('\0') {
@@ -352,6 +352,7 @@ pub fn constant(e: &El) -> Res<Ex> {
     fn check(e: &El) -> Res<()> {
         match e.t {
             DOC | ARRAY => iter(e.v).try_for_each(|x| check(&x)),
+            BIN if e.v[4] == 7 => err(PARSE, "BSONColumn (BinData subtype 7) is not allowed as an expression literal"),
             // old UUIDs and hashes have one length
             BIN if matches!(e.v[4], 3 | 5) && e.v.len() != 21 => err(PARSE, format!("BinData subtype {} requires exactly 16 bytes as an expression literal", e.v[4])),
             _ => Ok(()),

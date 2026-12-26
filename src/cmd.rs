@@ -17,6 +17,7 @@ use crate::explain;
 use crate::expr;
 use crate::follow::{self, Stream, Tap};
 use crate::guard;
+use crate::js;
 use crate::hash::crc32c;
 use crate::log::PUT;
 use crate::member::Owed;
@@ -1471,9 +1472,6 @@ impl<'a> Cx<'a> {
                 k => return err(40415, format!("BSON field '{0}.{0}s.{1}' is an unknown field.", self.name, String::from_utf8_lossy(k))),
             }
         }
-        if update && opt_bool(s, "upsertSupplied", false) && !opt_bool(s, "upsert", false) {
-            return err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation");
-        }
         check::statement(self.name, s)
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
@@ -1501,7 +1499,7 @@ impl<'a> Cx<'a> {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }
         // a filter may ask for scores, but it has none
-        let mut m = meta::knowing(meta::ANY, || query::parse_filter(e.v))?;
+        let mut m = self.stocked(meta::knowing(meta::ANY, || query::parse_filter(e.v))?)?;
         if m.has_expr() {
             let vars = self.vars(self.body)?;
             if !vars.is_empty() {
@@ -1510,6 +1508,23 @@ impl<'a> Cx<'a> {
             m = m.with_expr_hints();
         }
         Ok(shard::narrow(m))
+    }
+    /// The global variables that the database's system.js defines, as a document. They are there for $where and mapReduce.
+    pub fn stored(&self) -> Res<Vec<u8>> {
+        let (db, mut all) = (&self.srv.db, vec![]);
+        let d = all.begin();
+        if let Some(c) = find_coll(db, &self.run, &format!("{}.system.js", self.db))? {
+            let mut run = Run { view: self.run.view.clone(), ..Run::default() };
+            Cursor::open(db, c, Query::default(), &mut run)?.each(db, &mut run, &mut |_, x| js::stored(x, &mut all).map(|()| true))?;
+        }
+        all.end(d);
+        Ok(all)
+    }
+    fn stocked(&self, mut m: M) -> Res<M> {
+        if m.scripts() {
+            m.stock(&self.stored()?);
+        }
+        Ok(m)
     }
 }
 /// Does this filter name one document's _id?
@@ -1698,7 +1713,7 @@ fn field_path(s: &str) -> Res<()> {
         if part.is_empty() {
             return err(15998, "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not be empty strings.");
         }
-        if part.starts_with('$') && !matches!(part, "$id" | "$ref" | "$db") {
+        if part.starts_with('$') && !crate::project::dbref(part) {
             return err(16410, format!("Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not start with '$', given '{part}'."));
         }
     }
@@ -1730,6 +1745,9 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     let (proj, asks) = meta::knowing(known | sorted | meta::FIND, || meta::asking(|| projection(b, &vars)))?;
     if filter.computes() && proj.as_ref().is_some_and(Proj::positional) {
         return err(224, "$expr is not allowed in this context");
+    }
+    if filter.scripts() && proj.as_ref().is_some_and(Proj::positional) {
+        return bad("$where is not allowed in this context");
     }
     let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0));
     let keys = opt_bool(b, "returnKey", false);
@@ -2771,8 +2789,10 @@ struct Changed {
 }
 /// Stores a document's new version. `by`: the command, and whether it may leave documents invalid.
 /// `wrote`: it counts as a change even when the document is the same. The oplog and change streams then tell it.
-fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], wrote: bool, by: (&str, bool)) -> Res<Changed> {
-    if new == old && !(wrote && d.db.log.replicated()) {
+/// `whole`: it was given as a whole, and then a validator sees it even when it is the same.
+fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], (wrote, whole): (bool, bool), by: (&str, bool)) -> Res<Changed> {
+    let seen = || d.c.choosy.load(Acquire) && d.c.options().validates();
+    if new == old && !(wrote && d.db.log.replicated()) && !(whole && seen()) {
         return Ok(Changed { modified: false });
     }
     let new = fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
@@ -2886,7 +2906,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                     let own = c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
                     vars.retain(|v| own.iter().all(|o| o.0 != v.0));
                     vars.extend(own);
-                    query::parse_filter(get(s, at.q).map_or(EMPTY, |q| q.v))?
+                    cx.stocked(query::parse_filter(get(s, at.q).map_or(EMPTY, |q| q.v))?)?
                 }
             };
             if !vars.is_empty() {
@@ -2902,6 +2922,13 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let many = opt_bool(s, "multi", false);
             shard::many(many);
             let up = opt_bool(s, "upsert", false);
+            // what to insert may come along, for when the pipeline finds nothing to change
+            let supplied = match constants.and_then(|c| get(c.v, b"new")).filter(|n| n.t == DOC) {
+                _ if !opt_bool(s, "upsertSupplied", false) => None,
+                _ if !up => return err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation"),
+                None => return err(PARSE, "the parameter 'upsertSupplied' is set to 'true', but no document was supplied"),
+                Some(n) => Some(Update::Replace(n.v.to_vec())),
+            };
             if let Some(c) = coll.filter(|c| c.series) {
                 series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;
             }
@@ -2933,7 +2960,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         let mut changed = 0;
                         exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
                             let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
-                            changed += (put(d, rid, old, &new, wrote, by)?.modified | wrote) as i64;
+                            changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)?.modified | wrote) as i64;
                             hits += 1;
                             Ok(())
                         })
@@ -2941,7 +2968,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         modified = changed;
                     } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                         let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
-                        Ok(put(d, rid, old, &new, wrote, by)?.modified | wrote)
+                        Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)?.modified | wrote)
                     })
                     .map_err(|e| refused(e, by.0))?
                     {
@@ -2952,7 +2979,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                 if hits > 0 || !up {
                     return Ok(Wrote { n: hits, modified, made: None });
                 }
-                if let Some(new) = upsert(cx, ns, &u, &q)? {
+                if let Some(new) = upsert(cx, ns, supplied.as_ref().unwrap_or(&u), &q)? {
                     let id = get(&new, b"_id").unwrap();
                     return Ok(Wrote { n: 1, modified: 0, made: Some(V::new(id.t, id.v)) });
                 }
@@ -3185,7 +3212,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 let (doc, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                 o.raw(DOC, b"value", &[]);
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
-                put(d, rid, old, &doc, wrote, by)?;
+                put(d, rid, old, &doc, (wrote, u.replaces(old)), by)?;
                 Ok(())
             })
             .map_err(|e| refused(e, by.0))?

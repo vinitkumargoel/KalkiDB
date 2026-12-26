@@ -289,7 +289,7 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     let given = |k: &str| get(body, k.as_bytes()).filter(|e| e.t != NULL);
     let (map, reduce) = (script(&field("map"), "map")?, script(&field("reduce"), "reduce")?);
     let finalize = given("finalize").map(|e| script(&e, "finalize")).transpose()?;
-    let scope = match given("scope") {
+    let mut scope = match given("scope") {
         Some(e) if e.t == DOC => e.v.to_vec(),
         Some(_) => return bad("'scope' must be an object"),
         None => EMPTY.to_vec(),
@@ -304,6 +304,15 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     let far = if router::on() { listed(cx.db, coll)? } else { None };
     if c.as_ref().is_some_and(|c| c.is_view()) || far.as_ref().is_some_and(|d| opt_str(d, "type") == Some("view")) {
         return err(166, "mapReduce on a view is not supported");
+    }
+    let all = cx.stored().map_err(|e| e.during("MapReduce", &ns))?;
+    if !is_empty(&all) {
+        // what is stored wins over what was given
+        let mut o = vec![];
+        let d = o.begin();
+        iter(&scope).chain(iter(&all)).for_each(|e| o.el(&e));
+        o.end(d);
+        scope = o;
     }
     let limit = given("limit").map(|e| e.as_f64() as i64);
     if limit.is_some_and(|n| n <= 0) {
