@@ -362,7 +362,7 @@ impl Db {
             }
             Err(e) => return Err(e),
             Ok(b) => {
-                if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..], 0).is_none() {
+                if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..], 0).is_err() {
                     return Err(bad("the catalog file is damaged"));
                 }
                 let d = &b[8..];
@@ -453,7 +453,7 @@ impl Db {
         list("roles", &mut cat.roles.iter().map(Role::entry));
         o.end(d);
         // what cannot be read back must not replace what can
-        if validate(&o[8..], 0).is_none() {
+        if validate(&o[8..], 0).is_err() {
             return err(15, "these settings are nested too deeply to be stored");
         }
         let sum = hash_bytes(7, &o[8..]);

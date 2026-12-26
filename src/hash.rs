@@ -78,10 +78,34 @@ pub fn md5(p: &[u8]) -> [u8; 16] {
 pub fn hex(p: &[u8]) -> String {
     p.iter().map(|b| format!("{b:02x}")).collect()
 }
+/// The checksum a message may carry.
+pub fn crc32c(p: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut t = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut n = 0;
+            while n < 8 {
+                c = c >> 1 ^ if c & 1 != 0 { 0x82F6_3B78 } else { 0 };
+                n += 1;
+            }
+            t[i] = c;
+            i += 1;
+        }
+        t
+    };
+    !p.iter().fold(!0, |c, &b| c >> 8 ^ TABLE[(c as u8 ^ b) as usize])
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checksum() {
+        assert_eq!(crc32c(b""), 0);
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    }
     #[test]
     fn known() {
         assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");

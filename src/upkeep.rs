@@ -422,7 +422,7 @@ pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
     for rid in 0..d.ids.loc.len() as u32 {
         let Some(doc) = d.doc(log, rid) else { continue };
         cx.run.tick(1)?;
-        let ok = validate(doc, 0).is_some_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
+        let ok = validate(doc, 0).is_ok_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
         if !ok {
             errors.push(format!("record {rid} is damaged or cannot be found by its _id"));
         }
