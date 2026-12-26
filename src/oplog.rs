@@ -93,8 +93,9 @@ pub fn wrote(ts: u64, flags: u32) {
 pub fn last() -> (u64, u32) {
     LAST.get()
 }
-pub fn marks(marks: u32) {
-    NOW.with_borrow_mut(|n| n.marks = marks);
+/// Sets the marks of the next changes. Returns what they were.
+pub fn marks(marks: u32) -> u32 {
+    NOW.with_borrow_mut(|n| std::mem::replace(&mut n.marks, marks))
 }
 /// The next changes come from this update.
 pub fn by(u: Option<&Update>) {

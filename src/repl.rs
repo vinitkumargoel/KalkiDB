@@ -275,7 +275,7 @@ impl Repl {
     pub fn changed(&self, srv: &Server) {
         self.counter.fetch_add(1, AcqRel);
         self.news.notify_all();
-        srv.ring();
+        srv.turned();
     }
     fn save(&self, st: &State) -> Res<()> {
         self.keep(&st.kept)
@@ -557,7 +557,7 @@ impl Repl {
             let arbiters = c.members.iter().filter(|m| m.votes > 0 && m.arbiter).count();
             arbiters > 0 && c.voters() - arbiters <= c.majority()
         });
-        Concern { w: if few { W::N(1) } else { W::Mode("majority".into()) }, j: false, most: 0, implicit: true }
+        Concern { w: if few { W::N(1) } else { W::Mode("majority".into()) }, j: false, most: 0, from: crate::session::IMPLICIT }
     }
     pub fn term(&self) -> i64 {
         self.lock().kept.term

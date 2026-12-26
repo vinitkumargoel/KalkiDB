@@ -130,7 +130,10 @@ pub fn check_id(e: &El, at: &str) -> Res<()> {
     if id.t != BIN {
         return err(TYPE, format!("BSON field '{at}.id' is the wrong type '{}', expected type 'binData'", type_name(id.t)));
     }
-    if id.v.len() != 21 || id.v[4] != 4 {
+    if id.v[4] != 4 {
+        return err(TYPE, format!("BSON field '{at}.id' is the wrong binData type '{}', expected type 'UUID'", subtype(id.v[4])));
+    }
+    if id.v.len() != 21 {
         return err(207, "uuid must be a 16-byte binary field with UUID (4) subtype");
     }
     Ok(())
@@ -146,18 +149,20 @@ pub enum W {
     /// On how many values of each tag.
     Tags(Vec<(String, i64)>),
 }
+pub const IMPLICIT: &str = "implicitDefault";
+pub const CUSTOM: &str = "customDefault";
 #[derive(Clone)]
 pub struct Concern {
     pub w: W,
     pub j: bool,
     /// Milliseconds to wait; 0: for ever.
     pub most: i64,
-    /// The command says nothing about `w`.
-    pub implicit: bool,
+    /// Who chose `w`, in MongoDB's words.
+    pub from: &'static str,
 }
 impl Concern {
     pub fn parse(e: &El, cmd: &str) -> Res<Concern> {
-        let mut c = Concern { w: W::Mode("majority".into()), j: false, most: 0, implicit: true };
+        let mut c = Concern { w: W::Mode("majority".into()), j: false, most: 0, from: IMPLICIT };
         if e.is_nullish() {
             return Ok(c);
         }
@@ -172,7 +177,7 @@ impl Concern {
         for x in iter(e.v) {
             match x.key {
                 b"w" => {
-                    c.implicit = false;
+                    c.from = "clientSupplied";
                     c.w = match x.t {
                         _ if x.is_num() => match x.as_f64() as i64 {
                             n if (0..=50).contains(&n) => W::N(n),
@@ -221,17 +226,8 @@ impl Concern {
             _ => Ok(()),
         }
     }
-    /// Adds the error that waiting for this concern ended with.
-    pub fn put_error(&self, e: &Err, o: &mut Vec<u8>) {
-        let d = o.begin_el(DOC, b"writeConcernError");
-        o.i32("code", e.code);
-        o.str("codeName", code_name(e.code));
-        o.str("errmsg", &e.msg);
-        let i = o.begin_el(DOC, b"errInfo");
-        if e.code == 64 {
-            o.bool("wtimeout", true);
-        }
-        let w = o.begin_el(DOC, b"writeConcern");
+    /// Adds the fields.
+    pub fn put(&self, o: &mut Vec<u8>) {
         match &self.w {
             W::N(n) => o.int("w", *n),
             W::Mode(m) => o.str("w", m),
@@ -245,7 +241,20 @@ impl Concern {
             o.bool("j", true);
         }
         o.int("wtimeout", self.most);
-        o.str("provenance", if self.implicit { "implicitDefault" } else { "clientSupplied" });
+    }
+    /// Adds the error that waiting for this concern ended with.
+    pub fn put_error(&self, e: &Err, o: &mut Vec<u8>) {
+        let d = o.begin_el(DOC, b"writeConcernError");
+        o.i32("code", e.code);
+        o.str("codeName", code_name(e.code));
+        o.str("errmsg", &e.msg);
+        let i = o.begin_el(DOC, b"errInfo");
+        if e.code == 64 {
+            o.bool("wtimeout", true);
+        }
+        let w = o.begin_el(DOC, b"writeConcern");
+        self.put(o);
+        o.str("provenance", self.from);
         o.end(w);
         o.end(i);
         o.end(d);
@@ -255,7 +264,7 @@ impl Concern {
 // ---- read concerns ----
 
 /// Commands that read, and so take a read concern other than "local".
-fn reads(name: &str) -> bool {
+pub fn reads(name: &str) -> bool {
     matches!(name, "find" | "count" | "distinct" | "aggregate" | "explain" | "getMore" | "dbHash")
 }
 /// Checks a readConcern as far as that needs nothing but the command.
@@ -306,7 +315,7 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
     let (name, set) = (cx.name, cx.srv.repl.is_some());
     // a transaction reads by the concern its first command brings, whichever that is
     let free = get(cx.body, b"autocommit").is_some();
-    if !free && (level != "local" && !reads(name) || snapshot && name == "count") {
+    if !free && name != "setDefaultRWConcern" && (level != "local" && !(name == "mapReduce" && level == "available") && !reads(name) || snapshot && name == "count") {
         let mut shown = expr::json(&El { t: DOC, key: b"", v: e.v });
         if get(e.v, b"provenance").is_none() {
             shown.truncate(shown.len() - 2);
@@ -373,11 +382,13 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if all.is_empty() {
         return Ok(());
     }
-    let me = cx.sess.users.clone();
-    stop(cx, &|who, id| *who == me[..] && all.iter().any(|s| raw_id(s) == id), &|k| cx.name != "endSessions" && keys.contains(k));
     if cx.name == "endSessions" {
+        // cursors stay until they have been idle for long
         keys.iter().for_each(|k| cx.srv.db.sessions.forget(k));
+        return Ok(());
     }
+    let me = cx.sess.users.clone();
+    stop(cx, &|who, id| *who == me[..] && all.iter().any(|s| raw_id(s) == id), &|k| keys.contains(k));
     Ok(())
 }
 pub fn refresh(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {

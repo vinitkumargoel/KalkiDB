@@ -85,8 +85,8 @@ def check(history, final, most=8):
                     view.clear()  # neither was confirmed: both may belong to a branch that a failover or power cut undid
                     break
                 writes = [(a, b) in place for o_, a, b in t.ops if o_ == "a"]
-                if t.ok is None and writes and not any(writes) and w is not None and w.ended >= t.began:
-                    view.clear()  # this one was undone, and saw the first try of a write that the client's driver sent again to the next primary
+                if t.ok is not True and not any(writes) and w is not None and w.ended >= t.began:
+                    view.clear()  # this one didn't last, and saw the first try of a write that the client's driver sent again to the next primary
                     break
                 problem("read what never was", f"{k} from position {at}: read {l[at:at + 4]}, in the end {final.get(k, [])[at:at + 4]}; written by {w}; read by {t}")
                 continue
@@ -248,6 +248,7 @@ def self_test():
         "lost": ([t(1, [A("x", 1)])], {"x": []}, "lost"),
         "aborted kept": ([t(1, [A("x", 1)], ok=False)], {"x": [1]}, "aborted write kept"),
         "undone, and saw a first try": ([t(1, [A("x", 1)]), t(2, [A("x", 2)], 0, 50), t(3, [R("x", 2), A("x", 3)], 0, 40, ok=None)], {"x": [1, 2]}, None),
+        "aborted, and saw a first try": ([t(1, [A("x", 1)]), t(2, [A("x", 2)], 0, 50), t(3, [R("x", 2), A("x", 3)], 0, 40, ok=False)], {"x": [1, 2]}, None),
         "undone, but the write was long confirmed": ([t(1, [A("x", 1)]), t(2, [A("x", 2)], 0, 5), t(3, [R("x", 2), A("x", 3)], 10, 40, ok=None)], {"x": [1, 2]}, "read what never was"),
         "confirmed, and saw a first try": ([t(1, [A("x", 1)]), t(2, [A("x", 2)], 0, 50), t(3, [R("x", 2)], 0, 40)], {"x": [1, 2]}, "read what never was"),
         "aborted read": ([t(1, [A("x", 1)], ok=False), t(2, [R("x", 1)])], {"x": []}, "read what never was"),

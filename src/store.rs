@@ -8,6 +8,7 @@ use crate::bson::*;
 use crate::btree::Tree;
 use crate::collation::{self, Rule};
 use crate::err::*;
+use crate::gate;
 use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
@@ -182,14 +183,28 @@ impl Coll {
         self.data.read(None).unwrap()
     }
     pub fn write(&self) -> Changing<'_> {
-        Changing(self.data.write(None).unwrap())
+        loop {
+            let d = self.data.write(None).unwrap();
+            if gate::pass(false) {
+                return Changing(d);
+            }
+            drop(d);
+            let _ = gate::wait(false);
+        }
     }
     /// For commands, wherever they run.
     pub fn look(&self) -> Res<Reading<'_, Data>> {
         or_move(|t| self.data.read(t))
     }
     pub fn change(&self) -> Res<Changing<'_>> {
-        or_move(|t| self.data.write(t)).map(Changing)
+        loop {
+            let d = or_move(|t| self.data.write(t))?;
+            if gate::pass(true) {
+                return Ok(Changing(d));
+            }
+            drop(d);
+            gate::wait(true)?;
+        }
     }
     /// What the catalog says about the collection. Everything it needs after a restart, or on another member of a replica set,
     /// is in here.
@@ -538,6 +553,8 @@ impl Drop for Waits<'_> {
 }
 pub struct Db {
     dir: PathBuf,
+    /// Held while tidy() is at work.
+    tidying: Mutex<()>,
     pub log: Arc<Log>,
     /// The catalog's entries as last saved, by hash: collections by id, then users and roles.
     saved: Mutex<Saved>,
@@ -757,6 +774,7 @@ impl Db {
         }
         let db = Db {
             dir: dir.into(),
+            tidying: Mutex::default(),
             log: Arc::new(log),
             saved: Mutex::default(),
             past: Mutex::new(past),
@@ -989,7 +1007,32 @@ impl Db {
         or_move(|t| self.cat.read(t))
     }
     pub fn change_catalog(&self) -> Writing<'_, Catalog> {
-        self.cat.write(None).unwrap()
+        loop {
+            let c = self.cat.write(None).unwrap();
+            if gate::pass(false) {
+                return c;
+            }
+            drop(c);
+            let _ = gate::wait(false);
+        }
+    }
+    /// Waits until nothing changes the data or the files any more, once the gate is shut.
+    pub fn still(&self, look: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+        let step = Some(Duration::from_millis(100));
+        while self.cat.write(step).is_none() {
+            look()?;
+        }
+        let all: Vec<Arc<Coll>> = self.cat.read(None).unwrap().colls.values().cloned().collect();
+        for c in all {
+            while c.data.write(step).is_none() {
+                look()?;
+            }
+        }
+        while self.tidying.try_lock().is_err() {
+            look()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
     }
     /// The collection of this name; asking for a view is an error.
     pub fn coll(&self, ns: &str) -> Res<Option<Arc<Coll>>> {
@@ -1294,6 +1337,10 @@ impl Db {
 
     /// Accounts for dropped collections, then rewrites the emptiest segments while a third of the space is dead.
     pub fn tidy(&self) -> Res<()> {
+        let _busy = self.tidying.lock().unwrap();
+        if gate::shut() { Ok(()) } else { gate::free(|| self.tidy_up()) }
+    }
+    fn tidy_up(&self) -> Res<()> {
         let gone: Vec<Arc<Coll>> = {
             let oldest = self.log.oldest();
             self.moved.lock().unwrap().retain(|m| m.1 > oldest);
