@@ -933,6 +933,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         gone: gone.clone(),
         apis: 0,
         met: false,
+        packs: vec![],
         last: Default::default(),
     };
     let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, sleeps: None, owes: None, dead: false, held: Mem::default(), gone };

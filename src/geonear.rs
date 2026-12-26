@@ -119,7 +119,7 @@ impl GeoNear {
             n.min = bound(x, "minDistance")?;
         }
         if let Some(x) = &self.max {
-            n.max = n.max.min(bound(x, "maxDistance")?);
+            n.max = bound(x, "maxDistance")?; // and not what the point says
         }
         n.path = match &self.key {
             Some(k) => k.clone(),

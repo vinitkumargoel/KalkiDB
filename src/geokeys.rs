@@ -49,14 +49,14 @@ pub fn parse(d: &[u8], k: &[u8], plugin: &str) -> Res<Geo> {
     let _ = k;
     Ok(Flat { grid, given })
 }
-/// Refuses options that don't go together.
+/// Refuses options that don't go together. MongoDB finds these when it builds the index.
 pub fn check(g: &Geo, d: &[u8], k: &[u8]) -> Res<()> {
     match g {
         Sphere([_, coarse, fine]) => {
             if let Some(e) = get(d, b"2dsphereIndexVersion").filter(|e| e.as_f64().fract() != 0.0) {
                 return bad(format!("Expected field \"2dsphereIndexVersion\" to have a value exactly representable as a 64-bit integer, but found 2dsphereIndexVersion: {}", json(&e)));
             }
-            let (c, f) = (coarse.unwrap_or(0), fine.unwrap_or(23));
+            let (c, f) = (coarse.unwrap_or(0), fine.unwrap_or(16));
             if c < 0 {
                 return err(16747, "coarsestIndexedLevel must be >= 0");
             }

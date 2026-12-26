@@ -51,6 +51,7 @@ fn wants(name: &str, key: &[u8]) -> Is {
         ("find" | "update" | "delete" | "findAndModify" | "aggregate", b"let") | ("listCollections", b"filter") | ("collMod", b"timeseries") => Doc,
         ("findAndModify", b"query" | b"sort" | b"fields") | ("count" | "distinct", b"query") => Doc,
         ("update.updates", b"q" | b"c" | b"sort") | ("delete.deletes", b"q") => Doc,
+        ("planCacheClear" | "planCacheClearFilters" | "planCacheSetFilter", _) => Any,
         (_, b"collation") => Doc,
         ("insert", b"documents") | ("update", b"updates") | ("delete", b"deletes") => List, // looked through by Cx::docs
         ("createIndexes", b"indexes") | ("killCursors", b"cursors") | (_, b"stmtIds") => List,
@@ -69,8 +70,8 @@ fn count(at: &str, e: &El) -> Res<()> {
     if !e.is_num() {
         return wrong(at, e, "s '[decimal, int, long, double]'");
     }
-    if e.as_f64() <= -1.0 {
-        return bad(format!("BSON field '{}' value must be >= 0, actual value '{}'", String::from_utf8_lossy(e.key), e.as_f64() as i64));
+    if e.whole() < 0 {
+        return bad(format!("BSON field '{}' value must be >= 0, actual value '{}'", String::from_utf8_lossy(e.key), e.whole()));
     }
     Ok(())
 }
@@ -159,7 +160,7 @@ pub fn operation(s: &[u8]) -> Res<i64> {
     if let Some(k) = needed.iter().find(|k| get(s, k.as_bytes()).is_none_or(|e| e.t == NULL)) {
         return missing(k);
     }
-    let at = first.as_f64() as i64;
+    let at = first.whole();
     if at < 0 {
         return bad(format!("BSON field '{}' value must be >= 0, actual value '{at}'", String::from_utf8_lossy(first.key)));
     }

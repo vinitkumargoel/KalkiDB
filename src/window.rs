@@ -37,8 +37,10 @@ pub fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: 
         mem.grow((p.len() + k.len() + 80) as isize)?;
         rows.push((p, k, i));
     }
-    // rows with equal keys come out in the same order as in MongoDB
-    heap::sort(&mut rows, &|a: &Row, b: &Row| (&a.0, &a.1) < (&b.0, &b.1));
+    // rows with equal keys come out in the same order as in MongoDB, which sorts only when there is something to sort by
+    if !sort.is_empty() || !matches!(by, Ex::Const(_)) {
+        heap::sort(&mut rows, &|a: &Row, b: &Row| (&a.0, &a.1) < (&b.0, &b.1));
+    }
     let decs: Vec<Cell<bool>> = out.iter().map(|_| Cell::new(false)).collect();
     for rows in rows.chunk_by(|a, b| a.0 == b.0) {
         let p = Part { docs: &docs, rows };
@@ -258,7 +260,11 @@ impl<'d> Run<'d> {
                     *last = None;
                     meta::give(p.held(i), |d| w.acc.add(st, &Ctx::new(d), d))?
                 }
-                State::Slide(s) => s.add(arg(i)?, p.doc(i))?,
+                // what it sorts by can be a text score
+                State::Slide(s) => {
+                    let v = arg(i)?;
+                    meta::give(p.held(i), |d| s.add(v, d))?
+                }
                 State::Ends(e) => {
                     let v = arg(i)?;
                     e.0.add(v.clone(), EMPTY)? + e.1.add(v, EMPTY)?
@@ -302,7 +308,12 @@ impl<'d> Run<'d> {
                 if lo.el().cmp(&hi.el()).is_eq() {
                     return Ok(min.clone());
                 }
-                let part = divide(&subtract(&v.el(), &lo.el()), &subtract(&hi.el(), &lo.el()));
+                // numbers of two types can differ and still have nothing between them
+                let width = subtract(&hi.el(), &lo.el());
+                if width.el().as_f64() == 0.0 {
+                    return bad("can't $divide by zero");
+                }
+                let part = divide(&subtract(&v.el(), &lo.el()), &width);
                 add(&multiply(&part.el(), &subtract(&max.el(), &min.el()).el()).el(), &min.el())
             }
             _ => V::null(),

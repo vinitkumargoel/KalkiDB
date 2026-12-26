@@ -41,7 +41,10 @@ fn names<'a>(cx: &Cx<'a>) -> Res<Vec<&'a str>> {
             match e.key {
                 b"ns" if e.t == STR || e.t == NULL => {}
                 b"ns" => return err(TYPE, format!("BSON field 'bulkWrite.nsInfo.ns' is the wrong type '{}', expected type 'string'", type_name(e.t))),
-                b"collectionUUID" | b"encryptionInformation" | b"shardVersion" | b"databaseVersion" => return err(238, format!("bulkWrite.nsInfo.{} is not supported", String::from_utf8_lossy(e.key))),
+                b"collectionUUID" if e.is_nullish() => {}
+                b"collectionUUID" if e.t != BIN => return err(TYPE, format!("BSON field 'bulkWrite.nsInfo.collectionUUID' is the wrong type '{}', expected type 'binData'", type_name(e.t))),
+                b"collectionUUID" => crate::session::check_uuid(&e, "bulkWrite.nsInfo.collectionUUID")?,
+                b"encryptionInformation" | b"shardVersion" | b"databaseVersion" => return err(238, format!("bulkWrite.nsInfo.{} is not supported", String::from_utf8_lossy(e.key))),
                 k => return err(40415, format!("BSON field 'bulkWrite.nsInfo.{}' is an unknown field.", String::from_utf8_lossy(k))),
             }
         }
@@ -150,6 +153,12 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let Op(does, at, s) = ops[i];
         let ns = names[at];
         let from = i;
+        let info = cx.docs("nsInfo")?.0.nth(at).unwrap_or(EMPTY);
+        if let Err(e) = cx.meant_in(info, "collectionUUID", ns) {
+            all.add(does, i, 0, 0, None, Err(e))?;
+            i += 1;
+            continue;
+        }
         match does {
             Does::Insert => {
                 let run = ops[i..].iter().take_while(|x| x.0 == Does::Insert && x.1 == at).count();
