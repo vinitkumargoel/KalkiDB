@@ -626,6 +626,10 @@ pub fn shown(e: &El) -> String {
     };
     match e.t {
         MISSING => "MISSING".into(),
+        CODEWS => {
+            let (code, scope) = e.code();
+            format!("CodeWScope(\"{}\", {})", String::from_utf8_lossy(code), shown(&scope))
+        }
         DOC => format!("{{{}}}", list(true)),
         ARRAY => format!("[{}]", list(false)),
         DATE => crate::date_format::iso(e.millis(), "Z").unwrap_or_default(),
@@ -911,6 +915,9 @@ impl Agg {
         let find = |env: &Env, n: &str| crate::exec::find_any(env.db, env.run, &format!("{}.{n}", env.dbname));
         let mut coll = from.map(|n| find(env, n)).transpose()?.flatten();
         if let (Some(Stage::Match(m)), Some(n)) = (stages.first(), from) {
+            if m.has_text() && coll.as_ref().is_some_and(|c| c.is_view()) {
+                return err(17313, "$match with $text is only allowed as the first pipeline stage");
+            }
             absent(m, coll.as_ref().filter(|c| !c.is_view()), &format!("{}.{n}", env.dbname))?;
         }
         let mut depth = 0;

@@ -17,6 +17,8 @@ pub const SORTED: u8 = 16;
 pub const FRESH: u8 = 32;
 /// This is a find.
 pub const FIND: u8 = 64;
+/// Everything that has a value only in some places.
+pub const ANY: u8 = SCORE | DETAILS | TEXT | GEO | SORTED;
 /// What a query is asked to say of each document it finds, besides scores of `$text`.
 pub const RECORD: u8 = 1;
 pub const INDEX_KEY: u8 = 2;
@@ -62,14 +64,6 @@ pub fn asking<T>(f: impl FnOnce() -> Res<T>) -> Res<(T, u8)> {
 pub fn ask(what: u8) {
     ASKED.set(ASKED.get() | what);
 }
-/// Does a filter hold a `$text`? It gives scores, also to the filter itself.
-pub fn searches(filter: &[u8]) -> bool {
-    iter(filter).any(|e| match e.t {
-        _ if e.key == b"$text" => true,
-        ARRAY => iter(e.v).any(|x| x.t == DOC && searches(x.v)),
-        _ => false,
-    })
-}
 fn missing<T>(what: &str) -> Res<T> {
     err(40218, format!("query requires {what} metadata, but it is not available"))
 }
@@ -86,7 +80,7 @@ pub fn parse(e: &El) -> Res<Ex> {
         "geoNearDistance" if known() & GEO == 0 => return missing("$geoNear distance"),
         "geoNearPoint" if known() & GEO == 0 => return missing("$geoNear point"),
         "geoNearDistance" | "geoNearPoint" => ask(DISTANCE),
-        "textScore" => ask(TEXT_SCORE),
+        "textScore" | "score" | "scoreDetails" => ask(TEXT_SCORE),
         "searchRootDocumentId" => return missing("$search root document id"),
         "stream" => return err(9692105, "Unsupported $meta field: stream"),
         "sortKey" if known() & SORTED == 0 && known() & (FIND | FRESH) != 0 => {
@@ -132,7 +126,7 @@ pub fn value(name: &str) -> Res<V<'static>> {
     }
     let v = NOW.with_borrow(|m| get(m, name.as_bytes()).map(|e| V::of(e).owned()));
     match v {
-        None if matches!(name, "score" | "scoreDetails") => missing(name),
+        None if matches!(name, "score" | "scoreDetails") && foreign() => missing(name),
         None if name == "textScore" && foreign() => missing("text score"),
         None if name.starts_with("geoNear") && foreign() => missing(if name == "geoNearPoint" { "$geoNear point" } else { "$geoNear distance" }),
         v => Ok(v.unwrap_or(V::new(MISSING, b""))),

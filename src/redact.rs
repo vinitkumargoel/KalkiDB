@@ -15,7 +15,8 @@ impl Redact {
     /// Writes what is left of a document. False: nothing is, not even an empty one.
     fn doc(&self, d: &[u8], root: &[u8], o: &mut Vec<u8>) -> Res<bool> {
         work::spend(4)?;
-        let v = self.0.run_within(d, root)?;
+        // scores are not passed on to it, as in MongoDB
+        let v = crate::meta::with(vec![], || self.0.run_within(d, root))?;
         match v.el().as_str() {
             Some("keep") => o.extend_from_slice(d),
             Some("prune") => return Ok(false),

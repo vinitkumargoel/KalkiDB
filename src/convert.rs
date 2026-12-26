@@ -122,8 +122,8 @@ pub fn put_text(e: &El, o: &mut Vec<u8>) -> Res<()> {
             }
         }
         CODEWS => {
-            let n = 8 + rd32(&e.v[4..]) as usize;
-            for part in [b"CodeWScope(\"", &e.v[8..n - 1], b"\", ", crate::show::json(&El { t: DOC, key: b"", v: &e.v[n..] }).as_bytes(), b")"] {
+            let (code, scope) = e.code();
+            for part in [b"CodeWScope(\"", code, b"\", ", crate::show::json(&scope).as_bytes(), b")"] {
                 o.extend_from_slice(part);
             }
         }

@@ -387,7 +387,7 @@ impl Fusion {
             } else {
                 got.raw = number(&meta::value("score")?)?;
                 got.value = self.scale.one(got.raw) * p.weight;
-                got.details = if self.detail { meta::value("scoreDetails").ok() } else { None };
+                got.details = if self.detail { meta::value("scoreDetails").ok().filter(|v| v.t != MISSING) } else { None };
                 mem.grow(got.details.as_ref().map_or(0, |d| d.b.len()) as isize)?;
             }
             all.slot(doc, n, mem)?.got[i] = Some(got);

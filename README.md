@@ -93,7 +93,7 @@ Run it with `tests/bench/run.py`; its first lines say how.
   [docs/replication.md](docs/replication.md) lists where they differ from MongoDB's. A MongoDB server cannot be a member of one.
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds and 45 MB.
-- **Being added:** text search scores and `mapReduce`.
+- **Being added:** `mapReduce`.
 - **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
   MongoDB's own storage engine and locks. The log goes to standard error, so there is no log rotation.
 - No compression of data files.

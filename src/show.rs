@@ -223,11 +223,11 @@ fn write_json(e: &El, o: &mut String) {
         CODE => cut(e.str_bytes(), 79, 70),
         TS => format!("Timestamp({}, {})", rd64(e.v) >> 32, rd64(e.v) as u32),
         CODEWS => {
-            let n = 8 + rd32(&e.v[4..]) as usize;
+            let (code, scope) = e.code();
             o.push_str("CodeWScope( ");
-            o.push_str(&head(&e.v[8..n - 1]));
+            o.push_str(&head(code));
             o.push_str(", ");
-            write_json(&El { t: DOC, key: b"", v: &e.v[n..] }, o);
+            write_json(&scope, o);
             " )".into()
         }
         MINKEY => "MinKey".into(),

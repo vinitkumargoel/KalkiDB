@@ -124,6 +124,8 @@ struct Spec {
     first: bool,
     elem: bool,
     slice: bool,
+    /// $meta goes with either kind.
+    meta: bool,
 }
 impl Spec {
     fn doc(&mut self, d: &[u8], pre: &str) -> Res<()> {
@@ -237,11 +239,14 @@ impl Spec {
         if f.key == b"$elemMatch" {
             return err(168, "Cannot use $elemMatch in this context");
         }
-        if self.excluding {
-            return err(31252, "Cannot use expression other than $meta in exclusion projection");
-        }
-        self.including = true;
         let name = key_str(f.key)?;
+        if name == "$meta" {
+            self.meta = true;
+        } else if self.excluding {
+            return err(31252, "Cannot use expression other than $meta in exclusion projection");
+        } else {
+            self.including = true;
+        }
         let x = expr::parse(e).or_else(|e| if e.code == 168 && e.msg == format!("Unrecognized expression '{name}'") { err(31325, format!("Unknown expression {name}")) } else { Err(e) })?;
         self.put(k, p, Child::Expr(x))
     }
@@ -339,7 +344,7 @@ impl Proj {
         c.doc(d, "").map_err(|e| {
             if find { e } else { invalid("$project", e) }
         })?;
-        let include = c.including || !c.excluding && (c.id == Some(true) || c.elem && !c.slice);
+        let include = c.including || !c.excluding && (c.id == Some(true) || c.elem && !c.slice || c.meta && !find);
         let mut n = c.n;
         if let Some(i) = n.iter().position(|x| &*x.0 == b"_id" && matches!((&x.1, include), (Child::Keep, false) | (Child::Drop, true))) {
             n.remove(i);
@@ -365,7 +370,7 @@ impl Proj {
     fn node(&self, n: &Node, doc: &[u8], c: &Ctx, at: At, o: &mut Vec<u8>) -> Res<()> {
         let start = o.begin();
         // fields that are only computed come after the others, wherever the document has them
-        let computed = |x: &(Box<[u8]>, Child)| self.mode == Mode::Include && &*x.0 != b"_id" && matches!(x.1, Child::Expr(_) | Child::Elem(_));
+        let computed = |x: &(Box<[u8]>, Child)| self.mode == Mode::Include && matches!(x.1, Child::Expr(_) | Child::Elem(_));
         let mut left = n.iter().filter(|x| !computed(x)).count();
         let mut fields = iter(doc);
         while (left > 0 || self.mode != Mode::Include)
@@ -385,7 +390,7 @@ impl Proj {
                 Child::Keep => o.el(&e),
                 Child::Drop => {}
                 Child::Expr(x) => {
-                    if self.mode == Mode::Add || &*e.key == b"_id" {
+                    if self.mode != Mode::Include {
                         x.put(c, e.key, o)?;
                     }
                 }
@@ -426,7 +431,7 @@ impl Proj {
                 work::spend(4 + doc.len() / 256)?;
             }
             match ch {
-                Child::Expr(x) if &**k != b"_id" && self.mode == Mode::Include || matches!(ch, Child::Expr(_)) && get(doc, k).is_none() => {
+                Child::Expr(x) if self.mode == Mode::Include || matches!(ch, Child::Expr(_)) && get(doc, k).is_none() => {
                     x.put(c, k, o)?;
                 }
                 Child::Elem(m) if self.mode == Mode::Include => {
@@ -467,7 +472,7 @@ impl Proj {
                 }
                 o.end(a);
             }
-            _ if self.mode != Mode::Exclude && computes(s) => {
+            _ if computes(s) => {
                 // a plain value makes way for the computed document
                 o[tag] = DOC;
                 self.node(s, EMPTY, c, at, o)?;

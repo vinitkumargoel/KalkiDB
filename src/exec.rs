@@ -584,7 +584,11 @@ fn told(q: &Query, met: Option<(&Data, &[Access])>, score: Option<f64>, rid: u32
     if let Some((d, a)) = met {
         // collections are kept in the order of _id, where MongoDB reads its index
         let by_id = matches!((a, &q.sort[..]), ([Access::Scan { .. }], [(p, _)]) if p.s == "_id");
-        let key = if by_id { only_id(doc) } else { key_met(d, a, doc) };
+        let key = match a {
+            [Access::Ids(_)] => vec![],
+            _ if by_id => only_id(doc),
+            _ => key_met(d, a, doc),
+        };
         if key.len() > EMPTY.len() {
             o.doc("indexKey", &key);
         }

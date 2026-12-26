@@ -256,8 +256,7 @@ impl<'d> Run<'d> {
             let grew = match &mut self.s {
                 State::Grow(st, last) => {
                     *last = None;
-                    let d = p.doc(i);
-                    w.acc.add(st, &Ctx::new(d), d)?
+                    meta::give(p.held(i), |d| w.acc.add(st, &Ctx::new(d), d))?
                 }
                 State::Slide(s) => s.add(arg(i)?, p.doc(i))?,
                 State::Ends(e) => {

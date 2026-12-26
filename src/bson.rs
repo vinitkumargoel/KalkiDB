@@ -143,8 +143,6 @@ pub enum Fault {
     /// It isn't BSON: whatever sent it can't be trusted to have meant anything.
     Broken,
     Deep,
-    /// Code with a scope, which has no use here.
-    Scope,
 }
 /// Checks that p starts with a well-formed document and returns it.
 pub fn validate(p: &[u8], depth: usize) -> Result<&[u8], Fault> {
@@ -161,7 +159,12 @@ pub fn validate(p: &[u8], depth: usize) -> Result<&[u8], Fault> {
             return Err(Fault::Broken); // the inner size must fill the element exactly
         }
         if e.t == CODEWS {
-            return Err(Fault::Scope);
+            // its size, then the text as in a string, then the scope
+            let n = e.v.get(4..8).map_or(0, rd32) as usize;
+            let end = n.checked_add(8).filter(|end| n > 0 && *end < e.v.len() && e.v[end - 1] == 0).ok_or(Fault::Broken)?;
+            if validate(&e.v[end..], depth + 1)?.len() != e.v.len() - end {
+                return Err(Fault::Broken);
+            }
         }
     }
     if it.rest.is_empty() { Ok(&p[..n]) } else { Err(Fault::Broken) }
@@ -349,6 +352,11 @@ impl<'a> El<'a> {
     pub fn millis(&self) -> i64 {
         rd64(self.v) as i64
     }
+    /// The text and the scope of code that has one.
+    pub fn code(&self) -> (&'a [u8], El<'a>) {
+        let n = 8 + rd32(&self.v[4..]) as usize;
+        (&self.v[8..n - 1], El { t: DOC, key: b"", v: &self.v[n..] })
+    }
     pub fn str_bytes(&self) -> &'a [u8] {
         &self.v[4..self.v.len() - 1]
     }
@@ -405,6 +413,10 @@ impl<'a> El<'a> {
             30 => rd32(self.v).cmp(&rd32(o.v)).then_with(|| self.v[4..].cmp(&o.v[4..])),
             45 => (rd64(self.v) as i64).cmp(&(rd64(o.v) as i64)),
             47 => rd64(self.v).cmp(&rd64(o.v)),
+            65 => {
+                let (a, b) = (self.code(), o.code());
+                a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1))
+            }
             // null and the like: comparing no bytes at no address is slow on some processors (100 ns)
             _ if self.v.is_empty() || o.v.is_empty() => self.v.len().cmp(&o.v.len()),
             _ => self.v.cmp(o.v),
@@ -555,7 +567,12 @@ pub fn encode(e: &El, o: &mut Vec<u8>) {
         35 | 40 => o.extend_from_slice(e.v),
         45 => o.extend_from_slice(&((rd64(e.v) ^ 1 << 63).to_be_bytes())),
         47 => o.extend_from_slice(&rd64(e.v).to_be_bytes()),
-        50 | 55 | 65 => enc_bytes(e.v, o),
+        50 | 55 => enc_bytes(e.v, o),
+        65 => {
+            let (code, scope) = e.code();
+            enc_bytes(code, o);
+            encode(&scope, o);
+        }
         _ => {}
     }
 }

@@ -483,9 +483,8 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
     // collection's lock refuses to go on (see Coll::write).
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &parsed {
         Ok((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, op == 2013, until, o),
-        Err(f) => {
-            let (code, msg) = if *f == Fault::Deep { (15, format!("BSONObj exceeds maximum nested object depth: {MAX_DEPTH}")) } else { (238, "Code with scope is not supported".into()) };
-            write_error(&Err { code, msg, extra: vec![] }, o);
+        Err(_) => {
+            write_error(&Err { code: 15, msg: format!("BSONObj exceeds maximum nested object depth: {MAX_DEPTH}"), extra: vec![] }, o);
             Ran::Done(0)
         }
     }));
@@ -1328,7 +1327,8 @@ impl<'a> Cx<'a> {
         if e.t != DOC {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }
-        let mut m = query::parse_filter(e.v)?;
+        // a filter may ask for scores, but it has none
+        let mut m = meta::knowing(meta::ANY, || query::parse_filter(e.v))?;
         if m.has_expr() {
             let vars = self.vars(self.body)?;
             if !vars.is_empty() {
@@ -1485,6 +1485,7 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
                 _ if e.is_num() => err(15975, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"),
                 (_, DOC) => match get(e.v, b"$meta") {
                     Some(_) if iter(e.v).count() == 1 => Ok(true),
+                    Some(_) => err(PARSE, "Cannot have additional keys in a $meta sort specification"),
                     _ => err(17312, "$meta is the only expression supported by $sort right now"),
                 },
                 _ => err(15974, format!("Illegal key in $sort specification: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))),
@@ -1553,9 +1554,8 @@ fn projection(b: &[u8], vars: &[(String, V<'static>)]) -> Res<Option<Proj>> {
 pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     find_options(b)?;
     let vars = cx.vars(b)?;
-    let text = get(b, b"filter").is_some_and(|f| f.t == DOC && meta::searches(f.v));
-    let text = if text { meta::TEXT } else { 0 };
-    let filter = meta::knowing(text, || cx.filter(get(b, b"filter")))?;
+    let filter = cx.filter(get(b, b"filter"))?;
+    let text = if filter.has_text() { meta::TEXT } else { 0 };
     let near = if filter.near().is_some() { meta::GEO } else { 0 };
     let (sort, by) = meta::knowing(text | near, || meta::asking(|| sort(b, "sort")))?;
     let sorted = if sort.is_empty() { 0 } else { meta::SORTED };
