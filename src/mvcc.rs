@@ -1,0 +1,403 @@
+//! Snapshots and claims. A collection's indexes know the newest version of each document only. While a snapshot is open,
+//! `Extra` remembers which versions were replaced since, and which documents and unique keys open transactions have claimed.
+//! What a transaction has written so far stays in its own `Overlay`s until it commits.
+use crate::bson::*;
+use crate::err::*;
+use crate::index::{Index, MAX_KEY, cut_key};
+use crate::log::{Log, Snap};
+use crate::store::{Coll, Data};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A transaction has claimed the document or key: wait for its end and try again.
+pub const WAIT: i32 = -3;
+pub const CONFLICT: i32 = 112;
+/// Record ids from here on stand for documents a transaction has inserted. They get real ones when it commits.
+pub const FIRST_NEW: u32 = 0xF000_0000;
+
+/// A version that was current until some optime: its place in the log, or 0 when there was no document.
+struct Old {
+    until: u64,
+    off: u64,
+}
+#[derive(Default)]
+pub struct Extra {
+    past: HashMap<u32, Vec<Old>>,
+    /// Records by the hash of the _id they had when they were removed.
+    removed: HashMap<u64, Vec<u32>>,
+    /// Unique keys that were given up, and when.
+    freed: HashMap<Vec<u8>, u64>,
+    order: VecDeque<(u64, What)>,
+    /// Which transaction has claimed what.
+    pub claims: HashMap<u32, u64>,
+    pub keys: HashMap<Vec<u8>, u64>,
+}
+enum What {
+    Version(u32),
+    Removed(u64, u32),
+    Freed(Vec<u8>),
+}
+impl Extra {
+    /// Remembers what was at rid until ts.
+    pub fn replaced(&mut self, rid: u32, ts: u64, off: u64) {
+        self.past.entry(rid).or_default().push(Old { until: ts, off });
+        self.order.push_back((ts, What::Version(rid)));
+    }
+    pub fn removed(&mut self, hash: u64, rid: u32, ts: u64) {
+        self.removed.entry(hash).or_default().push(rid);
+        self.order.push_back((ts, What::Removed(hash, rid)));
+    }
+    pub fn freed(&mut self, key: Vec<u8>, ts: u64) {
+        self.freed.insert(key.clone(), ts);
+        self.order.push_back((ts, What::Freed(key)));
+    }
+    /// Forgets versions replaced at or before `oldest`. True when nothing is left.
+    pub fn trim(&mut self, oldest: u64) -> bool {
+        while self.order.front().is_some_and(|x| x.0 <= oldest) {
+            let (ts, what) = self.order.pop_front().unwrap();
+            match what {
+                What::Version(rid) => {
+                    let v = self.past.get_mut(&rid).unwrap();
+                    v.remove(0);
+                    if v.is_empty() {
+                        self.past.remove(&rid);
+                    }
+                }
+                What::Removed(hash, rid) => {
+                    let v = self.removed.get_mut(&hash).unwrap();
+                    v.remove(v.iter().position(|r| *r == rid).unwrap());
+                    if v.is_empty() {
+                        self.removed.remove(&hash);
+                    }
+                }
+                What::Freed(k) => {
+                    if self.freed.get(&k) == Some(&ts) {
+                        self.freed.remove(&k);
+                    }
+                }
+            }
+        }
+        if self.order.is_empty() {
+            (self.past, self.removed, self.freed) = Default::default();
+        }
+        self.order.is_empty() && self.claims.is_empty() && self.keys.is_empty()
+    }
+    pub fn long(&self) -> bool {
+        self.order.len() > 256
+    }
+    /// Has a record changed after ts?
+    fn since(&self, rid: u32, ts: u64) -> bool {
+        self.past.get(&rid).and_then(|v| v.last()).is_some_and(|o| o.until > ts)
+    }
+    pub fn mem(&self) -> usize {
+        self.order.len() * 120 + self.claims.len() * 24 + self.keys.keys().map(|k| k.len() + 48).sum::<usize>()
+    }
+}
+/// How claims name a key of a unique index.
+pub fn unique_key(index: &str, key: &[u8]) -> Vec<u8> {
+    [index.as_bytes(), &[0], key].concat()
+}
+pub fn id_key_of(id: &El) -> Vec<u8> {
+    let mut k = vec![];
+    encode(id, &mut k);
+    if k.len() > MAX_KEY {
+        cut_key(&mut k);
+    }
+    unique_key("_id_", &k)
+}
+
+/// A transaction's own versions of one collection's documents.
+#[derive(Default, Clone)]
+pub struct Overlay {
+    /// None: deleted.
+    pub docs: BTreeMap<u32, Option<Arc<[u8]>>>,
+    ids: HashMap<u64, Vec<u32>>,
+    /// Its own unique keys in use, and by which record.
+    keys: HashMap<Vec<u8>, u32>,
+    made: u32,
+    pub bytes: i64,
+    pub count: i64,
+}
+
+/// Snapshots kept open for a while so that later commands can read the same moment again, as snapshot sessions do.
+/// Empty until the first such read, so a server that has none pays nothing.
+#[derive(Default)]
+pub struct Window(Mutex<VecDeque<(Instant, Snap)>>);
+/// minSnapshotHistoryWindowInSeconds.
+pub static WINDOW: AtomicU64 = AtomicU64::new(300);
+/// Bytes that remembering replaced versions may take before old ones go early.
+const HISTORY: usize = 64 << 20;
+impl Window {
+    /// Everything since the oldest snapshot stays readable, so one now and then is enough.
+    pub fn keep(&self, snap: &Snap) {
+        let mut w = self.0.lock().unwrap();
+        let apart = Duration::from_millis(WINDOW.load(Relaxed) * 1000 / 16);
+        if !apart.is_zero() && w.back().is_none_or(|(t, _)| t.elapsed() > apart) {
+            w.push_back((Instant::now(), snap.clone()));
+        }
+    }
+    /// Closes snapshots that are too old, or of which too much has to be remembered.
+    pub fn trim(&self, held: usize) {
+        let most = Duration::from_secs(WINDOW.load(Relaxed));
+        let mut w = self.0.lock().unwrap();
+        while w.front().is_some_and(|(t, _)| t.elapsed() > most) {
+            w.pop_front();
+        }
+        if held > HISTORY {
+            let n = w.len().div_ceil(2);
+            w.drain(..n);
+        }
+    }
+}
+/// What a command sees instead of the newest versions: a snapshot, and on top the changes of its own transaction.
+#[derive(Clone)]
+pub struct View {
+    pub snap: Snap,
+    pub txn: Option<Arc<Changes>>,
+}
+/// The open changes of one transaction.
+pub struct Changes {
+    pub id: u64,
+    /// By collection id. Replaced as a whole on a write, so that a running read keeps what it began with.
+    pub over: Mutex<HashMap<u32, Arc<Overlay>>>,
+    /// Collections it has made, which nobody else sees yet, by name.
+    pub made: Mutex<BTreeMap<String, Arc<Coll>>>,
+    /// Collections it has used: they cannot be dropped or renamed meanwhile.
+    pub used: Mutex<HashMap<u32, Arc<Coll>>>,
+    pub ops: Mutex<Vec<Op>>,
+    /// Bytes its changes hold.
+    pub held: Mutex<crate::work::Mem>,
+}
+/// One change of a transaction, in the order they were made.
+pub struct Op {
+    pub coll: u32,
+    pub rid: u32,
+    pub kind: Change,
+    pub flags: u32,
+    pub extras: Vec<u8>,
+}
+pub enum Change {
+    Insert(Arc<[u8]>),
+    Replace(Arc<[u8]>),
+    /// {_id: ...}
+    Remove(Vec<u8>),
+}
+
+/// One collection through a view, for as long as its lock is held.
+pub struct Seen<'a> {
+    pub d: &'a Data,
+    pub log: &'a Log,
+    pub ts: u64,
+    pub over: Option<&'a Overlay>,
+}
+impl<'a> Seen<'a> {
+    /// Is the newest version of this record not the one to see?
+    pub fn differs(&self, rid: u32) -> bool {
+        self.d.extra.as_ref().is_some_and(|x| x.since(rid, self.ts)) || self.over.is_some_and(|o| o.docs.contains_key(&rid))
+    }
+    /// Does that hold for any record?
+    pub fn any(&self) -> bool {
+        self.d.extra.as_ref().is_some_and(|x| x.order.back().is_some_and(|o| o.0 > self.ts)) || self.over.is_some_and(|o| !o.docs.is_empty())
+    }
+    pub fn doc(&self, rid: u32) -> Option<&'a [u8]> {
+        if let Some(own) = self.over.and_then(|o| o.docs.get(&rid)) {
+            return own.as_deref();
+        }
+        if let Some(old) = self.d.extra.as_ref().and_then(|x| x.past.get(&rid)).and_then(|v| v.iter().find(|o| o.until > self.ts)) {
+            return (old.off != 0).then(|| self.log.rec(old.off).data);
+        }
+        self.d.doc(self.log, rid)
+    }
+    pub fn find(&self, id: &El) -> Option<u32> {
+        let hash = id.hash();
+        let own = self.over.and_then(|o| o.ids.get(&hash));
+        let gone = self.d.extra.as_ref().and_then(|x| x.removed.get(&hash));
+        let now = self.d.find_id(self.log, id);
+        now.iter().chain(own.into_iter().flatten()).chain(gone.into_iter().flatten()).copied().find(|&rid| self.doc(rid).is_some_and(|d| get(d, b"_id").is_some_and(|e| e.same(id))))
+    }
+    /// Records whose newest version is not the one to see, in order. Some may have no document in this view.
+    pub fn others(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.d.extra.iter().flat_map(|x| x.past.iter()).filter(|(_, v)| v.last().is_some_and(|o| o.until > self.ts)).map(|(r, _)| *r).collect();
+        v.extend(self.over.iter().flat_map(|o| o.docs.keys()));
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+    /// One past the last record id there may be a document at, not counting the transaction's own new ones.
+    pub fn end(&self) -> u32 {
+        let past = self.d.extra.iter().flat_map(|x| x.past.keys()).max().map_or(0, |m| m + 1);
+        past.max(self.d.ids.loc.len() as u32)
+    }
+    pub fn count(&self) -> i64 {
+        // each record that differs counts as in this view instead of as it is now
+        let off = |r: &u32| self.doc(*r).is_some() as i64 - self.d.ids.off(*r).is_some() as i64;
+        self.d.ids.count as i64 + self.others().iter().map(off).sum::<i64>()
+    }
+}
+
+fn conflict<T>() -> Res<T> {
+    err(CONFLICT, "Caused by :: Write conflict during plan execution and yielding is disabled. :: Please retry your operation or multi-document transaction.")
+}
+impl Changes {
+    pub fn new(id: u64) -> Changes {
+        Changes { id, over: Mutex::default(), made: Mutex::default(), used: Mutex::default(), ops: Mutex::default(), held: Mutex::default() }
+    }
+    pub fn over(&self, coll: u32) -> Option<Arc<Overlay>> {
+        self.over.lock().unwrap().get(&coll).cloned()
+    }
+    fn hold(&self, more: usize) -> Res<()> {
+        self.held.lock().unwrap().add(more + 200)
+    }
+    /// Checks a document's keys against everyone else's, and returns those of unique indexes. `old` is the version it replaces.
+    fn check(&self, d: &Data, log: &Log, c: &Coll, ts: u64, rid: u32, old: Option<&[u8]>, doc: &[u8]) -> Res<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+        let over = self.over(c.id).unwrap_or_default();
+        let seen = Seen { d, log, ts, over: Some(&over) };
+        let (mut add, mut lose) = (vec![], vec![]);
+        let mut one = |i: Option<&Index>, k: Vec<u8>, bare: &[u8]| -> Res<()> {
+            let dup = || Err(crate::store::duplicate(&c.ns, i.map(|i| &i.def), doc, bare));
+            if over.keys.get(&k).is_some_and(|r| *r != rid) {
+                return dup();
+            }
+            let holders = match i {
+                None => d.find_id(log, &get(doc, b"_id").unwrap()).into_iter().collect(),
+                Some(i) => i.holders(bare),
+            };
+            for r in holders.into_iter().filter(|r| *r != rid) {
+                match over.docs.get(&r) {
+                    None => {
+                        let seen_there = seen.doc(r).map(|d| holds(i, d, bare)).transpose()? == Some(true);
+                        return if seen_there { dup() } else { conflict() };
+                    }
+                    // its own change may have left this key as it was
+                    Some(Some(now)) if holds(i, now, bare)? => return dup(),
+                    Some(_) => {}
+                }
+            }
+            if let Some(x) = &d.extra
+            {
+                // in use when this transaction began
+                if x.freed.get(&k).is_some_and(|t| *t > ts) {
+                    return dup();
+                }
+                if x.keys.get(&k).is_some_and(|t| *t != self.id) {
+                    return conflict();
+                }
+            }
+            add.push(k);
+            Ok(())
+        };
+        if old.is_none() {
+            one(None, id_key_of(&get(doc, b"_id").unwrap()), &[])?;
+        }
+        for i in d.idx.iter().filter(|i| i.done()) {
+            let new = i.keys(doc)?;
+            if !i.def.unique {
+                continue;
+            }
+            let was = old.map(|o| i.keys(o)).transpose()?.unwrap_or_default();
+            for k in new.v.iter().filter(|k| !was.v.contains(k)) {
+                one(Some(i), unique_key(&i.def.name, k), k)?;
+            }
+            lose.extend(was.v.iter().filter(|k| !new.v.contains(k)).map(|k| unique_key(&i.def.name, k)));
+        }
+        Ok((add, lose))
+    }
+    /// May this transaction change a record that is there already? The claim itself follows once nothing can fail any
+    /// more: one without a change in the overlay would never be given back.
+    fn may_claim(&self, d: &Data, log: &Log, c: &Coll, ts: u64, rid: u32) -> Res<()> {
+        if rid >= FIRST_NEW {
+            return Ok(()); // its own
+        }
+        let own = self.over(c.id);
+        let seen = Seen { d, log, ts, over: None };
+        let taken = d.extra.as_ref().and_then(|x| x.claims.get(&rid)).copied();
+        if taken.is_some_and(|t| t != self.id) || own.is_none_or(|o| !o.docs.contains_key(&rid)) && seen.differs(rid) {
+            return conflict();
+        }
+        Ok(())
+    }
+    fn claim<'k>(&self, d: &mut Data, rid: u32, keys: impl Iterator<Item = &'k Vec<u8>>) {
+        let x = d.extra.get_or_insert_default();
+        x.keys.extend(keys.map(|k| (k.clone(), self.id)));
+        if rid < FIRST_NEW {
+            x.claims.insert(rid, self.id);
+        }
+    }
+    fn change(&self, c: &Coll, f: impl FnOnce(&mut Overlay)) {
+        f(Arc::make_mut(self.over.lock().unwrap().entry(c.id).or_default()))
+    }
+    fn note(&self, c: &Coll, rid: u32, kind: Change) {
+        let of = if let Change::Remove(_) = kind { crate::log::DEL } else { crate::log::PUT };
+        let (flags, extras) = crate::oplog::noted(of, |f, e| (f, e.to_vec()));
+        self.ops.lock().unwrap().push(Op { coll: c.id, rid, kind, flags, extras });
+    }
+    pub fn insert(&self, d: &mut Data, log: &Log, c: &Coll, ts: u64, doc: &[u8]) -> Res<u32> {
+        let rid = FIRST_NEW + self.over(c.id).map_or(0, |o| o.made);
+        let (add, _) = self.check(d, log, c, ts, rid, None, doc)?;
+        Data::storable(doc)?;
+        self.hold(doc.len() * 2)?;
+        crate::oplog::describe(None, Some(doc), false);
+        let new: Arc<[u8]> = doc.into();
+        self.claim(d, rid, add.iter());
+        self.change(c, |o| {
+            o.made += 1;
+            o.count += 1;
+            o.ids.entry(get(doc, b"_id").unwrap().hash()).or_default().push(rid);
+            o.keys.extend(add.into_iter().map(|k| (k, rid)));
+            o.docs.insert(rid, Some(new.clone()));
+        });
+        self.note(c, rid, Change::Insert(new));
+        Ok(rid)
+    }
+    pub fn replace(&self, d: &mut Data, log: &Log, c: &Coll, ts: u64, rid: u32, old: &[u8], doc: &[u8]) -> Res<()> {
+        self.may_claim(d, log, c, ts, rid)?;
+        let (add, lose) = self.check(d, log, c, ts, rid, Some(old), doc)?;
+        Data::storable(doc)?;
+        self.hold(doc.len() * 2)?;
+        crate::oplog::describe(Some(old), Some(doc), c.images());
+        let new: Arc<[u8]> = doc.into();
+        self.claim(d, rid, add.iter().chain(&lose));
+        self.change(c, |o| {
+            lose.iter().for_each(|k| _ = o.keys.remove(k));
+            o.keys.extend(add.into_iter().map(|k| (k, rid)));
+            o.docs.insert(rid, Some(new.clone()));
+        });
+        self.note(c, rid, Change::Replace(new));
+        Ok(())
+    }
+    pub fn remove(&self, d: &mut Data, log: &Log, c: &Coll, ts: u64, rid: u32, old: &[u8]) -> Res<()> {
+        self.may_claim(d, log, c, ts, rid)?;
+        crate::work::pin();
+        let id = get(old, b"_id").unwrap();
+        self.hold(id.v.len())?;
+        let mut lose = vec![id_key_of(&id)];
+        for i in d.idx.iter().filter(|i| i.def.unique) {
+            lose.extend(i.keys(old)?.v.iter().map(|k| unique_key(&i.def.name, k)));
+        }
+        crate::oplog::describe(Some(old), None, c.images());
+        self.claim(d, rid, lose.iter());
+        self.change(c, |o| {
+            o.count -= 1;
+            lose.iter().for_each(|k| _ = o.keys.remove(k));
+            o.docs.insert(rid, None);
+        });
+        self.note(c, rid, Change::Remove(only_id(&id)));
+        Ok(())
+    }
+}
+fn holds(i: Option<&Index>, doc: &[u8], key: &[u8]) -> Res<bool> {
+    Ok(match i {
+        None => true, // an _id never changes
+        Some(i) => i.keys(doc)?.v.iter().any(|k| k == key),
+    })
+}
+/// {_id: ...}
+pub fn only_id(id: &El) -> Vec<u8> {
+    let mut o = Vec::with_capacity(id.v.len() + 10);
+    let d = o.begin();
+    o.raw(id.t, b"_id", id.v);
+    o.end(d);
+    o
+}

@@ -1,0 +1,447 @@
+//! The configuration of a replica set: read, checked as MongoDB does, and written back with every default filled in.
+use crate::bson::*;
+use crate::err::*;
+
+pub const INVALID: i32 = 93;
+pub const INCOMPATIBLE: i32 = 103;
+const MAX_MEMBERS: usize = 50;
+const MAX_VOTERS: usize = 7;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    pub id: i64,
+    pub host: String,
+    pub arbiter: bool,
+    pub build_indexes: bool,
+    pub hidden: bool,
+    pub priority: f64,
+    pub tags: Vec<(String, String)>,
+    pub delay: i64,
+    pub votes: i64,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub name: String,
+    pub version: i64,
+    /// The term it was made in; -1 after a forced change.
+    pub term: i64,
+    pub members: Vec<Member>,
+    pub journal: bool,
+    pub chaining: bool,
+    /// Milliseconds.
+    pub heartbeat: i64,
+    pub heartbeat_timeout: i64,
+    pub election_timeout: i64,
+    pub catch_up: i64,
+    pub takeover: i64,
+    /// Named write concerns: for each tag, on how many of its values a write has to be.
+    pub modes: Vec<(String, Vec<(String, i64)>)>,
+    pub id: Option<[u8; 12]>,
+}
+
+fn no<T>(m: impl Into<String>) -> Res<T> {
+    err(INVALID, m)
+}
+fn number(e: &El, name: &str, least: i64, most: i64) -> Res<i64> {
+    if !e.is_num() {
+        return no(format!("Expected a number, got value of type {} for field {name}", type_name(e.t)));
+    }
+    let shown = || crate::expr::json(e);
+    let n = e.as_f64();
+    if n < least as f64 {
+        return no(if least == 1 && name != "protocolVersion" { format!("BSON field '{name}' value must be > 0, actual value '{}'", shown()) } else { format!("BSON field '{name}' value must be >= {least}, actual value '{}'", shown()) });
+    }
+    if n > most as f64 {
+        return no(format!("BSON field '{name}' value must be <= {most}, actual value '{}'", shown()));
+    }
+    Ok(n as i64)
+}
+fn flag(e: &El, field: &str) -> Res<bool> {
+    if e.t != BOOL && !e.is_num() {
+        return no(format!("BSON field '{field}' is the wrong type '{}', expected types '[bool, long, int, decimal, double]'", type_name(e.t)));
+    }
+    Ok(e.truthy())
+}
+fn text(e: &El, field: &str) -> Res<String> {
+    e.as_str().map(|s| s.to_string()).ok_or(()).or_else(|_| no(format!("BSON field '{field}' is the wrong type '{}', expected type 'string'", type_name(e.t))))
+}
+fn object<'a>(e: &El<'a>, field: &str) -> Res<&'a [u8]> {
+    if e.t != DOC { no(format!("BSON field '{field}' is the wrong type '{}', expected type 'object'", type_name(e.t))) } else { Ok(e.v) }
+}
+/// Splits "host:port"; the port may be left out.
+pub fn host_port(h: &str) -> Res<(String, u16)> {
+    if h.is_empty() {
+        return no("Cannot parse HostAndPort from empty string");
+    }
+    let (host, port) = match h.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        Some((a, rest)) => (a, rest.strip_prefix(':')),
+        None => h.rsplit_once(':').map_or((h, None), |(a, b)| (a, Some(b))),
+    };
+    let port = match port {
+        None => 27017,
+        Some(p) => match p.parse::<i64>() {
+            Ok(n) if (1..=65535).contains(&n) => n as u16,
+            Ok(n) => return no(format!("Port number {n} out of range parsing HostAndPort from {h}")),
+            Err(_) => return no(format!("Bad digit \"{}\" while parsing {p}", p.chars().find(|c| !c.is_ascii_digit()).unwrap_or(' '))),
+        },
+    };
+    if host.is_empty() {
+        return no(format!("Empty host component parsing HostAndPort from \"{h}\""));
+    }
+    Ok((host.into(), port))
+}
+impl Member {
+    fn parse(d: &[u8]) -> Res<Member> {
+        let mut m = Member { id: -1, host: String::new(), arbiter: false, build_indexes: true, hidden: false, priority: 1.0, tags: vec![], delay: 0, votes: 1 };
+        for k in ["_id", "host"] {
+            if get(d, k.as_bytes()).is_none() {
+                return no(format!("BSON field 'MemberConfig.{k}' is missing but a required field"));
+            }
+        }
+        for e in iter(d) {
+            match e.key {
+                b"_id" => {
+                    if !e.is_num() {
+                        return no(format!("Expected a number, got value of type {} for field _id", type_name(e.t)));
+                    }
+                    m.id = e.as_i64().unwrap_or(e.as_f64() as i64);
+                    if m.id < 0 {
+                        return no(format!("_id field value of {} can't be a negative number", m.id));
+                    }
+                }
+                b"host" => {
+                    let h = text(&e, "MemberConfig.host")?;
+                    let (a, p) = host_port(&h)?;
+                    m.host = if a.contains(':') { format!("[{a}]:{p}") } else { format!("{a}:{p}") };
+                }
+                b"arbiterOnly" => m.arbiter = flag(&e, "MemberConfig.arbiterOnly")?,
+                b"buildIndexes" => m.build_indexes = flag(&e, "MemberConfig.buildIndexes")?,
+                b"hidden" => m.hidden = flag(&e, "MemberConfig.hidden")?,
+                b"priority" => {
+                    number(&e, "priority", 0, 1000)?;
+                    m.priority = e.as_f64();
+                }
+                b"votes" => m.votes = number(&e, "votes", 0, 1)?,
+                b"secondaryDelaySecs" => m.delay = number(&e, "secondaryDelaySecs", 0, 366 * 86400)?,
+                b"tags" => {
+                    for t in iter(object(&e, "MemberConfig.tags")?) {
+                        let k = String::from_utf8_lossy(t.key).into_owned();
+                        let Some(v) = t.as_str() else { return Err(Err { code: INVALID, msg: format!("tags.{k} field has non-string value of type {}", type_name(t.t)), extra: b"plain".to_vec() }) };
+                        m.tags.push((k, v.into()));
+                    }
+                }
+                k => return no(format!("BSON field 'MemberConfig.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            }
+        }
+        if m.arbiter {
+            if m.votes == 0 {
+                return no("Arbiter must vote (cannot have 0 votes)");
+            }
+            m.priority = 0.0;
+        }
+        let why = [(m.votes == 0, "non-voting (votes:0)"), (m.delay > 0, "secondaryDelaySecs is used"), (m.hidden, "hidden=true"), (!m.build_indexes, "buildIndexes=false")];
+        if m.priority > 0.0
+            && let Some((_, w)) = why.iter().find(|w| w.0)
+        {
+            return no(format!("priority must be 0 when {w}"));
+        }
+        Ok(m)
+    }
+    fn put(&self, o: &mut Vec<u8>) {
+        o.int("_id", self.id);
+        o.str("host", &self.host);
+        o.bool("arbiterOnly", self.arbiter);
+        o.bool("buildIndexes", self.build_indexes);
+        o.bool("hidden", self.hidden);
+        o.f64("priority", self.priority);
+        let t = o.begin_el(DOC, b"tags");
+        self.tags.iter().for_each(|(k, v)| o.str(k, v));
+        o.end(t);
+        o.int("secondaryDelaySecs", self.delay);
+        o.int("votes", self.votes);
+    }
+    pub fn electable(&self) -> bool {
+        !self.arbiter && self.priority > 0.0
+    }
+}
+impl Config {
+    /// Reads and checks a configuration, for the set with this name.
+    pub fn parse(d: &[u8]) -> Res<Config> {
+        let mut c = Config {
+            name: String::new(),
+            version: 1,
+            term: -1,
+            members: vec![],
+            journal: true,
+            chaining: true,
+            heartbeat: 2000,
+            heartbeat_timeout: 10_000,
+            election_timeout: 10_000,
+            catch_up: -1,
+            takeover: 30_000,
+            modes: vec![],
+            id: None,
+        };
+        for k in ["_id", "members"] {
+            if get(d, k.as_bytes()).is_none() {
+                return no(format!("BSON field 'ReplSetConfig.{k}' is missing but a required field"));
+            }
+        }
+        for e in iter(d) {
+            match e.key {
+                b"_id" => c.name = text(&e, "ReplSetConfig._id")?,
+                b"version" => c.version = number(&e, "version", 1, i32::MAX as i64)?,
+                b"term" => c.term = number(&e, "term", -1, i64::MAX)?,
+                b"protocolVersion" => _ = number(&e, "protocolVersion", 1, 1)?,
+                b"writeConcernMajorityJournalDefault" => c.journal = flag(&e, "ReplSetConfig.writeConcernMajorityJournalDefault")?,
+                b"configsvr" => {
+                    if flag(&e, "ReplSetConfig.configsvr")? {
+                        return no("Nodes being used for config servers must be started with the --configsvr flag");
+                    }
+                }
+                b"members" => {
+                    if e.t != ARRAY {
+                        return no(format!("BSON field 'ReplSetConfig.members' is the wrong type '{}', expected type 'array'", type_name(e.t)));
+                    }
+                    for m in iter(e.v) {
+                        if m.t != DOC {
+                            return no(format!("BSON field 'ReplSetConfig.members.{}' is the wrong type '{}', expected type 'object'", String::from_utf8_lossy(m.key), type_name(m.t)));
+                        }
+                        c.members.push(Member::parse(m.v).map_err(|mut x| {
+                            if x.extra.is_empty() {
+                                x.msg = format!("member: {} :: caused by :: {}", crate::expr::json(&m), x.msg);
+                            }
+                            x.extra.clear();
+                            x
+                        })?);
+                    }
+                }
+                b"settings" => c.settings(object(&e, "ReplSetConfig.settings")?)?,
+                k => return no(format!("BSON field 'ReplSetConfig.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            }
+        }
+        c.check()?;
+        Ok(c)
+    }
+    fn settings(&mut self, d: &[u8]) -> Res<()> {
+        const MOST: i64 = i32::MAX as i64;
+        for e in iter(d) {
+            match e.key {
+                b"chainingAllowed" => self.chaining = flag(&e, "ReplSetConfigSettings.chainingAllowed")?,
+                b"heartbeatIntervalMillis" => self.heartbeat = number(&e, "heartbeatIntervalMillis", 1, MOST)?,
+                b"heartbeatTimeoutSecs" => self.heartbeat_timeout = number(&e, "heartbeatTimeoutSecs", 1, MOST)? * 1000,
+                b"electionTimeoutMillis" => self.election_timeout = number(&e, "electionTimeoutMillis", 1, MOST)?,
+                b"catchUpTimeoutMillis" => self.catch_up = number(&e, "catchUpTimeoutMillis", -1, MOST)?,
+                b"catchUpTakeoverDelayMillis" => self.takeover = number(&e, "catchUpTakeoverDelayMillis", -1, MOST)?,
+                b"getLastErrorModes" => {
+                    for m in iter(object(&e, "ReplSetConfigSettings.getLastErrorModes")?) {
+                        let name = String::from_utf8_lossy(m.key).into_owned();
+                        if m.t != DOC {
+                            return no(format!("Expected 'getLastErrorModes.{name}' to be an object, not {}", type_name(m.t)));
+                        }
+                        let mut need = vec![];
+                        for t in iter(m.v) {
+                            let tag = String::from_utf8_lossy(t.key).into_owned();
+                            match t.as_i64().filter(|n| *n > 0) {
+                                Some(n) => need.push((tag, n)),
+                                None => return no(format!("Value for getLastErrorModes.{name}.{tag} must be positive")),
+                            }
+                        }
+                        self.modes.push((name, need));
+                    }
+                }
+                b"getLastErrorDefaults" => {
+                    let w = object(&e, "ReplSetConfigSettings.getLastErrorDefaults")?;
+                    if get(w, b"w").is_some_and(|w| w.as_i64() != Some(1)) || opt_int(w, "wtimeout", 0) != 0 || opt_bool(w, "j", false) {
+                        return no("Fields must be missing or have default values: getLastErrorDefaults is no longer supported; use setDefaultRWConcern");
+                    }
+                }
+                b"replicaSetId" => match e.v.try_into() {
+                    Ok(id) if e.t == OID => self.id = Some(id),
+                    _ => return no(format!("BSON field 'ReplSetConfigSettings.replicaSetId' is the wrong type '{}', expected type 'objectId'", type_name(e.t))),
+                },
+                k => return no(format!("BSON field 'ReplSetConfigSettings.{}' is an unknown field.", String::from_utf8_lossy(k))),
+            }
+        }
+        Ok(())
+    }
+    fn check(&self) -> Res<()> {
+        let n = self.members.len();
+        if n == 0 || n > MAX_MEMBERS {
+            return no(format!("Replica set configuration contains {n} members, but must have at least 1 and no more than  {MAX_MEMBERS}"));
+        }
+        if self.name.is_empty() {
+            return no("Replica set configuration must have non-empty _id field");
+        }
+        if self.heartbeat >= self.election_timeout {
+            return no(format!("electionTimeoutMillis ({}) must be greater than heartbeatIntervalMillis ({}) to allow at least one heartbeat before the election timeout expires", self.election_timeout, self.heartbeat));
+        }
+        for (i, a) in self.members.iter().enumerate() {
+            for (j, b) in self.members.iter().enumerate().skip(i + 1) {
+                if a.id == b.id {
+                    return no(format!("Found two member configurations with same _id field, members.{i}._id == members.{j}._id == MemberId({})", a.id));
+                }
+                if a.host == b.host {
+                    return no(format!("Found two member configurations with same host field, members.{i}.host == members.{j}.host == {}", a.host));
+                }
+            }
+        }
+        let local = |h: &str| h.starts_with("localhost:") || h.starts_with("127.") || h.starts_with("[::1]");
+        let near = self.members.iter().filter(|m| local(&m.host)).count();
+        if near != 0 && near != n {
+            return no(format!("Either all host names in a replica set configuration must be localhost references, or none must be; found {near} out of {n}"));
+        }
+        let votes = self.voters();
+        if votes == 0 || votes > MAX_VOTERS {
+            return no(format!("Replica set configuration contains {votes} voting members, but must be at least 1 and no more than {MAX_VOTERS}"));
+        }
+        if self.members.iter().any(|m| m.arbiter && !m.tags.is_empty()) {
+            return no("Cannot set tags on arbiters.");
+        }
+        if !self.members.iter().any(|m| m.electable()) {
+            return no("Replica set configuration must contain at least one non-arbiter member with priority > 0");
+        }
+        for (name, need) in &self.modes {
+            for (tag, n) in need {
+                let mut have: Vec<&str> = self.members.iter().flat_map(|m| m.tags.iter().filter(|t| t.0 == *tag).map(|t| &t.1[..])).collect();
+                have.sort();
+                have.dedup();
+                if have.len() < *n as usize {
+                    return no(format!("Tag set {name} cannot be satisfied: {n} values of the tag '{tag}' are needed, but the members have {}", have.len()));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn to_doc(&self) -> Vec<u8> {
+        let mut o = vec![];
+        let d = o.begin();
+        o.str("_id", &self.name);
+        o.int("version", self.version);
+        o.int("term", self.term);
+        let a = o.begin_el(ARRAY, b"members");
+        for (i, m) in self.members.iter().enumerate() {
+            let x = o.begin_el(DOC, &idx(i));
+            m.put(&mut o);
+            o.end(x);
+        }
+        o.end(a);
+        o.i64("protocolVersion", 1);
+        o.bool("writeConcernMajorityJournalDefault", self.journal);
+        let s = o.begin_el(DOC, b"settings");
+        o.bool("chainingAllowed", self.chaining);
+        o.int("heartbeatIntervalMillis", self.heartbeat);
+        o.int("heartbeatTimeoutSecs", self.heartbeat_timeout / 1000);
+        o.int("electionTimeoutMillis", self.election_timeout);
+        o.int("catchUpTimeoutMillis", self.catch_up);
+        o.int("catchUpTakeoverDelayMillis", self.takeover);
+        let m = o.begin_el(DOC, b"getLastErrorModes");
+        for (name, need) in &self.modes {
+            let x = o.begin_el(DOC, name.as_bytes());
+            need.iter().for_each(|(k, n)| o.int(k, *n));
+            o.end(x);
+        }
+        o.end(m);
+        let g = o.begin_el(DOC, b"getLastErrorDefaults");
+        o.i32("w", 1);
+        o.i32("wtimeout", 0);
+        o.end(g);
+        if let Some(id) = &self.id {
+            o.raw(OID, b"replicaSetId", id);
+        }
+        o.end(s);
+        o.end(d);
+        o
+    }
+    pub fn voters(&self) -> usize {
+        self.members.iter().filter(|m| m.votes > 0).count()
+    }
+    /// Votes needed to win.
+    pub fn majority(&self) -> usize {
+        self.voters() / 2 + 1
+    }
+    /// Members a write has to be on to count as on a majority.
+    pub fn write_majority(&self) -> usize {
+        self.majority().min(self.members.iter().filter(|m| m.votes > 0 && !m.arbiter).count())
+    }
+    /// Which configuration is the newer one.
+    pub fn newer(&self, than: &Config) -> bool {
+        if self.term == than.term || self.term == -1 || than.term == -1 { self.version > than.version } else { self.term > than.term }
+    }
+    /// Checks a change made with replSetReconfig.
+    pub fn may_follow(&self, old: &Config, force: bool) -> Res<()> {
+        let no = |m: String| err(INCOMPATIBLE, m);
+        if self.id.is_some() && old.id.is_some() && self.id != old.id {
+            let h = |c: &Config| crate::txn::hex(&c.id.unwrap());
+            return no(format!("New and old configurations differ in replica set ID; old was {}, and new is {}", h(old), h(self)));
+        }
+        if !force && !self.newer(old) {
+            return no(format!("New replica set configuration version and term must be greater than old, but {{version: {}, term: {}}} is not greater than {{version: {}, term: {}}} for replica set {}", self.version, self.term, old.version, old.term, self.name));
+        }
+        for m in &self.members {
+            let was = old.members.iter().find(|x| x.id == m.id);
+            if let Some(was) = was {
+                if was.arbiter != m.arbiter {
+                    return no(format!("New and old configurations differ in the setting of the arbiterOnly field for member {}; to make this change, remove then re-add the member", m.host));
+                }
+                if was.build_indexes != m.build_indexes {
+                    return no(format!("New and old configurations differ in the setting of the buildIndexes field for member {}; to make this change, remove then re-add the member", m.host));
+                }
+            }
+            if let Some(o) = old.members.iter().find(|x| x.host == m.host && x.id != m.id) {
+                return no(format!("New and old configurations both have members with host of {} but in the new configuration the _id field is {} and in the old configuration it is {} for replica set {}", m.host, m.id, o.id, self.name));
+            }
+        }
+        if !force {
+            // two majorities that need not share a member could both decide
+            let voters = |c: &Config| c.members.iter().filter(|m| m.votes > 0).map(|m| m.id).collect::<Vec<_>>();
+            let (a, b) = (voters(self), voters(old));
+            if a.iter().filter(|x| !b.contains(x)).count() + b.iter().filter(|x| !a.contains(x)).count() > 1 {
+                return no("Non force replica set reconfig can only add or remove at most 1 voting member.".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn doc(members: &[(i32, &str, i32)]) -> Vec<u8> {
+        let mut o = vec![];
+        let d = o.begin();
+        o.str("_id", "rs");
+        let a = o.begin_el(ARRAY, b"members");
+        for (i, m) in members.iter().enumerate() {
+            let x = o.begin_el(DOC, &idx(i));
+            o.i32("_id", m.0);
+            o.str("host", m.1);
+            o.i32("votes", m.2);
+            o.i32("priority", m.2);
+            o.end(x);
+        }
+        o.end(a);
+        o.end(d);
+        o
+    }
+    #[test]
+    fn a_config_survives_being_written_and_read() {
+        let c = Config::parse(&doc(&[(0, "a:1", 1), (3, "b", 0)])).unwrap();
+        assert_eq!(c.members[1].host, "b:27017");
+        assert_eq!(Config::parse(&c.to_doc()).unwrap(), c);
+    }
+    #[test]
+    fn only_one_voter_may_change_at_a_time() {
+        let old = Config::parse(&doc(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 1)])).unwrap();
+        let change = |m: &[(i32, &str, i32)]| {
+            let mut c = Config::parse(&doc(m)).unwrap();
+            c.version = 2;
+            c.may_follow(&old, false).is_ok()
+        };
+        assert!(change(&[(0, "a:1", 1), (1, "b:1", 1)]));
+        assert!(change(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 1), (3, "d:1", 1)]));
+        assert!(change(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 1), (3, "d:1", 0), (4, "e:1", 0)]));
+        assert!(!change(&[(0, "a:1", 1)]));
+        assert!(!change(&[(0, "a:1", 1), (1, "b:1", 1), (3, "d:1", 1)]));
+    }
+}

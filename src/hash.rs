@@ -70,6 +70,9 @@ impl Md5 {
         o
     }
 }
+pub fn sha256(p: &[u8]) -> [u8; 32] {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, p).as_ref().try_into().unwrap()
+}
 pub fn md5(p: &[u8]) -> [u8; 16] {
     let mut m = Md5::new();
     m.add(p);

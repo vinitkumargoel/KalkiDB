@@ -140,7 +140,7 @@ fn re_index(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Builds the indexes of a collection again from its documents.
 fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     let log = &cx.srv.db.log;
-    let mut d = c.write();
+    let mut d = cx.srv.db.take(c)?;
     check_live(c)?;
     if let Some(i) = d.idx.iter().find(|i| !i.done()) {
         return err(12586, format!("cannot perform operation: an index build is currently running: {}", i.def.name));
@@ -148,6 +148,7 @@ fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     let new = d.idx.iter().map(|i| d.build(log, Def::parse(&i.def.to_doc())?, &c.ns, &mut || cx.run.tick(0))).collect::<Res<Vec<_>>>()?;
     d.idx = new;
     d.by_id = None;
+    c.altered.store(log.last().ts, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 /// The size of a capped collection to be.
@@ -171,7 +172,7 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let Some(c) = db.coll(&ns)? else { return Ok(()) };
     let mut d = c.write();
     check_live(&c)?;
-    d.trim(&db.log, &c)
+    d.evict(&db.log, &c)
 }
 fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     for (k, e) in [(cx.name, Some(cx.arg)), ("toCollection", get(cx.body, b"toCollection"))] {
