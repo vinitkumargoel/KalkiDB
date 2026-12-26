@@ -14,10 +14,16 @@ What to know before you move an application over. [compatibility.md](compatibili
 
 ## Data and memory
 
-- **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
-  documents with one extra index took 2.1 seconds. A million of them with one extra index take 23 MB.
-  All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
-  documents with 3 extra indexes took up to 390 MB instead of 209 MB on 4 cores. When too little is left, large indexes are built one after the other.
+- **Indexes live in memory**, so memory grows with the data: a million documents with one extra index take 23 MB. They are also saved in the data
+  folder, in a file `<number>.idx` for each collection of 10,000 documents or more, so that a start need not build them again.
+- **A start still reads and checks all data**, so it takes longer as the data grows: 0.6 seconds for 3 million documents (0.9 GB, in the system's cache)
+  with three extra indexes. It takes 4.5 seconds when it has to build them. That is so on the first start of another version of SandpiperDB, after
+  most documents of a collection changed shortly before a crash, after a power cut or a rollback took the newest changes, and when a file is missing
+  or damaged. Geo indexes are always built.
+- The `.idx` files take about 40 bytes for each of those documents. They hold nothing that the data files don't, so you can delete them while the
+  server is stopped and leave them out of backups. They hold values of your documents, so keep them as private as the data.
+- All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
+  documents with 3 extra indexes that were not saved took up to 390 MB instead of 209 MB on 4 cores. When too little is left, large indexes are built one after the other.
 - **New documents are refused when indexes fill the memory**, with code 146, instead of the system ending the server, which could then not start
   again. The limit is three quarters of the machine's or container's memory and leaves at least 128 MB of it. `--memoryLimit <megabytes>` sets
   another, and 0 turns it off. Reads, deletes and updates that need no more index memory go on. The log warns from 90% on. Only indexes and the

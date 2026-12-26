@@ -199,8 +199,8 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
         let mut d = c.write();
         d.ids = seen.remove(id).unwrap_or_default();
         let rule = d.rule;
-        d.ids.recovered(c.capped.is_some());
-        let (table, _) = collation::under(rule, || d.ids.table(&old.log));
+        d.ids.settle(c.capped.is_some());
+        let table = collation::under(rule, || d.ids.table(&old.log));
         d.ids.join(table);
         if !d.loose {
             // an old version that came back, because what replaced it or its removal is lost, may be in the way of a newer one
@@ -293,7 +293,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
 
     // The copy.
     tell("writing the new data files");
-    let log = Log::open(to.to_str().unwrap_or_default(), None, |_, _, _| {}, |_| {})?;
+    let log = Log::open(to.to_str().unwrap_or_default(), None, &mut [], |_, _, _| {}, |_| {})?;
     let mut docs = 0;
     let (mut pushed, mut synced) = (0, 0);
     let ready: HashMap<u32, (u32, Reading<Data>)> = colls.iter().map(|(id, (c, _))| (*id, (c.id, c.read()))).collect();

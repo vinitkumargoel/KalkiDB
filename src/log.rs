@@ -31,7 +31,7 @@ use crate::bson::{hash_bytes, rd32, rd64};
 use crate::err::{Res, err};
 use crate::fail;
 use crate::lock::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -141,6 +141,32 @@ pub struct SegInfo {
     pub entries: AtomicU32,
     /// Which checksum the records have, when a repair had to find out by trying: 1 is fold_1(), 2 is fold(). Else 0, and the header says.
     sums: AtomicU8,
+    /// A hash over the checksums of its records, in order. See Points.
+    chain: AtomicU64,
+}
+/// For whoever copies something from memory: how far the log went when that began and when it ended. A document whose newest record
+/// lies before `from` did not change after that. But the copy may say something newer of it, if a later record is gone: after
+/// a power cut, a rollback, or when an older backup came back. So the log must also still have what was the end when the copy was
+/// done. Everything older is there, too, then: only the newest records ever get lost.
+#[derive(Clone, Default)]
+pub struct Points {
+    pub from: Vec<Point>,
+    pub end: Point,
+}
+/// A place in a segment, and the chain there. Two logs that agree on it hold the same records up to it in that segment.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Point {
+    pub seq: u64,
+    pub pos: u32,
+    pub chain: u64,
+}
+/// Which records were there at some points, by slot: those before this position.
+pub struct Known(Vec<u32>);
+impl Known {
+    #[inline]
+    pub fn has(&self, off: u64) -> bool {
+        ((off % SEG) as u32) < self.0[(off / SEG) as usize]
+    }
 }
 
 struct Tail {
@@ -352,6 +378,11 @@ fn fold(h: u64) -> u32 {
 fn fold_1(h: u64) -> u32 {
     (h ^ h >> 32) as u32
 }
+/// The chain of a segment with one more record.
+fn chained(chain: u64, sum: u32) -> u64 {
+    let h = (chain ^ sum as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ h >> 32
+}
 fn sum_extras(fold: Fold, e: &[u8]) -> u32 {
     fold(hash_bytes(2, e))
 }
@@ -560,17 +591,18 @@ impl Log {
         })
     }
     /// Opens the directory and hands every intact record, oldest first, to `replay`. With `cut`, everything from the first
-    /// record newer than that optime on is taken out of the log and given to `gone` instead.
-    pub fn open(dir: &str, cut: Option<u64>, replay: impl FnMut(&Log, u64, &Rec), gone: impl FnMut(&Rec)) -> io::Result<Log> {
-        Log::read(dir, false, cut, replay, gone)
+    /// record newer than that optime on is taken out of the log and given to `gone` instead. `points` are left empty where the log
+    /// doesn't agree with them.
+    pub fn open(dir: &str, cut: Option<u64>, points: &mut [Points], replay: impl FnMut(&Log, u64, &Rec), gone: impl FnMut(&Rec)) -> io::Result<Log> {
+        Log::read(dir, false, cut, points, replay, gone)
     }
     /// Opens the directory for reading, and changes nothing in it. A group cut short at the end is still there, but not counted
     /// in last(). Nothing may be written to this log.
     pub fn look(dir: &str) -> io::Result<Log> {
         readable(Path::new(dir))?;
-        Log::read(dir, true, None, |_, _, _| {}, |_| {})
+        Log::read(dir, true, None, &mut [], |_, _, _| {}, |_| {})
     }
-    fn read(dir: &str, only: bool, cut: Option<u64>, mut replay: impl FnMut(&Log, u64, &Rec), mut gone: impl FnMut(&Rec)) -> io::Result<Log> {
+    fn read(dir: &str, only: bool, cut: Option<u64>, points: &mut [Points], mut replay: impl FnMut(&Log, u64, &Rec), mut gone: impl FnMut(&Rec)) -> io::Result<Log> {
         let dir = PathBuf::from(dir);
         let mut found = BTreeMap::new();
         let mut taken = vec![false; SLOTS];
@@ -615,6 +647,10 @@ impl Log {
         let mut seen = 0;
         let (mut unmarked, mut marks, mut newest) = (0, vec![], NEVER);
         let mut cut_at = None;
+        // the points to look at, by segment, and which of them were right
+        let mut asked: BTreeMap<u64, BTreeSet<(u32, u64)>> = BTreeMap::new();
+        points.iter().flat_map(|p| p.from.iter().chain([&p.end])).for_each(|p| _ = asked.entry(p.seq).or_default().insert((p.pos, p.chain)));
+        let mut met: HashSet<(u64, u32, u64)> = HashSet::new();
         for (i, seq) in seqs.iter().enumerate() {
             let Some((slot, mut file, len, head)) = found.remove(seq) else { break };
             log.map(slot, &file, 0, SEG)?;
@@ -628,6 +664,8 @@ impl Log {
                 group.drain(..).for_each(|off| replay(&log, off, &log.rec(off)));
             }
             let mut pos = SHDR;
+            let mut chain = 0;
+            let mut ask = asked.remove(seq).unwrap_or_default().into_iter().peekable();
             while let Some(r) = log.valid(slot, pos, len) {
                 let off = slot as u64 * SEG + pos;
                 if let Some(s) = r.stamp() {
@@ -647,6 +685,12 @@ impl Log {
                 }
                 log.segs[slot].used.store((pos + r.size) as u32, Relaxed);
                 pos += r.size;
+                chain = chained(chain, log.sum(off));
+                while let Some((at, c)) = ask.next_if(|a| a.0 as u64 <= pos) {
+                    if (at as u64, c) == (pos, chain) {
+                        met.insert((*seq, at, c));
+                    }
+                }
                 if r.part {
                     group.push(off);
                     continue;
@@ -655,6 +699,7 @@ impl Log {
                 replay(&log, off, &r);
                 newest = r.stamp().unwrap_or(newest);
             }
+            log.segs[slot].chain.store(chain, Relaxed);
             if cut_at.is_some() {
                 // what follows is taken out below
                 before.extend(last.take().map(|x: (usize, u64, u64, File)| (x.0, x.1)));
@@ -744,6 +789,13 @@ impl Log {
             }
             let file = log.own_file(to, File::options().read(true).write(true).open(log.path(to))?, pos)?;
             log.segs[to].used.store(pos as u32, Relaxed);
+            let (mut p, mut chain) = (SHDR, 0);
+            while p < pos {
+                let off = to as u64 * SEG + p;
+                chain = chained(chain, log.sum(off));
+                p += log.rec(off).size;
+            }
+            log.segs[to].chain.store(chain, Relaxed);
             marks.retain(|m| if (m.1 / SEG) as usize == to { m.1 < off } else { taken[(m.1 / SEG) as usize] });
             last = Some((to, rest[0].1, pos, file));
         }
@@ -752,6 +804,16 @@ impl Log {
         }
         // new records go behind its last one
         let last = last.filter(|_| !only).map(|(slot, seq, pos, file)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, file, pos)?))).transpose()?;
+        // (what lies behind a cut is no longer there)
+        let ends: HashMap<u64, u32> = log.segs.iter().map(|s| (s.seq.load(Relaxed), s.used.load(Relaxed))).filter(|s| s.0 != 0).collect();
+        let holds = |p: &Point| met.contains(&(p.seq, p.pos, p.chain)) && ends.get(&p.seq).is_some_and(|e| p.pos <= *e);
+        for p in points {
+            // Segments may have been cleaned away: their records are elsewhere now. But none may have other content.
+            p.from.retain(|p| ends.contains_key(&p.seq));
+            if !holds(&p.end) || !p.from.iter().all(holds) {
+                *p = Points::default();
+            }
+        }
         log.marks = Mutex::new(marks);
         for a in [&log.ts, &log.safe_ts] {
             a.store(newest.ts, Relaxed);
@@ -888,6 +950,28 @@ impl Log {
         }
         (off < end).then_some(off)
     }
+    /// The checksum that the record at off came with.
+    fn sum(&self, off: u64) -> u32 {
+        rd32(self.bytes((off / SEG) as usize, off % SEG + 12, off % SEG + 16))
+    }
+    /// How far the segments go now, oldest first, without those that have no records. Everything about a collection that is locked is
+    /// in front of that.
+    pub fn points(&self) -> Vec<Point> {
+        let _t = self.tail.lock().unwrap();
+        let all = self.segs.iter().map(|s| Point { seq: s.seq.load(Acquire), pos: s.used.load(Relaxed), chain: s.chain.load(Relaxed) });
+        let mut all: Vec<Point> = all.filter(|p| p.seq != 0 && p.pos as u64 > SHDR).collect();
+        all.sort_unstable_by_key(|p| p.seq);
+        all
+    }
+    /// Is this segment still there, by its number?
+    pub fn holds(&self, seq: u64) -> bool {
+        self.segs.iter().any(|s| s.seq.load(Acquire) == seq)
+    }
+    /// What lies before these points, which open() has looked at.
+    pub fn known(&self, points: &Points) -> Known {
+        let at: HashMap<u64, u32> = points.from.iter().map(|p| (p.seq, p.pos)).collect();
+        Known(self.segs.iter().map(|s| at.get(&s.seq.load(Relaxed)).copied().unwrap_or(0)).collect())
+    }
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
         // SAFETY: off came from a record written by put() or accepted by valid(). Segments are unmapped only once no
@@ -1021,11 +1105,11 @@ impl Log {
             t.window = end;
         }
         let off = t.slot as u64 * SEG + t.pos;
+        let mut sum = sum;
         // SAFETY: [off, off+size) is in the window, past everything published, and we hold the tail lock.
         unsafe {
             let p = self.addr(off);
             let mut at = p.add(RHDR);
-            let mut sum = sum;
             std::ptr::copy_nonoverlapping(new.data.as_ptr(), at, new.data.len());
             if let Some(s) = stamp {
                 at = at.add(new.data.len());
@@ -1043,6 +1127,7 @@ impl Log {
         }
         t.pos += size;
         let s = &self.segs[t.slot];
+        s.chain.store(chained(s.chain.load(Relaxed), sum), Relaxed);
         // whoever reads the log without its lock may go up to here
         s.used.store(t.pos as u32, Release);
         match new.kind & 3 {
@@ -1255,6 +1340,7 @@ impl Log {
         i.used.store(SHDR as u32, Relaxed);
         i.live.store(0, Relaxed);
         i.tomb.store(0, Relaxed);
+        i.chain.store(0, Relaxed);
         i.seq.store(t.seq + 1, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, SHDR, file, true);
         (t.window, t.pushed, t.old) = (CHUNK, SHDR, false);
@@ -1577,7 +1663,7 @@ mod tests {
     fn flushes_by_others_are_told() {
         let dir = std::env::temp_dir().join(format!("sandpiperdb-log-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let log = Log::open(dir.to_str().unwrap(), None, |_, _, _| {}, |_| {}).unwrap();
+        let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
         let (tell, told) = mpsc::channel();
         std::thread::scope(|s| {
             s.spawn(|| log.sync_loop(|| tell.send(log.synced()).unwrap()));
@@ -1604,7 +1690,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let open = || {
             let n = std::cell::Cell::new(0);
-            let log = Log::open(dir.to_str().unwrap(), None, |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
+            let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
             (log, n.get())
         };
         let (log, _) = open();
@@ -1631,7 +1717,7 @@ mod tests {
     fn refuses_only_what_is_newer() {
         let dir = std::env::temp_dir().join(format!("sandpiperdb-format-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let open = |n: &mut usize| Log::open(dir.to_str().unwrap(), None, |_, _, _| *n += 1, |_| {}).unwrap();
+        let open = |n: &mut usize| Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| *n += 1, |_| {}).unwrap();
         let log = open(&mut 0);
         log.put(NOTE, 0, 0, &[5, 0, 0, 0, 0]).unwrap();
         log.sync();
@@ -1674,7 +1760,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sandpiperdb-older-{}", std::process::id()));
         for format in [0, 1] {
             std::fs::create_dir_all(&dir).unwrap();
-            let open = |n: &mut usize| Log::open(dir.to_str().unwrap(), None, |_, _, _| *n += 1, |_| {}).unwrap();
+            let open = |n: &mut usize| Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| *n += 1, |_| {}).unwrap();
             let log = open(&mut 0);
             log.replicate();
             log.allow(Some(1));
@@ -1756,7 +1842,7 @@ mod tests {
         [&here, &there].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
         let open = |dir: &Path, cut: Option<u64>| {
             let n = std::cell::Cell::new(0);
-            let log = Log::open(dir.to_str().unwrap(), cut, |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
+            let log = Log::open(dir.to_str().unwrap(), cut, &mut [], |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
             log.replicate();
             log.allow(Some(1));
             (log, n.get())
@@ -1797,7 +1883,7 @@ mod tests {
     fn half_a_group_never_happened() {
         let dir = std::env::temp_dir().join(format!("sandpiperdb-half-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let open = |kept: &mut usize| Log::open(dir.to_str().unwrap(), None, |_, _, _| *kept += 1, |_| {}).unwrap();
+        let open = |kept: &mut usize| Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| *kept += 1, |_| {}).unwrap();
         let data = |n: usize| {
             let mut o = vec![];
             let d = o.begin();

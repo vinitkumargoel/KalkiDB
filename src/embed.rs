@@ -518,6 +518,9 @@ impl Drop for Engine {
         }
         self.srv.cursors.lock().unwrap_or_else(|e| e.into_inner()).clear();
         while gate::open().is_some() {}
+        if !std::thread::panicking() && !fail::failed() {
+            self.srv.db.save_indexes(true);
+        }
         self.srv.db.clear();
         self.own.seen.clear();
         if fail::failed() {

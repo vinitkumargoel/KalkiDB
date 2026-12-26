@@ -1,14 +1,15 @@
-//! Builds the lookup tables and indexes of every collection when a database opens. All cores share the work: the table of _ids and
+//! Loads the lookup tables and indexes of every collection when a database opens, or builds those that were not saved. All cores share the work: the table of _ids and
 //! each index of a collection are jobs of their own, so that one large collection keeps more than one core busy.
 //!
 //! An index needs memory beside what it keeps while its keys are sorted. When little is left, one is built after the other.
 use crate::err::*;
 use crate::ids::Ids;
 use crate::index::{Def, Index};
-use crate::log::Log;
+use crate::log::{Log, Points};
+use crate::saved::Found;
 use crate::store::{Coll, Data};
 use crate::{collation, work};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -20,7 +21,8 @@ const SAMPLE: usize = 64;
 /// A collection that is not ready yet.
 struct Part {
     coll: Arc<Coll>,
-    ids: Mutex<Option<(Ids, u64)>>,
+    /// None once they are where they belong, too.
+    ids: Mutex<Option<Ids>>,
     idx: Mutex<Vec<Option<Index>>>,
     /// Jobs still to be done.
     left: AtomicUsize,
@@ -74,42 +76,23 @@ fn need(d: &Data, log: &Log, def: &Def) -> u64 {
     bytes * d.ids.count as u64 / docs.max(1)
 }
 
-/// Fills collections whose record ids are known from the log. `last` is called for each of them when its indexes are there.
-pub fn all(log: &Log, colls: Vec<(Arc<Coll>, Vec<Def>)>, last: impl Fn(&Coll, &mut Data) + Sync) -> Res<()> {
-    let mut parts = vec![];
-    for (coll, defs) in colls {
-        let n = {
-            let mut d = coll.write();
-            d.ids.recovered(coll.capped.is_some());
-            d.ids.count
-        };
-        parts.push((n, Part { coll, ids: Mutex::default(), idx: Mutex::new(defs.iter().map(|_| None).collect()), left: AtomicUsize::new(1 + defs.len()) }, defs));
-    }
-    // the largest first, so that no core is left with one of those at the end
-    parts.sort_by_key(|p| std::cmp::Reverse(p.0));
-    let mut jobs = VecDeque::new();
-    let mut all = vec![];
-    for (i, (_, part, defs)) in parts.into_iter().enumerate() {
-        jobs.push_back((i, Job::Ids));
-        jobs.extend(defs.into_iter().enumerate().map(|(n, d)| (i, Job::Index(n, d))));
-        all.push(part);
-    }
+/// What was saved of collections, by their ids, and how far the log agrees with it.
+pub type Saved = HashMap<u32, (Found, Points)>;
+
+/// Does all jobs on all cores, from the first on, until one fails.
+fn share<T: Send>(jobs: impl IntoIterator<Item = T>, f: impl Fn(T) -> Res<()> + Sync) -> Res<()> {
+    let jobs: VecDeque<T> = jobs.into_iter().collect();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len());
-    let (jobs, room, fail) = (Mutex::new(jobs), Room::default(), Mutex::new(None));
+    let (jobs, fail) = (Mutex::new(jobs), Mutex::new(None));
     let own = crate::own::own();
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
                 crate::own::enter(own);
                 while fail.lock().unwrap().is_none() {
-                    let Some((i, job)) = jobs.lock().unwrap().pop_front() else { return };
-                    let part = &all[i];
-                    if let Err(e) = part.work(log, job, &room) {
+                    let Some(j) = jobs.lock().unwrap().pop_front() else { return };
+                    if let Err(e) = f(j) {
                         fail.lock().unwrap().get_or_insert(e);
-                        return;
-                    }
-                    if part.left.fetch_sub(1, AcqRel) == 1 {
-                        part.finish(&last);
                     }
                 }
             });
@@ -117,7 +100,64 @@ pub fn all(log: &Log, colls: Vec<(Arc<Coll>, Vec<Def>)>, last: impl Fn(&Coll, &m
     });
     fail.into_inner().unwrap().map_or(Ok(()), Err)
 }
+/// Fills collections whose record ids are known from the log. `last` is called for each of them when its indexes are there.
+pub fn all(log: &Log, colls: Vec<(Arc<Coll>, Vec<Def>)>, mut saved: Saved, last: impl Fn(&Coll, &mut Data) + Sync) -> Res<()> {
+    let mut parts = vec![];
+    for (coll, defs) in colls {
+        let n = {
+            let mut d = coll.write();
+            d.ids.settle(coll.capped.is_some());
+            d.ids.count
+        };
+        let saved = saved.remove(&coll.id);
+        parts.push((n, Part { coll, ids: Mutex::default(), idx: Mutex::new(defs.iter().map(|_| None).collect()), left: AtomicUsize::new(0) }, defs, saved));
+    }
+    // those of collections that are no more
+    saved.values().for_each(|(f, _)| f.delete());
+    // the largest first, so that no core is left with one of those at the end
+    parts.sort_by_key(|p| std::cmp::Reverse(p.0));
+    let there: Mutex<Vec<bool>> = Mutex::new(vec![false; parts.len()]);
+    share(parts.iter().enumerate().filter_map(|(i, (_, p, defs, saved))| Some((i, p, defs, saved.as_ref()?))), |(i, part, defs, (found, points))| {
+        there.lock().unwrap()[i] = part.load(log, defs, found, points);
+        Ok(())
+    })?;
+    let mut jobs = vec![];
+    let mut all = vec![];
+    for (i, ((_, mut part, defs, _), there)) in parts.into_iter().zip(there.into_inner().unwrap()).enumerate() {
+        let had = jobs.len();
+        if !there {
+            jobs.push((i, Job::Ids));
+        }
+        let lacks = part.idx.get_mut().unwrap().iter().map(Option::is_none);
+        jobs.extend(lacks.zip(defs).enumerate().filter(|(_, (lacks, _))| *lacks).map(|(n, (_, d))| (i, Job::Index(n, d))));
+        *part.left.get_mut() = jobs.len() - had;
+        if jobs.len() == had {
+            part.finish(&last);
+        }
+        all.push(part);
+    }
+    let room = Room::default();
+    share(jobs, |(i, job)| {
+        let part = &all[i];
+        part.work(log, job, &room)?;
+        if part.left.fetch_sub(1, AcqRel) == 1 {
+            part.finish(&last);
+        }
+        Ok(())
+    })
+}
 impl Part {
+    /// Takes what was saved. False: that is nothing, and the file goes.
+    fn load(&self, log: &Log, defs: &[Def], found: &Found, points: &Points) -> bool {
+        let mut d = self.coll.write();
+        let had = collation::under(d.rule, || found.load(&self.coll, &mut d, log, defs, points));
+        let mut idx = self.idx.lock().unwrap();
+        had.map(|had| had.into_iter().for_each(|(n, i)| idx[n] = Some(i))).or_else(|| {
+            found.delete();
+            None
+        })
+        .is_some()
+    }
     fn work(&self, log: &Log, job: Job, room: &Room) -> Res<()> {
         let d = self.coll.read();
         match job {
@@ -133,9 +173,9 @@ impl Part {
     /// Puts everything in its place, the indexes in the order they were made.
     fn finish(&self, last: impl Fn(&Coll, &mut Data)) {
         let mut d = self.coll.write();
-        let (ids, bytes) = self.ids.lock().unwrap().take().unwrap();
-        d.ids.join(ids);
-        d.bytes = bytes;
+        if let Some(ids) = self.ids.lock().unwrap().take() {
+            d.ids.join(ids);
+        }
         d.idx.extend(self.idx.lock().unwrap().drain(..).flatten());
         self.coll.note(&d);
         last(&self.coll, &mut d);

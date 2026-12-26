@@ -1108,5 +1108,6 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         r = r.and(x);
     }
     srv.db.log.close();
+    srv.db.save_indexes(true);
     r
 }

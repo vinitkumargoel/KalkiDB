@@ -50,7 +50,9 @@ you need users, replicas or shards. You can change your mind: close the one, and
   `--replSet rs0` on that port.
 - **Backups:** the command `createBackup` copies the open directory to a new one while threads go on writing: `client.admin.command("createBackup",
   backupDir="/data/backup-monday")` in Python. [How it works and how to restore](backups.md)
-- **Opening reads the data once** to rebuild the indexes: 0.4 seconds for a million small documents. Indexes stay in memory, 11 MB in that case.
+- **Opening reads the data once** to check it, and builds the indexes if they weren't saved: at most 0.4 seconds for a million small documents. Indexes
+  stay in memory, 11 MB in that case. Closing saves them in the directory (`.idx` files, [more](limits.md)), which takes a fifth of a second for 3 million
+  documents with three indexes.
 - **After a fork**, only the parent can go on. Open the directory in the child, once the parent has closed it.
 - **When the disk fails, the program goes on** and only that database stops: every command on it gets the error with code 39 (`FileStreamFailed`), also those
   that wait or only read, because going on could lose what was confirmed. Close it and open the directory again to see what is saved. A command that got
