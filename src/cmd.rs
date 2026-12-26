@@ -759,6 +759,9 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
         }
         _ => None,
     };
+    if filter.computes() && proj.as_ref().is_some_and(Proj::positional) {
+        return err(224, "$expr is not allowed in this context");
+    }
     let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0));
     if skip < 0 {
         return err(51024, format!("BSON field 'skip' value must be >= 0, actual value '{skip}'"));
@@ -815,7 +818,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             cx.run.keys = 1;
             if let Some(rid) = d.find_id(&srv.db.log, &id) {
                 o.raw(DOC, b"0", &[]);
-                exec::emit(d.doc(&srv.db.log, rid).unwrap(), &proj, &M::True, o)?;
+                exec::emit(d.doc(&srv.db.log, rid).unwrap(), &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
                 cx.run.docs = 1;
                 cx.nret = 1;
             }
@@ -900,7 +903,7 @@ impl Cur {
                 let m = if p.is_some() { c.q.filter.clone() } else { M::True };
                 c.each(db, &mut cx.run, &mut |_, d| {
                     o.raw(DOC, &idx(i), &[]);
-                    exec::emit(d, p, &m, o)?;
+                    exec::emit(d, p, &m, o).map_err(|e| e.during("find", &self.ns))?;
                     i += 1;
                     Ok(i < n && o.len() - start < BATCH_BYTES)
                 })?;
@@ -1251,12 +1254,48 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 struct Changed {
     modified: bool,
 }
-fn put(db: &Db, c: &Coll, d: &mut Data, rid: u32, old: &[u8], new: &[u8]) -> Res<Changed> {
+fn put(db: &Db, c: &Coll, d: &mut Data, rid: u32, old: &[u8], (new, forced): &(Vec<u8>, bool)) -> Res<Changed> {
     if new == old {
-        return Ok(Changed { modified: false });
+        return Ok(Changed { modified: *forced });
     }
     d.replace(&db.log, c, rid, new)?;
     Ok(Changed { modified: true })
+}
+/// Checks the shape of every statement of an update before the first one runs.
+fn check_updates(cx: &Cx) -> Res<()> {
+    for s in cx.docs("updates")?.0 {
+        for e in iter(s) {
+            let want = match (e.key, e.t) {
+                (b"q", t) if t != DOC => "object",
+                (b"u", t) if t != DOC && t != ARRAY => return err(PARSE, "Update argument must be either an object or an array"),
+                (b"arrayFilters", ARRAY) => match iter(e.v).find(|x| x.t != DOC && x.t != NULL) {
+                    Some(x) => return wrong_type(&format!("update.updates.arrayFilters.{}", String::from_utf8_lossy(x.key)), x.t, "object"),
+                    None => continue,
+                },
+                (b"arrayFilters", t) if t != NULL => "array",
+                (b"hint", t) if t != DOC && t != STR => return err(PARSE, "Hint must be a string or an object"),
+                (b"multi" | b"upsert", STR | DOC | ARRAY) => "bool",
+                _ => continue,
+            };
+            return wrong_type(&format!("update.updates.{}", String::from_utf8_lossy(e.key)), e.t, want);
+        }
+        for k in ["q", "u"] {
+            if get(s, k.as_bytes()).is_none() {
+                return err(40414, format!("BSON field 'update.updates.{k}' is missing but a required field"));
+            }
+        }
+    }
+    Ok(())
+}
+fn wrong_type<T>(field: &str, t: u8, want: &str) -> Res<T> {
+    err(TYPE, format!("BSON field '{field}' is the wrong type '{}', expected type '{want}'", type_name(t)))
+}
+/// The sort of a statement that changes one document.
+fn first_by(d: &[u8]) -> Res<expr::SortSpec> {
+    match get(d, b"sort") {
+        Some(s) if s.t == DOC => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
+        _ => sort(d, "sort"),
+    }
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
 fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
@@ -1285,6 +1324,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut errs = WriteErrors::default();
     let mut ups: Vec<u8> = vec![];
     let mut nups = 0;
+    check_updates(cx)?;
     if cx.srv.auth && cx.docs("updates")?.0.any(|s| opt_bool(s, "upsert", false)) {
         cx.need(On::Ns(cx.db, name), "insert")?;
     }
@@ -1301,8 +1341,15 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 if !vars.is_empty() {
                     filter.bind(&vars);
                 }
-                let Some(u) = get(s, b"u") else { return err(40414, "BSON field 'update.updates.u' is missing but a required field") };
-                let mut u = Update::parse(&u, get(s, b"arrayFilters"))?;
+                let many = opt_bool(s, "multi", false);
+                let up = opt_bool(s, "upsert", false);
+                if up {
+                    no_expr(&filter)?;
+                }
+                if many && get(s, b"sort").is_some_and(|x| x.t == DOC) {
+                    return err(PARSE, "Cannot specify sort with multi=true");
+                }
+                let mut u = Update::parse(&get(s, b"u").unwrap(), get(s, b"arrayFilters"))?;
                 let mut vars = vars;
                 if let Some(c) = get(s, b"c") {
                     if !matches!(u, Update::Pipe(_)) {
@@ -1311,12 +1358,11 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     vars.extend(c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?);
                 }
                 u.bind(&vars);
-                let many = opt_bool(s, "multi", false);
-                let up = opt_bool(s, "upsert", false);
                 if many && matches!(u, Update::Replace(_)) {
                     return err(PARSE, "multi update is not supported for replacement-style update");
                 }
-                let q = Query { filter, hint: hint(s), sort: sort(s, "sort")?, ..Default::default() };
+                let q = Query { filter, hint: hint(s), sort: first_by(s)?, ..Default::default() };
+                let failed = |e: Err| e.writing("update");
                 loop {
                     let mut hits = 0;
                     if let Some(c) = cx.srv.db.coll(&ns)? {
@@ -1328,25 +1374,28 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                             let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
                             let mut changed = 0;
                             exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
-                                let (new, wrote) = u.apply(old, &q.filter, false)?;
-                                changed += (put(db, &c, d, rid, old, &new)?.modified | wrote) as i64;
+                                let new = u.apply(old, &q.filter, false)?;
+                                changed += put(db, &c, d, rid, old, &new)?.modified as i64;
                                 hits += 1;
                                 Ok(())
-                            })?;
+                            })
+                            .map_err(failed)?;
                             modified += changed;
                         } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
-                            let (new, wrote) = u.apply(old, &q.filter, false)?;
-                            Ok(put(db, &c, d, rid, old, &new)?.modified | wrote)
-                        })? {
+                            let new = u.apply(old, &q.filter, false)?;
+                            put(db, &c, d, rid, old, &new)
+                        })
+                        .map_err(failed)?
+                        {
                             hits = 1;
-                            modified += x as i64;
+                            modified += x.modified as i64;
                         }
                     }
                     if hits > 0 || !up {
                         n += hits;
                         return Ok(());
                     }
-                    if let Some(new) = upsert(cx, &ns, &u, &q)? {
+                    if let Some(new) = upsert(cx, &ns, &u, &q).map_err(failed)? {
                         n += 1;
                         let id = get(&new, b"_id").unwrap();
                         let d = ups.begin_el(DOC, &idx(nups));
@@ -1365,6 +1414,9 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         };
         if let Err(e) = r {
+            if matches!(e.code, 40323 | 40324) || e.msg == "Cannot specify sort with multi=true" || e.msg.starts_with("Each element of the 'pipeline'") {
+                return Err(e); // no pipeline at all
+            }
             errs.add(cx.name, i, e)?;
             if ordered {
                 break;
@@ -1410,8 +1462,9 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 };
                 let db = &cx.srv.db;
                 let Some(c) = db.coll(&ns)? else { return Ok(()) };
+                let failed = |e: Err| e.writing("delete");
                 if limit == 1 {
-                    n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, _| d.remove(&db.log, &c, rid))?.is_some() as i64;
+                    n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, _| d.remove(&db.log, &c, rid)).map_err(failed)?.is_some() as i64;
                     return Ok(());
                 }
                 if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
@@ -1421,6 +1474,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     n += 1;
                     d.remove(&db.log, &c, rid)
                 })
+                .map_err(failed)
             };
             match one() {
                 Err(e) if e.code == MOVED && cx.run.changes == before => {} // look the collection up again
@@ -1440,14 +1494,26 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     errs.finish(o);
     Ok(())
 }
+fn no_expr(filter: &M) -> Res<()> {
+    if filter.computes() { err(224, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
+}
 fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (b, ns) = (cx.body, cx.ns()?);
     let name = cx.arg.as_str().unwrap();
     writable(name)?;
+    for (k, t, want) in [("query", DOC, "object"), ("fields", DOC, "object"), ("arrayFilters", ARRAY, "array")] {
+        if let Some(e) = get(b, k.as_bytes()).filter(|e| e.t != t && e.t != NULL) {
+            return wrong_type(&format!("{}.{k}", cx.name), e.t, want);
+        }
+    }
+    if let Some(x) = get(b, b"arrayFilters").iter().flat_map(|f| f.items()).find(|x| x.t != DOC && x.t != NULL) {
+        return wrong_type(&format!("{}.arrayFilters.{}", cx.name, String::from_utf8_lossy(x.key)), x.t, "object");
+    }
     let filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
     let (remove, new, up) = (opt_bool(b, "remove", false), opt_bool(b, "new", false), opt_bool(b, "upsert", false));
     let u = match get(b, b"update") {
-        Some(_) if remove => return err(PARSE, "Cannot specify both an update and remove=true"),
+        Some(_) if remove => return err(PARSE, "Cannot specify both an 'update' and 'remove'=true"),
+        _ if remove && get(b, b"arrayFilters").is_some() => return err(PARSE, "Cannot specify 'arrayFilters' and 'remove'=true"),
         Some(u) => {
             let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
             u.bind(&cx.vars(b)?);
@@ -1457,7 +1523,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         None => return err(PARSE, "Either an update or remove=true must be specified"),
     };
     if remove && (up || new) {
-        return err(PARSE, if up { "Cannot specify both upsert=true and remove=true" } else { "Cannot specify both new=true and remove=true; 'remove' always returns the deleted document" });
+        return err(PARSE, if up { "Cannot specify both 'upsert'=true and 'remove'=true " } else { "Cannot specify both 'new'=true and 'remove'=true; 'remove' always returns the deleted document" });
     }
     for a in [remove.then_some("remove"), (!remove).then_some("update"), up.then_some("insert")].into_iter().flatten() {
         cx.need(On::Ns(cx.db, name), a)?;
@@ -1466,7 +1532,14 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
         _ => None,
     };
-    let q = Query { filter, sort: sort(b, "sort")?, hint: hint(b), ..Default::default() };
+    if new && proj.as_ref().is_some_and(|p| p.first) {
+        return bad("cannot use a positional projection and return the new document");
+    }
+    if up {
+        no_expr(&filter)?;
+    }
+    let q = Query { filter, sort: first_by(b)?, hint: hint(b), ..Default::default() };
+    let failed = |e: Err| e.writing("findAndModify");
     loop {
         let mark = o.len();
         let mut hit = false;
@@ -1484,12 +1557,13 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     exec::emit(old, &proj, &q.filter, o)?;
                     return d.remove(&db.log, &c, rid);
                 };
-                let (doc, _) = u.apply(old, &q.filter, false)?;
+                let doc = u.apply(old, &q.filter, false)?;
                 o.raw(DOC, b"value", &[]);
-                exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
+                exec::emit(if new { &doc.0 } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
                 put(db, &c, d, rid, old, &doc)?;
                 Ok(())
-            })?
+            })
+            .map_err(failed)?
             .is_some();
         }
         if hit {
@@ -1500,7 +1574,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut made = None;
         if up {
             let u = u.as_ref().unwrap();
-            made = upsert(cx, &ns, u, &q)?;
+            made = upsert(cx, &ns, u, &q).map_err(failed)?;
             if made.is_none() {
                 continue; // someone else inserted it first
             }

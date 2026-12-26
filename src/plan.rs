@@ -221,7 +221,7 @@ pub fn filter_fields(m: &M, out: &mut Vec<String>) -> bool {
             out.push(p.s.clone());
             !matches!(x, P::Exists | P::Elem(_) | P::Size(_) | P::Geo(..)) && !matches!(x, P::Type(t) if t.contains(&NULL))
         }
-        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Near(_) => false,
+        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Near(_) | M::Schema(_) => false,
     }
 }
 

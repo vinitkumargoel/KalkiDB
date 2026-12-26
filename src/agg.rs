@@ -1456,11 +1456,17 @@ pub fn parse_update(u: &El) -> Res<Vec<Stage>> {
     for s in iter(u.v) {
         let k = iter(s.v).next().map_or(&b""[..], |e| e.key);
         if s.t == DOC && !matches!(k, b"$set" | b"$addFields" | b"$unset" | b"$project" | b"$replaceRoot" | b"$replaceWith") {
+            if let Err(e) = parse(u)
+                && matches!(e.code, 40323 | 40324)
+            {
+                return Err(e); // no stage at all
+            }
             return err(72, format!("{} is not allowed to be used within an update", String::from_utf8_lossy(k)));
         }
     }
     parse(u)
 }
+/// The document that the stages make, without an _id if they drop it.
 pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
     let mut d = old.to_vec();
     for s in p {
@@ -1477,14 +1483,6 @@ pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
             }
             _ => {}
         }
-        d = o;
-    }
-    if let (Some(id), None) = (get(old, b"_id"), get(&d, b"_id")) {
-        let mut o = Vec::with_capacity(d.len() + 24);
-        let a = o.begin();
-        o.el(&id);
-        iter(&d).for_each(|e| o.el(&e));
-        o.end(a);
         d = o;
     }
     Ok(d)
