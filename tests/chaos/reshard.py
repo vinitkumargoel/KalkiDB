@@ -134,6 +134,34 @@ def a_database_moves_between_read_and_write(cx):
 
 
 @test("Sharding")
+def a_move_outlives_its_shards(cx):
+    """The shard a piece comes from, or goes to, dies in the middle and comes back. The move goes on by itself, and nothing is lost."""
+    rs = cx.sharded()
+    c = rs.client(w="majority")
+    rs.admin({"shardCollection": "app.m", "key": {"_id": 1}})
+    n = 60_000
+    c.app.m.insert_many([{"_id": i, "x": "x" * 1000} for i in range(n)])  # the driver fills a message of 48 MB
+    bad, at = [], c.config.chunks.find_one()["shard"]
+    for turn in range(4):
+        to = "shard1" if at == "shard0" else "shard0"
+        dying = next(s for s in rs.sets if s.name == (at if turn % 2 else to)).servers[0]
+        killer = threading.Timer(cx.R.uniform(0, 0.4), dying.kill)
+        killer.start()
+        back = threading.Timer(1.5, dying.start)
+        back.start()
+        try:
+            rs.admin({"moveChunk": "app.m", "find": {"_id": 0}, "to": to})
+        except PyMongoError as e:
+            bad.append(f"{'source' if turn % 2 else 'target'} died: {e!r}"[:300])
+        back.join()
+        at = c.config.chunks.find_one()["shard"]
+        there = c.app.m.count_documents({})
+        if there != n:
+            bad.append(f"{there} of {n} documents after move {turn}")
+    return bad
+
+
+@test("Sharding")
 def what_one_shard_has_shown_the_other_shows(cx):
     """A transaction writes to both shards. Once a linearizable read has seen it on one, the next one sees it on the other."""
     rs = cx.sharded()

@@ -89,6 +89,8 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     };
     std::thread::Builder::new().name("moving".into()).stack_size(8 << 20).spawn(run).map(|_| ()).or_else(|e| err(8, e.to_string()))
 }
+/// Begins what is said when the other shard of a move could not be reached, so that the move is worth another try.
+pub const AWAY: &str = "Data transfer error: ";
 /// Waits until a chunk has caught up, or, when told of the last change, until that has come over. Answers with how far it is.
 pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let id = cx.arg.as_str().unwrap_or("");
@@ -123,7 +125,7 @@ pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(e) = &s.failed {
         // it was somebody else who could not be reached: asking this server again would not help
         let away = mesh::lost(e.code) || mesh::deposed(e.code);
-        return Err(if away { Err { code: 125, ..e.clone() } } else { e.clone() });
+        return Err(if away { Err { code: 125, msg: format!("{AWAY}{}", e.msg), extra: vec![] } } else { e.clone() });
     }
     if s.done && !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");
@@ -183,7 +185,12 @@ impl Take {
             let (lo, hi) = (key.bound(min), key.bound(max));
             // when they were here before, somebody may still be reading them
             let me = shard.name(mesh::srv().unwrap())?;
+            let end = Instant::now() + Duration::from_secs(10);
             while shard.in_use(&self.ns, &me, &lo, &hi) {
+                if Instant::now() > end {
+                    // a cursor that a dead router left can stay for minutes
+                    return err(262, format!("documents of {} that were here before are still being read", self.ns));
+                }
                 self.stopped()?;
                 std::thread::sleep(Duration::from_millis(20));
             }
