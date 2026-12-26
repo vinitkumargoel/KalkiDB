@@ -1,7 +1,7 @@
 //! Commands that look after collections: checking, measuring, converting and rebuilding them.
 use crate::bson::*;
-use crate::cmd::{Cx, Need, Spec};
 use crate::collation;
+use crate::cmd::{Cx, Need, Spec};
 use crate::err::*;
 use crate::exec::check_live;
 use crate::hash::{Md5, hex};
@@ -401,9 +401,7 @@ fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     for e in iter(cx.body).skip(1).filter(|e| !crate::cmd::generic(e.key)) {
         let k = String::from_utf8_lossy(e.key);
         match &*k {
-            "maxCount" | "maxSize" | "maxDocsPerBatch" | "maxBatchTimeMillis" if !e.is_num() => {
-                return err(TYPE, format!("BSON field '.{k}' is the wrong type '{}', expected types '[decimal, int, double, long]'", type_name(e.t)));
-            }
+            "maxCount" | "maxSize" | "maxDocsPerBatch" | "maxBatchTimeMillis" if !e.is_num() => return err(TYPE, format!("BSON field '.{k}' is the wrong type '{}', expected types '[decimal, int, double, long]'", type_name(e.t))),
             "maxDocsPerBatch" | "maxBatchTimeMillis" if e.as_f64() < 1.0 => return bad(format!("BSON field '{k}' value must be >= 1, actual value '{}'", e.as_i64().unwrap_or(0))),
             "validateMode" => match e.as_str() {
                 Some("dataConsistency" | "dataConsistencyAndMissingIndexKeysCheck") => {}
@@ -416,7 +414,11 @@ fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             _ => {}
         }
     }
-    let list = if one { vec![the(cx, NS_NOT_FOUND, |n| format!("Collection {} not found", n.split_once('.').map_or(n, |x| x.1)))?] } else { crate::admin::colls(&cx.srv.db, cx.db)? };
+    let list = if one {
+        vec![the(cx, NS_NOT_FOUND, |n| format!("Collection {} not found", n.split_once('.').map_or(n, |x| x.1)))?]
+    } else {
+        crate::admin::colls(&cx.srv.db, cx.db)?
+    };
     if list.is_empty() && cx.db != "admin" {
         return err(NS_NOT_FOUND, format!("Database {} not found", cx.db));
     }
@@ -507,16 +509,7 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         .collect();
     o.bool("valid", errors.is_empty());
     o.bool("repaired", broken && errors.is_empty());
-    o.str(
-        "repairMode",
-        if repair {
-            "FixErrors"
-        } else if multikey {
-            "AdjustMultikey"
-        } else {
-            "None"
-        },
-    );
+    o.str("repairMode", if repair { "FixErrors" } else if multikey { "AdjustMultikey" } else { "None" });
     o.str("ns", &ns);
     o.raw(BIN, b"uuid", &crate::store::uuid(&c.uuid));
     let kept = c.options();
@@ -524,7 +517,10 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(k) if !meta && kept.level != Some(Level::Off) => misfits(cx, &d, k)?,
         _ => 0,
     };
-    let warning = format!("Detected one or more documents not compliant with the collection's schema with '{}' validation action. Check logs for log id 5363500.", kept.action.unwrap_or(Action::Error).name());
+    let warning = format!(
+        "Detected one or more documents not compliant with the collection's schema with '{}' validation action. Check logs for log id 5363500.",
+        kept.action.unwrap_or(Action::Error).name()
+    );
     o.raw(ARRAY, b"warnings", &V::array((misfits > 0).then(|| V::str(&warning))).b);
     o.raw(ARRAY, b"errors", &V::array(errors.iter().map(|e| V::str(e))).b);
     o.raw(ARRAY, b"extraIndexEntries", EMPTY);

@@ -8,7 +8,7 @@ MongoDB's own drivers, `mongosh`, `mongodump` and `mongorestore` work with it.
 ## Build and run
 
 ```bash
-cargo build --release                          # about 35 seconds on 4 cores
+cargo build --release                          # about 3 minutes
 ./target/release/sandpiperdb --dbpath ./data --port 27017
 ```
 
@@ -22,21 +22,21 @@ some options are refused or some answers differ. What isn't supported is refused
 
 | Area | Works | Partly | Not yet | Cases passed |
 | --- | ---: | ---: | ---: | ---: |
-| Reading and writing | 9 | 3 | 1 | 341 of 358 |
-| Other commands | 48 | 27 | 3 | 1,489 of 1,609 |
-| Query and projection operators | 27 | 9 | 1 | 575 of 680 |
-| Update operators | 18 | 5 | 0 | 818 of 834 |
-| Aggregation stages | 2 | 27 | 14 | 172 of 589 |
-| Accumulators | 0 | 21 | 4 | 175 of 380 |
-| Window functions | 0 | 24 | 12 | 133 of 567 |
-| Expression operators | 1 | 131 | 38 | 2,265 of 4,102 |
-| Aggregation variables | 1 | 3 | 3 | 6 of 16 |
-| Index types and options | 9 | 7 | 2 | 386 of 492 |
-| Collection types, validation and collation | 10 | 8 | 0 | 513 of 540 |
-| BSON types | 10 | 14 | 1 | 414 of 471 |
+| Reading and writing | 10 | 2 | 1 | 342 of 358 |
+| Other commands | 59 | 19 | 0 | 1,559 of 1,609 |
+| Query and projection operators | 29 | 8 | 0 | 611 of 680 |
+| Update operators | 18 | 5 | 0 | 819 of 834 |
+| Aggregation stages | 26 | 17 | 0 | 559 of 589 |
+| Accumulators | 12 | 13 | 0 | 341 of 380 |
+| Window functions | 36 | 0 | 0 | 567 of 567 |
+| Expression operators | 1 | 132 | 37 | 2,266 of 4,102 |
+| Aggregation variables | 3 | 2 | 2 | 10 of 16 |
+| Index types and options | 11 | 7 | 0 | 438 of 492 |
+| Collection types, validation and collation | 10 | 8 | 0 | 522 of 540 |
+| BSON types | 11 | 13 | 1 | 415 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 10 | 7 | 4 | 838 of 930 |
-| **Total** | **188** | **287** | **83** | **8,916 of 12,362** |
+| Large features and tools | 14 | 6 | 1 | 849 of 930 |
+| **Total** | **283** | **233** | **42** | **10,089 of 12,362** |
 
 ## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 
@@ -93,9 +93,12 @@ Run it with `tests/bench/run.py`; its first lines say how.
   [docs/replication.md](docs/replication.md) lists where they differ from MongoDB's. A MongoDB server cannot be a member of one.
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds and 45 MB.
-- **Indexes:** geo. So `$near` and `$geoNear`, which demand a geo index, give an error; `$geoWithin` and `$geoIntersects` work.
-  Text search works, but not yet its scores.
+- **Being added:** text search scores and `mapReduce`.
+- **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
+  MongoDB's own storage engine and locks. The log goes to standard error, so there is no log rotation.
 - No compression of data files.
+- **Nothing is spilled to disk.** A stage that sorts or groups may hold 512 MB, and all of them a third of the machine's memory; past that
+  the query fails, also with `allowDiskUse`. The memory goes back to the system about a second after the query.
 - **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,
   `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.
 - At most 512 GB of data files.
@@ -114,6 +117,7 @@ Run it with `tests/bench/run.py`; its first lines say how.
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
+| `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](tests/harness/README.md)) |

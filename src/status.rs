@@ -6,8 +6,8 @@ use crate::err::*;
 use crate::exec::now_ms;
 use crate::server;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering::*};
 
 pub const BYTES_IN: usize = 16; // what comes before keeps two threads off one cache line
 pub const BYTES_OUT: usize = 17;
@@ -121,13 +121,16 @@ pub enum Event {
     KeysSorted,
     /// Cursors that ended after more than one batch.
     LongCursor,
+    /// Reads that took the default the administrator set, outside of transactions and inside.
+    ReadDefault,
+    TxnReadDefault,
     /// Seven more: cursors by how long they were open.
     CursorLife,
     MechsAsked,
     /// Six for each way to sign in, X509 first: speculative ones and others, each with all, then those that succeeded.
     SignIn = Event::CursorLife as isize + 7,
 }
-static EVENTS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
+static EVENTS: [AtomicU64; 48] = [const { AtomicU64::new(0) }; 48];
 /// How long cursors were open: up to how many seconds, and the name of the counter.
 const LIVES: [(u64, &str); 7] = [
     (1, "metrics/cursor/lifespan/lessThan1Second"),
@@ -183,54 +186,9 @@ pub fn signed_in(mech: &str, early: bool, ok: Option<bool>) {
 
 /// The stages of pipelines, counted by use.
 pub const STAGES: &[&str] = &[
-    "$addFields",
-    "$bucket",
-    "$bucketAuto",
-    "$changeStream",
-    "$changeStreamSplitLargeEvent",
-    "$collStats",
-    "$count",
-    "$currentOp",
-    "$densify",
-    "$documents",
-    "$facet",
-    "$fill",
-    "$geoNear",
-    "$graphLookup",
-    "$group",
-    "$indexStats",
-    "$limit",
-    "$listCachedAndActiveUsers",
-    "$listCatalog",
-    "$listClusterCatalog",
-    "$listLocalSessions",
-    "$listSampledQueries",
-    "$listSearchIndexes",
-    "$listSessions",
-    "$lookup",
-    "$match",
-    "$merge",
-    "$out",
-    "$planCacheStats",
-    "$project",
-    "$querySettings",
-    "$queryStats",
-    "$redact",
-    "$replaceRoot",
-    "$replaceWith",
-    "$sample",
-    "$search",
-    "$searchMeta",
-    "$set",
-    "$setWindowFields",
-    "$shardedDataDistribution",
-    "$skip",
-    "$sort",
-    "$sortByCount",
-    "$unionWith",
-    "$unset",
-    "$unwind",
-    "$vectorSearch",
+    "$addFields", "$bucket", "$bucketAuto", "$changeStream", "$changeStreamSplitLargeEvent", "$collStats", "$count", "$currentOp", "$densify", "$documents", "$facet", "$fill", "$geoNear", "$graphLookup", "$group", "$indexStats", "$limit", "$listCachedAndActiveUsers",
+    "$listCatalog", "$listClusterCatalog", "$listLocalSessions", "$listSampledQueries", "$listSearchIndexes", "$listSessions", "$lookup", "$match", "$merge", "$out", "$planCacheStats", "$project", "$querySettings", "$queryStats", "$redact", "$replaceRoot", "$replaceWith",
+    "$sample", "$search", "$searchMeta", "$set", "$setWindowFields", "$shardedDataDistribution", "$skip", "$sort", "$sortByCount", "$unionWith", "$unset", "$unwind", "$vectorSearch",
 ];
 static USED: [AtomicU64; STAGES.len()] = [const { AtomicU64::new(0) }; STAGES.len()];
 pub fn stage(name: &str) {
@@ -366,11 +324,7 @@ fn catalog(srv: &Server, all: bool, v: &mut HashMap<&str, V<'static>>) -> Res<()
         ("catalogStats/clustered", clustered),
         ("catalogStats/timeseries", series),
         ("catalogStats/views", views),
-        ("catalogStats/capped", capped),
-        ("catalogStats/internalCollections", own),
-        ("catalogStats/systemProfile", prof),
-        ("indexStats/count", total),
-    ] {
+        ("catalogStats/capped", capped), ("catalogStats/internalCollections", own), ("catalogStats/systemProfile", prof), ("indexStats/count", total)] {
         v.insert(k, V::i64(n));
     }
     for ((c, a), s) in FEATURES.iter().zip(sum) {
@@ -398,8 +352,11 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut v: HashMap<&str, V> = HashMap::new();
     let mut put = |k: &'static str, n: i64| _ = v.insert(k, V::i64(n));
     LEVELS.iter().enumerate().for_each(|(i, k)| put(k, n(LEVEL + i) as i64));
-    put("readConcernCounters/nonTransactionOps/noneInfo/implicitDefault/local", n(LEVEL) as i64);
-    put("readConcernCounters/transactionOps/noneInfo/implicitDefault/local", n(LEVEL + IN_TXN) as i64);
+    put("readConcernCounters/nonTransactionOps/noneInfo/implicitDefault/local", n(LEVEL).saturating_sub(event(Event::ReadDefault)) as i64);
+    put("readConcernCounters/transactionOps/noneInfo/implicitDefault/local", n(LEVEL + IN_TXN).saturating_sub(event(Event::TxnReadDefault)) as i64);
+    // (told apart by the default in force now)
+    put(match crate::state::read_default() { "majority" => "readConcernCounters/nonTransactionOps/noneInfo/CWRC/majority", "available" => "readConcernCounters/nonTransactionOps/noneInfo/CWRC/available", _ => "readConcernCounters/nonTransactionOps/noneInfo/CWRC/local" }, event(Event::ReadDefault) as i64);
+    put(if crate::state::read_default() == "majority" { "readConcernCounters/transactionOps/noneInfo/CWRC/majority" } else { "readConcernCounters/transactionOps/noneInfo/CWRC/local" }, event(Event::TxnReadDefault) as i64);
     LIVES.iter().enumerate().for_each(|(i, l)| put(l.1, EVENTS[Event::CursorLife as usize + i].load(Relaxed) as i64));
     for (k, e) in [
         ("metrics/cursor/moreThanOneBatch", Event::LongCursor),
@@ -440,8 +397,12 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("globalLock/activeClients/total", active);
     put("network/bytesIn", n(BYTES_IN) as i64);
     put("network/bytesOut", n(BYTES_OUT) as i64);
-    put("network/physicalBytesIn", n(BYTES_IN) as i64);
-    put("network/physicalBytesOut", n(BYTES_OUT) as i64);
+    let mut packed = vec![];
+    let d = packed.begin();
+    let saved = crate::compress::stats(&mut packed);
+    packed.end(d);
+    put("network/physicalBytesIn", n(BYTES_IN) as i64 - saved[0]);
+    put("network/physicalBytesOut", n(BYTES_OUT) as i64 - saved[1]);
     put("network/numRequests", n(REQUESTS) as i64);
     put("network/serviceExecutors/passthrough/threadsRunning", srv.stats.lock().unwrap().len() as i64);
     put("network/serviceExecutors/passthrough/clientsInTotal", conns);
@@ -520,6 +481,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     ways.iter().for_each(|(k, n)| _ = v.insert(k, V::i64(*n as i64)));
     v.insert("mem/supported", V::bool(true));
+    v.insert("network/compression", V::new(DOC, &packed));
     if wants("network") {
         let mut x = vec![];
         let d = x.begin();
@@ -567,6 +529,9 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if wants(name) && (l == shape || get(cx.body, name.as_bytes()).is_some()) {
             section(shape, &v, o);
         }
+    }
+    if srv.repl.is_some() && wants("defaultRWConcern") {
+        o.doc("defaultRWConcern", &crate::state::concerns(cx));
     }
     if let Some(r) = srv.repl.as_ref().filter(|_| wants("repl")) {
         let d = o.begin_el(DOC, b"repl");

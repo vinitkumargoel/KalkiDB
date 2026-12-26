@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::collation;
 use crate::err::*;
 use crate::expr::json;
+use crate::geokeys::{self, Geo};
 use crate::index::{Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
 use crate::project::Proj;
 use crate::query::{self, M, P, Path, key_str};
@@ -17,6 +18,7 @@ pub enum Kind {
     Hashed,
     Text(Box<Text>),
     Wild(Box<Wild>),
+    Geo(Box<Geo>),
 }
 pub struct Text {
     pub spec: Arc<text::Spec>,
@@ -52,6 +54,9 @@ fn wild(name: &str) -> Option<&str> {
 }
 /// Reads the key pattern of an index specification.
 pub fn fields(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
+    in_spec(d, pattern(d, k))
+}
+fn pattern(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
     let mut plugin: Option<&str> = None;
     for e in iter(k) {
         match e.t {
@@ -106,7 +111,7 @@ pub fn fields(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
         Some("wildcard") => return err(7246202, "No wildcard index field is specified for the wildcard index"),
         Some("geoHaystack") => return refuse("GeoHaystack indexes cannot be created in version 5.0 and above"),
         Some(_) if !wilds.is_empty() => return refuse("Can't use more than one index plugin for a single index."),
-        Some(p) => return refuse(format!("{p} indexes are not supported")),
+        Some(p) => Kind::Geo(Box::new(geokeys::parse(d, k, p)?)),
         None if wilds.is_empty() => Kind::Plain,
         None => Kind::Wild(Box::new(wildcard(d, &key, &wilds)?)),
     };
@@ -152,7 +157,12 @@ fn wildcard(d: &[u8], key: &[(Path, bool)], wilds: &[(usize, &str)]) -> Res<Wild
             // the other fields must be left out of it
             let out = |n: &str| covers(p.v, n) == Cover::None && (!under(n, "_id") || get(p.v, b"_id").is_some() || get(p.v, b"_id").is_none() && includes(p.v));
             if let Some(n) = others.find(|n| !out(n)) {
-                return err(if iter(p.v).all(|e| e.key == b"_id") { 7246210 } else { 7246209 }, format!("wildcardProjection paths must exclude all regular index fields, however '{n}'is not excluded"));
+                let paths = || iter(p.v).map(|e| String::from_utf8_lossy(e.key).into_owned()).filter(|p| p != "_id");
+                if includes(p.v) {
+                    let with = paths().find(|p| under(n, p) || under(p, n)).unwrap_or_default();
+                    return err(7246208, format!("Index Key and Wildcard Projection cannot contain overlapping fields, however '{n}' index field is overlapping with '{with}' wildcardProjection path"));
+                }
+                return err(if paths().any(|p| under(&p, n)) { 7246209 } else { 7246210 }, format!("wildcardProjection paths must exclude all regular index fields, however '{n}'is not excluded"));
             }
             Some((p.v.to_vec(), x))
         }
@@ -235,6 +245,13 @@ impl Wild {
 
 /// Refuses what MongoDB refuses in a new index. Def::parse is laxer, as it also reads what is stored.
 pub fn check(d: &[u8], def: &Def) -> Res<()> {
+    match refused(d, def) {
+        // these two are only met when the index is made
+        Err(e) if !matches!(e.code, 197 | 16764 | 31303 | 13103) && !e.msg.starts_with("Error in specification") => in_spec(d, Err(e)),
+        r => r,
+    }
+}
+fn refused(d: &[u8], def: &Def) -> Res<()> {
     let k = opt_doc(d, "key");
     let on_id = iter(k).count() == 1 && iter(k).next().is_some_and(|e| e.key == b"_id" && e.is_num() && e.as_f64().abs() == 1.0);
     if on_id {
@@ -272,6 +289,11 @@ pub fn check(d: &[u8], def: &Def) -> Res<()> {
         Some(s) if is_empty(s.v) => return refuse("Empty \"storageEngine\" options are invalid. Please remove the field or include valid options."),
         _ => {}
     }
+    for o in ["bits", "min", "max", "2dsphereIndexVersion", "coarsestIndexedLevel", "finestIndexedLevel"] {
+        if let Some(e) = get(d, o.as_bytes()).filter(|e| !e.is_num()) {
+            return err(TYPE, format!("The field '{o}' must be a number, but got {}", type_name(e.t)));
+        }
+    }
     if let Some(e) = get(d, b"hidden").filter(|e| e.t != BOOL) {
         return err(TYPE, format!("The field 'hidden' must be a bool, but got {}", type_name(e.t)));
     }
@@ -294,9 +316,11 @@ pub fn check(d: &[u8], def: &Def) -> Res<()> {
                 return refuse(format!("Index type 'wildcard' does not support the '{}' option", o.0));
             }
         }
-        Kind::Text(_) if def.rule.is_some() => {
-            return refuse(format!("Index type 'text' does not support collation: {}", shown(&def.rule.unwrap().to_doc())));
+        Kind::Text(_) | Kind::Geo(_) if def.rule.is_some() && iter(k).any(|e| matches!(e.as_str(), Some("text" | "2d"))) => {
+            let kind = iter(k).find_map(|e| e.as_str().map(str::to_string)).unwrap_or_default();
+            return refuse(format!("Index type '{kind}' does not support collation: {}", shown(&def.rule.unwrap().to_doc())));
         }
+        Kind::Geo(g) => geokeys::check(g, d, k)?,
         _ => {}
     }
     if def.key.len() > 32 {

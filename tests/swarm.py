@@ -80,7 +80,7 @@ class Round:
                     if R.random() < .6: d.c.create_index(x)
                     else: d.c.drop_index(x)
                 elif f == "rename":
-                    x = d[f"r{k}"]; x.insert_many([{"_id": i, "v": i} for i in range(R.choice([3, 300]))]); x.create_index("v"); x.rename(f"q{k}", dropTarget=True); n = d[f"q{k}"].count_documents({"v": {"$gte": 0}})
+                    x = d[f"r{k}"]; x.drop(); x.insert_many([{"_id": i, "v": i} for i in range(R.choice([3, 300]))]); x.create_index("v"); x.rename(f"q{k}", dropTarget=True); n = d[f"q{k}"].count_documents({"v": {"$gte": 0}})
                     if n not in (3, 300) or x.find_one() is not None: wrong(f"after a rename: {n}")
                 elif f == "churn":
                     x = d[f"t{R.randrange(3)}"]; x.insert_many([{"v": i, "p": "x" * R.randrange(3000)} for i in range(200)]); x.drop() if R.random() < .8 else None

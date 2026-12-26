@@ -3,9 +3,10 @@ use crate::auth::{self, Scram, X509};
 use crate::bson::*;
 use crate::check;
 use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, Who, op_kind, open_cursor, shown};
-use crate::collation;
 use crate::err::*;
-use crate::exec::{self, Query, Run, check_live, find_any, now_ms};
+use crate::exec::{self, find_any, Query, Run, check_live, now_ms};
+use crate::gate;
+use crate::{collation, compress};
 use crate::expr::json;
 use crate::index::Def;
 use crate::oplog;
@@ -18,7 +19,7 @@ use crate::status::{self, Event};
 use crate::store::{Coll, Data, Db, Profile, id_key, put_roles};
 use crate::users;
 use crate::{member, pull, repl, session, txn};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicI64, Ordering::*};
 use std::time::Duration;
 
@@ -75,6 +76,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "validate" => Spec(crate::upkeep::validate_coll, Ns("validate"), true),
         "compact" => Spec(compact, Ns("compact"), true),
         "fsync" => Spec(fsync, Cluster("fsync"), true),
+        "fsyncUnlock" => Spec(fsync_unlock, Cluster("unlock"), false),
         "profile" => Spec(set_profile, Signed, true),
         "currentOp" => Spec(current_op, Signed, true),
         "killOp" => Spec(kill_op, Signed, false),
@@ -100,35 +102,54 @@ fn start_session(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 // ---- connection and sign-in ----
 
+/// What tells a server without a replica set from others.
+static ALONE: LazyLock<[u8; 12]> = LazyLock::new(random_bytes);
+
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
     check::hello(cx.name, cx.body)?;
     if let Some(c) = get(cx.body, b"client") {
+        if cx.sess.met && !cx.waited() {
+            return err(186, "The client metadata document may only be sent in the first hello");
+        }
         cx.srv.introduce(&cx.sess.who, c.v);
     }
+    cx.sess.met = true;
     let (seen, most) = (get(cx.body, b"topologyVersion").filter(|e| e.t == DOC), get(cx.body, b"maxAwaitTimeMS").and_then(|e| e.as_i64()));
     match (seen, most) {
         (Some(_), None) => return err(31368, "A request with a 'topologyVersion' must include 'maxAwaitTimeMS'"),
         (None, Some(_)) => return err(31368, "A request with 'maxAwaitTimeMS' must include a 'topologyVersion'"),
-        (Some(_), Some(m)) if m < 0 => return err(31373, "maxAwaitTimeMS must be a non-negative integer"),
         (Some(v), Some(m)) => {
             // tells of a change as soon as there is one
-            if let Some(r) = &cx.srv.repl
-                && get(v.v, b"processId").is_some_and(|p| p.v == r.process)
-                && opt_int(v.v, "counter", -1) == r.counter.load(Acquire) as i64
-                && let Some(wait) = cx.later(Duration::from_millis(m as u64))
-            {
-                return Err(wait);
+            let (process, now) = cx.srv.repl.as_ref().map_or((*ALONE, 0), |r| (r.process, r.counter.load(Acquire) as i64));
+            if get(v.v, b"processId").is_some_and(|p| p.v == process) {
+                let seen = opt_int(v.v, "counter", -1);
+                if seen > now {
+                    return err(31382, format!("Received a topology version with counter: {seen} which is greater than the server topology version counter: {now}"));
+                }
+                if seen == now && let Some(wait) = cx.later(Duration::from_millis(m as u64)) {
+                    return Err(wait);
+                }
             }
         }
         _ => {}
     }
-    if opt_bool(cx.body, "helloOk", false) {
+    let common = get(cx.body, b"compression").map_or(vec![], |c| compress::common(c.items().filter_map(|x| x.as_str())));
+    if !common.is_empty() {
+        o.raw(ARRAY, b"compression", &V::array(common.into_iter().map(V::str)).b);
+    }
+    if get(cx.body, b"helloOk").is_some_and(|e| !e.is_nullish()) {
         o.bool("helloOk", true);
     }
     match &cx.srv.repl {
         Some(r) => r.hello(cx.srv, old, o),
-        None => o.bool(if old { "ismaster" } else { "isWritablePrimary" }, true),
+        None => {
+            o.bool(if old { "ismaster" } else { "isWritablePrimary" }, true);
+            let d = o.begin_el(DOC, b"topologyVersion");
+            o.raw(OID, b"processId", &*ALONE);
+            o.i64("counter", 0);
+            o.end(d);
+        }
     }
     o.i32("maxBsonObjectSize", crate::store::MAX_DOC as i32);
     o.i32("maxMessageSizeBytes", crate::cmd::MAX_MSG as i32);
@@ -288,11 +309,39 @@ pub fn host() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map_or("localhost".into(), |s| s.trim().into())
 }
 fn fsync(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    if opt_bool(cx.body, "lock", false) {
-        return err(115, "fsync with lock is not supported");
+    if let Some(e) = get(cx.body, b"lock").filter(|e| !e.is_nullish() && e.t != BOOL && !e.is_num()) {
+        return err(TYPE, format!("BSON field 'fsync.lock' is the wrong type '{}', expected types '[int, decimal, double, bool, long]'", type_name(e.t)));
     }
+    let most = get(cx.body, b"fsyncLockAcquisitionTimeoutMillis").filter(|e| !e.is_nullish());
+    if let Some(e) = most.filter(|e| !e.is_num()) {
+        return err(TYPE, format!("BSON field 'fsync.fsyncLockAcquisitionTimeoutMillis' is the wrong type '{}', expected type 'int'", type_name(e.t)));
+    }
+    if !get(cx.body, b"lock").is_some_and(|e| e.truthy()) {
+        cx.srv.db.log.sync();
+        o.i32("numFiles", 1);
+        return Ok(());
+    }
+    let most = most.and_then(|e| e.as_i64()).unwrap_or(90_000);
+    let n = gate::close(&cx.srv.db, (most > 0).then(|| Duration::from_millis(most as u64)))?;
+    state::hold(true);
     cx.srv.db.log.sync();
-    o.i32("numFiles", 1);
+    if n == 1 {
+        crate::server::say('I', "COMMAND", "fsync: locked against writes");
+    }
+    o.str("info", "now locked against writes, use db.fsyncUnlock() to unlock");
+    o.i64("lockCount", n as i64);
+    o.str("seeAlso", "http://dochub.mongodb.org/core/fsynccommand");
+    Ok(())
+}
+fn fsync_unlock(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let Some(n) = gate::open() else { return err(20, "fsyncUnlock called when not locked") };
+    if n == 0 {
+        state::hold(false);
+        crate::server::say('I', "COMMAND", "fsync: unlocked");
+        cx.srv.ring();
+    }
+    o.str("info", "fsyncUnlock completed");
+    o.i64("lockCount", n as i64);
     Ok(())
 }
 
@@ -799,6 +848,10 @@ fn current_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let a = o.begin_el(ARRAY, b"inprog");
     all.iter().filter(|x| f.matches(x)).enumerate().for_each(|(n, x)| o.raw(DOC, &idx(n), x));
     o.end(a);
+    if gate::locked() {
+        o.bool("fsyncLock", true);
+        o.str("info", "use db.fsyncUnlock() to terminate the fsync write/snapshot lock");
+    }
     Ok(())
 }
 /// Descriptions of what runs, and of connections that do nothing.
@@ -1040,8 +1093,32 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
 /// Is there already an index like this one? Some(true): the very same; an error: one that clashes.
 fn compare(have: &Def, new: &Def) -> Res<bool> {
     let ident = |d: &Def| (d.shape(), d.partial.as_ref().map(|p| p.0.clone()), d.unique, d.sparse, d.rule.map(|r| r as *const _));
-    let (same, opts) = (ident(have) == ident(new), have.ttl == new.ttl);
-    let show = |d: &Def| json(&El { t: DOC, key: b"", v: &d.to_doc() });
+    let words = |d: &Def| {
+        let mut o = vec![];
+        if let crate::spec::Kind::Text(t) = &d.kind {
+            t.spec.write(&mut o);
+        }
+        if let crate::spec::Kind::Geo(g) = &d.kind {
+            // the version makes no difference here
+            let mut all = vec![];
+            let at = all.begin();
+            crate::geokeys::write(g, &mut all);
+            all.end(at);
+            iter(&all).filter(|e| e.key != b"2dsphereIndexVersion").for_each(|e| o.el(&e));
+        }
+        o
+    };
+    let (same, opts) = (ident(have) == ident(new), (have.ttl, have.hidden, words(have)) == (new.ttl, new.hidden, words(new)));
+    let show = |d: &Def| {
+        // these come before the key in MongoDB's messages
+        let (doc, mut o) = (d.to_doc(), vec![]);
+        let first = |e: &El| matches!(e.key, b"v" | b"unique" | b"hidden");
+        let s = o.begin();
+        iter(&doc).filter(first).for_each(|e| o.el(&e));
+        iter(&doc).filter(|e| !first(e)).for_each(|e| o.el(&e));
+        o.end(s);
+        json(&El { t: DOC, key: b"", v: &o })
+    };
     let both = || format!("Requested index: {}, existing index: {}", show(new), show(have));
     if have.name == new.name {
         if !same {
@@ -1062,34 +1139,8 @@ fn compare(have: &Def, new: &Def) -> Res<bool> {
 }
 /// What an index specification may hold. Options for kinds of index there are none of here have no effect in MongoDB either.
 const INDEX_OPTIONS: &[&str] = &[
-    "key",
-    "name",
-    "unique",
-    "sparse",
-    "partialFilterExpression",
-    "expireAfterSeconds",
-    "hidden",
-    "v",
-    "ns",
-    "background",
-    "storageEngine",
-    "weights",
-    "default_language",
-    "language_override",
-    "textIndexVersion",
-    "2dsphereIndexVersion",
-    "bits",
-    "min",
-    "max",
-    "bucketSize",
-    "collation",
-    "wildcardProjection",
-    "prepareUnique",
-    "dropDups",
-    "clustered",
-    "originalSpec",
-    "coarsestIndexedLevel",
-    "finestIndexedLevel",
+    "key", "name", "unique", "sparse", "partialFilterExpression", "expireAfterSeconds", "hidden", "v", "ns", "background", "storageEngine", "weights", "default_language", "language_override", "textIndexVersion",
+    "2dsphereIndexVersion", "bits", "min", "max", "bucketSize", "collation", "wildcardProjection", "prepareUnique", "dropDups", "clustered", "originalSpec", "coarsestIndexedLevel", "finestIndexedLevel",
 ];
 fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
@@ -1165,6 +1216,26 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let kept = c.options();
     let own = (!c.series && kept.clustered.is_none()) as usize; // the index on _id
     let before = c.read().ready().count() + own;
+    {
+        // those of one command must not clash with each other either
+        let new = specs.iter().map(|s| Def::parse(s)).collect::<Res<Vec<_>>>()?;
+        let mut fresh: Vec<&Def> = vec![];
+        for n in new.iter().filter(|n| n.key_doc != id_key()) {
+            if c.read().ready().map(|i| compare(&i.def, n)).collect::<Res<Vec<bool>>>()?.contains(&true) {
+                continue;
+            }
+            let clash = fresh.iter().map(|f| compare(f, n)).find(|r| !matches!(r, Ok(false)));
+            if let Some(r) = clash {
+                let e = r.err().unwrap_or(Err { code: 96, msg: "Cannot build two identical indexes. Try again without duplicate indexes.".into(), extra: vec![] });
+                let id = |u: &[u8; 16]| {
+                    let h = format!("{:032x}", u128::from_be_bytes(*u));
+                    [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-")
+                };
+                return err(e.code, format!("Index build failed: {}: Collection {ns} ( {} ) :: caused by :: {}", id(&random_bytes()), id(&c.uuid), e.msg));
+            }
+            fresh.push(n);
+        }
+    }
     let mut mine = vec![];
     let mut build = || {
         for s in &specs {

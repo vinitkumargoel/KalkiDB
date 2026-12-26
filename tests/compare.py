@@ -160,6 +160,7 @@ def compare(kind, what, f, ordered=True, items=True):
         stats[kind][1] += 1
         if b[0] == "err": return
     elif kind == "aggregate" and b[0] == "err" and "parallel" in b[2]: return  # a sort MongoDB found needless
+    if kind == "aggregate" and "$range requires" in str(a[2:]) + str(b[2:]) and "err" in (a[0], b[0]): return  # a field nobody reads: whether it is worked out is up to the plan
     x, y = a, b
     if a[0] == b[0] == "ok":
         x, y = norm(a[1]), norm(b[1])

@@ -325,7 +325,7 @@ pub struct Def {
 }
 impl Def {
     pub fn parse(d: &[u8]) -> Res<Def> {
-        let Some(k) = get(d, b"key").filter(|k| k.t == DOC && !is_empty(k.v)) else { return err(67, "The 'key' field must be a non-empty object") };
+        let Some(k) = get(d, b"key").filter(|k| k.t == DOC && !is_empty(k.v)) else { return err(67, format!("Error in specification {} :: caused by :: Index keys cannot be empty.", crate::expr::json(&El { t: DOC, key: b"", v: d }))) };
         let (key, kind) = spec::fields(d, k.v)?;
         let auto = || iter(k.v).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), crate::expr::to_string(&e).unwrap_or_default())).collect::<Vec<_>>().join("_");
         let name = opt_str(d, "name").map(str::to_string).unwrap_or_else(auto).replace('\0', "");
@@ -350,7 +350,6 @@ impl Def {
         let mut o = vec![];
         encode(&El { t: DOC, key: b"", v: &self.key_doc }, &mut o);
         match &self.kind {
-            Kind::Text(t) => t.spec.write(&mut o),
             Kind::Wild(w) => o.extend(w.proj.iter().flat_map(|p| &p.0)),
             _ => {}
         }
@@ -379,6 +378,9 @@ impl Def {
         }
         if let Some(t) = self.ttl {
             o.int("expireAfterSeconds", t);
+        }
+        if let Kind::Geo(g) = &self.kind {
+            crate::geokeys::write(g, &mut o);
         }
         if let Some(c) = self.rule {
             o.doc("collation", &c.to_doc());
@@ -536,6 +538,7 @@ impl Def {
         match &self.kind {
             Kind::Text(t) => t.keys(self, doc, &mut k)?,
             Kind::Wild(w) => w.keys(self, doc, &mut k)?,
+            Kind::Geo(g) => g.keys(self, doc, &mut k)?,
             _ => self.plain_keys(doc, &mut k)?,
         }
         if k.v.len() > 1 {
@@ -554,6 +557,7 @@ impl Def {
         match &self.kind {
             Kind::Text(t) => return t.values_of(self, doc, key),
             Kind::Wild(w) => return w.values_of(self, doc, key),
+            Kind::Geo(g) => return g.values_of(self, doc, key),
             _ => {}
         }
         let mut k = Keys { seen: vec![0; self.key.len()], want: Some((key.to_vec(), vec![])), ..Default::default() };

@@ -15,20 +15,7 @@ fn absent<T>(at: &str) -> Res<T> {
 }
 /// Options that clients have no use for, because members of a cluster send them to each other.
 pub fn internal(k: &[u8]) -> bool {
-    matches!(
-        k,
-        b"$configServerState"
-            | b"$replData"
-            | b"$oplogQueryData"
-            | b"$traceCtx"
-            | b"tracking_info"
-            | b"coordinator"
-            | b"expectPrefix"
-            | b"databaseVersion"
-            | b"shardVersion"
-            | b"requestGossipRoutingCache"
-            | b"versionContext"
-    )
+    matches!(k, b"$configServerState" | b"$replData" | b"$oplogQueryData" | b"$traceCtx" | b"tracking_info" | b"coordinator" | b"expectPrefix" | b"databaseVersion" | b"shardVersion" | b"requestGossipRoutingCache" | b"versionContext")
 }
 /// How MongoDB reads the value of an option.
 enum Kind {
@@ -268,10 +255,7 @@ pub fn option(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
 /// The commands that read or write the documents of a collection, or say how it is made.
 fn takes_raw(cmd: &str) -> bool {
     matches!(cmd, "find" | "aggregate" | "count" | "distinct" | "getMore" | "killCursors" | "explain" | "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite")
-        || matches!(
-            cmd,
-            "create" | "collMod" | "collStats" | "collstats" | "createIndexes" | "dropIndexes" | "deleteIndexes" | "listIndexes" | "listCollections" | "drop" | "renameCollection" | "dataSize" | "planCacheClear"
-        )
+        || matches!(cmd, "create" | "collMod" | "collStats" | "collstats" | "createIndexes" | "dropIndexes" | "deleteIndexes" | "listIndexes" | "listCollections" | "drop" | "renameCollection" | "dataSize" | "planCacheClear")
 }
 fn whole_ms(at: &str, name: &str, e: &El) -> Res<i64> {
     if !e.is_num() {
@@ -382,6 +366,8 @@ pub fn hello(cmd: &str, body: &[u8]) -> Res<()> {
                 if let Some(k) = ["counter", "processId"].iter().find(|k| get(e.v, k.as_bytes()).is_none()) {
                     return absent(&format!("{}.{k}", at()));
                 }
+                is(&format!("{}.processId", at()), &get(e.v, b"processId").unwrap(), OID)?;
+                is(&format!("{}.counter", at()), &get(e.v, b"counter").unwrap(), I64)?;
             }
             b"maxAwaitTimeMS" if !e.is_num() => return wrong(&at(), e.t, "s '[double, decimal, long, int]'"),
             b"maxAwaitTimeMS" if e.as_i64().is_some_and(|n| n < 0) => return bad(format!("BSON field 'maxAwaitTimeMS' value must be >= 0, actual value '{}'", e.as_i64().unwrap_or(0))),

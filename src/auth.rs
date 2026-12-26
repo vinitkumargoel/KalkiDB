@@ -317,19 +317,7 @@ impl Scram {
         });
         let nonce = format!("{nonce}{}", base64(&random_bytes::<24>()));
         let first = format!("r={nonce},s={},i={}", base64(&cred.salt), cred.rounds);
-        let s = Scram {
-            mech,
-            early: false,
-            db: db.into(),
-            nonce,
-            said: format!("{bare},{first}"),
-            cred,
-            more: own.iter().skip(1).map(|k| k.cred.clone()).collect(),
-            real,
-            user,
-            short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false),
-            ok: false,
-        };
+        let s = Scram { mech, early: false, db: db.into(), nonce, said: format!("{bare},{first}"), cred, more: own.iter().skip(1).map(|k| k.cred.clone()).collect(), real, user, short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false), ok: false };
         o.i32("conversationId", 1);
         o.bool("done", false);
         o.raw(BIN, b"payload", &payload(first.as_bytes()));

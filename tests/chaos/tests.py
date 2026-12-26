@@ -677,55 +677,106 @@ def same_write_sent_to_the_next_primary(cx):
     """The answer got lost with the old primary; the client repeats the write at the new one, or after a power cut. It counts once."""
     rs, bad = cx.set(3, disk_mb=1500), []
     c = rs.client(w="majority")
-    c.app.c.insert_many([{"_id": i, "n": 0} for i in range(10)])
-    mine = {"id": Binary(uuid.uuid4().bytes, 4)}
     wc = {"w": "majority", "wtimeout": 15000}
-    writes = [
-        {"update": "c", "updates": [{"q": {"_id": 1}, "u": {"$inc": {"n": 1}}}, {"q": {"_id": 2}, "u": {"$inc": {"n": 1}}}]},
-        {"insert": "c", "documents": [{"_id": "a"}, {"_id": "b"}]},
-        {"delete": "c", "deletes": [{"q": {"n": 0}, "limit": 1}]},
-        {"findAndModify": "c", "query": {"_id": 3}, "update": {"$inc": {"n": 5}}, "new": True},
-        {"findAndModify": "c", "query": {"_id": 4}, "remove": True},
-        {"update": "c", "updates": [{"q": {"_id": "up"}, "u": {"$inc": {"n": 1}}, "upsert": True}]},
-    ]
-    pick = lambda r: {k: r.get(k) for k in ("ok", "n", "nModified", "value", "upserted")}
-    num = 0
+    fam = lambda q, **o: {"findAndModify": "c", "query": {"_id": q} if not isinstance(q, dict) else q, **o}
+    inc = {"$inc": {"n": 1}}
+    writes = {
+        "update of two": {"update": "c", "updates": [{"q": {"_id": 1}, "u": inc}, {"q": {"_id": 2}, "u": inc}]},
+        "update that finds nothing": {"update": "c", "updates": [{"q": {"_id": "none"}, "u": inc}]},
+        "update that changes nothing": {"update": "c", "updates": [{"q": {"_id": 1}, "u": {"$set": {"s": 1}}}]},
+        "update by pipeline": {"update": "c", "updates": [{"q": {"_id": 5}, "u": [{"$set": {"n": {"$add": ["$n", 1]}}}]}]},
+        "replacement": {"update": "c", "updates": [{"q": {"_id": 6}, "u": {"r": 1}}]},
+        "upsert that inserts": {"update": "c", "updates": [{"q": {"_id": "up1"}, "u": inc, "upsert": True}]},
+        "upsert that updates": {"update": "c", "updates": [{"q": {"_id": 7}, "u": inc, "upsert": True}]},
+        "two upserts of the same": {"update": "c", "updates": [{"q": {"_id": "up2"}, "u": inc, "upsert": True}, {"q": {"_id": "up2"}, "u": inc, "upsert": True}]},
+        "insert of many": {"insert": "c", "documents": [{"_id": f"i{i}"} for i in range(50)]},
+        "insert, one of them a double": {"insert": "c", "documents": [{"_id": "j1"}, {"_id": 1}, {"_id": "j2"}], "ordered": False},
+        "delete": {"delete": "c", "deletes": [{"q": {"n": 0, "_id": {"$gte": 20}}, "limit": 1}]},
+        "delete of nothing": {"delete": "c", "deletes": [{"q": {"_id": "none"}, "limit": 1}]},
+        "findAndModify, new": fam(3, update=inc, new=True),
+        "findAndModify, old": fam(8, update=inc),
+        "findAndModify by sort": fam({"n": 0, "_id": {"$gte": 30}}, update=inc, sort={"_id": -1}),
+        "findAndModify, replacement": fam(9, update={"r": 2}, new=True),
+        "findAndModify by pipeline": fam(10, update=[{"$set": {"n": {"$add": ["$n", 7]}}}], new=True),
+        "findAndModify that removes": fam(4, remove=True),
+        "findAndModify that finds nothing": fam("none", update=inc),
+        "findAndModify that changes nothing": fam(11, update={"$set": {"s": 1}}, new=True),
+        "findAndModify, upsert that inserts, new": fam("up3", update=inc, upsert=True, new=True),
+        "findAndModify, upsert that inserts, old": fam("up4", update=inc, upsert=True),
+        "findAndModify, upsert that updates": fam(12, update=inc, upsert=True, new=True),
+    }
+
+    def pick(r):
+        out = {k: r.get(k) for k in ("ok", "n", "nModified", "value", "upserted", "lastErrorObject")}
+        return {**out, "code": r.get("code"), "writeErrors": [(e["index"], e["code"]) for e in r.get("writeErrors", [])]}
     for how in ("again", "stepdown", "kill", "power"):
-        for w in writes:
-            num += 1
-            c.app.c.delete_many({"_id": {"$in": ["a", "b", "up"]}})
-            c.app.c.replace_one({"_id": 4}, {"n": 0}, upsert=True)
-            cmd = {**w, "lsid": mine, "txnNumber": Int64(num), "writeConcern": wc}
-            p = rs.primary()
+        c.app.c.drop()
+        c.app.c.insert_many([{"_id": i, "n": 0, "s": 1} for i in range(40)])
+        p, sent = rs.primary(), []
+        for name, w in writes.items():
+            cmd = {**w, "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1), "writeConcern": wc}
             answer = p.raw(cmd, "app")
-            first = pick(answer)
             if answer["ok"] != 1 or "writeConcernError" in answer:
-                return bad + [f"{next(iter(w))} on a healthy set answers {answer}"]
-            before = list(c.app.c.find().sort("_id", 1))
-            if how != "again" and num % 2:
-                if how == "stepdown":
-                    try:
-                        admin(p, "replSetStepDown", 3, force=True)
-                    except PyMongoError:
-                        pass
-                    p = rs.primary(among=[s for s in rs.servers if s is not p])
-                elif how == "kill":
-                    p.kill()
-                    p2 = rs.primary()
-                    p.start()
-                    p = p2
-                else:
-                    for s in rs.servers:
-                        s.power_cut(cx.R)
-                    rs.heal()
-                    p = rs.wait_healthy()
+                return bad + [f"{name} on a healthy set answers {answer}"]
+            sent.append((name, cmd, pick(answer)))
+        before = list(c.app.c.find().sort("_id", 1))
+        if how == "stepdown":
+            try:
+                admin(p, "replSetStepDown", 3, force=True)
+            except PyMongoError:
+                pass
+            p = rs.primary(among=[s for s in rs.servers if s is not p])
+        elif how == "kill":
+            p.kill()
+            p2 = rs.primary()
+            p.start()
+            p = p2
+        elif how == "power":
+            for s in rs.servers:
+                s.power_cut(cx.R)
+            rs.heal()
+            p = rs.wait_healthy()
+        for name, cmd, first in sent:
             r = until_leader(rs, p, cmd, "app")
             if pick(r) != first:
-                bad.append(f"{next(iter(w))} repeated after {how} answers {pick(r) if r['ok'] == 1 else r}, first {first}")
-            if list(c.app.c.find().sort("_id", 1)) != before:
-                bad.append(f"{next(iter(w))} repeated after {how} was done twice")
-            rs.wait_healthy()
-    return bad[:6]
+                bad.append(f"{name}, repeated after {how}: {pick(r) if r['ok'] == 1 else r}, first {first}")
+        after = list(c.app.c.find().sort("_id", 1))
+        if before != after:
+            bad.append(f"writes repeated after {how} counted twice: {[x for x in after if x not in before][:4]}")
+    return bad
+
+
+@test("Retryable writes")
+def many_upserts_of_one_document_and_each_repeated(cx):
+    """Twelve clients make or change the same new document at the same moment, then each repeats its own write. Repeats answer the same and count nothing."""
+    from concurrent.futures import ThreadPoolExecutor
+    rs, bad, n, end = cx.set(1), [], 0, time.time() + cx.seconds
+    s = rs.primary()
+    s.client().app.c.create_index("u", unique=True)
+    kinds = [
+        lambda k: {"findAndModify": "c", "query": {"_id": k}, "update": {"$inc": {"n": 1}, "$setOnInsert": {"u": k}}, "upsert": True, "new": True},
+        lambda k: {"findAndModify": "c", "query": {"_id": k}, "update": {"$inc": {"n": 1}, "$setOnInsert": {"u": k}}, "upsert": True},
+        lambda k: {"findAndModify": "c", "query": {"u": k}, "update": {"$inc": {"n": 1}, "$setOnInsert": {"_id": k}}, "upsert": True, "new": True},
+        lambda k: {"update": "c", "updates": [{"q": {"_id": k}, "u": {"$inc": {"n": 1}, "$setOnInsert": {"u": k}}, "upsert": True}]},
+    ]
+    keep = lambda r: {k: r.get(k) for k in ("ok", "code", "n", "nModified", "value", "upserted", "lastErrorObject", "writeErrors")}
+    with ThreadPoolExecutor(12) as pool:
+        while time.time() < end and len(bad) < 5:
+            n += 1
+            cmds = [{**cx.R.choice(kinds)(n), "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1)} for _ in range(12)]
+            first = [keep(r) for r in pool.map(lambda c: s.raw(c, "app"), cmds)]
+            before = s.client().app.c.find_one({"_id": n})
+            again = [keep(r) for r in pool.map(lambda c: s.raw(c, "app"), cmds)]
+            done = sum(r["ok"] == 1 and not r["writeErrors"] for r in first)
+            if before["n"] != done:
+                bad.append(f"{done} writes confirmed, and the document counts {before['n']}")
+            if s.client().app.c.find_one({"_id": n})["n"] != before["n"] + sum(r["ok"] == 1 and not r["writeErrors"] for r, f in zip(again, first) if f["ok"] != 1 or f["writeErrors"]):
+                bad.append("a repeat was counted")
+            for c, x, y in zip(cmds, first, again):
+                if x["ok"] == 1 and not x["writeErrors"] and x != y:
+                    bad.append(f"{next(iter(c))}: first {x}, repeated {y}")
+    cx.note.append(f"{n} documents")
+    return bad[:5]
 
 
 @test("Transactions")

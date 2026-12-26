@@ -38,8 +38,7 @@ impl In {
 }
 const MAX_STAGES: usize = 1000;
 /// Stages that make their own documents, and so come first.
-const FIRST: &[&str] =
-    &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream"];
+const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream"];
 /// Those of them that no collection is needed for.
 const ALONE: &[&str] = &["$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog"];
 

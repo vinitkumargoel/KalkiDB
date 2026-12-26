@@ -76,7 +76,9 @@ c.admin.command("setUserWriteBlockMode", 1, **{"global": True, "reason": "DiskUs
 stop()
 
 # all of it but index filters is there after a restart
-port = serve("--auth", "--replSet", "rs")
+key = os.path.join(d, "key")
+with open(os.open(key, os.O_CREAT | os.O_WRONLY, 0o600), "w") as f: f.write("c3RhdGU" * 4)
+port = serve("--auth", "--keyFile", key, "--replSet", "rs")
 c = pymongo.MongoClient("127.0.0.1", port, username="root", password="p", directConnection=True); db = c.shop
 rw = pymongo.MongoClient("127.0.0.1", port, username="rw", password="p", authSource="shop", directConnection=True).shop
 kept = list(c.admin.aggregate([{"$querySettings": {}}]))

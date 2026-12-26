@@ -49,11 +49,7 @@ fn number(e: &El, name: &str, least: i64, most: i64) -> Res<i64> {
     let shown = || crate::expr::json(e);
     let n = e.as_f64();
     if n < least as f64 {
-        return no(if least == 1 && name != "protocolVersion" {
-            format!("BSON field '{name}' value must be > 0, actual value '{}'", shown())
-        } else {
-            format!("BSON field '{name}' value must be >= {least}, actual value '{}'", shown())
-        });
+        return no(if least == 1 && name != "protocolVersion" { format!("BSON field '{name}' value must be > 0, actual value '{}'", shown()) } else { format!("BSON field '{name}' value must be >= {least}, actual value '{}'", shown()) });
     }
     if n > most as f64 {
         return no(format!("BSON field '{name}' value must be <= {most}, actual value '{}'", shown()));
@@ -386,10 +382,7 @@ impl Config {
             return no(format!("New and old configurations differ in replica set ID; old was {}, and new is {}", h(old), h(self)));
         }
         if !force && !self.newer(old) {
-            return no(format!(
-                "New replica set configuration version and term must be greater than old, but {{version: {}, term: {}}} is not greater than {{version: {}, term: {}}} for replica set {}",
-                self.version, self.term, old.version, old.term, self.name
-            ));
+            return no(format!("New replica set configuration version and term must be greater than old, but {{version: {}, term: {}}} is not greater than {{version: {}, term: {}}} for replica set {}", self.version, self.term, old.version, old.term, self.name));
         }
         for m in &self.members {
             let was = old.members.iter().find(|x| x.id == m.id);
@@ -402,10 +395,7 @@ impl Config {
                 }
             }
             if let Some(o) = old.members.iter().find(|x| x.host == m.host && x.id != m.id) {
-                return no(format!(
-                    "New and old configurations both have members with host of {} but in the new configuration the _id field is {} and in the old configuration it is {} for replica set {}",
-                    m.host, m.id, o.id, self.name
-                ));
+                return no(format!("New and old configurations both have members with host of {} but in the new configuration the _id field is {} and in the old configuration it is {} for replica set {}", m.host, m.id, o.id, self.name));
             }
         }
         if !force {

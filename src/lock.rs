@@ -1,6 +1,6 @@
 //! A readers-writer lock whose waiting can have a limit. Network threads serve many clients, so they must not sleep behind
 //! one slow command: they give up after a moment and hand their command to a pool thread, which may wait.
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
@@ -31,6 +31,15 @@ unsafe impl<T: Send> Send for Lock<T> {}
 unsafe impl<T: Send + Sync> Sync for Lock<T> {}
 pub struct Reading<'a, T>(&'a Lock<T>);
 pub struct Writing<'a, T>(&'a Lock<T>);
+
+thread_local! {
+    static HOLDING: Cell<u32> = const { Cell::new(0) };
+}
+/// How many of these locks this thread holds for writing.
+#[inline]
+pub fn holding() -> u32 {
+    HOLDING.get()
+}
 
 /// Sleeps until `word` is no longer `seen`, or a wake-up, or the time is over.
 fn sleep(word: &AtomicU32, seen: u32, until: Option<Instant>) {
@@ -112,7 +121,10 @@ impl<T> Lock<T> {
     }
     #[inline]
     pub fn write(&self, limit: Option<Duration>) -> Option<Writing<'_, T>> {
-        (self.seize() || self.wait(Self::seize, &self.writers, &self.write_call, limit)).then(|| Writing(self))
+        (self.seize() || self.wait(Self::seize, &self.writers, &self.write_call, limit)).then(|| {
+            HOLDING.set(HOLDING.get() + 1);
+            Writing(self)
+        })
     }
     fn freed(&self) {
         if self.jammed.load(Relaxed) {
@@ -155,6 +167,7 @@ impl<T> Drop for Reading<'_, T> {
 impl<T> Drop for Writing<'_, T> {
     #[inline]
     fn drop(&mut self) {
+        HOLDING.set(HOLDING.get() - 1);
         self.0.state.store(0, SeqCst);
         self.0.freed();
     }

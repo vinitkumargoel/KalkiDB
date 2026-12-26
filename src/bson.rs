@@ -810,6 +810,16 @@ impl PartialEq for Bytes<'_> {
         **self == **o
     }
 }
+impl<'a> From<&'a [u8]> for Bytes<'a> {
+    fn from(b: &'a [u8]) -> Self {
+        Bytes::Borrowed(b)
+    }
+}
+impl From<Vec<u8>> for Bytes<'_> {
+    fn from(b: Vec<u8>) -> Self {
+        Bytes::Owned(b)
+    }
+}
 impl Bytes<'_> {
     pub fn copy(b: &[u8]) -> Bytes<'static> {
         if let Ok(b) = b.try_into() {

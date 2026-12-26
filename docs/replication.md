@@ -65,6 +65,17 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   other's against `--tlsCAFile`.
 - Whoever ran `replSetInitiate` becomes the first primary.
 
+## Settings, locks and messages
+
+- **Default read and write concern** (`setDefaultRWConcern`) are a document in `config.settings`, so they replicate like any other. Each member keeps
+  a copy in memory and reads it again when something in `config` changed. As long as none is set, a command looks at one flag and no more.
+- **`fsync` with `lock`** shuts a gate (`gate.rs`). Network threads turn writing commands away at their start, and these sleep like any command that
+  waits. Pool threads and the ones that copy the log, expire documents or clean segments stop where they take a collection to change it. The
+  lock is held once every network thread has finished what it was doing and every collection was free once. From then on no file changes.
+- **Compressed messages** (snappy, zstd, zlib) are unpacked, handled like others and answered in the same way. An answer that waits for other
+  members goes as it is. Members do not compress what they send each other.
+- **`hello` with a `topologyVersion`** waits until the set changes. Every client keeps one waiting, so these are in a list of their own that writes never look at.
+
 ## What must always hold
 
 1. A write answered with `w: "majority"` is on every later primary.

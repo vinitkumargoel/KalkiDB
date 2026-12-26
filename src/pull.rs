@@ -1,5 +1,6 @@
 //! How a member gets the records it lacks from another: the thread that asks for them, the commands that hand them out, going back
 //! to the last common record after a failover, and the copy of everything a new member begins with.
+use crate::replay::Applier;
 use crate::bson::*;
 use crate::cmd::{Cx, Server};
 use crate::err::*;
@@ -9,7 +10,6 @@ use crate::member::{get_stamp, order, put_stamp};
 use crate::oplog;
 use crate::peer::Peer;
 use crate::repl::{Repl, Role, State};
-use crate::replay::Applier;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -144,11 +144,7 @@ pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     return false;
                 }
                 put_rec(&mut out, r);
-                if r.part {
-                    next.skip += 1
-                } else {
-                    (next.after, next.skip) = (order(&s), 0)
-                }
+                if r.part { next.skip += 1 } else { (next.after, next.skip) = (order(&s), 0) }
                 true
             });
             next.at = at;
@@ -281,13 +277,7 @@ impl Repl {
         let good = |i: usize, strict: bool| {
             let x = &st.others[i];
             let m = &c.members[i];
-            i != me
-                && !m.arbiter
-                && x.up(limit)
-                && matches!(x.role, Role::Primary | Role::Secondary)
-                && x.avoid.is_none_or(|t| t <= now)
-                && (x.role == Role::Primary && !catching || order(&x.applied) > mine && x.source != *own)
-                && !(strict && (m.hidden && !c.members[me].hidden || m.delay > c.members[me].delay))
+            i != me && !m.arbiter && x.up(limit) && matches!(x.role, Role::Primary | Role::Secondary) && x.avoid.is_none_or(|t| t <= now) && (x.role == Role::Primary && !catching || order(&x.applied) > mine && x.source != *own) && !(strict && (m.hidden && !c.members[me].hidden || m.delay > c.members[me].delay))
         };
         let far = |strict: bool| (0..c.members.len()).filter(|&i| good(i, strict)).max_by_key(|&i| (order(&st.others[i].applied), -st.others[i].ping));
         let i = if catching {

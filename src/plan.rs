@@ -5,6 +5,7 @@ use crate::err::*;
 use crate::index::*;
 use crate::query::{Cmp, M, P, Path};
 use crate::regex::Regex;
+use crate::geokeys::{Geo, is_place};
 use crate::search::{self, Search};
 use crate::spec::{Cover, Kind, Wild, wild_path};
 use crate::store::{Data, id_key};
@@ -43,6 +44,13 @@ pub struct Plan {
     pub access: Access,
     /// Documents come out in the order asked for.
     pub sorted: bool,
+    /// For a $near: what the keys begin with before the place, when it can look at the index ring by ring; else empty.
+    pub near: Option<Vec<Vec<u8>>>,
+}
+impl Plan {
+    fn new(access: Access, sorted: bool) -> Plan {
+        Plan { access, sorted, near: None }
+    }
 }
 pub enum Choice {
     Ready(Plan),
@@ -122,7 +130,10 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
             v.iter().flat_map(equal).chain(r.iter().map(|r| begins(r, rule))).collect()
         }
         // strings, and expressions stored as values, which match themselves
-        P::Regex(r, v) => vec![begins(r, rule), Iv::point(&v.el())],
+        P::Regex(r, v) => vec![
+            begins(r, rule),
+            Iv::point(&v.el()),
+        ],
         P::Type(t) => {
             if t.iter().any(|t| matches!(*t, ARRAY | NULL | UNDEF)) {
                 return None;
@@ -293,6 +304,8 @@ struct Cand<'a> {
     sorted: Option<bool>, // Some(backwards)
     /// What the filter says about each field of the keys.
     fields: Vec<Option<Vec<Iv>>>,
+    /// As in Plan. None: it cannot answer a $near.
+    near: Option<Vec<Vec<u8>>>,
 }
 const MAX_RANGES: usize = 5000;
 
@@ -302,7 +315,29 @@ fn candidates<'a>(i: &'a Index, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -
         Kind::Plain | Kind::Hashed => candidate(i, &i.def.key, None, all, ps, sort).into_iter().collect(),
         Kind::Wild(w) => wild_candidates(i, w, all, ps, sort),
         Kind::Text(_) => vec![],
+        Kind::Geo(g) => geo_candidate(i, g, all, ps, sort).into_iter().collect(),
     }
+}
+fn geo_candidate<'a>(i: &'a Index, g: &Geo, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Option<Cand<'a>> {
+    let place = |p: &str| iter(&i.def.key_doc).any(|e| e.key == p.as_bytes() && is_place(&e));
+    // documents without any place are not in the index, so there must be a condition on one
+    if !i.def.key.iter().any(|(p, _)| place(&p.s) && places(g, p, all, ps).is_some()) {
+        return None;
+    }
+    // nor does the order of the cells mean anything
+    let mut c = candidate(i, &i.def.key, None, all, ps, if sort.iter().any(|(p, _)| place(&p.s)) { &[] } else { sort })?;
+    if sort.iter().any(|(p, _)| place(&p.s)) || g.flat() {
+        c.sorted = sort.is_empty().then_some(false);
+    }
+    Some(c)
+}
+/// The keys that a place can have which meets the conditions on it.
+fn places(g: &Geo, path: &Path, all: &[M], ps: &[Pred]) -> Option<Vec<Iv>> {
+    let iv = |v: Vec<[Vec<u8>; 2]>| v.into_iter().map(|[a, b]| Iv { lo: (a, true), hi: (b, true) }).collect();
+    if let Some(v) = all.iter().find_map(M::near).filter(|n| n.path == *path).and_then(|n| g.around(n, n.max)) {
+        return Some(iv(v));
+    }
+    ps.iter().filter(|p| p.path == path.s).find_map(|p| if let P::Geo(s, within) = p.p { g.cover(s, *within) } else { None }).map(iv)
 }
 /// One way for each path with a condition, as if there were an index on just that path.
 fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Vec<Cand<'a>> {
@@ -372,6 +407,40 @@ fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(
     }
     out
 }
+/// For a hint: a path with numbers in it, which in arrays are places that the keys do not hold. All that is under the
+/// path without such numbers is then looked at.
+fn numbered<'a>(i: &'a Index, w: &Wild, ps: &[Pred]) -> Option<Cand<'a>> {
+    if w.at > 0 {
+        return None;
+    }
+    let number = |s: &str| crate::query::seg_index(s.as_bytes()).is_some();
+    let p = ps.iter().find(|p| {
+        let s: Vec<&str> = p.path.split('.').collect();
+        s[1..].iter().any(|s| number(s)) && !s.windows(2).any(|w| number(w[0]) && number(w[1])) && w.has(&p.path) == Cover::Full && !p.p.test(&El::MISSING)
+    })?;
+    let mut paths = vec![String::new()];
+    for (n, s) in p.path.split('.').enumerate() {
+        let more: Vec<String> = paths.iter().map(|p| if n == 0 { s.into() } else { format!("{p}.{s}") }).collect();
+        if n == 0 || !number(s) {
+            paths.clear();
+        }
+        paths.extend(more);
+    }
+    let mut ranges = vec![];
+    for p in &paths {
+        for (p, below) in [(p.clone(), false), (format!("{p}."), true)] {
+            let mut k = vec![];
+            wild_path(Some(p.as_bytes()), &mut k);
+            if below {
+                k.pop();
+            }
+            ranges.push(Iv { lo: (k.clone(), true), hi: (k, true) }.range(false));
+        }
+    }
+    ranges.sort();
+    let key = [(Path::new("$_path"), false), (Path::new(&p.path), i.def.key[w.at].1)];
+    Some(Cand { i, key_doc: Some(pattern(&key)), dedup: true, ranges, bound: 1, sorted: None, fields: vec![], near: None })
+}
 fn pattern(key: &[(Path, bool)]) -> Vec<u8> {
     let mut o = vec![];
     let at = o.begin();
@@ -402,6 +471,14 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
             fields.push(wild.as_ref().map(|w| w.0.clone()));
             elems.push(None);
             continue;
+        }
+        if let Kind::Geo(g) = &i.def.kind {
+            let place = iter(&i.def.key_doc).nth(n).is_some_and(|e| is_place(&e));
+            if place || g.flat() {
+                fields.push(if place { places(g, path, all, ps) } else { None });
+                elems.push(None);
+                continue;
+            }
         }
         // On an array that two fields share, different items may meet their conditions.
         let shared = |elem| {
@@ -442,7 +519,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         fields.push(f);
         elems.push(e.flatten());
     }
-    if i.def.sparse {
+    if i.def.sparse && !matches!(i.def.kind, Kind::Geo(_)) {
         // rows missing every field are not in the index
         let has = key.iter().any(|(p, _)| {
             ps.iter().any(|x| {
@@ -470,14 +547,19 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
     };
     let mut bound = 0;
     let mut ranges: Option<Vec<Range>> = None;
-    for ((_, desc), iv) in key.iter().zip(&fields) {
+    let mut near = None;
+    let around = if matches!(i.def.kind, Kind::Geo(_)) { all.iter().find_map(M::near).map(|n| &n.path) } else { None };
+    for ((path, desc), iv) in key.iter().zip(&fields) {
+        if around == Some(path) && !cut && near.is_none() {
+            near = Some(pre.clone());
+        }
         let Some(iv) = iv else { break };
         if cut {
             break; // nothing after a key's cut can narrow it
         }
         bound += 1;
         if iv.is_empty() {
-            return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), fields });
+            return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), fields, near: None });
         }
         if iv.iter().all(Iv::is_point) && pre.len() * iv.len() <= MAX_RANGES {
             single.push(iv.len() == 1);
@@ -519,6 +601,9 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
             );
         }
         break;
+    }
+    if near.is_none() && key.iter().zip(&fields).find(|(k, f)| Some(&k.0) == around || f.is_none()).is_some_and(|(k, _)| Some(&k.0) == around) {
+        near = Some(vec![]);
     }
     let mut ranges = ranges.unwrap_or_else(|| {
         pre.into_iter()
@@ -570,7 +655,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
             sorted = Some(back.unwrap_or(false));
         }
     }
-    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, fields })
+    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, fields, near })
 }
 fn points(v: &[Iv]) -> usize {
     v.iter()
@@ -618,16 +703,7 @@ pub struct Want<'a> {
     pub bounds: Option<&'a [Vec<u8>; 2]>,
 }
 
-/// GEO INDEX HOOK: the one place that asks for the index a $near needs. Documents are still read one by one and sorted;
-/// a plan through the index can replace that in `choose`.
-///
-/// Names the index that can answer it: a "2dsphere" on the path for distances on the sphere, a "2d" whose first field is
-/// the path for legacy centres.
-pub fn geo_index<'a>(d: &'a Data, n: &crate::geo::Near) -> Option<&'a Index> {
-    let is = |i: &&Index, kind: &str, first: bool| iter(&i.def.key_doc).take(if first { 1 } else { usize::MAX }).any(|e| e.key == n.path.s.as_bytes() && e.as_str() == Some(kind));
-    d.ready().filter(|i| !i.def.hidden).find(|i| n.spherical && is(i, "2dsphere", false) || n.legacy && is(i, "2d", true))
-}
-/// GEO INDEX HOOK: the field a $geoNear without a key means, that of the only 2d index, or else of the only 2dsphere one.
+/// The field a $geoNear without a key means, that of the only 2d index, or else of the only 2dsphere one.
 pub fn geo_field(d: &Data, ns: &str) -> Res<Path> {
     for kind in ["2d", "2dsphere"] {
         let mut v = d.ready().filter(|i| !i.def.hidden).filter_map(|i| iter(&i.def.key_doc).find(|e| e.as_str() == Some(kind)));
@@ -640,7 +716,7 @@ pub fn geo_field(d: &Data, ns: &str) -> Res<Path> {
     }
     err(27, "$geoNear requires a 2d or 2dsphere index, but none were found")
 }
-fn need_geo_index(d: &Data, n: &crate::geo::Near, w: &Want) -> Res<()> {
+fn not_natural(w: &Want) -> Res<()> {
     let natural = |e: &El| e.t == DOC && get(e.v, b"$natural").is_some();
     if w.hint.is_some_and(natural) {
         return bad("geoNear expression not allowed with $natural hint");
@@ -648,36 +724,28 @@ fn need_geo_index(d: &Data, n: &crate::geo::Near, w: &Want) -> Res<()> {
     if w.sort.first().is_some_and(|s| s.0.s == "$natural") {
         return bad("geoNear expression not allowed with $natural sort order");
     }
-    let found = geo_index(d, n);
-    if found.is_none() || w.hint.is_some_and(|h| found.is_some_and(|i| !names(h, i))) {
-        return err(291, "error processing query: planner returned error :: caused by :: unable to find index for $geoNear query");
-    }
     Ok(())
-}
-/// Does the hint mean this index?
-fn names(h: &El, i: &Index) -> bool {
-    h.as_str() == Some(&i.def.name) || h.t == DOC && El { t: DOC, key: b"", v: &i.def.key_doc }.same(h)
 }
 
 pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
-    if let Some(n) = w.filter.near() {
-        need_geo_index(d, n, w)?;
+    if w.filter.near().is_some() {
+        not_natural(w)?;
     }
     let c = pick(d, w)?;
     // a clustered collection is read along its _ids
     if d.clustered.is_some()
-        && let Choice::Ready(Plan { access: Access::Scan { back }, sorted }) = c
+        && let Choice::Ready(Plan { access: Access::Scan { back }, sorted, .. }) = c
     {
         if !d.by_id.as_ref().is_some_and(|i| i.done()) {
             return Ok(Choice::NeedById);
         }
         let access = Access::Index { name: "_id_".into(), ranges: vec![(vec![], vec![255; 8])], back, dedup: false, covered: false, on_key: None, key_doc: id_key() };
-        return Ok(Choice::Ready(Plan { access, sorted }));
+        return Ok(Choice::Ready(Plan::new(access, sorted)));
     }
     Ok(c)
 }
 fn pick(d: &Data, w: &Want) -> Res<Choice> {
-    let ready = |access, sorted| Ok(Choice::Ready(Plan { access, sorted }));
+    let ready = |access, sorted| Ok(Choice::Ready(Plan::new(access, sorted)));
     let all = w.filter.conjuncts();
     let natural = w.sort.first().filter(|s| s.0.s == "$natural").map(|s| s.1);
     let text = w.filter.has_text();
@@ -691,10 +759,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         if let Some(M::Text(f)) = all.iter().find(|m| matches!(m, M::Text(_))) {
             return match search::plan(d, f, all) {
                 Some(s) => ready(Access::Text(Box::new(s)), w.sort.is_empty()),
-                None => err(
-                    291,
-                    "error enumerating plans for query: planner returned error :: caused by :: failed to use text index to satisfy $text query (if text index is compound, are equality predicates given for all prefix fields?)",
-                ),
+                None => err(291, "error enumerating plans for query: planner returned error :: caused by :: failed to use text index to satisfy $text query (if text index is compound, are equality predicates given for all prefix fields?)"),
             };
         }
     }
@@ -768,28 +833,52 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if wants_id && (w.only.is_none() || may("_id_", &crate::store::id_key())) && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
         return Ok(Choice::NeedById);
     }
-    let mut c: Vec<Cand> = d
-        .ready()
-        .chain(d.by_id.as_deref().filter(|i| i.done()))
-        .filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc))
-        .flat_map(|i| candidates(i, all, &ps, w.sort))
-        .collect();
+    let wild = d.ready().find_map(|i| match &i.def.kind {
+        Kind::Wild(w) if hinted.as_ref() == Some(&i.def.name) => Some((i, &**w)),
+        _ => None,
+    });
+    if ps.iter().any(|p| p.path.ends_with('.')) && d.ready().any(|i| matches!(i.def.kind, Kind::Wild(_)) && !i.def.hidden) {
+        return err(40353, "FieldPath must not end with a '.'.");
+    }
+    if wild.is_some() {
+        // MongoDB does not use the index for these, and so refuses the hint
+        let whole = |v: &V| matches!(v.t, DOC | ARRAY) && !is_empty(&v.b);
+        ps.retain(|p| !match p.p {
+            P::Cmp(_, v) => whole(v),
+            P::In(v, _) => v.iter().any(whole),
+            P::Size(_) | P::Bits(..) => true,
+            _ => false,
+        });
+    }
+    let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)).flat_map(|i| candidates(i, all, &ps, w.sort)).collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {
         return ready(Access::Index { name: x.i.def.name.clone(), ranges: vec![], back: false, dedup: false, covered: false, on_key: None, key_doc: x.key_doc.clone().unwrap_or_else(|| x.i.def.key_doc.clone()) }, true);
     }
     let sorts = !w.sort.is_empty();
-    if hinted.is_none() {
+    if let (Some((i, x)), true) = (wild, c.is_empty()) {
+        c.extend(numbered(i, x, &ps));
+    }
+    let either = wild.is_some() && c.is_empty() && all.iter().any(|m| matches!(m, M::Or(_)));
+    if hinted.is_none() || either {
         c.retain(|c| c.bound > 0 || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w));
-    } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Text(_))) {
+    } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Text(_) | Kind::Geo(_))) {
         return err(291, "error enumerating plans for query: planner returned error :: caused by :: No query solutions");
     } else if c.is_empty() {
         // the hinted index exists but may leave rows out: read all of it, as MongoDB does
         if let Some(i) = d.ready().find(|i| Some(&i.def.name) == hinted.as_ref()) {
-            c.push(Cand { i, key_doc: None, dedup: true, ranges: vec![(vec![], vec![255; 8])], bound: 0, sorted: None, fields: vec![] });
+            c.push(Cand { i, key_doc: None, dedup: true, ranges: vec![(vec![], vec![255; 8])], bound: 0, sorted: None, fields: vec![], near: None });
+        }
+    }
+    let near = w.filter.near().is_some();
+    if near {
+        c.retain(|c| c.near.is_some());
+        if c.is_empty() {
+            return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
         }
     }
     let best = match c.len() {
         _ if text => None,
+        _ if near => c.into_iter().max_by_key(|c| c.bound),
         0 => None,
         1 => c.pop(),
         _ => {
@@ -811,7 +900,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         }
     };
     // an $or whose branches can each use an index
-    if best.as_ref().is_none_or(|b| b.bound == 0) && hinted.is_none() {
+    if best.as_ref().is_none_or(|b| b.bound == 0) && (hinted.is_none() || either) {
         for m in all {
             let M::Or(v) = m else { continue };
             if text && !m.has_text() {
@@ -835,7 +924,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 // the other conditions narrow each branch too
                 let mut f: Vec<M> = b.conjuncts().to_vec();
                 f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).cloned());
-                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: None, fields: None, only: w.only, nulls: false, bounds: None })? {
+                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None })? {
                     Choice::NeedById => return Ok(Choice::NeedById),
                     Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) => break,
                     Choice::Ready(Plan { access: Access::Or(v), .. }) => {
@@ -878,7 +967,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         (!v.is_empty() && (0..b.i.def.key.len()).all(|n| b.i.readable(n, w.nulls).is_some())).then(|| Box::new(M::And(v)))
     };
     let sorted = !sorts || b.sorted.is_some();
-    ready(Access::Index { name: b.i.def.name.clone(), dedup: b.dedup, ranges: b.ranges, back: sorts && b.sorted == Some(true), covered, on_key, key_doc: b.key_doc.unwrap_or_else(|| b.i.def.key_doc.clone()) }, sorted)
+    let near = b.near.clone().filter(|_| near && !sorts);
+    let access = Access::Index { name: b.i.def.name.clone(), dedup: b.dedup, ranges: b.ranges, back: sorts && b.sorted == Some(true), covered, on_key, key_doc: b.key_doc.unwrap_or_else(|| b.i.def.key_doc.clone()) };
+    Ok(Choice::Ready(Plan { access, sorted, near }))
 }
 /// The part of an index between find's min and max.
 fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choice> {
@@ -902,7 +993,24 @@ fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choi
     }
     let sorted = candidate(i, &i.def.key, None, &[], &[], w.sort).and_then(|c| c.sorted);
     let access = Access::Index { name: name.into(), ranges: vec![(lo, hi)], back: sorted == Some(true) && !w.sort.is_empty(), dedup: i.multikey, covered: covers(i, w), on_key: None, key_doc: i.def.key_doc.clone() };
-    Ok(Choice::Ready(Plan { access, sorted: w.sort.is_empty() || sorted.is_some() }))
+    Ok(Choice::Ready(Plan::new(access, w.sort.is_empty() || sorted.is_some())))
+}
+fn mentions(m: &M, path: &str) -> bool {
+    match m {
+        M::And(v) | M::Or(v) => v.iter().any(|m| mentions(m, path)),
+        M::Not(m) => mentions(m, path),
+        M::Path(p, _) => p.s == path,
+        _ => false,
+    }
+}
+/// Does a filter look for null? The documents have to tell that from a missing field.
+fn null(m: &M) -> bool {
+    match m {
+        M::And(v) | M::Or(v) => v.iter().any(null),
+        M::Path(_, P::Cmp(_, v)) => v.t == NULL,
+        M::Path(_, P::In(v, _)) => v.iter().any(|v| v.t == NULL),
+        _ => false,
+    }
 }
 fn covers(i: &Index, w: &Want) -> bool {
     let Some(f) = w.fields else { return false };
@@ -914,6 +1022,13 @@ fn covers(i: &Index, w: &Want) -> bool {
         return false;
     }
     need.extend(w.sort.iter().map(|s| s.0.s.clone()));
+    // For find it is the plan alone that decides, as a missing field then shows as null.
+    // What a key can't give back is taken from its document.
+    if w.nulls && matches!(i.def.kind, Kind::Plain) {
+        // without a condition on the first field the filter is left to the documents
+        let bound = matches!(w.filter, M::True) || i.def.key.first().is_some_and(|(p, _)| mentions(w.filter, &p.s));
+        return bound && i.def.rule.is_none() && !null(w.filter) && need.iter().all(|f| i.def.key.iter().any(|(p, _)| p.s == *f));
+    }
     need.iter().all(|f| i.def.key.iter().enumerate().any(|(n, (p, _))| p.s == *f && p.segs.len() == 1 && i.readable(n, w.nulls).is_some())) && (0..i.def.key.len()).all(|n| i.readable(n, w.nulls).is_some())
 }
 
@@ -923,6 +1038,8 @@ pub struct Shown {
     /// The values the bounds were made of.
     values: HashMap<Vec<u8>, V<'static>>,
     rule: Rule,
+    /// The fields that hold places in a geo index, and how many bits a coordinate has in a 2d one.
+    cells: Option<(Vec<String>, Option<u32>)>,
     pub ranges: Vec<Range>,
 }
 /// Works out again how `filter` narrows the keys that `key_doc` describes.
@@ -957,7 +1074,10 @@ pub fn shown(i: &Index, filter: &M, key_doc: &[u8]) -> Shown {
             out.insert(prefix(s), V::str(s));
         }
     }
-    let mut out = Shown { fields: vec![], values: HashMap::new(), rule: i.def.rule, ranges: vec![] };
+    let mut out = Shown { fields: vec![], values: HashMap::new(), rule: i.def.rule, cells: None, ranges: vec![] };
+    if let Kind::Geo(g) = &i.def.kind {
+        out.cells = Some((iter(&i.def.key_doc).filter(is_place).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect(), g.bits()));
+    }
     values(filter, i.def.rule, &mut out.values);
     let mut ps = vec![];
     preds(filter.conjuncts(), &mut ps);
@@ -981,6 +1101,13 @@ impl Shown {
             Some(k) => (text(k), true, text(k), true),
             None => (text(k), true, text(&after(k)), false),
         }
+    }
+    fn cell(iv: &Iv, bits: Option<u32>) -> Ends {
+        let one = |k: &[u8], end: u64| match k.get(1..9) {
+            None => V::new(if end == 0 { MINKEY } else { MAXKEY }, &[]),
+            Some(k) => crate::geokeys::cell_value(u64::from_be_bytes(k.try_into().unwrap()) ^ 1 << 63, bits, end),
+        };
+        (one(&iv.lo.0, 0), true, one(&iv.hi.0, u64::MAX), true)
     }
     fn ends(&self, iv: &Iv) -> Option<Ends> {
         let oid = |b: u8| V::new(OID, &[b; 12]);
@@ -1027,7 +1154,7 @@ impl Shown {
                     let mut iv = iv.clone();
                     iv.sort_by(|a, b| a.range(false).cmp(&b.range(false)));
                     iv.dedup_by(|a, b| a.range(false) == b.range(false));
-                    iv.iter().filter_map(|x| if name == "$_path" { Some(Shown::path(x)) } else { self.ends(x) }).collect()
+                    iv.iter().filter_map(|x| if name == "$_path" { Some(Shown::path(x)) } else if let Some((_, bits)) = self.cells.as_ref().filter(|c| c.0.contains(name)) { Some(Shown::cell(x, *bits)) } else { self.ends(x) }).collect()
                 }
             };
             if *desc != back {

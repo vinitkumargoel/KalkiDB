@@ -10,9 +10,9 @@ use crate::oplog;
 use crate::peer::Peer;
 use crate::session::{Concern, W};
 use crate::store::Db;
-use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -91,16 +91,7 @@ impl Kept {
             Some(c) => Some(Config::parse(c.v).map_err(|e| io::Error::other(format!("replset: {}", e.msg)))?),
             None => None,
         };
-        Ok(Kept {
-            config,
-            term: opt_int(d, "term", 0),
-            vote: get(d, b"vote").and_then(|v| v.as_i64()),
-            rollbacks: opt_int(d, "rollbacks", 1),
-            cut: get(d, b"cut").and_then(|v| v.as_i64()).map(|c| c as u64),
-            size: get(d, b"size").and_then(|v| v.as_i64()),
-            hours: get(d, b"hours").map(|v| v.as_f64()),
-            copying: opt_int(d, "copying", 0),
-        })
+        Ok(Kept { config, term: opt_int(d, "term", 0), vote: get(d, b"vote").and_then(|v| v.as_i64()), rollbacks: opt_int(d, "rollbacks", 1), cut: get(d, b"cut").and_then(|v| v.as_i64()).map(|c| c as u64), size: get(d, b"size").and_then(|v| v.as_i64()), hours: get(d, b"hours").map(|v| v.as_f64()), copying: opt_int(d, "copying", 0) })
     }
     /// Sets how much of the oplog the database keeps.
     fn limit(&self, db: &Db) {
@@ -284,7 +275,7 @@ impl Repl {
     pub fn changed(&self, srv: &Server) {
         self.counter.fetch_add(1, AcqRel);
         self.news.notify_all();
-        srv.ring();
+        srv.turned();
     }
     fn save(&self, st: &State) -> Res<()> {
         self.keep(&st.kept)
@@ -566,7 +557,7 @@ impl Repl {
             let arbiters = c.members.iter().filter(|m| m.votes > 0 && m.arbiter).count();
             arbiters > 0 && c.voters() - arbiters <= c.majority()
         });
-        Concern { w: if few { W::N(1) } else { W::Mode("majority".into()) }, j: false, most: 0, implicit: true }
+        Concern { w: if few { W::N(1) } else { W::Mode("majority".into()) }, j: false, most: 0, from: crate::session::IMPLICIT }
     }
     pub fn term(&self) -> i64 {
         self.lock().kept.term
@@ -679,61 +670,12 @@ enum Access {
 }
 fn access(name: &str) -> Access {
     match name {
-        "insert"
-        | "update"
-        | "delete"
-        | "findAndModify"
-        | "findandmodify"
-        | "bulkWrite"
-        | "create"
-        | "drop"
-        | "dropDatabase"
-        | "createIndexes"
-        | "dropIndexes"
-        | "deleteIndexes"
-        | "collMod"
-        | "renameCollection"
-        | "convertToCapped"
-        | "cloneCollectionAsCapped"
-        | "applyOps"
-        | "commitTransaction"
-        | "abortTransaction"
-        | "setDefaultRWConcern"
-        | "setFeatureCompatibilityVersion"
-        | "createUser"
-        | "updateUser"
-        | "dropUser"
-        | "dropAllUsersFromDatabase"
-        | "grantRolesToUser"
-        | "revokeRolesFromUser"
-        | "createRole"
-        | "updateRole"
-        | "dropRole"
-        | "dropAllRolesFromDatabase"
-        | "grantPrivilegesToRole"
-        | "revokePrivilegesFromRole"
-        | "grantRolesToRole"
-        | "revokeRolesFromRole" => Access::Write,
-        "find"
-        | "aggregate"
-        | "count"
-        | "distinct"
-        | "mapReduce"
-        | "listCollections"
-        | "listIndexes"
-        | "listDatabases"
-        | "collStats"
-        | "collstats"
-        | "dbStats"
-        | "dbstats"
-        | "dataSize"
-        | "explain"
-        | "usersInfo"
-        | "rolesInfo"
-        | "validate"
-        | "dbHash"
-        | "dbhash"
-        | "planCacheListFilters" => Access::Read,
+        "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "create" | "drop" | "dropDatabase" | "createIndexes" | "dropIndexes" | "deleteIndexes" | "collMod" | "renameCollection"
+        | "convertToCapped" | "cloneCollectionAsCapped" | "applyOps" | "commitTransaction" | "abortTransaction" | "setDefaultRWConcern" | "setFeatureCompatibilityVersion" | "createUser" | "updateUser" | "dropUser"
+        | "dropAllUsersFromDatabase" | "grantRolesToUser" | "revokeRolesFromUser" | "createRole" | "updateRole" | "dropRole" | "dropAllRolesFromDatabase" | "grantPrivilegesToRole" | "revokePrivilegesFromRole"
+        | "grantRolesToRole" | "revokeRolesFromRole" => Access::Write,
+        "find" | "aggregate" | "count" | "distinct" | "mapReduce" | "listCollections" | "listIndexes" | "listDatabases" | "collStats" | "collstats" | "dbStats" | "dbstats" | "dataSize" | "explain" | "usersInfo" | "rolesInfo"
+        | "validate" | "dbHash" | "dbhash" | "planCacheListFilters" => Access::Read,
         _ => Access::Any,
     }
 }
@@ -783,8 +725,7 @@ impl Repl {
         });
         let mut bad = vec![];
         std::thread::scope(|s| {
-            let all: Vec<_> =
-                c.members.iter().enumerate().filter(|(i, _)| *i != me).map(|(_, m)| (m, s.spawn(|| Peer::dial(&m.host, Duration::from_secs(10)).and_then(|mut p| p.call(&ask, Duration::from_secs(10)))))).collect();
+            let all: Vec<_> = c.members.iter().enumerate().filter(|(i, _)| *i != me).map(|(_, m)| (m, s.spawn(|| Peer::dial(&m.host, Duration::from_secs(10)).and_then(|mut p| p.call(&ask, Duration::from_secs(10)))))).collect();
             for (m, t) in all {
                 match t.join().unwrap() {
                     Ok(d) if opt_int(&d, "v", -2) != -2 => bad.push(format!("{} failed with {} is already initialized", m.host, m.host)),
@@ -847,10 +788,7 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(INVALID, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
     };
     if !c.members[me].electable() {
-        return err(
-            INVALID,
-            format!("This node, {}, with _id MemberId({}) is not electable under the new configuration with {{version: {}, term: {}}} for replica set {}", c.members[me].host, c.members[me].id, c.version, c.term, c.name),
-        );
+        return err(INVALID, format!("This node, {}, with _id MemberId({}) is not electable under the new configuration with {{version: {}, term: {}}} for replica set {}", c.members[me].host, c.members[me].id, c.version, c.term, c.name));
     }
     r.quorum(&c, me)?;
     let mut st = r.lock();
@@ -975,13 +913,7 @@ pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for (i, (m, x)) in c.members.iter().zip(&st.others).enumerate() {
         let own = i == me;
         // an arbiter's place is unknown, and so is that of a member that does not answer
-        let (state, up) = if own {
-            (role, true)
-        } else if x.up(st.timeout()) {
-            (x.role, true)
-        } else {
-            (Role::Down, false)
-        };
+        let (state, up) = if own { (role, true) } else if x.up(st.timeout()) { (x.role, true) } else { (Role::Down, false) };
         let (applied, durable) = if own { (last, disk) } else { (x.applied, x.durable) };
         let d = o.begin_el(DOC, &idx(i));
         o.int("_id", m.id);
@@ -1094,13 +1026,7 @@ pub fn stepdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let wait = match get(cx.body, b"secondaryCatchUpPeriodSecs").and_then(|e| e.as_i64()) {
         Some(n) if n < 0 => return bad("secondaryCatchUpPeriodSecs period must be a positive or absent"),
         Some(n) => n,
-        None => {
-            if force {
-                0
-            } else {
-                10
-            }
-        }
+        None => if force { 0 } else { 10 },
     };
     if secs < wait {
         return bad("stepdown period must be longer than secondaryCatchUpPeriodSecs");

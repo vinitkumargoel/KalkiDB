@@ -371,27 +371,7 @@ impl Log {
             roomy: crate::work::machine() / 2,
             dir,
             base: base.cast(),
-            tail: Apart(Mutex::new(Tail {
-                slot: 0,
-                seq: 0,
-                pos: SEG,
-                alloc: 0,
-                file: Arc::new(File::open("/dev/null")?),
-                free: vec![],
-                next_slot: 0,
-                window: SEG,
-                pushed: SEG,
-                left: vec![],
-                sealed: vec![],
-                dir_dirty: false,
-                last: NEVER,
-                since: 0,
-                clock: 0,
-                writing: None,
-                pushed_ts: 0,
-                group: false,
-                unmarked: 0,
-            })),
+            tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0 })),
             segs,
             written: Apart(AtomicU64::new(0)),
             pushed: Apart(AtomicU64::new(0)),
@@ -421,7 +401,10 @@ impl Log {
             if (seq, pos) >= end {
                 return Ok(());
             }
-            Err(io::Error::other(format!("the data ends at byte {pos} of segment number {seq}, but byte {} of number {} had been written: a data file is cut short or damaged. {RESTORE}", end.1, end.0)))
+            Err(io::Error::other(format!(
+                "the data ends at byte {pos} of segment number {seq}, but byte {} of number {} had been written: a data file is cut short or damaged. {RESTORE}",
+                end.1, end.0
+            )))
         };
         let seqs: Vec<u64> = found.keys().copied().collect();
         // The last segment read so far, and the records of a group whose end has not been met.
@@ -831,7 +814,11 @@ impl Log {
     pub fn durable(&self) -> Stamp {
         let t = self.tail.lock().unwrap();
         let ts = self.safe_ts.load(Acquire);
-        if ts >= t.last.ts { t.last } else { Stamp { ts, term: if ts >= t.since { t.last.term } else { 0 }, ..t.last } }
+        if ts >= t.last.ts {
+            t.last
+        } else {
+            Stamp { ts, term: if ts >= t.since { t.last.term } else { 0 }, ..t.last }
+        }
     }
     /// Lets an empty log begin behind an optime: what came before is copied in another way.
     pub fn begin_after(&self, s: Stamp) -> Res<()> {
@@ -1039,7 +1026,7 @@ impl Log {
             if !t.left.is_empty() {
                 continue; // a segment filled up since the push
             }
-            break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire), t.pushed_ts, (t.seq, t.pos));
+            break (std::mem::take(&mut t.sealed), t.file.clone(), std::mem::take(&mut t.dir_dirty), self.pushed.load(Acquire), t.pushed_ts, (t.seq, t.pos))
         };
         let stopping = self.stop.load(Relaxed);
         if at.0 == 0 || self.synced() >= upto && sealed.is_empty() && !stopping {

@@ -275,10 +275,7 @@ fn check(name: &str, stages: &[El]) -> Res<()> {
     let adds = |s: &El| ["distanceField", "includeLocs"].iter().any(|k| s.t == DOC && get(s.v, k.as_bytes()).is_some());
     let plain = |i: usize, s: &El| matches!(s.key, b"$match" | b"$sort" | b"$limit" | b"$skip" | b"$sample" | b"$score") || near && i == 0 && !adds(s);
     match stages.iter().enumerate().find(|(i, s)| !plain(*i, s)) {
-        Some((_, s)) => err(
-            code + if rank { 4 } else { 3 },
-            format!("{name} input pipelines must not contain {} because it modifies or transforms the input documents. Only stages that retrieve, limit, or order documents are allowed.", String::from_utf8_lossy(s.key)),
-        ),
+        Some((_, s)) => err(code + if rank { 4 } else { 3 }, format!("{name} input pipelines must not contain {} because it modifies or transforms the input documents. Only stages that retrieve, limit, or order documents are allowed.", String::from_utf8_lossy(s.key))),
         None => Ok(()),
     }
 }
@@ -297,15 +294,7 @@ fn weights(name: &str, d: &[u8], to: &mut [Input]) -> Res<()> {
     let all: Vec<(&str, El)> = iter(d).map(|w| Ok((key_text(&w)?, w))).collect::<Res<_>>()?;
     let wrong: Vec<&str> = all.iter().map(|w| w.0).filter(|w| !to.iter().any(|i| i.name == *w)).collect();
     if all.len() > to.len() {
-        return err(
-            12559403,
-            format!(
-                "{name} input has more weights ({}) than pipelines ({}). If 'combination.weights' is specified, there must be a less or equal number of weights as pipelines, each of which is unique and existing. Possible extraneous specified weights = [{}]",
-                all.len(),
-                to.len(),
-                wrong.join(", ")
-            ),
-        );
+        return err(12559403, format!("{name} input has more weights ({}) than pipelines ({}). If 'combination.weights' is specified, there must be a less or equal number of weights as pipelines, each of which is unique and existing. Possible extraneous specified weights = [{}]", all.len(), to.len(), wrong.join(", ")));
     }
     for (n, w) in all.iter().filter(|w| !wrong.contains(&w.0)) {
         if !w.is_num() {
