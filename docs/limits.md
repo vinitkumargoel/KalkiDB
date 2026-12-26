@@ -22,6 +22,9 @@ What to know before you move an application over. [compatibility.md](compatibili
   name in the data folder, unless `allowDiskUse` is false. On a `mongos` router it can't. Every other stage, such as `$group`, and the results of a pipeline
   that ends in one of these stages may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
   The memory goes back to the system about a second after the query.
+- **A `$lookup` without an index** on the foreign field makes a temporary table once it has gone through the other collection about 16 times. The table takes 8 bytes for each value of
+  the field, more for arrays, as long as the query runs; if that is too much, it goes through the collection each time. What others add or change there may be missed for 50 ms, or for ten times as long as making the
+  table took, but never past the end of the batch. Transactions, snapshot reads, views, clustered collections and equalities inside `$expr` do without the table. An index is still better when few documents are joined.
 - No compression of data files.
 - At most 512 GB of data files.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they

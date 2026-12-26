@@ -14,11 +14,13 @@ use crate::query::{Cmp, M, P, Path, among};
 use crate::runs::{self, Items, Runs};
 use crate::search::absent;
 use crate::stage::{self, At, parse};
-use crate::store::{Db, MAX_DOC};
+use crate::store::{Coll, Db, MAX_DOC};
 use crate::window::windows;
 use crate::window_parse::Win;
 use crate::work::{self, Mem};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, atomic::Ordering::Acquire};
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub enum Key {
@@ -75,7 +77,35 @@ pub struct Lookup {
     pub pipe: Vec<Stage>,
     pub to: Path,
     pub far: Far,
+    pub table: Arc<Mutex<Table>>,
 }
+/// Stands in for an index on the foreign field while a $lookup runs, once it has gone through the collection a few times.
+/// Copies of the stage share it.
+#[derive(Default)]
+pub struct Table {
+    /// The collection, if going through all of it is how documents are found there.
+    of: Option<Arc<Coll>>,
+    /// How many documents that has looked at, and whether it is what happens now.
+    looked: u64,
+    looks: bool,
+    /// It takes too much memory.
+    no: bool,
+    made: Option<Made>,
+}
+struct Made {
+    /// The hash of each value and the record that has it, in order.
+    list: Vec<u64>,
+    _mem: Mem,
+    /// The collection's state before, and the command that made it.
+    ver: u64,
+    by: u64,
+    at: Instant,
+    took: Duration,
+}
+/// A table costs about as much as going through the collection this often.
+const SCANS: u64 = 16;
+/// For how long a command may miss what others write after the table was made. If making it takes long, it is ten times that.
+const STALE: Duration = Duration::from_millis(50);
 /// At a router: a pipeline as it was given, for the shards, the values of variables around it, and what `$meta` asks for behind it.
 pub type Far = Option<Box<(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8)>>;
 pub fn far(p: Option<El>) -> Far {
@@ -473,12 +503,17 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         (Stage::Step(s), _) => s.each(doc, mem, &mut |d, env| feed(rest, d, out, env), env),
         (Stage::Lookup(l), _) if matches!(rest.first(), Some(Op { s: Stage::Unwind { path, index: None, .. }, .. }) if *path == l.to) => {
             // one after another, for the array would only be taken apart again
+            let had = env.as_ref().unwrap().run.docs;
             let mut a = l.open(doc, env.as_mut().unwrap())?;
+            l.looked(had, env.as_ref().unwrap());
             let mut any = false;
             loop {
                 // what comes after this stage waits for it, but does not lie in it
                 let deep = Deep::enter()?;
-                let Some(d) = a.next(env.as_mut().unwrap(), 100)? else { break };
+                let had = env.as_ref().unwrap().run.docs;
+                let d = a.next(env.as_mut().unwrap(), 100)?;
+                l.looked(had, env.as_ref().unwrap());
+                let Some(d) = d else { break };
                 drop(deep);
                 any = true;
                 buf.clear();
@@ -829,6 +864,33 @@ impl Drop for Deep {
         DEPTH.set(DEPTH.get() - 1);
     }
 }
+/// Half the hash of a value. What null finds has the same as null.
+fn hash(e: &El) -> u64 {
+    if e.is_nullish() { 0 } else { e.hash() >> 32 }
+}
+impl Made {
+    /// None: it takes too much memory.
+    fn new(c: &Arc<Coll>, f: &Path, ver: u64, env: &mut Env) -> Res<Option<Made>> {
+        let (at, mut list, mut mem, mut fits) = (Instant::now(), vec![], Mem::default(), true);
+        Cursor::open(env.db, c.clone(), Query::default(), env.run)?.each(env.db, env.run, &mut |rid, doc| {
+            let mut add = |e: &El| list.push(hash(e) << 32 | rid as u64);
+            f.visit(doc, &mut |e| {
+                add(e);
+                if e.t == ARRAY {
+                    iter(e.v).for_each(|x| add(&x));
+                }
+            });
+            fits = mem.set(list.capacity() * 8).is_ok();
+            Ok(fits)
+        })?;
+        if !fits {
+            return Ok(None);
+        }
+        list.sort_unstable();
+        list.dedup();
+        Ok(Some(Made { list, _mem: mem, ver, by: work::serial(), at, took: at.elapsed() }))
+    }
+}
 impl Lookup {
     /// The pipeline that finds the documents for this one.
     fn open(&self, doc: &[u8], env: &mut Env) -> Res<Agg> {
@@ -837,6 +899,7 @@ impl Lookup {
             return self.open_far(f, doc, env);
         }
         let mut pipe = self.pipe.clone();
+        let mut only = None;
         if !self.lets.is_empty() {
             let vars = self.lets.iter().map(|(n, e)| Ok((n.clone(), e.run(doc)?))).collect::<Res<Vec<_>>>()?;
             pipe.iter_mut().for_each(|s| s.bind(&vars));
@@ -850,12 +913,71 @@ impl Lookup {
             if v.is_empty() {
                 v.push(V::null()); // nothing there finds what has nothing or null
             }
+            only = self.among(f, &v, env)?;
             let p = if v.len() == 1 && v[0].t != REGEX { P::Cmp(Cmp::Eq, v.pop().unwrap()) } else { among(v, vec![]) };
             // documents of the pipeline's own are there only after its first stage
             let at = pipe.first().is_some_and(Stage::source) as usize;
             pipe.insert(at, Stage::Match(M::Path(f.clone(), p)));
         }
-        Agg::open(env, Some(&self.from), pipe, None, &mut nothing)
+        let by_table = only.is_some();
+        let a = Agg::open_among(env, Some(&self.from), pipe, None, &mut nothing, only)?;
+        if self.local.is_some() {
+            let mut t = self.table.lock().unwrap();
+            // not the collection that a view shows
+            let of = a.cursor.as_ref().filter(|cu| cu.plan.whole(&cu.q) && env.run.view.is_none() && cu.c.ns == format!("{}.{}", env.dbname, self.from)).map(|cu| &cu.c);
+            t.looks = of.is_some() && !by_table;
+            if let Some(c) = of
+                && t.of.as_ref().is_none_or(|o| !Arc::ptr_eq(o, c))
+            {
+                *t = Table { of: Some(c.clone()), looks: true, ..Table::default() };
+            }
+        }
+        Ok(a)
+    }
+    /// Counts the documents looked at since there were `had`.
+    fn looked(&self, had: u64, env: &Env) {
+        let mut t = self.table.lock().unwrap();
+        if t.looks {
+            t.looked += env.run.docs - had;
+        }
+    }
+    /// The records that may hold one of these values, if there is a table or it is time to make one. Documents may have changed
+    /// since, so each has to be looked at again.
+    fn among(&self, f: &Path, vals: &[V], env: &mut Env) -> Res<Option<(Arc<Coll>, Vec<u32>)>> {
+        let mut t = self.table.lock().unwrap();
+        let Some(c) = t.of.clone().filter(|c| !t.no && env.run.view.is_none() && !c.drop.load(Acquire)) else { return Ok(None) };
+        let (ver, count) = {
+            let d = c.look()?;
+            (d.ver, d.ids.count as u64)
+        };
+        if let Some(m) = t.made.as_ref().filter(|m| m.ver != ver) {
+            if m.by != work::serial() {
+                // a client that asks for more sees what was written before
+                (t.made, t.looked) = (None, 0);
+            } else if m.at.elapsed() > STALE.max(m.took * 10) {
+                t.made = None;
+            }
+        }
+        if t.made.is_none() {
+            if t.looked < SCANS * count {
+                return Ok(None);
+            }
+            t.made = Made::new(&c, f, ver, env)?;
+            t.no = t.made.is_none();
+        }
+        let Some(m) = &t.made else { return Ok(None) };
+        let mut v = vec![];
+        for x in vals {
+            let h = hash(&x.el());
+            let from = m.list.partition_point(|x| x >> 32 < h);
+            v.extend(m.list[from..].iter().take_while(|x| *x >> 32 == h).map(|x| *x as u32));
+        }
+        work::spend(v.len() + 8)?;
+        let d = c.look()?;
+        v.sort_unstable_by_key(|r| d.ids.place(*r));
+        v.dedup();
+        drop(d);
+        Ok(Some((c, v)))
     }
     /// The same at a router, which has the shards look.
     fn open_far(&self, f: &(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8), doc: &[u8], env: &mut Env) -> Res<Agg> {
@@ -886,9 +1008,11 @@ impl Lookup {
     }
     fn find(&self, doc: &[u8], env: &mut Env) -> Res<V<'static>> {
         let _deep = Deep::enter()?;
+        let had = env.run.docs;
         let mut a = self.open(doc, env)?;
         let mut o = vec![];
         a.all(env, &mut o)?;
+        self.looked(had, env);
         let mut arr = Vec::with_capacity(o.len() + 16);
         let d = arr.begin();
         each_doc(&o, |i, x| arr.raw(DOC, &idx(i), x));
@@ -1090,7 +1214,11 @@ impl Agg {
         if let Some(Tap::Stream(s)) = &mut self.tap { s.tells(sent) } else { false }
     }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
-    pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
+    pub fn open(env: &mut Env, from: Option<&str>, stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
+        Agg::open_among(env, from, stages, hint, source, None)
+    }
+    /// `among`: all records of a collection that the first stage can let through, if that is known.
+    fn open_among(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source, among: Option<(Arc<Coll>, Vec<u32>)>) -> Res<Agg> {
         let mut a = Agg { cursor: None, tap: None, dry: false, token: None, next: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false };
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
@@ -1215,6 +1343,7 @@ impl Agg {
         }
         a.aside |= sorts(&stages);
         a.pipe = Pipe::new(stages);
+        q.among = among.filter(|(of, _)| Arc::ptr_eq(of, &c)).map(|x| x.1);
         let cu = Cursor::open(env.db, c, q, env.run)?;
         a.covered = matches!(cu.plan.access, crate::plan::Access::Index { covered: true, .. });
         a.cursor = Some(cu);

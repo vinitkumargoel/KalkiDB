@@ -59,6 +59,14 @@ impl Plan {
     fn new(access: Access, sorted: bool) -> Plan {
         Plan { access, sorted, near: None, rivals: false, lead: None, other: None }
     }
+    /// Does it go through the whole collection, at most in the order of a sort?
+    pub fn whole(&self, q: &crate::exec::Query) -> bool {
+        match &self.access {
+            Access::Scan { .. } => true,
+            Access::Index { ranges, .. } => !q.sort.is_empty() && matches!(&ranges[..], [(lo, _)] if lo.is_empty()),
+            _ => false,
+        }
+    }
 }
 pub enum Choice {
     Ready(Plan),

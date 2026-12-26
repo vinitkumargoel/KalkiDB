@@ -2112,7 +2112,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    let mut q = Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by };
+    let mut q = Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by, among: None };
     if q.any_order() {
         q.fields = None; // in the order of the documents, not of an index
     }
