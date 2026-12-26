@@ -22,6 +22,7 @@ It needs root on Linux with iptables, ext4 and loop devices. `--list` names the 
 | `tests.py` | The tests. `Sharded` in `cluster.py` starts routers of ours as `sandpiperdb --configdb config/<address>`, and members with `--shardsvr` and `--configsvr`. |
 | `members.py` | Members come and go, copy from each other and answer reads. |
 | `keyfile.py` | Sets that sign in: strangers, wrong keys, keys replaced while running. |
+| `shards.py` | Pieces of sharded collections move, split and join under load, without transactions. |
 | `backup.py` | Files copied while the server is locked, and defaults that outlive a primary. |
 
 A write whose answer was lost may or may not be there, but never half. Reads of a transaction that was never confirmed may come from a
