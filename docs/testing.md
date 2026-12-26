@@ -26,6 +26,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
+| `tests/skipscan.py` | filters on later fields of an index only: hopping from one value of the first field to the next must find what a scan finds, in the right order, also while others write |
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
 | `tests/spill.py` | sorts too large for memory must answer what Python's sort does, and leave nothing on disk |

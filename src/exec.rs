@@ -147,6 +147,7 @@ struct At {
     key: Vec<u8>, // last key read in it
     rid: u32,     // record of a scan: the next one in a snapshot, else the last one
     begun: bool,
+    span: Option<plan::Range>, // the keys being read, where an index is read in hops
 }
 /// Reading a snapshot: records given so far, and at the end those whose newest version is not the one to see.
 #[derive(Default)]
@@ -485,11 +486,21 @@ impl Scan {
                         }
                     }
                 }
-                Access::Index { name, ranges, back, covered, on_key, .. } => {
+                Access::Index { name, ranges, skip, back, covered, on_key, .. } => {
                     let Some(ix) = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name) else {
                         return err(KILLED, format!("query plan killed :: index '{name}' dropped"));
                     };
-                    let Some((lo, hi)) = (if *back { ranges.len().checked_sub(at.n + 1).map(|i| &ranges[i]) } else { ranges.get(at.n) }) else {
+                    if *skip > 0 && !at.begun {
+                        at.span = ix.hop(*skip, ranges, at.span.as_ref(), *back);
+                        if at.span.as_ref().is_some_and(|(lo, hi)| lo >= hi) {
+                            run.keys += 1;
+                            left -= 1;
+                            continue;
+                        }
+                    }
+                    let Some((lo, hi)) = (if *skip > 0 {
+                        at.span.as_ref()
+                    } else if *back { ranges.len().checked_sub(at.n + 1).map(|i| &ranges[i]) } else { ranges.get(at.n) }) else {
                         self.branch += 1;
                         *at = At::default();
                         continue;
@@ -596,7 +607,7 @@ impl Scan {
                         let units = (work::done() - from) / 4000;
                         left -= per + units - paid;
                         paid = units;
-                        let mut go = true;
+                        let (mut go, mut untold) = (true, false);
                         let read = parts.as_ref().map_or(Entry::Unknown, |p| p.read(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake));
                         if read == Entry::Out {
                             work::check()?;
@@ -614,11 +625,15 @@ impl Scan {
                         } else if *covered || on_key.is_some() {
                             fake.clear();
                             let s = fake.begin();
-                            let mut o = 0;
+                            let (mut o, mut told) = (0, true);
                             for (n, (path, desc)) in ix.def.key.iter().enumerate() {
                                 let from = fake.len();
                                 let Some((used, missing)) = ix.readable(n, nulls).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
                                     // a value keys cannot give back arrived after planning
+                                    if !*covered {
+                                        told = false;
+                                        break;
+                                    }
                                     return err(KILLED, "query plan killed :: the index no longer covers the query");
                                 };
                                 o += used;
@@ -627,11 +642,12 @@ impl Scan {
                                 }
                             }
                             fake.end(s);
+                            untold = !told;
                             if *covered {
                                 go = give(rid, &fake, run, &mut self.seen, None)?;
                             }
                         }
-                        if !*covered && on_key.as_ref().is_none_or(|m| m.matches(&fake)) {
+                        if !*covered && on_key.as_ref().is_none_or(|m| untold || m.matches(&fake)) {
                             run.docs += 1;
                             go = give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen, Some((ix, &buf[..buf.len() - 4])))?;
                         }
@@ -833,9 +849,13 @@ fn key_met(d: &Data, q: &Query, a: &[Access], doc: &[u8]) -> Vec<u8> {
     a.iter()
         .find_map(|a| match a {
             Access::Ids(_) => Some(only_id(doc)),
-            Access::Index { name, ranges, .. } => {
+            Access::Index { name, ranges, skip, .. } => {
                 let i = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name)?;
-                let k = i.keys(doc).ok()?.v.into_iter().find(|k| ranges.iter().any(|(lo, hi)| k >= lo && k < hi))?;
+                let k = i.keys(doc).ok()?.v.into_iter().find(|k| {
+                    // here without a record id at its end
+                    let from = if *skip > 0 { i.first_fields(&[&k[..], &[0; 4]].concat(), *skip).unwrap_or(0) } else { 0 };
+                    ranges.iter().any(|(lo, hi)| k[from..] >= lo[..] && k[from..] < hi[..])
+                })?;
                 i.def.values_of(doc, &k)
             }
             _ => None,
@@ -860,7 +880,7 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
     loop {
         let d = c.look()?;
         let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: q.bounds.as_deref(), scored: q.asks & meta::TEXT != 0 };
+        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: q.bounds.as_deref(), scored: q.asks & meta::TEXT != 0, skips: true };
         match plan::choose(&d, &w)? {
             // settings that no plan can follow are passed over
             Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.1 && !o.0.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
@@ -1822,7 +1842,7 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     // through the same index: one with gaps would otherwise see less than this does, and the upsert would never end
     let hint = q.hint.as_ref().and_then(|h| get(h, b""));
     let only = state::allowed(c, q, run);
-    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None, scored: false };
+    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None, scored: false, skips: true };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
         Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None, rivals: false, lead: None },

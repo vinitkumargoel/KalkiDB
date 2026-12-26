@@ -35,21 +35,21 @@ pub fn leap(c: &Coll, plan: &Plan, filter: &M, key: &str, run: &mut Run) -> Res<
                 None => return Ok(None),
             }
         }
-        Access::Index { name, ranges, back: false, .. } => match d.idx.iter().find(|i| i.def.name == *name) {
+        Access::Index { name, ranges, skip: 0, back: false, .. } => match d.idx.iter().find(|i| i.def.name == *name) {
             Some(i) if fits(i) && !numbered(i) && (!i.multikey || whole && place(i) == Some(0)) => (i, ranges.clone()),
             _ => return Ok(None),
         },
         _ => return Ok(None),
     };
     let Some(n) = place(i) else { return Ok(None) };
-    let shown = plan::shown(i, filter, &i.def.key_doc);
+    let shown = plan::shown(i, filter, &i.def.key_doc, 0);
     let all = filter.conjuncts();
     if whole && n > 0 || !all.iter().all(|m| shown.sure(m)) {
         return Ok(None);
     }
     let first = |m: &M| matches!(m, M::Path(p, _) if p.s == i.def.key[0].0.s);
     let l = Leap { name: i.def.name.clone(), ranges: ranges.clone(), n, exact: all.iter().all(first) };
-    let access = Access::Index { name: l.name.clone(), ranges, back: false, dedup: false, covered: true, on_key: None, key_doc: i.def.key_doc.clone() };
+    let access = Access::Index { name: l.name.clone(), ranges, skip: 0, back: false, dedup: false, covered: true, on_key: None, key_doc: i.def.key_doc.clone() };
     run.plan = access.summary().replacen("IXSCAN", "DISTINCT_SCAN", 1);
     let p = Plan { access, sorted: true, near: None, rivals: false, lead: None };
     run.plan_detail = Some(p.clone());

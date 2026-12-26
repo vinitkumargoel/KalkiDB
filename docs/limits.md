@@ -33,6 +33,10 @@ What to know before you move an application over. [compatibility.md](compatibili
   `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.
 - **Names of collections:** a user who may list databases or collections, but not read them, can also use `$listCatalog` and `$listClusterCatalog`, for which MongoDB
   asks for more rights. They show names and options, never documents.
+- **An index can serve a query that leaves out its first field.** With an index on `{status: 1, day: 1}` and a filter on `day` alone, MongoDB reads
+  the whole collection. SandpiperDB looks up the day under each status when there are few of them: at most one for every 1,024 documents, and never more
+  than 1,000. `explain` then shows an `IXSCAN` with `[MinKey, MaxKey]` for `status` and the bounds of `day`, and without a sort the documents come in the
+  order of that index. Collections of fewer than 1,000 documents and capped ones are read as in MongoDB. A hint of `{$natural: 1}` asks for the scan.
 - **There is no cache of plans**: each query is planned anew. `$planCacheStats` lists the queries that several indexes could
   serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.
 - **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
