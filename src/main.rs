@@ -78,6 +78,7 @@ mod shape;
 mod spec;
 mod state;
 mod status;
+mod stdsort;
 mod stem;
 mod store;
 mod sum;

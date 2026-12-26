@@ -6,7 +6,7 @@ use crate::err::*;
 use crate::exec::now_ms;
 use crate::expr::{self, Ex};
 use crate::query::key_str;
-use crate::stage::{At, choice, fields, shown_field};
+use crate::stage::{At, NEEDS_ATLAS, choice, fields, shown_field};
 use crate::store::Coll;
 use crate::work::Mem;
 use std::sync::Arc;
@@ -53,10 +53,18 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
                 return err(9621301, "The $listClusterCatalog stage must run on a database, not a collection.");
             }
         }
-        "$listLocalSessions" if at.coll.is_some() => return err(73, format!("{name} must be run against the database with {{aggregate: 1}}, not a collection")),
-        "$listSessions" if at.db != "config" || at.coll != Some("system.sessions") => return err(73, format!("{name} may only be run against config.system.sessions")),
+        "$listLocalSessions" | "$listSessions" => {
+            session_owners(name, e)?;
+            if name == "$listLocalSessions" && at.coll.is_some() {
+                return err(73, format!("{name} must be run against the database with {{aggregate: 1}}, not a collection"));
+            }
+            if name == "$listSessions" && (at.db, at.coll) != ("config", Some("system.sessions")) {
+                return err(73, format!("{name} may only be run against config.system.sessions"));
+            }
+        }
+        "$changeStream" if e.t != DOC => return err(6188500, format!("$changeStream must take a nested object but found: {}", shown_field(e))),
         "$changeStream" if !crate::repl::in_a_set() => return err(40573, "The $changeStream stage is only supported on replica sets or mongos"),
-        "$listLocalSessions" | "$listSessions" | "$changeStream" => {}
+        "$changeStream" => {}
         "$changeStreamSplitLargeEvent" if e.t != DOC || !is_empty(e.v) => return err(7182800, "$changeStreamSplitLargeEvent spec should be an empty object"),
         "$changeStreamSplitLargeEvent" => return Ok(Stage::Split(0)),
         _ => return refused(name, at),
@@ -70,8 +78,8 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
 /// What a server on its own says to stages it does not have.
 fn refused(name: &str, at: &At) -> Res<Stage> {
     match name {
-        "$search" | "$searchMeta" | "$searchBeta" | "$vectorSearch" => err(31082, format!("Using $search and $vectorSearch aggregation stages {NOT_HERE}{MORE}")),
-        "$listSearchIndexes" => err(31082, format!("Using Atlas Search Database Commands and the $listSearchIndexes aggregation stage {NOT_HERE} {MORE}")),
+        "$search" | "$searchMeta" | "$searchBeta" | "$vectorSearch" => err(NEEDS_ATLAS, format!("Using $search and $vectorSearch aggregation stages {NOT_HERE}{MORE}")),
+        "$listSearchIndexes" => err(NEEDS_ATLAS, format!("Using Atlas Search Database Commands and the $listSearchIndexes aggregation stage {NOT_HERE} {MORE}")),
         "$listSampledQueries" | "$_analyzeShardKeyReadWriteDistribution" => err(20, format!("{name} is not supported on a standalone mongod")),
         "$listMqlEntities" => err(224, format!("{name} is not allowed with the current configuration. You may need to enable the corresponding feature flag")),
         "$listExtensions" => {
@@ -151,12 +159,30 @@ fn current_op(e: &El, at: &At) -> Res<()> {
     admin_only(NAME, at)?;
     all_nodes(NAME, e.v)
 }
+/// Checks whose sessions are asked for.
+fn session_owners(name: &str, e: &El) -> Res<()> {
+    if e.t != DOC {
+        return err(TYPE, format!("{name} options must be specified in an object, but found: {}", type_name(e.t)));
+    }
+    fields(name, e.v, &[("allUsers", "b"), ("users", "a")])?;
+    let users = get(e.v, b"users").filter(|u| u.t == ARRAY);
+    for u in users.iter().flat_map(|u| u.items()) {
+        if u.t != DOC {
+            return err(TYPE, format!("BSON field '{name}.users.{}' is the wrong type '{}', expected type 'object'", key_str(u.key)?, type_name(u.t)));
+        }
+        fields(&format!("{name}.users"), u.v, &[("user", "s!"), ("db", "s!")])?;
+    }
+    if opt_bool(e.v, "allUsers", false) && users.is_some_and(|u| !is_empty(u.v)) {
+        return err(12, format!("{name} may not specify {{allUsers:true}} and {{users:[...]}} at the same time"));
+    }
+    Ok(())
+}
 fn query_stats(e: &El, at: &At) -> Res<()> {
     const NAME: &str = "$queryStats";
-    admin_only(NAME, at)?;
     if e.t != DOC {
         return err(PARSE, format!("$queryStats value must be an object. Found: {}", type_name(e.t)));
     }
+    admin_only(NAME, at)?;
     fields(NAME, e.v, &[("transformIdentifiers", "o")])?;
     let Some(t) = get(e.v, b"transformIdentifiers").filter(|t| t.t == DOC) else { return Ok(()) };
     const INSIDE: &str = "$queryStats.transformIdentifiers";

@@ -74,9 +74,11 @@ impl Graph {
         };
         let Some(s) = from.as_str() else { return err(PARSE, format!("{NAME} 'from' field must be a string, but found {}", type_name(from.t))) };
         let from = named(NAME, s, at)?.to_string();
-        let need = |x: Option<Path>, k| x.map_or_else(|| missing(k), Ok);
-        let Some(start) = start else { return missing("startWith") };
-        let (out, to, into) = (need(out, "connectFromField")?, need(to, "connectToField")?, need(into, "as")?);
+        let lacks = [("as", into.is_none()), ("startWith", start.is_none()), ("connectFromField", out.is_none()), ("connectToField", to.is_none())];
+        let lacks: Vec<String> = lacks.iter().filter(|l| l.1).map(|l| format!("'{}'", l.0)).collect();
+        let (Some(start), Some(out), Some(to), Some(into)) = (start, out, to, into) else {
+            return err(12109300, format!("{NAME} is missing required field(s): {}", lacks.join(", ")));
+        };
         Ok(Graph { from, start, out, to, into, depth, max, only, table: None })
     }
     /// Takes a document that a link leads to.
@@ -208,9 +210,6 @@ impl Walk {
             self.next.push(V::new(x.t, x.v));
         }
     }
-}
-fn missing<T>(field: &str) -> Res<T> {
-    err(12109300, format!("{NAME} is missing required field(s): '{field}'"))
 }
 fn levels(x: &El) -> Res<i64> {
     if !x.is_num() {

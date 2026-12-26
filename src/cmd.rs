@@ -280,6 +280,8 @@ pub struct Cur {
     txn: Option<i64>,
     /// The collation it compares with.
     rule: Rule,
+    /// A document that didn't fit into the last batch.
+    held: Vec<u8>,
 }
 
 /// One command on its way through.
@@ -1678,6 +1680,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         view: cx.run.view.clone().filter(|v| v.txn.is_none()),
         txn: txn_number(cx.body),
         rule: collation::current(),
+        held: vec![],
     });
     let c = o.begin_el(DOC, b"cursor");
     let ns = cur.ns.clone();
@@ -1744,7 +1747,14 @@ impl Cur {
     }
     /// Adds up to n documents to the array being written. False at the end.
     fn fill(&mut self, cx: &mut Cx, n: usize, o: &mut Vec<u8>) -> Res<bool> {
+        // MongoDB counts what comes before the documents too
+        let head = match (&self.kind, self.batches) {
+            (_, 1..) => 57,
+            (Kind::Find(..), _) => 58,
+            _ => 53,
+        };
         let start = o.len();
+        let full = |o: &[u8], doc: usize| o.len() - start + doc + head > BATCH_BYTES;
         let mut i = 0;
         if n == 0 {
             return Ok(!matches!(&self.kind, Kind::List(v, _) if v.is_empty()));
@@ -1754,7 +1764,18 @@ impl Cur {
             Kind::Find(c, p) => {
                 let m = if p.is_some() { c.q.filter.clone() } else { M::True };
                 let rids = c.rids;
+                if !self.held.is_empty() {
+                    o.raw(DOC, &idx(i), &self.held);
+                    i += 1;
+                    if i == n {
+                        self.held.clear();
+                        cx.nret = 1;
+                        return Ok(!c.done);
+                    }
+                }
+                let mut left = vec![];
                 c.each(db, &mut cx.run, &mut |rid, d| {
+                    let before = o.len();
                     o.raw(DOC, &idx(i), &[]);
                     let at = o.len();
                     exec::emit(d, p, &m, o).map_err(|e| e.during("find", &self.ns))?;
@@ -1763,20 +1784,26 @@ impl Cur {
                         o.i64("$recordId", rid as i64 + 1);
                         o.end(at);
                     }
+                    if i > 0 && full(&o[..before], o.len() - at) {
+                        left = o.split_off(at);
+                        o.truncate(before);
+                        return Ok(false);
+                    }
                     i += 1;
-                    Ok(i < n && o.len() - start < BATCH_BYTES)
+                    Ok(i < n)
                 })?;
-                !c.done
+                self.held = left;
+                !c.done || !self.held.is_empty()
             }
             Kind::Agg(a) => {
                 let cmd = if cx.name == "getMore" { "getMore" } else { "aggregate" };
                 let mut env = Env::new(cx.srv, &mut cx.run, &self.db);
                 loop {
-                    if i >= n || o.len() - start >= BATCH_BYTES {
+                    if i >= n {
                         break !a.finished();
                     }
                     let Some(d) = a.next(&mut env, n - i).map_err(|e| e.during(cmd, &self.ns))? else { break a.dry };
-                    if i > 0 && o.len() - start + d.len() > BATCH_BYTES {
+                    if i > 0 && full(o, d.len()) {
                         break true;
                     }
                     o.raw(DOC, &idx(i), d);
@@ -1785,7 +1812,7 @@ impl Cur {
                 }
             }
             Kind::List(v, at) => {
-                while i < n && *at < v.len() && o.len() - start < BATCH_BYTES {
+                while i < n && *at < v.len() && (i == 0 || !full(o, v[*at].len())) {
                     o.raw(DOC, &idx(i), &v[*at]);
                     *at += 1;
                     i += 1;
@@ -2548,19 +2575,25 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
             collate(at.name, s, coll.as_deref())?;
             let by = ("update", opt_bool(cx.body, "bypassDocumentValidation", false));
-            let vars = cx.vars(cx.body)?;
-            let mut filter = cx.filter(get(s, at.q))?;
+            let mut vars = cx.vars(cx.body)?;
+            let constants = get(s, at.c).filter(|c| c.t != NULL);
+            let mut filter = match constants {
+                None => cx.filter(get(s, at.q))?,
+                Some(c) => {
+                    // they win over the command's variables of the same name
+                    let own = c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
+                    vars.retain(|v| own.iter().all(|o| o.0 != v.0));
+                    vars.extend(own);
+                    query::parse_filter(get(s, at.q).map_or(EMPTY, |q| q.v))?
+                }
+            };
             if !vars.is_empty() {
                 filter.bind(&vars);
             }
             let Some(u) = get(s, at.u) else { return err(40414, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
             let mut u = Update::parse(&u, get(s, b"arrayFilters"))?;
-            let mut vars = vars;
-            if let Some(c) = get(s, at.c).filter(|c| c.t != NULL) {
-                if !matches!(u, Update::Pipe(_)) {
-                    return err(51198, "Constant values may only be specified for pipeline updates");
-                }
-                vars.extend(c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?);
+            if constants.is_some() && !matches!(u, Update::Pipe(_)) {
+                return err(51198, "Constant values may only be specified for pipeline updates");
             }
             u.bind(&vars);
             let many = opt_bool(s, "multi", false);
@@ -2663,7 +2696,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 }
             }
             // MongoDB ends the whole command here, and keeps what came before
-            Err(e) if matches!(e.code, 40323 | 40324) => return Err(e),
+            Err(e) if agg::early(&e) => return Err(e),
             Err(e) => {
                 errs.add(i, e)?;
                 if ordered {
