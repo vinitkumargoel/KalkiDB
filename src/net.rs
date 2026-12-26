@@ -81,7 +81,7 @@ impl Conn {
         }
         if let Line::New = self.line {
             self.line = match (crate::tls::hello(&buf[..n]), &srv.tls) {
-                (true, Some(t)) => Line::Tls(Box::new(Secure::new(t)?)),
+                (true, Some(t)) => Line::Tls(Box::new(Secure::new(t, &buf[..n])?)),
                 (true, None) => return Ok(false), // it would wait for an answer to its greeting
                 (false, Some(t)) if t.mode() == 3 => return Ok(false),
                 (false, _) => Line::Plain,

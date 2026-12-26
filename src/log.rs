@@ -562,7 +562,9 @@ impl Log {
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
             let have = log.bytes(slot, from, pos).to_vec();
-            log.lay(slot, from, SEG.min(from + CHUNK))?;
+            if from < SEG {
+                log.lay(slot, from, SEG.min(from + CHUNK))?; // else it is full, and there is nothing to lay
+            }
             // SAFETY: just laid there, and nobody else has the log yet.
             unsafe { std::ptr::copy_nonoverlapping(have.as_ptr(), log.addr(slot as u64 * SEG + from), have.len()) };
             let t = log.tail.get_mut().unwrap();
@@ -1302,6 +1304,35 @@ mod tests {
             }
             log.close();
         });
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The last segment may be full to its last byte. The next record then begins a new one.
+    #[test]
+    fn opens_when_the_last_segment_is_full() {
+        let dir = std::env::temp_dir().join(format!("sandpiperdb-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            let n = std::cell::Cell::new(0);
+            let log = Log::open(dir.to_str().unwrap(), None, |_, _, _| n.set(n.get() + 1), |_| {}).unwrap();
+            (log, n.get())
+        };
+        let (log, _) = open();
+        log.put(NOTE, 0, 0, &[5, 0, 0, 0, 0]).unwrap();
+        let left = SEG - log.tail.lock().unwrap().pos;
+        let mut fill = vec![0; left as usize - RHDR];
+        fill[..4].copy_from_slice(&(left as u32 - RHDR as u32).to_le_bytes());
+        log.put(NOTE, 0, 0, &fill).unwrap();
+        assert_eq!(log.tail.lock().unwrap().pos, SEG);
+        log.sync();
+        drop(log);
+        let (log, before) = open();
+        log.put(NOTE, 0, 0, &[5, 0, 0, 0, 0]).unwrap();
+        log.sync();
+        drop(log);
+        let (log, after) = open();
+        assert_eq!((before, after), (2, 3));
         drop(log);
         std::fs::remove_dir_all(&dir).unwrap();
     }
