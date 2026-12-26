@@ -47,7 +47,8 @@ fn value(e: &El, o: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-fn quote(s: &[u8], o: &mut Vec<u8>) {
+/// Writes text between quotes.
+pub fn quote(s: &[u8], o: &mut Vec<u8>) {
     o.reserve(s.len() + 2);
     o.push(b'"');
     let mut from = 0;

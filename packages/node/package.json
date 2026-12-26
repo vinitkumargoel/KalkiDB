@@ -1,0 +1,14 @@
+{
+  "name": "sandpiperdb",
+  "version": "0.1.0",
+  "description": "SandpiperDB inside your program: MongoDB's queries on a local directory, without a server",
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/vinitkumargoel/sandpiperdb.git", "directory": "packages/node" },
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts", "addon.c", "build.js", "sandpiperdb.node", "README.md"],
+  "engines": { "node": ">=20.19" },
+  "os": ["linux"],
+  "scripts": { "build": "node build.js", "test": "node --test" },
+  "dependencies": { "bson": "^7.0.0 || ^8.0.0" }
+}

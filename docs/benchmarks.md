@@ -66,6 +66,8 @@ other machine (4 cores, Xeon at 2.8 GHz), again as medians of three rounds that 
 
 Smaller entries take more work to add, which is what inserts and loads lose.
 
+SQLite is a library, not a server, so it has [a page of its own](sqlite.md).
+
 ## Run it yourself
 
 `tests/bench/run.py` runs one round of one server; its first lines say how. The charts in the README are drawn by `tools/readme_chart.py`
