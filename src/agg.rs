@@ -36,9 +36,9 @@ impl Key {
             Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e.bind(vars),
         }
     }
-    fn of(&self, c: &Ctx) -> Res<V<'static>> {
+    fn of<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
         let v = match self {
-            Key::Ex(e) => e.eval(c)?.owned(),
+            Key::Ex(e) => e.eval(c)?,
             Key::Field(k, e) => {
                 let v = e.eval(c)?;
                 let mut o = Vec::with_capacity(v.b.len() + k.len() + 8);

@@ -2585,7 +2585,8 @@ impl Regex {
     pub fn is_match(&self, s: &str) -> bool {
         if let Some(l) = &self.literal {
             work::more(s.len() / 32);
-            return string::find(s.as_bytes(), l.as_bytes()).is_some();
+            // the library's search compares many bytes at once from the start, which wins in short text
+            return if s.len() < 256 { s.contains(&l[..]) } else { string::find(s.as_bytes(), l.as_bytes()).is_some() };
         }
         if self.only_prefix {
             return s.starts_with(self.prefix.as_deref().unwrap_or(""));

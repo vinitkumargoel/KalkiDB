@@ -42,6 +42,11 @@ pub fn rd64(p: &[u8]) -> u64 {
 /// Position of the first NUL byte.
 #[inline]
 pub fn nul(p: &[u8]) -> Option<usize> {
+    // Field names are short: a byte loop beats a memchr call.
+    let head = p.len().min(16);
+    if let Some(i) = p[..head].iter().position(|&b| b == 0) {
+        return Some(i);
+    }
     memchr(0, p)
 }
 /// Position of the first byte b.

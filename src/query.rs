@@ -3,9 +3,9 @@ use crate::bson::*;
 use crate::dec::Dec;
 use crate::err::*;
 use crate::expr::{self, Ex};
-use crate::logic::Rel;
 use crate::geo::{self, Near};
 use crate::js::Func;
+use crate::logic::Rel;
 use crate::regex::Regex;
 use crate::search::Find;
 use crate::schema::{self, Schema};
@@ -273,33 +273,6 @@ pub fn is_ops(e: &El) -> bool {
 fn dollar(e: &El) -> bool {
     e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))
 }
-/// Operators that say something about the value at a path.
-const ON_PATHS: [&[u8]; 24] = [
-    b"$eq",
-    b"$lt",
-    b"$lte",
-    b"$gt",
-    b"$gte",
-    b"$ne",
-    b"$in",
-    b"$nin",
-    b"$exists",
-    b"$mod",
-    b"$type",
-    b"$size",
-    b"$all",
-    b"$elemMatch",
-    b"$regex",
-    b"$options",
-    b"$bitsAllSet",
-    b"$bitsAllClear",
-    b"$bitsAnySet",
-    b"$bitsAnyClear",
-    b"$geoWithin",
-    b"$geoIntersects",
-    b"$near",
-    b"$nearSphere",
-];
 /// Where part of a reference is enough to be a value.
 fn is_ops_loose(e: &El) -> bool {
     dollar(e) && !iter(e.v).any(|x| matches!(x.key, b"$ref" | b"$id" | b"$db"))
