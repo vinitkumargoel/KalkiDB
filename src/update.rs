@@ -407,7 +407,7 @@ impl Update {
         let new = match self {
             Update::Replace(u) => {
                 // MongoDB compares before it puts _id in its place
-                forced = iter(u).next().is_none_or(|e| e.key != b"_id");
+                forced = iter(u).next().is_some_and(|e| e.key != b"_id");
                 replaced(old, u)
             }
             Update::Pipe(p) => {
