@@ -241,6 +241,8 @@ def writes_repeated_after_their_piece_moved(cx):
             "delete": {"delete": "r", "deletes": [{"q": key(8), "limit": 1}]},
             "insert": {"insert": "r", "documents": [{"_id": 2000 + at + i, "k": 2000 + at + i, "n": 1} for i in (0, 1)]},
             "upsert": {"update": "r", "updates": [{"q": {"_id": 3000 + at, "k": 3000 + at}, "u": one, "upsert": True}]},
+            **{f"insert into both pieces, {name}": {"insert": "r", "documents": [{"_id": k, "k": k, "n": 1} for i in range(200) for k in (base + at * 10 + i, -base - at * 10 - i)], **more}
+               for name, base, more in (("in order", 10000, {}), ("numbered backwards", 20000, {"stmtIds": list(range(399, -1, -1))}))},
         }
         cmds = {k: {**v, "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1)} for k, v in cmds.items()}
         first = {k: {p: r.get(p) for p in parts} for k, r in ((k, rs.routers[0].raw(v, "app")) for k, v in cmds.items())}

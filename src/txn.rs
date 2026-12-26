@@ -37,16 +37,59 @@ pub struct Done {
     pub ts: u64,
     pub flags: u32,
 }
+/// The statements that a retryable write has carried out. They nearly always come in ascending order, so the list itself is searched
+/// and nothing is kept beside it: sessions stay for long.
+#[derive(Default)]
+pub struct Stmts {
+    list: Vec<Done>,
+    /// So many at the front are in ascending order. Few come after them.
+    sorted: u32,
+}
+impl Stmts {
+    fn push(&mut self, d: Done) {
+        let n = self.sorted as usize;
+        let next = n == self.list.len() && self.list.last().is_none_or(|l| l.stmt <= d.stmt);
+        self.list.push(d);
+        let after = self.list.len() - n;
+        if next {
+            self.sorted += 1;
+        } else if after > 64 && after * after > n {
+            // seldom enough to cost little, and often enough that find() has few to look through
+            self.list.sort_by_key(|d| d.stmt);
+            self.sorted = self.list.len() as u32;
+        }
+    }
+    /// A statement without a number, -1, is never found.
+    fn find(&self, stmt: i32) -> Option<Done> {
+        let (front, rest) = self.list.split_at(self.sorted as usize);
+        let at = front.partition_point(|d| d.stmt < stmt);
+        front.get(at).into_iter().chain(rest).find(|d| stmt >= 0 && d.stmt == stmt).copied()
+    }
+}
 #[derive(Default)]
 pub enum Kind {
     #[default]
     None,
-    Writes(Vec<Done>),
+    Writes(Stmts),
     Open(Box<Open>),
     /// It has promised to commit if it is told to, and waits for that. See `prepare`.
     Prepared(Box<Open>),
     Committed(u64),
     Aborted,
+}
+impl Kind {
+    /// Adds a statement of a retryable write.
+    fn add(&mut self, d: Done) {
+        if !matches!(self, Kind::Writes(_)) {
+            *self = Kind::Writes(Stmts::default());
+        }
+        if let Kind::Writes(v) = self {
+            v.push(d);
+        }
+    }
+    fn find(&self, stmt: i32) -> Option<Done> {
+        if let Kind::Writes(v) = self { v.find(stmt) } else { None }
+    }
 }
 pub struct Open {
     pub view: View,
@@ -106,7 +149,7 @@ impl Sessions {
             st.kind = Kind::Committed(s.ts);
         } else if let Some(stmt) = p.stmt {
             let d = Done { stmt, ts: s.ts, flags: s.flags };
-            if let Kind::Writes(v) = &mut st.kind { v.push(d) } else { st.kind = Kind::Writes(vec![d]) }
+            st.kind.add(d);
         }
     }
     /// What is known of the sessions, for a member that begins with a copy of this one's data. Without it, that member would
@@ -127,7 +170,7 @@ impl Sessions {
                     }
                 };
                 match &s.kind {
-                    Kind::Writes(v) => one(v),
+                    Kind::Writes(v) => one(&v.list),
                     Kind::Committed(ts) => one(&[Done { stmt: 0, ts: *ts, flags: TXN }]),
                     _ => {}
                 }
@@ -145,11 +188,7 @@ impl Sessions {
                 (st.num, st.kind) = (num, Kind::None);
             }
             let d = Done { ts: rd64(&r[56..]), flags: rd32(&r[64..]), stmt: rd32(&r[68..]) as i32 };
-            match &mut st.kind {
-                _ if d.flags & TXN != 0 => st.kind = Kind::Committed(d.ts),
-                Kind::Writes(v) => v.push(d),
-                k => *k = Kind::Writes(vec![d]),
-            }
+            if d.flags & TXN != 0 { st.kind = Kind::Committed(d.ts) } else { st.kind.add(d) }
         }
     }
     /// A number for a transaction, by which others know its claims.
@@ -159,13 +198,13 @@ impl Sessions {
     /// The statements of retryable writes carried out after `after`, oldest first.
     pub fn written(&self, after: u64) -> Vec<(u64, SessionPart, Done)> {
         let mut o = vec![];
-        for (k, s) in self.pick(|s| matches!(&s.kind, Kind::Writes(v) if v.iter().any(|d| d.ts > after))) {
+        for (k, s) in self.pick(|s| matches!(&s.kind, Kind::Writes(v) if v.list.iter().any(|d| d.ts > after))) {
             let s = s.lock().unwrap();
             let mut part = [0; 56];
             part[..48].copy_from_slice(&k);
             part[48..].copy_from_slice(&s.num.to_le_bytes());
             if let Kind::Writes(v) = &s.kind {
-                o.extend(v.iter().filter(|d| d.ts > after).map(|d| (d.ts, part, *d)));
+                o.extend(v.list.iter().filter(|d| d.ts > after).map(|d| (d.ts, part, *d)));
             }
         }
         o.sort_unstable_by_key(|x| x.0);
@@ -193,11 +232,11 @@ impl Sessions {
                 s.num = num;
                 s.done();
             }
-            if !matches!(&s.kind, Kind::None | Kind::Writes(_)) || matches!(&s.kind, Kind::Writes(v) if stmt >= 0 && v.iter().any(|d| d.stmt == stmt)) {
+            if !matches!(&s.kind, Kind::None | Kind::Writes(_)) || s.kind.find(stmt).is_some() {
                 return Ok(());
             }
             let d = Done { stmt, ts: db.log.put_as(data, flags, extras)?.ts, flags };
-            if let Kind::Writes(v) = &mut s.kind { v.push(d) } else { s.kind = Kind::Writes(vec![d]) }
+            s.kind.add(d);
             return Ok(());
         }
     }
@@ -205,7 +244,7 @@ impl Sessions {
     pub fn has(&self, k: &Key, num: i64, stmt: i32) -> bool {
         let Some(s) = self.part(k).lock().unwrap().get(k).cloned() else { return false };
         let s = s.lock().unwrap();
-        s.num == num && matches!(&s.kind, Kind::Writes(v) if stmt >= 0 && v.iter().any(|d| d.stmt == stmt))
+        s.num == num && s.kind.find(stmt).is_some()
     }
     /// May the session's transaction write to this place already?
     pub fn passed(&self, k: &Key, num: i64, slot: &Arc<crate::shard::Slot>) -> bool {
@@ -277,7 +316,7 @@ impl Sessions {
             for (k, s) in all {
                 let s = s.lock().unwrap();
                 let (ts, state) = match &s.kind {
-                    Kind::Writes(v) if !v.is_empty() => (v[v.len() - 1].ts, None),
+                    Kind::Writes(v) if !v.list.is_empty() => (v.list.iter().map(|d| d.ts).max().unwrap(), None),
                     Kind::Committed(ts) => (*ts, Some("committed")),
                     _ => continue,
                 };
@@ -401,7 +440,7 @@ impl Held {
     }
     /// What this statement did, when it has been carried out before.
     pub fn done(&self, stmt: i32) -> Option<Done> {
-        if let Kind::Writes(v) = &self.kind { v.iter().find(|d| stmt >= 0 && d.stmt == stmt).copied() } else { None }
+        self.kind.find(stmt)
     }
     /// Remembers a statement that has just been carried out.
     pub fn did(&mut self, stmt: i32) {
@@ -640,11 +679,11 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         if let Kind::Open(o) = std::mem::take(&mut s.kind) {
             abort(&db, &o);
         }
-        (s.num, s.kind) = (num, Kind::Writes(vec![]));
+        (s.num, s.kind) = (num, Kind::Writes(Stmts::default()));
     }
     match std::mem::take(&mut s.kind) {
         k @ Kind::Writes(_) => Ok(held(&mut s, k, None)),
-        Kind::None => Ok(held(&mut s, Kind::Writes(vec![]), None)),
+        Kind::None => Ok(held(&mut s, Kind::Writes(Stmts::default()), None)),
         k => {
             s.kind = k;
             err(217, "Cannot retry a retryable write that has been converted into a transaction")
@@ -973,5 +1012,36 @@ impl Changes {
         self.used.lock().unwrap().clear();
         self.free(db, &used);
         Ok(ts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn statements_are_found_in_whatever_order_they_came() {
+        const N: i32 = 5000;
+        let up: Vec<i32> = (0..N).collect();
+        let orders = [
+            up.clone(),
+            up.iter().rev().copied().collect(),
+            up.iter().map(|i| i * 1777 % N).collect(),
+            up.iter().map(|i| if *i < N / 2 { i * 2 } else { (i - N / 2) * 2 + 1 }).collect(), // two shards' halves
+            up.iter().map(|i| if i % 3 == 0 { -1 } else { *i }).collect(),
+        ];
+        for order in orders {
+            let mut k = Kind::None;
+            for (at, &stmt) in order.iter().enumerate() {
+                assert!(k.find(stmt).is_none(), "{stmt} before it came");
+                k.add(Done { stmt, ts: at as u64 + 1, flags: stmt as u32 });
+                for i in [0, at / 2, at.saturating_sub(70), at] {
+                    let d = k.find(order[i]).map(|d| (d.stmt, d.ts, d.flags));
+                    assert_eq!(d, (order[i] >= 0).then_some((order[i], i as u64 + 1, order[i] as u32)));
+                }
+            }
+            assert!(k.find(N).is_none() && k.find(i32::MAX).is_none());
+            let Kind::Writes(v) = &k else { panic!() };
+            assert!(v.list.len() == N as usize && v.list.len() - v.sorted as usize <= 72, "{} of {} in order", v.sorted, v.list.len());
+        }
     }
 }
