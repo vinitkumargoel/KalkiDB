@@ -56,6 +56,50 @@ fn finish<'a>(f: &'a Call, c: &Ctx<'a>, on_error: usize, v: V<'a>, change: impl 
     o.drain(..2);
     Ok(V::own(t, o))
 }
+/// A document from its text, for applications that have no BSON at hand.
+pub fn read_document(text: &[u8]) -> Res<Vec<u8>> {
+    work::begin(false, None, vec![]);
+    let plain = crate::json_text::read(text, DOC)?;
+    let mut o = Vec::with_capacity(plain.b.len());
+    take(&plain.el(), &mut o)?;
+    o.drain(..2);
+    Ok(o)
+}
+/// A document as relaxed extended JSON.
+pub fn write_document(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    fn text(e: &El, o: &mut Vec<u8>) -> Res<()> {
+        let (a, z) = match e.t {
+            DOC => (b'{', b'}'),
+            ARRAY => (b'[', b']'),
+            STR => {
+                crate::json_text::quote(e.str_bytes(), o);
+                return Ok(());
+            }
+            NULL => {
+                o.extend_from_slice(b"null");
+                return Ok(());
+            }
+            _ => return crate::convert::put_text(e, o),
+        };
+        o.push(a);
+        for (i, x) in iter(e.v).enumerate() {
+            if i > 0 {
+                o.push(b',');
+            }
+            if e.t == DOC {
+                crate::json_text::quote(x.key, o);
+                o.push(b':');
+            }
+            text(&x, o)?;
+        }
+        o.push(z);
+        Ok(())
+    }
+    work::begin(false, None, vec![]);
+    let mut v = Vec::with_capacity(d.len() + d.len() / 2);
+    put(&El { t: DOC, key: b"", v: d }, true, &mut v)?;
+    text(&El { t: DOC, key: b"", v: &v[2..] }, o)
+}
 fn within(o: &[u8]) -> Res<()> {
     work::spend(1)?;
     work::room(o.len())

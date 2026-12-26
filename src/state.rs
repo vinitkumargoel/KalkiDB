@@ -8,6 +8,7 @@ use crate::err::*;
 use crate::exec::{self, Query, Run, now_ms};
 use crate::expr::{Ex, json};
 use crate::query::{M, P};
+use crate::own::own;
 use crate::rights::On;
 use crate::session::{self, CUSTOM, Concern, IMPLICIT, W};
 use crate::store::{Coll, Db};
@@ -46,8 +47,18 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-/// Which of these are in use. A command that finds none set has nothing more to look at.
-static IN_USE: AtomicU8 = AtomicU8::new(0);
+/// These settings, for one database.
+#[derive(Default)]
+pub struct Own {
+    /// Which of them are in use. A command that finds none set has nothing more to look at.
+    in_use: AtomicU8,
+    /// By the ids of the collections.
+    filters: RwLock<BTreeMap<u32, Vec<Filter>>>,
+    concerns: RwLock<Concerns>,
+    settings: RwLock<Settings>,
+    cluster: RwLock<BTreeMap<&'static str, Vec<u8>>>,
+    blocked: RwLock<String>,
+}
 const FILTERS: u8 = 1;
 const SETTINGS: u8 = 2;
 const LIMIT: u8 = 4;
@@ -58,10 +69,10 @@ const READ: u8 = 32;
 const WRITE: u8 = 64;
 
 fn in_use(what: u8) -> bool {
-    IN_USE.load(SeqCst) & what != 0
+    own().state.in_use.load(SeqCst) & what != 0
 }
 fn set_use(what: u8, on: bool) {
-    if on { IN_USE.fetch_or(what, SeqCst) } else { IN_USE.fetch_and(!what, SeqCst) };
+    if on { own().state.in_use.fetch_or(what, SeqCst) } else { own().state.in_use.fetch_and(!what, SeqCst) };
 }
 
 /// Does an aggregation write what it finds to a collection?
@@ -84,7 +95,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
         }
         let inside = get(cx.body, b"autocommit").is_some() && !matches!(cx.name, "commitTransaction" | "abortTransaction");
         if !inside && cx.concern.as_ref().is_none_or(|c| c.from == IMPLICIT) {
-            let usual = CONCERNS.read().unwrap().write.clone();
+            let usual = own().state.concerns.read().unwrap().write.clone();
             cx.concern = match (usual, cx.concern.take()) {
                 (Some(d), Some(c)) if c.j || c.most != 0 => Some(Concern { w: d.w, from: CUSTOM, ..c }),
                 (d, c) => d.or(c),
@@ -93,7 +104,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
     }
     if in_use(LIMIT) && get(cx.body, b"maxTimeMS").is_none() && matches!(cx.name, "find" | "aggregate" | "count" | "distinct" | "dbHash") && cx.srv.auth && !cx.may(&On::Cluster, "bypassDefaultMaxTimeMS") {
         if !puts_out(cx.body) {
-            exec::limit(&mut cx.run, CLUSTER.read().unwrap().get("defaultMaxTimeMS").map_or(0, |d| opt_int(d, "readOperations", 0)));
+            exec::limit(&mut cx.run, own().state.cluster.read().unwrap().get("defaultMaxTimeMS").map_or(0, |d| opt_int(d, "readOperations", 0)));
         }
     }
     if in_use(BLOCK) && !(cx.srv.auth && cx.may(&On::Cluster, "bypassWriteBlockingMode")) {
@@ -102,7 +113,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
             "aggregate" => format!("Executor error during aggregate command on namespace: {}.{} :: caused by :: ", cx.db, cx.arg.as_str().unwrap_or("")),
             _ => String::new(),
         };
-        cx.run.blocked = Some(format!("{at}User writes blocked, reason: {}", BLOCKED.read().unwrap()).into());
+        cx.run.blocked = Some(format!("{at}User writes blocked, reason: {}", own().state.blocked.read().unwrap()).into());
         structure(cx)?;
     }
     if in_use(SETTINGS) && matches!(cx.name, "find" | "aggregate" | "distinct") {
@@ -203,7 +214,6 @@ struct Filter {
     indexes: Arc<Vec<V<'static>>>,
 }
 /// By the number of their collection, so that they end with it.
-static FILTER_LIST: RwLock<BTreeMap<u32, Vec<Filter>>> = RwLock::new(BTreeMap::new());
 
 /// The shape of a query without the values in it.
 pub fn query_shape(filter: &M, sort: &[(crate::query::Path, bool)], proj: Option<&[u8]>, collation: &[u8]) -> String {
@@ -249,7 +259,7 @@ pub fn allowed(c: &Coll, q: &Query, run: &mut Run) -> Option<(Arc<Vec<V<'static>
     if !in_use(FILTERS) {
         return None;
     }
-    let all = FILTER_LIST.read().unwrap();
+    let all = own().state.filters.read().unwrap();
     let mine = all.get(&c.id)?;
     let s = query_shape(&q.filter, &q.sort, q.proj.as_deref(), &collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc()));
     let f = mine.iter().find(|f| f.shape == s)?;
@@ -331,7 +341,7 @@ fn set_filter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     indexes.sort_by_key(|v| v.t == STR);
     indexes.dedup_by(|a, b| a.el().same(&b.el()));
     let live = |id: &u32| cx.srv.db.catalog().is_ok_and(|cat| cat.colls.values().any(|c| c.id == *id));
-    let mut all = FILTER_LIST.write().unwrap();
+    let mut all = own().state.filters.write().unwrap();
     all.retain(|id, _| live(id));
     let mine = all.entry(c.id).or_default();
     mine.retain(|f| f.shape != shape);
@@ -341,7 +351,7 @@ fn set_filter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 fn list_filters(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = coll_of(cx)?;
-    let all = FILTER_LIST.read().unwrap();
+    let all = own().state.filters.read().unwrap();
     let a = o.begin_el(ARRAY, b"filters");
     for (i, f) in c.and_then(|c| all.get(&c.id)).into_iter().flatten().enumerate() {
         let d = o.begin_el(DOC, &idx(i));
@@ -357,7 +367,7 @@ fn list_filters(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn clear_filters(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let Some(c) = coll_of(cx)? else { return Ok(()) };
     let one = described(cx)?;
-    let mut all = FILTER_LIST.write().unwrap();
+    let mut all = own().state.filters.write().unwrap();
     match one {
         None => drop(all.remove(&c.id)),
         Some((shape, _)) => all.entry(c.id).or_default().retain(|f| f.shape != shape),
@@ -421,7 +431,7 @@ pub fn load(db: &Db) -> Res<()> {
     if let Some(d) = one(SECTIONS, "")?
         && opt_bool(&d, "blockUserWrites", false)
     {
-        *BLOCKED.write().unwrap() = opt_str(&d, "blockUserWritesReason").unwrap_or(REASONS[0]).into();
+        *own().state.blocked.write().unwrap() = opt_str(&d, "blockUserWritesReason").unwrap_or(REASONS[0]).into();
         set_use(BLOCK, true);
     }
     // looked at even if nothing is kept: a rollback may have taken it away
@@ -449,29 +459,35 @@ struct Concerns {
     wall: i64,
     seen: i64,
 }
-static CONCERNS: RwLock<Concerns> = RwLock::new(Concerns { read: None, write: None, at: None, wall: 0, seen: 0 });
 
 fn level(l: &str) -> Option<&'static str> {
     ["local", "available", "majority"].into_iter().find(|x| *x == l)
 }
 fn put_concerns(c: Concerns) {
     let (read, write) = (c.read.is_some(), c.write.is_some());
-    *CONCERNS.write().unwrap() = c;
+    *own().state.concerns.write().unwrap() = c;
     set_use(READ, read);
     set_use(WRITE, write);
+}
+/// Inside an application, writes that say nothing about it do not wait for the disk, whether there are transactions or not. A
+/// member of a replica set would wait until a majority has them, which here is this disk.
+pub fn no_waiting() {
+    let mut c = own().state.concerns.read().unwrap().clone();
+    c.write.get_or_insert(Concern { w: W::N(1), j: false, most: 0, from: CUSTOM });
+    put_concerns(c);
 }
 pub fn has_read_default() -> bool {
     in_use(READ)
 }
 /// The level that reads have which name none.
 pub fn read_default() -> &'static str {
-    CONCERNS.read().unwrap().read.unwrap_or("")
+    own().state.concerns.read().unwrap().read.unwrap_or("")
 }
 fn no_set(cx: &Cx) -> Res<()> {
     if cx.srv.repl.is_some() { Ok(()) } else { err(51300, format!("'{}' is not supported on standalone nodes.", cx.name)) }
 }
 fn show_concerns(cx: &Cx, o: &mut Vec<u8>) {
-    let c = CONCERNS.read().unwrap().clone();
+    let c = own().state.concerns.read().unwrap().clone();
     let r = o.begin_el(DOC, b"defaultReadConcern");
     o.str("level", c.read.unwrap_or("local"));
     o.end(r);
@@ -495,7 +511,7 @@ pub fn concerns(cx: &Cx) -> Vec<u8> {
     let mut o = vec![];
     let d = o.begin();
     show_concerns(cx, &mut o);
-    o.date("localUpdateWallClockTime", CONCERNS.read().unwrap().seen);
+    o.date("localUpdateWallClockTime", own().state.concerns.read().unwrap().seen);
     o.end(d);
     o
 }
@@ -506,7 +522,7 @@ fn get_concerns(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if opt_bool(cx.body, "inMemory", false) {
         o.bool("inMemory", true);
     }
-    o.date("localUpdateWallClockTime", CONCERNS.read().unwrap().seen);
+    o.date("localUpdateWallClockTime", own().state.concerns.read().unwrap().seen);
     Ok(())
 }
 fn set_concerns(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -518,7 +534,7 @@ fn set_concerns(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return bad("At least one of the \"defaultReadConcern\" or \"defaultWriteConcern\" fields must be present");
     }
     let _one = CHANGE.lock().unwrap();
-    let mut c = CONCERNS.read().unwrap().clone();
+    let mut c = own().state.concerns.read().unwrap().clone();
     if let Some(e) = write {
         if is_empty(e.v) {
             if c.write.is_some() {
@@ -598,7 +614,6 @@ pub struct Setting {
     hints: Vec<(String, Arc<Vec<V<'static>>>)>,
 }
 type Settings = BTreeMap<String, Arc<Setting>>;
-static SETTING_LIST: RwLock<Settings> = RwLock::new(BTreeMap::new());
 
 impl Setting {
     fn new(hash: String, fields: Vec<(&'static str, V<'static>)>, query: Option<Vec<u8>>) -> Res<Setting> {
@@ -640,11 +655,11 @@ impl Setting {
 }
 fn put_settings(all: Settings) {
     set_use(SETTINGS, !all.is_empty());
-    *SETTING_LIST.write().unwrap() = all;
+    *own().state.settings.write().unwrap() = all;
 }
 /// Every query setting, for the stage $querySettings.
 pub fn list_settings(shapes: bool, o: &mut Vec<u8>) {
-    for s in SETTING_LIST.read().unwrap().values() {
+    for s in own().state.settings.read().unwrap().values() {
         let d = o.begin();
         s.write(true, o);
         if let Some(q) = s.query.as_ref().filter(|_| shapes) {
@@ -655,7 +670,7 @@ pub fn list_settings(shapes: bool, o: &mut Vec<u8>) {
 }
 /// How many there are, their size in bytes, and how many of them reject.
 pub fn count_settings() -> [i64; 3] {
-    let all = SETTING_LIST.read().unwrap();
+    let all = own().state.settings.read().unwrap();
     [all.len() as i64, all.values().map(|s| s.doc().len() as i64 + s.query.as_ref().map_or(0, |q| q.len() as i64)).sum(), all.values().filter(|s| s.reject).count() as i64]
 }
 /// Refuses a query that no one could run, whose shape would never come up.
@@ -675,7 +690,7 @@ pub fn settings_for(name: &str, b: &[u8], db: &str) -> Option<Arc<Setting>> {
     if !in_use(SETTINGS) || matches!(db, "admin" | "config" | "local") {
         return None;
     }
-    SETTING_LIST.read().unwrap().get(&crate::seen::hash_of(b, &format!("{db}.{}", get(b, name.as_bytes())?.as_str().unwrap_or("")))?).cloned()
+    own().state.settings.read().unwrap().get(&crate::seen::hash_of(b, &format!("{db}.{}", get(b, name.as_bytes())?.as_str().unwrap_or("")))?).cloned()
 }
 /// The shape a command names by its hash or describes with a query, and that query.
 fn named(cx: &Cx) -> Res<(String, Option<Vec<u8>>)> {
@@ -801,7 +816,7 @@ fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(8727502, "settings field in setQuerySettings command cannot be empty");
     }
     let _one = CHANGE.lock().unwrap();
-    let mut all = SETTING_LIST.read().unwrap().clone();
+    let mut all = own().state.settings.read().unwrap().clone();
     let old = all.get(&hash).cloned();
     let mut fields = vec![];
     for k in ["indexHints", "queryFramework", "reject", "comment"] {
@@ -828,7 +843,7 @@ fn remove_settings(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (hash, _) = named(cx)?;
     of_a_set(cx, "can only run on replica sets or sharded clusters")?;
     let _one = CHANGE.lock().unwrap();
-    let mut all = SETTING_LIST.read().unwrap().clone();
+    let mut all = own().state.settings.read().unwrap().clone();
     if all.remove(&hash).is_some() {
         save_settings(cx, all)?;
     }
@@ -855,8 +870,6 @@ onlyTargetDataOwningShardsForMultiWrites enabled:b:false
 pauseMigrationsDuringMultiUpdates enabled:b:false
 placementHistoryInitializationInProgress inProgress:b:false
 shardedClusterCardinalityForDirectConns hasTwoOrMoreShards:b:false";
-/// Parameters that were set, each the document that is kept.
-static CLUSTER: RwLock<BTreeMap<&str, Vec<u8>>> = RwLock::new(BTreeMap::new());
 
 /// A parameter's fields as given in `d`, or as they are at first.
 /// None: what it is before anyone set it.
@@ -934,7 +947,7 @@ fn put_parameter(name: &'static str, v: Vec<u8>) {
     if name == "defaultMaxTimeMS" {
         set_use(LIMIT, opt_int(&v, "readOperations", 0) > 0);
     }
-    CLUSTER.write().unwrap().insert(name, v);
+    own().state.cluster.write().unwrap().insert(name, v);
 }
 /// The table's line for a parameter.
 fn parameter(name: &str) -> Res<&'static str> {
@@ -957,7 +970,7 @@ fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         t => return wrong(t),
     }
-    let set = CLUSTER.read().unwrap();
+    let set = own().state.cluster.read().unwrap();
     let a = o.begin_el(ARRAY, b"clusterParameters");
     for (i, l) in lines.into_iter().enumerate() {
         let name = l.split(' ').next().unwrap();
@@ -1016,7 +1029,6 @@ fn set_parameter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 
 const REASONS: [&str; 3] = ["Unspecified", "ClusterToClusterMigrationInProgress", "DiskUseThresholdExceeded"];
 /// Why writes are blocked, while they are.
-static BLOCKED: RwLock<String> = RwLock::new(String::new());
 
 /// Are the writes of users to this collection blocked?
 pub fn blocked(ns: &str) -> bool {
@@ -1056,7 +1068,7 @@ fn block_writes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     of_a_set(cx, "cannot be run on standalones")?;
     let _one = CHANGE.lock().unwrap();
-    let now = in_use(BLOCK).then(|| BLOCKED.read().unwrap().clone());
+    let now = in_use(BLOCK).then(|| own().state.blocked.read().unwrap().clone());
     if let Some(now) = now.as_ref().filter(|n| *n != reason) {
         let what = if on { "acquire user writes critical section with different options than" } else { "release user writes critical section with different reason than" };
         return err(20, format!("Cannot {what} the already existing one. reason: {reason}, current: {now}"));
@@ -1072,7 +1084,7 @@ fn block_writes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     o.str("blockUserWritesReason", reason);
     o.end(d);
     keep(&cx.srv.db, SECTIONS, "", on.then_some(&o[..]))?;
-    *BLOCKED.write().unwrap() = reason.into();
+    *own().state.blocked.write().unwrap() = reason.into();
     set_use(BLOCK, on);
     Ok(())
 }

@@ -288,9 +288,15 @@ pub struct Log {
     /// Held while the log is read without a collection's lock, so that no segment goes away.
     pub reading: RwLock<()>,
 }
-// SAFETY: base points to a mapping that lives as long as the process; writes go to unpublished space under `tail`.
+// SAFETY: base points to a mapping that lives as long as the log; writes go to unpublished space under `tail`.
 unsafe impl Send for Log {}
 unsafe impl Sync for Log {}
+impl Drop for Log {
+    fn drop(&mut self) {
+        // SAFETY: the mapping that open() made. What was read from it was borrowed from this log.
+        unsafe { libc::munmap(self.base.cast(), SEG as usize * SLOTS) };
+    }
+}
 
 pub fn padded(n: usize) -> usize {
     n.div_ceil(8) * 8

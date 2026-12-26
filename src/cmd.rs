@@ -194,7 +194,7 @@ impl Server {
         let mut said = (String::new(), Instant::now());
         loop {
             for _ in 0..5 {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::park_timeout(Duration::from_millis(200)); // whoever sets `quit` may wake it
                 if self.quit.load(Acquire) || crate::stopped() {
                     if !self.quit.load(Acquire) {
                         self.repl.iter().for_each(|r| r.leave(self));
@@ -515,23 +515,12 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
         o.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
     }
     let at = o.begin();
-    // A bug in one command must not take the others down: it fails alone, unless it was changing data, when the
-    // collection's lock refuses to go on (see Coll::write).
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &parsed {
+    let r = guarded(srv, o, |o| match &parsed {
         Ok((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, op == 2013, until, o),
         Err(f) => {
             write_error(f, o);
             Ran::Done(0)
         }
-    }));
-    let r = r.unwrap_or_else(|_| {
-        if !srv.db.log.sound() {
-            eprintln!("fatal: a command failed while it changed shared data; stopping, a restart recovers");
-            std::process::abort();
-        }
-        o.truncate(at + 4);
-        write_error(&Err { code: 1, msg: "internal error; the server's log says more".into(), extra: vec![] }, o);
-        Ran::Done(0)
     });
     let mut owes = None;
     let lsn = match r {
@@ -567,6 +556,55 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
         }
         None => Outcome::Done(lsn),
     }
+}
+/// A bug in one command must not take the others down: it fails alone, unless it was changing data, when the collection's
+/// lock refuses to go on (see Coll::write).
+fn guarded(srv: &Server, o: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>) -> Ran) -> Ran {
+    let mark = o.len();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(o))).unwrap_or_else(|_| {
+        if !srv.db.log.sound() {
+            eprintln!("fatal: a command failed while it changed shared data; stopping, a restart recovers");
+            std::process::abort();
+        }
+        o.truncate(mark);
+        write_error(&Err { code: 1, msg: "internal error; the server's log says more".into(), extra: vec![] }, o);
+        Ran::Done(0)
+    })
+}
+/// The name of a command that comes from the application itself, and a list that belongs into it, once both are checked.
+pub fn sent<'a>(body: &'a [u8], list: Option<(&str, &[u8])>) -> Res<&'a str> {
+    let bad = |e: Option<Err>| e.unwrap_or_else(|| Err { code: 22, msg: "the command is not valid BSON".into(), extra: vec![] });
+    if taken(body).map_err(bad)?.len() != body.len() {
+        return Err(bad(None));
+    }
+    if let Some((name, mut docs)) = list {
+        while !docs.is_empty() {
+            docs = &docs[taken(docs).map_err(bad)?.len()..];
+        }
+        if get(body, name.as_bytes()).is_some() {
+            return err(PARSE, format!("'{name}' is given twice, in the command and beside it"));
+        }
+    }
+    Ok(iter(body).next().and_then(|e| std::str::from_utf8(e.key).ok()).unwrap_or(""))
+}
+/// Handles a command that sent() has checked, adding the reply to o: a document, without a message around it.
+#[allow(clippy::too_many_arguments)]
+pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list: Option<(&str, &[u8])>, pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
+    let at = o.begin();
+    let r = guarded(srv, o, |o| command(srv, sess, stats, body, list.as_slice(), pooled, true, until, o));
+    let r = match r {
+        Ran::Done(lsn) => Outcome::Done(lsn),
+        Ran::Owes(lsn, w) => Outcome::Owes(lsn, w),
+        Ran::Moves => Outcome::Offload,
+        Ran::Waits(t, calm) => Outcome::Later(t, calm),
+    };
+    if matches!(r, Outcome::Offload | Outcome::Later(..)) {
+        o.truncate(at);
+    } else {
+        o.end(at);
+        stats.add(status::REQUESTS, 1);
+    }
+    r
 }
 type Parsed<'a> = (&'a [u8], Vec<(&'a str, &'a [u8])>);
 const CHECKSUM: u32 = 1;
@@ -1429,7 +1467,7 @@ impl<'a> Cx<'a> {
                 b"autocommit" | b"startTransaction" if e.t != BOOL => return err(TYPE, format!("BSON field '{}.{}' is the wrong type '{}', expected type 'bool'", self.name, String::from_utf8_lossy(e.key), type_name(e.t))),
                 b"autocommit" if !self.has("txnNumber") => return err(72, "'autocommit' field requires a transaction number to also be specified"),
                 b"startTransaction" if !self.has("autocommit") => return err(72, "'startTransaction' field requires 'autocommit' field to also be specified"),
-                b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() => return err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
+                b"txnNumber" | b"autocommit" | b"startTransaction" if !self.srv.db.log.replicated() && !router::on() => return err(20, server::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
                 b"apiVersion" => self.asks.api = true,
                 b"autocommit" => self.asks.txn |= 1,
                 b"startTransaction" => self.asks.txn |= 2,
@@ -2242,7 +2280,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn end_txn(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let Some(h) = &mut cx.held else { return err(20, "Transaction numbers are only allowed on a replica set member or mongos") };
+    let Some(h) = &mut cx.held else { return err(20, server::no_set("Transaction numbers are only allowed on a replica set member or mongos")) };
     if cx.name == "abortTransaction" { txn::rollback(h) } else { txn::commit(h).map(|_| ()) }
 }
 fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

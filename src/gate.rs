@@ -1,6 +1,7 @@
 //! fsync with lock: writes wait outside while the files are copied, reads go on. Network threads turn writing commands away
 //! at their start; all other threads stop here, where they take a collection or the catalog to change it.
 use crate::err::*;
+use crate::own::own;
 use crate::store::Db;
 use crate::{lock, work};
 use std::cell::Cell;
@@ -8,12 +9,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-static SHUT: AtomicBool = AtomicBool::new(false);
-/// How often the lock was taken.
-static COUNT: Mutex<u32> = Mutex::new(0);
-static OPENED: Condvar = Condvar::new();
-/// Held while someone takes the lock.
-static TAKING: Mutex<()> = Mutex::new(());
+/// The lock of one database.
+#[derive(Default)]
+pub struct Own {
+    shut: AtomicBool,
+    /// How often the lock was taken.
+    count: Mutex<u32>,
+    opened: Condvar,
+    /// Held while someone takes the lock.
+    taking: Mutex<()>,
+}
 /// A counter of each network thread: odd while it works, even while it waits for clients.
 static LOOPS: Mutex<Vec<Arc<AtomicU64>>> = Mutex::new(vec![]);
 const STEP: Duration = Duration::from_millis(100);
@@ -38,7 +43,7 @@ pub fn free<T>(f: impl FnOnce() -> T) -> T {
 }
 #[inline]
 pub fn shut() -> bool {
-    SHUT.load(SeqCst)
+    own().gate.shut.load(SeqCst)
 }
 /// May this thread, which has just taken a lock to change something, go ahead? Who already holds another lock must not wait.
 /// `command`: it can do as `wait` says.
@@ -52,9 +57,9 @@ pub fn wait(command: bool) -> Res<()> {
     if FREE.get() {
         return err(OFFLOAD, "");
     }
-    let mut n = COUNT.lock().unwrap();
+    let mut n = own().gate.count.lock().unwrap();
     while shut() && !crate::stopped() {
-        n = OPENED.wait_timeout(n, STEP).unwrap().0;
+        n = own().gate.opened.wait_timeout(n, STEP).unwrap().0;
         if command {
             work::look()?;
         }
@@ -64,15 +69,15 @@ pub fn wait(command: bool) -> Res<()> {
 /// Shuts the gate, or counts one more who wants it shut, and waits until no write is under way.
 pub fn close(db: &Db, most: Option<Duration>) -> Res<u32> {
     let until = most.map(|m| Instant::now() + m);
-    let _one = TAKING.lock().unwrap();
+    let _one = own().gate.taking.lock().unwrap();
     {
-        let mut n = COUNT.lock().unwrap();
+        let mut n = own().gate.count.lock().unwrap();
         if *n > 0 {
             *n += 1;
             return Ok(*n);
         }
     }
-    SHUT.store(true, SeqCst);
+    own().gate.shut.store(true, SeqCst);
     let mut look = || {
         work::look()?;
         if until.is_some_and(|u| Instant::now() >= u) { err(24, "Timed out waiting for the writes under way to end") } else { Ok(()) }
@@ -88,7 +93,7 @@ pub fn close(db: &Db, most: Option<Duration>) -> Res<u32> {
     });
     match r.and_then(|_| db.still(&mut look)) {
         Ok(()) => {
-            *COUNT.lock().unwrap() = 1;
+            *own().gate.count.lock().unwrap() = 1;
             Ok(1)
         }
         Err(e) => {
@@ -98,24 +103,24 @@ pub fn close(db: &Db, most: Option<Duration>) -> Res<u32> {
     }
 }
 fn open_now() {
-    let _n = COUNT.lock().unwrap();
-    SHUT.store(false, SeqCst);
-    OPENED.notify_all();
+    let _n = own().gate.count.lock().unwrap();
+    own().gate.shut.store(false, SeqCst);
+    own().gate.opened.notify_all();
 }
 /// Takes back one call of close. None: the gate is open.
 pub fn open() -> Option<u32> {
-    let mut n = COUNT.lock().unwrap();
+    let mut n = own().gate.count.lock().unwrap();
     if *n == 0 {
         return None;
     }
     *n -= 1;
     if *n == 0 {
-        SHUT.store(false, SeqCst);
-        OPENED.notify_all();
+        own().gate.shut.store(false, SeqCst);
+        own().gate.opened.notify_all();
     }
     Some(*n)
 }
 /// Is the lock held?
 pub fn locked() -> bool {
-    *COUNT.lock().unwrap() > 0
+    *own().gate.count.lock().unwrap() > 0
 }

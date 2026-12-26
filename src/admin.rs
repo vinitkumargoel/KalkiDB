@@ -87,7 +87,7 @@ pub fn spec(name: &str) -> Option<Spec> {
 }
 fn nothing(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     match cx.name {
-        "abortTransaction" | "commitTransaction" => err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
+        "abortTransaction" | "commitTransaction" => err(20, crate::server::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
         _ => Ok(()),
     }
 }
