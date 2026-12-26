@@ -58,13 +58,16 @@ pub fn wait(command: bool) -> Res<()> {
         return err(OFFLOAD, "");
     }
     let mut n = own().gate.count.lock().unwrap();
-    while shut() && !crate::stopped() {
+    work::waiting(true);
+    let mut r = Ok(());
+    while r.is_ok() && shut() && !crate::stopped() {
         n = own().gate.opened.wait_timeout(n, STEP).unwrap().0;
         if command {
-            work::look()?;
+            r = work::look();
         }
     }
-    Ok(())
+    work::waiting(false);
+    r
 }
 /// Shuts the gate, or counts one more who wants it shut, and waits until no write is under way.
 pub fn close(db: &Db, most: Option<Duration>) -> Res<u32> {

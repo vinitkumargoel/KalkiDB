@@ -73,7 +73,7 @@ BATCHES = ("firstBatch", "nextBatch")
 def documents(reply):
     """The documents or values that a reply holds, or None."""
     c = reply.get("cursor") if isinstance(reply.get("cursor"), dict) else {}
-    return next((c[b] for b in BATCHES if b in c), reply.get("values", reply.get("documents")))
+    return next((c[b] for b in BATCHES if b in c), next((reply[k] for k in ("values", "documents", "results") if k in reply), None))
 
 class Answer:
     """What a server answered to one step: ok with a text to compare, or refused, or lost."""

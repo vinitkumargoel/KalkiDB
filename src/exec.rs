@@ -42,6 +42,8 @@ pub struct Run {
     /// Plans that go through a whole collection, and sorts that had to see everything first.
     pub scans: u64,
     pub sorts: u64,
+    /// How many documents $out or $merge added, once one of them has written any.
+    pub stored: Option<i64>,
     /// Times a sort was too large for memory and wrote what it had to disk, and whether it may.
     pub spills: u64,
     pub on_disk: bool,
@@ -62,7 +64,7 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None }
     }
 }
 impl Run {
@@ -80,7 +82,7 @@ impl Run {
         Ok(())
     }
     /// Is this already a pool thread? Its budget starts at the largest number and never gets near zero.
-    fn pooled(&self) -> bool {
+    pub fn pooled(&self) -> bool {
         self.budget > i64::MAX / 2
     }
     /// For work that is always too long for a network thread.
@@ -125,6 +127,11 @@ impl Query {
     /// Does it leave all to the server: which documents, in what order and how to find them?
     pub fn any_order(&self) -> bool {
         matches!(self.filter, M::True) && self.sort.is_empty() && self.hint.is_none() && self.bounds.is_none()
+    }
+}
+impl Query {
+    fn sorts_by_id(&self) -> bool {
+        matches!(&self.sort[..], [(p, _)] if p.s == "_id")
     }
 }
 impl Default for Query {
@@ -172,6 +179,8 @@ pub struct Scan {
     dry: bool,
     nulls: bool,
     keys: bool,
+    /// Is it a scan in place of the index on _id?
+    by_id: bool,
     /// Will the documents be put in another order?
     sorts: bool,
     /// What a $text has found.
@@ -204,7 +213,7 @@ impl Scan {
             _ => None,
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
-        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, sorts: !q.sort.is_empty(), hits: None, asked: Asked::default() }
+        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), hits: None, asked: Asked::default() }
     }
     /// The filter for documents found before: a $text need not be evaluated again as long as nothing has changed.
     fn again<'a>(&'a self, d: &Data, run: &Run, m: &'a M) -> &'a M {
@@ -324,7 +333,7 @@ impl Scan {
         let exact = m.has_expr(); // expressions can fail, and then the query does
         // costly filters and stages look at fewer documents per lock
         let mut left = CHUNK;
-        let (nulls, keys) = (self.nulls, self.keys);
+        let (nulls, keys, by_id) = (self.nulls, self.keys, self.by_id);
         let per = 1 + m.weight() as i64 / 64;
         let (from, mut paid) = (work::done(), 0);
         let mut buf = Vec::new();
@@ -350,7 +359,7 @@ impl Scan {
                     return Ok(true);
                 }
                 if keys {
-                    return f(rid, &by.map_or(EMPTY.to_vec(), |(i, k)| i.def.values_of(doc, k).unwrap_or(EMPTY.to_vec())), run);
+                    return f(rid, &by.map_or_else(|| if by_id { only_id(doc) } else { EMPTY.to_vec() }, |(i, k)| i.def.values_of(doc, k).unwrap_or(EMPTY.to_vec())), run);
                 }
                 f(rid, doc, run)
             };
@@ -585,11 +594,8 @@ impl Scan {
                         let mut go = true;
                         if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
                             fake.clear();
-                            let mut doc = || {
-                                run.docs += 1;
-                                d.doc(log, rid).unwrap()
-                            };
-                            if !from_key(ix, &buf[..buf.len() - 4], &mut doc, &mut fake) {
+                            // MongoDB can take all of it from the key, so this does not count as looking at the document
+                            if !from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake) {
                                 return err(KILLED, "query plan killed :: the index no longer covers the query");
                             }
                             go = give(rid, &fake, run, &mut self.seen, None)?;
@@ -645,7 +651,7 @@ fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &m
                 let Some(v) = ix.def.values_of(doc(), key) else { return false };
                 o.truncate(s + 4);
                 for (e, (path, _)) in iter(&v).zip(&ix.def.key) {
-                    if matches!(e.t, MISSING | UNDEF) { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
+                    if e.t == MISSING { o.raw(NULL, path.s.as_bytes(), &[]) } else { o.raw(e.t, path.s.as_bytes(), e.v) }
                 }
                 nested |= ix.def.key.iter().any(|(p, _)| p.segs.len() > 1);
                 break;
@@ -739,7 +745,7 @@ fn key_met(d: &Data, q: &Query, a: &[Access], doc: &[u8]) -> Vec<u8> {
             _ => None,
         })
         // a scan that was chosen over a range of ids
-        .unwrap_or_else(|| if q.hint.is_none() && by_id(&q.filter) { only_id(doc) } else { EMPTY.to_vec() })
+        .unwrap_or_else(|| if q.hint.is_none() && (by_id(&q.filter) || q.sorts_by_id()) { only_id(doc) } else { EMPTY.to_vec() })
 }
 /// Is this a collection of the server itself, which notablescan leaves alone?
 fn ours(ns: &str) -> bool {
@@ -763,8 +769,9 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
             // settings that no plan can follow are passed over
             Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.1 && !o.0.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
             Choice::Ready(p) => {
-                if crate::params::NO_SCAN.load(Relaxed) && matches!(p.access, Access::Scan { .. }) && hint.is_none() && !matches!(&q.filter, M::True) && !by_id(&q.filter) && !ours(&c.ns) {
-                    return err(291, format!("error processing query: ns={} planner returned error :: caused by :: No indexed plans available, and running with 'notablescan' 2", c.ns));
+                if crate::params::NO_SCAN.load(Relaxed) && matches!(p.access, Access::Scan { .. }) && !matches!(&q.filter, M::True) && !by_id(&q.filter) && !ours(&c.ns) {
+                    let why = if hint.is_some() { "could not force a collection scan :: caused by :: not allowed to output a collection scan because 'notablescan' is enabled" } else { "No indexed plans available, and running with 'notablescan' 2" };
+                    return err(291, format!("error processing query: ns={} planner returned error :: caused by :: {why}", c.ns));
                 }
                 run.scans += matches!(p.access, Access::Scan { .. }) as u64;
                 run.saw(&p);
@@ -1186,6 +1193,7 @@ impl Cursor {
         let Cursor { scan, q, c, ver, .. } = self;
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
         let mut same = true;
+        let keys = std::mem::take(&mut scan.keys); // the order is that of the documents
         while !scan.done {
             let d = c.look()?;
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
@@ -1225,6 +1233,7 @@ impl Cursor {
             }
             run.tick((run.docs + run.keys - looked) as i64)?;
         }
+        scan.keys = keys;
         if !same {
             *ver = None;
         }
@@ -1256,7 +1265,10 @@ impl Cursor {
         let tell = self.tells();
         while go && !self.done && self.left != 0 {
             if self.gone(run) {
-                return err(KILLED, "query plan killed :: collection dropped");
+                if let Some(now) = db.catalog()?.colls.values().find(|c| c.uuid == self.c.uuid && c.ns != self.c.ns && c.db_name() == self.c.db_name()) {
+                    return err(KILLED, format!("collection renamed from '{}' to '{}'. UUID {}", self.c.ns, now.ns, crate::options::shown_uuid(&now.uuid)));
+                }
+                return err(KILLED, format!("collection dropped. UUID {}", crate::options::shown_uuid(&self.c.uuid)));
             }
             let looked = run.docs + run.keys;
             let c = self.c.clone();
@@ -1265,7 +1277,8 @@ impl Cursor {
             let same = *ver == Some(d.ver);
             let index = (q.asks & crate::meta::INDEX != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
             let (q, met) = (&*q, index.as_ref().map(|a| (&*d, &a[..])));
-            let mut take = |rid: u32, doc: &[u8], run: &mut Run| -> Res<bool> {
+            // `shown`: what the caller gets of the document
+            let mut take = |rid: u32, doc: &[u8], shown: &[u8], run: &mut Run| -> Res<bool> {
                 if *skip > 0 {
                     *skip -= 1;
                     return Ok(true);
@@ -1273,7 +1286,7 @@ impl Cursor {
                 if *left > 0 {
                     *left -= 1;
                 }
-                let more = if tell { crate::meta::with(told(q, met, run.score, rid, doc)?, || f(rid, doc))? } else { f(rid, doc)? };
+                let more = if tell { crate::meta::with(told(q, met, run.score, rid, doc)?, || f(rid, shown))? } else { f(rid, shown)? };
                 Ok(more && *left != 0)
             };
             if let Some(l) = list {
@@ -1301,10 +1314,9 @@ impl Cursor {
                     };
                     if let Some(doc) = doc_of(rid) {
                         work::spend(1)?;
-                        run.docs += scan.access.iter().any(|a| matches!(a, Access::Index { covered: true, .. })) as u64;
                         let met = if q.keys { key_met(&d, q, &scan.access, doc) } else { vec![] };
                         run.score = scan.hits.as_ref().and_then(|h| h.score(rid));
-                        if (same || matches(scan.again(&d, run, &q.filter), doc)?) && !take(rid, if q.keys { &met } else { doc }, run)? {
+                        if (same || matches(scan.again(&d, run, &q.filter), doc)?) && !take(rid, doc, if q.keys { &met } else { doc }, run)? {
                             go = false;
                             break;
                         }
@@ -1316,7 +1328,7 @@ impl Cursor {
                 }
             } else {
                 scan.dry = false;
-                go = scan.step(&c, &d, &db.log, &q.filter, run, &mut take)? && !scan.dry;
+                go = scan.step(&c, &d, &db.log, &q.filter, run, &mut |rid, doc, run| take(rid, doc, doc, run))? && !scan.dry;
                 if go && scan.done {
                     self.done = true;
                 }
@@ -1446,8 +1458,8 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         run.plan.clear();
         run.plan.push_str("IDHACK");
         check_live(c)?;
-        run.keys += 1;
         let Some(rid) = d.find_id(&db.log, &id) else { return Ok(None) };
+        run.keys += 1;
         run.docs += 1;
         let doc = d.doc(&db.log, rid).unwrap();
         if !matches!(q.filter, M::Path(..)) && !matches(&q.filter, doc)? {

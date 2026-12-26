@@ -84,7 +84,7 @@ impl Part {
                 p => all.push(p),
             }
         }
-        let never = |p: &Part| matches!(p, Part::Whole(_, d) if get(d, b"$alwaysFalse").is_some());
+        let never = |p: &Part| p.nothing();
         if and && all.iter().any(never) {
             return Part::never();
         }
@@ -100,6 +100,10 @@ impl Part {
             _ if and => Part::And(all),
             _ => Part::Or(all),
         }
+    }
+    /// Is it known that no document meets this?
+    fn nothing(&self) -> bool {
+        matches!(self, Part::Whole(_, d) if get(d, b"$alwaysFalse").is_some())
     }
     fn never() -> Part {
         Part::Whole(FIRST + 30, doc_of("$alwaysFalse", I32, &1i32.to_le_bytes()))
@@ -147,7 +151,8 @@ impl Part {
     fn not(p: Part) -> Part {
         match p {
             Part::Test(..) | Part::Elem(..) => Part::Not(Box::new(p)),
-            Part::Whole(_, ref d) if get(d, b"$alwaysFalse").is_some() => Part::And(vec![]),
+            p if p.nothing() => Part::And(vec![]),
+            p if p.always() => Part::never(),
             p => Part::Nor(vec![p]),
         }
     }
@@ -161,9 +166,14 @@ impl Part {
                 b"$or" => v.push(Part::list(list(), false)),
                 b"$nor" => {
                     let mut all = list();
-                    v.push(if all.len() == 1 { Part::not(all.pop().unwrap()) } else { Part::Nor(all) });
+                    all.retain(|p| !p.nothing());
+                    v.push(if all.is_empty() {
+                        Part::And(vec![])
+                    } else if all.iter().any(Part::always) {
+                        Part::never()
+                    } else if all.len() == 1 { Part::not(all.pop().unwrap()) } else { Part::Nor(all) });
                 }
-                b"$comment" => {}
+                b"$comment" | b"$alwaysTrue" => {}
                 b"$expr" => Part::expr(&e, &mut v),
                 b"$text" => {
                     v.push(Part::Whole(TEXT, doc_of("$text", e.t, e.v)));
@@ -238,7 +248,7 @@ impl Part {
                         Part::field("", &x, &mut inner);
                         Part::list(inner, true)
                     };
-                    Part::Elem(path.into(), object, Box::new(inner))
+                    if inner.nothing() { inner } else { Part::Elem(path.into(), object, Box::new(inner)) }
                 }
                 "$bitsAllSet" | "$bitsAllClear" | "$bitsAnySet" | "$bitsAnyClear" => {
                     let bits: Vec<V> = match x.t {
@@ -276,7 +286,10 @@ impl Part {
                 _ => o.doc(std::str::from_utf8(key).unwrap_or(""), &doc_of("$const", e.t, e.v)),
             }
         }
-        if e.t == BOOL && e.truthy() {
+        if let Ok(crate::expr::Ex::Const(c)) = crate::expr::parse(e) {
+            if !c.el().truthy() {
+                v.push(Part::never());
+            }
             return;
         }
         let mut o = vec![];
@@ -363,6 +376,12 @@ impl Part {
 
 // ---- stages ----
 
+/// Longer bounds are left out.
+const MAX_SHOWN: usize = 10 << 20;
+/// Does the answer tell of this error? Else the command itself fails, or starts over on another thread.
+fn told(e: &Err) -> bool {
+    e.code > 0 && !matches!(e.code, INTERRUPTED | NOT_PRIMARY)
+}
 /// What the command does with the documents that a plan finds.
 struct Shape {
     name: &'static str,
@@ -383,6 +402,8 @@ struct Shape {
     leaps: bool,
     /// It changes a document and answers with it.
     gives: bool,
+    /// What stopped the run, and whether that was in the projection.
+    failed: Option<(Err, bool)>,
 }
 /// What the run came to: documents given, and its counters.
 type Ran<'a> = Option<(i64, &'a Run)>;
@@ -411,9 +432,14 @@ impl Tree<'_> {
             };
             o.int("nReturned", given);
             o.int("executionTimeMillisEstimate", 0);
-            for (k, n) in [("works", works), ("advanced", given), ("needTime", (works - given - 1).max(0)), ("needYield", 0), ("saveState", 0), ("restoreState", 0), ("isEOF", 1)] {
+            for (k, n) in [("works", works), ("advanced", given), ("needTime", (works - given - 1).max(0)), ("needYield", 0), ("saveState", 0), ("restoreState", 0)] {
                 o.int(k, n);
             }
+            let failed = self.s.failed.as_ref().is_some_and(|(_, late)| !late || name.starts_with("PROJECTION"));
+            if failed {
+                o.bool("failed", true);
+            }
+            o.int("isEOF", self.s.failed.is_none() as i64);
         }
         more(&mut o);
         if let Some(i) = input {
@@ -466,7 +492,11 @@ impl Tree<'_> {
                 o.bool("isFetching", false);
             }
             o.str("direction", if back { "backward" } else { "forward" });
-            o.doc("indexBounds", bounds);
+            if bounds.len() > MAX_SHOWN {
+                o.str("warning", "index bounds omitted due to BSON size limit for explain");
+            } else {
+                o.doc("indexBounds", bounds);
+            }
             if self.ran.is_some() && self.s.leaps {
                 [("keysExamined", keys), ("docsExamined", 0), ("chunkSkips", 0), ("orphanChunkSkips", 0)].iter().for_each(|(k, n)| o.int(k, *n));
             } else if self.ran.is_some() {
@@ -887,6 +917,14 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
     explain_in(cx, db, b, b, run, false, o)
 }
 /// The plan of a query, for a command that has checked the rights.
+/// What marks a query's shape, and that with the indexes there are: explain's and the profiler's queryHash and planCacheKey.
+pub fn hashes(filter: &M, sort: &SortSpec, needs: Option<&[u8]>, c: Option<&Coll>) -> (String, String) {
+    let hash = |s: &str| format!("{:08X}", crate::hash::crc32c(s.as_bytes()));
+    let rule = crate::collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc());
+    let shape = state::query_shape(filter, sort, needs, &rule);
+    let indexes = c.map_or(String::new(), |c| c.read().idx.iter().map(|i| &i.def.name[..]).collect::<Vec<_>>().join(","));
+    (hash(&shape), hash(&format!("{shape} {indexes}")))
+}
 pub fn plan_of(cx: &mut Cx, b: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let db = cx.db;
     explain_in(cx, db, b, b, false, true, o)
@@ -918,6 +956,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         Some("") => return err(73, format!("Invalid namespace specified: {db}")),
         Some(c) => c,
         None if name == "aggregate" => "",
+        None if first.t == BIN && first.v.len() == 21 && first.v[4] == 4 => return err(73, "Providing collection UUID for explain is forbidden"),
         None => return err(73, format!("Collection name has invalid type {}", type_name(first.t))),
     };
     let mut ns = format!("{db}.{coll}");
@@ -929,7 +968,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
     let mut c = cx.srv.db.any(&ns)?;
     crate::cmd::collate(name, b, c.as_deref())?;
     let doc = |b: &[u8], k: &str| get(b, k.as_bytes()).filter(|e| e.t == DOC).map_or(EMPTY.to_vec(), |e| e.v.to_vec());
-    let mut s = Shape { name: "", filter: NONE, sort: vec![], limit: 0, skip: 0, proj: None, needs: None, keys: false, bounded: false, hinted: false, leaps: false, gives: false };
+    let mut s = Shape { name: "", filter: NONE, sort: vec![], limit: 0, skip: 0, proj: None, needs: None, keys: false, bounded: false, hinted: false, leaps: false, gives: false, failed: None };
     let mut q = Query::default();
     // a query of a view is one of what the view reads
     let view = c.as_ref().is_some_and(|c| c.is_view());
@@ -947,12 +986,14 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         body.end(d);
     }
     let mut filter;
+    let mut shown = None;
     let (mut n, mut rest) = (0, vec![]);
     let mut input = "$cursor";
     match if view { "aggregate" } else { name } {
         "find" => {
             let proj;
             (q, proj) = find_query(cx, b)?;
+            shown = proj.clone();
             filter = doc(b, "filter");
             let given = doc(b, "projection");
             let whole = |e: El| !e.key.contains(&b'.') && matches!(e.t, BOOL | I32 | I64 | DOUBLE | DEC);
@@ -968,7 +1009,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             }
         }
         "count" | "distinct" => {
-            q.filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
+            q.filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
             q.hint = hint(b)?;
             q.fields = Some(opt_str(b, "key").map(str::to_string).into_iter().collect());
             filter = doc(b, "query");
@@ -978,7 +1019,11 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             }
         }
         "findAndModify" | "findandmodify" => {
-            q.filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
+            q.filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
+            crate::cmd::modification(cx, b)?;
+            if c.is_none() && crate::admin::colls(&cx.srv.db, db)?.is_empty() {
+                return err(26, format!("database {db} does not exist"));
+            }
             (q.sort, q.hint) = (meta::knowing(meta::of_filter(&q.filter), || crate::cmd::sort(b, "sort"))?, hint(b)?);
             natural(&q.sort, b)?;
             filter = doc(b, "query");
@@ -990,11 +1035,12 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         }
         "update" | "delete" => {
             let k = if name == "update" { "updates" } else { "deletes" };
-            let one = match get(b, k.as_bytes()) {
-                Some(e) if e.t == ARRAY => e.items().next().map(|e| e.v.to_vec()),
-                _ => cx.docs(k)?.0.next().map(<[u8]>::to_vec),
+            let mut all: Vec<Vec<u8>> = match get(b, k.as_bytes()) {
+                Some(e) if e.t == ARRAY => e.items().map(|e| e.v.to_vec()).collect(),
+                _ => cx.docs(k)?.0.map(<[u8]>::to_vec).collect(),
             };
-            let one = one.unwrap_or(EMPTY.to_vec());
+            crate::cmd::explained(cx, name, &all)?;
+            let one = all.remove(0);
             crate::cmd::collate(name, &one, c.as_deref())?;
             q.filter = cx.filter(get(&one, b"q"))?;
             (q.sort, q.hint) = (meta::knowing(meta::of_filter(&q.filter), || crate::cmd::sort(&one, "sort"))?, hint(&one)?);
@@ -1008,7 +1054,8 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             };
         }
         "aggregate" | "mapReduce" | "mapreduce" => {
-            let (mut a, mut stages) = if name == "aggregate" {
+            let reduces = matches!(name, "mapReduce" | "mapreduce");
+            let (mut a, mut stages) = if !reduces {
                 (open_agg(cx, &body)?.0, get(&body, b"pipeline").iter().flat_map(|p| p.items()).map(|s| s.v.to_vec()).collect::<Vec<_>>())
             } else {
                 let job = crate::mapreduce::open(cx, &body, &iter(&body).next().unwrap_or(El::MISSING), true)?;
@@ -1050,16 +1097,39 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
                     input = "$geoNearCursor";
                 } else if stages.iter().any(|s| !planned(s)) {
                     rest = stages.iter().skip_while(|s| planned(s)).cloned().collect();
-                    if name != "aggregate" {
+                    // the first projection is part of the plan when only filters come before it
+                    let first = rest.first().and_then(|r| iter(r).next()).filter(|p| matches!((p.key, p.t), (b"$project", DOC) | (b"$unset", STR | ARRAY)));
+                    let lead = stages.len() - rest.len();
+                    if let Some(p) = first.filter(|_| !reduces && stages[..lead].iter().all(|s| get(s, b"$match").is_some())) {
+                        let spec = if p.t == DOC {
+                            p.v.to_vec()
+                        } else {
+                            crate::oplog::doc(|o| if p.t == STR { o.i32(p.as_str().unwrap_or(""), 0) } else { p.items().filter_map(|x| x.as_str()).for_each(|k| o.i32(k, 0)) })
+                        };
+                        let whole = iter(&spec).all(|e| !e.key.contains(&b'.') && matches!(e.t, BOOL | I32 | I64 | DOUBLE | DEC));
+                        rest.remove(0);
+                        s.proj = Some((spec, whole));
+                        // without other stages it is all one plan
+                    } else if reduces {
                         s.proj = Some((iter(&rest.remove(0)).next().map_or(vec![], |p| p.v.to_vec()), false));
                     }
                 }
             }
             if run && crate::stage::stores(b).is_none() {
                 let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
-                while a.next(&mut env, 1000).map_err(|e| e.during("aggregate", &ns))?.is_some() {
-                    a.took();
-                    n += 1;
+                loop {
+                    match a.next(&mut env, 1000) {
+                        Ok(None) => break,
+                        Ok(Some(_)) => {
+                            a.took();
+                            n += 1;
+                        }
+                        Err(e) if told(&e) => {
+                            s.failed = Some((e, false));
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
         }
@@ -1079,20 +1149,35 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             if quick {
                 n = c.look()?.ids.count as i64;
             } else {
+                let filter = q.filter.clone();
                 let mut cu = Cursor::open(&cx.srv.db, c.clone(), q, &mut r)?;
+                let mut late = false;
                 let key = opt_str(b, "key").unwrap_or("");
                 let leap = if name == "distinct" { crate::distinct::leap(c, &cu.plan, &cu.q.filter, key, &mut r)? } else { None };
                 s.leaps = leap.is_some();
-                if let Some((l, _)) = leap.filter(|_| run) {
+                let done = if let Some((l, _)) = leap.filter(|_| run) {
                     l.walk(&cx.srv.db, c, &cu.q.filter, &mut r, &mut |_| {
                         n += 1;
                         Ok(true)
-                    })?;
+                    })
                 } else if run && !s.leaps {
-                    cu.each(&cx.srv.db, &mut r, &mut |_, _| {
+                    let mut room = vec![];
+                    cu.each(&cx.srv.db, &mut r, &mut |_, doc| {
+                        if let Some(p) = &shown {
+                            room.clear();
+                            late = true;
+                            p.apply(doc, &filter, &mut room)?;
+                            late = false;
+                        }
                         n += 1;
                         Ok(true)
-                    })?;
+                    })
+                } else {
+                    Ok(())
+                };
+                match done {
+                    Err(e) if told(&e) => s.failed = Some((e, late)),
+                    r => r?,
                 }
                 if let (true, "count", Access::Index { covered: true, ranges, .. }) = (run, name, &cu.plan.access) {
                     r.keys += ranges.len() as u64; // the key after each range
@@ -1123,12 +1208,12 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             o.str("stage", "EOF");
             o.str("type", if c.is_none() { "nonExistentNamespace" } else { "predicateEvalsToFalse" });
             o.end(d);
-            if s.name != "COUNT" {
+            if s.name.is_empty() || c.is_none() && s.name != "COUNT" {
                 return o;
             }
             let mut all = vec![];
             let d = all.begin();
-            all.str("stage", "COUNT");
+            all.str("stage", s.name);
             all.doc("inputStage", &o);
             all.end(d);
             return all;
@@ -1136,7 +1221,6 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         let t = Tree { s: &s, c, ran };
         plan.as_ref().map_or_else(|| t.counted(n, None, "RECORD_STORE_FAST_COUNT"), |p| t.plan(p))
     };
-    let hash = |s: &str| format!("{:08X}", crate::hash::crc32c(s.as_bytes()));
     let show = |o: &mut Vec<u8>, cx: &Cx| {
         let p = o.begin_el(DOC, b"queryPlanner");
         let w = tree(None);
@@ -1151,13 +1235,11 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             o.bool("indexFilterSet", cx.run.filtered);
         }
         let needs = s.needs.as_deref().or(s.proj.as_ref().map(|p| &p.0[..]));
-        let rule = crate::collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc());
-        let shape = state::query_shape(&query::parse_filter(&filter).unwrap_or(M::True), &s.sort, needs, &rule);
-        let indexes = c.as_ref().map_or(String::new(), |c| c.read().idx.iter().map(|i| &i.def.name[..]).collect::<Vec<_>>().join(","));
         if planned {
-            o.str("queryHash", &hash(&shape));
-            o.str("planCacheShapeHash", &hash(&shape));
-            o.str("planCacheKey", &hash(&format!("{shape} {indexes}")));
+            let (shape, key) = hashes(&query::parse_filter(&filter).unwrap_or(M::True), &s.sort, needs, c.as_deref());
+            o.str("queryHash", &shape);
+            o.str("planCacheShapeHash", &shape);
+            o.str("planCacheKey", &key);
         }
         o.int("optimizationTimeMillis", 0);
         for k in ["maxIndexedOrSolutionsReached", "maxIndexedAndSolutionsReached", "maxScansToExplodeReached", "prunedSimilarIndexes"] {
@@ -1181,12 +1263,19 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
             let p = o.begin_el(DOC, b"executionStats");
             let given = if s.name.is_empty() || s.gives { n } else { 0 };
             let took = start.elapsed();
-            o.bool("executionSuccess", true);
+            o.bool("executionSuccess", s.failed.is_none());
+            if let Some((e, _)) = &s.failed {
+                o.str("errorMessage", &e.msg);
+                o.i32("errorCode", e.code);
+            }
             o.int("nReturned", given);
             o.int("executionTimeMillis", took.as_millis() as i64);
             o.int("executionTimeMicros", took.as_micros() as i64);
             o.int("totalKeysExamined", cx.run.keys as i64);
             o.int("totalDocsExamined", cx.run.docs as i64);
+            if s.failed.is_some() {
+                o.bool("failed", true);
+            }
             o.doc("executionStages", &first(&tree(Some((n, &cx.run)))));
             if opt_str(cx.body, "verbosity").is_none_or(|v| v == "allPlansExecution") {
                 o.raw(ARRAY, b"allPlansExecution", EMPTY);
@@ -1210,16 +1299,21 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
     if !coll.is_empty() || name == "aggregate" {
         crate::seen::hash_of(b, &format!("{db}.{coll}")).iter().for_each(|h| o.str("queryShapeHash", h));
     }
-    let d = o.begin_el(DOC, b"command");
-    iter(command).for_each(|e| o.el(&e));
-    if get(command, b"$db").is_none() {
-        o.str("$db", cx.db);
+    if o.len() + command.len() > crate::store::MAX_DOC {
+        o.str("warning", "'command' has been omitted due to BSON size limit");
+    } else {
+        let d = o.begin_el(DOC, b"command");
+        iter(command).for_each(|e| o.el(&e));
+        if get(command, b"$db").is_none() {
+            o.str("$db", cx.db);
+        }
+        o.end(d);
     }
-    o.end(d);
     let d = o.begin_el(DOC, b"serverInfo");
     o.str("host", &host());
     o.i32("port", cx.srv.port as i32);
     o.str("version", VERSION);
+    o.str("gitVersion", crate::server::BUILD);
     o.end(d);
     // the settings that say how a query runs
     let d = o.begin_el(DOC, b"serverParameters");

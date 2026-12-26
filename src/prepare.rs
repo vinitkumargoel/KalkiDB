@@ -443,7 +443,7 @@ fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
     changed(&c).iter().for_each(|x| _ = x.promised.fetch_add(1, AcqRel));
     let shard = &srv.mesh.as_ref().unwrap().shard;
     let passes = names.iter().flat_map(|n| [shard.hold(n), shard.hold(n.split('.').next().unwrap())]).collect();
-    Ok(Open { view: View { snap, txn: Some(Arc::new(c)), told: false }, started: Instant::now(), level: String::new(), passes })
+    Ok(Open { view: View { snap, txn: Some(Arc::new(c)), told: false }, started: Instant::now(), level: String::new(), api: String::new(), passes })
 }
 
 // ---- the shard in charge ----

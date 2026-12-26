@@ -1,6 +1,6 @@
 //! $bucketAuto: as many groups of about the same size as asked for, by the order of a value.
 use crate::acc::AccDef;
-use crate::acc_parse::plain_accs;
+use crate::acc_parse::{fixed, plain_accs};
 use crate::agg::{Env, Sink, Step, made};
 use crate::bson::*;
 use crate::err::*;
@@ -55,7 +55,8 @@ impl BucketAuto {
             }
         }
         let (Some(by), Some(buckets)) = (by, buckets) else { return err(40246, "$bucketAuto requires 'groupBy' and 'buckets' to be specified") };
-        if out.iter().any(|a| a.n.as_ref().is_some_and(|n| n.constant().is_none())) {
+        // what is asked of a group as a whole can't depend on it: its limits are known last
+        if out.iter().filter_map(|a| a.n.as_ref()).any(|n| !fixed(n)) {
             return err(4544714, "Can't refer to the group key in $bucketAuto");
         }
         let mut reads = vec![];

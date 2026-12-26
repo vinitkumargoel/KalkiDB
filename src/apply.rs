@@ -1,13 +1,13 @@
 //! applyOps: runs the entries of a replication log, which mongorestore uses to give collections back their UUIDs.
 use crate::bson::*;
-use crate::cmd::{Cx, Need, Spec, ready, spec as command};
+use crate::cmd::{Cx, Need, Spec, fit, ready, spec as command};
 use crate::err::*;
 use crate::exec::MOVED;
 use crate::expr::json;
 use crate::mvcc::WAIT;
 use crate::query::{M, key_str};
 use crate::rights::On;
-use crate::store::{Coll, NEXT_UUID};
+use crate::store::{Coll, NEXT_UUID, valid_db};
 use crate::update::Update;
 use std::sync::Arc;
 
@@ -30,14 +30,31 @@ const COMMANDS: &[&str] = &[
 fn apply_ops(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let b = cx.body;
     let failed = |code, why: String| err(code, format!("Failed to parse applyOps command: {} :: caused by :: {why}", json(&El { t: DOC, key: b"", v: b })));
+    fn get<'a>(b: &'a [u8], k: &[u8]) -> Option<El<'a>> {
+        crate::bson::get(b, k).filter(|e| !e.is_nullish())
+    }
+    for (k, t) in [("preCondition", ARRAY), ("partialTxn", BOOL), ("prepare", BOOL)] {
+        if let Some(e) = get(b, k.as_bytes()).filter(|e| e.t != t) {
+            return failed(TYPE, format!("BSON field 'applyOps.{k}' is the wrong type '{}', expected type '{}'", type_name(e.t), type_name(t)));
+        }
+    }
     if get(b, b"preCondition").is_some() {
         return failed(6711600, "applyOps command no longer supports the 'preCondition' option".into());
     }
     if let Some(e) = get(b, b"alwaysUpsert").filter(|e| e.t != BOOL) {
         return failed(TYPE, format!("BSON field 'applyOps.alwaysUpsert' is the wrong type '{}', expected type 'bool'", type_name(e.t)));
     }
-    if let Some(k) = ["prepare", "partialTxn"].iter().find(|k| get(b, k.as_bytes()).is_some()) {
-        return bad(format!("applyOps command can't have '{k}' field"));
+    if opt_bool(b, "alwaysUpsert", false) {
+        return failed(6711601, "applyOps command no longer supports the 'alwaysUpsert' option".into());
+    }
+    if let Some(e) = get(b, b"count") {
+        return if e.is_num() { err(31240, "applyOps command can't have 'count' field.") } else { failed(TYPE, format!("BSON field 'applyOps.count' is the wrong type '{}', expected types '[decimal, int, long, double]'", type_name(e.t))) };
+    }
+    if get(b, b"partialTxn").is_some() {
+        return err(31056, "applyOps command can't have 'partialTxn' field.");
+    }
+    if get(b, b"prepare").is_some() {
+        return bad("applyOps command can't have 'prepare' field");
     }
     if let Some(m) = opt_str(b, "oplogApplicationMode").filter(|m| !matches!(*m, "InitialSync" | "UnstableRecovering" | "StableRecovering" | "Secondary" | "ApplyOps")) {
         return err(PARSE, format!("Could not parse oplogApplicationMode :: caused by :: Invalid oplog application mode provided: {m}"));
@@ -57,7 +74,7 @@ fn apply_ops(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     done.iter().enumerate().for_each(|(i, ok)| x.raw(BOOL, &idx(i), &[*ok as u8]));
     x.end(a);
     match r {
-        Err(e) if done.last() == Some(&false) && e.code != UNAUTHORIZED => Err(Err { extra: x, ..e }),
+        Err(e) if done.contains(&false) && e.code != UNAUTHORIZED && e.extra.is_empty() => Err(Err { extra: x, ..e }),
         Err(e) => Err(e),
         Ok(()) => {
             o.extend_from_slice(&x);
@@ -76,9 +93,14 @@ fn check(list: &El) -> Res<()> {
         }
         let Some(op) = opt_str(e.v, "op") else {
             let got = get(e.v, b"op").map_or("missing", |e| type_name(e.t));
-            return err(4, format!("Wrong type for \"\". Expected a string, got a {got}."));
+            return if got == "missing" { err(4, "Wrong type for \"\". Expected a string, got a missing.") } else { err(TYPE, format!("Wrong type for \"op\". Expected a string, got a {got}.")) };
         };
+        if op.is_empty() {
+            return err(20, format!("\"op\" field value cannot be empty: {i}"));
+        }
         match opt_str(e.v, "ns") {
+            None if get(e.v, b"ns").is_some() => return err(20, format!("\"ns\" field is not a string: {i}")),
+            Some(n) if op != "n" && !n.is_empty() && !n.contains('.') => return err(73, format!("invalid ns: {n}")),
             None => return err(20, format!("op does not contain required \"ns\" field: {i}")),
             Some("") if op != "n" => return err(20, format!("\"ns\" field value cannot be empty when op type is not 'n': {i}")),
             _ => {}
@@ -115,8 +137,10 @@ fn permit(cx: &mut Cx, e: &[u8]) -> Res<()> {
     };
     acts.iter().try_for_each(|a| cx.need(On::Ns(db, name), a))
 }
-/// Runs the entries in order, up to the first that fails, noting for each whether it went well.
+/// Runs the entries in order, up to the first that can't be run, noting for each whether it went well. What finds nothing to
+/// change only makes the whole fail at its end.
 fn run(cx: &mut Cx, list: &El, done: &mut Vec<bool>) -> Res<()> {
+    let mut trouble = Ok(());
     for e in list.items() {
         if opt_str(e.v, "op") == Some("n") {
             continue;
@@ -129,9 +153,12 @@ fn run(cx: &mut Cx, list: &El, done: &mut Vec<bool>) -> Res<()> {
             }
         };
         done.push(r.is_ok());
-        r?;
+        match r {
+            Err(e) if e.code == 8 => trouble = Err(e),
+            r => r?,
+        }
     }
-    Ok(())
+    trouble
 }
 fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     let (op, ns) = (opt_str(e, "op").unwrap_or(""), opt_str(e, "ns").unwrap_or(""));
@@ -140,6 +167,9 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     }
     if !OPS.contains(&op) {
         return bad(format!("Enumeration value '{op}' for field 'OplogEntryBase.op' is not a valid value."));
+    }
+    if op != "c" && !(valid_db(ns.split('.').next().unwrap_or("")) && ns.split_once('.').is_some_and(|n| !n.1.is_empty() && !n.1.starts_with('.') && !n.1.contains('\0'))) {
+        return err(73, format!("invalid ns: {}", ns.strip_suffix('.').unwrap_or(ns)));
     }
     let doc = match get(e, b"o") {
         None => return err(40414, "BSON field 'OplogEntryBase.o' is missing but a required field"),
@@ -189,6 +219,7 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     };
     cx.run.free(&c.ns)?;
     let log = &cx.srv.db.log;
+    let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);
     let mut d = c.change()?;
     if c.drop.load(std::sync::atomic::Ordering::Acquire) {
         return err(MOVED, "");
@@ -196,14 +227,26 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     let rid = d.find_id(log, &id);
     let mut buf = vec![];
     let r = match (op, rid) {
+        ("i", _) if fit(&c, doc, None, unchecked).is_err() => return trouble(),
         ("i", None) => ready(doc, false, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ()),
         ("i", Some(rid)) => ready(doc, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x)),
         ("d", Some(rid)) => d.remove(log, &c, rid),
         ("d", None) => Ok(()),
+        // `b` asks for an upsert
+        (_, None) if opt_bool(e, "b", false) => {
+            let old = if get(doc, b"_id").is_some() { EMPTY.to_vec() } else { crate::oplog::doc(|o| o.el(&id)) };
+            let new = changed(&old, doc)?;
+            fit(&c, &new, None, unchecked)?;
+            ready(&new, false, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ())
+        }
         (_, None) => return trouble(),
         (_, Some(rid)) => {
             let new = changed(d.doc(log, rid).unwrap(), doc)?;
-            ready(&new, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x))
+            fit(&c, &new, d.doc(log, rid), unchecked)?;
+            crate::oplog::given(get(doc, b"diff").is_some());
+            let r = ready(&new, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x));
+            crate::oplog::given(false);
+            r
         }
     };
     if matches!(&r, Err(e) if e.code == WAIT) {
@@ -233,6 +276,14 @@ fn changed(old: &[u8], u: &[u8]) -> Res<Vec<u8>> {
     let d = x.begin();
     iter(u).filter(|e| e.key != b"$v").for_each(|e| x.el(&e));
     x.end(d);
+    match iter(&x).next() {
+        None => return Ok(old.to_vec()),
+        // only a document with an _id takes the place of another
+        Some(e) if !e.key.starts_with(b"$") && get(&x, b"_id").is_none() => {
+            return err(PARSE, format!("Unknown modifier: {}. Expected a valid update modifier or pipeline-style update specified as an array", key_str(e.key)?));
+        }
+        _ => {}
+    }
     Ok(Update::parse(&El { t: DOC, key: b"", v: &x }, None)?.apply(old, &M::True, false)?.0)
 }
 /// Writes the fields of `old` as a difference changes them: d takes fields away, u changes them, i adds them at the end, and s
@@ -328,9 +379,13 @@ fn structure(cx: &mut Cx, db: &str, doc: &[u8], ui: Option<[u8; 16]>) -> Res<()>
     for (i, e) in iter(doc).enumerate() {
         match name {
             _ if i == 0 && first.t == STR => body.str(name, &target),
+            "create" if e.key == b"temp" => {}
             "renameCollection" if e.key == b"dropTarget" => body.bool("dropTarget", e.truthy()),
             _ => body.el(&e),
         }
+    }
+    if name == "collMod" && get(doc, b"dryRun").is_some_and(|e| e.truthy()) {
+        return err(72, "dry run mode is not applicable to oplog application or applyOps");
     }
     let on = if name == "renameCollection" { "admin" } else { db };
     body.str("$db", on);

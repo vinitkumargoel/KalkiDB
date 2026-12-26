@@ -26,6 +26,13 @@ fn name(e: &Option<El>, default: &str) -> Res<String> {
     let Some(e) = e else { return Ok(default.into()) };
     Ok(var_name(if e.t == STR { key_str(e.str_bytes())? } else { "" })?.into())
 }
+/// Refuses arguments that are not in MongoDB's stable API.
+fn stable(op: &str, given: &[(&str, &Option<El>)]) -> Res<()> {
+    match given.iter().find(|x| x.1.is_some()) {
+        Some((k, _)) => work::stable(&format!("{k} argument of {op} operator")),
+        None => Ok(()),
+    }
+}
 /// The names of an item and its place, for $map and $filter.
 fn item(it: &Option<El>, place: &Option<El>, twice: i32) -> Res<Vec<String>> {
     let v = vec![name(it, "this")?, name(place, "IDX")?];
@@ -38,6 +45,7 @@ fn read_map(op: &'static Op, e: &El) -> Res<Ex> {
     let [input, it, place, body] = parts(e, ["input", "as", "arrayIndexAs", "in"], |k| fault(16879, format!("Unrecognized parameter to $map: {k}")))?;
     let Some(input) = input else { return err(16880, "Missing 'input' parameter to $map") };
     let Some(body) = body else { return err(16882, "Missing 'in' parameter to $map") };
+    stable("$map", &[("arrayIndexAs", &place)])?;
     let names = item(&it, &place, 9375801)?;
     Ok(Ex::Call(Box::new(Call::new(op, vec![parse(&input)?, scoped(names, || parse(&body))?]))))
 }
@@ -64,6 +72,7 @@ fn read_filter(op: &'static Op, e: &El) -> Res<Ex> {
     let [input, it, place, cond, limit] = parts(e, ["input", "as", "arrayIndexAs", "cond", "limit"], |k| fault(28647, format!("Unrecognized parameter to $filter: {k}")))?;
     let Some(input) = input else { return err(28648, "Missing 'input' parameter to $filter") };
     let Some(cond) = cond else { return err(28650, "Missing 'cond' parameter to $filter") };
+    stable("$filter", &[("arrayIndexAs", &place)])?;
     let names = item(&it, &place, 9375802)?;
     let limit = limit.map(|x| parse(&x)).transpose()?;
     let cond = scoped(names, || parse(&cond))?;
@@ -109,6 +118,7 @@ fn read_reduce(op: &'static Op, e: &El) -> Res<Ex> {
     }
     let known = ["input", "initialValue", "in", "as", "valueAs", "arrayIndexAs"];
     let [input, start, body, it, value, place] = parts(e, known, |k| fault(40076, format!("$reduce found an unknown argument: {k}")))?;
+    stable("$reduce", &[("as", &it), ("valueAs", &value), ("arrayIndexAs", &place)])?;
     let Some(input) = input else { return err(40077, "$reduce requires 'input' to be specified") };
     let Some(start) = start else { return err(40078, "$reduce requires 'initialValue' to be specified") };
     let Some(body) = body else { return err(40079, "$reduce requires 'in' to be specified") };

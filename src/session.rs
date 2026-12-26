@@ -388,7 +388,7 @@ fn named<'a>(cx: &Cx<'a>, of: &str) -> Res<Vec<El<'a>>> {
     if cx.arg.t != ARRAY {
         return err(TYPE, format!("BSON field '{first}.{}' is the wrong type '{}', expected type 'array'", cx.name, type_name(cx.arg.t)));
     }
-    let all: Vec<El> = cx.arg.items().collect();
+    let all: Vec<El> = cx.arg.items().filter(|x| !x.is_nullish()).collect();
     if let Some(x) = all.iter().find(|x| x.t != DOC) {
         return err(TYPE, format!("BSON field '{of}.{}' is the wrong type '{}', expected type 'object'", String::from_utf8_lossy(x.key), type_name(x.t)));
     }
@@ -417,7 +417,13 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         check_id(s, of)?;
         keys.push(txn::key(cx, s.v)?);
     }
+    let me = cx.sess.users.clone();
     if all.is_empty() {
+        // killSessions without any means all of the user's own
+        if cx.name == "killSessions" {
+            let mine = txn::user_of(&me);
+            stop(cx, &|who, _| *who == me[..], &|k| k[16..] == mine[..]);
+        }
         return Ok(());
     }
     if cx.name == "endSessions" {
@@ -426,7 +432,6 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         keys.iter().for_each(|k| cx.srv.db.sessions.forget(k));
         return Ok(());
     }
-    let me = cx.sess.users.clone();
     stop(cx, &|who, id| *who == me[..] && all.iter().any(|s| raw_id(s) == id), &|k| keys.contains(k));
     Ok(())
 }
@@ -442,6 +447,9 @@ pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let pattern = cx.name == "killAllSessionsByPattern";
     let of = if pattern { "KillAllSessionsByPatternCmd.killAllSessionsByPattern" } else { "KillAllSessionsCmd.killAllSessions" };
     let all = named(cx, of)?;
+    if all.is_empty() && cx.arg.items().next().is_some() {
+        return Ok(());
+    }
     // whose sessions, and which one of theirs
     let mut who: Vec<(Vec<u8>, Option<Vec<u8>>)> = vec![];
     for s in &all {

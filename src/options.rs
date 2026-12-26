@@ -84,7 +84,8 @@ impl Check {
         if let Some(op) = banned(d) {
             return bad(format!("{op} is not allowed in this context"));
         }
-        let m = collation::under(rule, || query::parse(d))?;
+        // a condition that can't be worked out is one that documents do not meet
+        let m = collation::under(rule, || crate::expr::ignored(|| query::parse(d)))?;
         repeats(d, false)?;
         Ok(Some(Arc::new(Check { doc: d.to_vec(), m })))
     }
@@ -146,6 +147,9 @@ impl Series {
             }
         }
         let Some(time) = time else { return missing("create.timeseries.timeField") };
+        if time.is_empty() && meta.is_some() {
+            return err(67, "Failed to create timeseries collection :: caused by :: Index keys cannot contain an empty field.");
+        }
         if [Some(&time), meta.as_ref()].into_iter().flatten().any(|f| f.starts_with('$')) {
             return bad("The 'timeField' or 'metaField' cannot start with '$'");
         }
@@ -273,7 +277,7 @@ impl Series {
         Some(d)
     }
     /// A measurement as it is stored: its time and what it belongs to come first.
-    pub fn arrange(&self, d: &[u8]) -> Res<Vec<u8>> {
+    pub fn arrange(&self, d: &[u8], new: bool) -> Res<Vec<u8>> {
         let Some(t) = get(d, self.time.as_bytes()).filter(|t| t.t == DATE) else {
             return bad(format!("'{}' must be present and contain a valid BSON UTC datetime value", self.time));
         };
@@ -282,7 +286,7 @@ impl Series {
         o.el(&t);
         let meta = self.meta.as_ref().map_or(&b""[..], |m| m.as_bytes());
         if let Some(m) = self.meta.as_ref().and_then(|m| get(d, m.as_bytes())) {
-            sorted(&m, m.key, &mut o);
+            if new { sorted(&m, m.key, &mut o) } else { o.el(&m) }
         }
         iter(d).filter(|e| e.key != t.key && (e.key != meta || self.meta.is_none())).for_each(|e| o.el(&e));
         o.end(a);
@@ -348,7 +352,7 @@ pub fn expiry(e: &El, off: &str) -> Res<Option<i64>> {
     }
     Ok(Some(n))
 }
-pub fn images(cmd: &str, e: &El) -> Res<bool> {
+pub fn images(cmd: &str, e: &El, ns: &str) -> Res<bool> {
     let d = object(cmd, "changeStreamPreAndPostImages", e)?;
     let at = format!("{cmd}.changeStreamPreAndPostImages");
     for x in iter(d) {
@@ -359,7 +363,13 @@ pub fn images(cmd: &str, e: &El) -> Res<bool> {
             return wrong(&at, "enabled", &x, "bool");
         }
     }
-    get(d, b"enabled").filter(|x| x.t != NULL).map_or_else(|| missing(&format!("{at}.enabled")), |x| Ok(x.truthy()))
+    get(d, b"enabled").filter(|x| x.t != NULL).map_or_else(|| missing(&format!("{at}.enabled")), |x| {
+        let db = ns.split('.').next().unwrap_or(ns);
+        if x.truthy() && matches!(db, "admin" | "config" | "local") {
+            return err(72, format!("changeStreamPreAndPostImages collection option is not supported on the {db} database"));
+        }
+        Ok(x.truthy())
+    })
 }
 pub fn level(cmd: &str, e: &El) -> Res<Level> {
     named(cmd, "validationLevel", &Level::NAMES, e)
@@ -446,7 +456,6 @@ fn settings(s: &str) -> Res<()> {
         dictionary disaggregated encryption exclusive extractor format huffman_key huffman_value ignore_in_memory_cache_size immutable import in_memory internal_item_max internal_key_max \
         internal_key_truncate internal_page_max key_format key_gap leaf_item_max leaf_key_max leaf_page_max leaf_value_max log lsm memory_page_image_max memory_page_max os_cache_dirty_max \
         os_cache_max prefix_compression prefix_compression_min source split_deepen_min_child split_deepen_per_child split_pct tiered_storage type value_format verbose write_timestamp_usage";
-    const FIXED: [&str; 2] = ["block_compressor", "type"];
     let wrong = |why: String| bad(format!("22: Invalid argument - wiredtiger_config_validate: {why}: Invalid argument."));
     let (mut depth, mut from) = (0, 0);
     for (i, c) in s.char_indices().chain([(s.len(), ',')]) {
@@ -457,11 +466,13 @@ fn settings(s: &str) -> Res<()> {
                 if depth != 0 {
                     break;
                 }
-                let name = s[from..i].split('=').next().unwrap_or("").trim().trim_matches('"');
+                let (name, value) = s[from..i].split_once('=').unwrap_or((&s[from..i], ""));
+                let (name, value) = (name.trim().trim_matches('"'), value.trim());
                 if !name.is_empty() && !TAKEN.split_whitespace().any(|t| t == name) {
                     return wrong(format!("unknown configuration key '{name}'"));
                 }
-                if FIXED.contains(&name) {
+                // dumps of other servers say how they were compressed: that is taken and changes nothing
+                if name == "type" && value != "file" || name == "block_compressor" && !["", "none", "snappy", "zlib", "zstd"].contains(&value.trim_matches('"')) {
                     return err(20, format!("Configuration of the WiredTiger '{name}' option is not supported."));
                 }
                 from = i + 1;
@@ -562,14 +573,16 @@ pub fn fresh(b: &[u8], ns: &str) -> Res<()> {
     }
     has("encryptedFields").map_or(Ok(()), |e| encrypted(b, &e))
 }
+/// An id with its dashes.
+pub fn shown_uuid(u: &[u8; 16]) -> String {
+    let mut o = vec![];
+    crate::convert_bin::put_uuid(u, &mut o);
+    String::from_utf8_lossy(&o).into_owned()
+}
 /// Collections of the system take no validator.
 pub fn no_check(ns: &str, uuid: Option<&[u8; 16]>) -> Res<()> {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    let with = uuid.map_or(String::new(), |u| {
-        let mut o = vec![];
-        crate::convert_bin::put_uuid(u, &mut o);
-        format!(" with UUID {}", String::from_utf8_lossy(&o))
-    });
+    let with = uuid.map_or(String::new(), |u| format!(" with UUID {}", shown_uuid(u)));
     if matches!(db, "admin" | "config" | "local") {
         return invalid(format!("Document validators are not allowed on collection {ns}{with} in the {db} internal database"));
     }
@@ -664,7 +677,7 @@ impl Options {
                     return err(TYPE, format!("BSON field 'create.expireAfterSeconds' is the wrong type '{}', expected types '[double, decimal, long, int]'", type_name(e.t)));
                 }
                 b"expireAfterSeconds" => o.expire = expiry(&e, "expireAfterSeconds")?,
-                b"changeStreamPreAndPostImages" => o.images = images(C, &e)?,
+                b"changeStreamPreAndPostImages" => o.images = images(C, &e, ns)?,
                 b"storageEngine" => {
                     let d = object(C, "storageEngine", &e)?;
                     for x in iter(d) {
@@ -729,10 +742,25 @@ impl Options {
                 return invalid(format!("{ns}: 'timeseries' is not allowed with '{k}'"));
             }
         }
+        o.veiled()?;
         if o.expire.is_some() && o.series.is_none() && o.clustered.is_none() {
             return invalid("'expireAfterSeconds' is only supported on time-series collections or when the 'clusteredIndex' option is specified");
         }
         Ok(o)
+    }
+    /// A validator that asks for encrypted values has to be a strict one: what it let through would be stored unencrypted.
+    pub fn veiled(&self) -> Res<()> {
+        /// `names`: the keys are fields of the documents, not words of the schema.
+        fn asks(d: &[u8], names: bool) -> bool {
+            iter(d).any(|e| {
+                !names && matches!(e.key, b"encrypt" | b"encryptMetadata") || matches!(e.t, DOC | ARRAY) && asks(e.v, !names && matches!(e.key, b"properties" | b"patternProperties"))
+            })
+        }
+        let lax = matches!(self.level, Some(Level::Moderate)) || !matches!(self.action, None | Some(Action::Error));
+        if lax && self.check.as_ref().is_some_and(|c| iter(&c.doc).any(|e| e.key == b"$jsonSchema" && asks(e.v, false))) {
+            return err(224, "Encryption-related validator keywords are not allowed in this context");
+        }
+        Ok(())
     }
     /// The options in the order listCollections gives them.
     pub fn put(&self, o: &mut Vec<u8>) {
@@ -801,11 +829,18 @@ impl Options {
             "collection"
         }
     }
+    pub fn validates(&self) -> bool {
+        self.check.is_some()
+    }
     /// Checks a document about to be stored; `old` is the one it replaces.
     pub fn admit(&self, doc: &[u8], old: Option<&[u8]>, ns: &str) -> Res<()> {
         let Some(c) = &self.check else { return Ok(()) };
         let level = self.level.unwrap_or(Level::Strict);
-        if level == Level::Off || collation::under(self.rule, || c.m.check(doc))? {
+        let fits = || match collation::under(self.rule, || c.m.check(doc)) {
+            Err(e) if !crate::cmd::ends_all(&e) => Ok(false),
+            r => r,
+        };
+        if level == Level::Off || fits()? {
             return Ok(());
         }
         if level == Level::Moderate && old.is_some_and(|old| !collation::under(self.rule, || c.m.check(old)).unwrap_or(false)) {

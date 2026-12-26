@@ -4,7 +4,7 @@
 //! keys. A document has a key for every combination of a cell and a value of each other field.
 use crate::bson::*;
 use crate::err::*;
-use crate::expr::{json, to_string};
+use crate::expr::json;
 use crate::geo::{self, Grid, Near, Shape};
 use crate::index::{Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
 use crate::query::Path;
@@ -38,7 +38,8 @@ pub fn parse(d: &[u8], k: &[u8], plugin: &str) -> Res<Geo> {
     if plugin == "2dsphere" {
         let v = num("2dsphereIndexVersion");
         if let Some(e) = v.filter(|e| e.as_f64().fract() == 0.0 && !(1.0..=4.0).contains(&e.as_f64())) {
-            return refuse(format!("unsupported geo index version {{ 2dsphereIndexVersion : 2dsphereIndexVersion: {} }}, only versions: [1,2,3,4] are supported", json(&e)));
+            let how = if e.as_f64() < 1.0 { "Invalid value for" } else { "unsupported" };
+            return refuse(format!("{how} geo index version {{ 2dsphereIndexVersion : 2dsphereIndexVersion: {} }}, only versions: [1,2,3,4] are supported", json(&e)));
         }
         return Ok(Sphere(["2dsphereIndexVersion", "coarsestIndexedLevel", "finestIndexedLevel"].map(|k| num(k).map(|e| e.as_f64() as i64))));
     }
@@ -77,8 +78,13 @@ pub fn check(g: &Geo, d: &[u8], k: &[u8]) -> Res<()> {
             if grid.bits == 0 {
                 return err(72, format!("bits for hash must be > 0 and <= 32, but {} bits were specified", given[0].unwrap_or(0.0) as i64));
             }
-            if !(grid.max > grid.min) {
-                return err(72, format!("region for hash must be valid and have positive area, but [{}, {}] was specified", grid.min, grid.max));
+            let (min, max) = (crate::check::shown(grid.min), crate::check::shown(grid.max));
+            if !(grid.max > grid.min) || !grid.min.is_finite() || grid.max.is_infinite() {
+                return err(72, format!("region for hash must be valid and have positive area, but [{min}, {max}] was specified"));
+            }
+            let scale = 2f64.powi(32) / (grid.max - grid.min);
+            if !scale.is_finite() || scale <= 0.0 {
+                return err(72, format!("range [{min}, {max}] is either extremely small or large."));
             }
         }
     }
@@ -88,10 +94,10 @@ pub fn check(g: &Geo, d: &[u8], k: &[u8]) -> Res<()> {
 pub fn write(g: &Geo, o: &mut Vec<u8>) {
     match g {
         Sphere([v, coarse, fine]) => {
+            o.i32("2dsphereIndexVersion", v.unwrap_or(4) as i32);
             for (k, v) in [("coarsestIndexedLevel", coarse), ("finestIndexedLevel", fine)] {
                 v.iter().for_each(|v| o.i32(k, *v as i32));
             }
-            o.i32("2dsphereIndexVersion", v.unwrap_or(4) as i32);
         }
         Flat { given, .. } => {
             given[0].iter().for_each(|b| o.i32("bits", *b as i32));
@@ -219,11 +225,14 @@ impl Geo {
             }
             r = match self {
                 Flat { grid, .. } => points(&e, doc, grid, &mut |c| cells.push(c)),
-                Sphere(_) => {
+                Sphere(version) => {
                     if !old && (matches!(e.t, NULL | UNDEF) || matches!(e.t, DOC | ARRAY) && is_empty(e.v)) {
                         return;
                     }
                     let one = |s: Shape| {
+                        if matches!(s, Shape::Big(_)) {
+                            return err(2, "can't index geometry with strict winding order");
+                        }
                         if old && matches!(s, Shape::Many(_)) {
                             return err(2, "given geometry can't be indexed in the old index format");
                         }
@@ -232,10 +241,10 @@ impl Geo {
                         cells.extend(c);
                         Ok(())
                     };
-                    geo::indexed(&e).and_then(one).map_err(|x| Err {
+                    geo::indexed(&e, if version[0].is_some_and(|v| v < 4) { 1 } else { 2 }).and_then(one).map_err(|x| Err {
                         code: 510,
                         extra: failing(&path.s, &x, &e),
-                        msg: format!("Could not extract geo keys at path '{}' for document with _id {}: {}", path.s, get(doc, b"_id").and_then(|e| to_string(&e)).unwrap_or_default(), x.msg),
+                        msg: format!("Could not extract geo keys at path '{}' for document with _id {}: {}", path.s, get(doc, b"_id").map_or("{}".into(), |e| json(&e)), x.msg),
                     })
                 }
             };
@@ -344,6 +353,16 @@ impl Geo {
     /// How many bits of a coordinate a 2d index keeps.
     pub fn bits(&self) -> Option<u32> {
         if let Flat { grid, .. } = self { Some(grid.bits) } else { None }
+    }
+    /// Refuses a centre that lies outside of what a 2d index covers.
+    pub fn holds(&self, n: &Near) -> Res<()> {
+        if let Flat { grid, .. } = self
+            && grid.cell(n.centre.xy).is_none()
+        {
+            let point: Vec<u8> = crate::oplog::doc(|o| n.centre.xy.iter().enumerate().for_each(|(i, v)| o.f64(if i == 0 { "0" } else { "1" }, *v)));
+            return err(16433, format!("point not in interval of [ {}, {} ] :: caused by :: {}", grid.min, grid.max, json(&El { t: DOC, key: b"", v: &point })));
+        }
+        Ok(())
     }
     pub fn flat(&self) -> bool {
         matches!(self, Flat { .. })

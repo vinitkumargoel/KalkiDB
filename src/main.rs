@@ -52,6 +52,7 @@ pub mod embed;
 mod err;
 mod exec;
 mod explain;
+mod failpoint;
 mod expr;
 mod flow;
 mod follow;

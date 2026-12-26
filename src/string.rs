@@ -451,6 +451,10 @@ fn trim<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>, left: bool, right: bool) 
         if chars.t != STR {
             return wrong(50700, "'chars'", &chars);
         }
+        const MOST: usize = 4096;
+        if chars.el().str_bytes().len() > MOST {
+            return err(12066800, format!("{} requires 'chars' to be not greater than {MOST} bytes, got {} bytes instead.", f.name(), chars.el().str_bytes().len()));
+        }
         if f.constant(1).is_some() {
             f.keep(|| Chars::new(chars.el().str_bytes())).as_ref().map_err(Err::clone)?
         } else {

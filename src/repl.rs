@@ -933,6 +933,32 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
+/// appendOplogNote: a record that changes nothing, so that time goes on.
+pub fn note(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let wrong = |k: &str, e: &El, want: &str| err(TYPE, format!("\"{k}\" had the wrong type. Expected {want}, found {}", crate::bson::type_name(e.t)));
+    let most = match get(cx.body, b"maxClusterTime") {
+        Some(e) if e.t != TS => return wrong("maxClusterTime", &e, "timestamp"),
+        e => e.map(|e| u64::from_le_bytes(e.v.try_into().unwrap())),
+    };
+    let data = match get(cx.body, b"data") {
+        Some(e) if e.t == DOC => e.v,
+        Some(e) => return wrong("data", &e, "object"),
+        None => return err(4, "Missing expected field \"data\""),
+    };
+    if cx.db != "admin" {
+        return err(UNAUTHORIZED, "appendOplogNote may only be run against the admin database.");
+    }
+    let log = &cx.srv.db.log;
+    if !log.replicated() {
+        return err(76, "Must have replication set up to run \"appendOplogNote\"");
+    }
+    if let Some(m) = most.filter(|m| log.last().ts >= *m) {
+        return err(209, format!("Requested maxClusterTime {{ ts: Timestamp({}, {}) }} is less or equal to the last primary OpTime: {{ ts: Timestamp({}, {}) }}", m >> 32, m as u32, log.last().ts >> 32, log.last().ts as u32));
+    }
+    log.put(NOTE, 0, 0, &oplog::noop(data))?;
+    cx.lsn = log.written();
+    Ok(())
+}
 pub fn status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let db: &Db = &cx.srv.db;

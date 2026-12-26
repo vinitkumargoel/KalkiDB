@@ -15,14 +15,20 @@ const QUICK: i64 = 1_000_000;
 
 thread_local! {
     static LEFT: Cell<i64> = const { Cell::new(0) };
+    /// Index keys the command has added and removed.
+    static KEYED: Cell<[i64; 2]> = const { Cell::new([0; 2]) };
     static SPENT: Cell<i64> = const { Cell::new(0) };
     /// Why the command has to stop; 0 while it may go on.
     static STOP: Cell<i32> = const { Cell::new(0) };
     /// The command is on a network thread and has changed nothing yet.
     static MOVABLE: Cell<bool> = const { Cell::new(false) };
     static ENDS: RefCell<Ends> = const { RefCell::new((None, vec![])) };
+    /// Whether the command waits for a transaction, as currentOp shows it.
+    static WAITS: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
     /// The command makes one change at most.
     static LONE: Cell<bool> = const { Cell::new(false) };
+    /// The command asks for MongoDB's stable API only.
+    static STRICT: Cell<bool> = const { Cell::new(false) };
     /// It is counted in ROUND.
     static ROUNDS: Cell<bool> = const { Cell::new(false) };
     /// Counts the commands this thread has started, from a number of the thread's own.
@@ -35,18 +41,43 @@ static THREADS: AtomicU64 = AtomicU64::new(0);
 /// those that did not have ended.
 static ROUND: AtomicUsize = AtomicUsize::new(0);
 static OPEN: AtomicUsize = AtomicUsize::new(0);
+/// With 'apiStrict', refuses what is not in MongoDB's stable API.
+pub fn stable(name: &str) -> Res<()> {
+    if STRICT.get() { err(323, format!("{name} is not allowed with 'apiStrict: true' in API Version 1")) } else { Ok(()) }
+}
+pub fn strict() -> bool {
+    STRICT.get()
+}
+pub fn set_strict(on: bool) {
+    STRICT.set(on);
+}
 type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
 /// Starts the account of a command. Any of the flags ends it early.
 pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool>>) {
     LEFT.set(SLICE);
+    KEYED.set([0; 2]);
     SPENT.set(0);
     STOP.set(0);
     MOVABLE.set(movable);
     LONE.set(false);
+    STRICT.set(false);
     end();
     ENDS.set((deadline, flags));
     SERIAL.set(SERIAL.get() + 1);
+}
+/// The command may run until then.
+pub fn until(deadline: Option<Instant>) {
+    ENDS.with_borrow_mut(|e| e.0 = deadline);
+}
+/// Set while the command waits for a transaction to end.
+pub fn waits() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    WAITS.set(Some(flag.clone()));
+    flag
+}
+pub fn waiting(yes: bool) {
+    WAITS.with_borrow(|w| w.iter().for_each(|w| w.store(yes, Relaxed)));
 }
 /// The command is over.
 #[inline]
@@ -54,6 +85,16 @@ pub fn end() {
     if ROUNDS.replace(false) {
         ROUND.fetch_sub(1, SeqCst);
     }
+}
+/// Counts index keys that came and went.
+#[inline]
+pub fn keyed(new: usize, gone: usize) {
+    let [a, b] = KEYED.get();
+    KEYED.set([a + new as i64, b + gone as i64]);
+}
+/// How many keys came and went since the last call.
+pub fn keys() -> [i64; 2] {
+    KEYED.replace([0; 2])
 }
 /// The command will make one change at most, so that it waits before that or not at all.
 pub fn lone() {
@@ -119,7 +160,7 @@ pub fn pin() {
 pub fn movable() -> bool {
     MOVABLE.get()
 }
-/// For commands that ask other servers: the network threads must not wait for those.
+/// For commands that ask other servers or sleep: the network threads must not wait for that.
 pub fn pool() -> Res<()> {
     if movable() { err(OFFLOAD, "") } else { Ok(()) }
 }

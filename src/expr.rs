@@ -380,6 +380,9 @@ pub fn parse(e: &El) -> Res<Ex> {
                 return err(15983, format!("An object representing an expression must have exactly one field: {}", json(e)));
             }
             let name = key_str(first.key)?;
+            if work::strict() && UNSTABLE.contains(&name) {
+                work::stable(name)?;
+            }
             match ops::find(name) {
                 Some(op) => op.parse(&first),
                 None => err(168, format!("Unrecognized expression '{name}'")),
@@ -388,11 +391,14 @@ pub fn parse(e: &El) -> Res<Ex> {
         _ => constant(e),
     }
 }
+/// The operators that are not in MongoDB's stable API.
+const UNSTABLE: &[&str] = &["$bottom", "$bottomN", "$createObjectId", "$createUUID", "$currentDate", "$sigmoid", "$similarityCosine", "$similarityDotProduct", "$similarityEuclidean", "$subtype", "$top", "$topN"];
 /// A value as it is.
 pub fn constant(e: &El) -> Res<Ex> {
     fn check(e: &El) -> Res<()> {
         match e.t {
             DOC | ARRAY => iter(e.v).try_for_each(|x| check(&x)),
+            BIN if e.v[4] == 7 => err(PARSE, "BSONColumn (BinData subtype 7) is not allowed as an expression literal"),
             // old UUIDs and hashes have one length
             BIN if matches!(e.v[4], 3 | 5) && e.v.len() != 21 => err(PARSE, format!("BinData subtype {} requires exactly 16 bytes as an expression literal", e.v[4])),
             _ => Ok(()),

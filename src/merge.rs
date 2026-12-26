@@ -222,7 +222,7 @@ impl Rules {
         let all = crate::afar::indexes(&self.db, &self.coll)?.unwrap_or_default();
         let fits = |d: &&Vec<u8>| {
             let k = opt_doc(d, "key");
-            opt_bool(d, "unique", false) && get(d, b"partialFilterExpression").is_none() && iter(k).count() == self.on.len() && self.on.iter().all(|p| get(k, p.s.as_bytes()).is_some())
+            opt_bool(d, "unique", false) && get(d, b"partialFilterExpression").is_none() && iter(k).count() == self.on.len() && self.on.iter().all(|p| get(k, p.s.as_bytes()).is_some_and(|e| e.is_num()))
         };
         let Some(i) = all.iter().find(fits) else { return err(51183, "Cannot find index to verify that join fields will be unique") };
         self.nulls = self.nulls.or(Some(!opt_bool(i, "sparse", false)));
@@ -361,12 +361,14 @@ impl Rules {
         if c.is_some_and(|c| c.series) {
             return err(1074330, "Cannot find index to verify that join fields will be unique: Timeseries collections cannot have unique indexes ");
         }
+        let rule = crate::collation::current();
         if let [p] = &self.on[..]
             && p.s == "_id"
+            && c.is_none_or(|c| crate::collation::same(c.rule, rule))
         {
             return Ok(None);
         }
-        let fits = |i: &Index| i.done() && i.def.unique && i.def.partial.is_none() && crate::collation::same(i.def.rule, crate::collation::current()) && i.def.key.len() == self.on.len() && self.on.iter().all(|p| i.def.key.iter().any(|k| k.0 == *p));
+        let fits = |i: &Index| i.done() && i.def.unique && matches!(i.def.kind, crate::spec::Kind::Plain) && crate::collation::same(i.def.rule, rule) && i.def.partial.is_none() && i.def.key.len() == self.on.len() && self.on.iter().all(|p| i.def.key.iter().any(|k| k.0 == *p));
         d.idx.iter().position(fits).map_or_else(|| err(51183, "Cannot find index to verify that join fields will be unique"), |i| Ok(Some(i)))
     }
     /// Can the document be looked for? No value may be an array.
@@ -379,7 +381,8 @@ impl Rules {
                     return err(51185, format!("{NAME} write error: 'on' field '{}' is an array", p.s));
                 }
             }
-            if matches!(e.t, MISSING | UNDEF | NULL) && self.nulls == Some(false) {
+            // a missing _id is made up when the document is inserted
+            if matches!(e.t, MISSING | UNDEF | NULL) && self.nulls == Some(false) && !(e.t == MISSING && p.s == "_id") {
                 return err(51132, format!("{NAME} write error: 'on' field '{}' cannot be missing, null or undefined if supporting index is sparse", p.s));
             }
         }
@@ -389,6 +392,9 @@ impl Rules {
         let Some(i) = which.and_then(|i| d.idx.get(i)) else {
             return Ok(get(doc, b"_id").and_then(|id| d.find_id(&env.db.log, &id)));
         };
+        if get(doc, b"_id").is_none() && self.on.iter().any(|p| p.s == "_id") {
+            return Ok(None);
+        }
         let keys = i.keys(doc)?;
         let Some(k) = keys.v.first() else { return Ok(None) };
         let mut b = vec![];
@@ -397,8 +403,9 @@ impl Rules {
     }
     /// Writes one document. False: there was none to match it, which only matters when that is refused.
     #[allow(clippy::too_many_arguments)]
-    fn put(&self, env: &Env, c: &Coll, d: &mut Data, which: Option<usize>, pipe: Option<&[Stage]>, doc: &[u8], vars: Option<&[u8]>) -> Res<bool> {
+    fn put(&self, env: &mut Env, c: &Coll, d: &mut Data, which: Option<usize>, pipe: Option<&[Stage]>, doc: &[u8], vars: Option<&[u8]>) -> Res<bool> {
         let log = &env.db.log;
+        env.run.stored.get_or_insert(0);
         if let Matched::Pipe(p) = &self.matched {
             let none = |n: &str| vars.and_then(|d| get(d, n.as_bytes())).is_none();
             if let Some((n, _)) = self.lets.iter().find(|(n, _)| none(n) && uses(&El { t: ARRAY, key: b"", v: p }, &format!("$${n}"))) {
@@ -414,7 +421,9 @@ impl Rules {
                 return Ok(false);
             }
             let mut buf = vec![];
-            return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e));
+            store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e))?;
+            *env.run.stored.get_or_insert(0) += 1;
+            return Ok(true);
         };
         if let Some(id) = get(doc, b"_id").filter(|id| matches!(id.t, ARRAY | REGEX | UNDEF) && matches!(self.matched, Matched::Replace | Matched::Merge)) {
             return err(53, format!("The '_id' value cannot be of type {}", type_name(id.t)));
@@ -425,7 +434,7 @@ impl Rules {
                 return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e));
             }
             (Matched::Keep, _) => return fit(doc).map(|()| true),
-            (Matched::Replace, _) => Update::Replace(doc.to_vec()),
+            (Matched::Replace, _) => Update::Replace(doc.to_vec(), true),
             (Matched::Merge, _) => {
                 let mut o = Vec::with_capacity(doc.len() + 16);
                 let a = o.begin();

@@ -64,13 +64,42 @@ pub struct Coll {
     /// Transactions with changes to it that have promised to commit. It gets no index until then: they could not keep to that.
     pub promised: AtomicU32,
 }
+/// What a command does with a collection's documents.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Way {
+    Reads,
+    Writes,
+    Other,
+}
 #[derive(Default)]
 pub struct Uses {
     /// Commands that used a collection and the microseconds they took, two numbers for each of the kinds in USES,
     /// and how often they read all of it.
-    pub n: [AtomicU64; 15],
-    /// How many took how long: the shortest time of a step, see step(), whether they are writes, and their number.
-    pub took: Mutex<Vec<(u64, bool, u64)>>,
+    pub n: [AtomicU64; 2 * USES.len() + 1],
+    /// How many took how long: the shortest time of a step, see step(), what they do, and their number.
+    pub took: Mutex<Vec<(u64, Way, u64)>>,
+}
+impl Uses {
+    /// Only the thread these belong to may count.
+    pub fn add(&self, i: usize, n: u64) {
+        self.n[i].store(self.n[i].load(Relaxed) + n, Relaxed);
+    }
+    /// Counts `n` uses of a kind. When they were timed, with the microseconds and how many the time stands for.
+    pub fn count(&self, kind: usize, n: u64, took: Option<(u64, u64)>) {
+        self.add(2 * kind, n);
+        let Some((micros, weight)) = took else { return };
+        self.add(2 * kind + 1, micros * weight);
+        let way = match kind {
+            7.. => Way::Other,
+            k if WRITES.contains(&k) => Way::Writes,
+            _ => Way::Reads,
+        };
+        let (step, mut all) = (step(micros), self.took.lock().unwrap());
+        match all.iter_mut().find(|t| t.0 == step && t.1 == way) {
+            Some(t) => t.2 += weight,
+            None => all.push((step, way, weight)),
+        }
+    }
 }
 /// Where the step of a histogram that this many microseconds are in begins: powers of two, and halfway between them from
 /// 2048 to 2 seconds.
@@ -81,8 +110,12 @@ pub fn step(micros: u64) -> u64 {
     let low = 1 << micros.ilog2().min(40);
     if (1 << 11..1 << 21).contains(&low) && micros >= low + low / 2 { low + low / 2 } else { low }
 }
-/// Kinds of use as the command top names them. The last is for other commands that write.
-pub const USES: [&str; 7] = ["queries", "getmore", "insert", "update", "remove", "commands", "commands"];
+/// Kinds of use as the command top names them. The commands are those that read documents, those that write them, and
+/// others: without a lock, with one for reading and with one for writing.
+pub const USES: [&str; 10] = ["queries", "getmore", "insert", "update", "remove", "commands", "commands", "commands", "commands", "commands"];
+/// Those of a kind of lock, as top and the latencies of $collStats see them.
+pub const READS: [usize; 4] = [0, 1, 5, 8];
+pub const WRITES: [usize; 5] = [2, 3, 4, 6, 9];
 #[derive(Default)]
 pub struct Data {
     pub ids: Ids,
@@ -182,15 +215,15 @@ impl Coll {
         u
     }
     /// Commands and microseconds for each kind in USES, over all threads, and reads of the whole collection.
-    pub fn used(&self) -> [u64; 15] {
+    pub fn used(&self) -> [u64; 2 * USES.len() + 1] {
         let all = self.uses.lock().unwrap();
         std::array::from_fn(|i| all.iter().map(|u| u.1.n[i].load(Relaxed)).sum())
     }
-    /// How many reads or writes took how long, for each step that has any.
-    pub fn took(&self, writes: bool) -> std::collections::BTreeMap<u64, u64> {
+    /// How many commands of a kind took how long, for each step that has any.
+    pub fn took(&self, way: Way) -> std::collections::BTreeMap<u64, u64> {
         let mut all = std::collections::BTreeMap::new();
         for u in self.uses.lock().unwrap().iter() {
-            for t in u.1.took.lock().unwrap().iter().filter(|t| t.1 == writes) {
+            for t in u.1.took.lock().unwrap().iter().filter(|t| t.1 == way) {
                 *all.entry(t.0).or_insert(0) += t.2;
             }
         }
@@ -518,6 +551,8 @@ struct Saved {
 pub struct Named {
     pub ns: String,
     pub uuid: [u8; 16],
+    /// A time series, of which change streams do not tell.
+    pub series: bool,
 }
 type Past = HashMap<u32, Vec<(u64, Arc<Named>)>>;
 /// Remembers the names that a change of the catalog ended.
@@ -525,7 +560,7 @@ fn ended(past: &mut Past, note: &[u8], ts: u64) -> bool {
     let mut any = false;
     for e in get(note, b"was").iter().flat_map(|e| e.items()) {
         let uuid = get(e.v, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
-        let n = Named { ns: opt_str(e.v, "ns").unwrap_or("").into(), uuid };
+        let n = Named { ns: opt_str(e.v, "ns").unwrap_or("").into(), uuid, series: opt_bool(e.v, "series", false) };
         past.entry(opt_int(e.v, "id", 0) as u32).or_default().push((ts, Arc::new(n)));
         any = true;
     }
@@ -887,7 +922,7 @@ impl Db {
                 set.push(e);
             }
             let n = had.map(|x| &x.1).filter(|n| n.ns == c.ns).cloned();
-            now.insert(c.id, (h, n.unwrap_or_else(|| Arc::new(Named { ns: c.ns.clone(), uuid: c.uuid }))));
+            now.insert(c.id, (h, n.unwrap_or_else(|| Arc::new(Named { ns: c.ns.clone(), uuid: c.uuid, series: c.series }))));
         }
         let was = last.colls.iter().filter(|(id, x)| now.get(id).is_none_or(|n| n.1.ns != x.1.ns));
         let was = V::array(was.map(|(id, x)| {
@@ -895,6 +930,9 @@ impl Db {
                 o.i64("id", *id as i64);
                 o.str("ns", &x.1.ns);
                 oplog::uuid(o, "uuid", &x.1.uuid);
+                if x.1.series {
+                    o.bool("series", true);
+                }
             }))
         }));
         let gone: Vec<V> = last.colls.keys().filter(|id| !now.contains_key(id)).map(|id| V::i64(*id as i64)).collect();
@@ -974,6 +1012,14 @@ impl Db {
         let n = self.saved.lock().unwrap().colls.get(&id).map(|c| (c.1.clone(), true));
         drop(cat);
         n
+    }
+    /// Is this a time series, or was it one?
+    pub fn is_series(&self, uuid: &[u8]) -> bool {
+        let cat = self.cat.read(None).unwrap();
+        let had = |n: &Named| n.uuid == uuid && n.series;
+        let r = self.past.lock().unwrap().values().flatten().any(|n| had(&n.1)) || self.saved.lock().unwrap().colls.values().any(|c| had(&c.1));
+        drop(cat);
+        r
     }
     /// The whole catalog for a member that begins with a copy of this one's data, and the optime of the newest change in it.
     pub fn export(&self) -> Res<(Vec<u8>, crate::log::Stamp)> {
@@ -1232,7 +1278,9 @@ impl Db {
         }
         let n = self.settled.lock().unwrap();
         let was = *n;
+        work::waiting(true);
         drop(self.ended.wait_timeout_while(n, Duration::from_millis(20), |n| *n == was).unwrap());
+        work::waiting(false);
         work::look()
     }
     /// Gives a collection or view other options.
@@ -1322,7 +1370,10 @@ impl Db {
         loop {
             let Some(c) = self.catalog()?.colls.get(from).cloned() else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
             if c.is_view() {
-                return err(166, format!("Namespace {from} is a view, not a collection"));
+                return err(166, format!("cannot rename view: {from}"));
+            }
+            if self.catalog()?.colls.get(to).is_some_and(|c| c.is_view()) {
+                return err(48, format!("a view already exists with that name: {to}"));
             }
             if self.catalog()?.colls.get(to).is_some_and(|c| c.is_view()) {
                 return err(48, format!("a view already exists with that name: {to}"));
@@ -1630,6 +1681,11 @@ pub fn id_key() -> Vec<u8> {
     o
 }
 
+/// Is it that key, whatever kind of number it has?
+pub fn is_id_key(key: &[u8]) -> bool {
+    El { t: DOC, key: b"", v: key }.same(&El { t: DOC, key: b"", v: &id_key() })
+}
+
 /// A new document on its way into the log, with what its record says besides.
 pub struct Made<'a> {
     pub doc: Cow<'a, [u8]>,
@@ -1830,7 +1886,9 @@ impl Data {
     fn enter(&mut self, log: &Log, rid: u32, hash: u64, keys: Vec<Keys>, doc: &[u8], p: Place) {
         self.busy = true;
         self.ids.add(rid, hash, p.off);
+        work::keyed(1, 0); // of _id
         for (i, k) in self.trees(rid).zip(keys) {
+            work::keyed(k.v.len(), 0);
             i.put(k, rid);
         }
         self.busy = false;
@@ -1937,12 +1995,14 @@ impl Data {
             i.note(&b);
             let full = |k: &Vec<u8>| [&k[..], &rid.to_be_bytes()].concat();
             for k in a.v.iter().filter(|k| b.v.binary_search(k).is_err()) {
+                work::keyed(0, 1);
                 i.tree.remove(&full(k));
                 if p.keep && i.def.unique {
                     freed.push(unique_key(&i.def.name, k));
                 }
             }
             for k in b.v.iter().filter(|k| a.v.binary_search(k).is_err()) {
+                work::keyed(1, 0);
                 i.tree.insert(&full(k));
             }
         }
@@ -2010,7 +2070,9 @@ impl Data {
         let old = log.rec(off).data;
         self.busy = true;
         let mut freed = vec![];
+        work::keyed(0, 1); // of _id
         for (i, k) in self.trees(rid).zip(keys) {
+            work::keyed(0, k.v.len());
             for mut k in k.v {
                 if p.keep && i.def.unique {
                     freed.push(unique_key(&i.def.name, &k));

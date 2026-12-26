@@ -7,7 +7,7 @@ use crate::err::*;
 use crate::expr;
 use crate::optimize::meet;
 use crate::query::Path;
-use crate::stage::{At, fields, path, sort_spec, texts, written};
+use crate::stage::{At, computed, fields, path, sort_spec, texts, written};
 use crate::work::Mem;
 use crate::zone::Zone;
 use std::collections::HashMap;
@@ -277,6 +277,9 @@ pub fn fill(e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
     let sort = get(e.v, b"sortBy").filter(|s| s.t == DOC);
     if let Some(s) = &sort {
         sort_spec(s)?;
+    }
+    if let Some(b) = by.filter(|b| computed(b)) {
+        expr::parse(&b)?;
     }
     // any constant is one partition for the windows, but without them it is read as a path
     if let Some(s) = by.and_then(|b| b.as_str()).filter(|s| is_empty(&methods) && !s.starts_with('$')) {

@@ -31,6 +31,8 @@ static ALL: LazyLock<Vec<Param>> = LazyLock::new(|| {
 static SET: RwLock<BTreeMap<&str, V>> = RwLock::new(BTreeMap::new());
 /// notablescan, which planning a query looks at.
 pub static NO_SCAN: AtomicBool = AtomicBool::new(false);
+/// requireApiVersion, likewise.
+pub static NEEDS_API: AtomicBool = AtomicBool::new(false);
 
 fn find(name: &str) -> Option<&'static Param> {
     ALL.binary_search_by(|p| p.name.cmp(name)).ok().map(|i| &ALL[i])
@@ -42,6 +44,10 @@ fn number(e: &El) -> Option<f64> {
 impl Param {
     fn has(&self, c: char) -> bool {
         self.traits.contains(c)
+    }
+    /// Is it there only on servers for tests?
+    fn barred(&self) -> bool {
+        self.has('t') && !on("enableTestCommands")
     }
     fn get(&self) -> V<'static> {
         if let Some(v) = SET.read().unwrap().get(self.name) {
@@ -105,6 +111,9 @@ impl Param {
         let was = self.get();
         if self.name == "notablescan" {
             NO_SCAN.store(v.el().truthy(), Relaxed);
+        }
+        if self.name == "requireApiVersion" {
+            NEEDS_API.store(v.el().truthy(), Relaxed);
         }
         let n = v.el().as_i64().unwrap_or(0);
         match self.name {
@@ -311,7 +320,7 @@ pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     let mark = o.len();
-    for p in ALL.iter().filter(|p| (all || get(cx.body, p.name.as_bytes()).is_some()) && at.is_none_or(|c| p.has(c))) {
+    for p in ALL.iter().filter(|p| (all || get(cx.body, p.name.as_bytes()).is_some()) && at.is_none_or(|c| p.has(c)) && !p.barred()) {
         let v = value(cx, p);
         if !details {
             o.raw(v.t, p.name.as_bytes(), &v.b);
@@ -323,6 +332,13 @@ pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.bool("settableAtStartup", p.has('s'));
         o.end(d);
     }
+    if on("enableTestCommands") {
+        for e in iter(cx.body).skip(1) {
+            if let Some(v) = std::str::from_utf8(e.key).ok().and_then(crate::failpoint::parameter) {
+                o.raw(DOC, e.key, &v);
+            }
+        }
+    }
     if o.len() == mark { err(72, "no option found to get") } else { Ok(()) }
 }
 pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -331,6 +347,9 @@ pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for e in iter(cx.body).skip(1).filter(|e| !generic(e.key)) {
         let name = String::from_utf8_lossy(e.key);
         let Some(p) = find(&name) else { return err(72, format!("attempted to set unrecognized parameter [{name}], use help:true to see options ")) };
+        if p.barred() {
+            return err(72, format!("Server parameter: '{name}' is disabled"));
+        }
         if !p.has('r') {
             return err(20, format!("not allowed to change [{name}] at runtime"));
         }

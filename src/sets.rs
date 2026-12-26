@@ -1,6 +1,7 @@
 //! Operators that take arrays as sets, in which each value counts once and its place does not matter.
 use crate::agg::ByHash;
 use crate::bson::*;
+use crate::collation;
 use crate::err::*;
 use crate::expr::{Ctx, Ex, failed};
 use crate::ops::{Call, EMPTY_ARRAY, List, MANY, Op, joined, list};
@@ -9,8 +10,8 @@ use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 
 pub const OPS: &[Op] = &[
-    Op::lazy("$setUnion", |o, e| joined(o, e, true), union),
-    Op::lazy("$setIntersection", |o, e| joined(o, e, true), intersection),
+    Op::lazy("$setUnion", |o, e| joined(o, e, collation::current().is_none()), union),
+    Op::lazy("$setIntersection", |o, e| joined(o, e, collation::current().is_none()), intersection),
     Op::list("$setDifference", 2, 2, difference),
     Op::lazy("$setEquals", read_equals, equals),
     Op::lazy("$setIsSubset", read_subset, subset),

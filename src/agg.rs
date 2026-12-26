@@ -346,6 +346,9 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Split(skip), _) => {
             if doc.len() <= MAX_DOC {
+                if *skip > 0 {
+                    return err(280, "Attempted to resume from a split event fragment, but the event in the resumed stream was not large enough to be split");
+                }
                 return feed(rest, doc, out, env);
             }
             for part in crate::follow::split(doc, std::mem::take(skip))? {
@@ -1002,6 +1005,8 @@ pub struct Agg {
     pub dry: bool,
     /// The point in the change stream that the client has reached.
     token: Option<Token>,
+    /// That of the event which `next` showed and nobody took yet.
+    next: Option<Token>,
     input: Vec<u8>, // documents from a source stage
     pipe: Pipe,
     aside: bool,
@@ -1020,12 +1025,15 @@ type Source<'s> = dyn FnMut(&str, &El) -> Res<Vec<u8>> + 's;
 const ALL: usize = usize::MAX;
 impl Agg {
     /// Runs stages over what comes out of the log.
-    pub fn follow(tap: Tap, mut stages: Vec<Stage>) -> Agg {
+    pub fn follow(tap: Tap, mut stages: Vec<Stage>) -> Res<Agg> {
         let token = tap.token();
-        if let (Some(t), Some(Stage::Split(n))) = (&token, stages.last_mut()) {
-            *n = t.fragment;
+        let part = token.map_or(0, |t| t.fragment);
+        match stages.last_mut() {
+            Some(Stage::Split(n)) => *n = part,
+            _ if part > 0 => return err(280, "To resume from a split event, the $changeStream pipeline must include a $changeStreamSplitLargeEvent stage"),
+            _ => {}
         }
-        Agg { cursor: None, token, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Ok(Agg { cursor: None, token, next: None, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false })
     }
     /// Runs more stages after its own.
     pub fn then(mut self, more: Vec<Stage>, env: &mut Env) -> Res<Agg> {
@@ -1057,7 +1065,7 @@ impl Agg {
     }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
-        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false };
+        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, next: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false };
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
         }
@@ -1084,12 +1092,15 @@ impl Agg {
                 return err(17313, "$match with $text is only allowed as the first pipeline stage");
             }
             absent(m, coll.as_ref().filter(|c| !c.is_view()), &format!("{}.{n}", env.dbname))?;
+            if m.has_text() && coll.as_ref().is_some_and(|c| c.series) {
+                return err(12093200, "$text is unsupported for timeseries collections");
+            }
         }
         let mut depth = 0;
         while let Some(v) = coll.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {
             // what the view shows, then what is asked of it
             depth += 1;
-            if depth > 20 {
+            if depth >= 20 {
                 return err(165, "View depth too deep or view cycle detected; maximum depth is 20");
             }
             let p = El { t: ARRAY, key: b"", v: &v.pipeline };
@@ -1116,7 +1127,8 @@ impl Agg {
         q.filter = if f.is_empty() { M::True } else { M::And(f) };
         if let Some(Stage::GeoNear(g)) = stages.first_mut() {
             let d = coll.as_ref().map(|c| c.look()).transpose()?;
-            q.filter = g.open(d.as_deref(), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
+            let o = coll.as_ref().map(|c| c.options());
+            q.filter = g.open(d.as_deref(), o.as_ref().and_then(|o| o.series.as_ref()), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
             if let Some(Stage::Limit(n)) = stages.get(1) {
                 q.limit = *n;
             }
@@ -1187,7 +1199,7 @@ impl Agg {
     }
     /// Runs stages on these documents.
     pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, tap: None, dry: false, token: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Agg { cursor: None, tap: None, dry: false, token: None, next: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false, lead: false, tells: false }
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
@@ -1284,7 +1296,8 @@ impl Agg {
         self.pipe.out.meta = self.tells;
         while self.pos >= self.pipe.out.buf.len() {
             if self.done || self.dry {
-                self.token = self.tap.as_ref().and_then(Tap::token);
+                // the end of the oplog may be the last event's own time, which stands before the event
+                self.token = self.tap.as_ref().and_then(Tap::token).max(self.token.take());
                 return Ok(None);
             }
             self.pipe.out.buf.clear();
@@ -1298,10 +1311,13 @@ impl Agg {
             let Some(t) = Token::of(d) else {
                 return err(
                     280,
-                    "Encountered an event whose _id field, which contains the resume token, was modified by the pipeline. Modifying the _id field of an event makes it impossible to resume the stream from that point. Only transformations that retain the unmodified _id field are allowed.",
+                    format!(
+                        "Encountered an event whose _id field, which contains the resume token, was modified by the pipeline. Modifying the _id field of an event makes it impossible to resume the stream from that point. Only transformations that retain the unmodified _id field are allowed. Found: {}",
+                        get(d, b"_id").map_or("no _id".into(), |e| expr::json(&e))
+                    ),
                 );
             };
-            self.token = Some(t);
+            self.next = Some(t);
         }
         Ok(Some(d))
     }
@@ -1314,6 +1330,8 @@ impl Agg {
     }
     /// Moves past what next() gave.
     pub fn took(&mut self) {
+        // not before: a batch that has no room for the event must not tell the driver to go on after it
+        self.token = self.next.take().or(self.token.take());
         self.pos += rd32(&self.pipe.out.buf[self.pos..]) as usize;
         if self.tells {
             self.pos += rd32(&self.pipe.out.buf[self.pos..]) as usize;

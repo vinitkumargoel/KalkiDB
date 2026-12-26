@@ -9,7 +9,7 @@ use crate::geonear::{self, GeoNear};
 use crate::optimize::optimize;
 use crate::project::{Proj, USE, names};
 use crate::query::{self, Path, key_str};
-use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact, slots};
+use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact, slots, work};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
 #[derive(Clone, Copy)]
@@ -57,6 +57,7 @@ fn shown(name: &str) -> &str {
         "$replaceWith" => "$replaceRoot",
         "$setWindowFields" | "$densify" | "$rankFusion" => "$sort",
         "$fill" => "$addFields",
+        "$changeStream" => "$_internalChangeStreamOplogMatch",
         "$score" | "$scoreFusion" => "$setMetadata",
         n => n,
     }
@@ -136,7 +137,18 @@ fn items<'a>(p: &El<'a>) -> Res<Vec<El<'a>>> {
     };
     iter(p.v).map(one).collect()
 }
-/// Reads stages, and gives their names too.
+/// Refuses stages that are not in MongoDB's stable API.
+fn stable(name: &str, e: &El) -> Res<()> {
+    const NOT: &[&str] = &[
+        "$changeStreamSplitLargeEvent", "$currentOp", "$fill", "$indexStats", "$listCachedAndActiveUsers", "$listCatalog", "$listClusterCatalog", "$listLocalSessions", "$listSearchIndexes", "$listSessions", "$planCacheStats", "$querySettings", "$queryStats",
+        "$rankFusion", "$score", "$scoreFusion", "$search", "$searchMeta", "$vectorSearch",
+    ];
+    match name {
+        _ if NOT.contains(&name) => work::stable(name),
+        "$collStats" if e.t == DOC && iter(e.v).any(|x| x.key != b"count") => err(323, "only the 'count' option to $collStats is supported in API Version 1"),
+        _ => Ok(()),
+    }
+}
 /// What `$meta` may ask for after a stage.
 fn know(name: &str, s: Option<&Stage>) {
     use meta::*;
@@ -152,11 +164,15 @@ fn know(name: &str, s: Option<&Stage>) {
         _ => was & !FRESH,
     });
 }
+/// Reads stages, and gives their names too.
 fn read_all<'a>(list: &[El<'a>], at: &At, at_stage: &dyn Fn(usize)) -> Res<(Vec<Stage>, Vec<&'a str>)> {
     let (mut v, mut all) = (vec![], vec![]);
     for (i, e) in list.iter().enumerate() {
         at_stage(i);
         let name = key_str(e.key)?;
+        if work::strict() {
+            stable(name, e)?;
+        }
         crate::status::stage(name);
         all.push(name);
         if name == "$match" {
@@ -182,7 +198,7 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
         return Ok(v);
     }
     if part != In::Top
-        && let Some(n) = all.iter().find(|n| matches!(**n, "$out" | "$merge") || part == In::Facet && (FIRST.contains(n) || matches!(**n, "$facet" | "$geoNear" | "$changeStreamSplitLargeEvent")))
+        && let Some(n) = all.iter().find(|n| matches!(**n, "$out" | "$merge") || part == In::Facet && (FIRST.contains(n) || matches!(**n, "$facet" | "$geoNear" | "$changeStreamSplitLargeEvent")) || matches!(part, In::Lookup | In::Union) && **n == "$changeStream")
     {
         return part.refuse(if FIRST.contains(n) { shown(n) } else { n });
     }
@@ -365,6 +381,9 @@ pub fn sort_spec(e: &El) -> Res<SortSpec> {
             }
             v.push((meta::sort_path(&m)?, true));
             continue;
+        }
+        if k.key.starts_with(b"$_internal") {
+            return err(5491300, format!("{}' is not allowed in user requests", key_str(k.key)?));
         }
         if !k.is_num() {
             return err(15974, format!("Illegal key in $sort specification: {}", shown_field(&k)));

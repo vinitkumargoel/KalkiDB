@@ -51,8 +51,13 @@ fn one(op: &'static Op, e: &El) -> Res<Ex> {
 #[inline]
 fn short<'a>(a: &mut [V<'a>], how: &How) -> Res<V<'a>> {
     let v = std::mem::replace(&mut a[0], V::null());
-    if v.is_nullish() { Ok(V::null()) } else { convert(v, how) }
+    if v.is_nullish() {
+        return Ok(V::null());
+    }
+    let v = convert(v, how)?;
+    if v.t == STR && v.b.len() > MAX_TEXT + 5 { err(241, format!("Resulting string exceeds maximum size ({MAX_TEXT} bytes)")) } else { Ok(v) }
 }
+const MAX_TEXT: usize = 16 << 20;
 
 // ---- $convert ----
 

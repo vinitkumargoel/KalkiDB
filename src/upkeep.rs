@@ -72,7 +72,7 @@ fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.i64("size", size);
     o.i64("numObjects", n);
-    o.i32("millis", 0);
+    o.i64("millis", 0);
     if coll.is_some() {
         o.bool("estimate", guess);
     }
@@ -133,6 +133,9 @@ fn re_index(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(20, "reIndex is only allowed on a standalone mongod instance.");
     }
     let c = the(cx, NS_NOT_FOUND, |_| "collection does not exist".into())?;
+    if c.series {
+        return err(115, "reIndex is not supported on timeseries collections");
+    }
     rebuild(cx, &c)?;
     let d = c.read();
     let all = specs(&c, &d);
@@ -188,12 +191,16 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let c = the(cx, NS_NOT_FOUND, |n| format!("source collection {n} does not exist"))?;
     check_live(&c)?;
+    no_series(&c)?;
     crate::oplog::altered(&c, "convertToCapped", EMPTY.to_vec(), |o| o.int("size", size));
     db.limit(&c, (size, 0), false)?;
     let Some(c) = db.coll(&ns)? else { return Ok(()) };
     let mut d = c.write();
     check_live(&c)?;
     d.evict(&db.log, &c)
+}
+fn no_series(c: &Coll) -> Res<()> {
+    if c.series { err(20, "Cannot convert a timeseries collection to a capped collection") } else { Ok(()) }
 }
 pub fn may_clone(cx: &mut Cx) -> Res<()> {
     let to = opt_str(cx.body, "toCollection").unwrap_or("");
@@ -217,7 +224,9 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(73, format!("Invalid target collection name: {to}"));
     }
     let db = &cx.srv.db;
-    let from = the(cx, NS_NOT_FOUND, |n| format!("source collection {n} does not exist"))?;
+    let there = cx.srv.db.catalog()?.colls.values().any(|c| c.db_name() == cx.db);
+    let from = the(cx, NS_NOT_FOUND, |n| if there { format!("source collection {n} does not exist") } else { format!("database {} not found", cx.db) })?;
+    no_series(&from)?;
     if db.coll(&new)?.is_some() {
         return err(48, format!("cloneCollectionAsCapped failed - destination collection {new} already exists. source collection: {}", from.ns));
     }
@@ -258,6 +267,9 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 // ---- checksums ----
 
 fn db_hash(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if cx.arg.as_str() == Some("") {
+        return err(73, "Cannot pass empty string for 'dbHash' field");
+    }
     let mut only = vec![];
     for e in get(cx.body, b"collections").filter(|c| c.t == ARRAY).iter().flat_map(|c| c.items()) {
         let Some(n) = e.as_str() else { return bad("collections entries have to be strings") };
@@ -313,11 +325,14 @@ fn file_md5(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(_) => return err(73, "'root' must be of type String"),
     };
     let name = format!("{root}.chunks");
+    crate::stage::named("filemd5", &name, &crate::stage::At { db: cx.db, coll: None })?;
     cx.need(On::Ns(cx.db, &name), "find")?;
     let (mut m, mut n) = (Md5::new(), 0);
     if let Some(s) = get(cx.body, b"md5state") {
-        let raw = if s.t == BIN { s.v.get(5..).unwrap_or(b"") } else { b"" };
-        m = Md5::resume(raw).map_or_else(|| err(16247, "md5 state not correct size"), Ok)?;
+        if s.t != BIN {
+            return err(50847, format!("The element that calls binDataClean() must be type of BinData, but type of {} found.", type_name(s.t)));
+        }
+        m = Md5::resume(s.v.get(5..).unwrap_or(b"")).map_or_else(|| err(16247, "md5 state not correct size"), Ok)?;
         n = opt_int(cx.body, "startAt", 0);
     }
     let db = &cx.srv.db;

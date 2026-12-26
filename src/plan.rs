@@ -361,13 +361,17 @@ fn preds<'a>(m: &'a [M], out: &mut Vec<Pred<'a>>) {
 pub fn filter_fields(m: &M, out: &mut Vec<String>) -> bool {
     match m {
         M::True | M::False => true,
-        M::And(v) | M::Or(v) | M::Xor(v) => v.iter().all(|m| filter_fields(m, out)),
+        M::And(v) | M::Or(v) | M::Xor(v) => v.iter().fold(true, |all, m| filter_fields(m, out) && all),
         M::Not(m) => filter_fields(m, out),
         M::Path(p, x) => {
             out.push(p.s.clone());
             !matches!(x, P::Exists | P::Elem(_) | P::Size(_) | P::Geo(..)) && !matches!(x, P::Type(t) if t.contains(&NULL))
         }
-        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Near(_) | M::Schema(_) | M::Text(_) | M::Part(_) => false,
+        M::Near(n) => {
+            out.push(n.path.s.clone());
+            false
+        }
+        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Schema(_) | M::Text(_) | M::Part(_) => false,
     }
 }
 
@@ -444,7 +448,9 @@ fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(
             continue;
         }
         tried.push(&p.path);
-        let mine = || ps.iter().filter(|x| x.path == p.path && !x.p.test(&El::MISSING));
+        // what is asked of the items of an array is not asked of what is missing
+        let inside = |x: &Pred| x.elem.is_some_and(|e| e.1 == path.segs.len());
+        let mine = || ps.iter().filter(|x| x.path == p.path && (!x.p.test(&El::MISSING) || inside(x)));
         let point = |s: &[u8]| {
             let mut k = vec![];
             wild_path(Some(s), &mut k);
@@ -697,7 +703,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         }
         break;
     }
-    if near.is_none() && key.iter().zip(&fields).find(|(k, f)| Some(&k.0) == around || f.is_none()).is_some_and(|(k, _)| Some(&k.0) == around) {
+    if near.is_none() && key.iter().any(|k| Some(&k.0) == around) && key.first().is_some_and(|k| Some(&k.0) == around || ps.iter().any(|p| p.path == k.0.s)) {
         near = Some(vec![]);
     }
     let mut ranges = ranges.unwrap_or_else(|| {
@@ -867,6 +873,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             };
         }
     }
+    if matches!(w.filter, M::False) && w.hint.is_none() {
+        return ready(Access::Ids(vec![]), true);
+    }
     let mut ps = vec![];
     preds(all, &mut ps);
     let by_id = |ps: &[Pred]| -> Option<Access> {
@@ -886,19 +895,16 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         if w.bounds.is_some() && h.t == DOC && get(h.v, b"$natural").is_some() {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: min and max are incompatible with $natural");
         }
-        if h.t == DOC {
-            let same: Vec<_> = d.ready().filter(|i| El { t: DOC, key: b"", v: &i.def.key_doc }.same(h) && !i.def.hidden).collect();
-            if let [a, b, ..] = same[..] {
-                let show = |i: &Index| {
-                    let j = |d: &[u8]| crate::expr::json(&El { t: DOC, key: b"", v: d });
-                    format!("kp: {}{} name: '({}, )' io: {}", j(&i.def.key_doc), if i.def.sparse { " sparse" } else { "" }, i.def.name, j(&i.def.to_doc()))
-                };
-                return err(27, format!("error enumerating plans for query: planner returned error :: caused by :: Hint matched multiple indexes, must hint by index name. Matched: {} and {}", show(a), show(b)));
-            }
+        let named = |i: &&Index| !i.def.hidden && El { t: DOC, key: b"", v: &i.def.key_doc }.same(h);
+        if h.t == DOC
+            && let (Some(a), Some(b)) = (d.ready().find(named), d.ready().filter(named).nth(1))
+        {
+            let show = |i: &Index| format!("kp: {}{} name: '({}, )' io: {}", crate::spec::shown(&i.def.key_doc), if i.def.sparse { " sparse" } else { "" }, i.def.name, crate::spec::shown(&i.def.to_doc()));
+            return err(27, format!("error enumerating plans for query: planner returned error :: caused by :: Hint matched multiple indexes, must hint by index name. Matched: {} and {}", show(a), show(b)));
         }
         let found = match (h.t, h.as_str()) {
             (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: natural.unwrap_or(opt_int(h.v, "$natural", 1) < 0) }, w.sort.is_empty() || natural.is_some()),
-            (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &id_key() }) => "_id_".to_string(),
+            (DOC, _) if !d.loose && El::same(h, &El { t: DOC, key: b"", v: &id_key() }) => "_id_".to_string(),
             (_, Some(s)) if d.clustered.is_some() => (if d.clustered.as_deref() == Some(s) {
                 "_id_"
             } else if d.ready().any(|i| i.def.name == s && !i.def.hidden) {
@@ -908,7 +914,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             })
             .to_string(),
             (DOC, _) => d.ready().find(|i| El { t: DOC, key: b"", v: &i.def.key_doc }.same(h) && !i.def.hidden).map_or(String::new(), |i| i.def.name.clone()),
-            (_, Some(s)) if s == "_id_" || d.ready().any(|i| i.def.name == s && !i.def.hidden) => s.to_string(),
+            (_, Some(s)) if s == "_id_" && !d.loose || d.ready().any(|i| i.def.name == s && !i.def.hidden) => s.to_string(),
             _ => String::new(),
         };
         if found.is_empty() {
@@ -958,11 +964,21 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         // MongoDB does not use the index for these, and so refuses the hint
         let whole = |v: &V| matches!(v.t, DOC | ARRAY) && !is_empty(&v.b);
         ps.retain(|p| !match p.p {
+            P::Cmp(Cmp::Gt | Cmp::Gte | Cmp::Lt, v) if v.t == DOC => true,
             P::Cmp(_, v) => whole(v),
             P::In(v, _) => v.iter().any(whole),
             P::Size(_) | P::Bits(..) => true,
             _ => false,
         });
+        // what is not null is there
+        let null = |p: &P| matches!(p, P::Cmp(Cmp::Eq, v) if v.t == NULL) || matches!(p, P::In(v, r) if r.is_empty() && v.len() == 1 && v[0].t == NULL);
+        ps.extend(all.iter().filter_map(|m| match m {
+            M::Not(m) => alone(m).filter(|(_, p)| null(p)).map(|(p, _)| Pred { path: p.s.clone(), p: &P::Exists, elem: None }),
+            _ => None,
+        }));
+        if let (true, Some((i, _))) = (all.iter().any(|m| matches!(m, M::False)), wild) {
+            return ready(Access::Index { name: i.def.name.clone(), ranges: vec![], back: false, dedup: false, covered: false, on_key: None, key_doc: i.def.key_doc.clone() }, true);
+        }
     }
     let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)).flat_map(|i| candidates(i, all, &ps, w.sort)).collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {
@@ -982,9 +998,10 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     let either = wild.is_some() && c.is_empty() && all.iter().any(|m| matches!(m, M::Or(_)));
     if hinted.is_none() || either {
-        c.retain(|c| c.bound > 0 || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w));
+        c.retain(|c| c.bound > 0 || c.near.is_some() || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w));
     } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Text(_) | Kind::Geo(_))) {
-        return err(291, "error enumerating plans for query: planner returned error :: caused by :: No query solutions");
+        let why = if wild.is_some() { "$hint: refusing to build whole-index solution, because it's a wildcard index" } else { "No query solutions" };
+        return err(291, format!("error enumerating plans for query: planner returned error :: caused by :: {why}"));
     } else if c.is_empty() {
         // the hinted index exists but may leave rows out: read all of it, as MongoDB does
         if let Some(i) = d.ready().find(|i| Some(&i.def.name) == hinted.as_ref()) {
@@ -994,14 +1011,16 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let near = w.filter.near().is_some();
     if near {
         c.retain(|c| c.near.is_some());
+        if c.is_empty() && w.filter.near().is_some_and(|n| n.free) {
+            return ready(Access::Scan { back: false }, false);
+        }
         if c.is_empty() {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
         }
-        if let (Some(n), Kind::Geo(g)) = (w.filter.near(), &c[0].i.def.kind)
-            && let Geo::Flat { grid, .. } = &**g
-            && ![n.centre.xy[0], n.centre.xy[1]].iter().all(|x| (grid.min..=grid.max).contains(x))
+        if let Some(n) = w.filter.near()
+            && let Kind::Geo(g) = &c[0].i.def.kind
         {
-            return err(16433, format!("point not in interval of [ {}, {} ] :: caused by :: {{ 0: {:?}, 1: {:?} }}", grid.min, grid.max, n.centre.xy[0], n.centre.xy[1]));
+            g.holds(n)?;
         }
     }
     // An index on arrays gives the order only when all of it is read, which may still be less than sorting what matches.
@@ -1390,17 +1409,31 @@ impl Shown {
             return false;
         }
         let (Some(iv), Some(b)) = (own(p), if not { denied(x, self.rule) } else { bounds(x, self.rule) }) else { return false };
+        let mut allowed: Vec<Range> = b.iter().map(|w| w.range(false)).collect();
+        allowed.sort();
+        // each with the furthest end so far
+        for i in 1..allowed.len() {
+            if allowed[i].1 < allowed[i - 1].1 {
+                allowed[i].1 = allowed[i - 1].1.clone();
+            }
+        }
         let within = |v: &Iv| {
             let (lo, hi) = v.range(false);
-            b.iter().any(|w| {
-                let (a, z) = w.range(false);
-                a <= lo && hi <= z
-            })
+            let n = allowed.partition_point(|r| r.0 <= lo);
+            n > 0 && hi <= allowed[n - 1].1
         };
         iv.iter().all(within)
     }
 }
 
+/// The key of an index in text. The shell sends its numbers as doubles, but they read as whole ones.
+fn key_text(key: &[u8]) -> String {
+    let part = |e: El| {
+        let v = if e.t == DOUBLE && e.as_f64().fract() == 0.0 { (e.as_f64() as i64).to_string() } else { crate::expr::json(&e) };
+        format!("{}: {v}", String::from_utf8_lossy(e.key))
+    };
+    format!("{{ {} }}", iter(key).map(part).collect::<Vec<_>>().join(", "))
+}
 impl Access {
     /// "IXSCAN { a: 1 }", as the profiler and logs name plans.
     pub fn summary(&self) -> String {
@@ -1408,8 +1441,8 @@ impl Access {
             Access::Ids(v) if v.len() == 1 => "IDHACK".into(),
             Access::Ids(_) => "IXSCAN { _id: 1 }".into(),
             Access::Scan { .. } => "COLLSCAN".into(),
-            Access::Index { key_doc, .. } => format!("IXSCAN {}", crate::expr::json(&El { t: DOC, key: b"", v: key_doc })),
-            Access::Text(s) => format!("IXSCAN {}", crate::expr::json(&El { t: DOC, key: b"", v: &s.key_doc })),
+            Access::Index { key_doc, .. } => format!("IXSCAN {}", key_text(key_doc)),
+            Access::Text(s) => format!("IXSCAN {}", key_text(&s.key_doc)),
             Access::Or(v) => v.iter().map(Access::summary).collect::<Vec<_>>().join(", "),
         }
     }

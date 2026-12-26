@@ -1495,7 +1495,8 @@ pub fn stored(e: &El, round: bool) -> Option<Shape> {
     Some(Point(Pt { xy, on: if round { sphere(xy) } else { None } }))
 }
 /// Reads a place for a 2dsphere index, which takes no other value.
-pub fn indexed(e: &El) -> Res<Shape> {
+/// `least`: how many numbers make a document a point, which newer versions of the index are stricter about.
+pub fn indexed(e: &El, least: usize) -> Res<Shape> {
     if !is_obj(e) {
         return bad(format!("geo element must be an array or object, got {}", kind(e)));
     }
@@ -1504,7 +1505,7 @@ pub fn indexed(e: &El) -> Res<Shape> {
             return geojson(e.v, t);
         }
         let mut it = iter(e.v);
-        if !(0..2).all(|_| it.next().is_some_and(|x| x.is_num())) {
+        if !(0..least).all(|_| it.next().is_some_and(|x| x.is_num())) {
             return match get(e.v, b"type").as_ref().and_then(|t| t.as_str()) {
                 Some(t) => bad(format!("unknown GeoJSON type '{t}'")),
                 None => bad("unknown GeoJSON type (type field missing or not a string)"),
@@ -1592,6 +1593,8 @@ pub struct Near {
     pub legacy: bool,
     pub min: f64,
     pub max: f64,
+    /// Works without an index too.
+    pub free: bool,
 }
 fn without_first(d: &[u8]) -> Vec<u8> {
     crate::oplog::doc(|o| iter(d).skip(1).for_each(|e| o.el(&e)))
@@ -1634,7 +1637,7 @@ impl Near {
                 }
             }
             let Some(centre) = n else { return bad("$geometry is required for geo near query") };
-            return Ok(Near { path, centre, spherical: true, legacy: false, min, max });
+            return Ok(Near { path, centre, spherical: true, legacy: false, min, max, free: false });
         }
         if iter(d.v).nth(1).is_some_and(|x| is_near(x.key)) {
             return Near::parse(path, &El { v: &without_first(d.v), ..*d });
@@ -1672,7 +1675,7 @@ impl Near {
         if legacy && spherical && centre.on.is_none() {
             return bad("Legacy point is out of bounds for spherical query");
         }
-        Ok(Near { path, centre, spherical: spherical || !legacy, legacy, min: 0.0, max })
+        Ok(Near { path, centre, spherical: spherical || !legacy, legacy, min: 0.0, max, free: false })
     }
     /// Distance to one shape: metres, or for legacy centres radians on the sphere and plain units in the plane.
     pub fn to(&self, s: &Shape) -> Option<f64> {

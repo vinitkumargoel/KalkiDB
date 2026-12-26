@@ -316,7 +316,7 @@ const TABLE: &str = include_str!("rights.txt");
 
 /// The names of the built-in roles of a database.
 pub fn builtins(db: &str) -> impl Iterator<Item = &'static str> {
-    TABLE.lines().filter_map(|l| l.strip_prefix("role ")?.split_once(' ')).filter(move |r| r.1 == "here" || db == "admin").map(|r| r.0)
+    TABLE.lines().filter_map(|l| l.strip_prefix("role ")?.split_once(' ')).filter(move |r| r.1 == "here" && db != "$external" || db == "admin").map(|r| r.0)
 }
 fn builtin(role: &str, db: &str) -> Option<Vec<Priv>> {
     let mut lines = TABLE.lines();

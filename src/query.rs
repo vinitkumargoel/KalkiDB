@@ -1,5 +1,6 @@
 //! Filter documents compiled to a tree, and matching them against stored documents.
 use crate::bson::*;
+use crate::collation;
 use crate::dec::Dec;
 use crate::err::*;
 use crate::expr::{self, Ex};
@@ -87,7 +88,9 @@ thread_local! {
     /// May the filter being read have a $where? If not, why.
     static WHERE: Cell<Option<&'static str>> = const { Cell::new(Some(NO_WHERE)) };
 }
-const NO_WHERE: &str = "$where is not allowed in this context";
+/// How many names a path in a filter may have.
+const MAX_PARTS: usize = 180;
+pub const NO_WHERE: &str = "$where is not allowed in this context";
 fn with_where<T>(why: Option<&'static str>, f: impl FnOnce() -> T) -> T {
     let old = WHERE.replace(why);
     let r = f();
@@ -117,14 +120,17 @@ pub fn parse(f: &[u8]) -> Res<M> {
     let m = unordered(level(f, true)?)?;
     if m.has_text() { bad("$text is not allowed in this context") } else { Ok(m) }
 }
-fn unordered(m: M) -> Res<M> {
+pub fn unordered(m: M) -> Res<M> {
+    orderless(&m).map(|_| m)
+}
+pub fn orderless(m: &M) -> Res<()> {
     if m.has_near() {
         return err(
             5626500,
             "$geoNear, $near, and $nearSphere are not allowed in this context, as these operators require sorting geospatial data. If you do not need sort, consider using $geoWithin instead. Check out https://dochub.mongodb.org/core/near-sort-operation and https://dochub.mongodb.org/core/nearSphere-sort-operationfor more details.",
         );
     }
-    Ok(m)
+    Ok(())
 }
 /// Refuses a $near.
 pub fn unordered_too(m: &M) -> Res<()> {
@@ -164,10 +170,11 @@ fn level(f: &[u8], top: bool) -> Res<M> {
     for e in iter(f) {
         let k = key_str(e.key)?;
         if !k.starts_with('$') || matches!(k, "$ref" | "$id" | "$db") {
-            if k.len() > 400 && k.split('.').count() > 200 {
+            let path = Path::new(k);
+            if path.segs.len() > MAX_PARTS {
                 return err(5729100, "FieldPath is too long");
             }
-            field(Path::new(k), &e, &mut v)?;
+            field(path, &e, &mut v)?;
             continue;
         }
         match k {
@@ -201,7 +208,7 @@ fn level(f: &[u8], top: bool) -> Res<M> {
                     v.push(M::False);
                 }
             }
-            "$jsonSchema" if e.t == DOC => v.push(M::Schema(Box::new(schema::parse(e.v, true)?))),
+            "$jsonSchema" if e.t == DOC => v.push(M::Schema(Box::new(collation::under(None, || schema::parse(e.v, true))?))),
             "$jsonSchema" => return err(TYPE, "$jsonSchema must be an object"),
             "$where" => v.push(M::Where(where_of(&e)?)),
             "$text" => v.push(M::Text(std::sync::Arc::new(Find::parse(&e)?))),
@@ -432,7 +439,10 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                     _ => return bad("$options has to be a string"),
                 };
                 match x.t {
-                    REGEX if get(e.v, b"$options").is_some() && x.v[x.v.len() - 2] != 0 => return err(51075, "options set in both $regex and $options"),
+                    REGEX if get(e.v, b"$options").is_some() && x.v[x.v.len() - 2] != 0 => {
+                        let first = iter(e.v).find(|x| matches!(x.key, b"$regex" | b"$options")).is_some_and(|x| x.key == b"$options");
+                        return err(if first { 51074 } else { 51075 }, "options set in both $regex and $options");
+                    }
                     REGEX if o.is_empty() => {
                         let (r, val) = regex_of(&x)?;
                         P::Regex(Box::new(r), val)
@@ -620,16 +630,6 @@ fn word(p: &[u8]) -> u64 {
 }
 
 /// What $elemMatch asks of an item.
-/// The same in a projection, where fewer conditions may stand.
-pub fn shown_elem(x: &El) -> Res<M> {
-    if get(x.v, b"$where").is_some() {
-        return bad(NO_WHERE);
-    }
-    if get(x.v, b"$jsonSchema").is_some() {
-        return err(224, "$jsonSchema is not allowed in this context");
-    }
-    unordered(elem(x)?)
-}
 pub fn elem(x: &El) -> Res<M> {
     if iter(x.v).next().is_some_and(|f| is_ops_loose(x) && !PLAIN.iter().any(|p| p.as_bytes() == f.key)) {
         let mut inner = vec![];
@@ -637,6 +637,17 @@ pub fn elem(x: &El) -> Res<M> {
         return Ok(M::And(inner));
     }
     Ok(M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), level(x.v, false)?]))
+}
+
+/// The same in a projection, where less is allowed.
+pub fn elem_shown(x: &El) -> Res<M> {
+    if iter(x.v).any(|f| f.key == b"$where") {
+        return bad(NO_WHERE);
+    }
+    if iter(x.v).any(|f| f.key == b"$jsonSchema") {
+        return err(224, "$jsonSchema is not allowed in this context");
+    }
+    unordered(elem(x)?)
 }
 
 pub fn seg_index(s: &[u8]) -> Option<usize> {
@@ -824,7 +835,8 @@ impl M {
             M::Sample(r) => expr::random() < *r,
             M::Text(f) => root.t == DOC && f.score(root.v).is_some(),
             M::Part(p) => p.matches(root.v),
-            M::Schema(s) => s.test(root),
+            // a schema follows no collation
+            M::Schema(s) => collation::under(None, || s.test(root)),
             M::Where(f) => root.t == DOC && f.test(root.v).is_ok_and(|b| b),
             M::Near(n) => n.wanted(root.v).is_some(),
         }
@@ -869,12 +881,7 @@ impl M {
         }
     }
     pub fn has_expr(&self) -> bool {
-        match self {
-            M::Expr(_) | M::Where(_) => true,
-            M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(M::has_expr),
-            M::Not(m) => m.has_expr(),
-            _ => false,
-        }
+        self.any(&|m| matches!(m, M::Expr(_) | M::Where(_)))
     }
     fn texts(&self) -> usize {
         match self {
@@ -907,13 +914,35 @@ impl M {
             _ => false,
         }
     }
-    fn has_near(&self) -> bool {
+    /// Gives every $where these global variables.
+    pub fn stock(&mut self, scope: &[u8]) {
         match self {
-            M::Near(_) => true,
-            M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(M::has_near),
-            M::Not(m) | M::Path(_, P::Elem(m)) => m.has_near(),
+            M::Where(f) => f.stock(scope),
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter_mut().for_each(|m| m.stock(scope)),
+            M::Not(m) => m.stock(scope),
+            _ => {}
+        }
+    }
+    /// Is there a $where in it?
+    pub fn scripts(&self) -> bool {
+        match self {
+            M::Where(_) => true,
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(M::scripts),
+            M::Not(m) => m.scripts(),
             _ => false,
         }
+    }
+    fn has_near(&self) -> bool {
+        self.any(&|m| matches!(m, M::Near(_)))
+    }
+    /// Is there a condition like this anywhere in it?
+    pub fn any(&self, is: &dyn Fn(&M) -> bool) -> bool {
+        is(self)
+            || match self {
+                M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(|m| m.any(is)),
+                M::Not(m) | M::Path(_, P::Elem(m)) => m.any(is),
+                _ => false,
+            }
     }
     /// The rest of a query with a $near.
     pub fn without_near(&self) -> M {
@@ -931,6 +960,38 @@ impl M {
             M::And(v) => v.iter().find_map(M::near),
             M::Or(v) if v.len() == 1 => v[0].near(),
             _ => None,
+        }
+    }
+    /// The same without the parts whose answer is known before any document is seen.
+    pub fn tidy(self) -> M {
+        match self {
+            M::And(v) => {
+                let v: Vec<M> = v.into_iter().map(M::tidy).filter(|m| !matches!(m, M::True)).collect();
+                match () {
+                    _ if v.iter().any(|m| matches!(m, M::False)) => M::False,
+                    _ if v.is_empty() => M::True,
+                    _ => M::And(v),
+                }
+            }
+            M::Or(v) => {
+                let v: Vec<M> = v.into_iter().map(M::tidy).filter(|m| !matches!(m, M::False)).collect();
+                if v.is_empty() { M::False } else { M::Or(v) }
+            }
+            M::Not(m) => match m.tidy() {
+                M::True => M::False,
+                M::False => M::True,
+                m => M::Not(Box::new(m)),
+            },
+            M::Path(p, P::Elem(m)) => match m.tidy() {
+                M::False => M::False,
+                m => M::Path(p, P::Elem(Box::new(m))),
+            },
+            M::Path(_, P::In(v, r)) if v.is_empty() && r.is_empty() => M::False,
+            M::Expr(e) if matches!(&*e, Ex::Const(_)) => {
+                let Ex::Const(v) = &*e else { unreachable!() };
+                if v.el().truthy() { M::True } else { M::False }
+            }
+            m => m,
         }
     }
     /// The same with other names for the fields it reads; None if one of them has none.

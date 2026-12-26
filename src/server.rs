@@ -4,7 +4,7 @@ use crate::bson::*;
 use crate::cmd::{self, Cx, Need, Spec};
 use crate::err::*;
 use crate::exec::now_ms;
-use crate::store::USES;
+use crate::store::{READS, USES, WRITES};
 use crate::{params, status};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -29,6 +29,10 @@ pub fn spec(name: &str) -> Option<Spec> {
         "setParameter" => Spec(params::set_parameter, Cluster("setParameter"), false),
         "setFeatureCompatibilityVersion" => Spec(set_version, Cluster("setFeatureCompatibilityVersion"), false),
         "shutdown" => Spec(shutdown, Cluster("shutdown"), true),
+        "createSearchIndexes" => Spec(search_indexes, Ns("createSearchIndexes"), false),
+        "updateSearchIndex" => Spec(search_indexes, Ns("updateSearchIndex"), false),
+        "dropSearchIndex" => Spec(search_indexes, Ns("dropSearchIndex"), false),
+        "listSearchIndexes" => Spec(search_indexes, Ns("listSearchIndexes"), false),
         _ => return Option::None,
     })
 }
@@ -40,11 +44,16 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "dropConnections" => &["hostAndPort"],
         "setFeatureCompatibilityVersion" => &["confirm", "fromConfigServer", "dryRun", "downgradeOnDiskChanges", "phase", "timestamp"],
         "shutdown" => &["force", "timeoutSecs"],
+        "createSearchIndexes" => &["indexes"],
+        "updateSearchIndex" => &["id", "name", "definition"],
+        "dropSearchIndex" | "listSearchIndexes" => &["id", "name"],
         _ => return None,
     })
 }
 
 /// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
+/// What stands where MongoDB has the commit it was built from.
+pub const BUILD: &str = concat!("sandpiperdb-", env!("CARGO_PKG_VERSION"));
 const TABLE: &str = include_str!("commands.txt");
 
 /// The names of all commands of MongoDB, in order.
@@ -60,6 +69,26 @@ pub fn place(name: &str) -> Option<usize> {
 pub fn admin_only(name: &str) -> bool {
     static NAMES: LazyLock<Vec<bool>> = LazyLock::new(|| TABLE.lines().map(|l| l.split_once(' ').is_some_and(|(_, r)| r.starts_with('a'))).collect());
     place(name).is_some_and(|i| NAMES[i])
+}
+/// The commands about Atlas Search, which only Atlas has.
+fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.ns()?;
+    let name = cx.name;
+    let missing = |f: &str| err(40414, format!("BSON field '{name}.{f}' is missing but a required field"));
+    match name {
+        "createSearchIndexes" => {
+            let Some(l) = get(cx.body, b"indexes") else { return missing("indexes") };
+            if l.t != ARRAY {
+                return err(TYPE, format!("BSON field '{name}.indexes' is the wrong type '{}', expected type 'array'", type_name(l.t)));
+            }
+            if iter(l.v).any(|i| i.t == DOC && get(i.v, b"definition").is_none()) {
+                return missing("indexes.definition");
+            }
+        }
+        "updateSearchIndex" if get(cx.body, b"definition").is_none() => return missing("definition"),
+        _ => {}
+    }
+    err(crate::stage::NEEDS_ATLAS, crate::info::no_search_indexes())
 }
 fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let d = o.begin_el(DOC, b"commands");
@@ -177,7 +206,7 @@ fn log_rotate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("version", VERSION);
     o.raw(ARRAY, b"versionArray", &V::array(VERSION.split('.').map(|x| V::i32(x.parse().unwrap_or(0))).chain([V::i32(0)])).b);
-    o.str("gitVersion", concat!("sandpiperdb-", env!("CARGO_PKG_VERSION")));
+    o.str("gitVersion", BUILD);
     o.raw(ARRAY, b"modules", EMPTY);
     o.str("allocator", "system");
     o.str("javascriptEngine", "sandpiperdb");
@@ -385,7 +414,7 @@ fn top(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for (ns, n) in all {
         let kinds = |pick: &[usize]| [0, 1].map(|i| pick.iter().map(|k| n[2 * k + i]).sum::<u64>());
         let c = o.begin_el(DOC, ns.as_bytes());
-        for (name, pick) in [("total", &[0, 1, 2, 3, 4, 5, 6][..]), ("readLock", &[0, 1, 5]), ("writeLock", &[2, 3, 4, 6]), (USES[0], &[0]), (USES[1], &[1]), (USES[2], &[2]), (USES[3], &[3]), (USES[4], &[4]), (USES[5], &[5, 6])] {
+        for (name, pick) in [("total", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..]), ("readLock", &READS), ("writeLock", &WRITES), (USES[0], &[0]), (USES[1], &[1]), (USES[2], &[2]), (USES[3], &[3]), (USES[4], &[4]), (USES[5], &[5, 6, 7, 8, 9])] {
             let [count, time] = kinds(pick);
             let x = o.begin_el(DOC, name.as_bytes());
             o.int("time", time as i64);

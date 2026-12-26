@@ -227,6 +227,9 @@ impl Spec {
     }
     /// `path.$`
     fn first(&mut self, e: &El, k: &str, path: &str) -> Res<()> {
+        if path.is_empty() {
+            return err(5392900, format!("Projection on field {k} is invalid"));
+        }
         match e.t {
             DOC => return err(31271, "positional projection cannot be used with an expression or sub object"),
             BOOL => {}
@@ -254,6 +257,10 @@ impl Spec {
             self.free(k, p, false)?;
             return self.doc(e.v, &format!("{p}."));
         }
+        // the parts of a reference to a document are fields, not operators
+        if matches!(f.key, b"$ref" | b"$id" | b"$db") {
+            return self.doc(e.v, &format!("{p}."));
+        }
         if self.find && f.key == b"$slice" {
             return self.slice(e, &f, k, p);
         }
@@ -268,7 +275,7 @@ impl Spec {
                 return err(31255, "Cannot specify positional operator and $elemMatch.");
             }
             self.elem = true;
-            return self.put(k, p, Child::Elem(query::shown_elem(&f)?));
+            return self.put(k, p, Child::Elem(query::elem_shown(&f)?));
         }
         if f.key == b"$elemMatch" {
             return err(168, "Cannot use $elemMatch in this context");
@@ -497,10 +504,12 @@ impl Proj {
                     Some(at) if firsts(s) => (Some(at), None),
                     _ => (None, at),
                 };
+                let still = slices(s);
+                let uncut = if still { whole(s, self.mode) } else { vec![] };
                 for x in iter(e.v) {
                     let len = o.len();
                     o.raw(x.t, &idx(i), &[]);
-                    if self.sub(s, &x, c, at, len, o)? {
+                    if self.sub(if still && x.t == ARRAY { &uncut } else { s }, &x, c, at, len, o)? {
                         i += 1;
                     } else {
                         o.truncate(len);
@@ -682,6 +691,23 @@ fn firsts(n: &Node) -> bool {
         Child::Sub(s) => firsts(s),
         _ => false,
     })
+}
+/// Is there a $slice below? It does not look into arrays that stand in arrays.
+fn slices(n: &Node) -> bool {
+    n.iter().any(|(_, c)| match c {
+        Child::Slice(..) => true,
+        Child::Sub(s) => slices(s),
+        _ => false,
+    })
+}
+/// The same fields, but not cut.
+fn whole(n: &Node, mode: Mode) -> Node {
+    let uncut = |c: &Child| match c {
+        Child::Sub(s) => Some(Child::Sub(whole(s, mode))),
+        Child::Slice(..) => (mode == Mode::Include).then_some(Child::Keep),
+        c => Some(c.clone()),
+    };
+    n.iter().filter_map(|(k, c)| Some((k.clone(), uncut(c)?))).collect()
 }
 fn computes(n: &Node) -> bool {
     n.iter().any(|(_, c)| match c {

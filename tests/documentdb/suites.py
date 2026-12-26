@@ -81,7 +81,7 @@ def main():
     if a.remember and (a.only or a.path): sys.exit("--remember needs a whole run")
     lab = Lab(a.binary)
     try:
-        sets = ["--replSet", "rs", "--oplogSize", "990"] if a.suite == "drivers" and not a.alone else []
+        sets = ["--replSet", "rs", "--oplogSize", "4000"] if a.suite == "drivers" and not a.alone else []
         # the tests make tens of thousands of collections, and MongoDB stops for good when it can open no more files
         idle = ["--wiredTigerEngineConfigString", "file_manager=(close_idle_time=3,close_scan_interval=1,close_handle_minimum=100)", "--setParameter", "minSnapshotHistoryWindowInSeconds=0", "--syncdelay", "5"]
         real = lab.mongod("mongodb", *sets, *idle) if a.mongodb or a.suite == "ferretdb" else None

@@ -153,7 +153,9 @@ impl Spec {
         let mut weights = vec![];
         let key = read_key(opt_doc(index, "key"), &mut weights)?;
         if let Some(e) = get(index, b"weights") {
-            if e.t != DOC {
+            if e.as_str() == Some("$**") {
+                weights.push(("$**".into(), 1));
+            } else if e.t != DOC {
                 return refuse("text index option 'weights' must be an object");
             }
             for w in iter(e.v) {
@@ -286,7 +288,8 @@ impl<'a, F: FnMut(Field<'a>) -> Res<bool>> Walk<'_, F> {
         let lang = self.language(doc, outer)?;
         let base = self.path.len();
         for e in iter(doc) {
-            if !matches!(e.t, STR | DOC | ARRAY) || self.spec.wildcard && e.key == self.spec.language_override.as_bytes() {
+            // names that look like paths or operators are passed over
+            if !matches!(e.t, STR | DOC | ARRAY) || e.key.contains(&b'.') || e.key.starts_with(b"$") || self.spec.wildcard && e.key == self.spec.language_override.as_bytes() {
                 continue;
             }
             if e.key.starts_with(b"$") || e.key.contains(&b'.') {

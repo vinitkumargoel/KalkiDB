@@ -317,7 +317,7 @@ impl P {
                     continue 'more;
                 }
             }
-            for t in ["UTF", "NO_AUTO_POSSESS", "NO_START_OPT", "NO_JIT", "NO_DOTSTAR_ANCHOR", "BSR_UNICODE"] {
+            for t in ["UTF", "UTF8", "NO_AUTO_POSSESS", "NO_START_OPT", "NO_JIT", "NO_DOTSTAR_ANCHOR", "BSR_UNICODE"] {
                 if self.take(&format!("(*{t})")) {
                     continue 'more;
                 }
@@ -1107,6 +1107,11 @@ impl P {
             _ => e(UNKNOWN),
         }
     }
+    /// Does the pattern set a mark of this name somewhere?
+    fn marked(&self, name: &str) -> bool {
+        let all: String = self.s.iter().collect();
+        all.contains(&format!("(*MARK:{name})")) || all.contains(&format!("(*:{name})"))
+    }
     fn verb(&mut self) -> R<N> {
         let was = self.i;
         while self.peek().is_some_and(|c| c.is_ascii_uppercase()) {
@@ -1119,7 +1124,7 @@ impl P {
             while self.peek().is_some_and(|c| c != ')') {
                 self.i += 1;
             }
-            arg = Some(self.i - at).filter(|&n| n > 0);
+            arg = Some(self.s[at..self.i].iter().collect::<String>()).filter(|n| !n.is_empty());
         }
         if !self.eat(')') {
             return e("(*VERB) not recognized or malformed");
@@ -1136,6 +1141,8 @@ impl P {
             ("PRUNE", _) => Verb::Prune,
             ("THEN", _) => Verb::Then,
             ("SKIP", None) => Verb::Skip,
+            // a name that no mark has is passed over
+            ("SKIP", Some(n)) if !self.marked(&n) => return Ok(N::Seq(vec![])),
             ("SKIP", _) => return e("(*SKIP) with a name is not supported"),
             _ => return e("(*VERB) not recognized or malformed"),
         }))

@@ -5,7 +5,6 @@ use crate::err::*;
 use crate::log::{NOTE, Snap, Stamp, rec_size};
 use crate::mvcc::{CONFLICT, Change, Changes, View};
 use crate::oplog::{self, SessionPart, TXN};
-use crate::repl;
 use crate::shard::Pass;
 use crate::store::{Changing, Coll, Db};
 use crate::work;
@@ -53,6 +52,8 @@ pub struct Open {
     pub view: View,
     pub started: Instant,
     pub level: String,
+    /// The API parameters of its first command, which the others have to repeat.
+    pub api: String,
     /// Keep the collections it wrote to on this shard.
     pub passes: Vec<Pass>,
 }
@@ -192,7 +193,7 @@ impl Sessions {
                 s.num = num;
                 s.done();
             }
-            if !matches!(&s.kind, Kind::None | Kind::Writes(_)) || matches!(&s.kind, Kind::Writes(v) if v.iter().any(|d| d.stmt == stmt)) {
+            if !matches!(&s.kind, Kind::None | Kind::Writes(_)) || matches!(&s.kind, Kind::Writes(v) if stmt >= 0 && v.iter().any(|d| d.stmt == stmt)) {
                 return Ok(());
             }
             let d = Done { stmt, ts: db.log.put_as(data, flags, extras)?.ts, flags };
@@ -204,7 +205,7 @@ impl Sessions {
     pub fn has(&self, k: &Key, num: i64, stmt: i32) -> bool {
         let Some(s) = self.part(k).lock().unwrap().get(k).cloned() else { return false };
         let s = s.lock().unwrap();
-        s.num == num && matches!(&s.kind, Kind::Writes(v) if v.iter().any(|d| d.stmt == stmt))
+        s.num == num && matches!(&s.kind, Kind::Writes(v) if stmt >= 0 && v.iter().any(|d| d.stmt == stmt))
     }
     /// May the session's transaction write to this place already?
     pub fn passed(&self, k: &Key, num: i64, slot: &Arc<crate::shard::Slot>) -> bool {
@@ -224,7 +225,9 @@ impl Sessions {
     /// Ends transactions that have been open too long and forgets idle sessions.
     pub fn expire(&self, db: &Db) {
         let life = Duration::from_secs(LIFETIME.load(Relaxed));
-        self.end(db, |_, s| s.began.is_some_and(|t| t.elapsed() > life));
+        let n = self.end(db, |_, s| s.began.is_some_and(|t| t.elapsed() > life));
+        crate::status::note(crate::status::Event::TxnPass, 1);
+        crate::status::note(crate::status::Event::TxnExpired, n as u64);
         for p in &self.parts {
             p.lock().unwrap().retain(|_, s| Arc::strong_count(s) > 1 || s.lock().unwrap().used.elapsed() < IDLE || s.lock().unwrap().alive());
         }
@@ -398,7 +401,7 @@ impl Held {
     }
     /// What this statement did, when it has been carried out before.
     pub fn done(&self, stmt: i32) -> Option<Done> {
-        if let Kind::Writes(v) = &self.kind { v.iter().find(|d| d.stmt == stmt).copied() } else { None }
+        if let Kind::Writes(v) = &self.kind { v.iter().find(|d| stmt >= 0 && d.stmt == stmt).copied() } else { None }
     }
     /// Remembers a statement that has just been carried out.
     pub fn did(&mut self, stmt: i32) {
@@ -415,6 +418,12 @@ impl Held {
 fn retryable(name: &str) -> bool {
     matches!(name, "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite")
 }
+/// Commands that have nothing to do with sessions.
+const NO_SESSION: [&str; 6] = ["connectionStatus", "echo", "hello", "isMaster", "listCommands", "ping"];
+/// Is this a statement of a transaction, with a command that none can hold?
+pub fn barred(name: &str, body: &[u8]) -> bool {
+    get(body, b"autocommit").is_some_and(|a| a.t == BOOL && !a.truthy()) && get(body, b"txnNumber").is_some_and(|n| n.t == I64) && !in_txn(name)
+}
 fn in_txn(name: &str) -> bool {
     retryable(name) || matches!(name, "find" | "aggregate" | "distinct" | "getMore" | "killCursors" | "create" | "createIndexes" | "commitTransaction" | "abortTransaction")
 }
@@ -422,9 +431,10 @@ fn in_txn(name: &str) -> bool {
 /// What a command says of its session: that and the user, the number, whether it is a transaction's, and whether that begins.
 pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     let b = cx.body;
-    let num = get(b, b"txnNumber");
-    let (auto, start) = (get(b, b"autocommit"), opt_bool(b, "startTransaction", false));
-    if !start && get(b, b"startTransaction").is_some() {
+    let given = |k: &str| get(b, k.as_bytes()).filter(|e| !e.is_nullish());
+    let num = given("txnNumber");
+    let (auto, start) = (given("autocommit"), opt_bool(b, "startTransaction", false));
+    if !start && given("startTransaction").is_some() {
         return err(72, "Specifying startTransaction=false is not allowed.");
     }
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
@@ -455,7 +465,7 @@ pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
     if txn {
         allowed(cx, start)?;
     } else if !retryable(cx.name) {
-        return if in_txn(cx.name) || repl::about_data(cx.name) { err(50768, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
+        return if !NO_SESSION.contains(&cx.name) { err(50768, format!("txnNumber may only be provided for multi-document transactions and retryable write commands. autocommit:false was not provided, and {} is not a retryable write command.", cx.name)) } else { err(50889, "It is illegal to provide a txnNumber for this command") };
     }
     Ok(Some((key(cx, lsid.v)?, num, txn, start)))
 }
@@ -482,16 +492,25 @@ pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
 /// Refuses what cannot run inside a transaction, though its command can. The transaction does not survive that.
 pub fn fits(cx: &Cx) -> Res<()> {
     let b = cx.body;
+    if let Some(n) = cx.arg.as_str().filter(|n| n.starts_with("system.")) {
+        let ns = format!("{}.{n}", cx.db);
+        match cx.name {
+            "create" if n == "system.js" => return err(NOT_IN_TXN, format!("Cannot create system collection {ns} within a transaction.")),
+            "createIndexes" => return err(NOT_IN_TXN, format!("Cannot write to system collection {ns} within a transaction.")),
+            "insert" | "update" | "delete" | "findAndModify" | "findandmodify" => return err(50791, format!("Cannot write to system collection {ns} within a transaction.")),
+            _ => {}
+        }
+    }
     if cx.name == "find" && opt_bool(b, "tailable", false) {
         return err(72, "It is illegal to open a tailable cursor in a transaction");
     }
     for s in get(b, b"pipeline").iter().flat_map(|p| p.items()).filter_map(|s| s.items().next()) {
         match s.key {
             b"$out" | b"$merge" => return err(NOT_IN_TXN, format!("{} cannot be used in a transaction", String::from_utf8_lossy(s.key))),
-            b"$changeStream" | b"$currentOp" | b"$listLocalSessions" | b"$listSessions" => {
+            b"$changeStream" | b"$currentOp" | b"$listLocalSessions" | b"$listSessions" | b"$planCacheStats" => {
                 return err(NOT_IN_TXN, format!("Operation not permitted in transaction :: caused by :: Aggregation stage {} cannot run within a multi-document transaction.", String::from_utf8_lossy(s.key)));
             }
-            b"$collStats" | b"$indexStats" | b"$planCacheStats" | b"$listCatalog" => {
+            b"$collStats" | b"$indexStats" | b"$listCatalog" | b"$unionWith" => {
                 return err(NOT_IN_TXN, format!("Stage not supported inside of a multi-document transaction: {}", String::from_utf8_lossy(s.key)));
             }
             _ => {}
@@ -499,12 +518,20 @@ pub fn fits(cx: &Cx) -> Res<()> {
     }
     Ok(())
 }
+/// API parameters as errors show them.
+pub fn braced(api: &str) -> String {
+    if api.is_empty() { "{}".into() } else { format!("{{ {api} }}") }
+}
 /// The checks a statement of a transaction has to pass whatever the state of its session.
 fn allowed(cx: &Cx, start: bool) -> Res<()> {
     let b = cx.body;
     let no = |m: String| err(NOT_IN_TXN, m);
+    if matches!(cx.name, "ping" | "hello" | "isMaster" | "ismaster") {
+        return no("This command is not supported in transactions".into());
+    }
     if !in_txn(cx.name) {
-        return no(format!("Cannot run '{}' in a multi-document transaction.", cx.name));
+        let more = if cx.name == "count" { " Please see http://dochub.mongodb.org/core/transaction-count for a recommended alternative." } else { "" };
+        return no(format!("Cannot run '{}' in a multi-document transaction.{more}", cx.name));
     }
     let ends = matches!(cx.name, "commitTransaction" | "abortTransaction");
     if ends && cx.db != "admin" {
@@ -512,12 +539,16 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
     }
     if !ends {
         if cx.db == "local" || cx.db == "config" && crate::mesh::part() != crate::mesh::Part::Config {
-            return no(format!("Cannot run command against the '{}' database in a transaction.", cx.db));
+            let quote = if cx.db == "local" { "'" } else { "" };
+            return no(format!("Cannot run command against the {quote}{}{quote} database in a transaction.", cx.db));
+        }
+        if let Some(n) = cx.arg.as_str().filter(|n| matches!(*n, "system.views" | "system.profile")) {
+            return no(format!("Cannot run command against the '{}.{n}' collection in a transaction.", cx.db));
         }
         if get(b, b"writeConcern").is_some() {
             return err(72, "writeConcern is not allowed within a multi-statement transaction");
         }
-        if start && matches!(cx.name, "getMore" | "killCursors") {
+        if start && cx.name == "killCursors" {
             return no(format!("Cannot run {} as the first operation in a multi-document transaction.", cx.name));
         }
     }
@@ -527,7 +558,7 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
         return err(72, "The readConcern level must be either 'local' (default), 'majority' or 'snapshot' in order to run in a transaction");
     }
     if start && ends {
-        return err(72, format!("Cannot start a transaction with {}", cx.name));
+        return no(format!("Cannot start a transaction with {}", if cx.name == "commitTransaction" { "a commit" } else { "an abort" }));
     }
     if !start && get(b, b"readConcern").is_some_and(|r| r.t == DOC && !is_empty(r.v)) {
         return err(72, "Only the first command in a transaction may specify a readConcern");
@@ -536,9 +567,22 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
 }
 #[allow(clippy::too_many_arguments)]
 fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<State>, k: Key, num: i64, txn: bool, start: Option<(Snap, String)>) -> Res<Held> {
-    let name = |n: i64| format!("Cannot start {} {num} on session {} because a newer {} {n} has already started on this session.", if txn { "transaction" } else { "retryable write" }, hex(&k[..16]), "transaction");
     if num < s.num {
-        return err(225, name(s.num));
+        let writes = matches!(s.kind, Kind::Writes(_) | Kind::None);
+        let what = if writes { "retryable write" } else { "transaction" };
+        return err(
+            225,
+            if txn {
+                format!(
+                    "Cannot start transaction with {{ txnNumber: {num} }} on session {} because a newer {what} with txnNumberAndRetryCounter {{ txnNumber: {}, txnRetryCounter: {} }} has already started on this session.",
+                    session_name(&k),
+                    s.num,
+                    -(writes as i32)
+                )
+            } else {
+                format!("Retryable write with txnNumber {num} is prohibited on session {} because a newer {what} with txnNumber {} has already started on this session.", session_name(&k), s.num)
+            },
+        );
     }
     let mut part = [0; 56];
     part[..48].copy_from_slice(&k);
@@ -551,6 +595,7 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         Held { db: db.clone(), state: state.clone(), was, kind, part }
     };
     if let Some((snap, level)) = start {
+        makes(cx, &level)?;
         if num == s.num {
             return err(117, "Only servers in a sharded cluster can start a new transaction at the active transaction number");
         }
@@ -562,14 +607,24 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         let view = View { snap, txn: Some(Arc::new(Changes::new(db.sessions.id()))), told: false };
         cx.run.view = Some(view.clone());
         db.sessions.started.fetch_add(1, Relaxed);
-        return Ok(held(&mut s, Kind::Open(Box::new(Open { view, started: Instant::now(), level, passes: vec![] })), Some(was)));
+        return Ok(held(&mut s, Kind::Open(Box::new(Open { view, started: Instant::now(), level, api: cx.api(), passes: vec![] })), Some(was)));
     }
     if txn {
         if num > s.num || matches!(s.kind, Kind::None | Kind::Writes(_)) {
-            return err(NO_TXN, format!("Given transaction number {num} does not match any in-progress transactions. The active transaction number is {}", s.num));
+            return err(NO_TXN, format!("Given transaction number {num} on session {} using txnRetryCounter 0 does not match any in-progress transactions. The active transaction number is {}", session_name(&k), s.num));
         }
         match &s.kind {
-            Kind::Open(o) => cx.run.view = Some(o.view.clone()),
+            Kind::Open(o) if cx.api() != o.api => {
+                return err(347, format!("API parameter mismatch: {} used params {}, the transaction's first command used {}", cx.name, braced(&cx.api()), braced(&o.api)));
+            }
+            Kind::Open(o) => {
+                if let Err(e) = makes(cx, &o.level) {
+                    abort(&db, o);
+                    s.kind = Kind::Aborted;
+                    return Err(e);
+                }
+                cx.run.view = Some(o.view.clone());
+            }
             Kind::Committed(_) if cx.name == "commitTransaction" => {}
             Kind::Committed(_) => return err(256, format!("Transaction with {{ txnNumber: {num} }} has been committed.")),
             _ => return err(NO_TXN, format!("Transaction with {{ txnNumber: {num} }} has been aborted.")),
@@ -589,9 +644,21 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         Kind::None => Ok(held(&mut s, Kind::Writes(vec![]), None)),
         k => {
             s.kind = k;
-            err(217, format!("Incomplete history detected for transaction {num}: the number was used by a transaction"))
+            err(217, "Cannot retry a retryable write that has been converted into a transaction")
         }
     }
+}
+/// May this command run in a transaction that reads at this level? Collections are made as they are now.
+fn makes(cx: &Cx, level: &str) -> Res<()> {
+    if matches!(cx.name, "create" | "createIndexes") && matches!(level, "majority" | "snapshot") {
+        return err(72, format!("Command {} does not support this transaction's {{ readConcern: {{ level: \"{level}\", provenance: \"clientSupplied\" }} }} :: caused by :: read concern not supported", cx.name));
+    }
+    Ok(())
+}
+/// A session as errors name it: its id, and a hash of its user.
+fn session_name(k: &Key) -> String {
+    let h = hex(&k[..16]);
+    format!("{}-{}-{}-{}-{} - {} -  - ", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..], crate::auth::base64(&k[16..]))
 }
 /// What a new transaction will read, and how it calls that.
 fn at_start(cx: &mut Cx) -> Res<(Snap, String)> {
@@ -665,11 +732,19 @@ pub fn leave(mut h: Held, name: &str, failed: Option<i32>, moved: bool) {
 }
 /// The label that tells a driver to run the whole transaction again.
 pub fn transient(code: i32) -> bool {
-    matches!(code, CONFLICT | NO_TXN | 24 | 246 | 272 | SNAPSHOT_GONE | 91 | 189 | 11600 | 11602 | NOT_PRIMARY | 13436 | 13435)
+    matches!(code, CONFLICT | NO_TXN | 24 | 246 | 267 | 272 | SNAPSHOT_GONE | 13388 | 150) || retriable(code) && code != 358
+}
+/// Errors of a moment, after which the same may well succeed.
+pub fn retriable(code: i32) -> bool {
+    matches!(code, 6 | 7 | 89 | 91 | 134 | 189 | 262 | 317 | 358 | 384 | 402 | 406 | 407 | 412 | 453 | 462 | 471 | 485 | 488 | 506 | 512 | 521 | 9001 | NOT_PRIMARY | 11600 | 11602 | 13435 | 13436 | 50915 | 91331 | 10045600)
+}
+/// The server had too much to do.
+pub fn overloaded(code: i32) -> bool {
+    matches!(code, 433 | 449 | 450 | 462 | 473 | 489 | 512 | 521 | 530)
 }
 /// The label that tells a driver to send the same write again.
 pub fn again(code: i32) -> bool {
-    matches!(code, 91 | 189 | 11600 | 11602 | NOT_PRIMARY | 13436 | 13435 | 6 | 7 | 89 | 9001 | 134 | 262)
+    retriable(code)
 }
 
 /// commitTransaction. Returns the optime to wait for.

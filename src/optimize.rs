@@ -11,10 +11,8 @@ use crate::query::{M, P, Path, seg_index};
 pub fn optimize(v: &mut Vec<Stage>) {
     for s in v.iter_mut() {
         s.inner_mut().into_iter().for_each(optimize);
-        if let Stage::Match(m) = s
-            && matches!(m, M::Expr(e) if matches!(&**e, Ex::Const(v) if !v.el().truthy()))
-        {
-            *m = M::False;
+        if let Stage::Match(m) = s {
+            *m = std::mem::replace(m, M::True).tidy();
         }
     }
     // documents are put in order before arrays make more of them

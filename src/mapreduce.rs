@@ -289,21 +289,34 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     let given = |k: &str| get(body, k.as_bytes()).filter(|e| e.t != NULL);
     let (map, reduce) = (script(&field("map"), "map")?, script(&field("reduce"), "reduce")?);
     let finalize = given("finalize").map(|e| script(&e, "finalize")).transpose()?;
-    let scope = match given("scope") {
+    let mut scope = match given("scope") {
         Some(e) if e.t == DOC => e.v.to_vec(),
         Some(_) => return bad("'scope' must be an object"),
         None => EMPTY.to_vec(),
     };
     let to = target(&field("out"), cx.db)?;
     let Some(coll) = from.as_str() else { return err(73, format!("Collection name has invalid type {}", type_name(from.t))) };
-    if coll.is_empty() {
-        return err(73, format!("Invalid namespace specified: {}", cx.db));
-    }
+    match coll {
+        "" => return err(73, format!("Invalid namespace specified: {}", cx.db)),
+        _ => stage::named("mapReduce", coll, &At { db: cx.db, coll: None })?,
+    };
     let ns = format!("{}.{coll}", cx.db);
     let c = find_any(&cx.srv.db, &cx.run, &ns)?;
     let far = if router::on() { listed(cx.db, coll)? } else { None };
     if c.as_ref().is_some_and(|c| c.is_view()) || far.as_ref().is_some_and(|d| opt_str(d, "type") == Some("view")) {
         return err(166, "mapReduce on a view is not supported");
+    }
+    if c.as_ref().is_some_and(|c| c.series) {
+        return err(11574100, "mapReduce on a timeseries collection is not supported");
+    }
+    let all = cx.stored().map_err(|e| e.during("MapReduce", &ns))?;
+    if !is_empty(&all) {
+        // what is stored wins over what was given
+        let mut o = vec![];
+        let d = o.begin();
+        iter(&scope).chain(iter(&all)).for_each(|e| o.el(&e));
+        o.end(d);
+        scope = o;
     }
     let limit = given("limit").map(|e| e.as_f64() as i64);
     if limit.is_some_and(|n| n <= 0) {
@@ -332,7 +345,7 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     let (last, plain) = (store(&scope), store(EMPTY));
     run.push(Stage::Step(Box::new(Reduce { map, reduce, finalize, scope, find: Default::default(), groups: vec![], size: 0 })));
     if let Some(l) = last {
-        let end = parse(std::slice::from_ref(&l)).map_err(|e| e.inside(INTERNAL))?;
+        let end = parse(std::slice::from_ref(&l)).map_err(|e| if e.code == 73 { e } else { e.inside(INTERNAL) })?;
         run.extend(end.into_iter().filter(|_| !dry));
         stages.extend(plain);
     }

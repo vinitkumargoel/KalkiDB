@@ -65,7 +65,7 @@ pub fn aim(d: &Data, m: &mut M) -> Res<()> {
     if all.peek().is_none() {
         return err(27, "text index required for $text query");
     }
-    match all.find(|(i, _)| !i.def.hidden) {
+    match all.find(|(i, _)| !i.def.hidden && !crate::work::strict()) {
         Some((_, t)) => go(m, &t.spec),
         None => err(291, "error enumerating plans for query: planner returned error :: caused by :: need exactly one text index for $text query"),
     }

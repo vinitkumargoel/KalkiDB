@@ -14,9 +14,11 @@ use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
 use crate::mesh::{self, Mesh, Part};
 use crate::explain;
+use crate::failpoint::{self, Failure, Halt};
 use crate::expr;
 use crate::follow::{self, Stream, Tap};
 use crate::guard;
+use crate::js;
 use crate::hash::crc32c;
 use crate::log::PUT;
 use crate::member::Owed;
@@ -37,7 +39,7 @@ use crate::session::{self, Concern, W};
 use crate::stage::{self, At};
 use crate::state;
 use crate::status::{self, Event, Stats};
-use crate::store::{Catalog, Coll, Db, MAX_DOC, Made, USED};
+use crate::store::{Catalog, Coll, Db, MAX_DOC, Made, USED, USES};
 use crate::tls::Tls;
 use crate::txn::{self, Held};
 use crate::update::{Update, new_oid};
@@ -71,6 +73,10 @@ pub struct OpInfo {
     pub ns: String,
     pub command: Vec<u8>,
     pub killed: Arc<AtomicBool>,
+    /// Does it wait for a transaction to end?
+    pub waits: Arc<AtomicBool>,
+    /// The plan and the description of the cursor it reads on with.
+    pub cursor: Mutex<(String, Vec<u8>)>,
 }
 /// A client, as lists of connections show it.
 pub struct Who {
@@ -259,12 +265,12 @@ pub struct Session {
     pub apis: u8,
     /// It has said hello. Only then may a client say what it is.
     pub met: bool,
+    /// The ways to compress messages that it and this server both know.
+    pub packs: Vec<&'static str>,
     /// The sender of its message takes any number of replies.
     pub exhaust: bool,
     /// The message that is taken as sent once the reply before it is out.
     pub next: Option<Vec<u8>>,
-    /// The ways to compress messages that it and this server both know.
-    pub packs: Vec<&'static str>,
     /// The session of its newest command, and when that was noted.
     pub last: ([u8; 16], i64),
 }
@@ -290,6 +296,10 @@ pub struct Cur {
     born: Instant,
     /// Batches so far. 0: it was never kept.
     batches: u32,
+    /// What is left of the time that its command allowed for all batches together.
+    left: Option<Duration>,
+    /// How many documents it gave.
+    given: i64,
     pub keep: bool,
     light: bool,
     /// $$NOW, which stays the same for all batches.
@@ -307,6 +317,8 @@ pub struct Cur {
     tells: bool,
     /// The transaction it was opened in.
     txn: Option<i64>,
+    /// The API parameters it was opened with.
+    api: String,
     /// The collation it compares with.
     rule: Rule,
     /// A document that didn't fit into the last batch.
@@ -328,10 +340,12 @@ pub struct Cx<'a> {
     pub did: [i64; 3],
     /// Documents that updates changed.
     pub nmod: i64,
-    /// The profiler has been told of each part.
-    pub told: bool,
     /// Is a cursor left open?
     pub open: bool,
+    /// For the profiler: the cursor's id, and the command that opened it.
+    pub cursor: (i64, Option<Vec<u8>>),
+    /// For the profiler: what it has told of the statements so far, as keys, documents, and the counts of did and nmod.
+    pub told: Option<[i64; 6]>,
     /// The primary did its writes, and waited for the others.
     afar: bool,
     /// Statements of a write command, or documents to insert.
@@ -357,6 +371,10 @@ pub struct Cx<'a> {
     needs: Vec<agg::Need>,
     /// What serverStatus counts of its options.
     asks: Asks,
+    /// What a fail point does to it.
+    pub fault: Failure,
+    /// A getMore of a change stream.
+    streaming: bool,
 }
 #[derive(Default)]
 struct Asks {
@@ -433,7 +451,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "killCursors" => Spec(kill_cursors, Signed, false),
         "commitTransaction" | "abortTransaction" => Spec(end_txn, Signed, false),
         "explain" => Spec(explain::explain, Signed, true),
-        _ => return cluster::spec(name).or_else(|| shard::spec(name)).or_else(|| router::spec(name)).or_else(|| users::spec(name)).or_else(|| server::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
+        _ => return cluster::spec(name).or_else(|| shard::spec(name)).or_else(|| router::spec(name)).or_else(|| users::spec(name)).or_else(|| server::spec(name)).or_else(|| failpoint::spec(name)).or_else(|| upkeep::spec(name)).or_else(|| state::spec(name)).or_else(|| apply::spec(name)).or_else(|| admin::spec(name)),
     })
 }
 
@@ -544,6 +562,10 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
             o.truncate(start);
             return Outcome::Later(t, calm);
         }
+        Ran::Closes => {
+            o.truncate(start);
+            return Outcome::Close;
+        }
     };
     o.end(at);
     if let (true, Ok((body, _))) = (sess.exhaust, &parsed) {
@@ -608,8 +630,9 @@ pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list
         Ran::Owes(lsn, w) => Outcome::Owes(lsn, w),
         Ran::Moves => Outcome::Offload,
         Ran::Waits(t, calm) => Outcome::Later(t, calm),
+        Ran::Closes => Outcome::Close,
     };
-    if matches!(r, Outcome::Offload | Outcome::Later(..)) {
+    if matches!(r, Outcome::Offload | Outcome::Later(..) | Outcome::Close) {
         o.truncate(at);
     } else {
         o.end(at);
@@ -624,10 +647,12 @@ const EXHAUST: u32 = 1 << 16;
 /// Flags in the lower half change what a message means, so one we don't know can't be passed over.
 const REQUIRED: u32 = 0xFFFF;
 
-/// The hello that a client would send after this reply to one that waits for news: it knows the reply's topology version, and
-/// the reply is what it answers. MongoDB sends other commands on in this way too, but a client must not count on that.
+/// The message that a client would send after this reply, when it is one that goes on without asking: the next getMore of a cursor
+/// that has more, or, after a hello that waits for news, one that knows this reply's topology version.
 fn once_more(body: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
-    let seen = get(&reply[21..], b"topologyVersion").filter(|_| opt_int(body, "maxAwaitTimeMS", 0) > 0)?;
+    let more = iter(body).next().is_some_and(|e| e.key == b"getMore") && get_path(&reply[21..], b"cursor.id").is_some_and(|e| e.as_i64() != Some(0));
+    let seen = get(&reply[21..], b"topologyVersion").filter(|_| opt_int(body, "maxAwaitTimeMS", 0) > 0);
+    let seen = if more { El::MISSING } else { seen? };
     let mut m = [&[0; 4], &reply[4..8], &[0; 4], &2013u32.to_le_bytes(), &EXHAUST.to_le_bytes()].concat();
     m.push(0);
     let d = m.begin();
@@ -732,11 +757,56 @@ enum Ran {
     Owes(u64, Box<Owed>),
     Moves,
     Waits(Instant, bool),
+    /// The connection ends without an answer.
+    Closes,
 }
 /// Runs a command into the reply document being built.
+/// A command with null for each option that is `undefined`.
+fn no_undefined(body: &[u8]) -> Vec<u8> {
+    let mut o = vec![];
+    let at = o.begin();
+    for e in iter(body) {
+        match (e.t, e.key) {
+            (UNDEF, k) => o.raw(NULL, k, &[]),
+            (DOC, b"timeseries") => o.raw(DOC, e.key, &no_undefined(e.v)),
+            _ => o.el(&e),
+        }
+    }
+    o.end(at);
+    o
+}
+fn by_uuid(e: &El) -> bool {
+    e.t == BIN && e.v.len() == 21 && e.v[4] == 4
+}
+/// The command with the name of the collection in place of its id.
+fn named_by(srv: &Server, body: &[u8], id: &El, db: &str) -> Res<Vec<u8>> {
+    let all = srv.db.catalog()?;
+    let Some(name) = all.colls.values().find(|c| c.uuid == id.v[5..]).and_then(|c| c.ns.split_once('.')).filter(|n| n.0 == db) else { return err(NS_NOT_FOUND, "Unable to resolve uuid") };
+    Ok(oplog::doc(|o| {
+        o.str(&String::from_utf8_lossy(id.key), name.1);
+        iter(body).skip(1).for_each(|e| o.el(&e));
+    }))
+}
 /// `strict`: it came as MongoDB's present kind of message.
 #[allow(clippy::too_many_arguments)]
 fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &[(&str, &[u8])], pooled: bool, strict: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Ran {
+    // an option without a value is one that was not given, whatever kind of nothing a driver sends
+    let clean = if iter(body).next().is_some_and(|e| by_uuid(&e)) {
+        let mut r = Ok(no_undefined(body));
+        if let Ok(b) = &mut r
+            && let Some(e) = iter(body).next().filter(|e| matches!(e.key, b"find" | b"count" | b"distinct" | b"listIndexes"))
+        {
+            r = named_by(srv, b, &e, opt_str(body, "$db").unwrap_or(""));
+        }
+        match r {
+            Ok(b) => Some(b),
+            Err(e) => {
+                write_error(&e, o);
+                return Ran::Done(0);
+            }
+        }
+    } else if iter(body).any(|e| e.t == UNDEF || e.key == b"timeseries") { Some(no_undefined(body)) } else { None };
+    let body = clean.as_deref().unwrap_or(body);
     let mark = o.len();
     let fail = |e: &Err, o: &mut Vec<u8>| {
         o.truncate(mark);
@@ -761,15 +831,25 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         return fail(&Err { code: 73, msg: format!("Invalid database name: '{}'", &db[..(0..=db.len().min(80)).rev().find(|&i| db.is_char_boundary(i)).unwrap()]), extra: vec![] }, o);
     }
     let Some(sp) = spec(name) else {
+        status::note(Event::UnknownCommand, 1);
         return fail(&Err { code: 59, msg: format!("no such command: '{name}'"), extra: vec![] }, o);
     };
-    if sp.2 && !pooled {
+    // a command that a fail point meets may have to sleep, and batches that follow each other would hold up other clients
+    let test = failpoint::any();
+    if (sp.2 || test || sess.exhaust && name == "getMore") && !pooled {
         return Ran::Moves;
     }
+    let (some, mut halt) = (std::cell::OnceCell::new(), Halt::No);
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
+        if opt_bool(body, "apiStrict", false) && opt_str(body, "apiVersion") == Some("1") && !STABLE.contains(&name) {
+            return fail(&not_stable(name), o);
+        }
+        if txn::barred(name, body) {
+            return fail(&Err { code: 263, msg: format!("Cannot run '{name}' in a multi-document transaction."), extra: vec![] }, o);
+        }
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, told: false, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
@@ -781,10 +861,11 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         cx.run.killed = Some(killed.clone());
         let id = srv.next_op.fetch_add(1, Relaxed);
         let whole = if matches!(name, "aggregate" | "currentOp") { "$cmd.aggregate" } else { "$cmd" };
-        let ns = format!("{db}.{}", arg.as_str().unwrap_or(whole));
+        let coll = if name == "getMore" { opt_str(body, "collection") } else { arg.as_str().filter(|_| name != "drop") };
+        let ns = format!("{db}.{}", coll.unwrap_or(whole));
         let command = shown(name, body);
         cx.run.gone = matches!(name, "find" | "getMore" | "aggregate" | "count" | "distinct" | "explain" | "validate").then(|| cx.sess.gone.clone());
-        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now(), kind: op_kind(name), ns, command, killed };
+        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now(), kind: op_kind(name), ns, command, killed, waits: work::waits(), cursor: Mutex::default() };
         srv.ops.lock().unwrap().insert(id, Arc::new(i));
         Some(Listed(srv, id))
     } else {
@@ -802,7 +883,16 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
     let right = |cx: &mut Cx| if matches!(name, "find" | "aggregate" | "createIndexes" | "dropIndexes" | "collMod" | "drop") && arg.t == STR { cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns)) } else { Ok(()) };
-    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
+    let r = cx.versioned().and_then(|_| cx.allowed(sp.1)).and_then(|_| if test && until.is_none() { failpoint::command(&mut cx) } else { Ok(()) }).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
+        if test {
+            halt = failpoint::write(name, body, seqs, |i| cx.held.as_ref().is_some_and(|h| h.done(cx.stmt(i)).is_some()));
+            match halt {
+                Halt::Fails(code) => return cx.halted(code, o),
+                Halt::After(0) => return Ok(()),
+                Halt::After(n) => cx.seqs = some.get_or_init(|| failpoint::cut(seqs, n)),
+                Halt::No => {}
+            }
+        }
         match part {
             Part::None | Part::Config => {}
             Part::Router => return router::run(&mut cx, sp.0, o),
@@ -839,16 +929,48 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster")),
         Err(e) => {
+            // a command that got as far as running waits for its concern even so
+            let short = match (&cx.concern, &srv.repl) {
+                (Some(c), Some(r)) if !crate::check::unread(e.code, name) => r.can_meet(&c.w).err().map(|w| (c, w)),
+                _ => None,
+            };
+            let short = short.map(|(c, w)| {
+                let mut o = vec![];
+                c.put_error(&w, &mut o);
+                o
+            });
             let mut e = in_script(e, name, &cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd.{name}"), |c| format!("{db}.{c}"))));
             let label = match txn {
-                Some(true) if if op_ends(name) { matches!(e.code, txn::NO_TXN | CONFLICT) } else { txn::transient(e.code) || part == Part::Router && crate::across::transient(e.code) } => "TransientTransactionError",
+                Some(true) if if op_ends(name) { (txn::transient(e.code) && !txn::retriable(e.code)) && (e.code != txn::NO_TXN || short.is_none()) } else { txn::transient(e.code) || part == Part::Router && crate::across::transient(e.code) } => "TransientTransactionError",
                 Some(t) if txn::again(e.code) && (!t || op_ends(name)) => "RetryableWriteError",
                 _ => "",
             };
-            let label = if label.is_empty() && matches!(e.code, 280 | 286) { "NonResumableChangeStreamError" } else { label };
-            if !label.is_empty() && !(part == Part::Router && get(&oplog::doc(|o| o.extend_from_slice(&e.extra)), b"errorLabels").is_some()) {
-                e.extra.raw(ARRAY, b"errorLabels", &V::array([V::str(label)]).b);
+            let mut labels = vec![];
+            if !label.is_empty() {
+                labels.push(label);
+                if label == "RetryableWriteError" && replicated && srv.db.log.written() == wrote && !cx.fault.hit {
+                    labels.push("NoWritesPerformed");
+                }
+            } else if matches!(e.code, 280 | 286 | 464) {
+                labels.push("NonResumableChangeStreamError");
+            } else if (txn::retriable(e.code) || matches!(e.code, 13388 | 150 | 234 | 133 | 175)) && cx.streams() {
+                labels.push("ResumableChangeStreamError");
             }
+            if txn::overloaded(e.code) {
+                labels.push("SystemOverloadedError");
+            }
+            if let Some(l) = &cx.fault.labels {
+                if l.len() > EMPTY.len() {
+                    e.extra.raw(ARRAY, b"errorLabels", l);
+                }
+                let (has, base) = (|s: &str| iter(l).any(|x| x.as_str() == Some(s)), params::int("externalClientBaseBackoffMS"));
+                if base > 0 && has("SystemOverloadedError") && has("RetryableError") {
+                    e.extra.i64("baseBackoffMS", base);
+                }
+            } else if !labels.is_empty() && !(part == Part::Router && get(&oplog::doc(|o| o.extend_from_slice(&e.extra)), b"errorLabels").is_some()) {
+                e.extra.raw(ARRAY, b"errorLabels", &V::array(labels.into_iter().map(V::str)).b);
+            }
+            e.extra.extend(short.into_iter().flatten());
             if matches!(e.code, NOT_PRIMARY | 13435 | 13436 | 11602 | 189)
                 && let Some(r) = &srv.repl
             {
@@ -858,12 +980,26 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             Some(e)
         }
         Ok(()) => {
-            if let Some(c) = &cx.concern
+            if let Some(c) = cx.concern.as_ref().filter(|_| name != "aggregate" || agg_writes(body))
                 && let Some(r) = &srv.repl
                 && let Err(e) = r.can_meet(&c.w).and_then(|_| if c.most < 0 && c.majority() { err(64, "waiting for replication timed out") } else { Ok(()) })
             {
                 unmet = true;
                 c.put_error(&e, o);
+            }
+            if let Some(w) = cx.fault.concern.take().filter(|_| session::writes(name) && (name != "aggregate" || agg_writes(body))) {
+                o.doc("writeConcernError", &w);
+                if !cx.ok {
+                    o.f64("ok", 1.0);
+                    cx.ok = true;
+                }
+                if let Some(l) = &cx.fault.labels {
+                    if l.len() > EMPTY.len() {
+                        o.raw(ARRAY, b"errorLabels", l);
+                    }
+                } else if (txn == Some(false) || op_ends(name)) && txn::again(opt_int(&w, "code", 0) as i32) {
+                    o.raw(ARRAY, b"errorLabels", &V::array([V::str("RetryableWriteError")]).b);
+                }
             }
             if !cx.ok {
                 o.f64("ok", 1.0);
@@ -883,7 +1019,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         "findAndModify" | "findandmodify" | "bulkWrite" => (5, 2),
         _ => (5, 0),
     };
-    stats.add(status::OPS + k, cx.parts.max(1));
+    if name != "bulkWrite" {
+        stats.add(status::OPS + k, cx.parts.max(1));
+    }
     // what isn't well formed was never the command it names
     match &failed {
         Some(e) if matches!(e.code, TYPE | 40413..=40415) => stats.add(status::FAILED, 1),
@@ -936,32 +1074,39 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if let Some(t) = start.filter(|_| weight > 0) {
         stats.add(status::TIME + sort, t.elapsed().as_micros() as u64 * weight);
     }
-    if sort > 0 || k == 5 && matches!(name, "count" | "distinct") {
-        // for top; k numbers the kinds as USES does for the first five
-        let kind = [2, 0, 3, 4, 1, 5 + (sort == 2) as usize, 5][k];
+    // for top; k numbers the kinds as USES does for the first five
+    let kind = match name {
+        "bulkWrite" => None, // counts each of its operations
+        "create" | "collMod" | "compact" | "killCursors" => Some(7),
+        "listIndexes" | "collStats" | "explain" | "planCacheClear" => Some(8),
+        "createIndexes" | "dropIndexes" | "deleteIndexes" | "reIndex" => Some(9),
+        "mapReduce" | "mapreduce" => Some(8),
+        _ => (sort > 0).then(|| [2, 0, 3, 4, 1, 5 + (sort == 2) as usize, 5][k]),
+    };
+    if let Some(kind) = kind {
+        if kind == 7
+            && failed.is_none()
+            && let Ok(ns) = cx.ns()
+        {
+            _ = srv.db.any(&ns); // it may be new
+        }
+        let each = match kind {
+            3 | 4 => cx.parts.max(1),
+            _ if name.starts_with("map") => 2, // MongoDB counts the aggregate that it runs too
+            _ => 1,
+        };
         USED.with_borrow(|u| {
             let Some(u) = u else { return };
-            // only this thread writes here
-            let add = |i: usize, n: u64| u.n[i].store(u.n[i].load(Relaxed) + n, Relaxed);
-            add(2 * kind, 1);
+            u.count(kind, each, start.filter(|_| weight > 0).map(|t| (t.elapsed().as_micros() as u64, weight)));
             if cx.run.scans > 0 {
-                add(14, cx.run.scans);
-            }
-            if let Some(t) = start.filter(|_| weight > 0) {
-                let took = t.elapsed().as_micros() as u64;
-                add(2 * kind + 1, took * weight);
-                let (step, writes, mut all) = (crate::store::step(took), matches!(kind, 2 | 3 | 4 | 6), u.took.lock().unwrap());
-                match all.iter_mut().find(|t| t.0 == step && t.1 == writes) {
-                    Some(t) => t.2 += weight,
-                    None => all.push((step, writes, weight)),
-                }
+                u.add(2 * USES.len(), cx.run.scans);
             }
         });
     }
     if failed.as_ref().is_some_and(|e| e.code == TIMEOUT) {
         stats.add(status::TIMEOUTS, 1);
     }
-    if profiling && !cx.told && !crate::gate::shut() {
+    if profiling && !crate::gate::shut() {
         admin::profile(&mut cx, start.unwrap().elapsed(), o.len() - mark, failed.as_ref());
     }
     if let Some(took) = crate::recent::slow_since(about, start) {
@@ -973,6 +1118,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     if op_writes(name) {
         srv.ring();
+    }
+    if cx.fault.close || matches!(halt, Halt::After(_)) {
+        return Ran::Closes;
     }
     let mut owes = None;
     if several {
@@ -1030,6 +1178,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         None => Ran::Done(cx.lsn),
     }
 }
+/// Does this aggregation end in a stage that writes?
+fn agg_writes(body: &[u8]) -> bool {
+    get(body, b"pipeline").is_some_and(|p| p.t == ARRAY && iter(p.v).last().is_some_and(|s| s.t == DOC && iter(s.v).next().is_some_and(|k| matches!(k.key, b"$out" | b"$merge"))))
+}
 fn op_ends(name: &str) -> bool {
     matches!(name, "commitTransaction" | "abortTransaction")
 }
@@ -1086,7 +1238,7 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, told: false, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() };
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -1095,7 +1247,15 @@ impl<'a> Cx<'a> {
     pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let arg = iter(body).next().unwrap_or(El::MISSING);
         let name = std::str::from_utf8(arg.key).unwrap_or("");
-        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, told: false, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() })
+        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false })
+    }
+    /// The API parameters as errors show them. Shards don't hear of them.
+    pub fn api(&self) -> String {
+        if get(self.body, b"apiVersion").is_none() || matches!(mesh::part(), Part::Shard | Part::Config) {
+            return String::new();
+        }
+        let part = |k: &str| get(self.body, k.as_bytes()).map(|e| format!("{k}: {}", expr::json(&e)));
+        ["apiVersion", "apiStrict", "apiDeprecationErrors"].iter().filter_map(|k| part(k)).collect::<Vec<_>>().join(", ")
     }
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
@@ -1106,11 +1266,12 @@ impl<'a> Cx<'a> {
                 "update" | "delete" | "findAndModify" | "findandmodify" => err(73, format!("Invalid collection name: {c}")),
                 _ => Ok(format!("{}.{c}", self.db)),
             },
+            Some(c) if matches!(self.name, "update" | "delete") && self.db.len() + c.len() >= 255 => err(73, format!("Fully qualified namespace is too long. Namespace: {}.{c} Max: 255", self.db)),
             Some(c) if !c.is_empty() => Ok(format!("{}.{c}", self.db)),
-            Some(_) if matches!(self.name, "killCursors" | "collStats" | "setIndexCommitQuorum" | "createIndexes" | "dropIndexes") => err(73, format!("Invalid namespace specified: {}", self.db)),
-            Some(_) => err(73, format!("Invalid namespace specified '{}{}'", self.db, if self.name == "validate" { "" } else { "." })),
-            None if matches!(self.name, "killCursors" | "collStats" | "setIndexCommitQuorum" | "createIndexes" | "dropIndexes" | "validate") => err(73, format!("Collection name has invalid type {}", type_name(self.arg.t))),
-            None => err(73, format!("collection name has invalid type {}", type_name(self.arg.t))),
+            Some(_) if matches!(self.name, "validate" | "reIndex" | "compact") => err(73, format!("Invalid namespace specified '{}'", self.db)),
+            Some(_) => err(73, format!("Invalid namespace specified: {}", self.db)),
+            None if by_uuid(&self.arg) => err(73, "Collection name must be provided. UUID is not valid in this context"),
+            None => err(73, format!("Collection name has invalid type {}", type_name(self.arg.t))),
         }
     }
     /// Checks the types of a command's fields: s text, o object, a array, n number, b true or false, f that or a number. A ! says
@@ -1247,6 +1408,10 @@ impl<'a> Cx<'a> {
         }
         repl::readable(self)?;
         let rc = opt_doc(self.body, "readConcern");
+        if self.name == "getMore" {
+            // a cursor goes on as it began
+            return if get(rc, b"afterClusterTime").is_some() && self.held.is_none() { err(72, "afterClusterTime is not allowed for this command") } else { Ok(()) };
+        }
         let usual = if state::has_read_default() && self.held.is_none() && session::reads(self.name) && opt_str(rc, "level").is_none() { state::read_default() } else { "" };
         if self.held.is_none() && (!is_empty(rc) || !usual.is_empty()) {
             let level = opt_str(rc, "level").unwrap_or(usual);
@@ -1329,6 +1494,33 @@ impl<'a> Cx<'a> {
         }
         db.log.ask_sync(db.log.written());
         Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
+    }
+    /// Must clients name a version of the API, and has this one not? Other members of a cluster need not.
+    fn versioned(&self) -> Res<()> {
+        let own = self.name.starts_with('_') || self.name.starts_with("replSet") || matches!(mesh::part(), Part::Shard | Part::Config);
+        if params::NEEDS_API.load(Relaxed) && !own && get(self.body, b"apiVersion").is_none() {
+            return err(498870, "The apiVersion parameter is required, please configure your MongoClient's API version");
+        }
+        Ok(())
+    }
+    /// Does it read a change stream?
+    pub fn streams(&self) -> bool {
+        self.streaming || self.name == "aggregate" && get(self.body, b"pipeline").is_some_and(|p| p.t == ARRAY && iter(p.v).next().is_some_and(|s| s.t == DOC && get(s.v, b"$changeStream").is_some()))
+    }
+    /// The answer of a write whose first statement a fail point stopped.
+    fn halted(&mut self, code: i32, o: &mut Vec<u8>) -> Res<()> {
+        let msg = "Failing write due to failpoint. The write must not be reflected.";
+        if self.name.eq_ignore_ascii_case("findAndModify") {
+            return err(code, msg);
+        }
+        self.failed = true;
+        o.i32("n", 0);
+        o.raw(ARRAY, b"writeErrors", &V::array([V::new(DOC, &oplog::doc(|o| {
+            o.i32("index", 0);
+            o.i32("code", code);
+            o.str("errmsg", msg);
+        }))]).b);
+        Ok(())
     }
     /// Has the command waited already, and now runs again?
     pub fn waited(&self) -> bool {
@@ -1422,8 +1614,20 @@ impl<'a> Cx<'a> {
     }
     /// The numbers of a retryable write's statements have to be as many as those.
     pub fn check_stmts(&self, n: usize) -> Res<()> {
-        match get(self.body, b"stmtIds").filter(|a| a.t == ARRAY).map(|a| iter(a.v).count()) {
-            Some(k) if k != n => err(16, format!("Number of statement ids must match the number of batch entries. Got {k} statement ids but {n} operations.")),
+        let Some(ids) = get(self.body, b"stmtIds").filter(|a| a.t == ARRAY) else { return Ok(()) };
+        if get(self.body, b"stmtId").is_some_and(|e| !e.is_nullish()) {
+            return err(72, "May not specify both stmtId and stmtIds in write command.");
+        }
+        if let Some(i) = ids.items().filter_map(|e| e.as_i64()).find(|i| *i < -1) {
+            return err(72, format!("Statement id must be non-negative. Got {i}"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        // -1 stands for none
+        if let Some(twice) = ids.items().filter_map(|e| e.as_i64()).find(|&i| i != -1 && !seen.insert(i)) {
+            return err(72, format!("Statement ids must be unique within a write command. Found duplicate statement id {twice}"));
+        }
+        match Some(ids.items().count()) {
+            Some(k) if k != n => err(16, format!("Number of statement ids must match the number of batch entries. Got {k} statement ids but {n} operations. Statement ids: {}", expr::json(&ids))),
             _ => Ok(()),
         }
     }
@@ -1468,7 +1672,12 @@ impl<'a> Cx<'a> {
         }
         check::once(self.name, self.body)?;
         expr::set_given(vec![]);
+        let strict = STABLE.contains(&self.name) && get(self.body, b"apiStrict").is_some_and(|x| x.truthy());
+        work::set_strict(strict);
         for e in iter(self.body) {
+            if strict {
+                stable(self.name, &e)?;
+            }
             check::option(self.name, &e, self.body)?;
             match e.key {
                 b"let" => expr::set_given(e.items().map(|e| String::from_utf8_lossy(e.key).into_owned()).collect()),
@@ -1486,7 +1695,7 @@ impl<'a> Cx<'a> {
                 b"$clusterTime" => session::cluster_time(self.name, &e)?,
                 b"apiVersion" if e.as_str() != Some("1") => return err(322, "API version must be \"1\""),
                 b"apiStrict" | b"apiDeprecationErrors" if get(self.body, b"apiVersion").is_none() => return err(4886600, "Provided apiStrict and/or apiDeprecationErrors without passing apiVersion"),
-                b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return err(323, format!("Provided apiStrict:true, but the command {} is not in API Version 1", self.name)),
+                b"apiStrict" if e.truthy() && !STABLE.contains(&self.name) => return Err(not_stable(self.name)),
                 b"txnNumber" | b"autocommit" | b"startTransaction" if e.is_nullish() => {}
                 b"txnNumber" if e.t != I64 => return err(TYPE, format!("BSON field '{}.txnNumber' is the wrong type '{}', expected type 'long'", self.name, type_name(e.t))),
                 b"autocommit" | b"startTransaction" if e.t != BOOL => return err(TYPE, format!("BSON field '{}.{}' is the wrong type '{}', expected type 'bool'", self.name, String::from_utf8_lossy(e.key), type_name(e.t))),
@@ -1551,34 +1760,12 @@ impl<'a> Cx<'a> {
         let (mut d, n) = self.docs(name)?;
         self.check_stmts(n)?;
         // all of them before the first one changes anything
-        d.try_for_each(|s| self.statement(s))?;
+        d.try_for_each(|s| statement(self.name, s))?;
         let (d, _) = self.docs(name)?;
         if n > 1000 || n > 1 && !self.docs(name)?.0.all(|s| by_id(opt_doc(s, "q"))) {
             self.run.heavy()?;
         }
         Ok(d)
-    }
-    /// Checks what one statement of an update or delete asks for.
-    pub fn statement(&self, s: &[u8]) -> Res<()> {
-        let update = self.name == "update";
-        for e in iter(s) {
-            match e.key {
-                b"q" | b"hint" => {}
-                b"u" | b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sampleId" if update => {}
-                b"sort" if update => {
-                    if opt_bool(s, "multi", false) {
-                        return err(PARSE, "Cannot specify sort with multi=true");
-                    }
-                }
-                b"limit" | b"sampleId" if !update => {}
-                b"collation" => {}
-                k => return err(40415, format!("BSON field '{0}.{0}s.{1}' is an unknown field.", self.name, String::from_utf8_lossy(k))),
-            }
-        }
-        if update && opt_bool(s, "upsertSupplied", false) && !opt_bool(s, "upsert", false) {
-            return err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation");
-        }
-        check::statement(self.name, s)
     }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
         let one = |e: El| -> Res<(String, V<'static>)> {
@@ -1604,20 +1791,41 @@ impl<'a> Cx<'a> {
         Ok(v)
     }
     pub fn filter(&self, e: Option<El>) -> Res<M> {
+        self.filter_with(e, None)
+    }
+    /// `vars`: the variables it may use, if they are not just the command's.
+    fn filter_with(&self, e: Option<El>, vars: Option<&[(String, V<'static>)]>) -> Res<M> {
         let Some(e) = e else { return Ok(shard::narrow(M::True)) };
         if e.t != DOC {
             return err(TYPE, format!("BSON field '{}.filter' is the wrong type '{}', expected type 'object'", self.name, type_name(e.t)));
         }
         // a filter may ask for scores, but it has none
-        let mut m = meta::knowing(meta::ANY, || query::parse_filter(e.v))?;
+        let mut m = self.stocked(meta::knowing(meta::ANY, || query::parse_filter(e.v))?)?;
         if m.has_expr() {
-            let vars = self.vars(self.body)?;
+            let vars = vars.map_or_else(|| self.vars(self.body), |v| Ok(v.to_vec()))?;
             if !vars.is_empty() {
                 m.bind(&vars);
             }
             m = m.with_expr_hints();
         }
-        Ok(shard::narrow(m))
+        Ok(shard::narrow(m.tidy()))
+    }
+    /// The global variables that the database's system.js defines, as a document. They are there for $where and mapReduce.
+    pub fn stored(&self) -> Res<Vec<u8>> {
+        let (db, mut all) = (&self.srv.db, vec![]);
+        let d = all.begin();
+        if let Some(c) = find_coll(db, &self.run, &format!("{}.system.js", self.db))? {
+            let mut run = Run { view: self.run.view.clone(), ..Run::default() };
+            Cursor::open(db, c, Query::default(), &mut run)?.each(db, &mut run, &mut |_, x| js::stored(x, &mut all).map(|()| true))?;
+        }
+        all.end(d);
+        Ok(all)
+    }
+    fn stocked(&self, mut m: M) -> Res<M> {
+        if m.scripts() {
+            m.stock(&self.stored()?);
+        }
+        Ok(m)
     }
 }
 /// Does this filter name one document's _id?
@@ -1691,7 +1899,8 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "rotateCertificates" => &["message"],
         "connectionStatus" => &["showPrivileges"],
         "fsync" => &["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"],
-        "ping" | "dropDatabase" | "endSessions" | "refreshSessions" | "fsyncUnlock" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
+        "fsyncUnlock" => return None, // it takes anything
+        "ping" | "dropDatabase" | "endSessions" | "refreshSessions" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
         _ => return cluster::options(name).or_else(|| shard::options(name)).or_else(|| users::options(name)).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
     })
 }
@@ -1729,6 +1938,7 @@ pub fn collation(name: &str, d: &[u8]) -> Res<Option<Rule>> {
 /// Makes comparisons follow the collation that `d` asks for, or else the collection's own.
 pub fn collate(name: &str, d: &[u8], c: Option<&Coll>) -> Res<()> {
     collation::set(match collation(name, d)? {
+        Some(r) if c.is_some_and(|c| c.is_view() && !collation::same(r, c.rule)) => return err(167, "Cannot override a view's default collation"),
         Some(r) => r,
         None => c.and_then(|c| c.rule),
     });
@@ -1739,6 +1949,26 @@ const STABLE: &[&str] = &[
     "abortTransaction", "aggregate", "bulkWrite", "collMod", "commitTransaction", "count", "create", "createIndexes", "delete", "drop", "dropDatabase", "dropIndexes", "endSessions", "explain", "find", "findAndModify", "getMore", "hello", "insert",
     "killCursors", "listCollections", "listDatabases", "listIndexes", "ping", "refreshSessions", "renameCollection", "saslContinue", "saslStart", "update",
 ];
+/// Refuses fields of a command that are not in the stable API.
+fn stable(name: &str, e: &El) -> Res<()> {
+    let k = query::key_str(e.key)?;
+    let not = match (name, k) {
+        ("aggregate" | "count" | "delete" | "find" | "insert" | "update", "collectionUUID") => true,
+        ("aggregate", "explain" | "isMapReduceCommand" | "resumeToken" | "startAt" | "requestResumeToken") => true,
+        ("find", "awaitData" | "max" | "min" | "noCursorTimeout" | "oplogReplay" | "readOnce" | "returnKey" | "showRecordId" | "tailable" | "term" | "$_requestResumeToken" | "$_resumeAfter" | "$_startAt") => true,
+        ("getMore", "term" | "lastKnownCommittedOpTime") => true,
+        ("count", "fields") => true,
+        ("listIndexes", "includeBuildUUIDs" | "includeIndexBuildInfo") => true,
+        ("create", "changeStreamPreAndPostImages" | "encryptedFields" | "flags" | "indexOptionDefaults" | "max" | "size" | "storageEngine") => true,
+        ("collMod", "changeStreamPreAndPostImages" | "dryRun" | "cappedSize" | "cappedMax" | "recordPreImages") => true,
+        ("update", "updates") if e.t == ARRAY => return if e.items().any(|u| u.t == DOC && get(u.v, b"sort").is_some()) { unstable("sort") } else { Ok(()) },
+        _ => false,
+    };
+    if not { unstable(k) } else { Ok(()) }
+}
+fn unstable(k: &str) -> Res<()> {
+    err(323, format!("BSON field '{k}' is not allowed with apiStrict:true."))
+}
 pub fn hint(d: &[u8]) -> Res<Option<Vec<u8>>> {
     let Some(h) = get(d, b"hint").filter(|h| !(h.t == DOC && is_empty(h.v))) else { return Ok(None) };
     if h.t == DOC
@@ -1859,8 +2089,11 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     let (sort, by) = meta::knowing(known, || meta::asking(|| sort(b, "sort")))?;
     let sorted = if sort.is_empty() { 0 } else { meta::SORT };
     let (proj, asks) = meta::knowing(known | sorted | meta::FIND, || meta::asking(|| projection(b, &vars)))?;
-    if filter.computes() && proj.as_ref().is_some_and(Proj::positional) {
+    if (filter.computes() || asks_expr(opt_doc(b, "filter"))) && proj.as_ref().is_some_and(Proj::positional) {
         return err(224, "$expr is not allowed in this context");
+    }
+    if filter.scripts() && proj.as_ref().is_some_and(Proj::positional) {
+        return bad("$where is not allowed in this context");
     }
     let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0));
     natural(&sort, b)?;
@@ -1880,7 +2113,19 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     if q.any_order() {
         q.fields = None; // in the order of the documents, not of an index
     }
-    Ok((q, proj.filter(|_| !keys)))
+    Ok((q, if keys { sort_keys(opt_doc(b, "projection"))? } else { proj }))
+}
+/// Is there an $expr, even one that is always true?
+fn asks_expr(filter: &[u8]) -> bool {
+    iter(filter).any(|e| e.key == b"$expr" || matches!(e.key, b"$and" | b"$or" | b"$nor") && e.items().any(|x| x.t == DOC && asks_expr(x.v)))
+}
+/// What returnKey leaves of a projection: the fields that show the sort key.
+fn sort_keys(projection: &[u8]) -> Res<Option<Proj>> {
+    let mut o = vec![];
+    let d = o.begin();
+    iter(projection).filter(|e| e.t == DOC && opt_str(e.v, "$meta") == Some("sortKey")).for_each(|e| o.el(&e));
+    o.end(d);
+    if is_empty(&o) { Ok(None) } else { meta::knowing(meta::SORT, || Proj::add_fields(&El { t: DOC, key: b"", v: &o }, "$addFields")).map(Some) }
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -1908,7 +2153,11 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     find_options(b)?;
     collate("find", b, coll.as_deref())?;
     let oplog = ns == "local.oplog.rs" && srv.db.log.replicated();
-    if coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
+    let series = coll.as_ref().is_some_and(|c| c.series);
+    if series {
+        query::unordered(cx.filter(get(b, b"filter").filter(|f| !f.is_nullish()))?)?;
+    }
+    if series || coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some() {
         for k in ["min", "max", "returnKey", "showRecordId"] {
             if get(b, k.as_bytes()).is_some_and(|e| if e.t == DOC { !is_empty(e.v) } else { e.truthy() }) {
                 return err(168, format!("Option {k} not supported in aggregation."));
@@ -1917,6 +2166,8 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if opt_bool(b, "tailable", false) && !oplog {
             return err(168, "Tailable cursors are not supported in aggregation.");
         }
+    }
+    if !series && (coll.as_ref().is_some_and(|c| c.is_view()) || oplog || coll.is_none() && users::system(cx, cx.arg.as_str().unwrap())?.is_some()) {
         let p = users::stages(b)?;
         let mut all = vec![];
         let d = all.begin();
@@ -1944,8 +2195,8 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.run.plan.push_str("IDHACK");
         if let Some(coll) = coll {
             let d = coll.look()?;
-            cx.run.keys = 1;
             if let Some(rid) = d.find_id(&srv.db.log, &id) {
+                cx.run.keys = 1;
                 o.raw(DOC, b"0", &[]);
                 let doc = d.doc(&srv.db.log, rid).unwrap();
                 exec::emit(doc, &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
@@ -1976,10 +2227,16 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if !q.sort.is_empty() && (q.sort[0].0.s != "$natural" || q.sort[0].1) {
             return bad("cannot use tailable option with a sort other than {$natural: 1}");
         }
+        if q.filter.has_text() {
+            return bad("text and tailable cursor not allowed in same query");
+        }
+        if q.filter.near().is_some() {
+            return bad("Tailable cursors and geo $near cannot be used together");
+        }
         q.hint = Some(oplog::doc(|o| o.doc("", &oplog::doc(|o| o.i32("$natural", 1)))));
     }
     let batch = opt_int(b, "batchSize", 101);
-    absent(&q.filter, coll.as_ref(), &ns)?;
+    fits(&q.filter, coll.as_deref(), &ns, true)?;
     let Some(coll) = coll else {
         cx.run.plan.push_str("EOF");
         return open_cursor(cx, Kind::List(vec![], 0), ns, 0, true, false, o);
@@ -2013,6 +2270,8 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         used: Instant::now(),
         born: Instant::now(),
         batches: 0,
+        left: None,
+        given: 0,
         keep,
         light: light || tails,
         now: expr::now(),
@@ -2024,6 +2283,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         view: cx.run.view.clone().filter(|v| v.txn.is_none()),
         tells: mesh::part() == Part::Shard && get(cx.body, b"_asks").is_some(),
         txn: txn_number(cx.body),
+        api: cx.api(),
         rule: collation::current(),
         held: vec![],
     });
@@ -2050,10 +2310,11 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
             cur.needs = if cx.name == "find" { vec![(cx.db.into(), cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
         }
         cur.plan = cx.run.plan.clone();
-        if cx.srv.db.profiling.load(Relaxed) {
-            cur.command = shown(cx.name, cx.body);
-        }
+        // the profiler may be turned on while the cursor is open
+        cur.command = shown(cx.name, cx.body);
+        cx.cursor.0 = id;
         cur.batches = 1;
+        cur.left = cx.run.deadline.filter(|_| !cur.waits).map(|d| d.saturating_duration_since(Instant::now()));
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.stats.add(status::CURSORS, 1);
         cx.open = true;
@@ -2152,7 +2413,8 @@ impl Cur {
                 a.tells = tells;
                 loop {
                     if i >= n {
-                        break !a.finished();
+                        // a stream that has come to its end says so in the next batch
+                        break a.tails() || !a.finished();
                     }
                     let Some(d) = a.next(&mut env, n - i).map_err(|e| e.during(cmd, &self.ns))? else { break a.dry };
                     if i > 0 && full(o, d.len()) {
@@ -2201,7 +2463,55 @@ impl Cur {
             }
         };
         cx.nret = i as i64;
+        self.given += i as i64;
         Ok(more)
+    }
+    /// What currentOp tells about it. `op`: the operation that reads on with it.
+    fn about(&self, id: i64, op: Option<i64>) -> Vec<u8> {
+        let ago = |t: Instant| exec::now_ms() - t.elapsed().as_millis() as i64;
+        oplog::doc(|o| {
+            o.i64("cursorId", id);
+            o.raw(DATE, b"createdDate", &ago(self.born).to_le_bytes());
+            o.raw(DATE, b"lastAccessDate", &ago(self.used).to_le_bytes());
+            o.i64("nDocsReturned", self.given);
+            o.i64("nBatchesReturned", self.batches as i64);
+            o.bool("noCursorTimeout", self.keep);
+            o.bool("tailable", self.tails);
+            o.bool("awaitData", self.waits);
+            o.doc("originatingCommand", &self.command);
+            if let Some(op) = op {
+                o.i64("operationUsingCursorId", op);
+            }
+            if let Kind::Agg(a) = &self.kind
+                && let Some(t) = a.token()
+            {
+                let x = o.begin_el(DOC, b"changeStreams");
+                o.raw(TS, b"optime", &t.ts.to_le_bytes());
+                o.end(x);
+            }
+        })
+    }
+    fn summary(&self) -> &str {
+        if self.plan.is_empty() { "QUEUED_DATA" } else { &self.plan }
+    }
+    /// The entry of $currentOp for a cursor that nobody uses just now.
+    pub fn idle(&self, id: i64, me: &str) -> Vec<u8> {
+        oplog::doc(|o| {
+            o.str("type", "idleCursor");
+            o.str("host", me);
+            o.str("ns", &self.ns);
+            if let Some(s) = &self.session {
+                let x = o.begin_el(DOC, b"lsid");
+                o.raw(BIN, b"id", s);
+                o.raw(BIN, b"uid", &[&[32, 0, 0, 0, 0][..], &txn::user_of(&self.owner)].concat());
+                o.end(x);
+            }
+            if !self.owner.is_empty() {
+                crate::admin::put_users(o, "effectiveUsers", &self.owner);
+            }
+            o.str("planSummary", self.summary());
+            o.doc("cursor", &self.about(id, None));
+        })
     }
 }
 fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -2212,6 +2522,8 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     match opt_str(cx.body, "collection") {
         Some("") => return err(73, "Collection names cannot be empty"),
+        Some(c) if c.starts_with('.') => return err(73, format!("Collection names cannot start with '.': {c}")),
+        Some(c) if c.contains('\0') => return err(73, "Collection names cannot have embedded null characters"),
         Some(_) => {}
         None => return err(40414, "BSON field 'getMore.collection' is missing but a required field"),
     }
@@ -2249,6 +2561,10 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 (Some(t), Some(m)) => err(50741, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
             };
         }
+        let api = cx.api();
+        if c.api != api {
+            return err(347, format!("API parameter mismatch: getMore used params {}, the cursor-creating command used {}", txn::braced(&api), txn::braced(&c.api)));
+        }
         if !c.waits && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
             return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
         }
@@ -2257,11 +2573,22 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         all.remove(&id).unwrap()
     };
+    if cx.srv.db.profiling.load(Relaxed) {
+        cx.cursor = (id, Some(cur.command.clone()).filter(|c| !c.is_empty()));
+    }
     // for a cursor that waits for more, the time limit is how long
     let wait = get(cx.body, b"maxTimeMS").and_then(|e| e.as_i64()).filter(|n| *n > 0).map(|n| Duration::from_millis(n as u64));
     if cur.waits {
         cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
         cx.run.deadline = None;
+    } else if let Some(left) = cur.left {
+        cx.run.deadline = Some(Instant::now() + left);
+        work::until(cx.run.deadline);
+        failpoint::time()?;
+    }
+    cx.streaming = matches!(&cur.kind, Kind::Agg(a) if a.token().is_some());
+    if failpoint::any() {
+        failpoint::cursor()?;
     }
     work::pin();
     cx.run.budget = i64::MAX;
@@ -2269,6 +2596,11 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.srv.db.any(&cur.ns)?; // counts for top
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
+    if cx.run.pooled()
+        && let Some(i) = cx.srv.ops.lock().unwrap().values().find(|i| i.conn == cx.sess.id)
+    {
+        *i.cursor.lock().unwrap() = (cur.summary().into(), cur.about(id, Some(i.id)));
+    }
     cur.batches += 1;
     if cur.view.is_some() {
         cx.run.view = cur.view.clone();
@@ -2294,6 +2626,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.end(c);
     if more {
         cur.used = Instant::now();
+        cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
         let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
         let waits = cx.nret == 0 && cur.waits && !tells;
         cx.srv.cursors.lock().unwrap().insert(id, cur);
@@ -2324,6 +2657,16 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     for id in ids.iter().flat_map(|e| e.items()).filter_map(|e| e.as_i64()) {
         let mut all = cx.srv.cursors.lock().unwrap();
+        let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
+        if let (Some(now), Some(c)) = (txn_number(cx.body), all.get(&id)) {
+            let show = |s: Option<&[u8]>| s.map_or("(None)".into(), |s| txn::hex(&s[5.min(s.len())..]));
+            if c.session.as_deref() != mine {
+                return err(8912345, format!("tried to kill a cursor {id} belonging to session {} while in txn {now} of session {}", show(c.session.as_deref()), show(mine)));
+            }
+            if c.txn != Some(now) {
+                return err(8912321, format!("tried to kill a cursor {id} belonging to txn {} while in txn {now} of session {}", c.txn.map_or("(None)".into(), |t| t.to_string()), show(mine)));
+            }
+        }
         let c = all.remove(&id);
         if c.is_some() {
             drop(all);
@@ -2386,6 +2729,26 @@ pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
     stage::rights(stages, at, &mut cx.needs);
     cx.needs.clone().iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
 }
+/// Refuses a view that is on too many others, or reads such a one, before anything runs.
+fn deep(cx: &Cx, db: &str, name: &str, seen: &mut Vec<String>) -> Res<()> {
+    let ns = format!("{db}.{name}");
+    if seen.contains(&ns) {
+        return Ok(());
+    }
+    seen.push(ns.clone());
+    let (mut on, mut depth) = (ns.clone(), 0);
+    while let Some(v) = find_any(&cx.srv.db, &cx.run, &on)?.and_then(|c| c.options().view.clone()) {
+        depth += 1;
+        if depth >= 20 {
+            return err(165, format!("Failed to resolve view '{ns} :: caused by :: View depth too deep or view cycle detected; maximum depth is 20"));
+        }
+        for (db, c, _) in reads(db, &v.on, &El { t: ARRAY, key: b"", v: &v.pipeline })?.iter().filter(|r| r.2 == "find") {
+            deep(cx, db, c, seen)?;
+        }
+        on = format!("{db}.{}", v.on);
+    }
+    Ok(())
+}
 pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let srv = cx.srv;
     let from = get(body, b"aggregate").and_then(|e| e.as_str());
@@ -2396,7 +2759,9 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     {
         return err(167, "Cannot override a view's default collation");
     }
-    collate("aggregate", body, coll.as_deref())?;
+    // a change stream does not take on the collation of its collection
+    let stream = p.items().next().is_some_and(|s| s.t == DOC && get(s.v, b"$changeStream").is_some());
+    collate("aggregate", body, coll.as_deref().filter(|_| !stream))?;
     let rule = collation::current();
     let at = At { db: cx.db, coll: from };
     // MongoDB looks at the names of the stages first
@@ -2418,6 +2783,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
             return err(167, format!("Cannot override a view's default collation{ns}"));
         }
     }
+    read.iter().filter(|r| r.2 == "find").try_for_each(|r| deep(cx, &r.0, &r.1, &mut vec![]))?;
     if srv.auth {
         may_run(cx, &stages, &at)?;
     }
@@ -2451,13 +2817,13 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         let s = Stream::open(&srv.db, cx.db, from, &get(e, b"").unwrap())?;
         follow::check_stages(&p)?;
         stages.remove(0);
-        return Ok((Agg::follow(Tap::Stream(Box::new(s)), stages), ns));
+        return Ok((Agg::follow(Tap::Stream(Box::new(s.filtered(stages.first()))), stages)?, ns));
     }
     if cx.db == "local" && from == Some("oplog.rs") && srv.db.log.replicated() && !stages.first().is_some_and(Stage::source) {
         let first = p.items().next().and_then(|s| get(s.v, b"$match")).filter(|m| m.t == DOC).map_or(EMPTY, |m| m.v);
         let hint = opt_doc(body, "hint");
         let t = follow::Oplog::open(&srv.db, first, opt_int(hint, "$natural", 1) < 0, opt_bool(body, "tailable", false))?;
-        return Ok((Agg::follow(Tap::Oplog(t), stages), ns));
+        return Ok((Agg::follow(Tap::Oplog(t), stages)?, ns));
     }
     shard::reads(cx.db, &p)?;
     let ours = shard::narrow(M::True);
@@ -2482,7 +2848,7 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if opt_bool(cx.body, "explain", false) {
         if get(cx.body, b"writeConcern").is_some() {
-            return err(9, "Aggregation explain does not support the 'writeConcern' option");
+            return err(PARSE, "Aggregation explain does not support the 'writeConcern' option");
         }
         return explain::explain_of(cx, cx.body, true, o);
     }
@@ -2495,10 +2861,14 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"pipeline").is_none() {
         return err(40414, "BSON field 'aggregate.pipeline' is missing but a required field");
     }
-    let Some(c) = get(cx.body, b"cursor") else {
-        stage::listed(&get(cx.body, b"pipeline").unwrap_or(El::MISSING))?;
-        return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument");
-    };
+    let p = get(cx.body, b"pipeline").unwrap_or(El::MISSING);
+    if p.t != ARRAY {
+        return err(TYPE, "A pipeline must be an array of objects");
+    }
+    if p.items().any(|s| s.t != DOC) {
+        return err(TYPE, "Each element of the 'pipeline' array must be an object");
+    }
+    let Some(c) = get(cx.body, b"cursor") else { return err(PARSE, "The 'cursor' option is required, except for aggregate with the explain argument") };
     if c.t != DOC {
         return err(TYPE, "cursor field must be missing or an object");
     }
@@ -2548,9 +2918,9 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let coll = find_any(&cx.srv.db, &cx.run, &ns)?;
     collate("count", cx.body, coll.as_deref())?;
-    let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))).map_err(|e| no_builtin(e, "count", &ns))?;
+    let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))).map_err(|e| no_builtin(e, "count", &ns))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, ..Default::default() };
-    absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
+    fits(&q.filter, coll.as_deref(), &cx.ns()?, false)?;
     let n = match coll {
         Some(c) if c.is_view() => {
             let (mut n, most) = (-q.skip, if q.limit > 0 { q.limit } else { i64::MAX });
@@ -2575,9 +2945,18 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let coll = find_any(&cx.srv.db, &cx.run, &ns)?;
     collate("distinct", cx.body, coll.as_deref())?;
-    let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))).map_err(|e| no_builtin(e, "distinct", &ns))?;
-    let q = Query { filter, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
-    absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
+    let mut hint = hint(cx.body)?;
+    // of several indexes with the same keys, MongoDB takes the first here
+    if let (Some(h), Some(c)) = (hint.as_ref().and_then(|h| get(h, b"")).filter(|h| h.t == DOC), coll.as_ref().filter(|c| !c.is_view())) {
+        let c = c.look()?;
+        let mut same = c.ready().filter(|i| !i.def.hidden && El { t: DOC, key: b"", v: &i.def.key_doc }.same(&h));
+        if let (Some(i), Some(_)) = (same.next(), same.next()) {
+            hint = Some(oplog::doc(|o| o.str("", &i.def.name)));
+        }
+    }
+    let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))).map_err(|e| no_builtin(e, "distinct", &ns))?;
+    let q = Query { filter, hint, fields: Some(vec![key.into()]), ..Default::default() };
+    fits(&q.filter, coll.as_deref(), &cx.ns()?, false)?;
     if coll.is_some() && !matches!(q.filter, M::True) {
         field_path(key)?;
     }
@@ -2601,7 +2980,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         });
         fits()
     };
-    let view = coll.as_ref().is_some_and(|c| c.is_view());
+    let (view, series) = coll.as_ref().map_or((false, false), |c| (c.is_view(), c.series));
     if view {
         through(cx, q.filter, &mut |d| take(d))?;
     } else if let Some(c) = coll {
@@ -2626,7 +3005,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(v) = cx.run.view.as_ref().filter(|v| v.told) {
         o.raw(TS, b"atClusterTime", &v.snap.ts.to_le_bytes());
     }
-    if view {
+    if view || series {
         o.i32("ok", 1);
         cx.ok = true;
     }
@@ -2725,15 +3104,18 @@ pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]
     }
 }
 fn writable(cx: &Cx) -> Res<()> {
-    let name = cx.arg.as_str().unwrap();
-    if cx.db == "local" && name == "oplog.rs" && cx.srv.db.log.replicated() {
+    may_write(cx, cx.db, cx.arg.as_str().unwrap())
+}
+/// Can clients write to this collection at all?
+pub fn may_write(cx: &Cx, db: &str, name: &str) -> Res<()> {
+    if db == "local" && name == "oplog.rs" && cx.srv.db.log.replicated() {
         return err(73, "cannot write to local.oplog.rs");
     }
     // what a collection with a new shard key is called while it is filled
     let filling = mesh::part() == Part::Shard && name.starts_with("system.resharding.");
     match name {
-        "system.profile" | "system.views" => err(73, format!("cannot write to {}.{name}", cx.db)),
-        _ if name.starts_with("system.") && !crate::store::plain_system(cx.db, name) && !filling => err(73, format!("Invalid system namespace: {}.{name}", cx.db)),
+        "system.profile" | "system.views" => err(73, format!("cannot write to {db}.{name}")),
+        _ if name.starts_with("system.") && !crate::store::plain_system(db, name) && !filling => err(73, format!("Invalid system namespace: {db}.{name}")),
         _ => Ok(()),
     }
 }
@@ -2744,13 +3126,23 @@ pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> 
     }
     let o = c.options();
     let doc = match &o.series {
-        Some(s) => Cow::Owned(s.arrange(doc)?),
+        Some(s) => Cow::Owned(s.arrange(doc, old.is_none())?),
         None => Cow::Borrowed(doc),
     };
     if !unchecked {
         o.admit(&doc, old, &c.ns)?;
     }
     Ok(doc)
+}
+/// Refuses a `$text` without a collection, and `$where` on time series, and there `$near` too where nothing is ordered.
+fn fits(m: &M, c: Option<&Coll>, ns: &str, ordered: bool) -> Res<()> {
+    if !ordered && c.is_some_and(|c| c.series) {
+        query::orderless(m)?;
+    }
+    if c.is_some_and(|c| c.series) && m.any(&|m| matches!(m, M::Where(_))) {
+        return bad(query::NO_WHERE);
+    }
+    absent(m, c.as_ref(), ns)
 }
 /// Refuses the changes a time series does not take: it has too many documents to look at each one's measurements.
 fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, upsert: bool) -> Res<()> {
@@ -2770,9 +3162,14 @@ fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, upsert: bool
         return invalid("Cannot perform an update on a time-series collection using a replacement document");
     }
     let Some(meta) = &s.meta else { return invalid(format!("Cannot perform an {name} on a time-series collection that does not have a metaField")) };
+    for op in ["$expr", "$where"] {
+        if m.any(&|m| if op == "$expr" { matches!(m, M::Expr(_)) } else { matches!(m, M::Where(_)) }) {
+            return invalid(format!("Cannot use {op} when performing an update or delete on a time-series collection"));
+        }
+    }
     let mut f = vec![];
     crate::plan::filter_fields(m, &mut f);
-    if m.has_expr() || f.iter().any(|f| !s.is_meta(f)) {
+    if f.iter().any(|f| !s.is_meta(f)) {
         return invalid(format!("Cannot perform an update or delete on a time-series collection when querying on a field that is not the metaField '{meta}'"));
     }
     let renamed = |x: &El| x.key == b"$rename" && x.items().any(|y| y.as_str().is_some_and(|to| !s.is_meta(to)));
@@ -2815,6 +3212,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             c
         }
     };
+    let stamp = stamp && !c.series;
     let view = cx.run.view.clone();
     // taken from docs, and to be stored one by one
     let mut left: VecDeque<(usize, &[u8])> = VecDeque::new();
@@ -2953,11 +3351,10 @@ struct Changed {
 }
 /// Stores a document's new version. `by`: the command, and whether it may leave documents invalid.
 /// `wrote`: it counts as a change even when the document is the same. The oplog and change streams then tell it.
-fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], wrote: bool, by: (&str, bool)) -> Res<Changed> {
-    if new == old && !(wrote && d.db.log.replicated()) {
-        if wrote {
-            fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
-        }
+/// `whole`: it was given as a whole, and then a validator sees it even when it is the same.
+fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], (wrote, whole): (bool, bool), by: (&str, bool)) -> Res<Changed> {
+    let seen = || d.c.choosy.load(Acquire) && d.c.options().validates();
+    if new == old && !(wrote && d.db.log.replicated()) && !((whole || wrote) && seen()) {
         return Ok(Changed { modified: false });
     }
     let new = fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
@@ -2967,10 +3364,14 @@ fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], wrote: bool, by: (&str,
 }
 /// An error that carrying out a change met, in MongoDB's words.
 fn refused(e: Err, by: &str) -> Err {
-    if e.code == CONFLICT || e.msg.starts_with("Plan executor error") { e } else { e.writing(by) }
+    if e.code == CONFLICT || e.msg.contains("is a capped collection. Writes in") || e.msg.starts_with("Cannot remove from a capped") || e.msg.starts_with("Plan executor error") { e } else { e.writing(by) }
 }
-fn no_expr(filter: &M) -> Res<()> {
-    if filter.computes() { err(224, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
+/// A filter as it was written: MongoDB refuses $expr here even when it is a constant.
+fn no_expr(filter: Option<El>) -> Res<()> {
+    fn there(d: &[u8]) -> bool {
+        iter(d).any(|e| e.key == b"$expr" || matches!(e.key, b"$and" | b"$or" | b"$nor") && e.items().any(|x| there(x.v)))
+    }
+    if filter.is_some_and(|f| f.t == DOC && there(f.v)) { err(224, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
 }
 /// The sort of a statement that changes one document.
 fn first_by(d: &[u8]) -> Res<expr::SortSpec> {
@@ -2982,7 +3383,7 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
     let by = if cx.name.starts_with("find") { "findAndModify" } else { "update" };
     let new = u.upsert(&q.filter).map_err(|e| refused(e, by))?;
     let id = get(&new, b"_id").unwrap();
-    if id.t == ARRAY && matches!(u, Update::Replace(_)) {
+    if id.t == ARRAY && matches!(u, Update::Replace(..)) {
         return err(54, format!("Plan executor error during {by} :: caused by :: After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant."));
     }
     check_id(&id).map_err(|e| refused(e, by))?;
@@ -3000,10 +3401,13 @@ fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> 
         cx.run.changes += 1;
         return Ok(Some(new));
     }
+    let looked = (cx.run.keys, cx.run.docs);
     loop {
         let mut d = c.change()?;
         check_live(&c)?;
-        if exec::exists_locked(db, &c, &d, q, &mut cx.run)? {
+        let there = exec::exists_locked(db, &c, &d, q, &mut cx.run)?;
+        (cx.run.keys, cx.run.docs) = looked; // this second look is our own
+        if there {
             oplog::marks(was); // it will be changed instead
             return Ok(None);
         }
@@ -3028,6 +3432,10 @@ pub struct Wrote {
     pub modified: i64,
     /// The _id of the document an upsert made.
     pub made: Option<V<'static>>,
+}
+fn not_stable(name: &str) -> Err {
+    let msg = format!("Provided apiStrict:true, but the command {name} is not in API Version 1. Information on supported commands and migrations in API Version 1 can be found at https://dochub.mongodb.org/core/manual-versioned-api.");
+    Err { code: 323, msg, extra: vec![] }
 }
 /// What a command calls the parts of an update or delete.
 pub struct Names {
@@ -3061,6 +3469,9 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let by = ("update", opt_bool(cx.body, "bypassDocumentValidation", false));
             let mut vars = cx.vars(cx.body)?;
             let constants = get(s, at.c).filter(|c| c.t != NULL);
+            if constants.is_some() && get(s, at.u).is_some_and(|u| u.t != ARRAY) {
+                return err(51198, "Constant values may only be specified for pipeline updates");
+            }
             let mut filter = match constants {
                 None => cx.filter(get(s, at.q))?,
                 Some(c) => {
@@ -3068,7 +3479,8 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                     let own = c.items().map(|e| Ok((query::key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
                     vars.retain(|v| own.iter().all(|o| o.0 != v.0));
                     vars.extend(own);
-                    query::parse_filter(get(s, at.q).map_or(EMPTY, |q| q.v))?
+                    expr::set_known(&vars);
+                    cx.filter_with(get(s, at.q), Some(&vars))?
                 }
             };
             if !vars.is_empty() {
@@ -3077,21 +3489,31 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let Some(u) = get(s, at.u) else { return err(40414, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
             let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
             let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
-            if constants.is_some() && !matches!(u, Update::Pipe(_)) {
-                return err(51198, "Constant values may only be specified for pipeline updates");
+            if matches!(u, Update::Pipe(_)) || get(s, b"arrayFilters").is_some() {
+                status::note_update(cx.name, matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
+            }
+            if let Update::Replace(_, stamp) = &mut u {
+                *stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
             }
             u.bind(&vars);
             let many = opt_bool(s, "multi", false);
             shard::many(many);
             let up = opt_bool(s, "upsert", false);
+            // what to insert may come along, for when the pipeline finds nothing to change
+            let supplied = match constants.and_then(|c| get(c.v, b"new")).filter(|n| n.t == DOC) {
+                _ if !opt_bool(s, "upsertSupplied", false) => None,
+                _ if !up => return err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation"),
+                None => return err(PARSE, "the parameter 'upsertSupplied' is set to 'true', but no document was supplied"),
+                Some(n) => Some(Update::Replace(n.v.to_vec(), !opt_bool(cx.body, "bypassEmptyTsReplacement", false))),
+            };
             if let Some(c) = coll.filter(|c| c.series) {
                 series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;
             }
-            if many && matches!(u, Update::Replace(_)) {
+            if many && matches!(u, Update::Replace(..)) {
                 return err(PARSE, "multi update is not supported for replacement-style update");
             }
             if up {
-                no_expr(&filter)?;
+                no_expr(get(s, at.q))?;
             }
             let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(s)))?;
             natural(&sort, s)?;
@@ -3116,7 +3538,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         let mut changed = 0;
                         exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
                             let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
-                            changed += (put(d, rid, old, &new, wrote, by)?.modified | wrote) as i64;
+                            changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)?.modified | wrote) as i64;
                             hits += 1;
                             Ok(())
                         })
@@ -3124,7 +3546,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                         modified = changed;
                     } else if let Some(x) = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
                         let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
-                        Ok(put(d, rid, old, &new, wrote, by)?.modified | wrote)
+                        Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)?.modified | wrote)
                     })
                     .map_err(|e| refused(e, by.0))?
                     {
@@ -3135,7 +3557,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                 if hits > 0 || !up {
                     return Ok(Wrote { n: hits, modified, made: None });
                 }
-                if let Some(new) = upsert(cx, ns, &u, &q)? {
+                if let Some(new) = upsert(cx, ns, supplied.as_ref().unwrap_or(&u), &q)? {
                     let id = get(&new, b"_id").unwrap();
                     return Ok(Wrote { n: 1, modified: 0, made: Some(V::new(id.t, id.v)) });
                 }
@@ -3169,8 +3591,14 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             work::lone();
         }
         cx.parts += 1;
-        let did = |r: &Res<Wrote>| r.as_ref().map_or(([0; 3], 0), |w| ([w.made.is_some() as i64, w.n - w.made.is_some() as i64, 0], w.modified));
-        match admin::each(cx, s, |cx| cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i)), did) {
+        let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
+        let r = cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i));
+        if let Some(start) = start {
+            let new = r.as_ref().map_or((0, 0, 0), |w| (w.made.is_some() as i64, w.n, w.modified));
+            (cx.did, cx.nmod) = ([nups as i64 + new.0, n - nups as i64 + new.1 - new.0, 0], modified + new.2);
+            admin::profile_part(cx, s, start.elapsed(), r.as_ref().err());
+        }
+        match r {
             Ok(w) => {
                 n += w.n;
                 modified += w.modified;
@@ -3222,8 +3650,11 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             let q = Query { filter: cx.filter(get(s, q))?, hint: hint(s)?, ..Default::default() };
             let db = &cx.srv.db;
             let coll = find_coll(db, &cx.run, ns)?;
-            absent(&q.filter, coll.as_ref(), ns)?;
+            fits(&q.filter, coll.as_deref(), ns, false)?;
             let Some(c) = coll else { return Ok(()) };
+            if c.capped.is_some() && cx.run.view.as_ref().is_some_and(|v| v.txn.is_some()) {
+                return err(20, format!("Cannot remove from a capped collection in a multi-document transaction: {ns}"));
+            }
             if !many {
                 *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old)).map_err(|e| refused(e, "delete"))?.is_some() as i64;
                 return Ok(());
@@ -3252,31 +3683,26 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
 }
 fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
-    let name = cx.arg.as_str().unwrap();
     if let Some(r) = users::write(cx, o) {
         return r;
     }
-    if name != "system.profile" {
-        writable(cx)?;
-    }
+    writable(cx)?;
     let ordered = cx.ordered();
     let mut n = 0i64;
     let mut errs = WriteErrors::default();
     let mut all = cx.many("deletes")?.enumerate().peekable();
     while let Some((i, s)) = all.next() {
         cx.parts += 1;
+        let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
         let many = opt_int(s, "limit", 0) != 1; // MongoDB takes what isn't a number for 0
         if i == 0 && all.peek().is_none() && !many {
             work::lone();
         }
-        let mut one = 0;
-        let run = |cx: &mut Cx| {
-            cx.meant("collectionUUID", &ns)?;
-            cx.vars(cx.body)?;
-            delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut one).map(|_| one)
-        };
-        let r = admin::each(cx, s, run, |r| ([0, 0, *r.as_ref().unwrap_or(&0)], 0));
-        n += one;
+        let r = cx.meant("collectionUUID", &ns).and_then(|_| cx.vars(cx.body)).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n));
+        if let Some(start) = start {
+            cx.did[2] = n;
+            admin::profile_part(cx, s, start.elapsed(), r.as_ref().err());
+        }
         if let Err(e) = r {
             errs.add(i, e)?;
             if ordered {
@@ -3291,25 +3717,57 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.put_n(n, errs, o);
     Ok(())
 }
-fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let (b, ns) = (cx.body, cx.ns()?);
-    writable(cx)?;
-    work::lone();
-    let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
-    collate("findAndModify", b, coll.as_deref())?;
-    let by = ("findAndModify", opt_bool(b, "bypassDocumentValidation", false));
-    cx.vars(b)?;
-    let filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
-    if let Some(c) = coll.filter(|c| c.series) {
-        series(&c, "update", &filter, get(b, b"update").as_ref(), false, false)?;
+/// Checks what one statement of an update or delete asks for.
+pub fn statement(name: &str, s: &[u8]) -> Res<()> {
+    let update = name == "update";
+    for e in iter(s) {
+        match e.key {
+            b"q" | b"hint" => {}
+            b"u" | b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sampleId" if update => {}
+            b"sort" if update => {
+                if opt_bool(s, "multi", false) {
+                    return err(PARSE, "Cannot specify sort with multi=true");
+                }
+            }
+            b"limit" | b"sampleId" if !update => {}
+            b"collation" => {}
+            k => return err(40415, format!("BSON field '{name}.{name}s.{}' is an unknown field.", String::from_utf8_lossy(k))),
+        }
     }
+    check::statement(name, s)
+}
+/// Checks an update or delete that is to be explained, which has only one statement.
+pub fn explained(cx: &Cx, name: &str, all: &[Vec<u8>]) -> Res<()> {
+    let s = match all {
+        [] => return err(16, format!("Write batch sizes must be between 1 and {MAX_WRITES}. Got 0 operations.")),
+        [s] => s,
+        _ => return err(16, "explained write batches must be of size 1"),
+    };
+    statement(name, s)?;
+    if name == "update" {
+        let u = get(s, b"u").unwrap_or(El::MISSING);
+        cx.vars(cx.body)?;
+        let u = Update::parse(&u, get(s, b"arrayFilters"))?;
+        if opt_bool(s, "multi", false) && matches!(u, Update::Replace(..)) {
+            return err(PARSE, "multi update is not supported for replacement-style update");
+        }
+    }
+    Ok(())
+}
+/// What a findAndModify makes of the document it finds; None when it removes it.
+pub fn modification(cx: &Cx, b: &[u8]) -> Res<Option<Update>> {
     let (remove, new, up) = (opt_bool(b, "remove", false), opt_bool(b, "new", false), opt_bool(b, "upsert", false));
     let u = match get(b, b"update") {
         Some(_) if remove => return err(PARSE, "Cannot specify both an 'update' and 'remove'=true"),
         _ if remove && get(b, b"arrayFilters").is_some() => return err(PARSE, "Cannot specify 'arrayFilters' and 'remove'=true"),
+        Some(u) if u.t == ARRAY && get(b, b"arrayFilters").is_some() => return err(PARSE, "Cannot specify 'arrayFilters' and a pipeline update"),
         Some(u) => {
             let vars = cx.vars(b)?;
             let mut u = Update::parse(&u, get(b, b"arrayFilters"))?;
+            status::note_update(cx.name, matches!(u, Update::Pipe(_)), get(b, b"arrayFilters").is_some());
+            if let Update::Replace(_, stamp) = &mut u {
+                *stamp = !opt_bool(b, "bypassEmptyTsReplacement", false);
+            }
             u.bind(&vars);
             Some(u)
         }
@@ -3319,6 +3777,25 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if remove && (up || new) {
         return err(PARSE, if up { "Cannot specify both 'upsert'=true and 'remove'=true " } else { "Cannot specify both 'new'=true and 'remove'=true; 'remove' always returns the deleted document" });
     }
+    Ok(u)
+}
+fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let (b, ns) = (cx.body, cx.ns()?);
+    writable(cx)?;
+    work::lone();
+    let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
+    collate("findAndModify", b, coll.as_deref())?;
+    let by = ("findAndModify", opt_bool(b, "bypassDocumentValidation", false));
+    cx.vars(b)?;
+    let filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
+    if let Some(c) = coll.filter(|c| c.series) {
+        if !is_empty(opt_doc(b, "sort")) && !is_empty(opt_doc(b, "query")) {
+            return invalid("Cannot perform a findAndModify with a query and sort on a time-series collection.");
+        }
+        series(&c, "update", &filter, get(b, b"update").as_ref(), false, false)?;
+    }
+    let u = modification(cx, b)?;
+    let (remove, new, up) = (u.is_none(), opt_bool(b, "new", false), opt_bool(b, "upsert", false));
     may_modify(cx)?;
     let read = || match get(b, b"fields") {
         Some(p) if p.t == DOC && !is_empty(p.v) => expr::folding("", || Proj::parse(p.v, true)).map(Some),
@@ -3333,7 +3810,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return bad("cannot use a positional projection and return the new document");
     }
     if up {
-        no_expr(&filter)?;
+        no_expr(get(b, b"query"))?;
     }
     let (sort, more) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(b)))?;
     natural(&sort, b)?;
@@ -3351,6 +3828,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         // the answer to a retry may need the document as it was
         oplog::marks(if new { oplog::MODIFY | oplog::AFTER } else { oplog::MODIFY });
     }
+    let changed = std::cell::Cell::new(false);
     loop {
         let mark = o.len();
         let mut hit = false;
@@ -3372,9 +3850,10 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     return d.remove(rid, old);
                 };
                 let (doc, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
+                changed.set(doc != old);
                 o.raw(DOC, b"value", &[]);
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
-                put(d, rid, old, &doc, wrote, by)?;
+                put(d, rid, old, &doc, (wrote, u.replaces(old)), by)?;
                 Ok(())
             })
             .map_err(|e| refused(e, by.0))?
@@ -3383,6 +3862,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if hit {
             cx.nret = 1;
             cx.did[if remove { 2 } else { 1 }] = 1;
+            cx.nmod = changed.get() as i64;
             cx.did(0);
             return Ok(());
         }

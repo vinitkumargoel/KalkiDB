@@ -59,7 +59,7 @@ CASES = [
 | `area`, `feature`, `name` | Area and feature as spelled in `features.json`. `name` is unique for the feature within a file. A module names features that are missing there in `FEATURES = {"area": ["feature"]}`. |
 | `setup` | Collections to make: `{"c": [documents]}` or `{"c": {"options": {...}, "docs": [...], "indexes": [{"key": {"a": 1}, "name": "a_1"}]}}`. `options` go to `create`. |
 | `steps` | What to run, in order. See below. |
-| `on` | Servers it needs: `"single"` (default), `"replset"` (one member), `"replset3"`, `"sharded"`, `"auth"` (with TLS offered). |
+| `on` | Servers it needs: `"single"` (default), `"replset"` (one member), `"replset3"`, `"testing"` (one member that takes test commands such as `configureFailPoint`), `"sharded"`, `"auth"` (with TLS offered). |
 | `fails` | `True` if MongoDB refuses a step on purpose. Without it, an error from MongoDB, `writeErrors` included, is reported as a mistake in the case. `"lost"`: MongoDB closes the connection, as after `shutdown`. `"maybe"`: whatever MongoDB answers is right. Steps after a refused one still run. |
 | `unordered` | `True` if documents may come back in any order. |
 | `ignore`, `only` | Dotted paths to leave out of every reply, or the only ones to compare. `*` stands for any key or array position. |
