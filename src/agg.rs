@@ -914,6 +914,7 @@ impl Agg {
         }
         let find = |env: &Env, n: &str| crate::exec::find_any(env.db, env.run, &format!("{}.{n}", env.dbname));
         let mut coll = from.map(|n| find(env, n)).transpose()?.flatten();
+        let mut asks = asked(&mut stages);
         if let (Some(Stage::Match(m)), Some(n)) = (stages.first(), from) {
             if m.has_text() && coll.as_ref().is_some_and(|c| c.is_view()) {
                 return err(17313, "$match with $text is only allowed as the first pipeline stage");
@@ -934,8 +935,7 @@ impl Agg {
             coll = find(env, &v.on)?;
         }
         // What the query engine can do itself: filter, order, skip and limit.
-        let asks = stages.iter().map(|s| if let Stage::Step(s) = s { s.asks() } else { 0 }).fold(0, |a, b| a | b);
-        stages.retain(|s| !matches!(s, Stage::Step(s) if s.asks() != 0));
+        asks |= asked(&mut stages);
         let mut q = Query { hint, asks, ..Default::default() };
         let mut f = vec![];
         while let Some(Stage::Match(_)) = stages.first() {
@@ -1204,4 +1204,15 @@ pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
 }
 pub fn bind(stages: &mut [Stage], vars: &[(String, V<'static>)]) {
     stages.iter_mut().for_each(|s| s.bind(vars));
+}
+
+/// Takes out the stages that only say what `$meta` asks for, and gives that.
+fn asked(stages: &mut Vec<Stage>) -> u8 {
+    let mut all = 0;
+    stages.retain(|s| {
+        let asks = if let Stage::Step(s) = s { s.asks() } else { 0 };
+        all |= asks;
+        asks == 0
+    });
+    all
 }

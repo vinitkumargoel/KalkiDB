@@ -78,7 +78,7 @@ pub fn parse(e: &El) -> Res<Ex> {
         "geoNearDistance" if known() & GEO == 0 => return missing("$geoNear distance"),
         "geoNearPoint" if known() & GEO == 0 => return missing("$geoNear point"),
         "geoNearDistance" | "geoNearPoint" => ask(GEO),
-        "textScore" | "score" | "scoreDetails" => ask(TEXT),
+        "textScore" | "score" | "scoreDetails" => ask(TEXT & known()),
         "searchRootDocumentId" => return missing("$search root document id"),
         "stream" => return err(9692105, "Unsupported $meta field: stream"),
         "sortKey" if known() & SORT == 0 && known() & (FIND | FRESH) != 0 => {
@@ -99,6 +99,9 @@ pub fn parse(e: &El) -> Res<Ex> {
 /// The sort key for `{field: {$meta: ...}}`.
 pub fn sort_path(m: &El) -> Res<Path> {
     let by = |s: &str| Ok(Path { s: s.into(), segs: vec![s.as_bytes().into()] });
+    if matches!(m.as_str(), Some("score" | "textScore")) {
+        ask(TEXT & known());
+    }
     match m.as_str() {
         Some("score") if known() & (SCORE | TEXT) != 0 => by("\0score"),
         Some("textScore") if known() & TEXT != 0 => by("\0textScore"),
