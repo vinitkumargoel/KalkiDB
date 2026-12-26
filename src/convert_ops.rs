@@ -7,6 +7,7 @@ use crate::ejson::wrong;
 use crate::err::*;
 use crate::expr::{Ctx, Ex};
 use crate::ops::{Call, Op, fault, list, named};
+use std::cell::RefCell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const OPS: &[Op] = &[
@@ -202,7 +203,17 @@ fn nothing(op: &'static Op, e: &El, msg: &str, code: i32) -> Res<Ex> {
     if is_empty(e.v) { Ok(Call::new(op, vec![]).fold()) } else { err(code, msg) }
 }
 fn uuid() -> V<'static> {
-    let mut b = random_bytes::<16>();
+    thread_local! {
+        /// Random bytes for the next ones, as asking the system for few or for many takes about as long.
+        static POOL: RefCell<([u8; 256], usize)> = const { RefCell::new(([0; 256], 256)) };
+    }
+    let mut b = POOL.with_borrow_mut(|(pool, used)| {
+        if *used == pool.len() {
+            (*pool, *used) = (random_bytes(), 0);
+        }
+        *used += 16;
+        <[u8; 16]>::try_from(&pool[*used - 16..*used]).unwrap_or_default()
+    });
     b[6] = b[6] & 0x0F | 0x40;
     b[8] = b[8] & 0x3F | 0x80;
     let mut o = vec![16, 0, 0, 0, UUID];

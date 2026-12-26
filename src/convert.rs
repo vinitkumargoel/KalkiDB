@@ -9,6 +9,7 @@ use crate::err::*;
 use crate::json_text;
 use crate::show::{dec_string, general, put_f64, put_int};
 use crate::zone::Zone;
+use std::io::Write as _;
 
 /// The type to convert to, and how.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -52,7 +53,7 @@ pub fn convert<'a>(v: V<'a>, how: &How) -> Res<V<'a>> {
         }
         (DOUBLE, _) => V::f64(double(&e, how)?),
         (DEC, STR) if how.base.is_none() => V::dec(read_dec(e.str_bytes())?),
-        (DEC, DOUBLE) => V::dec(Dec::from_f64(e.as_f64())),
+        (DEC, DOUBLE) => V::dec(decimal(e.as_f64())),
         (DEC, I32 | I64 | BOOL | DATE | STR) => V::dec(Dec::int(long(&e, how)?)),
         (DATE, STR) => V::date(date_text::read(e.str_bytes(), None, &Zone::Utc)?),
         (DATE, I64 | DOUBLE | DEC) => V::date(long(&e, how)?),
@@ -63,6 +64,23 @@ pub fn convert<'a>(v: V<'a>, how: &How) -> Res<V<'a>> {
         (ARRAY | DOC, STR) => json_text::read(e.str_bytes(), how.to)?,
         (to, t) => return unsupported(t, to),
     })
+}
+/// A double as a decimal of 15 digits.
+fn decimal(d: f64) -> Dec {
+    if !d.is_finite() || d.fract() == 0.0 {
+        return Dec::from_f64(d);
+    }
+    // d.dddddddddddddde-x, straight from the stack
+    let mut text = [0u8; 32];
+    let mut rest = &mut text[..];
+    if write!(rest, "{:.14e}", d.abs()).is_err() {
+        return Dec::from_f64(d);
+    }
+    let left = rest.len();
+    let text = &text[..32 - left];
+    let digits = |b: &[u8]| b.iter().filter(|c| c.is_ascii_digit()).fold(0, |n, c| n * 10 + (c - b'0') as u64);
+    let exp = digits(&text[17..]) as i32;
+    Dec::Num { neg: d < 0.0, coef: digits(&text[..16]) as u128, exp: if text[17] == b'-' { -exp } else { exp } - 14 }
 }
 pub fn unsupported<T>(from: u8, to: u8) -> Res<T> {
     failed(format!("Unsupported conversion from {} to {} {NO_ERROR}", type_name(from), type_name(to)))
