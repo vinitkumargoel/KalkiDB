@@ -1,0 +1,28 @@
+# How SandpiperDB is tested
+
+Most of these are Python programs and need `pip install pymongo`. The first lines of each say how to run it. Start with these two:
+
+```bash
+cargo test
+python3 tests/harness/run.py      # every feature, compared with a real MongoDB 9.0.9 that it downloads (Linux on x86-64)
+```
+
+| Test | What it does |
+| --- | --- |
+| `tests/compare.py` | sends the same random commands to SandpiperDB and MongoDB and compares the answers |
+| `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
+| `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on SandpiperDB and MongoDB and compared |
+| `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write |
+| `tests/fuzz.py` | sends damaged messages |
+| `tests/stress.py` | many clients changing the same data, then checks the totals |
+| `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
+| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
+| `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
+| `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
+| `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
+| `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
+| `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
+| `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
+| `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
+| `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |
+| `tests/harness/speed.py` | compares the speed and memory of two builds, or of a build and MongoDB, with one kind of query at a time and under load |
