@@ -122,6 +122,8 @@ pub struct Query {
     pub bounds: Option<Box<[Vec<u8>; 2]>>,
     /// What `$meta` wants to know of each document.
     pub asks: u8,
+    /// All records that can match, in the order of the collection: they are read when the plan would be to go through all of it.
+    pub among: Option<Vec<u32>>,
 }
 impl Query {
     /// Does it leave all to the server: which documents, in what order and how to find them?
@@ -136,7 +138,7 @@ impl Query {
 }
 impl Default for Query {
     fn default() -> Query {
-        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None, asks: 0 }
+        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None, asks: 0, among: None }
     }
 }
 
@@ -188,6 +190,8 @@ pub struct Scan {
     /// What a $text has found.
     hits: Option<Box<Hits>>,
     asked: Asked,
+    /// The only records that a scan has to look at.
+    among: Option<Vec<u32>>,
 }
 /// The megabytes of the log that a scan has had read ahead. After updates, documents next to each other lie far apart, and
 /// asking again at every jump would cost more than reading them.
@@ -216,7 +220,7 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), hits: None, asked: Asked::default() }
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), hits: None, asked: Asked::default(), among: None }
     }
     /// The filter for documents found before: a $text need not be evaluated again as long as nothing has changed.
     fn again<'a>(&'a self, d: &Data, run: &Run, m: &'a M) -> &'a M {
@@ -389,6 +393,21 @@ impl Scan {
                                 return Ok(false);
                             }
                         } else if !give(rid, doc, run, &mut self.seen, None)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Access::Scan { .. } if let Some(v) = &self.among => {
+                    let Some(&rid) = v.get(at.n) else {
+                        self.branch += 1;
+                        *at = At::default();
+                        continue;
+                    };
+                    at.n += 1;
+                    left -= per;
+                    if let Some(doc) = d.doc(log, rid) {
+                        run.docs += 1;
+                        if !give(rid, doc, run, &mut self.seen, None)? {
                             return Ok(false);
                         }
                     }
@@ -1198,8 +1217,14 @@ pub struct Cursor {
 impl Cursor {
     pub fn open(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run) -> Res<Cursor> {
         aim(&c, &mut q.filter)?;
-        let plan = make_plan(db, &c, &q, run)?;
-        let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, ver: None, done: false };
+        let mut plan = make_plan(db, &c, &q, run)?;
+        let among = q.among.take().filter(|_| run.view.is_none() && plan.whole(&q));
+        if among.is_some() {
+            plan = Plan { access: Access::Scan { back: false }, sorted: q.sort.is_empty(), lead: None, ..plan };
+        }
+        let mut scan = Scan::new(plan.access.clone(), &q);
+        scan.among = among;
+        let mut cu = Cursor { scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, ver: None, done: false };
         if cu.q.sort.is_empty() && run.view.is_some() && cu.q.filter.near().is_some() {
             cu.sort(db, run, None)?;
         } else if let Some(v) = &run.view {
