@@ -1,5 +1,6 @@
 //! Runs queries: cursors over a plan, and the writes that start from a query.
 use crate::bson::*;
+use crate::collation;
 use crate::err::*;
 use crate::expr;
 use crate::index::NO_RID;
@@ -8,6 +9,7 @@ use crate::plan::{self, Access, Choice, Plan, Want};
 use crate::project::Proj;
 use crate::query::{M, Path};
 use crate::mvcc::{Overlay, Seen, View, WAIT};
+use crate::state::{self, Setting};
 use crate::store::{Coll, Data, Db};
 use crate::work;
 use std::collections::HashSet;
@@ -32,10 +34,16 @@ pub struct Run {
     pub plan_detail: Option<Plan>,
     /// A snapshot to read, instead of the newest versions.
     pub view: Option<View>,
+    /// Query settings that hold for the command.
+    pub settings: Option<Arc<Setting>>,
+    /// Did an index filter decide on the plan?
+    pub filtered: bool,
+    /// Why the command may not write, if it may not.
+    pub blocked: Option<Box<str>>,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, plan: String::new(), plan_detail: None, view: None }
+        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, blocked: None }
     }
 }
 impl Run {
@@ -60,6 +68,13 @@ impl Run {
     pub fn heavy(&mut self) -> Res<()> {
         self.tick(if self.pooled() { 0 } else { self.budget + 1 })
     }
+    /// May the command write to this collection?
+    pub fn free(&self, ns: &str) -> Res<()> {
+        match &self.blocked {
+            Some(why) if state::blocked(ns) => err(371, &**why),
+            _ => Ok(()),
+        }
+    }
     fn saw(&mut self, p: &Plan) {
         if self.plan.is_empty() || self.plan == "IDHACK" {
             self.plan = p.access.summary();
@@ -76,10 +91,12 @@ pub struct Query {
     pub hint: Option<Vec<u8>>, // {"": hint}
     /// Fields read by the caller, for index-only answers.
     pub fields: Option<Vec<String>>,
+    /// The projection, while there are index filters.
+    pub proj: Option<Vec<u8>>,
 }
 impl Default for Query {
     fn default() -> Query {
-        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None }
+        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None }
     }
 }
 
@@ -405,13 +422,31 @@ impl Scan {
     }
 }
 
+/// Is this a collection of the server itself, which notablescan leaves alone?
+fn ours(ns: &str) -> bool {
+    matches!(ns.split('.').next(), Some("admin" | "config" | "local"))
+}
+/// Does the filter ask for something of _id, which always has an index?
+fn by_id(m: &M) -> bool {
+    match m {
+        M::Path(p, _) => p.s == "_id",
+        M::And(v) => v.iter().any(by_id),
+        _ => false,
+    }
+}
 fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
+    let mut only = state::allowed(c, q, run);
     loop {
         let d = c.look()?;
         let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref() };
+        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]) };
         match plan::choose(&d, &w)? {
+            // settings that no plan can follow are passed over
+            Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.1 && !o.0.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
             Choice::Ready(p) => {
+                if crate::params::NO_SCAN.load(Relaxed) && matches!(p.access, Access::Scan { .. }) && hint.is_none() && !matches!(&q.filter, M::True) && !by_id(&q.filter) && !ours(&c.ns) {
+                    return err(291, format!("error processing query: ns={} planner returned error :: caused by :: No indexed plans available, and running with 'notablescan' 2", c.ns));
+                }
                 run.saw(&p);
                 fn used(d: &Data, a: &Access) {
                     match a {
@@ -713,6 +748,13 @@ pub fn emit(doc: &[u8], p: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {
 pub fn find_coll(db: &Db, run: &Run, ns: &str) -> Res<Option<Arc<Coll>>> {
     match &run.view {
         None => db.coll(ns),
+        Some(_) => find_any(db, run, ns)?.map(|c| db.no_view(c)).transpose(),
+    }
+}
+/// The same, but it may be a view.
+pub fn find_any(db: &Db, run: &Run, ns: &str) -> Res<Option<Arc<Coll>>> {
+    match &run.view {
+        None => db.any(ns),
         Some(View { txn: Some(t), snap }) => t.coll(db, ns, snap.ts),
         Some(v) => db.coll_at(ns, v.snap.ts),
     }
@@ -728,7 +770,7 @@ pub fn total(db: &Db, c: &Coll, run: &Run) -> Res<i64> {
 pub struct Target<'a> {
     pub d: &'a mut Data,
     db: &'a Db,
-    c: &'a Coll,
+    pub c: &'a Coll,
     view: Option<&'a View>,
 }
 impl<'a> Target<'a> {
@@ -739,6 +781,9 @@ impl<'a> Target<'a> {
     fn open(&self) -> Res<()> {
         if self.view.is_some() && self.c.capped.is_some() {
             return err(263, format!("Collection '{}' is a capped collection. Writes in transactions are not allowed on capped collections.", self.c.ns));
+        }
+        if self.view.is_some() && self.c.series {
+            return err(263, format!("Cannot write to a time-series collection in a multi-document transaction: {}", self.c.ns));
         }
         if self.view.is_some_and(|v| self.c.drop.load(Acquire) || self.c.altered.load(Acquire) > v.snap.ts) {
             return err(crate::mvcc::CONFLICT, format!("Caused by :: Unable to write to collection '{}' due to catalog changes; please retry the operation :: Please retry your operation or multi-document transaction.", self.c.ns));
@@ -790,9 +835,13 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
     }
     // Straight to one document: the common case.
     while let Some(id) = single_id(&q.filter) {
+        let mut d = c.change()?;
+        if d.loose || !collation::same(d.rule, collation::current()) {
+            drop(d);
+            break;
+        }
         run.plan.clear();
         run.plan.push_str("IDHACK");
-        let mut d = c.change()?;
         check_live(c)?;
         run.keys += 1;
         let Some(rid) = d.find_id(&db.log, &id) else { return Ok(None) };
@@ -801,6 +850,7 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         if !matches!(q.filter, M::Path(..)) && !matches(&q.filter, doc)? {
             return Ok(None);
         }
+        run.free(&c.ns)?;
         let r = f(&mut Target::new(&mut d, db, c, None), rid, doc);
         if matches!(&r, Err(e) if e.code == WAIT) {
             drop(d);
@@ -810,8 +860,11 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         run.changes += 1;
         return r.map(Some);
     }
+    change_first(db, c, q, run, f)
+}
+fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
     loop {
-        let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), fields: None };
+        let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), ..Default::default() };
         let mut cu = Cursor::open(db, c.clone(), q2, run)?;
         let mut hit = NO_RID;
         match cu.each(db, run, &mut |rid, _| {
@@ -836,6 +889,7 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
             run.tick(1)?;
             continue;
         };
+        run.free(&c.ns)?;
         let r = f(&mut Target::new(&mut d, db, c, None), hit, doc);
         if matches!(&r, Err(e) if e.code == WAIT) {
             drop(d);
@@ -853,7 +907,7 @@ fn doc_in(db: &Db, c: &Coll, d: &Data, v: &View, rid: u32) -> Option<Vec<u8>> {
 }
 /// change_one() inside a transaction, where nobody else can change what it sees.
 fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
-    let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), fields: None };
+    let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), ..Default::default() };
     let mut hit = NO_RID;
     Cursor::open(db, c.clone(), q2, run)?.each(db, run, &mut |rid, _| {
         hit = rid;
@@ -926,6 +980,7 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run, f: &mut dyn 
             if !matches(&filter, doc)? {
                 continue;
             }
+            run.free(&c.ns)?;
             match f(&mut Target::new(&mut d, db, c, None), rid, doc) {
                 Err(e) if e.code == WAIT => {
                     (n, wait) = (n - 1, true);
@@ -949,7 +1004,8 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     let m = &q.filter;
     // through the same index: one with gaps would otherwise see less than this does, and the upsert would never end
     let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None };
+    let only = state::allowed(c, q, run);
+    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]) };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
         Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true },
@@ -968,8 +1024,13 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 pub fn begin(run: &mut Run, body: &[u8]) {
+    collation::set(None);
     expr::set_now(now_ms());
     let ms = opt_int(body, "maxTimeMS", 0);
+    limit(run, ms);
+}
+/// Gives the command this long from now on, if ms is not 0.
+pub fn limit(run: &mut Run, ms: i64) {
     if ms > 0 {
         run.deadline = Some(Instant::now() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
     }

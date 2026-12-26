@@ -46,6 +46,19 @@ impl Md5 {
         whole.by_ref().for_each(|b| Self::block(&mut self.h, b));
         self.buf.extend_from_slice(whole.remainder());
     }
+    /// How far it has come, in the form filemd5 hands out: bits in whole blocks, sums, bytes left over.
+    pub fn state(&self) -> Vec<u8> {
+        let whole = self.n - self.buf.len() as u64;
+        let mut o = [&(whole * 8).to_le_bytes()[..], &self.h.map(u32::to_le_bytes).concat(), &(self.buf.len() as u32).to_le_bytes(), &self.buf].concat();
+        o.resize(Self::STATE, 0);
+        o
+    }
+    pub const STATE: usize = 416;
+    pub fn resume(s: &[u8]) -> Option<Md5> {
+        let w = |i: usize| s.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        let left = w(24).filter(|&n| n < 64 && s.len() == Self::STATE)? as usize;
+        Some(Md5 { h: [w(8)?, w(12)?, w(16)?, w(20)?], buf: s[28..28 + left].to_vec(), n: (w(0)? as u64 | (w(4)? as u64) << 32) / 8 + left as u64 })
+    }
     pub fn done(mut self) -> [u8; 16] {
         let bits = self.n * 8;
         let mut end = vec![0x80];
@@ -81,6 +94,7 @@ mod tests {
         for cut in 0..long.len() {
             let mut m = Md5::new();
             m.add(&long[..cut]);
+            m = Md5::resume(&m.state()).unwrap();
             m.add(&long[cut..]);
             assert_eq!(m.done(), md5(long));
         }

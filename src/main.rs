@@ -5,6 +5,7 @@ mod auth;
 mod bson;
 mod btree;
 mod cmd;
+mod collation;
 mod compress;
 mod config;
 mod date;
@@ -19,6 +20,8 @@ mod log;
 mod mvcc;
 mod net;
 mod oplog;
+mod options;
+mod params;
 mod peer;
 mod plan;
 mod project;
@@ -28,10 +31,15 @@ mod repl;
 mod rights;
 mod server;
 mod session;
+mod state;
+mod status;
+mod stem;
 mod store;
+mod text;
 mod tls;
 mod txn;
 mod update;
+mod upkeep;
 mod users;
 mod work;
 
@@ -46,6 +54,7 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --threads <n>      event loops (default: one per core)
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
   --auth             require users to sign in
+  --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
 
 Replica sets (transactions and change streams need one, if only of one member):
   --replSet <name>   be a member of the replica set with this name; replSetInitiate starts it
@@ -72,6 +81,35 @@ fn fail(m: impl std::fmt::Display) -> ! {
     eprintln!("sandpiperdb: {m}");
     std::process::exit(1)
 }
+/// The options in the form of MongoDB's configuration file.
+fn parsed(dir: &str, port: u16, bind: &str, auth: bool, tls: &tls::Options) -> Vec<u8> {
+    use bson::{DOC, Write};
+    let mut o = vec![];
+    let all = o.begin();
+    let net = o.begin_el(DOC, b"net");
+    o.str("bindIp", bind);
+    o.i32("port", port as i32);
+    if !tls.mode.is_empty() {
+        let t = o.begin_el(DOC, b"tls");
+        [("mode", &tls.mode), ("certificateKeyFile", &tls.cert), ("CAFile", &tls.ca), ("CRLFile", &tls.crl)].iter().filter(|x| !x.1.is_empty()).for_each(|(k, v)| o.str(k, v));
+        o.end(t);
+    }
+    o.end(net);
+    if auth {
+        let s = o.begin_el(DOC, b"security");
+        o.str("authorization", "enabled");
+        o.end(s);
+    }
+    let set = params::given();
+    if set.len() > 5 {
+        o.doc("setParameter", &set);
+    }
+    let s = o.begin_el(DOC, b"storage");
+    o.str("dbPath", dir);
+    o.end(s);
+    o.end(all);
+    o
+}
 fn main() {
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let mut max = None;
@@ -91,6 +129,7 @@ fn main() {
             "--auth" => auth = true,
             "--replSet" => set = Some(val()).filter(|s| !s.is_empty()),
             "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--oplogSize needs a number of megabytes")),
+            "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
             "--tlsMode" => tls.mode = val(),
             "--tlsCertificateKeyFile" => tls.cert = val(),
             "--tlsCAFile" => tls.ca = val(),
@@ -128,6 +167,7 @@ fn main() {
             files = r.rlim_max;
         }
     }
+    let parsed = parsed(&dir, port, &bind, auth, &tls);
     let tls = tls::Tls::new(tls).unwrap_or_else(|e| fail(e));
     let start = std::time::Instant::now();
     let bad = |e: std::io::Error| -> ! { fail(format!("{dir}: {e}")) };
@@ -140,18 +180,20 @@ fn main() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
     }
     db.oplog.store(oplog << 20, Release);
+    state::load(&db).unwrap_or_else(|e| fail(format!("{dir}: {}", e.msg)));
     let srv = Arc::new(cmd::Server::new(db, repl, auth, port, tls, max.unwrap_or(i64::MAX).min((files / 5 * 4).min(65536) as i64)));
     let (n, docs) = {
         let c = srv.db.catalog().unwrap();
         (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())
     };
-    eprintln!(
+    let msg = format!(
         "sandpiperdb {}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
         env!("CARGO_PKG_VERSION"),
         start.elapsed().as_millis(),
         if auth { "" } else { ", no sign-in required" }
     );
-    if let Err(e) = net::serve(srv, &bind, threads) {
+    server::say('I', "CONTROL", &msg);
+    if let Err(e) = net::serve(srv, &bind, threads, parsed) {
         fail(format!("{bind}:{port}: {e}"));
     }
 }

@@ -80,6 +80,7 @@ class Answer:
     def __init__(self, kind, value, reply=None, doc=None):
         self.kind, self.value, self.reply, self.doc = kind, value, reply, doc
         self.refused = kind == "refused" or kind == "ok" and isinstance(reply, dict) and bool(reply.get("writeErrors") or reply.get("writeConcernError"))
+        self.told = kind == "ok" and re.match(r'\[?"refused\b', value) is not None   # a case with "call" that caught the error and gave it as its result
     def __eq__(self, o): return (self.kind, self.value) == (o.kind, o.value)
     def __str__(self): return self.value if self.kind == "ok" else f"{self.kind}: {self.value}"
 
@@ -246,6 +247,10 @@ def options(case, step):
     return {**{k: case[k] for k in OPTIONS if k in case}, **{k: step[k] for k in OPTIONS if k in step}}
 def may_fail(case, step): return step.get("fails", case.get("fails", "maybe" if case.get("random") else False))
 
+READS = {"find", "aggregate", "count", "distinct", "getMore", "explain", "listIndexes", "listCollections", "listDatabases"}
+def changes_something(step):
+    """Does a step do more than read? The first read of a transaction does: it begins it."""
+    cmd = step.get("run", step); return "autocommit" in cmd or next(iter(cmd), None) not in READS
 def run_side(process, pair, db, case):
     """The answers of one server: to the setup, to each step, and what is stored at the end."""
     if case.get("alone") and process.proc.poll() is not None and not process.revive(): process.start(); process.tune()   # an earlier case has shut it down
@@ -273,14 +278,18 @@ def run_case(case, pair, db):
     if case.get("loose_ints"):
         for a in (*ours, *real):
             if a: a.value = re.sub(r"(\d)L\b", r"\1", a.value)
-    refused = any(b and b.refused for b in real)
+    refused = any(b and (b.refused or b.told) for b in real)
     seen = [(name, step, b) for (name, step), b in zip(steps, real) if b]
     mistakes = [f"MongoDB: {b} {getattr(b, 'message', '')} at {name}" for name, step, b in seen if b.kind == "lost" and may_fail(case, step) != "lost" or b.refused and not may_fail(case, step)]
     mistakes += [f"marked as fails, but MongoDB does it: {name}" for name, step, b in seen if step.get("fails") is True and b.kind == "ok" and not b.refused]
-    diffs = [{"step": name, "ours": shown(a), "mongodb": shown(b), "silent": a.kind == "ok", "lost": a.kind == "lost", "order": only_order(a, b)} for (name, _), a, b in zip(steps, ours, real) if b and a != b]
+    diffs, missing = [], False
+    for (name, step), a, b in zip(steps, ours, real):
+        if not b or a == b: continue
+        diffs.append({"step": name, "ours": shown(a), "mongodb": shown(b), "silent": a.kind == "ok" and not a.told and not missing, "lost": a.kind == "lost", "order": only_order(a, b)})
+        missing |= a.kind != "ok" and b.kind == "ok" and changes_something(step)   # what differs after this is only its consequence
     if case.get("fails") is True and not refused: mistakes.append("marked as fails, but MongoDB refuses nothing")
     diffs += disagreements(case, ours)
-    return {"status": "fail" if diffs else "pass", "diffs": diffs, "mistakes": mistakes, "refused": refused, "answered": all(a is None or a.kind == "ok" for a in ours)}
+    return {"status": "fail" if diffs else "pass", "diffs": diffs, "mistakes": mistakes, "refused": refused, "answered": all(a is None or a.kind == "ok" and not a.told for a in ours)}
 def shown(a): return (str(a) + (f" ({a.message})" if getattr(a, "message", "") else ""))[:20000]
 def disagreements(case, ours):
     """Steps marked as the same, whose documents differ on our server."""

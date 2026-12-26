@@ -7,7 +7,6 @@ use crate::index::{Index, MAX_KEY, cut_key};
 use crate::log::{Log, Snap};
 use crate::store::{Coll, Data};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -126,21 +125,23 @@ pub struct Overlay {
 #[derive(Default)]
 pub struct Window(Mutex<VecDeque<(Instant, Snap)>>);
 /// minSnapshotHistoryWindowInSeconds.
-pub static WINDOW: AtomicU64 = AtomicU64::new(300);
+fn window() -> u64 {
+    crate::params::int("minSnapshotHistoryWindowInSeconds") as u64
+}
 /// Bytes that remembering replaced versions may take before old ones go early.
 const HISTORY: usize = 64 << 20;
 impl Window {
     /// Everything since the oldest snapshot stays readable, so one now and then is enough.
     pub fn keep(&self, snap: &Snap) {
         let mut w = self.0.lock().unwrap();
-        let apart = Duration::from_millis(WINDOW.load(Relaxed) * 1000 / 16);
+        let apart = Duration::from_millis(window() * 1000 / 16);
         if !apart.is_zero() && w.back().is_none_or(|(t, _)| t.elapsed() > apart) {
             w.push_back((Instant::now(), snap.clone()));
         }
     }
     /// Closes snapshots that are too old, or of which too much has to be remembered.
     pub fn trim(&self, held: usize) {
-        let most = Duration::from_secs(WINDOW.load(Relaxed));
+        let most = Duration::from_secs(window());
         let mut w = self.0.lock().unwrap();
         while w.front().is_some_and(|(t, _)| t.elapsed() > most) {
             w.pop_front();
@@ -211,11 +212,11 @@ impl<'a> Seen<'a> {
         self.d.doc(self.log, rid)
     }
     pub fn find(&self, id: &El) -> Option<u32> {
-        let hash = id.hash();
+        let hash = self.d.by_rule(|| id.hash());
         let own = self.over.and_then(|o| o.ids.get(&hash));
         let gone = self.d.extra.as_ref().and_then(|x| x.removed.get(&hash));
         let now = self.d.find_id(self.log, id);
-        now.iter().chain(own.into_iter().flatten()).chain(gone.into_iter().flatten()).copied().find(|&rid| self.doc(rid).is_some_and(|d| get(d, b"_id").is_some_and(|e| e.same(id))))
+        now.iter().chain(own.into_iter().flatten()).chain(gone.into_iter().flatten()).copied().find(|&rid| self.doc(rid).is_some_and(|d| get(d, b"_id").is_some_and(|e| self.d.by_rule(|| e.same(id)))))
     }
     /// Records whose newest version is not the one to see, in order. Some may have no document in this view.
     pub fn others(&self) -> Vec<u32> {
@@ -289,7 +290,7 @@ impl Changes {
             Ok(())
         };
         if old.is_none() {
-            one(None, id_key_of(&get(doc, b"_id").unwrap()), &[])?;
+            one(None, d.by_rule(|| id_key_of(&get(doc, b"_id").unwrap())), &[])?;
         }
         for i in d.idx.iter().filter(|i| i.done()) {
             let new = i.keys(doc)?;
@@ -340,11 +341,12 @@ impl Changes {
         self.hold(doc.len() * 2)?;
         crate::oplog::describe(None, Some(doc), false);
         let new: Arc<[u8]> = doc.into();
+        let hash = d.by_rule(|| get(doc, b"_id").unwrap().hash());
         self.claim(d, rid, add.iter());
         self.change(c, |o| {
             o.made += 1;
             o.count += 1;
-            o.ids.entry(get(doc, b"_id").unwrap().hash()).or_default().push(rid);
+            o.ids.entry(hash).or_default().push(rid);
             o.keys.extend(add.into_iter().map(|k| (k, rid)));
             o.docs.insert(rid, Some(new.clone()));
         });
@@ -372,7 +374,7 @@ impl Changes {
         crate::work::pin();
         let id = get(old, b"_id").unwrap();
         self.hold(id.v.len())?;
-        let mut lose = vec![id_key_of(&id)];
+        let mut lose = vec![d.by_rule(|| id_key_of(&id))];
         for i in d.idx.iter().filter(|i| i.def.unique) {
             lose.extend(i.keys(old)?.v.iter().map(|k| unique_key(&i.def.name, k)));
         }

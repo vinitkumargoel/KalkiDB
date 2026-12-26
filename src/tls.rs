@@ -138,6 +138,9 @@ impl Tls {
         let n = self.now.read().unwrap();
         (n.subject.clone(), n.expires)
     }
+    pub fn mode(&self) -> &str {
+        &self.opts.mode
+    }
     pub fn required(&self) -> bool {
         self.opts.mode == "requireTLS"
     }

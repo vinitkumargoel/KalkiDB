@@ -17,7 +17,11 @@ def maker(area, **always):
 
     def case(feature, name, *steps, **more):
         how = {"call": steps[0]} if callable(steps[0]) else {"steps": list(steps)}
-        cases.append({"area": area, "feature": feature, "name": name, **always, **how, **more})
+        c = {"area": area, "feature": feature, "name": name, **always, **how, **more}
+        if "lane" in c and any("restart" in s for s in c.get("steps", ())):
+            del c["lane"]
+            c["alone"] = True   # only the main process can start a server again
+        cases.append(c)
 
     def table(feature, rows, before=(), after=(), ok=True, **more):
         """One case per row: the steps before, the row's command or commands, the steps after. ok=False: MongoDB refuses them.

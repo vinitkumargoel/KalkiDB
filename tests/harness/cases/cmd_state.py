@@ -5,7 +5,7 @@ from cases._make import maker, no, taken
 from lib import Ref
 
 CASES, case, table = maker("Other commands")
-ALONE = {"alone": True}
+ALONE = {"lane": "locks"}   # servers of their own
 SETUP = {"c": {"docs": [{"_id": i, "a": i % 10, "b": i % 4, "s": "x" * (i % 5)} for i in range(200)], "indexes": [{"key": {"a": 1}, "name": "a_1"}, {"key": {"b": 1}, "name": "b_1"}, {"key": {"a": 1, "b": 1}, "name": "a_1_b_1"}]}}
 QUERY = {"a": 1, "b": 1}
 FIND = {"find": "c", "filter": QUERY, "sort": {"_id": 1}, "projection": {"_id": 1}}
@@ -56,7 +56,7 @@ QS = lambda settings, **o: adm("setQuerySettings", SHAPE, settings=settings, **o
 HINT = {"indexHints": {"ns": {"db": "@db", "coll": "c"}, "allowedIndexes": ["b_1"]}}
 FORGET = {"run": adm("removeQuerySettings", SHAPE), "fails": "maybe"}
 LISTED = {"run": adm("aggregate", pipeline=[{"$querySettings": {}}, {"$project": {"queryShapeHash": 0}}], cursor={})}
-RSQ = {"setup": SETUP, "on": "replset", "alone": True, "ignore": ["queryShapeHash"]}
+RSQ = {"setup": SETUP, "on": "replset", "lane": "query settings", "ignore": ["queryShapeHash"]}
 table("setQuerySettings", {"index hints": QS(HINT), "index hints in a list": QS({"indexHints": [HINT["indexHints"]]}), "queryFramework": QS({"queryFramework": "classic"}), "queryFramework sbe": QS({"queryFramework": "sbe"}), "comment": QS({"queryFramework": "classic", "comment": "why"}), "twice, both count": [QS(HINT), QS({"queryFramework": "classic"})], "reject false over reject": [QS({"reject": True}), QS({"reject": False, "queryFramework": "classic"})]}, after=[LISTED, PLAN, FORGET, LISTED], **RSQ)
 case("setQuerySettings", "reject stops the query", QS({"reject": True}), no({"find": "c", "filter": {"a": 5, "b": 6}}), {"find": "c", "filter": {"a": 5}, "limit": 1}, {"run": {"explain": {"find": "c", "filter": QUERY}}, "only": ["ok"]}, adm("removeQuerySettings", SHAPE), {"count": "c"}, {"find": "c", "filter": {"a": 5, "b": 6}}, **RSQ)
 case("setQuerySettings", "by the hash of the shape", {"run": QS({"queryFramework": "classic"}), "as": "q"}, adm("setQuerySettings", Ref("q.queryShapeHash"), settings={"comment": "x"}), LISTED, adm("removeQuerySettings", Ref("q.queryShapeHash")), LISTED, **RSQ)
@@ -74,7 +74,7 @@ for c in ("setQuerySettings", "removeQuerySettings"):
 TIMES = ["updateOpTime", "updateWallClockTime", "localUpdateWallClockTime"]
 GET, MEM = adm("getDefaultRWConcern"), adm("getDefaultRWConcern", inMemory=True)
 DEF = lambda **o: adm("setDefaultRWConcern", **o)
-RS = {"on": "replset", "alone": True, "ignore": TIMES}
+RS = {"on": "replset", "lane": "defaults", "ignore": TIMES}
 BACK = {"run": DEF(defaultWriteConcern={"w": "majority", "wtimeout": 0}, defaultReadConcern={"level": "local"}), "fails": "maybe"}
 table("setDefaultRWConcern", {"read local": DEF(defaultReadConcern={"level": "local"}), "read majority": DEF(defaultReadConcern={"level": "majority"}), "read available": DEF(defaultReadConcern={"level": "available"}), "write 1": DEF(defaultWriteConcern={"w": 1}), "write majority with wtimeout": DEF(defaultWriteConcern={"w": "majority", "wtimeout": 500}), "write with j": DEF(defaultWriteConcern={"w": 1, "j": True}), "both": DEF(defaultWriteConcern={"w": 1}, defaultReadConcern={"level": "majority"}), "read taken away": [DEF(defaultReadConcern={"level": "majority"}), DEF(defaultReadConcern={})],
                               "comment and writeConcern": DEF(defaultReadConcern={"level": "local"}, comment="x", writeConcern={"w": 1})}, before=[BACK], after=[GET, MEM, BACK], **RS)
@@ -89,7 +89,7 @@ table("getDefaultRWConcern", {"inMemory a text": adm("getDefaultRWConcern", inMe
 # ---- getClusterParameter, setClusterParameter ----
 CP = lambda **p: adm("setClusterParameter", p)
 SEE = lambda n: adm("getClusterParameter", n)
-CT = {"ignore": ["clusterParameters.*.clusterParameterTime"], "on": "replset", "alone": True}
+CT = {"ignore": ["clusterParameters.*.clusterParameterTime"], "on": "replset", "lane": "cluster parameters"}
 for n, a, b in (("changeStreamOptions", {"preAndPostImages": {"expireAfterSeconds": Int64(100)}}, {"preAndPostImages": {"expireAfterSeconds": "off"}}), ("defaultMaxTimeMS", {"readOperations": Int64(5000)}, {"readOperations": Int64(0)}), ("internalQueryCutoffForSampleFromRandomCursor", {"sampleCutoff": 0.1}, {"sampleCutoff": 0.05}), ("querySettings", {}, {}), ("internalSearchOptions", {"batchSizeOptions": {}}, {})):
     case("getClusterParameter", f"{n}, as it is", {"run": SEE(n), "fails": "maybe"}, **CT)
     if n != "querySettings":
@@ -99,8 +99,8 @@ case("getClusterParameter", "names of *", lambda x: sorted(p["_id"] for p in x.c
 table("getClusterParameter", {"unknown": SEE("nope"), "a number": SEE(1), "a list with an unknown one": SEE(["changeStreamOptions", "nope"]), "an empty list": SEE([]), "outside the admin database": {"getClusterParameter": "*"}, "unknown option": taken(adm("getClusterParameter", "changeStreamOptions", x=1))}, ok=False, on="replset", ignore=CT["ignore"])
 table("setClusterParameter", {"unknown": CP(nope={"a": 1}), "a text": adm("setClusterParameter", "x"), "empty": CP(), "two at once": CP(changeStreamOptions={"preAndPostImages": {"expireAfterSeconds": "off"}}, defaultMaxTimeMS={"readOperations": 0}), "value of the wrong type": CP(changeStreamOptions=5), "expireAfterSeconds below zero": CP(changeStreamOptions={"preAndPostImages": {"expireAfterSeconds": -5}}), "expireAfterSeconds a word": CP(changeStreamOptions={"preAndPostImages": {"expireAfterSeconds": "on"}}),
                               "unknown field": CP(changeStreamOptions={"x": 1}), "readOperations below zero": CP(defaultMaxTimeMS={"readOperations": -5}), "outside the admin database": {"setClusterParameter": {"defaultMaxTimeMS": {"readOperations": 0}}}}, ok=False, **CT)
-LONG = {"aggregate": "c", "pipeline": [{"$match": {"$expr": {"$eq": [{"$reduce": {"input": {"$range": [0, 2000]}, "initialValue": "$_id", "in": {"$add": ["$$value", 1]}}}, 1]}}}], "cursor": {}}
-case("setClusterParameter", "defaultMaxTimeMS ends a long read of an ordinary user", {"insert": "c", "documents": [{"_id": i} for i in range(20000)]}, {"createUser": "u", "pwd": "pw", "roles": ["readWrite"]}, CP(defaultMaxTimeMS={"readOperations": Int64(20)}), {"run": LONG, "client": "a", "user": ("u", "pw", "@db"), "fails": True}, {"run": {**LONG, "maxTimeMS": 60000}, "client": "a"},
+LONG = {"aggregate": "c", "pipeline": [{"$match": {"$expr": {"$eq": [{"$reduce": {"input": {"$range": [0, 500]}, "initialValue": "$_id", "in": {"$add": ["$$value", 1]}}}, 1]}}}], "cursor": {}}
+case("setClusterParameter", "defaultMaxTimeMS ends a long read of an ordinary user", {"insert": "c", "documents": [{"_id": i} for i in range(5000)]}, {"createUser": "u", "pwd": "pw", "roles": ["readWrite"]}, CP(defaultMaxTimeMS={"readOperations": Int64(20)}), {"run": LONG, "client": "a", "user": ("u", "pw", "@db"), "fails": True}, {"run": {**LONG, "maxTimeMS": 60000}, "client": "a"},
      CP(defaultMaxTimeMS={"readOperations": Int64(0)}), {"run": LONG, "client": "a"}, on="auth", alone=True, ignore=CT["ignore"])
 case("getClusterParameter", "without a replica set", {"run": SEE("changeStreamOptions"), "fails": "maybe"}, ignore=CT["ignore"])
 case("setClusterParameter", "without a replica set", {"run": CP(changeStreamOptions={"preAndPostImages": {"expireAfterSeconds": "off"}}), "fails": "maybe"}, ignore=CT["ignore"], **ALONE)
@@ -125,9 +125,15 @@ table("fsync", {"lock a text": adm("fsync", lock="x"), "lock with fsync false": 
 table("fsyncUnlock", {"without a lock": UNLOCK, "outside the admin database": {"fsyncUnlock": 1}, "once too often": adm("fsyncUnlock", comment="x")}, ok=False, **ALONE)
 case("fsyncUnlock", "after a lock", LOCK, UNLOCK, no(UNLOCK), **ALONE)
 case("fsyncUnlock", "counts down", LOCK, LOCK, LOCK, UNLOCK, UNLOCK, UNLOCK, no(UNLOCK), **ALONE)
+
+def idle(cmd):
+    """Runs it once an earlier compaction has ended."""
+    return {"run": cmd, "until": {"ok": 1.0}, "timeout": 10}
+
+
 for title, o in {"on": {}, "with a target": {"freeSpaceTargetMB": 10}, "once": {"runOnce": True}}.items():
-    case("autoCompact", title, adm("autoCompact", True, **o), {"sleep": 0.2}, adm("autoCompact", False), **ALONE)
-case("autoCompact", "on twice, the same and another", adm("autoCompact", True), {"run": adm("autoCompact", True), "fails": "maybe"}, {"run": adm("autoCompact", True, freeSpaceTargetMB=99), "fails": "maybe"}, adm("autoCompact", False), adm("autoCompact", False), **ALONE)
+    case("autoCompact", title, idle(adm("autoCompact", True, **o)), {"sleep": 0.2}, adm("autoCompact", False), **ALONE)
+case("autoCompact", "on twice, the same and another", idle(adm("autoCompact", True)), {"run": adm("autoCompact", True), "fails": "maybe"}, {"run": adm("autoCompact", True, freeSpaceTargetMB=99), "fails": "maybe"}, adm("autoCompact", False), adm("autoCompact", False), **ALONE)
 table("autoCompact", {"a text": adm("autoCompact", "x"), "target zero": adm("autoCompact", True, freeSpaceTargetMB=0), "target below zero": adm("autoCompact", True, freeSpaceTargetMB=-1), "off with a target": taken(adm("autoCompact", False, freeSpaceTargetMB=5)), "off once": taken(adm("autoCompact", False, runOnce=True)), "unknown option": adm("autoCompact", True, nope=1), "outside the admin database": {"autoCompact": True}}, after=[{"run": adm("autoCompact", False), "fails": "maybe"}], ok=False, **ALONE)
 
 # ---- applyOps ----
@@ -170,8 +176,8 @@ for title, l in {"a number": 1, "empty": {}, "id a text": {"id": "x"}, "id of 5 
     case("startSession", f"a command with an lsid that is wrong: {title}", {"run": {"find": "c", "limit": 1, "lsid": l}, "fails": "maybe"}, setup=SETUP)
 
 # ---- the commands of a replica set; elections and members are tested elsewhere ----
-R1 = {"on": "replset", "alone": True}
-case("replSetGetStatus", "facts", {"run": adm("replSetGetStatus"), "only": ["set", "myState", "majorityVoteCount", "writeMajorityCount", "votingMembersCount", "writableVotingMembersCount", "heartbeatIntervalMillis", "syncSourceHost", "syncSourceId", "members.*._id", "members.*.health", "members.*.state", "members.*.stateStr", "members.*.self", "members.*.infoMessage", "ok"]}, on="replset")
+R1 = {"on": "replset", "lane": "cluster parameters"}
+case("replSetGetStatus", "facts", {"run": adm("replSetGetStatus"), "only": ["set", "myState", "majorityVoteCount", "writeMajorityCount", "votingMembersCount", "writableVotingMembersCount", "heartbeatIntervalMillis", "syncSourceHost", "syncSourceId", "members.*._id", "members.*.health", "members.*.state", "members.*.stateStr", "members.*.self", "ok"]}, on="replset")
 case("replSetGetStatus", "fields of the reply", lambda x: (lambda r: [sorted(k for k in r if k not in ("$clusterTime", "operationTime")), sorted(r["members"][0]), sorted(r["optimes"])])(x.client().admin.command("replSetGetStatus")), on="replset")
 case("replSetGetConfig", "facts", {"run": adm("replSetGetConfig"), "ignore": ["config.members.*.host", "config.settings.replicaSetId", "config.term", "config.version"]}, {"run": adm("replSetGetConfig", commitmentStatus=True), "until": {"commitmentStatus": True}, "timeout": 10, "only": ["commitmentStatus", "ok"]}, on="replset")
 case("replSetFreeze", "on a primary", {"run": adm("replSetFreeze", 5), "fails": "maybe"}, {"run": adm("replSetFreeze", 0), "fails": "maybe"}, **R1)

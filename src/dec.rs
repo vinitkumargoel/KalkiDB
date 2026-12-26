@@ -83,26 +83,41 @@ impl Wide {
     fn cmp(&self, o: &Wide) -> Ordering {
         self.0.iter().rev().cmp(o.0.iter().rev())
     }
-    fn bit(&self, i: usize) -> bool {
-        self.0[i / 64] >> (i % 64) & 1 == 1
-    }
-    fn double(self, low: bool) -> Wide {
-        let mut r = self.add(self);
-        r.0[0] |= low as u64;
-        r
-    }
-    /// Quotient and remainder by a nonzero number below 2^127.
+    /// Quotient and remainder by a nonzero number below 2^127: long division with 64-bit digits.
     fn div(self, d: u128) -> (Wide, u128) {
-        let (d, mut q, mut r) = (Wide::of(d), Wide([0; 4]), Wide([0; 4]));
-        for i in (0..256).rev() {
-            r = r.double(self.bit(i));
-            let one = r.cmp(&d) != Ordering::Less;
-            if one {
-                r = r.sub(d);
-            }
-            q = q.double(one);
+        if d >> 64 == 0 {
+            let (q, r) = self.over(d as u64);
+            return (q, r as u128);
         }
-        (q, r.low())
+        let n = self.0;
+        let shift = d.leading_zeros(); // at least 1
+        let d = d << shift;
+        let (hi, lo) = (d >> 64, d as u64 as u128);
+        // the number, moved along with the divisor, needs one digit more
+        let mut u: [u64; 5] = std::array::from_fn(|i| {
+            let low = if i > 0 { n[i - 1] >> (64 - shift) } else { 0 };
+            if i < 4 { n[i] << shift | low } else { low }
+        });
+        let mut q = [0u64; 4];
+        for j in (0..3).rev() {
+            let top = (u[j + 2] as u128) << 64 | u[j + 1] as u128;
+            // a guess from the first digits is at most two too high
+            let (mut g, mut rest) = if u[j + 2] as u128 >= hi { (u64::MAX as u128, top - u64::MAX as u128 * hi) } else { (top / hi, top % hi) };
+            while rest >> 64 == 0 && g * lo > (rest << 64 | u[j] as u128) {
+                g -= 1;
+                rest += hi;
+            }
+            let part = Wide::mul(d, g).0;
+            let mut borrow = false;
+            for i in 0..3 {
+                let (a, x) = u[j + i].overflowing_sub(part[i]);
+                let (b, y) = a.overflowing_sub(borrow as u64);
+                (u[j + i], borrow) = (b, x || y);
+            }
+            debug_assert!(!borrow);
+            q[j] = g as u64;
+        }
+        (Wide(q), ((u[1] as u128) << 64 | u[0] as u128) >> shift)
     }
     fn digits(mut self) -> u32 {
         let mut n = 0;
@@ -116,16 +131,22 @@ impl Wide {
 
 /// The nearest value that fits, from an exact one; `more` says that a little was left out.
 fn fit(neg: bool, mut c: Wide, mut exp: i32, mut more: bool) -> Dec {
+    if !more && c.0[2] | c.0[3] == 0 && c.low() < 10u128.pow(DIGITS) && (EMIN..=EMAX).contains(&exp) {
+        return Num { neg, coef: c.low(), exp };
+    }
     let mut cut = (c.digits() as i32 - DIGITS as i32).max(EMIN.saturating_sub(exp)).max(0);
     if cut > 90 {
         (c, more, exp, cut) = (Wide([0; 4]), false, EMIN, 0); // far below the smallest
     }
     if cut > 0 {
         exp += cut;
-        for _ in 1..cut {
-            let (q, r) = c.over(10);
+        let mut left = cut as u32 - 1;
+        while left > 0 {
+            let k = left.min(19);
+            let (q, r) = c.over(10u64.pow(k));
             c = q;
             more |= r != 0;
+            left -= k;
         }
         let (q, r) = c.over(10);
         c = q;
@@ -150,17 +171,60 @@ fn fit(neg: bool, mut c: Wide, mut exp: i32, mut more: bool) -> Dec {
 }
 /// Drops zeros at the end while the exponent is below what the operation prefers.
 fn trim(mut c: Wide, mut exp: i32, want: i32) -> (Wide, i32) {
-    while exp < want && !c.is_zero() {
-        let (q, r) = c.over(10);
-        if r != 0 {
-            break;
+    for k in [16, 16, 8, 4, 2, 1] {
+        if exp + k <= want && !c.is_zero() {
+            let (q, r) = c.over(10u64.pow(k as u32));
+            if r == 0 {
+                (c, exp) = (q, exp + k);
+            }
         }
-        (c, exp) = (q, exp + 1);
     }
     (c, if c.is_zero() { want } else { exp })
 }
 
+/// How a coefficient with its power of ten compares with a positive double, when both fit in 256 bits as whole numbers.
+fn cmp_exact(coef: u128, exp: i32, d: f64) -> Option<Ordering> {
+    let e = (d.to_bits() >> 52) as i32 - 1075;
+    let m = d.to_bits() & ((1 << 52) - 1) | 1 << 52;
+    let bits = |tens: i32| tens.max(0) * 10 / 3 + 1;
+    if !(-1074..2047 - 1075).contains(&e) || 114 + bits(exp) + (-e).max(0) > 255 || 53 + bits(-exp) + e.max(0) > 255 {
+        return None;
+    }
+    let twos = |mut w: Wide, mut n: i32| {
+        while n > 0 {
+            w = w.times(1 << n.min(62));
+            n -= 62;
+        }
+        w
+    };
+    let a = twos(Wide::of(coef).ten(exp.max(0) as u32), -e);
+    let b = twos(Wide::of(m as u128).ten((-exp).max(0) as u32), e);
+    Some(a.cmp(&b))
+}
 impl Dec {
+    /// Order as the database has it: NaN before all others.
+    pub fn order(self, o: Dec) -> Ordering {
+        let rank = |x: Dec| match x {
+            Nan => 0,
+            Inf(true) => 1,
+            Num { .. } => 2,
+            Inf(false) => 3,
+        };
+        let (Num { neg: na, coef: ca, exp: ea }, Num { neg: nb, coef: cb, exp: eb }) = (self, o) else { return rank(self).cmp(&rank(o)) };
+        let sign = |neg: bool, c: u128| if c == 0 { 0 } else if neg { -1 } else { 1 };
+        let (sa, sb) = (sign(na, ca), sign(nb, cb));
+        if sa != sb || sa == 0 {
+            return sa.cmp(&sb);
+        }
+        let size = if ea == eb {
+            ca.cmp(&cb)
+        } else {
+            // with the first digit in the same place, the rest can be lined up in 34 digits
+            let ((xa, a), (xb, b)) = (self.full(), o.full());
+            xa.cmp(&xb).then(a.cmp(&b))
+        };
+        if sa < 0 { size.reverse() } else { size }
+    }
     pub fn read(v: &[u8]) -> Dec {
         let bits = u128::from_le_bytes(v[..16].try_into().unwrap());
         let neg = bits >> 127 == 1;
@@ -197,6 +261,12 @@ impl Dec {
         }
         if d == 0.0 {
             return Num { neg: d.is_sign_negative(), coef: 0, exp: 0 };
+        }
+        let a = d.abs();
+        if a < 1e15 && a.trunc() == a {
+            // whole numbers need no digits worked out
+            let up = 14 - (a as u64).ilog10();
+            return Num { neg: d < 0.0, coef: (a as u64 * 10u64.pow(up)) as u128, exp: -(up as i32) };
         }
         Dec::parse(&format!("{d:.14e}")).unwrap_or(Nan)
     }
@@ -241,7 +311,13 @@ impl Dec {
             Nan => f64::NAN,
             Inf(neg) => [f64::INFINITY, f64::NEG_INFINITY][neg as usize],
             Num { neg, coef, exp } => {
-                let d: f64 = format!("{coef}e{exp}").parse().unwrap_or(0.0);
+                const TENS: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
+                let d = match exp {
+                    // both parts are exact, so one operation rounds once
+                    0..=22 if coef < 1 << 53 => coef as f64 * TENS[exp as usize],
+                    -22..0 if coef < 1 << 53 => coef as f64 / TENS[-exp as usize],
+                    _ => format!("{coef}e{exp}").parse().unwrap_or(0.0),
+                };
                 if neg { -d } else { d }
             }
         }
@@ -414,13 +490,26 @@ impl Dec {
         (exp - k as i32, coef * 10u128.pow(k))
     }
     /// Compares with a finite double, exactly.
-    fn cmp_f64(self, d: f64) -> Ordering {
+    pub fn cmp_f64(self, d: f64) -> Ordering {
+        if matches!(self, Nan) || d.is_nan() {
+            return d.is_nan().cmp(&matches!(self, Nan)); // NaN comes first
+        }
         let near = self.to_f64();
         if near != d {
             return near.partial_cmp(&d).unwrap_or(Ordering::Equal);
         }
+        if d.is_infinite() {
+            // a number too large for a double is still below infinity
+            let o = if matches!(self, Inf(_)) { Ordering::Equal } else { Ordering::Less };
+            return if d < 0.0 { o.reverse() } else { o };
+        }
         if self.is_zero() || d == 0.0 {
             return if self.is_zero() { Ordering::Equal } else if self.is_neg() { Ordering::Less } else { Ordering::Greater };
+        }
+        if let Num { neg, coef, exp } = self
+            && let Some(o) = cmp_exact(coef, exp, d.abs())
+        {
+            return if neg { o.reverse() } else { o };
         }
         // all digits a double can have
         let s = format!("{:.770e}", d.abs());
@@ -507,12 +596,86 @@ mod tests {
         assert_eq!(d("9223372036854775807.5").to_i64(), Some((i64::MAX, false)));
     }
     #[test]
+    fn long_division() {
+        let mut x = 7u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // digits of all zeros and all ones are where a guess goes wrong
+            [x, 0, u64::MAX, x >> 40, 1][(x >> 59) as usize % 5]
+        };
+        for _ in 0..200_000 {
+            let n = Wide([next(), next(), next(), next()]);
+            let d = ((next() >> 1) as u128) << 64 | next() as u128;
+            if d == 0 {
+                continue;
+            }
+            let (q, r) = n.div(d);
+            assert!(r < d);
+            // q * d + r == n, digit by digit
+            let mut sum = [r as u64, (r >> 64) as u64, 0, 0, 0, 0];
+            for (i, a) in q.0.iter().enumerate() {
+                let mut c = 0u128;
+                for (k, b) in [d as u64, (d >> 64) as u64, 0].iter().enumerate().filter(|(k, _)| i + k < 6) {
+                    c += sum[i + k] as u128 + *a as u128 * *b as u128;
+                    sum[i + k] = c as u64;
+                    c >>= 64;
+                }
+                (i + 3..6).for_each(|k| {
+                    c += sum[k] as u128;
+                    sum[k] = c as u64;
+                    c >>= 64;
+                });
+            }
+            assert_eq!((&sum[..4], sum[4], sum[5]), (&n.0[..], 0, 0), "{:?} / {d}", n.0);
+        }
+    }
+    #[test]
+    fn exact_order() {
+        let slow = |x: Dec, d: f64| {
+            let s = format!("{:.770e}", d);
+            let (m, e) = s.split_once('e').unwrap();
+            let (exp, coef) = x.full();
+            let theirs = m.bytes().filter(|b| *b != b'.');
+            (exp + DIGITS as i32 - 1).cmp(&e.parse().unwrap()).then_with(|| coef.to_string().bytes().chain(std::iter::repeat(b'0')).zip(theirs).map(|(a, b)| a.cmp(&b)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal))
+        };
+        let (mut x, mut seen) = (99u64, 0);
+        for i in 0..100_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let exp = (x >> 50) as i32 % 45 - 35;
+            let coef = (x as u128 * x.rotate_left(17) as u128 >> (x >> 57)) % 10u128.pow(DIGITS) + 1;
+            let n = Num { neg: false, coef, exp };
+            let near = n.to_f64();
+            for d in [near, near.next_up(), near.next_down(), coef as f64, (i + 1) as f64] {
+                if let Some(o) = cmp_exact(coef, exp, d) {
+                    assert_eq!(o, slow(n, d), "{coef}E{exp} {d:e}");
+                    seen += 1;
+                }
+            }
+            let y = Num { neg: false, coef: coef / 10, exp: exp + 1 };
+            assert_eq!(n.order(y), n.sub(y).coef_sign());
+        }
+        assert!(seen > 300_000);
+    }
+    impl Dec {
+        fn coef_sign(self) -> Ordering {
+            if self.is_zero() { Ordering::Equal } else if self.is_neg() { Ordering::Less } else { Ordering::Greater }
+        }
+    }
+    #[test]
     fn order_against_doubles() {
         assert_eq!(d("0.1").cmp_f64(0.1), Ordering::Less);
         assert_eq!(d("0.5").cmp_f64(0.5), Ordering::Equal);
         assert_eq!(d("0.1000000000000000055511151231257828").cmp_f64(0.1), Ordering::Greater);
         assert_eq!(d("-0.1").cmp_f64(-0.1), Ordering::Greater);
         assert_eq!(d("1E-6000").cmp_f64(0.0), Ordering::Greater);
+        assert_eq!(d("1E+6000").cmp_f64(f64::INFINITY), Ordering::Less);
+        assert_eq!(d("-1E+6000").cmp_f64(f64::NEG_INFINITY), Ordering::Greater);
+        assert_eq!(d("Infinity").cmp_f64(f64::INFINITY), Ordering::Equal);
+        assert_eq!(d("NaN").cmp_f64(f64::NEG_INFINITY), Ordering::Less);
         assert_eq!(d("9007199254740993").cmp_f64(9007199254740992.0), Ordering::Greater);
     }
 }
