@@ -64,3 +64,12 @@ asks(CM, "create", "again, with a validator that is wrong", ONE, [{"create": "c"
 asks(CM, "killAllSessionsByPattern", "wrong types", {}, [{"killAllSessionsByPattern": [p], "$db": "admin"} for p in ({"uid": "a"}, {"uid": Binary(b"a", 1)}, {"users": 1}, {"users": [1]}, {"users": [{"user": "a", "db": True}]}, {"users": [{"user": "a"}]})])
 asks(CM, "getParameter", "of the server's schema and noise", {}, [{"getParameter": {"showDetails": True}, "authSchemaVersion": 1, "quiet": 1, "$db": "admin"}, {"setParameter": 1, "authSchemaVersion": 5, "$db": "admin"}])
 asks(CM, "compact", "a collection that isn't there", {}, [{"compact": "no"}, {"collStats": "no"}, {"dbStats": 1}], ignore=["fsUsedSize", "fsTotalSize"])
+
+# ---- windows, collations and projections, found last ----
+WORDS = {"c": {"docs": [{"_id": 1, "t": "apple pear apple"}, {"_id": 2, "t": "apple"}, {"_id": 3, "t": "apple pear"}], "indexes": [{"key": {"t": "text"}, "name": "t"}]}}
+SCORE = {"s": {"$meta": "textScore"}}
+asks(ST, "$setWindowFields", "the best by text score in a window that moves", WORDS, [agg([{"$match": {"$text": {"$search": "apple pear"}}}, {"$setWindowFields": {"sortBy": {"_id": 1}, "output": {"r": {op: {"output": "$_id", "sortBy": SCORE, **n}, "window": {"documents": w}}}}}])
+    for op, n in (("$top", {}), ("$bottom", {}), ("$topN", {"n": 2}), ("$bottomN", {"n": 2})) for w in ([-1, 0], [0, 1])])
+asks(ST, "$setWindowFields", "$minMaxScaler between numbers that differ in type alone", {"c": [{"_id": 1, "v": Decimal128("0.1"), "w": Int64(2**53 + 1), "x": 1}, {"_id": 2, "v": 0.1, "w": 2.0**53, "x": Int64(1)}]}, [agg([{"$setWindowFields": {"sortBy": {"_id": 1}, "output": {"r": {"$minMaxScaler": {"input": f}}}}}]) for f in ("$v", "$w", "$x")])
+asks(ST, "$densify", "partitions under a collation", {"c": [{"_id": 1, "k": "apple", "v": 0}, {"_id": 2, "k": "Apple", "v": 10}, {"_id": 3, "k": "fig", "v": 0}, {"_id": 4, "k": "FIG", "v": 5}]}, [agg([{"$densify": {"field": "v", "partitionByFields": ["k"], "range": {"step": 5, "bounds": b}}}], collation={"locale": "en", "strength": 1}) for b in ("full", "partition")])
+asks(RW, "find", "two rules for one path", ONE, [f for p in ({"a": 1, "a.b": 0}, {"a.b": 1, "a": 0}, {"a": 0, "a.b": 1}, {"a": 1, "b": 0}, {"a.b": 1, "a.c": 0}, {"_id": 0, "a": 1, "a.b": 1}) for f in (find({}, projection=p), agg([{"$project": p}]))])

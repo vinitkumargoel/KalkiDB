@@ -175,14 +175,14 @@ impl Spec {
         }
         Ok(())
     }
-    /// Refuses rules below a path that has one of its own.
-    fn free(&self, k: &str, p: &str) -> Res<()> {
+    /// Refuses rules below a path that has one of its own, and with `whole` also a rule for all of a path that has some below.
+    fn free(&self, k: &str, p: &str, whole: bool) -> Res<()> {
         let mut n = &self.n;
         let mut segs = p.split('.').peekable();
         while let Some(s) = segs.next() {
             match n.iter().find(|x| *x.0 == *s.as_bytes()) {
                 None => return Ok(()),
-                Some((_, Child::Sub(sub))) => n = sub,
+                Some((_, Child::Sub(sub))) if !whole || segs.peek().is_some() => n = sub,
                 Some(_) if segs.peek().is_none() => return err(31250, format!("Path collision at {k}")),
                 Some(_) => return err(31249, format!("Path collision at {k} remaining portion {}", segs.collect::<Vec<_>>().join("."))),
             }
@@ -208,6 +208,10 @@ impl Spec {
         if p == "_id" {
             self.id = Some(yes);
         } else {
+            if if yes { self.excluding } else { self.including } {
+                // two rules for one path are the first thing that is wrong
+                self.free(k, p, true)?;
+            }
             self.mode(yes, k)?;
         }
         self.put(k, p, if yes { Child::Keep } else { Child::Drop })
@@ -246,7 +250,7 @@ impl Spec {
         let mut it = iter(e.v);
         let Some(f) = it.next() else { return err(51270, format!("Invalid empty sub-projection: {k}")) };
         if !f.key.starts_with(b"$") || it.next().is_some() {
-            self.free(k, p)?;
+            self.free(k, p, false)?;
             return self.doc(e.v, &format!("{p}."));
         }
         if self.find && f.key == b"$slice" {

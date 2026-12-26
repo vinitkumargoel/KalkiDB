@@ -737,7 +737,7 @@ fn setting_fields(d: &[u8]) -> Res<Vec<(&'static str, V<'static>)>> {
                             err(9, "'indexHints' must be an object or an array")
                         };
                     }
-                    let part = |k: &str, t: u8| match get(h.v, k.as_bytes()) {
+                    let part = |k: &str, t: u8| match get(h.v, k.as_bytes()).filter(|e| !e.is_nullish()) {
                         None => err(40414, format!("BSON field 'IndexHintSpec.{k}' is missing but a required field")),
                         Some(e) if e.t != t => err(TYPE, format!("BSON field 'IndexHintSpec.{k}' is the wrong type '{}', expected type '{}'", type_name(e.t), type_name(t))),
                         Some(e) => Ok(e),
@@ -747,7 +747,7 @@ fn setting_fields(d: &[u8]) -> Res<Vec<(&'static str, V<'static>)>> {
                         return err(9, "Hint must be a string or an object");
                     }
                     for (part, code) in [("db", 8727500), ("coll", 8727501)] {
-                        match get(ns.v, part.as_bytes()) {
+                        match get(ns.v, part.as_bytes()).filter(|e| !e.is_nullish()) {
                             None => return err(code, format!("invalid index hint: 'ns.{part}' field is missing")),
                             Some(e) if e.t != STR => return err(TYPE, format!("BSON field 'IndexHintSpec.ns.{part}' is the wrong type '{}', expected type 'string'", type_name(e.t))),
                             _ => {}

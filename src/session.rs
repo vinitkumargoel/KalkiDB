@@ -97,7 +97,7 @@ fn subtype(t: u8) -> &'static str {
 }
 /// Checks a required name.
 fn named_by(d: &El, k: &str, at: &str) -> Res<()> {
-    match get(d.v, k.as_bytes()) {
+    match get(d.v, k.as_bytes()).filter(|e| !e.is_nullish()) {
         None => err(40414, format!("BSON field '{at}.{k}' is missing but a required field")),
         Some(e) if e.t != STR => err(TYPE, format!("BSON field '{at}.{k}' is the wrong type '{}', expected type 'string'", type_name(e.t))),
         _ => Ok(()),
