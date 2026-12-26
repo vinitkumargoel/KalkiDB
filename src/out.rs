@@ -4,7 +4,7 @@ use crate::bson::*;
 use crate::cmd::ready;
 use crate::err::*;
 use crate::index::Def;
-use crate::options::Options;
+use crate::options::{Options, Series};
 use crate::stage::{At, fields, named};
 use crate::store::{Coll, Db, MAX_DOC, valid_db};
 use crate::work::{self, Mem};
@@ -20,6 +20,8 @@ const MUCH: usize = 1 << 20;
 pub struct Out {
     db: String,
     coll: String,
+    /// For a time series.
+    series: Option<Vec<u8>>,
     temp: Option<Temp>,
     waiting: Vec<u8>,
     n: usize,
@@ -49,13 +51,14 @@ pub fn check_target(stage: &str, codes: (i32, i32), db: &str, coll: &str) -> Res
 
 impl Out {
     pub fn parse(e: &El, at: &At) -> Res<Out> {
+        let mut series = None;
         let (db, coll) = match e.t {
             STR => (at.db, e.as_str()),
             DOC => {
                 fields(NAME, e.v, &[("coll", "s!"), ("db", "s!"), ("timeseries", "o")])?;
                 if let Some(t) = get(e.v, b"timeseries").filter(|t| t.t == DOC) {
                     fields("$out.timeseries", t.v, &[("timeField", "s!"), ("metaField", "s"), ("granularity", "s"), ("bucketMaxSpanSeconds", "t"), ("bucketRoundingSeconds", "t")])?;
-                    return err(238, "$out to a time-series collection is not supported");
+                    series = Some(t.v.to_vec());
                 }
                 (opt_str(e.v, "db").unwrap_or(""), opt_str(e.v, "coll"))
             }
@@ -67,7 +70,7 @@ impl Out {
         }
         named(NAME, coll, at)?;
         check_target("Can't $out", (17385, 31321), db, coll)?;
-        Ok(Out { db: db.into(), coll: coll.into(), temp: None, waiting: vec![], n: 0 })
+        Ok(Out { db: db.into(), coll: coll.into(), series, temp: None, waiting: vec![], n: 0 })
     }
     fn ns(&self) -> String {
         format!("{}.{}", self.db, self.coll)
@@ -83,7 +86,16 @@ impl Out {
         if old.as_ref().is_some_and(|c| c.capped.is_some()) {
             return err(17152, format!("namespace '{}' is capped so it can't be used for {NAME}", self.ns()));
         }
-        let options = old.as_ref().map(|c| Options::clone(&c.options())).unwrap_or_default();
+        let mut options = old.as_ref().map(|c| Options::clone(&c.options())).unwrap_or_default();
+        if let Some(s) = &self.series {
+            match (&old, &options.series) {
+                (Some(_), _) if options.view.is_some() => return err(166, format!("Namespace {} is a view, not a collection", self.ns())),
+                (Some(_), None) => return err(7268700, "Cannot create a time-series collection from a non time-series collection or view."),
+                (Some(_), Some(have)) => have.agrees(s, &self.ns())?,
+                (None, _) => options.series = Some(Series::out(s, &self.ns())?),
+            }
+        }
+        let first = if old.is_none() { options.series.as_ref().and_then(Series::index) } else { None };
         let mut id: [u8; 16] = random_bytes();
         id[6] = id[6] & 0x0F | 0x40;
         id[8] = id[8] & 0x3F | 0x80;
@@ -91,6 +103,9 @@ impl Out {
         let c = db.create(&format!("{}.{TEMP}{}-{}-{}-{}-{}", self.db, &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]), options)?;
         env.run.changes += 1;
         self.temp = Some(Temp { db: db.clone(), c: c.clone() });
+        if let Some(d) = first {
+            c.build_index(&db.log, Def::parse(&d)?, |_, _| Ok(false), &mut || Ok(()))?;
+        }
         if let Some(old) = old {
             let defs: Vec<Vec<u8>> = old.look()?.ready().map(|i| i.def.to_doc()).collect();
             for d in defs {
@@ -106,7 +121,7 @@ impl Out {
             let mut buf = vec![];
             for doc in docs(&self.waiting) {
                 let doc = ready(doc, true, &mut buf)?;
-                d.insert(&t.db.log, &t.c, &crate::cmd::fit(&t.c, doc, None, false)?)?;
+                d.insert(&t.db.log, &t.c, &crate::cmd::fit(&t.c, doc, None, env.run.unchecked)?)?;
             }
         }
         env.run.changes += self.n as u64;
@@ -117,7 +132,7 @@ impl Out {
 }
 impl Step for Out {
     fn copy(&self) -> Box<dyn Step> {
-        Box::new(Out { db: self.db.clone(), coll: self.coll.clone(), temp: None, waiting: vec![], n: 0 })
+        Box::new(Out { db: self.db.clone(), coll: self.coll.clone(), series: self.series.clone(), temp: None, waiting: vec![], n: 0 })
     }
     fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
         let Some(env) = env else { return Ok(true) };

@@ -1,12 +1,24 @@
 //! What stages know about a document that is not in it, which `$meta` gives: scores.
 use crate::bson::*;
+use crate::collation;
 use crate::err::*;
 use crate::expr::Ex;
-use crate::query::Path;
+use crate::index::Def;
+use crate::query::{M, Path};
 use std::cell::{Cell, RefCell};
 
 pub const SCORE: u8 = 1;
 pub const DETAILS: u8 = 2;
+pub const TEXT: u8 = 4;
+/// The distance and the place that $geoNear and $near found.
+pub const GEO: u8 = 8;
+/// The documents come out of a sort.
+pub const SORT: u8 = 16;
+/// Never known beforehand, only asked for: the record's number and the index key it was found by.
+pub const RECORD: u8 = 32;
+pub const INDEX: u8 = 64;
+/// A find with no sort, which must not ask for its keys.
+pub const UNSORTED: u8 = 128;
 /// Starts the name of a sort key that is not a field. No field name has it.
 const MARK: u8 = 0;
 
@@ -15,6 +27,8 @@ thread_local! {
     static NOW: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
     /// What the stages parsed so far tell the next one.
     static KNOWN: Cell<u8> = const { Cell::new(0) };
+    /// What the running command asks for of the things that take work to find: all but SCORE and DETAILS.
+    static ASKED: Cell<u8> = const { Cell::new(0) };
 }
 
 // ---- parsing ----
@@ -24,6 +38,13 @@ pub fn known() -> u8 {
 }
 pub fn set_known(what: u8) {
     KNOWN.set(what);
+}
+/// A command starts with 0; each `$meta` it has adds what it needs.
+pub fn asked() -> u8 {
+    ASKED.get()
+}
+pub fn set_asked(what: u8) {
+    ASKED.set(what);
 }
 /// Parses a part whose documents carry only what `what` says.
 pub fn knowing<T>(what: u8, f: impl FnOnce() -> T) -> T {
@@ -41,34 +62,76 @@ pub fn parse(e: &El) -> Res<Ex> {
     match name {
         "score" if known() & SCORE == 0 => return missing("score"),
         "scoreDetails" if known() & DETAILS == 0 => return missing("scoreDetails"),
-        "textScore" => return missing("text score"),
+        "textScore" if known() & TEXT == 0 => return missing("text score"),
         "searchScore" => return missing("$search score"),
         "vectorSearchScore" => return missing("$vectorSearch score"),
-        "geoNearDistance" => return missing("$geoNear distance"),
-        "geoNearPoint" => return missing("$geoNear point"),
+        "geoNearDistance" if known() & GEO == 0 => return missing("$geoNear distance"),
+        "geoNearPoint" if known() & GEO == 0 => return missing("$geoNear point"),
         "searchRootDocumentId" => return missing("$search root document id"),
         "stream" => return err(9692105, "Unsupported $meta field: stream"),
-        "sortKey" => return Ok(Ex::Const(V::own(ARRAY, EMPTY.to_vec()))),
+        "sortKey" if known() & UNSORTED != 0 => return bad("cannot use sortKey $meta projection without a sort"),
+        "sortKey" if known() & SORT == 0 => return Ok(Ex::Const(V::own(ARRAY, EMPTY.to_vec()))),
+        "sortKey" => ASKED.set(asked() | SORT),
+        "recordId" => ASKED.set(asked() | RECORD),
+        "indexKey" => ASKED.set(asked() | INDEX),
+        "textScore" => ASKED.set(asked() | TEXT),
+        "geoNearDistance" | "geoNearPoint" => ASKED.set(asked() | GEO),
         "score" | "scoreDetails" => {}
-        "randVal" | "recordId" | "indexKey" | "searchHighlights" | "searchScoreDetails" | "searchSequenceToken" | "timeseriesBucketMinTime" => {}
+        "randVal" | "searchHighlights" | "searchScoreDetails" | "searchSequenceToken" | "timeseriesBucketMinTime" => {}
         _ => return err(17308, format!("Unsupported $meta field: {name}")),
     }
     Ok(Ex::Fn("$meta", vec![Ex::Const(V::own(STR, e.v.to_vec()))]))
 }
 /// The sort key for `{field: {$meta: ...}}`.
 pub fn sort_path(m: &El) -> Res<Path> {
+    let key = |s: &str| Ok(Path { s: s.into(), segs: vec![s.as_bytes().into()] });
     match m.as_str() {
-        Some("score") if known() & SCORE != 0 => Ok(Path { s: "\0score".into(), segs: vec![b"\0score"[..].into()] }),
+        Some("score") if known() & SCORE != 0 => key("\0score"),
+        Some("textScore") if known() & TEXT != 0 => {
+            ASKED.set(asked() | TEXT);
+            key("\0textScore")
+        }
+        Some("geoNearDistance") if known() & GEO != 0 => {
+            ASKED.set(asked() | GEO);
+            key("\0geoNearDistance")
+        }
         Some("score") => missing("score"),
         Some("textScore") => missing("text score"),
         Some("searchScore") => missing("$search score"),
         Some("vectorSearchScore") => missing("$vectorSearch score"),
         Some("geoNearDistance") => missing("$geoNear distance"),
+        // Nothing gives documents such a number, so they are all the same.
+        Some("randVal") => key("\0randVal"),
         _ => err(31138, format!("Illegal $meta sort: {}", crate::stage::shown_field(m))),
     }
 }
 
+/// What a filter tells the stages after it.
+pub fn of_filter(m: &M) -> u8 {
+    (if m.has_text() { TEXT } else { 0 }) | (if m.near().is_some() { GEO } else { 0 })
+}
+
 // ---- running ----
+
+/// Adds the values a document is sorted by to what is known of it.
+pub fn sorted(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
+    let fields: Vec<_> = sort.iter().filter(|s| !s.0.s.starts_with(MARK as char)).cloned().collect();
+    let def = Def { key: fields, rule: collation::current(), ..Default::default() };
+    let found = def.keys(doc)?.v.into_iter().min().and_then(|k| def.values_of(doc, &k)).unwrap_or(EMPTY.to_vec());
+    let mut found = iter(&found);
+    let none = El { t: NULL, key: b"", v: b"" };
+    let of = |s: &(Path, bool)| match s.0.segs.first().and_then(|s| sorted_by(s)) {
+        Some(v) => v,
+        None => V::of(found.next().filter(|e| e.t != MISSING).unwrap_or(none)).owned(),
+    };
+    let values = V::array(sort.iter().map(of));
+    o.raw(ARRAY, b"sortKey", &values.b);
+    Ok(())
+}
+/// What is known of the document now going through.
+pub fn now() -> Vec<u8> {
+    NOW.with_borrow(Vec::clone)
+}
 
 /// What `$meta` gives. Documents of another collection may come without a score.
 pub fn value(name: &str) -> Res<V<'static>> {

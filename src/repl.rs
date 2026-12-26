@@ -83,7 +83,7 @@ impl Kept {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Kept { rollbacks: 1, ..Default::default() }),
             r => r?,
         };
-        if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..], 0).is_err() {
+        if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..]).is_err() {
             return Err(io::Error::other("replset: the file is damaged"));
         }
         let d = &b[8..];

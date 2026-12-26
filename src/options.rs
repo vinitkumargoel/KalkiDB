@@ -86,8 +86,28 @@ impl Check {
             return bad(format!("{op} is not allowed in this context"));
         }
         let m = collation::under(rule, || query::parse(d))?;
+        repeats(d, false)?;
         Ok(Some(Arc::new(Check { doc: d.to_vec(), m })))
     }
+}
+/// Refuses what could judge the same document differently another time.
+fn repeats(d: &[u8], computes: bool) -> Res<()> {
+    for e in iter(d) {
+        match e.key {
+            b"$function" if computes => return err(4660800, "$function cannot be used inside a validator or profile filter."),
+            b"$rand" if computes => return err(3040500, "$rand not allowed inside collection validators"),
+            b"$sampleRate" if !computes => return err(3040500, "$rand not allowed inside collection validators"),
+            b"$literal" => {}
+            b"$expr" if !computes => {
+                if matches!(e.t, DOC | ARRAY) {
+                    repeats(e.v, true)?;
+                }
+            },
+            _ if matches!(e.t, DOC | ARRAY) && (computes || matches!(e.key, b"$and" | b"$or" | b"$nor") || e.key.iter().all(u8::is_ascii_digit)) => repeats(e.v, computes)?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 /// A collection that holds measurements over time.
 #[derive(Clone, PartialEq)]
@@ -97,12 +117,14 @@ pub struct Series {
     /// None when the bucket sizes were given instead.
     granularity: Option<&'static str>,
     span: i64,
+    /// The bucket sizes are still those it was created with.
+    fixed: bool,
 }
 const SPANS: [(&str, i64); 3] = [("seconds", 3600), ("minutes", 86400), ("hours", 2592000)];
 impl Series {
     fn parse(d: &[u8], ns: &str) -> Res<Series> {
         const AT: &str = "create.timeseries";
-        let (mut time, mut meta, mut granularity, mut span, mut round) = (None, None, None, None, None);
+        let (mut time, mut meta, mut granularity, mut span, mut round, mut fixed) = (None, None, None, None, None, true);
         for e in iter(d) {
             match e.key {
                 b"timeField" => time = Some(text(AT, "timeField", &e)?.to_string()),
@@ -110,11 +132,14 @@ impl Series {
                 b"granularity" => granularity = Some(named(AT, "granularity", &SPANS.map(|x| (x.0, x)), &e)?),
                 b"bucketMaxSpanSeconds" => span = Some(number(AT, "bucketMaxSpanSeconds", &e)?),
                 b"bucketRoundingSeconds" => round = Some(number(AT, "bucketRoundingSeconds", &e)?),
-                b"fixedBucketing" => {}
+                b"fixedBucketing" => fixed = e.truthy(),
                 k => return err(40415, format!("BSON field '{AT}.{}' is an unknown field.", String::from_utf8_lossy(k))),
             }
         }
         let Some(time) = time else { return missing("create.timeseries.timeField") };
+        if [Some(&time), meta.as_ref()].into_iter().flatten().any(|f| f.starts_with('$')) {
+            return bad("The 'timeField' or 'metaField' cannot start with '$'");
+        }
         for (k, v) in [("timeField", Some(&time)), ("metaField", meta.as_ref())] {
             if v.is_some_and(|v| v.contains('.')) {
                 return invalid(format!("{ns}: '{k}' must be a top-level field and not contain a '.'"));
@@ -135,7 +160,7 @@ impl Series {
         // as the catalog keeps it: a granularity with the span that goes with it
         if granularity.is_some_and(|g| round.is_none() && span.is_none_or(|s| s == g.1)) || span.is_none() && round.is_none() {
             let g = granularity.unwrap_or(SPANS[0]);
-            return Ok(Series { time, meta, granularity: Some(g.0), span: g.1 });
+            return Ok(Series { time, meta, granularity: Some(g.0), span: g.1, fixed });
         }
         if granularity.is_some_and(|g| g.0 != "seconds") {
             return invalid("Failed to create timeseries collection :: caused by :: Timeseries 'granularity' is not allowed with bucketing parameters");
@@ -143,7 +168,7 @@ impl Series {
         if span != round {
             return invalid("Failed to create timeseries collection :: caused by :: Time-series 'bucketRoundingSeconds' must be equal to 'bucketMaxSpanSeconds'");
         }
-        Ok(Series { time, meta, granularity: None, span: span.unwrap() })
+        Ok(Series { time, meta, granularity: None, span: span.unwrap(), fixed })
     }
     fn put(&self, o: &mut Vec<u8>) {
         let d = o.begin_el(DOC, b"timeseries");
@@ -156,7 +181,7 @@ impl Series {
             None => o.int("bucketRoundingSeconds", self.span),
         }
         o.int("bucketMaxSpanSeconds", self.span);
-        o.bool("fixedBucketing", true);
+        o.bool("fixedBucketing", self.fixed);
         o.end(d);
     }
     /// What collMod makes of it.
@@ -177,7 +202,7 @@ impl Series {
             if have.is_none_or(|h| at(g.0).unwrap() < h) || span.is_some_and(|s| s != g.1) {
                 return invalid("Invalid transition for timeseries.granularity. Can only transition from 'seconds' to 'minutes' or 'minutes' to 'hours'.");
             }
-            return Ok(Series { granularity: Some(g.0), span: g.1, ..self.clone() });
+            return Ok(Series { granularity: Some(g.0), span: g.1, fixed: self.fixed && g.1 == self.span, ..self.clone() });
         }
         if span.is_none() && round.is_none() {
             return Ok(self.clone());
@@ -188,7 +213,36 @@ impl Series {
         if span < Some(self.span) {
             return invalid("Timeseries 'bucketMaxSpanSeconds' needs to be equal or greater to transition to a larger bucket");
         }
-        Ok(Series { granularity: None, span: span.unwrap(), ..self.clone() })
+        Ok(Series { granularity: None, span: span.unwrap(), fixed: self.fixed && span == Some(self.span), ..self.clone() })
+    }
+    /// For the $out that names these options.
+    pub fn out(d: &[u8], ns: &str) -> Res<Series> {
+        Series::parse(d, ns).map_err(|e| e.inside("Creation of temporary $out collection failed"))
+    }
+    /// Refuses to fill a series with documents meant for another kind.
+    pub fn agrees(&self, given: &[u8], ns: &str) -> Res<()> {
+        if Series::parse(given, ns).is_ok_and(|s| Series { fixed: self.fixed, ..s } == *self) {
+            return Ok(());
+        }
+        let mut have = vec![];
+        let at = have.begin();
+        self.put(&mut have);
+        have.end(at);
+        let have = json(&have);
+        err(7406103, format!("Time-series options inputted must match the existing time-series collection. Received: {}Found: {}", json(given), &have[2..have.len() - 2]))
+    }
+    /// The index MongoDB gives them.
+    pub fn index(&self) -> Option<Vec<u8>> {
+        let meta = self.meta.as_deref()?;
+        let mut d = vec![];
+        let a = d.begin();
+        let k = d.begin_el(DOC, b"key");
+        d.i32(meta, 1);
+        d.i32(&self.time, 1);
+        d.end(k);
+        d.str("name", &format!("{meta}_1_{}_1", self.time));
+        d.end(a);
+        Some(d)
     }
     /// A measurement as it is stored: its time and what it belongs to come first.
     pub fn arrange(&self, d: &[u8]) -> Res<Vec<u8>> {
@@ -286,7 +340,20 @@ pub fn action(cmd: &str, e: &El) -> Res<Action> {
     named(cmd, "validationAction", &Action::NAMES, e)
 }
 pub fn view_on(cmd: &str, e: &El) -> Res<String> {
-    text(cmd, "viewOn", e).map(str::to_string)
+    match text(cmd, "viewOn", e)? {
+        "" => bad("'viewOn' cannot be empty"),
+        on => shown(on),
+    }
+}
+/// The name of the collection that a view shows.
+fn shown(on: &str) -> Res<String> {
+    if on.contains('$') {
+        return err(73, format!("invalid name for 'viewOn': {on}"));
+    }
+    if on.starts_with('.') {
+        return err(73, format!("Collection names cannot start with '.': {on}"));
+    }
+    Ok(on.into())
 }
 /// The stages of a view, checked for those a view cannot have.
 pub fn pipeline(cmd: &str, e: &El, ns: &str) -> Res<Vec<u8>> {
@@ -347,7 +414,7 @@ impl Options {
                 b"validator" => o.check = Check::parse(object(C, "validator", &e)?, o.rule)?,
                 b"validationLevel" => o.level = Some(level(C, &e)?),
                 b"validationAction" => o.action = Some(action(C, &e)?),
-                b"viewOn" => on = Some(text(C, "viewOn", &e)?.to_string()),
+                b"viewOn" => on = Some(shown(text(C, "viewOn", &e)?)?),
                 b"pipeline" => pipe = Some(pipeline(C, &e, ns)?),
                 b"timeseries" => o.series = Some(Series::parse(object(C, "timeseries", &e)?, ns)?),
                 b"clusteredIndex" if (e.t == BOOL || e.is_num()) && !e.truthy() => {}

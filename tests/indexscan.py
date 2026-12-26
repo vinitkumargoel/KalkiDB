@@ -23,7 +23,7 @@ def cond(d=0):
 def query():
     q = {R.choice(PATHS): cond() for _ in range(R.choice([1, 1, 2, 3]))}
     k = R.random(); return {"$and": [q, {R.choice(PATHS): cond()}]} if k < .25 else {"$or": [q, {R.choice(PATHS): cond()}]} if k < .35 else q
-end, n, used = time.time() + secs, 0, 0
+end, n, plans = time.time() + secs, 0, [0, 0]
 while time.time() < end:
     c.drop(); docs = [{"_id": i, **{f: val() for f in "ab" if R.random() < .9}} for i in range(R.choice([5, 60, 300]))]
     key = [(p, R.choice([1, -1])) for p in R.sample(PATHS, R.choice([1, 1, 2, 3]))]
@@ -37,4 +37,14 @@ while time.time() < end:
         q = query(); n += 1
         scan = sorted(x["_id"] for x in c.find(q, hint=[("$natural", 1)])); cur = c.find(q); idx = sorted(x["_id"] for x in cur)
         if scan != idx: print("seed", seed, "index", key, "filter", q, len(scan), len(idx), cur.explain()["queryPlanner"]["winningPlan"], "\nmissing", [d for d in ok if d["_id"] in set(scan) - set(idx)][:2], "extra", [d for d in ok if d["_id"] in set(idx) - set(scan)][:2]); sys.exit(1)
-print(f"seed {seed}: OK, {n} filters")
+        # the same order too: what the documents are sorted by, one after the other
+        by = [(p, d * R.choice([1, 1, -1]) if R.random() < .1 else d) for p, d in key[R.choice([0, 0, 0, 1]):][:R.choice([1, 2, 3])]] or [(R.choice(PATHS), 1)]
+        if R.random() < .3: by = [(p, -d) for p, d in by]
+        lim = R.choice([0, 1, 3, 10]); f = q if R.random() < .6 else {}; s = []
+        for h in ([("$natural", 1)], None):
+            cur = c.find(f, {"_id": 1, "k": {"$meta": "sortKey"}}, sort=by, limit=lim, hint=h)
+            try: s.append([x["k"] for x in cur])
+            except pymongo.errors.OperationFailure as e: s.append(e.code)
+        if s[0] != s[1]: print("seed", seed, "index", key, "filter", f, "sort", by, lim, cur.explain()["queryPlanner"]["winningPlan"], "\nscan ", s[0], "\nindex", s[1]); sys.exit(1)
+        plans["SORT" not in str(cur.explain()["queryPlanner"]["winningPlan"])] += 1
+print(f"seed {seed}: OK, {plans[1]} sorts by index, {plans[0]} not,, {n} filters")

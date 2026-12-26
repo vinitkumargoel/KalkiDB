@@ -974,16 +974,7 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let series = new.series.clone();
     let c = db.create(&ns, new)?;
-    if let Some(s) = series.filter(|s| s.meta.is_some()) {
-        // the index MongoDB gives them
-        let mut d = vec![];
-        let a = d.begin();
-        let k = d.begin_el(DOC, b"key");
-        d.i32(s.meta.as_deref().unwrap(), 1);
-        d.i32(&s.time, 1);
-        d.end(k);
-        d.str("name", &format!("{}_1_{}_1", s.meta.as_deref().unwrap(), s.time));
-        d.end(a);
+    if let Some(d) = series.and_then(|s| s.index()) {
         c.build_index(&db.log, Def::parse(&d)?, compare, &mut || Ok(()))?;
         db.save(&db.change_catalog())?;
     }
@@ -1079,6 +1070,12 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
     if d.key_doc == id_key() {
         return bad("The index name '_id_' is reserved for the _id index, which must have key pattern {_id: 1}, found key: { control.min._id: 1, control.max._id: 1 }");
     }
+    if matches!(d.kind, crate::spec::Kind::Text(_)) {
+        return invalid("Text indexes are not supported on time-series collections");
+    }
+    if d.key.iter().any(|(p, _)| p.s.ends_with("$**") && !t.is_meta(&p.s)) {
+        return err(7246201, format!("Error in specification {} :: caused by :: Index Key can contain only one wildcard index field", json(&El { t: DOC, key: b"", v: &d.to_doc() })));
+    }
     if d.unique {
         return invalid("Unique indexes are not supported on time-series collections");
     }
@@ -1091,14 +1088,14 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
     if d.ttl.is_some() && (!on_meta || d.key[0].0.s != t.time) {
         return invalid("TTL indexes on time-series collections require a partialFilterExpression on the metaField");
     }
-    for e in iter(&d.key_doc).filter(|e| e.as_str() == Some("hashed")) {
+    for e in iter(&d.key_doc).filter(|e| matches!(e.as_str(), Some("hashed" | "2d"))) {
         if !t.is_meta(&String::from_utf8_lossy(e.key)) {
             let k = json(&El { t: DOC, key: b"", v: &d.key_doc });
             return err(
                 67,
                 format!(
-                    "BadValue: Invalid index spec for time-series collection: {k}. Indexes on measurement fields must be ascending or descending (numbers only), or '2dsphere': {}: \"hashed\"",
-                    String::from_utf8_lossy(e.key)
+                    "BadValue: Invalid index spec for time-series collection: {k}. Indexes on measurement fields must be ascending or descending (numbers only), or '2dsphere': {}",
+                    crate::stage::shown_field(&e)
                 ),
             );
         }

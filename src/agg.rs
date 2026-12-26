@@ -232,7 +232,7 @@ pub fn fits(doc: &[u8]) -> Res<()> {
 pub fn made(doc: &[u8]) -> Res<()> {
     work::spend(doc.len() / 64 + 1)?;
     work::room(doc.len())?;
-    if too_deep(doc) {
+    if runs_deep(doc) {
         return err(15, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
     }
     Ok(())
@@ -277,6 +277,19 @@ fn held(doc: &[u8]) -> Vec<u8> {
     let mut o = doc.to_vec();
     meta::keep(&mut o);
     o
+}
+/// The same with what it is sorted by.
+fn sorted(doc: &[u8], spec: &SortSpec) -> Res<Vec<u8>> {
+    let mut what = meta::now();
+    if what.is_empty() {
+        what.extend_from_slice(EMPTY);
+    }
+    what.pop();
+    meta::sorted(doc, spec, &mut what)?;
+    what.end(0);
+    let mut o = doc.to_vec();
+    o.extend(what);
+    Ok(o)
 }
 /// How many documents the stages after a $sort want from it; 0 for all.
 fn most(rest: &[Stage]) -> usize {
@@ -323,9 +336,9 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::GeoNear(g), _) => {
             buf.clear();
-            g.write(doc, buf);
+            let what = g.write(doc, buf);
             made(buf)?;
-            feed(rest, buf, out, env)
+            meta::with(what, || feed(rest, buf, out, env))
         }
         (Stage::Root(e, what), _) => {
             let v = e.eval(&Ctx::new(doc))?;
@@ -375,7 +388,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             }
             *n += 1;
             mem.grow((k.len() + doc.len() + 80) as isize)?;
-            v.push((k, *n, held(doc)));
+            v.push((k, *n, if meta::asked() & meta::SORT != 0 { sorted(doc, spec)? } else { held(doc) }));
             if *top > 0 && v.len() >= top.saturating_mul(2).saturating_add(64) {
                 v.select_nth_unstable(*top - 1);
                 v.truncate(*top);
@@ -458,7 +471,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Window { .. }, Work::Docs(v, _)) => {
             mem.grow(doc.len() as isize + 64)?;
-            v.push(doc.to_vec());
+            v.push(held(doc));
             Ok(true)
         }
         (Stage::Sample(k), Work::Docs(v, seen)) => {
@@ -834,6 +847,8 @@ pub struct Agg {
     input: Vec<u8>, // documents from a source stage
     pipe: Pipe,
     aside: bool,
+    /// What `$meta` asks for in the stages, from meta::asked().
+    asks: u8,
     pub covered: bool,
     pos: usize,
     given: usize,
@@ -850,7 +865,7 @@ impl Agg {
         if let (Some(t), Some(Stage::Split(n))) = (&token, stages.last_mut()) {
             *n = t.fragment;
         }
-        Agg { cursor: None, token, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false }
+        Agg { cursor: None, token, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, asks: meta::asked() }
     }
     /// Does it go on for ever? With the lookups of a change stream, a batch takes longer.
     pub fn tails(&self) -> bool {
@@ -864,7 +879,7 @@ impl Agg {
     }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
     pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
-        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false };
+        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false, asks: meta::asked() };
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
         }
@@ -895,10 +910,11 @@ impl Agg {
             all.append(&mut stages);
             stages = all;
             a.aside = stages.iter().any(Stage::aside);
+            a.asks = meta::asked();
             coll = find(env, &v.on)?;
         }
         // What the query engine can do itself: filter, order, skip and limit.
-        let mut q = Query { hint, ..Default::default() };
+        let mut q = Query { hint, asks: a.asks, ..Default::default() };
         let mut f = vec![];
         while let Some(Stage::Match(_)) = stages.first() {
             let Stage::Match(m) = stages.remove(0) else { unreachable!() };
@@ -961,6 +977,9 @@ impl Agg {
             stages.remove(0);
         }
         // Equalities on computed constants inside $expr can use an index too.
+        if q.sort.is_empty() {
+            q.asks &= !meta::SORT;
+        }
         q.filter = q.filter.with_expr_hints();
         q.fields = deps(&stages);
         a.pipe = Pipe::new(stages);
@@ -971,7 +990,7 @@ impl Agg {
     }
     /// Runs stages on these documents.
     pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, tap: None, dry: false, token: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false }
+        Agg { cursor: None, tap: None, dry: false, token: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false, asks: meta::asked() }
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
@@ -1018,18 +1037,25 @@ impl Agg {
             if *aside {
                 // other collections are read with no lock held on this one
                 while !cu.done && !pipe.closed && more(&pipe.out) {
-                    let mut part = vec![];
-                    let mut n = 0;
+                    let (mut part, mut n) = (vec![], 0);
+                    let asks = cu.q.asks != 0;
                     cu.each(env.db, env.run, &mut |_, d| {
                         part.extend_from_slice(d);
+                        if asks {
+                            meta::keep_apart(&mut part);
+                        }
                         n += 1;
                         Ok(n < 256 && part.len() < 1 << 20)
                     })?;
                     let mut o = 0;
                     while o < part.len() {
-                        let n = rd32(&part[o..]) as usize;
+                        let mut n = rd32(&part[o..]) as usize;
+                        if asks {
+                            n += rd32(&part[o + n..]) as usize;
+                        }
                         let mut e = Some(env.again());
-                        if !pipe.feed(&part[o..o + n], &mut e)? {
+                        let one = &part[o..o + n];
+                        if !(if asks { meta::give(one, |d| pipe.feed(d, &mut e)) } else { pipe.feed(one, &mut e) })? {
                             break;
                         }
                         o += n;
@@ -1051,6 +1077,7 @@ impl Agg {
     /// The next result, or None at the end.
     pub fn next(&mut self, env: &mut Env, ahead: usize) -> Res<Option<&[u8]>> {
         self.dry = false;
+        meta::set_asked(self.asks);
         while self.pos >= self.pipe.out.buf.len() {
             if self.done || self.dry {
                 self.token = self.tap.as_ref().and_then(Tap::token);

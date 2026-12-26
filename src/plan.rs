@@ -379,6 +379,8 @@ struct Cand<'a> {
     loose: bool,
 }
 const MAX_RANGES: usize = 5000;
+/// How many keys to count at most before a sort is chosen or avoided.
+const LOOK: usize = 5_000;
 
 /// The ways an index can serve a query.
 fn candidates<'a>(i: &'a Index, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Vec<Cand<'a>> {
@@ -722,7 +724,19 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
     // Does walking the index give the wanted order?
     let fixed = |n: usize| single.get(n) == Some(&true);
     let mut sorted = None;
-    if !multikey && !i.cut && same {
+    // The first key met of a document with arrays must be the one it is sorted by, so no key of it may be left out.
+    let whole = || {
+        let sort_on = |p: &Path| sort.iter().any(|(q, _)| q.s == p.s);
+        matches!(i.def.kind, Kind::Plain)
+            && key.iter().enumerate().filter(|(n, (p, _))| arrays(*n) != 0 && sort_on(p)).all(|(n, (p, _))| {
+                fields[n].is_none()
+                    && key.iter().enumerate().all(|(k, (q, _))| {
+                        let steps = q.segs.iter().zip(&p.segs).take_while(|(a, b)| a == b).count();
+                        fields[k].is_none() || arrays(k) & arrays(n) & ((2u64 << steps.min(62)) - 1) == 0
+                    })
+            })
+    };
+    if !i.cut && same && (!multikey || whole()) {
         let mut back = None;
         let mut n = 0;
         let ok = sort.iter().all(|(p, desc)| {
@@ -964,6 +978,24 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
         }
     }
+    // An index on arrays gives the order only when all of it is read, which may still be less than sorting what matches.
+    if sorts && w.limit > 0 && !near && c.iter().any(|c| c.i.multikey) && c.iter().all(|c| c.sorted.is_none() && c.bound > 0) {
+        let hits = c.iter().map(|c| count(c.i, &c.ranges, LOOK)).min().unwrap_or(0) as f64;
+        let more: Vec<Cand> = c
+            .iter()
+            .filter(|c| c.i.multikey && matches!(c.i.def.kind, Kind::Plain))
+            .filter_map(|c| {
+                let sort_on = |p: &Pred| w.sort.iter().any(|(q, _)| q.s == p.path);
+                let less: Vec<Pred> = ps.iter().filter(|p| !sort_on(p)).cloned().collect();
+                let wide = candidate(c.i, &c.i.def.key, None, all, &less, w.sort).filter(|x| x.sorted.is_some())?;
+                let keys = if wide.bound == 0 { c.i.tree.len } else { count(c.i, &wide.ranges, LOOK) };
+                (keys as f64 * w.limit as f64 / hits < hits / 2.0).then_some(wide)
+            })
+            .collect();
+        if !more.is_empty() {
+            c = more;
+        }
+    }
     let rivals = hinted.is_none() && c.len() > 1;
     let best = match c.len() {
         _ if text => None,
@@ -1080,7 +1112,8 @@ fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choi
     if lo >= hi {
         return err(51175, format!("{why}The value provided for min() does not come before the value provided for max() in the hinted index"));
     }
-    let sorted = candidate(i, &i.def.key, None, &[], &[], w.sort).and_then(|c| c.sorted);
+    // between two of an array's keys the first one met need not be its lowest
+    let sorted = candidate(i, &i.def.key, None, &[], &[], w.sort).and_then(|c| c.sorted).filter(|_| !i.multikey);
     let access = Access::Index { name: name.into(), ranges: vec![(lo, hi)], back: sorted == Some(true) && !w.sort.is_empty(), dedup: i.multikey, covered: covers(i, w), on_key: None, key_doc: i.def.key_doc.clone() };
     Ok(Choice::Ready(Plan::new(access, w.sort.is_empty() || sorted.is_some())))
 }

@@ -11,6 +11,7 @@ use crate::compress;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::exec::{self, Cursor, KILLED, MOVED, Query, Run, Target, check_live, find_any, find_coll};
+use crate::meta;
 use crate::log::PUT;
 use crate::member::Owed;
 use crate::mvcc::{CONFLICT, View, WAIT};
@@ -392,6 +393,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "getMore" => Spec(get_more, Signed, false),
         "bulkWrite" => Spec(bulk::bulk_write, Signed, false),
         "aggregate" => Spec(aggregate, Signed, false),
+        "mapReduce" | "mapreduce" => Spec(crate::mapreduce::run, Signed, true),
         "findAndModify" | "findandmodify" => Spec(find_and_modify, Ns("find"), false),
         "count" => Spec(count, Ns("find"), false),
         "distinct" => Spec(distinct, Ns("find"), false),
@@ -465,9 +467,11 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
     let op = rd32(&m[12..]);
     let start = o.len();
     let parsed = parse_message(op, m);
-    if parsed == Err(Fault::Broken) {
-        return Outcome::Close;
-    }
+    let parsed = match parsed {
+        Err(None) => return Outcome::Close,
+        Err(Some(e)) => Err(e),
+        Ok(p) => Ok(p),
+    };
     // the sender wants no reply
     let quiet = op == 2013 && rd32(&m[16..]) & MORE_TO_COME != 0;
     o.extend_from_slice(&[0; 4]);
@@ -486,8 +490,7 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &parsed {
         Ok((body, seqs)) => command(srv, sess, stats, body, seqs, pooled, op == 2013, until, o),
         Err(f) => {
-            let (code, msg) = if *f == Fault::Deep { (15, format!("BSONObj exceeds maximum nested object depth: {MAX_DEPTH}")) } else { (238, "Code with scope is not supported".into()) };
-            write_error(&Err { code, msg, extra: vec![] }, o);
+            write_error(f, o);
             Ran::Done(0)
         }
     }));
@@ -541,9 +544,25 @@ const MORE_TO_COME: u32 = 2;
 /// Flags in the lower half change what a message means, so one we don't know can't be passed over.
 const REQUIRED: u32 = 0xFFFF;
 
-/// Takes a message apart. Broken: it breaks the protocol, and nothing after it on the connection can be trusted.
-fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
-    use Fault::Broken;
+/// Checks a document in a message.
+fn taken(p: &[u8]) -> Result<&[u8], Option<Err>> {
+    validate_sent(p).map_err(|f| {
+        let (code, what, path) = match f {
+            Fault::Broken => return None,
+            Fault::Deep(p) => (15, "BSONObj exceeds maximum nested object depth", p),
+            Fault::Column(p) => (378, "Invalid BSON column", p),
+        };
+        let whose = match get(p, b"_id") {
+            Some(id) => format!("object with _id: {}", expr::json(&id).replace('"', "\\\"")),
+            None => "object with unknown _id".into(),
+        };
+        Some(Err { code, msg: format!("{what} in element with field name '{path}' in {whose}"), extra: vec![] })
+    })
+}
+/// Takes a message apart. None: it breaks the protocol, and nothing after it on the connection can be trusted.
+fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Option<Err>> {
+    #[allow(non_upper_case_globals)]
+    const Broken: Option<Err> = None;
     // only a server answers something, and it doesn't do so to another
     if rd32(&m[8..]) != 0 {
         return Err(Broken);
@@ -562,7 +581,7 @@ fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
             let (mut body, mut seqs) = (None, vec![]);
             while let Some((&k, rest)) = p.split_first() {
                 if k == 0 {
-                    let d = validate(rest, 0)?;
+                    let d = taken(rest)?;
                     if body.replace(d).is_some() {
                         return Err(Broken);
                     }
@@ -575,7 +594,7 @@ fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
                     let docs = &s[z + 1..];
                     let mut d = docs;
                     while !d.is_empty() {
-                        d = &d[validate(d, 0)?.len()..];
+                        d = &d[taken(d)?.len()..];
                     }
                     if seqs.iter().any(|s: &(&str, _)| s.0 == name) {
                         return Err(Broken);
@@ -596,7 +615,7 @@ fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Fault> {
             // the old query message, which clients still open with
             let p = m.get(20..).ok_or(Broken)?;
             let z = nul(p).ok_or(Broken)?;
-            Ok((validate(p.get(z + 9..).ok_or(Broken)?, 0)?, vec![]))
+            Ok((taken(p.get(z + 9..).ok_or(Broken)?)?, vec![]))
         }
         _ => Err(Broken),
     }
@@ -657,8 +676,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
+    meta::set_asked(0);
     let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
     let profiling = srv.db.profiling.load(Relaxed);
+    cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
     let start = (profiling || weight > 0).then(Instant::now);
@@ -1367,6 +1388,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "aggregate" => &["pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation"],
         "findAndModify" | "findandmodify" => &["query", "update", "remove", "sort", "new", "fields", "upsert", "arrayFilters", "hint", "collation", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement"],
         "count" => &["query", "includeQueryStatsMetrics", "limit", "skip", "hint", "collation", "fields"],
+        "mapReduce" | "mapreduce" => &["map", "reduce", "out", "query", "sort", "collation", "limit", "finalize", "scope", "jsMode", "verbose", "bypassDocumentValidation"],
         "distinct" => &["key", "includeQueryStatsMetrics", "query", "collation", "hint"],
         "getMore" => &["collection", "batchSize", "includeQueryStatsMetrics"],
         "bulkWrite" => &["ops", "nsInfo", "ordered", "errorsOnly", "cursor", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
@@ -1486,17 +1508,18 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
             if iter(s.v).count() > 32 {
                 return err(13103, "too many compound keys");
             }
-            let dir = |e: &El| match (e.as_i64(), e.t) {
-                (Some(1), _) => Ok(false),
-                (Some(-1), _) => Ok(true),
+            let one = |e: &El| match (e.as_i64(), e.t) {
+                (Some(1), _) => Ok((query::Path::new(query::key_str(e.key)?), false)),
+                (Some(-1), _) => Ok((query::Path::new(query::key_str(e.key)?), true)),
                 _ if e.is_num() => err(15975, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"),
                 (_, DOC) => match get(e.v, b"$meta") {
-                    Some(m) if iter(e.v).count() == 1 => err(31138, format!("Illegal $meta sort: $meta: {}", expr::json(&m))),
+                    Some(m) if iter(e.v).count() == 1 => meta::sort_path(&m).map(|p| (p, true)),
+                    Some(_) => err(PARSE, "Cannot have additional keys in a $meta sort specification"),
                     _ => err(17312, "$meta is the only expression supported by $sort right now"),
                 },
                 _ => err(15974, format!("Illegal key in $sort specification: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))),
             };
-            iter(s.v).map(|e| Ok((query::Path::new(query::key_str(e.key)?), dir(&e)?))).collect()
+            iter(s.v).map(|e| one(&e)).collect()
         }
         None => Ok(vec![]),
         Some(s) if s.t == NULL => Ok(vec![]),
@@ -1540,7 +1563,9 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
     let filter = cx.filter(get(b, b"filter"))?;
     let proj = match get(b, b"projection") {
         Some(p) if p.t == DOC && !is_empty(p.v) => {
-            let mut p = Proj::parse(p.v, true)?;
+            let sort = opt_doc(b, "sort");
+            let sorted = if is_empty(sort) || get(sort, b"$natural").is_some() { meta::UNSORTED } else { meta::SORT };
+            let mut p = meta::knowing(meta::of_filter(&filter) | sorted, || Proj::parse(p.v, true))?;
             if !vars.is_empty() {
                 p.bind(&vars);
             }
@@ -1564,7 +1589,8 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    Ok((Query { filter, sort: sort(b, "sort")?, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds }, proj.filter(|_| !keys)))
+    let sort = meta::knowing(meta::of_filter(&filter), || sort(b, "sort"))?;
+    Ok((Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, asks: meta::asked(), bounds }, proj.filter(|_| !keys)))
 }
 /// {_id: value} and nothing else: skips the planner.
 fn plain_id(b: &[u8]) -> Option<El<'_>> {
@@ -1631,7 +1657,9 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             cx.run.keys = 1;
             if let Some(rid) = d.find_id(&srv.db.log, &id) {
                 o.raw(DOC, b"0", &[]);
-                exec::emit(d.doc(&srv.db.log, rid).unwrap(), &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
+                let doc = d.doc(&srv.db.log, rid).unwrap();
+                let what = if meta::asked() & meta::RECORD != 0 { oplog::doc(|o| o.i64("recordId", rid as i64 + 1)) } else { vec![] };
+                meta::with(what, || exec::emit(doc, &proj, &M::True, o)).map_err(|e| e.during("find", &ns))?;
                 cx.run.docs = 1;
                 cx.nret = 1;
             }
@@ -2164,7 +2192,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let fits = || if size.get() > MAX_DOC { err(17217, "distinct too big, 16mb cap") } else { Ok(true) };
     let mut take = |d: &[u8]| {
         exec::values(&El { t: DOC, key: b"", v: d }, &path.segs, &mut |v| {
-            if v.t != MISSING && v.t != UNDEF {
+            if v.t != MISSING {
                 add(v);
             }
         });
@@ -2225,15 +2253,8 @@ impl WriteErrors {
         let d = self.buf.begin_el(DOC, &idx(self.n));
         self.buf.i32("index", index as i32);
         self.buf.i32("code", e.code);
-        // MongoDB tells the details of a duplicate key last, and others first
-        let last = e.code == 11000;
-        if !last {
-            self.buf.extend_from_slice(&e.extra);
-        }
         self.buf.str("errmsg", &e.msg);
-        if last {
-            self.buf.extend_from_slice(&e.extra);
-        }
+        self.buf.extend_from_slice(&e.extra);
         self.buf.end(d);
         self.n += 1;
         Ok(())
@@ -2355,6 +2376,15 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
     let mut c = match find_any(db, &cx.run, ns)? {
         Some(c) => c,
         None => {
+            // documents that nothing could store don't make a collection
+            while let Some(&(i, doc)) = docs.peek() {
+                let Err(e) = ready(doc, stamp, &mut buf).and_then(crate::store::Data::acceptable) else { break };
+                docs.next();
+                report(i, Err(e))?;
+                if ordered || docs.peek().is_none() {
+                    return Ok(());
+                }
+            }
             let c = cx.coll_or_new(ns)?;
             find_any(db, &cx.run, ns)?; // counts for top
             c
@@ -2512,7 +2542,7 @@ fn no_expr(filter: &M) -> Res<()> {
 /// The sort of a statement that changes one document.
 fn first_by(d: &[u8]) -> Res<expr::SortSpec> {
     match get(d, b"sort") {
-        Some(s) if s.t == DOC => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
+        Some(s) if s.t == DOC && !iter(s.v).any(|e| e.t == DOC && get(e.v, b"$meta").is_some()) => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
         _ => sort(d, "sort"),
     }
 }
@@ -2628,7 +2658,8 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             if up {
                 no_expr(&filter)?;
             }
-            let q = Query { filter, hint: hint(s)?, sort: first_by(s)?, ..Default::default() };
+            let sort = meta::knowing(meta::of_filter(&filter), || first_by(s))?;
+            let q = Query { filter, hint: hint(s)?, sort, asks: meta::asked(), ..Default::default() };
             if many && !q.sort.is_empty() {
                 return err(PARSE, "Cannot specify sort with multi=true");
             }
@@ -2843,16 +2874,20 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.need(On::Ns(cx.db, name), a)?;
     }
     let proj = match get(b, b"fields") {
-        Some(p) if p.t == DOC && !is_empty(p.v) => Some(Proj::parse(p.v, true)?),
+        Some(p) if p.t == DOC && !is_empty(p.v) => Some(meta::knowing(meta::of_filter(&filter) | meta::SORT | meta::GEO, || Proj::parse(p.v, true))?),
         _ => None,
     };
+    if meta::asked() & meta::SORT != 0 {
+        return bad("Cannot use a $meta sortKey projection in findAndModify commands.");
+    }
     if new && proj.as_ref().is_some_and(|p| p.first) {
         return bad("cannot use a positional projection and return the new document");
     }
     if up {
         no_expr(&filter)?;
     }
-    let q = Query { filter, sort: first_by(b)?, hint: hint(b)?, ..Default::default() };
+    let sort = meta::knowing(meta::of_filter(&filter), || first_by(b))?;
+    let q = Query { filter, sort, hint: hint(b)?, asks: meta::asked(), ..Default::default() };
     if cx.srv.db.log.replicated() {
         oplog::by(u.as_ref());
     }

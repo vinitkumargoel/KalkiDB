@@ -124,10 +124,18 @@ impl GeoNear {
         [Some(&mut self.near), self.min.as_mut(), self.max.as_mut()].into_iter().flatten().for_each(|x| x.bind(vars));
         self.query.bind(vars);
     }
-    /// Copies a document into o with the distance and the place it was measured to.
-    pub fn write(&self, doc: &[u8], o: &mut Vec<u8>) {
+    /// Copies a document into o with the distance and the place it was measured to. Gives what `$meta` knows of it.
+    pub fn write(&self, doc: &[u8], o: &mut Vec<u8>) -> Vec<u8> {
         let hit = self.found.as_ref().and_then(|n| n.closest(doc));
-        let Some((d, shape)) = hit else { return o.extend_from_slice(doc) };
+        let Some((d, shape)) = hit else {
+            o.extend_from_slice(doc);
+            return vec![];
+        };
+        let mut what = Vec::with_capacity(64);
+        let at = what.begin();
+        what.f64("geoNearDistance", d);
+        what.raw(shape.t, b"geoNearPoint", shape.v);
+        what.end(at);
         let d = V::f64(d * self.times);
         let mut last = doc.to_vec();
         for (p, v) in [(&self.distance, d.el()), (&self.shape, shape)] {
@@ -138,6 +146,7 @@ impl GeoNear {
             }
         }
         o.extend_from_slice(&last);
+        what
     }
 }
 pub const LATE: &str = "$geoNear was not the first stage in the pipeline after optimization. Is optimization disabled or inhibited?";
