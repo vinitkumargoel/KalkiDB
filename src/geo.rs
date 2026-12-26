@@ -1596,20 +1596,22 @@ pub struct Near {
     /// Works without an index too.
     pub free: bool,
 }
-fn without_first(d: &[u8]) -> Vec<u8> {
-    crate::oplog::doc(|o| iter(d).skip(1).for_each(|e| o.el(&e)))
-}
 impl Near {
     /// Reads a field's operators, of which one is a $near. `d` is the whole {$near: ..., $maxDistance: ...}.
     pub fn parse(path: crate::query::Path, d: &El) -> Res<Near> {
+        // of several in a row the last one counts
+        let mut all = iter(d.v).peekable();
+        let mut over = 0;
+        while all.next().is_some_and(|e| is_near(e.key) && is_obj(&e)) && all.peek().is_some_and(|x| is_near(x.key)) {
+            over += 1;
+        }
+        let rest = if over > 0 { crate::oplog::doc(|o| iter(d.v).skip(over).for_each(|e| o.el(&e))) } else { vec![] };
+        let d = &El { v: if over > 0 { &rest } else { d.v }, ..*d };
         let e = iter(d.v).next().filter(|e| is_near(e.key) && is_obj(e));
         let Some(e) = e else { return bad(format!("near must be first in: {}", show(d))) };
         let sphere_op = e.key == b"$nearSphere";
         if let Some(_) = get(e.v, b"$geometry") {
             if let Some(x) = iter(d.v).nth(1) {
-                if is_near(x.key) {
-                    return Near::parse(path, &El { v: &without_first(d.v), ..*d }); // the last one counts
-                }
                 if !matches!(x.key, b"$minDistance" | b"$maxDistance") {
                     return err(34413, format!("invalid argument in geo near query: {}", String::from_utf8_lossy(x.key)));
                 }
@@ -1638,9 +1640,6 @@ impl Near {
             }
             let Some(centre) = n else { return bad("$geometry is required for geo near query") };
             return Ok(Near { path, centre, spherical: true, legacy: false, min, max, free: false });
-        }
-        if iter(d.v).nth(1).is_some_and(|x| is_near(x.key)) {
-            return Near::parse(path, &El { v: &without_first(d.v), ..*d });
         }
         let mut n = Near::around(path, &e, sphere_op)?;
         for x in iter(d.v).skip(1) {

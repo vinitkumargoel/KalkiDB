@@ -28,8 +28,10 @@ const ALL: u32 = u32::MAX;
 /// A place in the log. It moves over whole groups only: a transaction whose end has not been written yet is not there.
 pub struct Reader {
     at: (u64, u64),
-    /// Groups up to this optime are passed over.
+    /// Groups that end at this optime or before are passed over.
     after: u64,
+    /// It is in a group whose beginning has been deleted, which is passed over as well.
+    half: bool,
     /// Collections by id, as they were called at the place read now.
     names: HashMap<u32, Arc<Named>>,
     version: u64,
@@ -43,7 +45,7 @@ struct At {
 impl Reader {
     /// Starts behind an optime.
     pub fn after(db: &Db, ts: u64) -> Res<Reader> {
-        let mut r = Reader { at: db.log.seek(ts), after: ts, names: HashMap::new(), version: 0 };
+        let mut r = Reader { at: db.log.seek(ts), after: ts, half: false, names: HashMap::new(), version: 0 };
         let (seq, before) = db.log.floor();
         if r.at.0 <= seq {
             if before > ts {
@@ -52,13 +54,14 @@ impl Reader {
             if r.at.0 < seq {
                 r.at = db.log.first_of(seq);
             }
+            r.half = r.at == db.log.first_of(seq) && db.log.starts_inside(seq);
         }
         Ok(r)
     }
     /// Starts with the oldest entry there is.
     pub fn oldest(db: &Db) -> Reader {
         let (seq, before) = db.log.floor();
-        Reader { at: db.log.first_of(seq), after: before, names: HashMap::new(), version: 0 }
+        Reader { at: db.log.first_of(seq), after: before, half: db.log.starts_inside(seq), names: HashMap::new(), version: 0 }
     }
     /// Hands groups of records up to optime `upto` to f until it says stop.
     fn read(&mut self, db: &Db, upto: u64, f: &mut dyn FnMut(&Log, &[At]) -> bool) -> Res<()> {
@@ -66,8 +69,6 @@ impl Reader {
         let _still = log.reading.read().unwrap();
         let mut at = self.at;
         let mut group: Vec<At> = vec![];
-        // a group whose beginning has been deleted
-        let mut half = false;
         let there = log.walk(&mut at, &mut |off, r| {
             let seq = log.info(off).seq.load(Acquire);
             let next = (seq, off % crate::log::SEG + r.size);
@@ -80,17 +81,13 @@ impl Reader {
             if s.ts > upto {
                 return false;
             }
-            if s.ts <= self.after && group.is_empty() {
-                half = r.part;
-                self.at = next;
-                return true;
-            }
             group.push(At { seq, off });
             if r.part {
                 return true;
             }
             self.at = next;
-            let go = std::mem::take(&mut half) || f(log, &group);
+            // Who goes on from inside a transaction gets all of it, and leaves out what it has.
+            let go = std::mem::take(&mut self.half) || s.ts <= self.after || f(log, &group);
             group.clear();
             go
         });
@@ -385,7 +382,7 @@ impl Reader {
     /// The next entries, up to about `n` of them.
     fn some(&mut self, db: &Db, upto: u64, n: usize) -> Res<Vec<Vec<u8>>> {
         let mut docs = vec![];
-        let mut names = Reader { at: self.at, after: 0, names: std::mem::take(&mut self.names), version: self.version };
+        let mut names = Reader { at: self.at, after: 0, half: false, names: std::mem::take(&mut self.names), version: self.version };
         let mut size = 0;
         self.read(db, upto, &mut |log, group| {
             let was = docs.len();
@@ -446,6 +443,10 @@ pub struct Token {
 impl Token {
     pub fn before(ts: u64) -> Token {
         Token { ts, ..Token::default() }
+    }
+    /// The first optime that nothing is known of, for who has seen all up to here.
+    pub fn past(&self) -> u64 {
+        self.ts + self.event as u64
     }
     pub fn hex(&self) -> String {
         let mut s = format!("82{:016X}", self.ts);

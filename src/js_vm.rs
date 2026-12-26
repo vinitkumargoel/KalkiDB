@@ -200,9 +200,17 @@ pub enum MapKey {
     B(i128),
     O(u8, u32),
 }
+impl MapKey {
+    /// What it takes besides its place in the table.
+    pub fn bytes(&self) -> usize {
+        if let MapKey::S(t) = self { t.bytes() } else { 0 }
+    }
+}
 #[derive(Default)]
 pub struct Table {
     pub find: HashMap<MapKey, u32>,
+    /// What the text in the keys takes.
+    pub bytes: usize,
     pub list: Vec<(Val, Val)>,
 }
 pub struct Gen {
@@ -300,6 +308,8 @@ pub struct Loaded {
 /// Most bytes a script may hold, as MongoDB's default.
 pub const MAX_HEAP: usize = 100 << 20;
 pub const MAX_STR: usize = (1 << 30) - 2;
+/// What a job in the queue takes.
+pub const JOB: usize = size_of::<[Val; 2]>();
 const FIRST_GC: usize = 4 << 20;
 /// Units of work a script does before it reports them.
 pub const TICKS: u32 = 4096;
@@ -338,6 +348,8 @@ pub struct Vm {
     /// Have the global variables of a command been made?
     pub scoped: bool,
     pub bytes: usize,
+    /// The part of it that no sweep frees: names, symbols, programs, and what library functions are putting together.
+    held: usize,
     pub gc_at: usize,
     pub mem: Mem,
     pub nest: u32,
@@ -398,6 +410,15 @@ impl Vm {
         self.bytes += n;
         // garbage of one instruction or library call can pass the limit for a moment
         if self.bytes > 2 * MAX_HEAP { Err(self.full()) } else { Ok(()) }
+    }
+    /// Counts memory that stays for as long as the Vm. `work` and `safe_point` see when it is too much.
+    pub fn hold_bytes(&mut self, n: usize) {
+        self.held += n;
+        self.bytes += n;
+    }
+    /// May so much more be taken at once?
+    pub fn fits(&self, n: usize) -> R<()> {
+        if self.bytes.saturating_add(n) > 2 * MAX_HEAP { Err(self.full()) } else { Ok(()) }
     }
     pub fn full(&self) -> Stop {
         Err { code: 139, msg: "e-runtime message : 'uncaught exception: out of memory', file : 'none', line : 0, column : 1".into(), extra: vec![] }.into()
@@ -544,7 +565,7 @@ impl Vm {
     /// Frees what is not marked, or not to be kept when nothing was marked, and counts again what is held.
     pub fn sweep(&mut self, marked: bool) {
         let stay = if marked { KEEP | MARK } else { KEEP };
-        self.bytes = self.names.len() * 100;
+        self.bytes = self.held + self.jobs.len() * JOB;
         self.free_objs.clear();
         while self.objs.last().is_some_and(|o| o.flags & stay == 0) {
             self.objs.pop();
@@ -561,7 +582,7 @@ impl Vm {
             self.bytes += size_of::<Obj>() + 16 + o.props.capacity() * size_of::<Prop>();
             self.bytes += match &o.kind {
                 Kind::Array(a) => a.capacity() * size_of::<Val>(),
-                Kind::Map(t) | Kind::Set(t) => t.list.capacity() * 80,
+                Kind::Map(t) | Kind::Set(t) => t.list.capacity() * 80 + t.bytes,
                 Kind::Bson(b) => {
                     if let Src::Own(b) = &b.src {
                         b.len()
@@ -651,14 +672,14 @@ impl Vm {
         let i = (built_in().list.len() + self.names.len()) as u32;
         self.names.push(t.clone());
         self.find.insert(t.clone(), i);
-        self.bytes += 2 * t.len() + 80; // names stay until the query ends
+        self.hold_bytes(2 * t.bytes() + 100); // names stay until the query ends
         Key(i)
     }
     pub fn key_from(&mut self, s: &str) -> Key {
         self.key(&Text::new(s))
     }
     pub fn symbol(&mut self, t: Text) -> Key {
-        self.bytes += 2 * t.len() + 120;
+        self.hold_bytes(t.bytes() + 120);
         self.symbols.push(t);
         Key(SYM | (self.symbols.len() as u32 - 1))
     }
@@ -668,7 +689,7 @@ impl Vm {
     }
     /// The names a query has used count for good. Too many of them and its state starts afresh.
     pub fn bloated(&self) -> bool {
-        self.names.len() > 100_000 || self.symbols.len() > 100_000 || self.mods.len() > 10_000
+        self.names.len() > 100_000 || self.symbols.len() > 100_000 || self.mods.len() > 10_000 || self.held > MAX_HEAP / 4
     }
 }
 
@@ -700,14 +721,14 @@ impl<'a> Js<'a> {
                     Chars::Flat(Text::A(b)) => wide.extend(b.iter().map(|&c| c as u16)),
                     Chars::Flat(Text::W(b)) => {
                         if wide.is_empty() {
-                            wide.reserve(n);
-                            wide.extend(o.iter().map(|&c| c as u16));
+                            wide.reserve_exact(n);
+                            wide.extend(std::mem::take(&mut o).iter().map(|&c| c as u16));
                         }
                         wide.extend_from_slice(b);
                     }
                 }
             }
-            self.vm.bytes += n + wide.len();
+            self.vm.bytes += if wide.is_empty() { n } else { 2 * n };
             self.vm.ticks += n as u32 / 16;
             self.vm.strs[s as usize].s = Chars::Flat(if wide.is_empty() { Text::A(o.into()) } else { Text::W(wide.into()) });
         }
@@ -726,6 +747,9 @@ impl<'a> Js<'a> {
         }
         if x + y > MAX_STR {
             return self.throw(Class::InternalError, "allocation size overflow");
+        }
+        if x + y > MAX_HEAP {
+            return Err(self.full()); // it could never be put together
         }
         if x + y > 32 {
             self.grow(48)?;
@@ -831,8 +855,19 @@ impl<'a> Js<'a> {
 
     /// Reports work, which may end the command.
     pub fn work(&mut self, n: usize) -> R<()> {
-        self.vm.ticks = self.vm.ticks.saturating_add(n as u32);
+        self.vm.ticks = self.vm.ticks.saturating_add(n.min(u32::MAX as usize) as u32);
+        // strings that were in pieces are counted when they are put together, where nothing can be refused
+        self.vm.fits(0)?;
         if self.vm.ticks > TICKS { self.tick() } else { Ok(()) }
+    }
+    /// Does something while this much is held outside the Vm.
+    pub fn holding<T>(&mut self, n: usize, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.vm.fits(n)?;
+        self.vm.hold_bytes(n);
+        let r = f(self);
+        self.vm.held -= n;
+        self.vm.bytes = self.vm.bytes.saturating_sub(n);
+        r
     }
     #[cold]
     pub fn tick(&mut self) -> R<()> {
@@ -1110,9 +1145,18 @@ impl<'a> Js<'a> {
                 (s.name.replace("@@", "[Symbol."), s.argc as u32)
             }
             Kind::Bound(b) => {
-                let (f, n) = (b.0, b.2.len());
+                // it may be bound to another bound function, and so on
+                let (mut f, mut args, mut links) = (b.0, b.2.len(), 1);
+                while let Obj(o) = f
+                    && let Kind::Bound(b) = &self.o(o).kind
+                    && self.o(o).flags & FN_INIT == 0
+                {
+                    (f, args, links) = (b.0, args + b.2.len(), links + 1);
+                }
+                self.work(links)?;
+                self.fits(6 * links)?;
                 let (name, l) = (self.get(f, key::NAME)?, self.get(f, key::LENGTH)?);
-                (format!("bound {}", self.display(name)?), (self.to_number(l)? as usize).saturating_sub(n) as u32)
+                ("bound ".repeat(links) + &self.display(name)?, (self.to_number(l)? as usize).saturating_sub(args) as u32)
             }
             _ => return Ok(()),
         };
@@ -1437,6 +1481,7 @@ impl<'a> Js<'a> {
                 }
             }
             Kind::Boxed(Str(s)) => {
+                self.fits(self.len(*s) * size_of::<Key>())?;
                 v.extend((0..self.len(*s) as u32).map(Key::index));
                 if all {
                     extra.push(key::LENGTH);

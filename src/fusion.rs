@@ -9,7 +9,7 @@ use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::meta;
 use crate::stage::{self, At, In, choice, fields, plain_name};
 use crate::work::{self, Mem};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How scores are brought into one range before they are weighed.
 #[derive(Clone, Copy, PartialEq)]
@@ -295,11 +295,13 @@ fn custom(at: &str, comb: &[u8]) -> Res<Option<V<'static>>> {
 }
 fn weights(name: &str, d: &[u8], to: &mut [Input]) -> Res<()> {
     let all: Vec<(&str, El)> = iter(d).map(|w| Ok((key_text(&w)?, w))).collect::<Res<_>>()?;
-    let wrong: Vec<&str> = all.iter().map(|w| w.0).filter(|w| !to.iter().any(|i| i.name == *w)).collect();
+    let known: HashSet<&str> = to.iter().map(|i| &i.name[..]).collect();
+    let wrong: Vec<&str> = all.iter().map(|w| w.0).filter(|w| !known.contains(w)).collect();
     if all.len() > to.len() {
         return err(12559403, format!("{name} input has more weights ({}) than pipelines ({}). If 'combination.weights' is specified, there must be a less or equal number of weights as pipelines, each of which is unique and existing. Possible extraneous specified weights = [{}]", all.len(), to.len(), wrong.join(", ")));
     }
-    for (n, w) in all.iter().filter(|w| !wrong.contains(&w.0)) {
+    let mut given = HashMap::new();
+    for (n, w) in all.iter().filter(|w| known.contains(w.0)) {
         if !w.is_num() {
             return err(12559404, format!("{name}'s pipeline weight must be numeric, but given non-numeric value for pipeline '{n}'."));
         }
@@ -307,25 +309,39 @@ fn weights(name: &str, d: &[u8], to: &mut [Input]) -> Res<()> {
         if x.is_nan() || x < 0.0 {
             return err(12559401, format!("{name}'s pipeline weight must be non-negative, but given {} for pipeline '{n}'.", expr::general(x, 6)));
         }
-        if let Some(i) = to.iter_mut().find(|i| i.name == *n) {
-            i.weight = x + 0.0; // not -0
-        }
+        given.insert(*n, x + 0.0); // not -0
     }
     if wrong.is_empty() {
+        for i in to {
+            // of pipelines with one name, the first
+            i.weight = given.remove(&i.name[..]).unwrap_or(i.weight);
+        }
         return Ok(());
     }
-    let free: Vec<&str> = to.iter().map(|i| &i.name[..]).filter(|n| !all.iter().any(|w| w.0 == *n)).collect();
-    let help: Vec<String> = wrong.iter().map(|w| suggest(w, &free)).collect();
+    let free: Vec<&str> = to.iter().map(|i| &i.name[..]).filter(|n| !given.contains_key(n)).collect();
+    let (mut help, mut size) = (vec![], 0);
+    for w in &wrong {
+        help.push(suggest(w, &free)?);
+        size += help[help.len() - 1].len();
+        work::room(size)?;
+    }
     err(9967500, format!("${name} stage contained ({}) weight(s) in 'combination.weights' that did not reference valid pipeline names. Suggestions for valid pipeline names: {}", wrong.len(), help.join(", ")))
 }
 /// The names nearest to one that does not exist.
-fn suggest(wrong: &str, names: &[&str]) -> String {
-    let far: Vec<usize> = names.iter().map(|n| edits(wrong.as_bytes(), n.as_bytes())).collect();
-    let near: Vec<&str> = names.iter().zip(&far).filter(|x| Some(x.1) == far.iter().min()).map(|x| *x.0).collect();
-    match near[..] {
+fn suggest(wrong: &str, names: &[&str]) -> Res<String> {
+    let far: Vec<usize> = names
+        .iter()
+        .map(|n| {
+            work::spend(1 + wrong.len().min(100) * n.len().min(100) / 4)?;
+            Ok(edits(wrong.as_bytes(), n.as_bytes()))
+        })
+        .collect::<Res<_>>()?;
+    let least = far.iter().min();
+    let near: Vec<&str> = names.iter().zip(&far).filter(|x| Some(x.1) == least).map(|x| *x.0).collect();
+    Ok(match near[..] {
         [one] => format!("(provided: '{wrong}' -> suggested: '{one}')"),
         _ => format!("(provided: '{wrong}' -> suggestions: [{}])", near.join(", ")),
-    }
+    })
 }
 /// How many letters have to be added, dropped or changed to get from one text to the other. Long names are cut.
 fn edits(a: &[u8], b: &[u8]) -> usize {

@@ -10,7 +10,7 @@ use crate::geonear::GeoNear;
 use crate::held::Fast;
 use crate::meta;
 use crate::project::Proj;
-use crate::query::{Cmp, M, P, Path};
+use crate::query::{Cmp, M, P, Path, among};
 use crate::runs::{self, Items, Runs};
 use crate::search::absent;
 use crate::stage::{self, At, parse};
@@ -475,7 +475,11 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             // one after another, for the array would only be taken apart again
             let mut a = l.open(doc, env.as_mut().unwrap())?;
             let mut any = false;
-            while let Some(d) = a.next(env.as_mut().unwrap(), 100)? {
+            loop {
+                // what comes after this stage waits for it, but does not lie in it
+                let deep = Deep::enter()?;
+                let Some(d) = a.next(env.as_mut().unwrap(), 100)? else { break };
+                drop(deep);
                 any = true;
                 buf.clear();
                 set_path(doc, &l.to.segs, Some(&El { t: DOC, key: b"", v: d }), buf);
@@ -533,14 +537,35 @@ fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
     let Some(f) = ops[0].fast.take() else { return Ok(false) };
     work::spend(1)?;
     let done = match ops.iter_mut().find(|o| !matches!(o.s, Stage::Project(_))) {
-        Some(to) => f.each(doc, &mut |i, id, c| {
-            let to = if let Work::Facet(p) = &mut to.w { &mut p[i].ops[0] } else { &mut *to };
-            let Op { w: Work::Groups(g), mem, .. } = to else { return Ok(()) };
-            let (key, accs) = &f.groups[i];
+        Some(to) => {
+            let to = std::cell::RefCell::new(to);
             // a constant puts every document in the first group
-            let id = if !g.list.is_empty() && matches!(key, Key::Ex(Ex::Const(_))) { None } else { Some(id) };
-            mem.grow(g.add(id, accs, c, EMPTY)?)
-        }),
+            let first = |g: &Groups, key: &Key| !g.list.is_empty() && matches!(key, Key::Ex(Ex::Const(_)));
+            let give = |i: usize, f: &mut dyn FnMut(&mut Groups, &Key, &[AccDef]) -> Res<isize>, groups: &[(Key, Vec<AccDef>)]| {
+                let mut to = to.borrow_mut();
+                let to = if let Work::Facet(p) = &mut to.w { &mut p[i].ops[0] } else { &mut **to };
+                let Op { w: Work::Groups(g), mem, .. } = to else { return Ok(()) };
+                mem.grow(f(g, &groups[i].0, &groups[i].1)?)
+            };
+            let mut one = |i: usize, id: V, c: &Ctx| {
+                let mut id = Some(id);
+                give(i, &mut |g, key, accs| g.add(if first(g, key) { None } else { id.take() }, accs, c, EMPTY), &f.groups)
+            };
+            f.each(doc, &mut one, &mut |i, value| {
+                give(
+                    i,
+                    &mut |g, key, accs| {
+                        let id = if first(g, key) { None } else { Some(value(0)).map(|v| if v.t == MISSING { V::null() } else { v }) };
+                        let (at, mut grew) = g.place(id, accs);
+                        for (n, (a, s)) in accs.iter().zip(&mut g.list[at].2).enumerate() {
+                            grew += a.take(s, || Ok(value(n + 1)), EMPTY)?;
+                        }
+                        Ok(grew)
+                    },
+                    &f.groups,
+                )
+            })
+        }
         None => Ok(false),
     };
     ops[0].fast = Some(f);
@@ -550,18 +575,19 @@ impl Groups {
     /// Adds a document to the group with this id, or to the first one. Gives the bytes it took.
     #[inline(always)]
     fn add<'a>(&mut self, id: Option<V>, accs: &'a [AccDef], c: &Ctx<'a>, doc: &[u8]) -> Res<isize> {
-        let (mut i, mut grew) = (0, 0);
-        if let Some(id) = id {
-            let (had, size) = (self.list.len(), id.b.len());
-            i = self.slot(id, accs);
-            if self.list.len() > had {
-                grew = (size + 100 + accs.len() * std::mem::size_of::<St>()) as isize;
-            }
-        }
+        let (i, mut grew) = self.place(id, accs);
         for (a, s) in accs.iter().zip(&mut self.list[i].2) {
             grew += a.add(s, c, doc)?;
         }
         Ok(grew)
+    }
+    /// Where the group with this id is, or the first one, and the bytes it took if it is new.
+    #[inline(always)]
+    fn place(&mut self, id: Option<V>, accs: &[AccDef]) -> (usize, isize) {
+        let Some(id) = id else { return (0, 0) };
+        let (had, size) = (self.list.len(), id.b.len());
+        let i = self.slot(id, accs);
+        (i, if self.list.len() > had { (size + 100 + accs.len() * std::mem::size_of::<St>()) as isize } else { 0 })
     }
     fn slot(&mut self, id: V, accs: &[AccDef]) -> usize {
         let h = id.el().hash();
@@ -785,12 +811,12 @@ pub fn too_deep<T>() -> Res<T> {
     err(232, format!("Maximum number of nested sub-pipelines exceeded. Limit is {NESTED}"))
 }
 /// Counts the pipelines that wait for one another on this thread: views may hold more of them than their text shows.
-struct Deep;
+pub struct Deep;
 thread_local! {
     static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 impl Deep {
-    fn enter() -> Res<Deep> {
+    pub fn enter() -> Res<Deep> {
         if DEPTH.get() >= NESTED {
             return too_deep();
         }
@@ -824,7 +850,7 @@ impl Lookup {
             if v.is_empty() {
                 v.push(V::null()); // nothing there finds what has nothing or null
             }
-            let p = if v.len() == 1 && v[0].t != REGEX { P::Cmp(Cmp::Eq, v.pop().unwrap()) } else { P::In(v, vec![]) };
+            let p = if v.len() == 1 && v[0].t != REGEX { P::Cmp(Cmp::Eq, v.pop().unwrap()) } else { among(v, vec![]) };
             // documents of the pipeline's own are there only after its first stage
             let at = pipe.first().is_some_and(Stage::source) as usize;
             pipe.insert(at, Stage::Match(M::Path(f.clone(), p)));

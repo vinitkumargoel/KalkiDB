@@ -137,6 +137,12 @@ pub fn word(underscore: bool) -> Points {
     if underscore { or(&w, &[95, 96]) } else { w }
 }
 
+/// The same with the underscore, for tests of single characters.
+pub fn words() -> &'static Points {
+    static W: OnceLock<Points> = OnceLock::new();
+    W.get_or_init(|| word(true))
+}
+
 /// Pairs of a character's folded form and the character, forms themselves included: in order, and by character.
 struct Folds(Vec<(u32, u32)>, Vec<(u32, u32)>);
 fn folds() -> &'static Folds {

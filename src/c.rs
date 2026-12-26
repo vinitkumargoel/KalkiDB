@@ -1,5 +1,5 @@
 //! The functions of sandpiperdb.h, which says what they do. All of it happens in the engine; here pointers become slices.
-use crate::embed::{Database, Options, Ran, log_to};
+use crate::embed::{Database, Options, Pace, Ran, log_to};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -10,6 +10,7 @@ const LATER: c_int = 2;
 const UNFLUSHED: c_int = 3;
 const TRANSACTIONS: c_int = 1;
 const QUICK: c_int = 1;
+const BRIEF: c_int = 2;
 
 /// A Vec taken apart. All zeros: an empty one.
 #[repr(C)]
@@ -101,7 +102,12 @@ pub unsafe extern "C" fn sandpiperdb_call(db: *const Database, command: *const u
             Err(_) => return ERROR,
         }
     };
-    unsafe { fill(reply, |o| db.handle(slice(command, length), list, flags & QUICK != 0, o)) }
+    let pace = match flags {
+        f if f & BRIEF != 0 => Pace::Brief,
+        f if f & QUICK != 0 => Pace::Quick,
+        _ => Pace::Any,
+    };
+    unsafe { fill(reply, |o| db.handle(slice(command, length), list, pace, o)) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sandpiperdb_run_json(db: *const Database, command: *const c_char, reply: *mut Reply) -> c_int {

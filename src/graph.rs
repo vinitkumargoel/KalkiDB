@@ -1,11 +1,11 @@
 //! $graphLookup: follows links from document to document and collects all it reaches.
-use crate::agg::{Agg, Env, Need, Sink, Stage, Step, made, set_path};
+use crate::agg::{Agg, Deep, Env, Need, Sink, Stage, Step, made, set_path};
 use crate::bson::*;
 use crate::err::*;
 use crate::exec::{Cursor, Query, values};
 use crate::expr::{self, Ex};
 use crate::plan::Access;
-use crate::query::{self, M, P, Path, key_str};
+use crate::query::{self, M, Path, key_str};
 use crate::stage::{At, named, path};
 use crate::store::Coll;
 use crate::work::{self, Mem};
@@ -185,13 +185,14 @@ impl Graph {
     /// The filter for the documents some links lead to. It also finds those without the field, for null.
     fn leads(&self, links: &[V<'static>]) -> Res<M> {
         let exprs = links.iter().filter(|v| v.t == REGEX).map(|v| Ok(query::regex_of(&v.el())?.0)).collect::<Res<Vec<_>>>()?;
-        Ok(M::Path(self.to.clone(), P::In(links.to_vec(), exprs)))
+        Ok(M::Path(self.to.clone(), query::among(links.to_vec(), exprs)))
     }
     /// Asks a view for each level.
     fn through(&self, doc: &[u8], w: &mut Walk, env: &mut Env) -> Res<()> {
         self.start(doc, w)?;
         let ns = format!("{}.{}", env.dbname, self.from);
         let mut level = 0;
+        let _deep = Deep::enter()?;
         while !w.next.is_empty() {
             let links = std::mem::take(&mut w.next);
             let null = links.iter().any(|v| v.t == NULL);
