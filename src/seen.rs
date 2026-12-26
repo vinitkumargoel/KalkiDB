@@ -342,9 +342,17 @@ fn conditions(f: &[u8]) -> Vec<Vec<u8>> {
             })),
             b"$expr" => all.push(one(&|o| expression(&e, o))),
             b"$comment" => {}
+            b"$jsonSchema" => all.push(one(&|o| stage(&e, o))),
             k if k.starts_with(b"$") => all.push(one(&|o| o.str(&key, &masked(&e)))),
             _ if e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$")) => {
-                all.extend(iter(e.v).filter(|x| x.key != b"$options").map(|x| one(&|o| o.doc(&key, &operator(&x)))));
+                for x in iter(e.v).filter(|x| x.key != b"$options") {
+                    if x.key == b"$all" && x.t == ARRAY {
+                        // one condition for each value
+                        all.extend(x.items().map(|v| if v.t == DOC && get(v.v, b"$elemMatch").is_some() { one(&|o| o.doc(&key, &operator(&iter(v.v).next().unwrap()))) } else { one(&|o| o.doc(&key, &one(&|o| o.str("$eq", &masked(&v))))) }));
+                    } else {
+                        all.push(one(&|o| o.doc(&key, &operator(&x))));
+                    }
+                }
             }
             _ => all.push(one(&|o| o.doc(&key, &one(&|o| o.str("$eq", &masked(&e)))))),
         }
@@ -355,9 +363,9 @@ fn operator(x: &El) -> Vec<u8> {
     let mut o = vec![];
     let d = o.begin();
     match x.key {
-        b"$ne" | b"$nin" => {
+        b"$ne" | b"$nin" | b"$exists" if x.key != b"$exists" || !x.truthy() => {
             let n = o.begin_el(DOC, b"$not");
-            o.str(if x.key == b"$ne" { "$eq" } else { "$in" }, &masked(x));
+            o.str(if x.key == b"$ne" { "$eq" } else if x.key == b"$nin" { "$in" } else { "$exists" }, &masked(x));
             o.end(n);
         }
         b"$not" | b"$elemMatch" if x.t == DOC => {
@@ -372,7 +380,12 @@ fn operator(x: &El) -> Vec<u8> {
             };
             o.raw(DOC, x.key, &inner);
         }
-        b"$type" => o.el(x),
+        b"$type" if x.t == ARRAY => o.el(x),
+        b"$type" => {
+            let a = o.begin_el(ARRAY, b"$type");
+            o.raw(x.t, b"0", x.v);
+            o.end(a);
+        }
         _ => o.str(&String::from_utf8_lossy(x.key), &masked(x)),
     }
     o.end(d);
@@ -409,6 +422,14 @@ fn expression(e: &El, o: &mut Vec<u8>) {
         _ => o.str(&String::from_utf8_lossy(e.key), &masked(e)),
     }
 }
+/// An expression without its constants, as text.
+pub fn without_constants(e: &El) -> String {
+    let mut o = vec![];
+    let d = o.begin();
+    expression(e, &mut o);
+    o.end(d);
+    expr::json(&El { t: DOC, key: b"", v: &o })
+}
 /// What tells this query's kind from others.
 fn kind_of(cx: &Cx) -> Vec<u8> {
     let mut o = vec![];
@@ -433,6 +454,7 @@ pub fn shape_hash(cx: &Cx) -> String {
 pub fn hash_of(command: &[u8], ns: &str) -> Option<String> {
     let name = iter(command).next().and_then(|e| std::str::from_utf8(e.key).ok()).filter(|n| matches!(*n, "find" | "aggregate" | "count" | "distinct"))?;
     let (db, coll) = ns.split_once('.')?;
+    let coll = if coll.is_empty() { "$cmd.aggregate" } else { coll };
     Some(hash_shape(&query_shape(name, db, coll, command)))
 }
 /// A query without its values.
@@ -488,8 +510,8 @@ fn query_shape(name: &str, db: &str, coll: &str, b: &[u8]) -> Vec<u8> {
 /// A stage whose texts say what it does.
 fn stage(e: &El, o: &mut Vec<u8>) {
     match (e.t, e.key) {
-        (DOC, _) => {
-            let d = o.begin_el(DOC, e.key);
+        (DOC | ARRAY, _) => {
+            let d = o.begin_el(e.t, e.key);
             for x in iter(e.v) {
                 if matches!(x.key, b"let" | b"startWith" | b"pipeline" | b"restrictSearchWithMatch") { expression(&x, o) } else { stage(&x, o) }
             }

@@ -75,6 +75,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "collMod" => Spec(coll_mod, Ns("collMod"), true),
         "renameCollection" => Spec(rename, Signed, true),
         "validate" => Spec(crate::upkeep::validate_coll, Ns("validate"), true),
+        "setIndexCommitQuorum" => Spec(set_quorum, Ns("createIndex"), true),
         "compact" => Spec(compact, Ns("compact"), true),
         "fsync" => Spec(fsync, Cluster("fsync"), true),
         "fsyncUnlock" => Spec(fsync_unlock, Cluster("unlock"), false),
@@ -136,7 +137,11 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         _ => {}
     }
-    let common = get(cx.body, b"compression").map_or(vec![], |c| compress::common(c.items().filter_map(|x| x.as_str())));
+    // without the field a client hears again what was agreed on
+    if let Some(c) = get(cx.body, b"compression").filter(|c| !c.is_nullish()) {
+        cx.sess.packs = compress::common(c.items().filter_map(|x| x.as_str()));
+    }
+    let common = cx.sess.packs.clone();
     if !common.is_empty() {
         o.raw(ARRAY, b"compression", &V::array(common.into_iter().map(V::str)).b);
     }
@@ -425,7 +430,7 @@ pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
 fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     cx.fields(&[("scale", "n")])?;
-    let scale = get(cx.body, b"scale").map_or(1, |s| s.as_f64() as i64);
+    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64() as i64);
     if scale < 1 {
         return bad(format!("BSON field 'scale' value must be >= 1, actual value '{scale}'"));
     }
@@ -447,12 +452,12 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    cx.fields(&[("scale", "n"), ("freeStorage", "n")])?;
-    let scale = get(cx.body, b"scale").map_or(1, |s| s.as_f64() as i64);
+    cx.fields(&[("scale", "n"), ("freeStorage", "f")])?;
+    let scale = get(cx.body, b"scale").filter(|s| !s.is_nullish()).map_or(1, |s| s.as_f64() as i64);
     if !(1..=1 << 50).contains(&scale) {
         return bad("Scale factor must be greater than zero and less than or equal to 2^50");
     }
-    let free = opt_int(cx.body, "freeStorage", 0) != 0;
+    let free = opt_bool(cx.body, "freeStorage", false);
     let size = |n: i64| n as f64 / scale as f64;
     let (mut n, mut objs, mut data, mut store, mut idxs, mut isize) = (0, 0, 0, 0, 0, 0);
     let views = users::views(&*cx.srv.db.catalog()?, cx.db);
@@ -496,6 +501,14 @@ fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.f64("fsTotalSize", size(total as i64));
     Ok(())
 }
+/// The filter of what lists databases or collections.
+fn listed(cx: &Cx) -> Res<query::M> {
+    let f = get(cx.body, b"filter").filter(|f| f.t != NULL);
+    if let Some(f) = f.filter(|f| f.t == DOC) {
+        query::parse(f.v)?; // refuses what only a collection can answer
+    }
+    cx.filter(f)
+}
 fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let asked = get(cx.body, b"authorizedDatabases").filter(|e| e.t != NULL).map(|e| e.truthy());
     let may = cx.may(&On::Cluster, "listDatabases");
@@ -503,10 +516,11 @@ fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(UNAUTHORIZED, "Insufficient permissions to list all databases");
     }
     let all = !cx.srv.auth || may && asked != Some(true);
-    let filter = cx.filter(get(cx.body, b"filter"))?;
+    let filter = listed(cx)?;
     let name_only = opt_bool(cx.body, "nameOnly", false);
     let mut sizes: std::collections::BTreeMap<String, i64> = Default::default();
-    sizes.insert("admin".into(), 0); // it always holds the users
+    // these are always there: for the users, the cluster's settings, and what this server alone knows
+    sizes.extend(["admin", "config", "local"].map(|n| (n.to_string(), 0)));
     let list: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().cloned().collect();
     for c in list {
         let d = c.read();
@@ -526,7 +540,7 @@ fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             x.bool("empty", false);
         }
         x.end(d);
-        if filter.matches(&x) {
+        if filter.check(&x)? {
             o.raw(DOC, &idx(i), &x);
             i += 1;
             total += s;
@@ -550,7 +564,7 @@ pub fn sees_own(cx: &mut Cx) -> Res<bool> {
 fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let name_only = opt_bool(cx.body, "nameOnly", false);
     let own = sees_own(cx)?;
-    let filter = cx.filter(get(cx.body, b"filter").filter(|f| f.t != NULL))?;
+    let filter = listed(cx)?;
     let mut v = vec![];
     for c in colls(&cx.srv.db, cx.db)? {
         if own && !rights::any_on(&cx.sess.privs, &On::Ns(cx.db, c.name())) {
@@ -565,7 +579,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             about_coll(&c, &mut x);
         }
         x.end(d);
-        if filter.matches(&x) {
+        if filter.check(&x)? {
             v.push(x);
         }
     }
@@ -594,7 +608,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 }
             }
             x.end(d);
-            if filter.matches(&x) {
+            if filter.check(&x)? {
                 v.push(x);
             }
         }
@@ -931,15 +945,43 @@ fn kill_op(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("info", "attempting to kill op");
     Ok(())
 }
+/// Checks how many members have to be ready before an index build ends.
+fn quorum(cx: &Cx, q: &El) -> Res<()> {
+    match q.as_str() {
+        Some("") => err(PARSE, "commitQuorum can't be an empty string"),
+        Some(_) => Ok(()),
+        None if !q.is_num() => err(TYPE, format!("BSON field '{}.commitQuorum' is the wrong type '{}', expected types '[long, decimal, int, string, double]'", cx.name, type_name(q.t))),
+        None if !(0..=50).contains(&(q.as_f64() as i64)) => err(PARSE, "commitQuorum has to be a non-negative number and not greater than 50"),
+        None => Ok(()),
+    }
+}
+/// setIndexCommitQuorum: an index build ends within its own command here, so there is never one that waits for members.
+fn set_quorum(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let ns = cx.ns()?;
+    cx.fields(&[("indexNames", "a!")])?;
+    let names: Vec<El> = get(cx.body, b"indexNames").iter().flat_map(|l| l.items()).collect();
+    if let Some((i, e)) = names.iter().enumerate().find(|(_, e)| e.t != STR) {
+        return err(TYPE, format!("BSON field 'setIndexCommitQuorum.indexNames.{i}' is the wrong type '{}', expected type 'string'", type_name(e.t)));
+    }
+    let Some(q) = get(cx.body, b"commitQuorum").filter(|q| !q.is_nullish()) else { return err(40414, "BSON field 'setIndexCommitQuorum.commitQuorum' is missing but a required field") };
+    quorum(cx, &q)?;
+    if cx.srv.db.coll(&ns)?.is_none() {
+        return err(NS_NOT_FOUND, format!("Collection '{ns}' was not found."));
+    }
+    if names.is_empty() {
+        return err(27, format!("Cannot set a new commit quorum on an index build in collection '{ns}' without providing any indexes."));
+    }
+    err(27, format!("Cannot find an index build on collection '{ns}' with the provided index names"))
+}
 fn compact(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    cx.fields(&[("force", "f"), ("dryRun", "f"), ("freeSpaceTargetMB", "n")])?;
-    if get(cx.body, b"freeSpaceTargetMB").is_some_and(|t| t.is_num() && t.as_f64() < 1.0) {
+    cx.fields(&[("force", "b"), ("dryRun", "b"), ("freeSpaceTargetMB", "n")])?;
+    if get(cx.body, b"freeSpaceTargetMB").is_some_and(|t| t.is_num() && t.whole() < 1) {
         return bad(format!("BSON field 'freeSpaceTargetMB' value must be >= 1, actual value '{}'", opt_int(cx.body, "freeSpaceTargetMB", 0)));
     }
     need_coll(cx, "collection does not exist: ")?;
     let before = cx.srv.db.log.usage().0;
     cx.srv.db.tidy()?;
-    o.i64("bytesFreed", before.saturating_sub(cx.srv.db.log.usage().0) as i64);
+    o.int("bytesFreed", before.saturating_sub(cx.srv.db.log.usage().0) as i64);
     Ok(())
 }
 
@@ -949,6 +991,7 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     users::may_create(cx, cx.arg.as_str().unwrap_or(""))?;
     let ns = cx.ns()?;
     let b = cx.body;
+    options::fresh(b, &ns)?;
     let new = Options::parse(b, &ns)?;
     if ns == "local.oplog.rs" && new.capped.is_none() {
         return err(28838, "cannot create a non-capped oplog collection");
@@ -1043,7 +1086,7 @@ fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[(cx.name, "n!")])?;
-    if cx.arg.as_i64() != Some(1) {
+    if cx.arg.whole() != 1 {
         return err(5255100, "Have to pass 1 as 'drop' parameter");
     }
     if cx.db == "admin" {
@@ -1053,12 +1096,57 @@ fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[(cx.name, "s!"), ("to", "s!"), ("stayTemp", "b")])?;
-    if get(cx.body, b"dropTarget").is_some_and(|e| !matches!(e.t, BOOL | BIN | NULL)) {
-        return err(TYPE, "BSON field 'renameCollection.dropTarget' is the wrong type, expected types '[bool, binData]'");
+    let over = get(cx.body, b"dropTarget");
+    if let Some(e) = over.filter(|e| !matches!(e.t, BOOL | BIN)) {
+        return err(TYPE, format!("BSON field 'renameCollection.dropTarget' is the wrong type '{}', expected types '[bool, binData]'", type_name(e.t)));
+    }
+    if over.is_some_and(|e| e.t == BIN && (e.v[4] != 4 || e.v.len() != 21)) {
+        return err(207, "uuid must be a 16-byte binary field with UUID (4) subtype");
     }
     let (from, to) = (cx.arg.as_str().unwrap_or(""), opt_str(cx.body, "to").unwrap_or(""));
+    renamable(from, to)?;
     may_rename(cx)?;
+    let of = |n: &str| n.split_once('.').map_or("", |x| x.0).to_string();
+    if of(from) != of(to) && (over.is_some_and(|e| e.t == BIN) || get(cx.body, b"collectionUUID").is_some_and(|e| e.t == BIN)) {
+        return invalid("Cannot provide an expected collection UUID when renaming across databases");
+    }
+    cx.meant("collectionUUID", from)?;
+    cx.meant("dropTarget", to)?;
     cx.srv.db.rename(from, to, opt_bool(cx.body, "dropTarget", false))
+}
+/// Refuses names that a collection cannot be renamed from or to.
+fn renamable(from: &str, to: &str) -> Res<()> {
+    for (what, n) in [("source", from), ("target", to)] {
+        let (db, name) = n.split_once('.').unwrap_or((n, ""));
+        if n.contains('\0') {
+            return err(73, "namespaces cannot have embedded null characters");
+        }
+        if db.len() > 63 {
+            return err(73, format!("db name must be at most 63 characters, found: {}", db.len()));
+        }
+        if name.starts_with('.') {
+            return err(73, format!("Collection names cannot start with '.': {name}"));
+        }
+        if !crate::store::valid_db(db) || name.is_empty() {
+            return err(73, format!("Invalid {what} namespace: {}", if name.is_empty() { db } else { n }));
+        }
+    }
+    let name = |n: &str| n.split_once('.').map_or(String::new(), |x| x.1.to_string());
+    for own in ["system.js", "system.users"] {
+        if name(from) == own || name(to) == own {
+            return err(20, format!("renaming {own} collection or renaming to {own} is not allowed"));
+        }
+    }
+    let log = |n: &str| n.strip_prefix("local.oplog.").is_some_and(|r| !r.is_empty());
+    if log(from) != log(to) {
+        return err(20, "If either the source or target of a rename is an oplog name, both must be");
+    }
+    for (what, n) in [("source", from), ("target", to)] {
+        if matches!(&name(n)[..], "system.profile" | "system.views") {
+            return err(20, format!("error with {what} namespace: cannot write to {n}"));
+        }
+    }
+    Ok(())
 }
 pub fn may_rename(cx: &mut Cx) -> Res<()> {
     let split = |n: &str| n.split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
@@ -1094,9 +1182,8 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
     if d.unique {
         return invalid("Unique indexes are not supported on time-series collections");
     }
-    let meta = d.key.iter().all(|(p, _)| t.is_meta(&p.s));
-    if d.sparse && !meta {
-        return invalid("Sparse indexes are not supported on time-series measurements");
+    if d.partial.is_some() && d.rule.is_some() {
+        return err(85, "On a time-series collection, partialFilterExpression and collation arguments are incompatible");
     }
     let mut f = vec![];
     let on_meta = d.partial.as_ref().is_some_and(|(_, m)| crate::plan::filter_fields(m, &mut f) && f.iter().all(|f| t.is_meta(f)));
@@ -1119,7 +1206,7 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
 }
 /// Is there already an index like this one? Some(true): the very same; an error: one that clashes.
 fn compare(have: &Def, new: &Def) -> Res<bool> {
-    let ident = |d: &Def| (d.shape(), d.partial.as_ref().map(|p| p.0.clone()), d.unique, d.sparse, d.rule.map(|r| r as *const _));
+    let ident = |d: &Def| (d.shape(), d.partial.as_ref().map(|p| crate::explain::normal(&p.0)), d.unique, d.sparse, d.rule.map(|r| r as *const _));
     let words = |d: &Def| {
         let mut o = vec![];
         if let crate::spec::Kind::Text(t) = &d.kind {
@@ -1190,7 +1277,7 @@ const INDEX_OPTIONS: &[&str] = &[
 fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     if cx.arg.as_str().unwrap().starts_with("system.") && !crate::store::valid_ns(&ns) {
-        return err(73, format!("cannot create an index on {ns}"));
+        return err(73, format!("Invalid system namespace: {ns}"));
     }
     let db = &cx.srv.db;
     let specs: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == 16 { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
@@ -1220,9 +1307,12 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             Err(e) if e.code == 2 && e.msg.starts_with("Field 'locale'") => {
                 return bad(format!("failed to add collation information to index spec for index creation: {} :: caused by :: {}", crate::spec::with_version(s), e.msg));
             }
-            Err(e) if matches!(e.code, 14 | 67 | 2) => return crate::spec::in_spec(s, Err(e)),
+            Err(e) if matches!(e.code, 14 | 67 | 2) && !e.msg.starts_with("TTL indexes are single-field") => return crate::spec::in_spec(s, Err(e)),
             d => d?,
         };
+        if let Some(e) = get(s, b"storageEngine").filter(|e| e.t == DOC) {
+            options::engine(e.v, false)?;
+        }
         crate::spec::check(s, &d)?;
         if d.key_doc == id_key() && !collation::same(d.rule, have.as_ref().and_then(|c| c.rule)) {
             return bad("The _id index must have the same collation as the collection.");
@@ -1232,14 +1322,8 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     let txn = cx.run.view.as_ref().and_then(|v| v.txn.clone());
-    if let Some(q) = get(cx.body, b"commitQuorum").filter(|q| q.t != NULL) {
-        match (q.as_str(), q.is_num()) {
-            (Some(""), _) => return err(PARSE, "commitQuorum can't be an empty string"),
-            (Some(_), _) => {}
-            (_, true) if !(0..=50).contains(&(q.as_f64() as i64)) => return err(PARSE, "commitQuorum has to be a non-negative number and not greater than 50"),
-            (_, true) => {}
-            _ => return err(TYPE, format!("BSON field 'createIndexes.commitQuorum' is the wrong type '{}', expected types '[long, decimal, int, string, double]'", type_name(q.t))),
-        }
+    if let Some(q) = get(cx.body, b"commitQuorum").filter(|q| !q.is_nullish()) {
+        quorum(cx, &q)?;
         if cx.srv.repl.is_none() {
             return bad("Standalones can't specify commitQuorum");
         }
@@ -1410,12 +1494,18 @@ fn old_options(c: &Coll) -> Vec<u8> {
     })
 }
 fn relimit(cx: &Cx, c: &Coll) -> Res<()> {
-    let [size, max] = ["cappedSize", "cappedMax"].map(|k| get(cx.body, k.as_bytes()).filter(|e| e.is_num()).map(|e| e.as_f64() as i64));
+    let [size, max] = ["cappedSize", "cappedMax"].map(|k| get(cx.body, k.as_bytes()).filter(|e| e.is_num()).map(|e| e.whole()));
     if size.or(max).is_none() {
         return Ok(());
     }
+    if let Some(m) = max.filter(|m| *m >= 1 << 31) {
+        return bad(format!("BSON field 'cappedMax' value must be < 2147483648, actual value '{m}'"));
+    }
     if let Some(s) = size.filter(|s| !(1..=1 << 50).contains(s)) {
         return bad(if s < 1 { format!("BSON field 'cappedSize' value must be >= 1, actual value '{s}'") } else { format!("BSON field 'cappedSize' value must be <= 1125899906842624, actual value '{s}'") });
+    }
+    if c.series {
+        return Ok(()); // MongoDB takes it and does nothing with it
     }
     let Some((s, m)) = c.capped else { return err(72, "Collection must be capped.") };
     let m = max.map_or(m, |m| if m <= 0 { i32::MAX as i64 } else { m });
@@ -1432,10 +1522,14 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     users::may_show(cx, cx.arg.as_str().unwrap_or(""))?;
     let (ns, b) = (cx.ns()?, cx.body);
-    let Some(c) = cx.srv.db.any(&ns)? else { return err(NS_NOT_FOUND, format!("namespace does not exist: {ns}")) };
+    let c = cx.srv.db.any(&ns)?;
+    if get(b, b"validator").is_some_and(|e| e.t == DOC && !is_empty(e.v)) {
+        options::no_check(&ns, c.as_ref().map(|c| &c.uuid))?;
+    }
+    let Some(c) = c else { return err(NS_NOT_FOUND, format!("namespace does not exist: {ns}")) };
     let have = c.options();
     let kind = have.kind();
-    for e in iter(b).skip(1).filter(|e| e.t != NULL) {
+    for e in iter(b).skip(1).filter(|e| e.t != NULL || e.key == b"expireAfterSeconds") {
         let k = String::from_utf8_lossy(e.key);
         match &k[..] {
             "viewOn" | "pipeline" if kind != "view" => return invalid(format!("option only supported on a view: {k}")),
@@ -1480,6 +1574,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         if let Some(e) = opt("expireAfterSeconds") {
             new.expire = options::expiry(&e, "clusteredIndex::expireAfterSeconds")?;
+            new.expire.map_or(Ok(()), options::recent)?;
         }
         if let Some(e) = opt("timeseries") {
             if e.t != DOC {
@@ -1510,6 +1605,9 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(i) = get(cx.body, b"index").filter(|i| i.t == DOC) else { return Ok(()) };
     for e in iter(i.v) {
         match e.key {
+            _ if e.t == NULL && matches!(e.key, b"name" | b"keyPattern" | b"hidden" | b"unique" | b"prepareUnique" | b"forceNonUnique" | b"expireAfterSeconds") => {}
+            b"name" if e.t != STR => return options::wrong("collMod.index", "name", &e, "string"),
+            b"keyPattern" if e.t != DOC => return options::wrong("collMod.index", "keyPattern", &e, "object"),
             b"name" | b"keyPattern" => {}
             b"hidden" | b"unique" | b"prepareUnique" | b"forceNonUnique" | b"expireAfterSeconds" if e.is_num() || e.t == BOOL && e.key != b"expireAfterSeconds" => {}
             k @ (b"hidden" | b"unique" | b"prepareUnique" | b"forceNonUnique" | b"expireAfterSeconds") => {
@@ -1522,29 +1620,47 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     {
         let mut d = cx.srv.db.take(&c)?;
         check_live(&c)?;
-        let by = match (get(i.v, b"name"), get(i.v, b"keyPattern")) {
+        let part = |k: &str| get(i.v, k.as_bytes()).filter(|e| e.t != NULL);
+        let by = match (part("name"), part("keyPattern")) {
             (Some(n), None) => n,
             (None, Some(k)) => k,
             (Some(_), _) => return err(72, "Cannot specify both key pattern and name."),
-            _ => return err(72, "Must specify either index name or key pattern"),
+            _ => return err(72, "Must specify either index name or key pattern."),
         };
         mark = o.len();
         let changes = ["expireAfterSeconds", "hidden", "unique", "prepareUnique", "forceNonUnique"];
-        if !changes.iter().any(|k| get(i.v, k.as_bytes()).is_some()) {
+        if !changes.iter().any(|k| part(k).is_some()) {
             return err(72, "no expireAfterSeconds, hidden, unique, or prepareUnique field");
         }
         if by.as_str() == Some("_id_") || by.t == DOC && by.v == id_key() {
-            if get(i.v, b"expireAfterSeconds").is_some() {
+            if have.clustered.is_some() {
+                if part("hidden").is_some() {
+                    return err(6011800, "The 'hidden' option is not supported for a clusteredIndex");
+                }
+                return err(27, format!("cannot find index {} for ns {}", if by.t == DOC { json(&by) } else { "_id_".into() }, c.ns));
+            }
+            if part("expireAfterSeconds").is_some() {
                 return err(72, "the _id field does not support TTL indexes");
             }
-            return if opt_bool(i.v, "hidden", false) { bad("can't hide _id index") } else { Ok(()) };
+            return if part("hidden").is_some() { bad("can't hide _id index") } else { Ok(()) };
+        }
+        let alike: Vec<String> = d.idx.iter().filter(|x| by.t == DOC && x.def.key_doc == by.v).map(|x| json(&El { t: DOC, key: b"", v: &x.def.to_doc() })).collect();
+        if alike.len() > 1 {
+            return err(181, format!("index keyPattern {} matches {} indexes, must use index name. Conflicting indexes:{}", json(&by), alike.len(), alike.join(", ")));
         }
         let Some(n) = find_index(&d, &by) else {
             return err(27, format!("cannot find index {} for ns {}", if by.t == DOC { json(&by) } else { by.as_str().unwrap_or("").into() }, c.ns));
         };
         let ix = d.idx.iter_mut().find(|i| i.def.name == n).unwrap();
         // everything that can be refused comes before the first change
-        if let Some(u) = get(i.v, b"unique") {
+        let ttl = part("expireAfterSeconds").map(|t| t.whole());
+        if ttl.is_some_and(|t| t < 0) {
+            return err(72, "TTL index 'expireAfterSeconds' option cannot be less than 0");
+        }
+        if part("prepareUnique").is_some_and(|p| p.truthy() && !ix.def.prepare) && ["expireAfterSeconds", "hidden", "unique"].iter().any(|k| part(k).is_some()) && !part("unique").is_some_and(|u| u.truthy()) {
+            return err(72, "prepareUnique cannot be combined with any other modification.");
+        }
+        if let Some(u) = part("unique") {
             if !u.truthy() {
                 return bad("Cannot make index non-unique");
             }
@@ -1558,21 +1674,18 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if dry {
             return Ok(());
         }
-        if let Some(t) = get(i.v, b"expireAfterSeconds") {
-            if !t.is_num() || t.as_f64() < 0.0 || t.as_f64() > i32::MAX as f64 {
-                return err(72, "TTL index 'expireAfterSeconds' option must be numeric and within an acceptable range");
-            }
+        if let Some(t) = ttl {
             if ix.def.key.len() > 1 {
                 return err(72, "TTL indexes are single-field indexes, compound indexes do not support TTL");
             }
-            let new = t.as_f64() as i64;
+            let new = t.min(i32::MAX as i64);
             if let Some(old) = ix.def.ttl.replace(new) {
                 o.i64("expireAfterSeconds_old", old);
             }
             o.i64("expireAfterSeconds_new", new);
         }
         let mut switch = |k: &str, now: &mut bool| {
-            if let Some(new) = get(i.v, k.as_bytes()).map(|e| e.truthy()).filter(|n| n != now) {
+            if let Some(new) = part(k).map(|e| e.truthy()).filter(|n| n != now) {
                 o.bool(&format!("{k}_old"), *now);
                 o.bool(&format!("{k}_new"), new);
                 *now = new;
@@ -1610,9 +1723,9 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 // ---- profiler ----
 
 fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    cx.fields(&[("profile", "n"), ("slowms", "n"), ("sampleRate", "n")])?;
+    cx.fields(&[("profile", "n!"), ("slowms", "n"), ("sampleRate", "n")])?;
     let level = cx.arg.as_i64().unwrap_or(-1);
-    let asked = |k: &str| get(cx.body, k.as_bytes()).is_some();
+    let asked = |k: &str| cx.has(k);
     let steers = asked("slowms") || asked("sampleRate");
     let fresh = Profile { level: 0, slow_ms: 100, sample: 1.0, filter: None };
     let was;
@@ -1621,7 +1734,7 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if steers {
             cx.need(On::Cluster, "enableProfiler")?; // these also steer the server's own slow query log
         }
-        let filter = match get(cx.body, b"filter") {
+        let filter = match get(cx.body, b"filter").filter(|f| !f.is_nullish()) {
             Some(f) if f.t == DOC => Some(Some((f.v.to_vec(), query::parse(f.v)?))),
             Some(f) if f.as_str() == Some("unset") => Some(None),
             Some(_) => return bad("Expected an object, or the string 'unset'."),

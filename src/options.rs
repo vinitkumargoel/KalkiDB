@@ -44,11 +44,10 @@ fn object<'a>(cmd: &str, field: &str, e: &El<'a>) -> Res<&'a [u8]> {
     if e.t == DOC { Ok(e.v) } else { wrong(cmd, field, e, "object") }
 }
 fn number(cmd: &str, field: &str, e: &El) -> Res<i64> {
-    match e.as_i64() {
-        Some(i) if e.is_num() => Ok(i),
-        _ if e.is_num() => Ok(e.as_f64() as i64),
-        _ => err(TYPE, format!("BSON field '{cmd}.{field}' is the wrong type '{}', expected types '[long, int, decimal, double]'", type_name(e.t))),
+    if e.is_num() {
+        return Ok(e.whole());
     }
+    err(TYPE, format!("BSON field '{cmd}.{field}' is the wrong type '{}', expected types '[long, int, decimal, double]'", type_name(e.t)))
 }
 fn missing<T>(what: &str) -> Res<T> {
     err(40414, format!("BSON field '{what}' is missing but a required field"))
@@ -109,6 +108,16 @@ fn repeats(d: &[u8], computes: bool) -> Res<()> {
     }
     Ok(())
 }
+/// Checks the bucket sizes of a time series.
+fn in_range(span: Option<i64>, round: Option<i64>) -> Res<()> {
+    for (k, v) in [("bucketMaxSpanSeconds", span), ("bucketRoundingSeconds", round)] {
+        if let Some(v) = v.filter(|v| !(1..=31536000).contains(v)) {
+            let (side, end) = if v < 1 { (">=", 1) } else { ("<=", 31536000) };
+            return bad(format!("BSON field '{k}' value must be {side} {end}, actual value '{v}'"));
+        }
+    }
+    Ok(())
+}
 /// A collection that holds measurements over time.
 #[derive(Clone, PartialEq)]
 pub struct Series {
@@ -125,7 +134,7 @@ impl Series {
     pub fn parse(d: &[u8], ns: &str) -> Res<Series> {
         const AT: &str = "create.timeseries";
         let (mut time, mut meta, mut granularity, mut span, mut round, mut fixed) = (None, None, None, None, None, true);
-        for e in iter(d) {
+        for e in iter(d).filter(|e| e.t != NULL) {
             match e.key {
                 b"timeField" => time = Some(text(AT, "timeField", &e)?.to_string()),
                 b"metaField" => meta = Some(text(AT, "metaField", &e)?.to_string()),
@@ -140,6 +149,9 @@ impl Series {
         if [Some(&time), meta.as_ref()].into_iter().flatten().any(|f| f.starts_with('$')) {
             return bad("The 'timeField' or 'metaField' cannot start with '$'");
         }
+        if [Some(&time), meta.as_ref()].into_iter().flatten().any(|f| f.contains('\0')) {
+            return bad("The 'timeField' or the 'metaField' cannot contain embedded null bytes");
+        }
         for (k, v) in [("timeField", Some(&time)), ("metaField", meta.as_ref())] {
             if v.is_some_and(|v| v.contains('.')) {
                 return invalid(format!("{ns}: '{k}' must be a top-level field and not contain a '.'"));
@@ -151,22 +163,23 @@ impl Series {
         if meta.as_ref() == Some(&time) {
             return invalid("'metaField' cannot be the same as 'timeField'");
         }
-        for (k, v) in [("bucketMaxSpanSeconds", span), ("bucketRoundingSeconds", round)] {
-            if let Some(v) = v.filter(|v| !(1..=31536000).contains(v)) {
-                let (side, end) = if v < 1 { (">=", 1) } else { ("<=", 31536000) };
-                return bad(format!("BSON field '{k}' value must be {side} {end}, actual value '{v}'"));
+        in_range(span, round)?;
+        const FAILED: &str = "Failed to create timeseries collection :: caused by ::";
+        // as the catalog keeps it: a granularity with the span that goes with it
+        if let Some(g) = granularity {
+            if round.is_some() {
+                return invalid(format!("{FAILED} Time-series 'bucketRoundingSeconds' cannot be set alongside the granularity parameter"));
+            }
+            if span.is_some_and(|s| s != g.1) {
+                return invalid(format!("{FAILED} Time-series 'bucketMaxSpanSeconds' cannot be set to a value other than the default of {} for the provided granularity", g.1));
             }
         }
-        // as the catalog keeps it: a granularity with the span that goes with it
-        if granularity.is_some_and(|g| round.is_none() && span.is_none_or(|s| s == g.1)) || span.is_none() && round.is_none() {
+        if granularity.is_some() || span.is_none() && round.is_none() {
             let g = granularity.unwrap_or(SPANS[0]);
             return Ok(Series { time, meta, granularity: Some(g.0), span: g.1, fixed });
         }
-        if granularity.is_some_and(|g| g.0 != "seconds") {
-            return invalid("Failed to create timeseries collection :: caused by :: Timeseries 'granularity' is not allowed with bucketing parameters");
-        }
         if span != round {
-            return invalid("Failed to create timeseries collection :: caused by :: Time-series 'bucketRoundingSeconds' must be equal to 'bucketMaxSpanSeconds'");
+            return invalid(format!("{FAILED} Time-series 'bucketRoundingSeconds' must be equal to 'bucketMaxSpanSeconds'"));
         }
         Ok(Series { time, meta, granularity: None, span: span.unwrap(), fixed })
     }
@@ -188,7 +201,7 @@ impl Series {
     pub fn change(&self, d: &[u8]) -> Res<Series> {
         const AT: &str = "collMod.timeseries";
         let (mut g, mut span, mut round) = (None, None, None);
-        for e in iter(d) {
+        for e in iter(d).filter(|e| e.t != NULL) {
             match e.key {
                 b"granularity" => g = Some(named(AT, "granularity", &SPANS.map(|x| (x.0, x)), &e)?),
                 b"bucketMaxSpanSeconds" => span = Some(number(AT, "bucketMaxSpanSeconds", &e)?),
@@ -196,6 +209,7 @@ impl Series {
                 k => return err(40415, format!("BSON field '{AT}.{}' is an unknown field.", String::from_utf8_lossy(k))),
             }
         }
+        in_range(span, round)?;
         if let Some(g) = g {
             let at = |n: &str| SPANS.iter().position(|x| x.0 == n);
             let have = self.granularity.and_then(at);
@@ -206,6 +220,9 @@ impl Series {
         }
         if span.is_none() && round.is_none() {
             return Ok(self.clone());
+        }
+        if span.is_none() || round.is_none() {
+            return invalid("Timeseries 'bucketMaxSpanSeconds' and 'bucketRoundingSeconds' need to be set alongside each other");
         }
         if span != round {
             return invalid("Time-series 'bucketRoundingSeconds' must be equal to 'bucketMaxSpanSeconds'");
@@ -233,7 +250,7 @@ impl Series {
     }
     /// The index MongoDB gives them.
     pub fn index(&self) -> Option<Vec<u8>> {
-        let meta = self.meta.as_deref()?;
+        let meta = self.meta.as_deref().filter(|m| !m.is_empty())?;
         let mut d = vec![];
         let a = d.begin();
         let k = d.begin_el(DOC, b"key");
@@ -327,11 +344,11 @@ pub fn images(cmd: &str, e: &El) -> Res<bool> {
         if x.key != b"enabled" {
             return err(40415, format!("BSON field '{at}.{}' is an unknown field.", String::from_utf8_lossy(x.key)));
         }
-        if x.t != BOOL {
+        if x.t != BOOL && x.t != NULL {
             return wrong(&at, "enabled", &x, "bool");
         }
     }
-    get(d, b"enabled").map_or_else(|| missing(&format!("{at}.enabled")), |x| Ok(x.truthy()))
+    get(d, b"enabled").filter(|x| x.t != NULL).map_or_else(|| missing(&format!("{at}.enabled")), |x| Ok(x.truthy()))
 }
 pub fn level(cmd: &str, e: &El) -> Res<Level> {
     named(cmd, "validationLevel", &Level::NAMES, e)
@@ -347,6 +364,9 @@ pub fn view_on(cmd: &str, e: &El) -> Res<String> {
 }
 /// The name of the collection that a view shows.
 fn shown(on: &str) -> Res<String> {
+    if on.contains('\0') {
+        return err(73, "namespaces cannot have embedded null characters");
+    }
     if on.contains('$') {
         return err(73, format!("invalid name for 'viewOn': {on}"));
     }
@@ -360,7 +380,7 @@ pub fn pipeline(cmd: &str, e: &El, ns: &str) -> Res<Vec<u8>> {
     if e.t != ARRAY {
         return wrong(cmd, "pipeline", e, "array");
     }
-    if let Some(x) = iter(e.v).find(|x| x.t != DOC) {
+    if let Some(x) = iter(e.v).find(|x| x.t != DOC && x.t != NULL) {
         return wrong(&format!("{cmd}.pipeline"), &String::from_utf8_lossy(x.key), &x, "object");
     }
     fn writes(ns: &str, p: &El) -> Res<()> {
@@ -373,16 +393,223 @@ pub fn pipeline(cmd: &str, e: &El, ns: &str) -> Res<Vec<u8>> {
                     format!("Invalid pipeline for view {ns} :: caused by :: The aggregation stage {k} in location {i} of the pipeline cannot be used in the view definition of {ns} because it writes to disk"),
                 );
             }
-            if x.key == b"$changeStream" {
+            if x.key == b"$changeStream" && crate::repl::in_a_set() {
                 return err(167, format!("Invalid pipeline for view {ns} :: caused by :: $changeStream cannot be used in a view definition"));
             }
         }
         Ok(())
     }
+    let kept = V::array(e.items().filter(|x| x.t != NULL).map(V::of));
+    let e = &kept.el();
     writes(ns, e)?;
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    crate::stage::parse(e, &crate::stage::At { db, coll: Some(name) })?;
+    crate::stage::parse(e, &crate::stage::At { db, coll: Some(name) }).map_err(|e| if matches!(e.code, 40323 | 40324) { e } else { e.inside(&format!("Invalid pipeline for view {ns}")) })?;
     Ok(e.v.to_vec())
+}
+/// Checks the options of a storage engine, here or as defaults for indexes. MongoDB hands them to WiredTiger.
+pub fn engine(d: &[u8], defaults: bool) -> Res<()> {
+    for x in iter(d) {
+        let name = String::from_utf8_lossy(x.key);
+        if x.t != DOC {
+            return bad(if defaults { format!("'storageEngine.{name}' must be an embedded document") } else { format!("'storageEngine.{name}' has to be an embedded document.") });
+        }
+        if name != "wiredTiger" {
+            return invalid(format!("{name} is not a registered storage engine for this server"));
+        }
+    }
+    for x in iter(d).flat_map(|x| x.items()) {
+        if x.key != b"configString" {
+            return invalid(format!("'{}' is not a supported option.", String::from_utf8_lossy(x.key)));
+        }
+        let Some(s) = x.as_str().filter(|_| x.t == STR) else { return err(TYPE, "'configString' must be a string.") };
+        if s.contains('\0') {
+            return err(PARSE, "malformed 'configString' value.");
+        }
+        settings(s)?;
+    }
+    Ok(())
+}
+/// Reads the names in a list like "a=1,b=(c=2,d)", for the check of unknown ones.
+fn settings(s: &str) -> Res<()> {
+    const TAKEN: &str = "allocation_size access_pattern_hint app_metadata assert block_allocation block_compressor block_manager cache_resident checksum colgroups collator columns \
+        dictionary disaggregated encryption exclusive extractor format huffman_key huffman_value ignore_in_memory_cache_size immutable import in_memory internal_item_max internal_key_max \
+        internal_key_truncate internal_page_max key_format key_gap leaf_item_max leaf_key_max leaf_page_max leaf_value_max log lsm memory_page_image_max memory_page_max os_cache_dirty_max \
+        os_cache_max prefix_compression prefix_compression_min source split_deepen_min_child split_deepen_per_child split_pct tiered_storage type value_format verbose write_timestamp_usage";
+    const FIXED: [&str; 2] = ["block_compressor", "type"];
+    let wrong = |why: String| bad(format!("22: Invalid argument - wiredtiger_config_validate: {why}: Invalid argument."));
+    let (mut depth, mut from) = (0, 0);
+    for (i, c) in s.char_indices().chain([(s.len(), ',')]) {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 || i == s.len() => {
+                if depth != 0 {
+                    break;
+                }
+                let name = s[from..i].split('=').next().unwrap_or("").trim().trim_matches('"');
+                if !name.is_empty() && !TAKEN.split_whitespace().any(|t| t == name) {
+                    return wrong(format!("unknown configuration key '{name}'"));
+                }
+                if FIXED.contains(&name) {
+                    return err(20, format!("Configuration of the WiredTiger '{name}' option is not supported."));
+                }
+                from = i + 1;
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            break;
+        }
+    }
+    if depth != 0 { wrong(format!("Error parsing '{s}': Unbalanced brackets")) } else { Ok(()) }
+}
+/// Checks the specification of the index on _id that a create command may bring.
+fn id_index(d: &[u8], rule: Rule) -> Res<()> {
+    for k in ["key", "name"] {
+        if get(d, k.as_bytes()).is_none() {
+            return err(PARSE, format!("The '{k}' field is a required property of an index specification"));
+        }
+    }
+    let known = |k: &[u8]| matches!(k, b"key" | b"name" | b"v" | b"ns" | b"collation");
+    for e in iter(d) {
+        let (ok, want) = match e.key {
+            b"key" | b"collation" => (e.t == DOC, "an object"),
+            b"name" => (e.t == STR, "a string"),
+            b"v" => (e.is_num(), "a number"),
+            _ => (true, ""),
+        };
+        if !ok {
+            return err(TYPE, format!("The field '{}' must be {want}, but got {}", String::from_utf8_lossy(e.key), type_name(e.t)));
+        }
+    }
+    if let Some(v) = get(d, b"v").filter(|v| v.as_i64().is_none_or(|n| i32::try_from(n).is_err())) {
+        return bad(format!("Index version must be representable as a 32-bit integer, but got {}", crate::expr::json(&v)));
+    }
+    let key = opt_doc(d, "key");
+    if is_empty(key) {
+        return err(67, "Index keys cannot be empty.");
+    }
+    crate::spec::fields(d, key).map_err(|e| Err { msg: e.msg.rsplit(" :: caused by :: ").next().unwrap_or("").into(), ..e })?;
+    if let Some(v) = get(d, b"v").filter(|v| !matches!(v.as_i64(), Some(1 | 2))) {
+        return err(67, format!("Invalid index specification {}; cannot create an index with v={}", json(d), crate::expr::json(&v)));
+    }
+    if let Some(x) = iter(d).find(|x| !known(x.key)) {
+        let own = matches!(x.key, b"unique" | b"sparse" | b"expireAfterSeconds" | b"partialFilterExpression" | b"hidden" | b"background" | b"prepareUnique" | b"storageEngine" | b"weights" | b"wildcardProjection");
+        let (what, shown) = if own { ("_id index", crate::spec::with_version(d)) } else { ("index", json(d)) };
+        return err(197, format!("The field '{}' is not valid for an {what} specification. Specification: {shown}", String::from_utf8_lossy(x.key)));
+    }
+    if !(El { t: DOC, key: b"", v: &crate::store::id_key() }).same(&El { t: DOC, key: b"", v: key }) {
+        return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {}", json(key)));
+    }
+    let own = get(d, b"collation").map_or(Ok(rule), |c| collation::of_collection(c.v))?;
+    if collation::same(own, rule) { Ok(()) } else { bad("'idIndex' must have the same collation as the collection.") }
+}
+/// Refuses what a new collection may not have. What the catalog holds was made earlier and is not looked at again.
+pub fn fresh(b: &[u8], ns: &str) -> Res<()> {
+    const C: &str = "create";
+    let has = |k: &str| get(b, k.as_bytes()).filter(|e| e.t != NULL);
+    if let Some(e) = get(b, b"clusteredIndex").filter(|e| e.t == NULL) {
+        return clustered(&e).map(|_| ());
+    }
+    if let Some(e) = has("storageEngine") {
+        engine(object(C, "storageEngine", &e)?, false)?;
+    }
+    if let Some(e) = has("indexOptionDefaults") {
+        for x in iter(object(C, "indexOptionDefaults", &e)?).filter(|x| x.t != NULL) {
+            if x.key != b"storageEngine" {
+                return err(40415, format!("BSON field 'create.indexOptionDefaults.{}' is an unknown field.", String::from_utf8_lossy(x.key)));
+            }
+            engine(object("create.indexOptionDefaults", "storageEngine", &x)?, true)?;
+        }
+    }
+    let id = has("idIndex").map(|e| object(C, "idIndex", &e)).transpose()?;
+    if has("timeseries").is_some() {
+        if has("clusteredIndex").is_some_and(|e| e.t == BOOL && !e.truthy()) {
+            return invalid("Invalid option 'clusteredIndex: false': clustered index can't be disabled for timeseries collection");
+        }
+        if let Some(k) = ["clusteredIndex", "idIndex", "validator", "changeStreamPreAndPostImages"].iter().find(|k| has(k).is_some()) {
+            return invalid(format!("{ns}: 'timeseries' is not allowed with '{k}'"));
+        }
+    }
+    if let Some(d) = id {
+        if has("viewOn").is_some() {
+            return invalid(format!("'idIndex' is not allowed with 'viewOn': {}", json(d)));
+        }
+        if has("clusteredIndex").is_some() {
+            return invalid("The 'clusteredIndex' option is not supported with the 'idIndex' option");
+        }
+        id_index(d, has("collation").map_or(Ok(None), |e| collation::of_collection(object(C, "collation", &e)?))?)?;
+    }
+    if has("validator").is_some_and(|e| e.t == DOC && !is_empty(e.v)) {
+        no_check(ns, None)?;
+    }
+    if let Some(n) = has("expireAfterSeconds").filter(|e| e.is_num()) {
+        recent(n.whole()).map_err(|e| if has("timeseries").is_some() { e.inside("Failed to create timeseries collection") } else { e })?;
+    }
+    has("encryptedFields").map_or(Ok(()), |e| encrypted(b, &e))
+}
+/// Collections of the system take no validator.
+pub fn no_check(ns: &str, uuid: Option<&[u8; 16]>) -> Res<()> {
+    let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
+    let with = uuid.map_or(String::new(), |u| {
+        let mut o = vec![];
+        crate::convert_bin::put_uuid(u, &mut o);
+        format!(" with UUID {}", String::from_utf8_lossy(&o))
+    });
+    if matches!(db, "admin" | "config" | "local") {
+        return invalid(format!("Document validators are not allowed on collection {ns}{with} in the {db} internal database"));
+    }
+    if name.starts_with("system.") { invalid(format!("Document validators not allowed on system collection {ns}{with}")) } else { Ok(()) }
+}
+/// Documents that expire by a date cannot be kept for longer than dates go back.
+pub fn recent(n: i64) -> Res<()> {
+    let now = crate::exec::now_ms() / 1000;
+    if n > now && n <= i32::MAX as i64 {
+        return invalid(format!("TTL index 'expireAfterSeconds' option cannot exceed time since last epoch ({now}s) found {n}"));
+    }
+    Ok(())
+}
+/// What encryptedFields says is checked as far as its fields, though there are no encrypted collections.
+fn encrypted(b: &[u8], e: &El) -> Res<()> {
+    const AT: &str = "create.encryptedFields.fields";
+    let d = object("create", "encryptedFields", e)?;
+    let has = |k: &str| get(b, k.as_bytes()).filter(|e| e.t != NULL);
+    let Some(all) = get(d, b"fields").filter(|f| f.t != NULL) else { return missing("create.encryptedFields.fields") };
+    if all.t != ARRAY {
+        return wrong("create.encryptedFields", "fields", &all, "array");
+    }
+    let mut seen: Vec<&str> = vec![];
+    for f in all.items().filter(|f| f.t != NULL) {
+        let f = object(AT, &String::from_utf8_lossy(f.key), &f)?;
+        let part = |k: &str| get(f, k.as_bytes()).filter(|e| e.t != NULL);
+        let Some(p) = part("path") else { return missing(&format!("{AT}.path")) };
+        let path = text(AT, "path", &p)?;
+        let Some(id) = part("keyId") else { return missing(&format!("{AT}.keyId")) };
+        if id.t != BIN {
+            return wrong(AT, "keyId", &id, "binData");
+        }
+        crate::session::check_uuid(&id, &format!("{AT}.keyId"))?;
+        let kind = part("bsonType").map(|t| text(AT, "bsonType", &t)).transpose()?;
+        match path {
+            "" => return err(6316402, "Encrypted field must have a non-empty path"),
+            _ if path.contains('\0') => return err(9867600, "Encrypted field paths must not contain null bytes"),
+            _ if path == "_id" || path.starts_with("_id.") => return err(6316403, "Encrypted fields must not be on _id or a subfield of it"),
+            _ => {}
+        }
+        match kind {
+            Some("null" | "undefined" | "minKey" | "maxKey") => return err(6338406, format!("Type '{}' is not a supported equality indexed Queryable Encryption data type", kind.unwrap_or(""))),
+            Some(k) if type_code(k).is_none() => return bad(format!("Unknown type name: {k}")),
+            _ => {}
+        }
+        if let Some(other) = seen.iter().find(|s| **s == path || path.starts_with(&format!("{s}.")) || s.starts_with(&format!("{path}."))) {
+            return if *other == path { err(6338402, format!("Duplicate paths found: {path}")) } else { err(6338403, format!("Conflicting index paths found as one is a prefix of another: {other} and {path}")) };
+        }
+        seen.push(path);
+    }
+    if has("viewOn").is_some() || has("timeseries").is_some() {
+        return err(6346401, "Encrypted fields cannot be used with views or timeseries collections");
+    }
+    if has("capped").is_some_and(|c| c.truthy()) { err(6367301, "Encrypted collections cannot be capped") } else { Ok(()) }
 }
 impl Options {
     /// Reads the options of a create command, or what the catalog kept of them.
@@ -437,29 +664,20 @@ impl Options {
                     o.engine = Some(d.to_vec()).filter(|d| !is_empty(d));
                 }
                 b"indexOptionDefaults" => o.defaults = Some(object(C, "indexOptionDefaults", &e)?.to_vec()).filter(|d| !is_empty(d)),
-                b"idIndex" => {
-                    let d = object(C, "idIndex", &e)?;
-                    if let Some(x) = iter(d).find(|x| !matches!(x.key, b"key" | b"name" | b"v" | b"ns" | b"collation")) {
-                        return err(197, format!("The field '{}' is not valid for an index specification. Specification: {}", String::from_utf8_lossy(x.key), json(d)));
-                    }
-                    if get(d, b"key").is_none() {
-                        return err(PARSE, "The 'key' field is a required property of an index specification");
-                    }
-                    let k = get(d, b"key").filter(|k| k.t == DOC);
-                    if let Some(k) = k.filter(|k| !El { t: DOC, key: b"", v: &crate::store::id_key() }.same(k)) {
-                        return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {}", json(k.v)));
-                    }
-                }
                 b"temp" => return invalid("the 'temp' field is an invalid option"),
                 b"encryptedFields" => return err(6346402, "Encrypted collections are not supported on standalone"),
                 _ => {}
             }
         }
-        if o.clustered.is_some() && size.is_some() {
+        // refused for the word alone, whatever it says
+        if get(b, b"clusteredIndex").is_some() && max.is_some() {
+            return err(6049204, "'max' field for capped collections is not allowed on clustered collections. Did you mean 'capped: true' with 'expireAfterSeconds'?");
+        }
+        if get(b, b"clusteredIndex").is_some() && size.is_some() {
             return err(6049200, "'size' field for capped collections is not allowed on clustered collections. Did you mean 'capped: true' with 'expireAfterSeconds'?");
         }
         if capped && o.clustered.is_some() {
-            return err(6049200, "a clustered collection cannot be capped by its size");
+            return err(6127800, "Clustered capped collection only available with 'enableTestCommands' server parameter");
         }
         match (capped, size) {
             (true, None) => return invalid("the 'size' field is required when 'capped' is true"),
@@ -603,17 +821,17 @@ fn clustered(e: &El) -> Res<String> {
     const AT: &str = "create.clusteredIndex";
     if e.t != DOC {
         if e.t != BOOL && !e.is_num() {
-            return wrong("create", "clusteredIndex", e, "bool");
+            return err(TYPE, format!("BSON field 'create.clusteredIndex' is the wrong type '{}', expected types '[bool]'", type_name(e.t)));
         }
         return err(5979703, "The 'clusteredIndex' legacy format {clusteredIndex: <bool>} is only supported for specific internal collections and vice versa");
     }
     let (mut v, mut key, mut name, mut unique) = (2, None, "_id_".to_string(), None);
-    for x in iter(e.v) {
+    for x in iter(e.v).filter(|x| x.t != NULL) {
         match x.key {
             b"v" => v = number(AT, "v", &x)?,
             b"key" => key = Some(object(AT, "key", &x)?),
             b"name" => name = text(AT, "name", &x)?.to_string(),
-            b"unique" if x.t != BOOL => return wrong(AT, "unique", &x, "bool"),
+            b"unique" if x.t != BOOL && !x.is_num() => return err(TYPE, format!("BSON field '{AT}.unique' is the wrong type '{}', expected types '[double, decimal, bool, int, long]'", type_name(x.t))),
             b"unique" => unique = Some(x.truthy()),
             k => return err(40415, format!("BSON field '{AT}.{}' is an unknown field.", String::from_utf8_lossy(k))),
         }
@@ -625,6 +843,9 @@ fn clustered(e: &El) -> Res<String> {
     }
     if !unique {
         return err(5979700, "The clusteredIndex option requires unique: true to be specified");
+    }
+    if name.is_empty() || name.contains('\0') {
+        return err(67, if name.is_empty() { "The clusteredIndex name cannot be empty" } else { "The clusteredIndex name cannot contain NUL bytes" });
     }
     if v != 2 {
         return err(5979704, format!("Invalid clusteredIndex specification {{ v: {v}, key: {{ _id: 1 }}, name: \"{name}\", unique: true }}; cannot create a clusteredIndex with v={v}"));

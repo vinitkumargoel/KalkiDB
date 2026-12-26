@@ -69,8 +69,8 @@ fn count(at: &str, e: &El) -> Res<()> {
     if !e.is_num() {
         return wrong(at, e, "s '[decimal, int, long, double]'");
     }
-    if e.as_f64() <= -1.0 {
-        return bad(format!("BSON field '{}' value must be >= 0, actual value '{}'", String::from_utf8_lossy(e.key), e.as_f64() as i64));
+    if e.whole() < 0 {
+        return bad(format!("BSON field '{}' value must be >= 0, actual value '{}'", String::from_utf8_lossy(e.key), e.whole()));
     }
     Ok(())
 }
@@ -159,7 +159,7 @@ pub fn operation(s: &[u8]) -> Res<i64> {
     if let Some(k) = needed.iter().find(|k| get(s, k.as_bytes()).is_none_or(|e| e.t == NULL)) {
         return missing(k);
     }
-    let at = first.as_f64() as i64;
+    let at = first.whole();
     if at < 0 {
         return bad(format!("BSON field '{}' value must be >= 0, actual value '{at}'", String::from_utf8_lossy(first.key)));
     }

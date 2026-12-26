@@ -879,7 +879,6 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             return err(291, "error enumerating plans for query: planner returned error :: caused by :: min and max are incompatible with $natural");
         }
         let found = match (h.t, h.as_str()) {
-            (DOC, _) if natural.is_some_and(|b| get(h.v, b"$natural").is_some_and(|n| n.as_f64() < 0.0) != b) && get(h.v, b"$natural").is_some() => return bad("the hint and the sort ask for different $natural orders"),
             (DOC, _) if get(h.v, b"$natural").is_some() => return ready(Access::Scan { back: natural.unwrap_or(opt_int(h.v, "$natural", 1) < 0) }, w.sort.is_empty() || natural.is_some()),
             (DOC, _) if El::same(h, &El { t: DOC, key: b"", v: &id_key() }) => "_id_".to_string(),
             (_, Some(s)) if d.clustered.is_some() => (if d.clustered.as_deref() == Some(s) {

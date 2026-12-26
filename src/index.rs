@@ -350,7 +350,7 @@ impl Def {
         let mut o = vec![];
         encode(&El { t: DOC, key: b"", v: &self.key_doc }, &mut o);
         match &self.kind {
-            Kind::Wild(w) => o.extend(w.proj.iter().flat_map(|p| &p.0)),
+            Kind::Wild(w) => o.extend(w.proj.iter().flat_map(|p| spec::flat(&p.0)).flat_map(|(p, yes)| [p.as_bytes(), &[0, yes as u8]].concat())),
             _ => {}
         }
         o

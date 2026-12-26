@@ -878,7 +878,7 @@ impl Rings {
         };
         self.far = far.min(self.near.max);
         if self.near.circle(self.far).is_none() {
-            self.far = f64::MAX;
+            self.far = f64::INFINITY; // not less than any $maxDistance
         }
         let mut all: Vec<plan::Range> = vec![];
         for [lo, hi] in g.around(&self.near, self.far).unwrap_or_default() {
