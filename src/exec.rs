@@ -385,6 +385,10 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
         }
     }
     for (p, desc) in sort {
+        if let Some(v) = p.segs.first().and_then(|s| crate::meta::sorted_by(s)) {
+            encode_dir(&v.el(), *desc, o);
+            continue;
+        }
         // arrays sort by their lowest item, or highest when descending
         let mut best: Option<Vec<u8>> = None;
         let mut add = |e: &El| {

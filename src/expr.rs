@@ -401,7 +401,7 @@ fn parse_op(op: &str, e: &El) -> Res<Ex> {
             _ => return err(2942502, "$sortArray requires 'sortBy' to be specified"),
         },
         "$function" => Ex::Js(Box::new(crate::js_use::Call::function(e)?)),
-        "$meta" => return err(17308, "$meta is not supported"),
+        "$meta" => return crate::meta::parse(e),
         _ => return err(168, format!("Unrecognized expression '{op}'")),
     })
 }
@@ -1324,6 +1324,7 @@ fn call(op: &'static str, a: Vec<V<'_>>) -> Res<V<'static>> {
             t => return err(31393, format!("$bsonSize requires a document input, found: {}", type_name(t))),
         },
         "$rand" => V::f64(random()),
+        "$meta" => crate::meta::value(a[0].el().as_str().unwrap_or(""))?,
         "$bitAnd" | "$bitOr" | "$bitXor" | "$bitNot" => {
             if any_null() {
                 return Ok(V::null());
@@ -1897,13 +1898,16 @@ impl Ex {
     pub fn run(&self, doc: &[u8]) -> Res<V<'static>> {
         Ok(self.eval(&Ctx::new(doc))?.owned())
     }
-    /// Replaces variables with fixed values, before a sub-pipeline runs.
     /// Runs on a document inside another one, which is $$ROOT.
     pub fn run_within(&self, doc: &[u8], root: &[u8]) -> Res<V<'static>> {
-        let vars = [("ROOT", V::of(El { t: DOC, key: b"", v: root }))];
-        let within = Scope { vars: &vars, up: None };
+        self.run_with(doc, &[("ROOT", V::of(El { t: DOC, key: b"", v: root }))])
+    }
+    /// Runs with variables that have these values.
+    pub fn run_with(&self, doc: &[u8], vars: &[(&str, V)]) -> Res<V<'static>> {
+        let within = Scope { vars, up: None };
         Ok(self.eval(&Ctx { root: doc, vars: Some(&within) })?.owned())
     }
+    /// Replaces variables with fixed values, before a sub-pipeline runs.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         let each = |v: &mut Vec<Ex>| v.iter_mut().for_each(|x| x.bind(vars));
         match self {
@@ -1953,6 +1957,7 @@ impl Ex {
                 out.push(s.iter().map(|x| String::from_utf8_lossy(x).into_owned()).collect::<Vec<_>>().join("."));
                 true
             }
+            Ex::Fn("$meta", _) => false,
             Ex::Const(_) | Ex::Path(..) | Ex::Now => true,
             Ex::Obj(f) => f.iter().all(|x| x.1.deps(out)),
             Ex::Arr(v) | Ex::And(v) | Ex::Or(v) | Ex::IfNull(v) | Ex::Fn(_, v) => v.iter().all(|x| x.deps(out)),

@@ -6,6 +6,7 @@ use crate::err::*;
 use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::geonear::GeoNear;
+use crate::meta;
 use crate::project::Proj;
 use crate::query::{Cmp, M, P, Path};
 use crate::stage::{At, parse};
@@ -193,6 +194,8 @@ struct Out {
     buf: Vec<u8>,
     n: usize,
     mem: Mem,
+    /// Is what `$meta` knows of each document to follow it?
+    meta: bool,
 }
 
 #[derive(Default)]
@@ -259,6 +262,12 @@ impl Pipe {
         Ok(())
     }
 }
+/// A copy of a document, with what is known of it.
+fn held(doc: &[u8]) -> Vec<u8> {
+    let mut o = doc.to_vec();
+    meta::keep(&mut o);
+    o
+}
 /// How many documents the stages after a $sort want from it; 0 for all.
 fn most(rest: &[Stage]) -> usize {
     match rest {
@@ -275,6 +284,9 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         out.mem.grow(doc.len() as isize)?;
         out.buf.extend_from_slice(doc);
+        if out.meta {
+            meta::keep_apart(&mut out.buf);
+        }
         out.n += 1;
         return Ok(true);
     };
@@ -344,7 +356,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             }
             *n += 1;
             mem.grow((k.len() + doc.len() + 80) as isize)?;
-            v.push((k, *n, doc.to_vec()));
+            v.push((k, *n, held(doc)));
             if *top > 0 && v.len() >= top.saturating_mul(2).saturating_add(64) {
                 v.select_nth_unstable(*top - 1);
                 v.truncate(*top);
@@ -434,12 +446,12 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             *seen += 1;
             if v.len() < *k {
                 mem.grow(doc.len() as isize + 24)?;
-                v.push(doc.to_vec());
+                v.push(held(doc));
             } else {
                 let i = expr::random_u64() % *seen;
                 if let Some(x) = v.get_mut(i as usize) {
                     mem.grow(doc.len() as isize - x.len() as isize)?;
-                    *x = doc.to_vec();
+                    *x = held(doc);
                 }
             }
             Ok(true)
@@ -509,7 +521,7 @@ impl Op {
                     v.truncate(top);
                 }
                 for x in v {
-                    if !sink(&x.2, env)? {
+                    if !meta::give(&x.2, |d| sink(d, env))? {
                         break;
                     }
                 }
@@ -535,7 +547,7 @@ impl Op {
                     v.swap(i, (expr::random_u64() % (i as u64 + 1)) as usize);
                 }
                 for x in v {
-                    if !sink(&x, env)? {
+                    if !meta::give(&x, |d| sink(d, env))? {
                         break;
                     }
                 }
@@ -543,16 +555,7 @@ impl Op {
             (Stage::Union(from, pipe), _) => {
                 let e = env.as_mut().unwrap();
                 let mut a = Agg::open(e, Some(from), pipe.clone(), None, &mut nothing)?;
-                let mut docs = vec![];
-                a.all(e, &mut docs)?; // `a` keeps them accounted for
-                let mut o = 0;
-                while o < docs.len() {
-                    let n = rd32(&docs[o..]) as usize;
-                    if !sink(&docs[o..o + n], env)? {
-                        break;
-                    }
-                    o += n;
-                }
+                a.run(e, &mut |d, e| sink(d, &mut Some(e.again())))?;
             }
             _ => {}
         }
@@ -882,6 +885,10 @@ impl Agg {
         a.cursor = Some(cu);
         Ok(a)
     }
+    /// Runs stages on these documents.
+    pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
+        Agg { cursor: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false }
+    }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
         let Agg { cursor, pipe, aside, input, .. } = self;
@@ -960,6 +967,30 @@ impl Agg {
         }
         *o = std::mem::take(&mut self.pipe.out.buf);
         Ok(())
+    }
+    /// Gives each result to `f`, which returns false when it wants no more, and lets `$meta` know what it did where the
+    /// document was made.
+    pub fn run(&mut self, env: &mut Env, f: &mut dyn FnMut(&[u8], &mut Env) -> Res<bool>) -> Res<()> {
+        self.pipe.out.meta = true;
+        loop {
+            if !self.done {
+                self.fill(env, 1000)?;
+            }
+            let given = std::mem::take(&mut self.pipe.out.buf);
+            let mut rest = &given[..];
+            while !rest.is_empty() {
+                let n = rd32(rest) as usize;
+                let (one, more) = rest.split_at(n + rd32(&rest[n..]) as usize);
+                if !meta::give(one, |d| f(d, env))? {
+                    return Ok(());
+                }
+                rest = more;
+            }
+            self.pipe.out.mem.set(0)?;
+            if self.done {
+                return Ok(());
+            }
+        }
     }
     /// True when nothing is left to give.
     pub fn finished(&self) -> bool {

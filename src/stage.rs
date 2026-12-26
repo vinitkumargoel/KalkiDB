@@ -9,7 +9,7 @@ use crate::optimize::optimize;
 use crate::project::{Proj, USE, names};
 use crate::query::{self, Path, key_str};
 use crate::window::window;
-use crate::{bucket_auto, densify, graph, info, merge, out, redact};
+use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
 #[derive(Clone, Copy)]
@@ -24,6 +24,8 @@ pub enum In {
     Facet,
     Lookup,
     Union,
+    /// A pipeline of $rankFusion or $scoreFusion, which checks itself what may be in it.
+    Fusion,
 }
 impl In {
     fn refuse<T>(self, name: &str) -> Res<T> {
@@ -55,7 +57,7 @@ fn shown(name: &str) -> &str {
 }
 
 pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
-    let mut v = parse_in(p, at, In::Top)?;
+    let mut v = meta::knowing(0, || parse_in(p, at, In::Top))?;
     // each stage calls the next, so their number is also a depth
     if count(&v) > MAX_STAGES {
         return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
@@ -89,7 +91,17 @@ pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
         let name = key_str(e.key)?;
         crate::status::stage(name);
         all.push(name);
-        read(name, &e, at, &mut v)?;
+        if name == "$match" {
+            meta::knowing(0, || read(name, &e, at, &mut v))?;
+        } else {
+            read(name, &e, at, &mut v)?;
+        }
+        if matches!(name, "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet") {
+            meta::set_known(0);
+        }
+    }
+    if part == In::Fusion {
+        return Ok(v);
     }
     if part != In::Top
         && let Some(n) = all.iter().find(|n| matches!(**n, "$out" | "$merge") || part == In::Facet && (FIRST.contains(n) || matches!(**n, "$facet" | "$geoNear" | "$changeStreamSplitLargeEvent")))
@@ -222,18 +234,12 @@ pub fn sort_spec(e: &El) -> Res<SortSpec> {
             if iter(k.v).count() > 1 {
                 return err(PARSE, "Cannot have additional keys in a $meta sort specification");
             }
-            let name = match m.as_str() {
-                Some("randVal") => {
-                    random = random.or(Some(v.len()));
-                    continue;
-                }
-                Some("textScore") => "text score",
-                Some("searchScore") => "$search score",
-                Some("vectorSearchScore") => "$vectorSearch score",
-                Some("geoNearDistance") => "$geoNear distance",
-                _ => return err(31138, format!("Illegal $meta sort: {}", shown_field(&m))),
-            };
-            return err(40218, format!("query requires {name} metadata, but it is not available"));
+            if m.as_str() == Some("randVal") {
+                random = random.or(Some(v.len()));
+            } else {
+                v.push((meta::sort_path(&m)?, true));
+            }
+            continue;
         }
         if !k.is_num() {
             return err(15974, format!("Illegal key in $sort specification: {}", shown_field(&k)));
@@ -355,8 +361,8 @@ fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
         "$redact" => Stage::Step(Box::new(redact::Redact::parse(e)?)),
         "$out" => Stage::Step(Box::new(out::Out::parse(e, at)?)),
         "$merge" => Stage::Step(Box::new(merge::Merge::parse(e, at)?)),
-//TODO         "$score" => return fusion::score(e, v),
-//TODO         "$rankFusion" | "$scoreFusion" => return fusion::parse(name, e, at, v),
+        "$score" => fusion::score(e)?,
+        "$rankFusion" | "$scoreFusion" => fusion::parse(name, e, at)?,
         _ => info::parse(name, e, at)?,
     };
     v.push(s);
@@ -608,7 +614,7 @@ fn nested(stage: &str, p: &El, from: Option<&str>, at: &At, part: In) -> Res<Vec
     if from.is_none() && !items(p)?.first().is_some_and(|e| e.key == b"$documents") {
         return err(PARSE, format!("{stage} stage without explicit collection must have a pipeline with $documents as first stage"));
     }
-    parse_in(p, &At { db: at.db, coll: from }, part)
+    meta::knowing(0, || parse_in(p, &At { db: at.db, coll: from }, part))
 }
 fn union(e: &El, at: &At) -> Res<Stage> {
     const NAME: &str = "$unionWith";
@@ -645,7 +651,7 @@ fn facet(e: &El, at: &At) -> Res<Stage> {
         }
     }
     let one = |p: El| {
-        let v = parse_in(&p, &At { db: at.db, coll: at.coll.or(Some("")) }, In::Facet)?;
+        let v = meta::knowing(meta::known(), || parse_in(&p, &At { db: at.db, coll: at.coll.or(Some("")) }, In::Facet))?;
         Ok((key_str(p.key)?.to_string(), v))
     };
     Ok(Stage::Facet(iter(e.v).map(one).collect::<Res<_>>()?))

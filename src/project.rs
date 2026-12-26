@@ -59,7 +59,10 @@ fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
 }
 /// Says that an error is about a stage's argument.
 fn invalid(stage: &str, mut e: Err) -> Err {
-    e.msg.insert_str(0, &format!("Invalid {stage} :: caused by :: "));
+    // what documents carry is looked at when the whole pipeline is known
+    if e.code != 40218 {
+        e.msg.insert_str(0, &format!("Invalid {stage} :: caused by :: "));
+    }
     e
 }
 /// Collects the paths $addFields sets, with their values.
