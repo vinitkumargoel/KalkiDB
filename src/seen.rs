@@ -138,6 +138,10 @@ fn mark(m: &M, h: &mut u64) {
             add(v.len() as u64 | 1 << 40);
             v.iter().for_each(|m| mark(m, h));
         }
+        M::Xor(v) => {
+            add(v.len() as u64 | 1 << 43);
+            v.iter().for_each(|m| mark(m, h));
+        }
         M::Not(m) => {
             add(1 << 41);
             mark(m, h);

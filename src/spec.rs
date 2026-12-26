@@ -349,7 +349,7 @@ fn partial(p: &[u8], m: &M) -> Res<()> {
                 b"$expr" | b"$jsonSchema" => return err(224, format!("{} is not allowed in this context", String::from_utf8_lossy(e.key))),
                 b"$text" | b"$where" => return bad(format!("{} is not allowed in this context", String::from_utf8_lossy(e.key))),
                 b"$alwaysTrue" | b"$alwaysFalse" => return refuse(format!("Expression not supported in partial index: {}: 1", String::from_utf8_lossy(e.key))),
-                b"$and" | b"$or" | b"$nor" => e.items().try_for_each(|x| banned(x.v))?,
+                b"$and" | b"$or" | b"$nor" | b"$_internalSchemaXor" => e.items().try_for_each(|x| banned(x.v))?,
                 _ => {}
             }
         }
@@ -358,6 +358,7 @@ fn partial(p: &[u8], m: &M) -> Res<()> {
     fn go(m: &M) -> Option<String> {
         match m {
             M::And(v) | M::Or(v) => v.iter().find_map(go),
+            M::Xor(_) => Some("$_internalSchemaXor".into()),
             M::Not(m) if matches!(**m, M::Or(_)) => Some("$nor".into()),
             M::Not(_) => Some("$not".into()),
             M::Sample(_) => Some("$sampleRate".into()),
