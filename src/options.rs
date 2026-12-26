@@ -340,7 +340,7 @@ impl Options {
                 b"viewOn" => on = Some(text(C, "viewOn", &e)?.to_string()),
                 b"pipeline" => pipe = Some(pipeline(C, &e, ns)?),
                 b"timeseries" => o.series = Some(Series::parse(object(C, "timeseries", &e)?, ns)?),
-                b"clusteredIndex" if e.t == BOOL && !e.truthy() => {}
+                b"clusteredIndex" if (e.t == BOOL || e.is_num()) && !e.truthy() => {}
                 b"clusteredIndex" => o.clustered = Some(clustered(&e)?),
                 b"expireAfterSeconds" if !e.is_num() => {
                     return err(TYPE, format!("BSON field 'create.expireAfterSeconds' is the wrong type '{}', expected types '[double, decimal, long, int]'", type_name(e.t)));
@@ -361,7 +361,14 @@ impl Options {
                 }
                 b"indexOptionDefaults" => o.defaults = Some(object(C, "indexOptionDefaults", &e)?.to_vec()).filter(|d| !is_empty(d)),
                 b"idIndex" => {
-                    let k = get(object(C, "idIndex", &e)?, b"key").filter(|k| k.t == DOC);
+                    let d = object(C, "idIndex", &e)?;
+                    if let Some(x) = iter(d).find(|x| !matches!(x.key, b"key" | b"name" | b"v" | b"ns" | b"collation")) {
+                        return err(197, format!("The field '{}' is not valid for an index specification. Specification: {}", String::from_utf8_lossy(x.key), json(d)));
+                    }
+                    if get(d, b"key").is_none() {
+                        return err(PARSE, "The 'key' field is a required property of an index specification");
+                    }
+                    let k = get(d, b"key").filter(|k| k.t == DOC);
                     if let Some(k) = k.filter(|k| !El { t: DOC, key: b"", v: &crate::store::id_key() }.same(k)) {
                         return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {}", json(k.v)));
                     }
@@ -516,6 +523,9 @@ impl Options {
 fn clustered(e: &El) -> Res<String> {
     const AT: &str = "create.clusteredIndex";
     if e.t != DOC {
+        if e.t != BOOL && !e.is_num() {
+            return wrong("create", "clusteredIndex", e, "bool");
+        }
         return err(5979703, "The 'clusteredIndex' legacy format {clusteredIndex: <bool>} is only supported for specific internal collections and vice versa");
     }
     let (mut v, mut key, mut name, mut unique) = (2, None, "_id_".to_string(), None);

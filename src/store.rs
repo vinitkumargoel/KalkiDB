@@ -482,7 +482,7 @@ pub fn valid_db(db: &str) -> bool {
 pub fn valid_ns(ns: &str) -> bool {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
     let system = name.starts_with("system.") && name != "system.profile";
-    valid_db(db) && db != "$external" && !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
+    valid_db(db) && db != "$external" && !name.is_empty() && !name.starts_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
 }
 pub fn put_roles(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
     let a = o.begin_el(ARRAY, key.as_bytes());
@@ -828,6 +828,12 @@ impl Db {
         let mut cat = self.change_catalog();
         if let Some(c) = cat.colls.get(ns) {
             return Ok(c.clone());
+        }
+        let db = ns.split_once('.').map_or(ns, |x| x.0);
+        if cat.colls.range(format!("{db}.")..).next().is_none_or(|(n, _)| !n.starts_with(db) || n.as_bytes().get(db.len()) != Some(&b'.'))
+            && let Some(d) = cat.colls.values().map(|c| c.db_name()).find(|d| d.eq_ignore_ascii_case(db))
+        {
+            return err(13297, format!("db already exists with different case already have: [{d}] trying to create [{db}]"));
         }
         let view = options.view.is_some();
         let c = self.alloc(&mut cat, ns, options);

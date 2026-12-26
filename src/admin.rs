@@ -443,7 +443,7 @@ fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             cx.need(On::Db(cx.db), "listCollections")?;
         }
     }
-    let filter = cx.filter(get(cx.body, b"filter"))?;
+    let filter = cx.filter(get(cx.body, b"filter").filter(|f| f.t != NULL))?;
     let mut v = vec![];
     for c in colls(&cx.srv.db, cx.db)? {
         if own && !rights::any_on(&cx.sess.privs, &On::Ns(cx.db, c.name())) {
@@ -1020,6 +1020,18 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     let txn = cx.run.view.as_ref().and_then(|v| v.txn.clone());
+    if let Some(q) = get(cx.body, b"commitQuorum").filter(|q| q.t != NULL) {
+        match (q.as_str(), q.is_num()) {
+            (Some(""), _) => return err(PARSE, "commitQuorum can't be an empty string"),
+            (Some(_), _) => {}
+            (_, true) if !(0..=50).contains(&(q.as_f64() as i64)) => return err(PARSE, "commitQuorum has to be a non-negative number and not greater than 50"),
+            (_, true) => {}
+            _ => return err(TYPE, format!("BSON field 'createIndexes.commitQuorum' is the wrong type '{}', expected types '[long, decimal, int, string, double]'", type_name(q.t))),
+        }
+        if cx.srv.repl.is_none() {
+            return bad("Standalones can't specify commitQuorum");
+        }
+    }
     let made = txn.is_some() || db.coll(&ns)?.is_none();
     let c = cx.coll_or_new(&ns)?;
     if let Some(t) = &txn
@@ -1164,6 +1176,7 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 return invalid(format!("option not supported on a view: {k}"));
             }
             "validator" | "validationLevel" | "validationAction" | "changeStreamPreAndPostImages" if kind == "timeseries" => return invalid(format!("option not supported on a time-series collection: {k}")),
+            "expireAfterSeconds" if e.t != STR && !e.is_num() => return err(TYPE, format!("BSON field 'collMod.expireAfterSeconds' is the wrong type '{}', expected types '[string, long]'", type_name(e.t))),
             "expireAfterSeconds" if kind == "collection" && have.clustered.is_none() => return invalid("'expireAfterSeconds' option is only supported on collections clustered by _id"),
             _ => {}
         }
@@ -1442,15 +1455,29 @@ pub fn explain(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(TYPE, "explain command requires a nested object");
     }
     let run = opt_str(cx.body, "verbosity").unwrap_or("allPlansExecution") != "queryPlanner";
-    explain_of(cx, cx.arg.v, run, o)
+    let b = cx.arg.v;
+    if iter(b).next().is_some_and(|e| e.key == b"bulkWrite") {
+        if cx.db != "admin" {
+            return err(UNAUTHORIZED, "bulkWrite may only be run against the admin database.");
+        }
+        crate::cmd::known("bulkWrite", b)?;
+        let (db, one) = crate::bulk::to_explain(b)?;
+        return explain_in(cx, &db, &one, b, run, o);
+    }
+    explain_of(cx, b, run, o)
 }
 /// Explains `b`, running it when `run` is set (writes are never carried out).
 pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> {
+    let db = cx.db;
+    explain_in(cx, db, b, b, run, o)
+}
+/// The same in any database. `command`: what the client asked to have explained.
+fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> {
     let Some(first) = iter(b).next() else { return bad("nothing to explain") };
     let name = query::key_str(first.key)?;
     crate::cmd::known(name, b)?;
     let coll = first.as_str().unwrap_or("");
-    let ns = format!("{}.{coll}", cx.db);
+    let ns = format!("{db}.{coll}");
     let acts: &[&str] = match name {
         "update" => &["update"],
         "delete" => &["remove"],
@@ -1459,7 +1486,7 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
         _ => &["find"],
     };
     for a in acts {
-        cx.need(On::Ns(cx.db, coll), a)?;
+        cx.need(On::Ns(db, coll), a)?;
     }
     cx.run.settings = state::settings_for(name, b, cx.db);
     let start = std::time::Instant::now();
@@ -1559,7 +1586,7 @@ pub fn explain_of(cx: &mut Cx, b: &[u8], run: bool, o: &mut Vec<u8>) -> Res<()> 
         }
         _ => body(o, cx),
     }
-    o.doc("command", b);
+    o.doc("command", command);
     let d = o.begin_el(DOC, b"serverInfo");
     o.str("host", &host());
     o.i32("port", cx.srv.port as i32);
