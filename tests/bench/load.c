@@ -2,6 +2,9 @@
 // usage: load port workload conns threads seconds ndocs [journal]
 // workloads: load ping read insert update mixed scan query group (the last two want an index on group, created)
 // SOCKETS=3,4,... in the environment: connections to use that the caller has opened and signed in, for servers that need a user.
+// Built with -DINSIDE, the commands go to the library in this process instead, a thread for each connection, and "port" is the directory of the
+// data. It then also has the workloads open, index and drop, as sqlite.c has, and prints this process's memory:
+//   cc -O2 -pthread -DINSIDE -I../../library/include -o load-inside load.c -L../../target/release -lsandpiperdb -Wl,-rpath,../../target/release
 // Prints one JSON line. Every reply is checked for ok:1 and the expected n.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -17,6 +20,10 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef INSIDE
+#include "sandpiperdb.h"
+static sandpiperdb *db;
+#endif
 typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
 enum { LOAD, PING, READ, INSERT, UPDATE, MIXED, SCAN, QUERY, GROUP };
 static const char *names[] = {"load", "ping", "read", "insert", "update", "mixed", "scan", "query", "group"};
@@ -97,12 +104,39 @@ static int check(C *c, const u8 *p, size_t n) { // reply body starts at 21
 static void step_send(C *c) {
   while (c->sent < c->out.n) { ssize_t w = send(c->fd, c->out.p + c->sent, c->out.n - c->sent, MSG_NOSIGNAL); if (w < 0) { if (errno == EAGAIN) { struct pollfd; usleep(50); continue; } perror("send"); exit(1); } c->sent += w; }
 }
+#ifdef INSIDE
+static int start_op(T *t, C *c);
+static size_t call(C *c, sandpiperdb_reply *r) { // the message without what the network needs; the reply is where check expects it
+  const u8 *body = c->out.p + 21, *more = body + *(u32 *)body, *end = c->out.p + c->out.n; const char *list = more < end ? (char *)more + 5 : 0; const u8 *items = list ? (u8 *)list + strlen(list) + 1 : 0;
+  if (sandpiperdb_call(db, body, more - body, list, items, list ? end - items : 0, 0, r)) { fprintf(stderr, "failed\n"); exit(1); }
+  return r->length;
+}
+static void *inside(void *arg) {
+  T *t = arg; C c = {0}; sandpiperdb_reply r = {0};
+  while (start_op(t, &c)) {
+    size_t n = call(&c, &r); u64 us = (now() - c.t0) / 1000; t->hist[us < HB ? us : HB]++;
+    if (check(&c, r.data - 21, n + 21)) t->ops++; else t->errs++;
+  }
+  sandpiperdb_reply_free(&r); return 0;
+}
+static long memory(const char *key) { char l[200]; long v = 0; FILE *f = fopen("/proc/self/status", "r"); while (fgets(l, sizeof l, f)) if (!strncmp(l, key, strlen(key))) v = atol(l + strlen(key) + 1); fclose(f); return v; }
+static int once(const char *dir, const char *w) { // open, index and drop
+  char e[300], c[300]; sandpiperdb_reply r = {0}; u64 t0 = now(); if (sandpiperdb_open(dir, getenv("TRANSACTIONS") ? SANDPIPERDB_TRANSACTIONS : 0, &db, e, sizeof e)) { fprintf(stderr, "%s\n", e); exit(1); }
+  if (!w) return 0;
+  snprintf(c, sizeof c, "%s", !strcmp(w, "open") ? "{\"find\":\"docs\",\"limit\":1,\"$db\":\"bench\"}" : !strcmp(w, "index") ? "{\"createIndexes\":\"docs\",\"indexes\":[{\"key\":{\"group\":1,\"created\":-1},\"name\":\"i\"}],\"$db\":\"bench\"}" : "{\"dropIndexes\":\"docs\",\"index\":\"i\",\"$db\":\"bench\"}");
+  sandpiperdb_run_json(db, c, &r); if (!strstr((char *)r.data, "\"ok\":1")) { fprintf(stderr, "%s\n", r.data); exit(1); }
+  printf("{\"secs\":%.5f,\"own\":%ld,\"rss\":%ld}\n", (now() - t0) / 1e9, memory("RssAnon:"), memory("VmRSS:")); sandpiperdb_free(db); return 1;
+}
+#define step_send(c)
+#define run inside
+#endif
 static int start_op(T *t, C *c) {
   if (wl == LOAD) { u64 id = atomic_fetch_add(&next_id, batch); if (id >= ndocs) return 0; build(t, c); c->id = id;
     size_t b, s; msg(&c->out, "insert", &b); wc(&c->out); fin(&c->out, b); s = seq(&c->out, "documents"); for (int i = 0; i < batch; i++) doc(&c->out, id + i); seqend(&c->out, s); len(&c->out);
   } else { if (now() >= t_end) return 0; build(t, c); }
   c->t0 = now(); step_send(c); return 1;
 }
+#ifndef INSIDE
 static void *run(void *arg) {
   T *t = arg; int ep = epoll_create1(0), live = 0; C *cs = calloc(t->nc, sizeof(C)); static __thread u8 rb[1 << 18];
   for (int i = 0; i < t->nc; i++) {
@@ -128,8 +162,12 @@ static void *run(void *arg) {
   }
   return 0;
 }
+#endif
 int main(int c, char **v) {
   if (c < 7) return 1;
+#ifdef INSIDE
+  if (once(v[1], !strcmp(v[2], "open") || !strcmp(v[2], "index") || !strcmp(v[2], "drop") ? v[2] : 0)) return 0;
+#endif
   port = atoi(v[1]); for (wl = 0; strcmp(names[wl], v[2]); wl++) ; conns = atoi(v[3]); threads = atoi(v[4]); secs = atof(v[5]); ndocs = strtoull(v[6], 0, 10); journal = c > 7 && atoi(v[7]);
   next_id = wl == LOAD ? 0 : ndocs + (now() & 0xffffffffull) * 64;
   char *env = getenv("SOCKETS"); if (env) { sockets = calloc(conns, sizeof(int)); for (char *x = strtok(env, ","); x && nsockets < conns; x = strtok(0, ",")) sockets[nsockets++] = atoi(x); if (nsockets < conns) return 1; }
@@ -141,5 +179,10 @@ int main(int c, char **v) {
   u64 q[3] = {tot / 2, tot * 99 / 100, tot * 999 / 1000}, acc = 0; int pv[3] = {0}, k = 0;
   for (int j = 0; j <= HB && k < 3; j++) { acc += ts[0].hist[j]; while (k < 3 && acc > q[k]) pv[k++] = j; }
   if (wl == LOAD) ops *= batch;
-  printf("{\"ops\":%llu,\"errs\":%llu,\"secs\":%.3f,\"ops_s\":%.0f,\"p50_us\":%d,\"p99_us\":%d,\"p999_us\":%d}\n", (unsigned long long)ops, (unsigned long long)errs, el, ops / el, pv[0], pv[1], pv[2]);
+#ifdef INSIDE
+  printf("{\"own\":%ld,\"rss\":%ld,", memory("RssAnon:"), memory("VmRSS:")); sandpiperdb_free(db);
+#else
+  printf("{");
+#endif
+  printf("\"ops\":%llu,\"errs\":%llu,\"secs\":%.3f,\"ops_s\":%.0f,\"p50_us\":%d,\"p99_us\":%d,\"p999_us\":%d}\n", (unsigned long long)ops, (unsigned long long)errs, el, ops / el, pv[0], pv[1], pv[2]);
 }

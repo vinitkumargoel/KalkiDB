@@ -1,0 +1,16 @@
+[package]
+name = "sandpiperdb-embedded"
+version = "0.1.0"
+description = "SandpiperDB inside your program: MongoDB's queries on a local directory, without a server"
+license = "Apache-2.0"
+repository = "https://github.com/vinitkumargoel/sandpiperdb"
+readme = "README.md"
+edition = "2024"
+
+[dependencies]
+bson = { version = "3", features = ["serde"] }
+sandpiperdb-engine = { path = "engine" }
+serde = "1"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }

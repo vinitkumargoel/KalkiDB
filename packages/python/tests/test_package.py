@@ -1,0 +1,290 @@
+"""python -m unittest discover packages/python/tests
+Checks the package, not the database: that arguments arrive, results have PyMongo's form, and errors are PyMongo's."""
+import datetime, gc, multiprocessing, os, subprocess, sys, tempfile, threading, time, unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import sandpiperdb
+from bson import ObjectId, SON
+from bson.codec_options import CodecOptions
+from pymongo.errors import BulkWriteError, CollectionInvalid, DuplicateKeyError, ExecutionTimeout, InvalidOperation, OperationFailure, WriteError
+from sandpiperdb import Client, DeleteOne, IndexModel, InsertOne, ReplaceOne, ReturnDocument, UpdateMany, UpdateOne, WriteConcern
+
+
+class Base(unittest.TestCase):
+    transactions = False
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.client = Client(self.dir.name + "/db", self.transactions)
+        self.addCleanup(self.client.close)
+        self.c = self.client.shore.birds
+
+
+class Writing(Base):
+    def test_insert(self):
+        d = {"a": 1}
+        r = self.c.insert_one(d)
+        self.assertIsInstance(r.inserted_id, ObjectId)
+        self.assertEqual(d["_id"], r.inserted_id)
+        self.assertEqual(self.c.find_one(r.inserted_id), d)
+        self.assertEqual(self.c.insert_many([{"_id": 1}, {"_id": 2}]).inserted_ids, [1, 2])
+        with self.assertRaises(DuplicateKeyError) as e:
+            self.c.insert_one({"_id": 1})
+        self.assertEqual((e.exception.code, e.exception.details["keyValue"]), (11000, {"_id": 1}))
+        with self.assertRaises(BulkWriteError) as e:
+            self.c.insert_many([{"_id": 3}, {"_id": 1}, {"_id": 4}, {"_id": 2}], ordered=False)
+        self.assertEqual(([x["index"] for x in e.exception.details["writeErrors"]], e.exception.details["nInserted"]), ([1, 3], 2))
+        with self.assertRaises(TypeError):
+            self.c.insert_many([])
+
+    def test_many_documents(self):
+        self.assertEqual(len(self.c.insert_many({"_id": i} for i in range(250_000)).inserted_ids), 250_000)
+        self.assertEqual(self.c.estimated_document_count(), 250_000)
+        self.assertEqual(sum(1 for _ in self.c.find()), 250_000)
+        big = "x" * 15_000_000
+        self.c.insert_many({"_id": -i, "big": big} for i in range(1, 9))
+        self.assertEqual([len(d["big"]) for d in self.c.find({"_id": {"$lt": 0}})], [15_000_000] * 8)
+
+    def test_update(self):
+        self.c.insert_many([{"_id": i, "g": i % 2, "l": [1, 5]} for i in range(4)])
+        r = self.c.update_one({"_id": 1}, {"$set": {"l.$[x]": 0}}, array_filters=[{"x": 5}])
+        self.assertEqual((r.matched_count, r.modified_count, r.upserted_id), (1, 1, None))
+        self.assertEqual(self.c.find_one(1)["l"], [1, 0])
+        self.assertEqual(self.c.update_many({"g": 0}, [{"$set": {"n": {"$add": ["$_id", 1]}}}]).modified_count, 2)
+        r = self.c.update_one({"_id": 9}, {"$set": {"a": 1}}, upsert=True)
+        self.assertEqual((r.matched_count, r.modified_count, r.upserted_id), (0, 0, 9))
+        self.assertEqual(self.c.replace_one({"_id": 9}, {"b": 1}).raw_result["nModified"], 1)
+        self.assertEqual(self.c.find_one(9), {"_id": 9, "b": 1})
+        self.c.update_one({}, {"$set": {"last": True}}, sort={"_id": -1})
+        self.assertTrue(self.c.find_one(9)["last"])
+        with self.assertRaises(ValueError):
+            self.c.update_one({}, {"a": 1})
+        with self.assertRaises(ValueError):
+            self.c.replace_one({}, {"$set": {"a": 1}})
+        with self.assertRaises(WriteError):
+            self.c.update_one({}, {"$inc": {"l": 1}})
+        self.assertEqual((self.c.delete_one({"g": 0}).deleted_count, self.c.delete_many({}).deleted_count), (1, 4))
+
+    def test_find_one_and(self):
+        self.c.insert_many([{"_id": i, "a": i} for i in range(3)])
+        self.assertEqual(self.c.find_one_and_update({}, {"$inc": {"a": 10}}, sort=[("_id", -1)])["a"], 2)
+        self.assertEqual(self.c.find_one_and_update({"_id": 2}, {"$inc": {"a": 10}}, {"_id": 0}, return_document=ReturnDocument.AFTER), {"a": 22})
+        self.assertEqual(self.c.find_one_and_replace({"_id": 1}, {"b": 1}, return_document=ReturnDocument.AFTER), {"_id": 1, "b": 1})
+        self.assertEqual(self.c.find_one_and_delete({"_id": 1}), {"_id": 1, "b": 1})
+        self.assertIsNone(self.c.find_one_and_delete({"_id": 1}))
+
+    def test_bulk(self):
+        r = self.c.bulk_write([InsertOne({"_id": 1}), InsertOne({"_id": 2}), UpdateOne({"_id": 1}, {"$set": {"a": 1}}), UpdateMany({}, {"$inc": {"b": 1}}),
+                               ReplaceOne({"_id": 5}, {"c": 1}, upsert=True), DeleteOne({"_id": 2})])
+        self.assertEqual((r.inserted_count, r.matched_count, r.modified_count, r.deleted_count, r.upserted_ids), (2, 3, 3, 1, {4: 5}))
+        steps = [InsertOne({"_id": 7}), UpdateOne({"_id": 1}, {"$set": {"a": 2}}), InsertOne({"_id": 1}), InsertOne({"_id": 8})]
+        with self.assertRaises(BulkWriteError) as e:
+            self.c.bulk_write(steps)
+        self.assertEqual((e.exception.details["writeErrors"][0]["index"], self.c.find_one(8)), (2, None))
+        with self.assertRaises(BulkWriteError) as e:
+            self.c.bulk_write([InsertOne({"_id": 7}), DeleteOne({"_id": 5}), InsertOne({"_id": 8})], ordered=False)
+        self.assertEqual((e.exception.details["writeErrors"][0]["index"], e.exception.details["nRemoved"], self.c.find_one(8)), (0, 1, {"_id": 8}))
+
+    def test_on_disk(self):
+        c = self.c.with_options(write_concern=WriteConcern(j=True))
+        c.insert_one({"_id": 1})
+        status = lambda: self.client.admin.command("serverStatus")["wiredTiger"]["cache"]["tracked dirty bytes in the cache"]
+        self.assertEqual(status(), 0)
+        self.client.flush()
+
+
+class Reading(Base):
+    def setUp(self):
+        super().setUp()
+        self.c.insert_many([{"_id": i, "g": i % 3, "s": "ab"[i % 2]} for i in range(1000)])
+
+    def test_cursor(self):
+        self.assertEqual([d["_id"] for d in self.c.find({"g": 1}, ["_id"]).sort("_id", -1).skip(1).limit(3)], [994, 991, 988])
+        self.assertEqual(len(list(self.c.find(batch_size=7))), 1000)
+        c = self.c.find(batch_size=10)
+        next(c)
+        self.assertTrue(c.alive and c.cursor_id)
+        with self.assertRaises(InvalidOperation):
+            c.limit(1)
+        c.close()
+        self.assertFalse(c.alive)
+        self.assertEqual(len(c.rewind().to_list(25)), 25)
+        self.assertEqual(self.client.admin.command("serverStatus")["metrics"]["cursor"]["open"]["total"], 1)
+        del c
+        gc.collect()
+        self.assertEqual(self.client.admin.command("serverStatus")["metrics"]["cursor"]["open"]["total"], 0)
+        self.assertIn("queryPlanner", self.c.find({"g": 1}).explain())
+
+    def test_others(self):
+        self.assertEqual((self.c.count_documents({"g": 1}), self.c.count_documents({"g": 1}, limit=5), self.c.count_documents({"g": 9})), (333, 5, 0))
+        self.assertEqual(sorted(self.c.distinct("s", {"g": 1})), ["a", "b"])
+        self.assertEqual(list(self.c.aggregate([{"$group": {"_id": "$g", "n": {"$sum": 1}}}, {"$sort": {"_id": 1}}])), [{"_id": 0, "n": 334}, {"_id": 1, "n": 333}, {"_id": 2, "n": 333}])
+        self.assertEqual(len(list(self.c.aggregate([{"$match": {}}], batch_size=9))), 1000)
+        with self.assertRaises(OperationFailure) as e:
+            self.c.aggregate([{"$nothing": 1}])
+        self.assertEqual(e.exception.code, 40324)
+        with self.assertRaises(ExecutionTimeout):
+            list(self.c.find({"$where": "while (true) {}"}, max_time_ms=20))
+
+    def test_types(self):
+        utc = datetime.timezone.utc
+        self.c.insert_one({"_id": "t", "at": datetime.datetime(2026, 1, 2, tzinfo=utc)})
+        self.assertIsNone(self.c.find_one("t")["at"].tzinfo)
+        self.assertEqual(self.c.with_options(CodecOptions(tz_aware=True)).find_one("t")["at"], datetime.datetime(2026, 1, 2, tzinfo=utc))
+        self.assertIsInstance(self.c.with_options(CodecOptions(document_class=SON)).find_one("t"), SON)
+
+    def test_collections(self):
+        self.assertEqual(self.c.create_index([("g", 1), ("s", -1)], unique=False), "g_1_s_-1")
+        self.assertEqual(self.c.create_indexes([IndexModel("s", name="x")]), ["x"])
+        self.assertEqual(self.c.index_information()["g_1_s_-1"]["key"], [("g", 1), ("s", -1)])
+        self.c.drop_index([("g", 1), ("s", -1)])
+        self.c.drop_indexes()
+        self.assertEqual([i["name"] for i in self.c.list_indexes()], ["_id_"])
+        self.assertEqual(list(self.client.shore.nothing.list_indexes()), [])
+        self.client.shore.create_collection("log", capped=True, size=1 << 20)
+        self.assertEqual(self.client.shore.log.options()["capped"], True)
+        with self.assertRaises(CollectionInvalid):
+            self.client.shore.create_collection("log")
+        self.c.rename("gulls")
+        self.assertEqual(sorted(self.client.shore.list_collection_names()), ["gulls", "log"])
+        self.client.shore.gulls.drop()
+        self.assertEqual(self.client.shore.list_collection_names(), ["log"])
+        self.assertIn("shore", self.client.list_database_names())
+        self.client.drop_database("shore")
+        self.assertNotIn("shore", self.client.list_database_names())
+        self.assertEqual(self.client.x.y.z.full_name, "x.y.z")
+
+
+class Transactions(Base):
+    transactions = True
+
+    def test_commit_and_abort(self):
+        self.c.insert_one({"_id": 1, "a": 0})
+        with self.client.start_session() as s:
+            with s.start_transaction():
+                self.c.update_one({"_id": 1}, {"$inc": {"a": 1}}, session=s)
+                self.assertEqual((self.c.find_one(1)["a"], self.c.find_one(1, session=s)["a"]), (0, 1))
+            self.assertEqual(self.c.find_one(1)["a"], 1)
+            with self.assertRaises(ZeroDivisionError), s.start_transaction():
+                self.c.update_one({"_id": 1}, {"$inc": {"a": 1}}, session=s)
+                1 / 0
+            self.assertEqual(self.c.find_one(1)["a"], 1)
+        with self.assertRaises(InvalidOperation):
+            self.c.find_one(session=s)
+
+    def test_conflicts(self):
+        self.c.insert_one({"_id": 1, "a": 0})
+
+        def work():
+            with self.client.start_session() as s:
+                for _ in range(50):
+                    def add(s):
+                        n = self.c.find_one(1, session=s)["a"]
+                        self.c.update_one({"_id": 1}, {"$set": {"a": n + 1}}, session=s)
+                    s.with_transaction(add)
+
+        all = [threading.Thread(target=work) for _ in range(4)]
+        [t.start() for t in all], [t.join() for t in all]
+        self.assertEqual(self.c.find_one(1)["a"], 200)
+
+    def test_changes(self):
+        with self.c.watch(max_await_time_ms=50) as w:
+            self.assertIsNone(w.try_next())
+            self.c.insert_one({"_id": 1})
+            self.assertEqual(w.next()["fullDocument"], {"_id": 1})
+            token = w.resume_token
+            threading.Timer(.1, lambda: self.c.delete_one({"_id": 1})).start()
+            t = time.monotonic()
+            self.assertEqual(w.next()["operationType"], "delete")
+            self.assertLess(time.monotonic() - t, 1)
+        with self.client.watch([{"$match": {"operationType": "delete"}}], resume_after=token) as w:
+            self.assertEqual(w.next()["documentKey"], {"_id": 1})
+
+    def test_closing_ends_waiting(self):
+        seen = []
+
+        def listen():
+            try:
+                for _ in self.c.watch(max_await_time_ms=60_000): pass
+            except Exception as e: seen.append(e)
+
+        self.c.insert_one({})
+        t = threading.Thread(target=listen)
+        t.start()
+        time.sleep(.2)
+        begin = time.monotonic()
+        self.client.close()
+        t.join(5)
+        self.assertLess(time.monotonic() - begin, 1)
+        self.assertIsInstance(seen[0], (OperationFailure, InvalidOperation))
+
+
+def child(client, answers):
+    try: answers.put(client.shore.birds.find_one())
+    except Exception as e: answers.put(type(e).__name__ + str(e))
+
+
+class Opening(Base):
+    def test_again(self):
+        self.c.insert_one({"_id": 1})
+        other = Client(self.client.path)
+        self.assertEqual(other.shore.birds.find_one(), {"_id": 1})
+        self.client.close()
+        with self.assertRaises(InvalidOperation):
+            self.c.find_one()
+        self.assertEqual(other.shore.birds.find_one(), {"_id": 1})
+        other.close()
+        with Client(self.client.path) as again:
+            self.assertEqual(again.shore.birds.find_one(), {"_id": 1})
+
+    def test_several(self):
+        all = [Client(f"{self.dir.name}/{i}", transactions=i % 2 == 1) for i in range(5)]
+        for n in range(3):
+            for i, c in enumerate(all): c.a.b.insert_one({"_id": n, "i": i})
+        for i, c in enumerate(all):
+            self.assertEqual([d["i"] for d in c.a.b.find()], [i] * 3)
+            c.close()
+
+    def test_another_process(self):
+        code = "import sys; from sandpiperdb import Client; Client(sys.argv[1])"
+        env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(sandpiperdb.__file__))}
+        run = lambda: subprocess.run([sys.executable, "-c", code, self.client.path], capture_output=True, text=True, env=env)
+        self.assertIn("another server or application is using this directory", run().stderr)
+        self.client.close()
+        self.assertEqual(run().returncode, 0)
+
+    def test_errors(self):
+        file = self.dir.name + "/file"
+        open(file, "w").close()
+        with self.assertRaises(OSError): Client(file)
+        with self.assertRaises(OperationFailure): self.client.admin.command("shutdown")
+
+    def test_fork(self):
+        ctx = multiprocessing.get_context("fork")
+        answers = ctx.Queue()
+        p = ctx.Process(target=child, args=(self.client, answers))
+        p.start()
+        self.assertIn("forked", answers.get(timeout=10))
+        p.join()
+        self.c.insert_one({"_id": 1})
+        self.assertEqual(self.c.find_one(), {"_id": 1})
+
+    def test_threads(self):
+        def work(n):
+            for i in range(300):
+                self.c.insert_one({"_id": f"{n}-{i}", "n": n})
+                assert self.c.find_one(f"{n}-{i}")["n"] == n
+        all = [threading.Thread(target=work, args=(n,)) for n in range(100)]
+        [t.start() for t in all], [t.join() for t in all]
+        self.assertEqual(self.c.count_documents({}), 30_000)
+
+    def test_log(self):
+        lines = []
+        sandpiperdb.log_to(lines.append)
+        try: Client(self.dir.name + "/t", transactions=True).close()
+        finally: sandpiperdb.log_to(None)
+        self.assertTrue(any("primary" in x for x in lines))
+
+
+if __name__ == "__main__": unittest.main()

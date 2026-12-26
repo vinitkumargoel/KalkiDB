@@ -1,4 +1,8 @@
 #![allow(dead_code)]
+/// What the database has to say goes to the log. `server::tell` knows where that is.
+macro_rules! eprintln {
+    ($($x:tt)*) => { $crate::server::tell(format_args!($($x)*)) };
+}
 mod acc;
 mod across;
 mod afar;
@@ -38,6 +42,13 @@ mod digest;
 mod distinct;
 mod each;
 mod ejson;
+// The program is also the root of the library, which is built from it as a crate of its own (library/, packages/rust/engine/):
+// the compiler makes slower code of what is spread over two.
+#[cfg(feature = "c")]
+#[allow(clippy::missing_safety_doc)] // sandpiperdb.h says what the callers must see to
+pub mod c;
+#[cfg(feature = "embed")]
+pub mod embed;
 mod err;
 mod exec;
 mod explain;
@@ -87,6 +98,7 @@ mod ops;
 mod optimize;
 mod options;
 mod out;
+mod own;
 mod params;
 mod pattern;
 mod peer;

@@ -1,91 +1,102 @@
 # SandpiperDB or SQLite?
 
-SQLite 3.54.1 is a library: it runs inside your program and reads a file. SandpiperDB is a server: programs send it requests.
-That decides more than any number below.
+Both can run inside your program and keep their data in files. SQLite 3.54.1 takes SQL and keeps tables; SandpiperDB takes MongoDB's queries and keeps
+documents. SandpiperDB is also a server, for data that several programs share. [How to use it as a library](embedded.md)
 
 | Your situation | Better fit |
 | --- | --- |
-| An app on a phone, a desktop or a small device | **SQLite**: nothing to run, 1 MB, any system. SandpiperDB needs Linux. |
-| One program that mostly reads, or does one thing at a time | **SQLite**: 2 to 17 times faster, except for totals and full scans |
+| An app on a phone, Windows or a Mac, or a very small device | **SQLite**: 1 MB, any system. SandpiperDB needs Linux and 13 MB. |
+| A program that starts often, looks something up and ends | **SQLite**: opens a million documents in 1 ms, SandpiperDB in 254 ms |
+| Least memory | **SQLite**: 2.4 MB with a million documents, SandpiperDB 22 MB |
 | Tables that refer to each other, reports in SQL | **SQLite** |
 | Data that has to be safe in production today | **SQLite**: used everywhere for two decades. SandpiperDB is a beta. |
-| Many clients that write at the same time | **SandpiperDB**: 3 to 8 times faster |
-| Several programs or machines that share the data | **SandpiperDB** |
+| Mostly reads by id from Python or Node.js | **SQLite**: 1.7 to 3.3 times faster there. From C they are equal. |
+| Many writes, or several threads that write | **SandpiperDB**: 4 to 10 times faster from C, 1.4 to 2.6 times from Python and Node.js |
 | Documents of varying shape, or code that uses a MongoDB driver | **SandpiperDB** |
-| Users with rights, a standby that takes over, change streams, expiring data | **SandpiperDB** |
+| Several programs or machines that share the data | **SandpiperDB** as a server |
+| Users with rights, a standby that takes over | **SandpiperDB** as a server |
 
-SQLite's own authors [draw the line in the same place](https://www.sqlite.org/whentouse.html): a network between the program and its data, or many writers at once, call for a server.
+## Speed inside a program
 
-## Speed
+Three rounds on 26 December 2026 on one 4-core Linux machine with 1 million documents of about 290 bytes, called from C; medians per second.
 
-Three rounds on 26 December 2026 on one 4-core Linux machine with 1 million documents of about 290 bytes; medians.
+"SQLite" is a table with a column for each field and whole numbers as ids, which suits it best. "JSON" has the 12 random bytes that SandpiperDB had
+as ids, and keeps each document in SQLite's binary JSON.
 
-"SQLite" has whole numbers as ids, which suits it best. "Random ids" gives it the 12 random bytes that SandpiperDB had, and "JSON" also keeps
-each document in SQLite's binary JSON instead of columns.
+| One thread | SQLite | SQLite, JSON | SandpiperDB | against SQLite |
+| --- | ---: | ---: | ---: | ---: |
+| Read by id | 493,300 | 294,800 | 532,500 | 1.1x |
+| Indexed query, 20 results | 87,200 | 68,000 | 132,600 | 1.5x |
+| Group about 1,000 documents | 1,180 | 886 | 4,870 | 4.1x |
+| Full scan of 1M documents | 22 | 10 | 29 | 1.3x |
+| Insert | 103,900 | 32,300 | 385,500 | 3.7x |
+| Insert confirmed on disk | 15,500 | 10,800 | 16,600 | 1.1x |
+| Update | 58,000 | 47,000 | 241,300 | 4.2x |
+| Mixed reads and updates | 97,300 | 76,400 | 316,800 | 3.3x |
 
-### One client, one request at a time
+| Four threads | SQLite | SQLite, JSON | SandpiperDB | against SQLite |
+| --- | ---: | ---: | ---: | ---: |
+| Read by id | 1,097,000 | 966,900 | 1,533,000 | 1.4x |
+| Indexed query, 20 results | 355,700 | 255,900 | 492,000 | 1.4x |
+| Group about 1,000 documents | 5,180 | 3,280 | 18,480 | 3.6x |
+| Full scan of 1M documents | 89 | 34 | 109 | 1.2x |
+| Insert | 58,800 | 18,600 | 571,100 | 9.7x |
+| Insert confirmed on disk | 13,400 | 8,750 | 24,200 | 1.8x |
+| Update | 33,400 | 27,400 | 289,800 | 8.7x |
+| Mixed reads and updates | 41,000 | 32,700 | 329,800 | 8.0x |
+| Bulk load, documents | 995,800 | 58,400 | 1,445,000 | 1.5x |
 
-| Work, per second | SQLite | Random ids | JSON | SandpiperDB | against SQLite |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Read by id | 505,900 | 303,400 | 294,800 | 29,700 | 0.06x |
-| Indexed query, 20 results | 84,400 | 83,000 | 68,000 | 21,200 | 0.25x |
-| Group about 1,000 documents | 1,240 | 1,180 | 886 | 3,540 | 2.9x |
-| Full scan of 1M documents | 22 | 22 | 10 | 30 | 1.3x |
-| Insert | 88,500 | 36,900 | 32,300 | 27,700 | 0.31x |
-| Insert confirmed on disk | 15,700 | 11,500 | 10,800 | 7,260 | 0.46x |
-| Update | 51,300 | 48,200 | 47,000 | 25,500 | 0.50x |
-| Mixed reads and updates | 93,000 | 82,200 | 76,400 | 27,400 | 0.29x |
+SQLite writes one transaction at a time, so more threads make its writes slower. It loaded with one thread for the same reason, and SandpiperDB with four.
+With the option for transactions, SandpiperDB's writes are 17 to 31% slower, except those confirmed on disk, and reads up to 12%.
 
-A request to a server takes about 30 microseconds to go there and back. SQLite has nothing to send.
+### From other languages
 
-### Many at once
+One thread and 50,000 documents. Both sides make a document or row of 10 values and read all of them back.
 
-SQLite had a thread and a connection for each of the 4 cores. SandpiperDB had 64 connections (16 for groups, 2 for scans).
+| Per second | Python: sqlite3 | SandpiperDB | Node.js: better-sqlite3 | SandpiperDB | Rust: rusqlite | SandpiperDB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Read by id | 265,600 | 156,100 | 553,600 | 167,800 | 652,400 | 326,300 |
+| Indexed query, 20 results | 30,600 | 35,000 | 39,000 | 23,500 | 65,700 | 50,300 |
+| Insert | 56,800 | 118,300 | 58,100 | 153,400 | 58,500 | 255,300 |
+| Update | 76,200 | 108,100 | 77,500 | 147,200 | 78,300 | 194,600 |
 
-| Work, per second | SQLite | Random ids | JSON | SandpiperDB | against SQLite |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Read by id | 1,182,000 | 1,032,000 | 966,900 | 342,500 | 0.29x |
-| Indexed query, 20 results | 311,200 | 339,100 | 255,900 | 151,800 | 0.49x |
-| Group about 1,000 documents | 5,020 | 4,990 | 3,280 | 8,080 | 1.6x |
-| Full scan of 1M documents | 92 | 88 | 34 | 56 | 0.61x |
-| Insert | 88,500 | 36,900 | 32,300 | 298,500 | 3.4x |
-| Insert confirmed on disk | 15,700 | 11,500 | 10,800 | 126,700 | 8.1x |
-| Update | 51,300 | 48,200 | 47,000 | 222,800 | 4.3x |
-| Mixed reads and updates | 93,000 | 82,200 | 76,400 | 251,500 | 2.7x |
-| Bulk load, documents | 1,011,000 | 64,100 | 58,400 | 1,595,000 | 1.6x |
+Here most of the time of a read goes into turning BSON into objects of the language, which SandpiperDB leaves to MongoDB's own packages.
 
-SQLite writes one transaction at a time, and four threads taking turns were slower than one. Its write rows above are therefore those of a single
-thread, the best it did; with four it inserted 60,700 a second. SandpiperDB puts the writes of many clients on disk together.
+### As a server
+
+A request to the server takes about 30 microseconds to go there and back, so one client at a time gets 29,700 reads and 27,700 inserts a second.
+With 64 connections it is 342,500 reads and 298,500 inserts, and 126,700 inserts confirmed on disk: the server puts the writes of many clients on disk together.
 
 ### Footprint
 
-| | SQLite | Random ids | JSON | SandpiperDB |
-| --- | ---: | ---: | ---: | ---: |
-| Own memory, 1M documents loaded | 2.5 MB | 2.6 MB | 2.6 MB | 22 MB |
-| Most own memory in a round | 6.9 MB | 6.9 MB | 7.2 MB | 58 MB |
-| Disk, 1M documents loaded | 173 MB | 216 MB | 303 MB | 319 MB |
-| From opening to the first answer, 1M documents | 1 ms | 2 ms | 1 ms | 302 ms |
-| Program | 1.1 MB | | | 15 MB |
+| | SQLite | SQLite, JSON | SandpiperDB |
+| --- | ---: | ---: | ---: |
+| Own memory, 1M documents loaded | 2.4 MB | 2.6 MB | 22 MB |
+| Most own memory in a round | 6.9 MB | 7.2 MB | 88 MB |
+| Disk, 1M documents loaded | 173 MB | 303 MB | 319 MB |
+| From opening to the first answer, 1M documents | 1 ms | 1 ms | 254 ms |
+| Library | 1.1 MB | | 13 MB |
 
-SandpiperDB keeps its indexes in memory and rebuilds them at every start, so both of its figures grow with the data.
-By the end of a round it held more documents, because it inserted more in the same time.
+SandpiperDB keeps its indexes in memory and rebuilds them whenever it opens, so its memory and its time to open grow with the data.
+By the end of a round it held several times as many documents, because it inserted more in the same time.
 
 ## Features
 
 | | SQLite | SandpiperDB |
 | --- | --- | --- |
 | Language | SQL | MongoDB's commands and aggregation |
-| Joins, transactions, views, window functions | yes | yes (transactions on a replica set) |
+| Joins, transactions, views, window functions | yes | yes (transactions are an option) |
 | Foreign keys, triggers | yes | no |
 | Documents | JSON in a column, indexed by expression | native, with arrays indexed element by element |
 | Text search | FTS5 | text indexes |
 | Places on a map | R-Tree and Geopoly: boxes and polygons on a plane | points, lines and polygons on a sphere |
 | Vector search | an extension | no |
+| Inside a program | yes | yes |
 | Clients over a network | no | yes, with TLS |
-| Users, roles and rights | no | yes |
+| Users, roles and rights | no | yes, as a server |
 | Writers at the same time | one for each file | many |
-| Standby that takes over | no | replica sets |
-| Data spread over machines | no | sharding (new) |
+| Standby that takes over | no | replica sets, as a server |
+| Data spread over machines | no | sharding (new), as a server |
 | Following changes as they happen | hooks inside one program | change streams |
 | Expiring data (TTL), capped collections, time series | no, you write it yourself | yes |
 | Systems | nearly all | Linux |
@@ -93,14 +104,14 @@ By the end of a round it held more documents, because it inserted more in the sa
 
 ## How it was measured
 
-- `tests/bench/sqlite.c` does what `tests/bench/load.c` asks of a server, with the same documents and prepared statements. Every value read is looked at.
-- SQLite ran in the program that used it, on all 4 cores. SandpiperDB had 2 cores and the program that called it the other 2.
+- `tests/bench/sqlite.c` and `tests/bench/load.c` do the same work with the same documents. SQLite has prepared statements, and every value read is looked at.
+  Both used up to 4 threads in one process on all 4 cores, and took turns within each round. "JSON" ran a few hours earlier.
+- The server had 2 cores and the program that called it the other 2.
 - **Safety:** SQLite used its write-ahead log. "Confirmed on disk" is `synchronous = full` and `j: true`, which promise the same. The other rows are
   `synchronous = normal` and SandpiperDB's default. There a power cut costs SandpiperDB up to the last 100 ms, and SQLite whatever came after
   its last checkpoint. Neither loses anything when only the program crashes.
 - SQLite's files were mapped into memory (`mmap_size`), which made its reads about a quarter faster. The rest are its defaults.
-- SandpiperDB was commit 6a1547c. Its reads varied most between rounds, from 312,000 to 348,000 a second, and one later run gave 230,000. The figures in
-  [benchmarks.md](benchmarks.md) come from another machine, so don't set them beside these.
-- Behind a slow driver, such as one Node.js process, SandpiperDB's figures are lower.
+- The other languages: `tests/bench/languages/`, medians of 3 rounds, with Python 3.13, Node.js 22 and rusqlite 0.37.
+- The figures in [benchmarks.md](benchmarks.md) come from another machine, so don't set them beside these.
 
-The first lines of `tests/bench/sqlite.c` and `tests/bench/run.py` say how to repeat it.
+The first lines of `tests/bench/sqlite.c`, `load.c` and `run.py` say how to repeat it.

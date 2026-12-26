@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sandpiperdb"
+version = "0.1.0"
+description = "SandpiperDB inside your program: MongoDB's queries on a local directory, without a server"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+# for BSON, and for the errors and results that programs written for PyMongo know
+dependencies = ["pymongo>=4.9"]
+
+[project.urls]
+Homepage = "https://github.com/vinitkumargoel/sandpiperdb"
+
+[tool.setuptools]
+packages = ["sandpiperdb"]
+package-data = { sandpiperdb = ["libsandpiperdb.so", "py.typed"] }

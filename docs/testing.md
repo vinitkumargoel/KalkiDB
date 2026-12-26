@@ -13,6 +13,9 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
 | `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on SandpiperDB and MongoDB and compared |
 | `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write |
+| `tests/embedded/library.c` | the library: opening and closing at any time, forks, two processes on one directory, threads with little room |
+| `tests/embedded/bridge.c` | lets the library answer in the place of the server, so that most tests here can run against it: give them `target/bridge` as the server |
+| `packages/*/test*` | the packages for Python (`pytest packages/python`), Node.js (`npm test`) and Rust (`cargo test --workspace`) |
 | `tests/fuzz.py` | sends damaged messages |
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |

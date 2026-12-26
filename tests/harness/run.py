@@ -14,6 +14,7 @@ def arguments():
     p.add_argument("--feature", help="only this feature")
     p.add_argument("--case", default="", help="only cases with this text in their name")
     p.add_argument("--module", default="", help="only files of cases whose name starts with this")
+    p.add_argument("--on", default="", help="only cases for these servers, such as single,replset")
     p.add_argument("--random", type=float, default=0, metavar="SECONDS", help="also random cases, for this long")
     p.add_argument("--only-random", action="store_true", help="leave out the written cases")
     p.add_argument("--seed", type=int, default=random.randrange(1 << 30))
@@ -48,7 +49,7 @@ def check(c, f):
     problem = "unknown keys " + str(set(c) - KEYS) if set(c) - KEYS else "needs either steps or call" if ("steps" in c) == ("call" in c) else \
         "unknown feature" if c.get("feature") not in FEATURES.get(c.get("area"), ()) else "restart needs alone" if any("restart" in s for s in c.get("steps", ())) and not c.get("alone") else None
     if problem: sys.exit(f"{f}: {c.get('area')} / {c.get('feature')} / {c.get('name')}: {problem}")
-def chosen(c, args): return args.area.lower() in c["area"].lower() and args.feature in (None, c["feature"]) and args.case.lower() in c["name"].lower()
+def chosen(c, args): return (not args.on or c.get("on", "single") in args.on.split(",")) and args.area.lower() in c["area"].lower() and args.feature in (None, c["feature"]) and args.case.lower() in c["name"].lower()
 
 # ---------------------------------------------------------------- running
 

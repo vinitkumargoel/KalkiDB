@@ -55,6 +55,19 @@ Open <http://localhost:28017>, on the machine that runs the server. The port is 
 Browse and edit collections, build indexes, try pipelines, see slow queries and who is connected, and manage users. It is part of the one program:
 nothing to install, and it loads nothing from the internet. [dashboard.md](docs/dashboard.md) says how to sign in, open it to other machines, or turn it off.
 
+### Or without a server
+
+SandpiperDB is also a library that keeps its data in a directory, as SQLite does in a file:
+
+```python
+import sandpiperdb
+
+client = sandpiperdb.Client("./data")
+client.shore.birds.insert_one({"name": "sandpiper", "legs": 2})
+```
+
+There are packages for Python, Node.js, Rust and C. [How to build and use them](docs/embedded.md)
+
 ### Try it with your own data
 
 Copy a database over from MongoDB, here with SandpiperDB on port 27018, then run your application's tests against the copy:
@@ -94,17 +107,18 @@ MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the sam
 
 ### Or SQLite?
 
-SQLite runs inside your program, so there is no server to talk to. Which one is faster depends on how you use it:
+As a library, SandpiperDB does the same job as SQLite. On one machine with 1 million documents, called from C:
 
 | Compared with SQLite 3.54.1 | SandpiperDB is |
 | --- | --- |
-| Many clients inserting or updating at once | **3 to 8 times as fast** |
-| Reads by id, many at once | a third as fast |
-| Reads by id, one at a time | a seventeenth as fast |
-| Own memory, 1M documents | 22 MB, where SQLite uses 2.5 MB |
+| Inserts and updates, one thread | **4 times as fast** |
+| Inserts and updates, four threads | **9 times as fast** |
+| Reads by id | about as fast with one thread, 1.4 times with four |
+| Reads by id from Python or Node.js | 30 to 60% as fast |
+| Own memory | 22 MB, where SQLite uses 2.4 MB |
+| Opening the data | 254 ms, where SQLite takes 1 ms |
 
-Take SandpiperDB when several programs or machines share the data, many clients write, or you need users, replicas or change streams.
-Take SQLite for an app on a phone or desktop, or one program that mostly reads. [The full comparison](docs/sqlite.md)
+SQLite also runs on phones, Windows and Macs, and has two decades of use behind it. [The full comparison](docs/sqlite.md)
 
 ## What works
 
@@ -139,6 +153,7 @@ A single server passes all our tests that kill it, cut its power, fill its disk 
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
 - [Compatibility](docs/compatibility.md): what works, feature by feature
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
+- [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
 - [Limits](docs/limits.md): what differs from MongoDB
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests

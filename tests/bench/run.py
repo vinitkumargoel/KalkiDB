@@ -5,6 +5,7 @@ usage: run.py <results.jsonl> <round> sandpiperdb <our binary>
        run.py <results.jsonl> <round> documentdb-tuned <Docker image>     with PostgreSQL's shared_buffers at a quarter of the memory
        run.py <results.jsonl> <round> sqlite <sqlite.c, built>     a table with a column for each field and the random ids that the others get;
                                                           sqlite-integer: with whole numbers as ids, its best case; sqlite-json: binary JSON documents
+       run.py <results.jsonl> <round> inside <load.c, built with -DINSIDE>     SandpiperDB as a library; inside-transactions: with that option
 SQLite has no server: it runs in the threads of sqlite.c, on all four CPUs, so nothing is sent anywhere. Its first lines say how to build it.
 The server gets CPUs 0-1 and the load generator CPUs 2-3 of the same machine. Build the generator first: cc -O2 -pthread -o load load.c
 The servers confirm writes the same way: a power cut may lose the last 100 ms, except in "insertj", where a write is on disk before the answer.
@@ -62,21 +63,22 @@ class DocumentDB:
     def loaded(self): self.sql("vacuum analyze")   # its own background job would do this a minute later, in the middle of the measurements
     def stop(self): self.docker("rm", "-f", self.id)
 
-def sqlite():
-    """All workloads on SQLite, each in a new process that opens the database."""
+def in_process():
+    """All workloads on a library, each in a new process that opens the database."""
     d = os.environ.get("DATA", "/tmp/bench-data"); shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
-    env = {**os.environ, "PRAGMAS": "pragma mmap_size = 2147418112"}   # the largest there is; reads were a quarter faster with it, writes about the same
+    env = {**os.environ, "PRAGMAS": "pragma mmap_size = 2147418112", **({"TRANSACTIONS": "1"} if name == "inside-transactions" else {})}   # the largest there is; reads were a quarter faster with it, writes about the same
     for w, secs, j in [("load", 0, 0), ("open", 0, 0), ("read", 4, 0), ("read1", 2, 0), ("scan", 3, 0), ("scan1", 2, 0), ("index", 0, 0), ("query", 4, 0), ("query1", 2, 0), ("group", 3, 0), ("group1", 2, 0), ("drop", 0, 0),
                        ("insert", 4, 0), ("insertj", 4, 1), ("update", 4, 0), ("mixed", 4, 0), ("insert1", 2, 0), ("insertj1", 2, 1), ("update1", 2, 0), ("mixed1", 2, 0)]:
         if only and w not in only and w not in ("load", "index", "drop"): continue
         threads = 1 if w[-1] == "1" or w in ("load", "open", "index", "drop") else 4   # loading with several threads was no faster
-        r = subprocess.run([where, d + "/db", {"sqlite-integer": "integer", "sqlite-json": "json"}.get(name, "columns"), w.rstrip("1j"), str(threads), str(secs), str(NDOCS), str(j)], capture_output=True, text=True, env=env)
+        if name.startswith("inside") and w == "load": threads = 4   # here it is
+        r = subprocess.run([where, d + "/db", *([] if name.startswith("inside") else [{"sqlite-integer": "integer", "sqlite-json": "json"}.get(name, "columns")]), w.rstrip("1j"), str(threads), *([str(threads)] if name.startswith("inside") else []), str(secs), str(NDOCS), str(j)], capture_output=True, text=True, env=env)
         if r.returncode: print(w, "FAILED", r.stderr[-300:]); break
         x = json.loads(r.stdout); x["mem"] = {"own": x.pop("own"), "VmRSS": x.pop("rss")}
-        if w == "load": os.sync(); x["disk"] = sum(os.stat(f"{d}/{f}").st_blocks * 512 for f in os.listdir(d))
+        if w == "load": os.sync(); x["disk"] = sum(os.stat(os.path.join(r, f)).st_blocks * 512 for r, _, fs in os.walk(d) for f in fs)
         with open(out, "a") as f: f.write(json.dumps({"round": rnd, "server": name, "w": {"open": "start"}.get(w, w), **x}) + "\n")
         print(rnd, name, w, x.get("ops_s", x["secs"]), "p50", x.get("p50_us"), "p99", x.get("p99_us"), "own MB", round(x["mem"]["own"] / 1024, 1), flush=True)
-if name.startswith("sqlite"): sqlite(); sys.exit()
+if name.startswith(("sqlite", "inside")): in_process(); sys.exit()
 
 d = os.environ.get("DATA", "/tmp/bench-data") if name != "mongodb" else where + "/data/bench"
 if name.startswith("documentdb"): subprocess.run(["docker", "run", "--rm", "--user", "0", "-v", f"{os.path.dirname(d)}:/mnt", "--entrypoint", "rm", where, "-rf", f"/mnt/{os.path.basename(d)}"], check=True)

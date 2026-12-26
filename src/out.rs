@@ -7,10 +7,11 @@ use crate::err::*;
 use crate::index::Def;
 use crate::oplog;
 use crate::options::{Options, Series};
+use crate::own::own;
 use crate::stage::{At, fields, named};
 use crate::store::{Coll, Db, MAX_DOC, valid_db};
 use crate::work::{self, Mem};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const NAME: &str = "$out";
 /// What the names of the collections being filled begin with, after the database.
@@ -39,7 +40,7 @@ struct Temp {
 struct Live(String);
 impl Drop for Live {
     fn drop(&mut self) {
-        LIVE.lock().unwrap().retain(|n| *n != self.0);
+        own().filling.lock().unwrap().retain(|n| *n != self.0);
     }
 }
 impl Drop for Temp {
@@ -49,14 +50,12 @@ impl Drop for Temp {
         }
     }
 }
-/// The collections that are being filled here now.
-static LIVE: Mutex<Vec<String>> = Mutex::new(vec![]);
 /// Drops what an $out left behind that did not come to its end, because its server crashed or is not primary any more.
 pub fn sweep(db: &Db) {
     let made = |ns: &str| ns.split_once('.').and_then(|(_, c)| c.strip_prefix(TEMP)).is_some_and(|x| matches!(x.len(), 32 | 36) && x.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
     let all: Vec<String> = db.catalog().map(|c| c.colls.keys().filter(|ns| made(ns)).map(|ns| ns.to_string()).collect()).unwrap_or_default();
     for ns in all {
-        if !LIVE.lock().unwrap().contains(&ns)
+        if !own().filling.lock().unwrap().contains(&ns)
             && let Err(e) = db.drop_coll(&ns)
         {
             eprintln!("could not drop {ns}: {}", e.msg);
@@ -131,7 +130,7 @@ impl Out {
         let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
         let name = format!("{}.{TEMP}{}-{}-{}-{}-{}", self.db, &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
         let live = Live(name.clone());
-        LIVE.lock().unwrap().push(name);
+        own().filling.lock().unwrap().push(name);
         let c = db.create(&live.0, options)?;
         env.run.changes += 1;
         self.temp = Some(Temp { db: db.clone(), c: c.clone(), _live: live });

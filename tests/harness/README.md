@@ -9,6 +9,7 @@ python3 tests/harness/run.py                            # every feature; builds 
 python3 tests/harness/run.py --area "Update operators"  # one area (any part of its name), or --feature '$push'
 python3 tests/harness/run.py --area Index --case unique --verbose     # only cases with that text in their name, all answers
 python3 tests/harness/run.py --area Aggregation --random 60           # also random cases for 60 seconds; --seed repeats a run
+python3 tests/harness/run.py --on single,replset        # only cases for these servers; for the library, with --binary target/bridge
 python3 tests/harness/run.py --json now.json --against before.json    # what got better and worse; exit code 1 if anything got worse
 python3 tests/harness/run.py --documentdb ghcr.io/documentdb/documentdb/documentdb-local:latest --area Index   # DocumentDB in our place; needs Docker
 ```
