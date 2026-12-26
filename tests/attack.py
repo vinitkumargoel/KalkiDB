@@ -114,7 +114,7 @@ def rights():
     u = r.one.command("usersInfo", "ua"); check("credentials" not in str(u) and "storedKey" not in str(u), "credentials shown unasked")
     check(code(lambda: client("uaany", "pw").admin.command("usersInfo", {"forAllDBs": True})) == 0, "all users for their admin")
     if other: return
-    for db, c in [("one", {"insert": "system.js", "documents": [{}]}), ("one", {"create": "system.x"})]: check(code(lambda: r[db].command(c)) in (73, 13), f"{c}")
+    for db, c in [("one", {"insert": "system.x", "documents": [{}]}), ("one", {"create": "system.x"})]: check(code(lambda: r[db].command(c)) in (73, 13), f"{c}")
     # names that point elsewhere
     s = raw(); sock_auth(s, "owner", "pw", "one")
     for db in ["two.secret", "one\0two", "", ".", "a/b", "../x", "$x", "a b", "x" * 64, 'a"b']: x = ask(s, {"find": "secret", "$db": db}); check(x is None or x["ok"] == 0, f"database {db!r}: {x}")

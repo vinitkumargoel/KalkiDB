@@ -194,7 +194,7 @@ pub struct Regex {
     pub prefix: Option<String>,
     /// The pattern is nothing but text to find, or nothing but its prefix.
     literal: Option<String>,
-    only_prefix: bool,
+    pub only_prefix: bool,
     /// Starts of alternatives and the group of them each belongs to, for (*THEN).
     alts: Vec<(u32, u32)>,
 }

@@ -352,6 +352,9 @@ pub fn uuid(o: &mut Vec<u8>, key: &str, u: &[u8; 16]) {
 pub fn created(c: &Coll) {
     about(c, "create", None, |o| {
         let x = c.options();
+        if c.name().starts_with(crate::out::TEMP) {
+            o.bool("temp", true);
+        }
         x.put(o);
         if x.view.is_none() && x.clustered.is_none() && x.series.is_none() {
             o.doc("idIndex", &crate::admin::id_spec(c.rule));

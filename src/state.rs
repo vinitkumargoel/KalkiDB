@@ -209,6 +209,11 @@ pub fn query_shape(filter: &M, sort: &[(crate::query::Path, bool)], proj: Option
     }
     o + "|" + &text(proj.unwrap_or(EMPTY)) + "|" + &text(collation)
 }
+/// The same, of its parts as a command gives them.
+pub fn shape_of(filter: &M, order: &[u8], proj: &[u8], collation: &[u8]) -> String {
+    let order: Vec<_> = iter(order).filter_map(|e| Some((crate::query::Path::new(&String::from_utf8_lossy(e.key)), e.as_f64() < 0.0))).collect();
+    query_shape(filter, &order, Some(proj), collation)
+}
 /// Do the indexes an administrator allows include this one?
 pub fn allows(list: &[V], name: &str, key: &[u8]) -> bool {
     list.iter().any(|v| v.el().as_str() == Some(name) || v.t == DOC && v.el().same(&El { t: DOC, key: b"", v: key }))
@@ -267,11 +272,15 @@ fn described(cx: &Cx) -> Res<Option<(String, Vec<u8>)>> {
     }
     Ok(Some((s, o)))
 }
-/// There is no cache of plans here (each query is planned anew, which costs little), so there is never anything to clear.
+/// There is no cache of plans here (each query is planned anew, which costs little), only a list of what was planned.
 fn clear_plans(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    coll_of(cx)?;
+    let c = coll_of(cx)?;
     cx.fields(&[("query", "o"), ("sort", "o"), ("projection", "o"), ("collation", "o")])?;
-    described(cx).map(|_| ())
+    let one = described(cx)?;
+    if let Some(c) = c {
+        crate::seen::forget(&c, one.as_ref().map(|x| &x.0[..]));
+    }
+    Ok(())
 }
 fn set_filter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let c = coll_of(cx)?;

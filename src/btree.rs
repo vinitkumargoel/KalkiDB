@@ -376,6 +376,23 @@ impl Tree {
             at = n.child(Self::descend(n, key));
         }
     }
+    /// Entries from lo up to hi. Stops once there are `most`.
+    pub fn count(&self, lo: &[u8], hi: &[u8], most: usize) -> usize {
+        if lo >= hi {
+            return 0;
+        }
+        let (a, b) = (self.seek(lo), self.seek(hi));
+        let (mut at, mut from, mut n) = (a.node, a.i, 0);
+        while at != NONE && at != b.node && n < most {
+            let l = &self.nodes[at as usize];
+            n += l.n() - from;
+            (at, from) = (l.next, 0);
+        }
+        if at != NONE && at == b.node {
+            n += b.i - from;
+        }
+        n.min(most)
+    }
     fn settle(&self, mut p: Pos) -> Pos {
         while p.i >= self.nodes[p.node as usize].n() {
             let next = self.nodes[p.node as usize].next;
@@ -584,7 +601,10 @@ mod tests {
                     assert_eq!(got.as_ref(), m.range(k.clone()..).next());
                     let mut b = vec![];
                     let got = t.read(t.seek_back(&k), &mut b).then_some(b);
-                    assert_eq!(got.as_ref(), m.range(..k).next_back());
+                    assert_eq!(got.as_ref(), m.range(..k.clone()).next_back());
+                    let to = key(&mut r, mode);
+                    let want = if k < to { m.range(k.clone()..to.clone()).count() } else { 0 };
+                    assert_eq!((t.count(&k, &to, usize::MAX), t.count(&k, &to, 300)), (want, want.min(300)));
                 }
             }
             same(&t, &m);
