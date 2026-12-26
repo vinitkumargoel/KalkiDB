@@ -218,6 +218,11 @@ impl<'a> Env<'a> {
         Env { srv: self.srv, db: self.db, run: self.run, dbname: self.dbname }
     }
 }
+/// Looks at a document that leaves the pipeline.
+pub fn fits(doc: &[u8]) -> Res<()> {
+    const MOST: usize = MAX_DOC + 16384;
+    if doc.len() > MOST { err(10334, format!("Serializing Document failed :: caused by :: Size {} exceeds maximum {MOST}", doc.len())) } else { Ok(()) }
+}
 /// Looks at a document a stage made: later stages and clients must be able to handle it.
 pub fn made(doc: &[u8]) -> Res<()> {
     work::spend(doc.len() / 64 + 1)?;
@@ -279,9 +284,7 @@ fn most(rest: &[Stage]) -> usize {
 /// Pushes one document into the stages. False: no more are wanted.
 fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res<bool> {
     let Some((op, rest)) = ops.split_first_mut() else {
-        if doc.len() > MAX_DOC + 16384 {
-            return err(10334, format!("BSONObj size: {} is invalid. Size must be between 0 and 16793600(16MB)", doc.len()));
-        }
+        fits(doc)?;
         out.mem.grow(doc.len() as isize)?;
         out.buf.extend_from_slice(doc);
         if out.meta {

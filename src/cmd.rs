@@ -200,6 +200,8 @@ pub struct Cur {
     pub used: Instant,
     pub keep: bool,
     light: bool,
+    /// $$NOW, which stays the same for all batches.
+    now: i64,
     plan: String,
     command: Vec<u8>,
 }
@@ -954,6 +956,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         used: Instant::now(),
         keep,
         light,
+        now: expr::now(),
         plan: String::new(),
         command: vec![],
     });
@@ -1024,9 +1027,6 @@ impl Cur {
                         break !a.finished();
                     }
                     let Some(d) = a.next(&mut env, n - i).map_err(|e| e.during(cmd, &self.ns))? else { break false };
-                    if d.len() > MAX_DOC + 16384 {
-                        return err(10334, format!("BSONObj size: {} is invalid. Size must be between 0 and 16793600(16MB)", d.len()));
-                    }
                     if i > 0 && o.len() - start + d.len() > BATCH_BYTES {
                         break true;
                     }
@@ -1074,6 +1074,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     work::pin();
     cx.run.budget = i64::MAX;
+    expr::set_now(cur.now);
     cx.ns = Some(cur.ns.clone());
     cx.run.plan = cur.plan.clone();
     let c = o.begin_el(DOC, b"cursor");

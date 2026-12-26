@@ -1,5 +1,5 @@
 //! $out: puts the documents into a new collection, which then takes the place of the one named.
-use crate::agg::{Env, Need, Sink, Step, docs};
+use crate::agg::{Env, Need, Sink, Step, docs, fits};
 use crate::bson::*;
 use crate::cmd::ready;
 use crate::err::*;
@@ -121,6 +121,7 @@ impl Step for Out {
         if self.temp.is_none() {
             self.begin(env)?;
         }
+        fits(doc)?;
         if doc.len() > MAX_DOC {
             return err(10334, format!("Size {} exceeds maximum {MAX_DOC}", doc.len()));
         }

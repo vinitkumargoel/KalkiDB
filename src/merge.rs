@@ -1,5 +1,5 @@
 //! $merge: puts the documents into a collection, each joined with the one there that has the same values in some fields.
-use crate::agg::{self, Env, Need, Sink, Stage, Step};
+use crate::agg::{Env, Need, Sink, Stage, Step, fits, self};
 use crate::bson::*;
 use crate::cmd::ready;
 use crate::err::*;
@@ -344,6 +344,7 @@ impl Step for Merge {
     fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
         let Some(env) = env else { return Ok(true) };
         self.r.check(doc)?;
+        fits(doc)?;
         if self.n > 0 && (self.batch.len() + doc.len() > BATCH || self.n >= COUNT) {
             self.write(env)?;
         }
