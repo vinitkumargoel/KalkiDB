@@ -13,7 +13,8 @@ use crate::router::ELSEWHERE;
 use crate::{params, session, state, work};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 /// What the shard keeps for itself: its name and where the config servers are.
@@ -36,6 +37,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "_take" => &["id", "op", "into", "from", "uuid", "shards", "_range"],
         "_taken" => &["upto", "most", "stop"],
         "_carriedOut" => &["session", "number"],
+        "_records" => &["after", "ranges", "key"],
         "_commit" => &["session", "shards"],
         "_prepare" => &["by", "term"],
         "_decide" => &["at", "term"],
@@ -55,6 +57,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "_take" => Spec(crate::moving::take, Need::Cluster("internal"), true),
         "_taken" => Spec(crate::moving::taken, Need::Cluster("internal"), true),
         "_carriedOut" => Spec(carried_out, Need::Cluster("internal"), false),
+        "_records" => Spec(crate::moving::records, Need::Cluster("internal"), false),
         "_commit" => Spec(crate::prepare::commit, Need::Cluster("internal"), true),
         "_prepare" => Spec(crate::prepare::prepare, Need::Cluster("internal"), true),
         "_decide" => Spec(crate::prepare::decide, Need::Cluster("internal"), true),
@@ -77,6 +80,10 @@ pub struct Shard {
 pub struct Slot {
     st: Mutex<State>,
     cv: Condvar,
+    /// Counts the times that documents of other shards began to come in.
+    came: AtomicU64,
+    /// Up to this time there were some here of which no mark tells any more.
+    cleaned: AtomicU64,
 }
 #[derive(Default)]
 struct State {
@@ -91,6 +98,8 @@ struct State {
     /// Counts the changes this shard has heard of.
     news: u64,
     writers: usize,
+    /// What was known here, as long as some query goes by it.
+    old: Vec<Weak<Route>>,
 }
 struct Block {
     id: String,
@@ -117,7 +126,8 @@ impl Drop for Pass {
 /// Documents in this shard's own chunks, or in one range.
 #[derive(Clone)]
 pub enum Piece {
-    Own(Arc<Route>, String),
+    /// Those that the route gives to this shard. As long as the count is still the same there are no others.
+    Own(Arc<Route>, String, Option<(Arc<Slot>, u64)>),
     /// In one of these ranges; of a donor's documents only its own.
     Ranges(Key, Vec<(Vec<u8>, Vec<u8>)>, Option<Box<Piece>>),
 }
@@ -134,7 +144,8 @@ impl PartialEq for Piece {
 impl Piece {
     pub fn matches(&self, d: &[u8]) -> bool {
         match self {
-            Piece::Own(r, me) => r.table.as_ref().is_none_or(|t| t.key.of(d).is_ok_and(|k| *t.at(&k).shard == **me)),
+            Piece::Own(_, _, Some((s, n))) if s.came.load(Acquire) == *n => true,
+            Piece::Own(r, me, _) => r.table.as_ref().is_none_or(|t| t.key.of(d).is_ok_and(|k| *t.at(&k).shard == **me)),
             Piece::Ranges(k, r, own) => k.of(d).is_ok_and(|k| r.iter().any(|(lo, hi)| k >= *lo && k < *hi)) && own.as_ref().is_none_or(|o| o.matches(d)),
         }
     }
@@ -149,6 +160,7 @@ struct Now {
     /// It came through a router, which knows nothing of the collections that views stand for.
     routed: bool,
     only: Option<Piece>,
+    counts: bool,
     passes: Vec<Pass>,
 }
 thread_local! {
@@ -165,13 +177,15 @@ pub fn narrow(m: M) -> M {
         return m;
     }
     NOW.with_borrow(|n| match &n.only {
+        // counted without a look at the documents, so none can come in meanwhile
+        Some(Piece::Own(_, _, Some(_))) if n.counts && matches!(m, M::True) => m,
         Some(p) => M::And(m.conjuncts().iter().cloned().chain([M::Part(p.clone())]).collect()),
         _ => m,
     })
 }
 /// Must every query go through its filter?
 pub fn narrowed() -> bool {
-    ON.get() && NOW.with_borrow(|n| n.only.is_some())
+    ON.get() && NOW.with_borrow(|n| !matches!(n.only, None | Some(Piece::Own(_, _, Some(_)))))
 }
 /// Refuses a new version of a document that belongs to another shard.
 pub fn stays(ns: &str, old: &[u8], new: &[u8]) -> Res<()> {
@@ -188,6 +202,16 @@ pub fn stays(ns: &str, old: &[u8], new: &[u8]) -> Res<()> {
             return Err(moves(old, new));
         }
         Ok(())
+    })
+}
+/// What names a document in a sharded collection: the fields of the shard key and _id.
+pub fn document_key(ns: &str, d: &[u8]) -> Option<Vec<u8>> {
+    if !ON.get() {
+        return None;
+    }
+    NOW.with_borrow(|n| {
+        let t = n.route.as_ref().filter(|_| n.ns == ns)?.sharded()?;
+        Some(t.key.names(d))
     })
 }
 pub const MOVES: i32 = 283;
@@ -316,6 +340,8 @@ impl Shard {
         }
         let mut s = slot.st.lock().unwrap();
         // a change of place that began or ended meanwhile makes this old
+        s.old.retain(|r| r.strong_count() > 0);
+        s.old.push(Arc::downgrade(&r));
         if s.news == news {
             (s.route, s.term) = (Some(r.clone()), term);
         }
@@ -326,6 +352,18 @@ impl Shard {
         let slot = self.slot(ns);
         slot.st.lock().unwrap().writers += 1;
         Pass(slot)
+    }
+    /// Does a query still go by a time when this range was this shard's?
+    pub fn in_use(&self, ns: &str, me: &str, lo: &[u8], hi: &[u8]) -> bool {
+        let mine = |r: &Arc<Route>| r.table.as_ref().is_some_and(|t| t.chunks.iter().any(|c| *c.shard == *me && *c.lo < *hi && *t.key.bound(&c.max) > *lo));
+        let slot = self.slot(ns);
+        let mut s = slot.st.lock().unwrap();
+        s.route = s.route.take().filter(|r| !mine(r));
+        s.old.iter().filter_map(Weak::upgrade).any(|r| mine(&r))
+    }
+    /// Documents that are not yet this shard's are about to come in.
+    pub fn coming(&self, ns: &str) {
+        self.slot(ns).came.fetch_add(1, AcqRel);
     }
     fn stale(&self, ns: &str) {
         let slot = self.slot(ns);
@@ -403,7 +441,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         let m = &cx.srv.mesh.as_ref().unwrap().shard;
         let own = if opt_bool(r.v, "own", false) && m.mixed(cx.srv, &ns)? {
             // what came here last may not have been noticed yet, so what is known will not do
-            Some(Box::new(Piece::Own(Arc::new(m.ask(cx.srv, &ns, None, false)?.0), m.name(cx.srv)?)))
+            Some(Box::new(Piece::Own(Arc::new(m.ask(cx.srv, &ns, None, false)?.0), m.name(cx.srv)?, None)))
         } else {
             None
         };
@@ -439,6 +477,10 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         }
     }
     let least = if primary { 0 } else { state::one(&srv.db, SEEN, &ns)?.map_or(0, |d| opt_int(&d, "v", 0)) };
+    // looked at first: when a mark goes, what was known of the chunks goes before that
+    let slot = m.shard.slot(&ns);
+    let came = slot.came.load(Acquire);
+    let mixed = m.shard.mixed(srv, &ns)?;
     let mut asked = false;
     let route = loop {
         let r = m.shard.known(srv, &ns)?;
@@ -459,8 +501,12 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         asked = true;
     };
     ON.set(true);
-    let only = if route.sharded().is_some() && m.shard.mixed(srv, &ns)? { Some(Piece::Own(route.clone(), me.clone())) } else { None };
-    NOW.set(Now { ns, route: Some(route), me, routed: true, only, passes });
+    let only = match route.sharded() {
+        Some(_) if mixed || m.shard.mixed(srv, &ns)? => Some(Piece::Own(route.clone(), me.clone(), None)),
+        Some(_) => Some(Piece::Own(route.clone(), me.clone(), Some((slot, came)))),
+        None => None,
+    };
+    NOW.set(Now { ns, route: Some(route), me, routed: true, only, counts: cx.name == "count", passes });
     Ok(())
 }
 /// The second half of that, once it is known which moment the command reads.
@@ -473,6 +519,13 @@ pub fn entered(cx: &mut Cx) -> Res<()> {
         h.keep(NOW.with_borrow_mut(|n| std::mem::take(&mut n.passes)));
     }
     let Some(v) = &cx.run.view else { return Ok(()) };
+    NOW.with_borrow_mut(|n| {
+        if let Some(Piece::Own(_, _, x)) = &mut n.only
+            && x.as_ref().is_some_and(|(s, _)| v.snap.ts <= s.cleaned.load(Acquire))
+        {
+            *x = None;
+        }
+    });
     if NOW.with_borrow(|n| n.route.as_ref().is_some_and(|r| r.since(&n.me) > v.snap.ts)) && (cx.held.is_some() || get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_some()) {
         return err(246, "Unable to read from a snapshot due to pending collection catalog changes: some of the data came to this shard after that time");
     }
@@ -624,6 +677,11 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
     if pending.is_some() {
         return Ok(());
     }
+    // whoever fetches these has been given up
+    let take = m.shard.takes.lock().unwrap().get(id).cloned();
+    if take.is_some_and(|t| !t.over()) {
+        return Ok(());
+    }
     let me = m.shard.name(srv)?;
     let t = r.table.as_ref().filter(|t| get(d, b"uuid").is_some_and(|u| u.v == t.uuid));
     let Some(t) = t else {
@@ -642,6 +700,9 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
     let foreign: Vec<&crate::route::Chunk> = t.chunks.iter().filter(|c| *c.shard != *me && c.lo < hi && t.key.bound(&c.max) > lo).collect();
     if !foreign.is_empty() {
         // queries that began before the move may still read these
+        if foreign.iter().any(|c| m.shard.in_use(ns, &me, &c.lo, &t.key.bound(&c.max))) {
+            return Ok(());
+        }
         let from = *since.entry(id.into()).or_insert_with(Instant::now);
         if (from.elapsed().as_secs() as i64) < params::int("orphanCleanupDelaySecs") {
             return Ok(());
@@ -654,6 +715,8 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
         }
     }
     since.remove(id);
+    m.shard.slot(ns).cleaned.fetch_max(srv.db.log.clock(), AcqRel);
+    m.shard.stale(ns);
     state::keep(&srv.db, RANGES, id, None)
 }
 /// This very server, for commands it sends itself.

@@ -667,6 +667,10 @@ impl Log {
         crate::oplog::wrote(p.ts, flags);
         Ok(p)
     }
+    /// A record that says of itself what kind of change it stands for.
+    pub fn put_as(&self, data: &[u8], flags: u32, extras: &[u8]) -> Res<Place> {
+        self.put_op(NOTE, 0, 0, data, flags, extras)
+    }
     /// put() for the cleaner, which frees more than it writes and may use the spare space. Copies are not in the oplog.
     pub fn keep(&self, kind: u32, coll: u32, rid: u32, data: &[u8]) -> Res<u64> {
         let new = New { kind, coll, rid, data, op: None };

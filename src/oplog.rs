@@ -34,6 +34,8 @@ pub const MODIFY: u32 = 1 << 13;
 pub const AFTER: u32 = 1 << 15;
 /// The record holds the document before the change, or is the one after it, for change streams.
 pub const IMAGES: u32 = 1 << 16;
+/// The shard key's fields and _id of a document in a sharded collection: of an update, what they were before.
+pub const KEYED: u32 = 1 << 17;
 /// Part of a transaction.
 pub const TXN: u32 = 1 << 14;
 
@@ -68,6 +70,7 @@ struct Note {
     update: bool,
     diff: Vec<u8>,
     before: Vec<u8>,
+    key: Vec<u8>,
     images: bool,
     /// Commands the next change of the catalog stands for.
     commands: Vec<Command>,
@@ -105,8 +108,10 @@ pub fn hidden(yes: bool) {
     NOW.with_borrow_mut(|n| n.hidden = yes);
 }
 /// Describes the change about to be written. `images`: change streams may ask how the document was before and after it.
-pub fn describe(old: Option<&[u8]>, new: Option<&[u8]>, images: bool) {
+pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) {
+    let key = old.or(new).and_then(|d| crate::shard::document_key(&c.ns, d)).unwrap_or_default();
     NOW.with_borrow_mut(|n| {
+        n.key = key;
         n.diff.clear();
         n.before.clear();
         n.images = images;
@@ -161,10 +166,10 @@ pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
         if n.images && kind != NOTE {
             flags |= IMAGES;
         }
-        if n.session.is_none() && n.diff.is_empty() && n.before.is_empty() {
+        if n.session.is_none() && n.diff.is_empty() && n.before.is_empty() && n.key.is_empty() {
             return f(flags, &[]);
         }
-        let mut b = Vec::with_capacity(64 + n.diff.len() + n.before.len());
+        let mut b = Vec::with_capacity(64 + n.diff.len() + n.before.len() + n.key.len());
         if let Some(s) = &n.session {
             flags |= SESSION;
             b.extend_from_slice(s);
@@ -173,7 +178,7 @@ pub fn noted<T>(kind: u32, f: impl FnOnce(u32, &[u8]) -> T) -> T {
                 b.extend_from_slice(&i.to_le_bytes());
             }
         }
-        for (bit, d) in [(DIFF, &n.diff), (BEFORE, &n.before)] {
+        for (bit, d) in [(DIFF, &n.diff), (BEFORE, &n.before), (KEYED, &n.key)] {
             if !d.is_empty() {
                 flags |= bit;
                 b.extend_from_slice(d);
@@ -190,6 +195,7 @@ pub struct Parts<'a> {
     pub stmt: Option<i32>,
     pub diff: Option<&'a [u8]>,
     pub before: Option<&'a [u8]>,
+    pub key: Option<&'a [u8]>,
 }
 pub fn parts(flags: u32, mut p: &[u8]) -> Parts<'_> {
     let mut o = Parts::default();
@@ -211,6 +217,7 @@ pub fn parts(flags: u32, mut p: &[u8]) -> Parts<'_> {
     };
     o.diff = doc(DIFF);
     o.before = doc(BEFORE);
+    o.key = doc(KEYED);
     o
 }
 
@@ -403,6 +410,10 @@ pub fn notice(msg: &str) -> Vec<u8> {
 }
 pub fn noop(d: &[u8]) -> Vec<u8> {
     doc(|o| o.doc("n", d))
+}
+/// The document in the record of a retryable write, which may have come from another shard.
+pub fn kept<'a>(r: &Rec<'a>) -> &'a [u8] {
+    if r.kind == NOTE { opt_doc(r.data, "d") } else { r.data }
 }
 pub fn indexed(c: &Coll, def: &[u8]) {
     about(c, "createIndexes", None, |o| {

@@ -155,6 +155,51 @@ impl Sessions {
     pub fn id(&self) -> u64 {
         self.next.fetch_add(1, Relaxed) + 1
     }
+    /// The statements of retryable writes carried out after `after`, oldest first.
+    pub fn written(&self, after: u64) -> Vec<(u64, SessionPart, Done)> {
+        let mut o = vec![];
+        for (k, s) in self.pick(|s| matches!(&s.kind, Kind::Writes(v) if v.iter().any(|d| d.ts > after))) {
+            let s = s.lock().unwrap();
+            let mut part = [0; 56];
+            part[..48].copy_from_slice(&k);
+            part[48..].copy_from_slice(&s.num.to_le_bytes());
+            if let Kind::Writes(v) = &s.kind {
+                o.extend(v.iter().filter(|d| d.ts > after).map(|d| (d.ts, part, *d)));
+            }
+        }
+        o.sort_unstable_by_key(|x| x.0);
+        o
+    }
+    /// Takes over the record of a statement that another shard carried out, so that a repeated command finds it here.
+    pub fn bring(&self, db: &Db, part: &SessionPart, stmt: i32, flags: u32, extras: &[u8], data: &[u8]) -> Res<()> {
+        let st = self.get(part.first_chunk().unwrap());
+        let num = rd64(&part[48..]) as i64;
+        loop {
+            let mut s = st.lock().unwrap();
+            if num < s.num {
+                return Ok(());
+            }
+            if s.busy || num > s.num && matches!(s.kind, Kind::Prepared(_)) {
+                drop(s);
+                db.wait()?;
+                continue;
+            }
+            if num > s.num {
+                // the client has gone on, elsewhere
+                if let Kind::Open(o) = std::mem::take(&mut s.kind) {
+                    abort(db, &o);
+                }
+                s.num = num;
+                s.done();
+            }
+            if !matches!(&s.kind, Kind::None | Kind::Writes(_)) || matches!(&s.kind, Kind::Writes(v) if v.iter().any(|d| d.stmt == stmt)) {
+                return Ok(());
+            }
+            let d = Done { stmt, ts: db.log.put_as(data, flags, extras)?.ts, flags };
+            if let Kind::Writes(v) = &mut s.kind { v.push(d) } else { s.kind = Kind::Writes(vec![d]) }
+            return Ok(());
+        }
+    }
     /// Did this statement of a retryable write come through?
     pub fn has(&self, k: &Key, num: i64, stmt: i32) -> bool {
         let Some(s) = self.part(k).lock().unwrap().get(k).cloned() else { return false };

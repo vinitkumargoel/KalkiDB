@@ -258,6 +258,7 @@ fn main() {
             files = r.rlim_max;
         }
     }
+    mesh::be(role);
     let parsed = parsed(&dir, port, &bind, auth, &tls);
     let tls = tls::Tls::new(tls).unwrap_or_else(|e| fail(e));
     let start = std::time::Instant::now();

@@ -480,13 +480,18 @@ fn put_routing(srv: &Server, ns: &str, o: &mut Vec<u8>) -> Res<()> {
             }
         }
     }
-    if ns.contains('.')
-        && let Some(c) = state::one(&srv.db, "config.collections", ns)?
-    {
-        o.doc("coll", &c);
+    let coll = || state::one(&srv.db, "config.collections", ns);
+    let mut now = if ns.contains('.') { coll()? } else { None };
+    while let Some(c) = now {
         let uuid = get(&c, b"uuid").map_or(vec![], |u| u.v.to_vec());
+        let all = rows(srv, "chunks", &of_uuid(&uuid))?;
+        now = coll()?;
+        if now.as_ref() != Some(&c) {
+            continue; // they may not belong together
+        }
+        o.doc("coll", &c);
         let a = o.begin_el(ARRAY, b"chunks");
-        for (i, d) in rows(srv, "chunks", &of_uuid(&uuid))?.iter().enumerate() {
+        for (i, d) in all.iter().enumerate() {
             let x = o.begin_el(DOC, &idx(i));
             for k in ["min", "max", "shard", "lastmod", "onCurrentShardSince"] {
                 if let Some(e) = get(d, k.as_bytes()) {
@@ -496,6 +501,7 @@ fn put_routing(srv: &Server, ns: &str, o: &mut Vec<u8>) -> Res<()> {
             o.end(x);
         }
         o.end(a);
+        break;
     }
     Ok(())
 }
@@ -548,7 +554,8 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         // that this reaches a majority proves that no other primary has decided something else
         srv.db.log.put(crate::log::NOTE, 0, 0, &oplog::notice("who asks for a place has to know the newest"))?;
     }
-    put_routing(srv, ns, o)?;
+    // looked for first: without a change going on, what follows is how that left things. The other way round the cleaning
+    // of a shard would take an old place for the new one
     let term = srv.repl.as_ref().map_or(0, |r| r.term());
     for n in [ns, ns.split('.').next().unwrap()] {
         if let Some(p) = pending(n)?.filter(|p| opt_bool(p, "ok", false) && opt_int(p, "term", 0) == term) {
@@ -556,6 +563,7 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             break;
         }
     }
+    put_routing(srv, ns, o)?;
     let shards: Vec<_> = rows(srv, "shards", EMPTY)?.iter().map(|d| (opt_str(d, "_id").unwrap_or("").to_string(), opt_str(d, "host").unwrap_or("").to_string())).collect();
     put_shards(o, &shards);
     Ok(())
@@ -1144,7 +1152,7 @@ fn split(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
         _ => {
             let c = named(&t, cx.body, ns)?;
-            let Some(m) = middle(&boss, &t, ns, c)? else { return err(118, "the chunk has too few documents to split it") };
+            let Some(m) = middle(&boss, &t, ns, c)? else { return err(87, "unable to find median in chunk because chunk is indivisible.") };
             (c, m)
         }
     };
@@ -1168,20 +1176,58 @@ fn middle(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk) -> Res<Opti
             LONG,
         )
     };
+    let first = |d: Vec<u8>| get(opt_doc(&d, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).map(|d| t.key.bound_of(d.v)).collect::<Res<Vec<_>>>();
     let n = opt_int(&ask(&|o| o.str("count", coll))?, "n", 0);
-    if n < 2 || t.key.hashed() {
+    if n < 2 {
         return Ok(None);
     }
-    let d = ask(&|o| {
-        o.str("find", coll);
-        o.doc("sort", &t.key.doc);
-        o.i64("skip", n / 2);
-        o.i64("limit", 1);
-        o.bool("allowDiskUse", true);
-    })?;
-    let Some(d) = get(opt_doc(&d, "cursor"), b"firstBatch").and_then(|a| a.items().next()) else { return Ok(None) };
-    let m = t.key.bound_of(d.v)?;
-    Ok(Some(m).filter(|m| t.key.bound(m) != c.lo))
+    let fields = |o: &mut Vec<u8>, name: &str| {
+        let p = o.begin_el(DOC, name.as_bytes());
+        t.key.fields.iter().for_each(|(p, _)| o.i32(&p.s, 1));
+        o.end(p);
+    };
+    if t.key.hashed() {
+        // no index tells the order of the hashes from the documents, but some of them will do
+        let mut some = first(ask(&|o| {
+            o.str("aggregate", coll);
+            let p = o.begin_el(ARRAY, b"pipeline");
+            let x = o.begin_el(DOC, b"0");
+            o.doc("$sample", &doc(|o| o.i32("size", 2000)));
+            o.end(x);
+            let x = o.begin_el(DOC, b"1");
+            fields(o, "$project");
+            o.end(x);
+            o.end(p);
+            o.doc("cursor", &doc(|o| o.i32("batchSize", 2000)));
+        })?)?;
+        some.sort_by_cached_key(|m| t.key.bound(m));
+        let half = some.len() / 2;
+        return Ok(some.get(half..).and_then(|x| x.iter().find(|m| **m != some[0])).cloned());
+    }
+    let at = |skip: i64, limit: i64| {
+        first(ask(&|o| {
+            o.str("find", coll);
+            fields(o, "projection");
+            o.doc("sort", &t.key.doc);
+            o.i64("skip", skip);
+            o.i64("limit", limit);
+            o.i64("batchSize", limit);
+            o.bool("allowDiskUse", true);
+        })?)
+    };
+    // the first key from the middle on that is not the lowest
+    let Some(low) = at(0, 1)?.pop() else { return Ok(None) };
+    let (mut skip, mut limit) = (n / 2, 1);
+    loop {
+        let some = at(skip, limit)?;
+        if some.is_empty() {
+            return Ok(None);
+        }
+        if let Some(m) = some.into_iter().find(|m| *m != low) {
+            return Ok(Some(m));
+        }
+        (skip, limit) = (skip + limit, 10_000);
+    }
 }
 /// Splits a chunk at some points.
 fn divide(boss: &Boss, t: &Table, c: &crate::route::Chunk, at: &[Vec<u8>]) -> Res<()> {

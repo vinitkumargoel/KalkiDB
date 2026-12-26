@@ -134,9 +134,12 @@ fn put_op(r: &Rec, flags: u32, p: &Parts, n: Option<&Named>, o: &mut Vec<u8>) {
             o.doc("diff", diff);
             o.end(x);
         }
+        (DELETE, _) => o.doc("o", p.key.unwrap_or(r.data)),
         _ => o.doc("o", r.data),
     }
-    if kind != DELETE
+    if let Some(k) = p.key.filter(|_| kind != DELETE) {
+        o.doc("o2", k);
+    } else if kind != DELETE
         && let Some(id) = get(r.data, b"_id")
     {
         o.doc("o2", &crate::mvcc::only_id(&id));
@@ -666,7 +669,10 @@ impl Stream {
         }
         put_ns(out, "ns", &at);
         let id = get(r.data, b"_id").unwrap_or(El::MISSING);
-        out.doc("documentKey", &crate::mvcc::only_id(&id));
+        match p.key {
+            Some(k) => out.doc("documentKey", k),
+            None => out.doc("documentKey", &crate::mvcc::only_id(&id)),
+        }
         if kind == UPDATE {
             describe(p.diff.unwrap_or(EMPTY), self.expanded, out);
         }

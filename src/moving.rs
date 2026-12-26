@@ -5,7 +5,7 @@ use crate::bson::*;
 use crate::cmd::Cx;
 use crate::err::*;
 use crate::mesh::{self, Set};
-use crate::oplog::doc;
+use crate::oplog::{self, SessionPart, doc};
 use crate::route::Key;
 use crate::shard::{self, RANGES, call, put_majority};
 use crate::{state, work};
@@ -120,6 +120,12 @@ pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 impl Take {
+    /// Has it come to an end? If not, it is told to.
+    pub fn over(&self) -> bool {
+        let mut s = self.st.lock().unwrap();
+        s.stop = true;
+        s.done || s.failed.is_some()
+    }
     fn stopped(&self) -> Res<()> {
         if self.st.lock().unwrap().stop || crate::stopped() { err(INTERRUPTED, "the move was called off") } else { Ok(()) }
     }
@@ -131,6 +137,13 @@ impl Take {
         self.into.split_once('.').unwrap_or((&self.into, ""))
     }
     fn run(&self, own: &Arc<Set>, cleaning: &Mutex<()>) -> Res<()> {
+        // one that was given up could still write what is no longer so
+        let shard = &mesh::srv().unwrap().mesh.as_ref().unwrap().shard;
+        let others: Vec<Arc<Take>> = shard.takes.lock().unwrap().values().filter(|t| t.into == self.into && t.op != self.op).cloned().collect();
+        while others.iter().any(|t| !t.over()) {
+            self.stopped()?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
         make(&self.from, own, &self.ns, &self.into, &self.uuid)?;
         if self.into == self.ns {
             let _one = cleaning.lock().unwrap();
@@ -148,8 +161,18 @@ impl Take {
                 o.bool("pending", true);
             });
             put(own, "config", RANGES.split_once('.').unwrap().1, &mark, true)?;
-            shard::delete_range(own, &self.ns, &key, min, max)?;
+            shard.coming(&self.ns);
+            // a query that saw neither has its snapshot by now
+            std::thread::sleep(Duration::from_millis(50));
             let (lo, hi) = (key.bound(min), key.bound(max));
+            // when they were here before, somebody may still be reading them
+            let me = shard.name(mesh::srv().unwrap())?;
+            while shard.in_use(&self.ns, &me, &lo, &hi) {
+                self.stopped()?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            shard::delete_range(own, &self.ns, &key, min, max)?;
+            // older marks go; this one stays, so queries go on looking at whose a document is
             for d in state::rows(mesh::srv().unwrap(), RANGES, vec![])? {
                 let within = key.bound(opt_doc(&d, "min")) >= lo && key.bound(opt_doc(&d, "max")) <= hi;
                 if opt_str(&d, "nss") == Some(&self.ns) && within && opt_str(&d, "_id") != Some(&self.id) {
@@ -184,7 +207,9 @@ impl Take {
         )?;
         let stream = opt_int(opt_doc(&first, "cursor"), "id", 0);
         let mut next = Some(first);
-        self.copy(&ask, own).map_err(|e| e.inside("copy"))?;
+        self.copy(&ask, own)?;
+        // those that are being written right now come with the rest, later
+        let known = self.records(&ask, 0)?.saturating_sub(10 << 32);
         loop {
             self.stopped()?;
             let d = match next.take() {
@@ -228,6 +253,7 @@ impl Take {
                 break;
             }
         }
+        self.records(&ask, known)?;
         let _ = ask(
             &doc(|o| {
                 o.str("killCursors", coll);
@@ -267,6 +293,50 @@ impl Take {
                 }),
                 LONG,
             )?;
+        }
+    }
+    /// Brings over what the other side knows of retryable writes to these documents, which may be repeated here from now on.
+    /// Gives the time up to which that is.
+    fn records(&self, ask: &dyn Fn(&[u8], Duration) -> Res<Vec<u8>>, mut after: u64) -> Res<u64> {
+        let db = &mesh::srv().unwrap().db;
+        let (name, coll) = self.split();
+        let mut upto = 0;
+        loop {
+            self.stopped()?;
+            let d = ask(
+                &doc(|o| {
+                    o.str("_records", coll);
+                    o.i64("after", after as i64);
+                    iter(&self.range_here).for_each(|e| o.el(&e));
+                    o.str("$db", name);
+                }),
+                LONG,
+            )?;
+            for r in get(&d, b"records").iter().flat_map(|a| a.items()) {
+                let Some(part) = get(r.v, b"s").and_then(|s| SessionPart::try_from(s.v.get(5..)?).ok()) else { continue };
+                let stmt = opt_int(r.v, "t", 0) as i32;
+                let mut flags = opt_int(r.v, "f", 0) as u32 & (0xff | oplog::UPSERT | oplog::MODIFY | oplog::AFTER) | oplog::SESSION | oplog::STATEMENT;
+                let mut extras = [&part[..], &stmt.to_le_bytes()].concat();
+                for (k, bit) in [(b"b", oplog::BEFORE), (b"k", oplog::KEYED)] {
+                    if let Some(x) = get(r.v, k) {
+                        flags |= bit;
+                        extras.extend_from_slice(x.v);
+                    }
+                }
+                let data = doc(|o| {
+                    o.doc("n", &doc(|o| o.i32("$sessionMigrateInfo", 1)));
+                    o.raw(BIN, b"u", &self.uuid);
+                    o.doc("d", opt_doc(r.v, "d"));
+                });
+                db.sessions.bring(db, &part, stmt, flags, &extras, &data)?;
+            }
+            if upto == 0 {
+                upto = opt_int(&d, "now", 0) as u64;
+            }
+            if !opt_bool(&d, "more", false) {
+                return Ok(upto);
+            }
+            after = opt_int(&d, "after", 0) as u64;
         }
     }
     /// Inserts documents that are not there yet.
@@ -359,6 +429,72 @@ impl Take {
         .and_then(shard::no_write_error)?;
         self.store(own, &docs)
     }
+}
+/// Records of retryable writes to documents of some ranges, for the shard that is about to get those.
+pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let db = &cx.srv.db;
+    let Some(c) = db.coll(&format!("{}.{}", cx.db, cx.arg.as_str().unwrap_or("")))? else { return Ok(()) };
+    let key = Key::parse(opt_doc(cx.body, "key"));
+    let all: Vec<_> = get(cx.body, b"ranges").iter().flat_map(|a| a.items()).map(|x| (key.bound(opt_doc(x.v, "min")), key.bound(opt_doc(x.v, "max")))).collect();
+    // in doubt it goes along
+    let ours = |d: &[u8]| {
+        let whole = iter(&key.names(d)).filter(|e| e.key != b"_id").count() >= key.fields.iter().filter(|f| *f.0.s != *"_id").count();
+        !whole || key.of(d).is_ok_and(|k| all.iter().any(|(lo, hi)| k >= *lo && k < *hi))
+    };
+    o.i64("now", db.log.last().ts as i64);
+    let list = db.sessions.written(opt_int(cx.body, "after", 0) as u64);
+    let (mut i, mut n, mut last) = (0, 0, 0);
+    let from = o.len();
+    let a = o.begin_el(ARRAY, b"records");
+    let _still = db.log.reading.read().unwrap();
+    while i < list.len() && o.len() - from < BATCH {
+        let mut at = db.log.seek(list[i].0 - 1);
+        let first = i;
+        db.log.walk(&mut at, &mut |_, r| {
+            let Some(s) = r.stamp() else { return true };
+            // some may be gone from the log
+            while i < list.len() && list[i].0 < s.ts {
+                i += 1;
+            }
+            let Some((ts, part, was)) = list.get(i) else { return false };
+            if *ts != s.ts {
+                // the next may be far away
+                return i == first || db.log.seek(ts - 1).0 == at_seg(&db.log, s.ts);
+            }
+            i += 1;
+            last = *ts;
+            let p = oplog::parts(s.flags, r.extras());
+            let here = if r.kind == crate::log::NOTE { get(r.data, b"u").is_some_and(|u| u.v[5..] == c.uuid) } else { r.coll == c.id };
+            let d = oplog::kept(r);
+            if here && ([Some(d).filter(|_| s.flags as u8 != oplog::DELETE), p.key, p.before].into_iter().flatten().any(ours) || p.key.is_none() && s.flags as u8 == oplog::DELETE) {
+                let x = o.begin_el(DOC, &idx(n));
+                n += 1;
+                o.raw(BIN, b"s", &[&[56, 0, 0, 0, 0][..], part].concat());
+                o.i32("t", was.stmt);
+                o.i32("f", s.flags as i32);
+                o.doc("d", d);
+                if let Some(b) = p.before {
+                    o.doc("b", b);
+                }
+                if let Some(k) = p.key {
+                    o.doc("k", k);
+                }
+                o.end(x);
+            }
+            o.len() - from < BATCH
+        });
+        if i == first {
+            i += 1; // it is no longer in the log
+        }
+    }
+    o.end(a);
+    o.i64("after", last as i64);
+    o.bool("more", i < list.len());
+    Ok(())
+}
+/// The segment to look in for what was written at this time.
+fn at_seg(log: &crate::log::Log, ts: u64) -> u64 {
+    log.seek(ts - 1).0
 }
 /// Puts a document in the place of the one with its _id.
 pub fn put(at: &Arc<Set>, db: &str, coll: &str, d: &[u8], majority: bool) -> Res<()> {

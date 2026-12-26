@@ -1715,7 +1715,7 @@ impl Data {
     /// Stores a new document, which must have an _id. WAIT: a transaction is in the way.
     pub fn insert(&mut self, log: &Log, c: &Coll, doc: &[u8]) -> Res<u32> {
         if log.replicated() {
-            oplog::describe(None, Some(doc), false);
+            oplog::describe(c, None, Some(doc), false);
         }
         self.insert_by(log, c, doc, 0, None, |k, r, d| log.put(k, c.id, r, d))
     }
@@ -1827,7 +1827,7 @@ impl Data {
     pub fn replace(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8]) -> Res<()> {
         self.claimed(rid, 0)?;
         if log.replicated() {
-            oplog::describe(self.doc(log, rid), Some(doc), c.images());
+            oplog::describe(c, self.doc(log, rid), Some(doc), c.images());
         }
         self.replace_by(log, c, rid, doc, 0, |k, r, d| log.put(k, c.id, r, d))
     }
@@ -1900,7 +1900,7 @@ impl Data {
             return self.remove_by(log, rid, &[], |k, r, d| log.put(k, c.id, r, d));
         }
         let old = self.doc(log, rid).unwrap();
-        oplog::describe(Some(old), None, c.images());
+        oplog::describe(c, Some(old), None, c.images());
         self.remove_by(log, rid, &only_id(&get(old, b"_id").unwrap()), |k, r, d| log.put(k, c.id, r, d))
     }
     /// `what` goes into the log: {_id: ...} where others need to know, or nothing.
@@ -1920,7 +1920,7 @@ impl Data {
             self.claimed(rid, 0)?;
             let old = self.doc(log, rid).unwrap();
             let what = only_id(&get(old, b"_id").unwrap());
-            oplog::describe(Some(old), None, false);
+            oplog::describe(c, Some(old), None, false);
             let (flags, extras) = oplog::noted(DEL, |f, e| (f, e.to_vec()));
             size += rec_size(what.len() + extras.len() + 24);
             all.push((rid, what, flags, extras, self.keys_of(log, rid)?));

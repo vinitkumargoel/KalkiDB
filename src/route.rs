@@ -143,6 +143,21 @@ impl Key {
             }
         }))
     }
+    /// The fields of the key, as far as the document has them, and its _id.
+    pub fn names(&self, d: &[u8]) -> Vec<u8> {
+        doc(|o| {
+            for (p, _) in &self.fields {
+                let mut at = El { t: DOC, key: b"", v: d };
+                let there = p.s.split('.').all(|k| at.t == DOC && get(at.v, k.as_bytes()).map(|e| at = e).is_some());
+                if there {
+                    o.raw(at.t, p.s.as_bytes(), at.v);
+                }
+            }
+            if let Some(id) = get(d, b"_id").filter(|_| !self.fields.iter().any(|(p, _)| *p.s == *"_id")) {
+                o.el(&id);
+            }
+        })
+    }
     /// The bound below or above everything.
     pub fn end(&self, max: bool) -> Vec<u8> {
         doc(|o| self.fields.iter().for_each(|(p, _)| o.raw(if max { MAXKEY } else { MINKEY }, p.s.as_bytes(), b"")))

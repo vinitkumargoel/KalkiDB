@@ -410,7 +410,7 @@ impl Changes {
         let (add, _) = self.check(d, log, c, ts, rid, None, doc)?;
         Data::storable(doc)?;
         self.hold(doc.len() * 2)?;
-        crate::oplog::describe(None, Some(doc), false);
+        crate::oplog::describe(c, None, Some(doc), false);
         let new: Arc<[u8]> = doc.into();
         let hash = d.by_rule(|| get(doc, b"_id").unwrap().hash());
         self.claim(d, rid, &add, &[]);
@@ -429,7 +429,7 @@ impl Changes {
         let (add, lose) = self.check(d, log, c, ts, rid, Some(old), doc)?;
         Data::storable(doc)?;
         self.hold(doc.len() * 2)?;
-        crate::oplog::describe(Some(old), Some(doc), c.images());
+        crate::oplog::describe(c, Some(old), Some(doc), c.images());
         let new: Arc<[u8]> = doc.into();
         self.claim(d, rid, &add, &lose);
         self.change(c, |o| {
@@ -449,7 +449,7 @@ impl Changes {
         for i in d.idx.iter().filter(|i| i.def.unique) {
             lose.extend(i.keys(old)?.v.iter().map(|k| unique_key(&i.def.name, k)));
         }
-        crate::oplog::describe(Some(old), None, c.images());
+        crate::oplog::describe(c, Some(old), None, c.images());
         self.claim(d, rid, &[], &lose);
         self.change(c, |o| {
             o.count -= 1;

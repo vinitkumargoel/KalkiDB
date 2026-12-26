@@ -2049,8 +2049,9 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         return Ok((Agg::follow(Tap::Oplog(t), stages), ns));
     }
     shard::reads(cx.db, &p)?;
-    if made.is_none() && shard::narrowed() {
-        stages.insert(0, agg::Stage::Match(shard::narrow(M::True)));
+    let ours = shard::narrow(M::True);
+    if made.is_none() && !matches!(ours, M::True) {
+        stages.insert(0, agg::Stage::Match(ours));
     }
     let mut env = Env::new(srv, &mut cx.run, cx.db);
     let a = Agg::open(&mut env, from, stages, hint(body), &mut |_, _| Ok(made.take().unwrap_or_default()))?;
@@ -2384,7 +2385,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                     if cx.held.is_some() {
                         cx.done(i);
                     }
-                    oplog::describe(None, Some(&doc), false);
+                    oplog::describe(&c, None, Some(&doc), false);
                     all.push(oplog::noted(PUT, |flags, extras| Made { doc, flags, extras: extras.to_vec() }));
                     Ok::<_, Err>(())
                 });
@@ -2569,7 +2570,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             if was.flags as u8 != oplog::INSERT {
                 return Ok(Wrote { n: 1, modified: 1, made: None });
             }
-            let id = oplog::find(&cx.srv.db.log, was.ts, |r| get(r.data, b"_id").map(|e| V::new(e.t, e.v)))?;
+            let id = oplog::find(&cx.srv.db.log, was.ts, |r| get(oplog::kept(r), b"_id").map(|e| V::new(e.t, e.v)))?;
             return Ok(Wrote { n: 1, modified: 0, made: Some(id) });
         }
     }
@@ -2910,7 +2911,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn modified_before(cx: &mut Cx, was: txn::Done, may_insert: bool, new: bool, o: &mut Vec<u8>) -> Res<()> {
     let (doc, before) = oplog::find(&cx.srv.db.log, was.ts, |r| {
         let p = r.stamp().map(|s| oplog::parts(s.flags, r.extras())).unwrap_or_default();
-        Some((r.data.to_vec(), p.before.map(<[u8]>::to_vec)))
+        Some((oplog::kept(r).to_vec(), p.before.map(<[u8]>::to_vec)))
     })?;
     let (up, remove) = (was.flags as u8 == oplog::INSERT, was.flags as u8 == oplog::DELETE);
     let clash = |code: i32, what: &str| err(code, format!("findAndModify retry request {what}"));
