@@ -369,6 +369,40 @@ fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(
     }
     out
 }
+/// For a hint: a path with numbers in it, which in arrays are places that the keys do not hold. All that is under the
+/// path without such numbers is then looked at.
+fn numbered<'a>(i: &'a Index, w: &Wild, ps: &[Pred]) -> Option<Cand<'a>> {
+    if w.at > 0 {
+        return None;
+    }
+    let number = |s: &str| crate::query::seg_index(s.as_bytes()).is_some();
+    let p = ps.iter().find(|p| {
+        let s: Vec<&str> = p.path.split('.').collect();
+        s[1..].iter().any(|s| number(s)) && !s.windows(2).any(|w| number(w[0]) && number(w[1])) && w.has(&p.path) == Cover::Full && !p.p.test(&El::MISSING)
+    })?;
+    let mut paths = vec![String::new()];
+    for (n, s) in p.path.split('.').enumerate() {
+        let more: Vec<String> = paths.iter().map(|p| if n == 0 { s.into() } else { format!("{p}.{s}") }).collect();
+        if n == 0 || !number(s) {
+            paths.clear();
+        }
+        paths.extend(more);
+    }
+    let mut ranges = vec![];
+    for p in &paths {
+        for (p, below) in [(p.clone(), false), (format!("{p}."), true)] {
+            let mut k = vec![];
+            wild_path(Some(p.as_bytes()), &mut k);
+            if below {
+                k.pop();
+            }
+            ranges.push(Iv { lo: (k.clone(), true), hi: (k, true) }.range(false));
+        }
+    }
+    ranges.sort();
+    let key = [(Path::new("$_path"), false), (Path::new(&p.path), i.def.key[w.at].1)];
+    Some(Cand { i, key_doc: Some(pattern(&key)), dedup: true, ranges, bound: 1, sorted: None, fields: vec![] })
+}
 fn pattern(key: &[(Path, bool)]) -> Vec<u8> {
     let mut o = vec![];
     let at = o.begin();
@@ -713,12 +747,33 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if wants_id && (w.only.is_none() || may("_id_", &crate::store::id_key())) && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
         return Ok(Choice::NeedById);
     }
+    let wild = d.ready().find_map(|i| match &i.def.kind {
+        Kind::Wild(w) if hinted.as_ref() == Some(&i.def.name) => Some((i, &**w)),
+        _ => None,
+    });
+    if ps.iter().any(|p| p.path.ends_with('.')) && d.ready().any(|i| matches!(i.def.kind, Kind::Wild(_)) && !i.def.hidden) {
+        return err(40353, "FieldPath must not end with a '.'.");
+    }
+    if wild.is_some() {
+        // MongoDB does not use the index for these, and so refuses the hint
+        let whole = |v: &V| matches!(v.t, DOC | ARRAY) && !is_empty(&v.b);
+        ps.retain(|p| !match p.p {
+            P::Cmp(_, v) => whole(v),
+            P::In(v, _) => v.iter().any(whole),
+            P::Size(_) | P::Bits(..) => true,
+            _ => false,
+        });
+    }
     let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)).flat_map(|i| candidates(i, all, &ps, w.sort)).collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {
         return ready(Access::Index { name: x.i.def.name.clone(), ranges: vec![], back: false, dedup: false, covered: false, on_key: None, key_doc: x.key_doc.clone().unwrap_or_else(|| x.i.def.key_doc.clone()) }, true);
     }
     let sorts = !w.sort.is_empty();
-    if hinted.is_none() {
+    if let (Some((i, x)), true) = (wild, c.is_empty()) {
+        c.extend(numbered(i, x, &ps));
+    }
+    let either = wild.is_some() && c.is_empty() && all.iter().any(|m| matches!(m, M::Or(_)));
+    if hinted.is_none() || either {
         c.retain(|c| c.bound > 0 || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w));
     } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Text(_))) {
         return err(291, "error enumerating plans for query: planner returned error :: caused by :: No query solutions");
@@ -751,7 +806,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         }
     };
     // an $or whose branches can each use an index
-    if best.as_ref().is_none_or(|b| b.bound == 0) && hinted.is_none() {
+    if best.as_ref().is_none_or(|b| b.bound == 0) && (hinted.is_none() || either) {
         for m in all {
             let M::Or(v) = m else { continue };
             if text && !m.has_text() {
@@ -775,7 +830,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 // the other conditions narrow each branch too
                 let mut f: Vec<M> = b.conjuncts().to_vec();
                 f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).cloned());
-                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: None, fields: None, only: w.only, nulls: false, bounds: None })? {
+                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None })? {
                     Choice::NeedById => return Ok(Choice::NeedById),
                     Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) => break,
                     Choice::Ready(Plan { access: Access::Or(v), .. }) => {

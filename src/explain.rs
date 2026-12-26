@@ -871,7 +871,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
         }
         "count" | "distinct" => {
             q.filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
-            q.hint = hint(b);
+            q.hint = hint(b)?;
             q.fields = Some(opt_str(b, "key").map(str::to_string).into_iter().collect());
             filter = doc(b, "query");
             if name == "count" {
@@ -881,7 +881,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
         }
         "findAndModify" | "findandmodify" => {
             q.filter = cx.filter(get(b, b"query").filter(|q| q.t != NULL))?;
-            (q.sort, q.hint) = (crate::cmd::sort(b, "sort")?, hint(b));
+            (q.sort, q.hint) = (crate::cmd::sort(b, "sort")?, hint(b)?);
             filter = doc(b, "query");
             s.name = if opt_bool(b, "remove", false) { "DELETE" } else { "UPDATE" };
             let fields = doc(b, "fields");
@@ -897,7 +897,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
             let one = one.unwrap_or(EMPTY.to_vec());
             crate::cmd::collate(name, &one, c.as_deref())?;
             q.filter = cx.filter(get(&one, b"q"))?;
-            (q.sort, q.hint) = (crate::cmd::sort(&one, "sort")?, hint(&one));
+            (q.sort, q.hint) = (crate::cmd::sort(&one, "sort")?, hint(&one)?);
             filter = doc(&one, "q");
             let many = if name == "update" { opt_bool(&one, "multi", false) } else { opt_int(&one, "limit", 0) == 0 };
             q.limit = !many as i64;

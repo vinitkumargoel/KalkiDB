@@ -52,6 +52,9 @@ fn wild(name: &str) -> Option<&str> {
 }
 /// Reads the key pattern of an index specification.
 pub fn fields(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
+    in_spec(d, pattern(d, k))
+}
+fn pattern(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
     let mut plugin: Option<&str> = None;
     for e in iter(k) {
         match e.t {
@@ -152,7 +155,12 @@ fn wildcard(d: &[u8], key: &[(Path, bool)], wilds: &[(usize, &str)]) -> Res<Wild
             // the other fields must be left out of it
             let out = |n: &str| covers(p.v, n) == Cover::None && (!under(n, "_id") || get(p.v, b"_id").is_some() || get(p.v, b"_id").is_none() && includes(p.v));
             if let Some(n) = others.find(|n| !out(n)) {
-                return err(if iter(p.v).all(|e| e.key == b"_id") { 7246210 } else { 7246209 }, format!("wildcardProjection paths must exclude all regular index fields, however '{n}'is not excluded"));
+                let paths = || iter(p.v).map(|e| String::from_utf8_lossy(e.key).into_owned()).filter(|p| p != "_id");
+                if includes(p.v) {
+                    let with = paths().find(|p| under(n, p) || under(p, n)).unwrap_or_default();
+                    return err(7246208, format!("Index Key and Wildcard Projection cannot contain overlapping fields, however '{n}' index field is overlapping with '{with}' wildcardProjection path"));
+                }
+                return err(if paths().any(|p| under(&p, n)) { 7246209 } else { 7246210 }, format!("wildcardProjection paths must exclude all regular index fields, however '{n}'is not excluded"));
             }
             Some((p.v.to_vec(), x))
         }
@@ -235,6 +243,13 @@ impl Wild {
 
 /// Refuses what MongoDB refuses in a new index. Def::parse is laxer, as it also reads what is stored.
 pub fn check(d: &[u8], def: &Def) -> Res<()> {
+    match refused(d, def) {
+        // these two are only met when the index is made
+        Err(e) if !matches!(e.code, 197 | 16764 | 31303 | 13103) && !e.msg.starts_with("Error in specification") => in_spec(d, Err(e)),
+        r => r,
+    }
+}
+fn refused(d: &[u8], def: &Def) -> Res<()> {
     let k = opt_doc(d, "key");
     let on_id = iter(k).count() == 1 && iter(k).next().is_some_and(|e| e.key == b"_id" && e.is_num() && e.as_f64().abs() == 1.0);
     if on_id {
