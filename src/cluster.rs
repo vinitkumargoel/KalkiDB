@@ -52,9 +52,12 @@ pub fn spec(name: &str) -> Option<Spec> {
         "addShardToZone" => Spec(add_zone, Cluster("enableSharding"), true),
         "removeShardFromZone" => Spec(remove_zone, Cluster("enableSharding"), true),
         "updateZoneKeyRange" => Spec(zone_range, Cluster("enableSharding"), true),
-        "balancerStart" | "balancerStop" => Spec(balancer, Cluster("enableSharding"), true),
-        "balancerStatus" => Spec(balancer_status, Cluster("enableSharding"), true),
-        "balancerCollectionStatus" => Spec(balancer_collection, Of("enableSharding"), true),
+        "balancerStart" | "balancerStop" => Spec(crate::balance::switch, Cluster("enableSharding"), true),
+        "configureCollectionBalancing" => Spec(crate::balance::configure, Of("enableSharding"), true),
+        "clearJumboFlag" => Spec(crate::balance::clear_flag, Of("clearJumboFlag"), true),
+        "mergeAllChunksOnShard" => Spec(crate::balance::merge_all, Of("splitChunk"), true),
+        "balancerStatus" => Spec(crate::balance::status, Cluster("enableSharding"), true),
+        "balancerCollectionStatus" => Spec(crate::balance::compliant, Of("enableSharding"), true),
         _ => return Option::None,
     })
 }
@@ -76,6 +79,9 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         }
         "unshardCollection" | "moveCollection" => &["toShard"],
         "addShardToZone" | "removeShardFromZone" => &["zone"],
+        "configureCollectionBalancing" => &["chunkSize", "defragmentCollection", "enableAutoMerger", "enableBalancing"],
+        "clearJumboFlag" => &["find", "bounds", "middle"],
+        "mergeAllChunksOnShard" => &["shard", "maxNumberOfChunksToMerge", "maxTimeProcessingChunksMS"],
         "updateZoneKeyRange" => &["min", "max", "zone"],
         "balancerStart" | "balancerStop" => &["maxTimeMS"],
         _ => return None,
@@ -91,9 +97,9 @@ pub fn theirs(name: &str) -> bool {
 static BUSY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static IDLE: Condvar = Condvar::new();
 /// The right to change a namespace.
-struct Hold(String);
+pub struct Hold(String);
 impl Hold {
-    fn new(ns: &str) -> Res<Hold> {
+    pub fn new(ns: &str) -> Res<Hold> {
         let mut b = BUSY.lock().unwrap();
         while !b.get_or_insert_default().insert(ns.into()) {
             b = IDLE.wait_timeout(b, Duration::from_millis(50)).unwrap().0;
@@ -111,7 +117,7 @@ impl Drop for Hold {
 
 /// A write to one of the collections about the cluster.
 pub struct Edit(&'static str, bool, Vec<u8>);
-fn set(coll: &'static str, q: &[u8], u: &[u8]) -> Edit {
+pub fn set(coll: &'static str, q: &[u8], u: &[u8]) -> Edit {
     Edit(
         coll,
         false,
@@ -123,7 +129,7 @@ fn set(coll: &'static str, q: &[u8], u: &[u8]) -> Edit {
     )
 }
 /// Changes all that match.
-fn alter(coll: &'static str, q: &[u8], u: &[u8]) -> Edit {
+pub fn alter(coll: &'static str, q: &[u8], u: &[u8]) -> Edit {
     Edit(
         coll,
         false,
@@ -144,7 +150,7 @@ fn unset(coll: &'static str, q: &[u8]) -> Edit {
         }),
     )
 }
-fn with_id(id: &str) -> Vec<u8> {
+pub fn with_id(id: &str) -> Vec<u8> {
     doc(|o| o.str("_id", id))
 }
 fn of_uuid(u: &[u8]) -> Vec<u8> {
@@ -186,26 +192,26 @@ impl<'a> Boss<'a> {
         });
         shard::call(&self.own, &d, SHORT).and_then(|d| shard::no_write_error(d.clone()).map(|_| d))
     }
-    fn write(&self, w: &Edit) -> Res<i64> {
+    pub fn write(&self, w: &Edit) -> Res<i64> {
         self.run(|o| w.put(o)).map(|d| opt_int(&d, "n", 0))
     }
-    fn rows(&self, coll: &str, filter: &[u8]) -> Res<Vec<Vec<u8>>> {
+    pub fn rows(&self, coll: &str, filter: &[u8]) -> Res<Vec<Vec<u8>>> {
         rows(self.srv, coll, filter)
     }
-    fn one(&self, coll: &str, id: &str) -> Res<Option<Vec<u8>>> {
+    pub fn one(&self, coll: &str, id: &str) -> Res<Option<Vec<u8>>> {
         state::one(&self.srv.db, &format!("config.{coll}"), id)
     }
     fn shards(&self) -> Res<Vec<(String, String)>> {
         Ok(self.rows("shards", EMPTY)?.iter().map(|d| (opt_str(d, "_id").unwrap_or("").to_string(), opt_str(d, "host").unwrap_or("").to_string())).collect())
     }
-    fn route(&self, ns: &str) -> Res<Route> {
+    pub fn route(&self, ns: &str) -> Res<Route> {
         Route::read(ns, &doc(|o| put_routing(self.srv, ns, o).unwrap_or(())))
     }
-    fn sharded(&self, ns: &str) -> Res<Table> {
+    pub fn sharded(&self, ns: &str) -> Res<Table> {
         self.route(ns)?.table.filter(|t| !t.whole).map_or_else(|| err(118, format!("Command not supported on unsharded collection {ns}")), Ok)
     }
     /// Asks a shard's primary.
-    fn ask(&self, id: &str, body: &[u8], most: Duration) -> Res<Vec<u8>> {
+    pub fn ask(&self, id: &str, body: &[u8], most: Duration) -> Res<Vec<u8>> {
         self.m.set(id)?.ask(body, most)
     }
     /// Notes a change and tells the shards that have the data.
@@ -1168,7 +1174,7 @@ fn refine(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 // ---- chunks ----
 
 /// The chunk that a command names by a document or by its bounds.
-fn named<'t>(t: &'t Table, b: &[u8], ns: &str) -> Res<&'t crate::route::Chunk> {
+pub fn named<'t>(t: &'t Table, b: &[u8], ns: &str) -> Res<&'t crate::route::Chunk> {
     if let Some(f) = get(b, b"find").filter(|e| e.t == DOC) {
         let m = query::parse(f.v)?;
         if !t.pinned(&m) {
@@ -1224,7 +1230,7 @@ fn split(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
         _ => {
             let c = named(&t, cx.body, ns)?;
-            let Some(m) = middle(&boss, &t, ns, c)? else { return err(87, "unable to find median in chunk because chunk is indivisible.") };
+            let Some(m) = middle(&boss, &t, ns, c, None)? else { return err(87, "unable to find median in chunk because chunk is indivisible.") };
             (c, m)
         }
     };
@@ -1234,8 +1240,8 @@ fn split(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     divide(&boss, &t, c, &[mid])
 }
-/// The bound in the middle of a chunk's documents.
-fn middle(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk) -> Res<Option<Vec<u8>>> {
+/// The bound in the middle of a chunk's documents, or behind the first `after`: none, when it has hardly more.
+pub fn middle(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, after: Option<i64>) -> Res<Option<Vec<u8>>> {
     let (db, coll) = ns.split_once('.').unwrap();
     let ask = |f: &dyn Fn(&mut Vec<u8>)| {
         boss.ask(
@@ -1250,9 +1256,10 @@ fn middle(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk) -> Res<Opti
     };
     let first = |d: Vec<u8>| get(opt_doc(&d, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).map(|d| t.key.bound_of(d.v)).collect::<Res<Vec<_>>>();
     let n = opt_int(&ask(&|o| o.str("count", coll))?, "n", 0);
-    if n < 2 {
+    if n < 2 || after.is_some_and(|k| n <= k + k / 3) {
         return Ok(None);
     }
+    let after = after.unwrap_or(n / 2);
     let fields = |o: &mut Vec<u8>, name: &str| {
         let p = o.begin_el(DOC, name.as_bytes());
         t.key.fields.iter().for_each(|(p, _)| o.i32(&p.s, 1));
@@ -1273,7 +1280,7 @@ fn middle(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk) -> Res<Opti
             o.doc("cursor", &doc(|o| o.i32("batchSize", 2000)));
         })?)?;
         some.sort_by_cached_key(|m| t.key.bound(m));
-        let half = some.len() / 2;
+        let half = (some.len() as i64 * after / n) as usize;
         return Ok(some.get(half..).and_then(|x| x.iter().find(|m| **m != some[0])).cloned());
     }
     let at = |skip: i64, limit: i64| {
@@ -1289,7 +1296,7 @@ fn middle(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk) -> Res<Opti
     };
     // the first key from the middle on that is not the lowest
     let Some(low) = at(0, 1)?.pop() else { return Ok(None) };
-    let (mut skip, mut limit) = (n / 2, 1);
+    let (mut skip, mut limit) = (after, 1);
     loop {
         let some = at(skip, limit)?;
         if some.is_empty() {
@@ -1302,7 +1309,7 @@ fn middle(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk) -> Res<Opti
     }
 }
 /// Splits a chunk at some points.
-fn divide(boss: &Boss, t: &Table, c: &crate::route::Chunk, at: &[Vec<u8>]) -> Res<()> {
+pub fn divide(boss: &Boss, t: &Table, c: &crate::route::Chunk, at: &[Vec<u8>]) -> Res<()> {
     let newest = t.chunks.iter().map(|c| c.at).max().unwrap();
     let ends: Vec<&[u8]> = std::iter::once(&c.min[..]).chain(at.iter().map(|x| &x[..])).chain([&c.max[..]]).collect();
     let mut w = vec![];
@@ -1341,10 +1348,25 @@ fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if some.len() == 1 {
         return Ok(());
     }
+    join(&boss, &t, &some)
+}
+/// Makes neighbours on one shard one chunk.
+pub fn join(boss: &Boss, t: &Table, some: &[&crate::route::Chunk]) -> Res<()> {
     let newest = t.chunks.iter().map(|c| c.at).max().unwrap();
-    let mut w = vec![put_chunk(&cut(&boss, &t, some[0], |e, o| {
+    let since = some.iter().map(|c| c.since).max().unwrap().to_le_bytes();
+    let mut w = vec![put_chunk(&cut(boss, t, some[0], |e, o| {
         match e.key {
             b"max" => o.doc("max", &some.last().unwrap().max),
+            // only from then on, all of it was here
+            b"onCurrentShardSince" => o.raw(TS, b"onCurrentShardSince", &since),
+            b"history" => {
+                let h = o.begin_el(ARRAY, b"history");
+                let x = o.begin_el(DOC, b"0");
+                o.raw(TS, b"validAfter", &since);
+                o.str("shard", &some[0].shard);
+                o.end(x);
+                o.end(h);
+            }
             b"lastmod" => o.raw(TS, b"lastmod", &(newest + 1).to_le_bytes()),
             _ => return false,
         }
@@ -1410,7 +1432,7 @@ fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 /// Moves a chunk to another shard.
-fn give(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, to: &str) -> Res<()> {
+pub fn give(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, to: &str) -> Res<()> {
     let from = c.shard.to_string();
     if from == to {
         return Ok(());
@@ -1968,36 +1990,6 @@ fn zone_range(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }),
     ))
     .map(|_| ())
-}
-fn balancer(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let boss = Boss::new(cx.srv)?;
-    let on = cx.name == "balancerStart";
-    let d = doc(|o| {
-        let s = o.begin_el(DOC, b"$set");
-        o.str("mode", if on { "full" } else { "off" });
-        o.bool("stopped", !on);
-        o.end(s);
-    });
-    boss.write(&set("settings", &with_id("balancer"), &d)).map(|_| ())
-}
-fn mode(srv: &Server) -> Res<String> {
-    Ok(state::one(&srv.db, "config.settings", "balancer")?.and_then(|d| opt_str(&d, "mode").map(str::to_string)).unwrap_or_else(|| "full".into()))
-}
-fn balancer_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    o.str("mode", &mode(cx.srv)?);
-    o.bool("inBalancerRound", false);
-    o.i64("numBalancerRounds", 0);
-    o.str("term", &cx.srv.repl.as_ref().map_or(0, |r| r.term()).to_string());
-    Ok(())
-}
-fn balancer_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let ns = cx.arg.as_str().unwrap_or("");
-    check_ns(ns)?;
-    let boss = Boss::new(cx.srv)?;
-    boss.route(ns)?.table.map_or_else(|| err(118, format!("Collection unsharded or undefined :: {ns}")), Ok)?;
-    o.i32("chunkSize", 128);
-    o.bool("balancerCompliant", true);
-    Ok(())
 }
 
 /// What the primary does by itself, for as long as the server runs: it carries out decisions that a failure interrupted.

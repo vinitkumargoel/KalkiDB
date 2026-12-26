@@ -965,7 +965,11 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         let (srv, part) = (srv.clone(), m.part);
         std::thread::Builder::new().name("sharding".into()).stack_size(STACK).spawn(move || match part {
             Part::Shard => crate::shard::run(&srv),
-            Part::Config => crate::cluster::run(&srv),
+            Part::Config => {
+                let s = srv.clone();
+                std::thread::Builder::new().name("balancer".into()).spawn(move || crate::balance::run(&s)).expect("no thread");
+                crate::cluster::run(&srv)
+            }
             _ => crate::router::chores(),
         })?;
     }

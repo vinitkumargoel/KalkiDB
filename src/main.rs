@@ -7,6 +7,7 @@ mod admin;
 mod agg;
 mod apply;
 mod auth;
+mod balance;
 mod bson;
 mod btree;
 mod bucket_auto;
