@@ -795,6 +795,8 @@ pub struct Want<'a> {
     pub nulls: bool,
     /// min and max of the hinted index.
     pub bounds: Option<&'a [Vec<u8>; 2]>,
+    /// The caller wants to know the scores of a `$text`.
+    pub scored: bool,
 }
 
 /// The field a $geoNear without a key means, that of the only 2d index, or else of the only 2dsphere one.
@@ -851,7 +853,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             return bad("text and hint not allowed in same query");
         }
         if let Some(M::Text(f)) = all.iter().find(|m| matches!(m, M::Text(_))) {
-            return match search::plan(d, f, all) {
+            return match search::plan(d, f, all, w.scored) {
                 Some(s) => ready(Access::Text(Box::new(s)), w.sort.is_empty()),
                 None => err(291, "error enumerating plans for query: planner returned error :: caused by :: failed to use text index to satisfy $text query (if text index is compound, are equality predicates given for all prefix fields?)"),
             };
@@ -1045,7 +1047,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 // the other conditions narrow each branch too
                 let mut f: Vec<M> = b.conjuncts().to_vec();
                 f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).cloned());
-                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None })? {
+                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None, scored: w.scored })? {
                     Choice::NeedById => return Ok(Choice::NeedById),
                     Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) => break,
                     Choice::Ready(Plan { access: Access::Or(v), .. }) => {

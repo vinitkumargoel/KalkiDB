@@ -570,20 +570,28 @@ impl Tree<'_> {
                 let left = Part::list(filter.each().into_iter().filter(|p| p.rank() != TEXT).collect(), true);
                 let terms = t.find.query().map_or(0, |q| q.lookup.len());
                 let scan = || self.scan(&t.name, &t.key_doc, true, EMPTY, &NONE);
-                let input = if terms == 1 {
-                    self.fetch(&NONE, scan())
+                let none = || self.stage("EOF", &NONE, (0, 0), &mut |o| o.str("type", "predicateEvalsToFalse"), None);
+                let input = if terms < 2 && !t.scored {
+                    self.fetch(&NONE, if terms == 0 { none() } else { scan() })
                 } else {
                     let mut more = |o: &mut Vec<u8>| {
-                        o.str("nss", &self.c.ns);
                         if self.ran.is_some() {
-                            o.int("docsExamined", docs);
+                            o.int(if t.scored { "docsExamined" } else { "dupsTested" }, docs);
+                            if !t.scored {
+                                o.int("dupsDropped", 0);
+                            }
                         }
                         match terms {
-                            0 => {}
+                            0 => o.raw(DOC, b"inputStage", &none()),
+                            1 => o.raw(DOC, b"inputStage", &scan()),
                             _ => o.raw(ARRAY, b"inputStages", &V::array((0..terms).map(|_| V::own(DOC, scan()))).b),
                         }
                     };
-                    self.stage("TEXT_OR", &NONE, (docs, docs), &mut more, None)
+                    if t.scored {
+                        self.stage("TEXT_OR", &NONE, (docs, docs), &mut more, None)
+                    } else {
+                        self.fetch(&NONE, self.stage("OR", &NONE, (docs, docs), &mut more, None))
+                    }
                 };
                 let mut more = |o: &mut Vec<u8>| {
                     o.str("nss", &self.c.ns);
@@ -720,13 +728,20 @@ impl Tree<'_> {
         if !p.sorted {
             let mut more = |o: &mut Vec<u8>| {
                 let d = o.begin_el(DOC, b"sortPattern");
-                s.sort.iter().for_each(|(p, d)| o.i32(&p.s, if *d { -1 } else { 1 }));
+                s.sort.iter().enumerate().for_each(|(i, (p, d))| match p.s.strip_prefix('\0') {
+                    Some(meta) => {
+                        let d = o.begin_el(DOC, format!("$computed{i}").as_bytes());
+                        o.str("$meta", meta);
+                        o.end(d);
+                    }
+                    None => o.i32(&p.s, if *d { -1 } else { 1 }),
+                });
                 o.end(d);
                 o.i32("memLimit", 100 << 20);
                 if s.limit > 0 || writes {
                     o.int("limitAmount", s.limit.max(1).saturating_add(s.skip));
                 }
-                o.str("type", if writes { "default" } else { "simple" });
+                o.str("type", if writes || s.sort.iter().any(|(p, _)| p.s.starts_with('\0')) { "default" } else { "simple" });
                 if self.ran.is_some() {
                     o.bool("usedDisk", false);
                     o.int("spills", 0);

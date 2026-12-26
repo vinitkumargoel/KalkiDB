@@ -559,7 +559,7 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
             abort(&db, &o); // a new transaction ends the one before it
         }
         s.num = num;
-        let view = View { snap, txn: Some(Arc::new(Changes::new(db.sessions.id()))) };
+        let view = View { snap, txn: Some(Arc::new(Changes::new(db.sessions.id()))), told: false };
         cx.run.view = Some(view.clone());
         db.sessions.started.fetch_add(1, Relaxed);
         return Ok(held(&mut s, Kind::Open(Box::new(Open { view, started: Instant::now(), level, passes: vec![] })), Some(was)));
