@@ -179,6 +179,8 @@ pub struct Scan {
     dry: bool,
     nulls: bool,
     keys: bool,
+    /// The fields that whoever gets the documents reads, when no others need to be in them.
+    fields: Option<Vec<String>>,
     /// Is it a scan in place of the index on _id?
     by_id: bool,
     /// Will the documents be put in another order?
@@ -215,7 +217,8 @@ impl Scan {
             _ => None,
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
-        Scan { past: Past::default(), access, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), hits: None, asked: Asked::default(), most: CHUNK }
+        let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), hits: None, asked: Asked::default(), most: CHUNK }
     }
     /// The filter for documents found before: a $text need not be evaluated again as long as nothing has changed.
     fn again<'a>(&'a self, d: &Data, run: &Run, m: &'a M) -> &'a M {
@@ -354,8 +357,9 @@ impl Scan {
                 return Ok(go);
             }
             let at = &mut self.at;
+            let tested = std::cell::Cell::new(false); // by its key
             let mut give = |rid: u32, doc: &[u8], run: &mut Run, seen: &mut Option<HashSet<u32>>, by: Option<(&Index, &[u8])>| -> Res<bool> {
-                let hit = if exact { m.check(doc)? } else { m.matches(doc) };
+                let hit = tested.get() || if exact { m.check(doc)? } else { m.matches(doc) };
                 work::check()?;
                 if !hit || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
                     return Ok(true);
@@ -578,6 +582,7 @@ impl Scan {
                     if !*covered {
                         look(AHEAD - 1);
                     }
+                    let parts = self.fields.as_ref().filter(|_| *covered).and_then(|f| Parts::new(ix, m, f, lo, hi));
                     loop {
                         if !*covered {
                             look(1);
@@ -594,7 +599,14 @@ impl Scan {
                         left -= per + units - paid;
                         paid = units;
                         let mut go = true;
-                        if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
+                        let read = parts.as_ref().map_or(Entry::Unknown, |p| p.read(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake));
+                        if read == Entry::Out {
+                            work::check()?;
+                        } else if read == Entry::In {
+                            tested.set(parts.as_ref().is_some_and(|p| p.tested));
+                            go = give(rid, &fake, run, &mut self.seen, None)?;
+                            tested.set(false);
+                        } else if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
                             fake.clear();
                             // MongoDB can take all of it from the key, so this does not count as looking at the document
                             if !from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake) {
@@ -639,6 +651,92 @@ impl Scan {
     }
 }
 
+/// What a query that an index covers needs of the index's keys, so that the rest of them need not be read.
+struct Parts {
+    /// For each field, up to the last that matters: is it in the documents, and what the filter asks of it.
+    fields: Vec<(bool, Vec<Vec<plan::Range>>)>,
+    /// These are all that the filter asks.
+    tested: bool,
+    nested: bool,
+}
+#[derive(PartialEq)]
+enum Entry {
+    /// The filter leaves it out.
+    Out,
+    In,
+    /// It has to be read as a whole.
+    Unknown,
+}
+impl Parts {
+    /// For the keys from lo up to hi. `read` are the fields that are read besides the filter's.
+    fn new(ix: &Index, m: &M, read: &[String], lo: &[u8], hi: &[u8]) -> Option<Parts> {
+        if ix.multikey || ix.cut || ix.def.rule.is_some() || collation::current().is_some() || !matches!(ix.def.kind, crate::spec::Kind::Plain) {
+            return None;
+        }
+        let mut need = read.to_vec();
+        let tests = plan::tests(ix, m, lo, hi);
+        if tests.is_none() && !plan::filter_fields(m, &mut need) {
+            return None;
+        }
+        // the first of the fields inside another decides where that one stands
+        let top = |p: &str| p.split('.').next().unwrap_or("").to_string();
+        let mut fields: Vec<_> = ix.def.key.iter().map(|(p, _)| (need.iter().any(|n| top(n) == top(&p.s)), vec![])).collect();
+        let tested = tests.is_some();
+        for (n, r) in tests.into_iter().flatten() {
+            fields[n].1.push(r);
+        }
+        let last = fields.iter().rposition(|(shown, t)| *shown || !t.is_empty()).map_or(0, |n| n + 1);
+        fields.truncate(last);
+        let nested = fields.iter().zip(&ix.def.key).any(|(f, (p, _))| f.0 && p.segs.len() > 1);
+        Some(Parts { fields, tested, nested })
+    }
+    /// Makes the document of a key, with null for missing fields.
+    #[inline]
+    fn read<'a>(&self, ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> Entry {
+        o.clear();
+        let s = o.begin();
+        let (mut at, mut whole) = (0, true);
+        for (n, ((shown, tests), (path, desc))) in self.fields.iter().zip(&ix.def.key).enumerate() {
+            let rest = &key[at..];
+            if !tests.iter().all(|t| t.iter().any(|(lo, hi)| rest >= &lo[..] && rest < &hi[..])) {
+                return Entry::Out;
+            }
+            let used = match ix.readable(n, true) {
+                Some((num, _)) if *shown => decode(rest, *desc, num, path.s.as_bytes(), o),
+                _ => {
+                    whole &= !shown;
+                    encoded_len(rest, *desc)
+                }
+            };
+            let Some(used) = used else { return Entry::Unknown };
+            at += used;
+        }
+        if !whole {
+            if self.nested {
+                return Entry::Unknown;
+            }
+            // numbers of several types look alike in keys
+            let d = doc();
+            o.truncate(s + 4);
+            for (_, (path, _)) in self.fields.iter().zip(&ix.def.key).filter(|x| x.0.0) {
+                let name = path.s.as_bytes();
+                let e = get(d, name).unwrap_or(El { t: NULL, key: name, v: &[] });
+                o.raw(e.t, name, e.v);
+            }
+        }
+        o.end(s);
+        if self.nested {
+            nest(s, o);
+        }
+        Entry::In
+    }
+}
+/// Puts the values of a document whose names are paths where those lead.
+fn nest(s: usize, o: &mut Vec<u8>) {
+    let flat = o.split_off(s);
+    let paths: Vec<(Vec<&[u8]>, El)> = iter(&flat).map(|e| (e.key.split(|b| *b == b'.').collect(), e)).collect();
+    gather(&paths, 0, o);
+}
 /// The document that a key makes up, where missing fields are null and paths are put back into documents. Its fields are in
 /// the order of the index, as in MongoDB.
 fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> bool {
@@ -662,9 +760,7 @@ fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &m
     }
     o.end(s);
     if nested {
-        let flat = o.split_off(s);
-        let paths: Vec<(Vec<&[u8]>, El)> = iter(&flat).map(|e| (e.key.split(|b| *b == b'.').collect(), e)).collect();
-        gather(&paths, 0, o);
+        nest(s, o);
     }
     true
 }
@@ -1118,19 +1214,23 @@ impl Cursor {
             }
         }
         if cu.q.sort.is_empty() && run.view.is_some() && cu.q.filter.near().is_some() {
-            cu.sort(db, run)?;
+            cu.sort(db, run, None)?;
         } else if let Some(v) = &run.view {
             cu.order_seen(db, &v.clone(), run)?;
         } else if cu.plan.near.as_ref().is_some_and(|v| !v.is_empty()) {
             cu.rings = Rings::new(&cu.q, cu.plan.near.take().unwrap(), cu.plan.access.clone());
             cu.list = Some(vec![].into_iter());
         } else if !cu.plan.sorted || cu.q.sort.is_empty() && cu.q.filter.near().is_some() {
-            cu.sort(db, run)?;
+            let lead = cu.plan.lead.filter(|_| cu.q.limit > 0 && !cu.tells());
+            if let (Some((_, down)), [Access::Index { back, .. }]) = (lead, &mut cu.scan.access[..]) {
+                *back = down;
+            }
+            cu.sort(db, run, lead.map(|l| l.0))?;
         }
         Ok(cu)
     }
     /// Looks for the first documents along the index that gives the order, and takes the other way if they do not come soon.
-    fn attempt(&mut self, db: &Db, run: &mut Run, (other, most): (Access, usize)) -> Res<()> {
+    fn attempt(&mut self, db: &Db, run: &mut Run, (other, most, lead): plan::Other) -> Res<()> {
         let c = self.c.clone();
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) } else { plan::FIRST } as usize;
         let (keys, docs, budget, first) = (run.keys, run.docs, run.budget, self.plan.access.clone());
@@ -1165,7 +1265,7 @@ impl Cursor {
             // what was read in vain, or is read again for its keys, is not part of the plan
             (run.keys, run.docs, run.budget, self.ver) = (keys, docs, budget, None);
             if !found {
-                (self.plan.access, self.plan.sorted) = (other, false);
+                (self.plan.access, self.plan.sorted, self.plan.lead) = (other, false, lead);
                 if run.plan == first.summary() {
                     run.plan.clear();
                 }
@@ -1192,7 +1292,7 @@ impl Cursor {
     fn order_seen(&mut self, db: &Db, v: &View, run: &mut Run) -> Res<()> {
         let c = self.c.clone();
         let Some(Access::Index { name, back, .. }) = self.scan.access.first().filter(|_| self.scan.access.len() == 1) else {
-            return if self.plan.sorted && (self.q.sort.is_empty() || matches!(self.scan.access[..], [Access::Scan { .. }])) { Ok(()) } else { self.sort(db, run) };
+            return if self.plan.sorted && (self.q.sort.is_empty() || matches!(self.scan.access[..], [Access::Scan { .. }])) { Ok(()) } else { self.sort(db, run, None) };
         };
         let d = c.look()?;
         let over = v.txn.as_ref().and_then(|t| t.over(c.id));
@@ -1223,7 +1323,7 @@ impl Cursor {
             self.q.sort = i.def.key.iter().map(|(p, desc)| (p.clone(), *desc != *back)).collect();
         }
         drop(d);
-        let r = self.sort(db, run);
+        let r = self.sort(db, run, None);
         self.q.sort = asked;
         r
     }
@@ -1235,7 +1335,8 @@ impl Cursor {
     pub fn tells(&self) -> bool {
         self.q.asks != 0 || self.q.filter.has_text()
     }
-    fn sort(&mut self, db: &Db, run: &mut Run) -> Res<()> {
+    /// With `lead`, documents come in the order of that many of the first fields, so that not all need to be looked at.
+    fn sort(&mut self, db: &Db, run: &mut Run, lead: Option<usize>) -> Res<()> {
         let tell = self.tells() && self.q.sort.iter().any(|(p, _)| p.s.starts_with('\0'));
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
         let mut v: Vec<(Box<[u8]>, u32)> = vec![];
@@ -1254,12 +1355,22 @@ impl Cursor {
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
         let mut same = true;
         let keys = std::mem::take(&mut scan.keys); // the order is that of the documents
-        while !scan.done {
+        let (mut met, mut edge, mut go) = (0, None, true);
+        while go && !scan.done {
             let d = c.look()?;
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
-            scan.step(c, &d, &db.log, &q.filter, run, &mut |rid, doc, run| {
+            go = scan.step(c, &d, &db.log, &q.filter, run, &mut |rid, doc, run| {
                 k.clear();
+                met += 1;
+                if let Some(n) = lead.filter(|_| met >= top) {
+                    // those after the last one wanted can only come before it while these fields are the same
+                    sort_key(doc, &q.sort[..n], &mut k)?;
+                    if edge.get_or_insert_with(|| k.clone()) != &k {
+                        return Ok(false);
+                    }
+                    k.clear();
+                }
                 match near {
                     Some(n) => n.sort_key(doc, &mut k),
                     None if tell => crate::meta::with(told(q, None, run.score, rid, doc)?, || sort_key(doc, &q.sort, &mut k))?,
@@ -1780,7 +1891,7 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None, scored: false };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
-        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None, rivals: false, other: None },
+        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None, rivals: false, lead: None, other: None },
     };
     let mut s = Scan::new(p.access, &Query::default());
     let mut hit = false;

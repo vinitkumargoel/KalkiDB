@@ -120,6 +120,45 @@ test("toArray over many batches", async () => {
   assert.deepEqual(await c.find({ _id: -1 }).batchSize(3).toArray(), []);
 });
 
+test("toArray fetches in batches, between which the program goes on", async (t) => {
+  await c.insertMany(Array.from({ length: 100_000 }, (_, _id) => ({ _id, s: "bird" })));
+  const run = client.run.bind(client);
+  let asked = [];
+  client.run = (db, command, ...more) => {
+    if (command.getMore) asked.push(command.batchSize);
+    return run(db, command, ...more);
+  };
+  let last, gap;
+  const tick = () => {
+    gap = Math.max(gap, performance.now() - last);
+    last = performance.now();
+  };
+  const timer = setInterval(tick, 1);
+  t.after(() => clearInterval(timer));
+  await sleep(10);
+  [last, gap] = [performance.now(), 0];
+  const begin = last;
+  assert.equal((await c.find().toArray()).length, 100_000);
+  tick();
+  assert.ok(gap < (performance.now() - begin) / 2, `${gap} ms without a timer`);
+  assert.deepEqual([...new Set(asked)], [2000]);
+  // the user's own size, and none where the program may write between batches or the cursor waits for more
+  const sizes = async (f) => {
+    asked = [];
+    await f();
+    return [...new Set(asked)];
+  };
+  assert.deepEqual(await sizes(() => c.find().batchSize(30_000).toArray()), [30_000]);
+  assert.deepEqual(await sizes(() => c.aggregate([], { batchSize: 40_000 }).toArray()), [40_000]);
+  assert.deepEqual(await sizes(async () => { for await (const _ of c.find()); }), [undefined]);
+  await client.db("shore").createCollection("log", { capped: true, size: 100_000 });
+  const log = client.db("shore").collection("log");
+  await log.insertMany(Array.from({ length: 200 }, (_, _id) => ({ _id })));
+  const tail = log.find({}, { tailable: true });
+  assert.deepEqual(await sizes(async () => { for (let i = 0; i < 150; i++) await tail.next(); }), [undefined]);
+  await tail.close();
+});
+
 test("the program goes on while a long query runs", async () => {
   await c.insertOne({});
   let ticks = 0;
@@ -287,4 +326,16 @@ test("worker threads", async () => {
       for (let i = 0; i < 200; i++) await c.insertOne({ _id: workerData.n + "-" + i }); if (workerData.n % 2) await client.close(); parentPort.postMessage(0); })()`;
   await Promise.all(Array.from({ length: 6 }, (_, n) => new Promise((yes, no) => new Worker(code, { eval: true, workerData: { n, path: `${dir}/db`, module: path.join(__dirname, "..") } }).on("exit", yes).on("error", no))));
   assert.equal(await c.countDocuments(), 1200);
+});
+
+test("errors when numbers stay objects", async () => {
+  const other = await MongoClient.connect(`${dir}/other`, { transactions: true, promoteValues: false });
+  try {
+    await assert.rejects(other.db("shore").command({ nosuch: 1 }), (e) => e instanceof MongoServerError && e.code === 59);
+    await other.db("shore").createCollection("log", { capped: true, size: 4096 });
+    await assert.rejects(other.db("shore").createCollection("log", { capped: true, size: 8192 }), { code: 48 });
+    assert.equal(Number((await other.db("admin").command({ ping: 1 })).ok), 1);
+  } finally {
+    await other.close();
+  }
 });

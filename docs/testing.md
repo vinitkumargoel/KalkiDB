@@ -19,12 +19,14 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/fuzz.py` | sends damaged messages |
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
+| `tests/audit.py` | the serious bugs that an audit of the source found: memory and time that nothing counted, depth, rights, and what sets and clusters lost |
 | `tests/dashboard.mjs` | uses the dashboard in a browser: every screen, both themes, desktop to phone, values that try to become part of the page |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
+| `tests/planscan.py` | matches that are few or many, spread out or all at one end of the order asked for: which index is used may change how much is read, never the answer, and `explain` must show that little is read |
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
 | `tests/spill.py` | sorts too large for memory must answer what Python's sort does, and leave nothing on disk |

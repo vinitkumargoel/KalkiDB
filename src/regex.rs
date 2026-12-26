@@ -5,6 +5,7 @@ use crate::bson::memchr;
 use crate::string;
 use crate::unicode::{self as uni, Points};
 use crate::work;
+use std::cell::RefCell;
 
 #[derive(Debug, Clone)]
 enum N {
@@ -406,11 +407,12 @@ impl P {
         Ok(if alts.len() == 1 { alts.pop().unwrap() } else { N::Alt(alts) })
     }
     /// What is between here and the closing parenthesis.
-    fn inside(&mut self) -> R<N> {
+    fn deeper(&mut self) -> R<()> {
         self.depth += 1;
-        if self.depth > 250 {
-            return e("parentheses are too deeply nested");
-        }
+        if self.depth > 250 { e("parentheses are too deeply nested") } else { Ok(()) }
+    }
+    fn inside(&mut self) -> R<N> {
+        self.deeper()?;
         let o = self.o;
         let n = self.alt()?;
         self.o = o;
@@ -954,7 +956,7 @@ impl P {
             ':' => N::Group(Box::new(self.inside()?), None),
             '|' => {
                 // each alternative counts its groups from the same number
-                self.depth += 1;
+                self.deeper()?;
                 let (o, from) = (self.o, self.groups);
                 let (mut most, mut alts) = (from, vec![]);
                 loop {
@@ -1304,6 +1306,8 @@ struct C<'a> {
     called: Vec<bool>,
     begins: Vec<u32>,
     groups: Vec<Option<&'a N>>,
+    /// How many characters each group takes, once a lookbehind has asked.
+    widths: RefCell<Vec<Option<usize>>>,
     /// Captures that (*ACCEPT) has to close, or None below a look that it ends.
     open: Vec<(u32, u32)>,
     look_end: Option<Vec<u32>>,
@@ -1373,7 +1377,18 @@ impl<'a> C<'a> {
             N::Group(n, _) | N::Atomic(n) => self.width(n, depth)?,
             N::Back(Ref::Any(_), _) | N::Call(Ref::Any(_)) => return e(NOT_FIXED),
             N::Back(r, _) | N::Call(r) => match self.groups.get(r.one()) {
-                Some(Some(N::Group(n, _))) => self.width(n, depth + 10)?,
+                Some(Some(N::Group(n, _))) => {
+                    // groups that call others several times would be gone through again and again
+                    let known = self.widths.borrow()[r.one()];
+                    match known {
+                        Some(w) => w,
+                        None => {
+                            let w = self.width(n, depth + 10)?;
+                            self.widths.borrow_mut()[r.one()] = Some(w);
+                            w
+                        }
+                    }
+                }
                 None => return e(NO_GROUP),
                 _ => return e(NOT_FIXED),
             },
@@ -1884,7 +1899,7 @@ impl M<'_> {
             At::LineEnd => i == end || if lf { self.s[i] == b'\n' } else { self.newline_at(i).is_some() },
             At::Word(want) => {
                 let ucp = self.re.ucp;
-                let w = |c: Option<char>| c.is_some_and(|c| if c.is_ascii() || !ucp { c.is_ascii_alphanumeric() || c == '_' } else { uni::has(&uni::word(true), c as u32) });
+                let w = |c: Option<char>| c.is_some_and(|c| if c.is_ascii() || !ucp { c.is_ascii_alphanumeric() || c == '_' } else { uni::has(uni::words(), c as u32) });
                 (w(char_before(self.s, i)) != w(char_at(self.s, i).map(|c| c.0))) == want
             }
         }
@@ -2443,6 +2458,7 @@ impl Regex {
             called: vec![false; p.groups + 1],
             begins: vec![NONE; p.groups + 1],
             groups: vec![None; p.groups + 1],
+            widths: RefCell::new(vec![None; p.groups + 1]),
             open: vec![],
             look_end: None,
             next_alt: None,

@@ -31,10 +31,10 @@ typedef struct {
 #define SANDPIPERDB_OK 0
 /* The database could not be opened or flushed. A command that fails is not this: its reply says so, with "ok" 0. */
 #define SANDPIPERDB_ERROR 1
-/* Only with SANDPIPERDB_QUICK: nothing has happened and there is no reply, because the command takes longer or has to wait.
+/* Only with SANDPIPERDB_QUICK or SANDPIPERDB_BRIEF: nothing has happened and there is no reply, because the command takes longer or has to wait.
    Run it again without that flag, on a thread that may take its time. */
 #define SANDPIPERDB_LATER 2
-/* Only with SANDPIPERDB_QUICK: the reply is there, but what it promises ("j": true, or a majority) is only true once
+/* Only with one of those two: the reply is there, but what it promises ("j": true, or a majority) is only true once
    sandpiperdb_flush() has returned. */
 #define SANDPIPERDB_UNFLUSHED 3
 
@@ -43,6 +43,10 @@ typedef struct {
 #define SANDPIPERDB_TRANSACTIONS 1
 /* For sandpiperdb_call: do not keep this thread for long. For event loops. */
 #define SANDPIPERDB_QUICK 1
+/* The same for threads that keep all others from running, as Python's do while they hold its lock: gives up after some 20 microseconds of
+   work, and when a command would make several changes, start a transaction, or wait for what another thread of the program has to do
+   first. It also gives up as long as sandpiperdb_log() has a function to call, which may want that lock. */
+#define SANDPIPERDB_BRIEF 2
 
 /* Opens the database in a directory, which is made if it is not there. One process at a time can have it open, be it an
    application or a server; within it, the same directory may be opened several times, and different ones too. When this fails, it

@@ -169,7 +169,7 @@ impl Repl {
         x.term = opt_int(d, "term", -1);
         x.config = (opt_int(d, "v", -2), opt_int(d, "configTerm", -1));
         (x.applied, x.durable) = (get_stamp(d, "applied"), get_stamp(d, "durable"));
-        x.elected = get(d, b"electionTime").filter(|e| e.t == TS).map(|e| (rd64(e.v), get(d, b"electionDate").map_or(0, |e| rd64(e.v) as i64)));
+        x.elected = get(d, b"electionTime").filter(|e| e.t == TS).map(|e| (rd64(e.v), get(d, b"electionDate").filter(|e| e.t == DATE).map_or(0, |e| rd64(e.v) as i64)));
         x.source = opt_str(d, "syncSource").unwrap_or("").into();
         x.message.clear();
         let (role, theirs) = (x.role, x.term);

@@ -1036,7 +1036,12 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         "update" | "delete" => {
             let k = if name == "update" { "updates" } else { "deletes" };
             let mut all: Vec<Vec<u8>> = match get(b, k.as_bytes()) {
-                Some(e) if e.t == ARRAY => e.items().map(|e| e.v.to_vec()).collect(),
+                Some(e) if e.t == ARRAY => {
+                    if let Some(x) = e.items().find(|x| x.t != DOC) {
+                        return err(TYPE, format!("BSON field '{name}.{k}.{}' is the wrong type '{}', expected type 'object'", String::from_utf8_lossy(x.key), type_name(x.t)));
+                    }
+                    e.items().map(|e| e.v.to_vec()).collect()
+                }
                 _ => cx.docs(k)?.0.map(<[u8]>::to_vec).collect(),
             };
             crate::cmd::explained(cx, name, &all)?;

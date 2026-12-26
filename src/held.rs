@@ -6,6 +6,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{Ctx, Ex, Held};
 use crate::project::{Proj, Top};
+use crate::whole::{Given, Whole};
 use crate::work;
 
 /// Fields that are held at a time. Pipelines that need more go the usual way.
@@ -20,6 +21,8 @@ pub struct Fast {
     /// What each projection computes.
     steps: Vec<Vec<Ex>>,
     pub groups: Vec<(Key, Vec<AccDef>)>,
+    /// The same for documents where whole numbers are enough.
+    whole: Option<Whole>,
 }
 
 type Taker<'f> = dyn FnMut(usize, V, &Ctx) -> Res<()> + 'f;
@@ -113,12 +116,14 @@ impl Fast {
             }
         }
         // without documents to save, looking for a field twice is as fast as holding it
-        let saves = n > 0 || names.reads > 2 * names.read.len();
-        (saves && names.read.len() <= MOST).then_some(Fast { names: names.read, steps, groups })
+        let whole = Whole::new(names.read.len(), &steps, &groups);
+        let saves = n > 0 || names.reads > 2 * names.read.len() || whole.as_ref().is_some_and(Whole::works);
+        (saves && names.read.len() <= MOST).then_some(Fast { names: names.read, steps, groups, whole })
     }
     /// Gives the number of each group stage, the key and what the accumulators read to `f`. False: this document has to go
     /// the usual way, which also finds the error if there is one, as `f` has not been called then.
-    pub fn each(&self, doc: &[u8], f: &mut Taker) -> Res<bool> {
+    /// What whole numbers are enough for goes to `known`: as `Whole::each` gives it.
+    pub fn each(&self, doc: &[u8], f: &mut Taker, known: &mut Given) -> Res<bool> {
         let mut found = [const { V::missing() }; MOST];
         let mut left = self.names.len();
         let mut fields = iter(doc);
@@ -132,6 +137,11 @@ impl Fast {
                 found[i] = V::of(e);
                 left -= 1;
             }
+        }
+        if let Some(w) = &self.whole
+            && w.each(&found, known)?
+        {
+            return Ok(true);
         }
         self.step(&self.steps, &Ctx::holding(&Held { v: &found, up: None }), f)
     }

@@ -48,13 +48,16 @@ pub struct Plan {
     pub near: Option<Vec<Vec<u8>>>,
     /// Several indexes could have served.
     pub rivals: bool,
-    /// What to do instead when the matches are not among the first keys of the index that gives the order, and how many keys
-    /// to look at before that: no more than takes about as long as this way.
-    pub other: Option<Box<(Access, usize)>>,
+    /// The index gives at least this many of the first sort fields in order, read backwards or not.
+    pub lead: Option<(usize, bool)>,
+    /// What to do instead when the matches are not among the first keys of the index that gives the order.
+    pub other: Option<Box<Other>>,
 }
+/// Another way to the documents, how many keys to look at before taking it, which is no more than takes about as long, and its `lead`.
+pub type Other = (Access, usize, Option<(usize, bool)>);
 impl Plan {
     fn new(access: Access, sorted: bool) -> Plan {
-        Plan { access, sorted, near: None, rivals: false, other: None }
+        Plan { access, sorted, near: None, rivals: false, lead: None, other: None }
     }
 }
 pub enum Choice {
@@ -232,6 +235,53 @@ fn equal(v: &V) -> Vec<Iv> {
     }
     o
 }
+/// A field of an index and the ranges, from the field's place in a key on, of which one has to hold the key.
+pub type Test = (usize, Vec<Range>);
+/// What a filter asks of the keys from lo up to hi, for an index without arrays, or None when it takes more than keys to tell.
+/// What all of those keys meet is left out.
+pub fn tests(i: &Index, m: &M, lo: &[u8], hi: &[u8]) -> Option<Vec<Test>> {
+    let plain = |v: &V| matches!(v.t, I32 | I64 | DOUBLE | STR | OID | DATE | BOOL) && !is_nan(&v.el());
+    let mut all: Vec<(usize, Vec<Iv>)> = vec![];
+    for m in m.conjuncts() {
+        let (not, m) = if let M::Not(m) = m { (true, &**m) } else { (false, m) };
+        let (p, x) = if let M::Path(p, x) = m { (p, x) } else { alone(m).filter(|_| not)? };
+        let known = match x {
+            P::Cmp(_, v) => plain(v),
+            P::In(v, r) => r.is_empty() && v.len() <= 8 && v.iter().all(plain),
+            _ => false,
+        };
+        let n = i.def.key.iter().position(|k| k.0.s == p.s)?;
+        if !known || !i.simple(n) {
+            return None;
+        }
+        let mut b = if not { denied(x, None)? } else { bounds(x, None)? };
+        if let (false, P::Cmp(Cmp::Lt | Cmp::Lte, v)) = (not, x)
+            && class(v.t) == 10
+        {
+            b[0].lo = least().lo; // NaN isn't less than anything
+        }
+        all.push((n, b));
+    }
+    all.sort_by_key(|x| x.0);
+    let mut out: Vec<Test> = vec![];
+    // what the keys begin with for certain
+    let (mut before, mut fixed) = (vec![], 0);
+    for (n, b) in all {
+        let desc = i.def.key[n].1;
+        let r: Vec<Range> = b.iter().map(|x| x.range(desc)).collect();
+        if n <= fixed && r.iter().any(|(a, z)| n == fixed && *lo >= *[&before[..], a].concat() && *hi <= *[&before[..], z].concat()) {
+            if let [x] = &b[..]
+                && x.is_point()
+            {
+                before.extend_from_slice(&r[0].0);
+                fixed += 1;
+            }
+            continue;
+        }
+        out.push((n, r));
+    }
+    Some(out)
+}
 /// The strings an expression can match.
 fn begins(r: &Regex, rule: Rule) -> Iv {
     match &r.prefix {
@@ -386,6 +436,8 @@ struct Cand<'a> {
     ranges: Vec<Range>,
     bound: usize,
     sorted: Option<bool>, // Some(backwards)
+    /// As in Plan.
+    lead: Option<(usize, bool)>,
     /// What the filter says about each field of the keys.
     fields: Vec<Option<Vec<Iv>>>,
     /// As in Plan. None: it cannot answer a $near.
@@ -535,7 +587,7 @@ fn numbered<'a>(i: &'a Index, w: &Wild, ps: &[Pred]) -> Option<Cand<'a>> {
     }
     ranges.sort();
     let key = [(Path::new("$_path"), false), (Path::new(&p.path), i.def.key[w.at].1)];
-    Some(Cand { i, key_doc: Some(pattern(&key)), dedup: true, ranges, bound: 1, sorted: None, fields: vec![], near: None, loose: false })
+    Some(Cand { i, key_doc: Some(pattern(&key)), dedup: true, ranges, bound: 1, sorted: None, lead: None, fields: vec![], near: None, loose: false })
 }
 fn pattern(key: &[(Path, bool)]) -> Vec<u8> {
     let mut o = vec![];
@@ -669,7 +721,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         }
         bound += 1;
         if iv.is_empty() {
-            return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), fields, near: None, loose: false });
+            return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), lead: None, fields, near: None, loose: false });
         }
         if iv.iter().all(Iv::is_point) && pre.len() * iv.len() <= MAX_RANGES {
             single.push(iv.len() == 1);
@@ -747,6 +799,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
     // Does walking the index give the wanted order?
     let fixed = |n: usize| single.get(n) == Some(&true);
     let mut sorted = None;
+    let mut lead = None;
     // The first key met of a document with arrays must be the one it is sorted by, so no key of it may be left out.
     let whole = || {
         let sort_on = |p: &Path| sort.iter().any(|(q, _)| q.s == p.s);
@@ -762,7 +815,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
     if !i.cut && same && (!multikey || whole()) {
         let mut back = None;
         let mut n = 0;
-        let ok = sort.iter().all(|(p, desc)| {
+        let mut gives = |(p, desc): &(Path, bool)| {
             if key.iter().enumerate().any(|(k, (q, _))| q.s == p.s && fixed(k)) {
                 return true;
             }
@@ -772,12 +825,13 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
             let Some((q, d)) = key.get(n) else { return false };
             n += 1;
             q.s == p.s && *back.get_or_insert(d != desc) == (d != desc)
-        });
-        if ok {
-            sorted = Some(back.unwrap_or(false));
+        };
+        match sort.iter().position(|s| !gives(s)) {
+            None => sorted = Some(back.unwrap_or(false)),
+            Some(n) => lead = back.filter(|_| n > 0 && !multikey && matches!(i.def.kind, Kind::Plain)).map(|b| (n, b)),
         }
     }
-    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, fields, near, loose: weak })
+    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, lead, fields, near, loose: weak })
 }
 fn points(v: &[Iv]) -> usize {
     v.iter()
@@ -1043,7 +1097,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     } else if c.is_empty() {
         // the hinted index exists but may leave rows out: read all of it, as MongoDB does
         if let Some(i) = d.ready().find(|i| Some(&i.def.name) == hinted.as_ref()) {
-            c.push(Cand { i, key_doc: None, dedup: true, ranges: vec![(vec![], vec![255; 8])], bound: 0, sorted: None, fields: vec![], near: None, loose: false });
+            c.push(Cand { i, key_doc: None, dedup: true, ranges: vec![(vec![], vec![255; 8])], bound: 0, sorted: None, lead: None, fields: vec![], near: None, loose: false });
         }
     }
     let near = w.filter.near().is_some();
@@ -1135,7 +1189,10 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             }
         }
     };
-    let mut other = other.map(|(c, n)| (reach(c, w, all), n));
+    let mut other = other.map(|(c, n)| {
+        let lead = c.lead;
+        (reach(c, w, all), n, lead)
+    });
     // an $or whose branches can each use an index
     if best.as_ref().is_none_or(|b| b.bound == 0) && (hinted.is_none() || either) {
         for m in all {
@@ -1187,7 +1244,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                     let most = n / 4;
                     if w.limit <= TRY && n as i64 / 4 > w.limit && keys / 4 > n {
                         if other.as_ref().is_none_or(|o| o.1 > most) {
-                            other = Some((access, most));
+                            other = Some((access, most, None));
                         }
                         break;
                     }
@@ -1205,7 +1262,8 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     let Some(b) = best else { return ready(Access::Scan { back: false }, !sorts) };
     let sorted = !sorts || b.sorted.is_some();
     let near = b.near.clone().filter(|_| near && !sorts);
-    Ok(Choice::Ready(Plan { access: reach(b, w, all), sorted, near, rivals, other: other.map(Box::new) }))
+    let lead = b.lead;
+    Ok(Choice::Ready(Plan { access: reach(b, w, all), sorted, near, rivals, lead, other: other.map(Box::new) }))
 }
 /// How the documents are reached through an index.
 fn reach(b: Cand, w: &Want, all: &[M]) -> Access {

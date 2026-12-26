@@ -643,7 +643,7 @@ impl Reader {
         }
         let version = self.maker.version;
         let text = text_of(f.text, version)?;
-        let whole = text.len();
+        let whole = text.clone();
         let text = clean(text, version);
         let mut cut = Words::new(&text, f.lang, version);
         let mut total = 0u32;
@@ -676,7 +676,7 @@ impl Reader {
             let share = 0.5 * x.count as f64 / total as f64 + 0.5;
             // a string that is nothing but the term counts for more
             let term = self.terms.get(t as usize);
-            let alone = if term.len() == whole && term.as_bytes().eq_ignore_ascii_case(&f.text[..whole]) { 1.1 } else { 1.0 };
+            let alone = if term.eq_ignore_ascii_case(&whole) { 1.1 } else { 1.0 };
             if x.score == 0.0 {
                 self.all.push(t);
             }
