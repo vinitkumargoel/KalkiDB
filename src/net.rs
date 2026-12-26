@@ -57,18 +57,18 @@ impl Conn {
             return Ok(false);
         }
         if let Line::New = self.line {
-            let t = srv.tls.as_ref().unwrap(); // or it would have started as Plain
-            self.line = match crate::tls::hello(&buf[..n]) {
-                true => Line::Tls(Box::new(Secure::new(t)?)),
-                false if t.required() => return Ok(false),
-                false => Line::Plain,
+            self.line = match (crate::tls::hello(&buf[..n]), &srv.tls) {
+                (true, Some(t)) => Line::Tls(Box::new(Secure::new(t)?)),
+                (true, None) => return Ok(false), // it would wait for an answer to its greeting
+                (false, Some(t)) if t.mode() == 3 => return Ok(false),
+                (false, _) => Line::Plain,
             };
         }
         match &mut self.line {
             Line::Tls(s) => {
-                if let Some(name) = s.take(&self.sock, &buf[..n], srv.tls.as_ref().unwrap(), v)? {
+                if let Some(cert) = s.take(&self.sock, &buf[..n], srv.tls.as_ref().unwrap(), v)? {
                     // still here: no command can have run before the handshake was over
-                    self.sess.as_mut().unwrap().cert = Some(name);
+                    self.sess.as_mut().unwrap().cert = Some(cert);
                 }
             }
             _ => v.extend_from_slice(&buf[..n]),
@@ -652,8 +652,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         scram: None,
         gone: gone.clone(),
     };
-    let line = if srv.tls.is_some() { Line::New } else { Line::Plain };
-    let c = Conn { sock, line, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, dead: false, held: Mem::default(), gone };
+    let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, dead: false, held: Mem::default(), gone };
     let w = all.iter().min_by_key(|w| w.conns.load(Relaxed)).unwrap();
     w.conns.fetch_add(1, Relaxed);
     w.moved.lock().unwrap().push((c.sock.as_raw_fd() as usize, Box::new(c)));

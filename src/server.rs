@@ -15,7 +15,7 @@ pub fn spec(name: &str) -> Option<Spec> {
     Some(match name {
         "listCommands" => Spec(list_commands, None, false),
         "buildInfo" | "buildinfo" => Spec(build_info, Signed, false),
-        "features" => Spec(features, None, false),
+        "features" => Spec(features, Signed, false),
         "hostInfo" => Spec(host_info, Cluster("hostInfo"), false),
         "getCmdLineOpts" => Spec(cmd_line, Cluster("getCmdLineOpts"), false),
         "serverStatus" => Spec(status::server_status, Cluster("serverStatus"), true),
@@ -248,8 +248,20 @@ fn proc_limit() -> i64 {
 }
 /// The command line as a document, as getCmdLineOpts shows it. Set once the server is ready.
 pub static PARSED: OnceLock<Vec<u8>> = OnceLock::new();
+/// The arguments of this process. Passwords are left out.
+fn arguments() -> Vec<String> {
+    const SECRET: [&str; 4] = ["--tlsCertificateKeyFilePassword", "--tlsClusterPassword", "--sslPEMKeyPassword", "--sslClusterPassword"];
+    let (mut v, mut hide) = (vec![], false);
+    for a in std::env::args() {
+        let secret = a.split_once('=').filter(|(k, _)| SECRET.contains(k)).map(|(k, _)| format!("{k}=<password>"));
+        let next = SECRET.contains(&&a[..]);
+        v.push(if hide { "<password>".into() } else { secret.unwrap_or(a) });
+        hide = next && !hide;
+    }
+    v
+}
 fn cmd_line(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    o.raw(ARRAY, b"argv", &V::array(std::env::args().map(|a| V::str(&a))).b);
+    o.raw(ARRAY, b"argv", &V::array(arguments().iter().map(|a| V::str(a))).b);
     o.doc("parsed", PARSED.get().map_or(EMPTY, |p| p));
     Ok(())
 }

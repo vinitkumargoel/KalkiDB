@@ -140,7 +140,9 @@ fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         status::signed_in(mech, true, Option::None);
         let d = o.begin_el(DOC, b"speculativeAuthenticate");
         let cat = cx.srv.db.catalog()?;
-        let r = if get(s, b"saslStart").is_some() {
+        let r = if get(s, b"saslStart").is_some() && mech == X509 {
+            auth::certificate_step(&cat, cx.sess, opt_str(s, "db").unwrap_or(""), s, o)
+        } else if get(s, b"saslStart").is_some() {
             Scram::start(&cat, opt_str(s, "db").unwrap_or(""), s, o).map(|x| cx.sess.scram = Some(x))
         } else if get(s, b"authenticate").is_some() && opt_str(s, "mechanism") == Some(auth::X509) {
             auth::certificate(&cat, cx.sess, "$external", opt_str(s, "user")).map(|n| put_certified(&n, o))
@@ -167,12 +169,12 @@ fn put_certified(name: &str, o: &mut Vec<u8>) {
     o.str("user", name);
 }
 fn authenticate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    match opt_str(cx.body, "mechanism") {
-        Some(auth::X509) => {}
-        _ => return auth::auth_failed(),
+    cx.fields(&[("mechanism", "s!"), ("user", "s")])?;
+    if opt_str(cx.body, "mechanism") != Some(X509) {
+        return auth::auth_failed();
     }
     status::signed_in(X509, false, Option::None);
-    let n = auth::certificate(&*cx.srv.db.catalog()?, cx.sess, cx.db, opt_str(cx.body, "user")).inspect_err(|e| failed(cx.sess.cert.as_deref().unwrap_or("no certificate"), &cx.sess.who.addr, e))?;
+    let n = auth::certificate(&*cx.srv.db.catalog()?, cx.sess, cx.db, opt_str(cx.body, "user")).inspect_err(|e| failed(cx.sess.cert.as_ref().map_or("no certificate", |c| &c.name), &cx.sess.who.addr, e))?;
     status::signed_in(X509, false, Some(true));
     put_certified(&n, o);
     Ok(())
@@ -187,6 +189,11 @@ fn failed(who: &str, addr: &str, e: &Err) {
 fn sasl_start(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.sess.scram = None;
     status::signed_in(opt_str(cx.body, "mechanism").unwrap_or(""), false, Option::None);
+    if opt_str(cx.body, "mechanism") == Some(X509) {
+        auth::certificate_step(&*cx.srv.db.catalog()?, cx.sess, cx.db, cx.body, o)?;
+        status::signed_in(X509, false, Some(true));
+        return Ok(());
+    }
     cx.sess.scram = Some(Scram::start(&*cx.srv.db.catalog()?, cx.db, cx.body, o)?);
     Ok(())
 }
@@ -207,6 +214,9 @@ fn sasl_continue(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn logout(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let cat = cx.srv.db.catalog()?;
+    if cx.db == "$external" && cx.sess.ids == [auth::BY_CERT] {
+        cx.sess.ids.clear();
+    }
     let gone: Vec<_> = cat.users.iter().filter(|u| u.db == cx.db).map(|u| u.id).collect();
     cx.sess.ids.retain(|id| !gone.contains(id));
     cx.sess.users.retain(|u| u.1 != cx.db);
@@ -555,7 +565,7 @@ pub fn source(cx: &mut Cx, name: &str, e: &El, from: Option<&str>) -> Res<Vec<u8
         "$querySettings" => state::list_settings(&mut o),
         "$currentOp" => {
             let all = opt_bool(e.v, "allUsers", false);
-            if all || cx.srv.auth && cx.sess.users.is_empty() {
+            if all || cx.srv.auth && cx.sess.users.is_empty() && !users::nobody(cx) {
                 cx.need(On::Cluster, "inprog")?;
             }
             for i in ops(cx, all) {

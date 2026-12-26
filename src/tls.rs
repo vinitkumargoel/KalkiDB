@@ -10,27 +10,103 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig, ServerConnection, SignatureScheme, SupportedProtocolVersion};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Arc, RwLock};
+
+/// How many clients have to encrypt: the values of tlsMode and those of its older name, sslMode.
+pub const MODES: [&str; 4] = ["disabled", "allowTLS", "preferTLS", "requireTLS"];
+pub const OLD_MODES: [&str; 4] = ["disabled", "allowSSL", "preferSSL", "requireSSL"];
+const VERSIONS: [&str; 4] = ["TLS1_0", "TLS1_1", "TLS1_2", "TLS1_3"];
 
 /// What the command line asks for.
 #[derive(Default, Clone)]
 pub struct Options {
-    /// disabled, allowTLS, preferTLS or requireTLS
+    /// One of MODES
     pub mode: String,
     /// PEM file with the server's certificate chain and private key
     pub cert: String,
+    /// What the private key is locked with
+    pub password: String,
     pub ca: String,
     pub crl: String,
+    /// The certificate for other members and who signs theirs. A client is checked against that authority when there is one.
+    pub member: String,
+    pub member_password: String,
+    pub member_ca: String,
     /// Clients may come without a certificate.
     pub optional: bool,
     /// Clients may come with a certificate that does not hold, but cannot sign in with it.
     pub invalid: bool,
-    pub no_12: bool,
-    pub no_13: bool,
+    /// Accepted for its name's sake: this server never looks at the host names of clients.
+    pub hosts: bool,
+    /// Lists of VERSIONS: switched off, and noted in the log
+    pub off: Option<String>,
+    pub log: Option<String>,
+}
+impl Options {
+    /// Takes one option of the command line. None: it is not about encryption.
+    pub fn set(&mut self, k: &str, val: &mut dyn FnMut() -> String) -> Option<Result<(), String>> {
+        // each has an older name that says ssl
+        let old = k.starts_with("--ssl");
+        let k = match k.strip_prefix("--tls").or_else(|| k.strip_prefix("--ssl"))? {
+            "PEMKeyFile" if old => "CertificateKeyFile",
+            "PEMKeyPassword" if old => "CertificateKeyFilePassword",
+            "CertificateKeyFile" | "CertificateKeyFilePassword" if old => return None,
+            k => k,
+        };
+        match k {
+            "Mode" => {
+                let v = val();
+                let names = if old { &OLD_MODES } else { &MODES };
+                match names.iter().position(|m| *m == v) {
+                    Some(i) => self.mode = MODES[i].into(),
+                    None => return Some(Err(format!("--{}Mode does not know '{v}'; use {}", if old { "ssl" } else { "tls" }, names.join(", ")))),
+                }
+            }
+            "CertificateKeyFile" => self.cert = val(),
+            "CertificateKeyFilePassword" => self.password = val(),
+            "CAFile" => self.ca = val(),
+            "CRLFile" => self.crl = val(),
+            "ClusterFile" => self.member = val(),
+            "ClusterPassword" => self.member_password = val(),
+            "ClusterCAFile" => self.member_ca = val(),
+            "AllowConnectionsWithoutCertificates" => self.optional = true,
+            "AllowInvalidCertificates" => self.invalid = true,
+            "AllowInvalidHostnames" => self.hosts = true,
+            "DisabledProtocols" => self.off = Some(val()),
+            "LogVersions" if !old => self.log = Some(val()),
+            _ => return None,
+        }
+        Some(Ok(()))
+    }
+    /// The options as MongoDB's configuration file names them, without the passwords.
+    pub fn shown(&self, o: &mut Vec<u8>) {
+        use crate::bson::Write;
+        let hidden = |s: &str| if s.is_empty() { "" } else { "<password>" }.to_string();
+        let text = [
+            ("CAFile", self.ca.clone()),
+            ("CRLFile", self.crl.clone()),
+            ("certificateKeyFile", self.cert.clone()),
+            ("certificateKeyFilePassword", hidden(&self.password)),
+            ("clusterCAFile", self.member_ca.clone()),
+            ("clusterFile", self.member.clone()),
+            ("clusterPassword", hidden(&self.member_password)),
+            ("disabledProtocols", self.off.clone().unwrap_or_default()),
+            ("logVersions", self.log.clone().unwrap_or_default()),
+            ("mode", self.mode.clone()),
+        ];
+        text[..2].iter().filter(|x| !x.1.is_empty()).for_each(|(k, v)| o.str(k, v));
+        [("allowConnectionsWithoutCertificates", self.optional), ("allowInvalidCertificates", self.invalid), ("allowInvalidHostnames", self.hosts)].iter().filter(|x| x.1).for_each(|(k, _)| o.bool(k, true));
+        text[2..].iter().filter(|x| !x.1.is_empty()).for_each(|(k, v)| o.str(k, v));
+    }
+    fn is_off(&self, version: &str) -> bool {
+        self.off.as_ref().is_some_and(|l| l.split(',').any(|x| x == version))
+    }
 }
 pub struct Tls {
     pub opts: Options,
+    /// Which of MODES holds now
+    mode: AtomicU8,
     now: RwLock<Loaded>,
     /// Handshakes finished with TLS 1.2 and 1.3.
     pub done: [AtomicU64; 2],
@@ -71,61 +147,141 @@ fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
     let v = CertificateDer::pem_file_iter(path).and_then(|i| i.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{path}: {e}"))?;
     if v.is_empty() { Err(format!("{path}: no certificate in this file")) } else { Ok(v) }
 }
+/// The private key in a file.
+fn key(path: &str, password: &str) -> Result<PrivateKeyDer<'static>, String> {
+    let e = match PrivateKeyDer::from_pem_file(path) {
+        Ok(k) => return Ok(k),
+        Err(e) => e,
+    };
+    let pem = std::fs::read(path).unwrap_or_default();
+    if !String::from_utf8_lossy(&pem).contains("ENCRYPTED") {
+        return Err(format!("{path}: private key: {e}"));
+    }
+    if password.is_empty() {
+        return Err(format!("{path}: the key is locked: --tlsCertificateKeyFilePassword is needed"));
+    }
+    unlock(&pem, password).ok_or_else(|| format!("{path}: the password does not open the key"))
+}
+/// Opens a private key that is locked with a password. The TLS library does not read those, but the one below it does.
+fn unlock(pem: &[u8], password: &str) -> Option<PrivateKeyDer<'static>> {
+    use aws_lc_sys::*;
+    let password = std::ffi::CString::new(password).ok()?;
+    let (mut data, mut len) = (std::ptr::null_mut(), 0);
+    // SAFETY: every pointer is checked or allowed to be null, and what was made here is freed here. Without a callback the
+    // password is read as text that ends with a zero.
+    unsafe {
+        let file = BIO_new_mem_buf(pem.as_ptr().cast(), pem.len() as _);
+        let key = PEM_read_bio_PrivateKey(file, std::ptr::null_mut(), None, password.as_ptr().cast_mut().cast());
+        BIO_free(file);
+        if key.is_null() {
+            return None;
+        }
+        let mut out = std::mem::zeroed();
+        CBB_init(&mut out, 0);
+        if EVP_marshal_private_key(&mut out, key) != 1 || CBB_finish(&mut out, &mut data, &mut len) != 1 {
+            CBB_cleanup(&mut out);
+        }
+        EVP_PKEY_free(key);
+        if data.is_null() {
+            return None;
+        }
+        let der = std::slice::from_raw_parts(data, len).to_vec();
+        OPENSSL_free(data.cast());
+        Some(PrivateKeyDer::Pkcs8(der.into()))
+    }
+}
+/// The authorities that this machine trusts.
+fn system_ca() -> Result<String, String> {
+    let given = std::env::var("SSL_CERT_FILE").ok();
+    let places = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"];
+    given.into_iter().chain(places.map(String::from)).find(|p| std::path::Path::new(p).exists()).ok_or("tlsUseSystemCA: this system has no list of authorities".into())
+}
 fn load(o: &Options) -> Result<Loaded, String> {
     let provider: Arc<CryptoProvider> = Arc::new(aws_lc_rs::default_provider());
     let chain = certs(&o.cert)?;
-    let key = PrivateKeyDer::from_pem_file(&o.cert).map_err(|e| match std::fs::read_to_string(&o.cert) {
-        Ok(t) if t.contains("ENCRYPTED") => format!("{}: keys protected by a password are not supported; remove it with: openssl pkey -in <file> -out <file>", o.cert),
-        _ => format!("{}: private key: {e}", o.cert),
-    })?;
+    let own = key(&o.cert, &o.password)?;
+    let about = describe(&chain[0]).ok_or_else(|| format!("{}: the certificate cannot be read", o.cert))?;
+    in_time(&o.cert, &about)?;
+    if !o.member.is_empty() {
+        let c = describe(&certs(&o.member)?[0]).ok_or_else(|| format!("{}: the certificate cannot be read", o.member))?;
+        in_time(&o.member, &c)?;
+        key(&o.member, &o.member_password)?;
+    }
     let mut roots = RootCertStore::empty();
-    for c in certs(&o.ca)? {
-        roots.add(c).map_err(|e| format!("{}: {e}", o.ca))?;
+    let ca = if !o.member_ca.is_empty() { o.member_ca.clone() } else if !o.ca.is_empty() { o.ca.clone() } else { system_ca()? };
+    let list = certs(&ca)?;
+    if o.ca.is_empty() && o.member_ca.is_empty() {
+        roots.add_parsable_certificates(list); // not ours to correct
+    } else {
+        for c in list {
+            roots.add(c).map_err(|e| format!("{ca}: {e}"))?;
+        }
+    }
+    if !o.member_ca.is_empty() && !o.ca.is_empty() {
+        certs(&o.ca)?; // it has to be there, though no connection leads from here to where it would count
     }
     let mut check = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone());
     if !o.crl.is_empty() {
         let v = CertificateRevocationListDer::pem_file_iter(&o.crl).and_then(|i| i.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{}: {e}", o.crl))?;
-        check = check.with_crls(v);
+        if v.is_empty() {
+            return Err(format!("{}: no list of revoked certificates in this file", o.crl));
+        }
+        check = check.with_crls(v).enforce_revocation_expiration();
     }
     if o.optional {
         check = check.allow_unauthenticated();
     }
-    let check = check.build().map_err(|e| format!("{}: {e}", if o.crl.is_empty() { &o.ca } else { &o.crl }))?;
+    let check = check.build().map_err(|e| format!("{}: {e}", if o.crl.is_empty() { &ca } else { &o.crl }))?;
     let mut versions: Vec<&'static SupportedProtocolVersion> = vec![];
-    if !o.no_13 {
+    if !o.is_off("TLS1_3") {
         versions.push(&rustls::version::TLS13);
     }
-    if !o.no_12 {
+    if !o.is_off("TLS1_2") {
         versions.push(&rustls::version::TLS12);
     }
-    let (subject, expires) = describe(&chain[0]).ok_or_else(|| format!("{}: the certificate cannot be read", o.cert))?;
     let asked: Arc<dyn ClientCertVerifier> = if o.invalid { Arc::new(Lenient(check.clone())) } else { check.clone() };
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&versions)
         .map_err(|e| format!("--tlsDisabledProtocols: {e}"))?
         .with_client_cert_verifier(asked)
-        .with_single_cert(chain, key)
+        .with_single_cert(chain, own)
         .map_err(|e| format!("{}: {e}", o.cert))?;
-    Ok(Loaded { config: Arc::new(config), check, subject, expires })
+    Ok(Loaded { config: Arc::new(config), check, subject: about.name, expires: about.end })
+}
+fn in_time(path: &str, c: &Cert) -> Result<(), String> {
+    let now = crate::exec::now_ms();
+    if now < c.start || now > c.end { Err(format!("{path}: the certificate {}", if now > c.end { "has expired" } else { "does not count yet" })) } else { Ok(()) }
 }
 impl Tls {
     /// None when connections are not to be encrypted.
     pub fn new(opts: Options) -> Result<Option<Tls>, String> {
+        for (k, l) in [("--tlsDisabledProtocols", &opts.off), ("--tlsLogVersions", &opts.log)] {
+            let l = l.as_deref().unwrap_or("");
+            if let Some(x) = l.split(',').find(|x| !l.is_empty() && !(l == "none" && k == "--tlsDisabledProtocols") && !VERSIONS.contains(x)) {
+                return Err(format!("{k} does not know '{x}'; use {}", VERSIONS.join(", ")));
+            }
+        }
+        let files = [&opts.cert, &opts.ca, &opts.crl, &opts.member, &opts.member_ca];
         match &opts.mode[..] {
-            "" | "disabled" if opts.cert.is_empty() && opts.ca.is_empty() => return Ok(None),
+            "" if files.iter().all(|f| f.is_empty()) => return Ok(None),
             "" => return Err("--tlsMode is required when a certificate is given".into()),
-            "disabled" => return Ok(None),
-            "allowTLS" | "preferTLS" | "requireTLS" => {}
-            m => return Err(format!("--tlsMode does not know '{m}'; use disabled, allowTLS, preferTLS or requireTLS")),
+            "disabled" => {
+                for f in files.into_iter().filter(|f| !f.is_empty()) {
+                    std::fs::File::open(f).map_err(|e| format!("{f}: {e}"))?;
+                }
+                return Ok(None);
+            }
+            _ => {}
         }
         if opts.cert.is_empty() {
             return Err("--tlsMode needs --tlsCertificateKeyFile".into());
         }
-        if opts.ca.is_empty() {
+        if opts.ca.is_empty() && !crate::params::on("tlsUseSystemCA") {
             return Err("--tlsMode needs --tlsCAFile: without it there is nothing to check clients' certificates against".into());
         }
         let now = RwLock::new(load(&opts)?);
-        Ok(Some(Tls { opts, now, done: Default::default() }))
+        let mode = AtomicU8::new(MODES.iter().position(|m| *m == opts.mode).unwrap_or(0) as u8);
+        Ok(Some(Tls { opts, mode, now, done: Default::default() }))
     }
     /// Reads the files again, for new connections. Keeps what it has when they do not hold.
     pub fn reload(&self) -> Result<(), String> {
@@ -138,11 +294,18 @@ impl Tls {
         let n = self.now.read().unwrap();
         (n.subject.clone(), n.expires)
     }
-    pub fn mode(&self) -> &str {
-        &self.opts.mode
+    /// The place of the current mode in MODES.
+    pub fn mode(&self) -> usize {
+        self.mode.load(Relaxed) as usize
     }
-    pub fn required(&self) -> bool {
-        self.opts.mode == "requireTLS"
+    pub fn set_mode(&self, m: usize) {
+        self.mode.store(m as u8, Relaxed);
+    }
+    /// Would a member of the server's own cluster have this name? They share its organization, unit and domain.
+    pub fn is_member(&self, name: &str) -> bool {
+        let part = |n: &str| -> Vec<String> { parts(n).into_iter().filter(|p| ["O=", "OU=", "DC="].iter().any(|k| p.starts_with(k))).collect() };
+        let (own, theirs) = (part(&self.now.read().unwrap().subject), part(name));
+        !own.is_empty() && own.iter().all(|p| theirs.contains(p))
     }
 }
 
@@ -164,7 +327,7 @@ impl Secure {
     }
     /// Takes in what came from the socket and adds what it says to `out`. Gives the client's name once, when its
     /// certificate has been checked.
-    pub fn take(&mut self, sock: &TcpStream, mut p: &[u8], t: &Tls, out: &mut Vec<u8>) -> io::Result<Option<String>> {
+    pub fn take(&mut self, sock: &TcpStream, mut p: &[u8], t: &Tls, out: &mut Vec<u8>) -> io::Result<Option<Box<Cert>>> {
         while !p.is_empty() {
             self.conn.read_tls(&mut p)?;
             let r = self.conn.process_new_packets();
@@ -187,11 +350,16 @@ impl Secure {
             return Ok(None);
         }
         self.ready = true;
-        t.done[(self.conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3)) as usize].fetch_add(1, Relaxed);
+        let v = (self.conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3)) as usize;
+        t.done[v].fetch_add(1, Relaxed);
+        if t.opts.log.as_ref().is_some_and(|l| l.split(',').any(|x| x == VERSIONS[v + 2])) {
+            let from = sock.peer_addr().map_or("a client that has left".into(), |a| a.to_string());
+            crate::server::say('I', "NETWORK", &format!("connection from {from} uses {}", VERSIONS[v + 2]));
+        }
         let Some([me, rest @ ..]) = self.conn.peer_certificates() else { return Ok(None) };
         // one that was let in without holding is no proof of anything
         let holds = !t.opts.invalid || self.check.verify_client_cert(me, rest, UnixTime::now()).is_ok();
-        Ok(describe(me).filter(|_| holds).map(|x| x.0))
+        Ok(describe(me).filter(|_| holds).map(Box::new))
     }
     /// Sends what is encrypted already.
     fn push(&mut self, mut sock: &TcpStream) -> io::Result<()> {
@@ -357,24 +525,84 @@ fn escape(t: &str) -> String {
     }
     o
 }
-/// A certificate's subject and its last moment, in milliseconds since 1970.
-fn describe(cert: &[u8]) -> Option<(String, i64)> {
+/// The parts of a name written like that, without the spaces around them.
+fn parts(name: &str) -> Vec<String> {
+    let (mut v, mut quoted) = (vec![String::new()], false);
+    for c in name.chars() {
+        match c {
+            ',' if !quoted => v.push(String::new()),
+            _ => v.last_mut().unwrap().push(c),
+        }
+        quoted = c == '\\' && !quoted;
+    }
+    v.iter().map(|p| p.trim().to_string()).collect()
+}
+/// What counts of a certificate.
+#[derive(Clone)]
+pub struct Cert {
+    pub name: String,
+    /// When it counts, in milliseconds since 1970
+    start: i64,
+    end: i64,
+    /// The roles that the authority has written into it: (name, database)
+    pub roles: Vec<(String, String)>,
+}
+/// Where MongoDB looks for roles: 1.3.6.1.4.1.34601.2.1.1
+const ROLES: &str = "1.3.6.1.4.1.34601.2.1.1";
+fn describe(cert: &[u8]) -> Option<Cert> {
     let (_, cert, _) = der(cert)?;
     let (_, mut p, _) = der(cert)?;
     if p.first() == Some(&0xA0) {
         p = der(p)?.2; // the version
     }
-    let mut parts = [&[][..]; 5]; // serial number, algorithm, issuer, validity, subject
+    let mut parts = [&[][..]; 6]; // serial number, algorithm, issuer, validity, subject, key
     for x in &mut parts {
         (_, *x, p) = der(p)?;
     }
-    let (_, _, end) = der(parts[3])?;
-    let (tag, end, _) = der(end)?;
-    let digits: Vec<i64> = end.iter().filter(|b| b.is_ascii_digit()).map(|b| (b - b'0') as i64).collect();
+    let (tag, start, rest) = der(parts[3])?;
+    let start = moment(tag, start)?;
+    let (tag, end, _) = der(rest)?;
+    let mut c = Cert { name: name(parts[4])?, start, end: moment(tag, end)?, roles: vec![] };
+    while !p.is_empty() {
+        let (tag, x, rest) = der(p)?;
+        p = rest;
+        if tag == 0xA3 {
+            c.roles = roles(der(x)?.1)?;
+        }
+    }
+    Some(c)
+}
+/// The roles in a certificate's extensions: a set of pairs of texts.
+fn roles(mut all: &[u8]) -> Option<Vec<(String, String)>> {
+    let mut v = vec![];
+    while !all.is_empty() {
+        let (_, one, rest) = der(all)?;
+        all = rest;
+        let (_, id, mut value) = der(one)?;
+        if oid(id) != ROLES {
+            continue;
+        }
+        if value.first() == Some(&1) {
+            value = der(value)?.2; // whether it is critical
+        }
+        let mut set = der(der(value)?.1)?.1;
+        while !set.is_empty() {
+            let (_, pair, rest) = der(set)?;
+            set = rest;
+            let (a, role, more) = der(pair)?;
+            let (b, db, _) = der(more)?;
+            v.push((text(a, role)?, text(b, db)?));
+        }
+    }
+    Some(v)
+}
+/// A time in a certificate, in milliseconds since 1970.
+fn moment(tag: u8, t: &[u8]) -> Option<i64> {
+    let digits: Vec<i64> = t.iter().filter(|b| b.is_ascii_digit()).map(|b| (b - b'0') as i64).collect();
     let (year, rest) = digits.split_at_checked(if tag == 0x17 { 2 } else { 4 })?;
     let year = year.iter().fold(0, |a, b| a * 10 + b);
     let year = if tag != 0x17 { year } else if year < 50 { year + 2000 } else { year + 1900 };
     let two = |i: usize| Some(rest.get(i * 2)? * 10 + rest.get(i * 2 + 1)?);
     let days = crate::date::days(year, two(0)?, two(1)?);
-    Some((name(parts[4])?, (((days * 24 + two(2)?) * 60 + two(3)?) * 60 + two(4)?) * 1000))
+    Some((((days * 24 + two(2)?) * 60 + two(3)?) * 60 + two(4)?) * 1000)
 }

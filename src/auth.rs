@@ -173,8 +173,11 @@ fn text(d: &[u8]) -> Res<String> {
 impl Scram {
     pub fn start(cat: &Catalog, db: &str, body: &[u8], o: &mut Vec<u8>) -> Res<Scram> {
         let mech = match opt_str(body, "mechanism") {
-            Some(X509) => return auth_failed(), // it has a command of its own
-            Some(m) => Mech::of(m).filter(|m| params::admits(m.name())).map_or_else(|| err(334, format!("Received authentication for mechanism {m} which is unknown or not enabled")), Ok)?,
+            Some(m) => match Mech::of(m) {
+                Some(m) if params::admits(m.name()) => m,
+                Some(_) => return auth_failed(),
+                None => return err(334, format!("Received authentication for mechanism {m} which is unknown or not enabled")),
+            },
             None if get(body, b"mechanism").is_some() => return err(TYPE, "BSON field 'saslStart.mechanism' is the wrong type, expected type 'string'"),
             None => return err(40414, "BSON field 'saslStart.mechanism' is missing but a required field"),
         };
@@ -330,18 +333,45 @@ pub fn signed_in(cat: &Catalog, sess: &mut Session, who: (String, String)) -> Re
     sess.ver = 0;
     Ok(())
 }
+/// The id of someone whose certificate gives the rights: no user has it.
+pub const BY_CERT: [u8; 16] = [0; 16];
 /// Signs in with the certificate that the connection was made with.
 pub fn certificate(cat: &Catalog, sess: &mut Session, db: &str, asked: Option<&str>) -> Res<String> {
-    let Some(name) = sess.cert.clone().filter(|n| db == "$external" && params::admits(X509) && asked.is_none_or(|a| a.is_empty() || a == n)) else { return auth_failed() };
+    let Some(c) = sess.cert.as_ref().filter(|c| db == "$external" && params::admits(X509) && asked.is_none_or(|a| a.is_empty() || a == c.name)) else { return auth_failed() };
+    let name = c.name.clone();
+    if !c.roles.is_empty() {
+        if sess.ids.iter().any(|id| *id != BY_CERT) {
+            return auth_failed(); // a connection has one user at a time
+        }
+        (sess.users, sess.ids, sess.ver) = (vec![(name.clone(), db.into())], vec![BY_CERT], 0);
+        return Ok(name);
+    }
     if !cat.users.iter().any(|u| u.db == db && u.name == name) {
         return err(11, format!("Could not find user \"{name}\" for db \"$external\""));
     }
     signed_in(cat, sess, (name.clone(), db.into()))?;
     Ok(name)
 }
+/// Signs in with the certificate by saslStart: the one step is empty, because the handshake has proved it all.
+pub fn certificate_step(cat: &Catalog, sess: &mut Session, db: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    if db != "$external" {
+        return err(334, format!("Unsupported mechanism '{X509}' on authentication database '{db}'"));
+    }
+    if !text(body)?.is_empty() {
+        return auth_failed();
+    }
+    certificate(cat, sess, db, None)?;
+    o.i32("conversationId", 1);
+    o.bool("done", true);
+    o.raw(BIN, b"payload", &payload(b""));
+    Ok(())
+}
 /// The ways in which a user can sign in, as saslSupportedMechs asks for them.
 pub fn mechs(cat: &Catalog, name: &str) -> Res<Vec<&'static str>> {
     let Some((db, user)) = name.split_once('.') else { return bad("UserName must contain a '.' separated database.user pair") };
+    if db == "$external" && params::admits(X509) {
+        return Ok(vec![X509]);
+    }
     Ok(match cat.users.iter().find(|u| u.db == db && u.name == user) {
         Some(u) => u.mechs().into_iter().filter(|m| params::admits(m)).collect(),
         None => Mech::ALL.map(Mech::name).into_iter().filter(|m| params::admits(m)).collect(), // no telling that there is no such user

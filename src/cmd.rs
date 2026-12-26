@@ -63,6 +63,8 @@ pub struct Server {
     pub auth: bool,
     pub port: u16,
     pub tls: Option<Tls>,
+    /// There is or was a user since the start: the first one can no longer be made without signing in.
+    pub settled: AtomicBool,
     pub cursors: Mutex<HashMap<i64, Box<Cur>>>,
     pub ops: Mutex<BTreeMap<i64, Arc<OpInfo>>>,
     pub next_op: AtomicI64,
@@ -86,7 +88,9 @@ impl Server {
         format!("{}:{}", admin::host(), self.port)
     }
     pub fn new(db: Arc<Db>, auth: bool, port: u16, tls: Option<Tls>, max_conns: i64) -> Server {
+        let settled = AtomicBool::new(db.catalog().is_ok_and(|c| !c.users.is_empty()));
         Server {
+            settled,
             db,
             auth,
             port,
@@ -170,10 +174,11 @@ pub struct Session {
     pub client: IpAddr,
     pub server: IpAddr,
     pub local: bool,
-    /// The name in the client's certificate, once that has been checked.
-    pub cert: Option<String>,
+    /// The client's certificate, once that has been checked.
+    pub cert: Option<Box<crate::tls::Cert>>,
     pub users: Vec<(String, String)>,
-    /// The ids of those users: one that was dropped and made again is someone else.
+    /// The ids of those users: one that was dropped and made again is someone else. BY_CERT: the certificate itself gives
+    /// the rights, and there is no such user.
     pub ids: Vec<[u8; 16]>,
     pub privs: Vec<Priv>,
     pub ver: u64,
@@ -562,6 +567,9 @@ pub fn shown(name: &str, body: &[u8]) -> Vec<u8> {
 }
 
 fn roles_of(cat: &Catalog, s: &Session) -> Vec<(String, String)> {
+    if s.ids == [auth::BY_CERT] {
+        return s.cert.as_ref().map_or(vec![], |c| c.roles.clone());
+    }
     cat.users.iter().filter(|u| s.ids.contains(&u.id)).flat_map(|u| u.roles.clone()).collect()
 }
 impl<'a> Cx<'a> {
@@ -614,15 +622,17 @@ impl<'a> Cx<'a> {
         if self.sess.ver != v {
             let cat = self.srv.db.catalog()?;
             let s = &mut *self.sess;
-            s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
-            s.users = s.ids.iter().filter_map(|id| cat.users.iter().find(|u| u.id == *id)).map(|u| (u.name.clone(), u.db.clone())).collect();
+            if s.ids != [auth::BY_CERT] {
+                s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
+                s.users = s.ids.iter().filter_map(|id| cat.users.iter().find(|u| u.id == *id)).map(|u| (u.name.clone(), u.db.clone())).collect();
+            }
             s.privs = rights::privileges(&cat, &roles_of(&cat, s));
             self.sess.ver = v;
         }
         Ok(())
     }
     pub fn may(&self, on: &On, act: &str) -> bool {
-        !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a))
+        !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a)) || users::nobody(self) && matches!(act, "grantRole" | "listDatabases" | "replSetGetStatus")
     }
     /// The roles given to the signed-in users.
     pub fn roles(&self) -> Res<Vec<(String, String)>> {
@@ -645,7 +655,7 @@ impl<'a> Cx<'a> {
         let c = self.arg.as_str().unwrap_or("");
         match n {
             Need::None => Ok(()),
-            Need::Signed if self.sess.users.is_empty() => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),
+            Need::Signed if self.sess.users.is_empty() && !users::nobody(self) => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),
             Need::Signed => Ok(()),
             Need::Ns(a) => self.need(On::Ns(self.db, c), a),
             Need::Db(a) => self.need(On::Db(self.db), a),

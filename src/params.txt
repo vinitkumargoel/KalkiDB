@@ -77,6 +77,7 @@ tcpFastOpenClient b s true
 tcpFastOpenQueueSize i s 1024
 tcpFastOpenServer b s true
 tlsMode s re disabled
+tlsUseSystemCA b se false
 tlsWithholdClientCertificate b s false
 tlsX509ExpirationWarningThresholdDays i s 30
 traceExceptions b sr false
