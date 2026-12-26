@@ -318,6 +318,16 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("sandpiperdb/segmentsCleaned", srv.db.cleaned.load(Relaxed) as i64);
     put("sandpiperdb/flushes", srv.db.log.fsyncs.load(Relaxed) as i64);
     put("sandpiperdb/openCursors", open.len() as i64);
+    if srv.repl.is_some() {
+        let s = &srv.db.sessions;
+        let (_, open, idle) = s.count();
+        put("transactions/currentOpen", open as i64);
+        put("transactions/currentActive", (open - idle) as i64);
+        put("transactions/currentInactive", idle as i64);
+        put("transactions/totalAborted", s.aborted.load(Relaxed) as i64);
+        put("transactions/totalCommitted", s.committed.load(Relaxed) as i64);
+        put("transactions/totalStarted", s.started.load(Relaxed) as i64);
+    }
     use_of_machine(&mut v);
     if wants("indexStats") || wants("catalogStats") {
         catalog(srv, wants("indexStats"), &mut v)?;
@@ -351,6 +361,11 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     x.end(d);
     v.insert("metrics/commands", V::new(DOC, &x));
     SHAPE.lines().filter(|l| wants(&l[..l.find('{').unwrap_or(0)])).for_each(|l| section(l, &v, o));
+    if let Some(r) = srv.repl.as_ref().filter(|_| wants("repl")) {
+        let d = o.begin_el(DOC, b"repl");
+        r.hello(srv, false, o);
+        o.end(d);
+    }
     Ok(())
 }
 pub const READS: &[&str] = &["find", "getMore", "aggregate", "count", "distinct"];

@@ -27,6 +27,8 @@ struct Part {
 pub struct Ids {
     pub loc: Vec<u64>,
     free: Vec<u32>,
+    /// Another member chose the record ids, so `free` has yet to be worked out.
+    loose: bool,
     parts: Vec<Part>,
     pub count: usize,
 }
@@ -77,18 +79,26 @@ impl Ids {
     }
     /// The record id the next new document will get. Freed ids are reused only once they are plentiful, so that small
     /// collections list in insertion order.
-    pub fn next_rid(&self) -> u32 {
+    pub fn next_rid(&mut self) -> u32 {
+        if self.loose {
+            self.loose = false;
+            self.free = (0..self.loc.len() as u32).rev().filter(|&r| self.loc[r as usize] == 0).collect();
+        }
         match self.free.last() {
             Some(&r) if self.free.len() > 1024 + self.count / 4 => r,
             _ => self.loc.len() as u32,
         }
     }
-    /// Adds a document stored at off under next_rid().
+    /// Adds a document stored at off, under next_rid() or an id chosen elsewhere.
     pub fn add(&mut self, rid: u32, hash: u64, off: u64) {
         if rid as usize == self.loc.len() {
             self.loc.push(0);
-        } else {
+        } else if self.free.last() == Some(&rid) {
             self.free.pop();
+        } else {
+            self.loose = true;
+            self.free = vec![];
+            self.loc.resize(self.loc.len().max(rid as usize + 1), 0);
         }
         self.loc[rid as usize] = split(hash).0 << OFF_BITS | off >> 3;
         self.link(rid, split(hash).1);
@@ -135,7 +145,9 @@ impl Ids {
         }
         p.count -= 1;
         self.loc[rid as usize] = 0;
-        self.free.push(rid);
+        if !self.loose {
+            self.free.push(rid);
+        }
         self.count -= 1;
         if self.count == 0 {
             *self = Ids::default();
@@ -364,6 +376,15 @@ impl Index {
             key.extend_from_slice(&rid.to_be_bytes());
             self.tree.insert(key);
         }
+    }
+    /// Records under a key.
+    pub fn holders(&self, key: &[u8]) -> Vec<u32> {
+        let (mut b, mut p, mut v) = (vec![], self.tree.seek(key), vec![]);
+        while self.tree.read(p, &mut b) && b.starts_with(key) && b.len() == key.len() + 4 {
+            v.push(u32::from_be_bytes(b[key.len()..].try_into().unwrap()));
+            p = self.tree.next(p);
+        }
+        v
     }
     /// Folds in what a document's keys said about types and shape.
     pub fn note(&mut self, k: &Keys) {

@@ -1261,7 +1261,7 @@ impl Agg {
             a.pipe = Pipe::new(stages);
             return Ok(a);
         }
-        let find = |env: &Env, n: &str| env.db.any(&format!("{}.{n}", env.dbname));
+        let find = |env: &Env, n: &str| crate::exec::find_any(env.db, env.run, &format!("{}.{n}", env.dbname));
         let mut coll = from.map(|n| find(env, n)).transpose()?.flatten();
         let mut depth = 0;
         while let Some(v) = coll.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {
@@ -1301,7 +1301,7 @@ impl Agg {
             && let Some(Stage::Group(Key::Ex(Ex::Const(id)), acc)) = stages.first()
             && acc.iter().all(|a| a.op == "$sum" && matches!(&a.arg, Ex::Const(v) if v.el().is_int()))
         {
-            let n = c.look()?.ids.count as i64;
+            let n = crate::exec::total(env.db, &c, env.run)?;
             let id = id.clone();
             let mut d = vec![];
             if n > 0 {

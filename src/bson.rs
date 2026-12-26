@@ -123,28 +123,34 @@ impl<'a> Iterator for Iter<'a> {
     }
 }
 
+/// What keeps a document from being taken.
+#[derive(Debug, PartialEq)]
+pub enum Fault {
+    /// It isn't BSON: whatever sent it can't be trusted to have meant anything.
+    Broken,
+    Deep,
+    /// Code with a scope, which has no use here.
+    Scope,
+}
 /// Checks that p starts with a well-formed document and returns it.
-pub fn validate(p: &[u8], depth: usize) -> Option<&[u8]> {
-    if p.len() < 5 || depth > MAX_DEPTH {
-        return None;
+pub fn validate(p: &[u8], depth: usize) -> Result<&[u8], Fault> {
+    if depth > MAX_DEPTH {
+        return Err(Fault::Deep);
     }
-    let n = rd32(p) as usize;
+    let n = p.first_chunk().map_or(0, |n| u32::from_le_bytes(*n) as usize);
     if n < 5 || n > p.len() || p[n - 1] != 0 {
-        return None;
+        return Err(Fault::Broken);
     }
     let mut it = iter(p);
     while let Some(e) = it.next() {
-        if e.t == DOC || e.t == ARRAY {
-            // the inner size must fill the element exactly
-            if validate(e.v, depth + 1)?.len() != e.v.len() {
-                return None;
-            }
+        if (e.t == DOC || e.t == ARRAY) && validate(e.v, depth + 1)?.len() != e.v.len() || e.t == BOOL && e.v[0] > 1 {
+            return Err(Fault::Broken); // the inner size must fill the element exactly
         }
-        if e.t == BOOL && e.v[0] > 1 || e.t == CODEWS {
-            return None; // scoped code has no use here
+        if e.t == CODEWS {
+            return Err(Fault::Scope);
         }
     }
-    it.rest.is_empty().then_some(&p[..n])
+    if it.rest.is_empty() { Ok(&p[..n]) } else { Err(Fault::Broken) }
 }
 
 /// Is something in a computed document nested deeper than stored ones may be?
