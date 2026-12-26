@@ -607,7 +607,7 @@ pub fn valid_db(db: &str) -> bool {
 }
 pub fn valid_ns(ns: &str) -> bool {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    let system = name.starts_with("system.") && name != "system.profile";
+    let system = name.starts_with("system.") && !matches!(name, "system.profile" | "system.js");
     valid_db(db) && !db.contains('$') && !name.is_empty() && !name.starts_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
 }
 /// Refuses names no collection may have.
@@ -2106,6 +2106,7 @@ impl Coll {
                 if d.ids.count <= 2000 {
                     let i = d.build(log, def, &self.ns, tick).map_err(failed)?;
                     note(Event::KeysSorted, i.tree.len as u64);
+                    note(Event::BytesSorted, i.tree.mem() as u64);
                     d.idx.push(i);
                     self.note(&d);
                     return Ok(true);

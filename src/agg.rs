@@ -11,7 +11,7 @@ use crate::meta;
 use crate::project::Proj;
 use crate::query::{Cmp, M, P, Path};
 use crate::search::absent;
-use crate::stage::{At, parse};
+use crate::stage::{self, At, parse};
 use crate::store::{Db, MAX_DOC};
 use crate::window::windows;
 use crate::window_parse::Win;
@@ -1143,19 +1143,27 @@ impl Agg {
 // ---- update pipelines ----
 
 pub fn parse_update(u: &El) -> Res<Vec<Stage>> {
-    let at = At { db: "", coll: Some("") };
-    for s in iter(u.v) {
-        let k = iter(s.v).next().map_or(&b""[..], |e| e.key);
-        if s.t == DOC && !matches!(k, b"$set" | b"$addFields" | b"$unset" | b"$project" | b"$replaceRoot" | b"$replaceWith") {
-            if let Err(e) = parse(u, &at)
-                && matches!(e.code, 40323 | 40324)
-            {
-                return Err(e); // no stage at all
-            }
-            return err(72, format!("{} is not allowed to be used within an update", String::from_utf8_lossy(k)));
-        }
+    let v = parse(u, &At { db: "any", coll: Some("any") });
+    if v.as_ref().is_err_and(|e| e.code != stage::NEEDS_ATLAS) {
+        return v;
     }
-    parse(u, &at)
+    match stage::beyond_update(u) {
+        Some(n) => err(72, format!("{n} is not allowed to be used within an update")),
+        None => v,
+    }
+}
+/// Was it met before any statement of the command is looked at? The names of stages are, and the arguments of those that may
+/// read or write other collections.
+pub fn early(e: &Err) -> bool {
+    const STAGES: &[&str] = &["$lookup", "$graphLookup", "$out", "$merge", "$unionWith", "$rankFusion", "$scoreFusion", "$queryStats", "$listSessions", "$listLocalSessions", "$currentOp"];
+    let about = || STAGES.iter().any(|s| e.msg.contains(s));
+    match e.code {
+        40323 | 40324 | 40169 | 40170 | 5447000 | 6188500 | 12109308 | 16990 | 51186 => true,
+        16410 => e.msg.starts_with("$facet pipeline names"),
+        BAD_VALUE => e.msg.contains("for field 'whenMatched'") || e.msg.contains("for field 'whenNotMatched'"),
+        PARSE | TYPE | 40414 | 73 => about() && !e.msg.contains("{aggregate: 1}") && !e.msg.contains("may only be run against"),
+        _ => false,
+    }
 }
 /// The document that the stages make, without an _id if they drop it.
 pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
@@ -1169,7 +1177,7 @@ pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
                 root(&v, what, &d)?;
                 o = v.b.into_owned();
             }
-            _ => {}
+            _ => continue,
         }
         d = o;
     }

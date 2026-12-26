@@ -103,7 +103,7 @@ fn value(at: &str, name: &str, k: Kind, e: &El) -> Res<()> {
         List => is(at, e, ARRAY),
         Of(t) => {
             is(at, e, ARRAY)?;
-            e.items().try_for_each(|x| is(&format!("{at}.{}", String::from_utf8_lossy(x.key)), &x, t))
+            e.items().filter(|x| t != DOC || x.t != NULL).try_for_each(|x| is(&format!("{at}.{}", String::from_utf8_lossy(x.key)), &x, t))
         }
         Must(t) => is(at, e, t),
         Batch if e.t != DOC => is(at, e, DOC),

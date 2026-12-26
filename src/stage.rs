@@ -17,6 +17,9 @@ pub struct At<'a> {
     pub db: &'a str,
     pub coll: Option<&'a str>,
 }
+/// The error for a search stage.
+pub const NEEDS_ATLAS: i32 = 31082;
+
 /// What a pipeline is part of.
 #[derive(Clone, Copy, PartialEq)]
 pub enum In {
@@ -56,6 +59,25 @@ fn shown(name: &str) -> &str {
     }
 }
 
+/// The first stage that an update can't have, by the name of what it stands for.
+pub fn beyond_update(p: &El) -> Option<String> {
+    let mut all = iter(p.v).filter_map(|s| iter(s.v).next());
+    let found = all.find_map(|e| {
+        let k = e.key;
+        let windows = || match get(e.v, b"output") {
+            Some(o) if k == b"$fill" => iter(o.v).any(|x| get(x.v, b"method").is_some()),
+            _ => true,
+        };
+        match k {
+            b"$set" | b"$addFields" | b"$unset" | b"$project" | b"$replaceRoot" | b"$replaceWith" | b"$score" => None,
+            b"$fill" | b"$setWindowFields" if !windows() => None,
+            b"$fill" | b"$setWindowFields" if get(e.v, b"sortBy").or(get(e.v, b"partitionBy")).or(get(e.v, b"partitionByFields")).is_none() => Some("$_internalSetWindowFields".into()),
+            b"$fill" => Some("$sort".into()),
+            _ => Some(shown(&String::from_utf8_lossy(k)).to_string()),
+        }
+    });
+    found
+}
 pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
     let mut v = meta::knowing(0, || parse_in(p, at, In::Top))?;
     // each stage calls the next, so their number is also a depth

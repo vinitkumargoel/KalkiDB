@@ -55,7 +55,7 @@ impl Out {
         let (db, coll) = match e.t {
             STR => (at.db, e.as_str()),
             DOC => {
-                fields(NAME, e.v, &[("db", "s!"), ("coll", "s!"), ("timeseries", "o")])?;
+                fields(NAME, e.v, &[("coll", "s!"), ("db", "s!"), ("timeseries", "o")])?;
                 if let Some(t) = get(e.v, b"timeseries").filter(|t| t.t == DOC) {
                     fields("$out.timeseries", t.v, &[("timeField", "s!"), ("metaField", "s"), ("granularity", "s"), ("bucketMaxSpanSeconds", "t"), ("bucketRoundingSeconds", "t")])?;
                     series = Some(t.v.to_vec());

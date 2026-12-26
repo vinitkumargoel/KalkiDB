@@ -48,6 +48,8 @@ pub struct Run {
     pub settings: Option<Arc<Setting>>,
     /// Did an index filter decide on the plan?
     pub filtered: bool,
+    /// It is the first of its kind that several indexes could serve.
+    pub new: Option<u64>,
     /// How well the document being given matches a $text.
     pub score: Option<f64>,
     /// Why the command may not write, if it may not.
@@ -55,7 +57,7 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, score: None, blocked: None }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None }
     }
 }
 impl Run {
@@ -613,6 +615,9 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
                 }
                 run.scans += matches!(p.access, Access::Scan { .. }) as u64;
                 run.saw(&p);
+                if p.rivals && run.new.is_none() {
+                    run.new = crate::seen::is_new(c, q);
+                }
                 fn used(d: &Data, a: &Access) {
                     match a {
                         Access::Index { name, .. } => {
@@ -1532,7 +1537,7 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
-        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None },
+        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None, rivals: false },
     };
     let mut s = Scan::new(p.access, &Query::default());
     let mut hit = false;

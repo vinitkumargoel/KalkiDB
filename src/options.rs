@@ -404,7 +404,13 @@ impl Options {
                     }
                     size = Some(n);
                 }
-                b"max" => max = Some(number(C, "max", &e)?),
+                b"max" => {
+                    let n = number(C, "max", &e)?;
+                    if n >= 1 << 31 {
+                        return bad(format!("BSON field 'max' value must be < 2147483648, actual value '{n}'"));
+                    }
+                    max = Some(n);
+                }
                 b"validator" => o.check = Check::parse(object(C, "validator", &e)?, o.rule)?,
                 b"validationLevel" => o.level = Some(level(C, &e)?),
                 b"validationAction" => o.action = Some(action(C, &e)?),
@@ -457,7 +463,7 @@ impl Options {
         }
         match (capped, size) {
             (true, None) => return invalid("the 'size' field is required when 'capped' is true"),
-            (true, Some(s)) => o.capped = Some((s, max.map_or(0, |m| if m <= 0 || m >= i32::MAX as i64 { i32::MAX as i64 } else { m }))),
+            (true, Some(s)) => o.capped = Some((s, max.map_or(0, |m| if m <= 0 { i32::MAX as i64 } else { m }))),
             (false, None) if max.is_none() => {}
             _ => return invalid("the 'capped' field needs to be true when either the 'size' or 'max' fields are present"),
         }
@@ -465,9 +471,7 @@ impl Options {
             if on.is_empty() {
                 return bad("'viewOn' cannot be empty");
             }
-            if o.capped.is_some() {
-                return invalid(format!("{ns}: 'viewOn' is not allowed with 'capped'"));
-            }
+            o.capped = None; // MongoDB takes it and does nothing with it
             if o.clustered.is_some() {
                 return err(6026500, "The 'clusteredIndex' option is not supported with views");
             }

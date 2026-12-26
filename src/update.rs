@@ -4,6 +4,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, SortSpec};
 use crate::query::{self, M, Path, key_str, seg_index};
+use crate::stdsort;
 use crate::work;
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -90,7 +91,7 @@ fn segments(path: &str) -> Res<Segs> {
         return err(56, format!("The update path '{path}' contains an empty field name, which is not allowed."));
     }
     if path.contains('\0') {
-        return bad("Field names cannot contain null bytes");
+        return err(9867600, "Field name can't contain null bytes");
     }
     let v = split(path);
     if v.len() > 255 {
@@ -402,7 +403,7 @@ impl Update {
     /// The document after the update, and whether that counts as a change even if it is the same. `insert` is set
     /// when an upsert is making a new one.
     pub fn apply(&self, old: &[u8], filter: &M, insert: bool) -> Res<(Vec<u8>, bool)> {
-        let mut forced = false;
+        let mut forced;
         let new = match self {
             Update::Replace(u) => {
                 // MongoDB compares before it puts _id in its place
@@ -411,9 +412,9 @@ impl Update {
             }
             Update::Pipe(p) => {
                 let new = agg::apply_update(p, old)?;
+                forced = !is_empty(&new); // also when nothing but the place of its _id was other
                 match get(&new, b"_id").or(get(old, b"_id")) {
                     Some(id) if iter(&new).next().is_none_or(|e| e.key != b"_id") => {
-                        forced = true;
                         let mut o = Vec::with_capacity(new.len() + 24);
                         let d = o.begin();
                         o.el(&id);
@@ -421,7 +422,10 @@ impl Update {
                         o.end(d);
                         o
                     }
-                    _ => new,
+                    _ => {
+                        forced = false;
+                        new
+                    }
                 }
             }
             Update::Ops { items, positional, filters } => {
@@ -534,6 +538,28 @@ impl Update {
         o.end(d);
         Ok(o)
     }
+}
+/// Sorts an array's items as $push does: by fields that an item lacks as by null, and equal ones in the order MongoDB leaves them in.
+fn sorted(v: &mut Vec<El>, by: &SortSpec) {
+    fn at<'a>(d: &'a [u8], path: &str) -> Option<El<'a>> {
+        get(d, path.as_bytes()).or_else(|| {
+            let (first, rest) = path.split_once('.')?;
+            get(d, first.as_bytes()).filter(|e| matches!(e.t, DOC | ARRAY)).and_then(|e| at(e.v, rest))
+        })
+    }
+    const NONE: El = El { t: NULL, key: b"", v: b"" };
+    if by[0].0.segs.is_empty() {
+        let down = by[0].1;
+        return stdsort::sort(v, |a, b| if down { b.cmp(a) } else { a.cmp(b) });
+    }
+    let keys: Vec<El> = v.iter().flat_map(|e| by.iter().map(|(p, _)| if e.t == DOC { at(e.v, &p.s).unwrap_or(NONE) } else { NONE })).collect();
+    let of = |i: usize| &keys[i * by.len()..][..by.len()];
+    let mut order: Vec<usize> = (0..v.len()).collect();
+    stdsort::sort(&mut order, |a, b| {
+        let each = of(*a).iter().zip(of(*b)).zip(by).map(|((x, y), (_, down))| if *down { y.cmp(x) } else { x.cmp(y) });
+        each.into_iter().find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+    });
+    *v = order.into_iter().map(|i| v[i]).collect();
 }
 /// The replacement with an _id first, the old one if it brings none, and the time in empty timestamps.
 fn replaced(old: &[u8], u: &[u8]) -> Vec<u8> {
@@ -958,7 +984,7 @@ impl Op {
                     Ok(v) => v,
                     Err(t) => return bad(format!("The field '{}' must be an array but is of type {t} in document {}", way.path(), cx.id())),
                 };
-                if !each.is_empty() || sort.is_some() {
+                if !each.is_empty() || sort.is_some() && !v.is_empty() {
                     cx.forced.set(true);
                 }
                 let at = match pos {
@@ -968,7 +994,7 @@ impl Op {
                 };
                 v.splice(at..at, each.iter().map(V::el));
                 if let Some(s) = sort {
-                    v.sort_by(|a, b| expr::cmp_spec(a, b, s));
+                    sorted(&mut v, s);
                 }
                 match slice {
                     Some(n) if *n >= 0 => v.truncate(*n as usize),

@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::cmd::Cx;
 use crate::err::*;
 use crate::expr;
+use crate::seen;
 use crate::txn::{self, Key};
 
 const NUMBERS: &str = "[long, decimal, double, bool, int]";
@@ -121,7 +122,7 @@ pub fn check_id(e: &El, at: &str) -> Res<()> {
     let mut id = None;
     for x in iter(e.v) {
         match x.key {
-            b"id" => id = Some(x),
+            b"id" => id = Some(x).filter(|x| x.t != NULL),
             b"uid" | b"txnNumber" | b"txnUUID" => {}
             k => return err(40415, format!("BSON field '{at}.{}' is an unknown field.", String::from_utf8_lossy(k))),
         }
@@ -315,16 +316,24 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
     let (name, set) = (cx.name, cx.srv.repl.is_some());
     // a transaction reads by the concern its first command brings, whichever that is
     let free = get(cx.body, b"autocommit").is_some();
-    if !free && name != "setDefaultRWConcern" && (level != "local" && !(name == "mapReduce" && level == "available") && !reads(name) || snapshot && name == "count") {
+    let shown = || {
         let mut shown = expr::json(&El { t: DOC, key: b"", v: e.v });
         if get(e.v, b"provenance").is_none() {
             shown.truncate(shown.len() - 2);
             shown += ", provenance: \"clientSupplied\" }";
         }
+        shown
+    };
+    if !free && name != "setDefaultRWConcern" && (level != "local" && !(name == "mapReduce" && level == "available") && !reads(name) || snapshot && name == "count") {
         let what = if reads(name) { "read concern snapshot not supported" } else { "read concern not supported" };
-        return err(72, format!("Command {name} does not support {{ readConcern: {shown} }} :: caused by :: {what}"));
+        return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {what}", shown()));
     }
     if set {
+        if level == "linearizable"
+            && let Some(s) = crate::stage::stores(cx.body).filter(|_| name == "aggregate")
+        {
+            return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {s} cannot be used with a 'linearizable' read concern level", shown()));
+        }
         return Ok(());
     }
     if snapshot {
@@ -383,6 +392,7 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return Ok(());
     }
     if cx.name == "endSessions" {
+        all.iter().for_each(|s| seen::end(cx, &raw_id(s)[5..]));
         // cursors stay until they have been idle for long
         keys.iter().for_each(|k| cx.srv.db.sessions.forget(k));
         return Ok(());
@@ -393,7 +403,10 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 pub fn refresh(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let of = "refreshSessions.refreshSessionsFromClient";
-    named(cx, of)?.iter().try_for_each(|s| check_id(s, of))
+    let all = named(cx, of)?;
+    all.iter().try_for_each(|s| check_id(s, of))?;
+    all.iter().for_each(|s| seen::note(cx, &raw_id(s)[5..]));
+    Ok(())
 }
 /// killAllSessions, for some users or everybody, and killAllSessionsByPattern.
 pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {

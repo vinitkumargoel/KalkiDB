@@ -13,6 +13,7 @@ use crate::oplog;
 use crate::options::{self, Check, Options, View, invalid};
 use crate::query::{self, M};
 use crate::rights::{self, On};
+use crate::seen;
 use crate::server::say;
 use crate::state;
 use crate::status::{self, Event};
@@ -90,7 +91,7 @@ fn nothing(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
 }
 
-fn start_session(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+fn start_session(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut id = random_bytes::<16>();
     id[6] = id[6] & 15 | 0x40;
     id[8] = id[8] & 63 | 0x80;
@@ -98,6 +99,7 @@ fn start_session(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &id].concat());
     o.end(d);
     o.i32("timeoutMinutes", 30);
+    seen::note(cx, &id);
     Ok(())
 }
 // ---- connection and sign-in ----
@@ -397,6 +399,26 @@ pub fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
     put_num(o, "totalSize", total + disk(&d), scale);
     o.int("scaleFactor", scale);
 }
+/// The size of the oplog, which is the log that the data itself is in.
+pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
+    let ((used, _), n) = (db.log.usage(), db.log.entries());
+    o.int("size", used as i64 / scale);
+    o.int("count", n);
+    o.int("avgObjSize", used as i64 / n.max(1));
+    o.i32("numOrphanDocs", 0);
+    o.int("storageSize", used as i64 / scale);
+    o.i32("freeStorageSize", 0);
+    o.bool("capped", true);
+    o.i32("max", 0);
+    o.int("maxSize", db.oplog.load(Relaxed) as i64 / scale);
+    o.i32("nindexes", 0);
+    o.doc("indexDetails", EMPTY);
+    o.raw(ARRAY, b"indexBuilds", EMPTY);
+    o.i32("totalIndexSize", 0);
+    o.doc("indexSizes", EMPTY);
+    o.int("totalSize", used as i64 / scale);
+    o.int("scaleFactor", scale);
+}
 fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     cx.fields(&[("scale", "n")])?;
@@ -407,24 +429,8 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     match cx.srv.db.coll(&ns)? {
         Some(c) => stats_of(&c, scale, o),
         None if ns == "local.oplog.rs" && cx.srv.db.log.replicated() => {
-            let db = &cx.srv.db;
-            let ((used, _), n) = (db.log.usage(), db.log.entries());
             o.str("ns", &ns);
-            o.int("size", used as i64 / scale);
-            o.int("count", n);
-            o.int("avgObjSize", used as i64 / n.max(1));
-            o.i32("numOrphanDocs", 0);
-            o.int("storageSize", used as i64 / scale);
-            o.i32("freeStorageSize", 0);
-            o.bool("capped", true);
-            o.i32("max", 0);
-            o.int("maxSize", db.oplog.load(Relaxed) as i64 / scale);
-            o.i32("nindexes", 0);
-            o.doc("indexDetails", EMPTY);
-            o.i32("totalIndexSize", 0);
-            o.int("totalSize", used as i64 / scale);
-            o.doc("indexSizes", EMPTY);
-            o.int("scaleFactor", scale);
+            log_stats(&cx.srv.db, scale, o);
         }
         None => {
             o.str("ns", &ns);
@@ -671,6 +677,8 @@ pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
                 idle_docs(cx, all, &cx.srv.host(), &mut o);
             }
         }
+        "$listLocalSessions" | "$listSessions" => o = seen::list_sessions(cx, e.v),
+        "$queryStats" => o = seen::list_queries(e.v),
         "$listClusterCatalog" => cluster_catalog(cx, e.v, &mut o)?,
         "$listCatalog" => {
             for c in cx.srv.db.catalog()?.colls.values() {
@@ -715,7 +723,7 @@ fn about_coll(c: &Coll, x: &mut Vec<u8>) {
         x.raw(BIN, b"uuid", &uuid(c));
     }
     x.end(i);
-    if kept.kind() == "collection" && kept.clustered.is_none() {
+    if kept.kind() == "collection" && kept.clustered.is_none() && c.name() != "system.profile" {
         x.doc("idIndex", &id_spec(c.rule));
     }
 }
@@ -819,6 +827,7 @@ fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
     if matches!(i.kind, "query" | "getmore") || get(&i.command, b"aggregate").is_some() {
         o.str("queryFramework", "classic");
     }
+    let shape = seen::hash_of(&i.command, &i.ns);
     o.i32("numYields", 0);
     o.i32("numInterruptChecks", 0);
     o.bool("priorityLowered", false);
@@ -829,6 +838,9 @@ fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
     o.bool("wasDeprioritized", false);
     o.doc("queues", EMPTY);
     o.raw(NULL, b"currentQueue", &[]);
+    if let Some(s) = shape {
+        o.str("queryShapeHash", &s);
+    }
     o.doc("locks", EMPTY);
     o.bool("waitingForLock", false);
     o.doc("lockStats", EMPTY);
@@ -933,6 +945,9 @@ fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     let b = cx.body;
     let new = Options::parse(b, &ns)?;
+    if ns == "local.oplog.rs" && new.capped.is_none() {
+        return err(28838, "cannot create a non-capped oplog collection");
+    }
     let db = &cx.srv.db;
     if let Some(v) = &new.view {
         check_view(cx, &ns, v, new.rule)?;
@@ -1626,12 +1641,39 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i64("slowinprogms", 5000);
     o.f64("sampleRate", was.sample);
     if let Some((f, _)) = &was.filter {
-        o.doc("filter", f);
+        o.doc("filter", &crate::explain::normal(f));
     }
     if was.filter.is_some() || get(cx.body, b"filter").is_some_and(|f| f.t == DOC) {
         o.str("note", "When a filter expression is set, slowms and sampleRate are not used for profiling and slow-query log lines.");
     }
     Ok(())
+}
+/// The plan of a command in MongoDB's words, which has several for finding one document by its _id.
+fn summary(cx: &Cx) -> String {
+    let b = cx.body;
+    let filter = match cx.name {
+        "find" => opt_doc(b, "filter"),
+        "aggregate" => get(b, b"pipeline").and_then(|p| p.items().next()).and_then(|s| get(s.v, b"$match")).map_or(EMPTY, |m| m.v),
+        "update" | "delete" => cx.docs(if cx.name == "update" { "updates" } else { "deletes" }).ok().and_then(|mut d| d.0.next()).map_or(EMPTY, |d| opt_doc(d, "q")),
+        _ => opt_doc(b, "query"),
+    };
+    if cx.name == "count" && is_empty(filter) && cx.run.plan.is_empty() {
+        return "RECORD_STORE_FAST_COUNT".into();
+    }
+    if cx.run.plan != "IDHACK" {
+        return cx.run.plan.clone();
+    }
+    if iter(filter).any(|e| e.key != b"_id" || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))) {
+        return "IXSCAN { _id: 1 }".into();
+    }
+    let does = match cx.name {
+        "update" | "delete" | "findAndModify" | "findandmodify" if cx.did[0] > 0 => return "IDHACK".into(),
+        "delete" => ",EXPRESS_DELETE",
+        "findAndModify" | "findandmodify" if opt_bool(b, "remove", false) => ",EXPRESS_DELETE",
+        "update" | "findAndModify" | "findandmodify" => ",EXPRESS_UPDATE",
+        _ => "",
+    };
+    format!("EXPRESS_IXSCAN {{ _id: 1 }}{does}")
 }
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
@@ -1649,13 +1691,22 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     let c = cx.command.as_deref().unwrap_or(cx.body);
     o.doc("command", &shown(cx.name, c));
     o.int("opid", cx.srv.next_op.load(Relaxed));
-    if matches!(cx.name, "find" | "getMore") {
-        o.i32("nBatches", 1);
-        o.bool("cursorExhausted", !cx.open);
-    }
     if cx.name != "insert" {
         o.int("keysExamined", cx.run.keys as i64);
         o.int("docsExamined", cx.run.docs as i64);
+    }
+    if cx.run.sorts > 0 {
+        o.bool("hasSortStage", true);
+    }
+    if matches!(cx.name, "find" | "getMore") {
+        o.i32("nBatches", 1);
+        if !cx.open {
+            o.bool("cursorExhausted", true);
+        }
+    }
+    let given = !matches!(cx.name, "insert" | "delete" | "update");
+    if given {
+        o.i32("numYield", 0);
     }
     match cx.name {
         "insert" => o.int("ninserted", cx.did[0]),
@@ -1667,13 +1718,19 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
         }
         _ => o.int("nreturned", cx.nret),
     }
-    o.i32("numYield", 0);
+    if !given {
+        o.i32("numYield", 0);
+    }
+    if matches!(cx.name, "find" | "aggregate" | "count" | "distinct") {
+        o.str("queryShapeHash", &seen::shape_hash(cx));
+    }
     o.int("responseLength", len as i64);
     o.str("protocol", "op_msg");
     o.int("millis", ms);
     o.int("micros", took.as_micros() as i64);
-    if !cx.run.plan.is_empty() {
-        o.str("planSummary", &cx.run.plan);
+    let plan = summary(cx);
+    if !plan.is_empty() {
+        o.str("planSummary", &plan);
     }
     if let Some(e) = failed {
         o.bool("ok", false);
