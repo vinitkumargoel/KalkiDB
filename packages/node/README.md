@@ -14,7 +14,8 @@ await client.close();
 ```
 
 Existing code mostly needs another `require` and a directory in the place of the address. Types for TypeScript are included. Short
-commands run at once, and longer ones on threads of the package's own, so the event loop goes on.
+commands run at once, and longer ones on threads of the package's own. When short ones follow each other for more than 2 milliseconds,
+the next answer lets the event loop go on first, so timers and sockets get their turn during a long loop.
 
 - **Transactions and change streams:** `MongoClient.connect("./data", { transactions: true })`. The data keeps this once it is on.
 - **Certainty:** a write is safe from a crash of your program at once, and from a power cut within a tenth of a second.
