@@ -1145,14 +1145,20 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, allowe
         if !quick && !matches!(stage, "EXPRESS_UPDATE" | "EXPRESS_DELETE") && !(c.is_none() && !s.name.is_empty()) {
             o.doc("parsedQuery", &s.filter.doc());
         }
-        o.bool("indexFilterSet", cx.run.filtered);
+        // a count that reads no documents is not planned
+        let planned = stage != "RECORD_STORE_FAST_COUNT";
+        if planned {
+            o.bool("indexFilterSet", cx.run.filtered);
+        }
         let needs = s.needs.as_deref().or(s.proj.as_ref().map(|p| &p.0[..]));
         let rule = crate::collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc());
         let shape = state::query_shape(&query::parse_filter(&filter).unwrap_or(M::True), &s.sort, needs, &rule);
         let indexes = c.as_ref().map_or(String::new(), |c| c.read().idx.iter().map(|i| &i.def.name[..]).collect::<Vec<_>>().join(","));
-        o.str("queryHash", &hash(&shape));
-        o.str("planCacheShapeHash", &hash(&shape));
-        o.str("planCacheKey", &hash(&format!("{shape} {indexes}")));
+        if planned {
+            o.str("queryHash", &hash(&shape));
+            o.str("planCacheShapeHash", &hash(&shape));
+            o.str("planCacheKey", &hash(&format!("{shape} {indexes}")));
+        }
         o.int("optimizationTimeMillis", 0);
         for k in ["maxIndexedOrSolutionsReached", "maxIndexedAndSolutionsReached", "maxScansToExplodeReached", "prunedSimilarIndexes"] {
             o.bool(k, false);

@@ -110,11 +110,12 @@ static ALONE: LazyLock<[u8; 12]> = LazyLock::new(random_bytes);
 
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
+    let client = get(cx.body, b"client");
+    if client.is_some() && cx.sess.met && !cx.waited() {
+        return err(186, "The client metadata document may only be sent in the first hello");
+    }
     check::hello(cx.name, cx.body)?;
-    if let Some(c) = get(cx.body, b"client") {
-        if cx.sess.met && !cx.waited() {
-            return err(186, "The client metadata document may only be sent in the first hello");
-        }
+    if let Some(c) = client {
         cx.srv.introduce(&cx.sess.who, c.v);
     }
     cx.sess.met = true;
@@ -449,6 +450,7 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             for k in ["size", "count", "numOrphanDocs", "storageSize", "totalSize", "nindexes", "totalIndexSize"] {
                 o.i32(k, 0);
             }
+            o.doc("indexDetails", EMPTY);
             o.doc("indexSizes", EMPTY);
             o.int("scaleFactor", scale);
         }
@@ -497,10 +499,8 @@ fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.f64("totalFreeStorageSize", 0.0);
     }
     o.i64("scaleFactor", scale);
-    if n == 0 {
-        return Ok(());
-    }
-    let (used, total) = cx.srv.db.disk_space();
+    // a database that is not there takes none of the disk
+    let (used, total) = if n == 0 { (0, 0) } else { cx.srv.db.disk_space() };
     o.f64("fsUsedSize", size(used as i64));
     o.f64("fsTotalSize", size(total as i64));
     Ok(())
@@ -988,7 +988,9 @@ fn compact(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if get(cx.body, b"freeSpaceTargetMB").is_some_and(|t| t.is_num() && t.whole() < 1) {
         return bad(format!("BSON field 'freeSpaceTargetMB' value must be >= 1, actual value '{}'", opt_int(cx.body, "freeSpaceTargetMB", 0)));
     }
-    need_coll(cx, "collection does not exist: ")?;
+    if cx.srv.db.coll(&cx.ns()?)?.is_none() {
+        return err(NS_NOT_FOUND, "collection does not exist");
+    }
     if opt_bool(cx.body, "dryRun", false) {
         o.int("estimatedBytesFreed", 0);
         return Ok(());
@@ -1512,10 +1514,13 @@ fn find_index(d: &Data, e: &El) -> Option<String> {
 }
 fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(which) = get(cx.body, b"index") else { return err(40414, "BSON field 'dropIndexes.index' is missing but a required field") };
-    let c = need_coll(cx, "ns not found ")?;
-    if !matches!(which.t, STR | DOC | ARRAY) || which.items().any(|e| which.t == ARRAY && e.t != STR) {
+    if !matches!(which.t, STR | DOC | ARRAY) {
         return err(TYPE, format!("BSON field 'dropIndexes.index' is the wrong type '{}', expected types '[string, object]'", type_name(which.t)));
     }
+    if let Some(e) = which.items().find(|e| which.t == ARRAY && e.t != STR) {
+        return err(TYPE, format!("BSON field 'dropIndexes.index.{}' is the wrong type '{}', expected type 'string'", String::from_utf8_lossy(e.key), type_name(e.t)));
+    }
+    let c = need_coll(cx, "ns not found ")?;
     drop(cx.srv.db.take(&c)?); // open transactions that wrote here end first
     // clustered and time series collections have no index on _id
     let (was, before) = ({ let d = c.read(); d.ready().count() + (d.clustered.is_none() && !d.loose) as usize }, c.read_defs());

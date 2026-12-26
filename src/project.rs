@@ -107,6 +107,12 @@ pub fn names(path: &str) -> Res<()> {
     if path.len() > 400 && path.split('.').count() > 200 {
         return err(15, "FieldPath is too long");
     }
+    if path.contains(".$.") {
+        return err(
+            31394,
+            "As of 4.4, it's illegal to specify positional operator in the middle of a path.Positional projection may only be used at the end, for example: a.b.$. If the query previously used a form like a.b.$.d, remove the parts following the '$' and the results will be equivalent.",
+        );
+    }
     match path.split('.').find(|s| s.is_empty() || s.starts_with('$') || s.contains('\0')) {
         Some("") => err(15998, format!("{USE} be empty strings.")),
         Some(s) if s.contains('\0') => err(16411, format!("{USE} contain '{s}'.")),
@@ -476,10 +482,10 @@ impl Proj {
                 let mut i = 0;
                 // the first array on a positional path keeps one item
                 let (one, at) = match at {
-                    Some(at) if firsts(s) => (Some(matched(e, at)?), None),
+                    Some(at) if firsts(s) => (Some(at), None),
                     _ => (None, at),
                 };
-                for x in one.is_none().then(|| iter(e.v)).into_iter().flatten().chain(one) {
+                for x in iter(e.v) {
                     let len = o.len();
                     o.raw(x.t, &idx(i), &[]);
                     if self.sub(s, &x, c, at, len, o)? {
@@ -489,6 +495,14 @@ impl Proj {
                     }
                 }
                 o.end(a);
+                if let Some(at) = one {
+                    // MongoDB counts among the items that the projection has left, not among those of the document
+                    let left = o.split_off(a);
+                    let item = matched(&El { t: ARRAY, key: b"", v: &left }, at)?;
+                    let a = o.begin();
+                    o.raw(item.t, b"0", item.v);
+                    o.end(a);
+                }
             }
             _ if computes(s) => {
                 // a plain value makes way for the computed document

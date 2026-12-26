@@ -216,7 +216,7 @@ fn new_id() -> [u8; 16] {
     id
 }
 fn no_user<T>(name: &str, db: &str) -> Res<T> {
-    err(11, format!("User {name}@{db} not found"))
+    err(11, format!("User '{name}@{db}' not found"))
 }
 /// Checks the rights for updateUser. Gives the new roles.
 fn may_update(cx: &mut Cx, name: &str) -> Res<Option<Vec<Name>>> {
@@ -375,7 +375,10 @@ impl Who {
             if let Some(x) = iter(e.v).find(|x| x.key != b"db" && x.key != field.as_bytes()).filter(|_| field == "user") {
                 return bad(format!("{what} contains an unknown field named: '{}", String::from_utf8_lossy(x.key)));
             }
-            let part = |k: &str| opt_str(e.v, k).map_or_else(|| bad(format!("{what} must contain a field named: {k}")), |s| Ok(s.to_string()));
+            let part = |k: &str| match get(e.v, k.as_bytes()) {
+                None => bad(format!("{what} must contain a field named: {k}")),
+                Some(x) => x.as_str().map_or_else(|| bad(format!("{what} must contain a string field named: {k}. But, has type {}", type_name(x.t))), |s| Ok(s.to_string())),
+            };
             Ok((part(field)?, part("db")?))
         };
         Ok(match cx.arg.t {

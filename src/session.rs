@@ -95,6 +95,14 @@ fn subtype(t: u8) -> &'static str {
         _ => "invalid",
     }
 }
+/// Checks a required name.
+fn named_by(d: &El, k: &str, at: &str) -> Res<()> {
+    match get(d.v, k.as_bytes()) {
+        None => err(40414, format!("BSON field '{at}.{k}' is missing but a required field")),
+        Some(e) if e.t != STR => err(TYPE, format!("BSON field '{at}.{k}' is the wrong type '{}', expected type 'string'", type_name(e.t))),
+        _ => Ok(()),
+    }
+}
 /// Checks the digest that stands for a session's user.
 fn check_uid(e: &El, at: &str) -> Res<()> {
     if e.t != BIN {
@@ -443,27 +451,29 @@ pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
         if !pattern {
             for k in ["user", "db"] {
-                if opt_str(s.v, k).is_none() {
-                    return err(40414, format!("BSON field '{of}.{k}' is missing but a required field"));
-                }
+                named_by(s, k, &of.to_string())?;
             }
             who.push((txn::user(opt_str(s.v, "user").unwrap(), opt_str(s.v, "db").unwrap()), None));
         } else if let Some(l) = get(s.v, b"lsid") {
             check_id(&l, &format!("{of}.lsid"))?;
             let Some(u) = get(l.v, b"uid").filter(|u| u.t == BIN && u.v.len() == 37) else { return err(40414, format!("BSON field '{of}.lsid.uid' is missing but a required field")) };
             who.push((u.v[5..].to_vec(), Some(raw_id(&l).to_vec())));
-        } else if let Some(u) = get(s.v, b"uid").filter(|u| u.t == BIN) {
-            if u.v.len() != 37 {
-                return err(12, format!("Unsupported SHA256Block hash length: {}", u.v.len() - 5));
-            }
+        } else if let Some(u) = get(s.v, b"uid") {
+            check_uid(&u, &format!("{of}.uid"))?;
             who.push((u.v[5..].to_vec(), None));
         }
         // the users and roles of a pattern say in whose name to kill, not what
         for (list, name) in [("users", "user"), ("roles", "role")].iter().filter(|_| pattern) {
-            for x in get(s.v, list.as_bytes()).filter(|l| l.t == ARRAY).iter().flat_map(|l| l.items()).filter(|x| x.t == DOC) {
-                if let Some(k) = [*name, "db"].iter().find(|k| get(x.v, k.as_bytes()).is_none()) {
-                    return err(40414, format!("BSON field '{of}.{list}.{k}' is missing but a required field"));
+            let Some(l) = get(s.v, list.as_bytes()) else { continue };
+            if l.t != ARRAY {
+                return err(TYPE, format!("BSON field '{of}.{list}' is the wrong type '{}', expected type 'array'", type_name(l.t)));
+            }
+            for x in l.items() {
+                if x.t != DOC {
+                    return err(TYPE, format!("BSON field '{of}.{list}.{}' is the wrong type '{}', expected type 'object'", String::from_utf8_lossy(x.key), type_name(x.t)));
                 }
+                named_by(&x, name, &format!("{of}.{list}"))?;
+                named_by(&x, "db", &format!("{of}.{list}"))?;
             }
         }
     }

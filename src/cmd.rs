@@ -2625,11 +2625,14 @@ pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]
     }
     let empty = |e: &El| stamp && e.t == TS && e.v == [0; 8] && e.key != b"_id";
     match iter(d).next() {
-        Some(e) if e.key == b"_id" && !iter(d).any(|e| empty(&e)) => {
+        Some(e) if e.key == b"_id" && !iter(d).skip(1).any(|e| e.key == b"_id" || empty(&e)) => {
             check_id(&e)?;
             Ok(d)
         }
         _ => {
+            if iter(d).filter(|e| e.key == b"_id").nth(1).is_some() {
+                return bad("can't have multiple _id fields in one document");
+            }
             buf.clear();
             let a = buf.begin();
             match get(d, b"_id") {

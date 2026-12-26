@@ -395,6 +395,7 @@ impl Update {
         let mut forced;
         let new = match self {
             Update::Replace(u) => {
+                self.one_id()?;
                 // MongoDB compares before it puts _id in its place
                 forced = iter(u).next().is_some_and(|e| e.key != b"_id");
                 replaced(old, u)
@@ -494,8 +495,16 @@ impl Update {
         }
         Ok((new, forced))
     }
+    /// Refuses a new document with more than one _id.
+    fn one_id(&self) -> Res<()> {
+        match self {
+            Update::Replace(d) if iter(d).filter(|e| e.key == b"_id").nth(1).is_some() => bad("Can't have multiple _id fields in one document"),
+            _ => Ok(()),
+        }
+    }
     /// The document an upsert inserts.
     pub fn upsert(&self, filter: &M) -> Res<Vec<u8>> {
+        self.one_id()?;
         let mut eq = vec![];
         if !filter.never() {
             filter.equalities(&mut eq);

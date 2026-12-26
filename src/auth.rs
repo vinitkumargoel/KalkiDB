@@ -212,7 +212,7 @@ fn prepare(pw: &str) -> Res<String> {
     let bad = |why| err(50692, format!("Error preflighting normalization: {why}"));
     match stringprep::saslprep(pw) {
         Ok(p) if p.is_empty() && !pw.is_empty() => bad("U_STRING_NOT_TERMINATED_WARNING"),
-        Ok(p) if p.is_empty() => err(50687, "Error preflighting UTF-8 conversion: the password is empty"),
+        Ok(p) if p.is_empty() => err(50687, "Error preflighting UTF-8 conversion: U_STRING_NOT_TERMINATED_WARNING"),
         Ok(p) => Ok(p.into()),
         Err(e) if e.to_string().contains("bidirectional") => bad("U_STRINGPREP_CHECK_BIDI_ERROR"),
         Err(e) if e.to_string().contains("unassigned") => bad("U_STRINGPREP_UNASSIGNED_ERROR"),
@@ -289,8 +289,8 @@ impl Scram {
             None if get(body, b"mechanism").is_some() => return err(TYPE, "BSON field 'saslStart.mechanism' is the wrong type, expected type 'string'"),
             None => return err(40414, "BSON field 'saslStart.mechanism' is missing but a required field"),
         };
-        if get(body, b"options").is_some_and(|x| x.t != DOC) {
-            return err(TYPE, "BSON field 'saslStart.options' is the wrong type, expected type 'object'");
+        if let Some(x) = get(body, b"options").filter(|x| x.t != DOC) {
+            return err(TYPE, format!("BSON field 'saslStart.options' is the wrong type '{}', expected type 'object'", type_name(x.t)));
         }
         let msg = text(body)?;
         // "n,," then n=user,r=nonce
