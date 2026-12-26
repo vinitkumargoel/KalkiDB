@@ -119,13 +119,16 @@ pub fn parse(f: &[u8]) -> Res<M> {
     if m.has_text() { bad("$text is not allowed in this context") } else { Ok(m) }
 }
 pub fn unordered(m: M) -> Res<M> {
+    orderless(&m).map(|_| m)
+}
+pub fn orderless(m: &M) -> Res<()> {
     if m.has_near() {
         return err(
             5626500,
             "$geoNear, $near, and $nearSphere are not allowed in this context, as these operators require sorting geospatial data. If you do not need sort, consider using $geoWithin instead. Check out https://dochub.mongodb.org/core/near-sort-operation and https://dochub.mongodb.org/core/nearSphere-sort-operationfor more details.",
         );
     }
-    Ok(m)
+    Ok(())
 }
 /// The filter of a $match, which takes a $text.
 pub fn parse_match(f: &[u8]) -> Res<M> {

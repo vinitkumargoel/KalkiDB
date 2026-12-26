@@ -355,13 +355,17 @@ fn preds<'a>(m: &'a [M], out: &mut Vec<Pred<'a>>) {
 pub fn filter_fields(m: &M, out: &mut Vec<String>) -> bool {
     match m {
         M::True | M::False => true,
-        M::And(v) | M::Or(v) => v.iter().all(|m| filter_fields(m, out)),
+        M::And(v) | M::Or(v) => v.iter().fold(true, |all, m| filter_fields(m, out) && all),
         M::Not(m) => filter_fields(m, out),
         M::Path(p, x) => {
             out.push(p.s.clone());
             !matches!(x, P::Exists | P::Elem(_) | P::Size(_) | P::Geo(..)) && !matches!(x, P::Type(t) if t.contains(&NULL))
         }
-        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Near(_) | M::Schema(_) | M::Text(_) | M::Part(_) => false,
+        M::Near(n) => {
+            out.push(n.path.s.clone());
+            false
+        }
+        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Schema(_) | M::Text(_) | M::Part(_) => false,
     }
 }
 

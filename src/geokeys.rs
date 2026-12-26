@@ -94,10 +94,10 @@ pub fn check(g: &Geo, d: &[u8], k: &[u8]) -> Res<()> {
 pub fn write(g: &Geo, o: &mut Vec<u8>) {
     match g {
         Sphere([v, coarse, fine]) => {
+            o.i32("2dsphereIndexVersion", v.unwrap_or(4) as i32);
             for (k, v) in [("coarsestIndexedLevel", coarse), ("finestIndexedLevel", fine)] {
                 v.iter().for_each(|v| o.i32(k, *v as i32));
             }
-            o.i32("2dsphereIndexVersion", v.unwrap_or(4) as i32);
         }
         Flat { given, .. } => {
             given[0].iter().for_each(|b| o.i32("bits", *b as i32));

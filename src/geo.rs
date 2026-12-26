@@ -1503,8 +1503,7 @@ pub fn indexed(e: &El) -> Res<Shape> {
         if let Some(t) = known(e.v) {
             return geojson(e.v, t);
         }
-        let mut it = iter(e.v);
-        if !(0..2).all(|_| it.next().is_some_and(|x| x.is_num())) {
+        if !iter(e.v).next().is_some_and(|x| x.is_num()) {
             return match get(e.v, b"type").as_ref().and_then(|t| t.as_str()) {
                 Some(t) => bad(format!("unknown GeoJSON type '{t}'")),
                 None => bad("unknown GeoJSON type (type field missing or not a string)"),

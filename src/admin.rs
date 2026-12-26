@@ -1257,7 +1257,7 @@ pub fn may_rename(cx: &mut Cx) -> Res<()> {
     Ok(())
 }
 /// Refuses the kinds of index a time series does not take.
-fn series_index(d: &Def, t: &options::Series) -> Res<()> {
+fn series_index(d: &Def, t: &options::Series, collated: bool) -> Res<()> {
     if is_id_key(&d.key_doc) && d.name == "_id_" {
         return bad("The index name '_id_' is reserved for the _id index, which must have key pattern {_id: 1}, found key: { control.min._id: 1, control.max._id: 1 }");
     }
@@ -1273,7 +1273,7 @@ fn series_index(d: &Def, t: &options::Series) -> Res<()> {
     if d.sparse && d.key[0].0.s != t.time && d.key.iter().any(|(p, _)| !t.is_meta(&p.s)) {
         return invalid("Sparse indexes are not supported on time-series measurements");
     }
-    if d.partial.is_some() && d.rule.is_some() {
+    if d.partial.is_some() && collated {
         return err(85, "On a time-series collection, partialFilterExpression and collation arguments are incompatible");
     }
     let mut f = vec![];
@@ -1406,7 +1406,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(73, format!("Invalid system namespace: {ns}"));
     }
     let db = &cx.srv.db;
-    let specs: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == 16 { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
+    let given: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == 16 { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
     let lax = opt_bool(cx.body, "ignoreUnknownIndexOptions", false);
     let have = db.coll(&ns)?;
     if have.is_none() && opt_bool(cx.body, "_there", false) {
@@ -1414,8 +1414,9 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     // an index compares strings as its collection does, unless it says otherwise or is of the old version
     let old = |s: &[u8]| opt_int(s, "v", 2) == 1;
-    let specs: Vec<Vec<u8>> = specs
-        .into_iter()
+    let specs: Vec<Vec<u8>> = given
+        .iter()
+        .copied()
         .map(|s| match have.as_ref().and_then(|c| c.rule).filter(|_| get(s, b"collation").is_none() && !old(s)) {
             None => s.to_vec(),
             Some(r) => {
@@ -1428,7 +1429,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         })
         .collect();
-    for s in &specs {
+    for (s, given) in specs.iter().zip(given) {
         crate::spec::in_spec(s, well_formed(s, lax))?;
         if old(s) && get(s, b"collation").is_some() {
             let shown = json(&El { t: DOC, key: b"", v: s });
@@ -1444,6 +1445,12 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if let Some(e) = get(s, b"storageEngine").filter(|e| e.t == DOC) {
             options::engine(e.v, false)?;
         }
+        if let Some(t) = have.as_ref().and_then(|c| c.options().series.clone()) {
+            series_index(&d, &t, get(given, b"collation").is_some())?;
+            if matches!(&d.kind, crate::spec::Kind::Geo(g) if matches!(**g, crate::geokeys::Geo::Sphere(_))) && d.rule.is_some() && d.key.iter().any(|(p, _)| !t.is_meta(&p.s)) {
+                return crate::spec::in_spec(s, err(67, "Index type '2dsphere_bucket' does not support collation"));
+            }
+        }
         crate::spec::check(s, &d)?;
         if get(s, b"clustered").is_some() {
             let on = have.as_ref().is_some_and(|c| c.options().clustered.is_some());
@@ -1456,9 +1463,6 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         if is_id_key(&d.key_doc) && !collation::same(d.rule, have.as_ref().and_then(|c| c.rule)) {
             return bad("The _id index must have the same collation as the collection.");
-        }
-        if let Some(t) = have.as_ref().and_then(|c| c.options().series.clone()) {
-            series_index(&d, &t)?;
         }
     }
     let txn = cx.run.view.as_ref().and_then(|v| v.txn.clone());

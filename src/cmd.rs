@@ -1213,6 +1213,7 @@ impl<'a> Cx<'a> {
                 "update" | "delete" | "findAndModify" | "findandmodify" => err(73, format!("Invalid collection name: {c}")),
                 _ => Ok(format!("{}.{c}", self.db)),
             },
+            Some(c) if matches!(self.name, "update" | "delete") && self.db.len() + c.len() >= 255 => err(73, format!("Fully qualified namespace is too long. Namespace: {}.{c} Max: 255", self.db)),
             Some(c) if !c.is_empty() => Ok(format!("{}.{c}", self.db)),
             Some(_) if matches!(self.name, "validate" | "reIndex" | "compact") => err(73, format!("Invalid namespace specified '{}'", self.db)),
             Some(_) => err(73, format!("Invalid namespace specified: {}", self.db)),
@@ -2160,7 +2161,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         q.hint = Some(oplog::doc(|o| o.doc("", &oplog::doc(|o| o.i32("$natural", 1)))));
     }
     let batch = opt_int(b, "batchSize", 101);
-    fits(&q.filter, coll.as_deref(), &ns)?;
+    fits(&q.filter, coll.as_deref(), &ns, true)?;
     let Some(coll) = coll else {
         cx.run.plan.push_str("EOF");
         return open_cursor(cx, Kind::List(vec![], 0), ns, 0, true, false, o);
@@ -2833,7 +2834,7 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     collate("count", cx.body, coll.as_deref())?;
     let filter = cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, ..Default::default() };
-    fits(&q.filter, coll.as_deref(), &cx.ns()?)?;
+    fits(&q.filter, coll.as_deref(), &cx.ns()?, false)?;
     let n = match coll {
         Some(c) if c.is_view() => {
             let (mut n, most) = (-q.skip, if q.limit > 0 { q.limit } else { i64::MAX });
@@ -2857,8 +2858,17 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
     collate("distinct", cx.body, coll.as_deref())?;
-    let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))?, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
-    fits(&q.filter, coll.as_deref(), &cx.ns()?)?;
+    let mut hint = hint(cx.body)?;
+    // of several indexes with the same keys, MongoDB takes the first here
+    if let (Some(h), Some(c)) = (hint.as_ref().and_then(|h| get(h, b"")).filter(|h| h.t == DOC), coll.as_ref().filter(|c| !c.is_view())) {
+        let c = c.look()?;
+        let mut same = c.ready().filter(|i| !i.def.hidden && El { t: DOC, key: b"", v: &i.def.key_doc }.same(&h));
+        if let (Some(i), Some(_)) = (same.next(), same.next()) {
+            hint = Some(oplog::doc(|o| o.str("", &i.def.name)));
+        }
+    }
+    let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))?, hint, fields: Some(vec![key.into()]), ..Default::default() };
+    fits(&q.filter, coll.as_deref(), &cx.ns()?, false)?;
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
     let (mut out, size) = (vec![], std::cell::Cell::new(0));
@@ -2879,7 +2889,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         });
         fits()
     };
-    let view = coll.as_ref().is_some_and(|c| c.is_view());
+    let (view, series) = coll.as_ref().map_or((false, false), |c| (c.is_view(), c.series));
     if view {
         through(cx, q.filter, &mut |d| take(d))?;
     } else if let Some(c) = coll {
@@ -2904,7 +2914,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(v) = cx.run.view.as_ref().filter(|v| v.told) {
         o.raw(TS, b"atClusterTime", &v.snap.ts.to_le_bytes());
     }
-    if view {
+    if view || series {
         o.i32("ok", 1);
         cx.ok = true;
     }
@@ -3027,8 +3037,11 @@ pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> 
     }
     Ok(doc)
 }
-/// Refuses a `$text` without a collection, and `$where` on time series.
-fn fits(m: &M, c: Option<&Coll>, ns: &str) -> Res<()> {
+/// Refuses a `$text` without a collection, and `$where` on time series, and there `$near` too where nothing is ordered.
+fn fits(m: &M, c: Option<&Coll>, ns: &str, ordered: bool) -> Res<()> {
+    if !ordered && c.is_some_and(|c| c.series) {
+        query::orderless(m)?;
+    }
     if c.is_some_and(|c| c.series) && m.any(&|m| matches!(m, M::Where(_))) {
         return bad(query::NO_WHERE);
     }
@@ -3236,7 +3249,7 @@ struct Changed {
 /// `whole`: it was given as a whole, and then a validator sees it even when it is the same.
 fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], (wrote, whole): (bool, bool), by: (&str, bool)) -> Res<Changed> {
     let seen = || d.c.choosy.load(Acquire) && d.c.options().validates();
-    if new == old && !(wrote && d.db.log.replicated()) && !(whole && seen()) {
+    if new == old && !(wrote && d.db.log.replicated()) && !((whole || wrote) && seen()) {
         return Ok(Changed { modified: false });
     }
     let new = fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
@@ -3524,11 +3537,8 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             let q = Query { filter: cx.filter(get(s, q))?, hint: hint(s)?, ..Default::default() };
             let db = &cx.srv.db;
             let coll = find_coll(db, &cx.run, ns)?;
-            absent(&q.filter, coll.as_ref(), ns)?;
+            fits(&q.filter, coll.as_deref(), ns, false)?;
             let Some(c) = coll else { return Ok(()) };
-            if c.series && q.filter.any(&|m| matches!(m, M::Where(_))) {
-                return bad(query::NO_WHERE);
-            }
             if c.capped.is_some() && cx.run.view.as_ref().is_some_and(|v| v.txn.is_some()) {
                 return err(20, format!("Cannot remove from a capped collection in a multi-document transaction: {ns}"));
             }

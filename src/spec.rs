@@ -716,13 +716,18 @@ pub fn extras(d: &[u8], text: bool) -> Vec<u8> {
     o.end(at);
     o
 }
-/// How many conditions stand inside each other.
-fn depth(m: &M) -> usize {
-    match m {
-        M::And(v) | M::Or(v) => 1 + v.iter().map(depth).max().unwrap_or(0),
-        M::Not(m) => 1 + depth(m),
-        _ => 1,
+/// How many conditions stand inside each other, as they were written.
+fn depth(d: &[u8]) -> usize {
+    let (mut n, mut most) = (0, 0);
+    for e in iter(d) {
+        let (terms, deep) = match e.key {
+            b"$and" | b"$or" | b"$nor" => (1, 1 + e.items().map(|x| depth(x.v)).max().unwrap_or(0)),
+            _ if query::is_ops(&e) => (iter(e.v).count(), 1),
+            _ => (1, 1),
+        };
+        (n, most) = (n + terms, most.max(deep));
     }
+    most + (n > 1) as usize
 }
 /// The condition of a partial index, under its collation.
 pub fn filter(d: &[u8], rule: collation::Rule) -> Res<Option<(Vec<u8>, M)>> {
@@ -730,7 +735,7 @@ pub fn filter(d: &[u8], rule: collation::Rule) -> Res<Option<(Vec<u8>, M)>> {
         None => Ok(None),
         Some(p) if p.t == DOC => {
             let m = collation::under(rule, || query::parse(p.v))?;
-            if depth(&m) > 4 { bad("partialFilterExpression depth may not exceed 4").map_err(|e| Err { code: 67, ..e }) } else { Ok(Some((p.v.to_vec(), m))) }
+            if depth(p.v) > 4 { bad("partialFilterExpression depth may not exceed 4").map_err(|e| Err { code: 67, ..e }) } else { Ok(Some((p.v.to_vec(), m))) }
         }
         Some(p) => err(TYPE, format!("The field 'partialFilterExpression' must be an object, but got {}", type_name(p.t))),
     }
