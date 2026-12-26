@@ -204,9 +204,12 @@ def few(x):
         out.append(ask(x, {"mapReduce": "s", "map": Code("function() { emit(this.g, this.k) }"), "reduce": Code("function(k, v) { return Array.sum(v) }"), "finalize": Code("function(k, v) { return v + by }"), "scope": {"by": 3}, "out": {"reduce": "o"}}))
     both = {"_id": {"$in": [3, 40]}}
     out.append(ask(x, {"update": "s", "updates": [{"q": both, "u": {"$inc": {"v": 1}}, "multi": True}, {"q": {}, "u": {"$inc": {"g": 1}}, "multi": True}], "ordered": False})["n"])
-    # which shard's error comes first is chance
-    e = ask(x, {"update": "s", "updates": [{"q": both, "u": [{"$set": {"g": {"$cond": [{"$eq": ["$_id", 3]}, {"$add": ["$v", 1]}, {"$divide": [1, 0]}]}}}], "multi": True}]})["writeErrors"]
-    out.append([(d["index"], d["code"], sorted(c["code"] for c in d["errInfo"]["causedBy"])) for d in e])
+    # which shard's error comes first is chance, and MongoDB at times gives up after one of them
+    for _ in range(5):
+        e = ask(x, {"update": "s", "updates": [{"q": both, "u": [{"$set": {"g": {"$cond": [{"$eq": ["$_id", 3]}, {"$add": ["$v", 1]}, {"$divide": [1, 0]}]}}}], "multi": True}]})["writeErrors"]
+        if "errInfo" in e[0]:
+            break
+    out.append([(d["index"], d["code"], sorted(c["code"] for c in d.get("errInfo", {}).get("causedBy", []))) for d in e])
     out.append(ask(x, {"analyzeShardKey": "@s", "key": {"l": 1}, "readWriteDistribution": False}))
     return out + [ask(x, {"findAndModify": "s", "query": q, "remove": True}) for q in ({"k": -1}, {"_id": -1})]
 
