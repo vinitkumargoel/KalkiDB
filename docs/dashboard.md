@@ -1,0 +1,60 @@
+# The dashboard
+
+A web page that the server itself serves, at <http://localhost:28017>: 1000 above the database's port. It needs a browser from 2024 or
+later, and also fits a phone. So far it has been tested in Chromium only.
+
+| Screen | What it shows and does |
+| --- | --- |
+| Overview | operations, response times, memory and connections, live or for the last hour or day |
+| Collections | documents to find, add, change and delete; pipelines; indexes; sizes. Deleting a collection needs its name typed |
+| Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster |
+| Connections | which programs are connected, and what runs now, with a way to stop it |
+| Users | users, roles and passwords |
+| Replication | the members of a replica set and how far behind they are |
+| Server | settings, disk, certificate, the log, and the commands for a backup |
+
+## Signing in
+
+You sign in as a user of the database, and may do there what that user may do anywhere. There is no default password.
+
+- **Without `--auth`** nobody signs in, as with MongoDB, so the dashboard answers only a browser on the same machine.
+- **With `--auth`** and no users yet, the page asks for the first one. Only a browser on the same machine may answer.
+- **In a container** or a script, name the first user in the environment. This turns on `--auth` as well:
+
+  ```bash
+  SANDPIPERDB_ROOT_USERNAME=admin SANDPIPERDB_ROOT_PASSWORD_FILE=/run/secrets/db sandpiperdb --dbpath /data
+  ```
+
+  `SANDPIPERDB_ROOT_PASSWORD` takes the password itself. Once there are users, these change nothing.
+
+A sign-in lasts 12 hours, and ends when the password changes, the user is dropped or the server restarts. After five wrong passwords, that
+address waits a minute.
+
+## From other machines
+
+Opening it needs `--auth`; the server refuses to start otherwise:
+
+```bash
+sandpiperdb --auth --dashboard 0.0.0.0:28017
+```
+
+With `--tlsMode` and a certificate, the dashboard takes `https` too, and with `requireTLS` nothing else. Browsers need no certificate of
+their own. Without one, passwords cross the network readable, so rather keep it on the machine and use a tunnel:
+`ssh -L 28017:localhost:28017 <server>`.
+
+`--dashboard off` turns it off. If the usual port is taken, the server starts without a dashboard and says so in its log; an address that you
+gave has to work. Servers with `--shardsvr`, `--configsvr` or `--configdb` have no dashboard unless you give an address.
+
+## What it costs
+
+It adds 1% to the program and at most 400 KB of memory while in use. No library was added for it.
+
+- The server keeps numbers for the last day, and the slow queries, in memory only. Each of these is cut to about 1 KB and can hold values that
+  someone looked for; only users who may see running operations see them. Commands that carry passwords are left out.
+- What the page asks for by itself is not counted in the numbers it shows.
+- A page that is open asks once a second at most, and a hidden one not at all.
+
+## Changing it
+
+The pages are plain files in `src/web/`. After a change, run `python3 tools/pack_web.py` and then `cargo build`. [DESIGN.md](../DESIGN.md)
+says how they should look, and [testing.md](testing.md) how they are tested.
