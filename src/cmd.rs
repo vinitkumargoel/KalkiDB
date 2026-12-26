@@ -1648,6 +1648,12 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     if !vars.is_empty() {
         agg::bind(&mut stages, &vars);
     }
+    if let Some(agg::Stage::Source(n, _)) = stages.first()
+        && n == "$changeStream"
+        && let Some(n) = from.filter(|n| n.starts_with("system."))
+    {
+        return err(73, format!("$changeStream may not be opened on the internal {}.{n} collection", cx.db));
+    }
     let mut made = None;
     if let Some(agg::Stage::Source(n, e)) = stages.first()
         && !matches!(&n[..], "$documents" | "$changeStream")
@@ -1660,9 +1666,6 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     if let Some(agg::Stage::Source(n, e)) = stages.first()
         && n == "$changeStream"
     {
-        if let Some(n) = from.filter(|n| n.starts_with("system.")) {
-            return err(73, format!("$changeStream may not be opened on the internal {}.{n} collection", cx.db));
-        }
         if coll.as_deref().is_some_and(Coll::is_view) {
             return err(166, format!("Namespace {ns} is a view, not a collection"));
         }

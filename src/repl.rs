@@ -1,7 +1,7 @@
 //! Replica sets: who the members are, which state this one is in, and the commands about it.
 use crate::bson::*;
 use crate::cmd::{Cx, Server};
-use crate::config::{Config, INVALID};
+use crate::config::{Config, INCOMPATIBLE, INVALID};
 use crate::err::*;
 use crate::exec::now_ms;
 use crate::log::{NOTE, Stamp};
@@ -509,6 +509,9 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 pub fn get_config(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if let Some(e) = get(cx.body, b"commitmentStatus").filter(|e| e.t != BOOL && !e.is_num()) {
+        return err(TYPE, format!("Expected boolean or number type for field \"commitmentStatus\", found {}", type_name(e.t)));
+    }
     let st = repl(cx)?.lock();
     let Some(c) = &st.kept.config else { return none() };
     if opt_bool(cx.body, "commitmentStatus", false) && st.role != Role::Primary {
@@ -534,7 +537,8 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if cx.arg.t != DOC {
         return err(TYPE, "no configuration specified");
     }
-    let mut c = Config::parse(cx.arg.v)?;
+    let mut c = Config::read(cx.arg.v)?;
+    c.check().map_err(|e| Err { code: INCOMPATIBLE, ..e })?;
     if c.name != r.name {
         return err(INVALID, format!("Rejecting reconfig where new config set name differs from command line set name, new config set name: {}, old config set name: {}", c.name, r.name));
     }
@@ -726,6 +730,9 @@ pub fn sync_from(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let st = repl(cx)?.lock();
     let Some(c) = &st.kept.config else { return none() };
     let host = cx.arg.as_str().unwrap_or("");
+    if host.is_empty() {
+        return err(9, "Cannot parse HostAndPort from empty string");
+    }
     if st.role == Role::Primary {
         return err(NOT_SECONDARY, "primaries don't sync");
     }
@@ -749,6 +756,11 @@ pub fn resize_oplog(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(40415, format!("BSON field 'replSetResizeOplog.{}' is an unknown field.", String::from_utf8_lossy(e.key)));
     }
     let (size, hours) = (get(cx.body, b"size"), get(cx.body, b"minRetentionHours"));
+    for (k, e) in [("size", size), ("minRetentionHours", hours)] {
+        if let Some(e) = e.filter(|e| !e.is_num()) {
+            return err(TYPE, format!("BSON field 'replSetResizeOplog.{k}' is the wrong type '{}', expected types '[long, int, decimal, double]'", type_name(e.t)));
+        }
+    }
     if let Some(s) = size.filter(|s| s.as_f64() < 990.0) {
         return bad(format!("BSON field 'size' value must be >= 990, actual value '{}'", crate::expr::json(&s)));
     }

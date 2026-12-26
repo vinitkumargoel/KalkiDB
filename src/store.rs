@@ -1001,9 +1001,7 @@ impl Db {
                 let all: Vec<String> = cat.colls.values().filter(|v| v.is_view() && v.db_name() == c.db_name()).map(|v| v.ns.clone()).collect();
                 views.extend(all.iter().filter_map(|n| cat.colls.remove(n)));
             }
-            if !c.is_view() {
-                oplog::dropped(&c, d.ids.count);
-            }
+            oplog::dropped(&c, d.ids.count);
             if let Err(e) = self.save(&cat) {
                 cat.colls.insert(ns.into(), c.clone());
                 cat.colls.extend(views.into_iter().map(|v| (v.ns.clone(), v)));
@@ -1447,9 +1445,10 @@ impl Data {
             _ => Ok(()),
         }
     }
-    fn key_claimed(x: &Option<Box<Extra>>, me: u64, k: impl FnOnce() -> Vec<u8>) -> Res<()> {
+    /// Has another transaction given this key to a document (`added`), or changed it in any way?
+    fn key_claimed(x: &Option<Box<Extra>>, me: u64, added: bool, k: impl FnOnce() -> Vec<u8>) -> Res<()> {
         match x {
-            Some(x) if !x.keys.is_empty() && x.keys.get(&k()).is_some_and(|t| *t != me) => err(WAIT, ""),
+            Some(x) if !x.keys.is_empty() && x.keys.get(&k()).is_some_and(|t| t.0 != me && (t.1 || !added)) => err(WAIT, ""),
             _ => Ok(()),
         }
     }
@@ -1464,20 +1463,21 @@ impl Data {
     pub fn insert_by(&mut self, log: &Log, c: &Coll, doc: &[u8], me: u64, at: Option<u32>, mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<u32> {
         let id = get(doc, b"_id").unwrap();
         let hash = self.by_rule(|| id.hash());
+        Self::key_claimed(&self.extra, me, true, || self.by_rule(|| id_key_of(&id)))?;
         if !self.loose && self.find_id(log, &id).is_some() {
             return Err(self.taken(&c.ns, doc));
         }
-        Self::key_claimed(&self.extra, me, || self.by_rule(|| id_key_of(&id)))?;
+        Self::key_claimed(&self.extra, me, false, || self.by_rule(|| id_key_of(&id)))?;
         self.ids.up = c.capped.is_some();
         let Some(rid) = at.or_else(|| self.ids.next_rid()) else { return err(1, "the collection has reached 4 billion documents") };
         let mut keys = Vec::with_capacity(self.idx.len() + 1);
         let extra = std::mem::take(&mut self.extra);
         let r: Res<()> = self.trees(rid).try_for_each(|i| {
             let k = i.keys(doc)?;
+            let claimed = |added| if i.def.unique && extra.is_some() { k.v.iter().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
+            claimed(true)?;
             Self::check_unique(i, &k, rid, &c.ns, doc)?;
-            if i.def.unique {
-                k.v.iter().try_for_each(|k| Self::key_claimed(&extra, me, || unique_key(&i.def.name, k)))?;
-            }
+            claimed(false)?;
             keys.push(k);
             Ok(())
         });
@@ -1545,10 +1545,11 @@ impl Data {
                 i.note(&b);
                 return Ok(());
             }
-            if i.def.unique {
-                b.v.iter().filter(|k| a.v.binary_search(k).is_err()).try_for_each(|k| Self::key_claimed(&extra, me, || unique_key(&i.def.name, k)))?;
-            }
+            let fresh = || b.v.iter().filter(|k| a.v.binary_search(k).is_err());
+            let claimed = |added| if i.def.unique && extra.is_some() { fresh().try_for_each(|k| Self::key_claimed(&extra, me, added, || unique_key(&i.def.name, k))) } else { Ok(()) };
+            claimed(true)?;
             Self::check_unique(i, &b, rid, &c.ns, doc)?;
+            claimed(false)?;
             change.push((n, a, b));
             Ok(())
         });

@@ -661,7 +661,7 @@ impl Stream {
             b"createIndexes" => ("createIndexes", false),
             b"dropIndexes" => ("dropIndexes", false),
             b"collMod" => ("modify", false),
-            b"drop" => ("drop", true),
+            b"drop" => ("drop", !opt_bool(o2, "view", false)),
             b"dropDatabase" => {
                 at = whole;
                 ("dropDatabase", true)

@@ -137,9 +137,8 @@ impl Sessions {
     pub fn kill(&self, db: &Db, which: Option<&dyn Fn(&Key) -> bool>) {
         self.end(db, |k, _| which.is_none_or(|w| w(k)));
     }
-    /// Forgets sessions their client has ended.
-    pub fn forget(&self, db: &Db, k: &Key) {
-        self.kill(db, Some(&|x| x == k));
+    /// Forgets a session its client has ended. An open transaction goes on until it is committed or its time is up, as in MongoDB.
+    pub fn forget(&self, k: &Key) {
         let mut p = self.part(k).lock().unwrap();
         // what a retry would need stays until the session expires
         if p.get(k).is_some_and(|s| matches!(s.lock().unwrap().kind, Kind::None | Kind::Aborted)) {
@@ -602,7 +601,7 @@ impl Changes {
     fn unclaim(&self, d: &mut Changing, db: &Db) {
         if let Some(x) = &mut d.extra {
             x.claims.retain(|_, t| *t != self.id);
-            x.keys.retain(|_, t| *t != self.id);
+            x.keys.retain(|_, t| t.0 != self.id);
             d.trim(&db.log);
         }
     }

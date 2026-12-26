@@ -332,6 +332,9 @@ pub fn created(c: &Coll) {
     });
 }
 pub fn dropped(c: &Coll, count: usize) {
+    if c.is_view() {
+        return about(c, "drop", Some(doc(|o| o.bool("view", true))), |_| ());
+    }
     about(c, "drop", Some(doc(|o| o.int("numRecords", count as i64))), |_| ());
 }
 pub fn dropped_db(db: &str) {

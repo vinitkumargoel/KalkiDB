@@ -32,7 +32,7 @@ pub struct Extra {
     order: VecDeque<(u64, What)>,
     /// Which transaction has claimed what.
     pub claims: HashMap<u32, u64>,
-    pub keys: HashMap<Vec<u8>, u64>,
+    pub keys: HashMap<Vec<u8>, (u64, bool)>,
 }
 enum What {
     Version(u32),
@@ -261,6 +261,10 @@ impl Changes {
             if over.keys.get(&k).is_some_and(|r| *r != rid) {
                 return dup();
             }
+            // given to another document since, by a transaction that is still open
+            if d.extra.as_ref().and_then(|x| x.keys.get(&k)).is_some_and(|t| t.0 != self.id && t.1) {
+                return conflict();
+            }
             let holders = match i {
                 None => d.find_id(log, &get(doc, b"_id").unwrap()).into_iter().collect(),
                 Some(i) => i.holders(bare),
@@ -282,7 +286,7 @@ impl Changes {
                 if x.freed.get(&k).is_some_and(|t| *t > ts) {
                     return dup();
                 }
-                if x.keys.get(&k).is_some_and(|t| *t != self.id) {
+                if x.keys.get(&k).is_some_and(|t| t.0 != self.id) {
                     return conflict();
                 }
             }
@@ -321,9 +325,11 @@ impl Changes {
         }
         Ok(())
     }
-    fn claim<'k>(&self, d: &mut Data, rid: u32, keys: impl Iterator<Item = &'k Vec<u8>>) {
+    fn claim(&self, d: &mut Data, rid: u32, add: &[Vec<u8>], lose: &[Vec<u8>]) {
         let x = d.extra.get_or_insert_default();
-        x.keys.extend(keys.map(|k| (k.clone(), self.id)));
+        for (keys, added) in [(lose, false), (add, true)] {
+            keys.iter().for_each(|k| x.keys.entry(k.clone()).or_insert((self.id, false)).1 |= added);
+        }
         if rid < FIRST_NEW {
             x.claims.insert(rid, self.id);
         }
@@ -344,7 +350,7 @@ impl Changes {
         crate::oplog::describe(None, Some(doc), false);
         let new: Arc<[u8]> = doc.into();
         let hash = d.by_rule(|| get(doc, b"_id").unwrap().hash());
-        self.claim(d, rid, add.iter());
+        self.claim(d, rid, &add, &[]);
         self.change(c, |o| {
             o.made += 1;
             o.count += 1;
@@ -362,7 +368,7 @@ impl Changes {
         self.hold(doc.len() * 2)?;
         crate::oplog::describe(Some(old), Some(doc), c.images());
         let new: Arc<[u8]> = doc.into();
-        self.claim(d, rid, add.iter().chain(&lose));
+        self.claim(d, rid, &add, &lose);
         self.change(c, |o| {
             lose.iter().for_each(|k| _ = o.keys.remove(k));
             o.keys.extend(add.into_iter().map(|k| (k, rid)));
@@ -381,7 +387,7 @@ impl Changes {
             lose.extend(i.keys(old)?.v.iter().map(|k| unique_key(&i.def.name, k)));
         }
         crate::oplog::describe(Some(old), None, c.images());
-        self.claim(d, rid, lose.iter());
+        self.claim(d, rid, &[], &lose);
         self.change(c, |o| {
             o.count -= 1;
             lose.iter().for_each(|k| _ = o.keys.remove(k));
