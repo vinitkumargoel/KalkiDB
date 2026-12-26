@@ -291,6 +291,16 @@ test("change streams", async () => {
   assert.equal((await Promise.all(next)).length, 20);
   assert.ok(Date.now() - begin < 1000);
   await Promise.all(many.map((x) => x.close()));
+  // and more than the threads that work: what has to reach the disk doesn't wait for them
+  const crowd = Array.from({ length: 200 }, () => client.db("shore").collection("quiet").watch([], { maxAwaitTimeMS: 5000 }));
+  const heard = crowd.map((x) => x.next());
+  await sleep(200);
+  const start = Date.now();
+  await c.insertOne({ _id: 4 }, { writeConcern: { j: true } });
+  assert.ok(Date.now() - start < 1000, `${Date.now() - start} ms`);
+  await client.db("shore").collection("quiet").insertOne({ _id: 1 });
+  assert.equal((await Promise.all(heard)).length, 200);
+  await Promise.all(crowd.map((x) => x.close()));
 });
 
 test("closing", async () => {

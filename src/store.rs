@@ -2225,10 +2225,13 @@ impl Data {
     }
     /// Builds an index over the documents there are. `tick` can stop it.
     pub fn build(&self, log: &Log, def: Def, ns: &str, tick: &mut dyn FnMut() -> Res<()>) -> Res<Index> {
+        // The keys are sorted in parts of this size. Most indexes are a single one; the parts of others must leave room for the
+        // index itself, or a server that runs could not start again.
+        static PART: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| ((work::machine() / 8) as usize / std::thread::available_parallelism().map_or(1, |n| n.get())).max(2 << 20));
         let mut ix = Index::new(def);
         // keys back to back in one buffer, then an order over them
         let mut buf: Vec<u8> = Vec::new();
-        let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count); // first 8 bytes, start / 4, length
+        let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count.min(*PART / 32)); // first 8 bytes, start / 4, length
         for rid in self.ids.all() {
             if rid % 4096 == 0 {
                 tick()?;
@@ -2247,21 +2250,43 @@ impl Data {
                 let Ok(s) = u32::try_from(start / 4) else { return err(292, "the index is too large to build in memory") };
                 at.push((u64::from_be_bytes(h), s, (buf.len() - start) as u32));
             }
+            if buf.len() + at.len() * 16 > *PART {
+                tick()?;
+                self.build_part(log, &mut ix, &buf, &mut at, ns)?;
+                buf.clear();
+                at.clear();
+            }
         }
+        tick()?;
+        self.build_part(log, &mut ix, &buf, &mut at, ns)?;
+        Ok(ix)
+    }
+    /// Sorts keys and puts them into the index.
+    fn build_part(&self, log: &Log, ix: &mut Index, buf: &[u8], at: &mut [(u64, u32, u32)], ns: &str) -> Res<()> {
         let key = |x: &(u64, u32, u32)| &buf[x.1 as usize * 4..x.1 as usize * 4 + x.2 as usize];
         at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a).cmp(key(b))));
-        tick()?;
+        let clash = |k: &[u8]| dup(ns, &ix.def, self.doc(log, u32::from_be_bytes(k[k.len() - 4..].try_into().unwrap())).unwrap(), &k[..k.len() - 4]);
         if ix.def.unique {
             for w in at.windows(2) {
                 let (a, b) = (key(&w[0]), key(&w[1]));
                 if a[..a.len() - 4] == b[..b.len() - 4] {
-                    let rid = u32::from_be_bytes(b[b.len() - 4..].try_into().unwrap());
-                    return Err(dup(ns, &ix.def, self.doc(log, rid).unwrap(), &b[..b.len() - 4]));
+                    return Err(clash(b));
                 }
             }
         }
-        ix.tree = Tree::build(&mut at.iter().map(key));
-        Ok(ix)
+        if ix.tree.len == 0 {
+            ix.tree = Tree::build(&mut at.iter().map(key));
+            return Ok(());
+        }
+        let mut b = Vec::new();
+        for x in at.iter() {
+            let k = key(x);
+            if ix.def.unique && ix.tree.read(ix.tree.seek(&k[..k.len() - 4]), &mut b) && b.starts_with(&k[..k.len() - 4]) {
+                return Err(clash(k));
+            }
+            ix.tree.insert(k);
+        }
+        Ok(())
     }
 }
 /// Finds the index being built again after the lock was let go.

@@ -371,6 +371,51 @@ pub fn machine() -> u64 {
         files.iter().filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok()).fold(all.min(own), u64::min)
     })
 }
+/// Memory of its own that this process has, in bytes: what the system cannot take back by itself, unlike the data files.
+fn own() -> u64 {
+    let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let mut v = s.split(' ').skip(1).map(|x| x.parse::<u64>().unwrap_or(0));
+    let (all, files) = (v.next().unwrap_or(0), v.next().unwrap_or(0));
+    all.saturating_sub(files) * 4096
+}
+/// What was counted falls short of what is used: the allocator keeps some of what others have given back, and small pieces cost more than
+/// their size. So whenever this much more has been taken, a 64th of the machine, look at what the process really has.
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+/// The process has nearly all of the memory it may have.
+static SCARCE: AtomicBool = AtomicBool::new(false);
+/// Most of the memory is in use by what stays, which is indexes above all.
+static FULL: AtomicBool = AtomicBool::new(false);
+/// Notes that n bytes more were taken. Is memory about to run out?
+fn took(n: usize) -> bool {
+    let step = (machine() / 64) as usize;
+    if TAKEN.fetch_add(n, Relaxed) + n >= step {
+        TAKEN.store(0, Relaxed);
+        measure();
+    }
+    SCARCE.load(Relaxed)
+}
+#[cold]
+fn measure() {
+    let most = machine() / 4 * 3;
+    let mut o = own();
+    if o > most {
+        crate::net::trim();
+        o = own();
+    }
+    SCARCE.store(o > most, Relaxed);
+    let full = o.saturating_sub(HELD.load(Relaxed) as u64) > machine() / 10 * 7;
+    if full != FULL.swap(full, Relaxed) && full {
+        crate::server::say('W', "CONTROL", "indexes and what else has to stay in memory take up 70% of it. New documents and indexes are refused until there is more memory, or until documents, indexes or collections are removed");
+    }
+}
+/// Before `n` bytes of new documents or keys go in. They are refused while there is still room for reading, for removing and for the next start.
+pub fn grows(n: usize) -> Res<()> {
+    took(n);
+    if FULL.load(Relaxed) {
+        measure(); // (some may have been removed)
+    }
+    if FULL.load(Relaxed) { err(146, "Memory is full: indexes must fit in it, and they take up 70% of it already. Remove documents or indexes, or give the server more memory") } else { Ok(()) }
+}
 /// Memory held by a part of a command, given back when it goes.
 #[derive(Default)]
 pub struct Mem(usize, isize);
@@ -400,6 +445,7 @@ impl Mem {
         !(grew && n > 1 << 20 && all as u64 > machine() / 2)
     }
     pub fn set(&mut self, n: usize) -> Res<()> {
+        let more = n.saturating_sub(self.0);
         let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };
         let grew = n > self.0;
         self.0 = n;
@@ -409,7 +455,8 @@ impl Mem {
         if grew && n > MAX_STAGE {
             return err(292, format!("Exceeded memory limit of {MAX_STAGE} bytes, and writing to disk is not supported."));
         }
-        if grew && n > 1 << 20 && all as u64 > machine() / 3 {
+        let scarce = more > 0 && took(more);
+        if grew && n > 1 << 20 && (scarce || all as u64 > machine() / 3) {
             return err(292, "The server has too little memory left for this operation; try again when fewer large ones are running.");
         }
         Ok(())

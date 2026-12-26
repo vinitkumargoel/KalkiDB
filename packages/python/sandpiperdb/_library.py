@@ -75,22 +75,22 @@ class Handle:
         self._local = threading.local()
 
     def call(self, command: bytes, name: bytes | None = None, items: bytes | None = None) -> bytes:
-        try:
-            reply = self._local.reply
-        except AttributeError:
-            reply = self._local.reply = Reply()
-            self._local.ref = byref(reply)
+        # taken for as long as the command runs: a signal handler may interrupt it and give commands of its own on this thread
+        reply, self._local.reply = getattr(self._local, "reply", None) or Reply(), None
+        ref = byref(reply)
         size, did = len(items) if items else 0, LATER
         # a find, or a write with a single statement
         if _brief and time.perf_counter_ns() & TURNS and len(command) + size < LARGE and (items[:4] == size.to_bytes(4, "little") if items else command[4:10] == b"\x02find\0"):
-            did = _brief(self._db, command, len(command), name, items, size, BRIEF, self._local.ref)
+            did = _brief(self._db, command, len(command), name, items, size, BRIEF, ref)
         if did == LATER:
-            did = _call(self._db, command, len(command), name, items, size, 0, self._local.ref)
+            did = _call(self._db, command, len(command), name, items, size, 0, ref)
         if did == UNFLUSHED:
             self.flush()
         elif did:
             raise RuntimeError("the library failed; this is a bug in SandpiperDB")
-        return string_at(reply.data, reply.length)
+        answer = string_at(reply.data, reply.length)
+        self._local.reply = reply
+        return answer
 
     def flush(self) -> None:
         if _flush(self._db):

@@ -220,6 +220,7 @@ impl<T> Drop for Writing<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     #[test]
     fn keeps_writers_apart_and_loses_no_wake_up() {
         let l = Lock::new([0u64; 2]);

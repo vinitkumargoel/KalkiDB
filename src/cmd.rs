@@ -3206,6 +3206,7 @@ const TOGETHER: usize = 500;
 const TOGETHER_BYTES: usize = 256 << 10;
 pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<Item = (usize, &'d [u8])>>, ordered: bool, report: &mut impl FnMut(usize, Res<()>) -> Res<()>) -> Res<()> {
     let db = &cx.srv.db;
+    crate::work::grows(cx.body.len() + cx.seqs.iter().map(|s| s.1.len()).sum::<usize>())?;
     let stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
     let mut buf = vec![];
     let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);

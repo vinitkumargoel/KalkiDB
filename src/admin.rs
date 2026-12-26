@@ -1634,7 +1634,8 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if c.read().ready().count() + own >= 64 && !c.read().ready().map(|i| compare(&i.def, &new)).collect::<Res<Vec<bool>>>()?.contains(&true) {
                 return err(67, format!("add index fails, too many indexes for {ns} key:{}", json(&El { t: DOC, key: b"", v: &new.key_doc })));
             }
-            if c.build_index(&db.log, new, compare, &mut || cx.run.tick(0))? {
+            crate::work::grows(0)?;
+            if c.build_index(&db.log, new, compare, &mut || crate::work::grows(64 << 10).and_then(|_| cx.run.tick(0)))? {
                 mine.push(name);
             }
         }

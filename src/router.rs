@@ -1357,7 +1357,13 @@ impl<'a> R<'a, '_> {
             }
             all.push(d);
         }
-        let r = write(self.cx, &ns, act, &all, 0)?;
+        let mut r = write(self.cx, &ns, act, &all, 0)?;
+        // a shard that went away has ended the transaction, not only this statement: drivers begin again when the command says so
+        if self.in_txn() {
+            if let Some(i) = r.errors.iter().position(|e| crate::across::transient(e.1.code)) {
+                return Err(r.errors.swap_remove(i).1);
+            }
+        }
         self.cx.parts = n as u64;
         self.cx.did = match act {
             Act::Insert => [r.n, 0, 0],
