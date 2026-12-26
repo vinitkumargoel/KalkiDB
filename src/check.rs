@@ -63,6 +63,7 @@ fn kind(cmd: &str, e: &El) -> Option<Kind> {
         ("aggregate", b"allowDiskUse") => Strict,
         ("aggregate", b"bypassDocumentValidation") => Lax("[decimal, long, int, bool, double]"),
         ("mapReduce" | "mapreduce", b"jsMode" | b"verbose" | b"bypassDocumentValidation") => Yes,
+        ("convertToCapped", b"bypassDocumentValidation") => return None,
         (_, b"bypassDocumentValidation") => Lax(NUMS),
         ("mapReduce" | "mapreduce", b"query" | b"sort") => Doc,
         ("mapReduce" | "mapreduce", b"limit") => Number("[decimal, int, long, double]"),
@@ -101,8 +102,8 @@ fn value(at: &str, name: &str, k: Kind, e: &El) -> Res<()> {
         Lax(_) if e.t == BOOL || e.is_num() => Ok(()),
         Count(types) | Number(types) if !e.is_num() => wrong(at, e.t, &format!("s '{types}'")),
         Lax(types) if !e.is_num() => wrong(at, e.t, &format!("s '{types}'")),
-        Count(_) => match e.as_i64() {
-            Some(n) if n < 0 => bad(format!("BSON field '{name}' value must be >= 0, actual value '{n}'")),
+        Count(_) => match e.whole() {
+            n if n < 0 => bad(format!("BSON field '{name}' value must be >= 0, actual value '{n}'")),
             _ => Ok(()),
         },
         Doc => is(at, e, DOC),
@@ -134,7 +135,10 @@ fn own(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
     }
     match (cmd, e.key) {
         ("count", b"limit") if !e.is_num() => bad("limit value is not a valid number"),
-        ("count", b"limit") => whole_ms("", "limit", e).map(|_| ()),
+        ("count", b"limit") => match whole_ms("", "limit", e)? {
+            i64::MIN => bad("limit value for count cannot be min long"),
+            _ => Ok(()),
+        },
         ("aggregate", b"cursor") if e.t != DOC => err(TYPE, "cursor field must be missing or an object"),
         ("aggregate", b"cursor") => e.items().try_for_each(|x| match x.key {
             b"batchSize" => value("cursor.batchSize", "batchSize", Kind::Count("[int, double, decimal, long]"), &x),
@@ -262,10 +266,17 @@ pub fn option(cmd: &str, e: &El, body: &[u8]) -> Res<()> {
         b"help" | b"mayBypassWriteBlocking" | b"coordinator" | b"expectPrefix" | b"apiStrict" | b"apiDeprecationErrors" => is(&at(), e, BOOL),
         b"apiVersion" => is(&at(), e, STR),
         b"stmtId" => is(&at(), e, I32),
+        b"collectionUUID" if takes_uuid(cmd) => is(&at(), e, BIN).and_then(|_| crate::session::check_uuid(e, &at())),
+        b"term" if cmd == "getMore" => is(&at(), e, I64),
+        b"lastKnownCommittedOpTime" if cmd == "getMore" && e.t != DOC => err(10065, "invalid parameter: expected an object (lastKnownCommittedOpTime)"),
         b"clientOperationKey" => is(&at(), e, BIN),
         b"requestGossipRoutingCache" => is(&at(), e, ARRAY),
         _ => own(cmd, e, body),
     }
+}
+/// The commands that can be told which collection is meant by its UUID.
+pub fn takes_uuid(cmd: &str) -> bool {
+    matches!(cmd, "find" | "aggregate" | "insert" | "update" | "delete" | "createIndexes" | "dropIndexes" | "collMod" | "drop" | "renameCollection")
 }
 /// The commands that read or write the documents of a collection, or say how it is made.
 fn takes_raw(cmd: &str) -> bool {

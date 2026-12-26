@@ -734,7 +734,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     expr::set_cluster_time(if replicated { srv.db.log.ts.load(Acquire) } else { 0 });
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
-    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| {
+    let right = |cx: &mut Cx| if matches!(name, "find" | "aggregate" | "createIndexes" | "dropIndexes" | "collMod" | "drop") && arg.t == STR { cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns)) } else { Ok(()) };
+    let r = cx.allowed(sp.1).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
         match part {
             Part::None | Part::Config => {}
             Part::Router => return router::run(&mut cx, sp.0, o),
@@ -1354,6 +1355,24 @@ impl<'a> Cx<'a> {
             _ => Ok(()),
         }
     }
+    /// Refuses a collection that is not the one the client means by the UUID it gives in `key`.
+    pub fn meant(&self, key: &str, ns: &str) -> Res<()> {
+        let Some(id) = get(self.body, key.as_bytes()).filter(|e| e.t == BIN && e.v.len() == 21).map(|e| &e.v[5..]) else { return Ok(()) };
+        let db = &self.srv.db;
+        if find_any(db, &self.run, ns)?.is_some_and(|c| c.uuid == id) {
+            return Ok(());
+        }
+        let (own, name) = ns.split_once('.').unwrap_or((ns, ""));
+        let mut extra = vec![];
+        extra.str("db", own);
+        extra.raw(BIN, b"collectionUUID", &[&[16, 0, 0, 0, 4], id].concat());
+        extra.str("expectedCollection", name);
+        match admin::colls(db, own)?.iter().find(|c| c.uuid == id) {
+            Some(c) => extra.str("actualCollection", c.name()),
+            None => extra.raw(NULL, b"actualCollection", &[]),
+        }
+        Err(Err { code: 361, msg: "Collection UUID does not match that specified".into(), extra })
+    }
     /// The collection to insert into, made if there is none.
     pub fn coll_or_new(&self, ns: &str) -> Res<Arc<Coll>> {
         let db = &self.srv.db;
@@ -1526,16 +1545,16 @@ pub fn generic(k: &[u8]) -> bool {
 /// The options of a command, for those whose options MongoDB checks. None: it takes whatever it is given.
 pub fn options(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay", "includeQueryStatsMetrics"],
-        "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
-        "update" => &["updates", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
-        "delete" => &["deletes", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let"],
-        "aggregate" => &["pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation"],
+        "find" => &["filter", "limit", "singleBatch", "batchSize", "projection", "sort", "skip", "hint", "collation", "let", "max", "min", "returnKey", "showRecordId", "tailable", "awaitData", "noCursorTimeout", "allowPartialResults", "allowDiskUse", "oplogReplay", "includeQueryStatsMetrics", "collectionUUID"],
+        "insert" => &["documents", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "collectionUUID"],
+        "update" => &["updates", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let", "collectionUUID"],
+        "delete" => &["deletes", "ordered", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds", "let", "collectionUUID"],
+        "aggregate" => &["pipeline", "includeQueryStatsMetrics", "cursor", "allowDiskUse", "hint", "collation", "let", "explain", "bypassDocumentValidation", "collectionUUID"],
         "findAndModify" | "findandmodify" => &["query", "update", "remove", "sort", "new", "fields", "upsert", "arrayFilters", "hint", "collation", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement"],
         "count" => &["query", "includeQueryStatsMetrics", "limit", "skip", "hint", "collation", "fields"],
         "mapReduce" | "mapreduce" => &["map", "reduce", "out", "query", "sort", "collation", "limit", "finalize", "scope", "jsMode", "verbose", "bypassDocumentValidation"],
         "distinct" => &["key", "includeQueryStatsMetrics", "query", "collation", "hint"],
-        "getMore" => &["collection", "batchSize", "includeQueryStatsMetrics"],
+        "getMore" => &["collection", "batchSize", "includeQueryStatsMetrics", "term", "lastKnownCommittedOpTime"],
         "bulkWrite" => &["ops", "nsInfo", "ordered", "errorsOnly", "cursor", "let", "bypassDocumentValidation", "bypassEmptyTsReplacement", "stmtIds"],
         "killCursors" => &["cursors"],
         "commitTransaction" | "abortTransaction" => &["txnRetryCounter", "recoveryToken"],
@@ -1561,10 +1580,11 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
             "temp",
             "flags",
         ],
-        "createIndexes" => &["indexes", "commitQuorum", "ignoreUnknownIndexOptions"],
-        "dropIndexes" | "deleteIndexes" => &["index"],
-        "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun"],
-        "renameCollection" => &["to", "dropTarget", "stayTemp"],
+        "createIndexes" => &["indexes", "commitQuorum", "ignoreUnknownIndexOptions", "collectionUUID"],
+        "dropIndexes" | "deleteIndexes" => &["index", "collectionUUID"],
+        "collMod" => &["index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds", "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun", "collectionUUID"],
+        "renameCollection" => &["to", "dropTarget", "stayTemp", "collectionUUID"],
+        "drop" => &["collectionUUID"],
         "listCollections" => &["filter", "nameOnly", "authorizedCollections", "cursor"],
         "listIndexes" => &["cursor", "includeBuildUUIDs", "includeIndexBuildInfo"],
         "listDatabases" => &["filter", "nameOnly", "authorizedDatabases"],
@@ -1581,7 +1601,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "rotateCertificates" => &["message"],
         "connectionStatus" => &["showPrivileges"],
         "fsync" => &["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"],
-        "ping" | "drop" | "dropDatabase" | "endSessions" | "refreshSessions" | "fsyncUnlock" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
+        "ping" | "dropDatabase" | "endSessions" | "refreshSessions" | "fsyncUnlock" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
         _ => return cluster::options(name).or_else(|| shard::options(name)).or_else(|| users::options(name)).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
     })
 }
@@ -1589,6 +1609,9 @@ fn takes(name: &str, k: &[u8]) -> bool {
     generic(k) || options(name).is_none_or(|o| o.iter().any(|x| x.as_bytes() == k))
 }
 fn unknown<T>(name: &str, k: &[u8]) -> Res<T> {
+    if k == b"jsonSchema" {
+        return err(4662500, format!("BSON field '{name}.jsonSchema' is an unknown field. This command may be meant for a mongocryptd process."));
+    }
     err(40415, format!("BSON field '{name}.{}' is an unknown field.", String::from_utf8_lossy(k)))
 }
 /// A misspelled option must not be passed over: a find whose filter is ignored finds everything.
@@ -2741,9 +2764,9 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut docs = docs.enumerate().peekable();
     let mut errs = WriteErrors::default();
     let mut n = 0;
-    if let Err(e) = cx.run.free(&ns) {
+    if let Err(e) = cx.run.free(&ns).and_then(|_| cx.meant("collectionUUID", &ns)) {
         for (i, _) in docs {
-            errs.add(i, Err { extra: vec![], msg: e.msg.clone(), ..e })?;
+            errs.add(i, Err { extra: e.extra.clone(), msg: e.msg.clone(), ..e })?;
             if ordered {
                 break;
             }
@@ -2989,7 +3012,7 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
-        match update_one(cx, &ns, s, &AT, i) {
+        match cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i)) {
             Ok(w) => {
                 n += w.n;
                 modified += w.modified;
@@ -3091,7 +3114,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if i == 0 && all.peek().is_none() && !many {
             work::lone();
         }
-        if let Err(e) = delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n) {
+        if let Err(e) = cx.meant("collectionUUID", &ns).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n)) {
             errs.add(i, e)?;
             if ordered {
                 break;
