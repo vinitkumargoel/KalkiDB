@@ -366,6 +366,8 @@ pub fn hello(cmd: &str, body: &[u8]) -> Res<()> {
                 if let Some(k) = ["counter", "processId"].iter().find(|k| get(e.v, k.as_bytes()).is_none()) {
                     return absent(&format!("{}.{k}", at()));
                 }
+                is(&format!("{}.processId", at()), &get(e.v, b"processId").unwrap(), OID)?;
+                is(&format!("{}.counter", at()), &get(e.v, b"counter").unwrap(), I64)?;
             }
             b"maxAwaitTimeMS" if !e.is_num() => return wrong(&at(), e.t, "s '[double, decimal, long, int]'"),
             b"maxAwaitTimeMS" if e.as_i64().is_some_and(|n| n < 0) => return bad(format!("BSON field 'maxAwaitTimeMS' value must be >= 0, actual value '{}'", e.as_i64().unwrap_or(0))),
