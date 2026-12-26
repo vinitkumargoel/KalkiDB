@@ -12,6 +12,8 @@ libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # the same cryptography for passwords; rustls brings it along
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+# and what it is made of, for private keys that are locked with a password
+aws-lc-sys = { version = "0.48", default-features = false, features = ["all-bindings"] }
 # how passwords with letters beyond ASCII have to be written before they are hashed (RFC 4013)
 stringprep = "0.1"
 

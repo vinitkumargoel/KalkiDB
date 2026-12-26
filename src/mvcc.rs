@@ -32,7 +32,7 @@ pub struct Extra {
     order: VecDeque<(u64, What)>,
     /// Which transaction has claimed what.
     pub claims: HashMap<u32, u64>,
-    pub keys: HashMap<Vec<u8>, u64>,
+    pub keys: HashMap<Vec<u8>, (u64, bool)>,
 }
 enum What {
     Version(u32),
@@ -225,10 +225,11 @@ impl<'a> Seen<'a> {
         v.dedup();
         v
     }
-    /// One past the last record id there may be a document at, not counting the transaction's own new ones.
-    pub fn end(&self) -> u32 {
-        let past = self.d.extra.iter().flat_map(|x| x.past.keys()).max().map_or(0, |m| m + 1);
-        past.max(self.d.ids.loc.len() as u32)
+    /// The places (see Ids) between which there may be documents, not counting the transaction's own new ones.
+    pub fn span(&self) -> (i64, i64) {
+        let ids = &self.d.ids;
+        let past = self.d.extra.iter().flat_map(|x| x.past.keys()).filter(|r| **r < FIRST_NEW).map(|r| ids.from_start(*r));
+        past.fold((0, ids.len() as i64), |(a, z), p| (a.min(p), z.max(p + 1)))
     }
     pub fn count(&self) -> i64 {
         // each record that differs counts as in this view instead of as it is now
@@ -256,9 +257,13 @@ impl Changes {
         let seen = Seen { d, log, ts, over: Some(&over) };
         let (mut add, mut lose) = (vec![], vec![]);
         let mut one = |i: Option<&Index>, k: Vec<u8>, bare: &[u8]| -> Res<()> {
-            let dup = || Err(crate::store::duplicate(&c.ns, i.map(|i| &i.def), doc, bare));
+            let dup = || Err(i.map_or_else(|| d.taken(&c.ns, doc), |i| crate::store::duplicate(&c.ns, Some(&i.def), doc, bare)));
             if over.keys.get(&k).is_some_and(|r| *r != rid) {
                 return dup();
+            }
+            // given to another document since, by a transaction that is still open
+            if d.extra.as_ref().and_then(|x| x.keys.get(&k)).is_some_and(|t| t.0 != self.id && t.1) {
+                return conflict();
             }
             let holders = match i {
                 None => d.find_id(log, &get(doc, b"_id").unwrap()).into_iter().collect(),
@@ -281,7 +286,7 @@ impl Changes {
                 if x.freed.get(&k).is_some_and(|t| *t > ts) {
                     return dup();
                 }
-                if x.keys.get(&k).is_some_and(|t| *t != self.id) {
+                if x.keys.get(&k).is_some_and(|t| t.0 != self.id) {
                     return conflict();
                 }
             }
@@ -289,7 +294,9 @@ impl Changes {
             Ok(())
         };
         if old.is_none() {
-            one(None, d.by_rule(|| id_key_of(&get(doc, b"_id").unwrap())), &[])?;
+            let id = get(doc, b"_id").unwrap();
+            d.fits(&id)?;
+            one(None, d.by_rule(|| id_key_of(&id)), &[])?;
         }
         for i in d.idx.iter().filter(|i| i.done()) {
             let new = i.keys(doc)?;
@@ -318,9 +325,11 @@ impl Changes {
         }
         Ok(())
     }
-    fn claim<'k>(&self, d: &mut Data, rid: u32, keys: impl Iterator<Item = &'k Vec<u8>>) {
+    fn claim(&self, d: &mut Data, rid: u32, add: &[Vec<u8>], lose: &[Vec<u8>]) {
         let x = d.extra.get_or_insert_default();
-        x.keys.extend(keys.map(|k| (k.clone(), self.id)));
+        for (keys, added) in [(lose, false), (add, true)] {
+            keys.iter().for_each(|k| x.keys.entry(k.clone()).or_insert((self.id, false)).1 |= added);
+        }
         if rid < FIRST_NEW {
             x.claims.insert(rid, self.id);
         }
@@ -341,7 +350,7 @@ impl Changes {
         crate::oplog::describe(None, Some(doc), false);
         let new: Arc<[u8]> = doc.into();
         let hash = d.by_rule(|| get(doc, b"_id").unwrap().hash());
-        self.claim(d, rid, add.iter());
+        self.claim(d, rid, &add, &[]);
         self.change(c, |o| {
             o.made += 1;
             o.count += 1;
@@ -359,7 +368,7 @@ impl Changes {
         self.hold(doc.len() * 2)?;
         crate::oplog::describe(Some(old), Some(doc), c.images());
         let new: Arc<[u8]> = doc.into();
-        self.claim(d, rid, add.iter().chain(&lose));
+        self.claim(d, rid, &add, &lose);
         self.change(c, |o| {
             lose.iter().for_each(|k| _ = o.keys.remove(k));
             o.keys.extend(add.into_iter().map(|k| (k, rid)));
@@ -378,7 +387,7 @@ impl Changes {
             lose.extend(i.keys(old)?.v.iter().map(|k| unique_key(&i.def.name, k)));
         }
         crate::oplog::describe(Some(old), None, c.images());
-        self.claim(d, rid, lose.iter());
+        self.claim(d, rid, &[], &lose);
         self.change(c, |o| {
             o.count -= 1;
             lose.iter().for_each(|k| _ = o.keys.remove(k));
