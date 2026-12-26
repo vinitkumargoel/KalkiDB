@@ -4,6 +4,13 @@
 //! payload padded to 8 bytes. A record is found by its offset: slot * SEG + position in the slot's file. Slots are
 //! reused; the sequence number in the header gives the order segments were written in.
 //!
+//! Header: 8 bytes magic, u64 sequence number, u64 end of the segment before, u8 starts inside a group, u8 format, u32 features,
+//! 2 bytes to spare, u64 checksum of all that but the magic, u8 the segment before is on disk, 7 bytes unused, u64 optime and u32 term
+//! of the newest record before it, u32 checksum of those two. A program refuses a format or a feature it doesn't know, before it
+//! changes anything, so the first 40 bytes must mean the same in every format. The bytes to spare were always 0 and are not looked
+//! at: they can tell what a program may as well not know. Programs from before there was a format, which wrote 0 there, look at
+//! neither format nor features. Only a new magic keeps those out.
+//!
 //! On a member of a replica set the log is the oplog too: a replicated record carries a trailer behind its document, which
 //! rec() splits off. Records of one transaction form a group, written in one go: all but the last say that more follow, and a
 //! segment's header says whether it starts inside a group. A group without its end at the end of the log never happened.
@@ -20,7 +27,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
@@ -32,6 +39,14 @@ const SHDR: u64 = 64;
 const RHDR: usize = 16;
 const RESTORE: &str = "Restore a backup, or delete the file \"list\" to go on without what is lost";
 const MAGIC: &[u8; 8] = b"SPDBSEG1";
+/// The newest format this program reads, and the one it writes. 0 is from before formats were counted and the same as 1.
+/// One more when any older program would misread a segment. A segment keeps the format it began with, so one of an older format
+/// must not get records of a newer one: begin a new segment.
+const FORMAT: u8 = 1;
+/// The features this program knows, one bit each: what only some segments have, and who doesn't know it can't read them. A segment
+/// has a feature's bit from its beginning, and only if it may use it: once the last of them is cleaned away, older programs can read
+/// the data again.
+const FEATURES: u32 = 0;
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = SEG / 128;
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
@@ -329,8 +344,60 @@ pub fn prefetch<T>(p: *const T) {
     let _ = p;
 }
 /// Creates or empties a file only this user can read.
-fn private(p: &std::path::Path) -> io::Result<File> {
+fn private(p: &Path) -> io::Result<File> {
     std::os::unix::fs::OpenOptionsExt::mode(File::options().read(true).write(true).create(true).truncate(true), 0o600).open(p)
+}
+/// The segment files in a directory: slot, path.
+fn segments(dir: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
+    let mut all = vec![];
+    for e in std::fs::read_dir(dir)? {
+        let path = e?.path();
+        if let Some(slot) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".seg")).and_then(|n| n.parse().ok()) {
+            all.push((slot, path));
+        }
+    }
+    Ok(all)
+}
+/// A segment's header, or zeros when the file is too short for one.
+fn header(file: &File) -> io::Result<[u8; SHDR as usize]> {
+    let mut h = [0; SHDR as usize];
+    if file.metadata()?.len() >= SHDR {
+        std::os::unix::fs::FileExt::read_exact_at(file, &mut h, 0)?;
+    }
+    Ok(h)
+}
+fn intact(h: &[u8]) -> bool {
+    &h[..8] == MAGIC && hash_bytes(1, &h[8..32]) == rd64(&h[32..])
+}
+/// Refuses a directory with segments that only a newer program can read. Changes nothing, and must come before anything that does or
+/// that reads another file there: those may be newer too. Damaged headers are left for open() to tell of. A file or directory that
+/// isn't there is fine: another server may be at work in it, or none has been yet.
+pub fn readable(dir: &Path) -> io::Result<()> {
+    let there = |e: &io::Error| e.kind() != io::ErrorKind::NotFound;
+    let all = match segments(dir) {
+        Err(e) if !there(&e) => return Ok(()),
+        r => r?,
+    };
+    for (_, path) in all {
+        let h = match File::open(&path) {
+            Err(e) if !there(&e) => continue,
+            f => header(&f?)?,
+        };
+        if !intact(&h) {
+            continue;
+        }
+        let (format, unknown) = (h[25], rd32(&h[26..]) & !FEATURES);
+        let what = match () {
+            _ if format > FORMAT => format!("it has file format {format}, and this version reads formats up to {FORMAT}"),
+            _ if unknown != 0 => format!("it uses features of the file format that this version does not know (bits {unknown:#x})"),
+            _ => continue,
+        };
+        return Err(io::Error::other(format!(
+            "{} was written by a newer version of SandpiperDB: {what}. The data is not damaged and nothing was changed. Open it with the newer version",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 fn check(r: i32) -> io::Result<()> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -348,16 +415,11 @@ impl Log {
         }
         let mut found = BTreeMap::new();
         let mut taken = vec![false; SLOTS];
-        for e in std::fs::read_dir(&dir)? {
-            let path = e?.path();
-            let Some(slot) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".seg")).and_then(|n| n.parse::<usize>().ok()) else { continue };
+        for (slot, path) in segments(&dir)? {
             let file = File::options().read(true).write(true).open(&path)?;
             let len = file.metadata()?.len();
-            let mut h = [0u8; SHDR as usize];
-            if slot < SLOTS && len >= SHDR {
-                std::os::unix::fs::FileExt::read_exact_at(&file, &mut h, 0)?;
-            }
-            if &h[..8] != MAGIC || hash_bytes(1, &h[8..32]) != rd64(&h[32..]) {
+            let h = if slot < SLOTS { header(&file)? } else { [0; SHDR as usize] };
+            if !intact(&h) {
                 if len > SHDR && h.iter().any(|&b| b != 0) {
                     return Err(io::Error::other(format!("{} is not a SandpiperDB segment", path.display())));
                 }
@@ -924,7 +986,7 @@ impl Log {
     pub fn dead(&self, off: u64) {
         self.info(off).live.fetch_sub(self.rec(off).size as u32, Relaxed);
     }
-    pub fn dir(&self) -> &std::path::Path {
+    pub fn dir(&self) -> &Path {
         &self.dir
     }
     /// Is the disk so full that only the spare space is left?
@@ -977,6 +1039,7 @@ impl Log {
         h[8..16].copy_from_slice(&(t.seq + 1).to_le_bytes());
         h[16..24].copy_from_slice(&t.pos.to_le_bytes());
         h[24] = t.group as u8;
+        h[25] = FORMAT;
         h[48..56].copy_from_slice(&t.last.ts.to_le_bytes());
         h[56..60].copy_from_slice(&t.last.term.to_le_bytes());
         let sum = fold(hash_bytes(4, &h[48..60]));
@@ -1334,6 +1397,57 @@ mod tests {
         let (log, after) = open();
         assert_eq!((before, after), (2, 3));
         drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Data from before segments had a format opens and goes on. Data from a newer program is refused, whatever else is new about it,
+    /// and stays as it is.
+    #[test]
+    fn refuses_only_what_is_newer() {
+        let dir = std::env::temp_dir().join(format!("sandpiperdb-format-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |n: &mut usize| Log::open(dir.to_str().unwrap(), None, |_, _, _| *n += 1, |_| {}).unwrap();
+        let log = open(&mut 0);
+        log.put(NOTE, 0, 0, &[5, 0, 0, 0, 0]).unwrap();
+        log.sync();
+        drop(log);
+        let seg = dir.join("00000.seg");
+        let new = std::fs::read(&seg).unwrap();
+        assert_eq!(new[25..32], [FORMAT, 0, 0, 0, 0, 0, 0]);
+        let with = |b: [u8; 7]| {
+            let mut s = new.clone();
+            s[25..32].copy_from_slice(&b);
+            let sum = hash_bytes(1, &s[8..32]);
+            s[32..40].copy_from_slice(&sum.to_le_bytes());
+            std::fs::write(&seg, &s).unwrap();
+            s
+        };
+        // from before there was a format, and with a word to those who care
+        for (i, b) in [[0; 7], [FORMAT, 0, 0, 0, 0, 7, 7]].into_iter().enumerate() {
+            with(b);
+            readable(&dir).unwrap();
+            let mut n = 0;
+            let log = open(&mut n);
+            assert_eq!(n, 1, "{i}");
+            log.put(NOTE, 0, 0, &[5, 0, 0, 0, 0]).unwrap();
+            log.sync();
+            drop(log);
+            let mut n = 0;
+            drop(open(&mut n));
+            assert_eq!(n, 2, "{i}");
+        }
+        // a catalog this program can't read must not be what it complains of, nor may it tidy up first
+        std::fs::write(dir.join("catalog"), b"of a new kind").unwrap();
+        std::fs::write(dir.join("00001.seg"), b"").unwrap();
+        let first = FEATURES.trailing_ones() / 8;
+        let mut unknown = [FORMAT, 0, 0, 0, 0, 0, 0];
+        unknown[1 + first as usize] = 1 << (FEATURES.trailing_ones() % 8);
+        for (b, says) in [([FORMAT + 1, 0, 0, 0, 0, 0, 0], &format!("file format {}", FORMAT + 1)[..]), (unknown, "features")] {
+            let s = with(b);
+            let e = crate::store::Db::open(dir.to_str().unwrap(), false, None).err().expect("it opened newer data").to_string();
+            assert!(e.contains("newer version") && e.contains(says), "{e}");
+            assert!(std::fs::read(&seg).unwrap() == s && dir.join("00001.seg").exists(), "it changed newer data");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

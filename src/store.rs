@@ -726,6 +726,7 @@ impl Db {
     pub fn open(dir: &str, repl: bool, cut: Option<u64>) -> io::Result<Arc<Db>> {
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
         let lock = lock_dir(dir)?;
+        crate::log::readable(Path::new(dir))?;
         let bad = |m: &str| io::Error::other(format!("catalog: {m}"));
         let file = Path::new(dir).join("catalog");
         // after a cut, the newest catalog from before it
