@@ -255,6 +255,11 @@ fn fail(e: &Err, reply: &mut Vec<u8>) {
 fn settled(body: &[u8]) -> bool {
     matches!(opt_str(opt_doc(body, "readConcern"), "level"), Some("majority" | "snapshot")) && get(body, b"autocommit").is_none()
 }
+/// Does the command ask a change stream for news? It tells only what cannot be lost any more.
+fn tails(srv: &Server, body: &[u8]) -> bool {
+    let id = iter(body).next().filter(|e| e.key == b"getMore").and_then(|e| e.as_i64());
+    id.is_some_and(|id| srv.cursors.lock().unwrap().get(&id).is_some_and(|c| c.waits))
+}
 /// Commands that make no sense without a server around, or would leave the database without a primary.
 fn refused(name: &str) -> bool {
     matches!(name, "shutdown" | "addShard" | "_isSelf" | "_pullRecords" | "_copyData") || name.starts_with("replSet") && !matches!(name, "replSetGetStatus" | "replSetGetConfig" | "replSetResizeOplog")
@@ -366,7 +371,7 @@ impl Engine {
         // begin again.
         let (mut listed, mut until, mut waits) = (false, None, None);
         // a majority has what is on the disk, and the caller expects to find what it wrote a moment ago
-        if srv.repl.is_some() && settled(body) {
+        if srv.repl.is_some() && (settled(body) || tails(srv, body)) {
             let end = srv.db.log.written();
             if quick && srv.db.log.synced() < end {
                 return Ok(Ran::Later);
