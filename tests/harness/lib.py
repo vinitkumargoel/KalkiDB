@@ -236,7 +236,8 @@ def called(side, f):
     except AutoReconnect as e: return Answer("lost", str(e)[:200])
     except PyMongoError as e: a = Answer("refused", str(code_of(e))); a.message = str(e).split(", full error")[0]; return a
     except Lost as e: return Answer("lost", str(e))
-    except Exception as e: return Answer("refused", f"{type(e).__name__}: {e}"[:300])   # an answer without its fields, or a tool that fails
+    except Exception as e:   # an answer without its fields, a tool that fails, or a mistake in the function
+        a = Answer("refused", f"{type(e).__name__}: {e}"[:300]); a.broken = not isinstance(e, (ToolFailed, OSError)); return a
 def code_of(e):
     d = getattr(e, "details", None) or {}
     return getattr(e, "code", None) or (d.get("writeErrors") or [{}])[0].get("code") or type(e).__name__
@@ -285,6 +286,7 @@ def run_case(case, pair, db):
     seen = [(name, step, b) for (name, step), b in zip(steps, real) if b]
     mistakes = [f"MongoDB: {b} {getattr(b, 'message', '')} at {name}" for name, step, b in seen if b.kind == "lost" and may_fail(case, step) != "lost" or b.refused and not may_fail(case, step)]
     mistakes += [f"marked as fails, but MongoDB does it: {name}" for name, step, b in seen if step.get("fails") is True and b.kind == "ok" and not b.refused]
+    if getattr(real[0], "broken", False): mistakes = [f"the function itself fails on MongoDB: {real[0].value}"]   # it would on both, and seem to pass
     diffs, missing = [], False
     for (name, step), a, b in zip(steps, ours, real):
         if not b or a == b: continue
