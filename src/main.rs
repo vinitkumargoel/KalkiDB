@@ -54,6 +54,7 @@ mod guard;
 mod hash;
 mod heap;
 mod hyperbolic;
+mod ids;
 mod index;
 mod info;
 mod js;

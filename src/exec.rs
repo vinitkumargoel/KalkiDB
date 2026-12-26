@@ -1,5 +1,6 @@
 //! Runs queries: cursors over a plan, and the writes that start from a query.
 use crate::bson::*;
+use crate::btree::Pos;
 use crate::collation;
 use crate::err::*;
 use crate::expr;
@@ -357,6 +358,59 @@ impl Scan {
                         }
                     }
                 }
+                Access::Scan { back } if !d.ids.up && !self.tail => {
+                    // at.rid is the record looked at last
+                    const AHEAD: usize = 8;
+                    let (ids, end) = (&d.ids, d.ids.len() as i64);
+                    let step = if *back { -1 } else { 1 };
+                    let mut place = if at.begun { ids.place(at.rid) as i64 + step } else if *back { end - 1 } else { 0 };
+                    let just = m.just();
+                    let mut offs = [0; 64 + AHEAD];
+                    loop {
+                        let rest = if *back { place + 1 } else { end - place }.max(0) as usize;
+                        if rest == 0 {
+                            self.branch += 1;
+                            *at = At::default();
+                            break;
+                        }
+                        let known = rest.min(offs.len());
+                        let mut rid = ids.at(place);
+                        ids.offs(place as usize, *back, &mut offs[..known]);
+                        for i in 0..rest.min(64) {
+                            if left <= 0 {
+                                return Ok(true);
+                            }
+                            let off = offs[i];
+                            if i + AHEAD < known && offs[i + AHEAD] != 0 {
+                                log.near(offs[i + AHEAD], 2);
+                            }
+                            (at.begun, at.rid) = (true, rid);
+                            rid = rid.wrapping_add_signed(step as i32);
+                            if off == 0 {
+                                left -= (i % 16 == 0) as i64;
+                                continue;
+                            }
+                            left -= per;
+                            if off >> 20 != at.n as u64 {
+                                // entering another megabyte of the log: have it read ahead
+                                at.n = (off >> 20) as usize;
+                                log.prefetch(off, 1 << 20);
+                            }
+                            run.docs += 1;
+                            let doc = log.rec(off).data;
+                            if just.is_some_and(|j| j.test(doc) == Some(false)) {
+                                continue;
+                            }
+                            if !give(at.rid, doc, run, &mut self.seen, None)? {
+                                return Ok(false);
+                            }
+                            let units = (work::done() - from) / 4000;
+                            left -= units - paid;
+                            paid = units;
+                        }
+                        place += step * rest.min(64) as i64;
+                    }
+                }
                 Access::Scan { back } => {
                     // at.rid is the record looked at last
                     let ids = &d.ids;
@@ -424,9 +478,63 @@ impl Scan {
                         (true, true) => t.seek_back(&at.key),
                     };
                     at.begun = true;
+                    let step = |p| if *back { t.prev(p) } else { t.next(p) };
+                    if !*covered && on_key.is_none() && !keys {
+                        // only the documents count: the keys in between need not be read
+                        let empty = lo >= hi;
+                        let stop = if *back { t.seek_back(lo) } else { t.seek(hi) };
+                        let just = if ix.implies(m, lo, hi) { &M::True } else { m };
+                        const AHEAD: usize = 16;
+                        const HALF: usize = AHEAD / 2;
+                        // documents lie all over memory: entries that come soon are asked for at one end of this ring, and
+                        // their documents halfway through it
+                        let (mut ring, mut next, mut n) = ([(p, NO_RID, 0); AHEAD], p, 0);
+                        let mut end = usize::MAX;
+                        let mut i = 0;
+                        loop {
+                            while n < i + AHEAD && end == usize::MAX {
+                                if next == stop || next == Pos::END || empty {
+                                    end = n;
+                                    break;
+                                }
+                                let rid = t.rid_at(next);
+                                d.ids.soon(rid);
+                                ring[n % AHEAD] = (next, rid, 0);
+                                next = step(next);
+                                n += 1;
+                                if n > HALF {
+                                    let r = &mut ring[(n - 1 - HALF) % AHEAD];
+                                    r.2 = d.ids.off(r.1).unwrap();
+                                    log.soon(r.2);
+                                }
+                            }
+                            if i == end {
+                                at.n += 1;
+                                at.begun = false;
+                                left -= 1;
+                                break;
+                            }
+                            let (here, rid, off) = ring[i % AHEAD];
+                            let off = if off == 0 { d.ids.off(rid).unwrap() } else { off };
+                            i += 1;
+                            run.keys += 1;
+                            run.docs += 1;
+                            let doc = log.rec(off).data;
+                            let hit = if exact { just.check(doc)? } else { just.matches(doc) };
+                            work::check()?;
+                            let go = !hit || self.seen.as_mut().is_some_and(|s| !s.insert(rid)) || f(rid, doc, run)?;
+                            let units = (work::done() - from) / 4000;
+                            left -= per + units - paid;
+                            paid = units;
+                            if !go || left <= 0 {
+                                t.read(here, &mut at.key);
+                                return Ok(go);
+                            }
+                        }
+                        continue;
+                    }
                     // documents lie all over memory: have the next few on their way while looking at this one
                     const AHEAD: usize = 16;
-                    let step = |p| if *back { t.prev(p) } else { t.next(p) };
                     let (mut ahead, mut coming, mut turn) = (p, [NO_RID; AHEAD], 0);
                     let mut look = |n: usize| {
                         for _ in 0..n {
