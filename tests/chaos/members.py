@@ -1,0 +1,311 @@
+"""Tests in which the set itself changes, or in which it matters which member answers."""
+import collections, os, random, shutil, threading, time
+from bson import Int64
+from pymongo.errors import OperationFailure, PyMongoError
+from cluster import Lost, Server
+from tests import admin, test
+
+SECONDARY = {"$readPreference": {"mode": "secondaryPreferred"}}
+
+
+def reconfig(rs, change, tries=80):
+    """Changes the configuration the way an administrator does: read it, change it, send it to the primary, again if somebody was faster."""
+    err = None
+    for _ in range(tries):
+        try:
+            p = rs.primary()
+            cfg = admin(p, "replSetGetConfig")["config"]
+            if change(cfg) is False:
+                return False
+            cfg["version"] += 1
+            admin(p, "replSetReconfig", cfg, maxTimeMS=10000)
+            return True
+        except (PyMongoError, RuntimeError) as e:
+            err = e
+            time.sleep(0.3)
+    raise err
+
+
+@test("Replication")
+def members_come_and_go(cx):
+    """Members are added, removed, promoted and killed under load, the primary too. Two are always fresh or stale strangers."""
+    rs, R, done = cx.set(3, net=False), cx.R, collections.Counter()
+    spare, ids = [], iter(range(10, 10**6))
+
+    def add(rs):
+        s = spare.pop() if spare else Server(rs.binary, rs.args, name=f"spare{next(ids)}").start()
+        i = next(ids)
+        reconfig(rs, lambda c: False if any(m["host"] == s.address for m in c["members"]) else c["members"].append({"_id": i, "host": s.address, "priority": 0, "votes": 0}))
+        rs.servers.append(s)
+        done["added"] += 1
+
+    def promote(rs):
+        def change(c):
+            weak = [m for m in c["members"] if not m["votes"]]
+            if not weak:
+                return False
+            weak[0].update(votes=1, priority=R.choice([1, 2, 3]))
+        if reconfig(rs, change):
+            done["promoted"] += 1
+
+    def remove(rs):
+        c = admin(rs.primary(), "replSetGetConfig")["config"]
+        voters = [m for m in c["members"] if m["votes"]]
+        out = R.choice(c["members"] if len(voters) > 3 else [m for m in c["members"] if not m["votes"]] or [None])
+        if not out:
+            return
+        s = next(s for s in rs.servers if s.address == out["host"])
+        if rs.primary() is s:  # it can't remove itself, so it steps down first
+            try:
+                admin(s, "replSetStepDown", 20, secondaryCatchUpPeriodSecs=5)
+            except PyMongoError:
+                pass
+        if not reconfig(rs, lambda c: False if rs.primary() is s else c.update(members=[m for m in c["members"] if m["host"] != s.address])):
+            return
+        rs.servers.remove(s)
+        done["removed"] += 1
+        end = time.time() + 15
+        while time.time() < end:
+            h = admin(s, "hello")
+            if not h["isWritablePrimary"] and not h.get("secondary"):
+                break
+            time.sleep(0.1)
+        else:
+            bad.append(f"a removed member still says {h.get('setName')} primary={h['isWritablePrimary']} secondary={h.get('secondary')} 15 s later")
+        if R.random() < 0.5:  # comes back later with what it had, or empty
+            s.stop()
+            shutil.rmtree(s.dir)
+            os.mkdir(s.dir)
+            s.start()
+        spare.append(s)
+
+    def die(rs):
+        s = R.choice(rs.servers)
+        s.kill()
+        time.sleep(R.choice([0, 1, 2.5]))
+        s.start()
+        done["killed"] += 1
+    bad = []
+
+    def trouble(rs):
+        kinds = [(add, len(rs.servers) < 6), (promote, done["added"] > done["promoted"]), (remove, len(rs.servers) > 3), (die, done["added"])]
+        R.choice([f for f, now in kinds if now])(rs)
+    bad += cx.storm(rs, trouble, watch=3, every=(0, 0.7))
+    cx.note.append(str(dict(done)))
+    if cx.seconds >= 20 and min(done[k] for k in ("added", "promoted", "removed", "killed")) < 1:
+        bad.append(f"too little happened: {dict(done)}")
+    return bad
+
+
+@test("Replication")
+def failovers_while_members_copy(cx):
+    """Two members without a vote are emptied again and again; whoever they copy from dies or steps down, among large transactions."""
+    rs, R = cx.set(5, net=False, members=[{}, {}, {}, {"priority": 0, "votes": 0}, {"priority": 0, "votes": 0}]), cx.R
+    c = rs.client(w=1)
+    c.bulk.ballast.insert_many([{"_id": i, "p": "y" * 1000, "a": i % 97} for i in range(40000)])
+    c.bulk.ballast.create_index("a")
+    c.bulk.ballast.create_index([("p", 1), ("a", -1)])
+
+    def trouble(rs):
+        s = R.choice(rs.servers[3:])
+        s.kill()
+        shutil.rmtree(s.dir)
+        os.mkdir(s.dir)
+        s.start()
+        for _ in range(R.randrange(1, 3)):
+            time.sleep(R.uniform(0, 1))
+            p = rs.primary()
+            k = R.random()
+            try:
+                if k < 0.4:
+                    p.kill()
+                    p.start(wait=False)
+                elif k < 0.8:
+                    admin(p, "replSetStepDown", 3, force=True)
+                else:  # one transaction that the copy sees half of
+                    with c.start_session() as x, x.start_transaction():
+                        c.bulk.ballast.update_many({"a": R.randrange(97)}, {"$inc": {"n": 1}}, session=x)
+                        time.sleep(R.random())
+                        c.bulk.ballast.delete_many({"_id": {"$gte": R.randrange(40000), "$lt": 40000}, "a": R.randrange(97)}, session=x)
+            except PyMongoError:
+                pass
+        for s in rs.servers[:3]:
+            s.wait_up()
+    return cx.storm(rs, trouble, watch=3, every=(1, 4), pause=0.005)
+
+
+@test("Replication")
+def write_concerns_along_a_chain(cx):
+    """Each member copies from the one before. A confirmed w: n, tag set or mode must be true at that moment, also when a link of the chain is gone."""
+    where = [{"dc": "a", "disk": "x"}, {"dc": "a", "disk": "y"}, {"dc": "b", "disk": "x"}, {"dc": "b", "disk": "y"}, {"dc": "c", "disk": "x"}]
+    rs, R = cx.set(5, net=False, members=[{"tags": t, "priority": 5 if i == 0 else 0} for i, t in enumerate(where)], settings={"getLastErrorModes": {"twoPlaces": {"dc": 2}, "allPlaces": {"dc": 3}, "both": {"dc": 2, "disk": 2}}}), cx.R
+    bad, count, lock, stop = [], collections.Counter(), threading.Lock(), threading.Event()
+    head = rs.servers[0]
+    while rs.primary() is not head:
+        time.sleep(0.2)
+    reconfig(rs, lambda c: c["settings"].update(electionTimeoutMillis=60000))  # the primary stays the primary when most others are frozen
+    rs.client(w=5).app.c.insert_one({"_id": "first"})
+
+    def link():
+        for a, b in zip(rs.servers, rs.servers[1:]):
+            try:
+                admin(b, "replSetSyncFrom", a.address)
+            except PyMongoError:
+                pass
+    link()
+    holds = {  # what the members that have the write must be
+        **{n: (lambda have, n=n: len(have) >= n) for n in (1, 2, 3, 4, 5)}, "majority": lambda have: len(have) >= 3,
+        "twoPlaces": lambda have: len({where[i]["dc"] for i in have}) >= 2, "allPlaces": lambda have: len({where[i]["dc"] for i in have}) == 3,
+        "both": lambda have: len({where[i]["dc"] for i in have}) >= 2 and len({where[i]["disk"] for i in have}) >= 2,
+    }
+
+    def writer(k):
+        r, n = random.Random(cx.seed * 100 + k), 0
+        while not stop.is_set():
+            n += 1
+            w, id_ = r.choice(list(holds)), f"{k}/{n}"
+            try:
+                a = head.raw({"insert": "c", "documents": [{"_id": id_}], "writeConcern": {"w": w, "wtimeout": 1500}}, "app")
+                ok = a.get("ok") and not a.get("writeErrors")
+                late = a.get("writeConcernError")
+                if not ok or late and late["code"] != 64:
+                    raise RuntimeError(str(a)[:300])
+                if late:
+                    with lock:
+                        count["timed out"] += 1
+                    continue
+                have = []
+                for i, s in enumerate(rs.servers):
+                    if s in stopped:
+                        have.append(i)  # can't be asked now; it may have it
+                        continue
+                    f = s.raw({"find": "c", "filter": {"_id": id_}, "readConcern": {"level": "local"}, **SECONDARY}, "app")
+                    if f.get("ok") and f["cursor"]["firstBatch"]:
+                        have.append(i)
+                with lock:
+                    count[f"w: {w}"] += 1
+                    if not holds[w](have):
+                        bad.append(f"w: {w} was confirmed and only members {have} have the write")
+            except (Lost, OSError):
+                with lock:
+                    count["lost"] += 1
+            except Exception as e:
+                with lock:
+                    bad.append(repr(e)[:300])
+                return
+    stopped = set()
+    ts = [threading.Thread(target=writer, args=(k,), daemon=True) for k in range(8)]
+    [t.start() for t in ts]
+    end = time.time() + cx.seconds
+    while time.time() < end:
+        time.sleep(R.uniform(0.3, 1.2))
+        s = R.choice(rs.servers[1:])
+        stopped.add(s)
+        s.pause()
+        time.sleep(R.choice([0.2, 1, 3]))
+        s.resume()
+        time.sleep(0.3)
+        stopped.discard(s)
+        link()
+    stop.set()
+    [t.join(30) for t in ts]
+    # with three of five frozen, what needs them must not be confirmed, and what doesn't must be
+    for s in rs.servers[2:]:
+        s.pause()
+    for w, fine in (1, True), (2, True), (3, False), ("majority", False), ("twoPlaces", False), ("both", False):
+        a = head.raw({"insert": "c", "documents": [{"_id": f"few/{w}"}], "writeConcern": {"w": w, "wtimeout": 8000 if fine else 700}}, "app")
+        if not a.get("ok") or bool(a.get("writeConcernError")) == fine:
+            bad.append(f"three of five are frozen and w: {w} says {a.get('writeConcernError', 'done')}")
+    for s in rs.servers[2:]:
+        s.resume()
+    rs.wait_healthy()
+    for w, want in ("nowhere", 79), ({"dc": 4}, None), (6, 100):
+        a = head.raw({"insert": "c", "documents": [{"_id": f"bad/{w}"}], "writeConcern": {"w": w, "wtimeout": 700}}, "app")
+        cx.note.append(f"{w}: {(a.get('writeConcernError') or a).get('code')}")
+        if want and (a.get("writeConcernError") or a).get("code") != want:
+            bad.append(f"w: {w} says {str(a)[:200]}, MongoDB {want}")
+    rs.wait_healthy()
+    import load
+    cx.note.append(str(dict(count)))
+    if min(count[f"w: {w}"] for w in holds) < 5:
+        bad.append(f"too little went through: {dict(count)}")
+    return bad[:8] + load.same_everywhere(rs)
+
+
+@test("Sessions with causal consistency")
+def reads_on_secondaries_after_a_given_time(cx):
+    """afterClusterTime on a member that lags: it waits or runs out of time, and is never old. The same atClusterTime shows the same on every member."""
+    rs, R = cx.set(3), cx.R
+    bad, count, lock, stop = [], collections.Counter(), threading.Lock(), threading.Event()
+    c = rs.client(w="majority")
+    c.app.bank.insert_many([{"_id": i, "n": 100} for i in range(20)])
+    c.app.seen.insert_many([{"_id": k, "n": 0} for k in range(6)])
+    rs.wait_healthy()
+
+    def mover():
+        k = rs.client(w="majority")
+        r = random.Random(cx.seed)
+        while not stop.is_set():
+            a, b = r.sample(range(20), 2)
+            try:
+                with k.start_session() as s, s.start_transaction():
+                    k.app.bank.update_one({"_id": a}, {"$inc": {"n": -1}}, session=s)
+                    k.app.bank.update_one({"_id": b}, {"$inc": {"n": 1}}, session=s)
+            except PyMongoError:
+                time.sleep(0.05)
+
+    def reader(k):
+        r, n = random.Random(cx.seed * 50 + k), 0
+        while not stop.is_set():
+            try:
+                w = rs.primary().raw({"update": "seen", "updates": [{"q": {"_id": k}, "u": {"$inc": {"n": 1}}}], "writeConcern": {"w": "majority", "wtimeout": 3000}}, "app")
+                if not w.get("ok") or w.get("writeConcernError") or w.get("n") != 1:
+                    now = rs.client(w="majority", readConcernLevel="linearizable").app.seen.find_one({"_id": k}, max_time_ms=20000)
+                    n = now["n"] if now else n
+                    continue
+                n += 1
+                t, gossip = w["operationTime"], {"$clusterTime": w["$clusterTime"]}
+                order = r.sample(rs.servers, 3)
+                for level in r.sample(["local", "majority"], 2):
+                    a = order[0].raw({"find": "seen", "filter": {"_id": k}, "readConcern": {"level": level, "afterClusterTime": t}, "maxTimeMS": 400, **gossip, **SECONDARY}, "app")
+                    with lock:
+                        count["after: " + ("read" if a.get("ok") else str(a.get("code")))] += 1
+                        if a.get("ok") and a["cursor"]["firstBatch"][0]["n"] != n:
+                            bad.append(f"{level} after {t} on {order[0].name} saw {a['cursor']['firstBatch'][0]['n']}, not {n}")
+                        elif not a.get("ok") and a["code"] not in (50, 13436, 13435, 189, 91, 11600, 11602, 10107, 134):
+                            bad.append(f"after {t}: {str(a)[:200]}")
+                answers = []
+                for s in order:
+                    a = s.raw({"aggregate": "bank", "pipeline": [{"$sort": {"_id": 1}}, {"$group": {"_id": None, "all": {"$push": "$n"}}}], "cursor": {}, "readConcern": {"level": "snapshot", "atClusterTime": t}, "maxTimeMS": 400, **gossip, **SECONDARY}, "app")
+                    if a.get("ok"):
+                        answers.append((s.name, a["cursor"]["firstBatch"][0]["all"]))
+                with lock:
+                    count["at: members that answered"] += len(answers)
+                    if any(sum(x) != 2000 for _, x in answers) or len({str(x) for _, x in answers}) > 1:
+                        bad.append(f"at {t}: {answers}")
+                if len(bad) > 5:
+                    return
+            except (Lost, OSError, PyMongoError, RuntimeError):
+                time.sleep(0.05)
+    ts = [threading.Thread(target=mover, daemon=True)] + [threading.Thread(target=reader, args=(k,), daemon=True) for k in range(6)]
+    [t.start() for t in ts]
+    end = time.time() + cx.seconds
+    while time.time() < end:  # one of them falls behind, in a way that it still answers clients
+        time.sleep(R.uniform(0.5, 1.5))
+        s = R.choice(rs.servers)
+        rs.net.split([s], [x for x in rs.servers if x is not s])
+        time.sleep(R.choice([0.5, 1, 3]))
+        rs.net.heal()
+    stop.set()
+    [t.join(40) for t in ts]
+    # a time that nobody has reached yet
+    p = rs.primary()
+    h = p.raw({"ping": 1})
+    a = p.raw({"find": "seen", "filter": {}, "readConcern": {"afterClusterTime": type(h["operationTime"])(h["operationTime"].time + 1000, 1)}, "maxTimeMS": 300}, "app")
+    if a.get("ok") or a.get("code") != 72:
+        bad.append(f"a time far ahead that no server told us: {str(a)[:200]}, MongoDB refuses with 72")
+    rs.wait_healthy()
+    cx.note.append(str(dict(count)))
+    if count["after: read"] < 20 or count["at: members that answered"] < 20:
+        bad.append(f"too little went through: {dict(count)}")
+    return bad[:8]

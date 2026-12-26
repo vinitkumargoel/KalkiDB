@@ -49,6 +49,19 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **First sync:** the new member copies every document while writes go on, then the log since the copy began. Records say which version of which record
   they are, so applying some twice does no harm.
 
+- **Places** in the log are ordered by term, then optime, as after a failover the clocks need not agree. Each message between members carries the
+  sender's term; a primary that hears of a later one steps down before it does anything else.
+- A copying member asks for records and the answer waits until there are some (`_pullRecords`), so a write is on its way at once. How far
+  each member has got travels back the same way, through a chain when members copy from each other.
+- **After a rollback or a first copy** the server starts itself again, in the same process: reading the log from the start is a path that is
+  tested by every crash, and nothing in memory can be left over from what was undone.
+- A write concern does not hold a thread: the answer is put aside and sent when enough members have the write.
+- A majority read looks at a snapshot at the commit point. Only sets with several members keep one.
+- **Sign-in:** with `--keyFile`, members sign in to each other by SCRAM-SHA-256 as `__system` in `local`, each proving that it knows the key.
+  With `--tlsMode preferTLS` or `requireTLS` they talk over TLS, show `--tlsClusterFile` (or the server's certificate) and check the
+  other's against `--tlsCAFile`.
+- Whoever ran `replSetInitiate` becomes the first primary.
+
 ## What must always hold
 
 1. A write answered with `w: "majority"` is on every later primary.
@@ -59,6 +72,11 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 
 ## Not the same as MongoDB
 
-- Each document of an insert or a delete of many has its own entry and `clusterTime`. MongoDB puts them into one `applyOps` entry.
+- Members with `buildIndexes: false` build indexes all the same.
+- After a rollback or a first copy, parameters set with `setParameter` while running are back at what the command line says.
+- A secondary pauses replication while it builds an index.
+- An idle set writes nothing: MongoDB notes "periodic noop" every ten seconds.
+- A member added by `replSetReconfig` votes at once; MongoDB waits until its first copy is done. Until then it refuses to vote here and does not
+  count towards a majority of copies, so this cannot lose a write, but with it down the set is one vote shorter.
 - An index is one `createIndexes` entry, without the `startIndexBuild` and `commitIndexBuild` around it.
 - Members talk to each other in their own way. A set cannot mix `mongod` and sandpiperdb.

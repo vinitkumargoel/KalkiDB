@@ -291,6 +291,10 @@ pub fn allows(p: &[Priv], on: &On, act: Acts) -> bool {
     have.has(act) || have.has(ANY)
 }
 
+/// Everything, for the other members of a replica set.
+pub fn all() -> Vec<Priv> {
+    [Target::Any, Target::Cluster].map(|on| Priv { on, acts: ANY }).into()
+}
 /// Is there any right at all on this very thing?
 pub fn any_on(p: &[Priv], on: &On) -> bool {
     p.iter().any(|p| p.on.covers(on) && !p.acts.is_empty())

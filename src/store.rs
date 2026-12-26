@@ -17,6 +17,7 @@ use crate::oplog;
 use crate::options::Options;
 use crate::status::{Event, note};
 use crate::work;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -123,7 +124,7 @@ fn or_move<T>(got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
     }
 }
 impl Coll {
-    fn new(id: u32, ns: &str, uuid: [u8; 16], options: Arc<Options>, data: Data) -> Coll {
+    pub fn new(id: u32, ns: &str, uuid: [u8; 16], options: Arc<Options>, data: Data) -> Coll {
         let choosy = AtomicBool::new(options.check.is_some() || options.series.is_some() || options.images);
         let data = Data { rule: options.rule, loose: options.series.is_some(), clustered: options.clustered.clone(), ..data };
         let c = Coll {
@@ -169,6 +170,9 @@ impl Coll {
     }
     pub fn options(&self) -> Arc<Options> {
         self.options.read().unwrap().clone()
+    }
+    pub fn set_options(&self, o: Arc<Options>) {
+        *self.options.write().unwrap() = o;
     }
     pub fn is_view(&self) -> bool {
         self.view
@@ -388,7 +392,7 @@ pub struct Catalog {
     pub colls: BTreeMap<String, Arc<Coll>>,
     pub users: Vec<User>,
     pub roles: Vec<Role>,
-    next: u32,
+    pub next: u32,
     /// The next id for a collection that is not replicated.
     next_local: u32,
     secret: std::sync::OnceLock<[u8; 32]>,
@@ -508,7 +512,7 @@ pub struct Db {
     pub window: crate::mvcc::Window,
     dropped: Mutex<Vec<Arc<Coll>>>,
     /// Names that collections had, and until when, as long as a snapshot may ask for them.
-    moved: Mutex<Vec<(String, u64)>>,
+    pub moved: Mutex<Vec<(String, u64)>>,
     pub profiles: RwLock<HashMap<String, Profile>>,
     pub profiling: AtomicBool,
     pub started: std::time::Instant,
@@ -612,6 +616,7 @@ impl Db {
                         stored.ts = s.ts;
                     }
                 }
+                None if r.kind == NOTE => sessions.take_in(r.data),
                 _ => replay(&mut seen, &stored, log, off, r),
             },
             |r| lost.add(r),
@@ -812,6 +817,34 @@ impl Db {
         let n = self.saved.lock().unwrap().colls.get(&id).map(|c| (c.1.clone(), true));
         drop(cat);
         n
+    }
+    /// The whole catalog for a member that begins with a copy of this one's data, and the optime of the newest change in it.
+    pub fn export(&self) -> Res<(Vec<u8>, crate::log::Stamp)> {
+        let cat = self.catalog()?; // whoever changes it writes to the log with it locked
+        let mut o = vec![];
+        let d = o.begin();
+        o.i64("next", cat.next as i64);
+        let mut list = |key: &str, entries: &mut dyn Iterator<Item = Vec<u8>>| {
+            let a = o.begin_el(ARRAY, key.as_bytes());
+            entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
+            o.end(a);
+        };
+        list("colls", &mut cat.colls.values().filter(|c| !c.local()).map(|c| c.entry()));
+        list("users", &mut cat.users.iter().map(User::entry));
+        list("roles", &mut cat.roles.iter().map(Role::entry));
+        o.end(d);
+        Ok((o, self.log.last()))
+    }
+    /// Makes a catalog from export() the one that the next start begins with.
+    pub fn import(&self, d: &[u8], ts: u64) -> io::Result<()> {
+        let mut o = vec![0; 8];
+        let x = o.begin();
+        iter(d).for_each(|e| o.el(&e));
+        o.i64("ts", ts as i64);
+        o.end(x);
+        let sum = hash_bytes(7, &o[8..]);
+        o[..8].copy_from_slice(&sum.to_le_bytes());
+        write_whole(&self.dir.join("catalog"), &[&o])
     }
     /// Writes the catalog's file after the log has the change.
     pub fn checkpoint(&self, cat: &Catalog, note: &[u8], ts: u64) {
@@ -1160,7 +1193,7 @@ impl Db {
         }
         Ok(())
     }
-    fn discard(&self, c: Arc<Coll>) {
+    pub fn discard(&self, c: Arc<Coll>) {
         if self.log.replicated() {
             c.gone.store(self.log.last().ts, Release);
         }
@@ -1405,6 +1438,12 @@ pub fn id_key() -> Vec<u8> {
     o
 }
 
+/// A new document on its way into the log, with what its record says besides.
+pub struct Made<'a> {
+    pub doc: Cow<'a, [u8]>,
+    pub flags: u32,
+    pub extras: Vec<u8>,
+}
 impl Data {
     /// The indexes that hold (or should hold) this record.
     fn trees(&mut self, rid: u32) -> impl Iterator<Item = &mut Index> {
@@ -1427,6 +1466,11 @@ impl Data {
     /// The document with this _id.
     pub fn find_id(&self, log: &Log, id: &El) -> Option<u32> {
         self.by_rule(|| self.ids.find(log, id, id.hash()))
+    }
+    /// Drops the indexes that cannot take this document. Another member wrote it after it had dropped them, and only the record
+    /// that says so is still to come.
+    pub fn yield_to(&mut self, rid: u32, doc: &[u8]) {
+        self.idx.retain(|i| i.keys(doc).is_ok_and(|k| Self::check_unique(i, &k, rid, "", EMPTY).is_ok()));
     }
     /// Refuses keys another document already has in a unique index.
     fn check_unique(i: &Index, k: &Keys, me: u32, ns: &str, doc: &[u8]) -> Res<()> {
@@ -1511,6 +1555,17 @@ impl Data {
     }
     /// insert() on behalf of transaction `me` (0: none), with its own way into the log. `at`: the record id another member chose.
     pub fn insert_by(&mut self, log: &Log, c: &Coll, doc: &[u8], me: u64, at: Option<u32>, mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<u32> {
+        let (rid, hash, keys) = self.look(log, c, doc, me, at)?;
+        let p = put(PUT, rid, doc)?;
+        self.enter(log, rid, hash, keys, doc, p);
+        // another member says itself what it lets go of
+        if at.is_none() {
+            self.evict(log, c)?;
+        }
+        Ok(rid)
+    }
+    /// What a new document needs to get in: its record id, the hash of its _id and its keys. An error: it cannot.
+    fn look(&mut self, log: &Log, c: &Coll, doc: &[u8], me: u64, at: Option<u32>) -> Res<(u32, u64, Vec<Keys>)> {
         let id = get(doc, b"_id").unwrap();
         let find = || {
             let hash = id.hash();
@@ -1540,7 +1595,10 @@ impl Data {
         r?;
         self.fits(&id)?;
         Self::storable(doc)?;
-        let p = put(PUT, rid, doc)?;
+        Ok((rid, hash, keys))
+    }
+    /// Makes a document in the log part of the collection.
+    fn enter(&mut self, log: &Log, rid: u32, hash: u64, keys: Vec<Keys>, doc: &[u8], p: Place) {
         self.busy = true;
         self.ids.add(rid, hash, p.off);
         for (i, k) in self.trees(rid).zip(keys) {
@@ -1552,11 +1610,39 @@ impl Data {
         if p.keep {
             self.remember(log, |x| x.replaced(rid, p.ts, 0));
         }
-        // another member says itself what it lets go of
-        if at.is_none() {
-            self.evict(log, c)?;
+    }
+    /// Stores several documents at the same moment and says when that was. None: something is in the way of one of them, or
+    /// may be, and nothing was done.
+    pub fn insert_together(&mut self, log: &Log, c: &Coll, docs: &[Made]) -> Option<u64> {
+        if self.idx.iter().any(|i| !i.done()) || docs.len() >= self.ids.room() {
+            return None;
         }
-        Ok(rid)
+        let mut found = Vec::with_capacity(docs.len());
+        // what no two of them may share
+        let mut own = Vec::with_capacity(docs.len());
+        let mut size = 0;
+        for m in docs {
+            let (_, hash, keys) = self.look(log, c, &m.doc, 0, None).ok()?;
+            own.push(hash);
+            for (n, (i, k)) in self.trees(0).zip(&keys).enumerate() {
+                if i.def.unique {
+                    own.extend(k.v.iter().map(|k| std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(), (n, k))));
+                }
+            }
+            found.push((hash, keys));
+            size += rec_size(m.doc.len() + m.extras.len() + 24);
+        }
+        own.sort_unstable();
+        if own.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
+        let mut g = log.group(size, 1).ok()?;
+        for (n, (m, (hash, keys))) in docs.iter().zip(found).enumerate() {
+            let rid = self.ids.next_rid().unwrap(); // there is room, see above
+            let p = g.put(PUT, c.id, rid, &m.doc, 0, m.flags, &m.extras, n + 1 == docs.len());
+            self.enter(log, rid, hash, keys, &m.doc, p);
+        }
+        Some(g.last)
     }
     /// Takes the oldest documents out of a capped collection until it is within its limits.
     pub fn evict(&mut self, log: &Log, c: &Coll) -> Res<()> {
@@ -1653,12 +1739,45 @@ impl Data {
     }
     /// `what` goes into the log: {_id: ...} where others need to know, or nothing.
     pub fn remove_by(&mut self, log: &Log, rid: u32, what: &[u8], mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
-        let off = self.ids.off(rid).unwrap();
-        let old = log.rec(off).data;
-        let keys = self.trees(rid).map(|i| i.keys(old)).collect::<Res<Vec<_>>>()?;
+        let keys = self.keys_of(log, rid)?;
         work::check()?;
         work::pin();
         let p = put(DEL, rid, what)?;
+        self.leave(log, rid, keys, p);
+        Ok(())
+    }
+    /// Removes several documents at the same moment, in this order. WAIT: a transaction is in the way, and nothing was done.
+    pub fn remove_together(&mut self, log: &Log, c: &Coll, rids: &[u32]) -> Res<()> {
+        let mut all = Vec::with_capacity(rids.len());
+        let mut size = 0;
+        for &rid in rids {
+            self.claimed(rid, 0)?;
+            let old = self.doc(log, rid).unwrap();
+            let what = only_id(&get(old, b"_id").unwrap());
+            oplog::describe(Some(old), None, false);
+            let (flags, extras) = oplog::noted(DEL, |f, e| (f, e.to_vec()));
+            size += rec_size(what.len() + extras.len() + 24);
+            all.push((rid, what, flags, extras, self.keys_of(log, rid)?));
+        }
+        work::check()?;
+        work::pin();
+        let mut g = log.group(size, 1)?;
+        let n = all.len();
+        for (i, (rid, what, flags, extras, keys)) in all.into_iter().enumerate() {
+            let p = g.put(DEL, c.id, rid, &what, 0, flags, &extras, i + 1 == n);
+            self.leave(log, rid, keys, p);
+        }
+        oplog::wrote(g.last, 0);
+        Ok(())
+    }
+    fn keys_of(&mut self, log: &Log, rid: u32) -> Res<Vec<Keys>> {
+        let old = self.doc(log, rid).unwrap();
+        self.trees(rid).map(|i| i.keys(old)).collect()
+    }
+    /// Takes a document out of the collection, now that the log says so.
+    fn leave(&mut self, log: &Log, rid: u32, keys: Vec<Keys>, p: Place) {
+        let off = self.ids.off(rid).unwrap();
+        let old = log.rec(off).data;
         self.busy = true;
         let mut freed = vec![];
         for (i, k) in self.trees(rid).zip(keys) {
@@ -1693,7 +1812,6 @@ impl Data {
                 freed.into_iter().chain([id_key]).for_each(|k| x.freed(k, p.ts));
             });
         }
-        Ok(())
     }
     /// Builds an index over the documents there are. `tick` can stop it.
     pub fn build(&self, log: &Log, def: Def, ns: &str, tick: &mut dyn FnMut() -> Res<()>) -> Res<Index> {

@@ -310,6 +310,7 @@ fn set_version(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn shutdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("force", "f"), ("timeoutSecs", "n")])?;
     say('I', "COMMAND", "asked to stop");
+    cx.srv.repl.iter().for_each(|r| r.leave(cx.srv));
     cx.srv.quit.store(true, Release);
     Ok(())
 }

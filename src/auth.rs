@@ -37,6 +37,85 @@ pub fn unbase64(s: &str) -> Option<Vec<u8>> {
 
 // ---- passwords ----
 
+/// What the members of a replica set prove to each other that they know: the content of --keyFile.
+struct Key {
+    text: String,
+    /// The same on every member, as the salt comes from the key: a key is random already.
+    salted: Vec<u8>,
+    cred: Cred,
+}
+static KEY: std::sync::OnceLock<Key> = std::sync::OnceLock::new();
+/// The user that members sign in as.
+const MEMBER: (&str, &str) = ("__system", "local");
+const MEMBER_ID: [u8; 16] = [0xFF; 16];
+const KEY_ROUNDS: u32 = 15_000;
+/// Reads the key file, which nobody but its owner may be able to.
+pub fn read_key(path: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let e = |e: std::io::Error| format!("--keyFile {path}: {e}");
+    if std::fs::metadata(path).map_err(e)?.permissions().mode() & 0o077 != 0 {
+        return Err(format!("permissions on {path} are too open"));
+    }
+    let text: String = std::fs::read_to_string(path).map_err(e)?.chars().filter(|c| !c.is_whitespace()).collect();
+    if text.bytes().any(|b| b != b'=' && !B64.contains(&b)) {
+        return Err(format!("invalid char in key file {path}: it may hold letters, digits, +, / and ="));
+    }
+    if !(6..=1024).contains(&text.len()) {
+        return Err(format!("security key in {path} has length {}, must be between 6 and 1024 chars", text.len()));
+    }
+    let m = Mech::Sha256;
+    let salt = m.hmac(text.as_bytes(), b"salt")[..28].to_vec();
+    let salted = m.stretch(text.as_bytes(), &salt, KEY_ROUNDS);
+    let cred = Cred { rounds: KEY_ROUNDS, stored: m.hash(&m.hmac(&salted, b"Client Key")), server: m.hmac(&salted, b"Server Key"), salt };
+    _ = KEY.set(Key { text, salted, cred });
+    Ok(())
+}
+/// Signs in to another member. `ask` sends it a command and returns the answer.
+pub fn join(ask: &mut dyn FnMut(&[u8]) -> Res<Vec<u8>>) -> Res<()> {
+    let Some(k) = KEY.get() else { return Ok(()) };
+    let m = Mech::Sha256;
+    let mut send = |name: &str, msg: &str| -> Res<String> {
+        let d = ask(&crate::oplog::doc(|o| {
+            o.i32(name, 1);
+            if name == "saslStart" {
+                o.str("mechanism", m.name());
+                let x = o.begin_el(DOC, b"options");
+                o.bool("skipEmptyExchange", true);
+                o.end(x);
+            } else {
+                o.i32("conversationId", 1);
+            }
+            o.raw(BIN, b"payload", &payload(msg.as_bytes()));
+            o.str("$db", MEMBER.1);
+        }))?;
+        text(&d)
+    };
+    let bare = format!("n={},r={}", MEMBER.0, base64(&random_bytes::<24>()));
+    let first = send("saslStart", &format!("n,,{bare}"))?;
+    let part = |k: &str| first.split(',').find_map(|p| p.strip_prefix(k)).unwrap_or("");
+    let nonce = part("r=");
+    if !nonce.starts_with(&bare[bare.find("r=").unwrap() + 2..]) {
+        return auth_failed();
+    }
+    let (Some(salt), Some(rounds)) = (unbase64(part("s=")), part("i=").parse().ok().filter(|n| (1..=1_000_000).contains(n))) else { return auth_failed() };
+    let salted = if salt == k.cred.salt && rounds == KEY_ROUNDS { k.salted.clone() } else { m.stretch(k.text.as_bytes(), &salt, rounds) };
+    let client = m.hmac(&salted, b"Client Key");
+    let rest = format!("c=biws,r={nonce}");
+    let all = format!("{bare},{first},{rest}");
+    let proof: Vec<u8> = client.iter().zip(m.hmac(&m.hash(&client), all.as_bytes())).map(|(a, b)| a ^ b).collect();
+    let last = send("saslContinue", &format!("{rest},p={}", base64(&proof)))?;
+    // the other side has to know the key as well
+    let want = m.hmac(&m.hmac(&salted, b"Server Key"), all.as_bytes());
+    match last.strip_prefix("v=").and_then(unbase64) {
+        Some(v) if constant_time::verify_slices_are_equal(&v, &want).is_ok() => Ok(()),
+        _ => auth_failed(),
+    }
+}
+/// Is this the id of the members' user?
+pub fn is_member(id: &[u8; 16]) -> bool {
+    *id == MEMBER_ID
+}
+
 /// The two ways to prove a password, which differ in the hash function.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mech {
@@ -196,10 +275,11 @@ impl Scram {
             return auth_failed();
         }
         let user = user.replace('\0', "=");
+        let own = KEY.get().filter(|_| (&user[..], db) == MEMBER && mech == Mech::Sha256);
         let cred = match cat.users.iter().find(|u| u.db == db && u.name == user) {
             Some(u) if u.db == "$external" => return auth_failed(),
             Some(u) if u.cred(mech).is_none() => return err(334, format!("Unable to use {0} based authentication for user without any {0} credentials registered", mech.name())),
-            u => u.and_then(|u| u.cred(mech)).cloned(),
+            u => u.and_then(|u| u.cred(mech)).or(own.map(|k| &k.cred)).cloned(),
         };
         let real = cred.is_some();
         // An unknown user gets the same answer with a made-up but steady salt, so names cannot be tried out.
@@ -321,6 +401,10 @@ pub fn admits(cat: &Catalog, u: &User, client: IpAddr, server: IpAddr) -> bool {
 }
 /// Records that a user has proved who they are.
 pub fn signed_in(cat: &Catalog, sess: &mut Session, who: (String, String)) -> Res<()> {
+    if (&who.0[..], &who.1[..]) == MEMBER && KEY.get().is_some() && sess.ids.iter().all(is_member) {
+        (sess.users, sess.ids, sess.ver) = (vec![who], vec![MEMBER_ID], 0);
+        return Ok(());
+    }
     let Some(u) = cat.users.iter().find(|u| u.name == who.0 && u.db == who.1) else { return auth_failed() };
     if !admits(cat, u, sess.client, sess.server) {
         return auth_failed();

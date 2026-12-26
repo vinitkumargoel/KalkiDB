@@ -1,9 +1,9 @@
 //! Users and roles: the commands that make, change and list them, and the system collections they show up in.
+use crate::params;
 use crate::auth::{self, Mech};
 use crate::bson::*;
 use crate::cmd::{Cx, Need, Spec};
 use crate::err::*;
-use crate::params;
 use crate::query;
 use crate::rights::{self, On};
 use crate::store::{Catalog, Role, User, put_roles};

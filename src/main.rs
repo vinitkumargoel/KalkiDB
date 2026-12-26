@@ -21,6 +21,7 @@ mod hash;
 mod index;
 mod lock;
 mod log;
+mod member;
 mod mvcc;
 mod net;
 mod oplog;
@@ -29,9 +30,11 @@ mod params;
 mod peer;
 mod plan;
 mod project;
+mod pull;
 mod query;
 mod regex;
 mod repl;
+mod replay;
 mod rights;
 mod server;
 mod session;
@@ -64,6 +67,7 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
 
 Replica sets (transactions and change streams need one, if only of one member):
   --replSet <name>   be a member of the replica set with this name; replSetInitiate starts it
+  --keyFile <file>   the secret by which the members know each other, the same for all; turns on --auth
   --oplogSize <n>    megabytes of changes kept for other members and change streams (default: 990)
 
 Encrypted connections:
@@ -124,6 +128,7 @@ fn parsed(dir: &str, port: u16, bind: &str, auth: bool, tls: &tls::Options) -> V
 }
 fn main() {
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
+    let mut key = false;
     let mut max = None;
     let mut tls = tls::Options::default();
     let (mut set, mut oplog) = (None, 990u64);
@@ -143,6 +148,10 @@ fn main() {
             "--threads" => threads = val().parse().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| fail("--threads needs a number from 1")),
             "--maxConns" => max = Some(val().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--maxConns needs a number from 1"))),
             "--auth" => auth = true,
+            "--keyFile" => {
+                auth::read_key(&val()).unwrap_or_else(|e| fail(e));
+                (auth, key) = (true, true);
+            }
             "--replSet" => set = Some(val()).filter(|s| !s.is_empty()),
             "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--oplogSize needs a number of megabytes")),
             "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
@@ -150,6 +159,9 @@ fn main() {
             "--version" => return println!("sandpiperdb {} (MongoDB {} protocol)", env!("CARGO_PKG_VERSION"), admin::VERSION),
             _ => tls.set(&k, &mut val).unwrap_or_else(|| Err(format!("unknown option {k}\n\n{USAGE}"))).unwrap_or_else(|e| fail(e)),
         }
+    }
+    if auth && set.is_some() && !key {
+        fail("--keyFile is required when --auth is used with --replSet: with it, the members of the set sign in to each other");
     }
     let mut files = 1024;
     // SAFETY: simple process settings; the handler only sets a flag.

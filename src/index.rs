@@ -130,6 +130,10 @@ impl Ids {
             _ => (self.loc.len() < LIMIT as usize - 1).then(|| self.at(self.loc.len() as i64)),
         }
     }
+    /// How many more documents there is certainly room for.
+    pub fn room(&self) -> usize {
+        LIMIT as usize - 1 - self.loc.len()
+    }
     /// The oldest document of a capped collection.
     pub fn oldest(&mut self) -> Option<u32> {
         while *self.loc.get(self.skip)? == 0 {
