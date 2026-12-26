@@ -976,21 +976,19 @@ impl Log {
         let ts = self.tail.lock().unwrap().last.ts;
         self.emptied.lock().unwrap().push((slot, ts));
     }
-    pub fn retired(&self, slot: usize) -> bool {
-        self.emptied.lock().unwrap().iter().any(|e| e.0 == slot)
-    }
-    /// Bytes in retired segments.
-    pub fn retired_bytes(&self) -> u64 {
-        self.emptied.lock().unwrap().iter().map(|e| self.segs[e.0].used.load(Relaxed) as u64).sum()
+    /// The retired segments.
+    pub fn all_retired(&self) -> Vec<usize> {
+        self.emptied.lock().unwrap().iter().map(|e| e.0).collect()
     }
     /// Deletes retired segments that neither a snapshot nor a rollback to `safe` can need. Returns how many.
     pub fn drop_retired(&self, safe: u64) -> io::Result<usize> {
         let upto = self.oldest.load(Acquire).min(safe);
         let go: Vec<usize> = {
             let mut e = self.emptied.lock().unwrap();
-            let go = e.iter().filter(|x| x.1 <= upto).map(|x| x.0).collect();
-            e.retain(|x| x.1 > upto);
-            go
+            // what is still live there belongs to dropped collections that are not cleared away yet
+            let (go, keep) = std::mem::take(&mut *e).into_iter().partition::<Vec<_>, _>(|x| x.1 <= upto && self.segs[x.0].live.load(Acquire) == 0);
+            *e = keep;
+            go.into_iter().map(|x| x.0).collect()
         };
         for &slot in &go {
             self.release(slot)?;
@@ -1435,8 +1433,8 @@ impl Log {
         self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).map(|s| s.entries.load(Relaxed) as i64).sum()
     }
     /// (bytes in files, bytes of live documents)
-    pub fn usage(&self) -> (u64, u64) {
-        self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).fold((0, 0), |(u, l), s| (u + s.used.load(Relaxed) as u64, l + s.live.load(Relaxed) as u64))
+    pub fn usage(&self, but: &[usize]) -> (u64, u64) {
+        self.segs.iter().enumerate().filter(|(i, s)| s.seq.load(Relaxed) != 0 && !but.contains(i)).fold((0, 0), |(u, l), (_, s)| (u + s.used.load(Relaxed) as u64, l + s.live.load(Relaxed) as u64))
     }
 }
 

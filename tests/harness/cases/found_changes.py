@@ -435,6 +435,14 @@ SL = {"s": [{"_id": 1, "a": [{"b": {"c": [1, 2, 3], "d": 1}}, [{"b": {"c": [1, 2
 writes("find", {f"$slice in arrays in arrays: {p}": {"find": "s", "projection": p} for p in ({"a.b.c": {"$slice": 1}}, {"a.b.c": {"$slice": 1}, "a.b.d": 1}, {"a.b.c": {"$slice": 1}, "a.b.d": 0}, {"a.b.c": {"$slice": 1}, "a.b.d": {"$add": [1, 1]}}, {"a.b.c": {"$slice": [1, 1]}, "x": "$_id"})}, setup=SL)
 for name, cmd in {"insert": ins({"a": 1}, {"a": 2}), "update": {"update": "c", "updates": [{"q": {"_id": i}, "u": {"$set": {"b": 1}}} for i in (0, 1)]}, "delete": {"delete": "c", "deletes": [{"q": {"_id": i}, "limit": 1} for i in (0, 1)]}}.items():
     larges("Retryable writes", {f"numbers of statements, {name}: {ids}": {**cmd, **LSID, "txnNumber": Int64(1), "stmtIds": ids} for ids in ([0, 1], [0, 0], [-2, 1], [-1, -1], [0, -1], [5])}, setup=C, fails="maybe", ignore=["electionId", "opTime"], state=False)
+MANY = {"insert": lambda ids: ins(*({"_id": 1000 + i} for i in ids)), "update": lambda ids: {"update": "n", "updates": [{"q": {"_id": i}, "u": {"$inc": {"n": 1}}} for i in ids]}, "delete": lambda ids: {"delete": "n", "deletes": [{"q": {"_id": i}, "limit": 1} for i in ids]},
+        "bulkWrite": lambda ids: adm({"bulkWrite": 1, "ops": [{"update": 0, "filter": {"_id": i}, "updateMods": {"$inc": {"n": 1}}} for i in ids], "nsInfo": [{"ns": "@db.n"}], "cursor": {"batchSize": 1000}})}
+for name, make in MANY.items():
+    # parts of a batch, in several orders, and then all of it, twice
+    parts = {"in order": [range(100), range(300)], "backwards": [range(299, 149, -1), range(300)], "mixed": [[i * 77 % 300 for i in range(200)], range(299, -1, -1)], "the odd ones first": [range(1, 300, 2), range(0, 300, 2)]}
+    larges("Retryable writes", {f"a large batch in parts, {name}: {how}": [{**make(ids), "lsid": {"id": Binary(uuid.uuid5(uuid.UUID(int=6), name + how).bytes, 4)}, "txnNumber": Int64(1), "stmtIds": list(ids)} for ids in (*p, range(300), range(300))]
+                                for how, p in parts.items()},   # each has its own session, for cases run at the same time
+           setup={"n": [{"_id": i, "n": 0} for i in range(300)]}, ignore=["electionId", "opTime"])
 for level in ("local", "majority", "snapshot"):
     large("Transactions", f"a new collection with read concern {level}, and what comes after it", *within({"find": "c", "limit": 1, "singleBatch": True}, {"create": "n"}, ins({"_id": 9}), start={"readConcern": {"level": level}}), setup=C, fails="maybe")
 SYS = ("system.profile", "system.views", "system.foo", "system.js")

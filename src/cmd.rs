@@ -367,6 +367,8 @@ pub struct Cx<'a> {
     pub failed: bool,
     /// Statements that had been carried out before.
     retried: Vec<i32>,
+    /// The command's stmtIds, once they are needed.
+    stmts: std::cell::OnceCell<Vec<Option<i32>>>,
     /// The command may wait for news until then; None: this is its first run.
     pub until: Option<Instant>,
     /// What an aggregation reads, for its cursor.
@@ -866,7 +868,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         }
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
@@ -1255,7 +1257,7 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -1264,7 +1266,7 @@ impl<'a> Cx<'a> {
     pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let arg = iter(body).next().unwrap_or(El::MISSING);
         let name = std::str::from_utf8(arg.key).unwrap_or("");
-        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false })
+        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false })
     }
     /// The API parameters as errors show them. Shards don't hear of them.
     pub fn api(&self) -> String {
@@ -1553,7 +1555,7 @@ impl<'a> Cx<'a> {
     /// The number of a statement in its retryable write.
     pub fn stmt(&self, i: usize) -> i32 {
         match get(self.body, b"stmtIds") {
-            Some(a) if a.t == ARRAY => iter(a.v).nth(i).and_then(|e| e.as_i64()).unwrap_or(i as i64) as i32,
+            Some(a) if a.t == ARRAY => self.stmts.get_or_init(|| iter(a.v).map(|e| e.as_i64().map(|n| n as i32)).collect()).get(i).copied().flatten().unwrap_or(i as i32),
             _ => opt_int(self.body, "stmtId", 0) as i32 + i as i32,
         }
     }

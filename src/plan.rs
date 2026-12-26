@@ -50,10 +50,14 @@ pub struct Plan {
     pub rivals: bool,
     /// The index gives at least this many of the first sort fields in order, read backwards or not.
     pub lead: Option<(usize, bool)>,
+    /// What to do instead when the matches are not among the first keys of the index that gives the order.
+    pub other: Option<Box<Other>>,
 }
+/// Another way to the documents, how many keys to look at before taking it, which is no more than takes about as long, and its `lead`.
+pub type Other = (Access, usize, Option<(usize, bool)>);
 impl Plan {
     fn new(access: Access, sorted: bool) -> Plan {
-        Plan { access, sorted, near: None, rivals: false, lead: None }
+        Plan { access, sorted, near: None, rivals: false, lead: None, other: None }
     }
 }
 pub enum Choice {
@@ -458,6 +462,12 @@ struct Cand<'a> {
 const MAX_RANGES: usize = 5000;
 /// How many keys to count at most before a sort is chosen or avoided.
 const LOOK: usize = 5_000;
+/// How many keys to count one by one before their number is only estimated.
+const COUNT: usize = 1000;
+/// The highest limit for which an index that gives the order is tried out: its first matches are held until there are enough.
+const TRY: i64 = 1000;
+/// How many documents to look for where there is no limit: those of a first batch.
+pub const FIRST: i64 = 101;
 
 /// The ways an index can serve a query.
 fn candidates<'a>(i: &'a Index, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Vec<Cand<'a>> {
@@ -863,6 +873,33 @@ fn count(i: &Index, r: &[Range], max: usize) -> usize {
     n
 }
 
+/// About how many keys the ranges hold.
+fn size(i: &Index, r: &[Range]) -> usize {
+    let n = count(i, r, COUNT);
+    if n < COUNT {
+        return n;
+    }
+    // of very many ranges some tell enough about the others
+    let step = r.len().div_ceil(64);
+    let (some, n) = r.iter().step_by(step).fold((0, 0), |(k, n), (lo, hi)| (k + 1, n + i.tree.guess(lo, hi) + 1));
+    (n * r.len() / some).max(COUNT)
+}
+/// The same for a whole plan.
+fn reads(d: &Data, a: &Access) -> usize {
+    match a {
+        Access::Ids(v) => v.len(),
+        Access::Index { name, ranges, .. } => d.ready().chain(d.by_id.as_deref()).find(|i| i.def.name == *name).map_or(0, |i| size(i, ranges)),
+        Access::Or(v) => v.iter().map(|a| reads(d, a)).sum(),
+        Access::Scan { .. } | Access::Text(_) => d.ids.count as usize,
+    }
+}
+/// How many of the `keys` that are in the wanted order come before enough of the `hits` have been met, if those lie evenly among them.
+fn walk(keys: usize, hits: usize, limit: i64) -> usize {
+    if keys as i64 / 4 <= limit {
+        return keys;
+    }
+    ((limit as f64 * (keys as f64 / hits.max(1) as f64).max(4.0)) as usize).clamp(8, keys)
+}
 pub struct Want<'a> {
     pub filter: &'a M,
     pub sort: &'a [(Path, bool)],
@@ -1056,9 +1093,11 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if hinted.is_none() && c.iter().any(|c| c.loose) {
         // reading most of an index and then the documents takes longer than reading just those, unless there are few
         const FEW: usize = 1100;
+        const PART: usize = 10;
         let firm = c.iter().any(|c| !c.loose && c.bound > 0);
         let max = if w.limit > 0 && !sorts { (w.limit as usize).saturating_mul(8).clamp(8, FEW) } else { FEW };
-        let worth = |c: &Cand| !firm && (d.ids.count <= 100 || count(c.i, &c.ranges, max) < max);
+        // the scan stops early where there is a limit, but so does the index, and after fewer documents
+        let worth = |c: &Cand| !firm && (d.ids.count <= 100 || count(c.i, &c.ranges, max) < max || size(c.i, &c.ranges) < d.ids.count as usize / PART);
         c.retain(|c| !c.loose || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w) || worth(c));
     }
     if let (Some((i, x)), true) = (wild, c.is_empty()) {
@@ -1110,29 +1149,67 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         }
     }
     let rivals = hinted.is_none() && c.len() > 1;
+    // where null stands for what is missing, the plan shows in the answer, and is left as it was
+    let shows = w.nulls && c.iter().any(|c| covers(c.i, w) && (0..c.i.def.key.len()).any(|n| c.i.readable(n, true).is_none_or(|r| r.1)));
+    let early = sorts && !near && !shows;
+    let limit = if w.limit > 0 { w.limit } else { FIRST };
+    let mut other: Option<(Cand, usize)> = None;
     let best = match c.len() {
         _ if text => None,
         _ if near => c.into_iter().max_by_key(|c| c.bound),
         0 => None,
         1 => c.pop(),
         _ => {
-            const MAX: usize = 1000;
-            c.into_iter()
-                .map(|c| {
-                    let mut est = if c.bound == 0 { MAX } else { count(c.i, &c.ranges, MAX) };
-                    if w.limit > 0 && c.sorted.is_some() && est as i64 / 4 > w.limit && sorts {
-                        est = w.limit.saturating_mul(4).max(8) as usize; // stops early
-                    }
-                    let mut cost = est * 4 + if sorts && c.sorted.is_none() { est } else { 0 };
+            let keys = |c: &Cand| match (shows, c.bound == 0) {
+                (true, true) => COUNT,
+                (true, false) => count(c.i, &c.ranges, COUNT),
+                (false, true) => c.i.tree.len,
+                (false, false) => size(c.i, &c.ranges),
+            };
+            let c: Vec<(usize, Cand)> = c.into_iter().map(|c| (keys(&c), c)).collect();
+            let hits = if shows { usize::MAX } else { c.iter().map(|c| c.0).min().unwrap_or(0) };
+            let mut c: Vec<_> = c
+                .into_iter()
+                .map(|(n, c)| {
+                    let unsorted = sorts && c.sorted.is_none();
+                    // all of an index counts as many keys even if it has few
+                    let least = |few: usize| if c.bound == 0 { few } else { 0 };
+                    let est = match () {
+                        _ if !sorts || unsorted => n.max(least(COUNT)),
+                        _ if w.limit > 0 => walk(n, hits, w.limit).max(least(w.limit.saturating_mul(4).clamp(8, COUNT as i64) as usize)),
+                        _ => n.min(COUNT).max(least(COUNT)), // gives its first documents at once, and they may be all that is read
+                    };
+                    let mut cost = est.saturating_mul(4).saturating_add(if unsorted { est } else { 0 });
                     if covers(c.i, w) {
                         cost /= 2;
                     }
-                    ((cost, sorts && c.sorted.is_none(), std::cmp::Reverse(c.bound), c.i.def.key.len()), c)
+                    ((cost, unsorted, n, std::cmp::Reverse(c.bound), c.i.def.key.len()), n, c)
                 })
-                .min_by(|a, b| a.0.cmp(&b.0))
-                .map(|x| x.1)
+                .collect();
+            c.sort_by(|a, b| a.0.cmp(&b.0));
+            // the matches may all be near one end of the order, which only trying tells
+            let least = |sorted: bool| c.iter().position(|c| c.2.sorted.is_some() == sorted);
+            if let (true, Some(a), Some(b)) = (early && w.limit <= TRY, least(true), least(false))
+                && (w.limit > 0 || a < b)
+                && c[b].1 as i64 / 2 >= limit
+                && c[a].1 / 4 > c[b].1
+            {
+                let keys = c[a].1;
+                let (_, n, x) = c.swap_remove(b);
+                // it takes at least twice as long to read a document and sort it as to pass one by on the way
+                let way = walk(keys, hits, limit);
+                let most = if way < n * 2 { (n * 2).max(way * 3 / 2) } else { n };
+                other = Some((x, most.max(64))); // so few cost nothing
+                c.into_iter().filter(|c| c.2.sorted.is_some()).min_by(|a, b| a.0.cmp(&b.0)).map(|c| c.2)
+            } else {
+                c.into_iter().next().map(|c| c.2)
+            }
         }
     };
+    let mut other = other.map(|(c, n)| {
+        let lead = c.lead;
+        (reach(c, w, all), n, lead)
+    });
     // an $or whose branches can each use an index
     if best.as_ref().is_none_or(|b| b.bound == 0) && (hinted.is_none() || either) {
         for m in all {
@@ -1177,7 +1254,22 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 }
             }
             if found == v.len() {
-                return ready(Access::Or(subs), !sorts);
+                let access = Access::Or(subs);
+                // the order may be had for less than reading all that match; but expressions fail on some documents, so that those aren't to be looked at
+                if let Some(b) = best.as_ref().filter(|b| early && w.limit > 0 && b.sorted.is_some() && !w.filter.has_expr()) {
+                    let (n, keys) = (reads(d, &access), b.i.tree.len);
+                    let most = n / 4;
+                    if w.limit <= TRY && n as i64 / 4 > w.limit && keys / 4 > n {
+                        if other.as_ref().is_none_or(|o| o.1 > most) {
+                            other = Some((access, most, None));
+                        }
+                        break;
+                    }
+                    if keys / 4 <= n && walk(keys, n, w.limit) < n {
+                        break;
+                    }
+                }
+                return ready(access, !sorts);
             }
         }
     }
@@ -1185,6 +1277,13 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         return err(291, "error processing query: planner returned error :: caused by :: Failed to produce a solution for TEXT under OR - other non-TEXT clauses under OR have to be indexed as well.");
     }
     let Some(b) = best else { return ready(Access::Scan { back: false }, !sorts) };
+    let sorted = !sorts || b.sorted.is_some();
+    let near = b.near.clone().filter(|_| near && !sorts);
+    let lead = b.lead;
+    Ok(Choice::Ready(Plan { access: reach(b, w, all), sorted, near, rivals, lead, other: other.map(Box::new) }))
+}
+/// How the documents are reached through an index.
+fn reach(b: Cand, w: &Want, all: &[M]) -> Access {
     let covered = covers(b.i, w);
     let on_key = if covered || b.i.multikey || b.i.cut || !matches!(b.i.def.kind, Kind::Plain | Kind::Hashed) {
         None
@@ -1200,10 +1299,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             .collect();
         (!v.is_empty() && (0..b.i.def.key.len()).all(|n| b.i.readable(n, w.nulls).is_some())).then(|| Box::new(M::And(v)))
     };
-    let sorted = !sorts || b.sorted.is_some();
-    let near = b.near.clone().filter(|_| near && !sorts);
-    let access = Access::Index { name: b.i.def.name.clone(), dedup: b.dedup, ranges: b.ranges, back: sorts && b.sorted == Some(true), covered, on_key, key_doc: b.key_doc.unwrap_or_else(|| b.i.def.key_doc.clone()) };
-    Ok(Choice::Ready(Plan { access, sorted, near, rivals, lead: b.lead }))
+    Access::Index { name: b.i.def.name.clone(), dedup: b.dedup, ranges: b.ranges, back: !w.sort.is_empty() && b.sorted == Some(true), covered, on_key, key_doc: b.key_doc.unwrap_or_else(|| b.i.def.key_doc.clone()) }
 }
 /// The part of an index between find's min and max.
 fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choice> {

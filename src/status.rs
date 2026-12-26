@@ -479,7 +479,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("metrics/queryExecutor/scannedObjects", n(DOCS_SEEN) as i64);
     put("metrics/ttl/passes", event(Event::TtlPass) as i64);
     put("metrics/ttl/deletedDocuments", event(Event::TtlDeleted) as i64);
-    let (used, live) = srv.db.log.usage();
+    let (used, live) = srv.db.log.usage(&[]);
     put("sandpiperdb/logBytes", used as i64);
     put("sandpiperdb/liveBytes", live as i64);
     put("sandpiperdb/segmentsCleaned", srv.db.cleaned.load(Relaxed) as i64);

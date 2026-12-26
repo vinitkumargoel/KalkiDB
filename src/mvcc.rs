@@ -18,6 +18,9 @@ pub const CONFLICT: i32 = 112;
 /// Record ids from here on stand for documents a transaction has inserted. They get real ones when it commits.
 pub const FIRST_NEW: u32 = 0xF000_0000;
 
+/// So many things are forgotten in one go, which takes a fraction of a millisecond.
+const STEP: usize = 4096;
+
 /// A version that was current until some optime: its place in the log, or 0 when there was no document.
 struct Old {
     until: u64,
@@ -25,9 +28,10 @@ struct Old {
 }
 #[derive(Default)]
 pub struct Extra {
-    past: HashMap<u32, Vec<Old>>,
-    /// Records by the hash of the _id they had when they were removed.
-    removed: HashMap<u64, Vec<u32>>,
+    /// Oldest first, in the same order as in the queue below. Forgetting takes from the front, however many there are.
+    past: HashMap<u32, VecDeque<Old>>,
+    /// Records by the hash of the _id they had when they were removed, oldest first too.
+    removed: HashMap<u64, VecDeque<u32>>,
     /// Unique keys that were given up, and when.
     freed: HashMap<Vec<u8>, u64>,
     order: VecDeque<(u64, What)>,
@@ -43,7 +47,7 @@ enum What {
 impl Extra {
     /// Remembers what was at rid until ts.
     pub fn replaced(&mut self, rid: u32, ts: u64, off: u64) {
-        self.past.entry(rid).or_default().push(Old { until: ts, off });
+        self.past.entry(rid).or_default().push_back(Old { until: ts, off });
         self.then(ts, What::Version(rid));
     }
     /// A transaction over several shards counts as committed some time before its records. What it replaced is kept a little
@@ -53,28 +57,30 @@ impl Extra {
         self.order.push_back((ts.max(last), what));
     }
     pub fn removed(&mut self, hash: u64, rid: u32, ts: u64) {
-        self.removed.entry(hash).or_default().push(rid);
+        self.removed.entry(hash).or_default().push_back(rid);
         self.then(ts, What::Removed(hash, rid));
     }
     pub fn freed(&mut self, key: Vec<u8>, ts: u64) {
         self.freed.insert(key.clone(), ts);
         self.then(ts, What::Freed(key, ts));
     }
-    /// Forgets versions replaced at or before `oldest`. True when nothing is left.
+    /// Forgets versions replaced at or before `oldest`, but only some at a time, for everyone else waits. True when nothing
+    /// is left.
     pub fn trim(&mut self, oldest: u64) -> bool {
-        while self.order.front().is_some_and(|x| x.0 <= oldest) {
-            let (_, what) = self.order.pop_front().unwrap();
+        for _ in 0..STEP {
+            let Some((_, what)) = self.order.pop_front_if(|x| x.0 <= oldest) else { break };
             match what {
                 What::Version(rid) => {
                     let v = self.past.get_mut(&rid).unwrap();
-                    v.remove(0);
+                    v.pop_front();
                     if v.is_empty() {
                         self.past.remove(&rid);
                     }
                 }
                 What::Removed(hash, rid) => {
                     let v = self.removed.get_mut(&hash).unwrap();
-                    v.remove(v.iter().position(|r| *r == rid).unwrap());
+                    let first = v.pop_front();
+                    debug_assert_eq!(first, Some(rid));
                     if v.is_empty() {
                         self.removed.remove(&hash);
                     }
@@ -91,12 +97,16 @@ impl Extra {
         }
         self.order.is_empty() && self.claims.is_empty() && self.keys.is_empty()
     }
+    /// Would trim() find something to forget?
+    pub fn stale(&self, oldest: u64) -> bool {
+        self.order.front().is_some_and(|x| x.0 <= oldest)
+    }
     pub fn long(&self) -> bool {
         self.order.len() > 256
     }
     /// Has a record changed after ts?
     fn since(&self, rid: u32, ts: u64) -> bool {
-        self.past.get(&rid).and_then(|v| v.last()).is_some_and(|o| o.until > ts)
+        self.past.get(&rid).and_then(|v| v.back()).is_some_and(|o| o.until > ts)
     }
     pub fn mem(&self) -> usize {
         self.order.len() * 120 + self.claims.len() * 24 + self.keys.keys().map(|k| k.len() + 48).sum::<usize>()
@@ -341,7 +351,7 @@ impl<'a> Seen<'a> {
     }
     /// Records whose newest version is not the one to see, in order. Some may have no document in this view.
     pub fn others(&self) -> Vec<u32> {
-        let mut v: Vec<u32> = self.d.extra.iter().flat_map(|x| x.past.iter()).filter(|(_, v)| v.last().is_some_and(|o| o.until > self.ts)).map(|(r, _)| *r).collect();
+        let mut v: Vec<u32> = self.d.extra.iter().flat_map(|x| x.past.iter()).filter(|(_, v)| v.back().is_some_and(|o| o.until > self.ts)).map(|(r, _)| *r).collect();
         v.extend(self.over.iter().flat_map(|o| o.docs.keys()));
         v.sort_unstable();
         v.dedup();
@@ -534,4 +544,49 @@ pub fn only_id(id: &El) -> Vec<u8> {
     o.raw(id.t, b"_id", id.v);
     o.end(d);
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// What a snapshot at ts finds: the place of the first version that was replaced later.
+    fn seen(x: &Extra, rid: u32, ts: u64) -> Option<u64> {
+        x.past.get(&rid)?.iter().find(|o| o.until > ts).map(|o| o.off)
+    }
+    #[test]
+    fn forgets_a_step_at_a_time_and_only_what_is_old() {
+        let n = STEP as u64 * 3;
+        let mut x = Extra::default();
+        for ts in 1..=n {
+            x.replaced(if ts % 8 == 0 { 2 } else { 1 }, ts, ts * 10);
+        }
+        // a snapshot at `open` stays, so what was replaced later must stay readable after every step
+        let open = n - 100;
+        let right = |x: &Extra| (open..n).all(|ts| seen(x, 1, ts) == (ts + 1..=n).find(|t| t % 8 != 0).map(|t| t * 10) && seen(x, 2, ts) == (ts + 1..=n).find(|t| t % 8 == 0).map(|t| t * 10));
+        let mut steps = 0;
+        while x.stale(open) {
+            let before = x.order.len();
+            assert!(!x.trim(open));
+            assert!(before - x.order.len() <= STEP);
+            assert!(right(&x));
+            steps += 1;
+        }
+        assert_eq!((steps, x.order.len(), x.past.values().map(|v| v.len()).sum::<usize>()), (3, 100, 100));
+        assert!(!x.trim(open) && right(&x));
+        assert!(x.trim(n) && x.past.is_empty());
+    }
+    #[test]
+    fn forgets_removals_of_one_id_in_order() {
+        let mut x = Extra::default();
+        // the same _id comes and goes, in two records by turns
+        for ts in 1..=10 {
+            x.replaced(ts as u32 % 2, ts, ts);
+            x.removed(7, ts as u32 % 2, ts);
+            x.freed(vec![7], ts);
+        }
+        assert!(!x.trim(7));
+        assert_eq!(x.removed[&7], [0, 1, 0]);
+        assert_eq!(x.freed[&vec![7]], 10);
+        assert!(x.trim(10) && x.removed.is_empty() && x.freed.is_empty());
+    }
 }
