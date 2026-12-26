@@ -84,7 +84,7 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
   nothing about reads and writes.
 - `defragmentCollection` in `configureCollectionBalancing` is refused: chunks cost nothing here, so there is nothing to gain.
 - Unknown options of sharding commands are refused. MongoDB ignores some of them.
-- Commands about one replica set (`replSetGetStatus`, `fsync`, `compact`, `profile`) are refused at a router: send them to the shard.
+- Commands about one replica set (`replSetGetStatus`, `fsync`, `createBackup`, `compact`, `profile`) are refused at a router: send them to the shard.
 - The events of sharding commands that `showExpandedEvents` adds (`shardCollection`, `refineCollectionShardKey`, `reshardCollection`) are not in change streams.
 - A cursor that a killed router left behind stays open for ten minutes, as in MongoDB. Until then a move back of the same chunk gives up after
   10 seconds (error 262) and has to be tried again.

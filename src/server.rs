@@ -69,7 +69,7 @@ pub fn place(name: &str) -> Option<usize> {
 /// Is this a command for the admin database alone?
 pub fn admin_only(name: &str) -> bool {
     static NAMES: LazyLock<Vec<bool>> = LazyLock::new(|| TABLE.lines().map(|l| l.split_once(' ').is_some_and(|(_, r)| r.starts_with('a'))).collect());
-    place(name).is_some_and(|i| NAMES[i])
+    name == "createBackup" || place(name).is_some_and(|i| NAMES[i])
 }
 /// The commands about Atlas Search, which only Atlas has.
 fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {

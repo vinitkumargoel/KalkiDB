@@ -79,6 +79,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "setIndexCommitQuorum" => Spec(set_quorum, Ns("createIndex"), true),
         "compact" => Spec(compact, Ns("compact"), true),
         "fsync" => Spec(fsync, Cluster("fsync"), true),
+        "createBackup" => Spec(crate::backup::create, Cluster("fsync"), true),
         "fsyncUnlock" => Spec(fsync_unlock, Cluster("unlock"), false),
         "profile" => Spec(set_profile, Signed, true),
         "currentOp" => Spec(current_op, Signed, true),

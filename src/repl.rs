@@ -309,6 +309,10 @@ impl Repl {
         let (a, b): (Vec<usize>, Vec<usize>) = (0..c.members.len()).partition(|&i| c.members[i].host.ends_with(&port));
         a.into_iter().chain(b).find(|&i| mine(&c.members[i].host).is_some())
     }
+    /// Is what is in a directory half of a first copy from another member?
+    pub fn half(dir: &Path) -> io::Result<bool> {
+        Ok(Kept::read(&dir.join("replset"))?.copying != 0)
+    }
     /// The name of the replica set that the data in a directory belongs to.
     pub fn known(dir: &str) -> io::Result<Option<String>> {
         crate::log::readable(Path::new(dir))?;

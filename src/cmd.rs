@@ -1901,6 +1901,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "rotateCertificates" => &["message"],
         "connectionStatus" => &["showPrivileges"],
         "fsync" => &["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"],
+        "createBackup" => &["backupDir"],
         "fsyncUnlock" => return None, // it takes anything
         "ping" | "dropDatabase" | "endSessions" | "refreshSessions" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
         _ => return cluster::options(name).or_else(|| shard::options(name)).or_else(|| users::options(name)).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),

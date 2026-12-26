@@ -14,6 +14,7 @@ mod apply;
 mod arith;
 mod arrays;
 mod auth;
+mod backup;
 mod balance;
 mod bson;
 mod btree;

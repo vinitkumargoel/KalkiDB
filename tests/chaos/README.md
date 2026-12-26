@@ -24,7 +24,7 @@ It needs root on Linux with iptables, ext4 and loop devices. `--list` names the 
 | `keyfile.py` | Sets that sign in: strangers, wrong keys, keys replaced while running. |
 | `shards.py` | Pieces of sharded collections move, split and join under load, without transactions. |
 | `reshard.py` | Snapshots over shards, pieces that move between a read and a write of a transaction, documents that change their shard, new shard keys under load, `$out` and `$merge` cut short by a failover, the last write before a piece changes hands, moves after a primary has stepped down, linearizable reads of both shards, a move whose shards die. |
-| `backup.py` | Files copied while the server is locked, and defaults that outlive a primary. |
+| `backup.py` | Backups while clients write and after a power cut, files copied while the server is locked, and defaults that outlive a primary. |
 
 A write whose answer was lost may or may not be there, but never half. Reads of a transaction that was never confirmed may come from a
 branch that a failover undid, as in MongoDB. Everything else counts as a failure, also an error code that no failover explains.

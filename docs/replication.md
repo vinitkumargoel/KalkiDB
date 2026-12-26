@@ -74,6 +74,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **`fsync` with `lock`** shuts a gate (`gate.rs`). Network threads turn writing commands away at their start, and these sleep like any command that
   waits. Pool threads and the ones that copy the log, expire documents or clean segments stop where they take a collection to change it. The
   lock is held once every network thread has finished what it was doing and every collection was free once. From then on no file changes.
+- **`createBackup`** needs no lock ([backups.md](backups.md)). A new member can start on a backup of another one and catches up from there.
 - **Compressed messages** (snappy, zstd, zlib) are unpacked, handled like others and answered in the same way. An answer that waits for other
   members goes as it is. Members do not compress what they send each other.
 - **`hello` with a `topologyVersion`** waits until the set changes. Every client keeps one waiting, so these are in a list of their own that writes never look at.
