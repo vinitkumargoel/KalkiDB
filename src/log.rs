@@ -113,12 +113,17 @@ pub struct SegInfo {
     /// A hash over the checksums of its records, in order. See Points.
     chain: AtomicU64,
 }
-/// How far each segment went at some moment, and the chain there. Two logs that agree on a point of a segment hold the same records
-/// up to it, so whoever kept something about them can tell whether it still holds: also after a rollback, a write that did not
-/// reach the disk, or a restored backup.
+/// For whoever copies something from memory: how far the log went when that began and when it ended. A document whose newest record
+/// lies before `from` did not change after that. But the copy may say something newer of it, if a later record is gone: after
+/// a power cut, a rollback, or when an older backup came back. So the log must also still have what was the end when the copy was
+/// done. Everything older is there, too, then: only the newest records ever get lost.
 #[derive(Clone, Default)]
-pub struct Points(pub Vec<Point>);
-#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Points {
+    pub from: Vec<Point>,
+    pub end: Point,
+}
+/// A place in a segment, and the chain there. Two logs that agree on it hold the same records up to it in that segment.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
     pub seq: u64,
     pub pos: u32,
@@ -364,8 +369,8 @@ fn check(r: i32) -> io::Result<()> {
 
 impl Log {
     /// Opens the directory and hands every intact record, oldest first, to `replay`. With `cut`, everything from the first
-    /// record newer than that optime on is taken out of the log and given to `gone` instead. Of `points` those remain that the log
-    /// agrees with.
+    /// record newer than that optime on is taken out of the log and given to `gone` instead. `points` are left empty where the log
+    /// doesn't agree with them.
     pub fn open(dir: &str, cut: Option<u64>, points: &mut [Points], mut replay: impl FnMut(&Log, u64, &Rec), mut gone: impl FnMut(&Rec)) -> io::Result<Log> {
         let dir = PathBuf::from(dir);
         // SAFETY: reserves address space only.
@@ -449,7 +454,7 @@ impl Log {
         let mut cut_at = None;
         // the points to look at, by segment, and which of them were right
         let mut asked: BTreeMap<u64, BTreeSet<(u32, u64)>> = BTreeMap::new();
-        points.iter().flat_map(|p| &p.0).for_each(|p| _ = asked.entry(p.seq).or_default().insert((p.pos, p.chain)));
+        points.iter().flat_map(|p| p.from.iter().chain([&p.end])).for_each(|p| _ = asked.entry(p.seq).or_default().insert((p.pos, p.chain)));
         let mut met: HashSet<(u64, u32, u64)> = HashSet::new();
         for (i, seq) in seqs.iter().enumerate() {
             let Some((slot, file, len, _, _, inside, start)) = found.remove(seq) else { break };
@@ -597,7 +602,14 @@ impl Log {
         }
         // (what lies behind a cut is no longer there)
         let ends: HashMap<u64, u32> = log.segs.iter().map(|s| (s.seq.load(Relaxed), s.used.load(Relaxed))).filter(|s| s.0 != 0).collect();
-        points.iter_mut().for_each(|p| p.0.retain(|p| met.contains(&(p.seq, p.pos, p.chain)) && ends.get(&p.seq).is_some_and(|e| p.pos <= *e)));
+        let holds = |p: &Point| met.contains(&(p.seq, p.pos, p.chain)) && ends.get(&p.seq).is_some_and(|e| p.pos <= *e);
+        for p in points {
+            // Segments may have been cleaned away: their records are elsewhere now. But none may have other content.
+            p.from.retain(|p| ends.contains_key(&p.seq));
+            if !holds(&p.end) || !p.from.iter().all(holds) {
+                *p = Points::default();
+            }
+        }
         log.marks = Mutex::new(marks);
         for a in [&log.ts, &log.safe_ts] {
             a.store(newest.ts, Relaxed);
@@ -685,15 +697,22 @@ impl Log {
     fn sum(&self, off: u64) -> u32 {
         rd32(self.bytes((off / SEG) as usize, off % SEG + 12, off % SEG + 16))
     }
-    /// How far the log goes now. Everything about a collection that is locked is in front of that.
-    pub fn points(&self) -> Points {
+    /// How far the segments go now, oldest first, without those that have no records. Everything about a collection that is locked is
+    /// in front of that.
+    pub fn points(&self) -> Vec<Point> {
         let _t = self.tail.lock().unwrap();
         let all = self.segs.iter().map(|s| Point { seq: s.seq.load(Acquire), pos: s.used.load(Relaxed), chain: s.chain.load(Relaxed) });
-        Points(all.filter(|p| p.seq != 0).collect())
+        let mut all: Vec<Point> = all.filter(|p| p.seq != 0 && p.pos as u64 > SHDR).collect();
+        all.sort_unstable_by_key(|p| p.seq);
+        all
+    }
+    /// Is this segment still there, by its number?
+    pub fn holds(&self, seq: u64) -> bool {
+        self.segs.iter().any(|s| s.seq.load(Acquire) == seq)
     }
     /// What lies before these points, which open() has looked at.
     pub fn known(&self, points: &Points) -> Known {
-        let at: HashMap<u64, u32> = points.0.iter().map(|p| (p.seq, p.pos)).collect();
+        let at: HashMap<u64, u32> = points.from.iter().map(|p| (p.seq, p.pos)).collect();
         Known(self.segs.iter().map(|s| at.get(&s.seq.load(Relaxed)).copied().unwrap_or(0)).collect())
     }
     #[inline]

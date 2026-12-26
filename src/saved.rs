@@ -5,14 +5,14 @@
 //! the indexes are built as if it were not there.
 //!
 //! There is one file for a collection: "<id>.idx". It says how far the log went when it was begun (log::Points) and lists the entries
-//! that _ids and indexes had. A start believes an entry only if the newest version of its document lies before that point, in a
-//! segment that still holds the very same records up to there. The entries of all other documents are dropped, and made anew from
+//! that _ids and indexes had. A start believes an entry only if the newest version of its document lies before that point, and if the
+//! log still has all that was in it when the file was done (see there). The entries of all other documents are dropped, and made anew from
 //! the documents. This also covers what was written while the file was: writers need not wait for longer than it takes to copy a
 //! piece, because entries of the documents they change are not believed, while those of all others stay where they are in the order.
 //!
 //! File: MAGIC, then frames: u32 length, u64 hash of the content that goes on from the frame before, content. That begins with a letter:
 //! H what this is (u64 source, u32 collection, its UUID, the key of hashes, points), P _ids by hash, D an index and its definition, L leaves of it, F its end,
-//! X the end of one that was dropped meanwhile, E the end. Without that the file is of no use.
+//! X the end of one that was dropped meanwhile, E the end and how far the log went by then. Without that the file is of no use.
 use crate::bson::*;
 use crate::btree::Loader;
 use crate::index::{Def, Index};
@@ -40,13 +40,15 @@ const OFTEN: Duration = if TINY { Duration::ZERO } else { Duration::from_secs(60
 /// After so many bytes they are put on disk, so that a flush of the log never has to wait for all of a large file.
 const FLUSH: u64 = 16 << 20;
 /// Documents that are looked up in what was loaded, as a test.
-const TESTED: usize = 1000;
+const TESTED: usize = if TINY { 5 } else { 1000 };
 
 /// What is known of a collection's file.
 #[derive(Default)]
 pub struct Kept {
     /// Data::changes() when it was begun, less what it lacked then. None: there is no file that is of use.
     mark: Option<u64>,
+    /// The segment that the log ended in then. A start does without the file when that is gone.
+    seq: u64,
     /// Which indexes it has.
     defs: u64,
     /// When it was last written, or that failed.
@@ -103,8 +105,20 @@ impl Out {
         Ok(())
     }
 }
+/// Bytes of a Point.
+const PLACE: usize = 20;
+/// Bytes of the last frame.
+const END: usize = 12 + 1 + PLACE;
+fn put_place(b: &mut Vec<u8>, p: &Point) {
+    b.extend_from_slice(&p.seq.to_le_bytes());
+    b.extend_from_slice(&p.pos.to_le_bytes());
+    b.extend_from_slice(&p.chain.to_le_bytes());
+}
+fn place(b: &[u8]) -> Point {
+    Point { seq: rd64(b), pos: rd32(&b[8..]), chain: rd64(&b[12..]) }
+}
 /// Writes the file of a collection. None: that was dropped or got another name meanwhile.
-fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<(u64, u64)>> {
+fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>> {
     let file = std::os::unix::fs::OpenOptionsExt::mode(File::options().write(true).create(true).truncate(true), 0o600).open(to)?;
     let mut o = Out { file, sum: 0, b: Vec::with_capacity(PIECE * 5 / 4), fresh: busy.then_some(0) };
     o.file.write_all(MAGIC)?;
@@ -121,11 +135,7 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<(u64, 
     b.extend_from_slice(&c.id.to_le_bytes());
     b.extend_from_slice(&c.uuid);
     hash_key(None).iter().for_each(|k| b.extend_from_slice(&k.to_le_bytes()));
-    for p in points.0 {
-        b.extend_from_slice(&p.seq.to_le_bytes());
-        b.extend_from_slice(&p.pos.to_le_bytes());
-        b.extend_from_slice(&p.chain.to_le_bytes());
-    }
+    points.iter().for_each(|p| put_place(b, p));
     o.end()?;
     let mut from = Some(0);
     while let Some(at) = from {
@@ -164,12 +174,13 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<(u64, 
             }
         }
     }
-    o.begin(b'E');
+    let end = log.points().pop().unwrap_or_default();
+    put_place(o.begin(b'E'), &end);
     o.end()?;
     if busy {
         o.file.sync_data()?;
     }
-    Ok(Some((mark, defs)))
+    Ok(Some(Kept { mark: Some(mark), seq: end.seq, defs, at: Some(Instant::now()) }))
 }
 /// What an index knows about its keys besides them. It only ever learns more, so this is true of all keys copied before.
 fn flags(i: &Index) -> Vec<u8> {
@@ -225,9 +236,13 @@ fn head(path: &Path) -> Option<(Found, Points)> {
     if m != *MAGIC || f.next()? != b'H' || f.b.len() < 53 || rd64(&f.b[1..]) != SOURCE.parse().ok()? {
         return None;
     }
-    let points = f.b[53..].chunks_exact(20).map(|p| Point { seq: rd64(p), pos: rd32(&p[8..]), chain: rd64(&p[12..]) }).collect();
+    let from = f.b[53..].chunks_exact(PLACE).map(place).collect();
     let found = Found { path: path.into(), id: rd32(&f.b[9..]), uuid: f.b[13..29].try_into().ok()?, key: std::array::from_fn(|i| rd64(&f.b[29 + 8 * i..])), at: f.file.stream_position().ok()?, sum: f.sum };
-    (path == self::path(path.parent()?, found.id)).then_some((found, Points(points)))
+    // (reading it all will tell whether this is really the last frame)
+    let mut last = [0; END];
+    f.file.seek(io::SeekFrom::End(-(END as i64))).ok()?;
+    f.file.read_exact(&mut last).ok()?;
+    (path == self::path(path.parent()?, found.id)).then_some((found, Points { from, end: place(&last[13..]) }))
 }
 /// Looks for the files in a directory, and deletes those that are of no use to this program.
 pub fn find(dir: &Path) -> io::Result<(Vec<Found>, Vec<Points>)> {
@@ -294,7 +309,7 @@ impl Found {
         if self.key == *hash_key(None) {
             d.ids.begin(good.n + changed.len());
         }
-        let r = self.read(d, log, defs, &good, &changed).and_then(|r| if tested(d, log, &r.0) { Ok(r) } else { Err("a test found other keys") });
+        let r = self.read(d, log, defs, &good, &changed, points.end).and_then(|r| if tested(d, log, &r.0) { Ok(r) } else { Err("a test found other keys") });
         let (all, lacks) = match r {
             Ok(r) => r,
             Err(why) => {
@@ -304,11 +319,11 @@ impl Found {
             }
         };
         let have = if all.len() == defs.iter().filter(|d| steady(d)).count() { shapes(defs.iter().map(|d| d.to_doc()).collect::<Vec<_>>().iter().map(|x| &x[..])) } else { 0 };
-        *d.kept.get_mut().unwrap() = Kept { mark: Some(d.changes().wrapping_sub(lacks as u64)), defs: have, at: None };
+        *d.kept.get_mut().unwrap() = Kept { mark: Some(d.changes().wrapping_sub(lacks as u64)), seq: points.end.seq, defs: have, at: None };
         Some(all)
     }
     /// Returns the indexes, and how many documents the file knew nothing of, or too much.
-    fn read(&self, d: &mut Data, log: &Log, defs: &[Def], good: &Good, changed: &[u32]) -> Result<(HashMap<usize, Index>, usize), &'static str> {
+    fn read(&self, d: &mut Data, log: &Log, defs: &[Def], good: &Good, changed: &[u32], end: Point) -> Result<(HashMap<usize, Index>, usize), &'static str> {
         const DAMAGED: &str = "it is damaged";
         let mut f = In { file: File::open(&self.path).map_err(|_| DAMAGED)?, sum: self.sum, b: vec![] };
         f.file.seek(io::SeekFrom::Start(self.at)).map_err(|_| DAMAGED)?;
@@ -354,7 +369,7 @@ impl Found {
                     }
                 }
                 b'X' => now = None,
-                b'E' => break,
+                b'E' if f.b.len() == 1 + PLACE && place(&f.b[1..]) == end => break,
                 _ => return Err(DAMAGED),
             }
         }
@@ -438,7 +453,7 @@ impl Db {
             let n = d.ids.count;
             let k = d.kept.lock().unwrap();
             let there = k.mark.is_some();
-            let lag = k.mark.map_or(u64::MAX, |m| d.changes().wrapping_sub(m));
+            let lag = k.mark.filter(|_| self.log.holds(k.seq)).map_or(u64::MAX, |m| d.changes().wrapping_sub(m));
             let other = there && k.defs != shapes(c.read_defs().iter().map(|x| &x[..]));
             let soon = !closing && k.at.is_some_and(|t| t.elapsed() < OFTEN);
             drop(k);
@@ -465,12 +480,11 @@ impl Db {
                 }
                 Ok(r)
             });
-            let now = Some(Instant::now());
             match r {
-                Ok(Some((mark, defs))) => *c.read().kept.lock().unwrap() = Kept { mark: Some(mark), defs, at: now },
+                Ok(Some(k)) => *c.read().kept.lock().unwrap() = k,
                 r => {
                     _ = std::fs::remove_file(&new);
-                    c.read().kept.lock().unwrap().at = now;
+                    c.read().kept.lock().unwrap().at = Some(Instant::now());
                     if let Err(e) = r {
                         eprintln!("saving the indexes of {} failed: {e}. The next start may take longer", c.ns);
                     }

@@ -52,8 +52,8 @@ def doc():
     if R.random() < .7: d["_id"] = R.choice([used, f"id{used}", float(used) + .5])
     return d
 
-def change(c):
-    """Changes a collection at random."""
+def change(c, few):
+    """Changes a collection at random. `few`: only documents that are there, which is the hardest to notice for a server that trusts an old file."""
     d = c.t
     name = f"c{R.randrange(4)}"
     names = d.list_collection_names()
@@ -65,7 +65,7 @@ def change(c):
         for keys, o in R.sample(KINDS, R.randrange(5)): index(d[name], keys, o)
         d[name].insert_many([doc() for _ in range(R.choice([10, 60, 800]))], ordered=False)
     b = d[name]
-    k = R.random()
+    k = R.uniform(.35, .55) if few else R.random()
     if k < .35: b.insert_many([doc() for _ in range(R.choice([1, 5, 200]))], ordered=False)
     elif k < .55: b.update_many({"b": {"$gte": (x := R.randrange(100)), "$lt": x + R.choice([1, 20])}}, R.choice([{"$inc": {"b": 1}}, {"$set": {"a": value()}}, {"$push": {"l": {"x": 5}}}, {"$unset": {"s": 1}}, {"$set": {"s": "été"}}]))
     elif k < .7: b.delete_many({"b": {"$gte": (x := R.randrange(100)), "$lt": x + R.choice([1, 20, 60])}})
@@ -145,11 +145,31 @@ def spoil():
 running = []
 atexit.register(lambda: [s.kill() for s in running])
 os.mkdir(data)
+
+def lost_changes():
+    """Changes that a file knows are gone from the data, while the older versions of those documents are as they were. A power cut or a rollback
+    does that, too. Nothing about those documents may come from the file."""
+    def run(f):
+        s, c = start(data, port); running.append(s); f(c.t.lost); c.close(); s.send_signal(signal.SIGTERM); s.wait(); running.remove(s)
+    run(lambda b: (b.create_index("a"), b.insert_many([{"_id": i, "a": i, "fill": "f" * 3000} for i in range(1000)])))
+    shutil.copytree(data, old)
+    run(lambda b: b.update_many({"_id": {"$gte": 100, "$lt": 200}}, {"$inc": {"a": 5000}}))
+    late = {f: open(f"{data}/{f}", "rb").read() for f in saved()}
+    if not late: fail("nothing was saved")
+    shutil.rmtree(data); shutil.copytree(old, data)
+    for f, b in late.items(): open(f"{data}/{f}", "wb").write(b)
+    def look(b):
+        if [x["_id"] for x in b.find(hint="a_1")] != list(range(1000)) or not b.database.command("validate", "lost", full=True)["valid"]: fail("an index has entries of changes that are gone")
+    run(look)
+    for x in (data, old): shutil.rmtree(x)
+    os.mkdir(data)
+
+lost_changes()
 begin = time.time()
 while time.time() - begin < secs:
     if R.random() < .15:
         shutil.rmtree(old, ignore_errors=True); shutil.copytree(data, old)
-    elif R.random() < .1 and os.path.exists(old):  # an earlier state of the data comes back, with files saved later
+    elif R.random() < .2 and os.path.exists(old):  # an earlier state of the data comes back, with files saved later
         stats["back"] += 1
         late = {f: open(f"{data}/{f}", "rb").read() for f in saved()}
         shutil.rmtree(data); shutil.copytree(old, data)
@@ -168,15 +188,16 @@ while time.time() - begin < secs:
     for x in a.keys() | b.keys():
         if a.get(x) != b.get(x): fail(f"{x} differs from what the documents say: {str(a.get(x))[:300]} instead of {str(b.get(x))[:300]}")
     c2.close(); s2.kill(); s2.wait()
+    few = R.random() < .5
     for _ in range(R.choice([0, 1, 3, 20])):
-        try: change(c)
+        try: change(c, few)
         except pymongo.errors.BulkWriteError as e:
             if any(x["code"] not in FINE for x in e.details["writeErrors"]): raise
         except pymongo.errors.OperationFailure as e:
             if e.code not in FINE: raise
     if R.random() < .3: time.sleep(R.random() * 2.5)  # files are saved while it runs, too
     c.close()
-    s.send_signal(R.choice([signal.SIGTERM, signal.SIGTERM, signal.SIGKILL])); s.wait(); running = []
+    s.send_signal(R.choice([signal.SIGTERM, signal.SIGKILL])); s.wait(); running = []
 print(f"seed {seed}: OK {stats}")
 if not stats["used"]: sys.exit("no saved file was ever used")
 shutil.rmtree(root)
