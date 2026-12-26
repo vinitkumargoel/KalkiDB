@@ -21,6 +21,7 @@ mod expr;
 mod follow;
 mod hash;
 mod geo;
+mod geokeys;
 mod geonear;
 mod index;
 mod js;

@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::collation;
 use crate::err::*;
 use crate::expr::json;
+use crate::geokeys::{self, Geo};
 use crate::index::{Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
 use crate::project::Proj;
 use crate::query::{self, M, P, Path, key_str};
@@ -17,6 +18,7 @@ pub enum Kind {
     Hashed,
     Text(Box<Text>),
     Wild(Box<Wild>),
+    Geo(Box<Geo>),
 }
 pub struct Text {
     pub spec: Arc<text::Spec>,
@@ -109,7 +111,7 @@ fn pattern(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
         Some("wildcard") => return err(7246202, "No wildcard index field is specified for the wildcard index"),
         Some("geoHaystack") => return refuse("GeoHaystack indexes cannot be created in version 5.0 and above"),
         Some(_) if !wilds.is_empty() => return refuse("Can't use more than one index plugin for a single index."),
-        Some(p) => return refuse(format!("{p} indexes are not supported")),
+        Some(p) => Kind::Geo(Box::new(geokeys::parse(d, k, p)?)),
         None if wilds.is_empty() => Kind::Plain,
         None => Kind::Wild(Box::new(wildcard(d, &key, &wilds)?)),
     };
@@ -287,6 +289,11 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
         Some(s) if is_empty(s.v) => return refuse("Empty \"storageEngine\" options are invalid. Please remove the field or include valid options."),
         _ => {}
     }
+    for o in ["bits", "min", "max", "2dsphereIndexVersion", "coarsestIndexedLevel", "finestIndexedLevel"] {
+        if let Some(e) = get(d, o.as_bytes()).filter(|e| !e.is_num()) {
+            return err(TYPE, format!("The field '{o}' must be a number, but got {}", type_name(e.t)));
+        }
+    }
     if let Some(e) = get(d, b"hidden").filter(|e| e.t != BOOL) {
         return err(TYPE, format!("The field 'hidden' must be a bool, but got {}", type_name(e.t)));
     }
@@ -309,9 +316,11 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
                 return refuse(format!("Index type 'wildcard' does not support the '{}' option", o.0));
             }
         }
-        Kind::Text(_) if def.rule.is_some() => {
-            return refuse(format!("Index type 'text' does not support collation: {}", shown(&def.rule.unwrap().to_doc())));
+        Kind::Text(_) | Kind::Geo(_) if def.rule.is_some() && iter(k).any(|e| matches!(e.as_str(), Some("text" | "2d"))) => {
+            let kind = iter(k).find_map(|e| e.as_str().map(str::to_string)).unwrap_or_default();
+            return refuse(format!("Index type '{kind}' does not support collation: {}", shown(&def.rule.unwrap().to_doc())));
         }
+        Kind::Geo(g) => geokeys::check(g, d, k)?,
         _ => {}
     }
     if def.key.len() > 32 {

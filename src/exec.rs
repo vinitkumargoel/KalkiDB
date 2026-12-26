@@ -3,6 +3,8 @@ use crate::bson::*;
 use crate::collation;
 use crate::err::*;
 use crate::expr;
+use crate::geo::Near;
+use crate::geokeys::Geo;
 use crate::index::{Index, NO_RID};
 use crate::log::Log;
 use crate::plan::{self, Access, Choice, Plan, Want};
@@ -10,6 +12,7 @@ use crate::project::Proj;
 use crate::query::{M, Path};
 use crate::search::{self, Hits};
 use crate::mvcc::{Overlay, Seen, View, WAIT};
+use crate::spec::Kind;
 use crate::state::{self, Setting};
 use crate::store::{Coll, Data, Db};
 use crate::work;
@@ -732,12 +735,154 @@ fn at_path(v: &El, segs: &[Box<[u8]>], open: bool, f: &mut dyn FnMut(&El)) {
     }
 }
 
+/// The search of a $near: a circle around its centre that grows, of which each step reads only what is new. What lies
+/// farther out than the circle, though in a cell that it touches, waits for a later step.
+struct Rings {
+    near: Near,
+    /// What else is asked of a document.
+    rest: M,
+    /// What the keys begin with before the place.
+    before: Vec<Vec<u8>>,
+    access: Access,
+    /// The part of the index that is being read.
+    scan: Option<Scan>,
+    seen: Option<HashSet<u32>>,
+    /// Ranges of keys that have been read, in order.
+    read: Vec<plan::Range>,
+    /// Everything as near as this has been found; less than 0 at first.
+    far: f64,
+    /// How many the last ring had.
+    gave: usize,
+    wait: Vec<(f64, u32)>,
+    /// The state of the collection all of this was found in, while there was only one.
+    ver: Option<Option<u64>>,
+}
+impl Rings {
+    fn new(q: &Query, before: Vec<Vec<u8>>, access: Access) -> Option<Box<Rings>> {
+        let near = q.filter.near()?.clone();
+        Some(Box::new(Rings { near, rest: q.filter.without_near(), before, access, scan: None, seen: None, read: vec![], far: -1.0, gave: 0, wait: vec![], ver: None }))
+    }
+    /// The first circle: about as wide as the smallest cell around the centre with enough keys.
+    fn first(&self, i: &Index, g: &Geo, want: i64) -> Option<f64> {
+        let c = g.centre(&self.near)?;
+        let (mut b, mut best) = (vec![], None::<f64>);
+        for before in self.before.iter().take(20) {
+            for back in [false, true] {
+                let at = [&before[..], &c].concat();
+                let mut p = if back { i.tree.seek_back(&at) } else { i.tree.seek(&at) };
+                let mut n = 0;
+                while i.tree.read(p, &mut b) && b.starts_with(before) && b.get(before.len()) == c.first() {
+                    n += 1;
+                    if n == want {
+                        let far = g.apart(&self.near, &c, &b[before.len()..])?;
+                        best = Some(best.map_or(far, |b| b.min(far)));
+                        break;
+                    }
+                    p = if back { i.tree.prev(p) } else { i.tree.next(p) };
+                }
+            }
+        }
+        best
+    }
+    /// Begins the next ring.
+    fn widen(&mut self, d: &Data, q: &Query) -> Res<()> {
+        let Access::Index { name, .. } = &self.access else { return Ok(()) };
+        let gone = || err(KILLED, "query plan killed :: index dropped");
+        let Some(i) = d.idx.iter().find(|i| i.def.name == *name) else { return gone() };
+        let Kind::Geo(g) = &i.def.kind else { return gone() };
+        let far = if self.far < 0.0 {
+            let want = if q.limit > 0 { q.limit.saturating_add(q.skip).clamp(8, 200) } else { 50 };
+            self.first(i, g, want).unwrap_or(f64::MAX).max(self.near.min * 1.1)
+        } else {
+            self.far * if self.gave == 0 { 4.0 } else { 2.0 }
+        };
+        self.far = far.min(self.near.max);
+        if self.near.circle(self.far).is_none() {
+            self.far = f64::MAX;
+        }
+        let mut all: Vec<plan::Range> = vec![];
+        for [lo, hi] in g.around(&self.near, self.far).unwrap_or_default() {
+            all.extend(self.before.iter().map(|b| ([&b[..], &lo].concat(), plan::after(&[&b[..], &hi].concat()))));
+        }
+        all.sort();
+        let fresh = without(&all, &self.read);
+        self.read = merged(std::mem::take(&mut self.read), all);
+        let mut access = self.access.clone();
+        if let Access::Index { ranges, .. } = &mut access {
+            *ranges = fresh;
+        }
+        let mut scan = Scan::new(access, q);
+        if self.seen.is_some() {
+            scan.seen = self.seen.take();
+        }
+        self.scan = Some(scan);
+        Ok(())
+    }
+    /// Reads on. Gives the records of a ring, nearest first, once it has been read; None: there are no more rings.
+    fn more(&mut self, c: &Coll, d: &Data, log: &Log, q: &Query, run: &mut Run) -> Res<Option<Vec<u32>>> {
+        if self.scan.is_none() {
+            if self.far >= self.near.max {
+                return Ok(None);
+            }
+            self.widen(d, q)?;
+        }
+        let Some(scan) = &mut self.scan else { return Ok(None) };
+        self.ver = Some(self.ver.map_or(Some(d.ver), |v| v.filter(|v| *v == d.ver)));
+        let (near, wait) = (&self.near, &mut self.wait);
+        scan.step(c, d, log, &self.rest, run, &mut |rid, doc, _| {
+            wait.extend(near.wanted(doc).map(|x| (x, rid)));
+            Ok(true)
+        })?;
+        if !scan.done {
+            return Ok(Some(vec![]));
+        }
+        self.seen = scan.seen.take();
+        self.scan = None;
+        let far = self.far;
+        let mut ring: Vec<(f64, u32)> = self.wait.extract_if(.., |x| x.0 <= far).collect();
+        ring.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        self.gave = ring.len();
+        Ok(Some(ring.into_iter().map(|x| x.1).collect()))
+    }
+}
+/// What of these sorted ranges is not in those.
+fn without(a: &[plan::Range], b: &[plan::Range]) -> Vec<plan::Range> {
+    let mut o = vec![];
+    for (lo, hi) in a {
+        let mut lo = lo.clone();
+        for (x, y) in b.iter().filter(|(x, y)| *y > lo && x < hi).collect::<Vec<_>>() {
+            if *x > lo {
+                o.push((lo, x.clone()));
+            }
+            lo = y.clone();
+        }
+        if lo < *hi {
+            o.push((lo, hi.clone()));
+        }
+    }
+    o
+}
+fn merged(mut a: Vec<plan::Range>, b: Vec<plan::Range>) -> Vec<plan::Range> {
+    a.extend(b);
+    a.sort();
+    let mut o: Vec<plan::Range> = vec![];
+    for r in a {
+        match o.last_mut() {
+            Some(l) if r.0 <= l.1 => l.1 = r.1.max(std::mem::take(&mut l.1)),
+            _ => o.push(r),
+        }
+    }
+    o
+}
+
 /// An open query. Holds no lock between batches.
 pub struct Cursor {
     pub c: Arc<Coll>,
     pub q: Query,
     pub plan: Plan,
     scan: Scan,
+    /// A $near that has not looked at all of its index yet.
+    rings: Option<Box<Rings>>,
     /// Set after a sort: records in order.
     list: Option<std::vec::IntoIter<u32>>,
     /// The collection's state while it was sorted: until it changes, the records are known to match.
@@ -754,9 +899,14 @@ impl Cursor {
     pub fn open(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run) -> Res<Cursor> {
         aim(&c, &mut q.filter)?;
         let plan = make_plan(db, &c, &q, run)?;
-        let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, list: None, ver: None, done: false };
-        if let Some(v) = &run.view {
+        let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, ver: None, done: false };
+        if cu.q.sort.is_empty() && run.view.is_some() && cu.q.filter.near().is_some() {
+            cu.sort(db, run)?;
+        } else if let Some(v) = &run.view {
             cu.order_seen(db, &v.clone(), run)?;
+        } else if cu.plan.near.as_ref().is_some_and(|v| !v.is_empty()) {
+            cu.rings = Rings::new(&cu.q, cu.plan.near.take().unwrap(), cu.plan.access.clone());
+            cu.list = Some(vec![].into_iter());
         } else if !cu.plan.sorted || cu.q.sort.is_empty() && cu.q.filter.near().is_some() {
             cu.sort(db, run)?;
         }
@@ -898,7 +1048,17 @@ impl Cursor {
                 };
                 loop {
                     let Some(rid) = l.next() else {
-                        self.done = true;
+                        let Some(r) = &mut self.rings else {
+                            self.done = true;
+                            break;
+                        };
+                        match r.more(&c, &d, &db.log, q, run)? {
+                            None => self.rings = None,
+                            Some(v) => {
+                                *l = v.into_iter();
+                                *ver = r.ver.flatten();
+                            }
+                        }
                         break;
                     };
                     if let Some(doc) = doc_of(rid) {
@@ -1242,7 +1402,7 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
-        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true },
+        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None },
     };
     let mut s = Scan::new(p.access, &Query::default());
     let mut hit = false;

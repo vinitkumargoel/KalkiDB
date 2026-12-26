@@ -6,6 +6,7 @@ use crate::cmd::{Cx, find_query, hint, open_agg};
 use crate::err::*;
 use crate::exec::{Cursor, Query, Run, find_any};
 use crate::expr::SortSpec;
+use crate::geo::Near;
 use crate::plan::{self, Access, Plan, Shown};
 use crate::query::{self, M};
 use crate::rights::On;
@@ -32,6 +33,7 @@ enum Part {
 /// Where the tests stand among each other.
 const TESTS: [&str; 19] = ["$size", "$eq", "$lte", "$lt", "$gt", "$gte", "$regex", "$mod", "$exists", "$in", "$bitsAllSet", "$bitsAllClear", "$bitsAnySet", "$bitsAnyClear", "$not", "$nor", "$type", "$geoIntersects", "$geoWithin"];
 const FIRST: u8 = 4;
+const NEAR: u8 = FIRST + 20;
 const TEXT: u8 = FIRST + 40;
 const HINT: u8 = FIRST + 26;
 
@@ -183,6 +185,9 @@ impl Part {
     fn field(path: &str, e: &El, v: &mut Vec<Part>) {
         if !query::is_ops(e) {
             return v.push(test(path, if e.t == REGEX { "$regex" } else { "$eq" }, e.t, e.v));
+        }
+        if iter(e.v).any(|x| matches!(x.key, b"$near" | b"$nearSphere")) {
+            return v.push(Part::Whole(NEAR, doc_of(path, e.t, e.v)));
         }
         for x in iter(e.v) {
             let k = String::from_utf8_lossy(x.key);
@@ -420,7 +425,11 @@ impl Tree<'_> {
         let d = self.c.read();
         let i = d.idx.iter().find(|i| i.def.name == name);
         o.bool("isMultiKey", i.is_some_and(|i| i.multikey));
-        if let Some(i) = i.filter(|i| matches!(i.def.kind, crate::spec::Kind::Plain | crate::spec::Kind::Wild(_))) {
+        if let Some(i) = i.filter(|i| match &i.def.kind {
+            crate::spec::Kind::Plain | crate::spec::Kind::Wild(_) => true,
+            crate::spec::Kind::Geo(g) => !g.flat(),
+            _ => false,
+        }) {
             let p = o.begin_el(DOC, b"multiKeyPaths");
             for (n, e) in iter(key).enumerate() {
                 let path = String::from_utf8_lossy(e.key).into_owned();
@@ -484,6 +493,7 @@ impl Tree<'_> {
     /// The stages that find the documents.
     fn access(&self, a: &Access, filter: &Part, covered: bool) -> Vec<u8> {
         let (n, _, docs) = self.counts();
+        let n_given = n;
         let clustered = self.c.options().clustered.is_some();
         let direct = |name: &str, back: bool| {
             let mut more = |o: &mut Vec<u8>| {
@@ -508,6 +518,33 @@ impl Tree<'_> {
                 let shown = self.shown(name, key_doc, filter);
                 let bounds = if self.s.bounded { EMPTY.to_vec() } else { shown.as_ref().map_or(EMPTY.to_vec(), |s| s.bounds(*back)) };
                 let left = filter.left(&|m| shown.as_ref().is_some_and(|s| s.sure(m)));
+                let near = |p: &Part| query::parse_filter(&p.doc()).ok().and_then(|m| m.near().cloned());
+                if let Some(n) = left.each().iter().find_map(near) {
+                    let rest = Part::list(left.each().into_iter().filter(|p| near(p).is_none()).collect(), true);
+                    let input = self.fetch(&NONE, self.scan(name, key_doc, false, &bounds, &NONE));
+                    let mut more = |o: &mut Vec<u8>| {
+                        o.str("nss", &self.c.ns);
+                        o.doc("keyPattern", key_doc);
+                        o.str("indexName", name);
+                        o.i32("indexVersion", 2);
+                        if self.ran.is_some() {
+                            let mut one = vec![];
+                            let d = one.begin();
+                            one.f64("minDistance", n.min);
+                            one.f64("maxDistance", n.max);
+                            one.bool("maxInclusive", true);
+                            one.int("nBuffered", docs);
+                            one.int("nReturned", n_given);
+                            one.end(d);
+                            o.raw(ARRAY, b"searchIntervals", &V::array([V::own(DOC, one)]).b);
+                            o.bool("usedDisk", false);
+                            o.int("spills", 0);
+                        }
+                    };
+                    let flat = iter(key_doc).any(|e| e.as_str() == Some("2d"));
+                    let x = self.stage(if flat { "GEO_NEAR_2D" } else { "GEO_NEAR_2DSPHERE" }, &NONE, (n_given, docs), &mut more, self.ran.is_some().then_some(input));
+                    return if rest.always() { x } else { self.fetch(&rest, x) };
+                }
                 if covered {
                     return self.scan(name, key_doc, *back, &bounds, &left);
                 }
@@ -851,6 +888,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
     }
     let mut filter = EMPTY.to_vec();
     let (mut n, mut rest) = (0, vec![]);
+    let mut input = "$cursor";
     match if view { "aggregate" } else { name } {
         "find" => {
             let proj;
@@ -931,7 +969,13 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
                     o.end(d);
                     s.proj = Some((o, true));
                 }
-                if stages.iter().any(|s| !planned(s)) {
+                if let Some((g, n)) = stages.first().and_then(|s| get(s, b"$geoNear")).zip(cu.q.filter.near()) {
+                    s.filter = near_filter(g.v, n);
+                    filter = s.filter.doc();
+                    rest = stages.split_off(1);
+                    s.limit = 0;
+                    input = "$geoNearCursor";
+                } else if stages.iter().any(|s| !planned(s)) {
                     rest = stages.iter().skip_while(|s| planned(s)).cloned().collect();
                 }
             }
@@ -1067,12 +1111,12 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
         }
     };
     o.str("explainVersion", "1");
-    if rest.is_empty() {
+    if rest.is_empty() && input == "$cursor" {
         show(o, cx);
     } else {
         let a = o.begin_el(ARRAY, b"stages");
         let x = o.begin_el(DOC, b"0");
-        let y = o.begin_el(DOC, b"$cursor");
+        let y = o.begin_el(DOC, input.as_bytes());
         show(o, cx);
         o.end(y);
         o.end(x);
@@ -1091,4 +1135,22 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
     o.str("version", VERSION);
     o.end(d);
     Ok(())
+}
+/// The filter a $geoNear stage stands for.
+fn near_filter(g: &[u8], n: &Near) -> Part {
+    let mut o = vec![];
+    let all = o.begin();
+    let d = o.begin_el(DOC, n.path.s.as_bytes());
+    if let Some(e) = get(g, b"near") {
+        o.raw(e.t, if n.legacy && n.spherical { b"$nearSphere" } else { b"$near" }, e.v);
+    }
+    for k in ["minDistance", "maxDistance"] {
+        if let Some(x) = get(g, k.as_bytes()).and_then(|e| e.is_num().then(|| e.as_f64())) {
+            o.f64(&format!("${k}"), x);
+        }
+    }
+    o.end(d);
+    o.end(all);
+    let query = get(g, b"query").filter(|e| e.t == DOC).map(|e| Part::read(e.v));
+    Part::list(query.into_iter().chain([Part::read(&o)]).collect(), true)
 }

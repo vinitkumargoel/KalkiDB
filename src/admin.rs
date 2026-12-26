@@ -1011,6 +1011,14 @@ fn compare(have: &Def, new: &Def) -> Res<bool> {
         if let crate::spec::Kind::Text(t) = &d.kind {
             t.spec.write(&mut o);
         }
+        if let crate::spec::Kind::Geo(g) = &d.kind {
+            // the version makes no difference here
+            let mut all = vec![];
+            let at = all.begin();
+            crate::geokeys::write(g, &mut all);
+            all.end(at);
+            iter(&all).filter(|e| e.key != b"2dsphereIndexVersion").for_each(|e| o.el(&e));
+        }
         o
     };
     let (same, opts) = (ident(have) == ident(new), (have.ttl, have.hidden, words(have)) == (new.ttl, new.hidden, words(new)));

@@ -375,6 +375,9 @@ impl Def {
         if let Some(t) = self.ttl {
             o.int("expireAfterSeconds", t);
         }
+        if let Kind::Geo(g) = &self.kind {
+            crate::geokeys::write(g, &mut o);
+        }
         if let Some(c) = self.rule {
             o.doc("collation", &c.to_doc());
         }
@@ -531,6 +534,7 @@ impl Def {
         match &self.kind {
             Kind::Text(t) => t.keys(self, doc, &mut k)?,
             Kind::Wild(w) => w.keys(self, doc, &mut k)?,
+            Kind::Geo(g) => g.keys(self, doc, &mut k)?,
             _ => self.plain_keys(doc, &mut k)?,
         }
         if k.v.len() > 1 {
@@ -549,6 +553,7 @@ impl Def {
         match &self.kind {
             Kind::Text(t) => return t.values_of(self, doc, key),
             Kind::Wild(w) => return w.values_of(self, doc, key),
+            Kind::Geo(g) => return g.values_of(self, doc, key),
             _ => {}
         }
         let mut k = Keys { seen: vec![0; self.key.len()], want: Some((key.to_vec(), vec![])), ..Default::default() };
