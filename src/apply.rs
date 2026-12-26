@@ -74,7 +74,7 @@ fn apply_ops(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     done.iter().enumerate().for_each(|(i, ok)| x.raw(BOOL, &idx(i), &[*ok as u8]));
     x.end(a);
     match r {
-        Err(e) if done.contains(&false) && e.code != UNAUTHORIZED => Err(Err { extra: x, ..e }),
+        Err(e) if done.contains(&false) && e.code != UNAUTHORIZED && e.extra.is_empty() => Err(Err { extra: x, ..e }),
         Err(e) => Err(e),
         Ok(()) => {
             o.extend_from_slice(&x);
