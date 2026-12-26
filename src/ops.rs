@@ -59,8 +59,22 @@ impl Op {
     }
 }
 
-fn tables() -> [&'static [Op]; 9] {
-    [crate::logic::OPS, crate::each::OPS, crate::arrays::OPS, crate::sets::OPS, crate::objects::OPS, crate::date_ops::OPS, crate::convert_ops::OPS, crate::ejson::OPS, crate::old::OPS]
+fn tables() -> [&'static [Op]; 13] {
+    [
+        crate::logic::OPS,
+        crate::each::OPS,
+        crate::arrays::OPS,
+        crate::sets::OPS,
+        crate::objects::OPS,
+        crate::date_ops::OPS,
+        crate::convert_ops::OPS,
+        crate::ejson::OPS,
+        crate::arith::OPS,
+        crate::calculus::OPS,
+        crate::many::OPS,
+        crate::vector::OPS,
+        crate::old::OPS,
+    ]
 }
 pub fn find(name: &str) -> Option<&'static Op> {
     tables().into_iter().flatten().find(|o| o.name == name)
