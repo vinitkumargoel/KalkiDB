@@ -336,7 +336,7 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     let mut env = Env::new(cx.srv, &mut cx.run, cx.db);
     let agg = if router::on() {
         stages.truncate(before);
-        router::other(cx.db, coll, std::mem::take(&mut stages), &[])?.then(run.split_off(own), &mut env)?
+        router::other(cx.db, coll, std::mem::take(&mut stages), &[], 0)?.then(run.split_off(own), &mut env)?
     } else {
         Agg::open(&mut env, Some(coll), run, None, &mut |_, _| Ok(vec![]))?
     };

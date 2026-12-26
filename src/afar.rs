@@ -188,13 +188,14 @@ pub fn write(db: &str, coll: &str, insert: bool, all: Vec<V>) -> Res<(i64, Optio
 pub fn linked(env: &mut Env, coll: &str, field: &str, links: &[V<'static>]) -> Res<Vec<u8>> {
     let m = doc(|o| o.doc("$match", &doc(|o| o.doc(field, &doc(|o| o.raw(ARRAY, b"$in", &V::array(links.iter().map(|v| V::of(v.el()))).b))))));
     let mut o = vec![];
-    router::other(env.dbname, coll, vec![m], &[])?.all(env, &mut o)?;
+    router::other(env.dbname, coll, vec![m], &[], 0)?.all(env, &mut o)?;
     Ok(o)
 }
 /// A session for commands of the server's own.
 pub fn session() -> Session {
     let here = std::net::IpAddr::from([127, 0, 0, 1]);
     Session {
+        roles: None,
         id: 0,
         who: std::sync::Arc::new(crate::cmd::Who { addr: String::new(), about: Default::default() }),
         client: here,

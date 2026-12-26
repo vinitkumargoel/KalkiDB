@@ -2,13 +2,14 @@
 //! fields that have none; it is made of other stages.
 use crate::agg::{Env, Sink, Stage, Step, made, set_path, under};
 use crate::bson::*;
-use crate::date;
+use crate::date::{self, Unit};
 use crate::err::*;
 use crate::expr;
 use crate::optimize::meet;
 use crate::query::Path;
 use crate::stage::{At, fields, path, sort_spec, texts, written};
 use crate::work::Mem;
+use crate::zone::Zone;
 use std::collections::HashMap;
 
 /// Most documents one stage may add.
@@ -19,7 +20,7 @@ struct Densify {
     field: Path,
     by: Vec<Path>,
     step: V<'static>,
-    unit: Option<String>,
+    unit: Option<Unit>,
     bounds: Bounds,
     parts: Vec<Part>,
     find: HashMap<u64, Vec<usize>>,
@@ -70,7 +71,7 @@ pub fn parse(e: &El, v: &mut Vec<Stage>) -> Res<()> {
     let first = if matches!(bounds, Bounds::Full) { &[] } else { &by[..] };
     v.push(Stage::Sort(first.iter().chain([&field]).map(|p| (p.clone(), false)).collect()));
     let step = V::of(step).owned();
-    v.push(Stage::Step(Box::new(Densify { field, by, step, unit: unit.map(str::to_string), bounds, parts: vec![], find: HashMap::new(), ends: None, added: 0 })));
+    v.push(Stage::Step(Box::new(Densify { field, by, step, unit: unit.map(Unit::parse).transpose()?, bounds, parts: vec![], find: HashMap::new(), ends: None, added: 0 })));
     Ok(())
 }
 fn bounds(step: &El, unit: Option<&str>, b: &El, whole: bool) -> Res<Bounds> {
@@ -81,9 +82,7 @@ fn bounds(step: &El, unit: Option<&str>, b: &El, whole: bool) -> Res<Bounds> {
         if step.as_i64().is_none() {
             return err(6586400, "The step parameter in a range statement must be a whole number when densifying a date range");
         }
-        if !["year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond"].contains(&u) {
-            return err(PARSE, format!("unknown time unit value: {u}"));
-        }
+        Unit::parse(u)?;
     }
     if let Some(s) = b.as_str() {
         return match s {
@@ -117,10 +116,10 @@ fn bounds(step: &El, unit: Option<&str>, b: &El, whole: bool) -> Res<Bounds> {
 impl Densify {
     /// The value some steps from another.
     fn away(&self, v: &V, steps: i64) -> Res<V<'static>> {
-        match &self.unit {
+        match self.unit {
             Some(u) => {
                 let n = self.step.el().as_i64().unwrap_or(1).saturating_mul(steps);
-                Ok(V::date(date::add(v.el().millis(), u, n, &*date::Zone::get("UTC")?)?))
+                Ok(V::date(date::add(v.el().millis(), u, n, &Zone::Utc)?))
             }
             None if steps == 1 => Ok(expr::add(&v.el(), &self.step.el())),
             None => Ok(expr::add(&v.el(), &expr::multiply(&self.step.el(), &V::int(steps).el()).el())),
@@ -270,7 +269,8 @@ pub fn fill(e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
     if let Some(s) = &sort {
         sort_spec(s)?;
     }
-    if let Some(s) = by.and_then(|b| b.as_str()).filter(|s| !s.starts_with('$')) {
+    // any constant is one partition for the windows, but without them it is read as a path
+    if let Some(s) = by.and_then(|b| b.as_str()).filter(|s| is_empty(&methods) && !s.starts_with('$')) {
         return err(16873, format!("FieldPath '{s}' doesn't start with $"));
     }
     let mut id = EMPTY.to_vec();

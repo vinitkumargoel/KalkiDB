@@ -53,7 +53,7 @@ impl Double {
     }
     /// The value of a sum of whole numbers, when it fits.
     fn whole(&self) -> Option<i64> {
-        let x = self.sum as i128 + self.rest as i128;
+        let x = (self.sum as i128).saturating_add(self.rest as i128);
         i64::try_from(x).ok().filter(|_| self.sum.is_finite())
     }
 }

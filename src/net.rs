@@ -1,9 +1,9 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
 use crate::bson::rd32;
-use crate::member::Owed;
-use crate::err::Err;
-use crate::mesh::Part;
 use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle};
+use crate::err::Err;
+use crate::member::Owed;
+use crate::mesh::Part;
 use crate::status::Stats;
 use crate::tls::Secure;
 use crate::work::Mem;
@@ -883,6 +883,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         users: vec![],
         ids: vec![],
         privs: vec![],
+        roles: None,
         ver: 0,
         acts: false,
         scram: None,

@@ -806,7 +806,7 @@ fn who_doc(id: i64, who: &Who, active: bool, start: i64, me: &str, o: &mut Vec<u
         o.doc("clientMetadata", a);
     }
     o.bool("active", active);
-    let at = crate::date::Zone::get("UTC").and_then(|z| crate::date::format("%Y-%m-%dT%H:%M:%S.%L+00:00", start, &z)).unwrap_or_default();
+    let at = crate::date_format::iso(start, "+00:00").unwrap_or_default();
     o.str("currentOpTime", &at);
     o.bool("isFromUserConnection", true);
     o.bool("isFromPriorityPortConnection", false);

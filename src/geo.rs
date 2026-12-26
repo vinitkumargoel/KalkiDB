@@ -1601,7 +1601,14 @@ impl Near {
         let sphere_op = e.key == b"$nearSphere";
         if let Some(_) = get(e.v, b"$geometry") {
             if let Some(x) = iter(d.v).nth(1) {
+                if !matches!(x.key, b"$minDistance" | b"$maxDistance") {
+                    return err(34413, format!("invalid argument in geo near query: {}", String::from_utf8_lossy(x.key)));
+                }
                 return bad(format!("geo near accepts just one argument when querying for a GeoJSON point. Extra field found: {}: {}", String::from_utf8_lossy(x.key), show(&x)));
+            }
+            // two numbers are a point whatever their names are, for which there is no index here
+            if !sphere_op && is_legacy(&e) && iter(e.v).nth(1).is_some() {
+                return err(291, "error enumerating plans for query: planner returned error :: caused by :: unable to find index for $geoNear query");
             }
             let mut n = None;
             let (mut min, mut max) = (0.0, f64::MAX);

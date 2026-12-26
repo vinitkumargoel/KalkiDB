@@ -9,7 +9,7 @@ use crate::geonear::{self, GeoNear};
 use crate::optimize::optimize;
 use crate::project::{Proj, USE, names};
 use crate::query::{self, Path, key_str};
-use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact};
+use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact, slots};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
 #[derive(Clone, Copy)]
@@ -79,17 +79,19 @@ pub fn beyond_update(p: &El) -> Option<String> {
     found
 }
 pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
-    meta::knowing(0, || parse_rest(p, at))
+    meta::knowing(meta::FRESH, || parse_rest(p, at))
 }
 /// The same for the end of a longer pipeline, whose documents carry what meta::known() says.
 pub fn parse_rest(p: &El, at: &At) -> Res<Vec<Stage>> {
-    let mut v = parse_in(p, at, In::Top)?;
+    let read = || parse_in(p, at, In::Top);
+    let (mut v, asked) = expr::folding("Failed to optimize pipeline", || meta::asking(read))?;
     // each stage calls the next, so their number is also a depth
     if count(&v) > MAX_STAGES {
         return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
     }
-    crate::slots::mark(p, &mut v)?;
+    slots::mark(p, &mut v)?;
     optimize(&mut v);
+    meta::place(&mut v, asked);
     Ok(v)
 }
 fn count(v: &[Stage]) -> usize {
@@ -112,30 +114,41 @@ fn items<'a>(p: &El<'a>) -> Res<Vec<El<'a>>> {
     };
     iter(p.v).map(one).collect()
 }
-pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
+/// Reads stages, and gives their names too.
+/// What `$meta` may ask for after a stage.
+fn know(name: &str, s: Option<&Stage>) {
+    use meta::*;
+    let was = known();
+    set_known(match name {
+        "$match" if matches!(s, Some(Stage::Match(m)) if m.has_text()) => was | TEXT,
+        "$match" => was,
+        "$unionWith" => was,
+        "$sort" | "$setWindowFields" => (was | SORT) & !FRESH,
+        "$geoNear" => (was | GEO | SORT) & !FRESH,
+        // the new documents have none of these, but asking is no error
+        "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet" => was & (TEXT | GEO) | SORT,
+        _ => was & !FRESH,
+    });
+}
+fn read_all<'a>(list: &[El<'a>], at: &At, at_stage: &dyn Fn(usize)) -> Res<(Vec<Stage>, Vec<&'a str>)> {
     let (mut v, mut all) = (vec![], vec![]);
-    for e in items(p)? {
+    for (i, e) in list.iter().enumerate() {
+        at_stage(i);
         let name = key_str(e.key)?;
         crate::status::stage(name);
         all.push(name);
         if name == "$match" {
-            meta::knowing(0, || read(name, &e, at, &mut v))?;
-            if let Some(Stage::Match(m)) = v.last() {
-                meta::set_known(meta::known() | meta::of_filter(m));
-            }
+            meta::knowing(0, || read(name, e, at, &mut v))?;
         } else {
-            read(name, &e, at, &mut v)?;
+            read(name, e, at, &mut v)?;
         }
-        match name {
-            "$geoNear" => meta::set_known(meta::known() | meta::GEO),
-            "$sort" => meta::set_known(meta::known() | meta::SORT),
-            _ => {}
-        }
-        if matches!(name, "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet") {
-            // these are only missing now, not refused
-            meta::set_known(meta::known() & (meta::TEXT | meta::GEO));
-        }
+        know(name, v.last());
     }
+    Ok((v, all))
+}
+pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
+    let list = items(p)?;
+    let (v, all) = crate::slots::reading(p, matches!(part, In::Top | In::Union), |at_stage| read_all(&list, at, at_stage))?;
     if part == In::Fusion {
         return Ok(v);
     }
@@ -278,10 +291,7 @@ pub fn sort_spec(e: &El) -> Res<SortSpec> {
             if iter(k.v).count() > 1 {
                 return err(PARSE, "Cannot have additional keys in a $meta sort specification");
             }
-            // no document has a random number, so this changes nothing
-            if m.as_str() != Some("randVal") {
-                v.push((meta::sort_path(&m)?, true));
-            }
+            v.push((meta::sort_path(&m)?, true));
             continue;
         }
         if !k.is_num() {
@@ -473,13 +483,17 @@ fn group(e: &El) -> Res<Stage> {
         }
     }
     rest.end(a);
-    let out = accs(&rest, b"")?;
+    let out = accs(&rest)?;
     match key {
         Some(k) => Ok(Stage::Group(k, out)),
         None => err(15955, "a group specification must include an _id"),
     }
 }
 fn group_key(e: &El) -> Res<Key> {
+    let made = e.t == DOC && !iter(e.v).next().is_none_or(|x| x.key.starts_with(b"$"));
+    if made && iter(e.v).any(|x| x.is_num() || x.t == BOOL) {
+        return err(17390, "$group does not support inclusion-style expressions");
+    }
     let whole = Key::Ex(expr::parse(e)?);
     let mut fields = iter(if e.t == DOC { e.v } else { EMPTY });
     let (Some(x), None) = (fields.next(), fields.next()) else { return check_key(e, whole) };
@@ -494,9 +508,6 @@ fn check_key(e: &El, k: Key) -> Res<Key> {
         return Ok(k);
     }
     for x in iter(e.v) {
-        if x.is_num() || x.t == BOOL {
-            return err(17390, "$group does not support inclusion-style expressions");
-        }
         let name = key_str(x.key)?;
         if name.contains('.') {
             return err(16412, format!("{USE} contain '.', given '{name}'."));
@@ -530,7 +541,7 @@ fn bucket(e: &El) -> Res<Stage> {
                 if get(x.v, b"_id").is_some() {
                     return err(15948, "a group's _id may only be specified once");
                 }
-                out = accs(x.v, b"")?;
+                out = accs(x.v)?;
             }
             k => return err(40197, format!("Unrecognized option to $bucket: {k}.")),
         }
@@ -546,7 +557,7 @@ fn bucket(e: &El) -> Res<Stage> {
 }
 /// Is this a path or an operator, and not just a value?
 pub fn computed(e: &El) -> bool {
-    e.as_str().is_some_and(|s| s.len() > 1 && s.starts_with('$')) || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))
+    e.as_str().is_some_and(|s| s.starts_with('$')) || e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))
 }
 fn boundaries(e: &El) -> Res<Vec<V<'static>>> {
     if e.t != ARRAY {
@@ -634,11 +645,14 @@ fn lookup(e: &El, at: &At) -> Res<Stage> {
         Some(_) if local.is_some() != foreign.is_some() => return err(PARSE, "$lookup requires both or neither of 'localField' and 'foreignField' to be specified"),
         _ => {}
     }
-    let lets = variables(get(d, b"let"))?;
-    let pipe = given.map_or(Ok(vec![]), |p| nested(NAME, &p, from, at, In::Lookup))?;
+    let lets = expr::ignored(|| variables(get(d, b"let")))?;
+    // it is worked out for each document, so an error in a constant part shows only then
+    let inner = |p| expr::giving(lets.iter().map(|l| &l.0[..]), || expr::ignored(|| nested(NAME, &p, from, at, In::Lookup)));
+    let (mut pipe, asked) = given.map_or(Ok((vec![], 0)), |p| meta::asking(|| inner(p)))?;
     if local.is_some() && matches!(pipe.first(), Some(Stage::GeoNear(_))) {
         return err(40603, geonear::LATE); // the match on foreignField goes before it
     }
+    meta::place(&mut pipe, asked);
     Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to, far: far(given) })))
 }
 /// A pipeline on another collection, which may only be left out when the pipeline brings its own documents.
@@ -665,10 +679,11 @@ fn union(e: &El, at: &At) -> Res<Stage> {
         return err(PARSE, format!("{NAME} stage without explicit collection must have a pipeline with $documents as first stage"));
     }
     let from = from.map(|s| named(NAME, s, at)).transpose()?;
-    let mut stages = pipe.map_or(Ok(vec![]), |p| nested(NAME, &p, from, at, In::Union))?;
+    let (mut stages, asked) = pipe.map_or(Ok((vec![], 0)), |p| meta::asking(|| nested(NAME, &p, from, at, In::Union)))?;
     if let Some(p) = &pipe {
-        crate::slots::mark(p, &mut stages)?;
+        slots::mark(p, &mut stages)?;
     }
+    meta::place(&mut stages, asked);
     Ok(Stage::Union(from.unwrap_or("").into(), stages, far(pipe)))
 }
 fn facet(e: &El, at: &At) -> Res<Stage> {
@@ -686,7 +701,11 @@ fn facet(e: &El, at: &At) -> Res<Stage> {
         }
     }
     let one = |p: El| {
-        let v = meta::knowing(meta::known(), || parse_in(&p, &At { db: at.db, coll: at.coll.or(Some("")) }, In::Facet))?;
+        let of = At { db: at.db, coll: at.coll.or(Some("")) };
+        let read = || meta::knowing(meta::known() & !meta::FRESH, || parse_in(&p, &of, In::Facet));
+        let (mut v, asked) = expr::folding("Failed to optimize pipeline", || meta::asking(read))?;
+        meta::place(&mut v, asked & meta::SORT);
+        meta::ask(asked & !meta::SORT);
         Ok((key_str(p.key)?.to_string(), v))
     };
     Ok(Stage::Facet(iter(e.v).map(one).collect::<Res<_>>()?))

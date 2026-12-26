@@ -1,10 +1,12 @@
 //! Users and roles: the commands that make, change and list them, and the system collections they show up in.
-use crate::params;
 use crate::auth::{self, Mech};
 use crate::bson::*;
 use crate::cmd::{Cx, Need, Spec};
 use crate::err::*;
-use crate::query;
+use crate::expr;
+use crate::params;
+use crate::project::Proj;
+use crate::query::{self, key_str};
 use crate::rights::{self, On};
 use crate::store::{Catalog, Role, User, put_roles};
 use crate::update::Update;
@@ -394,6 +396,18 @@ fn put_inherited(cat: &Catalog, roles: &[Name], o: &mut Vec<u8>) {
     put_roles(o, "inheritedRoles", &all);
     rights::put(o, "inheritedPrivileges", &rights::privileges(cat, roles));
     put_ranges(cat, &all, o);
+}
+/// Roles as $$USER_ROLES gives them.
+pub fn listed(roles: &[Name]) -> V<'static> {
+    V::array(roles.iter().map(|(role, db)| {
+        let mut o = Vec::new();
+        let d = o.begin();
+        o.str("_id", &format!("{db}.{role}"));
+        o.str("role", role);
+        o.str("db", db);
+        o.end(d);
+        V::own(DOC, o)
+    }))
 }
 fn put_ranges(cat: &Catalog, roles: &[Name], o: &mut Vec<u8>) {
     let l = roles.iter().filter_map(|r| rights::role(cat, r)).filter(|r| !r.limits.is_empty()).map(|r| ranges(&r.limits));
@@ -947,6 +961,12 @@ pub fn stages(b: &[u8]) -> Res<V<'static>> {
         query::parse_match(f.v)?;
         add("$match", DOC, f.v);
     }
+    let shown = get(b, b"projection").filter(|p| p.t == DOC && !is_empty(p.v));
+    if let Some(p) = shown {
+        // it has to be right for a find first, and for the stage it becomes after that
+        let vars = opt_doc(b, "let");
+        expr::giving(iter(vars).filter_map(|e| key_str(e.key).ok()), || expr::folding("", || Proj::parse(p.v, true)))?;
+    }
     if let Some(s) = get(b, b"sort").filter(|s| s.t == DOC && !is_empty(s.v) && get(s.v, b"$natural").is_none()) {
         add("$sort", DOC, s.v);
     }
@@ -957,7 +977,7 @@ pub fn stages(b: &[u8]) -> Res<V<'static>> {
             n => add(name, I64, &n.to_le_bytes()),
         }
     }
-    if let Some(p) = get(b, b"projection").filter(|p| p.t == DOC && !is_empty(p.v)) {
+    if let Some(p) = shown {
         add("$project", DOC, p.v);
     }
     Ok(V::array(v))

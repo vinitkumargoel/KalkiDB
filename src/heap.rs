@@ -56,6 +56,20 @@ pub fn unheap<T>(v: &mut [T], less: &impl Less<T>) {
     }
 }
 
+/// Puts the n smallest items first, in order.
+pub fn partial<T>(v: &mut [T], n: usize, less: &impl Less<T>) {
+    for i in (0..n / 2).rev() {
+        down(&mut v[..n], i, less);
+    }
+    for i in n..v.len() {
+        if n > 0 && less(&v[i], &v[0]) {
+            v.swap(0, i);
+            down(&mut v[..n], 0, less);
+        }
+    }
+    unheap(&mut v[..n], less);
+}
+
 /// Parts up to this long are left to an insertion sort.
 const SMALL: usize = 16;
 pub fn sort<T>(v: &mut [T], less: &impl Less<T>) {

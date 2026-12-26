@@ -35,7 +35,7 @@ impl BucketAuto {
         let mut out = vec![AccDef::count("count")];
         for x in iter(e.v) {
             match key_str(x.key)? {
-                "groupBy" if !computed(&x) => return err(40239, format!("The $bucketAuto 'groupBy' field must be defined as a $-prefixed path or an expression object, but found: {}", plain(&x))),
+                "groupBy" if !computed(&x) || x.as_str() == Some("$") => return err(40239, format!("The $bucketAuto 'groupBy' field must be defined as a $-prefixed path or an expression object, but found: {}", plain(&x))),
                 "groupBy" => by = Some(expr::parse(&x)?),
                 "buckets" if !x.is_num() => return err(40241, format!("The $bucketAuto 'buckets' field must be a numeric value, but found type: {}", type_name(x.t))),
                 "buckets" => match x.as_i64().and_then(|n| i32::try_from(n).ok()) {

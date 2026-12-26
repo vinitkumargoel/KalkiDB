@@ -111,14 +111,14 @@ pub struct Query {
     pub nulls: bool,
     /// Gives the index keys that were met in place of the documents.
     pub keys: bool,
-    /// What `$meta` asks of each document, from meta::asked().
-    pub asks: u8,
     /// find's min and max; either may be empty.
     pub bounds: Option<Box<[Vec<u8>; 2]>>,
+    /// What `$meta` wants to know of each document.
+    pub asks: u8,
 }
 impl Default for Query {
     fn default() -> Query {
-        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, asks: 0, bounds: None }
+        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None, asks: 0 }
     }
 }
 
@@ -574,6 +574,46 @@ fn only_id(doc: &[u8]) -> Vec<u8> {
     o.end(at);
     o
 }
+/// What `$meta` can say of a document a query found.
+fn told(q: &Query, met: Option<(&Data, &[Access])>, score: Option<f64>, rid: u32, doc: &[u8]) -> Res<Vec<u8>> {
+    use crate::meta::{GEO, RECORD, SORT};
+    let mut o = vec![];
+    let at = o.begin();
+    if let Some(s) = score {
+        o.f64("textScore", s);
+        o.f64("score", s);
+    }
+    if q.asks & GEO != 0
+        && let Some((d, place)) = q.filter.near().and_then(|n| n.closest(doc))
+    {
+        o.f64("geoNearDistance", d);
+        o.raw(place.t, b"geoNearPoint", place.v);
+    }
+    if let Some((d, a)) = met {
+        // collections are kept in the order of _id, where MongoDB reads its index
+        let by_id = matches!((a, &q.sort[..]), ([Access::Scan { .. }], [(p, _)]) if p.s == "_id");
+        let key = match a {
+            [Access::Ids(_)] => vec![],
+            _ if by_id => only_id(doc),
+            _ => key_met(d, q, a, doc),
+        };
+        if key.len() > EMPTY.len() {
+            o.doc("indexKey", &key);
+        }
+    }
+    if q.asks & RECORD != 0 {
+        o.i64("recordId", rid as i64 + 1);
+    }
+    if q.asks & SORT != 0 && !q.sort.is_empty() {
+        let mut key = vec![];
+        let mut known = o.clone();
+        known.end(at);
+        crate::meta::with(known, || crate::meta::sort_values(doc, &q.sort, &mut key))?;
+        o.extend_from_slice(&key);
+    }
+    o.end(at);
+    Ok(o)
+}
 /// The key by which a plan meets a document.
 fn key_met(d: &Data, q: &Query, a: &[Access], doc: &[u8]) -> Vec<u8> {
     a.iter()
@@ -717,6 +757,21 @@ pub fn sort_key(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()> {
         o.extend(k.iter().map(|b| if *desc { !b } else { *b }));
     }
     Ok(())
+}
+/// The value a document sorts by at one path: of an array the lowest item, or the highest when descending.
+pub fn sort_value(doc: &[u8], (p, desc): &(Path, bool)) -> V<'static> {
+    let mut best: Option<V<'static>> = None;
+    at_path(&El { t: DOC, key: b"", v: doc }, &p.segs, false, &mut |e| {
+        let e = if e.t == MISSING { &El { t: NULL, key: b"", v: b"" } } else { e };
+        if best.as_ref().is_none_or(|b| if *desc { e.cmp(&b.el()).is_gt() } else { e.cmp(&b.el()).is_lt() }) {
+            best = Some(V::of(*e).owned());
+        }
+    });
+    best.unwrap_or_else(V::null)
+}
+/// Does any of these paths run into an array?
+pub fn over_array(doc: &[u8], sort: &[(Path, bool)]) -> bool {
+    sort.iter().any(|(p, _)| first_array(El { t: DOC, key: b"", v: doc }, &p.segs).is_some())
 }
 /// The array a path runs into first, by address.
 fn first_array(mut e: El, segs: &[Box<[u8]>]) -> Option<*const u8> {
@@ -998,14 +1053,18 @@ impl Cursor {
         // a snapshot from before the drop goes on
         self.c.drop.load(Acquire) && run.view.as_ref().is_none_or(|v| v.snap.ts >= self.c.gone.load(Acquire))
     }
+    /// Does `$meta` have anything to give for the documents this finds?
+    pub fn tells(&self) -> bool {
+        self.q.asks != 0 || self.q.filter.has_text()
+    }
     fn sort(&mut self, db: &Db, run: &mut Run) -> Res<()> {
+        let tell = self.tells() && self.q.sort.iter().any(|(p, _)| p.s.starts_with('\0'));
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
         let mut v: Vec<(Box<[u8]>, u32)> = vec![];
         let (mut mem, mut k, mut held) = (0, vec![], crate::work::Mem::default());
         let mut worst: Option<Box<[u8]>> = None;
         let Cursor { scan, q, c, ver, .. } = self;
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
-        let asks = q.asks & (meta::TEXT | meta::GEO) != 0;
         let mut same = true;
         while !scan.done {
             let d = c.look()?;
@@ -1015,7 +1074,7 @@ impl Cursor {
                 k.clear();
                 match near {
                     Some(n) => n.sort_key(doc, &mut k),
-                    None if asks => meta::with(found(q, doc, run), || sort_key(doc, &q.sort, &mut k))?,
+                    None if tell => crate::meta::with(told(q, None, run.score, rid, doc)?, || sort_key(doc, &q.sort, &mut k))?,
                     None => sort_key(doc, &q.sort, &mut k)?,
                 }
                 if worst.as_ref().is_some_and(|w| k[..] > w[..]) {
@@ -1052,6 +1111,7 @@ impl Cursor {
     /// Gives matching documents to f until it says stop or the query ends (then `done` is set).
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
         let mut go = true;
+        let tell = self.tells();
         while go && !self.done {
             if self.gone(run) {
                 return err(KILLED, "query plan killed :: collection dropped");
@@ -1061,7 +1121,8 @@ impl Cursor {
             let d = c.look()?;
             let Cursor { skip, left, q, scan, list, ver, .. } = self;
             let same = *ver == Some(d.ver);
-            let access = if q.asks & meta::INDEX != 0 { scan.access.clone() } else { vec![] };
+            let index = (q.asks & crate::meta::INDEX != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
+            let (q, met) = (&*q, index.as_ref().map(|a| (&*d, &a[..])));
             let mut take = |rid: u32, doc: &[u8], run: &mut Run| -> Res<bool> {
                 if *skip > 0 {
                     *skip -= 1;
@@ -1070,11 +1131,8 @@ impl Cursor {
                 if *left > 0 {
                     *left -= 1;
                 }
-                if q.asks != 0 {
-                    let what = facts(&d, q, &access, rid, doc, run)?;
-                    return Ok(meta::with(what, || f(rid, doc))? && *left != 0);
-                }
-                Ok(f(rid, doc)? && *left != 0)
+                let more = if tell { crate::meta::with(told(q, met, run.score, rid, doc)?, || f(rid, doc))? } else { f(rid, doc)? };
+                Ok(more && *left != 0)
             };
             if let Some(l) = list {
                 let mut n = 0;
@@ -1131,43 +1189,6 @@ impl Cursor {
         }
         Ok(())
     }
-}
-
-/// What a $text or $near knows of the document it just found.
-fn found(q: &Query, doc: &[u8], run: &Run) -> Vec<u8> {
-    let mut o = vec![];
-    let at = o.begin();
-    if let Some(s) = run.score {
-        o.f64("textScore", s);
-    }
-    if q.asks & meta::GEO != 0
-        && let Some((d, shape)) = q.filter.near().and_then(|n| n.closest(doc))
-    {
-        o.f64("geoNearDistance", d);
-        o.raw(shape.t, b"geoNearPoint", shape.v);
-    }
-    o.end(at);
-    o
-}
-/// All that `$meta` can ask of a document that was just found.
-fn facts(d: &Data, q: &Query, access: &[Access], rid: u32, doc: &[u8], run: &Run) -> Res<Vec<u8>> {
-    let mut o = found(q, doc, run);
-    o.pop();
-    if q.asks & meta::RECORD != 0 {
-        o.i64("recordId", rid as i64 + 1);
-    }
-    if q.asks & meta::INDEX != 0 {
-        let k = key_met(d, q, access, doc);
-        if !is_empty(&k) {
-            o.doc("indexKey", &k);
-        }
-    }
-    if q.asks & meta::SORT != 0 {
-        let found = found(q, doc, run);
-        meta::with(found, || meta::sorted(doc, &q.sort, &mut o))?;
-    }
-    o.end(0);
-    Ok(o)
 }
 /// The projected document (or the whole one) appended to o.
 pub fn emit(doc: &[u8], p: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {

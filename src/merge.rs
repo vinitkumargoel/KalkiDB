@@ -1,9 +1,9 @@
 //! $merge: puts the documents into a collection, each joined with the one there that has the same values in some fields.
-use crate::agg::{Env, Need, Sink, Stage, Step, fits, self};
+use crate::agg::{self, Env, Need, Sink, Stage, Step, fits};
 use crate::bson::*;
 use crate::cmd::ready;
 use crate::err::*;
-use crate::expr::Ex;
+use crate::expr::{self, Ex};
 use crate::index::Index;
 use crate::log::Log;
 use crate::mvcc::WAIT;
@@ -87,7 +87,8 @@ impl Merge {
             return err(OFFLOAD, "");
         }
         if let (Matched::Pipe(raw), None) = (&self.r.matched, &self.pipe) {
-            let mut p = agg::parse_update(&El { t: ARRAY, key: b"", v: raw })?;
+            let names = ["new"].into_iter().chain(self.r.lets.iter().map(|l| &l.0[..])).chain(self.r.vars.iter().map(|v| &v.0[..]));
+            let mut p = expr::giving(names, || agg::parse_update(&El { t: ARRAY, key: b"", v: raw }))?;
             agg::bind(&mut p, &self.r.vars);
             self.pipe = Some(p);
         }

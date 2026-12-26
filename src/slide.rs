@@ -376,7 +376,10 @@ impl<'d> Slide<'d> {
                 match s.n.saturating_sub(sample as u64) {
                     0 => V::null(),
                     _ if s.n == 1 => V::f64(0.0),
-                    _ if s.odd.odd() => s.odd.total(),
+                    _ if s.odd.odd() => {
+                        let v = s.odd.total();
+                        if s.both.total().t == DEC { V::dec(v.el().as_dec()) } else { v }
+                    }
                     n => ratio(&s.both.total(), n as f64),
                 }
             }

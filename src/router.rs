@@ -251,7 +251,7 @@ struct By {
     asks: u8,
 }
 /// Only a router knows the final order.
-const HERE: u8 = meta::SORT | meta::UNSORTED;
+const HERE: u8 = meta::SORT;
 impl From<SortSpec> for By {
     fn from(sort: SortSpec) -> By {
         By { sort, near: None, asks: 0 }
@@ -276,7 +276,7 @@ impl By {
                 m.extend_from_slice(EMPTY);
             }
             m.pop();
-            meta::with(known, || meta::sorted(&d, &self.sort, &mut m))?;
+            meta::with(known, || meta::sort_values(&d, &self.sort, &mut m))?;
             m.end(0);
         }
         meta::with(m, || f(&d))
@@ -690,7 +690,7 @@ impl<'a> R<'a, '_> {
             }
             // sorting may need fields that the client does not want to see
             let near = q.filter.near().filter(|_| q.sort.is_empty()).cloned();
-            let asks = if proj.is_some() || q.sort.iter().any(|s| s.0.s.starts_with('\0')) { meta::asked() } else { 0 };
+            let asks = if proj.is_some() || q.sort.iter().any(|s| s.0.s.starts_with('\0')) { q.asks } else { 0 };
             let late = (!q.sort.is_empty() || near.is_some() || asks != 0) && proj.is_some();
             if q.sort.iter().any(|s| s.0.s.starts_with('$')) {
                 return err(238, "this sort is not supported over several shards");
@@ -723,7 +723,7 @@ impl<'a> R<'a, '_> {
             });
             let stages: Vec<Vec<u8>> = iter(&p.b).map(|e| e.v.to_vec()).collect();
             let _ = vars;
-            let a = far(self.cx.srv, self.cx.db, &c, stages, &rest, &[])?;
+            let a = far(self.cx.srv, self.cx.db, &c, stages, &rest, &[], 0)?;
             return cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), ns, batch, single, false, o);
         };
         cmd::open_cursor(self.cx, Kind::Far(Box::new(g), proj), ns, batch, single, false, o)
@@ -900,7 +900,7 @@ impl<'a> R<'a, '_> {
         {
             s.open(&mut Env::new(self.cx.srv, &mut self.cx.run, self.cx.db))?;
         }
-        let a = far(self.cx.srv, self.cx.db, coll, list, &rest, &[])?;
+        let a = far(self.cx.srv, self.cx.db, coll, list, &rest, &[], 0)?;
         cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), ns, batch, false, false, o)
     }
 }
@@ -913,7 +913,7 @@ fn all_of(cx: &mut Cx, coll: &str, p: Vec<Vec<u8>>, body: &[u8]) -> Res<Vec<Vec<
             }
         }
     });
-    let mut a = far(cx.srv, cx.db, coll, p, &rest, &[])?;
+    let mut a = far(cx.srv, cx.db, coll, p, &rest, &[], 0)?;
     let mut o = vec![];
     a.all(&mut Env::new(cx.srv, &mut cx.run, cx.db), &mut o)?;
     let mut v = vec![];
@@ -928,7 +928,15 @@ fn stage_of(s: &[u8]) -> (&str, El<'_>) {
 }
 fn parsed(db: &str, coll: &str, all: &[Vec<u8>]) -> Res<Vec<Stage>> {
     // the whole was checked before it was cut, so a part may ask for anything
-    meta::knowing(!HERE | meta::SORT, || stage::parse_rest(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) }))
+    meta::knowing(!0, || stage::parse_rest(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) }))
+}
+/// What these stages ask for with `$meta`.
+fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
+    if !p.iter().any(|s| s.windows(5).any(|w| w == b"$meta")) {
+        return Ok(0);
+    }
+    let p = V::array(p.iter().map(|s| V::new(DOC, s)));
+    meta::asking(|| meta::knowing(!0, || stage::parse_in(&p.el(), &At { db, coll: Some(coll) }, stage::In::Top))).map(|x| x.1)
 }
 /// Stages that look at one document at a time and read nothing else.
 fn alone(name: &str) -> bool {
@@ -1124,7 +1132,7 @@ fn halves(name: &str, arg: &El) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
 }
 /// A pipeline on a collection of the cluster, or on a view. `rest`: the command's other fields; `vars`: variables that the
 /// stages may use.
-pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &[u8], vars: &[(String, V<'static>)]) -> Res<Agg> {
+pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &[u8], vars: &[(String, V<'static>)], asks: u8) -> Res<Agg> {
     let m = srv.mesh.as_ref().unwrap();
     let safe = options_of("autocommit").is_none();
     let named = coll.to_string();
@@ -1140,7 +1148,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
         let others: Vec<String> = names.iter().map(|n| format!("{db}.{n}")).collect();
         let mut all: Vec<&str> = others.iter().map(|s| &s[..]).collect();
         all.push(&ns);
-        let r = repeat(m, &all, safe, || once(m, db, &coll, &named, &ns, &others, &p, rest, vars, apart));
+        let r = repeat(m, &all, safe, || once(m, db, &coll, &named, &ns, &others, &p, rest, vars, asks, apart));
         match r {
             Err(e) if e.code == ELSEWHERE => {
                 depth += 1;
@@ -1163,7 +1171,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
     }
 }
 #[allow(clippy::too_many_arguments)]
-fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8>], rest: &[u8], vars: &[(String, V<'static>)], apart: bool) -> Res<Agg> {
+fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8>], rest: &[u8], vars: &[(String, V<'static>)], asks: u8, apart: bool) -> Res<Agg> {
     let r = placed(m, ns)?;
     if r.home.is_none() {
         let mut s = parsed(db, coll, p)?;
@@ -1179,7 +1187,7 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
             o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
         }
     };
-    let asks = meta::asked();
+    let asks = asks | wants(db, coll, p)?;
     let body = |p: &[Vec<u8>]| {
         doc(|o| {
             o.str("aggregate", at);
@@ -1253,9 +1261,9 @@ fn copy_rest(o: &mut Vec<u8>, rest: &[u8], vars: &[(String, V<'static>)]) {
     }
 }
 /// What a stage such as $lookup reads of another collection.
-pub fn other(db: &str, coll: &str, p: Vec<Vec<u8>>, vars: &[(String, V<'static>)]) -> Res<Agg> {
+pub fn other(db: &str, coll: &str, p: Vec<Vec<u8>>, vars: &[(String, V<'static>)], asks: u8) -> Res<Agg> {
     let rest = collation::current().map_or(EMPTY.to_vec(), |r| doc(|o| o.doc("collation", &r.to_doc())));
-    far(mesh::srv().unwrap(), db, coll, p, &rest, vars)
+    far(mesh::srv().unwrap(), db, coll, p, &rest, vars, asks)
 }
 
 // ---- writing ----

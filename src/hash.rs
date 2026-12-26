@@ -10,25 +10,32 @@ pub struct Md5 {
 }
 impl Md5 {
     pub fn new() -> Md5 {
-        Md5 { h: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476], buf: Vec::with_capacity(64), n: 0 }
+        Md5 { h: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476], buf: vec![], n: 0 }
     }
     fn block(h: &mut [u32; 4], p: &[u8]) {
-        const S: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
         static K: OnceLock<[u32; 64]> = OnceLock::new();
         let k = K.get_or_init(|| std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32));
         let w: [u32; 16] = std::array::from_fn(|i| u32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().unwrap()));
-        let [mut a, mut b, mut c, mut d] = *h;
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => (b & c | !b & d, i),
-                1 => (d & b | !d & c, 5 * i + 1),
-                2 => (b ^ c ^ d, 3 * i + 5),
-                _ => (c ^ (b | !d), 7 * i),
-            };
-            let x = a.wrapping_add(f).wrapping_add(k[i]).wrapping_add(w[g % 16]);
-            (a, d, c, b) = (d, c, b, b.wrapping_add(x.rotate_left(S[i / 16][i % 4])));
+        // four times 16 steps, which take the words in an order of their own; four steps in a row need no moves
+        #[inline(always)]
+        fn quarter(h: &mut [u32; 4], w: &[u32; 16], k: &[u32], at: [usize; 2], turn: [u32; 4], f: impl Fn(u32, u32, u32) -> u32) {
+            let [mut a, mut b, mut c, mut d] = *h;
+            let k: &[u32; 16] = k.try_into().unwrap();
+            let step = |a: u32, b: u32, x: u32, i: usize| b.wrapping_add(a.wrapping_add(k[i]).wrapping_add(w[(at[0] * i + at[1]) & 15]).wrapping_add(x).rotate_left(turn[i & 3]));
+            for i in [0, 4, 8, 12] {
+                a = step(a, b, f(b, c, d), i);
+                d = step(d, a, f(a, b, c), i + 1);
+                c = step(c, d, f(d, a, b), i + 2);
+                b = step(b, c, f(c, d, a), i + 3);
+            }
+            *h = [a, b, c, d];
         }
-        h.iter_mut().zip([a, b, c, d]).for_each(|(x, y)| *x = x.wrapping_add(y));
+        let mut x = *h;
+        quarter(&mut x, &w, &k[..16], [1, 0], [7, 12, 17, 22], |b, c, d| d ^ (b & (c ^ d)));
+        quarter(&mut x, &w, &k[16..32], [5, 1], [5, 9, 14, 20], |b, c, d| c ^ (d & (b ^ c)));
+        quarter(&mut x, &w, &k[32..48], [3, 5], [4, 11, 16, 23], |b, c, d| b ^ c ^ d);
+        quarter(&mut x, &w, &k[48..], [7, 0], [6, 10, 15, 21], |b, c, d| c ^ (b | !d));
+        h.iter_mut().zip(x).for_each(|(h, x)| *h = h.wrapping_add(x));
     }
     pub fn add(&mut self, mut p: &[u8]) {
         self.n += p.len() as u64;
@@ -61,10 +68,13 @@ impl Md5 {
     }
     pub fn done(mut self) -> [u8; 16] {
         let bits = self.n * 8;
-        let mut end = vec![0x80];
-        end.resize(1 + (119 - self.buf.len()) % 64, 0);
-        end.extend_from_slice(&bits.to_le_bytes());
-        self.add(&end);
+        // the rest, a one bit, and the length at the very end of a block
+        let (mut end, n) = ([0; 128], self.buf.len());
+        end[..n].copy_from_slice(&self.buf);
+        end[n] = 0x80;
+        let size = if n < 56 { 64 } else { 128 };
+        end[size - 8..size].copy_from_slice(&bits.to_le_bytes());
+        end[..size].chunks(64).for_each(|b| Self::block(&mut self.h, b));
         let mut o = [0; 16];
         o.chunks_mut(4).zip(self.h).for_each(|(c, x)| c.copy_from_slice(&x.to_le_bytes()));
         o
@@ -80,6 +90,42 @@ pub fn md5(p: &[u8]) -> [u8; 16] {
 }
 pub fn hex(p: &[u8]) -> String {
     p.iter().map(|b| format!("{b:02x}")).collect()
+}
+/// xxHash of 64 bits with seed 0.
+pub fn xxh64(p: &[u8]) -> u64 {
+    const A: u64 = 0x9E3779B185EBCA87;
+    const B: u64 = 0xC2B2AE3D27D4EB4F;
+    const C: u64 = 0x165667B19E3779F9;
+    const D: u64 = 0x85EBCA77C2B2AE63;
+    const E: u64 = 0x27D4EB2F165667C5;
+    let word = |p: &[u8]| u64::from_le_bytes(p[..8].try_into().unwrap());
+    let round = |h: u64, w: u64| h.wrapping_add(w.wrapping_mul(B)).rotate_left(31).wrapping_mul(A);
+    let mut h = E;
+    let mut blocks = p.chunks_exact(32);
+    if p.len() >= 32 {
+        let mut v = [A.wrapping_add(B), B, 0, A.wrapping_neg()];
+        for b in &mut blocks {
+            v.iter_mut().zip(b.chunks_exact(8)).for_each(|(v, w)| *v = round(*v, word(w)));
+        }
+        h = [1, 7, 12, 18].iter().zip(v).fold(0, |h: u64, (r, v)| h.wrapping_add(v.rotate_left(*r)));
+        h = v.iter().fold(h, |h, v| (h ^ round(0, *v)).wrapping_mul(A).wrapping_add(D));
+    }
+    h = h.wrapping_add(p.len() as u64);
+    let mut words = blocks.remainder().chunks_exact(8);
+    for w in &mut words {
+        h = (h ^ round(0, word(w))).rotate_left(27).wrapping_mul(A).wrapping_add(D);
+    }
+    let mut rest = words.remainder();
+    if let Some((w, r)) = rest.split_first_chunk::<4>() {
+        h = (h ^ (u32::from_le_bytes(*w) as u64).wrapping_mul(A)).rotate_left(23).wrapping_mul(B).wrapping_add(C);
+        rest = r;
+    }
+    for b in rest {
+        h = (h ^ (*b as u64).wrapping_mul(E)).rotate_left(11).wrapping_mul(A);
+    }
+    h = (h ^ h >> 33).wrapping_mul(B);
+    h = (h ^ h >> 29).wrapping_mul(C);
+    h ^ h >> 32
 }
 /// The checksum a message may carry.
 pub fn crc32c(p: &[u8]) -> u32 {
@@ -111,6 +157,8 @@ mod tests {
     }
     #[test]
     fn known() {
+        assert_eq!([xxh64(b""), xxh64(b"abc"), xxh64(&[b'x'; 31])], [0xEF46DB3751D8E999, 0x44BC2CF5AD770999, 0x60DD0D01083B99F0]);
+        assert_eq!([xxh64(&[b'x'; 32]), xxh64(&[b'x'; 100])], [0xE2DF261FC2EC30EB, 0x92F0DE5A88A3C094]);
         assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
         let long = b"12345678901234567890123456789012345678901234567890123456789012345678901234567890";

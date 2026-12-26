@@ -5,6 +5,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ex};
 use crate::geo::Near;
+use crate::meta;
 use crate::plan;
 use crate::query::{self, M, Path, key_str};
 use crate::store::Data;
@@ -20,6 +21,8 @@ pub struct GeoNear {
     times: f64,
     key: Option<Path>,
     spherical: bool,
+    /// Does a later stage ask for the distance with `$meta`?
+    pub tell: bool,
     /// What `open` made of it.
     found: Option<Near>,
 }
@@ -69,7 +72,7 @@ impl GeoNear {
             return err(10065, "invalid parameter: expected an object ($geoNear)");
         }
         let mut near = None;
-        let mut g = GeoNear { near: Ex::Now, min: None, max: None, query: M::True, distance: None, shape: None, times: 1.0, key: None, spherical: false, found: None };
+        let mut g = GeoNear { near: Ex::Now, min: None, max: None, query: M::True, distance: None, shape: None, times: 1.0, key: None, spherical: false, tell: false, found: None };
         for e in iter(d.v) {
             match key_str(e.key)? {
                 "near" => {
@@ -124,18 +127,25 @@ impl GeoNear {
         [Some(&mut self.near), self.min.as_mut(), self.max.as_mut()].into_iter().flatten().for_each(|x| x.bind(vars));
         self.query.bind(vars);
     }
-    /// Copies a document into o with the distance and the place it was measured to. Gives what `$meta` knows of it.
-    pub fn write(&self, doc: &[u8], o: &mut Vec<u8>) -> Vec<u8> {
-        let hit = self.found.as_ref().and_then(|n| n.closest(doc));
-        let Some((d, shape)) = hit else {
-            o.extend_from_slice(doc);
-            return vec![];
+    /// Runs the later stages with what `$meta` has for a document.
+    pub fn telling<T>(&self, doc: &[u8], f: impl FnOnce() -> T) -> T {
+        if !self.tell {
+            return f();
+        }
+        let Some((d, place)) = self.found.as_ref().and_then(|n| n.closest(doc)) else { return f() };
+        let more = |o: &mut Vec<u8>| {
+            o.f64("geoNearDistance", d);
+            o.raw(place.t, b"geoNearPoint", place.v);
+            let a = o.begin_el(ARRAY, b"sortKey");
+            o.f64("0", d * self.times);
+            o.end(a);
         };
-        let mut what = Vec::with_capacity(64);
-        let at = what.begin();
-        what.f64("geoNearDistance", d);
-        what.raw(shape.t, b"geoNearPoint", shape.v);
-        what.end(at);
+        meta::also(more, f)
+    }
+    /// Copies a document into o with the distance and the place it was measured to.
+    pub fn write(&self, doc: &[u8], o: &mut Vec<u8>) {
+        let hit = self.found.as_ref().and_then(|n| n.closest(doc));
+        let Some((d, shape)) = hit else { return o.extend_from_slice(doc) };
         let d = V::f64(d * self.times);
         let mut last = doc.to_vec();
         for (p, v) in [(&self.distance, d.el()), (&self.shape, shape)] {
@@ -146,7 +156,6 @@ impl GeoNear {
             }
         }
         o.extend_from_slice(&last);
-        what
     }
 }
 pub const LATE: &str = "$geoNear was not the first stage in the pipeline after optimization. Is optimization disabled or inhibited?";
