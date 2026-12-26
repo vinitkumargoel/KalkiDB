@@ -77,7 +77,7 @@ impl Check {
                 b"$near" => Some("$near"),
                 b"$nearSphere" => Some("$nearSphere"),
                 b"$geoNear" => Some("$geoNear"),
-                b"$and" | b"$or" | b"$nor" => e.items().filter(|x| x.t == DOC).find_map(|x| banned(x.v)),
+                b"$and" | b"$or" | b"$nor" | b"$_internalSchemaXor" => e.items().filter(|x| x.t == DOC).find_map(|x| banned(x.v)),
                 _ => None,
             })
         }
@@ -182,6 +182,17 @@ impl Series {
             return invalid(format!("{FAILED} Time-series 'bucketRoundingSeconds' must be equal to 'bucketMaxSpanSeconds'"));
         }
         Ok(Series { time, meta, granularity: None, span: span.unwrap(), fixed })
+    }
+    /// The last time that expires now. MongoDB deletes whole buckets, and each only when the last time it could hold has expired.
+    pub fn due(&self, secs: i64) -> i64 {
+        let end = crate::exec::now_ms() / 1000 - secs - self.span;
+        let round = match self.granularity {
+            Some("seconds") => 60,
+            Some("minutes") => 3600,
+            Some(_) => 86400,
+            None => self.span,
+        };
+        (end.div_euclid(round) + 1) * round * 1000 - 1
     }
     fn put(&self, o: &mut Vec<u8>) {
         let d = o.begin_el(DOC, b"timeseries");

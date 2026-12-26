@@ -575,6 +575,8 @@ fn session(srv: &Server, addr: &str, client: IpAddr, server: IpAddr, user: Optio
         met: true,
         packs: vec![],
         last: Default::default(),
+        exhaust: false,
+        next: None,
     }
 }
 /// Runs a command to its end, as an event loop and the pool would together. None: it breaks the protocol.

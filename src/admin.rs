@@ -124,11 +124,16 @@ fn greet(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(186, "The client metadata document may only be sent in the first hello");
     }
     check::hello(cx.name, cx.body)?;
+    // first: having to wait for it starts the command over
+    let cat = if [&b"saslSupportedMechs"[..], b"speculativeAuthenticate"].iter().any(|k| get(cx.body, k).is_some()) { Some(cx.srv.db.catalog()?) } else { None };
     if let Some(c) = client {
         cx.srv.introduce(&cx.sess.who, c.v);
     }
     cx.sess.met = true;
     let (seen, most) = (get(cx.body, b"topologyVersion").filter(|e| e.t == DOC), get(cx.body, b"maxAwaitTimeMS").and_then(|e| e.as_i64()));
+    if cx.sess.exhaust && most.is_none() {
+        return err(51756, "An isMaster or hello request with exhaust must specify 'maxAwaitTimeMS'");
+    }
     match (seen, most) {
         (Some(_), None) => return err(31368, "A request with a 'topologyVersion' must include 'maxAwaitTimeMS'"),
         (None, Some(_)) => return err(31368, "A request with 'maxAwaitTimeMS' must include a 'topologyVersion'"),
@@ -188,7 +193,7 @@ fn greet(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             DOC => format!("{}.{}", opt_str(u.v, "db").unwrap_or(""), opt_str(u.v, "user").unwrap_or("")),
             t => return err(TYPE, format!("BSON field '{}.saslSupportedMechs' is the wrong type '{}', expected types '[string, object]'", cx.name, type_name(t))),
         };
-        let m = auth::mechs(&*cx.srv.db.catalog()?, &name)?;
+        let m = auth::mechs(cat.as_ref().unwrap(), &name)?;
         o.raw(ARRAY, b"saslSupportedMechs", &V::array(m.into_iter().map(V::str)).b);
     }
     // the first sign-in step may ride along; when it fails the client goes the long way
@@ -206,13 +211,13 @@ fn greet(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mech = opt_str(s, "mechanism").unwrap_or("");
         status::signed_in(mech, true, Option::None);
         let d = o.begin_el(DOC, b"speculativeAuthenticate");
-        let cat = cx.srv.db.catalog()?;
+        let cat = cat.as_ref().unwrap();
         let r = if get(s, b"saslStart").is_some() && mech == X509 {
-            auth::certificate_step(&cat, cx.sess, opt_str(s, "db").unwrap_or(""), s, o)
+            auth::certificate_step(cat, cx.sess, opt_str(s, "db").unwrap_or(""), s, o)
         } else if get(s, b"saslStart").is_some() {
-            Scram::start(&cat, opt_str(s, "db").unwrap_or(""), s, o).map(|x| cx.sess.scram = Some(x))
+            Scram::start(cat, opt_str(s, "db").unwrap_or(""), s, o).map(|x| cx.sess.scram = Some(x))
         } else if get(s, b"authenticate").is_some() && opt_str(s, "mechanism") == Some(auth::X509) {
-            auth::certificate(&cat, cx.sess, "$external", opt_str(s, "user")).map(|n| put_certified(&n, o))
+            auth::certificate(cat, cx.sess, "$external", opt_str(s, "user")).map(|n| put_certified(&n, o))
         } else {
             auth::auth_failed()
         };
@@ -443,6 +448,31 @@ pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
     o.int("totalSize", used as i64 / scale);
     o.int("scaleFactor", scale);
 }
+/// The same for system.views, whose documents come from the catalog. Their number, or None where there are no views.
+pub fn view_stats(db: &Db, ns: &str, scale: i64, o: &mut Vec<u8>) -> Res<Option<i64>> {
+    let Some(of) = ns.strip_suffix(".system.views") else { return Ok(None) };
+    let all = users::views(&*db.catalog()?, of);
+    let (n, size) = (all.len() as i64, all.iter().map(|d| d.len() as i64).sum::<i64>());
+    if n == 0 {
+        return Ok(None);
+    }
+    put_num(o, "size", size, scale);
+    o.int("count", n);
+    o.int("avgObjSize", size / n);
+    o.i32("numOrphanDocs", 0);
+    put_num(o, "storageSize", size, scale);
+    o.i32("freeStorageSize", 0);
+    o.bool("capped", false);
+    o.i32("nindexes", 1);
+    o.raw(ARRAY, b"indexBuilds", EMPTY);
+    o.i32("totalIndexSize", 0);
+    let x = o.begin_el(DOC, b"indexSizes");
+    o.i32("_id_", 0);
+    o.end(x);
+    put_num(o, "totalSize", size, scale);
+    o.int("scaleFactor", scale);
+    Ok(Some(n))
+}
 /// What sizes are divided by.
 pub fn scale(d: &[u8]) -> i64 {
     get(d, b"scale").filter(El::is_num).map_or(1, |s| s.whole().min(i32::MAX as i64))
@@ -462,6 +492,9 @@ fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         None => {
             o.str("ns", &ns);
+            if view_stats(&cx.srv.db, &ns, scale, o)?.is_some() {
+                return Ok(());
+            }
             for k in ["size", "count", "numOrphanDocs", "storageSize", "totalSize", "nindexes", "totalIndexSize"] {
                 o.i32(k, 0);
             }
@@ -667,6 +700,9 @@ fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut v = vec![id_spec(None)];
         v.extend(users::system_index(name));
         return open_cursor(cx, Kind::List(v, 0), format!("admin.{name}"), batch, false, true, o);
+    }
+    if view_stats(&cx.srv.db, &cx.ns()?, 1, &mut vec![])?.is_some() {
+        return open_cursor(cx, Kind::List(vec![id_spec(None)], 0), cx.ns()?, batch, false, true, o);
     }
     let c = need_coll(cx, "ns does not exist: ")?;
     let kept = c.options();
@@ -1112,7 +1148,7 @@ fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if ns == "local.oplog.rs" && cx.srv.db.log.replicated() {
         return err(5255000, "can't drop live oplog while replicating");
     }
-    if cx.db == "admin" && users::SYSTEM.contains(&cx.arg.as_str().unwrap()) {
+    if users::SYSTEM.contains(&cx.arg.as_str().unwrap()) && (cx.db == "admin" || cx.srv.db.coll(&ns)?.is_some()) {
         return err(20, format!("cannot drop system collection {ns}"));
     }
     if cx.arg.as_str() == Some("system.profile") && cx.srv.db.profiles.read().unwrap().get(cx.db).is_some_and(|p| p.level > 0) {
@@ -1916,11 +1952,63 @@ fn summary(cx: &Cx) -> String {
     };
     format!("EXPRESS_IXSCAN {{ _id: 1 }}{does}")
 }
+/// One statement of an update or delete as the profiler shows it.
+fn stated(cx: &Cx, s: &[u8]) -> Vec<u8> {
+    let mut o = vec![];
+    let d = o.begin();
+    let mut some = |names: &[&str]| names.iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
+    // a name of an index is told as a document
+    let hint = |o: &mut Vec<u8>| match get(s, b"hint") {
+        Some(h) if h.t == STR => o.doc("hint", &crate::explain::doc_of("$hint", h.t, h.v)),
+        Some(h) => o.el(&h),
+        None => {}
+    };
+    if cx.name == "update" {
+        some(&["q", "u", "c", "arrayFilters"]);
+        hint(&mut o);
+        o.bool("multi", opt_bool(s, "multi", false));
+        o.bool("upsert", opt_bool(s, "upsert", false));
+        ["collation", "sort"].iter().filter_map(|n| get(s, n.as_bytes())).for_each(|e| o.el(&e));
+    } else {
+        some(&["q", "limit"]);
+        hint(&mut o);
+        get(s, b"collation").iter().for_each(|e| o.el(e));
+    }
+    if let Some(e) = get(cx.body, b"comment") {
+        o.el(&e);
+    }
+    o.end(d);
+    o
+}
+/// Runs one statement of an update or delete, which the profiler counts as an operation of its own. `did`: what it did, as in `Cx`.
+pub fn each<T>(cx: &mut Cx, s: &[u8], run: impl FnOnce(&mut Cx) -> Res<T>, did: impl FnOnce(&Res<T>) -> ([i64; 3], i64)) -> Res<T> {
+    if !cx.srv.db.profiling.load(Relaxed) {
+        return run(cx);
+    }
+    let start = std::time::Instant::now();
+    let before = (std::mem::take(&mut cx.run.keys), std::mem::take(&mut cx.run.docs));
+    cx.run.plan.clear();
+    let r = run(cx);
+    (cx.did, cx.nmod) = did(&r);
+    cx.command = Some(stated(cx, s));
+    profile(cx, start.elapsed(), 0, r.as_ref().err());
+    cx.told = true;
+    cx.run.keys += before.0;
+    cx.run.docs += before.1;
+    r
+}
+/// The collection that an explained command is about.
+fn explained<'a>(cx: &Cx<'a>) -> Option<&'a str> {
+    if cx.name == "explain" { iter(cx.arg.v).next().and_then(|e| e.as_str()) } else { None }
+}
 /// Records a finished command when its database's profiler wants it.
 pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
     let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
     let ms = took.as_millis() as i64;
-    if p.level == 0 || cx.name == "profile" || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
+    // MongoDB leaves out what is about no collection
+    let whole = cx.ns.is_none() && cx.arg.as_str().or(explained(cx)).is_none();
+    let known = cx.name == "dbStats" || cx.name == "aggregate";
+    if p.level == 0 || matches!(cx.name, "profile" | "getMore") && cx.ns.is_none() || whole && !known || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
         return;
     }
     let o = record(cx, took, len, failed);
@@ -1939,10 +2027,20 @@ pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> 
     let d = o.begin();
     o.raw(OID, b"_id", &crate::update::new_oid());
     o.str("op", op_kind(cx.name));
-    o.str("ns", &cx.ns.clone().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db))));
+    let about = || match (cx.arg.as_str().or(explained(cx)), cx.name) {
+        (Some(c), _) => format!("{}.{c}", cx.db),
+        (None, "dbStats") => cx.db.to_string(),
+        (None, "aggregate") => format!("{}.$cmd.aggregate", cx.db),
+        _ => format!("{}.$cmd", cx.db),
+    };
+    o.str("ns", &cx.ns.clone().unwrap_or_else(about));
     o.bool("isFromPriorityPortConnection", false);
-    let c = cx.command.as_deref().unwrap_or(cx.body);
-    o.doc("command", &shown(cx.name, c));
+    let mut c = shown(cx.name, cx.command.as_deref().unwrap_or(cx.body)).to_vec();
+    // the comment of what is explained is told as that of the command too
+    if let Some(e) = get(cx.arg.v, b"comment").filter(|_| explained(cx).is_some() && get(cx.body, b"comment").is_none()) {
+        c = crate::oplog::doc(|o| iter(&c).chain([e]).for_each(|e| o.el(&e)));
+    }
+    o.doc("command", &c);
     o.int("opid", cx.srv.next_op.load(Relaxed));
     if cx.name != "insert" {
         o.int("keysExamined", cx.run.keys as i64);
@@ -1980,8 +2078,10 @@ pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> 
     if matches!(cx.name, "find" | "aggregate" | "count" | "distinct") {
         o.str("queryShapeHash", &seen::shape_hash(cx));
     }
-    o.int("responseLength", len as i64);
-    o.str("protocol", "op_msg");
+    if len > 0 {
+        o.int("responseLength", len as i64);
+        o.str("protocol", "op_msg");
+    }
     o.int("millis", ms);
     o.int("micros", took.as_micros() as i64);
     let plan = summary(cx);
@@ -2021,7 +2121,11 @@ pub fn expire(db: &Db) {
         let own = kept.expire.map(|t| (kept.series.as_ref().map_or("_id".to_string(), |s| s.time.clone()), t, vec![]));
         for (field, secs, mut f) in due.into_iter().chain(own) {
             let mut run = Run::default();
-            f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(now_ms() - secs * 1000))));
+            let due = match &kept.series {
+                Some(s) if s.time == field => s.due(secs),
+                _ => now_ms() - secs * 1000,
+            };
+            f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(due))));
             let q = Query { filter: M::And(f), ..Default::default() };
             let gone = exec::change_many(db, &c, q, &mut run, &mut |d, rid, old| {
                 let keys = |d: &exec::Target| d.d.ready().map(|i| i.tree.len).sum::<usize>();

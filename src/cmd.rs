@@ -259,6 +259,10 @@ pub struct Session {
     pub apis: u8,
     /// It has said hello. Only then may a client say what it is.
     pub met: bool,
+    /// The sender of its message takes any number of replies.
+    pub exhaust: bool,
+    /// The message that is taken as sent once the reply before it is out.
+    pub next: Option<Vec<u8>>,
     /// The ways to compress messages that it and this server both know.
     pub packs: Vec<&'static str>,
     /// The session of its newest command, and when that was noted.
@@ -324,6 +328,8 @@ pub struct Cx<'a> {
     pub did: [i64; 3],
     /// Documents that updates changed.
     pub nmod: i64,
+    /// The profiler has been told of each part.
+    pub told: bool,
     /// Is a cursor left open?
     pub open: bool,
     /// The primary did its writes, and waited for the others.
@@ -504,6 +510,7 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
     };
     // the sender wants no reply
     let quiet = op == 2013 && rd32(&m[16..]) & MORE_TO_COME != 0;
+    sess.exhaust = op == 2013 && !quiet && rd32(&m[16..]) & EXHAUST != 0;
     o.extend_from_slice(&[0; 4]);
     o.extend_from_slice(&(srv.next_op.load(Relaxed) as u32).to_le_bytes());
     o.extend_from_slice(&m[4..8]);
@@ -539,6 +546,10 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
         }
     };
     o.end(at);
+    if let (true, Ok((body, _))) = (sess.exhaust, &parsed) {
+        sess.next = once_more(body, &o[start..]);
+        o[start + 16] |= (MORE_TO_COME * sess.next.is_some() as u32) as u8;
+    }
     stats.add(status::REQUESTS, 1);
     stats.add(status::BYTES_IN, m.len() as u64);
     if quiet {
@@ -609,9 +620,23 @@ pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list
 type Parsed<'a> = (&'a [u8], Vec<(&'a str, &'a [u8])>);
 const CHECKSUM: u32 = 1;
 const MORE_TO_COME: u32 = 2;
+const EXHAUST: u32 = 1 << 16;
 /// Flags in the lower half change what a message means, so one we don't know can't be passed over.
 const REQUIRED: u32 = 0xFFFF;
 
+/// The hello that a client would send after this reply to one that waits for news: it knows the reply's topology version, and
+/// the reply is what it answers. MongoDB sends other commands on in this way too, but a client must not count on that.
+fn once_more(body: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
+    let seen = get(&reply[21..], b"topologyVersion").filter(|_| opt_int(body, "maxAwaitTimeMS", 0) > 0)?;
+    let mut m = [&[0; 4], &reply[4..8], &[0; 4], &2013u32.to_le_bytes(), &EXHAUST.to_le_bytes()].concat();
+    m.push(0);
+    let d = m.begin();
+    iter(body).for_each(|e| m.el(if e.key == seen.key { &seen } else { &e }));
+    m.end(d);
+    let n = m.len() as u32;
+    m[..4].copy_from_slice(&n.to_le_bytes());
+    Some(m)
+}
 /// Checks a document in a message.
 fn taken(p: &[u8]) -> Result<&[u8], Option<Err>> {
     validate_sent(p).map_err(|f| {
@@ -744,7 +769,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, told: false, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
@@ -936,7 +961,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if failed.as_ref().is_some_and(|e| e.code == TIMEOUT) {
         stats.add(status::TIMEOUTS, 1);
     }
-    if profiling && !crate::gate::shut() {
+    if profiling && !cx.told && !crate::gate::shut() {
         admin::profile(&mut cx, start.unwrap().elapsed(), o.len() - mark, failed.as_ref());
     }
     if let Some(took) = crate::recent::slow_since(about, start) {
@@ -1061,7 +1086,7 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() };
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, told: false, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() };
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -1070,7 +1095,7 @@ impl<'a> Cx<'a> {
     pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let arg = iter(body).next().unwrap_or(El::MISSING);
         let name = std::str::from_utf8(arg.key).unwrap_or("");
-        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() })
+        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, told: false, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() })
     }
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
@@ -1804,7 +1829,7 @@ fn field_path(s: &str) -> Res<()> {
         if part.is_empty() {
             return err(15998, "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not be empty strings.");
         }
-        if part.starts_with('$') && !matches!(part, "$id" | "$ref" | "$db") {
+        if expr::bad_dollar(part) {
             return err(16410, format!("Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not start with '$', given '{part}'."));
         }
     }
@@ -2553,6 +2578,9 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| q.t != NULL))).map_err(|e| no_builtin(e, "distinct", &ns))?;
     let q = Query { filter, hint: hint(cx.body)?, fields: Some(vec![key.into()]), ..Default::default() };
     absent(&q.filter, coll.as_ref(), &cx.ns()?)?;
+    if coll.is_some() && !matches!(q.filter, M::True) {
+        field_path(key)?;
+    }
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
     let (mut out, size) = (vec![], std::cell::Cell::new(0));
@@ -2703,7 +2731,11 @@ fn writable(cx: &Cx) -> Res<()> {
     }
     // what a collection with a new shard key is called while it is filled
     let filling = mesh::part() == Part::Shard && name.starts_with("system.resharding.");
-    if name.starts_with("system.") && name != "system.js" && !filling { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
+    match name {
+        "system.profile" | "system.views" => err(73, format!("cannot write to {}.{name}", cx.db)),
+        _ if name.starts_with("system.") && !crate::store::plain_system(cx.db, name) && !filling => err(73, format!("Invalid system namespace: {}.{name}", cx.db)),
+        _ => Ok(()),
+    }
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
 pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
@@ -3137,10 +3169,8 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             work::lone();
         }
         cx.parts += 1;
-        if i == 0 && cx.srv.db.profiling.load(Relaxed) {
-            cx.command = Some(s.to_vec());
-        }
-        match cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i)) {
+        let did = |r: &Res<Wrote>| r.as_ref().map_or(([0; 3], 0), |w| ([w.made.is_some() as i64, w.n - w.made.is_some() as i64, 0], w.modified));
+        match admin::each(cx, s, |cx| cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i)), did) {
             Ok(w) => {
                 n += w.n;
                 modified += w.modified;
@@ -3235,14 +3265,19 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut all = cx.many("deletes")?.enumerate().peekable();
     while let Some((i, s)) = all.next() {
         cx.parts += 1;
-        if i == 0 && cx.srv.db.profiling.load(Relaxed) {
-            cx.command = Some(s.to_vec());
-        }
         let many = opt_int(s, "limit", 0) != 1; // MongoDB takes what isn't a number for 0
         if i == 0 && all.peek().is_none() && !many {
             work::lone();
         }
-        if let Err(e) = cx.meant("collectionUUID", &ns).and_then(|_| cx.vars(cx.body)).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n)) {
+        let mut one = 0;
+        let run = |cx: &mut Cx| {
+            cx.meant("collectionUUID", &ns)?;
+            cx.vars(cx.body)?;
+            delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut one).map(|_| one)
+        };
+        let r = admin::each(cx, s, run, |r| ([0, 0, *r.as_ref().unwrap_or(&0)], 0));
+        n += one;
+        if let Err(e) = r {
             errs.add(i, e)?;
             if ordered {
                 break;

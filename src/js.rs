@@ -724,6 +724,7 @@ mod tests {
             "return /(a+)+b/.test('a'.repeat(1e5) + 'cb')",
             "[3, 2, 1].sort(() => { for (;;) ; })",
             "var a = []; for (;;) a = [a, a].flat()",
+            "function f() { try { return f() } catch (e) { return f() } } return f()",
         ] {
             work::begin(false, Some(Instant::now() + Duration::from_millis(50)), vec![]);
             let t = Instant::now();
