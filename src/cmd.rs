@@ -1049,8 +1049,25 @@ impl<'a> Cx<'a> {
         }
         err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, expr::json(&El { t: DOC, key: b"", v: &shown(self.name, self.body) })))
     }
-    /// Who has not signed in learns that first, and not whether this member would do it.
-    fn unsigned(&self, e: Err) -> Err {
+    /// Who has no right to it learns that first, and not whether this member would do it.
+    fn unsigned(&mut self, e: Err) -> Err {
+        if self.srv.auth && matches!(e.code, NOT_PRIMARY | 13435 | 13436) {
+            // these look into their rights by themselves
+            let r = match self.name {
+                "listCollections" => admin::sees_own(self).map(|_| ()),
+                "aggregate" => {
+                    let at = At { db: self.db, coll: self.arg.as_str() };
+                    let p = get(self.body, b"pipeline").unwrap_or(El::MISSING);
+                    stage::parse(&p, &at).and_then(|s| may_run(self, &s, &at))
+                }
+                _ => users::may(self),
+            };
+            if let Err(e) = r
+                && e.code == UNAUTHORIZED
+            {
+                return e;
+            }
+        }
         if self.srv.auth && self.sess.users.is_empty() && matches!(e.code, NOT_PRIMARY | 13435 | 13436) && !users::nobody(self) {
             return Err { code: UNAUTHORIZED, msg: format!("Command {} requires authentication", self.name), extra: vec![] };
         }
@@ -1144,7 +1161,7 @@ impl<'a> Cx<'a> {
     }
     /// Later commands may ask for the same moment again, also at another member.
     pub fn keep(&self, snap: &crate::log::Snap) {
-        if self.srv.db.window.keep(snap)
+        if self.srv.db.window.keep(snap, &self.srv.db.dir)
             && let Some(r) = self.srv.repl.as_ref().filter(|r| r.several())
         {
             r.beat_now(&mut r.lock());

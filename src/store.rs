@@ -555,7 +555,7 @@ impl Drop for Waits<'_> {
     }
 }
 pub struct Db {
-    dir: PathBuf,
+    pub dir: PathBuf,
     /// Held while tidy() is at work.
     tidying: Mutex<()>,
     pub log: Arc<Log>,

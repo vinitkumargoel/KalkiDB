@@ -153,7 +153,7 @@ impl Repl {
         }
         let Some(i) = get(d, b"fromId").and_then(|e| e.as_i64()).and_then(|id| st.others.iter().position(|x| x.id == id)) else { return };
         if opt_bool(d, "snapshots", false) && !srv.db.log.empty() {
-            srv.db.window.follow(&srv.db.log);
+            srv.db.window.follow(&srv.db.log, &srv.db.dir);
         }
         let term = st.kept.term;
         let x = &mut st.others[i];

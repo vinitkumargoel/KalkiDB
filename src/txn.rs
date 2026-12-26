@@ -608,7 +608,7 @@ pub fn snapshot(cx: &Cx, at: Option<u64>) -> Res<Snap> {
     db.sessions.promises.known(at)?;
     let Some(snap) = db.log.snapshot(at) else {
         // so that the next one finds it
-        db.window.follow(&db.log);
+        db.window.follow(&db.log, &db.dir);
         return err(SNAPSHOT_GONE, "Read timestamp is older than the oldest available timestamp.");
     };
     db.sessions.promises.decided(db, snap.ts)?;

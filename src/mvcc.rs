@@ -169,20 +169,20 @@ impl Window {
         self.0.lock().unwrap().snaps.extend(snaps);
     }
     /// Everything since the oldest snapshot stays readable, so one now and then is enough. True for the first read in a while.
-    pub fn keep(&self, snap: &Snap) -> bool {
+    pub fn keep(&self, snap: &Snap, dir: &Path) -> bool {
         let mut w = self.0.lock().unwrap();
         let now = now_ms();
         let first = now - std::mem::replace(&mut w.used, now) > window();
         w.asked = now;
-        w.add(now, || Some(snap.clone()));
+        w.first(now, dir, || Some(snap.clone()));
         first && window() > 0
     }
     /// Another member has had such reads.
-    pub fn follow(&self, log: &Arc<Log>) {
+    pub fn follow(&self, log: &Arc<Log>, dir: &Path) {
         let mut w = self.0.lock().unwrap();
         let now = now_ms();
         w.asked = now;
-        w.add(now, || log.snapshot(None));
+        w.first(now, dir, || log.snapshot(None));
     }
     /// A shard may be asked for a time that another one or a router chose, so it always remembers the last seconds.
     pub fn go_along(&self, log: &Arc<Log>) {
@@ -205,21 +205,34 @@ impl Window {
         if held > HISTORY {
             n = n.max(w.snaps.len().div_ceil(2));
         }
-        let list: Vec<(i64, u64)> = w.snaps.iter().skip(n).map(|x| (x.0, x.1.ts)).collect();
-        if list != w.saved {
-            // before they are closed: the file must not name one whose versions may be gone
-            let b: Vec<u8> = list.iter().flat_map(|x| [x.0 as u64, x.1]).flat_map(u64::to_le_bytes).collect();
-            let r = write_whole(&dir.join("snapshots"), &[&hash_bytes(5, &b).to_le_bytes(), &b]);
-            if let Err(e) = r {
-                eprintln!("cannot note which snapshots are open: {e}");
-                return;
-            }
-            w.saved = list;
+        // before they are closed: the file must not name one whose versions may be gone
+        if w.save(n, dir) {
+            w.snaps.drain(..n);
         }
-        w.snaps.drain(..n);
     }
 }
 impl Kept {
+    /// Writes down which snapshots there are, but for the first `n`.
+    fn save(&mut self, n: usize, dir: &Path) -> bool {
+        let list: Vec<(i64, u64)> = self.snaps.iter().skip(n).map(|x| (x.0, x.1.ts)).collect();
+        if list != self.saved {
+            let b: Vec<u8> = list.iter().flat_map(|x| [x.0 as u64, x.1]).flat_map(u64::to_le_bytes).collect();
+            if let Err(e) = write_whole(&dir.join("snapshots"), &[&hash_bytes(5, &b).to_le_bytes(), &b]) {
+                eprintln!("cannot note which snapshots are open: {e}");
+                return false;
+            }
+            self.saved = list;
+        }
+        true
+    }
+    /// The first one is noted at once: all that is written from now on stays readable, also if the server stops soon.
+    fn first(&mut self, now: i64, dir: &Path, snap: impl FnOnce() -> Option<Snap>) {
+        let none = self.snaps.is_empty();
+        self.add(now, snap);
+        if none && !self.snaps.is_empty() {
+            self.save(0, dir);
+        }
+    }
     fn add(&mut self, now: i64, snap: impl FnOnce() -> Option<Snap>) {
         let apart = window() / 16;
         if apart > 0 && self.snaps.back().is_none_or(|(t, _)| now - t > apart || now < *t) {
