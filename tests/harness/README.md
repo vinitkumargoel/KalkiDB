@@ -92,6 +92,7 @@ A step is a command, or a dict with `run` and any of these:
 - When steps can't say it, use `"call": function` instead of `steps`. It gets a context `x` with `x.db` and `x.client(**options)` (pymongo), `x.run(command)`,
   `x.name` (the case's database), `x.port` and `x.tool("mongodump", ...)`, and returns the value to compare.
   A function that catches a refusal returns `"refused: ..."` or `["refused", ...]`, so that it isn't counted as a wrong answer.
+  An error in the function's own Python (not a refusal from the server, a tool that fails or a file error) on MongoDB is listed under "Check these cases".
 
 ## Separate programs
 
