@@ -46,7 +46,7 @@ def shape(r):
     if kind < 0.6:
         return point
     if kind < 0.75:
-        return {"type": "LineString", "coordinates": [[p[0], p[1] * 0.99], near_by(r, [p[0], p[1] * 0.98], r.choice([0.01, 5]))]}
+        return {"type": "LineString", "coordinates": [[p[0], p[1] * 0.99], near_by(r, [p[0] * 0.999, p[1] * 0.98], r.choice([0.01, 5]))]}
     if kind < 0.9:
         return box(r)
     return r.choice([{"type": "MultiPoint", "coordinates": [p, place(r)]}, {"type": "GeometryCollection", "geometries": [point, box(r)]}])
@@ -68,7 +68,7 @@ def tried(f):
 class Test:
     def __init__(self, port, seed):
         self.r = random.Random(seed)
-        self.db = MongoClient("localhost", port, directConnection=True).geoscan
+        self.db = MongoClient("localhost", port, directConnection=True)[f"geoscan{seed}"]
         self.checks = self.bad = 0
 
     def same(self, what, a, b):
@@ -188,7 +188,7 @@ def main():
     t = Test(int(sys.argv[1]), seed)
     for _ in range(int(sys.argv[3]) if len(sys.argv) > 3 else 20):
         t.round()
-    t.db.client.drop_database("geoscan")
+    t.db.client.drop_database(t.db.name)
     print(f"{t.checks} checks, {t.bad} differ (seed {seed})")
     sys.exit(t.bad > 0)
 

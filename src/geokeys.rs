@@ -322,7 +322,7 @@ impl Geo {
     pub fn cover(&self, s: &Shape, within: bool) -> Option<Vec<[Vec<u8>; 2]>> {
         let v = match self {
             Sphere(_) if !s.flat() => signed(geo::cover(s, COVER)),
-            Flat { grid, .. } if within && (s.flat() || matches!(s, Shape::Cap(_))) => grid.cover(s, COVER),
+            Flat { grid, .. } if within && (s.flat() || matches!(s, Shape::Cap(_))) => signed(grid.cover(s, COVER)),
             _ => return None,
         };
         Some(v.into_iter().map(|(a, b)| [a, b].map(|c| {
