@@ -126,3 +126,6 @@ for i in IDS:
     for e in ({"$concat": ["$v", "a"]}, {"$toLower": "$v"}, {"$toUpper": ["$v"]}, {"$strcasecmp": ["$v", "a"]}, {"$strLenCP": "$v"}, {"$strLenBytes": "$v"}, {"$split": ["$v", "a"]}, {"$split": ["a", "$v"]}, {"$substrCP": ["$v", 0, 1]}, {"$substr": ["$v", 0, 1]},
               {"$indexOfCP": ["$v", "a"]}, {"$indexOfCP": ["abc", "$v"]}, {"$indexOfBytes": ["abc", "b", "$v"]}, {"$indexOfCP": ["abc", "b", 0, "$v"]}, {"$trim": {"input": "$v"}}, {"$rtrim": {"input": "abc", "chars": "$v"}}, {"$regexMatch": {"input": "$v", "regex": "a"}}, {"$regexFind": {"input": "abc", "regex": "$v"}},
               {"$regexFindAll": {"input": "abc", "regex": "a", "options": "$v"}}, {"$replaceOne": {"input": "$v", "find": "a", "replacement": "b"}}, {"$bsonSize": "$v"}, {"$binarySize": "$v"}, {"$hash": {"input": "$v", "algorithm": "md5"}}, {"$toHashedIndexKey": "$v"}): group(e, m)
+# also before a $count, which is a $group (42 is code, which only MongoDB's older engine takes for a text, and we always)
+for e in ({"$substr": ["$v", 1, 3]}, {"$strLenCP": "$v"}, {"$concat": ["$v", "a"]}, {"$indexOfCP": ["$v", "a"]}):
+    for i in set(IDS) - {42}: CASES.append(("v", [{"$match": {"_id": i, "$expr": {"$ne": [e, 5]}}}, {"$count": "n"}]))
