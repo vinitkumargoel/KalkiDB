@@ -1726,7 +1726,11 @@ fn centre(e: &El, more: bool) -> Res<(Pt, bool)> {
     let c = get(e.v, b"coordinates").unwrap_or(El::MISSING);
     match opt_str(e.v, "type") {
         Some("Point") => {}
-        Some(t) => return bad(format!("Expected geojson geometry with type Point, but got type {t}")),
+        Some(t) => {
+            let t = if ["LineString", "Polygon", "MultiPoint", "MultiLineString", "MultiPolygon", "GeometryCollection"].contains(&t) { t } else { "unknown" };
+            return bad(format!("Expected geojson geometry with type Point, but got type {t}"));
+        }
+        None if get(e.v, b"type").is_some_and(|t| !t.is_num()) => return bad("Expected geojson geometry with type Point, but got type unknown"),
         None => {}
     }
     let xy = flat_point(&c, true)?;

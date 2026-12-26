@@ -236,6 +236,33 @@ fn list(e: &El, top: bool) -> Res<Vec<M>> {
     }
     iter(e.v).map(|x| if x.t == DOC { level(x.v, top) } else { bad(format!("{k} argument's entries must be objects")) }).collect()
 }
+/// What a condition on a path can begin with.
+const OPS: [&[u8]; 24] = [
+    b"$eq",
+    b"$lt",
+    b"$lte",
+    b"$gt",
+    b"$gte",
+    b"$ne",
+    b"$in",
+    b"$nin",
+    b"$exists",
+    b"$mod",
+    b"$type",
+    b"$size",
+    b"$all",
+    b"$elemMatch",
+    b"$regex",
+    b"$options",
+    b"$bitsAllSet",
+    b"$bitsAllClear",
+    b"$bitsAnySet",
+    b"$bitsAnyClear",
+    b"$geoWithin",
+    b"$geoIntersects",
+    b"$near",
+    b"$nearSphere",
+];
 /// Whether a document holds operators. One with $ref and $id is a reference, so a value.
 pub fn is_ops(e: &El) -> bool {
     dollar(e) && !(get(e.v, b"$ref").is_some() && get(e.v, b"$id").is_some())
@@ -433,7 +460,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                     if first && !deep(&i) {
                         return bad("$all/$elemMatch has to be consistent");
                     }
-                    if !first && is_ops_loose(&i) {
+                    if !first && is_ops_loose(&i) && iter(i.v).next().is_some_and(|y| OPS.contains(&y.key)) {
                         return bad("no $ expressions in $all");
                     }
                     match iter(i.v).next() {
@@ -915,32 +942,6 @@ impl M {
 /// What $pull takes: a value, a condition on the items (true: also on the items of those that are arrays), or one on
 /// the fields of those that are documents.
 pub fn item(e: &El) -> Res<(M, bool)> {
-    const OPS: [&[u8]; 24] = [
-        b"$eq",
-        b"$lt",
-        b"$lte",
-        b"$gt",
-        b"$gte",
-        b"$ne",
-        b"$in",
-        b"$nin",
-        b"$exists",
-        b"$mod",
-        b"$type",
-        b"$size",
-        b"$all",
-        b"$elemMatch",
-        b"$regex",
-        b"$options",
-        b"$bitsAllSet",
-        b"$bitsAllClear",
-        b"$bitsAnySet",
-        b"$bitsAnyClear",
-        b"$geoWithin",
-        b"$geoIntersects",
-        b"$near",
-        b"$nearSphere",
-    ];
     if e.t == DOC && !iter(e.v).next().is_some_and(|f| OPS.contains(&f.key)) {
         plain(e)?;
         return Ok((M::And(vec![M::Path(Path::this(), P::Type(vec![DOC])), level(e.v, true)?]), false));

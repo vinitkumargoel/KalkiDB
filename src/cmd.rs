@@ -2136,15 +2136,8 @@ impl WriteErrors {
         let d = self.buf.begin_el(DOC, &idx(self.n));
         self.buf.i32("index", index as i32);
         self.buf.i32("code", e.code);
-        // MongoDB tells the details of a duplicate key last, and others first
-        let last = e.code == 11000;
-        if !last {
-            self.buf.extend_from_slice(&e.extra);
-        }
         self.buf.str("errmsg", &e.msg);
-        if last {
-            self.buf.extend_from_slice(&e.extra);
-        }
+        self.buf.extend_from_slice(&e.extra);
         self.buf.end(d);
         self.n += 1;
         Ok(())
