@@ -970,6 +970,15 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             P::Size(_) | P::Bits(..) => true,
             _ => false,
         });
+        // what is not null is there
+        let null = |p: &P| matches!(p, P::Cmp(Cmp::Eq, v) if v.t == NULL) || matches!(p, P::In(v, r) if r.is_empty() && v.len() == 1 && v[0].t == NULL);
+        ps.extend(all.iter().filter_map(|m| match m {
+            M::Not(m) => alone(m).filter(|(_, p)| null(p)).map(|(p, _)| Pred { path: p.s.clone(), p: &P::Exists, elem: None }),
+            _ => None,
+        }));
+        if let (true, Some((i, _))) = (all.iter().any(|m| matches!(m, M::False)), wild) {
+            return ready(Access::Index { name: i.def.name.clone(), ranges: vec![], back: false, dedup: false, covered: false, on_key: None, key_doc: i.def.key_doc.clone() }, true);
+        }
     }
     let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)).flat_map(|i| candidates(i, all, &ps, w.sort)).collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {

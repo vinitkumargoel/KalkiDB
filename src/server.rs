@@ -7,7 +7,7 @@ use crate::exec::now_ms;
 use crate::store::{READS, USES, WRITES};
 use crate::{params, status};
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 pub fn spec(name: &str) -> Option<Spec> {
@@ -122,6 +122,34 @@ fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// The last lines of the log, and the warnings of the start.
 static LOG: Mutex<(u64, VecDeque<String>, Vec<String>)> = Mutex::new((0, VecDeque::new(), Vec::new()));
 
+static INSIDE: AtomicBool = AtomicBool::new(false);
+type Hears = Box<dyn Fn(&str) + Send>;
+static HEARS: Mutex<Option<Hears>> = Mutex::new(None);
+/// From here on the log goes to the application that the database runs in, if that wants it, and not to standard error.
+pub fn inside() {
+    INSIDE.store(true, Relaxed);
+}
+/// Why something cannot be had without a replica set: in MongoDB's words, or for an application.
+pub fn no_set(theirs: &'static str) -> &'static str {
+    if INSIDE.load(Relaxed) { "transactions, retryable writes and change streams need a database that is opened with the option for transactions" } else { theirs }
+}
+/// Who gets the lines of the log.
+pub fn hear(f: Option<Hears>) {
+    inside();
+    *HEARS.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+/// Writes a line where the operator sees it.
+pub fn tell(line: std::fmt::Arguments) {
+    if !INSIDE.load(Relaxed) {
+        return std::eprintln!("{line}");
+    }
+    match &*HEARS.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(f) => f(&line.to_string()),
+        // the application is about to end, and somebody will ask why
+        None if line.to_string().starts_with("fatal") => std::eprintln!("sandpiperdb: {line}"),
+        None => {}
+    }
+}
 /// Writes to the log: the severity (I, W, E), the part of the server that speaks, and what it has to say.
 pub fn say(severity: char, part: &str, msg: &str) {
     eprintln!("{}{msg}", if severity == 'W' { "WARNING: " } else { "" });

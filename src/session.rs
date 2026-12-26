@@ -420,7 +420,7 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let me = cx.sess.users.clone();
     if all.is_empty() {
         // killSessions without any means all of the user's own
-        if cx.name == "killSessions" && cx.arg.items().next().is_none() {
+        if cx.name == "killSessions" {
             let mine = txn::user_of(&me);
             stop(cx, &|who, _| *who == me[..], &|k| k[16..] == mine[..]);
         }

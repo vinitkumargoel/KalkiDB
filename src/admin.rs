@@ -88,7 +88,7 @@ pub fn spec(name: &str) -> Option<Spec> {
 }
 fn nothing(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     match cx.name {
-        "abortTransaction" | "commitTransaction" => err(20, "Transaction numbers are only allowed on a replica set member or mongos"),
+        "abortTransaction" | "commitTransaction" => err(20, crate::server::no_set("Transaction numbers are only allowed on a replica set member or mongos")),
         _ => Ok(()),
     }
 }
@@ -110,6 +110,15 @@ fn start_session(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 static ALONE: LazyLock<[u8; 12]> = LazyLock::new(random_bytes);
 
 fn hello(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let met = cx.sess.met;
+    greet(cx, o).inspect_err(|e| {
+        // it will run again on another thread, which must not take it for the second one
+        if e.code == OFFLOAD {
+            cx.sess.met = met;
+        }
+    })
+}
+fn greet(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let old = cx.name != "hello";
     let client = get(cx.body, b"client");
     if client.is_some() && cx.sess.met && !cx.waited() {

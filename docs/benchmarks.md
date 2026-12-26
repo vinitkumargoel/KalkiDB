@@ -42,6 +42,32 @@ DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 w
 - Through one Node.js process the difference is small (from 11% slower to 75% faster in a benchmark of one application),
   because the driver is the bottleneck.
 
+SQLite is a library, not a server, so it has [a page of its own](sqlite.md).
+
+## After the memory work
+
+The table above was measured before the index of documents was made smaller. This compares the versions before and after on one
+other machine (4 cores, Xeon at 2.8 GHz), again as medians of three rounds that took turns. Rounds differ by up to 15% here.
+
+| Work | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Own memory, 1M documents loaded | 21.8 MB | 10.4 MB | -52% |
+| Own memory, with a second index | 35.4 MB | 24.1 MB | -32% |
+| Own memory, end of the round | 43.4 MB | 24.7 MB | -43% |
+| Read by id, 1 connection, /s | 21,300 | 31,700 | +49% |
+| Read by id, 64 connections, /s | 293,900 | 284,700 | -3% |
+| Indexed query, /s | 111,700 | 131,900 | +18% |
+| Group by, /s | 6,040 | 7,310 | +21% |
+| Full scan of 1M documents, /s | 48 | 62 | +29% |
+| Bulk load, documents/s | 1,199,000 | 1,098,100 | -8% |
+| Insert, /s | 263,100 | 231,100 | -12% |
+| Insert confirmed on disk, /s | 103,000 | 98,800 | -4% |
+| Update, /s | 183,700 | 171,300 | -7% |
+| Mixed reads and writes, /s | 221,000 | 194,900 | -12% |
+| Scan of 200,000 documents after each was updated once more, in random order | 717 ms | 10 ms | 70x as fast |
+
+Smaller entries take more work to add, which is what inserts and loads lose.
+
 ## Run it yourself
 
 `tests/bench/run.py` runs one round of one server; its first lines say how. The charts in the README are drawn by `tools/readme_chart.py`

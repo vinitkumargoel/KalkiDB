@@ -33,7 +33,7 @@ const RHDR: usize = 16;
 const RESTORE: &str = "Restore a backup, or delete the file \"list\" to go on without what is lost";
 const MAGIC: &[u8; 8] = b"SPDBSEG1";
 /// The window grows and shrinks by this much.
-const CHUNK: u64 = SEG / 64;
+const CHUNK: u64 = SEG / 128;
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
 const SPARE: u64 = 2 * SEG;
 pub const PUT: u32 = 1;
@@ -288,9 +288,15 @@ pub struct Log {
     /// Held while the log is read without a collection's lock, so that no segment goes away.
     pub reading: RwLock<()>,
 }
-// SAFETY: base points to a mapping that lives as long as the process; writes go to unpublished space under `tail`.
+// SAFETY: base points to a mapping that lives as long as the log; writes go to unpublished space under `tail`.
 unsafe impl Send for Log {}
 unsafe impl Sync for Log {}
+impl Drop for Log {
+    fn drop(&mut self) {
+        // SAFETY: the mapping that open() made. What was read from it was borrowed from this log.
+        unsafe { libc::munmap(self.base.cast(), SEG as usize * SLOTS) };
+    }
+}
 
 pub fn padded(n: usize) -> usize {
     n.div_ceil(8) * 8
@@ -641,7 +647,12 @@ impl Log {
     /// Has the processor fetch the start of a record that is needed soon.
     #[inline]
     pub fn soon(&self, off: u64) {
-        (0..4).for_each(|i| prefetch(self.addr(off).wrapping_add(i * 64)));
+        self.near(off, 4);
+    }
+    /// The same for so many cache lines of it.
+    #[inline]
+    pub fn near(&self, off: u64, lines: usize) {
+        (0..lines).for_each(|i| prefetch(self.addr(off).wrapping_add(i * 64)));
     }
     pub fn info(&self, off: u64) -> &SegInfo {
         &self.segs[(off / SEG) as usize]
@@ -1127,6 +1138,7 @@ impl Log {
             if self.synced() < self.written() {
                 self.sync();
             }
+            // another thread's flush may have been the one that somebody waits for
             let now = self.synced();
             if now != told {
                 told = now;

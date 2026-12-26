@@ -9,6 +9,7 @@ use crate::btree::Tree;
 use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::gate;
+use crate::ids::Ids;
 use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
@@ -204,9 +205,7 @@ impl Coll {
     }
     /// This thread's counters. Each thread has its own, so that a busy collection is not slowed down by counting.
     fn my_uses(&self) -> Arc<Uses> {
-        static THREADS: AtomicU64 = AtomicU64::new(0);
-        thread_local!(static ME: u64 = THREADS.fetch_add(1, Relaxed));
-        let me = ME.with(|m| *m);
+        let me = ME.get();
         let mut all = self.uses.lock().unwrap();
         if let Some(u) = all.iter().find(|u| u.0 == me) {
             return u.1.clone();
@@ -657,9 +656,18 @@ pub struct Db {
     pub cleaned: AtomicU64,
     /// Databases whose last collection was dropped, on members of a replica set.
     pub emptied: Mutex<HashSet<String>>,
+    /// Keeps others out of the directory. The last field: it goes when everything else has.
+    pub lock: std::fs::File,
 }
 
+static COUNTERS: AtomicU64 = AtomicU64::new(0);
+/// A number for counters that only one thread at a time adds to.
+pub fn new_counter() -> u64 {
+    COUNTERS.fetch_add(1, Relaxed)
+}
 thread_local! {
+    /// The number under which this thread counts.
+    pub static ME: std::cell::Cell<u64> = std::cell::Cell::new(new_counter());
     /// Where the running command counts for top: the first collection it looked up.
     pub static USED: std::cell::RefCell<Option<Arc<Uses>>> = const { std::cell::RefCell::new(None) };
     /// The UUID that the next collection this thread makes has to get, for applyOps.
@@ -717,7 +725,7 @@ impl Db {
     /// Opens the data in a directory. `repl`: as a member of a replica set. `cut`: first undoes everything newer than that optime.
     pub fn open(dir: &str, repl: bool, cut: Option<u64>) -> io::Result<Arc<Db>> {
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
-        lock_dir(dir)?;
+        let lock = lock_dir(dir)?;
         let bad = |m: &str| io::Error::other(format!("catalog: {m}"));
         let file = Path::new(dir).join("catalog");
         // after a cut, the newest catalog from before it
@@ -738,7 +746,7 @@ impl Db {
             r => r?,
         };
         let base = stored.ts;
-        let mut seen: HashMap<u32, (Rule, Ids)> = HashMap::new();
+        let mut seen: HashMap<u32, Ids> = HashMap::new();
         let mut lost = Lost::new(dir);
         let sessions = crate::txn::Sessions::default();
         let mut past = Past::new();
@@ -747,13 +755,12 @@ impl Db {
             kept.clear();
         }
         let mut history = History { from: kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX), ..Default::default() };
-        let mut replay = |seen: &mut HashMap<u32, (Rule, Ids)>, stored: &Stored, log: &Log, off: u64, r: &crate::log::Rec| {
-            let (rule, ids) = seen.entry(r.coll).or_insert_with(|| (stored.rule(r.coll), Ids::default()));
+        let mut replay = |seen: &mut HashMap<u32, Ids>, log: &Log, off: u64, r: &crate::log::Rec| {
+            let ids = seen.entry(r.coll).or_default();
             let at = match r.kind {
                 PUT => {
                     log.info(off).live.fetch_add(r.size as u32, Relaxed);
-                    let hash = || get(r.data, b"_id").map_or(0, |e| e.hash());
-                    Some((if rule.is_none() { hash() } else { collation::under(*rule, hash) }, off))
+                    Some(off)
                 }
                 DEL => {
                     log.info(off).tomb.fetch_add(r.size as u32, Relaxed);
@@ -766,7 +773,7 @@ impl Db {
                 log.dead(old);
             }
             if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
-                history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.map_or(0, |x| x.1) }, r.part);
+                history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.unwrap_or(0) }, r.part);
             }
         };
         // the newest end of a collection or its name
@@ -785,7 +792,7 @@ impl Db {
                     }
                 }
                 None if r.kind == NOTE => sessions.take_in(r.data),
-                _ => replay(&mut seen, &stored, log, off, r),
+                _ => replay(&mut seen, log, off, r),
             },
             |r| lost.add(r),
         )?;
@@ -793,7 +800,7 @@ impl Db {
             let p = log.put(kind, coll, rid, &data).map_err(|e| io::Error::other(e.msg))?;
             log.info(p.off).live.fetch_sub(if kind == PUT { log.rec(p.off).size as u32 } else { 0 }, Relaxed); // replay counts it
             log.info(p.off).tomb.fetch_sub(if kind == DEL { log.rec(p.off).size as u32 } else { 0 }, Relaxed);
-            replay(&mut seen, &stored, &log, p.off, &log.rec(p.off));
+            replay(&mut seen, &log, p.off, &log.rec(p.off));
         }
         if repl {
             log.replicate();
@@ -807,7 +814,7 @@ impl Db {
                 continue; // the server stopped while an $out was filling it
             }
             let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
-            c.write().ids = seen.remove(&id).unwrap_or_default().1;
+            c.write().ids = seen.remove(&id).unwrap_or_default();
             defs.push((id, v));
             by_id.insert(id, c.clone());
             cat.colls.insert(ns, c);
@@ -815,7 +822,7 @@ impl Db {
         cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         // what is left belongs to dropped collections
-        for (_, d) in seen.into_values() {
+        for d in seen.into_values() {
             d.all().filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
         }
         // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
@@ -863,7 +870,7 @@ impl Db {
             oplog: AtomicU64::new(1 << 30),
             hours: AtomicU64::new(0),
             cat: Lock::new(cat),
-            version: AtomicU64::new(1),
+            version: AtomicU64::new((new_counter() << 32) + 1), // different for each database, because threads remember it
             window: Default::default(),
             dropped: Mutex::default(),
             moved: Mutex::default(),
@@ -872,6 +879,7 @@ impl Db {
             started: std::time::Instant::now(),
             cleaned: AtomicU64::new(0),
             emptied: Mutex::default(),
+            lock,
         };
         if kept.is_empty() && let Err(e) = std::fs::remove_file(db.dir.join("snapshots")) && e.kind() != io::ErrorKind::NotFound {
             return Err(e); // it would name snapshots nobody looks after from here on
@@ -1163,6 +1171,12 @@ impl Db {
             }
             Ok(c)
         })
+    }
+    /// Gives back the memory of a database that is being closed. Threads that used it may remember its collections for long.
+    pub fn clear(&self) {
+        for c in self.catalog().iter().flat_map(|c| c.colls.values()) {
+            *c.write() = Data::default();
+        }
     }
     /// Bytes used and in all on the disk the data is on.
     pub fn disk_space(&self) -> (u64, u64) {
@@ -1596,11 +1610,11 @@ impl Lost {
         Ok(self.own)
     }
 }
-fn lock_dir(dir: &str) -> io::Result<()> {
+/// Nobody else can open the directory for as long as the file is.
+fn lock_dir(dir: &str) -> io::Result<std::fs::File> {
     let f = std::fs::File::options().write(true).create(true).truncate(false).open(Path::new(dir).join("lock"))?;
-    f.try_lock().map_err(|_| io::Error::other("another server is using this directory"))?;
-    std::mem::forget(f); // held until the process ends
-    Ok(())
+    f.try_lock().map_err(|_| io::Error::other("another server or application is using this directory"))?;
+    Ok(f)
 }
 
 /// The error for a key that is taken, in index i or that of the _id.

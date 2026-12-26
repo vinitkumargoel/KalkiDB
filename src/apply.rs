@@ -33,6 +33,11 @@ fn apply_ops(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     fn get<'a>(b: &'a [u8], k: &[u8]) -> Option<El<'a>> {
         crate::bson::get(b, k).filter(|e| !e.is_nullish())
     }
+    for (k, t) in [("preCondition", ARRAY), ("partialTxn", BOOL), ("prepare", BOOL)] {
+        if let Some(e) = get(b, k.as_bytes()).filter(|e| e.t != t) {
+            return failed(TYPE, format!("BSON field 'applyOps.{k}' is the wrong type '{}', expected type '{}'", type_name(e.t), type_name(t)));
+        }
+    }
     if get(b, b"preCondition").is_some() {
         return failed(6711600, "applyOps command no longer supports the 'preCondition' option".into());
     }

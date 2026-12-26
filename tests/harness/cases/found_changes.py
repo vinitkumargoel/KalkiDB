@@ -338,4 +338,80 @@ for t, steps in POINTS.items():
 larges("Retryable writes", {f"fail points, checks: {t}": c for t, c in {**{f"mode {m}": fail({"failCommands": ["zz"], "errorCode": 1}, m) for m in ("blah", {"foo": 1}, {"times": -1}, 3, {"activationProbability": 2}, {"times": 1, "skip": 1}, {"times": "a"}, "alwaysOn")}, "no mode": adm({"configureFailPoint": "failCommand"}), "data that is a number": fail(3), "an unknown one": fail({}, name="nosuch"), "an unknown option": {**fail({"failCommands": []}), "foo": 1}, "elsewhere than in admin": {**fail({"failCommands": []}), "$db": "@db"}, "a name that is a number": fail({}, name=1)}.items()},
        after=[fail(None, "off")], on="testing", alone=True, fails="maybe", ignore=["count"])
 
+# ---------------------------------------------------------------- what the tests of DocumentDB found besides
+
+
+def token(change, on="c", what=None, then=(), of="c", way="resumeAfter"):
+    """Resumes a stream with the token of an insert into `of`, changed in some way."""
+    def call(x):
+        for c in ("c", "d"):
+            x.run({"create": c})
+        cur = x.run({"aggregate": 1, "pipeline": [{"$changeStream": {"showExpandedEvents": True}}], "cursor": {}})["cursor"]
+        x.run(ins({"_id": 1}, c="d"))
+        x.run(mk({"a": 1}))
+        x.run(ins({"_id": 1}))
+        got = {}
+        for _ in range(50):
+            for e in x.run({"getMore": Int64(cur["id"]), "collection": "$cmd.aggregate", "maxTimeMS": 100})["cursor"]["nextBatch"]:
+                got[e["operationType"] + e["ns"]["coll"]] = e["_id"]
+            if "insertc" in got:
+                break
+        given = change(dict(got[of if of in got else "insert" + of]))
+        if given is None:
+            return ["no such token"]
+        try:
+            r = x.run({"aggregate": 1 if on is None else on, "pipeline": [{"$changeStream": {way: given, **(what or {})}}, *then], "cursor": {}})["cursor"]
+            r = r["firstBatch"] or x.run({"getMore": Int64(r["id"]), "collection": on or "$cmd.aggregate", "maxTimeMS": 300})["cursor"]["nextBatch"]
+            return [[e["operationType"], (e.get("documentKey") or {}).get("_id")] for e in r]
+        except Exception as e:
+            return ["refused", (getattr(e, "details", None) or {}).get("code", type(e).__name__), (getattr(e, "details", None) or {}).get("errorLabels")]
+    return call
+
+
+def data(f):
+    return lambda t: {**t, "_data": f(t["_data"])}
+
+
+same = lambda t: t
+SPLIT = {"$changeStreamSplitLargeEvent": {}}
+for t, f in {"as it is": data(str), "in lower case": data(str.lower), "without its last byte": data(lambda s: s[:-2]), "with bytes behind it": data(lambda s: s + "0405"), "of another kind": data(lambda s: "83" + s[2:]),
+             "with only a time": data(lambda s: s[:18]), "_data null": data(lambda s: None), "_data a number": data(lambda s: 5), "_data empty": data(lambda s: ""), "no _data": lambda t: {}, "_typeBits null": lambda t: {**t, "_typeBits": None},
+             "_typeBits a number": lambda t: {**t, "_typeBits": 5}}.items():
+    for way in ("resumeAfter", "startAfter"):
+        large("Change streams", f"{way}, a token {t}", token(f, way=way), timeout=60)
+for t, how in {"another collection": {"of": "d"}, "another collection, by the database": {"of": "d", "on": None}, "an event that only expanded streams give": {"of": "createIndexesc"}, "the same, expanded": {"of": "createIndexesc", "what": {"showExpandedEvents": True}},
+               "with a stage that splits": {"then": [SPLIT]}, "left out by the pipeline": {"then": [{"$match": {"operationType": "delete"}}]}}.items():
+    large("Change streams", f"resuming from {t}", token(same, **how), timeout=60)
+for o in ("resumeAfter", "startAfter", "startAtOperationTime", "fullDocument", "fullDocumentBeforeChange", "showExpandedEvents", "allChangesForCluster"):
+    large("Change streams", f"option {o} as null", WATCH({o: None}), fails="maybe", only=["ok"])
+MODS = {"an index and a validator": {"index": {"name": "a", "expireAfterSeconds": 6}, "validator": {"a": 1}}, "an index by its keys": {"index": {"keyPattern": {"a": 1}, "expireAfterSeconds": 7}}, "an index that stays the same": {"index": {"name": "a", "expireAfterSeconds": 5}},
+        "two things of an index, and images": {"index": {"keyPattern": {"a": 1}, "hidden": True, "expireAfterSeconds": 8}, "validationLevel": "moderate", "changeStreamPreAndPostImages": {"enabled": True}}, "prepareUnique": {"index": {"name": "a", "prepareUnique": True}},
+        "nothing": {}, "a validator and an index that is not there": {"validator": {"a": 1}, "index": {"name": "zz", "hidden": True}}, "a level and an index of a wrong kind": {"validationLevel": "off", "index": {"name": 5, "hidden": True}},
+        "images and _id hidden": {"changeStreamPreAndPostImages": {"enabled": True}, "index": {"name": "_id_", "hidden": True}}, "a validator and a size, though not capped": {"validator": {"a": 1}, "cappedSize": 4096}}
+CAPS = {"both limits": {"cappedSize": 8192, "cappedMax": 100}, "the number": {"cappedMax": 50}, "the size, an index and a validator": {"cappedSize": 8192, "index": {"name": "a", "hidden": True}, "validator": {"b": 1}}, "a size that is wrong, and a validator": {"cappedSize": -1, "validator": {"b": 1}}}
+for t, m, capped in [(t, m, False) for t, m in MODS.items()] + [(t, m, True) for t, m in CAPS.items()]:
+    first = [{"create": "m", **({"capped": True, "size": 4096} if capped else {})}, mk({"a": 1}, c="m", **({} if capped else {"expireAfterSeconds": 5}))]
+    name = f"collMod{' of a capped collection' if capped else ''}: {t}"
+    large("Change streams", f"{name}, as an event", events([*first, {"collMod": "m", **m}], stream={"showExpandedEvents": True}, on=None), timeout=60)
+    other("collMod", f"{name}, and what is left", *first, {"collMod": "m", **m}, {"run": {"listCollections": 1, "filter": {"name": "m"}}, "ignore": ["cursor.firstBatch.*.info.uuid"]}, {"listIndexes": "m"}, fails="maybe", state=False)
+larges("Transactions", {f"null for {', '.join(o)}, {t}": {**c, **LSID, "txnNumber": Int64(1), **{k: None for k in o}} for o in (["txnNumber"], ["autocommit"], ["startTransaction"], ["txnNumber", "autocommit"], ["autocommit", "startTransaction"], ["txnNumber", "autocommit", "startTransaction"])
+                        for t, c in {"an insert": ins({"_id": 9}), "a commit": adm({"commitTransaction": 1}), "an abort": adm({"abortTransaction": 1})}.items()}, setup=C, fails="maybe")
+larges("Transactions", {f"a number for {next(iter(c))}": {**c, **LSID, "txnNumber": Int64(0)} for c in ({"ping": 1}, {"hello": 1}, {"count": "c"}, {"drop": "c"}, {"create": "k"}, {"listIndexes": "c"}, {"distinct": "c", "key": "a"}, {"dbStats": 1}, {"buildInfo": 1}, {"validate": "c"}, adm({"listDatabases": 1}))},
+       setup=C, fails="maybe", only=["ok"])
+for c in ("getParameter", "listDatabases", "replSetGetStatus", "currentOp", "fsync"):
+    large("Transactions", f"{c} on another database", *within({"find": "c", "limit": 1, "singleBatch": True}, {c: 1}), setup=C, fails="maybe")
+large("Transactions", "$unionWith", *within(agg({"$unionWith": "c"})), setup=C, fails="maybe")
+for c in ("killSessions", "endSessions", "killAllSessions", "killAllSessionsByPattern"):
+    others(c, {f"{t}": {c: v} for t, v in {"null": [None], "null twice": [None, None], "a number": [5], "null and a number": [None, 5]}.items()}, fails="maybe", alone=True)
+for t, v in {"nobody ends one's own": [], "nor null": [None]}.items():
+    other("killSessions", t, {"run": {"find": "c", "batchSize": 1, **LSID}, "as": "f"}, {"killSessions": v}, {"getMore": Ref("f.cursor.id"), "collection": "c", **LSID}, setup=C, fails="maybe", alone=True)
+others("applyOps", {f"{k}: {v!r}": adm({"applyOps": [], k: v}) for k in ("count", "partialTxn", "prepare", "alwaysUpsert", "preCondition") for v in (None, 1, True, "x")}, fails="maybe")
+others("applyOps", {"an operation without a name": adm({"applyOps": [{"op": "", "ns": "@db.c", "o": {"_id": 1}}]})}, fails="maybe")
+others("killOp", {f"number {n}": adm({"killOp": 1, "op": n}) for n in (Int64(2147483648), Int64(4294967295), Int64(-2147483649), -5, 0.5, "x")}, fails="maybe")
+others("profile", {f"profile {v!r}": {"profile": v} for v in (-0.5, 0.9, 1.5, 2.9, 3, -1.0)}, after=[{"profile": 0}], fails="maybe", state=False)
+others("profile", {f"filter {v!r}": {"profile": 0, "filter": v} for v in (None, 5, "unset", "x", {})}, after=[{"profile": 0, "filter": "unset"}], fails="maybe", state=False, ignore=["note"])
+W = {"c": [{"_id": 1, "a": 1, "b": {"x": 1}}, {"_id": 2, "a": None}, {"_id": 3, "b": 2}]}
+writes("find", {f"a hint on a wildcard index: {q}": {"find": "c", "filter": q, "hint": "w"} for q in ({"a": {"$in": []}}, {"a": {"$ne": None}}, {"a": None}, {"a": {"$in": [None]}}, {"a": {"$nin": []}}, {"a": {"$nin": [None]}}, {"a": {"$nin": [None, 1]}}, {"a": {"$ne": 1}}, {"a": {"$exists": True}},
+       {"a": {"$exists": False}}, {"a": {"$gt": None}}, {"$and": [{"a": {"$in": []}}, {"b": 2}]}, {"a": {"$elemMatch": {"$in": []}}}, {"a": {"$ne": None}, "b": 2}, {"b": {"$ne": {"x": 1}}}, {})}, setup=W, before=[{"createIndexes": "c", "indexes": [{"key": {"$**": 1}, "name": "w"}]}], fails="maybe", unordered=True)
+
 CASES = [c for cases in LISTS for c in cases]

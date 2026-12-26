@@ -7,6 +7,7 @@ use crate::exec::now_ms;
 use crate::log::{NOTE, Snap, Stamp};
 use crate::member::{Other, order, random_ms};
 use crate::oplog;
+use crate::own::own;
 use crate::peer::Peer;
 use crate::session::{Concern, W};
 use crate::store::Db;
@@ -17,10 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-static IN_A_SET: AtomicBool = AtomicBool::new(false);
-/// Was this server started as a member of a replica set?
+/// Was this database opened as one of a member of a replica set?
 pub fn in_a_set() -> bool {
-    IN_A_SET.load(Relaxed)
+    own().in_a_set.load(Relaxed)
 }
 const NOT_READY: i32 = 13436;
 const NOT_SECONDARY: i32 = 95;
@@ -208,7 +208,7 @@ fn election_id(term: i64) -> [u8; 12] {
 impl Repl {
     /// Reads what this member knew when it stopped. The second part is what Db::open has to undo.
     pub fn load(dir: &str, name: &str) -> io::Result<(Repl, Option<u64>)> {
-        IN_A_SET.store(true, Relaxed);
+        own().in_a_set.store(true, Relaxed);
         let path = Path::new(dir).join("replset");
         let kept = Kept::read(&path)?;
         if let Some(c) = kept.config.as_ref().filter(|c| c.name != name) {
@@ -307,6 +307,48 @@ impl Repl {
         let port = format!(":{}", srv.port);
         let (a, b): (Vec<usize>, Vec<usize>) = (0..c.members.len()).partition(|&i| c.members[i].host.ends_with(&port));
         a.into_iter().chain(b).find(|&i| mine(&c.members[i].host).is_some())
+    }
+    /// The name of the replica set that the data in a directory belongs to.
+    pub fn known(dir: &str) -> io::Result<Option<String>> {
+        Ok(Kept::read(&Path::new(dir).join("replset"))?.config.map(|c| c.name))
+    }
+    /// For a database inside an application: makes it the primary of a set in which it is alone, which needs no thread that
+    /// looks after it. A server that is started with the same name and MongoDB's port can go on with the data.
+    pub fn alone(&self, srv: &Server) -> Res<()> {
+        {
+            let mut st = self.lock();
+            match st.kept.config.as_ref().map(|c| c.members.len()) {
+                None => {
+                    let mut c = Config::parse(&oplog::doc(|o| {
+                        o.str("_id", &self.name);
+                        let m = oplog::doc(|o| {
+                            o.i32("_id", 0);
+                            o.str("host", "localhost:27017");
+                        });
+                        o.raw(ARRAY, b"members", &V::array([V::new(DOC, &m)]).b);
+                    }))?;
+                    (c.term, c.id) = (0, Some(crate::update::new_oid()));
+                    self.found(srv, &mut st, c, 0)?;
+                }
+                Some(1) => self.join(srv, &mut st, Some(0)),
+                Some(n) => return err(INVALID, format!("the data belongs to the replica set '{}' of {n} members; only a server can be one of several", self.name)),
+            }
+        }
+        if !self.stand(srv, true, "it is alone") {
+            return err(NOT_PRIMARY, format!("the configuration of the replica set '{}' does not let its only member be primary", self.name));
+        }
+        crate::out::sweep(&srv.db);
+        Ok(())
+    }
+    /// Begins a set that has never been one.
+    fn found(&self, srv: &Server, st: &mut State, c: Config, me: usize) -> Res<()> {
+        let log = &srv.db.log;
+        log.allow(Some(0));
+        let p = log.put(NOTE, 0, 0, &oplog::notice("initiating set"));
+        log.allow(None);
+        p?;
+        st.starter = true;
+        self.adopt(srv, st, c, Some(me))
     }
     /// Runs for as long as the server does: finds this member in the configuration, and holds elections.
     pub fn run(&self, srv: &Arc<Server>) {
@@ -819,13 +861,7 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if st.kept.config.is_some() {
         return err(23, "already initialized");
     }
-    let log = &cx.srv.db.log;
-    log.allow(Some(0));
-    let p = log.put(NOTE, 0, 0, &oplog::notice("initiating set"));
-    log.allow(None);
-    p?;
-    st.starter = true;
-    r.adopt(cx.srv, &mut st, c, Some(me))
+    r.found(cx.srv, &mut st, c, me)
 }
 pub fn get_config(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(e) = get(cx.body, b"commitmentStatus").filter(|e| e.t != BOOL && !e.is_num()) {

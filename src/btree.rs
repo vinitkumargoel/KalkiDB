@@ -145,6 +145,9 @@ pub struct Pos {
     i: usize,
 }
 
+impl Pos {
+    pub const END: Pos = Pos { node: NONE, i: 0 };
+}
 impl Default for Tree {
     fn default() -> Tree {
         Tree { nodes: vec![Node { leaf: true, prev: NONE, next: NONE, ..Default::default() }], free: vec![], root: 0, len: 0, bytes: 0 }
@@ -445,6 +448,15 @@ impl Tree {
         let n = self.nodes.get(p.node as usize)?;
         // None when part of the id is in the leaf's common prefix
         n.tail(p.i).last_chunk().map(|b| u32::from_be_bytes(*b))
+    }
+    /// The same, wherever the id is. Not for the end.
+    #[inline]
+    pub fn rid_at(&self, p: Pos) -> u32 {
+        self.rid(p).unwrap_or_else(|| {
+            let mut k = vec![];
+            self.read(p, &mut k);
+            u32::from_be_bytes(k[k.len() - 4..].try_into().unwrap())
+        })
     }
     /// Memory held, roughly.
     pub fn mem(&self) -> usize {

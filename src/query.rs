@@ -776,7 +776,7 @@ impl P {
             && matches!(e.t, STR | I32 | OID | DATE)
             && (e.t != STR || crate::collation::current().is_none())
         {
-            return *e.v == *v.b;
+            return same_bytes(e.v, &v.b);
         }
         self.one(e) || e.t == ARRAY && self.expands() && iter(e.v).any(|x| work::more(1) && self.one(&x))
     }
@@ -785,7 +785,37 @@ impl P {
 fn cheap_first(v: &[M]) -> impl Iterator<Item = &M> {
     v.iter().filter(|m| !m.has_expr()).chain(v.iter().filter(|m| m.has_expr()))
 }
+/// A filter for one value of one field, the kind that is worth a shortcut in long scans: a number, string, id or date.
+#[derive(Clone, Copy)]
+pub struct Just<'a> {
+    key: &'a [u8],
+    t: u8,
+    v: &'a [u8],
+}
+impl Just<'_> {
+    /// Does the document match? None: only the whole filter can tell.
+    #[inline(always)]
+    pub fn test(&self, doc: &[u8]) -> Option<bool> {
+        match get(doc, self.key) {
+            Some(e) if e.t == self.t => Some(same_bytes(e.v, self.v)),
+            None => Some(false),
+            Some(e) if self.t == I32 => match e.t {
+                DOUBLE => Some(f64::from_le_bytes(e.v.try_into().ok()?) == i32::from_le_bytes(self.v.try_into().ok()?) as f64),
+                I64 => Some(i64::from_le_bytes(e.v.try_into().ok()?) == i32::from_le_bytes(self.v.try_into().ok()?) as i64),
+                STR | OID | DATE | BOOL | DOC | NULL => Some(false),
+                _ => None,
+            },
+            Some(e) => matches!(e.t, I32 | I64 | DOUBLE | STR | OID | DATE | BOOL | DOC | NULL).then_some(false),
+        }
+    }
+}
 impl M {
+    /// The filter as a plain comparison, if that is all it is.
+    pub fn just(&self) -> Option<Just<'_>> {
+        let M::Path(p, P::Cmp(Cmp::Eq, v)) = self else { return None };
+        let [key] = &p.segs[..] else { return None };
+        (matches!(v.t, STR | I32 | OID | DATE) && (v.t != STR || crate::collation::current().is_none())).then(|| Just { key, t: v.t, v: &v.b })
+    }
     /// Matches a whole document.
     #[inline]
     pub fn matches(&self, doc: &[u8]) -> bool {
