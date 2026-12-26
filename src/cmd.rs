@@ -323,6 +323,8 @@ pub struct Cx<'a> {
     pub nmod: i64,
     /// Is a cursor left open?
     pub open: bool,
+    /// The primary did its writes, and waited for the others.
+    afar: bool,
     /// Statements of a write command, or documents to insert.
     pub parts: u64,
     /// The profiler's view, when it differs from the message.
@@ -701,7 +703,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default() };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
@@ -897,7 +899,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         let now = srv.db.log.written();
         let ends = op_ends(name);
         let waits = if exact { true } else { (cx.concern.is_some() || now != wrote && session::writes(name)) && (ends || txn != Some(true)) || name == "commitTransaction" };
-        if waits && failed.is_none() && !unmet {
+        if waits && !cx.afar && failed.is_none() && !unmet {
             let mut concern = if exact { None } else { cx.concern.take() }.unwrap_or_else(|| r.usual());
             if exact {
                 // what was read is the newest if this member is still primary: a write that reaches a majority proves it
@@ -1003,7 +1005,7 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() };
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() };
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -1012,7 +1014,7 @@ impl<'a> Cx<'a> {
     pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let arg = iter(body).next().unwrap_or(El::MISSING);
         let name = std::str::from_utf8(arg.key).unwrap_or("");
-        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() })
+        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() })
     }
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
@@ -2335,6 +2337,7 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let stores = get(cx.body, b"pipeline").and_then(|p| iter(p.v).last()).and_then(|s| iter(s.v).next()).is_some_and(|e| matches!(e.key, b"$out" | b"$merge"));
     let _away = stores.then(|| crate::afar::Away::new(cx)).flatten();
+    cx.afar = _away.is_some();
     let (a, ns) = open_agg(cx, cx.body)?;
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
 }
@@ -2450,7 +2453,7 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 /// Does this error end a whole command, and not just one of its statements?
 pub fn ends_all(e: &Err) -> bool {
-    matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED | CONFLICT | NOT_PRIMARY | 246)
+    matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED | CONFLICT | NOT_PRIMARY | 24 | 246)
 }
 #[derive(Default)]
 struct WriteErrors {

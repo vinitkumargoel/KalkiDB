@@ -38,7 +38,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "_block" => &["id", "tell", "reads", "most"],
         "_unblock" => &["id", "v"],
         "_take" => &["id", "op", "into", "from", "uuid", "shards", "_range"],
-        "_taken" => &["upto", "most", "stop"],
+        "_taken" => &["upto", "most", "stop", "into"],
         "_carriedOut" => &["session", "number"],
         "_records" => &["after", "ranges", "key"],
         "_commit" => &["session", "shards"],

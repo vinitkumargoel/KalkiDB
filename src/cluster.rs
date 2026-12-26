@@ -1526,8 +1526,18 @@ fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
             SHORT,
         )
     };
+    let copy = text("do") == "drop" && text("ns").contains(".system.resharding.");
     for s in &shards {
+        if copy {
+            let d = doc(|o| {
+                o.str("_taken", "");
+                o.str("into", text("ns"));
+                o.str("$db", "admin");
+            });
+            boss.ask(s, &d, SHORT)?;
+        }
         match text("do") {
+            "drop" if copy && !id_at(s, text("ns"))?.is_empty() => _ = drop(s, text("ns"))?,
             "drop" if id_at(s, text("ns"))? == uuid => _ = drop(s, text("ns"))?,
             // the collection of this id gets the name
             "name" => {

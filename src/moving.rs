@@ -92,6 +92,19 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 /// Waits until a chunk has caught up, or, when told of the last change, until that has come over. Answers with how far it is.
 pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let id = cx.arg.as_str().unwrap_or("");
+    if let Some(into) = opt_str(cx.body, "into") {
+        // that copy is about to be removed, and whoever fills it would only bring it back
+        let end = Instant::now() + Duration::from_secs(15);
+        let all: Vec<Arc<Take>> = cx.srv.mesh.as_ref().unwrap().shard.takes.lock().unwrap().values().filter(|t| t.into == into).cloned().collect();
+        while !all.iter().all(|t| t.over()) {
+            if Instant::now() > end {
+                return err(46, format!("{into} is still being filled"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            work::look()?;
+        }
+        return Ok(());
+    }
     let Some(t) = cx.srv.mesh.as_ref().unwrap().shard.takes.lock().unwrap().get(id).cloned() else { return err(117, format!("this server does not know of the move {id}")) };
     let upto = opt_int(cx.body, "upto", 0) as u64;
     let end = Instant::now() + Duration::from_millis(opt_int(cx.body, "most", 1000) as u64);
@@ -361,7 +374,7 @@ impl Take {
                 o.str("$db", db);
             });
             let h = own.hosts()[0].clone();
-            own.send(&h, &body, &[("documents", now)])?.answer(LONG).and_then(mesh::good).and_then(shard::no_write_error)?;
+            own.send(&h, &body, &[("documents", now)])?.answer(LONG).and_then(mesh::good).and_then(shard::no_write_error).map_err(|e| if e.code == 11000 { Err { code: 125, ..e } } else { e })?;
             let mut s = self.st.lock().unwrap();
             s.docs += count;
             s.bytes += n as i64;
