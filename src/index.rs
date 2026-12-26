@@ -427,10 +427,13 @@ impl Def {
                         }
                     }
                     (ARRAY, Some((s, rest))) if seg_index(s).is_some_and(|i| iter(p.e.v).nth(i).is_some() && !iter(p.e.v).any(|x| x.t == DOC && get(x.v, s).is_some())) => {
-                        p.e = iter(p.e.v).nth(seg_index(s).unwrap()).unwrap();
+                        p.e = El { key: b"\0", ..iter(p.e.v).nth(seg_index(s).unwrap()).unwrap() };
                         p.rest = rest;
+                        if rest.is_empty() && p.e.t == ARRAY && is_empty(p.e.v) {
+                            p.e = El { t: UNDEF, key: b"", v: b"" };
+                        }
                     }
-                    // key b"\0" marks an array's own item: not expanded again
+                    // key b"\0" marks an array's own item, or one taken by its place: not expanded again
                     (ARRAY, _) if p.e.key != b"\0" || !p.rest.is_empty() => {
                         if array.is_some_and(|a| a.v.as_ptr() != p.e.v.as_ptr()) {
                             return err(171, format!("cannot index parallel arrays [{}] [{}]", String::from_utf8_lossy(p.e.key), String::from_utf8_lossy(array.unwrap().key)));

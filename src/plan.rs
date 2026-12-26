@@ -257,7 +257,12 @@ fn candidate<'a>(i: &'a Index, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) ->
         };
         let mut iv: Option<(Vec<Iv>, _)> = None;
         let numbered = path.segs.iter().any(|s| crate::query::seg_index(s).is_some());
+        // a list that is itself an item, taken by its place, is one key as a whole
+        let whole = path.segs.len() > 1 && path.segs.last().is_some_and(|s| crate::query::seg_index(s).is_some());
         for p in ps.iter().filter(|p| p.path == path.s) {
+            if whole && p.elem.is_some_and(|e| e.1 == path.segs.len()) {
+                continue;
+            }
             // "0" may be an item's place or a field that the items lack, and an index has only one of the two
             if numbered && p.p.test(&El::MISSING) {
                 continue;
