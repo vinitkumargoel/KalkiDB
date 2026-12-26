@@ -1331,7 +1331,7 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if before == after {
         o.str("note", "all indexes already exist");
-    } else if after - before < specs.len() {
+    } else if after < before + specs.len() {
         o.str("note", "index already exists");
     }
     Ok(())
