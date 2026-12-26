@@ -89,12 +89,12 @@ Run it with `tests/bench/run.py`; its first lines say how.
 
 ## What it doesn't do
 
-- **One server only.** `--replSet` starts a replica set of one member, which is what transactions, change streams and the
-  oplog need. Sets with several members and sharding are not supported, so there is no standby: use `mongodump` for backups.
+- **No sharding.** Replica sets work (`--replSet`, with `--keyFile` when users sign in), and
+  [docs/replication.md](docs/replication.md) lists where they differ from MongoDB's. A MongoDB server cannot be a member of one.
 - **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
   documents with one extra index took 2.1 seconds and 45 MB.
 - **Stages:** `$merge`, `$out`, `$graphLookup`, `$bucketAuto`, `$geoNear`. **Accumulators:** `$median`, `$percentile`.
-- **Indexes:** text and geo.
+- **Indexes:** geo. Text search works, but not yet its scores.
 - `$exp`, `$ln`, `$log`, `$log10` and `$pow` of Decimal128 values are worked out at double precision; everything else is exact.
 - No compression of data files.
 - At most 512 GB of data files.
