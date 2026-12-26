@@ -144,7 +144,11 @@ pub fn check_id(e: &El, at: &str) -> Res<()> {
         return err(TYPE, format!("BSON field '{at}' is the wrong type '{}', expected type 'object'", type_name(e.t)));
     }
     let mut id = None;
-    for x in iter(e.v) {
+    for (i, x) in iter(e.v).enumerate() {
+        // whoever looks one up later takes the first
+        if iter(e.v).take(i).any(|y| y.key == x.key) {
+            return err(40413, format!("BSON field '{at}.{}' is a duplicate field", String::from_utf8_lossy(x.key)));
+        }
         match x.key {
             b"id" => id = Some(x).filter(|x| x.t != NULL),
             b"uid" if x.t != NULL => check_uid(&x, &format!("{at}.uid"))?,
@@ -396,7 +400,11 @@ fn named<'a>(cx: &Cx<'a>, of: &str) -> Res<Vec<El<'a>>> {
 }
 /// A session's id as cursors remember it.
 fn raw_id<'a>(s: &El<'a>) -> &'a [u8] {
-    get(s.v, b"id").map_or(&[], |i| i.v)
+    get(s.v, b"id").filter(|i| i.t == BIN).map_or(&[], |i| i.v)
+}
+/// The bytes of that id themselves.
+fn uuid_of(id: &[u8]) -> &[u8] {
+    id.get(5..).unwrap_or_default()
 }
 /// Stops what sessions are doing: running commands, cursors, transactions.
 fn stop(cx: &Cx, cursor: &dyn Fn(&[(String, String)], &[u8]) -> bool, open: &dyn Fn(&Key) -> bool) {
@@ -427,7 +435,7 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return Ok(());
     }
     if cx.name == "endSessions" {
-        all.iter().for_each(|s| seen::end(cx, &raw_id(s)[5..]));
+        all.iter().for_each(|s| seen::end(cx, uuid_of(raw_id(s))));
         // cursors stay until they have been idle for long
         keys.iter().for_each(|k| cx.srv.db.sessions.forget(k));
         return Ok(());
@@ -439,7 +447,7 @@ pub fn refresh(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let of = "refreshSessions.refreshSessionsFromClient";
     let all = named(cx, of)?;
     all.iter().try_for_each(|s| check_id(s, of))?;
-    all.iter().for_each(|s| seen::note(cx, &raw_id(s)[5..]));
+    all.iter().for_each(|s| seen::note(cx, uuid_of(raw_id(s))));
     Ok(())
 }
 /// killAllSessions, for some users or everybody, and killAllSessionsByPattern.
@@ -488,7 +496,7 @@ pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if who.is_empty() && !(all.is_empty() || pattern) {
         return Ok(());
     }
-    let hit = |uid: &[u8], id: &[u8]| who.is_empty() || who.iter().any(|(u, i)| *u == uid && i.as_ref().is_none_or(|i| i[5..] == *id));
-    stop(cx, &|users, id| hit(&txn::user_of(users), &id[5.min(id.len())..]), &|k| hit(&k[16..], &k[..16]));
+    let hit = |uid: &[u8], id: &[u8]| who.is_empty() || who.iter().any(|(u, i)| *u == uid && i.as_ref().is_none_or(|i| *uuid_of(i) == *id));
+    stop(cx, &|users, id| hit(&txn::user_of(users), uuid_of(id)), &|k| hit(&k[16..], &k[..16]));
     Ok(())
 }

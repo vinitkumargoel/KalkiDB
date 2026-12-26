@@ -1101,6 +1101,11 @@ impl Repl {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+/// So many seconds from now, which a client chose.
+fn after(secs: i64) -> Res<Instant> {
+    const MOST: i64 = 100 * 365 * 86_400;
+    if secs > MOST { bad(format!("{secs} seconds are too many: {MOST} at most")) } else { Ok(Instant::now() + Duration::from_secs(secs.max(0) as u64)) }
+}
 pub fn stepdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let force = opt_bool(cx.body, "force", false);
@@ -1117,6 +1122,7 @@ pub fn stepdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if secs < wait {
         return bad("stepdown period must be longer than secondaryCatchUpPeriodSecs");
     }
+    let until = after(secs)?;
     let mut st = r.lock();
     if st.kept.config.is_none() {
         return none();
@@ -1124,7 +1130,6 @@ pub fn stepdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if st.role != Role::Primary {
         return err(NOT_PRIMARY, format!("not primary so can't step down; current state is {}", st.role.name()));
     }
-    let until = Instant::now() + Duration::from_secs(secs as u64);
     let end = Instant::now() + Duration::from_secs(wait as u64);
     let next = loop {
         // close behind: hold the writes back for a moment, and it will be level
@@ -1190,6 +1195,7 @@ pub fn stepup(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 pub fn freeze(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let secs = cx.arg.as_i64().unwrap_or(0);
+    let until = if secs > 0 { Some(after(secs)?) } else { None };
     let mut st = r.lock();
     if st.kept.config.is_none() {
         return none();
@@ -1205,7 +1211,7 @@ pub fn freeze(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     } else if secs == 1 {
         o.str("warning", "you really want to freeze for only 1 second?");
     }
-    st.frozen = (secs > 0).then(|| Instant::now() + Duration::from_secs(secs as u64));
+    st.frozen = until;
     r.news.notify_all();
     Ok(())
 }

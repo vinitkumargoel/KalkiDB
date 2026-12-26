@@ -869,7 +869,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         srv.ops.lock().unwrap().insert(id, Arc::new(i));
         Some(Listed(srv, id))
     } else {
-        cx.run.budget = BUDGET;
+        cx.run.budget = work::share(BUDGET);
         None
     };
     USED.with_borrow_mut(|u| *u = None);
@@ -3317,6 +3317,8 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.check_stmts(many)?;
     if many == 1 {
         work::lone();
+    } else {
+        work::several()?;
     }
     let mut docs = docs.enumerate().peekable();
     let mut errs = WriteErrors::default();
@@ -3589,6 +3591,8 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     while let Some((i, s)) = all.next() {
         if i == 0 && all.peek().is_none() && !opt_bool(s, "multi", false) {
             work::lone();
+        } else {
+            work::several()?;
         }
         cx.parts += 1;
         let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
@@ -3697,6 +3701,8 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let many = opt_int(s, "limit", 0) != 1; // MongoDB takes what isn't a number for 0
         if i == 0 && all.peek().is_none() && !many {
             work::lone();
+        } else {
+            work::several()?;
         }
         let r = cx.meant("collectionUUID", &ns).and_then(|_| cx.vars(cx.body)).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n));
         if let Some(start) = start {
@@ -3720,12 +3726,13 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Checks what one statement of an update or delete asks for.
 pub fn statement(name: &str, s: &[u8]) -> Res<()> {
     let update = name == "update";
+    let multi = update && opt_bool(s, "multi", false);
     for e in iter(s) {
         match e.key {
             b"q" | b"hint" => {}
             b"u" | b"c" | b"multi" | b"upsert" | b"arrayFilters" | b"upsertSupplied" | b"sampleId" if update => {}
             b"sort" if update => {
-                if opt_bool(s, "multi", false) {
+                if multi {
                     return err(PARSE, "Cannot specify sort with multi=true");
                 }
             }

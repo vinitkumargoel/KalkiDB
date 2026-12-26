@@ -7,8 +7,9 @@ use crate::exec::now_ms;
 use crate::store::{READS, USES, WRITES};
 use crate::{params, status};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 
 pub fn spec(name: &str) -> Option<Spec> {
     use Need::*;
@@ -133,10 +134,32 @@ pub fn inside() {
 pub fn no_set(theirs: &'static str) -> &'static str {
     if INSIDE.load(Relaxed) { "transactions, retryable writes and change streams need a database that is opened with the option for transactions" } else { theirs }
 }
+/// Somebody hears the log, or is about to.
+static HEARD: AtomicBool = AtomicBool::new(false);
+/// Commands that run while nobody does.
+static UNHEARD: AtomicUsize = AtomicUsize::new(0);
 /// Who gets the lines of the log.
 pub fn hear(f: Option<Hears>) {
+    static ONE: Mutex<()> = Mutex::new(());
     inside();
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let some = f.is_some();
+    if some {
+        HEARD.store(true, SeqCst);
+        while UNHEARD.load(SeqCst) > 0 {
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
     *HEARS.lock().unwrap_or_else(|e| e.into_inner()) = f;
+    HEARD.store(some, SeqCst);
+}
+/// Runs a command whose caller has what a hearer may wait for, such as the lock of Python's interpreter. Any lock in here may
+/// belong to a thread that is telling a line, so nobody may hear it before the command has ended. None: somebody does already.
+pub fn unheard<T>(f: impl FnOnce() -> T) -> Option<T> {
+    UNHEARD.fetch_add(1, SeqCst);
+    let r = (!HEARD.load(SeqCst)).then(f);
+    UNHEARD.fetch_sub(1, SeqCst);
+    r
 }
 /// Writes a line where the operator sees it.
 pub fn tell(line: std::fmt::Arguments) {

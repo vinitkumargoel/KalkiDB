@@ -287,4 +287,152 @@ class Opening(Base):
         self.assertTrue(any("primary" in x for x in lines))
 
 
+def together(*work, seconds=2.0):
+    """Runs each function again and again on a thread of its own, for so long. Returns how often each ran."""
+    end, done, failed = time.monotonic() + seconds, [0] * len(work), []
+
+    def run(i):
+        try:
+            while time.monotonic() < end:
+                work[i]()
+                done[i] += 1
+        except Exception as e: failed.append(e)
+
+    all = [threading.Thread(target=run, args=(i,)) for i in range(len(work))]
+    [t.start() for t in all], [t.join() for t in all]
+    assert not failed, failed
+    return done
+
+
+def heard(client):
+    """Lines of the log come from any thread, while others are in the middle of short commands."""
+    c, lines = client.shore.birds, []
+
+    def hear(line):
+        lines.append(line)
+        time.sleep(.0002)  # lets other threads run while the engine waits for this
+
+    def switch():
+        sandpiperdb.log_to(hear)
+        time.sleep(.005)
+        sandpiperdb.log_to(None)
+
+    def speak():
+        client.admin.command("setParameter", check=False, wiredTigerConcurrentReadTransactions=len(lines) % 100 + 5)
+        client.admin.command("fsync", lock=True)
+        client.admin.command("fsyncUnlock")
+
+    short = lambda: (c.insert_one({}), c.find_one())
+    assert all(together(switch, switch, speak, speak, short, short))
+    sandpiperdb.log_to(hear)
+    n = len(lines)
+    assert all(together(speak, speak, short, short, seconds=1)) and len(lines) > n
+    sandpiperdb.log_to(None)
+
+
+def locked(client):
+    """Writes wait for fsyncUnlock, which another thread has to give."""
+    c = client.shore.birds
+    c.insert_one({"_id": 0, "n": 0})
+    for write in (lambda: c.insert_one({}), lambda: c.update_one({"_id": 0}, {"$inc": {"n": 1}}), lambda: c.delete_one({"_id": 1})):
+        client.admin.command("fsync", lock=True)
+        t = threading.Thread(target=write)
+        t.start()
+        t.join(.1)
+        assert t.is_alive()
+        assert c.find_one({"_id": 0}) is not None
+        client.admin.command("fsyncUnlock")
+        t.join()
+
+    def lock():
+        client.admin.command("fsync", lock=True)
+        time.sleep(.001)
+        client.admin.command("fsyncUnlock")
+
+    def transaction():
+        with client.start_session() as s, s.start_transaction():
+            c.find_one({"_id": 0}, session=s)
+            client.shore.others.insert_one({}, session=s)
+
+    client.shore.create_collection("others")
+    add = lambda: c.update_one({"_id": 0}, {"$inc": {"n": 1}})
+    done = together(lock, transaction, add, add, lambda: c.insert_many([{"g": 1} for _ in range(3000)]), lambda: c.delete_many({"g": 1}))
+    assert all(done), done
+    assert c.find_one({"_id": 0})["n"] == 1 + done[2] + done[3]
+    assert client.shore.others.count_documents({}) == done[1]
+
+
+def closed(client):
+    """A thread that closes the database waits for a long write to end. Short commands must not make all others wait with it."""
+    c = client.shore.birds
+    c.insert_many({"_id": i, "n": 0, "a": "x" * 50} for i in range(200_000))
+    left, turns = [], []
+
+    def quietly(f):
+        try: f()
+        except (InvalidOperation, OperationFailure): pass
+        left.append(time.monotonic())
+
+    all = [threading.Thread(target=quietly, args=(f,)) for f in (lambda: c.update_many({}, {"$inc": {"n": 1}}), client.close, lambda: client.shore.others.find_one({"_id": 1}))]
+    for t in all[:2]:
+        t.start()
+        time.sleep(.05)
+    turns.append(time.monotonic())
+    all[2].start()
+    while len(left) < 3:
+        time.sleep(.001)
+        turns.append(time.monotonic())
+    longest, whole = max(b - a for a, b in zip(turns, turns[1:])), turns[-1] - turns[0]
+    assert whole < .1 or longest < whole / 2, (longest, whole)
+
+
+def counted(client):
+    """Nothing is lost or done twice, whichever way a command goes; and other threads get their turns."""
+    c, others = client.shore.birds, client.shore.others
+    c.insert_many({"_id": i, "n": 0} for i in range(2000))
+    safe = c.with_options(write_concern=WriteConcern(j=True))
+    out = open(os.devnull, "wb", 0)
+
+    def add(to=c):
+        assert to.update_one({"_id": 1}, {"$inc": {"n": 1}}).modified_count == 1
+
+    def read():
+        for i in range(50): assert c.find_one({"_id": i})["_id"] == i
+        out.write(b"x")
+
+    work = [add, add, add, lambda: add(safe), lambda: others.insert_one({"a": 1}), lambda: others.insert_many([{"a": 1}, {"a": 1}]),
+            lambda: c.update_many({}, {"$inc": {"m": 1}}), lambda: list(c.find({"none": 1})), lambda: others.count_documents({"a": 1}, limit=3)]
+    done = together(*work)
+    assert all(done), done
+    assert c.find_one({"_id": 1}) == {"_id": 1, "n": sum(done[:4]), "m": done[6]}, done
+    assert others.count_documents({}) == done[4] + 2 * done[5]
+    assert c.count_documents({"m": done[6]}) == 2000
+    # without care for that, a loop with other short calls in it lets no other thread run for seconds
+    done = together(read, lambda: time.sleep(.001))
+    assert done[1] > 50, done
+    done = together(read, read, read, lambda: time.sleep(.001))
+    assert done[3] > 10, done
+
+
+def alone(name, transactions):
+    with tempfile.TemporaryDirectory() as dir, Client(dir + "/db", transactions) as client: globals()[name](client)
+
+
+class Threads(unittest.TestCase):
+    """Short commands run while they hold Python's lock. If one waited for a thread that needs it, this whole process would stand
+    still, and could not even say so: hence each test has a process of its own, and a limit."""
+
+    def limited(self, name, seconds=60):
+        env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.abspath(__file__))}
+        for transactions in (False, True) if name != "locked" else (True,):
+            with self.subTest(transactions=transactions):
+                r = subprocess.run([sys.executable, "-c", f"import test_package; test_package.alone({name!r}, {transactions})"], capture_output=True, text=True, env=env, timeout=seconds)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_log_and_short_commands(self): self.limited("heard")
+    def test_fsync_lock(self): self.limited("locked")
+    def test_close_during_a_long_write(self): self.limited("closed")
+    def test_totals_and_turns(self): self.limited("counted")
+
+
 if __name__ == "__main__": unittest.main()

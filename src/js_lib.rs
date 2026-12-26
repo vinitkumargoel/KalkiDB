@@ -972,9 +972,11 @@ fn table_set(js: &mut Js, this: Val, k: Val, v: Val, c: Class) -> R<Val> {
         t.list[i as usize].1 = v;
         return Ok(this);
     }
+    let n = mk.bytes();
     t.find.insert(mk, t.list.len() as u32);
     t.list.push((k, v));
-    js.grow(80)?;
+    t.bytes += n;
+    js.grow(80 + n)?;
     Ok(this)
 }
 fn table_get(js: &mut Js, this: Val, a: &Args, name: &str) -> R<Option<Val>> {
@@ -986,6 +988,7 @@ fn table_delete(js: &mut Js, this: Val, a: &Args) -> R<Val> {
     let k = map_key(js, a.at(js, 0));
     let t = table(js, this, "delete")?;
     let Some(i) = t.find.remove(&k) else { return Ok(Bool(false)) };
+    t.bytes -= k.bytes();
     t.list[i as usize] = (Hole, Hole);
     // gaps at the end can go without disturbing anybody walking the table
     while t.list.last().is_some_and(|e| e.0 == Hole) {
@@ -1015,6 +1018,7 @@ fn table_iter(js: &mut Js, this: Val, part: Part, name: &str) -> R<Val> {
 fn table_clear(js: &mut Js, this: Val, _: &Args) -> R<Val> {
     let t = table(js, this, "clear")?;
     t.find.clear();
+    t.bytes = 0;
     t.list.fill((Hole, Hole));
     Ok(Undef)
 }
@@ -1214,6 +1218,7 @@ pub static GLOBALS: &[Spec] = &[
     f("unescape", 1, js_text::unescape),
     f("__job", 1, |js, _, a| {
         let j = [a.at(js, 0), a.at(js, 1)];
+        js.grow(JOB)?;
         js.vm.jobs.push_back(j);
         Ok(Undef)
     }),

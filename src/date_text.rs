@@ -221,7 +221,10 @@ impl<'a> Reader<'a> {
         }
     }
     fn error(&mut self, what: &'static str) {
-        self.errors.push((self.from, what));
+        // each says more than 16 letters, so that with this many the message is too long to be given
+        if self.errors.len() <= work::MAX_VALUE / 16 {
+            self.errors.push((self.from, what));
+        }
     }
     /// The next number, of at most so many digits, and how many it has.
     fn digits(&mut self, max: usize) -> Option<(i64, usize)> {

@@ -276,15 +276,19 @@ impl Js<'_> {
         })
     }
     pub fn instance_of(&mut self, v: Val, c: Val) -> R<bool> {
-        let Obj(f) = c else { return self.no_class() };
-        let h = self.get(c, HAS_INSTANCE)?;
-        if h != Undef {
-            let r = self.call(h, c, &[v])?;
-            return Ok(self.truthy(r));
-        }
-        if let Kind::Bound(b) = &self.o(f).kind {
-            return self.instance_of(v, b.0);
-        }
+        let mut c = c;
+        // a bound function stands for the one it is bound to, which may be bound itself
+        let f = loop {
+            let Obj(f) = c else { return self.no_class() };
+            let h = self.get(c, HAS_INSTANCE)?;
+            if h != Undef {
+                let r = self.call(h, c, &[v])?;
+                return Ok(self.truthy(r));
+            }
+            let Kind::Bound(b) = &self.o(f).kind else { break f };
+            c = b.0;
+            self.work(1)?;
+        };
         if !self.callable(c) {
             let a = self.about();
             return self.type_error(format!("{a} is not a function"));

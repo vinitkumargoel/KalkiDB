@@ -401,7 +401,10 @@ impl Secure {
     /// certificate has been checked.
     pub fn take(&mut self, sock: &TcpStream, mut p: &[u8], t: &Tls, out: &mut Vec<u8>) -> io::Result<Option<Box<Cert>>> {
         while !p.is_empty() {
-            self.conn.read_tls(&mut p)?;
+            if self.conn.read_tls(&mut p)? == 0 {
+                // the client has said that nothing more comes, but went on
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             let r = self.conn.process_new_packets();
             if let Err(e) = r {
                 let _ = self.push(sock); // tells the client why

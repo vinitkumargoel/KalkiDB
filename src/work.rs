@@ -12,16 +12,21 @@ use std::time::Instant;
 const SLICE: i64 = 200_000;
 /// Units a network thread may spend on one command before it moves to the pool.
 const QUICK: i64 = 1_000_000;
+/// The same for a command that keeps other threads of an application from running.
+const BRIEF: i64 = 2_000;
 
 thread_local! {
     static LEFT: Cell<i64> = const { Cell::new(0) };
     /// Index keys the command has added and removed.
     static KEYED: Cell<[i64; 2]> = const { Cell::new([0; 2]) };
-    static SPENT: Cell<i64> = const { Cell::new(0) };
+    /// Units given out so far, those in LEFT included.
+    static GIVEN: Cell<i64> = const { Cell::new(0) };
     /// Why the command has to stop; 0 while it may go on.
     static STOP: Cell<i32> = const { Cell::new(0) };
     /// The command is on a network thread and has changed nothing yet.
     static MOVABLE: Cell<bool> = const { Cell::new(false) };
+    /// What commands may spend here while they can move.
+    static MOST: Cell<i64> = const { Cell::new(QUICK) };
     static ENDS: RefCell<Ends> = const { RefCell::new((None, vec![])) };
     /// Whether the command waits for a transaction, as currentOp shows it.
     static WAITS: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
@@ -55,9 +60,10 @@ type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
 /// Starts the account of a command. Any of the flags ends it early.
 pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool>>) {
-    LEFT.set(SLICE);
     KEYED.set([0; 2]);
-    SPENT.set(0);
+    let n = if movable { SLICE.min(MOST.get()) } else { SLICE };
+    LEFT.set(n);
+    GIVEN.set(n);
     STOP.set(0);
     MOVABLE.set(movable);
     LONE.set(false);
@@ -96,15 +102,35 @@ pub fn keyed(new: usize, gone: usize) {
 pub fn keys() -> [i64; 2] {
     KEYED.replace([0; 2])
 }
+/// Runs a command that gives up early, and makes one change at most.
+pub fn briefly<T>(f: impl FnOnce() -> T) -> T {
+    MOST.set(BRIEF);
+    let r = f();
+    MOST.set(QUICK);
+    r
+}
+/// Is the command one of those, and may it still move?
+pub fn brief() -> bool {
+    MOST.get() == BRIEF && MOVABLE.get()
+}
+/// What such a command may have of something that others on network threads have this much of.
+pub fn share(n: i64) -> i64 {
+    if MOST.get() == BRIEF { n / 10 } else { n }
+}
 /// The command will make one change at most, so that it waits before that or not at all.
 pub fn lone() {
     LONE.set(true);
+}
+/// It may make several.
+pub fn several() -> Res<()> {
+    if brief() { err(OFFLOAD, "") } else { Ok(()) }
 }
 /// The command is about to change something, outside a transaction.
 #[inline]
 pub fn change() -> Res<()> {
     if MOVABLE.get() {
         if !LONE.get() {
+            several()?;
             ROUNDS.set(true);
             ROUND.fetch_add(1, SeqCst);
             if OPEN.load(SeqCst) > 0 {
@@ -167,7 +193,7 @@ pub fn pool() -> Res<()> {
 /// Work done by the running command so far.
 #[inline]
 pub fn done() -> i64 {
-    SPENT.get() + SLICE - LEFT.get()
+    GIVEN.get() - LEFT.get()
 }
 /// Reports n units of work. False: stop, and let check() say why.
 #[inline]
@@ -190,10 +216,13 @@ fn ask() -> bool {
     if STOP.get() != 0 {
         return false;
     }
-    SPENT.set(done());
-    LEFT.set(SLICE);
+    let spent = done();
+    let most = if MOVABLE.get() { MOST.get() } else { i64::MAX };
+    let n = SLICE.min(most.saturating_sub(spent).max(0));
+    LEFT.set(n);
+    GIVEN.set(spent + n);
     let why = ENDS.with_borrow(|(deadline, flags)| {
-        if MOVABLE.get() && SPENT.get() > QUICK {
+        if spent > most {
             OFFLOAD
         } else if deadline.is_some_and(|d| Instant::now() >= d) {
             TIMEOUT

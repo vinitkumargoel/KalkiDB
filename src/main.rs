@@ -151,6 +151,7 @@ mod upkeep;
 mod users;
 mod vector;
 mod web;
+mod whole;
 mod window;
 mod window_parse;
 mod work;
