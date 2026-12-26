@@ -115,8 +115,10 @@ function hover(box, px) {
 const plot = (k, title) => `<section><h2>${title}</h2><div class="chart" data-chart="${k}"><svg role="img" aria-label="${title}, reads and writes"></svg><div class="tip" hidden></div></div></section>`;
 
 // ---- what changes while one looks ----
-async function pollNow() {
-  const r = await own("now"), v = new DataView(r.v.bytes.buffer, 5), all = Array.from({ length: POINT }, (_, i) => v.getFloat64(8 * i, true)), before = D.now;
+/** `first` is what has to be applied before this: pollPast fills D.live only while it is empty. */
+async function pollNow(first) {
+  const r = await own("now"); await first;
+  const v = new DataView(r.v.bytes.buffer, 5), all = Array.from({ length: POINT }, (_, i) => v.getFloat64(8 * i, true)), before = D.now;
   D.now = { ...r, all, at: performance.now() };
   if (!before || r.up < before.up) return;
   const secs = Number(r.up - before.up) / 1000;
@@ -207,8 +209,13 @@ const building = (place, key) => D.building.has(`${place} ${nameOf(key)}`);
 
 // ---- collections ----
 const HIDDEN = new Set(["admin", "config", "local"]);
+/** The databases' names, admin, config and local last. D.stale: a pipeline may have made a database since these were read. */
+async function loadNames() {
+  D.dbs = (await look("admin", { listDatabases: 1, nameOnly: true, authorizedDatabases: true })).databases.map(d => d.name).sort((a, b) => HIDDEN.has(a) - HIDDEN.has(b) || (a < b ? -1 : 1));
+  D.stale = false;
+}
 async function loadDbs() {
-  D.dbs = (await look("admin", { listDatabases: 1, authorizedDatabases: true })).databases.map(d => d.name).sort((a, b) => HIDDEN.has(a) - HIDDEN.has(b) || (a < b ? -1 : 1));
+  await loadNames();
   if (!D.dbs.includes(S.db)) [S.db, S.coll] = [D.dbs.find(d => !HIDDEN.has(d)) || "", ""];
   if (S.db) D.open.add(S.db);
   if (D.dbs.length <= 8) D.dbs.filter(d => !HIDDEN.has(d)).forEach(d => D.open.add(d));
@@ -239,8 +246,8 @@ const LOAD = {
   },
   pipeline: async () => {},
   indexes: async () => {
-    const stats = await may(list(S.db, { aggregate: S.coll, pipeline: [{ $indexStats: {} }], cursor: { batchSize: 200 } }));
-    D.ix = (await list(S.db, { listIndexes: S.coll, cursor: { batchSize: 200 } })).map(i => ({ ...i, uses: stats?.find(s => s.name === i.name)?.accesses.ops, size: D.stats?.indexSizes?.[i.name] }));
+    const [stats, all] = await Promise.all([may(list(S.db, { aggregate: S.coll, pipeline: [{ $indexStats: {} }], cursor: { batchSize: 200 } })), list(S.db, { listIndexes: S.coll, cursor: { batchSize: 200 } })]);
+    D.ix = all.map(i => ({ ...i, uses: stats?.find(s => s.name === i.name)?.accesses.ops, size: D.stats?.indexSizes?.[i.name] }));
   },
   details: async () => D.info = (await list(S.db, { listCollections: 1, filter: { name: S.coll }, cursor: {} }))[0],
 };
@@ -272,7 +279,7 @@ const charts = () => `<div class="two">${plot("ops", "Operations per second")}${
 const role = () => ME.set ? D.hello?.isWritablePrimary ? ` · primary of ${esc(ME.set)}` : ` · member of ${esc(ME.set)}` : "";
 const V = {
   overview: {
-    load: async () => { D.hello = await look("admin", { hello: 1 }); await pollPast(); await pollNow(); await Promise.all([pollOps(), pollTop(), may(loadSlow())]) },
+    load: async () => { const past = pollPast(); await Promise.all([look("admin", { hello: 1 }).then(r => D.hello = r), past, pollNow(past), pollOps(), pollTop(), may(loadSlow())]) },
     html: () => head("Overview", `${esc(address())}${role()}${D.now ? ` · <span id="up">${up()}</span>` : ""}`, `<div class="seg" role="group" aria-label="Time range">${Object.entries(RANGES).map(([k, r]) => `<button type="button" data-act="range" data-arg="${k}" aria-pressed="${S.range === k}">${r[0]}</button>`).join("")}</div>${S.range === "live" ? btn("pause", S.paused ? "Resume" : "Pause") : ""}`)
       + (missing().length ? alert(`<b>${many(missing().length, "slow query")} would be faster with an index.</b> The slowest took ${num(Math.max(...missing().map(s => s.max)))} ms. <a href="#slow-queries">Show slow queries</a>`, "warn") : "")
       + `<div class="tiles" id="tiles">${tiles()}</div>${charts()}<div class="two"><section><h2>Busiest collections</h2><div id="hot">${hot()}</div></section><section><h2>Running now</h2><div id="ops">${opsTable(true)}</div></section></div>`,
@@ -293,7 +300,7 @@ const V = {
     show: () => { put("conns", connTable()); put("ops", opsTable()) },
   },
   users: {
-    load: async () => { D.users = (await look("admin", { usersInfo: { forAllDBs: true } })).users; if (!D.dbs.length) await may(loadDbs()) },
+    load: async () => { const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null]); D.users = r.users },
     html: () => head("Users", "The same users sign in here, in mongosh and in your programs.", btn("adduser", "Add user", "main"))
       + (ME.auth ? "" : alert("<b>This server doesn't ask for a sign-in,</b> so users make no difference yet. Create one who may do everything, then start the server with --auth.", "warn"))
       + table(["User", "Database", "May do", ""], (D.users || []).map((u, i) => { const me = u.user === ME.user && u.db === ME.db; return `<tr><td><b>${esc(u.user)}</b>${me ? ' <span class="help">you</span>' : ""}</td><td>${esc(u.db)}</td><td>${u.roles.map(r => esc(r.role === "root" ? "Everything (root)" : `${r.role} on ${r.db}`)).join(", ") || '<span class="help">Nothing</span>'}</td><td class="n">${btn("password", "Change password", "small", i)} ${me ? "" : btn("deluser", "Delete", "small danger", i)}</td></tr>` }), "There are no users yet."),
@@ -301,10 +308,10 @@ const V = {
   replication: { load: loadReplication, html: replication },
   server: {
     load: async () => {
-      if (!D.dbs.length) await may(loadDbs());
-      const [host, opts, disk, log, tls] = await Promise.all([may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null, may(look("admin", { getLog: "global" })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null]);
-      const sizes = await may(look("admin", { listDatabases: 1 }));
-      Object.assign(D, { host, opts, disk, tls: tls?.security, used: sizes?.totalSize, log: log?.log.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean).reverse() });
+      // dbStats tells of the disk, and needs the name of a database that this user may read
+      const known = !D.dbs.length || D.stale ? may(loadNames()) : null, onDisk = Promise.resolve(known).then(() => D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null);
+      const [all, host, opts, disk, log, tls] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, may(look("admin", { getLog: "global" })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null]);
+      Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, log: log?.log.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean).reverse() });
     },
     html: () => head("Server", `SandpiperDB ${esc(ME.version)}, speaks the MongoDB 9.0 protocol`)
       + `<div class="two"><section><h2>This server</h2>${facts([["Address", esc(address())], D.opts && ["Data folder", esc(D.opts.parsed.storage?.dbPath || "")], D.disk && ["Disk", `${D.used != null ? `${size(D.used)} used by the database, ` : ""}${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} free of ${size(D.disk.fsTotalSize)}`], D.host && ["Machine", `${many(D.host.system.numCores, "core")}, ${size(Number(D.host.system.memLimitMB) * 1048576)} of memory, ${esc(D.host.os.name)} ${esc(D.host.os.version)}`],
@@ -535,6 +542,7 @@ const FORMS = {
       put("piped", '<p class="help">Running.</p>');
       const { cursor } = await cmd(S.db, { aggregate: S.coll, pipeline, cursor: { batchSize: 20 }, maxTimeMS: READ_TIME });
       D.piped = { docs: cursor.firstBatch };
+      if (/\$(out|merge)\b/.test(S.pipe)) D.stale = true;
       if (Number(cursor.id)) may(cmd(S.db, { killCursors: S.coll, cursors: [cursor.id] }));
     } catch (e) { D.piped = { err: e.code === 50 ? `This took longer than ${READ_TIME / 1000} seconds and was stopped.` : e.message } }
     put("piped", piped());
