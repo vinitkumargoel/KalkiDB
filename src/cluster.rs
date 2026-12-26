@@ -192,7 +192,7 @@ impl<'a> Boss<'a> {
             put_majority(o);
             o.str("$db", "config");
         });
-        shard::call(&self.own, &d, SHORT).and_then(|d| shard::no_write_error(d.clone()).map(|_| d))
+        self.own.ask(&d, SHORT).and_then(|d| shard::no_write_error(d.clone()).map(|_| d))
     }
     pub fn write(&self, w: &Edit) -> Res<i64> {
         self.run(|o| w.put(o)).map(|d| opt_int(&d, "n", 0))
@@ -285,7 +285,7 @@ impl<'a> Boss<'a> {
                 }
                 o.str("$db", if end { "admin" } else { "config" });
             });
-            shard::call(&self.own, &d, SHORT).and_then(|d| shard::no_write_error(d.clone()).map(|_| d))
+            self.own.ask(&d, SHORT).and_then(|d| shard::no_write_error(d.clone()).map(|_| d))
         };
         if let Some((ns, id)) = guard {
             let q = doc(|o| {

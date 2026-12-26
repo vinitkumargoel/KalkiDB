@@ -7,7 +7,7 @@ use crate::err::*;
 use crate::mesh::{self, Set};
 use crate::oplog::{self, SessionPart, doc};
 use crate::route::Key;
-use crate::shard::{self, RANGES, call, put_majority};
+use crate::shard::{self, RANGES, put_majority};
 use crate::{state, work};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -264,7 +264,8 @@ impl Take {
                 s.steady = true;
                 self.cv.notify_all();
             }
-            if s.upto > 0 && at >= s.upto && ids.is_empty() {
+            // a promise is of what comes before its time: the last write itself may still be on its way
+            if s.upto > 0 && at > s.upto && ids.is_empty() {
                 break;
             }
         }
@@ -422,8 +423,7 @@ impl Take {
                 LONG,
             )?;
         }
-        call(
-            own,
+        own.ask(
             &doc(|o| {
                 o.str("delete", self.here().1);
                 let a = o.begin_el(ARRAY, b"deletes");
@@ -514,8 +514,7 @@ fn at_seg(log: &crate::log::Log, ts: u64) -> u64 {
 /// Puts a document in the place of the one with its _id.
 pub fn put(at: &Arc<Set>, db: &str, coll: &str, d: &[u8], majority: bool) -> Res<()> {
     let id = get(d, b"_id").unwrap_or(El::MISSING);
-    call(
-        at,
+    at.ask(
         &doc(|o| {
             o.str("update", coll);
             let a = o.begin_el(ARRAY, b"updates");
@@ -537,8 +536,7 @@ pub fn put(at: &Arc<Set>, db: &str, coll: &str, d: &[u8], majority: bool) -> Res
     .and_then(shard::no_write_error)
 }
 fn remove(own: &Arc<Set>, range: &str) -> Res<()> {
-    call(
-        own,
+    own.ask(
         &doc(|o| {
             o.str("delete", RANGES.split_once('.').unwrap().1);
             let a = o.begin_el(ARRAY, b"deletes");
