@@ -26,17 +26,17 @@ some options are refused or some answers differ. What isn't supported is refused
 | Other commands | 67 | 11 | 0 | 1,578 of 1,609 |
 | Query and projection operators | 34 | 3 | 0 | 675 of 680 |
 | Update operators | 22 | 1 | 0 | 831 of 834 |
-| Aggregation stages | 31 | 12 | 0 | 569 of 590 |
+| Aggregation stages | 30 | 13 | 0 | 568 of 590 |
 | Accumulators | 12 | 13 | 0 | 341 of 380 |
 | Window functions | 36 | 0 | 0 | 567 of 567 |
 | Expression operators | 1 | 132 | 37 | 2,269 of 4,102 |
 | Aggregation variables | 3 | 2 | 2 | 10 of 16 |
-| Index types and options | 13 | 5 | 0 | 484 of 492 |
-| Collection types, validation and collation | 15 | 3 | 0 | 533 of 540 |
+| Index types and options | 13 | 5 | 0 | 486 of 494 |
+| Collection types, validation and collation | 16 | 2 | 0 | 535 of 540 |
 | BSON types | 13 | 12 | 0 | 445 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 17 | 3 | 1 | 855 of 930 |
-| **Total** | **319** | **199** | **40** | **10,303 of 12,364** |
+| Large features and tools | 16 | 4 | 1 | 854 of 930 |
+| **Total** | **318** | **200** | **40** | **10,305 of 12,366** |
 
 ## Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 
