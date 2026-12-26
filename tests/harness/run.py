@@ -2,7 +2,6 @@
 """Runs the same operations on our server and on a real MongoDB, and counts the features that give the same answers.
 README.md says how to use it and how to write cases."""
 import argparse, collections, concurrent.futures, importlib, json, math, multiprocessing, os, random, signal, sys, threading, time, traceback
-os.environ["SANDPIPERDB_UNSAFE_SHARDING"] = "1"   # the server refuses to shard without it, for now
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [HERE]; sys.dont_write_bytecode = True
 import lib
 from servers import Lab
