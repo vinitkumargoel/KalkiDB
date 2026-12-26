@@ -271,7 +271,10 @@ impl Pipe {
         let mut ops: Vec<Op> = vec![];
         let mut it = stages.into_iter();
         let mut fast = Fast::new(it.as_slice());
-        while let Some(s) = it.next() {
+        while let Some(mut s) = it.next() {
+            if let Stage::Match(m) = &mut s {
+                m.quick_first();
+            }
             let w = match &s {
                 Stage::Limit(n) | Stage::Skip(n) => Work::Left(*n),
                 Stage::Count(_) => Work::Left(0),

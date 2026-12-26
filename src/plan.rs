@@ -1183,7 +1183,11 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             })
             .cloned()
             .collect();
-        (!v.is_empty() && (0..b.i.def.key.len()).all(|n| b.i.readable(n, w.nulls).is_some())).then(|| Box::new(M::And(v)))
+        (!v.is_empty() && (0..b.i.def.key.len()).all(|n| b.i.readable(n, w.nulls).is_some())).then(|| {
+            let mut m = Box::new(M::And(v));
+            m.quick_first();
+            m
+        })
     };
     let sorted = !sorts || b.sorted.is_some();
     let near = b.near.clone().filter(|_| near && !sorts);
