@@ -227,7 +227,7 @@ fn by_value(m: &M, whole: bool) -> bool {
     let scalar = |x: &Ex| matches!(x, Ex::Const(v) if !matches!(v.t, NULL | UNDEF | MISSING | ARRAY | DOC));
     match m {
         M::False => true,
-        M::And(v) | M::Or(v) => v.iter().all(|m| by_value(m, whole)),
+        M::And(v) | M::Or(v) | M::Xor(v) => v.iter().all(|m| by_value(m, whole)),
         M::Not(m) => by_value(m, whole),
         M::Path(_, P::Elem(m)) => by_value(m, whole),
         M::Path(_, P::Exists | P::Type(_)) => !whole,
@@ -246,7 +246,7 @@ fn by_value(m: &M, whole: bool) -> bool {
 /// Is there no test in it for the type of a field or for having it?
 fn typeless(m: &M) -> bool {
     match m {
-        M::And(v) | M::Or(v) => v.iter().all(typeless),
+        M::And(v) | M::Or(v) | M::Xor(v) => v.iter().all(typeless),
         M::Not(m) | M::Path(_, P::Elem(m)) => typeless(m),
         M::Path(_, P::Exists | P::Type(_)) => false,
         _ => true,
@@ -310,7 +310,7 @@ pub fn meet(a: &str, b: &str) -> bool {
 fn reads(m: &M, out: &mut Vec<String>) -> bool {
     match m {
         M::True | M::False => true,
-        M::And(v) | M::Or(v) => v.iter().all(|m| reads(m, out)),
+        M::And(v) | M::Or(v) | M::Xor(v) => v.iter().all(|m| reads(m, out)),
         M::Not(m) => reads(m, out),
         M::Path(p, _) => {
             out.push(p.s.clone());

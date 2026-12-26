@@ -101,9 +101,7 @@ impl Def {
         if let Some(c) = self.rule {
             o.doc("collation", &c.to_doc());
         }
-        if !self.extra.is_empty() {
-            iter(&self.extra).for_each(|e| o.el(&e));
-        }
+        iter(&self.extra).for_each(|e| o.el(&e));
         match &self.kind {
             Kind::Text(t) => t.spec.write(&mut o),
             Kind::Wild(w) => {

@@ -49,7 +49,7 @@ impl Find {
 pub fn aim(d: &Data, m: &mut M) -> Res<()> {
     fn go(m: &mut M, spec: &Arc<Spec>) -> Res<()> {
         match m {
-            M::And(v) | M::Or(v) => v.iter_mut().try_for_each(|m| go(m, spec)),
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter_mut().try_for_each(|m| go(m, spec)),
             M::Text(f) if !f.on.as_ref().is_some_and(|x| Arc::ptr_eq(&x.0, spec)) => {
                 let q = text::Query::parse(&f.raw.el(), spec)?;
                 *f = Arc::new(Find { raw: f.raw.clone(), on: Some((spec.clone(), q)) });

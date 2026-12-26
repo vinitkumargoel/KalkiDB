@@ -43,6 +43,8 @@ pub enum M {
     False,
     And(Vec<M>),
     Or(Vec<M>),
+    /// Exactly one of them holds.
+    Xor(Vec<M>),
     Not(Box<M>),
     Path(Path, P),
     Expr(Box<Ex>),
@@ -156,7 +158,7 @@ fn one_order(m: M, near: bool) -> Res<M> {
     if near && nears(&m)? > 1 { bad("Too many geoNear expressions") } else { Ok(m) }
 }
 /// Operators that stand where a field name could; $expr and others only work on whole documents.
-const PLAIN: [&str; 11] = ["$and", "$or", "$nor", "$expr", "$comment", "$sampleRate", "$alwaysTrue", "$alwaysFalse", "$jsonSchema", "$where", "$text"];
+const PLAIN: [&str; 12] = ["$and", "$or", "$nor", "$_internalSchemaXor", "$expr", "$comment", "$sampleRate", "$alwaysTrue", "$alwaysFalse", "$jsonSchema", "$where", "$text"];
 fn level(f: &[u8], top: bool) -> Res<M> {
     let mut v = vec![];
     for e in iter(f) {
@@ -178,6 +180,11 @@ fn level(f: &[u8], top: bool) -> Res<M> {
                     return bad("text expression not allowed in nor");
                 }
                 v.push(M::Not(Box::new(all)));
+            }
+            // Mongoose passes it on
+            "$_internalSchemaXor" => {
+                let mut all = list(&e, top)?;
+                v.push(if all.len() == 1 { all.remove(0) } else { M::Xor(all) });
             }
             "$expr" => v.push(M::Expr(Box::new(expr::folding("Failed to optimize expression", || expr::parse(&e))?))),
             "$comment" => {}
@@ -806,6 +813,7 @@ impl M {
             M::False => false,
             M::And(v) => v.iter().all(|m| work::more(1 + root.v.len() / 1024) && m.test(root)),
             M::Or(v) => v.iter().any(|m| work::more(1 + root.v.len() / 1024) && m.test(root)),
+            M::Xor(v) => v.iter().filter(|m| work::more(1 + root.v.len() / 1024) && m.test(root)).take(2).count() == 1,
             M::Not(m) => !m.test(root),
             M::Path(p, pred) => match &p.segs[..] {
                 [] => pred.one(root),
@@ -847,6 +855,15 @@ impl M {
                 }
                 Ok(false)
             }
+            M::Xor(v) => {
+                let mut one = false;
+                for m in cheap_first(v) {
+                    if m.check(doc)? && std::mem::replace(&mut one, true) {
+                        return Ok(false);
+                    }
+                }
+                Ok(one)
+            }
             M::Not(m) => Ok(!m.check(doc)?),
             m => Ok(m.matches(doc)),
         }
@@ -854,7 +871,7 @@ impl M {
     pub fn has_expr(&self) -> bool {
         match self {
             M::Expr(_) | M::Where(_) => true,
-            M::And(v) | M::Or(v) => v.iter().any(M::has_expr),
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(M::has_expr),
             M::Not(m) => m.has_expr(),
             _ => false,
         }
@@ -862,7 +879,7 @@ impl M {
     fn texts(&self) -> usize {
         match self {
             M::Text(_) => 1,
-            M::And(v) | M::Or(v) => v.iter().map(M::texts).sum(),
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter().map(M::texts).sum(),
             _ => 0,
         }
     }
@@ -870,14 +887,14 @@ impl M {
     pub fn aimed(&self) -> bool {
         match self {
             M::Text(f) => f.query().is_some(),
-            M::And(v) | M::Or(v) => v.iter().any(M::aimed),
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(M::aimed),
             _ => false,
         }
     }
     pub fn has_text(&self) -> bool {
         match self {
             M::Text(_) => true,
-            M::And(v) | M::Or(v) => v.iter().any(M::has_text),
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(M::has_text),
             _ => false,
         }
     }
@@ -885,7 +902,7 @@ impl M {
     pub fn computes(&self) -> bool {
         match self {
             M::Expr(_) => true,
-            M::And(v) | M::Or(v) => v.iter().any(M::computes),
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(M::computes),
             M::Not(m) => m.computes(),
             _ => false,
         }
@@ -893,7 +910,7 @@ impl M {
     fn has_near(&self) -> bool {
         match self {
             M::Near(_) => true,
-            M::And(v) | M::Or(v) => v.iter().any(M::has_near),
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(M::has_near),
             M::Not(m) | M::Path(_, P::Elem(m)) => m.has_near(),
             _ => false,
         }
@@ -924,6 +941,7 @@ impl M {
             M::False => M::False,
             M::And(v) => M::And(each(v)?),
             M::Or(v) => M::Or(each(v)?),
+            M::Xor(v) => M::Xor(each(v)?),
             M::Not(m) => M::Not(Box::new(m.renamed(f)?)),
             M::Path(p, x) => M::Path(Path::new(&f(&p.s)?), x.clone()),
             M::Expr(e) => M::Expr(Box::new(e.renamed(f)?)),
@@ -933,7 +951,7 @@ impl M {
     /// Roughly how many tests this makes on a document.
     pub fn weight(&self) -> usize {
         match self {
-            M::And(v) | M::Or(v) => v.iter().fold(1, |n, m| m.weight().saturating_add(n)),
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter().fold(1, |n, m| m.weight().saturating_add(n)),
             M::Not(m) => m.weight(),
             M::Schema(s) => s.weight(),
             M::Where(_) => 100,
@@ -1041,7 +1059,7 @@ pub fn plain(f: &El) -> Res<()> {
         match e.key {
             b"$expr" | b"$jsonSchema" => return err(224, format!("{} is not allowed in this context", key_str(e.key)?)),
             b"$where" | b"$text" => return bad(format!("{} is not allowed in this context", key_str(e.key)?)),
-            b"$and" | b"$or" | b"$nor" => iter(e.v).try_for_each(|x| plain(&x))?,
+            b"$and" | b"$or" | b"$nor" | b"$_internalSchemaXor" => iter(e.v).try_for_each(|x| plain(&x))?,
             _ => {}
         }
     }
@@ -1053,6 +1071,7 @@ impl M {
         match self {
             M::And(v) if items => v.iter().all(|m| m.takes(e, true)),
             M::Or(v) if items => v.iter().any(|m| m.takes(e, true)),
+            M::Xor(v) if items => v.iter().filter(|m| m.takes(e, true)).take(2).count() == 1,
             M::Not(m) if items => !m.takes(e, true),
             M::Path(p, pred) if items && p.segs.is_empty() => pred.test(e),
             m => m.test(e),
@@ -1096,7 +1115,7 @@ impl M {
     /// Replaces variables inside $expr with fixed values.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         match self {
-            M::And(v) | M::Or(v) => v.iter_mut().for_each(|m| m.bind(vars)),
+            M::And(v) | M::Or(v) | M::Xor(v) => v.iter_mut().for_each(|m| m.bind(vars)),
             M::Not(m) => m.bind(vars),
             M::Expr(e) => e.bind(vars),
             _ => {}

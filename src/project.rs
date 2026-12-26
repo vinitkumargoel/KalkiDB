@@ -123,7 +123,7 @@ pub fn names(path: &str) -> Res<()> {
     if path.len() > 400 && path.split('.').count() > 200 {
         return err(15, "FieldPath is too long");
     }
-    match path.split('.').find(|s| s.is_empty() || s.starts_with('$') || s.contains('\0')) {
+    match path.split('.').find(|s| s.is_empty() || expr::bad_dollar(s) || s.contains('\0')) {
         Some("") => err(15998, format!("{USE} be empty strings.")),
         Some(s) if s.contains('\0') => err(16411, format!("{USE} contain '{s}'.")),
         Some(s) => err(16410, format!("{USE} start with '$', given '{s}'.")),

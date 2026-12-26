@@ -652,9 +652,13 @@ pub fn write_whole(file: &Path, parts: &[&[u8]]) -> io::Result<()> {
 pub fn valid_db(db: &str) -> bool {
     !db.is_empty() && db.len() <= 63 && !db.contains(['/', '\\', '.', ' ', '"', '\0'])
 }
+/// Collections that anyone may write to although their names begin with "system.". That of users means something in admin only.
+pub fn plain_system(db: &str, name: &str) -> bool {
+    name == "system.js" || name == "system.users" && db != "admin"
+}
 pub fn valid_ns(ns: &str) -> bool {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    let system = name.starts_with("system.") && !matches!(name, "system.profile" | "system.js") && !(name.starts_with("system.resharding.") && crate::mesh::part() == crate::mesh::Part::Shard);
+    let system = name.starts_with("system.") && name != "system.profile" && !plain_system(db, name) && !(name.starts_with("system.resharding.") && crate::mesh::part() == crate::mesh::Part::Shard);
     valid_db(db) && !db.contains('$') && !name.is_empty() && !name.starts_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
 }
 /// Refuses names no collection may have.

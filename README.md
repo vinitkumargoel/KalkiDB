@@ -12,7 +12,7 @@ SandpiperDB is one program, written in Rust, that speaks the MongoDB 9.0 protoco
 - **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load.
 - **Light:** about 10 MB of its own memory with a million documents loaded, where MongoDB uses 611 MB.
 - **Compatible:** MongoDB's drivers, `mongosh`, `mongodump` and `mongorestore` work with it, and
-  12,401 of 12,457 test cases give the same answer as a real MongoDB.
+  12,465 of 12,520 test cases give the same answer as a real MongoDB.
 
 > **Beta.** A single server is ready for a trial beside MongoDB, not yet to replace it: nobody has run it in production.
 > Use data you have a copy of. [What to know first](#before-you-rely-on-it)
@@ -134,7 +134,7 @@ SQLite also runs on phones, Windows and Macs, and has two decades of use behind 
 | **Tools** | `mongosh`, `mongodump`, `mongorestore`, `mongoexport`, `mongoimport`, GridFS | |
 | **Sharding** | shards, config servers, routers, chunk moves, resharding, zones | new, so try it on a copy first; a cluster can't include MongoDB servers |
 
-Of the 558 features we test, 535 give MongoDB's answer in every case and 23 differ in part. None is missing.
+Of the 561 features we test, 538 give MongoDB's answer in every case and 23 differ in part. None is missing.
 [Every feature, what differs, and DocumentDB beside it](docs/compatibility.md)
 
 ## Before you rely on it

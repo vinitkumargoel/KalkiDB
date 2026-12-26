@@ -3,7 +3,7 @@
 Every feature is run on SandpiperDB and on a real MongoDB 9.0.9, and the full answers are compared, along with what is stored afterwards
 ([how](../tests/harness/README.md)). A feature **works** if every one of its cases gives MongoDB's answer. It is **partly** there if some do.
 
-12,401 of 12,457 cases give the same answer.
+12,465 of 12,520 cases give the same answer.
 
 | Area | Works | Partly | Not yet | Cases passed |
 | --- | ---: | ---: | ---: | ---: |
@@ -17,11 +17,12 @@ Every feature is run on SandpiperDB and on a real MongoDB 9.0.9, and the full an
 | Expression operators | 170 | 0 | 0 | 4,102 of 4,102 |
 | Aggregation variables | 7 | 0 | 0 | 16 of 16 |
 | Index types and options | 13 | 5 | 0 | 491 of 499 |
-| Collection types, validation and collation | 16 | 2 | 0 | 536 of 541 |
+| Collection types, validation and collation | 16 | 2 | 0 | 537 of 541 |
 | BSON types | 25 | 0 | 0 | 471 of 471 |
 | Users and security | 43 | 1 | 0 | 791 of 794 |
 | Large features and tools | 17 | 4 | 0 | 956 of 963 |
-| **Total** | **535** | **23** | **0** | **12,401 of 12,457** |
+| Moving an application (what breaks in practice) | 3 | 0 | 0 | 63 of 63 |
+| **Total** | **538** | **23** | **0** | **12,465 of 12,520** |
 
 ## What is only partly there
 

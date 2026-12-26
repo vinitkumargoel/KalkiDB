@@ -1082,8 +1082,11 @@ impl Log {
             std::process::abort();
         }
         self.fsyncs.fetch_add(1, Relaxed);
-        self.synced.store(upto, Release);
         self.safe_ts.fetch_max(ts, Release);
+        self.synced.store(upto, SeqCst);
+        // whoever flushed, those that wait for it hear of it from the sync thread
+        drop(self.want.lock().unwrap());
+        self.wake.notify_one();
     }
     /// The last flush, for a server that stops in good order.
     pub fn close(&self) {
@@ -1131,11 +1134,7 @@ impl Log {
         let mut told = 0;
         while !self.stop.load(Relaxed) {
             let g = self.want.lock().unwrap();
-            if *g <= self.synced() {
-                drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), |w| *w <= self.synced()).unwrap());
-            } else {
-                drop(g);
-            }
+            drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), |w| *w <= self.synced() && self.synced() == told).unwrap());
             if self.synced() < self.written() {
                 self.sync();
             }
@@ -1266,5 +1265,36 @@ impl Log {
     /// (bytes in files, bytes of live documents)
     pub fn usage(&self) -> (u64, u64) {
         self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).fold((0, 0), |(u, l), s| (u + s.used.load(Relaxed) as u64, l + s.live.load(Relaxed) as u64))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// A catalog change flushes the log itself. Those who wait for that flush must hear of it all the same.
+    #[test]
+    fn flushes_by_others_are_told() {
+        let dir = std::env::temp_dir().join(format!("sandpiperdb-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Log::open(dir.to_str().unwrap(), None, |_, _, _| {}, |_| {}).unwrap();
+        let (tell, told) = mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| log.sync_loop(|| tell.send(log.synced()).unwrap()));
+            for _ in 0..20 {
+                log.put(NOTE, 0, 0, &[5, 0, 0, 0, 0]).unwrap();
+                let upto = log.written();
+                log.sync();
+                let heard = (0..20).any(|_| told.recv_timeout(Duration::from_millis(100)).is_ok_and(|n| n >= upto));
+                if !heard {
+                    log.close();
+                }
+                assert!(heard, "nobody was told of a flush");
+            }
+            log.close();
+        });
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
