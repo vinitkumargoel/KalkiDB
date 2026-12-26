@@ -444,7 +444,7 @@ fn kind_of(cx: &Cx) -> Vec<u8> {
     o.end(all);
     o
 }
-fn hash_shape(s: &[u8]) -> String {
+pub fn hash_shape(s: &[u8]) -> String {
     hash::hex(&hash::sha256(s)).to_uppercase()
 }
 pub fn shape_hash(cx: &Cx) -> String {
@@ -457,8 +457,13 @@ pub fn hash_of(command: &[u8], ns: &str) -> Option<String> {
     let coll = if coll.is_empty() { "$cmd.aggregate" } else { coll };
     Some(hash_shape(&query_shape(name, db, coll, command)))
 }
+/// The shape of a kept query, which names its database.
+pub fn shape_of(command: &[u8]) -> Vec<u8> {
+    let name = iter(command).next().map(|e| String::from_utf8_lossy(e.key).into_owned()).unwrap_or_default();
+    query_shape(&name, opt_str(command, "$db").unwrap_or(""), opt_str(command, &name).unwrap_or("$cmd.aggregate"), command)
+}
 /// A query without its values.
-fn query_shape(name: &str, db: &str, coll: &str, b: &[u8]) -> Vec<u8> {
+pub fn query_shape(name: &str, db: &str, coll: &str, b: &[u8]) -> Vec<u8> {
     let mut o = vec![];
     let q = o.begin();
     let n = o.begin_el(DOC, b"cmdNs");
@@ -466,8 +471,13 @@ fn query_shape(name: &str, db: &str, coll: &str, b: &[u8]) -> Vec<u8> {
     o.str("coll", coll);
     o.end(n);
     o.str("command", name);
+    if name == "find" && get(b, b"filter").is_none() {
+        o.doc("filter", EMPTY);
+    }
     for e in iter(b) {
         match e.key {
+            // a distinct of everything is the same with and without its empty query
+            b"query" if e.t == DOC && is_empty(e.v) => {}
             b"filter" | b"query" if e.t == DOC => o.raw(DOC, e.key, &filter_shape(e.v)),
             b"key" => o.el(&e),
             b"projection" if e.t == DOC && !is_empty(e.v) => {

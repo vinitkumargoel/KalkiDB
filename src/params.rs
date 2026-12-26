@@ -37,9 +37,17 @@ pub static NEEDS_API: AtomicBool = AtomicBool::new(false);
 fn find(name: &str) -> Option<&'static Param> {
     ALL.binary_search_by(|p| p.name.cmp(name)).ok().map(|i| &ALL[i])
 }
+/// A number, or 1 and 0 for true and false.
+fn number(e: &El) -> Option<f64> {
+    if e.t == BOOL { Some(e.truthy() as i32 as f64) } else { e.is_num().then(|| e.as_f64()) }
+}
 impl Param {
     fn has(&self, c: char) -> bool {
         self.traits.contains(c)
+    }
+    /// Is it there only on servers for tests?
+    fn barred(&self) -> bool {
+        self.has('t') && !on("enableTestCommands")
     }
     fn get(&self) -> V<'static> {
         if let Some(v) = SET.read().unwrap().get(self.name) {
@@ -58,13 +66,20 @@ impl Param {
         let name = self.name;
         let refuse = |why: &str| bad(format!("Failed validating {name}: {why}"));
         if name == "logLevel" {
-            return match e.is_num().then(|| e.as_f64()) {
+            return match number(e) {
                 Some(n) if n > -1.0 && n < 2147483648.0 => Ok(V::i32((n as i32).min(5))),
                 _ => bad(format!("Invalid value for logLevel: logLevel: {}", crate::expr::json(e))),
             };
         }
         if self.kind == b'b' {
             return Ok(V::bool(e.truthy()));
+        }
+        if name == "automationServiceDescriptor" {
+            return match e.as_str() {
+                None => err(TYPE, format!("Value for parameter {name} must be of type 'string'")),
+                Some(s) if s.len() > 64 => err(15, format!("Value for parameter {name} must be no more than 64 bytes")),
+                Some(s) => Ok(V::str(s)),
+            };
         }
         if self.kind == b's' {
             return e.as_str().map(|s| V::str(s)).ok_or(()).or_else(|_| refuse("Unable to coerce value to correct type"));
@@ -73,7 +88,7 @@ impl Param {
         if !e.is_num() && e.t != BOOL {
             return refuse(if whole { "Unable to coerce value to integral type" } else { "Unable to coerce value to correct type" });
         }
-        let n = if e.t == BOOL { e.truthy() as i32 as f64 } else { e.as_f64() };
+        let n = number(e).unwrap_or(0.0);
         if self.kind == b'i' && !(-2147483648.0..2147483648.0).contains(&n) {
             return refuse("Out of bounds coercing to integral value");
         }
@@ -201,19 +216,29 @@ fn asked(d: &[u8], path: &str, out: &mut Vec<(String, i32)>) -> Res<()> {
     for e in iter(d) {
         let key = String::from_utf8_lossy(e.key);
         let part = if path.is_empty() { key.to_string() } else { format!("{path}.{key}") };
+        let whole = |part: &str| {
+            let why = match number(&e) {
+                None => "Unable to coerce value to integral type",
+                Some(n) if !n.is_finite() => "Unable to coerce NaN/Inf to integral type",
+                Some(n) if n.abs() >= 2147483648.0 => "Out of bounds coercing to integral value",
+                Some(n) if n <= -2.0 => return bad(format!("Expected {part} to be greater than or equal to -1, but found {}", n.trunc())),
+                Some(n) => return Ok(n.min(5.0) as i32),
+            };
+            bad(format!("Expected {part} to be safely cast to integer, but could not: {why}"))
+        };
         if key == "verbosity" {
-            if !e.is_num() {
-                return bad(format!("Expected {part} to be safely cast to integer, but could not: Unable to coerce value to integral type"));
-            }
-            let n = e.as_f64();
-            if n < -1.0 {
-                return bad(format!("Expected {part} to be greater than or equal to -1, but found {n}"));
-            }
-            out.push((path.into(), n.min(5.0) as i32));
+            out.push((path.into(), whole(&part)?));
         } else if get_path(levels().el().v, format!("{part}.verbosity").as_bytes()).is_none() {
             return bad(format!("Invalid component name {}", if path.is_empty() { format!("default.{part}") } else { part }));
         } else if e.t == DOC {
             asked(e.v, &part, out)?;
+        } else {
+            // a bare number is the part's own level
+            let shown = if path.is_empty() { format!("default.{part}") } else { part.clone() };
+            if !e.is_num() {
+                return bad(format!("Invalid type {}for component {shown}", type_name(e.t)));
+            }
+            out.push((part, whole(&shown)?));
         }
     }
     Ok(())
@@ -295,7 +320,7 @@ pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     let mark = o.len();
-    for p in ALL.iter().filter(|p| (all || get(cx.body, p.name.as_bytes()).is_some()) && at.is_none_or(|c| p.has(c))) {
+    for p in ALL.iter().filter(|p| (all || get(cx.body, p.name.as_bytes()).is_some()) && at.is_none_or(|c| p.has(c)) && !p.barred()) {
         let v = value(cx, p);
         if !details {
             o.raw(v.t, p.name.as_bytes(), &v.b);
@@ -322,6 +347,9 @@ pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for e in iter(cx.body).skip(1).filter(|e| !generic(e.key)) {
         let name = String::from_utf8_lossy(e.key);
         let Some(p) = find(&name) else { return err(72, format!("attempted to set unrecognized parameter [{name}], use help:true to see options ")) };
+        if p.barred() {
+            return err(72, format!("Server parameter: '{name}' is disabled"));
+        }
         if !p.has('r') {
             return err(20, format!("not allowed to change [{name}] at runtime"));
         }

@@ -511,6 +511,9 @@ fn id_index(d: &[u8], rule: Rule) -> Res<()> {
     if is_empty(key) {
         return err(67, "Index keys cannot be empty.");
     }
+    if opt_str(d, "name") == Some("") {
+        return err(67, format!("Error in specification {} :: caused by :: index name cannot be empty", json(d)));
+    }
     crate::spec::fields(d, key).map_err(|e| Err { msg: e.msg.rsplit(" :: caused by :: ").next().unwrap_or("").into(), ..e })?;
     if let Some(v) = get(d, b"v").filter(|v| !matches!(v.as_i64(), Some(1 | 2))) {
         return err(67, format!("Invalid index specification {}; cannot create an index with v={}", json(d), crate::expr::json(&v)));

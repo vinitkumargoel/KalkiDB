@@ -130,6 +130,10 @@ pub fn orderless(m: &M) -> Res<()> {
     }
     Ok(())
 }
+/// Refuses a $near.
+pub fn unordered_too(m: &M) -> Res<()> {
+    if m.has_near() { unordered(m.clone()).map(|_| ()) } else { Ok(()) }
+}
 /// The filter of a $match, which takes a $text.
 pub fn parse_match(f: &[u8]) -> Res<M> {
     unordered(one_order(level(f, true)?, false)?)
@@ -151,6 +155,9 @@ fn one_order(m: M, near: bool) -> Res<M> {
     }
     if m.texts() > 1 {
         return bad("Too many text expressions");
+    }
+    if near && m.has_text() && m.has_near() {
+        return bad("text and geoNear not allowed in same query");
     }
     if near && nears(&m)? > 1 { bad("Too many geoNear expressions") } else { Ok(m) }
 }
@@ -1090,6 +1097,27 @@ impl M {
             M::Not(m) if items => !m.takes(e, true),
             M::Path(p, pred) if items && p.segs.is_empty() => pred.test(e),
             m => m.test(e),
+        }
+    }
+    /// Can it be seen from the filter alone that no document matches?
+    pub fn never(&self) -> bool {
+        match self {
+            M::False => true,
+            M::And(v) => v.iter().any(M::never),
+            M::Or(v) => !v.is_empty() && v.iter().all(M::never),
+            M::Path(_, P::In(v, r)) => v.is_empty() && r.is_empty(),
+            M::Not(m) => m.always(),
+            _ => false,
+        }
+    }
+    /// Can it be seen that every document matches?
+    fn always(&self) -> bool {
+        match self {
+            M::True => true,
+            M::And(v) => v.iter().all(M::always),
+            M::Or(v) => v.iter().any(M::always),
+            M::Not(m) => m.never(),
+            _ => false,
         }
     }
     /// Fields with a fixed value, which an upsert starts from.

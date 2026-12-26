@@ -22,6 +22,7 @@ fn document(name: &str, e: &El) -> Res<()> {
 }
 fn provenance(of: &str, e: &El) -> Res<()> {
     match e.as_str() {
+        None if e.is_nullish() => Ok(()),
         Some("clientSupplied" | "implicitDefault" | "customDefault" | "getLastErrorDefaults" | "internalWriteDefault") => Ok(()),
         Some(p) => bad(format!("Enumeration value '{p}' for field '{of}.provenance' is not a valid value.")),
         None => wrong(&format!("{of}.provenance"), e, "string"),
@@ -65,8 +66,7 @@ pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
                 check_uuid(&x, &field(&key))?;
                 *(if x.key == b"id" { &mut id } else { &mut inner }) = true;
             }
-            b"uid" if x.v.len() != 37 => return err(12, format!("Unsupported SHA256Block hash length: {}", x.v.len() - 5)),
-            b"uid" => {}
+            b"uid" => check_uid(&x, &field(&key))?,
             b"txnNumber" if x.t != I64 => return wrong(&field("txnNumber"), &x, "long"),
             b"txnNumber" => inner = true,
             _ => return stray(&format!("{name}.lsid"), &x),
@@ -94,6 +94,24 @@ fn subtype(t: u8) -> &'static str {
         128.. => "Custom",
         _ => "invalid",
     }
+}
+/// Checks a required name.
+fn named_by(d: &El, k: &str, at: &str) -> Res<()> {
+    match get(d.v, k.as_bytes()).filter(|e| !e.is_nullish()) {
+        None => err(40414, format!("BSON field '{at}.{k}' is missing but a required field")),
+        Some(e) if e.t != STR => err(TYPE, format!("BSON field '{at}.{k}' is the wrong type '{}', expected type 'string'", type_name(e.t))),
+        _ => Ok(()),
+    }
+}
+/// Checks the digest that stands for a session's user.
+fn check_uid(e: &El, at: &str) -> Res<()> {
+    if e.t != BIN {
+        return err(TYPE, format!("BSON field '{at}' is the wrong type '{}', expected type 'binData'", type_name(e.t)));
+    }
+    if e.v[4] != 0 {
+        return err(TYPE, format!("BSON field '{at}' is the wrong binData type '{}', expected type 'general'", subtype(e.v[4])));
+    }
+    if e.v.len() != 37 { err(12, format!("Unsupported SHA256Block hash length: {}", e.v.len() - 5)) } else { Ok(()) }
 }
 /// Checks binary data that has to be a UUID.
 pub fn check_uuid(e: &El, at: &str) -> Res<()> {
@@ -129,6 +147,7 @@ pub fn check_id(e: &El, at: &str) -> Res<()> {
     for x in iter(e.v) {
         match x.key {
             b"id" => id = Some(x).filter(|x| x.t != NULL),
+            b"uid" if x.t != NULL => check_uid(&x, &format!("{at}.uid"))?,
             b"uid" | b"txnNumber" | b"txnUUID" => {}
             k => return err(40415, format!("BSON field '{at}.{}' is an unknown field.", String::from_utf8_lossy(k))),
         }
@@ -211,7 +230,7 @@ impl Concern {
         if fsync && c.j {
             return err(PARSE, "fsync and j options cannot be used together");
         }
-        if !writes(cmd) {
+        if !writes(cmd) || cmd == "setClusterParameter" {
             return err(72, "Command does not support writeConcern");
         }
         c.j |= fsync;
@@ -330,6 +349,11 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
         let what = if reads(name) { "read concern snapshot not supported" } else { "read concern not supported" };
         return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {what}", shown()));
     }
+    if level != "local"
+        && let Some(s) = crate::stage::local_only(cx.body).filter(|_| name == "aggregate")
+    {
+        return err(72, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: Aggregation stage {s} cannot run with a readConcern other than 'local'. Current readConcern: {level}", shown()));
+    }
     if level == "linearizable"
         && let Some(s) = crate::stage::stores(cx.body).filter(|_| name == "aggregate")
     {
@@ -427,27 +451,29 @@ pub fn end_all(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
         if !pattern {
             for k in ["user", "db"] {
-                if opt_str(s.v, k).is_none() {
-                    return err(40414, format!("BSON field '{of}.{k}' is missing but a required field"));
-                }
+                named_by(s, k, &of.to_string())?;
             }
             who.push((txn::user(opt_str(s.v, "user").unwrap(), opt_str(s.v, "db").unwrap()), None));
         } else if let Some(l) = get(s.v, b"lsid") {
             check_id(&l, &format!("{of}.lsid"))?;
             let Some(u) = get(l.v, b"uid").filter(|u| u.t == BIN && u.v.len() == 37) else { return err(40414, format!("BSON field '{of}.lsid.uid' is missing but a required field")) };
             who.push((u.v[5..].to_vec(), Some(raw_id(&l).to_vec())));
-        } else if let Some(u) = get(s.v, b"uid").filter(|u| u.t == BIN) {
-            if u.v.len() != 37 {
-                return err(12, format!("Unsupported SHA256Block hash length: {}", u.v.len() - 5));
-            }
+        } else if let Some(u) = get(s.v, b"uid") {
+            check_uid(&u, &format!("{of}.uid"))?;
             who.push((u.v[5..].to_vec(), None));
         }
         // the users and roles of a pattern say in whose name to kill, not what
         for (list, name) in [("users", "user"), ("roles", "role")].iter().filter(|_| pattern) {
-            for x in get(s.v, list.as_bytes()).filter(|l| l.t == ARRAY).iter().flat_map(|l| l.items()).filter(|x| x.t == DOC) {
-                if let Some(k) = [*name, "db"].iter().find(|k| get(x.v, k.as_bytes()).is_none()) {
-                    return err(40414, format!("BSON field '{of}.{list}.{k}' is missing but a required field"));
+            let Some(l) = get(s.v, list.as_bytes()) else { continue };
+            if l.t != ARRAY {
+                return err(TYPE, format!("BSON field '{of}.{list}' is the wrong type '{}', expected type 'array'", type_name(l.t)));
+            }
+            for x in l.items() {
+                if x.t != DOC {
+                    return err(TYPE, format!("BSON field '{of}.{list}.{}' is the wrong type '{}', expected type 'object'", String::from_utf8_lossy(x.key), type_name(x.t)));
                 }
+                named_by(&x, name, &format!("{of}.{list}"))?;
+                named_by(&x, "db", &format!("{of}.{list}"))?;
             }
         }
     }

@@ -51,6 +51,7 @@ fn wants(name: &str, key: &[u8]) -> Is {
         ("find" | "update" | "delete" | "findAndModify" | "aggregate", b"let") | ("listCollections", b"filter") | ("collMod", b"timeseries") => Doc,
         ("findAndModify", b"query" | b"sort" | b"fields") | ("count" | "distinct", b"query") => Doc,
         ("update.updates", b"q" | b"c" | b"sort") | ("delete.deletes", b"q") => Doc,
+        ("planCacheClear" | "planCacheClearFilters" | "planCacheSetFilter", _) => Any,
         (_, b"collation") => Doc,
         ("insert", b"documents") | ("update", b"updates") | ("delete", b"deletes") => List, // looked through by Cx::docs
         ("createIndexes", b"indexes") | ("killCursors", b"cursors") | (_, b"stmtIds") => List,

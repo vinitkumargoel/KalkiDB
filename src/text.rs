@@ -292,6 +292,9 @@ impl<'a, F: FnMut(Field<'a>) -> Res<bool>> Walk<'_, F> {
             if !matches!(e.t, STR | DOC | ARRAY) || e.key.contains(&b'.') || e.key.starts_with(b"$") || self.spec.wildcard && e.key == self.spec.language_override.as_bytes() {
                 continue;
             }
+            if e.key.starts_with(b"$") || e.key.contains(&b'.') {
+                continue; // no path leads there
+            }
             if base > 0 {
                 self.path.push('.');
             }

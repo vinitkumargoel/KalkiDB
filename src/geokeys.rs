@@ -50,14 +50,14 @@ pub fn parse(d: &[u8], k: &[u8], plugin: &str) -> Res<Geo> {
     let _ = k;
     Ok(Flat { grid, given })
 }
-/// Refuses options that don't go together.
+/// Refuses options that don't go together. MongoDB finds these when it builds the index.
 pub fn check(g: &Geo, d: &[u8], k: &[u8]) -> Res<()> {
     match g {
         Sphere([_, coarse, fine]) => {
             if let Some(e) = get(d, b"2dsphereIndexVersion").filter(|e| e.as_f64().fract() != 0.0) {
                 return bad(format!("Expected field \"2dsphereIndexVersion\" to have a value exactly representable as a 64-bit integer, but found 2dsphereIndexVersion: {}", json(&e)));
             }
-            let (c, f) = (coarse.unwrap_or(0), fine.unwrap_or(23));
+            let (c, f) = (coarse.unwrap_or(0), fine.unwrap_or(16));
             if c < 0 {
                 return err(16747, "coarsestIndexedLevel must be >= 0");
             }
@@ -225,7 +225,7 @@ impl Geo {
             }
             r = match self {
                 Flat { grid, .. } => points(&e, doc, grid, &mut |c| cells.push(c)),
-                Sphere(_) => {
+                Sphere(version) => {
                     if !old && (matches!(e.t, NULL | UNDEF) || matches!(e.t, DOC | ARRAY) && is_empty(e.v)) {
                         return;
                     }
@@ -241,7 +241,7 @@ impl Geo {
                         cells.extend(c);
                         Ok(())
                     };
-                    geo::indexed(&e).and_then(one).map_err(|x| Err {
+                    geo::indexed(&e, if version[0].is_some_and(|v| v < 4) { 1 } else { 2 }).and_then(one).map_err(|x| Err {
                         code: 510,
                         extra: failing(&path.s, &x, &e),
                         msg: format!("Could not extract geo keys at path '{}' for document with _id {}: {}", path.s, get(doc, b"_id").map_or("{}".into(), |e| json(&e)), x.msg),

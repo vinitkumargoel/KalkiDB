@@ -224,6 +224,9 @@ fn no_computed(p: &[u8]) -> Res<()> {
         if e.t == DOC && !is_empty(e.v) && iter(e.v).next().is_some_and(|f| !f.key.starts_with(b"$")) {
             no_computed(e.v)?;
         } else if !e.is_num() && e.t != BOOL {
+            if e.t == DOC && crate::expr::parse(&e).is_err_and(|x| x.code == 168) {
+                return err(31325, format!("Unknown expression {}", iter(e.v).next().map_or("".into(), |f| String::from_utf8_lossy(f.key))));
+            }
             return err(51271, "Bad projection specification, cannot use computed fields when parsing a spec in kBanComputedFields mode");
         }
     }
@@ -329,6 +332,9 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
     if on_id && def.key[0].1 {
         return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {}", shown(k)));
     }
+    if k.len() > 2048 {
+        return refuse("Index key pattern too large.");
+    }
     match get(d, b"name") {
         Some(n) if n.t != STR => return err(TYPE, format!("The field 'name' must be a string, but got {}", type_name(n.t))),
         Some(n) if n.str_bytes().contains(&0) => return refuse("index name cannot contain NUL bytes"),
@@ -344,7 +350,7 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
     }
     match get(d, b"v") {
         Some(v) if !v.is_num() => return err(TYPE, format!("The field 'v' must be a number, but got {}", type_name(v.t))),
-        Some(v) if v.as_f64().trunc() != v.as_f64() => return bad(format!("Index version must be representable as a 32-bit integer, but got {}", json(&v))),
+        Some(v) if v.as_f64() as i32 as f64 != v.as_f64() => return bad(format!("Index version must be representable as a 32-bit integer, but got {}", json(&v))),
         Some(v) if !matches!(v.as_i64(), Some(1 | 2)) => return refuse(format!("Invalid index specification {}; cannot create an index with v={}", shown(d), json(&v))),
         _ => {}
     }
@@ -389,7 +395,6 @@ fn refused(d: &[u8], def: &Def) -> Res<()> {
             let kind = iter(k).find_map(|e| e.as_str().map(str::to_string)).unwrap_or_default();
             return refuse(format!("Index type '{kind}' does not support collation: {}", shown(&def.rule.unwrap().to_doc())));
         }
-        Kind::Geo(g) => geokeys::check(g, d, k)?,
         _ => {}
     }
     if def.key.len() > 32 {

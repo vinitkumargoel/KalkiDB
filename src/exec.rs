@@ -11,6 +11,7 @@ use crate::log::Log;
 use crate::plan::{self, Access, Choice, Plan, Want};
 use crate::project::Proj;
 use crate::query::{M, Path};
+use crate::runs::{Runs, SORT_MEM};
 use crate::search::{self, Hits};
 use crate::mvcc::{Overlay, Seen, View, WAIT};
 use crate::spec::Kind;
@@ -42,6 +43,9 @@ pub struct Run {
     pub sorts: u64,
     /// How many documents $out or $merge added, once one of them has written any.
     pub stored: Option<i64>,
+    /// Times a sort was too large for memory and wrote what it had to disk, and whether it may.
+    pub spills: u64,
+    pub on_disk: bool,
     pub plan: String,
     pub plan_detail: Option<Plan>,
     /// A snapshot to read, instead of the newest versions.
@@ -59,7 +63,7 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None }
     }
 }
 impl Run {
@@ -975,7 +979,6 @@ pub struct Cursor {
     pub rids: bool,
     pub done: bool,
 }
-const SORT_MEM: usize = 100 << 20;
 
 impl Cursor {
     pub fn open(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run) -> Res<Cursor> {
@@ -1059,6 +1062,15 @@ impl Cursor {
         let mut v: Vec<(Box<[u8]>, u32)> = vec![];
         let (mut mem, mut k, mut held) = (0, vec![], crate::work::Mem::default());
         let mut worst: Option<Box<[u8]>> = None;
+        let room = |v: &Vec<(Box<[u8]>, u32)>| v.capacity() * std::mem::size_of::<(Box<[u8]>, u32)>();
+        // what does not fit in memory goes to disk, sorted
+        let (most, mut runs) = (crate::runs::share(), None);
+        let spill = |runs: &mut Option<Runs>, v: &mut Vec<(Box<[u8]>, u32)>, size: usize| {
+            v.sort_unstable();
+            Runs::add(runs, &db.log, size, v.iter().map(|(k, rid)| (&k[..], *rid as u64, &[][..])))?;
+            v.clear();
+            Ok::<_, Err>(())
+        };
         let Cursor { scan, q, c, ver, .. } = self;
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
         let mut same = true;
@@ -1086,31 +1098,53 @@ impl Cursor {
                     mem = v.iter().map(|x| x.0.len() + 40).sum();
                 }
                 if v.len() % 1024 == 0 {
-                    held.set(mem)?;
+                    held.set(mem.max(room(&v)))?;
                 }
-                if mem > SORT_MEM && near.is_none() {
+                if mem > SORT_MEM && !run.on_disk && near.is_none() {
                     return err(292, "Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.");
                 }
                 Ok(true)
             })?;
             drop(d);
+            if mem > most && run.on_disk {
+                run.heavy()?;
+                spill(&mut runs, &mut v, mem)?;
+                mem = 0;
+                held.set(room(&v))?;
+            }
             run.tick((run.docs + run.keys - looked) as i64)?;
         }
         scan.keys = keys;
         if !same {
             *ver = None;
         }
-        v.sort_unstable();
-        v.truncate(top);
         run.sorts += 1;
-        self.list = Some(v.into_iter().map(|x| x.1).collect::<Vec<_>>().into_iter());
+        let list = if runs.is_some() {
+            spill(&mut runs, &mut v, mem)?;
+            drop(v);
+            let (runs, mut list) = (runs.unwrap(), vec![]);
+            run.spills += runs.count();
+            runs.merge(&mut |rid, _| {
+                list.push(rid as u32);
+                if list.len() % 65536 == 0 {
+                    held.set(list.len() * 4)?;
+                }
+                Ok(list.len() < top)
+            })?;
+            list
+        } else {
+            v.sort_unstable();
+            v.truncate(top);
+            v.into_iter().map(|x| x.1).collect()
+        };
+        self.list = Some(list.into_iter());
         Ok(())
     }
     /// Gives matching documents to f until it says stop or the query ends (then `done` is set).
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
         let mut go = true;
         let tell = self.tells();
-        while go && !self.done {
+        while go && !self.done && self.left != 0 {
             if self.gone(run) {
                 if let Some(now) = db.catalog()?.colls.values().find(|c| c.uuid == self.c.uuid && c.ns != self.c.ns && c.db_name() == self.c.db_name()) {
                     return err(KILLED, format!("collection renamed from '{}' to '{}'. UUID {}", self.c.ns, now.ns, crate::options::shown_uuid(&now.uuid)));
@@ -1181,7 +1215,8 @@ impl Cursor {
                 }
             }
             if self.left == 0 {
-                self.done = true;
+                self.done = !self.scan.tail; // that cursor stays, though it gives nothing more
+                go = false;
             }
             drop(d);
             if !self.done {

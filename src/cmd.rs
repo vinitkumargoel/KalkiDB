@@ -1588,7 +1588,11 @@ impl<'a> Cx<'a> {
     }
     /// Refuses a collection that is not the one the client means by the UUID it gives in `key`.
     pub fn meant(&self, key: &str, ns: &str) -> Res<()> {
-        let Some(id) = get(self.body, key.as_bytes()).filter(|e| e.t == BIN && e.v.len() == 21).map(|e| &e.v[5..]) else { return Ok(()) };
+        self.meant_in(self.body, key, ns)
+    }
+    /// The same for a UUID in a part of the command.
+    pub fn meant_in(&self, d: &[u8], key: &str, ns: &str) -> Res<()> {
+        let Some(id) = get(d, key.as_bytes()).filter(|e| e.t == BIN && e.v.len() == 21).map(|e| &e.v[5..]) else { return Ok(()) };
         let db = &self.srv.db;
         if find_any(db, &self.run, ns)?.is_some_and(|c| c.uuid == id) {
             return Ok(());
@@ -1958,7 +1962,7 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
             if iter(s.v).count() > 32 {
                 return err(13103, "too many compound keys");
             }
-            let one = |e: &El| match (e.as_i64(), e.t) {
+            let one = |e: &El| match (e.is_num().then(|| e.whole()), e.t) {
                 (Some(1), _) => Ok((query::Path::new(query::key_str(e.key)?), false)),
                 (Some(-1), _) => Ok((query::Path::new(query::key_str(e.key)?), true)),
                 _ if e.is_num() => err(15975, "$sort key ordering must be 1 (for ascending) or -1 (for descending)"),
@@ -1969,7 +1973,12 @@ pub fn sort(d: &[u8], key: &str) -> Res<expr::SortSpec> {
                 },
                 _ => err(15974, format!("Illegal key in $sort specification: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))),
             };
-            iter(s.v).map(|e| one(&e)).collect()
+            let mut v = vec![];
+            for e in iter(s.v) {
+                v.push(one(&e)?);
+                stage::once(&v)?;
+            }
+            Ok(v)
         }
         None => Ok(vec![]),
         Some(s) if s.t == NULL => Ok(vec![]),
@@ -1996,6 +2005,9 @@ fn field_path(s: &str) -> Res<()> {
     }
     if s.ends_with('.') {
         return err(40353, "FieldPath must not end with a '.'.");
+    }
+    if s.len() > 400 && s.split('.').count() > 200 {
+        return err(15, "FieldPath is too long");
     }
     for part in s.split('.') {
         if part.is_empty() {
@@ -2156,6 +2168,12 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     q.asks |= told(b);
     let single = opt_bool(b, "singleBatch", false);
     let tail = opt_bool(b, "tailable", false);
+    if coll.as_ref().is_some_and(|c| c.series) {
+        query::unordered_too(&q.filter)?;
+    }
+    if tail && coll.as_ref().is_some_and(|c| c.series) {
+        return err(168, "Tailable cursors are not supported in aggregation.");
+    }
     if tail {
         if single {
             return bad("cannot use tailable option with the 'singleBatch' option");
@@ -2179,6 +2197,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let rids = opt_bool(b, "showRecordId", false) && !q.keys && !get(opt_doc(b, "projection"), b"$recordId").is_some_and(|e| !e.truthy());
     let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none() && !q.keys && q.asks == 0;
+    cx.run.on_disk = opt_bool(b, "allowDiskUse", params::on("allowDiskUseByDefault"));
     let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run).map_err(|e| e.sorting("find", &ns))?;
     cu.rids = rids;
     if tail {
@@ -2578,7 +2597,7 @@ fn end_txn(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (mut gone, mut none) = (vec![], vec![]);
-    let ns = cx.ns()?;
+    cx.ns()?; // which collection it names makes no difference
     let ids = get(cx.body, b"cursors").filter(|e| e.t != NULL);
     let Some(all) = &ids else { return err(40414, "BSON field 'killCursors.cursors' is missing but a required field") };
     if let Some(e) = all.items().find(|e| e.t != I64 && !e.is_nullish()) {
@@ -2602,8 +2621,8 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 return err(8912321, format!("tried to kill a cursor {id} belonging to txn {} while in txn {now} of session {}", c.txn.map_or("(None)".into(), |t| t.to_string()), show(mine)));
             }
         }
-        if all.get(&id).is_some_and(|c| c.ns == ns) {
-            let c = all.remove(&id);
+        let c = all.remove(&id);
+        if c.is_some() {
             drop(all);
             drop(c);
             gone.push(V::i64(id));
@@ -2697,6 +2716,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     // a change stream does not take on the collation of its collection
     let stream = p.items().next().is_some_and(|s| s.t == DOC && get(s.v, b"$changeStream").is_some());
     collate("aggregate", body, coll.as_deref().filter(|_| !stream))?;
+    let rule = collation::current();
     let at = At { db: cx.db, coll: from };
     // MongoDB looks at the names of the stages first
     let vars = cx.vars(body);
@@ -2707,14 +2727,17 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let mut stages = read?;
     meta::place(&mut stages, told(body));
     let ns = at.ns();
-    let mut others = vec![];
-    stage::rights(&stages, &At { db: cx.db, coll: None }, &mut others);
-    for (db, c, _) in others.iter().filter(|n| n.2 == "find") {
-        if let Some(v) = srv.db.any(&format!("{db}.{c}"))?.filter(|v| v.is_view() && !collation::same(v.rule, collation::current())) {
-            return err(167, format!("Cannot override a view's default collation{}", v.ns));
+    let mut read = vec![];
+    if stages.iter().any(|s| matches!(s, Stage::Lookup(_) | Stage::Union(..) | Stage::Facet(_) | Stage::Step(_))) && !crate::router::on() {
+        stage::rights(&stages, &at, &mut read);
+    }
+    for (db, c, _) in read.iter().filter(|r| r.2 == "find" && Some(&r.1[..]) != from) {
+        let ns = format!("{db}.{c}");
+        if find_any(&srv.db, &cx.run, &ns)?.is_some_and(|v| v.is_view() && !collation::same(rule, v.rule)) {
+            return err(167, format!("Cannot override a view's default collation{ns}"));
         }
     }
-    others.iter().filter(|n| n.2 == "find").try_for_each(|n| deep(cx, &n.0, &n.1, &mut vec![]))?;
+    read.iter().filter(|r| r.2 == "find").try_for_each(|r| deep(cx, &r.0, &r.1, &mut vec![]))?;
     if srv.auth {
         may_run(cx, &stages, &at)?;
     }
@@ -2785,7 +2808,7 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     match (cx.arg.as_str(), cx.arg.as_i64()) {
         (Some(_), _) => _ = cx.ns()?,
-        (_, Some(1)) => {}
+        _ if cx.arg.is_num() && (cx.arg.as_f64() == 1.0) => {}
         _ if !cx.arg.is_num() => return err(73, format!("Collection name has invalid type {}", type_name(cx.arg.t))),
         _ => return bad("Invalid command format: the 'aggregate' field must specify a collection name or 1"),
     }
@@ -2812,6 +2835,7 @@ fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let stores = get(cx.body, b"pipeline").and_then(|p| iter(p.v).last()).and_then(|s| iter(s.v).next()).is_some_and(|e| matches!(e.key, b"$out" | b"$merge"));
     let _away = stores.then(|| crate::afar::Away::new(cx)).flatten();
     cx.afar = _away.is_some();
+    cx.run.on_disk = opt_bool(cx.body, "allowDiskUse", params::on("allowDiskUseByDefault"));
     let (a, ns) = open_agg(cx, cx.body)?;
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
 }
@@ -2832,6 +2856,10 @@ fn through(cx: &mut Cx, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> 
     }
     Ok(())
 }
+/// count and distinct look up $$NOW and its like only once they run, and have none.
+fn no_builtin(e: Err, cmd: &str, ns: &str) -> Err {
+    if e.code == 51144 { e.during(cmd, ns) } else { e }
+}
 fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(l) = get(cx.body, b"limit") {
         if !l.is_num() {
@@ -2841,9 +2869,10 @@ fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return err(PARSE, format!("Expected an integer: limit: {}", expr::json(&l)));
         }
     }
-    let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
+    let ns = cx.ns()?;
+    let coll = find_any(&cx.srv.db, &cx.run, &ns)?;
     collate("count", cx.body, coll.as_deref())?;
-    let filter = cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))?;
+    let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))).map_err(|e| no_builtin(e, "count", &ns))?;
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, ..Default::default() };
     fits(&q.filter, coll.as_deref(), &cx.ns()?, false)?;
     let n = match coll {
@@ -2867,7 +2896,8 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if key.contains('\0') {
         return err(9527900, "illegal embedded NUL byte");
     }
-    let coll = find_any(&cx.srv.db, &cx.run, &cx.ns()?)?;
+    let ns = cx.ns()?;
+    let coll = find_any(&cx.srv.db, &cx.run, &ns)?;
     collate("distinct", cx.body, coll.as_deref())?;
     let mut hint = hint(cx.body)?;
     // of several indexes with the same keys, MongoDB takes the first here
@@ -2878,8 +2908,12 @@ fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             hint = Some(oplog::doc(|o| o.str("", &i.def.name)));
         }
     }
-    let q = Query { filter: cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))?, hint, fields: Some(vec![key.into()]), ..Default::default() };
+    let filter = expr::early(|| cx.filter(get(cx.body, b"query").filter(|q| !q.is_nullish()))).map_err(|e| no_builtin(e, "distinct", &ns))?;
+    let q = Query { filter, hint, fields: Some(vec![key.into()]), ..Default::default() };
     fits(&q.filter, coll.as_deref(), &cx.ns()?, false)?;
+    if coll.is_some() && !matches!(q.filter, M::True) {
+        field_path(key)?;
+    }
     let path = query::Path::new(key);
     let mut set: HashMap<u64, Vec<V<'static>>> = HashMap::new();
     let (mut out, size) = (vec![], std::cell::Cell::new(0));
@@ -3000,11 +3034,14 @@ pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]
     }
     let empty = |e: &El| stamp && e.t == TS && e.v == [0; 8] && e.key != b"_id";
     match iter(d).next() {
-        Some(e) if e.key == b"_id" && !iter(d).any(|e| empty(&e)) => {
+        Some(e) if e.key == b"_id" && !iter(d).skip(1).any(|e| e.key == b"_id" || empty(&e)) => {
             check_id(&e)?;
             Ok(d)
         }
         _ => {
+            if iter(d).filter(|e| e.key == b"_id").nth(1).is_some() {
+                return bad("can't have multiple _id fields in one document");
+            }
             buf.clear();
             let a = buf.begin();
             match get(d, b"_id") {
@@ -3086,8 +3123,8 @@ fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, upsert: bool
     if f.iter().any(|f| !s.is_meta(f)) {
         return invalid(format!("Cannot perform an update or delete on a time-series collection when querying on a field that is not the metaField '{meta}'"));
     }
-    let to = |x: &El| x.key == b"$rename";
-    if u.items().flat_map(|x| x.items()).any(|x| !s.is_meta(&String::from_utf8_lossy(x.key))) || u.items().filter(to).flat_map(|x| x.items()).any(|x| x.as_str().is_some_and(|t| !s.is_meta(t))) {
+    let renamed = |x: &El| x.key == b"$rename" && x.items().any(|y| y.as_str().is_some_and(|to| !s.is_meta(to)));
+    if u.items().any(|x| renamed(&x)) || u.items().flat_map(|x| x.items()).any(|x| !s.is_meta(&String::from_utf8_lossy(x.key))) {
         return invalid(format!("Cannot perform an update on a time-series collection which updates a field that is not the metaField '{meta}'"));
     }
     Ok(())
@@ -3113,7 +3150,15 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                     return Ok(());
                 }
             }
-            let c = cx.coll_or_new(ns)?;
+            let c = match cx.coll_or_new(ns) {
+                Err(e) if e.code == 13297 => {
+                    for (i, _) in docs.by_ref().take(if ordered { 1 } else { usize::MAX }) {
+                        report(i, Err(e.clone()))?;
+                    }
+                    return Ok(());
+                }
+                c => c?,
+            };
             find_any(db, &cx.run, ns)?; // counts for top
             c
         }
@@ -3272,15 +3317,16 @@ fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], (wrote, whole): (bool, 
 fn refused(e: Err, by: &str) -> Err {
     if e.code == CONFLICT || e.msg.contains("is a capped collection. Writes in") || e.msg.starts_with("Cannot remove from a capped") || e.msg.starts_with("Plan executor error") { e } else { e.writing(by) }
 }
-fn no_expr(filter: &M) -> Res<()> {
-    if filter.computes() { err(224, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
+/// A filter as it was written: MongoDB refuses $expr here even when it is a constant.
+fn no_expr(filter: Option<El>) -> Res<()> {
+    fn there(d: &[u8]) -> bool {
+        iter(d).any(|e| e.key == b"$expr" || matches!(e.key, b"$and" | b"$or" | b"$nor") && e.items().any(|x| there(x.v)))
+    }
+    if filter.is_some_and(|f| f.t == DOC && there(f.v)) { err(224, "$expr is not allowed in the query predicate for an upsert") } else { Ok(()) }
 }
 /// The sort of a statement that changes one document.
 fn first_by(d: &[u8]) -> Res<expr::SortSpec> {
-    match get(d, b"sort") {
-        Some(s) if s.t == DOC && !iter(s.v).any(|e| e.t == DOC || e.key == b"$natural") => expr::parse_sort(&s).or_else(|e| err(15975, e.msg)),
-        _ => sort(d, "sort"),
-    }
+    sort(d, "sort")
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
 fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
@@ -3418,7 +3464,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                 return err(PARSE, "multi update is not supported for replacement-style update");
             }
             if up {
-                no_expr(&filter)?;
+                no_expr(get(s, at.q))?;
             }
             let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(s)))?;
             natural(&sort, s)?;
@@ -3709,7 +3755,8 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(p) if p.t == DOC && !is_empty(p.v) => expr::folding("", || Proj::parse(p.v, true)).map(Some),
         _ => Ok(None),
     };
-    let (proj, asked) = meta::knowing(meta::of_filter(&filter) | meta::SORT | meta::GEO, || meta::asking(read))?;
+    // unlike find, it leaves out a text score that there is none of
+    let (proj, asked) = meta::knowing(meta::TEXT | meta::SCORE | meta::SORT | meta::GEO, || meta::asking(read))?;
     if asked & meta::SORT != 0 {
         return bad("Cannot use a $meta sortKey projection in findAndModify commands.");
     }
@@ -3717,7 +3764,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return bad("cannot use a positional projection and return the new document");
     }
     if up {
-        no_expr(&filter)?;
+        no_expr(get(b, b"query"))?;
     }
     let (sort, more) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| first_by(b)))?;
     natural(&sort, b)?;

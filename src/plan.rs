@@ -105,8 +105,14 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
     Some(match p {
         P::Cmp(c, v) => {
             let e = v.el();
-            if matches!(v.t, MINKEY | MAXKEY | UNDEF | REGEX) || !same && worded(v) {
+            if matches!(v.t, UNDEF | REGEX) || !same && worded(v) {
                 return None;
+            }
+            if matches!(v.t, MINKEY | MAXKEY) {
+                // these compare with values of every type
+                let below = matches!(c, Cmp::Lt | Cmp::Lte) == (v.t == MINKEY);
+                let own = vec![Iv::point(&e)];
+                return Some(if *c == Cmp::Eq || below { own } else if matches!(c, Cmp::Gt | Cmp::Lt) { others(own) } else { others(vec![]) });
             }
             if *c == Cmp::Eq {
                 return Some(equal(v));
@@ -157,7 +163,7 @@ fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {
         M::Not(m) if !i.cut => {
             let (p, x) = alone(m)?;
             // the keys left out must be those of this very value
-            let own = |v: &V| !matches!(v.t, ARRAY | REGEX) && !(arrays && v.t == NULL);
+            let own = |v: &V| !matches!(v.t, ARRAY | REGEX | MINKEY | MAXKEY) && !(arrays && v.t == NULL);
             let exact = match x {
                 P::Cmp(_, v) => own(v),
                 P::In(v, r) => r.is_empty() && v.iter().all(own),
@@ -893,7 +899,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         if h.t == DOC
             && let (Some(a), Some(b)) = (d.ready().find(named), d.ready().filter(named).nth(1))
         {
-            let show = |i: &Index| format!("kp: {} name: '({}, )' io: {}", crate::spec::shown(&i.def.key_doc), i.def.name, crate::spec::shown(&i.def.to_doc()));
+            let show = |i: &Index| format!("kp: {}{} name: '({}, )' io: {}", crate::spec::shown(&i.def.key_doc), if i.def.sparse { " sparse" } else { "" }, i.def.name, crate::spec::shown(&i.def.to_doc()));
             return err(27, format!("error enumerating plans for query: planner returned error :: caused by :: Hint matched multiple indexes, must hint by index name. Matched: {} and {}", show(a), show(b)));
         }
         let found = match (h.t, h.as_str()) {
@@ -924,6 +930,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     if hinted.as_deref().is_none_or(|h| h == "_id_")
         && !text
+        && w.filter.near().is_none()
         && (w.only.is_none() || all.len() == 1 || may("_id_", &crate::store::id_key()))
         && let Some(Access::Ids(mut v)) = by_id(&ps)
     {
@@ -1126,7 +1133,10 @@ fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choi
     let why = "error enumerating plans for query: planner returned error :: caused by :: ";
     let Some(name) = hint else { return err(291, format!("{why}When using min()/max() a hint of which index to use must be provided")) };
     let Some(i) = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).find(|i| i.def.name == name) else { return Ok(Choice::NeedById) };
-    if !matches!(i.def.kind, Kind::Plain | Kind::Hashed) || b.iter().any(|b| !is_empty(b) && !iter(b).map(|e| e.key).eq(iter(&i.def.key_doc).map(|e| e.key))) {
+    if !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Geo(_)) || b.iter().any(|b| !is_empty(b) && !iter(b).map(|e| e.key).eq(iter(&i.def.key_doc).map(|e| e.key))) {
+        return err(51174, format!("{why}The index chosen is not compatible with min/max"));
+    }
+    if !collation::same(i.def.rule, collation::current()) && b.iter().flat_map(|b| iter(b)).any(|e| matches!(e.t, STR | DOC | ARRAY)) {
         return err(51174, format!("{why}The index chosen is not compatible with min/max"));
     }
     let key = |b: &[u8]| {
@@ -1380,7 +1390,7 @@ impl Shown {
             },
             _ => return false,
         };
-        let plain = |v: &V| v.t != ARRAY && (not || v.t != NULL);
+        let plain = |v: &V| !matches!(v.t, ARRAY | MINKEY | MAXKEY) && (not || v.t != NULL);
         if !match x {
             P::Cmp(_, v) => plain(v),
             P::In(v, r) => r.is_empty() && v.iter().all(plain),

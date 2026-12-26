@@ -120,7 +120,7 @@ impl GeoNear {
             n.min = bound(x, "minDistance")?;
         }
         if let Some(x) = &self.max {
-            n.max = n.max.min(bound(x, "maxDistance")?);
+            n.max = bound(x, "maxDistance")?; // and not what the point says
         }
         if let Some(s) = series {
             // it need not have an index on what was measured

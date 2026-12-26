@@ -12,7 +12,7 @@ SandpiperDB is one program, written in Rust, that speaks the MongoDB 9.0 protoco
 - **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load.
 - **Light:** 22 MB of its own memory with a million documents loaded, where MongoDB uses 611 MB.
 - **Compatible:** MongoDB's drivers, `mongosh`, `mongodump` and `mongorestore` work with it, and
-  12,415 of 12,472 test cases give the same answer as a real MongoDB.
+  12,401 of 12,457 test cases give the same answer as a real MongoDB.
 
 > **Beta.** A single server is ready for a trial beside MongoDB, not yet to replace it: nobody has run it in production.
 > Use data you have a copy of. [What to know first](#before-you-rely-on-it)
@@ -115,7 +115,7 @@ A single server passes all our tests that kill it, cut its power, fill its disk 
 
 - **Sharding is the newest part.** Its known faults are fixed and it passes our tests, but use a single server or a replica set where you can.
 - **Indexes must fit in memory.** They are rebuilt at every start, so big collections start more slowly.
-- **Big sorts and groups must fit in memory too.** One may use 512 MB; past that the query fails, even with `allowDiskUse`.
+- **Big groups must fit in memory too.** One may use 512 MB; past that the query fails, even with `allowDiskUse`. Big sorts go to disk.
 - **A power cut can lose the last 100 ms of writes**, as with MongoDB's defaults. Write with `j: true` for what must not be lost.
 
 [All limits and differences](docs/limits.md)

@@ -240,9 +240,10 @@ static HELD: AtomicUsize = AtomicUsize::new(0);
 /// Memory of one stage that is worth handing back to the system.
 const MUCH: usize = 16 << 20;
 static WAS_BIG: AtomicBool = AtomicBool::new(false);
-/// Has a command used much memory since this was last asked?
+/// Has a command used much memory since this was last asked? Not as long as one still does: handing memory back takes
+/// long when much is in use, and whoever needs some has to wait meanwhile.
 pub fn was_big() -> bool {
-    WAS_BIG.swap(false, Relaxed)
+    HELD.load(Relaxed) < MUCH && WAS_BIG.swap(false, Relaxed)
 }
 
 pub fn room(n: usize) -> Res<()> {

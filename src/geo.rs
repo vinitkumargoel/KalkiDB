@@ -1495,7 +1495,8 @@ pub fn stored(e: &El, round: bool) -> Option<Shape> {
     Some(Point(Pt { xy, on: if round { sphere(xy) } else { None } }))
 }
 /// Reads a place for a 2dsphere index, which takes no other value.
-pub fn indexed(e: &El) -> Res<Shape> {
+/// `least`: how many numbers make a document a point, which newer versions of the index are stricter about.
+pub fn indexed(e: &El, least: usize) -> Res<Shape> {
     if !is_obj(e) {
         return bad(format!("geo element must be an array or object, got {}", kind(e)));
     }
@@ -1503,7 +1504,8 @@ pub fn indexed(e: &El) -> Res<Shape> {
         if let Some(t) = known(e.v) {
             return geojson(e.v, t);
         }
-        if !iter(e.v).next().is_some_and(|x| x.is_num()) {
+        let mut it = iter(e.v);
+        if !(0..least).all(|_| it.next().is_some_and(|x| x.is_num())) {
             return match get(e.v, b"type").as_ref().and_then(|t| t.as_str()) {
                 Some(t) => bad(format!("unknown GeoJSON type '{t}'")),
                 None => bad("unknown GeoJSON type (type field missing or not a string)"),
@@ -1594,6 +1596,9 @@ pub struct Near {
     /// Works without an index too.
     pub free: bool,
 }
+fn without_first(d: &[u8]) -> Vec<u8> {
+    crate::oplog::doc(|o| iter(d).skip(1).for_each(|e| o.el(&e)))
+}
 impl Near {
     /// Reads a field's operators, of which one is a $near. `d` is the whole {$near: ..., $maxDistance: ...}.
     pub fn parse(path: crate::query::Path, d: &El) -> Res<Near> {
@@ -1602,6 +1607,9 @@ impl Near {
         let sphere_op = e.key == b"$nearSphere";
         if let Some(_) = get(e.v, b"$geometry") {
             if let Some(x) = iter(d.v).nth(1) {
+                if is_near(x.key) {
+                    return Near::parse(path, &El { v: &without_first(d.v), ..*d }); // the last one counts
+                }
                 if !matches!(x.key, b"$minDistance" | b"$maxDistance") {
                     return err(34413, format!("invalid argument in geo near query: {}", String::from_utf8_lossy(x.key)));
                 }
@@ -1630,6 +1638,9 @@ impl Near {
             }
             let Some(centre) = n else { return bad("$geometry is required for geo near query") };
             return Ok(Near { path, centre, spherical: true, legacy: false, min, max, free: false });
+        }
+        if iter(d.v).nth(1).is_some_and(|x| is_near(x.key)) {
+            return Near::parse(path, &El { v: &without_first(d.v), ..*d });
         }
         let mut n = Near::around(path, &e, sphere_op)?;
         for x in iter(d.v).skip(1) {

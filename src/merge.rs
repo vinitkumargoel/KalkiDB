@@ -412,6 +412,10 @@ impl Rules {
                 return err(17276, format!("Invalid $set :: caused by :: Use of undefined variable: {n}"));
             }
         }
+        // written as an insert that may find a document, so that neither validationLevel "moderate" nor what is there
+        // already excuses the new one
+        let whole = self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge | Matched::Keep);
+        let fit = |d: &[u8]| if whole { crate::cmd::fit(c, d, None, env.run.unchecked).map(drop).map_err(|e| self.failed(e)) } else { Ok(()) };
         let Some(rid) = self.find(env, d, which, doc)? else {
             if self.missed != Missed::Insert {
                 return Ok(false);
@@ -421,12 +425,15 @@ impl Rules {
             *env.run.stored.get_or_insert(0) += 1;
             return Ok(true);
         };
+        if let Some(id) = get(doc, b"_id").filter(|id| matches!(id.t, ARRAY | REGEX | UNDEF) && matches!(self.matched, Matched::Replace | Matched::Merge)) {
+            return err(53, format!("The '_id' value cannot be of type {}", type_name(id.t)));
+        }
         let u = match (&self.matched, pipe) {
             (Matched::Fail, _) => {
                 let mut buf = vec![];
                 return store(c, d, log, None, ready(doc, true, &mut buf)?, env.run.unchecked).map_err(|e| self.failed(e));
             }
-            (Matched::Keep, _) => return Ok(true),
+            (Matched::Keep, _) => return fit(doc).map(|()| true),
             (Matched::Replace, _) => Update::Replace(doc.to_vec(), true),
             (Matched::Merge, _) => {
                 let mut o = Vec::with_capacity(doc.len() + 16);
@@ -445,6 +452,7 @@ impl Rules {
         };
         let Some(old) = d.doc(log, rid) else { return Ok(false) };
         let (new, _) = u.apply(old, &M::True, false).map_err(|e| self.failed(e))?;
+        fit(&new)?;
         if new != old {
             if log.replicated() {
                 oplog::by(Some(&u));
@@ -463,7 +471,7 @@ impl Rules {
             66 => "$merge failed to update the matching document, did you attempt to modify the _id or the shard key?",
             _ => "",
         };
-        let whole = e.code == 121 && self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge);
+        let whole = e.code == 121 && self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge | Matched::Keep);
         let e = if fails || whole { e } else { e.writing("update") };
         if what.is_empty() { e } else { e.inside(what) }
     }

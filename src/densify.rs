@@ -186,7 +186,8 @@ impl Step for Densify {
         let Some(v) = under(doc, &self.field.segs).filter(|v| !v.is_nullish()) else { return sink(doc, env) };
         self.check(&v)?;
         let v = V::of(v);
-        let (h, id, i) = self.part(doc);
+        let (h, mut id, i) = self.part(doc);
+        let known = i < self.parts.len();
         if matches!(self.bounds, Bounds::Full) {
             let min = self.ends.take().map_or_else(|| v.clone().owned(), |e| e.0);
             self.ends = Some((min, v.clone().owned()));
@@ -200,7 +201,7 @@ impl Step for Densify {
             mem.grow((id.len() + next.b.len() + 120) as isize)?;
             let full = matches!(self.bounds, Bounds::Full) && v.el().cmp(&next.el()).is_gt();
             let near = full && v.el().cmp(&self.after(&next)?.el()).is_le();
-            self.parts.push(Part { id, next, waits: full });
+            self.parts.push(Part { id: std::mem::take(&mut id), next, waits: full });
             self.find.entry(h).or_default().push(i);
             if near {
                 return sink(doc, env);
@@ -214,7 +215,15 @@ impl Step for Densify {
             Bounds::From(_, high) if high.el().cmp(&v.el()).is_lt() => high.clone(),
             _ => v.clone().owned(),
         };
-        if !self.fill(i, &end, false, sink, env)? {
+        // under a collation, new documents spell the partition as the document after them does
+        if known {
+            std::mem::swap(&mut self.parts[i].id, &mut id);
+        }
+        let more = self.fill(i, &end, false, sink, env)?;
+        if known {
+            std::mem::swap(&mut self.parts[i].id, &mut id);
+        }
+        if !more {
             return Ok(false);
         }
         let below = !matches!(&self.bounds, Bounds::From(_, high) if self.parts[i].next.el().cmp(&high.el()).is_ge());

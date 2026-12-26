@@ -403,6 +403,7 @@ impl Update {
         let mut forced;
         let new = match self {
             Update::Replace(u, stamp) => {
+                self.one_id()?;
                 // MongoDB compares before it puts _id in its place
                 forced = iter(u).next().is_some_and(|e| e.key != b"_id");
                 replaced(old, u, *stamp)
@@ -462,7 +463,8 @@ impl Update {
                 let cx = Cx { root: old, filters, insert, forced: Cell::new(false) };
                 edit(&cx, None, old, false, &list, 0, &mut o)?;
                 forced = cx.forced.get();
-                if list.iter().any(|i| i.segs[0].starts_with(b"$")) && !insert {
+                // a field that is there may change inside
+                if list.iter().any(|i| i.segs[0].starts_with(b"$") && (i.segs.len() == 1 || get(old, &i.segs[0]).is_none())) && !insert {
                     dollars(&o, Some(old))?;
                 }
                 if let Some(id) = get(old, b"_id")
@@ -501,10 +503,20 @@ impl Update {
         }
         Ok((new, forced))
     }
+    /// Refuses a new document with more than one _id.
+    fn one_id(&self) -> Res<()> {
+        match self {
+            Update::Replace(d, _) if iter(d).filter(|e| e.key == b"_id").nth(1).is_some() => bad("Can't have multiple _id fields in one document"),
+            _ => Ok(()),
+        }
+    }
     /// The document an upsert inserts.
     pub fn upsert(&self, filter: &M) -> Res<Vec<u8>> {
+        self.one_id()?;
         let mut eq = vec![];
-        filter.equalities(&mut eq);
+        if !filter.never() {
+            filter.equalities(&mut eq);
+        }
         if matches!(self, Update::Replace(..)) {
             if let Some(e) = eq.iter().find(|e| e.0.starts_with("_id.")) {
                 return err(111, format!("field at '_id' must be exactly specified, field at sub-path '{}'found", e.0));

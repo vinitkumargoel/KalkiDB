@@ -402,6 +402,7 @@ fn metadata(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     match coll {
         Some(c) if c.contains('\0') => return err(73, "namespaces cannot have embedded null characters"),
+        Some("") => return err(73, format!("Namespace {} is not a valid collection name", db.unwrap_or("admin"))),
         Some(c) if c.starts_with('.') => return err(73, format!("Collection names cannot start with '.': {c}")),
         _ => {}
     }
@@ -596,14 +597,19 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 /// Space is given back all the time here, so there is nothing to start; what was asked for is remembered.
 fn auto_compact(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let on = cx.arg.t == BOOL;
-    if !on {
-        return err(TYPE, format!("BSON field 'autoCompact.autoCompact' is the wrong type '{}', expected type 'bool'", type_name(cx.arg.t)));
-    }
-    cx.fields(&[("freeSpaceTargetMB", "n"), ("runOnce", "f")])?;
+    cx.fields(&[("autoCompact", "b!"), ("freeSpaceTargetMB", "n"), ("runOnce", "b")])?;
     let target = opt_int(cx.body, "freeSpaceTargetMB", 20);
     if target < 1 {
         return bad(format!("BSON field 'freeSpaceTargetMB' value must be >= 1, actual value '{target}'"));
+    }
+    if cx.arg.truthy() {
+        // WiredTiger reads the size in bytes, and wants at least 1 MB
+        let refused = |why: &str| bad(format!("Failed to configure auto compact 22: Invalid argument - {why}"));
+        match target.wrapping_mul(1 << 20) {
+            ..0 => return refused("Invalid value for key 'free_space_target': expected a int"),
+            0 => return refused("Value too small for key 'free_space_target' the minimum is 1048576"),
+            _ => {}
+        }
     }
     let new = (target, opt_bool(cx.body, "runOnce", false));
     let mut now = cx.srv.compacting.lock().unwrap();

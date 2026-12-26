@@ -41,9 +41,6 @@ pub struct Proj {
 }
 
 fn put(n: &mut Node, path: &str, c: Child) -> Res<()> {
-    if path.len() > 400 && path.split('.').count() > 200 {
-        return err(15, "FieldPath is too long");
-    }
     names(path)?;
     let (whole, mut n, mut p) = (path, n, path);
     let c = loop {
@@ -105,6 +102,16 @@ fn added<'a>(d: &'a [u8], pre: &str, whole: &El, out: &mut Vec<(String, El<'a>)>
 }
 /// What is said about names that cannot be in a path.
 pub const USE: &str = "Consider using $getField or $setField for a field path with '.' or '$'. :: caused by :: FieldPath field names may not";
+/// Refuses a `$` in the middle of a path, which only projections have an answer of their own for.
+fn positional(path: &str) -> Res<()> {
+    if path.contains(".$.") {
+        return err(
+            31394,
+            "As of 4.4, it's illegal to specify positional operator in the middle of a path.Positional projection may only be used at the end, for example: a.b.$. If the query previously used a form like a.b.$.d, remove the parts following the '$' and the results will be equivalent.",
+        );
+    }
+    Ok(())
+}
 /// Checks the names in a path.
 pub fn names(path: &str) -> Res<()> {
     if path.is_empty() {
@@ -112,6 +119,9 @@ pub fn names(path: &str) -> Res<()> {
     }
     if path.ends_with('.') {
         return err(40353, "FieldPath must not end with a '.'.");
+    }
+    if path.len() > 400 && path.split('.').count() > 200 {
+        return err(15, "FieldPath is too long");
     }
     match path.split('.').find(|s| s.is_empty() || expr::bad_dollar(s) || s.contains('\0')) {
         Some("") => err(15998, format!("{USE} be empty strings.")),
@@ -140,11 +150,8 @@ impl Spec {
         for e in iter(d) {
             let k = key_str(e.key)?;
             let p = format!("{pre}{k}");
-            if self.find && p.contains(".$.") {
-                return err(
-                    31394,
-                    "As of 4.4, it's illegal to specify positional operator in the middle of a path.Positional projection may only be used at the end, for example: a.b.$. If the query previously used a form like a.b.$.d, remove the parts following the '$' and the results will be equivalent.",
-                );
+            if self.find || !p.ends_with(".$") {
+                positional(&p)?;
             }
             if self.find
                 && let Some(path) = p.strip_suffix(".$").filter(|_| k.len() > 1)
@@ -169,6 +176,20 @@ impl Spec {
         }
         Ok(())
     }
+    /// Refuses rules below a path that has one of its own, and with `whole` also a rule for all of a path that has some below.
+    fn free(&self, k: &str, p: &str, whole: bool) -> Res<()> {
+        let mut n = &self.n;
+        let mut segs = p.split('.').peekable();
+        while let Some(s) = segs.next() {
+            match n.iter().find(|x| *x.0 == *s.as_bytes()) {
+                None => return Ok(()),
+                Some((_, Child::Sub(sub))) if !whole || segs.peek().is_some() => n = sub,
+                Some(_) if segs.peek().is_none() => return err(31250, format!("Path collision at {k}")),
+                Some(_) => return err(31249, format!("Path collision at {k} remaining portion {}", segs.collect::<Vec<_>>().join("."))),
+            }
+        }
+        Ok(())
+    }
     /// Messages name the path as far as the document it stands in gives it.
     fn put(&mut self, k: &str, p: &str, c: Child) -> Res<()> {
         put(&mut self.n, p, c).map_err(|mut e| {
@@ -188,6 +209,10 @@ impl Spec {
         if p == "_id" {
             self.id = Some(yes);
         } else {
+            if if yes { self.excluding } else { self.including } {
+                // two rules for one path are the first thing that is wrong
+                self.free(k, p, true)?;
+            }
             self.mode(yes, k)?;
         }
         self.put(k, p, if yes { Child::Keep } else { Child::Drop })
@@ -229,6 +254,7 @@ impl Spec {
         let mut it = iter(e.v);
         let Some(f) = it.next() else { return err(51270, format!("Invalid empty sub-projection: {k}")) };
         if !f.key.starts_with(b"$") || it.next().is_some() {
+            self.free(k, p, false)?;
             return self.doc(e.v, &format!("{p}."));
         }
         // the parts of a reference to a document are fields, not operators
@@ -347,7 +373,8 @@ impl Proj {
             return err(9527900, "illegal embedded NUL byte");
         }
         let mut n = vec![];
-        v.iter().try_for_each(|x| put(&mut n, key_str(x.str_bytes())?, Child::Drop)).map_err(|e| invalid("$unset", e))?;
+        let mut drop = |k: &str| positional(k).and_then(|_| put(&mut n, k, Child::Drop));
+        v.iter().try_for_each(|x| drop(key_str(x.str_bytes())?)).map_err(|e| invalid("$unset", e))?;
         Ok(Proj { mode: Mode::Exclude, n, first: false, last: vec![] })
     }
     /// `find` allows $slice, $elemMatch and positional projections.
@@ -474,12 +501,12 @@ impl Proj {
                 let mut i = 0;
                 // the first array on a positional path keeps one item
                 let (one, at) = match at {
-                    Some(at) if firsts(s) => (Some(matched(e, at)?), None),
+                    Some(at) if firsts(s) => (Some(at), None),
                     _ => (None, at),
                 };
                 let still = slices(s);
                 let uncut = if still { whole(s) } else { vec![] };
-                for x in one.is_none().then(|| iter(e.v)).into_iter().flatten().chain(one) {
+                for x in iter(e.v) {
                     let len = o.len();
                     if still && x.t == ARRAY && self.mode == Mode::Exclude {
                         o.raw(x.t, &idx(i), x.v);
@@ -494,6 +521,14 @@ impl Proj {
                     }
                 }
                 o.end(a);
+                if let Some(at) = one {
+                    // MongoDB counts among the items that the projection has left, not among those of the document
+                    let left = o.split_off(a);
+                    let item = matched(&El { t: ARRAY, key: b"", v: &left }, at)?;
+                    let a = o.begin();
+                    o.raw(item.t, b"0", item.v);
+                    o.end(a);
+                }
             }
             _ if computes(s) => {
                 // a plain value makes way for the computed document
