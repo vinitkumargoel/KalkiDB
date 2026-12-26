@@ -178,6 +178,8 @@ struct Now {
     passes: Vec<Pass>,
 }
 thread_local! {
+    /// Does it belong to a transaction that has something open on a shard already?
+    static OPEN: Cell<bool> = const { Cell::new(false) };
     static NOW: RefCell<Now> = RefCell::default();
     static ON: Cell<bool> = const { Cell::new(false) };
     /// Does the running statement change all documents that match?
@@ -344,6 +346,9 @@ impl Shard {
         let d = m.config()?.ask(
             &doc(|o| {
                 o.str("_routing", ns);
+                if OPEN.get() {
+                    o.bool("now", true);
+                }
                 if srv.db.log.can_write() {
                     o.bool("sure", true);
                 }
@@ -495,6 +500,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     }
     // an earlier command on this thread may have gone elsewhere before it made its collection
     crate::store::NEXT_UUID.set(get(b, b"_uuid").filter(|e| e.t == BIN && e.v.len() == 21).and_then(|u| u.v[5..].try_into().ok()));
+    OPEN.set(opt_bool(b, "_open", false));
     let (sv, dv) = (get(b, b"shardVersion").filter(|e| e.t == DOC), get(b, b"databaseVersion").filter(|e| e.t == DOC));
     if sv.is_none() && dv.is_none() {
         return Ok(());

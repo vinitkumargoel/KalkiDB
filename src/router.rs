@@ -492,6 +492,9 @@ fn route(m: &Mesh, ns: &str) -> Res<Arc<Route>> {
     let d = m.config()?.ask(
         &doc(|o| {
             o.str("_routing", ns);
+            if across::begun() {
+                o.bool("now", true);
+            }
             put_majority(o);
             o.str("$db", "admin");
         }),

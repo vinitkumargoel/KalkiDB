@@ -187,6 +187,9 @@ pub fn dress<'a>(shard: &str, body: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
         if t.began > 0 {
             o.raw(TS, b"_began", &t.began.to_le_bytes());
         }
+        if !first || t.shards.len() > 1 {
+            o.bool("_open", true);
+        }
     });
     (d.into(), first)
 }
@@ -195,6 +198,10 @@ pub fn undo(shard: &str, code: i32) {
     if let Some(t) = now().filter(|_| again(code)) {
         t.lock().unwrap().shards.retain(|s| s.name != shard);
     }
+}
+/// Is this a statement of a transaction that has something open on a shard already?
+pub fn begun() -> bool {
+    now().is_some_and(|t| !t.lock().unwrap().shards.is_empty())
 }
 /// Where to ask later what became of it: empty when it has only read.
 pub fn put_token(o: &mut Vec<u8>) {

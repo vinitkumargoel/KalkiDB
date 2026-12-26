@@ -15,7 +15,7 @@ pub fn absent<T>(at: &str) -> Res<T> {
 }
 /// Options that clients have no use for, because members of a cluster send them to each other.
 pub fn internal(k: &[u8]) -> bool {
-    if matches!(k, b"_range" | b"_quiet" | b"_uuid" | b"_there" | b"_moved" | b"_asks" | b"_began") {
+    if matches!(k, b"_range" | b"_quiet" | b"_uuid" | b"_there" | b"_moved" | b"_asks" | b"_began" | b"_open") {
         return crate::mesh::part() == crate::mesh::Part::Shard;
     }
     if k == b"$as" {

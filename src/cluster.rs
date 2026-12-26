@@ -572,6 +572,9 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if rows(srv, "ddl", &doc(|o| o.str("wait", ns)))?.first().is_some() {
         // what was decided about it has yet to be carried out
+        if opt_bool(cx.body, "now", false) {
+            return err(272, format!("{ns} is being changed, and that may have to wait for this very transaction"));
+        }
         cx.run.heavy()?;
         let end = Instant::now() + SHORT;
         while rows(srv, "ddl", &doc(|o| o.str("wait", ns)))?.first().is_some() {
