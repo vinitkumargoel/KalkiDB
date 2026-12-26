@@ -949,6 +949,7 @@ impl Op {
                 }
             }
             (Stage::Union(from, pipe), _) => {
+                let _deep = Deep::enter()?;
                 let e = env.as_mut().unwrap();
                 let mut a = Agg::open(e, Some(from), pipe.clone(), None, &mut |_, _| err(40602, "not a source"))?;
                 let mut docs = vec![];
@@ -1099,9 +1100,29 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
     Ok(())
 }
 
+/// Counts the pipelines that wait for one another on this thread: views may hold more of them than their text shows.
+struct Deep;
+thread_local! {
+    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+impl Deep {
+    fn enter() -> Res<Deep> {
+        if DEPTH.get() >= 20 {
+            return err(232, "Maximum number of nested sub-pipelines exceeded. Limit is 20");
+        }
+        DEPTH.set(DEPTH.get() + 1);
+        Ok(Deep)
+    }
+}
+impl Drop for Deep {
+    fn drop(&mut self) {
+        DEPTH.set(DEPTH.get() - 1);
+    }
+}
 impl Lookup {
     fn find(&self, doc: &[u8], env: &mut Env) -> Res<V<'static>> {
         work::spend(200)?;
+        let _deep = Deep::enter()?;
         let mut pipe = self.pipe.clone();
         if !self.lets.is_empty() {
             let vars = self.lets.iter().map(|(n, e)| Ok((n.clone(), e.run(doc)?))).collect::<Res<Vec<_>>>()?;
@@ -1240,6 +1261,21 @@ impl Agg {
             a.pipe = Pipe::new(stages);
             return Ok(a);
         }
+        let find = |env: &Env, n: &str| crate::exec::find_any(env.db, env.run, &format!("{}.{n}", env.dbname));
+        let mut coll = from.map(|n| find(env, n)).transpose()?.flatten();
+        let mut depth = 0;
+        while let Some(v) = coll.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {
+            // what the view shows, then what is asked of it
+            depth += 1;
+            if depth > 20 {
+                return err(165, "View depth too deep or view cycle detected; maximum depth is 20");
+            }
+            let mut all = parse(&El { t: ARRAY, key: b"", v: &v.pipeline })?;
+            all.append(&mut stages);
+            stages = all;
+            a.aside = stages.iter().any(Stage::aside);
+            coll = find(env, &v.on)?;
+        }
         // What the query engine can do itself: filter, order, skip and limit.
         let mut q = Query { hint, ..Default::default() };
         let mut f = vec![];
@@ -1252,7 +1288,6 @@ impl Agg {
             }
         }
         q.filter = if f.is_empty() { M::True } else { M::And(f) };
-        let coll = from.map(|n| crate::exec::find_coll(env.db, env.run, &format!("{}.{n}", env.dbname))).transpose()?.flatten();
         let Some(c) = coll else {
             if from.is_none() {
                 return err(73, "{aggregate: 1} is not valid for this pipeline; a collection name is needed");

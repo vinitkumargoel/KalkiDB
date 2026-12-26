@@ -685,7 +685,14 @@ fn drop_roles(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 
 /// The documents of a system collection that is really a view of the catalog. None: an ordinary collection.
 pub fn system(cx: &Cx, name: &str) -> Res<Option<Vec<u8>>> {
-    if cx.db != "admin" || !name.starts_with("system.") {
+    if !name.starts_with("system.") {
+        return Ok(None);
+    }
+    if name == "system.views" {
+        let v = views(&*cx.srv.db.catalog()?, cx.db);
+        return Ok(Some(v.concat()));
+    }
+    if cx.db != "admin" {
         return Ok(None);
     }
     let cat = cx.srv.db.catalog()?;
@@ -722,6 +729,25 @@ pub fn system_index(name: &str) -> Option<Vec<u8>> {
     o.bool("unique", true);
     o.end(d);
     Some(o)
+}
+/// The documents of system.views: a database's views.
+pub fn views(cat: &Catalog, db: &str) -> Vec<Vec<u8>> {
+    let pre = format!("{db}.");
+    let all = cat.colls.range(pre.clone()..).take_while(|(k, _)| k.starts_with(&pre));
+    all.filter_map(|(ns, c)| Some((ns, c.options().view.clone()?, c.rule)))
+        .map(|(ns, v, rule)| {
+            let mut o = vec![];
+            let d = o.begin();
+            o.str("_id", ns);
+            o.str("viewOn", &v.on);
+            o.raw(ARRAY, b"pipeline", &v.pipeline);
+            if let Some(r) = rule {
+                o.doc("collation", &r.to_doc());
+            }
+            o.end(d);
+            o
+        })
+        .collect()
 }
 /// The names of those that hold something, for listCollections.
 pub fn system_names(cat: &Catalog) -> Vec<&'static str> {
@@ -856,7 +882,7 @@ pub fn stages(b: &[u8]) -> Res<V<'static>> {
         query::parse(f.v)?;
         add("$match", DOC, f.v);
     }
-    if let Some(s) = get(b, b"sort").filter(|s| s.t == DOC && !is_empty(s.v)) {
+    if let Some(s) = get(b, b"sort").filter(|s| s.t == DOC && !is_empty(s.v) && get(s.v, b"$natural").is_none()) {
         add("$sort", DOC, s.v);
     }
     for (k, name) in [("skip", "$skip"), ("limit", "$limit")] {

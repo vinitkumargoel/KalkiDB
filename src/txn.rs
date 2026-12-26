@@ -20,9 +20,10 @@ pub const NOT_IN_TXN: i32 = 263;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 /// Longest a transaction may stay open.
 pub static LIFETIME: AtomicU64 = AtomicU64::new(60);
-const LIFE: Duration = Duration::from_secs(3600);
 /// Milliseconds a transaction waits for a collection that is being dropped or renamed; -1: as long as it takes.
 pub static LOCK_WAIT: AtomicI64 = AtomicI64::new(5);
+const LIFE: Duration = Duration::from_secs(3600);
+
 /// Size at which a transaction's oplog entry ends and another begins.
 const ENTRY: usize = 15 << 20;
 
@@ -550,8 +551,8 @@ impl Changes {
         }
     }
     /// Makes a collection that only this transaction sees until it commits.
-    pub fn make(&self, db: &Db, ns: &str, capped: Option<(i64, i64)>) -> Res<Arc<Coll>> {
-        let c = db.alloc_private(ns, capped)?;
+    pub fn make(&self, db: &Db, ns: &str, options: crate::options::Options) -> Res<Arc<Coll>> {
+        let c = db.alloc_private(ns, options)?;
         self.made.lock().unwrap().insert(ns.into(), c.clone());
         Ok(c)
     }

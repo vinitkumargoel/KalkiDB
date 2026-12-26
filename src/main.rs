@@ -5,6 +5,7 @@ mod auth;
 mod bson;
 mod btree;
 mod cmd;
+mod collation;
 mod compress;
 mod config;
 mod date;
@@ -18,8 +19,9 @@ mod lock;
 mod log;
 mod mvcc;
 mod net;
-mod params;
 mod oplog;
+mod options;
+mod params;
 mod peer;
 mod plan;
 mod project;
@@ -31,7 +33,9 @@ mod server;
 mod session;
 mod state;
 mod status;
+mod stem;
 mod store;
+mod text;
 mod tls;
 mod txn;
 mod update;
@@ -123,9 +127,9 @@ fn main() {
             "--threads" => threads = val().parse().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| fail("--threads needs a number from 1")),
             "--maxConns" => max = Some(val().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--maxConns needs a number from 1"))),
             "--auth" => auth = true,
-            "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
             "--replSet" => set = Some(val()).filter(|s| !s.is_empty()),
             "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--oplogSize needs a number of megabytes")),
+            "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
             "--tlsMode" => tls.mode = val(),
             "--tlsCertificateKeyFile" => tls.cert = val(),
             "--tlsCAFile" => tls.ca = val(),

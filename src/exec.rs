@@ -1,5 +1,6 @@
 //! Runs queries: cursors over a plan, and the writes that start from a query.
 use crate::bson::*;
+use crate::collation;
 use crate::err::*;
 use crate::expr;
 use crate::index::NO_RID;
@@ -7,8 +8,8 @@ use crate::log::Log;
 use crate::plan::{self, Access, Choice, Plan, Want};
 use crate::project::Proj;
 use crate::query::{M, Path};
-use crate::state::{self, Setting};
 use crate::mvcc::{Overlay, Seen, View, WAIT};
+use crate::state::{self, Setting};
 use crate::store::{Coll, Data, Db};
 use crate::work;
 use std::collections::HashSet;
@@ -31,18 +32,18 @@ pub struct Run {
     pub keys: u64,
     pub plan: String,
     pub plan_detail: Option<Plan>,
+    /// A snapshot to read, instead of the newest versions.
+    pub view: Option<View>,
     /// Query settings that hold for the command.
     pub settings: Option<Arc<Setting>>,
     /// Did an index filter decide on the plan?
     pub filtered: bool,
     /// Why the command may not write, if it may not.
     pub blocked: Option<Box<str>>,
-    /// A snapshot to read, instead of the newest versions.
-    pub view: Option<View>,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, plan: String::new(), plan_detail: None, settings: None, filtered: false, blocked: None, view: None }
+        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, blocked: None }
     }
 }
 impl Run {
@@ -747,6 +748,13 @@ pub fn emit(doc: &[u8], p: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {
 pub fn find_coll(db: &Db, run: &Run, ns: &str) -> Res<Option<Arc<Coll>>> {
     match &run.view {
         None => db.coll(ns),
+        Some(_) => find_any(db, run, ns)?.map(|c| db.no_view(c)).transpose(),
+    }
+}
+/// The same, but it may be a view.
+pub fn find_any(db: &Db, run: &Run, ns: &str) -> Res<Option<Arc<Coll>>> {
+    match &run.view {
+        None => db.any(ns),
         Some(View { txn: Some(t), snap }) => t.coll(db, ns, snap.ts),
         Some(v) => db.coll_at(ns, v.snap.ts),
     }
@@ -762,7 +770,7 @@ pub fn total(db: &Db, c: &Coll, run: &Run) -> Res<i64> {
 pub struct Target<'a> {
     pub d: &'a mut Data,
     db: &'a Db,
-    c: &'a Coll,
+    pub c: &'a Coll,
     view: Option<&'a View>,
 }
 impl<'a> Target<'a> {
@@ -773,6 +781,9 @@ impl<'a> Target<'a> {
     fn open(&self) -> Res<()> {
         if self.view.is_some() && self.c.capped.is_some() {
             return err(263, format!("Collection '{}' is a capped collection. Writes in transactions are not allowed on capped collections.", self.c.ns));
+        }
+        if self.view.is_some() && self.c.series {
+            return err(263, format!("Cannot write to a time-series collection in a multi-document transaction: {}", self.c.ns));
         }
         if self.view.is_some_and(|v| self.c.drop.load(Acquire) || self.c.altered.load(Acquire) > v.snap.ts) {
             return err(crate::mvcc::CONFLICT, format!("Caused by :: Unable to write to collection '{}' due to catalog changes; please retry the operation :: Please retry your operation or multi-document transaction.", self.c.ns));
@@ -824,9 +835,13 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
     }
     // Straight to one document: the common case.
     while let Some(id) = single_id(&q.filter) {
+        let mut d = c.change()?;
+        if d.loose || !collation::same(d.rule, collation::current()) {
+            drop(d);
+            break;
+        }
         run.plan.clear();
         run.plan.push_str("IDHACK");
-        let mut d = c.change()?;
         check_live(c)?;
         run.keys += 1;
         let Some(rid) = d.find_id(&db.log, &id) else { return Ok(None) };
@@ -845,6 +860,9 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         run.changes += 1;
         return r.map(Some);
     }
+    change_first(db, c, q, run, f)
+}
+fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
     loop {
         let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), ..Default::default() };
         let mut cu = Cursor::open(db, c.clone(), q2, run)?;
@@ -1008,6 +1026,7 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 pub fn begin(run: &mut Run, body: &[u8]) {
+    collation::set(None);
     expr::set_now(now_ms());
     let ms = opt_int(body, "maxTimeMS", 0);
     limit(run, ms);

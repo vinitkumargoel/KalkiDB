@@ -204,6 +204,42 @@ impl Group<'_> {
         }
     }
 }
+/// Records that share one optime, such as the documents of one insert. The log stays locked while this lives.
+pub struct Batch<'a> {
+    log: &'a Log,
+    t: MutexGuard<'a, Tail>,
+    stamp: Stamp,
+    /// The newest record's place.
+    last: Option<u64>,
+}
+impl Batch<'_> {
+    pub fn put(&mut self, kind: u32, coll: u32, rid: u32, data: &[u8], flags: u32, extras: &[u8]) -> Res<Place> {
+        let new = New { kind: kind | PART, coll, rid, data, op: Some((extras, Stamp { flags, ..self.stamp })) };
+        let sum = new.sum();
+        self.t.group = self.last.is_some();
+        let p = self.log.append(&mut self.t, &new, sum, false)?;
+        self.last = Some(p.off);
+        Ok(p)
+    }
+}
+impl Drop for Batch<'_> {
+    /// Nobody knew which record would be the last. It is still in the window, since writing it to the file takes the lock
+    /// held here, so its mark that more will follow can be taken off.
+    fn drop(&mut self) {
+        self.t.group = false;
+        let Some(off) = self.last else { return };
+        let r = self.log.rec(off);
+        let s = r.stamp().unwrap();
+        // SAFETY: records start at multiples of 8 bytes in memory that is ours to write; a reader sees the old or the new word.
+        unsafe {
+            let at = self.log.addr(off);
+            let head = rd32(std::slice::from_raw_parts(at, 4)) & !(PART << 28);
+            let sum = checksum(head, r.coll, r.rid, r.data) ^ sum_extras(r.extras()) ^ sum_stamp(&s.bytes());
+            AtomicU32::from_ptr(at.add(12).cast()).store(sum.to_le(), Release);
+            AtomicU32::from_ptr(at.cast()).store(head.to_le(), Release);
+        }
+    }
+}
 /// An open snapshot. Versions that were current at its optime stay readable until it is dropped.
 pub struct Snap {
     log: Arc<Log>,
@@ -673,6 +709,12 @@ impl Log {
         let first = t.next(entries)?;
         Ok(Group { log: self, last: first.ts + entries as u64 - 1, first, t, open: false })
     }
+    /// Starts a batch of records.
+    pub fn batch(&self) -> Res<Batch<'_>> {
+        let mut t = self.tail.lock().unwrap();
+        let stamp = t.next(1)?;
+        Ok(Batch { log: self, t, stamp, last: None })
+    }
     /// Appends a record as another member wrote it, trailer and all. Its optime must be newer than any here.
     pub fn copy(&self, r: &Rec) -> Res<Place> {
         let Some(stamp) = r.stamp() else { return err(1, "a record from another member has no optime") };
@@ -1111,6 +1153,17 @@ impl Log {
             Some(off) => (self.info(off).seq.load(Acquire), off % SEG),
             None => (self.segs.iter().map(|s| s.seq.load(Acquire)).filter(|&q| q > 0).min().unwrap_or(0), SHDR),
         }
+    }
+    /// The oldest segment from which on none is missing, and the newest optime before it: the log is complete from there on.
+    pub fn floor(&self) -> (u64, u64) {
+        let _still = self.reading.read().unwrap();
+        let mut all: Vec<(u64, usize)> = self.segs.iter().enumerate().map(|(i, s)| (s.seq.load(Acquire), i)).filter(|x| x.0 > 0).collect();
+        all.sort_unstable();
+        let first = all.windows(2).rposition(|w| w[0].0 + 1 != w[1].0).map_or(0, |i| i + 1);
+        let Some(&(seq, slot)) = all.get(first) else { return (0, 0) };
+        // SAFETY: a segment with a number has its file mapped, header included.
+        let h = unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG), SHDR as usize) };
+        (seq, rd64(&h[48..]))
     }
     /// The end of the log, for walking on from there.
     pub fn here(&self) -> (u64, u64) {

@@ -2,6 +2,7 @@
 //! All but the index filters are kept in the config database.
 use crate::bson::*;
 use crate::cmd::{Cx, Need, Spec, sort};
+use crate::collation;
 use crate::err::*;
 use crate::exec::{self, Query, Run};
 use crate::expr::{Ex, json};
@@ -179,7 +180,7 @@ pub fn allowed(c: &Coll, q: &Query, run: &mut Run) -> Option<(Arc<Vec<V<'static>
     }
     let all = FILTER_LIST.read().unwrap();
     let mine = all.get(&c.id)?;
-    let s = query_shape(&q.filter, &q.sort, q.proj.as_deref(), EMPTY);
+    let s = query_shape(&q.filter, &q.sort, q.proj.as_deref(), &collation::current().map_or(EMPTY.to_vec(), |r| r.to_doc()));
     let f = mine.iter().find(|f| f.shape == s)?;
     run.filtered = true;
     Some((f.indexes.clone(), false))
@@ -206,8 +207,9 @@ fn described(cx: &Cx) -> Res<Option<(String, Vec<u8>)>> {
         return Ok(None);
     };
     let (order, proj, coll) = (opt_doc(cx.body, "sort"), opt_doc(cx.body, "projection"), opt_doc(cx.body, "collation"));
+    let rule = if is_empty(coll) { coll_of(cx)?.and_then(|c| c.rule) } else { collation::read(coll)? };
     let coll = if opt_str(coll, "locale") == Some("simple") { EMPTY } else { coll };
-    let s = query_shape(&cx.filter(Some(q))?, &sort(cx.body, "sort")?, Some(proj), coll);
+    let s = query_shape(&cx.filter(Some(q))?, &sort(cx.body, "sort")?, Some(proj), &rule.map_or(EMPTY.to_vec(), |r| r.to_doc()));
     let mut o = vec![];
     o.doc("query", q.v);
     o.doc("sort", order);
@@ -295,7 +297,7 @@ fn keep(db: &Db, ns: &str, id: &str, doc: Option<&[u8]>) -> Res<()> {
     let c = match db.coll(ns)? {
         Some(c) => c,
         None if doc.is_none() => return Ok(()),
-        None => db.create(ns, None)?,
+        None => db.create(ns, crate::options::Options::default())?,
     };
     let mut d = c.change()?;
     let old = d.find_id(&db.log, &V::str(id).el());

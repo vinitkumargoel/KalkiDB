@@ -189,8 +189,18 @@ fn catalog(srv: &Server, all: bool, v: &mut HashMap<&str, V<'static>>) -> Res<()
     let (mut colls, mut capped, mut own, mut prof) = (0, 0, 0, 0);
     let (mut sum, mut total) = ([(0i64, 0i64); 9], 0);
     let list: Vec<_> = srv.db.catalog()?.colls.values().cloned().collect();
+    let (mut views, mut clustered, mut series) = (0, 0, 0);
     for c in &list {
         let (db, name) = c.ns.split_once('.').unwrap_or((&c.ns, ""));
+        if c.is_view() {
+            views += 1;
+            continue;
+        }
+        clustered += c.options().clustered.is_some() as i64;
+        if c.series {
+            series += 1;
+            continue;
+        }
         *if matches!(db, "admin" | "config" | "local") { &mut own } else { &mut colls } += 1;
         capped += c.capped.is_some() as i64;
         prof += (name == "system.profile") as i64;
@@ -209,7 +219,12 @@ fn catalog(srv: &Server, all: bool, v: &mut HashMap<&str, V<'static>>) -> Res<()
             }
         }
     }
-    for (k, n) in [("catalogStats/collections", colls), ("catalogStats/capped", capped), ("catalogStats/internalCollections", own), ("catalogStats/systemProfile", prof), ("indexStats/count", total)] {
+    for (k, n) in [
+        ("catalogStats/collections", colls),
+        ("catalogStats/clustered", clustered),
+        ("catalogStats/timeseries", series),
+        ("catalogStats/views", views),
+        ("catalogStats/capped", capped), ("catalogStats/internalCollections", own), ("catalogStats/systemProfile", prof), ("indexStats/count", total)] {
         v.insert(k, V::i64(n));
     }
     for ((c, a), s) in FEATURES.iter().zip(sum) {

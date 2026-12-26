@@ -1,4 +1,5 @@
 //! BSON reading, writing, ordering and the byte-comparable key encoding used by indexes and sorts.
+use crate::collation;
 use crate::dec::Dec;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -323,6 +324,9 @@ impl<'a> El<'a> {
     pub fn str_bytes(&self) -> &'a [u8] {
         &self.v[4..self.v.len() - 1]
     }
+    fn text(&self) -> std::borrow::Cow<'a, str> {
+        String::from_utf8_lossy(self.str_bytes())
+    }
     pub fn as_str(&self) -> Option<&'a str> {
         if self.t == STR || self.t == SYMBOL { std::str::from_utf8(self.str_bytes()).ok() } else { None }
     }
@@ -360,7 +364,11 @@ impl<'a> El<'a> {
                 (true, false) => cmp_i64_f64(self.as_i64().unwrap(), o.as_f64()),
                 (false, true) => cmp_i64_f64(o.as_i64().unwrap(), self.as_f64()).reverse(),
             },
-            15 | 60 => self.str_bytes().cmp(o.str_bytes()),
+            15 => match collation::current() {
+                None => self.str_bytes().cmp(o.str_bytes()),
+                Some(c) => c.cmp(&self.text(), &o.text()),
+            },
+            60 => self.str_bytes().cmp(o.str_bytes()),
             20 | 25 => cmp_docs(self.v, o.v, self.t == DOC),
             30 => rd32(self.v).cmp(&rd32(o.v)).then_with(|| self.v[4..].cmp(&o.v[4..])),
             45 => (rd64(self.v) as i64).cmp(&(rd64(o.v) as i64)),
@@ -369,7 +377,7 @@ impl<'a> El<'a> {
         }
     }
     pub fn same(&self, o: &El) -> bool {
-        if self.t == o.t && matches!(self.t, OID | STR | I32 | BOOL | DATE) {
+        if self.t == o.t && matches!(self.t, OID | STR | I32 | BOOL | DATE) && (self.t != STR || collation::current().is_none()) {
             return self.v == o.v;
         }
         self.cmp(o) == Ordering::Equal
@@ -377,6 +385,11 @@ impl<'a> El<'a> {
     /// Equal values (across number types) hash equally. Differs from one run of the server to the next.
     pub fn hash(&self) -> u64 {
         match self.t {
+            STR | SYMBOL if collation::current().is_some() => {
+                let mut k = Vec::with_capacity(self.v.len() + 16);
+                encode(self, &mut k);
+                hash_secret(0, &k)
+            }
             OID | STR | SYMBOL | DATE | BOOL => hash_secret(class(self.t) as u64, self.v),
             I32 | I64 => hash_secret(I64 as u64, &self.as_i64().unwrap().to_le_bytes()),
             _ => {
@@ -480,6 +493,11 @@ pub fn encode(e: &El, o: &mut Vec<u8>) {
                     o.extend_from_slice(&x);
                 }
             }
+        }
+        15 if collation::current().is_some() => {
+            // no zero bytes in there
+            collation::current().unwrap().key(&e.text(), o);
+            o.extend_from_slice(&[0, 0]);
         }
         15 | 60 => enc_bytes(e.str_bytes(), o),
         20 => {
