@@ -234,7 +234,8 @@ const tests = {
   async "slow queries, running operations and the past"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
-    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 20000 }, (_, i) => `{ _id: ${i}, city: "c${i % 500}", pad: "${"x".repeat(60)}" }`)}] }`, "shop");
+    // enough of them that looking at all takes longer than 1 ms
+    for (let k = 0; k < 8; k++) await p.run(`{ insert: "orders", documents: [${Array.from({ length: 20000 }, (_, i) => `{ _id: ${k * 20000 + i}, city: "c${i % 500}", pad: "${"x".repeat(60)}" }`)}] }`, "shop");
     await p.evaluate(() => own("limit", { ms: 1 }));
     for (let i = 0; i < 3; i++) await p.run(`{ find: "orders", filter: { city: "c${i}" } }`, "shop");
     await p.screen("slow-queries");

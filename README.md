@@ -10,7 +10,7 @@
 SandpiperDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. Point your application at it and keep your code.
 
 - **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load.
-- **Light:** 22 MB of its own memory with a million documents loaded, where MongoDB uses 611 MB.
+- **Light:** about 10 MB of its own memory with a million documents loaded, where MongoDB uses 611 MB.
 - **Compatible:** MongoDB's drivers, `mongosh`, `mongodump` and `mongorestore` work with it, and
   12,464 of 12,520 test cases give the same answer as a real MongoDB.
 

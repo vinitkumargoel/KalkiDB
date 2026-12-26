@@ -42,19 +42,33 @@ pub fn rd64(p: &[u8]) -> u64 {
 /// Position of the first NUL byte.
 #[inline]
 pub fn nul(p: &[u8]) -> Option<usize> {
-    // Field names are short: a byte loop beats a memchr call.
-    let head = p.len().min(16);
-    if let Some(i) = p[..head].iter().position(|&b| b == 0) {
-        return Some(i);
-    }
     memchr(0, p)
+}
+/// a == b, without a call for what is short, as names and most values are.
+#[inline(always)]
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    // short ones by their first and last bytes, which may overlap
+    match n {
+        8..=16 => rd64(a) == rd64(b) && rd64(&a[n - 8..]) == rd64(&b[n - 8..]),
+        4..8 => rd32(a) == rd32(b) && rd32(&a[n - 4..]) == rd32(&b[n - 4..]),
+        0..4 => n == 0 || a[0] == b[0] && a[n / 2] == b[n / 2] && a[n - 1] == b[n - 1],
+        _ => rd64(a) == rd64(b) && a == b,
+    }
+}
+/// Marks zero bytes in a word. Only the lowest mark is sure to be one.
+#[inline(always)]
+fn zeros(w: u64) -> u64 {
+    w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080
 }
 /// Position of the first byte b.
 #[inline]
 pub fn memchr(b: u8, p: &[u8]) -> Option<usize> {
     // It is often near, as after field names and words, and then eight bytes at once beat a call. The lowest bit set in
     // zeros() is that of the first zero byte.
-    let zeros = |w: u64| w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
     let mut at = 0;
     while let Some(w) = p.get(at..at + 8).filter(|_| at < 16) {
         let z = zeros(rd64(w) ^ u64::from_le_bytes([b; 8]));
@@ -87,8 +101,22 @@ fn val_size(t: u8, v: &[u8]) -> Option<usize> {
         I32 => 4,
         OID => 12,
         BOOL => 1,
-        DEC => 16,
-        UNDEF | NULL | MINKEY | MAXKEY => 0,
+        STR if v.len() >= 5 => {
+            let s = rd32(v) as usize;
+            if s < 1 || s > v.len() - 4 || v[4 + s - 1] != 0 {
+                return None;
+            }
+            4 + s
+        }
+        DOC | ARRAY if v.len() >= 5 && rd32(v) >= 5 => rd32(v) as usize,
+        _ => own_size(t, v)?,
+    };
+    (n <= v.len()).then_some(n)
+}
+/// The same for a value that says itself how long it is. The result may be more than there is.
+#[inline(never)]
+fn own_size(t: u8, v: &[u8]) -> Option<usize> {
+    Some(match t {
         STR | CODE | SYMBOL | DBPTR => {
             if v.len() < 5 {
                 return None;
@@ -99,6 +127,8 @@ fn val_size(t: u8, v: &[u8]) -> Option<usize> {
             }
             4 + s + if t == DBPTR { 12 } else { 0 }
         }
+        UNDEF | NULL | MINKEY | MAXKEY => 0,
+        DEC => 16,
         DOC | ARRAY | CODEWS => {
             if v.len() < 5 {
                 return None;
@@ -120,8 +150,7 @@ fn val_size(t: u8, v: &[u8]) -> Option<usize> {
             a + nul(&v[a..])? + 1
         }
         _ => return None,
-    };
-    (n <= v.len()).then_some(n)
+    })
 }
 
 /// Iterates over the elements of a document. Anything else, such as a number's bytes, reads as an empty one.
@@ -282,11 +311,37 @@ pub fn deeper(doc: &[u8], most: usize) -> bool {
     go(doc, most)
 }
 
-#[inline]
+/// The first field with this name. Most of the time of a scan goes by in here, so it looks at eight bytes of a name at once.
 pub fn get<'a>(doc: &'a [u8], key: &[u8]) -> Option<El<'a>> {
-    let mut it = iter(doc);
+    let d = iter(doc).rest;
+    // the name with the zero byte behind it, or its first eight bytes
+    let (want, mask) = match key.first_chunk() {
+        Some(k) => (u64::from_le_bytes(*k), u64::MAX),
+        None => (key.iter().rev().fold(0, |w, &b| w << 8 | b as u64), u64::MAX >> (56 - 8 * key.len())),
+    };
+    let mut i = 0;
+    while let Some(w) = d.get(i + 1..i + 9) {
+        let w = rd64(w);
+        // Byte by byte and not with zeros(): documents of one kind have names of the same lengths, and where the processor
+        // guesses the way through a loop it need not wait for the length to go on.
+        let mut name = 0;
+        while name < 8 && w >> (8 * name) & 0xFF != 0 {
+            name += 1;
+        }
+        if name == 8 {
+            name += nul(&d[i + 9..])?;
+        }
+        let v = &d[i + name + 2..];
+        let n = val_size(d[i], v)?;
+        if w & mask == want && name == key.len() && (name <= 8 || d[i + 1..].starts_with(key)) {
+            return Some(El { t: d[i], key: &d[i + 1..i + 1 + name], v: &v[..n] });
+        }
+        i += name + 2 + n;
+    }
+    // one of the last few
+    let mut it = Iter { rest: &d[i..] };
     while let Some(e) = it.step() {
-        if e.key == key {
+        if same_bytes(e.key, key) {
             return Some(e);
         }
     }
@@ -540,7 +595,7 @@ impl<'a> El<'a> {
     }
     pub fn same(&self, o: &El) -> bool {
         if self.t == o.t && matches!(self.t, OID | STR | I32 | BOOL | DATE) && (self.t != STR || collation::current().is_none()) {
-            return self.v == o.v;
+            return same_bytes(self.v, o.v);
         }
         self.cmp(o) == Ordering::Equal
     }
@@ -1059,5 +1114,53 @@ impl<'a> V<'a> {
     }
     pub fn is_nullish(&self) -> bool {
         self.el().is_nullish()
+    }
+}
+
+#[cfg(test)]
+mod get_tests {
+    use super::*;
+    /// get() finds what a look at each field finds, whatever the names, and also in documents that are cut or damaged.
+    #[test]
+    fn finds_what_is_there() {
+        let mut r = 11u64;
+        let mut next = |n: usize| {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (r >> 33) as usize % n
+        };
+        let mut found = 0;
+        for round in 0..60_000 {
+            let name = |n: usize, k: usize| -> Vec<u8> { (0..n).map(|i| b'a' + (i / 7 + (i + 1 == n) as usize * k) as u8).collect() };
+            let mut o = vec![];
+            let d = o.begin();
+            for _ in 0..next(6) {
+                let k = name(next(20), next(3));
+                match next(6) {
+                    0 => o.raw(I32, &k, &[0; 4]),
+                    1 => o.raw(NULL, &k, &[]),
+                    2 => o.raw(STR, &k, &V::str("abcdefghijkl").b),
+                    3 => o.raw(DOC, &k, &{ let mut x = vec![]; let d = x.begin(); x.raw(I64, &name(3, 1), &[7; 8]); x.end(d); x }),
+                    4 => o.raw(BOOL, &k, &[1]),
+                    _ => o.raw(OID, &k, &[0; 12]),
+                }
+            }
+            o.end(d);
+            if round % 3 == 0 {
+                let (at, n) = (next(o.len()), next(256));
+                o[at] = n as u8;
+            }
+            if round % 5 == 0 {
+                o.truncate(next(o.len()));
+            }
+            let mut key = name(next(20), next(3));
+            if round % 7 == 0 && !key.is_empty() {
+                let at = next(key.len());
+                key[at] = 0;
+            }
+            let (have, want) = (get(&o, &key), iter(&o).find(|e| e.key == key));
+            assert_eq!(have.map(|e| (e.t, e.key, e.v)), want.map(|e| (e.t, e.key, e.v)), "{key:?} in {o:?}");
+            found += have.is_some() as usize;
+        }
+        assert!(found > 1000);
     }
 }
