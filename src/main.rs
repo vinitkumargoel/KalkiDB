@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 mod acc;
 mod across;
+mod afar;
 mod acc_parse;
 mod admin;
 mod agg;

@@ -561,7 +561,7 @@ fn send(srv: &Server, shards: &[String], most: Duration, body: &[u8]) -> Vec<Res
     let sent: Vec<_> = shards
         .iter()
         .map(|s| {
-            let set = m.set(s).or_else(|_| m.shard.ask(srv, "admin", None, false).and_then(|_| m.set(s)))?;
+            let set = m.set(s).or_else(|_| m.shard.ask(srv, "admin", None, crate::shard::Ends::Nothing).and_then(|_| m.set(s)))?;
             let h = set.primary(end)?;
             Ok((set.clone(), set.send(&h, body, &[])))
         })

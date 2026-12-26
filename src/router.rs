@@ -10,6 +10,8 @@ use crate::follow::{Step, Tap};
 use crate::mesh::{self, Mesh, Part, Prefer, Set};
 use crate::oplog::doc;
 use crate::query::M;
+use crate::mvcc::CONFLICT;
+use crate::shard::MOVES;
 use crate::route::{Key, Route, STALE, Table};
 use crate::shard::{put_majority, shards_in};
 use crate::stage::{self, At};
@@ -122,6 +124,7 @@ fn keep_options(cx: &Cx) {
     for e in iter(cx.body) {
         match e.key {
             b"lsid" | b"txnNumber" | b"autocommit" | b"$readPreference" | b"comment" => o.el(&e),
+            b"writeConcern" if cx.name == "aggregate" => o.el(&e),
             b"readConcern" if e.t == DOC => {
                 let at = opt_str(e.v, "level") == Some("snapshot") && get(e.v, b"atClusterTime").is_none() && get(cx.body, b"autocommit").is_none();
                 let d = o.begin_el(DOC, b"readConcern");
@@ -370,7 +373,7 @@ fn repeat<T>(m: &Mesh, ns: &[&str], safe: bool, mut f: impl FnMut() -> Res<T>) -
 /// Copies a command's fields without some of them.
 fn copy(o: &mut Vec<u8>, body: &[u8], without: &[&str]) {
     for e in iter(body) {
-        if !matches!(e.key, b"$db" | b"$clusterTime" | b"shardVersion" | b"databaseVersion" | b"maxTimeMS" | b"readConcern") && !without.iter().any(|w| w.as_bytes() == e.key) {
+        if !matches!(e.key, b"$db" | b"$clusterTime" | b"shardVersion" | b"databaseVersion" | b"maxTimeMS" | b"readConcern" | b"_for") && !without.iter().any(|w| w.as_bytes() == e.key) {
             o.el(&e);
         }
     }
@@ -383,7 +386,7 @@ fn copy(o: &mut Vec<u8>, body: &[u8], without: &[&str]) {
         o.i64("maxTimeMS", (l.as_millis() as i64).max(1));
     }
 }
-fn options_of(k: &str) -> Option<Vec<u8>> {
+pub fn options_of(k: &str) -> Option<Vec<u8>> {
     OPTIONS.with_borrow(|v| elements(v).find(|e| e.key == k.as_bytes()).map(|e| e.v.to_vec()))
 }
 /// Puts a shard's answer into the router's, without what is about that one server.
@@ -434,6 +437,31 @@ fn start(m: &Mesh, shard: &str, body: &[u8], seqs: &[(&str, &[u8])], reads: bool
     let mut s = set.send(&host, &body, seqs)?;
     s.first = first;
     Ok(s)
+}
+/// The shard key of a collection.
+pub fn shard_key(ns: &str) -> Res<Option<Vec<u8>>> {
+    Ok(route(mesh::srv().unwrap().mesh.as_ref().unwrap(), ns)?.sharded().map(|t| t.key.doc.clone()))
+}
+/// Runs a command as if a client had sent it, for one that takes several. Gives the whole answer.
+pub fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
+    static STATS: std::sync::OnceLock<crate::status::Stats> = std::sync::OnceLock::new();
+    let b = doc(|o| {
+        body(o);
+        o.str("$db", db);
+    });
+    let never: Run1 = |cx, _| err(59, format!("{} cannot run here", cx.name));
+    let (kept, rule) = (options(), collation::current());
+    collation::set(None);
+    let mut sess = crate::afar::session();
+    let mut out = begun();
+    let r = Cx::own(mesh::srv().unwrap(), &mut sess, STATS.get_or_init(Default::default), &b, db, |cx| go(cx, never, &mut out));
+    set_options(kept);
+    collation::set(rule);
+    r?;
+    out.push(0);
+    let n = out.len() as u32;
+    out[..4].copy_from_slice(&n.to_le_bytes());
+    Ok(out)
 }
 /// Learns which shards there are.
 pub fn know_shards(m: &Mesh) -> Res<()> {
@@ -636,7 +664,7 @@ impl<'a> R<'a, '_> {
         let (Some(coll), Some(p)) = (self.cx.arg.as_str(), get(b, b"pipeline").filter(|p| p.t == ARRAY)) else { return local(self.cx, o) };
         let ns = self.cx.ns()?;
         // what is wrong with it is said here
-        let stages = stage::parse(&p, &At { db: self.cx.db, coll: Some(coll) })?;
+        let mut stages = stage::parse(&p, &At { db: self.cx.db, coll: Some(coll) })?;
         collation::set(self.rule(b)?);
         if matches!(stages.first(), Some(Stage::Source(n, _)) if !matches!(&n[..], "$changeStream" | "$collStats" | "$indexStats")) {
             return local(self.cx, o);
@@ -644,11 +672,16 @@ impl<'a> R<'a, '_> {
         let list: Vec<Vec<u8>> = p.items().map(|e| e.v.to_vec()).collect();
         let rest = doc(|o| {
             for e in iter(b).skip(1) {
-                if !matches!(e.key, b"pipeline" | b"cursor" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"readConcern" | b"$readPreference" | b"$db" | b"$clusterTime" | b"maxTimeMS" | b"comment" | b"explain") {
+                if !matches!(e.key, b"writeConcern" | b"pipeline" | b"cursor" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"readConcern" | b"$readPreference" | b"$db" | b"$clusterTime" | b"maxTimeMS" | b"comment" | b"explain") {
                     o.el(&e);
                 }
             }
         });
+        if let Some(Stage::Step(s)) = stages.last_mut()
+            && s.stores()
+        {
+            s.open(&mut Env::new(self.cx.srv, &mut self.cx.run, self.cx.db))?;
+        }
         let a = far(self.cx.srv, self.cx.db, coll, list, &rest, &[])?;
         cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), ns, batch, false, false, o)
     }
@@ -675,8 +708,8 @@ fn all_of(cx: &mut Cx, coll: &str, p: Vec<Vec<u8>>, body: &[u8]) -> Res<Vec<Vec<
 fn stage_of(s: &[u8]) -> (&str, El<'_>) {
     iter(s).next().map_or(("", El::MISSING), |e| (std::str::from_utf8(e.key).unwrap_or(""), e))
 }
-fn parsed(all: &[Vec<u8>]) -> Res<Vec<Stage>> {
-    stage::parse(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db: "", coll: Some("") })
+fn parsed(db: &str, all: &[Vec<u8>]) -> Res<Vec<Stage>> {
+    stage::parse(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some("") })
 }
 /// Stages that look at one document at a time and read nothing else.
 fn alone(name: &str) -> bool {
@@ -684,7 +717,7 @@ fn alone(name: &str) -> bool {
 }
 /// How a pipeline is divided: what the shards do, how their results are ordered, and what is left to do here.
 type Split = (Vec<Vec<u8>>, SortSpec, Vec<Stage>);
-fn split(p: &[Vec<u8>]) -> Res<Split> {
+fn split(db: &str, p: &[Vec<u8>]) -> Res<Split> {
     let mut i = 0;
     while i < p.len() && alone(stage_of(&p[i]).0) {
         i += 1;
@@ -709,12 +742,12 @@ fn split(p: &[Vec<u8>]) -> Res<Split> {
         "$sort" => {
             there.push(s.clone());
             there.extend(most(i + 1).map(limit));
-            let Some(Stage::Sort(sort)) = parsed(&p[i..=i])?.pop() else { return Ok((there, vec![], vec![])) };
+            let Some(Stage::Sort(sort)) = parsed(db, &p[i..=i])?.pop() else { return Ok((there, vec![], vec![])) };
             if sort.iter().any(|s| s.0.s.starts_with('$')) {
                 there.truncate(i);
-                return Ok((there, vec![], parsed(&p[i..])?));
+                return Ok((there, vec![], parsed(db, &p[i..])?));
             }
-            Ok((there, sort, parsed(&p[i + 1..])?))
+            Ok((there, sort, parsed(db, &p[i + 1..])?))
         }
         "$limit" | "$skip" | "$sample" => {
             if name == "$sample" {
@@ -722,7 +755,7 @@ fn split(p: &[Vec<u8>]) -> Res<Split> {
             } else {
                 there.extend(most(i).map(limit));
             }
-            Ok((there, vec![], parsed(&p[i..])?))
+            Ok((there, vec![], parsed(db, &p[i..])?))
         }
         "$count" => {
             there.push(s.clone());
@@ -739,18 +772,18 @@ fn split(p: &[Vec<u8>]) -> Res<Split> {
                 doc(|o| o.doc("$project", &doc(|o| o.i32("_id", 0)))),
             ];
             here.extend_from_slice(&p[i + 1..]);
-            Ok((there, vec![], parsed(&here)?))
+            Ok((there, vec![], parsed(db, &here)?))
         }
         "$group" | "$sortByCount" => match halves(name, &arg) {
             Some((a, b)) => {
                 there.push(a);
                 let mut here = b;
                 here.extend_from_slice(&p[i + 1..]);
-                Ok((there, vec![], parsed(&here)?))
+                Ok((there, vec![], parsed(db, &here)?))
             }
-            None => Ok((there, vec![], parsed(&p[i..])?)),
+            None => Ok((there, vec![], parsed(db, &p[i..])?)),
         },
-        _ => Ok((there, vec![], parsed(&p[i..])?)),
+        _ => Ok((there, vec![], parsed(db, &p[i..])?)),
     }
 }
 /// A $group as one that each shard does and one that puts their groups together.
@@ -852,7 +885,8 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
     let safe = options_of("autocommit").is_none();
     let mut coll = coll.to_string();
     let mut depth = 0;
-    let mut apart = false;
+    // what is written goes to its own place
+    let mut apart = p.last().is_some_and(|s| matches!(stage_of(s).0, "$out" | "$merge"));
     loop {
         let ns = format!("{db}.{coll}");
         let raw = V::array(p.iter().map(|s| V::new(DOC, s)));
@@ -887,13 +921,13 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
 fn once(m: &Mesh, db: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8>], rest: &[u8], vars: &[(String, V<'static>)], apart: bool) -> Res<Agg> {
     let r = route(m, ns)?;
     if r.home.is_none() {
-        let mut s = parsed(p)?;
+        let mut s = parsed(db, p)?;
         agg::bind(&mut s, vars);
         return Ok(Agg::over(vec![], s));
     }
     let lets = |o: &mut Vec<u8>| {
         copy_rest(o, rest, vars);
-        for e in OPTIONS.with_borrow(|v| elements(v).map(|e| (e.t, e.key.to_vec(), e.v.to_vec())).collect::<Vec<_>>()) {
+        for e in OPTIONS.with_borrow(|v| elements(v).filter(|e| e.key != b"writeConcern").map(|e| (e.t, e.key.to_vec(), e.v.to_vec())).collect::<Vec<_>>()) {
             o.raw(e.0, &e.1, &e.2);
         }
         if let Some(l) = work::left() {
@@ -937,7 +971,7 @@ fn once(m: &Mesh, db: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8
             return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![]));
         }
     }
-    let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(&p[1..])?) } else { split(p)? };
+    let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, &p[1..])?) } else { split(db, p)? };
     agg::bind(&mut here, vars);
     let b = body(&there);
     let g = open(m, &to.iter().map(|s| (&s[..], b.clone())).collect::<Vec<_>>(), sort, 0, 0, false)?;
@@ -991,7 +1025,7 @@ pub struct Outcome {
     pub modified: i64,
     pub made: Vec<(usize, V<'static>)>,
     pub errors: Vec<(usize, Err)>,
-    concern: Option<Vec<u8>>,
+    pub concern: Option<Vec<u8>>,
     retried: Vec<i32>,
 }
 /// Where a statement has to go.
@@ -1086,7 +1120,7 @@ impl<'a> R<'a, '_> {
 /// Fields of a write command that say how all of its statements are carried out.
 fn put_how(cx: &Cx, o: &mut Vec<u8>) {
     for e in iter(cx.body) {
-        if matches!(e.key, b"let" | b"bypassDocumentValidation" | b"bypassEmptyTsReplacement" | b"writeConcern" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"readConcern") && !(cx.name == "bulkWrite" && e.key == b"let") {
+        if matches!(e.key, b"let" | b"bypassDocumentValidation" | b"bypassEmptyTsReplacement" | b"writeConcern" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"readConcern") {
             o.el(&e);
         }
     }
@@ -1140,7 +1174,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
         have_db(m, ns)?;
     }
     let retry = get(cx.body, b"txnNumber").is_some() && get(cx.body, b"autocommit").is_none();
-    let filter = |s: &[u8]| -> Res<M> {
+    let filter = |cx: &Cx, s: &[u8]| -> Res<M> {
         let rule = cmd::collation(act.names().0, s)?.flatten();
         collation::set(rule);
         let mut f = cx.filter(get(s, b"q"))?;
@@ -1160,7 +1194,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
         }
         let aim = |s: &[u8]| match r.sharded() {
             None => Goal::One(r.seat().into()),
-            Some(t) => goal(t, act, s, &filter),
+            Some(t) => goal(t, act, s, |s| filter(cx, s)),
         };
         let mut lots: Vec<(String, Vec<usize>)> = vec![];
         let mut searches = vec![];
@@ -1281,6 +1315,23 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                 }
             }
         }
+        while let Some(p) = out.errors.iter().position(|e| e.1.code == MOVES) {
+            let (at, e) = out.errors.remove(p);
+            if all.len() > 1 {
+                out.errors.push((at, Err { code: 72, msg: e.msg, extra: vec![] }));
+                continue;
+            }
+            match re_home(cx, m, ns, retry, act.names().0, all[0], &e) {
+                Ok(_) => (out.n, out.modified) = (1, 1),
+                Err(e) if again(e.code) && !across::on() && Instant::now() < end => {
+                    stale = true;
+                    gone.clear();
+                    done.clear();
+                }
+                Err(e) if cmd::ends_all(&e) || mesh::lost(e.code) || across::on() && across::transient(e.code) => return Err(labelled(e, retry)),
+                Err(e) => out.errors.push((at, e)),
+            }
+        }
         if stale {
             m.forget(ns);
             std::thread::sleep(Duration::from_millis(2));
@@ -1294,7 +1345,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                 }
                 let (i, d) = &todo[k];
                 let many = act != Act::Insert && if act == Act::Update { opt_bool(d, "multi", false) } else { opt_int(d, "limit", 0) != 1 };
-                stale && many && r.sharded().is_some_and(|t| if let Goal::Each(v) = goal(t, act, d, &filter) { v.iter().any(|s| !done.get(i).is_some_and(|h| h.contains(s))) } else { false }) && !out.errors.iter().any(|e| e.0 == from + i)
+                stale && many && r.sharded().is_some_and(|t| if let Goal::Each(v) = goal(t, act, d, |s| filter(cx, s)) { v.iter().any(|s| !done.get(i).is_some_and(|h| h.contains(s))) } else { false }) && !out.errors.iter().any(|e| e.0 == from + i)
             })
             .collect();
         let mut it = open.iter();
@@ -1306,6 +1357,142 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
     out.errors.sort_by_key(|e| e.0);
     out.made.sort_by_key(|e| e.0);
     Ok(out)
+}
+/// Gives a document that an update moves out of its shard its new place. In a transaction, that removes it on one shard and
+/// adds it on the other. A retryable write gets a transaction of its own. Gives that one's answer.
+fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, retry: bool, name: &str, s: &[u8], e: &Err) -> Res<Vec<u8>> {
+    let e = doc(|o| o.extend_from_slice(&e.extra));
+    let (pre, post) = (opt_doc(&e, "preImage"), opt_doc(&e, "postImage"));
+    let (db, coll) = ns.split_once('.').unwrap();
+    if across::on() {
+        let r = route(m, ns)?;
+        let Some(t) = r.sharded() else { return err(STALE, format!("the routing information for {ns} is out of date")) };
+        let send = |to: &str, name: &str, list: &str, d: &[u8], more: &dyn Fn(&mut Vec<u8>)| {
+            let b = doc(|o| {
+                o.str(name, coll);
+                iter(cx.body).filter(|e| matches!(e.key, b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"bypassDocumentValidation")).for_each(|e| o.el(&e));
+                more(o);
+                r.stamp(o);
+                put_common(o, db);
+            });
+            let d = start(m, to, &b, &[(list, d)], false)?.answer(LONG).and_then(mesh::good)?;
+            crate::shard::no_write_error(d.clone()).map(|_| d)
+        };
+        let gone = doc(|o| {
+            o.doc("q", &t.key.names(pre));
+            o.i32("limit", 1);
+        });
+        let d = send(&t.at(&t.key.of(pre)?).shard, "delete", "deletes", &gone, &|o| {
+            if let Some(f) = get(cx.body, b"_for").filter(|f| f.t == DOC) {
+                let x = o.begin_el(DOC, b"_moved");
+                iter(f.v).for_each(|e| o.el(&e));
+                o.doc("pre", pre);
+                o.doc("post", post);
+                o.end(x);
+            }
+        })?;
+        if opt_int(&d, "n", 0) != 1 {
+            return err(CONFLICT, "the document was changed by somebody else while it moved to another shard");
+        }
+        send(&t.at(&t.key.of(post)?).shard, "insert", "documents", post, &|_| ()).map_err(|e| if e.code == DUP { e.inside("Failed to update document's shard key value") } else { e })?;
+        HOMED.set(true);
+        return Ok(vec![]);
+    }
+    if !retry {
+        return err(20, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.");
+    }
+    let kept = options();
+    let mut turn = 0;
+    let r = loop {
+        turn += 1;
+        match own_txn(cx, db, name, coll, s) {
+            Err(e) if turn < 20 && (e.code == CONFLICT || across::transient(e.code) || e.code == crate::txn::NO_TXN) && !mesh::lost(e.code) => {
+                work::look()?;
+                std::thread::sleep(Duration::from_millis(turn * 3));
+            }
+            r => break r,
+        }
+    };
+    set_options(kept);
+    r
+}
+thread_local! {
+    /// Did the statement that has just run give a document to another shard?
+    static HOMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Runs a statement of a retryable write in a transaction of the router's own.
+fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8]) -> Res<Vec<u8>> {
+    let mut id = random_bytes::<16>();
+    (id[6], id[8]) = (id[6] & 15 | 64, id[8] & 63 | 128);
+    let put_session = |o: &mut Vec<u8>| {
+        let l = o.begin_el(DOC, b"lsid");
+        o.raw(BIN, b"id", &[&[16, 0, 0, 0, 4][..], &id].concat());
+        o.end(l);
+        o.i64("txnNumber", 1);
+        o.bool("autocommit", false);
+    };
+    let stmt = cx.stmt(0);
+    let b = doc(|o| {
+        o.str(name, coll);
+        if name == "update" {
+            o.raw(ARRAY, b"updates", &V::array([V::new(DOC, s)]).b);
+        }
+        for e in iter(cx.body).skip(1) {
+            let how = matches!(e.key, b"let" | b"comment" | b"bypassDocumentValidation");
+            let own = !matches!(e.key, b"lsid" | b"txnNumber" | b"writeConcern" | b"readConcern" | b"stmtId" | b"stmtIds" | b"maxTimeMS") && !e.key.starts_with(b"$");
+            if how || own && name != "update" {
+                o.el(&e);
+            }
+        }
+        put_session(o);
+        o.bool("startTransaction", true);
+        let f = o.begin_el(DOC, b"_for");
+        for k in ["lsid", "txnNumber"] {
+            if let Some(e) = get(cx.body, k.as_bytes()) {
+                o.el(&e);
+            }
+        }
+        o.i32("stmt", stmt);
+        o.end(f);
+        o.str("$db", db);
+    });
+    let never: Run1 = |cx, _| err(59, format!("{} cannot run here", cx.name));
+    HOMED.set(false);
+    let mut out = begun();
+    let arg = iter(&b).next().unwrap();
+    let r = cx.within(db, name, arg, &b, |x| run(x, never, &mut out));
+    out.push(0);
+    let n = out.len() as u32;
+    out[..4].copy_from_slice(&n.to_le_bytes());
+    let r = r.and_then(|_| crate::shard::no_write_error(out.clone()));
+    let homed = HOMED.replace(false);
+    let end = |cx: &mut Cx, name: &str| {
+        let b = doc(|o| {
+            o.i32(name, 1);
+            put_session(o);
+            if name == "commitTransaction" {
+                match get(cx.body, b"writeConcern") {
+                    Some(w) => o.el(&w),
+                    None => put_majority(o),
+                }
+            }
+            o.str("$db", "admin");
+        });
+        let arg = iter(&b).next().unwrap();
+        cx.within("admin", name, arg, &b, |x| run(x, never, &mut vec![]))
+    };
+    if r.is_err() || !homed {
+        let _ = end(cx, "abortTransaction");
+        r?;
+        // it is no longer the document that it was
+        return err(STALE, "the document has changed");
+    }
+    end(cx, "commitTransaction")?;
+    Ok(out)
+}
+/// The beginning of a document whose length is still to come.
+fn begun() -> Vec<u8> {
+    vec![0; 4]
 }
 fn sent_nothing(lots: &[(String, Vec<usize>)], out: &Outcome) -> bool {
     lots.len() == 1 && out.n == 0 && out.errors.is_empty()
@@ -1537,6 +1724,30 @@ impl<'a> R<'a, '_> {
                 }
             }
         })
+        .or_else(|e| {
+            if e.code != MOVES {
+                return Err(e);
+            }
+            let d = re_home(self.cx, self.m, &ns, retry, "findAndModify", EMPTY, &e)?;
+            if !across::on() {
+                return Ok(d);
+            }
+            let proj = match get(b, b"fields") {
+                Some(p) if p.t == DOC && !is_empty(p.v) => Some(crate::project::Proj::parse(p.v, true)?),
+                _ => None,
+            };
+            let mut a = begun();
+            let images = doc(|o| {
+                let x = doc(|o| o.extend_from_slice(&e.extra));
+                o.doc("pre", opt_doc(&x, "preImage"));
+                o.doc("post", opt_doc(&x, "postImage"));
+            });
+            self.cx.put_modified(&images, opt_bool(b, "new", false), &proj, &mut a)?;
+            a.push(0);
+            let n = a.len() as u32;
+            a[..4].copy_from_slice(&n.to_le_bytes());
+            Ok(a)
+        })
         .map_err(|e| if mesh::lost(e.code) { labelled(e, retry) } else { e })?;
         pass_on(&d, o);
         Ok(())
@@ -1704,6 +1915,9 @@ impl<'a> R<'a, '_> {
         }
         if whole && let Some((_, d)) = d.first() {
             pass_on(d, o);
+            if let Some(q) = get(d, b"commitQuorum") {
+                o.el(&q);
+            }
         }
         let x = o.begin_el(DOC, b"raw");
         for (s, d) in &d {

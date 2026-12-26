@@ -5,6 +5,7 @@ use crate::cmd::ready;
 use crate::err::*;
 use crate::index::Def;
 use crate::options::Options;
+use crate::router;
 use crate::stage::{At, fields, named};
 use crate::store::{Coll, Db, MAX_DOC, valid_db};
 use crate::work::{self, Mem};
@@ -21,6 +22,8 @@ pub struct Out {
     db: String,
     coll: String,
     temp: Option<Temp>,
+    /// The same at a router.
+    far: Option<crate::afar::Temp>,
     waiting: Vec<u8>,
     n: usize,
 }
@@ -67,7 +70,7 @@ impl Out {
         }
         named(NAME, coll, at)?;
         check_target("Can't $out", (17385, 31321), db, coll)?;
-        Ok(Out { db: db.into(), coll: coll.into(), temp: None, waiting: vec![], n: 0 })
+        Ok(Out { db: db.into(), coll: coll.into(), temp: None, far: None, waiting: vec![], n: 0 })
     }
     fn ns(&self) -> String {
         format!("{}.{}", self.db, self.coll)
@@ -76,6 +79,10 @@ impl Out {
     fn begin(&mut self, env: &mut Env) -> Res<()> {
         if work::movable() {
             return err(OFFLOAD, ""); // it will wait for the disk
+        }
+        if router::on() {
+            self.far = Some(crate::afar::Temp::new(&self.db, &self.coll, TEMP)?);
+            return Ok(());
         }
         let db = &env.srv.db;
         env.run.free(&self.ns())?;
@@ -100,6 +107,14 @@ impl Out {
         Ok(())
     }
     fn write(&mut self, env: &mut Env) -> Res<()> {
+        if let Some(t) = &self.far {
+            if self.n > 0 {
+                t.add(docs(&self.waiting))?;
+            }
+            self.waiting.clear();
+            self.n = 0;
+            return Ok(());
+        }
         let Some(t) = &self.temp else { return Ok(()) };
         {
             let mut d = t.c.change()?;
@@ -117,11 +132,11 @@ impl Out {
 }
 impl Step for Out {
     fn copy(&self) -> Box<dyn Step> {
-        Box::new(Out { db: self.db.clone(), coll: self.coll.clone(), temp: None, waiting: vec![], n: 0 })
+        Box::new(Out { db: self.db.clone(), coll: self.coll.clone(), temp: None, far: None, waiting: vec![], n: 0 })
     }
     fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
         let Some(env) = env else { return Ok(true) };
-        if self.temp.is_none() {
+        if self.temp.is_none() && self.far.is_none() {
             self.begin(env)?;
         }
         fits(doc)?;
@@ -130,7 +145,8 @@ impl Step for Out {
         }
         self.waiting.extend_from_slice(doc);
         self.n += 1;
-        if self.n >= MANY || self.waiting.len() >= MUCH {
+        let many = if self.far.is_some() { 1000 } else { MANY };
+        if self.n >= many || self.waiting.len() >= MUCH {
             mem.set(self.waiting.capacity())?;
             self.write(env)?;
         }
@@ -138,10 +154,13 @@ impl Step for Out {
     }
     fn end(&mut self, _: &mut Mem, _: &mut Sink, env: &mut Option<Env>) -> Res<()> {
         let Some(env) = env else { return Ok(()) };
-        if self.temp.is_none() {
+        if self.temp.is_none() && self.far.is_none() {
             self.begin(env)?;
         }
         self.write(env)?;
+        if let Some(t) = self.far.take() {
+            return t.done(&self.coll).map_err(|e| e.inside("Failed to rename temporary $out collection"));
+        }
         let to = self.ns();
         env.run.free(&to)?;
         if let Some(t) = &self.temp {

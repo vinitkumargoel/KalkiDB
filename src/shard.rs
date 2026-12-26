@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 const OWN: &str = "config.shardIdentity";
 /// Ranges whose documents are not, or not yet, this shard's.
 pub const RANGES: &str = "config.rangeDeletions";
+/// Statements of retryable writes that gave a document a shard key of another shard, with the document before and after:
+/// here nothing else tells of them, as each was carried out by a transaction of the router's own.
+pub const MOVED_ON: &str = "config.movedStatements";
 /// The newest version of a collection that a shard has seen a move out in, for its secondaries.
 const SEEN: &str = "config.shardVersions";
 /// How long a command waits for a change of place before it asks whether that is still going on.
@@ -123,6 +126,14 @@ impl Drop for Pass {
     }
 }
 
+/// Which changes of place that go on a question to the config servers ends.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Ends {
+    Nothing,
+    /// Those that only an earlier primary was told of.
+    Unknown,
+    Any,
+}
 /// Documents in this shard's own chunks, or in one range.
 #[derive(Clone)]
 pub enum Piece {
@@ -295,8 +306,8 @@ impl Shard {
         }
         self.slots.write().unwrap().entry(ns.into()).or_default().clone()
     }
-    /// Asks the config servers where a namespace is. `ends`: this also ends any change of its place other than `known`.
-    pub fn ask(&self, srv: &Server, ns: &str, known: Option<&str>, ends: bool) -> Res<(Route, Option<String>)> {
+    /// Asks the config servers where a namespace is. `known`: the change of its place that this shard has been told of.
+    pub fn ask(&self, srv: &Server, ns: &str, known: Option<&str>, ends: Ends) -> Res<(Route, Option<String>)> {
         let me = self.name(srv)?;
         let m = srv.mesh.as_ref().unwrap();
         let d = m.config()?.ask(
@@ -305,8 +316,10 @@ impl Shard {
                 if srv.db.log.can_write() {
                     o.bool("sure", true);
                 }
-                if srv.db.log.can_write() && ends {
+                if srv.db.log.can_write() && ends != Ends::Nothing {
                     o.str("by", &me);
+                    o.i64("term", srv.repl.as_ref().map_or(0, |r| r.term()));
+                    o.bool("any", ends == Ends::Any);
                     if let Some(k) = known {
                         o.str("known", k);
                     }
@@ -331,7 +344,7 @@ impl Shard {
             (s.told.clone(), s.news)
         };
         work::pool()?;
-        let r = Arc::new(self.ask(srv, ns, known.as_deref(), true)?.0);
+        let r = Arc::new(self.ask(srv, ns, known.as_deref(), Ends::Unknown)?.0);
         let since = self.name(srv).map_or(0, |me| r.since(&me));
         if since > srv.db.log.last().ts && srv.db.log.can_write() {
             // a transaction that begins now reads at a time when the chunks are here
@@ -392,7 +405,7 @@ impl Shard {
                 // whoever held it back may be gone; asking without naming the change ends it, unless it has come through
                 let id = s.block.as_ref().unwrap().id.clone();
                 drop(s);
-                let r = self.ask(srv, ns, None, true)?.0;
+                let r = self.ask(srv, ns, None, Ends::Any)?.0;
                 s = slot.st.lock().unwrap();
                 if s.block.as_ref().is_some_and(|b| b.id == id) {
                     (s.block, s.told, s.route, s.term) = (None, None, Some(Arc::new(r)), srv.repl.as_ref().map_or(0, |r| r.term()));
@@ -441,7 +454,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         let m = &cx.srv.mesh.as_ref().unwrap().shard;
         let own = if opt_bool(r.v, "own", false) && m.mixed(cx.srv, &ns)? {
             // what came here last may not have been noticed yet, so what is known will not do
-            Some(Box::new(Piece::Own(Arc::new(m.ask(cx.srv, &ns, None, false)?.0), m.name(cx.srv)?, None)))
+            Some(Box::new(Piece::Own(Arc::new(m.ask(cx.srv, &ns, None, Ends::Nothing)?.0), m.name(cx.srv)?, None)))
         } else {
             None
         };
@@ -555,7 +568,7 @@ fn be_shard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     m.shard.name(cx.srv).map(|_| ())
 }
 /// Tells of a change of place that begins. Then holds back the writes to a namespace, and at last its reads, until _unblock.
-fn block(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+fn block(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (Some(ns), Some(id)) = (cx.arg.as_str(), opt_str(cx.body, "id")) else { return bad("_block needs a namespace and an id") };
     if !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");
@@ -568,6 +581,7 @@ fn block(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         (s.told, s.block) = (Some(id.into()), None);
         s.news += 1;
         slot.cv.notify_all();
+        o.i64("term", cx.srv.repl.as_ref().map_or(0, |r| r.term()));
         return Ok(());
     }
     if s.told.as_deref() != Some(id) {
@@ -614,10 +628,45 @@ fn unblock(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     slot.cv.notify_all();
     Ok(())
 }
+/// The note of a statement that moved a document to another shard.
+fn moved_key(part: &[u8], num: i64, stmt: i32) -> String {
+    format!("{}.{num}.{stmt}", crate::txn::hex(part))
+}
+/// Did an earlier copy of this statement move a document away from here? Gives that before and after.
+pub fn moved_on(cx: &Cx, stmt: i32) -> Res<Option<Vec<u8>>> {
+    if mesh::part() != Part::Shard || !cx.srv.db.coll(MOVED_ON)?.is_some_and(|c| c.look().is_ok_and(|d| d.ids.count > 0)) {
+        return Ok(None);
+    }
+    let (Some(s), Some(n)) = (get(cx.body, b"lsid").filter(|s| s.t == DOC), get(cx.body, b"txnNumber").and_then(|n| n.as_i64())) else { return Ok(None) };
+    state::one(&cx.srv.db, MOVED_ON, &moved_key(&crate::txn::key(cx, s.v)?, n, stmt))
+}
+/// Notes, in the transaction that removes a document here, which statement that was for.
+pub fn note_moved(cx: &mut Cx) -> Res<()> {
+    let Some(m) = get(cx.body, b"_moved").filter(|m| m.t == DOC) else { return Ok(()) };
+    let key = moved_key(&crate::txn::key(cx, opt_doc(m.v, "lsid"))?, opt_int(m.v, "txnNumber", 0), opt_int(m.v, "stmt", 0) as i32);
+    let d = doc(|o| {
+        o.str("_id", &key);
+        o.raw(DATE, b"at", &crate::exec::now_ms().to_le_bytes());
+        for k in ["pre", "post"] {
+            if let Some(e) = get(m.v, k.as_bytes()) {
+                o.el(&e);
+            }
+        }
+    });
+    let mut bad = Ok(());
+    crate::cmd::insert_all(cx, MOVED_ON, &mut [(0, &d[..])].into_iter().peekable(), true, &mut |_, r| {
+        bad = r;
+        Ok(())
+    })?;
+    bad
+}
 /// Has a statement of a retryable write been carried out here?
 fn carried_out(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let yes = match (get(cx.body, b"session").filter(|s| s.t == DOC), cx.arg.as_i64()) {
-        (Some(s), Some(n)) => cx.srv.db.sessions.has(&crate::txn::key(cx, s.v)?, opt_int(cx.body, "number", 0), n as i32),
+        (Some(s), Some(n)) => {
+            let (k, num) = (crate::txn::key(cx, s.v)?, opt_int(cx.body, "number", 0));
+            cx.srv.db.sessions.has(&k, num, n as i32) || state::one(&cx.srv.db, MOVED_ON, &moved_key(&k, num, n as i32))?.is_some()
+        }
         _ => false,
     };
     o.bool("yes", yes);
@@ -639,6 +688,7 @@ fn sharding_state(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Does what is left over from moves, for as long as the server runs.
 pub fn run(srv: &Arc<Server>) {
     let mut since: HashMap<String, Instant> = HashMap::new();
+    let mut old = Instant::now();
     while !crate::stopped() {
         std::thread::sleep(Duration::from_millis(500));
         if !srv.db.log.can_write() {
@@ -651,6 +701,11 @@ pub fn run(srv: &Arc<Server>) {
         {
             crate::server::say('W', "SHARDING", &format!("transactions over several shards: {}", e.msg));
         }
+        if let Err(e) = tend_moved(srv, &mut old)
+            && !mesh::deposed(e.code)
+        {
+            crate::server::say('W', "SHARDING", &format!("records of moved documents: {}", e.msg));
+        }
         let Ok(all) = ranges(srv, "") else { continue };
         for d in all {
             if let Err(e) = clean(srv, &d, &mut since)
@@ -662,6 +717,23 @@ pub fn run(srv: &Arc<Server>) {
         }
     }
 }
+/// Keeps the notes of moved documents as long as sessions last. Their collection is there before a transaction needs it.
+fn tend_moved(srv: &Server, last: &mut Instant) -> Res<()> {
+    if srv.db.coll(MOVED_ON)?.is_none() {
+        srv.db.create(MOVED_ON, crate::options::Options::default())?;
+    }
+    if last.elapsed() < Duration::from_secs(60) {
+        return Ok(());
+    }
+    *last = Instant::now();
+    let end = crate::exec::now_ms() - 30 * 60 * 1000;
+    for d in state::rows(srv, MOVED_ON, vec![])? {
+        if get(&d, b"at").is_some_and(|t| (rd64(t.v) as i64) < end) {
+            state::keep(&srv.db, MOVED_ON, opt_str(&d, "_id").unwrap_or(""), None)?;
+        }
+    }
+    Ok(())
+}
 fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> Res<()> {
     let m = srv.mesh.as_ref().unwrap();
     let id = opt_str(d, "_id").unwrap_or("");
@@ -672,7 +744,7 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
         return Ok(());
     }
     work::begin(false, None, vec![]);
-    let (r, pending) = m.shard.ask(srv, ns, None, false)?;
+    let (r, pending) = m.shard.ask(srv, ns, None, Ends::Nothing)?;
     // documents that are on their way here belong to nobody yet
     if pending.is_some() {
         return Ok(());

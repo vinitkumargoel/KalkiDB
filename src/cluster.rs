@@ -215,7 +215,31 @@ impl<'a> Boss<'a> {
         });
         self.write(&set("pending", &with_id(ns), &d))?;
         let op = Op { boss: self, id, ns: ns.into(), from, committed: false };
-        op.tell(|o| o.bool("tell", true))?;
+        let told = op.tell(|o| o.bool("tell", true))?;
+        // a question from a later primary than the one that was told ends the change
+        let terms: Vec<(String, i64)> = op.from.iter().zip(&told).map(|(s, d)| (crate::txn::hex(s.as_bytes()), opt_int(d, "term", 0))).collect();
+        let still = doc(|o| {
+            o.str("_id", ns);
+            o.str("id", &op.id);
+            o.bool("ok", true);
+            for (s, t) in &terms {
+                let x = o.begin_el(DOC, format!("seen.{s}").as_bytes());
+                o.doc("$not", &doc(|o| o.i64("$gt", *t)));
+                o.end(x);
+            }
+        });
+        let n = self.write(&alter(
+            "pending",
+            &still,
+            &doc(|o| {
+                let x = o.begin_el(DOC, b"$set");
+                terms.iter().for_each(|(s, t)| o.i64(&format!("told.{s}"), *t));
+                o.end(x);
+            }),
+        ))?;
+        if n != 1 && !terms.is_empty() {
+            return err(117, format!("a shard that has {ns} got a new primary"));
+        }
         Ok(op)
     }
     /// Carries out several writes as one, if `guard` still stands.
@@ -533,6 +557,12 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             let id = opt_str(&p, "id").unwrap_or("");
             let mine = get(&p, b"from").iter().flat_map(|a| a.items()).any(|s| s.as_str() == Some(by));
             if mine && known != Some(id) && opt_bool(&p, "ok", false) && n == ns {
+                let (term, at) = (opt_int(cx.body, "term", 0), crate::txn::hex(by.as_bytes()));
+                let told = get(opt_doc(&p, "told"), at.as_bytes()).and_then(|t| t.as_i64());
+                // the primary that was told may have sent this question before that
+                if !opt_bool(cx.body, "any", false) && told == Some(term) {
+                    continue;
+                }
                 cx.run.heavy()?;
                 let b = Boss::new(srv)?;
                 b.write(&alter(
@@ -541,10 +571,18 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                         o.str("_id", n);
                         o.str("id", id);
                     }),
-                    &doc(|o| {
-                        let s = o.begin_el(DOC, b"$set");
-                        o.bool("ok", false);
-                        o.end(s);
+                    &doc(|o| match told {
+                        // nobody has been told yet: whoever will be must not be one before this
+                        None if !opt_bool(cx.body, "any", false) => {
+                            let s = o.begin_el(DOC, b"$max");
+                            o.i64(&format!("seen.{at}"), term);
+                            o.end(s);
+                        }
+                        _ => {
+                            let s = o.begin_el(DOC, b"$set");
+                            o.bool("ok", false);
+                            o.end(s);
+                        }
                     }),
                 ))?;
             }

@@ -719,7 +719,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     // Some(true): in a transaction, Some(false): a write that may be sent again
     let txn = if replicated || part == Part::Router && get(body, b"autocommit").is_some() { get(body, b"txnNumber").map(|_| get(body, b"autocommit").is_some()) } else { None };
     if let Some(h) = cx.held.take() {
-        txn::leave(h, name, r.as_ref().err().map(|e| e.code).or(cx.failed.then_some(1)), moved);
+        // a document that belongs on another shard now has not been changed here: the router goes on from there
+        let why = r.as_ref().err().map(|e| e.code).or(cx.failed.then_some(1)).filter(|c| *c != shard::MOVES);
+        txn::leave(h, name, why, moved);
     }
     let mut unmet = false;
     let failed = match r {
@@ -956,6 +958,12 @@ impl<'a> Cx<'a> {
         self.run = x.run;
         r
     }
+    /// Runs a command of the server's own.
+    pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
+        let arg = iter(body).next().unwrap_or(El::MISSING);
+        let name = std::str::from_utf8(arg.key).unwrap_or("");
+        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default() })
+    }
     pub fn ns(&self) -> Res<String> {
         match self.arg.as_str() {
             Some(c) if c.contains('\0') => err(73, "namespaces cannot have embedded null characters"),
@@ -1162,6 +1170,27 @@ impl<'a> Cx<'a> {
         let d = h.done(n);
         if d.is_some() { self.retried.push(n) } else { oplog::statement(n, 0) }
         d
+    }
+    /// The same for a statement that moved a document to another shard.
+    fn moved_on(&mut self, i: usize) -> Res<Option<Vec<u8>>> {
+        if self.held.as_ref().is_none_or(|h| h.in_txn()) {
+            return Ok(None);
+        }
+        let n = self.stmt(i);
+        let d = shard::moved_on(self, n)?;
+        if d.is_some() {
+            self.retried.push(n);
+        }
+        Ok(d)
+    }
+    /// The answer to a findAndModify that changed `d.pre` into `d.post`.
+    pub fn put_modified(&self, d: &[u8], new: bool, proj: &Option<Proj>, o: &mut Vec<u8>) -> Res<()> {
+        let l = o.begin_el(DOC, b"lastErrorObject");
+        o.i32("n", 1);
+        o.bool("updatedExisting", true);
+        o.end(l);
+        o.raw(DOC, b"value", &[]);
+        exec::emit(opt_doc(d, if new { "post" } else { "pre" }), proj, &M::True, o)
     }
     fn did(&mut self, i: usize) {
         if self.held.is_some() {
@@ -2202,6 +2231,8 @@ pub fn ends_all(e: &Err) -> bool {
 struct WriteErrors {
     buf: Vec<u8>,
     n: usize,
+    /// Those for documents that belong on another shard now.
+    moves: usize,
 }
 impl WriteErrors {
     /// Notes a statement's failure; errors that end the whole command are passed on.
@@ -2219,10 +2250,12 @@ impl WriteErrors {
         self.buf.str("errmsg", &e.msg);
         self.buf.end(d);
         self.n += 1;
+        self.moves += (e.code == shard::MOVES) as usize;
         Ok(())
     }
     fn finish(self, cx: &mut Cx, o: &mut Vec<u8>) {
-        cx.failed |= self.n > 0;
+        // the router takes a document to its new shard, which does not end a transaction
+        cx.failed |= self.n > self.moves;
         if self.n > 0 && !cx.silent() {
             let a = o.begin_el(ARRAY, b"writeErrors");
             o.extend_from_slice(&self.buf);
@@ -2281,7 +2314,9 @@ fn writable(cx: &Cx) -> Res<()> {
     if cx.db == "local" && name == "oplog.rs" && cx.srv.db.log.replicated() {
         return err(73, "cannot write to local.oplog.rs");
     }
-    if name.starts_with("system.") { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
+    // what a collection with a new shard key is called while it is filled
+    let filling = mesh::part() == Part::Shard && name.starts_with("system.resharding.");
+    if name.starts_with("system.") && !filling { err(73, format!("cannot write to '{name}'")) } else { Ok(()) }
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
 pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
@@ -2573,6 +2608,9 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let id = oplog::find(&cx.srv.db.log, was.ts, |r| get(oplog::kept(r), b"_id").map(|e| V::new(e.t, e.v)))?;
             return Ok(Wrote { n: 1, modified: 0, made: Some(id) });
         }
+        if cx.moved_on(i)?.is_some() {
+            return Ok(Wrote { n: 1, modified: 1, made: None });
+        }
     }
     let r = loop {
         let before = cx.run.changes;
@@ -2787,6 +2825,9 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         }
     }
+    if n > 0 {
+        shard::note_moved(cx)?;
+    }
     cx.did[2] = n;
     cx.put_n(n, errs, o);
     Ok(())
@@ -2837,6 +2878,9 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cx.held.is_some() {
         if let Some(was) = cx.done(0) {
             return modified_before(cx, was, up, new, o);
+        }
+        if let Some(d) = cx.moved_on(0)? {
+            return cx.put_modified(&d, new, &proj, o);
         }
         // the answer to a retry may need the document as it was
         oplog::marks(if new { oplog::MODIFY | oplog::AFTER } else { oplog::MODIFY });

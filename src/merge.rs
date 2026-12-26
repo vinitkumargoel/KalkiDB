@@ -51,6 +51,10 @@ struct Rules {
     vars: Vec<(String, V<'static>)>,
     /// May a field of `on` be null or not there? Unless said otherwise, when the index holds such documents.
     nulls: Option<bool>,
+    /// Was `on` given? Otherwise it is what names a document in the collection.
+    named: bool,
+    /// At a router: has the collection been looked at?
+    seen: bool,
 }
 pub struct Merge {
     r: Rules,
@@ -62,7 +66,7 @@ pub struct Merge {
 
 impl Merge {
     pub fn parse(e: &El, at: &At) -> Res<Merge> {
-        let mut r = Rules { db: at.db.into(), coll: String::new(), on: vec![Path::new("_id")], matched: Matched::Merge, missed: Missed::Insert, lets: vec![], vars: vec![], nulls: None };
+        let mut r = Rules { db: at.db.into(), coll: String::new(), on: vec![Path::new("_id")], matched: Matched::Merge, missed: Missed::Insert, lets: vec![], vars: vec![], nulls: None, named: false, seen: false };
         match e.t {
             STR => {
                 r.coll = named(NAME, e.as_str().unwrap_or(""), at).map_err(|x| if e.as_str() == Some("") { Err { msg: format!("Invalid {NAME} target namespace: '{}'", at.db), ..x } } else { x })?.into();
@@ -85,6 +89,9 @@ impl Merge {
             let mut p = agg::parse_update(&El { t: ARRAY, key: b"", v: raw })?;
             agg::bind(&mut p, &self.r.vars);
             self.pipe = Some(p);
+        }
+        if crate::router::on() {
+            return self.write_far();
         }
         env.run.free(&self.r.ns())?;
         let (mut first, mut alone) = (None, false);
@@ -135,7 +142,116 @@ impl Merge {
         }
     }
 }
+impl Merge {
+    /// The same at a router, as commands to the shards.
+    fn write_far(&mut self) -> Res<()> {
+        let r = &self.r;
+        let mut docs = agg::docs(&self.batch).peekable();
+        let (mut first, mut alone) = (None, false);
+        let up = r.missed == Missed::Insert;
+        while docs.peek().is_some() {
+            work::look()?;
+            let (mut all, mut size) = (vec![], 0);
+            let pipe = matches!(r.matched, Matched::Pipe(_));
+            let mut one: &[u8] = EMPTY;
+            while all.len() < if pipe { 1 } else { 500 } && size < 8 << 20 {
+                let Some(d) = docs.next() else { break };
+                let vars = if r.lets.is_empty() { None } else { docs.next() };
+                one = d;
+                let v = if matches!(r.matched, Matched::Fail) { V::new(DOC, d) } else { V::own(DOC, r.statement(d, vars, up && !pipe)) };
+                size += v.b.len();
+                all.push(v);
+            }
+            let n = all.len() as i64;
+            let fails = matches!(r.matched, Matched::Fail);
+            let again = pipe.then(|| all[0].clone());
+            let (mut did, mut e) = crate::afar::write(&r.db, &r.coll, fails, all)?;
+            while let Some(s) = again.as_ref().filter(|_| up && did == 0 && e.is_none()) {
+                // it is added as it is, and not as the pipeline would make it
+                (did, e) = crate::afar::write(&r.db, &r.coll, true, vec![V::new(DOC, one)])?;
+                if e.as_ref().is_some_and(|e| e.code == DUP) {
+                    let (n, x) = crate::afar::write(&r.db, &r.coll, false, vec![s.clone()])?;
+                    if n > 0 || x.is_some() {
+                        (did, e) = (n, x);
+                    }
+                    break;
+                }
+            }
+            alone |= e.is_none() && did < n;
+            first = first.or(e.map(|e| r.failed(e)));
+        }
+        drop(docs);
+        self.batch.clear();
+        self.n = 0;
+        match first {
+            Some(e) => Err(e),
+            None if alone && self.r.missed == Missed::Fail => err(13113, format!("{NAME} could not find a matching document in the target collection for at least one document in the source collection")),
+            None => Ok(()),
+        }
+    }
+}
 impl Rules {
+    /// Looks at the target through the router: what names its documents, and whether an index keeps the fields unique.
+    fn look_far(&mut self) -> Res<()> {
+        if self.seen {
+            return Ok(());
+        }
+        self.seen = true;
+        let key = crate::router::shard_key(&self.ns())?;
+        if !self.named {
+            if let Some(k) = &key {
+                self.on = iter(k).map(|e| path(std::str::from_utf8(e.key).unwrap_or(""))).collect::<Res<_>>()?;
+                if !self.on.iter().any(|p| p.s == "_id") {
+                    self.on.push(Path::new("_id"));
+                }
+            }
+            self.nulls = self.nulls.or(Some(true));
+            return Ok(());
+        }
+        if self.on.len() == 1 && self.on[0].s == "_id" {
+            self.nulls = self.nulls.or(Some(true));
+            return Ok(());
+        }
+        let all = crate::afar::indexes(&self.db, &self.coll)?.unwrap_or_default();
+        let fits = |d: &&Vec<u8>| {
+            let k = opt_doc(d, "key");
+            opt_bool(d, "unique", false) && get(d, b"partialFilterExpression").is_none() && iter(k).count() == self.on.len() && self.on.iter().all(|p| get(k, p.s.as_bytes()).is_some())
+        };
+        let Some(i) = all.iter().find(fits) else { return err(51183, "Cannot find index to verify that join fields will be unique") };
+        self.nulls = self.nulls.or(Some(!opt_bool(i, "sparse", false)));
+        Ok(())
+    }
+    /// The update that merges a document.
+    fn statement(&self, d: &[u8], vars: Option<&[u8]>, up: bool) -> Vec<u8> {
+        crate::oplog::doc(|o| {
+            let q = o.begin_el(DOC, b"q");
+            for p in &self.on {
+                let mut e = El { t: DOC, key: b"", v: d };
+                for s in &p.segs {
+                    e = if e.t == DOC { get(e.v, s).unwrap_or(El::MISSING) } else { El::MISSING };
+                }
+                let x = o.begin_el(DOC, p.s.as_bytes());
+                o.raw(if matches!(e.t, MISSING | UNDEF) { NULL } else { e.t }, b"$eq", e.v);
+                o.end(x);
+            }
+            o.end(q);
+            let with = |o: &mut Vec<u8>, op: &str| o.doc("u", &crate::oplog::doc(|o| o.doc(op, d)));
+            match &self.matched {
+                Matched::Replace | Matched::Fail => o.doc("u", d),
+                Matched::Merge => with(o, "$set"),
+                Matched::Keep => with(o, "$setOnInsert"),
+                Matched::Pipe(p) => {
+                    o.raw(ARRAY, b"u", p);
+                    let c = o.begin_el(DOC, b"c");
+                    o.doc("new", d);
+                    vars.iter().flat_map(|v| iter(v)).for_each(|e| o.el(&e));
+                    self.vars.iter().for_each(|(n, v)| o.raw(v.t, n.as_bytes(), &v.b));
+                    o.end(c);
+                }
+            }
+            o.bool("upsert", up);
+        })
+    }
     fn ns(&self) -> String {
         format!("{}.{}", self.db, self.coll)
     }
@@ -147,6 +263,7 @@ impl Rules {
         }
         if let Some(on) = get(d, b"on") {
             self.on = joined_on(&on)?;
+            self.named = true;
         }
         if let Some(m) = get(d, b"whenMatched") {
             self.matched = when_matched(&m)?;
@@ -358,6 +475,9 @@ impl Step for Merge {
         self.r.vars.extend(vars.iter().filter(|v| v.0 != "new" && !self.r.lets.iter().any(|l| l.0 == v.0)).cloned());
     }
     fn open(&mut self, env: &mut Env) -> Res<()> {
+        if crate::router::on() {
+            return self.r.look_far();
+        }
         let c = env.db.coll(&self.r.ns())?;
         let none = Data::default();
         let d = c.as_ref().map(|c| c.look()).transpose()?;
@@ -368,6 +488,9 @@ impl Step for Merge {
     }
     fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
         let Some(env) = env else { return Ok(true) };
+        if crate::router::on() {
+            self.r.look_far()?;
+        }
         self.r.check(doc)?;
         fits(doc)?;
         if self.n > 0 && (self.batch.len() + doc.len() > BATCH || self.n >= COUNT) {

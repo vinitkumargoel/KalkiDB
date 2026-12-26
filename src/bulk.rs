@@ -4,6 +4,7 @@ use crate::cmd::{self, Cx, Kind, Names};
 use crate::err::*;
 use crate::exec::MOVED;
 use crate::rights::On;
+use crate::router;
 use crate::shape;
 use crate::status::{self, Event};
 use crate::store::valid_db;
@@ -74,6 +75,7 @@ struct Results {
     modified: i64,
     upserted: i64,
     deleted: i64,
+    concern: Option<Vec<u8>>,
 }
 impl Results {
     fn add(&mut self, does: Does, i: usize, n: i64, modified: i64, made: Option<V>, r: Res<()>) -> Res<()> {
@@ -142,7 +144,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.run.heavy()?;
     }
     let ordered = cx.ordered();
-    let mut all = Results { list: vec![], errors_only: opt_bool(cx.body, "errorsOnly", false), silent: cx.silent(), failed: 0, inserted: 0, matched: 0, modified: 0, upserted: 0, deleted: 0 };
+    let mut all = Results { list: vec![], errors_only: opt_bool(cx.body, "errorsOnly", false), silent: cx.silent(), failed: 0, inserted: 0, matched: 0, modified: 0, upserted: 0, deleted: 0, concern: None };
     let mut i = 0;
     while i < many && !(ordered && all.failed > 0) {
         let Op(does, at, s) = ops[i];
@@ -151,11 +153,11 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         match does {
             Does::Insert => {
                 let run = ops[i..].iter().take_while(|x| x.0 == Does::Insert && x.1 == at).count();
-                insert(cx, ns, i, &ops[i..i + run], ordered, &mut all)?;
+                if router::on() { spread(cx, ns, i, &ops[i..i + run], ordered, &mut all)? } else { insert(cx, ns, i, &ops[i..i + run], ordered, &mut all)? }
                 i += run;
             }
             Does::Update => {
-                let (w, r) = match cmd::update_one(cx, ns, s, &AT, i) {
+                let (w, r) = match if router::on() { route(cx, ns, does, s, i, &mut all.concern) } else { cmd::update_one(cx, ns, s, &AT, i) } {
                     Ok(w) => (w, Ok(())),
                     Err(e) => (Default::default(), Err(e)),
                 };
@@ -164,7 +166,11 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
             Does::Delete => {
                 let mut n = 0;
-                let r = cmd::delete_one(cx, ns, s, (AT.name, AT.q), opt_bool(s, "multi", false), i, &mut n);
+                let r = if router::on() {
+                    route(cx, ns, does, s, i, &mut all.concern).map(|w| n = w.n)
+                } else {
+                    cmd::delete_one(cx, ns, s, (AT.name, AT.q), opt_bool(s, "multi", false), i, &mut n)
+                };
                 all.add(does, i, n, 0, None, r)?;
                 i += 1;
             }
@@ -178,8 +184,56 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for (k, n) in [("nInserted", all.inserted), ("nMatched", all.matched), ("nModified", all.modified), ("nUpserted", all.upserted), ("nDeleted", all.deleted)] {
         o.i32(k, if all.silent && all.failed > 0 { 0 } else { n as i32 });
     }
+    if let Some(c) = &all.concern {
+        o.doc("writeConcernError", c);
+    }
     cx.end_write(all.failed > 0, o);
     Ok(())
+}
+/// Has the shards carry out an update or delete.
+fn route(cx: &mut Cx, ns: &str, does: Does, s: &[u8], i: usize, concern: &mut Option<Vec<u8>>) -> Res<cmd::Wrote> {
+    let act = if does == Does::Update { router::Act::Update } else { router::Act::Delete };
+    let r = router::write(cx, ns, act, &[&statement(does, s)], i)?;
+    *concern = concern.take().or(r.concern);
+    if let Some((_, e)) = r.errors.into_iter().next() {
+        return Err(e);
+    }
+    Ok(cmd::Wrote { n: r.n, modified: r.modified, made: r.made.into_iter().next().map(|m| m.1) })
+}
+/// The same for neighbouring inserts into one collection.
+fn spread(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &mut Results) -> Res<()> {
+    let docs: Vec<&[u8]> = ops.iter().map(|x| x.2).collect();
+    let r = router::write(cx, ns, router::Act::Insert, &docs, from)?;
+    all.concern = all.concern.take().or(r.concern);
+    let mut errors = r.errors.into_iter().peekable();
+    for i in from..from + ops.len() {
+        let e = errors.next_if(|e| e.0 == i);
+        let failed = e.is_some();
+        all.add(Does::Insert, i, !failed as i64, 0, None, e.map_or(Ok(()), |e| Err(e.1)))?;
+        if failed && ordered {
+            break;
+        }
+    }
+    Ok(())
+}
+/// An operation as a statement of the command it stands for.
+fn statement(does: Does, s: &[u8]) -> Vec<u8> {
+    let mut o = vec![];
+    let x = o.begin();
+    for e in iter(s).skip(1) {
+        match e.key {
+            b"filter" => o.raw(e.t, b"q", e.v),
+            b"updateMods" => o.raw(e.t, b"u", e.v),
+            b"constants" => o.raw(e.t, b"c", e.v),
+            b"multi" if does == Does::Delete => {}
+            _ => o.el(&e),
+        }
+    }
+    if does == Does::Delete {
+        o.i32("limit", !opt_bool(s, "multi", false) as i32);
+    }
+    o.end(x);
+    o
 }
 /// Inserts the documents of neighbouring operations on one collection, the first of them being number `from`.
 fn insert(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &mut Results) -> Res<()> {
@@ -244,20 +298,7 @@ pub fn to_explain(b: &[u8]) -> Res<(String, Vec<u8>)> {
     let d = o.begin();
     o.str(name, coll);
     let a = o.begin_el(ARRAY, list.as_bytes());
-    let x = o.begin_el(DOC, b"0");
-    for e in iter(s).skip(1) {
-        match e.key {
-            b"filter" => o.raw(e.t, b"q", e.v),
-            b"updateMods" => o.raw(e.t, b"u", e.v),
-            b"constants" => o.raw(e.t, b"c", e.v),
-            b"multi" if does == Does::Delete => {}
-            _ => o.el(&e),
-        }
-    }
-    if does == Does::Delete {
-        o.i32("limit", !opt_bool(s, "multi", false) as i32);
-    }
-    o.end(x);
+    o.doc("0", &statement(does, s));
     o.end(a);
     if let Some(l) = get(b, b"let") {
         o.el(&l);

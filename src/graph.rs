@@ -9,7 +9,7 @@ use crate::query::{self, M, P, Path, key_str};
 use crate::stage::{At, named, path};
 use crate::store::Coll;
 use crate::work::{self, Mem};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const NAME: &str = "$graphLookup";
@@ -39,6 +39,8 @@ struct Walk {
     /// Records reached, and values that were looked for.
     seen: HashSet<u32>,
     asked: HashSet<Vec<u8>>,
+    /// At a router: a number for each _id, in place of the record's.
+    ids: HashMap<Vec<u8>, u32>,
     next: Vec<V<'static>>,
 }
 
@@ -173,14 +175,41 @@ impl Graph {
         }
         Ok(())
     }
+    fn start(&self, doc: &[u8], w: &mut Walk) -> Res<()> {
+        let v = self.start.run(doc)?;
+        let v = v.el();
+        if v.t == ARRAY { iter(v.v).for_each(|x| w.look_for(&x)) } else { w.look_for(&v) }
+        Ok(())
+    }
+    /// Has the shards look for each level.
+    fn from_afar(&self, doc: &[u8], w: &mut Walk, env: &mut Env) -> Res<()> {
+        self.start(doc, w)?;
+        let mut level = 0;
+        while !w.next.is_empty() {
+            let links = std::mem::take(&mut w.next);
+            let null = links.iter().any(|v| v.t == NULL);
+            let found = crate::afar::linked(env, &self.from, &self.to.s, &links)?;
+            for d in crate::agg::docs(&found) {
+                if self.only.check(d)? && (!null || links.iter().any(|v| self.holds(d, &v.el()))) {
+                    let mut k = vec![];
+                    encode(&get(d, b"_id").unwrap_or(El::MISSING), &mut k);
+                    let next = w.ids.len() as u32;
+                    let id = *w.ids.entry(k).or_insert(next);
+                    self.reach(w, id, d, level)?;
+                }
+            }
+            level += 1;
+        }
+        Ok(())
+    }
     /// The array of all that a document leads to.
     fn walk(&mut self, doc: &[u8], env: &mut Env) -> Res<Vec<u8>> {
         let mut w = Walk::default();
         let whole = w.found.begin();
-        if let Some(c) = env.db.coll(&format!("{}.{}", env.dbname, self.from))? {
-            let v = self.start.run(doc)?;
-            let v = v.el();
-            if v.t == ARRAY { iter(v.v).for_each(|x| w.look_for(&x)) } else { w.look_for(&v) }
+        if crate::router::on() {
+            self.from_afar(doc, &mut w, env)?;
+        } else if let Some(c) = env.db.coll(&format!("{}.{}", env.dbname, self.from))? {
+            self.start(doc, &mut w)?;
             let mut level = 0;
             while !w.next.is_empty() {
                 let links = std::mem::take(&mut w.next);
