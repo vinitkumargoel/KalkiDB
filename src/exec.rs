@@ -31,6 +31,9 @@ pub struct Run {
     pub gone: Option<Arc<AtomicBool>>,
     pub docs: u64,
     pub keys: u64,
+    /// Plans that go through a whole collection, and sorts that had to see everything first.
+    pub scans: u64,
+    pub sorts: u64,
     pub plan: String,
     pub plan_detail: Option<Plan>,
     /// A snapshot to read, instead of the newest versions.
@@ -46,7 +49,7 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, score: None, blocked: None }
+        Run { deadline: None, budget: i64::MAX, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, score: None, blocked: None }
     }
 }
 impl Run {
@@ -530,6 +533,7 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
                 if crate::params::NO_SCAN.load(Relaxed) && matches!(p.access, Access::Scan { .. }) && hint.is_none() && !matches!(&q.filter, M::True) && !by_id(&q.filter) && !ours(&c.ns) {
                     return err(291, format!("error processing query: ns={} planner returned error :: caused by :: No indexed plans available, and running with 'notablescan' 2", c.ns));
                 }
+                run.scans += matches!(p.access, Access::Scan { .. }) as u64;
                 run.saw(&p);
                 fn used(d: &Data, a: &Access) {
                     match a {
@@ -780,6 +784,7 @@ impl Cursor {
         }
         v.sort_unstable();
         v.truncate(top);
+        run.sorts += 1;
         self.list = Some(v.into_iter().map(|x| x.1).collect::<Vec<_>>().into_iter());
         Ok(())
     }

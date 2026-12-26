@@ -1553,6 +1553,7 @@ pub fn profile(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
 /// Deletes documents whose TTL index says they are over.
 pub fn expire(db: &Db) {
     status::note(Event::TtlPass, 1);
+    let start = std::time::Instant::now();
     crate::expr::set_now(now_ms());
     let Ok(cat) = db.catalog() else { return };
     let all: Vec<Arc<Coll>> = cat.colls.values().cloned().collect();
@@ -1566,14 +1567,20 @@ pub fn expire(db: &Db) {
             let mut run = Run::default();
             f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(now_ms() - secs * 1000))));
             let q = Query { filter: M::And(f), ..Default::default() };
-            if let Err(e) = exec::change_many(db, &c, q, &mut run, &mut |d, rid, old| {
+            let gone = exec::change_many(db, &c, q, &mut run, &mut |d, rid, old| {
+                let keys = |d: &exec::Target| d.d.ready().map(|i| i.tree.len).sum::<usize>();
+                let was = keys(d);
+                d.remove(rid, old)?;
                 status::note(Event::TtlDeleted, 1);
-                d.remove(rid, old)
-            })
-                && e.code != exec::MOVED
-            {
+                status::note(Event::TtlKeysDeleted, (was - keys(d)) as u64 + 1); // and the _id
+                Ok(())
+            });
+            status::note(Event::TtlKeysSeen, run.keys);
+            status::note(Event::TtlDocsSeen, run.docs);
+            if let Err(e) = gone.or_else(|e| if e.code == exec::MOVED { Ok(()) } else { Err(e) }) {
                 say('W', "INDEX", &format!("ttl: {}: {}", c.ns, e.msg));
             }
         }
     }
+    status::note(Event::TtlTime, start.elapsed().as_micros() as u64);
 }

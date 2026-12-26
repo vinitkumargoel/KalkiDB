@@ -53,7 +53,8 @@ pub fn leap(c: &Coll, plan: &Plan, filter: &M, key: &str, run: &mut Run) -> Res<
     run.plan = access.summary().replacen("IXSCAN", "DISTINCT_SCAN", 1);
     let p = Plan { access, sorted: true };
     run.plan_detail = Some(p.clone());
-    if whole {
+    if matches!(plan.access, Access::Scan { .. }) {
+        run.scans = run.scans.saturating_sub(1);
         i.uses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(Some((l, p)))
