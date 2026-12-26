@@ -5,11 +5,14 @@ use crate::err::*;
 use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::follow::{Tap, Token};
 use crate::expr::{self, Ctx, Ex, SortSpec};
+use crate::js_use;
+use crate::geonear::{self, GeoNear};
 use crate::project::Proj;
 use crate::query::{self, Cmp, M, P, Path, key_str};
 use crate::search::absent;
 use crate::store::{Db, MAX_DOC};
 use crate::work::{self, Mem};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -68,6 +71,7 @@ pub enum Stage {
         out: Vec<Win>,
     },
     Sample(usize),
+    GeoNear(Box<GeoNear>),
     Union(String, Vec<Stage>),
     /// $changeStreamSplitLargeEvent; how many parts of the first event the client has already.
     Split(u32),
@@ -76,8 +80,29 @@ pub enum Stage {
 }
 
 const MAX_STAGES: usize = 1000;
-const ACCS: &[&str] =
-    &["$sum", "$avg", "$min", "$max", "$first", "$last", "$push", "$addToSet", "$stdDevPop", "$stdDevSamp", "$mergeObjects", "$count", "$firstN", "$lastN", "$minN", "$maxN", "$top", "$bottom", "$topN", "$bottomN"];
+const ACCS: &[&str] = &[
+    "$sum",
+    "$avg",
+    "$min",
+    "$max",
+    "$first",
+    "$last",
+    "$push",
+    "$addToSet",
+    "$stdDevPop",
+    "$stdDevSamp",
+    "$mergeObjects",
+    "$count",
+    "$firstN",
+    "$lastN",
+    "$minN",
+    "$maxN",
+    "$top",
+    "$bottom",
+    "$topN",
+    "$bottomN",
+    "$accumulator",
+];
 
 fn acc(name: &str, e: &El) -> Res<AccDef> {
     let one = if e.t == DOC { iter(e.v).next() } else { None };
@@ -100,6 +125,7 @@ fn acc(name: &str, e: &El) -> Res<AccDef> {
             d.op = "$sum";
             d.arg = Ex::Const(V::i32(1));
         }
+        "$accumulator" => d.arg = Ex::Js(Box::new(js_use::Call::accumulator(&a)?)),
         "$firstN" | "$lastN" | "$minN" | "$maxN" => {
             d.arg = part("input")?;
             d.n = Some(part("n")?);
@@ -149,6 +175,7 @@ pub fn parse(p: &El) -> Res<Vec<Stage>> {
         let Some(e) = one.filter(|_| iter(s.v).count() == 1) else { return err(40323, "A pipeline stage specification object must contain exactly one field.") };
         stage(key_str(e.key)?, &e, i, &mut v)?;
     }
+    geonear::placed(&v)?;
     // each stage calls the next, so their number is also a depth
     if count(&v) > MAX_STAGES {
         return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
@@ -180,6 +207,9 @@ fn field_path(name: &str, e: Option<El>) -> Res<Path> {
 }
 fn sub(e: Option<El>, inside: &str) -> Res<Vec<Stage>> {
     let v = e.map_or(Ok(vec![]), |p| parse(&p))?;
+    if inside == "$facet" && v.iter().any(|s| matches!(s, Stage::GeoNear(_))) {
+        return err(40600, "$geoNear is not allowed to be used within a $facet stage");
+    }
     if v.iter().any(|s| matches!(s, Stage::Split(_)) || matches!(s, Stage::Facet(_)) && inside == "$facet" || matches!(s, Stage::Source(n, _) if n != "$documents")) {
         return err(40600, format!("a stage is not allowed to be used within a {inside} stage"));
     }
@@ -189,7 +219,7 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
     crate::status::stage(name);
     let s = match name {
         "$match" => {
-            let m = query::parse_find(if e.t == DOC { e.v } else { return err(15959, "the match filter must be an expression in an object") })?;
+            let m = query::parse_match(if e.t == DOC { e.v } else { return err(15959, "the match filter must be an expression in an object") })?;
             if at > 0 && m.has_text() {
                 return err(17313, "$match with $text is only allowed as the first pipeline stage");
             }
@@ -272,6 +302,9 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
                 lets.push((key_str(x.key)?.to_string(), expr::parse(&x)?));
             }
             let (pipe, to) = (sub(pipe, "$lookup")?, place(to)?);
+            if local.is_some() && matches!(pipe.first(), Some(Stage::GeoNear(_))) {
+                return err(40603, geonear::LATE); // the match on foreignField goes before it
+            }
             Stage::Lookup(Box::new(Lookup { from: other(name, get(d, b"from"), &pipe)?, local, foreign, lets, pipe, to }))
         }
         "$facet" => {
@@ -297,6 +330,7 @@ fn stage(name: &str, e: &El, at: usize, v: &mut Vec<Stage>) -> Res<()> {
             Some(n) if n.as_f64() > 0.0 => Stage::Sample(n.as_i64().unwrap_or(1) as usize),
             _ => return err(28747, "size argument to $sample must be a positive integer"),
         },
+        "$geoNear" => Stage::GeoNear(Box::new(GeoNear::parse(e)?)),
         "$unionWith" => match e.t {
             STR => Stage::Union(e.as_str().unwrap_or("").into(), vec![]),
             _ => {
@@ -357,6 +391,9 @@ fn window(e: &El, sort: &SortSpec) -> Res<Win> {
         w.shift = Some((opt_int(f.v, "by", 0), def));
         return Ok(w);
     }
+    if k == "$accumulator" {
+        return err(PARSE, "Unrecognized window function, $accumulator");
+    }
     let mut one = Vec::new();
     let a = one.begin();
     one.el(&f);
@@ -403,11 +440,13 @@ enum St {
     Dev(Vec<f64>),
     Doc(Vec<u8>),
     Top(Vec<(Vec<u8>, V<'static>)>, u64),
+    Js(RefCell<js_use::State>),
 }
 impl AccDef {
-    fn start(&self) -> St {
+    fn start(&self, id: &V) -> St {
         match self.op {
             "$sum" | "$avg" => St::Num { i: 0, f: 0.0, err: 0.0, dec: None, kind: I32, n: 0 },
+            "$accumulator" => St::Js(RefCell::new(self.js().start(id))),
             "$min" | "$max" | "$first" | "$last" => St::One(None),
             "$addToSet" => St::Set(vec![], HashMap::new()),
             "$stdDevPop" | "$stdDevSamp" => St::Dev(vec![]),
@@ -415,6 +454,10 @@ impl AccDef {
             "$top" | "$bottom" | "$topN" | "$bottomN" => St::Top(vec![], 0),
             _ => St::List(vec![]),
         }
+    }
+    fn js(&self) -> &js_use::Call {
+        let Ex::Js(f) = &self.arg else { unreachable!() };
+        f
     }
     fn limit(&self) -> Res<usize> {
         let Some(n) = &self.n else { return Ok(1) };
@@ -541,6 +584,7 @@ impl AccDef {
                     }
                 }
             }
+            St::Js(s) => grew = self.js().add(s.get_mut(), v)?,
             St::List(l) => {
                 let v = if v.t != MISSING {
                     v.owned()
@@ -584,8 +628,9 @@ impl AccDef {
         }
         Ok(grew)
     }
-    fn finish(&self, s: &St) -> V<'static> {
-        match s {
+    fn finish(&self, s: &St) -> Res<V<'static>> {
+        Ok(match s {
+            St::Js(s) => self.js().finish(&mut s.borrow_mut())?,
             St::Num { i, f, err, dec, kind, n } => {
                 let total = *f + *err + *i as f64;
                 if let Some(d) = dec {
@@ -593,7 +638,7 @@ impl AccDef {
                     if *kind == DOUBLE {
                         d = d.add(Dec::from_f64_full(*f)).add(Dec::from_f64_full(*err));
                     }
-                    return V::dec(if self.op == "$avg" { d.div(Dec::int(*n as i64)) } else { d });
+                    return Ok(V::dec(if self.op == "$avg" { d.div(Dec::int(*n as i64)) } else { d }));
                 }
                 match (self.op, *kind) {
                     ("$avg", _) if *n == 0 => V::null(),
@@ -609,7 +654,7 @@ impl AccDef {
             St::Doc(d) => V::new(DOC, d),
             St::Top(l, _) if self.n.is_some() => V::array(l.iter().map(|v| V::of(v.1.el()))),
             St::Top(l, _) => l.first().map_or(V::null(), |v| v.1.clone()),
-        }
+        })
     }
 }
 
@@ -746,6 +791,12 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         (Stage::Project(p), _) => {
             buf.clear();
             p.apply(doc, &M::True, buf)?;
+            feed(rest, buf, out, env)
+        }
+        (Stage::GeoNear(g), _) => {
+            buf.clear();
+            g.write(doc, buf);
+            made(buf)?;
             feed(rest, buf, out, env)
         }
         (Stage::Root(e), _) => {
@@ -908,7 +959,8 @@ impl Groups {
                 e.insert(new)
             }
         };
-        self.list.push((id.owned(), next, accs.iter().map(AccDef::start).collect()));
+        let st = accs.iter().map(|a| a.start(&id)).collect();
+        self.list.push((id.owned(), next, st));
         new as usize
     }
 }
@@ -931,7 +983,7 @@ impl Op {
                     let d = buf.begin();
                     buf.raw(id.t, b"_id", &id.b);
                     for (a, s) in accs.iter().zip(&st) {
-                        let v = a.finish(s);
+                        let v = a.finish(s)?;
                         buf.raw(v.t, a.name.as_bytes(), &v.b);
                         work::room(buf.len())?;
                     }
@@ -1068,7 +1120,7 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
                 Some(unit) => (0..len).map(|i| get_path(doc(i), sort[0].0.s.as_bytes()).map_or(f64::NAN, |e| if e.t == DATE { e.millis() as f64 } else { e.as_f64() } / unit as f64)).collect(),
                 None => vec![],
             };
-            let (mut a, mut b, mut st) = (0, 0, w.acc.start());
+            let (mut a, mut b, mut st) = (0, 0, w.acc.start(&V::null()));
             let (mut rank, mut dense) = (0, 0);
             for i in 0..len {
                 work::spend(1)?;
@@ -1102,7 +1154,7 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
                     (w.lo.map_or(0, lim), w.hi.map_or(len, |h| lim(h + 1.0)))
                 };
                 if lo != a || hi < b {
-                    (a, b, st) = (lo, lo, w.acc.start());
+                    (a, b, st) = (lo, lo, w.acc.start(&V::null()));
                 }
                 while b < hi {
                     let d = doc(b);
@@ -1110,7 +1162,7 @@ fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut
                     work::spend(1)?;
                     b += 1;
                 }
-                let v = w.acc.finish(&st);
+                let v = w.acc.finish(&st)?;
                 work::spend(v.b.len() / 16)?;
                 work::room(v.b.len())?;
                 kept.grow(v.b.len() as isize + 32)?;
@@ -1206,6 +1258,7 @@ impl Stage {
                 }
                 accs(a);
             }
+            Stage::GeoNear(g) => g.bind(vars),
             Stage::Root(e) => e.bind(vars),
             Stage::Lookup(l) => {
                 l.lets.iter_mut().for_each(|x| x.1.bind(vars));
@@ -1349,6 +1402,13 @@ impl Agg {
             }
         }
         q.filter = if f.is_empty() { M::True } else { M::And(f) };
+        if let Some(Stage::GeoNear(g)) = stages.first_mut() {
+            let d = coll.as_ref().map(|c| c.look()).transpose()?;
+            q.filter = g.open(d.as_deref(), &format!("{}.{}", env.dbname, from.unwrap_or("")))?;
+            if let Some(Stage::Limit(n)) = stages.get(1) {
+                q.limit = *n;
+            }
+        }
         let Some(c) = coll else {
             if from.is_none() {
                 return err(73, "{aggregate: 1} is not valid for this pipeline; a collection name is needed");
@@ -1537,13 +1597,18 @@ pub fn parse_update(u: &El) -> Res<Vec<Stage>> {
     for s in iter(u.v) {
         let k = iter(s.v).next().map_or(&b""[..], |e| e.key);
         if s.t == DOC && !matches!(k, b"$set" | b"$addFields" | b"$unset" | b"$project" | b"$replaceRoot" | b"$replaceWith") {
+            if let Err(e) = parse(u)
+                && matches!(e.code, 40323 | 40324)
+            {
+                return Err(e); // no stage at all
+            }
             return err(72, format!("{} is not allowed to be used within an update", String::from_utf8_lossy(k)));
         }
     }
     parse(u)
 }
-/// `lost`: the pipeline left the _id out, which counts as a change although it stays.
-pub fn apply_update(p: &[Stage], old: &[u8], lost: &mut bool) -> Res<Vec<u8>> {
+/// The document that the stages make, without an _id if they drop it.
+pub fn apply_update(p: &[Stage], old: &[u8]) -> Res<Vec<u8>> {
     let mut d = old.to_vec();
     for s in p {
         let mut o = Vec::with_capacity(d.len() + 64);
@@ -1559,15 +1624,6 @@ pub fn apply_update(p: &[Stage], old: &[u8], lost: &mut bool) -> Res<Vec<u8>> {
             }
             _ => {}
         }
-        d = o;
-    }
-    if let (Some(id), None) = (get(old, b"_id"), get(&d, b"_id")) {
-        *lost = true;
-        let mut o = Vec::with_capacity(d.len() + 24);
-        let a = o.begin();
-        o.el(&id);
-        iter(&d).for_each(|e| o.el(&e));
-        o.end(a);
         d = o;
     }
     Ok(d)

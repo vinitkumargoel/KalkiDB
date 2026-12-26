@@ -471,7 +471,7 @@ impl Tree<'_> {
     fn shown(&self, name: &str, key: &[u8], filter: &Part) -> Option<Shown> {
         let d = self.c.read();
         let i = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == name)?;
-        Some(plan::shown(i, &query::parse_find(&filter.plain().doc()).unwrap_or(M::True).with_expr_hints(), key))
+        Some(plan::shown(i, &query::parse_filter(&filter.plain().doc()).unwrap_or(M::True).with_expr_hints(), key))
     }
     fn ids(&self, v: &[V], filter: &Part) -> (Vec<u8>, Part) {
         let all = V::array(v.iter().map(|v| {
@@ -1026,7 +1026,7 @@ fn explain_in(cx: &mut Cx, db: &str, b: &[u8], command: &[u8], run: bool, o: &mu
             o.doc("parsedQuery", &s.filter.doc());
         }
         o.bool("indexFilterSet", cx.run.filtered);
-        let shape = state::query_shape(&query::parse_find(&filter).unwrap_or(M::True), &s.sort, s.proj.as_ref().map(|p| &p.0[..]), EMPTY);
+        let shape = state::query_shape(&query::parse_filter(&filter).unwrap_or(M::True), &s.sort, s.proj.as_ref().map(|p| &p.0[..]), EMPTY);
         let indexes = c.as_ref().map_or(String::new(), |c| c.read().idx.iter().map(|i| &i.def.name[..]).collect::<Vec<_>>().join(","));
         o.str("queryHash", &hash(&shape));
         o.str("planCacheShapeHash", &hash(&shape));

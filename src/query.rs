@@ -1,10 +1,15 @@
 //! Filter documents compiled to a tree, and matching them against stored documents.
 use crate::bson::*;
+use crate::dec::Dec;
 use crate::err::*;
 use crate::expr::{self, Ex};
+use crate::geo::{self, Near};
+use crate::js::Func;
 use crate::regex::Regex;
 use crate::search::Find;
+use crate::schema::{self, Schema};
 use crate::work;
+use std::cell::Cell;
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -27,8 +32,9 @@ pub enum P {
     Regex(Box<Regex>, V<'static>),
     /// $elemMatch: the filter runs on each array item.
     Elem(Box<M>),
-    /// Bits below 64, higher ones, want set, all (else any).
-    Bits(u64, Vec<u32>, bool, bool),
+    Bits(Box<Bits>),
+    /// $geoWithin (true) or $geoIntersects.
+    Geo(Box<geo::Shape>, bool),
 }
 #[derive(Debug, Clone)]
 pub enum M {
@@ -42,6 +48,10 @@ pub enum M {
     Sample(f64),
     /// $text, answered through the collection's text index.
     Text(std::sync::Arc<Find>),
+    Schema(Box<Schema>),
+    Where(Func),
+    /// Only where a query can also order by distance.
+    Near(Box<Near>),
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Path {
@@ -53,7 +63,14 @@ impl Path {
         let s = s.split('\0').next().unwrap(); // names end at a NUL byte
         Path { s: s.into(), segs: s.split('.').map(|x| x.as_bytes().into()).collect() }
     }
-    fn this() -> Path {
+    /// Calls f with every value the path reaches in a document.
+    pub fn visit(&self, doc: &[u8], f: &mut dyn FnMut(&El)) {
+        walk(&El { t: DOC, key: b"", v: doc }, &self.segs, None, &mut |e, _, _| {
+            f(e);
+            false
+        });
+    }
+    pub fn this() -> Path {
         Path { s: String::new(), segs: vec![] }
     }
 }
@@ -61,41 +78,112 @@ pub fn key_str(k: &[u8]) -> Res<&str> {
     std::str::from_utf8(k).or_else(|_| bad("field names must be valid UTF-8"))
 }
 
-/// Reads a filter that chooses documents of a collection, where $text may stand.
-pub fn parse_find(f: &[u8]) -> Res<M> {
-    let m = tree(f)?;
-    if m.texts() > 1 { bad("Too many text expressions") } else { Ok(m) }
+thread_local! {
+    /// May the filter being read have a $where? If not, why.
+    static WHERE: Cell<Option<&'static str>> = const { Cell::new(Some(NO_WHERE)) };
 }
-/// Reads any other filter.
+const NO_WHERE: &str = "$where is not allowed in this context";
+fn with_where<T>(why: Option<&'static str>, f: impl FnOnce() -> T) -> T {
+    let old = WHERE.replace(why);
+    let r = f();
+    WHERE.set(old);
+    r
+}
+fn where_of(e: &El) -> Res<Func> {
+    if let Some(why) = WHERE.get() {
+        return bad(why);
+    }
+    match e.t {
+        STR | CODE if e.str_bytes().is_empty() => bad("code for $where cannot be empty"),
+        STR | CODE => Func::predicate(key_str(e.str_bytes())?),
+        CODEWS => err(4649201, "$where no longer supports deprecated BSON type CodeWScope"),
+        _ => bad("$where got bad type"),
+    }
+}
+pub fn no_where(e: &El) -> Res<()> {
+    if e.t == DOC && get(e.v, b"$where").is_some() { bad(NO_WHERE) } else { Ok(()) }
+}
+/// The filter of a command that reads or changes one collection: the only kind that may have a $where.
+pub fn parse_filter(f: &[u8]) -> Res<M> {
+    with_where(None, || parse_query(f))
+}
+/// A filter for a place that cannot order documents by distance, and so takes no $near.
 pub fn parse(f: &[u8]) -> Res<M> {
-    let m = tree(f)?;
+    let m = unordered(level(f, true)?)?;
     if m.has_text() { bad("$text is not allowed in this context") } else { Ok(m) }
 }
-fn tree(f: &[u8]) -> Res<M> {
+fn unordered(m: M) -> Res<M> {
+    if m.has_near() {
+        return err(
+            5626500,
+            "$geoNear, $near, and $nearSphere are not allowed in this context, as these operators require sorting geospatial data. If you do not need sort, consider using $geoWithin instead. Check out https://dochub.mongodb.org/core/near-sort-operation and https://dochub.mongodb.org/core/nearSphere-sort-operationfor more details.",
+        );
+    }
+    Ok(m)
+}
+/// The filter of a $match, which takes a $text.
+pub fn parse_match(f: &[u8]) -> Res<M> {
+    unordered(parse_query(f)?)
+}
+/// The filter of a query, which may have one $near or one $text.
+pub fn parse_query(f: &[u8]) -> Res<M> {
+    /// Counts the $near that every result must meet; any other is an error.
+    fn nears(m: &M) -> Res<usize> {
+        match m {
+            M::Near(_) => Ok(1),
+            M::And(v) => v.iter().map(nears).sum(),
+            M::Or(v) if v.len() == 1 => nears(&v[0]),
+            m if m.has_near() => bad("geo $near must be top-level expr"),
+            _ => Ok(0),
+        }
+    }
+    let m = level(f, true)?;
+    if m.texts() > 1 {
+        return bad("Too many text expressions");
+    }
+    if nears(&m)? > 1 { bad("Too many geoNear expressions") } else { Ok(m) }
+}
+/// Operators that stand where a field name could; $expr and others only work on whole documents.
+const PLAIN: [&str; 11] = ["$and", "$or", "$nor", "$expr", "$comment", "$sampleRate", "$alwaysTrue", "$alwaysFalse", "$jsonSchema", "$where", "$text"];
+fn level(f: &[u8], top: bool) -> Res<M> {
     let mut v = vec![];
     for e in iter(f) {
         let k = key_str(e.key)?;
-        if !k.starts_with('$') {
+        if !k.starts_with('$') || matches!(k, "$ref" | "$id" | "$db") {
             field(Path::new(k), &e, &mut v)?;
             continue;
         }
         match k {
-            "$and" => v.extend(list(&e)?),
-            "$or" => v.push(one_of(list(&e)?)),
+            "$expr" | "$sampleRate" | "$where" | "$text" if !top => return bad(format!("{k} can only be applied to the top-level document")),
+            "$and" => v.extend(list(&e, top)?),
+            "$or" => v.push(one_of(list(&e, top)?)),
             "$nor" => {
-                let all = M::Or(list(&e)?);
+                let all = M::Or(list(&e, top)?);
                 if all.has_text() {
                     return bad("text expression not allowed in nor");
                 }
                 v.push(M::Not(Box::new(all)));
             }
-            "$text" => v.push(M::Text(std::sync::Arc::new(Find::parse(&e)?))),
             "$expr" => v.push(M::Expr(Box::new(expr::parse(&e)?))),
             "$comment" => {}
-            "$sampleRate" if e.is_num() => v.push(M::Sample(e.as_f64())),
-            "$alwaysTrue" => {}
-            "$alwaysFalse" => v.push(M::False),
-            "$where" | "$jsonSchema" => return bad(format!("{k} is not supported")),
+            "$sampleRate" => match e.as_f64() {
+                _ if !e.is_num() => return bad("argument to $sampleRate must be a numeric type"),
+                r if (0.0..=1.0).contains(&r) => v.push(M::Sample(r)),
+                _ => return bad("numeric argument to $sampleRate must be in [0, 1]"),
+            },
+            "$alwaysTrue" | "$alwaysFalse" => {
+                if whole(&e).or_else(|m| err(PARSE, m))? != 1 {
+                    return err(PARSE, format!("{k} must be an integer value of 1"));
+                }
+                if k == "$alwaysFalse" {
+                    v.push(M::False);
+                }
+            }
+            "$jsonSchema" if e.t == DOC => v.push(M::Schema(Box::new(schema::parse(e.v, true)?))),
+            "$jsonSchema" => return err(TYPE, "$jsonSchema must be an object"),
+            "$where" => v.push(M::Where(where_of(&e)?)),
+            "$text" => v.push(M::Text(std::sync::Arc::new(Find::parse(&e)?))),
+            "$not" => return bad("unknown top level operator: $not. If you are trying to negate an entire expression, use $nor."),
             _ => return bad(format!("unknown top level operator: {k}. If you have a field name that starts with a '$' symbol, consider using $getField or $setField.")),
         }
     }
@@ -138,37 +226,51 @@ fn among(mut vals: Vec<V<'static>>, res: Vec<Regex>) -> P {
     vals.dedup_by(|a, b| a.el().same(&b.el()));
     P::In(vals, res)
 }
-fn list(e: &El) -> Res<Vec<M>> {
+fn list(e: &El, top: bool) -> Res<Vec<M>> {
     let k = key_str(e.key)?;
     if e.t != ARRAY {
-        return bad(format!("{k} must be an array"));
+        return bad(format!("{k} argument must be an array"));
     }
     if is_empty(e.v) {
-        return bad("$and/$or/$nor must be a nonempty array");
+        return bad(format!("{k} argument must be a non-empty array"));
     }
-    iter(e.v).map(|x| if x.t == DOC { tree(x.v) } else { bad("$or/$and/$nor entries need to be full objects") }).collect()
+    iter(e.v).map(|x| if x.t == DOC { level(x.v, top) } else { bad(format!("{k} argument's entries must be objects")) }).collect()
 }
+/// Whether a document holds operators. One with $ref and $id is a reference, so a value.
 pub fn is_ops(e: &El) -> bool {
-    e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$") && !matches!(x.key, b"$ref" | b"$id" | b"$db"))
+    dollar(e) && !(get(e.v, b"$ref").is_some() && get(e.v, b"$id").is_some())
+}
+fn dollar(e: &El) -> bool {
+    e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$"))
+}
+/// Where part of a reference is enough to be a value.
+fn is_ops_loose(e: &El) -> bool {
+    dollar(e) && !iter(e.v).any(|x| matches!(x.key, b"$ref" | b"$id" | b"$db"))
 }
 fn regex_of(e: &El) -> Res<(Regex, V<'static>)> {
     let i = nul(e.v).unwrap();
     let (p, o) = (&e.v[..i], &e.v[i + 1..e.v.len() - 1]);
-    if let Some(c) = key_str(o)?.chars().find(|c| !"imsxu".contains(*c)) {
+    let (p, o) = (key_str(p)?, key_str(o)?);
+    if let Some(c) = o.chars().find(|c| !"imsux".contains(*c)) {
         return err(51108, format!(" invalid flag in regex options: {c}"));
     }
-    let r = Regex::new(key_str(p)?, key_str(o)?).or_else(|m| err(51091, format!("Regular expression is invalid: {m}")))?;
+    let r = Regex::new(p, o).or_else(|m| err(51091, format!("Regular expression is invalid: {m}")))?;
     Ok((r, V::new(REGEX, e.v)))
 }
-fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
-    if e.t == REGEX {
+/// The path holds the value, or something that matches it when it is a regular expression.
+fn value(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
+    let p = if e.t == REGEX {
         let (r, val) = regex_of(e)?;
-        v.push(M::Path(path, P::Regex(Box::new(r), val)));
-        return Ok(());
-    }
+        P::Regex(Box::new(r), val)
+    } else {
+        P::Cmp(Cmp::Eq, V::new(e.t, e.v))
+    };
+    v.push(M::Path(path, p));
+    Ok(())
+}
+fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
     if !is_ops(e) {
-        v.push(M::Path(path, P::Cmp(Cmp::Eq, V::new(e.t, e.v))));
-        return Ok(());
+        return value(path, e, v);
     }
     for x in iter(e.v) {
         let k = key_str(x.key)?;
@@ -178,7 +280,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
             "$eq" => cmp(Cmp::Eq),
             "$gt" | "$gte" | "$lt" | "$lte" => {
                 if x.t == REGEX {
-                    return bad(format!("Can't have RegEx as arg to predicate over field '{}'.", path.s));
+                    return bad(format!("Can't have RegEx as arg to non-equality predicate over field '{}'.", path.s));
                 }
                 cmp(match k {
                     "$gt" => Cmp::Gt,
@@ -205,7 +307,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                         res.push(r);
                         vals.push(val);
                     } else if is_ops(&i) {
-                        return bad(format!("cannot nest $ under {k}"));
+                        return bad("cannot nest $ under $in");
                     } else {
                         vals.push(V::new(i.t, i.v));
                     }
@@ -231,36 +333,51 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                     match i.as_str() {
                         Some("number") => ts.extend([DOUBLE, I32, I64, DEC]),
                         Some(s) => ts.push(type_code(s).map_or_else(|| bad(format!("Unknown type name alias: {s}")), Ok)?),
+                        None if !i.is_num() => return err(TYPE, "type must be represented as a number or a string"),
                         None => match i.as_i64() {
                             Some(-1) => ts.push(MINKEY),
                             Some(n @ (1..=19 | 127)) => ts.push(n as u8),
-                            _ => return bad("Invalid numerical type code"),
+                            Some(0) => return bad("Invalid numerical type code: 0. Instead use {$exists:false}."),
+                            _ => return bad(format!("Invalid numerical type code: {}", expr::general(i.as_f64(), 6))),
                         },
                     }
                 }
                 if ts.is_empty() {
-                    return err(PARSE, "typeset must match at least one type");
+                    return err(PARSE, format!("{} must match at least one type", path.s));
                 }
                 P::Type(ts)
             }
-            "$size" => match x.as_i64() {
-                Some(n) if n >= 0 => P::Size(n),
-                _ => return bad(format!("Failed to parse $size. Expected {}: $size: {}", if !x.is_num() { "a number in" } else if x.as_f64() < 0.0 { "a non-negative number in" } else { "an integer" }, expr::json(&x))),
-            },
+            "$size" => P::Size(count(&x).or_else(|m| bad(format!("Failed to parse $size. {m}")))?),
             "$mod" => {
-                let a: Vec<El> = x.items().collect();
-                if x.t != ARRAY || a.len() != 2 || !a[0].is_num() || !a[1].is_num() {
-                    return bad("malformed mod, needs to be an array of two numbers");
+                if x.t != ARRAY {
+                    return bad("malformed mod, needs to be an array");
                 }
-                let (d, r) = (a[0].as_f64() as i64, a[1].as_f64() as i64);
+                let mut v = [0; 2];
+                let mut it = iter(x.v);
+                for (n, w) in v.iter_mut().zip(["divisor", "remainder"]) {
+                    let Some(e) = it.next() else { return bad("malformed mod, not enough elements") };
+                    if !e.is_num() {
+                        return bad(format!("malformed mod, {w} not a number"));
+                    }
+                    *n = truncated(&e).or_else(|m| bad(format!("malformed mod, {w} value is invalid :: caused by :: {m}")))?;
+                }
+                if it.next().is_some() {
+                    return bad("malformed mod, too many elements");
+                }
+                let [d, r] = v;
                 if d == 0 {
                     return bad("divisor cannot be 0");
                 }
                 P::Mod(d, r)
             }
             "$regex" => {
-                let o = opt_str(e.v, "$options").unwrap_or("");
+                let o = match get(e.v, b"$options") {
+                    None => "",
+                    Some(o) if o.t == STR => key_str(o.str_bytes())?,
+                    _ => return bad("$options has to be a string"),
+                };
                 match x.t {
+                    REGEX if get(e.v, b"$options").is_some() && x.v[x.v.len() - 2] != 0 => return err(51075, "options set in both $regex and $options"),
                     REGEX if o.is_empty() => {
                         let (r, val) = regex_of(&x)?;
                         P::Regex(Box::new(r), val)
@@ -287,8 +404,12 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                 let mut inner = vec![];
                 match x.t {
                     REGEX => field(path.clone(), &x, &mut inner)?,
-                    DOC if is_ops(&x) => field(path.clone(), &x, &mut inner)?,
-                    _ => return bad("$not needs a regex or a document"),
+                    DOC => match iter(x.v).next() {
+                        None => return bad("$not argument must be a non-empty object"),
+                        Some(y) if !dollar(&x) || matches!(y.key, b"$ref" | b"$id" | b"$db") => return bad(format!("unknown operator: {}", key_str(y.key)?)),
+                        _ => field(path.clone(), &x, &mut inner)?,
+                    },
+                    _ => return bad("$not argument must be a regex or an object"),
                 }
                 v.push(M::Not(Box::new(M::And(inner))));
                 continue;
@@ -300,13 +421,19 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                 if is_empty(x.v) {
                     v.push(M::False);
                 }
+                let deep = |i: &El| i.t == DOC && iter(i.v).next().is_some_and(|y| y.key == b"$elemMatch");
+                let first = iter(x.v).next().is_some_and(|i| deep(&i));
                 for i in iter(x.v) {
-                    if i.t == DOC && iter(i.v).next().is_some_and(|y| y.key == b"$elemMatch") {
-                        field(path.clone(), &i, v)?;
-                    } else if is_ops(&i) {
+                    if first && !deep(&i) {
+                        return bad("$all/$elemMatch has to be consistent");
+                    }
+                    if !first && is_ops_loose(&i) {
                         return bad("no $ expressions in $all");
-                    } else {
-                        field(path.clone(), &i, v)?;
+                    }
+                    match iter(i.v).next() {
+                        Some(m) if first && m.t == DOC => v.push(M::Path(path.clone(), P::Elem(Box::new(elem(&m)?)))),
+                        Some(_) if first => return bad("$elemMatch needs an Object"),
+                        _ => value(path.clone(), &i, v)?,
                     }
                 }
                 continue;
@@ -315,46 +442,136 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                 if x.t != DOC {
                     return bad("$elemMatch needs an Object");
                 }
-                let inner = match iter(x.v).next() {
-                    Some(f) if f.key.starts_with(b"$") && !matches!(f.key, b"$and" | b"$or" | b"$nor" | b"$expr") => {
-                        let mut inner = vec![];
-                        field(Path::this(), &x, &mut inner)?;
-                        M::And(inner)
-                    }
-                    _ => M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), tree(x.v)?]),
-                };
-                if inner.has_text() {
-                    return bad("$text can only be applied to the top-level document");
-                }
-                P::Elem(Box::new(inner))
+                P::Elem(Box::new(elem(&x)?))
             }
-            "$bitsAllSet" | "$bitsAllClear" | "$bitsAnySet" | "$bitsAnyClear" => {
-                let (mut mask, mut high) = (0u64, vec![]);
-                let mut bit = |b: u32| if b < 64 { mask |= 1 << b } else { high.push(b) };
-                match x.t {
-                    ARRAY => {
-                        for b in iter(x.v) {
-                            match b.as_i64() {
-                                Some(b @ 0..=0x7FFF_FFFF) => bit(b as u32),
-                                _ => return bad(format!("Failed to parse bit position. Expected a non-negative integer in: {}", expr::json(&b))),
-                            }
-                        }
-                    }
-                    BIN => x.v[5..].iter().enumerate().for_each(|(i, b)| (0..8).filter(|k| b >> k & 1 == 1).for_each(|k| bit(i as u32 * 8 + k))),
-                    _ if x.is_num() => match x.as_i64() {
-                        Some(i) if i >= 0 => mask = i as u64,
-                        _ => return err(PARSE, format!("Expected a non-negative integer: {k}: {}", expr::json(&x))),
-                    },
-                    _ => return bad(format!("{k} takes an Array, a number, or a BinData but received: {}", expr::json(&x))),
+            "$bitsAllSet" | "$bitsAllClear" | "$bitsAnySet" | "$bitsAnyClear" => P::Bits(Box::new(Bits { mask: Bits::mask(&path.s, &x)?, set: k.ends_with("Set"), all: k.starts_with("$bitsAll") })),
+            "$geoWithin" | "$within" | "$geoIntersects" => {
+                // alone among a field's operators
+                let mut ops = iter(e.v);
+                let other = if ops.next().is_some_and(|f| f.key == x.key) { ops.next() } else { Some(x) };
+                let p = P::Geo(Box::new(geo::query(&x, k != "$geoIntersects")?), k != "$geoIntersects");
+                if let Some(o) = other {
+                    return bad(format!("can't parse extra field: {}: {}", key_str(o.key)?, expr::json(&o)));
                 }
-                P::Bits(mask, high, k.ends_with("Set"), k.starts_with("$bitsAll"))
+                p
             }
-            "$comment" => continue,
+            "$near" | "$nearSphere" | "$geoNear" => {
+                v.push(M::Near(Box::new(Near::parse(path, e)?)));
+                return Ok(());
+            }
+            "$where" => return bad("$where cannot be applied to a field"),
             _ => return bad(format!("unknown operator: {k}")),
         };
         v.push(M::Path(path.clone(), p));
     }
     Ok(())
+}
+
+/// A decimal that is a whole number of 64 bits.
+fn dec_whole(e: &El) -> Option<i64> {
+    Dec::read(e.v).to_i64().filter(|x| x.1).map(|x| x.0)
+}
+/// A whole number that fits 64 bits, or why it is not one.
+pub fn whole(e: &El) -> Result<i64, String> {
+    let shown = || format!("{}: {}", String::from_utf8_lossy(e.key), expr::json(e));
+    let d = e.as_f64();
+    match e.t {
+        I32 | I64 => Ok(e.as_i64().unwrap_or(0)),
+        DOUBLE if d.is_nan() => Err(format!("Expected an integer, but found NaN in: {}", shown())),
+        DEC => dec_whole(e).ok_or_else(|| format!("Cannot represent as a 64-bit integer: {}", shown())),
+        DOUBLE if truncated(e).is_err() => Err(format!("Cannot represent as a 64-bit integer: {}", shown())),
+        DOUBLE if d.fract() != 0.0 => Err(format!("Expected an integer: {}", shown())),
+        DOUBLE => Ok(d as i64),
+        _ => Err(format!("Expected a number in: {}", shown())),
+    }
+}
+/// A whole number from 0 to the largest of 32 bits.
+fn count(e: &El) -> Result<i64, String> {
+    let n = whole(e)?;
+    if i32::try_from(n).is_err() {
+        return Err(format!("Cannot represent {}: {} in an int", String::from_utf8_lossy(e.key), expr::json(e)));
+    }
+    natural(e, n)
+}
+fn natural(e: &El, n: i64) -> Result<i64, String> {
+    if n < 0 { Err(format!("Expected a non-negative number in: {}: {}", String::from_utf8_lossy(e.key), expr::json(e))) } else { Ok(n) }
+}
+fn truncated(e: &El) -> Result<i64, &'static str> {
+    if e.is_int() {
+        return Ok(e.as_i64().unwrap_or(0));
+    }
+    let d = e.as_f64();
+    match d {
+        _ if !d.is_finite() => Err("Unable to coerce NaN/Inf to integral type"),
+        -9223372036854775808.0..9223372036854775808.0 => Ok(d as i64),
+        _ => Err("Out of bounds coercing to integral value"),
+    }
+}
+
+/// A test of bits, in words of 64 (their numbers, and what matters in each).
+#[derive(Debug, Clone)]
+pub struct Bits {
+    mask: Vec<(u32, u64)>,
+    pub set: bool,
+    pub all: bool,
+}
+impl Bits {
+    fn mask(path: &str, x: &El) -> Res<Vec<(u32, u64)>> {
+        let mut m: Vec<(u32, u64)> = match x.t {
+            ARRAY => {
+                let pos = |b: El| count(&b).or_else(|m| bad(format!("Failed to parse bit position. {m}")));
+                iter(x.v).map(|b| pos(b).map(|p| (p as u32 / 64, 1 << (p % 64)))).collect::<Res<_>>()?
+            }
+            BIN => x.v[5..].chunks(8).enumerate().map(|(i, c)| (i as u32, word(c))).collect(),
+            _ if x.is_num() => vec![(0, whole(x).and_then(|n| natural(x, n)).or_else(|m| err(PARSE, m))? as u64)],
+            _ => return bad(format!("{} takes an Array, a number, or a BinData but received: {}: {}", if path.is_empty() { "(None)" } else { path }, key_str(x.key)?, expr::json(x))),
+        };
+        m.sort_unstable();
+        m.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            a.1 |= if same { b.1 } else { 0 };
+            same
+        });
+        m.retain(|w| w.1 != 0);
+        Ok(m)
+    }
+    fn test(&self, e: &El) -> bool {
+        let int = match e.t {
+            I32 | I64 | DOUBLE => match truncated(e) {
+                Ok(i) if e.is_int() || i as f64 == e.as_f64() => i,
+                _ => return false,
+            },
+            BIN => 0,
+            DEC => match dec_whole(e) {
+                Some(i) => i,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let ok = |&(i, want): &(u32, u64)| {
+            let have = match (e.t, i) {
+                (BIN, _) => e.v[5..].get(i as usize * 8..).map_or(0, |p| word(&p[..p.len().min(8)])),
+                (_, 0) => int as u64,
+                _ => (int >> 63) as u64, // the sign goes on for ever
+            };
+            let hit = if self.set { have } else { !have } & want;
+            if self.all { hit == want } else { hit != 0 }
+        };
+        work::more(self.mask.len() / 16) && if self.all { self.mask.iter().all(ok) } else { self.mask.iter().any(ok) }
+    }
+}
+fn word(p: &[u8]) -> u64 {
+    p.iter().rev().fold(0, |w, &b| w << 8 | b as u64)
+}
+
+/// What $elemMatch asks of an item.
+pub fn elem(x: &El) -> Res<M> {
+    if iter(x.v).next().is_some_and(|f| is_ops_loose(x) && !PLAIN.iter().any(|p| p.as_bytes() == f.key)) {
+        let mut inner = vec![];
+        field(Path::this(), x, &mut inner)?;
+        return Ok(M::And(inner));
+    }
+    Ok(M::And(vec![M::Path(Path::this(), P::Type(vec![DOC, ARRAY])), level(x.v, false)?]))
 }
 
 pub fn seg_index(s: &[u8]) -> Option<usize> {
@@ -364,54 +581,60 @@ pub fn seg_index(s: &[u8]) -> Option<usize> {
     std::str::from_utf8(s).ok()?.parse().ok()
 }
 
-/// Calls f with every value the path reaches in v, following arrays, until one returns true.
-/// f also learns whether to look inside an array it gets: not when the path's last step was a position in an array.
-fn walk(v: &El, segs: &[Box<[u8]>], f: &mut dyn FnMut(&El, bool) -> bool) -> bool {
-    let Some((s, rest)) = segs.split_first() else { return f(v, true) };
+type Visit<'a> = dyn FnMut(&El, bool, Option<usize>) -> bool + 'a;
+/// Calls f with every value the path reaches in v, following arrays, until one returns true. f also learns whether a
+/// value that is an array stands for its items too, and the place in the outermost array whose items it went
+/// through (not one that the path numbers).
+fn walk(v: &El, segs: &[Box<[u8]>], at: Option<usize>, f: &mut Visit) -> bool {
+    let Some((s, rest)) = segs.split_first() else { return f(v, true, at) };
     // a number in the path can mean an item or a field, so arrays in arrays can be walked in very many ways
     if !work::more(1) {
         return true;
     }
     if v.t == DOC {
         return match get(v.v, s) {
-            None => f(&El::MISSING, true),
-            Some(e) => walk(&e, rest, f),
+            None => f(&El::MISSING, false, at),
+            Some(e) => walk(&e, rest, at, f),
         };
     }
     if v.t != ARRAY {
-        return f(&El::MISSING, true);
+        return f(&El::MISSING, false, at);
+    }
+    if s.is_empty() && rest.is_empty() {
+        return f(v, true, at);
     }
     let n = seg_index(s);
     for (i, x) in iter(v.v).enumerate() {
-        if n == Some(i) {
-            let hit = match rest {
-                [] => f(&x, false),
-                // nothing lies behind a plain value in an array, not even a missing field
-                _ => matches!(x.t, DOC | ARRAY) && walk(&x, rest, f),
-            };
-            if hit {
-                return true;
-            }
+        if n == Some(i) && if rest.is_empty() { f(&x, false, at) } else { matches!(x.t, DOC | ARRAY) && walk(&x, rest, at, f) } {
+            return true;
         }
-        if x.t == DOC && walk(&x, segs, f) {
+        if x.t == DOC && walk(&x, segs, at.or(Some(i)), f) {
             return true;
         }
     }
     false
 }
 
-fn cmp_ok(c: Cmp, have: &El, want: &El) -> bool {
+pub fn cmp_ok(c: Cmp, have: &El, want: &El) -> bool {
+    let is = |o: Ordering| match c {
+        Cmp::Eq => o == Ordering::Equal,
+        Cmp::Gt => o == Ordering::Greater,
+        Cmp::Gte => o != Ordering::Less,
+        Cmp::Lt => o == Ordering::Less,
+        Cmp::Lte => o != Ordering::Greater,
+    };
+    // the common cases first
+    if have.t == want.t {
+        match have.t {
+            I32 => return is((rd32(have.v) as i32).cmp(&(rd32(want.v) as i32))),
+            STR if c == Cmp::Eq => return have.same(want),
+            _ => {}
+        }
+    }
     let (hc, wc) = (class(have.t), class(want.t));
     if wc == 1 || wc == 127 {
         let have = if have.t == MISSING { El { t: NULL, ..*have } } else { *have };
-        let o = have.cmp(want);
-        return match c {
-            Cmp::Eq => o == Ordering::Equal,
-            Cmp::Gt => o == Ordering::Greater,
-            Cmp::Gte => o != Ordering::Less,
-            Cmp::Lt => o == Ordering::Less,
-            Cmp::Lte => o != Ordering::Greater,
-        };
+        return is(have.cmp(want));
     }
     if want.t == NULL {
         return matches!(have.t, NULL | MISSING) && !matches!(c, Cmp::Gt | Cmp::Lt);
@@ -426,13 +649,7 @@ fn cmp_ok(c: Cmp, have: &El, want: &El) -> bool {
             return a && b && !matches!(c, Cmp::Gt | Cmp::Lt);
         }
     }
-    match c {
-        Cmp::Eq => have.same(want),
-        Cmp::Gt => have.cmp(want) == Ordering::Greater,
-        Cmp::Gte => have.cmp(want) != Ordering::Less,
-        Cmp::Lt => have.cmp(want) == Ordering::Less,
-        Cmp::Lte => have.cmp(want) != Ordering::Greater,
-    }
+    if c == Cmp::Eq { have.same(want) } else { is(have.cmp(want)) }
 }
 
 impl P {
@@ -441,10 +658,8 @@ impl P {
         match self {
             P::Cmp(c, v) => cmp_ok(*c, e, &v.el()),
             P::In(vals, res) => {
-                let hit = if e.t == UNDEF {
-                    false
-                } else if e.is_nullish() {
-                    vals.iter().any(|v| v.t == NULL)
+                let hit = if e.is_nullish() {
+                    e.t != UNDEF && vals.iter().any(|v| v.t == NULL)
                 } else if vals.len() < 8 {
                     vals.iter().any(|v| v.el().same(e))
                 } else {
@@ -455,31 +670,15 @@ impl P {
             P::Exists => e.t != MISSING,
             P::Type(ts) => ts.contains(&e.t) && e.t != MISSING,
             P::Size(n) => e.t == ARRAY && iter(e.v).count() as i64 == *n,
-            P::Mod(d, r) => {
-                let f = e.as_f64();
-                e.is_num() && f.is_finite() && (e.t != DOUBLE || f.abs() < i64::MAX as f64) && (if e.t == I64 { rd64(e.v) as i64 } else { f as i64 }).checked_rem(*d).unwrap_or(0) == *r
-            }
+            P::Mod(d, r) => e.is_num() && truncated(e).is_ok_and(|i| i.checked_rem(*d).unwrap_or(0) == *r),
             P::Regex(r, val) => match e.t {
                 STR | SYMBOL => e.as_str().is_some_and(|s| r.is_match(s)),
                 REGEX => e.v == &val.b[..],
                 _ => false,
             },
-            P::Elem(m) => e.t == ARRAY && iter(e.v).any(|x| work::more(1) && m.test_item(&x)),
-            P::Bits(mask, high, set, all) => {
-                let is = |b: &u32| match e.t {
-                    BIN => e.v[5..].get(*b as usize / 8).is_some_and(|x| x >> (b % 8) & 1 == 1),
-                    _ => e.as_i64().is_some_and(|i| i < 0), // the sign goes on forever
-                };
-                let low = match e.t {
-                    BIN => e.v[5..].iter().take(8).enumerate().fold(0, |m, (i, b)| m | (*b as u64) << (8 * i)),
-                    _ => match e.as_i64() {
-                        Some(i) if e.is_num() => i as u64,
-                        _ => return false,
-                    },
-                };
-                let hit = if *set { low } else { !low } & mask;
-                if *all { hit == *mask && high.iter().all(|b| is(b) == *set) } else { hit != 0 || high.iter().any(|b| is(b) == *set) }
-            }
+            P::Elem(m) => e.t == ARRAY && iter(e.v).any(|x| work::more(1) && m.matches_item(&x)),
+            P::Bits(b) => b.test(e),
+            P::Geo(s, within) => matches!(e.t, DOC | ARRAY) && work::more(4) && geo::stored(e, !s.flat()).is_some_and(|o| if *within { s.holds(&o) } else { s.meets(&o) }),
         }
     }
     fn expands(&self) -> bool {
@@ -509,15 +708,18 @@ impl M {
             M::Path(p, pred) => match &p.segs[..] {
                 [] => pred.one(root),
                 [s] if root.t == DOC => pred.test(&get(root.v, s).unwrap_or(El::MISSING)),
-                segs => walk(root, segs, &mut |e, inside| if inside { pred.test(e) } else { pred.one(e) }),
+                segs => walk(root, segs, None, &mut |e, items, _| if items { pred.test(e) } else { pred.one(e) }),
             },
             M::Expr(e) => root.t == DOC && e.eval(&expr::Ctx::new(root.v)).is_ok_and(|v| expr::truthy(&v.el())),
             M::Sample(r) => expr::random() < *r,
             M::Text(f) => root.t == DOC && f.score(root.v).is_some(),
+            M::Schema(s) => s.test(root),
+            M::Where(f) => root.t == DOC && f.test(root.v).is_ok_and(|b| b),
+            M::Near(n) => n.wanted(root.v).is_some(),
         }
     }
     /// Tests an array's item. A filter on fields reads an item that is an array as if it were a document.
-    fn test_item(&self, x: &El) -> bool {
+    pub fn matches_item(&self, x: &El) -> bool {
         let fields = matches!(self, M::And(v) if matches!(&v[..], [M::Path(p, P::Type(_)), _] if p.segs.is_empty()));
         if x.t == ARRAY && fields { self.test(&El { t: DOC, ..*x }) } else { self.test(x) }
     }
@@ -525,6 +727,7 @@ impl M {
     pub fn check(&self, doc: &[u8]) -> Res<bool> {
         match self {
             M::Expr(e) => e.eval(&expr::Ctx::new(doc)).map(|v| expr::truthy(&v.el())),
+            M::Where(f) => f.test(doc),
             M::And(v) => {
                 for m in cheap_first(v) {
                     if !m.check(doc)? {
@@ -547,7 +750,7 @@ impl M {
     }
     pub fn has_expr(&self) -> bool {
         match self {
-            M::Expr(_) => true,
+            M::Expr(_) | M::Where(_) => true,
             M::And(v) | M::Or(v) => v.iter().any(M::has_expr),
             M::Not(m) => m.has_expr(),
             _ => false,
@@ -575,11 +778,39 @@ impl M {
             _ => false,
         }
     }
+    /// A filter an upsert cannot start from.
+    pub fn computes(&self) -> bool {
+        match self {
+            M::Expr(_) => true,
+            M::And(v) | M::Or(v) => v.iter().any(M::computes),
+            M::Not(m) => m.computes(),
+            _ => false,
+        }
+    }
+    fn has_near(&self) -> bool {
+        match self {
+            M::Near(_) => true,
+            M::And(v) | M::Or(v) => v.iter().any(M::has_near),
+            M::Not(m) | M::Path(_, P::Elem(m)) => m.has_near(),
+            _ => false,
+        }
+    }
+    /// The $near of a query, which orders its results.
+    pub fn near(&self) -> Option<&Near> {
+        match self {
+            M::Near(n) => Some(n),
+            M::And(v) => v.iter().find_map(M::near),
+            M::Or(v) if v.len() == 1 => v[0].near(),
+            _ => None,
+        }
+    }
     /// Roughly how many tests this makes on a document.
     pub fn weight(&self) -> usize {
         match self {
             M::And(v) | M::Or(v) => v.iter().map(M::weight).sum::<usize>() + 1,
             M::Not(m) => m.weight(),
+            M::Schema(s) => s.weight(),
+            M::Where(_) => 100,
             M::Path(_, P::Elem(m)) => m.weight() * 4,
             M::Path(_, P::In(v, r)) => 1 + v.len().min(8) + r.len(),
             M::Text(_) => 100,
@@ -594,57 +825,133 @@ impl M {
             m => std::slice::from_ref(m),
         }
     }
-    /// Which item of the array at `path` the filter matched, for the positional operator.
-    pub fn position(&self, doc: &[u8], path: &str) -> Option<usize> {
-        let mut found = None;
-        for m in self.conjuncts() {
-            match m {
-                M::And(_) => found = m.position(doc, path).or(found),
-                M::Path(p, pred) => {
-                    let rest = if p.s == path { "" } else { p.s.strip_prefix(path).and_then(|r| r.strip_prefix('.')).unwrap_or("\0") };
-                    if rest == "\0" {
-                        continue;
-                    }
-                    let Some(a) = get_path(doc, path.as_bytes()).filter(|a| a.t == ARRAY) else { continue };
-                    let segs = if rest.is_empty() { vec![] } else { Path::new(rest).segs };
-                    if let Some(i) = segs.first().and_then(|s| seg_index(s)) {
-                        found = Some(i);
-                        continue;
-                    }
-                    let hit = iter(a.v).position(|x| match pred {
-                        P::Elem(m) if segs.is_empty() => m.test_item(&x),
-                        _ => walk(&x, &segs, &mut |e, inside| if inside { pred.test(e) } else { pred.one(e) }),
-                    });
-                    found = hit.or(found);
-                }
-                _ => {}
-            }
+    /// Tests a document as mongod does when a positional operator needs the place of the array item that matched: the
+    /// last one that any condition found, of conditions in mongod's order.
+    pub fn position(&self, doc: &[u8]) -> Option<usize> {
+        let mut at = None;
+        self.locate(&El { t: DOC, key: b"", v: doc }, &mut at);
+        at
+    }
+    fn locate(&self, root: &El, at: &mut Option<usize>) -> bool {
+        fn sorted(v: &[M]) -> Vec<&M> {
+            let mut v: Vec<&M> = v.iter().collect();
+            v.sort_by(|a, b| a.rank().cmp(&b.rank()));
+            v
         }
-        found
+        match self {
+            M::And(v) => sorted(v).iter().all(|m| m.locate(root, at)),
+            // of alternatives, only those that amount to an $in on one path tell where
+            M::Or(v) if v.len() == 1 => v[0].locate(root, at),
+            M::Or(v) => match &v[0] {
+                M::Path(p, P::Cmp(Cmp::Eq, _)) if v.iter().all(|m| matches!(m, M::Path(q, P::Cmp(Cmp::Eq, _)) if q == p)) => {
+                    let vals = v.iter().filter_map(|m| if let M::Path(_, P::Cmp(_, v)) = m { Some(v.clone()) } else { None }).collect();
+                    M::Path(p.clone(), P::In(vals, vec![])).locate(root, at)
+                }
+                _ => self.test(root),
+            },
+            M::Path(p, pred) => walk(root, &p.segs, None, &mut |e, items, outer| {
+                let inner = match pred {
+                    P::Elem(m) if e.t == ARRAY => iter(e.v).position(|x| m.matches_item(&x)),
+                    P::Exists if items && e.t == ARRAY && !is_empty(e.v) => Some(0),
+                    _ if items && e.t == ARRAY && pred.expands() => iter(e.v).position(|x| pred.one(&x)),
+                    _ => None,
+                };
+                let hit = inner.is_some() || pred.one(e);
+                if hit {
+                    *at = outer.or(inner).or(*at);
+                }
+                hit
+            }),
+            _ => self.test(root),
+        }
+    }
+    /// Mongod's order of the conditions in a list.
+    fn rank(&self) -> (u8, &str) {
+        match self {
+            M::And(_) => (0, ""),
+            M::Or(_) => (1, ""),
+            M::Path(p, pred) => {
+                let n = match pred {
+                    P::Elem(_) => 2,
+                    P::Size(_) => 4,
+                    P::Cmp(Cmp::Eq, _) => 5,
+                    P::Cmp(Cmp::Lte, _) => 6,
+                    P::Cmp(Cmp::Lt, _) => 7,
+                    P::Cmp(Cmp::Gt, _) => 8,
+                    P::Cmp(Cmp::Gte, _) => 9,
+                    P::Regex(..) => 10,
+                    P::Mod(..) => 11,
+                    P::Exists => 12,
+                    P::In(v, r) if v.len() == 1 && r.is_empty() => 5,
+                    P::In(..) => 13,
+                    P::Bits(_) => 14,
+                    P::Geo(..) => 15,
+                    P::Type(_) => 20,
+                };
+                (n, &p.s)
+            }
+            _ => (19, ""),
+        }
     }
 }
-
-/// A condition on array items, as $pull takes it.
-pub fn item(e: &El) -> Res<M> {
-    if e.t == DOC && !is_ops(e) {
-        return Ok(M::And(vec![M::Path(Path::this(), P::Type(vec![DOC])), parse(e.v)?]));
+/// What $pull takes: a value, a condition on the items (true: also on the items of those that are arrays), or one on
+/// the fields of those that are documents.
+pub fn item(e: &El) -> Res<(M, bool)> {
+    const OPS: [&[u8]; 24] = [
+        b"$eq",
+        b"$lt",
+        b"$lte",
+        b"$gt",
+        b"$gte",
+        b"$ne",
+        b"$in",
+        b"$nin",
+        b"$exists",
+        b"$mod",
+        b"$type",
+        b"$size",
+        b"$all",
+        b"$elemMatch",
+        b"$regex",
+        b"$options",
+        b"$bitsAllSet",
+        b"$bitsAllClear",
+        b"$bitsAnySet",
+        b"$bitsAnyClear",
+        b"$geoWithin",
+        b"$geoIntersects",
+        b"$near",
+        b"$nearSphere",
+    ];
+    if e.t == DOC && !iter(e.v).next().is_some_and(|f| OPS.contains(&f.key)) {
+        plain(e)?;
+        return Ok((M::And(vec![M::Path(Path::this(), P::Type(vec![DOC])), level(e.v, true)?]), false));
     }
     let mut v = vec![];
     field(Path::this(), e, &mut v)?;
-    Ok(M::And(v))
+    Ok((unordered(M::And(v))?, e.t == DOC || e.t == REGEX))
+}
+/// Refuses what cannot be asked about a part of a document.
+pub fn plain(f: &El) -> Res<()> {
+    for e in iter(f.v) {
+        match e.key {
+            b"$expr" | b"$jsonSchema" => return err(224, format!("{} is not allowed in this context", key_str(e.key)?)),
+            b"$where" | b"$text" => return bad(format!("{} is not allowed in this context", key_str(e.key)?)),
+            b"$and" | b"$or" | b"$nor" => iter(e.v).try_for_each(|x| plain(&x))?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 impl M {
-    pub fn matches_value(&self, e: &El) -> bool {
-        self.test(e)
-    }
-    /// The same for a value as a field would hold it: conditions also look at the items of an array.
-    pub fn matches_field(&self, e: &El) -> bool {
+    /// Tests an array's item for $pull.
+    pub fn takes(&self, e: &El, items: bool) -> bool {
         match self {
-            M::And(v) => v.iter().all(|m| m.matches_field(e)),
-            M::Or(v) => v.iter().any(|m| m.matches_field(e)),
-            M::Not(m) => !m.matches_field(e),
-            M::Path(p, pred) if p.segs.is_empty() => pred.test(e),
-            _ => self.test(e),
+            M::And(v) if items => v.iter().all(|m| m.takes(e, true)),
+            M::Or(v) if items => v.iter().any(|m| m.takes(e, true)),
+            M::Not(m) if items => !m.takes(e, true),
+            M::Path(p, pred) if items && p.segs.is_empty() => pred.test(e),
+            m => m.test(e),
         }
     }
     /// Fields with a fixed value, which an upsert starts from.

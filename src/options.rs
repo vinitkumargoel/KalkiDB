@@ -519,6 +519,7 @@ impl Options {
         if let Some(id) = get(doc, b"_id") {
             extra.raw(id.t, b"failingDocumentId", id.v);
         }
+        extra.doc("details", &crate::schema::details(&c.doc, doc));
         extra.end(d);
         Err(Err { code: 121, msg: "Document failed validation".into(), extra })
     }

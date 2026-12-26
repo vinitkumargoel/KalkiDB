@@ -6,6 +6,25 @@ pub struct Err {
     /// Extra fields for the reply: a duplicate key's keyPattern and keyValue.
     pub extra: Vec<u8>,
 }
+impl Err {
+    /// Says which command met the error while it ran.
+    pub fn during(self, cmd: &str, ns: &str) -> Err {
+        self.because(|| format!("Executor error during {cmd} command: {ns}"))
+    }
+    /// The same for a command that writes.
+    pub fn writing(self, cmd: &str) -> Err {
+        if self.msg.starts_with("error processing query") {
+            return self; // before it ran
+        }
+        self.because(|| format!("Plan executor error during {cmd}"))
+    }
+    fn because(mut self, f: impl Fn() -> String) -> Err {
+        if self.code > 0 && !matches!(self.code, TIMEOUT | INTERRUPTED | crate::exec::KILLED) {
+            self.msg = format!("{} :: caused by :: {}", f(), self.msg);
+        }
+        self
+    }
+}
 pub type Res<T> = Result<T, Err>;
 pub fn err<T>(code: i32, msg: impl Into<String>) -> Res<T> {
     Err(Err { code, msg: msg.into(), extra: vec![] })

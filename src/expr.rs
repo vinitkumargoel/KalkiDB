@@ -30,6 +30,7 @@ pub enum Ex {
     /// Operators whose arguments have names.
     Named(&'static str, Vec<(&'static str, Ex)>),
     SortArray(Box<Ex>, SortSpec),
+    Js(Box<crate::js_use::Call>),
 }
 /// Sort keys: path, descending. An empty path sorts whole values.
 pub type SortSpec = Vec<(crate::query::Path, bool)>;
@@ -249,7 +250,8 @@ pub fn parse(e: &El) -> Res<Ex> {
         }
         ARRAY => {
             let v = iter(e.v).map(|x| parse(&x)).collect::<Res<Vec<_>>>()?;
-            Ok(if v.iter().all(|x| matches!(x, Ex::Const(c) if c.t != MISSING)) { Ex::Const(V::new(e.t, e.v)) } else { Ex::Arr(v) })
+            // taken as it is only if the parts mean themselves: {$literal: ..} does not
+            Ok(if v.iter().zip(iter(e.v)).all(|(x, e)| matches!(x, Ex::Const(c) if c.t == e.t && *c.b == *e.v)) { Ex::Const(V::new(e.t, e.v)) } else { Ex::Arr(v) })
         }
         DOC => {
             let mut it = iter(e.v);
@@ -388,6 +390,7 @@ fn parse_op(op: &str, e: &El) -> Res<Ex> {
             Some(s) if e.t == DOC => Ex::SortArray(Box::new(need(op, e, "input")?), parse_sort(&s)?),
             _ => return err(2942502, "$sortArray requires 'sortBy' to be specified"),
         },
+        "$function" => Ex::Js(Box::new(crate::js_use::Call::function(e)?)),
         "$meta" => return err(17308, "$meta is not supported"),
         _ => return err(168, format!("Unrecognized expression '{op}'")),
     })
@@ -416,7 +419,7 @@ fn resolve_v<'a>(v: V<'a>, segs: &[Box<[u8]>]) -> V<'a> {
 fn type_err<T>(op: &str, what: &str, e: &El) -> Res<T> {
     err(TYPE, format!("{op} {what}, not {}", type_name(e.t)))
 }
-/// Adds two numbers, widening int to long to double as needed.
+/// Adds two numbers, widening int to long to double to decimal as needed.
 pub fn add(a: &El, b: &El) -> V<'static> {
     arith(a, b, i64::checked_add, |x, y| x + y, Dec::add)
 }
@@ -501,6 +504,32 @@ pub fn json(e: &El) -> String {
     o
 }
 const MAX_TEXT: usize = 2000;
+fn short_f64(d: f64) -> String {
+    let s = general(d, 16);
+    if s.bytes().all(|b| b.is_ascii_digit() || b == b'-') { s + ".0" } else { s }
+}
+/// A double as C's "%.*g" writes it.
+pub fn general(d: f64, digits: usize) -> String {
+    if !d.is_finite() {
+        return if d.is_nan() {
+            "nan"
+        } else if d > 0.0 {
+            "inf"
+        } else {
+            "-inf"
+        }
+        .into();
+    }
+    let s = format!("{d:.*e}", digits - 1);
+    let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
+    let e: i32 = e.parse().unwrap_or(0);
+    let trim = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() };
+    if !(-4..digits as i32).contains(&e) {
+        return format!("{}e{}{:02}", trim(m), if e < 0 { '-' } else { '+' }, e.abs());
+    }
+    let s = format!("{d:.*}", (digits as i32 - 1 - e) as usize);
+    trim(&s)
+}
 fn write_json(e: &El, o: &mut String) {
     let head = |p: &[u8]| String::from_utf8_lossy(&p[..p.len().min(MAX_TEXT)]).into_owned();
     let list = |open: &str, close: &str, names: bool, o: &mut String| {
@@ -519,16 +548,21 @@ fn write_json(e: &El, o: &mut String) {
         o.push_str(if is_empty(e.v) { "" } else { " " });
         o.push_str(close);
     };
+    // like BSONElement::toString, which shortens long values
+    let cut = |p: &[u8], max: usize, n: usize| {
+        if p.len() <= max {
+            return head(p);
+        }
+        let n = (0..=n).rev().find(|&i| p[i] & 0xC0 != 0x80).unwrap_or(0);
+        head(&p[..n]) + "..."
+    };
     let s = match e.t {
-        STR => format!("{:?}", head(e.str_bytes())),
+        STR => format!("\"{}\"", cut(e.str_bytes(), 159, 150)),
         DOC => return list("{", "}", true, o),
         ARRAY => return list("[", "]", false, o),
         OID => format!("ObjectId('{}')", to_string(e).unwrap()),
         DATE => format!("new Date({})", e.millis()),
-        DOUBLE => {
-            let s = fmt_f64(e.as_f64());
-            if s.bytes().all(|b| b.is_ascii_digit() || b == b'-') { s + ".0" } else { s }
-        }
+        DOUBLE => short_f64(e.as_f64()),
         NULL | MISSING => "null".into(),
         REGEX => {
             let i = nul(e.v).unwrap_or(0);
@@ -538,8 +572,20 @@ fn write_json(e: &El, o: &mut String) {
             let h: String = e.v[5..].iter().map(|b| format!("{b:02x}")).collect();
             format!("UUID(\"{}-{}-{}-{}-{}\")", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
         }
-        BIN => format!("BinData({}, {} bytes)", e.v[4], rd32(e.v)),
+        BIN => {
+            let (n, dots) = if e.v.len() > 5 + 80 { (70, "...") } else { (80, "") };
+            format!("BinData({}, {}{dots})", e.v[4], e.v[5..].iter().take(n).map(|b| format!("{b:02X}")).collect::<String>())
+        }
+        CODE => cut(e.str_bytes(), 79, 70),
         TS => format!("Timestamp({}, {})", rd64(e.v) >> 32, rd64(e.v) as u32),
+        CODEWS => {
+            let n = 8 + rd32(&e.v[4..]) as usize;
+            o.push_str("CodeWScope( ");
+            o.push_str(&head(&e.v[8..n - 1]));
+            o.push_str(", ");
+            write_json(&El { t: DOC, key: b"", v: &e.v[n..] }, o);
+            " )".into()
+        }
         MINKEY => "MinKey".into(),
         MAXKEY => "MaxKey".into(),
         _ => to_string(e).unwrap_or_else(|| type_name(e.t).into()),
@@ -1834,6 +1880,7 @@ impl Ex {
                 call(op, eval_all(a, c)?)?
             }
             Ex::Named(op, a) => call_named(op, a, c)?,
+            Ex::Js(f) => f.eval(c)?,
         })
     }
     /// Evaluates against a document, with variables from outside (a $lookup's let).
@@ -1879,6 +1926,7 @@ impl Ex {
             }
             Ex::Named(_, v) => v.iter_mut().for_each(|x| x.1.bind(vars)),
             Ex::SortArray(a, _) => a.bind(vars),
+            Ex::Js(f) => f.bind(vars),
         }
     }
     /// Fields of the document this reads; None when it needs the whole document.
@@ -1900,6 +1948,7 @@ impl Ex {
             Ex::Named("$getField", _) => false,
             Ex::Named(_, v) => v.iter().all(|x| x.1.deps(out)),
             Ex::SortArray(a, _) => a.deps(out),
+            Ex::Js(f) => f.deps(out),
         }
     }
 }

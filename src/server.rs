@@ -152,7 +152,7 @@ fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("gitVersion", concat!("sandpiperdb-", env!("CARGO_PKG_VERSION")));
     o.raw(ARRAY, b"modules", EMPTY);
     o.str("allocator", "system");
-    o.str("javascriptEngine", "none");
+    o.str("javascriptEngine", "sandpiperdb");
     o.str("sysinfo", "deprecated");
     let d = o.begin_el(DOC, b"openssl");
     o.str("running", "rustls");
