@@ -356,17 +356,16 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Group(key, accs), Work::Groups(g)) => {
             let c = Ctx::new(doc);
-            if matches!(key, Key::Ex(Ex::Const(_))) && let Some(all) = g.list.first_mut() {
-                // everything is in one group
-                for (a, s) in accs.iter().zip(&mut all.2) {
-                    mem.grow(a.add(s, &c, doc)?)?;
+            let (mut i, mut grew) = (0, 0);
+            // a constant puts every document in the first group
+            if g.list.is_empty() || !matches!(key, Key::Ex(Ex::Const(_))) {
+                let id = key.of(&c)?;
+                let (had, size) = (g.list.len(), id.b.len());
+                i = g.slot(id, accs);
+                if g.list.len() > had {
+                    grew = (size + 100 + accs.len() * std::mem::size_of::<St>()) as isize;
                 }
-                return Ok(true);
             }
-            let id = key.of(&c)?;
-            let (had, size) = (g.list.len(), id.b.len());
-            let i = g.slot(id, accs);
-            let mut grew = if g.list.len() > had { size + 100 + accs.len() * std::mem::size_of::<St>() } else { 0 } as isize;
             for (a, s) in accs.iter().zip(&mut g.list[i].2) {
                 grew += a.add(s, &c, doc)?;
             }

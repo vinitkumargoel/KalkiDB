@@ -362,15 +362,17 @@ impl Proj {
     }
     fn node(&self, n: &Node, doc: &[u8], c: &Ctx, at: At, o: &mut Vec<u8>) -> Res<()> {
         let start = o.begin();
-        let mut left = n.len();
-        for e in iter(doc) {
-            if left == 0 && self.mode == Mode::Include {
-                break;
-            }
+        // fields that are only computed come after the others, wherever the document has them
+        let computed = |x: &(Box<[u8]>, Child)| self.mode == Mode::Include && &*x.0 != b"_id" && matches!(x.1, Child::Expr(_) | Child::Elem(_));
+        let mut left = n.iter().filter(|x| !computed(x)).count();
+        let mut fields = iter(doc);
+        while (left > 0 || self.mode != Mode::Include)
+            && let Some(e) = fields.next()
+        {
             if n.len() > 16 {
                 work::spend(n.len() / 8)?;
             }
-            let Some((_, ch)) = n.iter().find(|x| *x.0 == *e.key) else {
+            let Some((_, ch)) = n.iter().find(|x| *x.0 == *e.key && !computed(x)) else {
                 if self.mode != Mode::Include {
                     o.el(&e);
                 }
@@ -382,10 +384,7 @@ impl Proj {
                 Child::Drop => {}
                 Child::Expr(x) => {
                     if self.mode == Mode::Add || &*e.key == b"_id" {
-                        let v = x.eval(c)?;
-                        if v.t != MISSING {
-                            o.raw(v.t, e.key, &v.b);
-                        }
+                        x.put(c, e.key, o)?;
                     }
                 }
                 Child::Sub(s) => {
@@ -426,10 +425,7 @@ impl Proj {
             }
             match ch {
                 Child::Expr(x) if &**k != b"_id" && self.mode == Mode::Include || matches!(ch, Child::Expr(_)) && get(doc, k).is_none() => {
-                    let v = x.eval(c)?;
-                    if v.t != MISSING {
-                        o.raw(v.t, k, &v.b);
-                    }
+                    x.put(c, k, o)?;
                 }
                 Child::Elem(m) if self.mode == Mode::Include => {
                     if let Some(e) = get(doc, k) {

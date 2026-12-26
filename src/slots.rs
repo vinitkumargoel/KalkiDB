@@ -209,7 +209,7 @@ pub fn reworded(op: &str, e: Err) -> Err {
     if let Some((code, msg)) = crate::date_slots::reworded(op, &e) {
         return Err { code, msg, ..e };
     }
-    let Some((_, code, text)) = ERRORS.iter().find(|x| x.0 == e.code) else { return e };
+    let Some((_, code, text)) = ERRORS.iter().find(|x| x.0 == e.code) else { return of_text(op, e) };
     // it looks at one part after the other, each with a code of its own
     let less = match (e.code, e.msg.rsplit(':').next().map(str::trim)) {
         (40397, Some("0")) => 3,
@@ -219,4 +219,85 @@ pub fn reworded(op: &str, e: Err) -> Err {
         _ => 0,
     };
     Err { code: code - less, msg: text.replace("{}", op), ..e }
+}
+/// The same for operators on text, some of which share a code. Those that both engines word alike stay as they are.
+fn of_text(op: &str, e: Err) -> Err {
+    let has = |s: &str| e.msg.contains(s);
+    let (code, msg) = match (op, e.code) {
+        ("$concat", 16702) => (7158201, "$concat supports only strings".into()),
+        ("$strcasecmp", 16007) => (7158200, "$toUpper input type is not supported".into()),
+        ("$toLower" | "$toUpper", 16007) => (7158200, format!("{op} input type is not supported")),
+        ("$strLenCP", 34471) => (5155900, "$strLenCP requires a string argument".into()),
+        ("$strLenBytes", 34473) => (5155800, "$strLenBytes requires a string argument".into()),
+        ("$substrBytes", 16007) => (5155608, "$substrBytes: string expression could not be resolved to a string".into()),
+        ("$substrBytes", 16034 | 50752) => (5155603, "Starting index must be non-negative numeric type".into()),
+        ("$substrBytes", 16035) => (5155602, "Length must be a numeric type".into()),
+        ("$substrBytes", 28656) => (5155604, "Invalid range: starting index is a UTF-8 continuation byte".into()),
+        ("$substrBytes", 28657) => (5155605, "Invalid range: ending index is a UTF-8 continuation character".into()),
+        ("$substrCP", 16007) => (5155708, "$substrCP: string expression could not be resolved to a string".into()),
+        ("$substrCP", 34450 | 34451) => (5155700, "$substrCP: starting index must be numeric type representable as a 32-bit integral value".into()),
+        ("$substrCP", 34452 | 34453) => (5155702, "$substrCP: length must be numeric type representable as a 32-bit integral value".into()),
+        ("$substrCP", 34454) => (5155703, "$substrCP: length must be a non-negative integer".into()),
+        ("$substrCP", 34455) => (5155701, "$substrCP: starting index must be a non-negative integer".into()),
+        ("$indexOfBytes" | "$indexOfCP", 40091 | 40093) => (7158007, format!("{op} string must resolve to a string or null")),
+        ("$indexOfBytes" | "$indexOfCP", 40092 | 40094) => (if has("found: null") || has("found: missing") { 7158008 } else { 7158009 }, format!("{op} substring must resolve to a string")),
+        ("$indexOfBytes" | "$indexOfCP", 40096 | 40097) => {
+            let (what, at) = if has("integral starting") || has("nonnegative starting") { ("start", 0) } else { ("end", 2) };
+            let wrong = if e.code == 40096 { "resolve to a number" } else { "be positive" };
+            (7158003 + at + (e.code - 40096), format!("{op} {what} index must {wrong}"))
+        }
+        ("$trim" | "$ltrim" | "$rtrim", 50699) => (5156302, format!("{op} input expression must be a string")),
+        ("$trim" | "$ltrim" | "$rtrim", 50700) => (5156303, format!("{op} chars expression must be a string if provided")),
+        ("$regexMatch" | "$regexFind" | "$regexFindAll", 51104) => (5073401, format!("{op}: input must be of type string")),
+        ("$regexMatch" | "$regexFind" | "$regexFindAll", 51105) => (5126601, format!("{op}: regex pattern must have either string or BSON RegEx type")),
+        ("$regexMatch" | "$regexFind" | "$regexFindAll", 51106) => (5126603, format!("{op}: regex flags must have either string or null type")),
+        ("$regexMatch" | "$regexFind" | "$regexFindAll", 51107) => (5126605, format!("{op}: regex options cannot be specified in both BSON RegEx and 'options' field")),
+        ("$regexMatch" | "$regexFind" | "$regexFindAll", 51111) => (5073402, e.msg.replacen(&format!(" in {op}"), "", 1)),
+        ("$bsonSize", 31393) => (7158301, "$bsonSize requires a document input".into()),
+        _ => return of_numbers(op, e),
+    };
+    Err { code, msg, ..e }
+}
+/// The same for operators on numbers.
+fn of_numbers(op: &str, e: Err) -> Err {
+    let numeric = || format!("{op} only supports numeric types");
+    let place = || format!("{op} requires \"place\" argument to be an integer between -20 and 100");
+    let (code, msg) = match (op, e.code) {
+        ("$abs", 28680) => (7157701, e.msg),
+        ("$abs", 28765) => (7157700, numeric()),
+        ("$ceil", 28765) => (7157702, numeric()),
+        ("$floor", 28765) => (7157703, numeric()),
+        ("$exp", 28765) => (7157704, numeric()),
+        ("$ln", 28765) => (7157705, numeric()),
+        ("$ln", 28766) => (7157706, format!("{op}'s argument must be a positive number")),
+        ("$log10", 28765) => (7157707, numeric()),
+        ("$log10", 28761) => (7157708, format!("{op}'s argument must be a positive number")),
+        ("$sqrt", 28765) => (7157709, numeric()),
+        ("$sqrt", 28714) => (7157710, e.msg),
+        ("$sin" | "$cos" | "$tan" | "$asin" | "$acos" | "$acosh" | "$atanh", 28765) => (7157802, format!("{op} supports only numeric types")),
+        ("$sin" | "$cos" | "$tan" | "$asin" | "$acos" | "$acosh" | "$atanh", 50989) => {
+            let range = e.msg.rsplit(" in ").next().unwrap_or_default().replace(',', ", ");
+            (7157803, format!("Cannot apply {op}, value must be in {range}"))
+        }
+        (_, 28765) => (7157800, format!("{op} supports only numeric types")),
+        ("$atan2", 51044 | 51045) => (7157801, format!("{op} supports only numeric types")),
+        ("$sigmoid" | "$multiply", 14) => (7157721, "only numbers are allowed in an $multiply expression".into()),
+        ("$add", 14) => (7157723, "only numbers and dates are allowed in an $add expression".into()),
+        ("$add", 16612) => (7157722, e.msg),
+        ("$subtract", 14) => {
+            let text = "Only numbers and dates are allowed in an $subtract expression. To subtract a number from a date, the date must be the first argument.";
+            (7157720, text.into())
+        }
+        ("$divide", 2) => (4848401, e.msg),
+        ("$divide", 14) => (7157719, numeric()),
+        ("$mod", 16610 | 5733415) => (4848403, e.msg),
+        ("$mod", 16611) => (7157718, numeric()),
+        ("$pow", 28762 | 28763) => (5154200, numeric()),
+        ("$pow", 28764) => (5154201, "$pow cannot raise 0 to a negative exponent".into()),
+        ("$round" | "$trunc", 51081) => (5155300, numeric()),
+        ("$round" | "$trunc", 51082 | 51083 | 31109 | 16004) => (5155301, place()),
+        ("$round" | "$trunc", 51080) => (5155302, format!("Invalid conversion to long during {op}.")),
+        _ => return e,
+    };
+    Err { code, msg, ..e }
 }

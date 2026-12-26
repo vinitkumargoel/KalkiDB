@@ -9,7 +9,7 @@ use crate::geonear::{self, GeoNear};
 use crate::optimize::optimize;
 use crate::project::{Proj, USE, names};
 use crate::query::{self, Path, key_str};
-use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact};
+use crate::{bucket_auto, densify, fusion, graph, info, merge, meta, out, redact, slots};
 
 /// Where a pipeline runs: its database, and its collection unless it runs on the database as a whole.
 #[derive(Clone, Copy)]
@@ -63,7 +63,7 @@ pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
     if count(&v) > MAX_STAGES {
         return err(7749501, format!("Pipeline length must be no longer than {MAX_STAGES} stages."));
     }
-    crate::slots::mark(p, &mut v)?;
+    slots::mark(p, &mut v)?;
     optimize(&mut v);
     Ok(v)
 }
@@ -641,7 +641,7 @@ fn union(e: &El, at: &At) -> Res<Stage> {
     let from = from.map(|s| named(NAME, s, at)).transpose()?;
     let mut stages = pipe.map_or(Ok(vec![]), |p| nested(NAME, &p, from, at, In::Union))?;
     if let Some(p) = &pipe {
-        crate::slots::mark(p, &mut stages)?;
+        slots::mark(p, &mut stages)?;
     }
     Ok(Stage::Union(from.unwrap_or("").into(), stages))
 }

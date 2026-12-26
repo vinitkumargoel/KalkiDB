@@ -27,11 +27,15 @@ pub enum Run {
     Values(for<'a> fn(&Call, &mut [V<'a>]) -> Res<V<'a>>),
     /// Works out itself which arguments it needs, and with which variables.
     Lazy(for<'a> fn(&'a Call, &Ctx<'a>) -> Res<V<'a>>),
+    /// Writes the bytes of a text where they are needed, so that operators inside each other share one buffer.
+    /// False: the value is null, and what was written does not count.
+    Text(Text),
 }
 /// Any number of arguments.
 pub const MANY: usize = usize::MAX;
 
 type Values = for<'a> fn(&Call, &mut [V<'a>]) -> Res<V<'a>>;
+type Text = for<'a> fn(&'a Call, &Ctx<'a>, &mut Vec<u8>) -> Res<bool>;
 type Lazy = for<'a> fn(&'a Call, &Ctx<'a>) -> Res<V<'a>>;
 impl Op {
     pub const fn list(name: &'static str, min: usize, max: usize, run: Values) -> Op {
@@ -47,6 +51,9 @@ impl Op {
     pub const fn turns(name: &'static str, min: usize, max: usize, run: Lazy) -> Op {
         Op { name, read: Read::List(min, max), run: Run::Lazy(run), pure: true }
     }
+    pub const fn text(name: &'static str, read: Read, run: Text) -> Op {
+        Op { name, read, run: Run::Text(run), pure: true }
+    }
     /// The same operator, which gives something else each time.
     pub const fn impure(self) -> Op {
         Op { name: self.name, read: self.read, run: self.run, pure: false }
@@ -59,13 +66,16 @@ impl Op {
     }
 }
 
-fn tables() -> [&'static [Op]; 13] {
+fn tables() -> [&'static [Op]; 15] {
     [
         crate::logic::OPS,
         crate::each::OPS,
         crate::arrays::OPS,
         crate::sets::OPS,
         crate::objects::OPS,
+        crate::string::OPS,
+        crate::pattern::OPS,
+        crate::digest::OPS,
         crate::date_ops::OPS,
         crate::convert_ops::OPS,
         crate::ejson::OPS,
@@ -73,7 +83,6 @@ fn tables() -> [&'static [Op]; 13] {
         crate::calculus::OPS,
         crate::many::OPS,
         crate::vector::OPS,
-        crate::old::OPS,
     ]
 }
 pub fn find(name: &str) -> Option<&'static Op> {
@@ -125,14 +134,28 @@ impl Call {
         self.args.get(i)?.constant()
     }
     /// The expression, already worked out if the arguments are constant.
-    pub fn fold(self) -> Ex {
+    pub fn fold(mut self) -> Ex {
         let fixed = self.op.pure && self.args.iter().all(|a| matches!(a, Ex::Const(_)));
+        self.slots &= !fixed;
         let x = Ex::Call(Box::new(self));
         if fixed { x.settled() } else { x }
     }
     pub fn eval<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
         // constant parts are worked out before an engine gets them
-        self.call(c).map_err(|e| if self.slots && !slots::on() { slots::reworded(self.name(), e) } else { e })
+        self.call(c).or_else(|e| if self.over_null(&e, c) { Ok(V::null()) } else { Err(self.worded(e)) })
+    }
+    /// Writes the text that an operator of that kind gives.
+    pub fn write<'a>(&'a self, f: Text, c: &Ctx<'a>, o: &mut Vec<u8>) -> Res<bool> {
+        f(self, c, o).map_err(|e| self.worded(e))
+    }
+    /// Does a null make up for an argument of a wrong type? It does in the newer engine, wherever it stands.
+    #[cold]
+    fn over_null<'a>(&'a self, e: &Err, c: &Ctx<'a>) -> bool {
+        matches!((self.name(), e.code), ("$add" | "$multiply", 14) | ("$atan2", 51044)) && self.nullish(c)
+    }
+    #[cold]
+    fn worded(&self, e: Err) -> Err {
+        if self.slots && !slots::on() { slots::reworded(self.name(), e) } else { e }
     }
     /// Is one of the arguments null? In the newer engine that matters more than one of a wrong type.
     pub fn nullish<'a>(&'a self, c: &Ctx<'a>) -> bool {
@@ -142,6 +165,15 @@ impl Call {
     fn call<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
         let f = match self.op.run {
             Run::Lazy(f) => return f(self, c),
+            Run::Text(f) => {
+                let mut o = Vec::with_capacity(64);
+                o.extend_from_slice(&[0; 4]);
+                if !f(self, c, &mut o)? {
+                    return Ok(V::null());
+                }
+                end_text(0, &mut o);
+                return Ok(V::own(STR, o));
+            }
             Run::Values(f) => f,
         };
         match &self.args[..] {
@@ -158,6 +190,12 @@ impl Call {
         work::spend(v.iter().map(|x| x.b.len() / 16 + 1).sum())?;
         f(self, v)
     }
+}
+/// Completes a text that begins at `at` with room for its length.
+pub fn end_text(at: usize, o: &mut Vec<u8>) {
+    o.push(0);
+    let n = (o.len() - at - 4) as u32;
+    o[at..at + 4].copy_from_slice(&n.to_le_bytes());
 }
 /// The values of a list, with an eye on the size of all of it.
 pub fn values<'a>(v: &'a [Ex], c: &Ctx<'a>) -> Res<Vec<V<'a>>> {

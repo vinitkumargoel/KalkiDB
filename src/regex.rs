@@ -1,6 +1,8 @@
 //! Regular expressions as PCRE2 reads them, which is what $regex promises: a parser for its syntax, and a backtracking
 //! machine whose stack is on the heap. It works on UTF-8 characters, \w and its kin know ASCII only unless the pattern
 //! begins with (*UCP), and a limit on steps stops patterns that would run away.
+use crate::bson::memchr;
+use crate::string;
 use crate::unicode::{self as uni, Points};
 use crate::work;
 
@@ -188,6 +190,8 @@ pub struct Regex {
     least: usize,
     /// Bytes a match can start with; None when it may be empty.
     first: Option<Box<[bool; 256]>>,
+    /// The only one of those.
+    only: Option<u8>,
     /// A byte every match has.
     need: Option<u8>,
     /// Literal every match starts with, when the pattern is anchored at the start.
@@ -195,6 +199,8 @@ pub struct Regex {
     /// The pattern is nothing but text to find, or nothing but its prefix.
     literal: Option<String>,
     only_prefix: bool,
+    /// Text every match starts with, wherever it is.
+    lead: Option<String>,
     /// Starts of alternatives and the group of them each belongs to, for (*THEN).
     alts: Vec<(u32, u32)>,
 }
@@ -1700,6 +1706,19 @@ fn need(n: &N) -> Option<u8> {
     }
 }
 
+/// Can a character that begins with byte b be one of these?
+fn takes(one: One, b: u8, sets: &[Points]) -> bool {
+    match one {
+        _ if b >= 128 => true,
+        One::Byte(x) => x == b,
+        One::Two(x, y) => x == b || y == b,
+        One::Char(_) => false,
+        One::Any => true,
+        One::Line => b != b'\n',
+        One::Set(k) => uni::has(&sets[k as usize], b as u32),
+    }
+}
+
 // ---- the machine ----
 
 /// What the stack holds: ways to go on after a failure, and old values to put back on the way there.
@@ -1772,11 +1791,6 @@ fn before(s: &[u8], i: usize) -> usize {
 }
 fn char_before(s: &[u8], i: usize) -> Option<char> {
     if i == 0 { None } else { char_at(s, before(s, i)).map(|c| c.0) }
-}
-fn memchr(b: u8, s: &[u8]) -> Option<usize> {
-    // SAFETY: the pointer and length describe s.
-    let r = unsafe { libc::memchr(s.as_ptr().cast(), b as i32, s.len()) };
-    (!r.is_null()).then(|| r as usize - s.as_ptr() as usize)
 }
 
 impl M<'_> {
@@ -2407,14 +2421,22 @@ impl Regex {
         let mut alts = vec![];
         let thens = prog.iter().any(|i| matches!(i, I::Then(_)));
         for i in 0..prog.len() {
-            let next = match prog.get(i + 1) {
+            // ends of groups take nothing
+            let after = prog[i + 1..].iter().find(|i| !matches!(i, I::Close(..)));
+            let next = match after {
                 Some(I::Byte(b)) => Some(*b),
                 Some(I::Lit(t)) => Some(t[0]),
                 _ => None,
             };
             match &mut prog[i] {
                 I::Call(g, to) => *to = if *g == 0 { 0 } else { begins[*g as usize] },
-                I::Star { next: n, .. } => *n = next,
+                I::Star { one, how, next: n, .. } => {
+                    *n = next;
+                    // what follows is nothing that the run takes, so there is no use in giving any of it back
+                    if *how == How::Greedy && p.nl == Nl::Lf && next.is_some_and(|b| !takes(*one, b, &p.sets)) {
+                        *how = How::Possessive;
+                    }
+                }
                 I::Alts(a) => {
                     *a = i as u32;
                     let mut at = i + 1;
@@ -2426,7 +2448,7 @@ impl Regex {
                 _ => {}
             }
         }
-        let (mut prefix, mut literal, mut only_prefix) = (None, None, false);
+        let (mut prefix, mut literal, mut only_prefix, mut lead) = (None, None, false, None);
         if let N::Seq(v) = &n {
             let text = |v: &[N]| v.iter().map_while(|n| if let N::Char(c, i) = n { Some(*c).filter(|c| !*i || !uni::has_case(*c)) } else { None }).collect::<String>();
             if matches!(v.first(), Some(N::Is(At::Start))) {
@@ -2436,13 +2458,17 @@ impl Regex {
             let t = text(v);
             if t.chars().count() == v.len() && !not_empty {
                 literal = Some(t);
+            } else if !t.is_empty() && !not_empty {
+                lead = Some(t);
             }
         }
         let verbs = verbs(&prog);
         let mut f = Box::new([false; 256]);
         let sets = p.sets.iter().map(|s| Set { low: [0, 64].map(|a| (a..a + 64).fold(0, |m, c| m | (uni::has(s, c) as u64) << (c - a))), all: s.clone() }).collect();
         let first = (!first(&n, &p.sets, &mut f) && f.contains(&false)).then_some(f);
+        let only = first.as_ref().filter(|f| f.iter().filter(|x| **x).count() == 1).and_then(|f| f.iter().position(|x| *x)).map(|c| c as u8);
         Ok(Regex {
+            only,
             tries: if verbs || p.nl != Nl::Lf { Tries::Everywhere } else { tries(&n, true) },
             need: if p.accepts { None } else { need(&n) },
             least: if p.accepts { 0 } else { least(&n) },
@@ -2457,20 +2483,46 @@ impl Regex {
             prefix,
             literal,
             only_prefix,
+            lead: lead.filter(|_| !verbs),
             alts,
         })
     }
     /// First match at or after `from`: the whole match, then each group.
     pub fn find(&self, s: &str, from: usize) -> Option<Vec<Option<(usize, usize)>>> {
-        thread_local!(static STACK: std::cell::Cell<Vec<B>> = const { std::cell::Cell::new(vec![]) });
+        let mut o = vec![];
+        self.search(s, from, &mut o).then_some(o)
+    }
+    /// The same, into a buffer that the caller keeps.
+    pub fn search(&self, s: &str, from: usize, o: &mut Vec<Option<(usize, usize)>>) -> bool {
+        o.clear();
         let b = s.as_bytes();
+        if let Some(l) = &self.literal {
+            let hit = b.get(from..).and_then(|t| string::find(t, l.as_bytes()));
+            work::more(1 + hit.unwrap_or(b.len().saturating_sub(from)) / 32);
+            o.extend(hit.map(|i| Some((from + i, from + i + l.len()))));
+            return hit.is_some();
+        }
+        match self.run(b, from, Some(o)) {
+            Some(_) => true,
+            None => {
+                o.clear();
+                false
+            }
+        }
+    }
+    /// The end of the first match; its groups go to `o`.
+    fn run(&self, b: &[u8], from: usize, mut o: Option<&mut Vec<Option<(usize, usize)>>>) -> Option<usize> {
+        type Kept = (Vec<B>, Vec<u32>);
+        thread_local!(static KEPT: std::cell::Cell<Kept> = const { std::cell::Cell::new((vec![], vec![])) });
         if self.need.is_some_and(|n| b.get(from..).is_none_or(|t| memchr(n, t).is_none())) {
-            work::more(1 + s.len() / 32);
+            work::more(1 + b.len() / 32);
             return None;
         }
-        let mut stack = STACK.take();
+        let (mut stack, mut regs) = KEPT.take();
         stack.clear();
-        let mut m = M { re: self, s: b, from, regs: vec![NONE; self.regs], stack, calls: vec![], call: NONE, kept: 0, steps: 0, told: 0, then: None };
+        regs.clear();
+        regs.resize(self.regs, NONE);
+        let mut m = M { re: self, s: b, from, regs, stack, calls: vec![], call: NONE, kept: 0, steps: 0, told: 0, then: None };
         let mut i = from;
         let mut found = None;
         while i + self.least <= b.len() {
@@ -2480,11 +2532,19 @@ impl Regex {
                     None => break,
                 }
             }
-            if let Some(f) = &self.first {
-                let was = i;
-                while i < b.len() && !f[b[i] as usize] {
-                    i += 1;
+            if let Some(l) = &self.lead {
+                let n = string::find(&b[i..], l.as_bytes()).unwrap_or(b.len() - i);
+                m.steps += 1 + n / 64;
+                i += n;
+                if i == b.len() {
+                    break;
                 }
+            } else if let Some(f) = &self.first {
+                let was = i;
+                i = match self.only {
+                    Some(c) => memchr(c, &b[i..]).map_or(b.len(), |n| i + n),
+                    None => i + b[i..].iter().position(|&c| f[c as usize]).unwrap_or(b.len() - i),
+                };
                 m.steps += (i - was) / 16;
                 if i == b.len() {
                     break;
@@ -2499,7 +2559,11 @@ impl Regex {
             m.regs[0] = i as u32;
             if let Some(end) = m.run(i) {
                 let pair = |a: u32, b: u32| (b != NONE).then_some((a as usize, b as usize));
-                found = Some((0..=self.groups).map(|g| if g == 0 { pair(m.regs[0], end as u32) } else { pair(m.regs[g * 2], m.regs[g * 2 + 1]) }).collect());
+                found = Some(end);
+                if let Some(o) = &mut o {
+                    o.push(pair(m.regs[0], end as u32));
+                    o.extend((1..=self.groups).map(|g| pair(m.regs[g * 2], m.regs[g * 2 + 1])));
+                }
                 break;
             }
             if self.tries == Tries::Once || m.steps > MAX_STEPS {
@@ -2515,18 +2579,18 @@ impl Regex {
         m.tell();
         m.stack.clear();
         m.stack.shrink_to(4096);
-        STACK.set(m.stack);
+        KEPT.set((m.stack, m.regs));
         found
     }
     pub fn is_match(&self, s: &str) -> bool {
         if let Some(l) = &self.literal {
             work::more(s.len() / 32);
-            return s.contains(&l[..]);
+            return string::find(s.as_bytes(), l.as_bytes()).is_some();
         }
         if self.only_prefix {
             return s.starts_with(self.prefix.as_deref().unwrap_or(""));
         }
-        self.find(s, 0).is_some()
+        self.run(s.as_bytes(), 0, None).is_some()
     }
 }
 /// MongoDB's limit on the size of a pattern.
