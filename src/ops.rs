@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{Ctx, Ex, parse};
 use crate::query::key_str;
+use crate::slots;
 use crate::work;
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
@@ -54,8 +55,8 @@ impl Op {
     }
 }
 
-fn tables() -> [&'static [Op]; 4] {
-    [crate::logic::OPS, crate::each::OPS, crate::old::OPS, crate::date_ops::OPS]
+fn tables() -> [&'static [Op]; 6] {
+    [crate::logic::OPS, crate::each::OPS, crate::old::OPS, crate::date_ops::OPS, crate::convert_ops::OPS, crate::ejson::OPS]
 }
 pub fn find(name: &str) -> Option<&'static Op> {
     tables().into_iter().flatten().find(|o| o.name == name)
@@ -67,12 +68,14 @@ pub struct Call {
     pub args: Vec<Ex>,
     /// Which arguments with names were given, by position. The others are there as a missing value.
     given: u32,
+    /// Is it in a part of a pipeline that MongoDB's newer engine runs?
+    pub slots: bool,
     /// What the operator worked out from its constant arguments.
     kept: OnceLock<Arc<dyn Any + Send + Sync>>,
 }
 impl Clone for Call {
     fn clone(&self) -> Call {
-        Call { op: self.op, args: self.args.clone(), given: self.given, kept: self.kept.clone() }
+        Call { op: self.op, args: self.args.clone(), given: self.given, slots: self.slots, kept: self.kept.clone() }
     }
 }
 impl std::fmt::Debug for Call {
@@ -82,7 +85,7 @@ impl std::fmt::Debug for Call {
 }
 impl Call {
     pub fn new(op: &'static Op, args: Vec<Ex>) -> Call {
-        Call { op, args, given: u32::MAX, kept: OnceLock::new() }
+        Call { op, args, given: u32::MAX, slots: slots::on(), kept: OnceLock::new() }
     }
     /// A call that already has what `keep` would make.
     pub fn with<T: Any + Send + Sync>(op: &'static Op, args: Vec<Ex>, made: T) -> Call {
@@ -110,6 +113,11 @@ impl Call {
         if fixed { x.settled() } else { x }
     }
     pub fn eval<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
+        // constant parts are worked out before an engine gets them
+        self.call(c).map_err(|e| if self.slots && !slots::on() { slots::reworded(self.name(), e) } else { e })
+    }
+    #[inline]
+    fn call<'a>(&'a self, c: &Ctx<'a>) -> Res<V<'a>> {
         let f = match self.op.run {
             Run::Lazy(f) => return f(self, c),
             Run::Values(f) => f,

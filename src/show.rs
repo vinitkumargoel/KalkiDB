@@ -1,21 +1,88 @@
 //! Values as text: for $toString, for messages and for explain.
 use crate::bson::*;
 use crate::date_format::iso;
+use std::io::Write as _;
 
 pub fn fmt_f64(d: f64) -> String {
-    if d.is_nan() {
-        return "NaN".into();
-    }
-    if d.is_infinite() {
-        return if d > 0.0 { "Infinity" } else { "-Infinity" }.into();
-    }
+    let mut o = Vec::new();
+    put_f64(d, &mut o);
+    String::from_utf8(o).unwrap_or_default()
+}
+/// Writes the shortest text that is read as the same double.
+pub fn put_f64(d: f64, o: &mut Vec<u8>) {
     let a = d.abs();
-    if a != 0.0 && !(1e-4..1e16).contains(&a) {
-        let s = format!("{d:e}");
-        let (m, e) = s.split_once('e').unwrap();
-        return if let Some(e) = e.strip_prefix('-') { format!("{m}e-{e:0>2}") } else { format!("{m}e+{e:0>2}") };
+    if a < 1e15 && a == a.trunc() {
+        if d.is_sign_negative() {
+            o.push(b'-');
+        }
+        return put_int(a as i64, 10, o);
     }
-    format!("{d}")
+    if !d.is_finite() {
+        return o.extend_from_slice(if d.is_nan() { b"NaN" } else if d > 0.0 { b"Infinity" } else { b"-Infinity" });
+    }
+    let start = o.len();
+    // writing to a vector cannot fail
+    if (1e-4..1e16).contains(&a) {
+        let _ = write!(o, "{d}");
+        let part = o[start..].iter().rev().position(|c| *c == b'.').unwrap_or(0);
+        return even(a, part as i32, o.last_mut());
+    }
+    let _ = write!(o, "{d:e}");
+    let e = o.iter().rposition(|c| *c == b'e').unwrap_or(0);
+    let exp = String::from_utf8_lossy(&o[e + 1..]).parse::<i32>().unwrap_or(0);
+    let part = o[start..e].iter().rev().position(|c| *c == b'.').unwrap_or(0);
+    even(a, part as i32 - exp, o.get_mut(e - 1));
+    put_exponent(o);
+}
+/// Of two texts that are as short and as near, Rust takes the higher one and MongoDB the one with an even last digit.
+/// `places` is how many digits there are after the point; it is negative if the last ones before it are missing.
+fn even(a: f64, places: i32, last: Option<&mut u8>) {
+    let Some(last) = last.filter(|c| **c % 2 == 1) else { return };
+    let bits = a.to_bits();
+    let zeros = (bits & ((1 << 52) - 1) | 1 << 52).trailing_zeros() as i32;
+    // the number is an odd one times two to this
+    let power = (bits >> 52) as i32 - 1075 + zeros;
+    // a half of the last digit has one place more, and so one more power of two below it
+    // below a power of two doubles are closer together, so that the lower text may be another one's
+    if power != -places - 1 || 10f64.powi(-places) > a - f64::from_bits(bits - 1) {
+        return;
+    }
+    let half = match 10u128.checked_pow(places.unsigned_abs()) {
+        _ if places >= 0 => true,
+        Some(unit) if a < 1e38 => a as u128 % unit == unit / 2,
+        _ => false,
+    };
+    *last -= half as u8;
+}
+/// 1.5e-07: at least two digits, and always a sign.
+fn put_exponent(o: &mut Vec<u8>) {
+    let e = o.iter().rposition(|c| *c == b'e').unwrap_or(0) + 1;
+    if o[e] != b'-' {
+        o.insert(e, b'+');
+    }
+    if o.len() == e + 2 {
+        o.insert(e + 1, b'0');
+    }
+}
+/// Writes an integer in a base up to 16.
+pub fn put_int(i: i64, base: u32, o: &mut Vec<u8>) {
+    let (mut b, mut at) = ([0; 65], 65);
+    let mut n = i.unsigned_abs();
+    loop {
+        at -= 1;
+        // a division by a known number is much faster
+        let digit = if base == 10 { n % 10 } else { n % base as u64 };
+        n = if base == 10 { n / 10 } else { n / base as u64 };
+        b[at] = b"0123456789ABCDEF"[digit as usize];
+        if n == 0 {
+            break;
+        }
+    }
+    if i < 0 {
+        at -= 1;
+        b[at] = b'-';
+    }
+    o.extend_from_slice(&b[at..]);
 }
 /// Decimal128 as text, exactly.
 pub fn dec_string(v: &[u8]) -> String {

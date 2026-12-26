@@ -1,6 +1,5 @@
 //! Operators that still have to move to the files of their kind.
 use crate::bson::*;
-use crate::zone::Zone;
 use crate::dec::{Dec, Round};
 use crate::err::*;
 use crate::expr::{Ctx, Ex, merge};
@@ -46,15 +45,6 @@ pub const OPS: &[Op] = &[
     Op::list("$indexOfCP", 2, 4, plain),
     Op::list("$indexOfBytes", 2, 4, plain),
     Op::list("$strcasecmp", 2, 2, plain),
-    Op::list("$toString", 1, 1, plain),
-    Op::list("$toInt", 1, 1, plain),
-    Op::list("$toLong", 1, 1, plain),
-    Op::list("$toDouble", 1, 1, plain),
-    Op::list("$toBool", 1, 1, plain),
-    Op::list("$toDate", 1, 1, plain),
-    Op::list("$toObjectId", 1, 1, plain),
-    Op::list("$toDecimal", 1, 1, plain),
-    Op::list("$type", 1, 1, plain),
     Op::list("$isNumber", 1, 1, plain),
     Op::list("$size", 1, 1, plain),
     Op::list("$arrayElemAt", 2, 2, plain),
@@ -83,8 +73,6 @@ pub const OPS: &[Op] = &[
     Op::list("$bitOr", 0, MANY, plain),
     Op::list("$bitXor", 0, MANY, plain),
     Op::list("$bitNot", 1, 1, plain),
-    Op::list("$tsSecond", 1, 1, plain),
-    Op::list("$tsIncrement", 1, 1, plain),
     Op::own("$rand", |o, _| Ok(Ex::Call(Box::new(Call::new(o, vec![])))), plain).impure(),
     Op::lazy("$regexMatch", read_named, call_named),
     Op::lazy("$regexFind", read_named, call_named),
@@ -94,7 +82,6 @@ pub const OPS: &[Op] = &[
     Op::lazy("$rtrim", read_named, call_named),
     Op::lazy("$replaceOne", read_named, call_named),
     Op::lazy("$replaceAll", read_named, call_named),
-    Op::lazy("$convert", read_named, call_named),
     Op::lazy("$zip", read_named, call_named),
     Op::lazy("$firstN", read_named, call_named),
     Op::lazy("$lastN", read_named, call_named),
@@ -144,7 +131,6 @@ const NAMED: &[(&str, &[&str])] = &[
     ("$rtrim", &["input", "|", "chars"]),
     ("$replaceOne", &["input", "find", "replacement"]),
     ("$replaceAll", &["input", "find", "replacement"]),
-    ("$convert", &["input", "to", "|", "onError", "onNull", "format", "base", "byteOrder"]),
     ("$zip", &["inputs", "|", "useLongestLength", "defaults"]),
     ("$firstN", &["input", "n"]),
     ("$lastN", &["input", "n"]),
@@ -176,97 +162,6 @@ fn whole(e: &El) -> i64 {
         DEC => e.as_dec().round(0, Round::Even).to_i64().map_or(e.as_f64() as i64, |x| x.0),
         _ => e.as_f64().round() as i64,
     }
-}
-pub fn convert(e: &El, to: u8) -> Res<V<'static>> {
-    let fail = || err(241, format!("Unsupported conversion from {} to {} in $convert with no onError value", type_name(e.t), type_name(to)));
-    let parse_fail = || err(241, format!("Failed to parse number '{}' in $convert with no onError value", e.as_str().unwrap_or("")));
-    let over = || err(241, "Conversion would overflow target type in $convert with no onError value");
-    if e.t == to {
-        return Ok(V::new(e.t, e.v));
-    }
-    Ok(match to {
-        STR => match to_string(e) {
-            Some(s) => V::str(&s),
-            None => return fail(),
-        },
-        BOOL => V::bool(if e.is_num() || e.t == BOOL { e.truthy() } else { true }),
-        I32 | I64 => {
-            let i = match e.t {
-                I32 | I64 => e.as_i64().unwrap(),
-                DOUBLE | DEC => match cut_i64(e) {
-                    Some(i) => i,
-                    None => return over(),
-                },
-                BOOL => e.v[0] as i64,
-                DATE if to == I64 => e.millis(),
-                STR => match e.as_str().and_then(|s| s.parse::<i64>().ok()) {
-                    Some(i) => i,
-                    None => return parse_fail(),
-                },
-                _ => return fail(),
-            };
-            if to == I64 {
-                V::i64(i)
-            } else {
-                match i32::try_from(i) {
-                    Ok(i) => V::i32(i),
-                    Err(_) => return over(),
-                }
-            }
-        }
-        DOUBLE => match e.t {
-            STR => match e.as_str().filter(|s| !s.is_empty() && !s.contains(char::is_whitespace)).and_then(|s| s.parse::<f64>().ok()) {
-                Some(d) => V::f64(d),
-                None => return parse_fail(),
-            },
-            BOOL => V::f64(e.v[0] as f64),
-            DATE => V::f64(e.millis() as f64),
-            DEC => {
-                let (d, x) = (e.as_dec(), e.as_f64());
-                if matches!(d, Dec::Num { .. }) && (x.is_infinite() || x == 0.0 && !d.is_zero()) {
-                    return over();
-                }
-                V::f64(x)
-            }
-            _ if e.is_num() => V::f64(e.as_f64()),
-            _ => return fail(),
-        },
-        DEC => V::dec(match e.t {
-            STR => match e.as_str().and_then(Dec::parse) {
-                Some(d) => d,
-                None => return parse_fail(),
-            },
-            I32 | I64 | DOUBLE => e.as_dec(),
-            BOOL => Dec::int(e.v[0] as i64),
-            DATE => Dec::int(e.millis()),
-            _ => return fail(),
-        }),
-        DATE => match e.t {
-            I64 | DOUBLE | DEC => match cut_i64(e) {
-                Some(i) => V::date(i),
-                None => return over(),
-            },
-            STR => match e.as_str().and_then(|s| crate::date_text::read(s.as_bytes(), None, &Zone::Utc).ok()) {
-                Some(d) => V::date(d),
-                None => return err(241, format!("Error parsing date string '{}'", e.as_str().unwrap_or(""))),
-            },
-            OID => V::date(u32::from_be_bytes(e.v[..4].try_into().unwrap()) as i64 * 1000),
-            TS => V::date((rd64(e.v) >> 32) as i64 * 1000),
-            _ => return fail(),
-        },
-        OID => {
-            let s = e.as_str().unwrap_or("");
-            if e.t != STR {
-                return fail();
-            }
-            let b: Option<Vec<u8>> = (s.len() == 24 && s.is_ascii()).then(|| (0..12).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect()).flatten();
-            match b {
-                Some(b) => V::own(OID, b),
-                None => return err(241, format!("Failed to parse objectId '{s}' in $convert with no onError value: Invalid string length for parsing to OID, expected 24 but found {}", s.len())),
-            }
-        }
-        _ => return fail(),
-    })
 }
 /// The values themselves, or the items when there is a single array argument.
 fn flat<'x>(a: &'x [V]) -> Vec<El<'x>> {
@@ -592,25 +487,6 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
                 None => V::i32(-1),
             }
         }
-        "$toString" | "$toInt" | "$toLong" | "$toDouble" | "$toBool" | "$toDate" | "$toObjectId" | "$toDecimal" => {
-            if null0() {
-                return Ok(V::null());
-            }
-            convert(
-                &e(0),
-                match op {
-                    "$toString" => STR,
-                    "$toInt" => I32,
-                    "$toLong" => I64,
-                    "$toDouble" => DOUBLE,
-                    "$toBool" => BOOL,
-                    "$toDate" => DATE,
-                    "$toObjectId" => OID,
-                    _ => DEC,
-                },
-            )?
-        }
-        "$type" => V::str(type_name(a[0].t)),
         "$isNumber" => V::bool(e(0).is_num()),
         "$isArray" => V::bool(a[0].t == ARRAY),
         "$size" => V::i32(iter(arr(0)?.v).count() as i32),
@@ -834,13 +710,6 @@ fn call(op: &'static str, a: &[V]) -> Res<V<'static>> {
             };
             if long { V::i64(r) } else { V::i32(r as i32) }
         }
-        "$tsSecond" | "$tsIncrement" => {
-            if a[0].t != TS {
-                return if null0() { Ok(V::null()) } else { type_err(op, "requires a timestamp", &e(0)) };
-            }
-            let t = rd64(&a[0].b);
-            V::i64(if op == "$tsSecond" { t >> 32 } else { t & 0xFFFF_FFFF } as i64)
-        }
         _ => return err(1, format!("{op} has no implementation")),
     })
 }
@@ -955,28 +824,6 @@ fn call_named<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
             work::room(s[0].len() + if op == "$replaceOne" { s[2].len() } else { hits.saturating_mul(s[2].len()) })?;
             work::spend(s[0].len() / 16)?;
             V::str(&if op == "$replaceOne" { s[0].replacen(s[1], s[2], 1) } else { s[0].replace(s[1], s[2]) })
-        }
-        "$convert" => {
-            let (v, to) = (a.get("input")?, a.get("to")?);
-            if v.is_nullish() {
-                return Ok(a.opt("onNull")?.unwrap_or(NULL).owned());
-            }
-            if to.is_nullish() {
-                return Ok(NULL);
-            }
-            let name = if to.t == DOC { get(&to.b, b"type").map(|t| V::of(t).owned()).unwrap_or(V::missing()) } else { to.owned() };
-            let t = match name.el().as_str() {
-                Some(s) => type_code(s),
-                None => name.el().as_i64().and_then(|i| u8::try_from(if i == -1 { 255 } else { i }).ok()),
-            };
-            let Some(t) = t else { return bad(format!("Unknown type name: {}", json(&name.el()))) };
-            match convert(&v.el(), t) {
-                Err(e) => match a.opt("onError")? {
-                    Some(v) => v.owned(),
-                    None => return Err(e),
-                },
-                Ok(v) => v,
-            }
         }
         "$zip" => {
             let v = a.get("inputs")?;

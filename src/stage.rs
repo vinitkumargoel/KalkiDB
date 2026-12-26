@@ -87,21 +87,28 @@ fn items<'a>(p: &El<'a>) -> Res<Vec<El<'a>>> {
     };
     iter(p.v).map(one).collect()
 }
-pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
+/// Reads stages, and gives their names too.
+fn read_all<'a>(list: &[El<'a>], at: &At, at_stage: &dyn Fn(usize)) -> Res<(Vec<Stage>, Vec<&'a str>)> {
     let (mut v, mut all) = (vec![], vec![]);
-    for e in items(p)? {
+    for (i, e) in list.iter().enumerate() {
+        at_stage(i);
         let name = key_str(e.key)?;
         crate::status::stage(name);
         all.push(name);
         if name == "$match" {
-            meta::knowing(0, || read(name, &e, at, &mut v))?;
+            meta::knowing(0, || read(name, e, at, &mut v))?;
         } else {
-            read(name, &e, at, &mut v)?;
+            read(name, e, at, &mut v)?;
         }
         if matches!(name, "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet") {
             meta::set_known(0);
         }
     }
+    Ok((v, all))
+}
+pub fn parse_in(p: &El, at: &At, part: In) -> Res<Vec<Stage>> {
+    let list = items(p)?;
+    let (v, all) = crate::slots::reading(p, matches!(part, In::Top | In::Union), |at_stage| read_all(&list, at, at_stage))?;
     if part == In::Fusion {
         return Ok(v);
     }

@@ -460,7 +460,7 @@ pub fn show(e: &El) -> String {
         ARRAY => list(false, "[", "]"),
         STR => format!("\"{}\"", String::from_utf8_lossy(e.str_bytes())),
         DOUBLE => expr::general(e.as_f64(), 6),
-        DATE | OID => expr::to_string(e).unwrap_or_default(),
+        DATE | OID => expr::to_string(e).unwrap_or("illegal date".into()),
         BIN => format!("BinData({}, \"{}\")", e.v[4], e.v[5..].iter().map(|b| format!("{b:02X}")).collect::<String>()),
         CODE => format!("Code(\"{}\")", String::from_utf8_lossy(e.str_bytes())),
         _ => expr::json(e),

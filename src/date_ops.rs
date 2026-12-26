@@ -3,6 +3,7 @@ use crate::acc::show;
 use crate::bson::*;
 use crate::date::{self, Local, Unit, civil};
 use crate::date_format::{Format, READ, WRITE};
+use crate::date_slots::{no_name_is_utc, settle};
 use crate::date_text;
 use crate::err::*;
 use crate::expr::{Ctx, Ex, failed};
@@ -23,15 +24,15 @@ pub const OPS: &[Op] = &[
     Op::lazy("$week", read_part, |f, c| part(f, c, Local::week)),
     Op::lazy("$isoWeek", read_part, |f, c| part(f, c, |t| t.iso_week().1)),
     Op::lazy("$isoDayOfWeek", read_part, |f, c| part(f, c, Local::iso_weekday)),
-    Op::lazy("$isoWeekYear", read_part, |f, c| Ok(local(f, c)?.map_or(V::null(), |t| V::i64(t.iso_week().0)))),
-    Op::lazy("$dateToString", |o, e| read(o, e, &["date", "|", "format", "timezone", "onNull"]), to_string),
-    Op::lazy("$dateFromString", |o, e| read(o, e, &["dateString", "|", "format", "timezone", "onError", "onNull"]), from_string),
-    Op::lazy("$dateToParts", |o, e| read(o, e, &["date", "|", "timezone", "iso8601"]), to_parts),
-    Op::lazy("$dateFromParts", read_from_parts, from_parts),
-    Op::lazy("$dateAdd", |o, e| read(o, e, &["startDate", "unit", "amount", "|", "timezone"]), |f, c| add(f, c, false)),
-    Op::lazy("$dateSubtract", |o, e| read(o, e, &["startDate", "unit", "amount", "|", "timezone"]), |f, c| add(f, c, true)),
-    Op::lazy("$dateDiff", |o, e| read(o, e, &["startDate", "endDate", "unit", "|", "timezone", "startOfWeek"]), diff),
-    Op::lazy("$dateTrunc", |o, e| read(o, e, &["date", "unit", "|", "timezone", "startOfWeek", "binSize"]), trunc),
+    Op::lazy("$isoWeekYear", read_part, |f, c| settle(f, c, local(f, c).map(|t| t.map_or(V::null(), |t| V::i64(t.iso_week().0))))),
+    Op::lazy("$dateToString", |o, e| read(o, e, &["date", "|", "format", "timezone", "onNull"]), |f, c| settle(f, c, to_string(f, c))),
+    Op::lazy("$dateFromString", |o, e| read(o, e, &["dateString", "|", "format", "timezone", "onError", "onNull"]), |f, c| settle(f, c, from_string(f, c))),
+    Op::lazy("$dateToParts", |o, e| read(o, e, &["date", "|", "timezone", "iso8601"]), |f, c| settle(f, c, to_parts(f, c))),
+    Op::lazy("$dateFromParts", read_from_parts, |f, c| settle(f, c, from_parts(f, c))),
+    Op::lazy("$dateAdd", |o, e| read(o, e, &["startDate", "unit", "amount", "|", "timezone"]), |f, c| settle(f, c, add(f, c, false))),
+    Op::lazy("$dateSubtract", |o, e| read(o, e, &["startDate", "unit", "amount", "|", "timezone"]), |f, c| settle(f, c, add(f, c, true))),
+    Op::lazy("$dateDiff", |o, e| read(o, e, &["startDate", "endDate", "unit", "|", "timezone", "startOfWeek"]), |f, c| settle(f, c, diff(f, c))),
+    Op::lazy("$dateTrunc", |o, e| read(o, e, &["date", "unit", "|", "timezone", "startOfWeek", "binSize"]), |f, c| settle(f, c, trunc(f, c))),
 ];
 
 // ---- reading arguments ----
@@ -162,7 +163,11 @@ impl<'a> Args<'_, 'a> {
         match self.fixed.zone {
             None if self.f.has(i) => {
                 let v = self.value(i).map_err(|e| named_zone(self.f.name(), e))?;
-                if v.is_nullish() { Ok(None) } else { zone(self.f.name(), &v.el()).map(Some) }
+                match v.is_nullish() {
+                    true => Ok(None),
+                    _ if no_name_is_utc(self.f, &v.el()) => Ok(Some(Zone::Utc)),
+                    _ => zone(self.f.name(), &v.el()).map(Some),
+                }
             }
             None => Ok(Some(Zone::Utc)),
             z => Ok(z),
@@ -218,6 +223,23 @@ fn format(op: &str, v: &El) -> Res<Format> {
         None => err(code, format!("{op} requires that 'format' be a string, found: {} with value {}", type_name(v.t), show(v))),
     }
 }
+/// Looks at the value of one argument by itself.
+pub fn check(op: &str, i: usize, v: &El) -> Res<()> {
+    let p = places(op);
+    match (op, i) {
+        _ if i == p.zone => zone(op, v).map(drop),
+        _ if i == p.unit => unit(op, v).map(drop),
+        _ if i == p.monday => monday(op, v).map(drop),
+        _ if i == p.format => format(op, v).map(drop),
+        ("$dateTrunc", 4) => bin(op, v).map(drop),
+        ("$dateAdd" | "$dateSubtract", 2) => amount(op, v).map(drop),
+        ("$dateToParts", 2) => iso8601(v).map(drop),
+        ("$dateAdd" | "$dateSubtract", _) => start(op, v).map(drop),
+        ("$dateDiff" | "$dateTrunc", _) => time(op, if op == "$dateTrunc" { "date" } else { ["startDate", "endDate"][i] }, v).map(drop),
+        ("$dateFromParts", _) => whole(PARTS[i + 1], v).map(drop),
+        _ => must_date(v).map(drop),
+    }
+}
 /// What counts as a date.
 pub fn to_date(e: &El) -> Option<i64> {
     match e.t {
@@ -245,7 +267,10 @@ fn local<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<Option<Local>> {
 }
 #[inline]
 fn part<'a>(f: &'a Call, c: &Ctx<'a>, get: fn(&Local) -> i64) -> Res<V<'a>> {
-    Ok(local(f, c)?.map_or(V::null(), |t| V::i32(get(&t) as i32)))
+    settle(f, c, local(f, c).map(|t| t.map_or(V::null(), |t| V::i32(get(&t) as i32))))
+}
+fn iso8601(v: &El) -> Res<bool> {
+    if v.t == BOOL { Ok(v.truthy()) } else { err(40521, format!("iso8601 must evaluate to a bool, found {}", type_name(v.t))) }
 }
 fn to_parts<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let a = Args::new(f, c);
@@ -254,8 +279,7 @@ fn to_parts<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let iso = match a.value(2)? {
         _ if !f.has(2) => Some(false),
         x if x.is_nullish() => None,
-        x if x.t == BOOL => Some(x.el().truthy()),
-        x => return err(40521, format!("iso8601 must evaluate to a bool, found {}", type_name(x.t))),
+        x => Some(iso8601(&x.el())?),
     };
     let (Some(iso), false) = (iso, v.is_nullish()) else { return Ok(V::null()) };
     let t = Local::new(must_date(&v.el())?, &z);
@@ -288,6 +312,9 @@ fn read_from_parts(op: &'static Op, e: &El) -> Res<Ex> {
         _ => Ok(fix(c)),
     }
 }
+fn whole(name: &str, v: &El) -> Res<i64> {
+    v.as_i64().map_or_else(|| err(40515, format!("'{name}' must evaluate to an integer, found {} with value {}", type_name(v.t), show(v))), Ok)
+}
 fn from_parts<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let a = Args::new(f, c);
     let first = if f.has(4) { 4 } else { 1 };
@@ -309,10 +336,7 @@ fn from_parts<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         if v.is_nullish() {
             return Ok(V::null());
         }
-        let Some(x) = v.el().as_i64() else {
-            return err(40515, format!("'{}' must evaluate to an integer, found {} with value {}", PARTS[i + 1], type_name(v.t), show(&v.el())));
-        };
-        p[at] = x;
+        p[at] = whole(PARTS[i + 1], &v.el())?;
     }
     for (n, i) in p[1..5].iter().zip([first + 1, first + 2, 7, 8]) {
         if i16::try_from(*n).is_err() {
@@ -384,20 +408,26 @@ fn from_string<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
 
 // ---- arithmetic ----
 
+fn start(op: &str, v: &El) -> Res<i64> {
+    to_date(v).map_or_else(|| err(5166403, format!("{op} requires startDate to be convertible to a date")), Ok)
+}
+fn amount(op: &str, v: &El) -> Res<i64> {
+    v.as_i64().map_or_else(|| err(5166405, format!("{op} expects integer amount of time units")), Ok)
+}
 fn add<'a>(f: &'a Call, c: &Ctx<'a>, less: bool) -> Res<V<'a>> {
     let a = Args::new(f, c);
-    let start = a.value(0)?;
-    if start.is_nullish() {
+    let from = a.value(0)?;
+    if from.is_nullish() {
         return Ok(V::null());
     }
     let Some(unit) = a.unit(1)? else { return Ok(V::null()) };
-    let amount = a.value(2)?;
-    if amount.is_nullish() {
+    let many = a.value(2)?;
+    if many.is_nullish() {
         return Ok(V::null());
     }
     let Some(z) = a.zone(3)? else { return Ok(V::null()) };
-    let Some(ms) = to_date(&start.el()) else { return err(5166403, format!("{} requires startDate to be convertible to a date", f.name())) };
-    let Some(mut n) = amount.el().as_i64() else { return err(5166405, format!("{} expects integer amount of time units", f.name())) };
+    let ms = start(f.name(), &from.el())?;
+    let mut n = amount(f.name(), &many.el())?;
     if less {
         n = match n.checked_neg() {
             Some(n) => n,
@@ -407,8 +437,8 @@ fn add<'a>(f: &'a Call, c: &Ctx<'a>, less: bool) -> Res<V<'a>> {
     Ok(V::date(date::add(ms, unit, n, &z)?))
 }
 /// A date for $dateDiff and $dateTrunc.
-fn time(op: &str, name: &str, v: &V) -> Res<i64> {
-    to_date(&v.el()).map_or_else(|| err(5166307, format!("{op} requires '{name}' to be a date, but got {}", type_name(v.t))), Ok)
+fn time(op: &str, name: &str, v: &El) -> Res<i64> {
+    to_date(v).map_or_else(|| err(5166307, format!("{op} requires '{name}' to be a date, but got {}", type_name(v.t))), Ok)
 }
 fn diff<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let a = Args::new(f, c);
@@ -420,7 +450,7 @@ fn diff<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let monday = if unit == Unit::Week { a.monday(4)? } else { Some(SUNDAY) };
     let Some(monday) = monday else { return Ok(V::null()) };
     let Some(z) = a.zone(3)? else { return Ok(V::null()) };
-    let (x, y) = (time("$dateDiff", "startDate", &from)?, time("$dateDiff", "endDate", &to)?);
+    let (x, y) = (time("$dateDiff", "startDate", &from.el())?, time("$dateDiff", "endDate", &to.el())?);
     Ok(V::i64(date::diff(x, y, unit, &z, monday)?))
 }
 fn trunc<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
@@ -439,5 +469,5 @@ fn trunc<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     let monday = if unit == Unit::Week { a.monday(3)? } else { Some(SUNDAY) };
     let Some(monday) = monday else { return Ok(V::null()) };
     let Some(z) = a.zone(2)? else { return Ok(V::null()) };
-    Ok(V::date(date::trunc(time("$dateTrunc", "date", &v)?, unit, size, &z, monday)?))
+    Ok(V::date(date::trunc(time("$dateTrunc", "date", &v.el())?, unit, size, &z, monday)?))
 }
