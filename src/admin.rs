@@ -1386,6 +1386,11 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let c = cx.coll_or_new(&ns)?;
     let known = |s: &Vec<u8>| Def::parse(s).is_ok_and(|n| is_id_key(&n.key_doc) && !c.series || c.read().ready().any(|i| matches!(compare(&i.def, &n), Ok(true))));
+    if txn.is_some() {
+        for n in specs.iter().filter_map(|s| Def::parse(s).ok()) {
+            c.read().ready().try_for_each(|i| compare(&i.def, &n).map(|_| ()))?;
+        }
+    }
     if let Some(t) = &txn
         && !specs.iter().all(known)
         && (!t.made.lock().unwrap().contains_key(&ns) || t.over(c.id).is_some_and(|o| !o.docs.is_empty()))
@@ -1669,7 +1674,14 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     relimit(cx, &c)?;
     let Some(c) = cx.srv.db.coll(&c.ns)? else { return Ok(()) };
-    let Some(i) = get(cx.body, b"index").filter(|i| i.t == DOC) else { return Ok(()) };
+    let Some(i) = get(cx.body, b"index").filter(|i| i.t == DOC) else {
+        if !OPTIONS.iter().any(|k| get(cx.body, k.as_bytes()).is_some_and(|e| e.t != NULL)) {
+            // change streams tell of it all the same
+            oplog::altered(&c, C, old_options(&c), |_| {});
+            cx.srv.db.save(&cx.srv.db.change_catalog())?;
+        }
+        return Ok(());
+    };
     for e in iter(i.v) {
         match e.key {
             _ if e.t == NULL && matches!(e.key, b"name" | b"keyPattern" | b"hidden" | b"unique" | b"prepareUnique" | b"forceNonUnique" | b"expireAfterSeconds") => {}
@@ -1785,14 +1797,30 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         c.note(&d);
     }
     let mut old = old_options(&c);
-    old.truncate(old.len() - 1);
-    let x = old.begin_el(DOC, b"indexOptions_old");
-    for e in iter(&oplog::doc(|x| x.extend_from_slice(&o[mark..]))).filter(|e| e.key.ends_with(b"_old")) {
-        old.raw(e.t, e.key.strip_suffix(b"_old").unwrap(), e.v);
+    let did = oplog::doc(|x| x.extend_from_slice(&o[mark..]));
+    if !is_empty(&did) {
+        old.truncate(old.len() - 1);
+        let x = old.begin_el(DOC, b"indexOptions_old");
+        for e in iter(&did).filter(|e| e.key.ends_with(b"_old")) {
+            old.raw(e.t, e.key.strip_suffix(b"_old").unwrap(), e.v);
+        }
+        old.end(x);
+        old.end(0);
     }
-    old.end(x);
-    old.end(0);
-    oplog::altered(&c, "collMod", old, |o| o.el(&i));
+    oplog::altered(&c, C, old, |o| {
+        if is_empty(&did) {
+            return;
+        }
+        let d = o.begin_el(DOC, b"index");
+        for e in iter(i.v) {
+            let new = [e.key, b"_new"].concat();
+            match e.key {
+                b"name" | b"keyPattern" => o.el(&e),
+                _ => _ = get(&did, &new).map(|n| o.raw(n.t, e.key, n.v)),
+            }
+        }
+        o.end(d);
+    });
     let cat = cx.srv.db.change_catalog();
     cx.srv.db.save(&cat)?;
     c.altered.store(cx.srv.db.log.last().ts, Release);
@@ -1922,7 +1950,8 @@ pub fn profile_bulk(cx: &mut Cx, ns: &str, name: &str, op: &[u8], s: &[u8], took
 }
 fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>) {
     let part = matches!(cx.name, "update" | "delete");
-    if PASSED.contains(&cx.name) || part && cx.command.is_none() {
+    // of a change stream it tells the batches alone
+    if PASSED.contains(&cx.name) || part && cx.command.is_none() || cx.name == "aggregate" && cx.streams() {
         return;
     }
     let Some(p) = cx.srv.db.profiles.read().unwrap().get(cx.db).cloned() else { return };
@@ -1955,7 +1984,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     let d = o.begin();
     o.raw(OID, b"_id", &crate::update::new_oid());
     o.str("op", op);
-    o.str("ns", &cx.ns.clone().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db))));
+    o.str("ns", &cx.ns.clone().unwrap_or_else(|| cx.arg.as_str().map_or_else(|| format!("{}.$cmd{}", cx.db, if cx.name == "aggregate" { ".aggregate" } else { "" }), |c| format!("{}.{c}", cx.db))));
     o.bool("isFromPriorityPortConnection", false);
     let c = cx.command.as_deref().unwrap_or(cx.body);
     let mut c = shown(cx.name, c);

@@ -491,7 +491,7 @@ impl Token {
     }
     /// The token in a document's _id.
     pub fn of(doc: &[u8]) -> Option<Token> {
-        let id = get(doc, b"_id").filter(|e| e.t == DOC)?;
+        let id = get(doc, b"_id").filter(|e| e.t == DOC && iter(e.v).nth(1).is_none())?;
         Token::read(opt_str(id.v, "_data")?)
     }
 }
@@ -583,6 +583,9 @@ impl Asked {
                     if e.t != BOOL {
                         return err(TYPE, format!("Field '{key}' should be a boolean value, but found: {}", type_name(e.t)));
                     }
+                    if crate::work::strict() && matches!(e.key, b"showExpandedEvents" | b"showSystemEvents" | b"showRawUpdateDescription") {
+                        return err(323, format!("The '{key}' parameter to $changeStream is not supported in API Version 1"));
+                    }
                     match e.key {
                         b"allChangesForCluster" => all = e.truthy(),
                         b"showExpandedEvents" => expanded = e.truthy(),
@@ -625,7 +628,7 @@ impl Asked {
                     }
                     let Some(t) = Token::read(d) else { return err(50811, "KeyString format error: the resume token was not made by this server") };
                     if t.end && e.key == b"resumeAfter" {
-                        return err(BAD_TOKEN, "Attempting to resume a change stream using 'resumeAfter' is not allowed from an invalidate notification. Use 'startAfter' instead.");
+                        return err(BAD_TOKEN, "Attempting to resume a change stream using 'resumeAfter' is not allowed from an invalidate notification");
                     }
                     from.push((if e.key == b"startAfter" { "startAfter" } else { "resumeAfter" }, t));
                 }
@@ -786,7 +789,9 @@ impl Stream {
             }
             for (_, c) in get(r.data, b"cmds").iter().flat_map(|c| c.items()).enumerate().filter(|(i, _)| which == ALL || *i == which as usize) {
                 let t = self.next(ts);
-                self.command(c.v, ts, t, wall, &p, flags, out)?;
+                if get(c.v, b"ui").is_none_or(|u| !db.is_series(u.v.get(5..).unwrap_or(&[]))) {
+                    self.command(c.v, ts, t, wall, &p, flags, out)?;
+                }
             }
             return Ok(());
         }
@@ -794,7 +799,7 @@ impl Stream {
         let kind = flags as u8;
         let Some(n) = self.r.name(db, r.coll, r.stamp().unwrap().ts).filter(|_| kind != HIDDEN) else { return Ok(()) };
         let at = place(&n.ns);
-        if !self.wants(&at) {
+        if n.series || !self.wants(&at) {
             return Ok(());
         }
         let name = match kind {
@@ -887,16 +892,15 @@ impl Stream {
                 at = Place { db: t.db, coll: Some(&passing) };
             }
         }
-        // a collection's own stream sees the end of its database, and what is renamed onto it
-        let mine = self.wants(&at) || self.coll.is_some() && (name == "dropDatabase" && self.db.as_deref() == Some(dbname) || to.as_ref().is_some_and(|x| self.wants(x)));
+        // a collection's own stream sees what is renamed onto it, but not the end of its database
+        let mine = if name == "dropDatabase" { self.coll.is_none() && self.wants(&at) } else { self.wants(&at) || self.coll.is_some() && to.as_ref().is_some_and(|x| self.wants(x)) };
         if !mine || !always && !self.expanded {
             return Ok(());
         }
         let ends = matches!(name, "drop" | "rename") && self.coll.is_some() || name == "dropDatabase" && self.db.is_some();
-        let shown = !(name == "dropDatabase" && self.coll.is_some());
         let view = get(cmd, b"viewOn").is_some() || opt_bool(o2, "view", false);
         let uuid = get(c, b"ui").filter(|_| !view).and_then(|u| u.v.get(5..21)).and_then(|u| <&[u8; 16]>::try_from(u).ok());
-        if let Some(t) = t.filter(|_| shown) {
+        if let Some(t) = t {
             self.token = t;
             let d = out.begin();
             if flags & TXN != 0

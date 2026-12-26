@@ -10,7 +10,17 @@ use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::time::Duration;
 
 pub fn spec(name: &str) -> Option<Spec> {
-    (name == "configureFailPoint" && params::on("enableTestCommands")).then_some(Spec(configure, Need::None, true))
+    let run = match name {
+        "configureFailPoint" => configure,
+        "testVersion2" => version_2,
+        _ => return None,
+    };
+    params::on("enableTestCommands").then_some(Spec(run, Need::None, true))
+}
+/// Does nothing, and is not in version 1 of the API: drivers test with it what a strict client is told.
+fn version_2(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    iter(cx.body).filter(|e| matches!(e.key, b"apiVersion" | b"apiStrict")).for_each(|e| o.el(&e));
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -34,7 +44,8 @@ const CURSORS: usize = 2;
 const fn point(name: &'static str) -> Mutex<Point> {
     Mutex::new(Point { name, mode: Mode::Off, data: vec![], met: 0 })
 }
-static POINTS: [Mutex<Point>; 3] = [point("failCommand"), point("onPrimaryTransactionalWrite"), point("failGetMoreAfterCursorCheckout")];
+const TIMEOUT_NOW: usize = 3;
+static POINTS: [Mutex<Point>; 4] = [point("failCommand"), point("onPrimaryTransactionalWrite"), point("failGetMoreAfterCursorCheckout"), point("maxTimeAlwaysTimeOut")];
 /// One bit for each point that is not off.
 static SET: AtomicU32 = AtomicU32::new(0);
 
@@ -143,13 +154,18 @@ fn names(d: &[u8], key: &str, name: &str) -> bool {
 }
 /// failCommand: the errors, delays and lost connections asked for commands like this one.
 pub fn command(cx: &mut Cx) -> Res<()> {
+    if get(cx.body, b"maxTimeMS").is_some_and(|m| m.is_num() && m.as_f64() > 0.0) && meet(TIMEOUT_NOW, |_| true).is_some() {
+        return err(TIMEOUT, "operation exceeded time limit");
+    }
     let ns = cx.arg.as_str().map_or_else(|| format!("{}.$cmd", cx.db), |c| format!("{}.{c}", cx.db));
     let (name, who) = (cx.name, cx.sess.who.clone());
+    // a client says who it is with the very command
+    let says = get_path(cx.body, b"client.application.name").and_then(|n| n.as_str()).filter(|_| matches!(name, "hello" | "isMaster" | "ismaster"));
     let does = |d: &[u8]| ["closeConnection", "blockConnection"].iter().any(|k| opt_bool(d, k, false)) || ["errorCode", "writeConcernError"].iter().any(|k| get(d, k.as_bytes()).is_some());
     let fits = |d: &[u8]| {
         name != "configureFailPoint"
             && does(d)
-            && get(d, b"appName").is_none_or(|a| a.as_str() == Some(who.app()))
+            && get(d, b"appName").is_none_or(|a| a.as_str() == Some(says.unwrap_or(who.app())))
             && get(d, b"namespace").is_none_or(|n| n.as_str() == Some(&*ns))
             && get(d, b"threadName").is_none()
             && if opt_bool(d, "failAllCommands", false) { !names(d, "failCommandsExcept", name) } else { names(d, "failCommands", name) }
@@ -197,8 +213,8 @@ pub enum Halt {
     /// None is carried out: the first fails with this code.
     Fails(i32),
 }
-/// Which statements of a retryable write are carried out?
-pub fn write(name: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> Halt {
+/// Which statements of a retryable write are carried out? `done`: those an earlier copy of the command has carried out.
+pub fn write(name: &str, body: &[u8], seqs: &[(&str, &[u8])], done: impl Fn(usize) -> bool) -> Halt {
     if SET.load(Acquire) & 1 << WRITES == 0 || get(body, b"txnNumber").is_none() || get(body, b"autocommit").is_some() {
         return Halt::No;
     }
@@ -210,7 +226,7 @@ pub fn write(name: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> Halt {
         _ => return Halt::No,
     };
     let n = if list.is_empty() { 1 } else { seqs.iter().find(|s| s.0 == list).map_or_else(|| get(body, list.as_bytes()).map_or(0, |a| iter(a.v).count()), |s| each(s.1).count()) };
-    for i in 0..n {
+    for i in (0..n).filter(|i| !done(*i)) {
         let Some(d) = meet(WRITES, |_| true) else { continue };
         let code = opt_int(&d, "failBeforeCommitExceptionCode", 0);
         if !opt_bool(&d, "closeConnection", true) {

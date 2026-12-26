@@ -552,6 +552,8 @@ struct Saved {
 pub struct Named {
     pub ns: String,
     pub uuid: [u8; 16],
+    /// A time series, of which change streams do not tell.
+    pub series: bool,
 }
 type Past = HashMap<u32, Vec<(u64, Arc<Named>)>>;
 /// Remembers the names that a change of the catalog ended.
@@ -559,7 +561,7 @@ fn ended(past: &mut Past, note: &[u8], ts: u64) -> bool {
     let mut any = false;
     for e in get(note, b"was").iter().flat_map(|e| e.items()) {
         let uuid = get(e.v, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
-        let n = Named { ns: opt_str(e.v, "ns").unwrap_or("").into(), uuid };
+        let n = Named { ns: opt_str(e.v, "ns").unwrap_or("").into(), uuid, series: opt_bool(e.v, "series", false) };
         past.entry(opt_int(e.v, "id", 0) as u32).or_default().push((ts, Arc::new(n)));
         any = true;
     }
@@ -908,7 +910,7 @@ impl Db {
                 set.push(e);
             }
             let n = had.map(|x| &x.1).filter(|n| n.ns == c.ns).cloned();
-            now.insert(c.id, (h, n.unwrap_or_else(|| Arc::new(Named { ns: c.ns.clone(), uuid: c.uuid }))));
+            now.insert(c.id, (h, n.unwrap_or_else(|| Arc::new(Named { ns: c.ns.clone(), uuid: c.uuid, series: c.series }))));
         }
         let was = last.colls.iter().filter(|(id, x)| now.get(id).is_none_or(|n| n.1.ns != x.1.ns));
         let was = V::array(was.map(|(id, x)| {
@@ -916,6 +918,9 @@ impl Db {
                 o.i64("id", *id as i64);
                 o.str("ns", &x.1.ns);
                 oplog::uuid(o, "uuid", &x.1.uuid);
+                if x.1.series {
+                    o.bool("series", true);
+                }
             }))
         }));
         let gone: Vec<V> = last.colls.keys().filter(|id| !now.contains_key(id)).map(|id| V::i64(*id as i64)).collect();
@@ -995,6 +1000,14 @@ impl Db {
         let n = self.saved.lock().unwrap().colls.get(&id).map(|c| (c.1.clone(), true));
         drop(cat);
         n
+    }
+    /// Is this a time series, or was it one?
+    pub fn is_series(&self, uuid: &[u8]) -> bool {
+        let cat = self.cat.read(None).unwrap();
+        let had = |n: &Named| n.uuid == uuid && n.series;
+        let r = self.past.lock().unwrap().values().flatten().any(|n| had(&n.1)) || self.saved.lock().unwrap().colls.values().any(|c| had(&c.1));
+        drop(cat);
+        r
     }
     /// The whole catalog for a member that begins with a copy of this one's data, and the optime of the newest change in it.
     pub fn export(&self) -> Res<(Vec<u8>, crate::log::Stamp)> {

@@ -445,7 +445,6 @@ fn settings(s: &str) -> Res<()> {
         dictionary disaggregated encryption exclusive extractor format huffman_key huffman_value ignore_in_memory_cache_size immutable import in_memory internal_item_max internal_key_max \
         internal_key_truncate internal_page_max key_format key_gap leaf_item_max leaf_key_max leaf_page_max leaf_value_max log lsm memory_page_image_max memory_page_max os_cache_dirty_max \
         os_cache_max prefix_compression prefix_compression_min source split_deepen_min_child split_deepen_per_child split_pct tiered_storage type value_format verbose write_timestamp_usage";
-    const FIXED: [&str; 2] = ["block_compressor", "type"];
     let wrong = |why: String| bad(format!("22: Invalid argument - wiredtiger_config_validate: {why}: Invalid argument."));
     let (mut depth, mut from) = (0, 0);
     for (i, c) in s.char_indices().chain([(s.len(), ',')]) {
@@ -456,11 +455,13 @@ fn settings(s: &str) -> Res<()> {
                 if depth != 0 {
                     break;
                 }
-                let name = s[from..i].split('=').next().unwrap_or("").trim().trim_matches('"');
+                let (name, value) = s[from..i].split_once('=').unwrap_or((&s[from..i], ""));
+                let (name, value) = (name.trim().trim_matches('"'), value.trim());
                 if !name.is_empty() && !TAKEN.split_whitespace().any(|t| t == name) {
                     return wrong(format!("unknown configuration key '{name}'"));
                 }
-                if FIXED.contains(&name) {
+                // dumps of other servers say how they were compressed: that is taken and changes nothing
+                if name == "type" && value != "file" || name == "block_compressor" && !["", "none", "snappy", "zlib", "zstd"].contains(&value.trim_matches('"')) {
                     return err(20, format!("Configuration of the WiredTiger '{name}' option is not supported."));
                 }
                 from = i + 1;

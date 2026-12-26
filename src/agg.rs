@@ -1270,7 +1270,10 @@ impl Agg {
             let Some(t) = Token::of(d) else {
                 return err(
                     280,
-                    "Encountered an event whose _id field, which contains the resume token, was modified by the pipeline. Modifying the _id field of an event makes it impossible to resume the stream from that point. Only transformations that retain the unmodified _id field are allowed.",
+                    format!(
+                        "Encountered an event whose _id field, which contains the resume token, was modified by the pipeline. Modifying the _id field of an event makes it impossible to resume the stream from that point. Only transformations that retain the unmodified _id field are allowed. Found: {}",
+                        get(d, b"_id").map_or("no _id".into(), |e| expr::json(&e))
+                    ),
                 );
             };
             self.token = Some(t);

@@ -1069,6 +1069,7 @@ impl Log {
         self.fsyncs.fetch_add(1, Relaxed);
         self.synced.store(upto, Release);
         self.safe_ts.fetch_max(ts, Release);
+        self.wake.notify_one();
     }
     /// The last flush, for a server that stops in good order.
     pub fn close(&self) {
@@ -1111,17 +1112,18 @@ impl Log {
             self.wake.notify_one();
         }
     }
-    /// Flushes when asked, and every 100 ms anyway. `done` runs after each asked-for flush.
+    /// Flushes when asked, and every 100 ms anyway. `done` runs after each flush, also after one that another thread made.
     pub fn sync_loop(&self, done: impl Fn()) {
+        let mut told = 0;
         while !self.stop.load(Relaxed) {
             let g = self.want.lock().unwrap();
-            if *g <= self.synced() {
-                drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), |w| *w <= self.synced()).unwrap());
-            } else {
-                drop(g);
-            }
+            let idle = |w: &mut u64| *w <= self.synced() && self.synced() == told;
+            drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), idle).unwrap());
             if self.synced() < self.written() {
                 self.sync();
+            }
+            if self.synced() != told {
+                told = self.synced();
                 done();
             }
         }

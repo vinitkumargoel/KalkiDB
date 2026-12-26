@@ -31,6 +31,8 @@ static ALL: LazyLock<Vec<Param>> = LazyLock::new(|| {
 static SET: RwLock<BTreeMap<&str, V>> = RwLock::new(BTreeMap::new());
 /// notablescan, which planning a query looks at.
 pub static NO_SCAN: AtomicBool = AtomicBool::new(false);
+/// requireApiVersion, likewise.
+pub static NEEDS_API: AtomicBool = AtomicBool::new(false);
 
 fn find(name: &str) -> Option<&'static Param> {
     ALL.binary_search_by(|p| p.name.cmp(name)).ok().map(|i| &ALL[i])
@@ -94,6 +96,9 @@ impl Param {
         let was = self.get();
         if self.name == "notablescan" {
             NO_SCAN.store(v.el().truthy(), Relaxed);
+        }
+        if self.name == "requireApiVersion" {
+            NEEDS_API.store(v.el().truthy(), Relaxed);
         }
         let n = v.el().as_i64().unwrap_or(0);
         match self.name {

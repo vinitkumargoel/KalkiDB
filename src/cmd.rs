@@ -767,16 +767,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if (sp.2 || test) && !pooled {
         return Ran::Moves;
     }
-    let some;
-    let halt = if test { failpoint::write(name, body, seqs) } else { Halt::No };
-    let seqs = match halt {
-        Halt::After(0) => return Ran::Closes,
-        Halt::After(n) => {
-            some = failpoint::cut(seqs, n);
-            &some
-        }
-        _ => seqs,
-    };
+    let (some, mut halt) = (std::cell::OnceCell::new(), Halt::No);
     if db != "admin" && !matches!(name, "find" | "insert" | "update" | "delete" | "getMore" | "aggregate") && server::admin_only(name) {
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
@@ -813,9 +804,15 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
     let right = |cx: &mut Cx| if matches!(name, "find" | "aggregate" | "createIndexes" | "dropIndexes" | "collMod" | "drop") && arg.t == STR { cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns)) } else { Ok(()) };
-    let r = cx.allowed(sp.1).and_then(|_| if test && until.is_none() { failpoint::command(&mut cx) } else { Ok(()) }).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
-        if let Halt::Fails(code) = halt {
-            return cx.halted(code, o);
+    let r = cx.versioned().and_then(|_| cx.allowed(sp.1)).and_then(|_| if test && until.is_none() { failpoint::command(&mut cx) } else { Ok(()) }).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
+        if test {
+            halt = failpoint::write(name, body, seqs, |i| cx.held.as_ref().is_some_and(|h| h.done(cx.stmt(i)).is_some()));
+            match halt {
+                Halt::Fails(code) => return cx.halted(code, o),
+                Halt::After(0) => return Ok(()),
+                Halt::After(n) => cx.seqs = some.get_or_init(|| failpoint::cut(seqs, n)),
+                Halt::No => {}
+            }
         }
         match part {
             Part::None | Part::Config => {}
@@ -886,6 +883,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             if let Some(l) = &cx.fault.labels {
                 if l.len() > EMPTY.len() {
                     e.extra.raw(ARRAY, b"errorLabels", l);
+                }
+                let (has, base) = (|s: &str| iter(l).any(|x| x.as_str() == Some(s)), params::int("externalClientBaseBackoffMS"));
+                if base > 0 && has("SystemOverloadedError") && has("RetryableError") {
+                    e.extra.i64("baseBackoffMS", base);
                 }
             } else if !labels.is_empty() && !(part == Part::Router && get(&oplog::doc(|o| o.extend_from_slice(&e.extra)), b"errorLabels").is_some()) {
                 e.extra.raw(ARRAY, b"errorLabels", &V::array(labels.into_iter().map(V::str)).b);
@@ -1406,8 +1407,16 @@ impl<'a> Cx<'a> {
         db.log.ask_sync(db.log.written());
         Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
     }
+    /// Must clients name a version of the API, and has this one not? Other members of a cluster need not.
+    fn versioned(&self) -> Res<()> {
+        let own = self.name.starts_with('_') || self.name.starts_with("replSet") || matches!(mesh::part(), Part::Shard | Part::Config);
+        if params::NEEDS_API.load(Relaxed) && !own && get(self.body, b"apiVersion").is_none() {
+            return err(498870, "The apiVersion parameter is required, please configure your MongoClient's API version");
+        }
+        Ok(())
+    }
     /// Does it read a change stream?
-    fn streams(&self) -> bool {
+    pub fn streams(&self) -> bool {
         self.streaming || self.name == "aggregate" && get(self.body, b"pipeline").is_some_and(|p| p.t == ARRAY && iter(p.v).next().is_some_and(|s| s.t == DOC && get(s.v, b"$changeStream").is_some()))
     }
     /// The answer of a write whose first statement a fail point stopped.
@@ -2172,10 +2181,9 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
             cur.needs = if cx.name == "find" { vec![(cx.db.into(), cx.arg.as_str().unwrap_or("").into(), "find")] } else { std::mem::take(&mut cx.needs) };
         }
         cur.plan = cx.run.plan.clone();
-        if cx.srv.db.profiling.load(Relaxed) {
-            cur.command = shown(cx.name, cx.body);
-            cx.cursor.0 = id;
-        }
+        // the profiler may be turned on while the cursor is open
+        cur.command = shown(cx.name, cx.body);
+        cx.cursor.0 = id;
         cur.batches = 1;
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.stats.add(status::CURSORS, 1);

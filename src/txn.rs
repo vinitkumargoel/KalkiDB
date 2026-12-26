@@ -501,10 +501,10 @@ pub fn fits(cx: &Cx) -> Res<()> {
     for s in get(b, b"pipeline").iter().flat_map(|p| p.items()).filter_map(|s| s.items().next()) {
         match s.key {
             b"$out" | b"$merge" => return err(NOT_IN_TXN, format!("{} cannot be used in a transaction", String::from_utf8_lossy(s.key))),
-            b"$changeStream" | b"$currentOp" | b"$listLocalSessions" | b"$listSessions" => {
+            b"$changeStream" | b"$currentOp" | b"$listLocalSessions" | b"$listSessions" | b"$planCacheStats" => {
                 return err(NOT_IN_TXN, format!("Operation not permitted in transaction :: caused by :: Aggregation stage {} cannot run within a multi-document transaction.", String::from_utf8_lossy(s.key)));
             }
-            b"$collStats" | b"$indexStats" | b"$planCacheStats" | b"$listCatalog" => {
+            b"$collStats" | b"$indexStats" | b"$listCatalog" => {
                 return err(NOT_IN_TXN, format!("Stage not supported inside of a multi-document transaction: {}", String::from_utf8_lossy(s.key)));
             }
             _ => {}
@@ -561,9 +561,22 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
 }
 #[allow(clippy::too_many_arguments)]
 fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<State>, k: Key, num: i64, txn: bool, start: Option<(Snap, String)>) -> Res<Held> {
-    let name = |n: i64| format!("Cannot start {} {num} on session {} because a newer {} {n} has already started on this session.", if txn { "transaction" } else { "retryable write" }, hex(&k[..16]), "transaction");
     if num < s.num {
-        return err(225, name(s.num));
+        let writes = matches!(s.kind, Kind::Writes(_) | Kind::None);
+        let what = if writes { "retryable write" } else { "transaction" };
+        return err(
+            225,
+            if txn {
+                format!(
+                    "Cannot start transaction with {{ txnNumber: {num} }} on session {} because a newer {what} with txnNumberAndRetryCounter {{ txnNumber: {}, txnRetryCounter: {} }} has already started on this session.",
+                    session_name(&k),
+                    s.num,
+                    -(writes as i32)
+                )
+            } else {
+                format!("Retryable write with txnNumber {num} is prohibited on session {} because a newer {what} with txnNumber {} has already started on this session.", session_name(&k), s.num)
+            },
+        );
     }
     let mut part = [0; 56];
     part[..48].copy_from_slice(&k);
@@ -576,6 +589,7 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         Held { db: db.clone(), state: state.clone(), was, kind, part }
     };
     if let Some((snap, level)) = start {
+        makes(cx, &level)?;
         if num == s.num {
             return err(117, "Only servers in a sharded cluster can start a new transaction at the active transaction number");
         }
@@ -591,13 +605,16 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
     }
     if txn {
         if num > s.num || matches!(s.kind, Kind::None | Kind::Writes(_)) {
-            return err(NO_TXN, format!("Given transaction number {num} does not match any in-progress transactions. The active transaction number is {}", s.num));
+            return err(NO_TXN, format!("Given transaction number {num} on session {} using txnRetryCounter 0 does not match any in-progress transactions. The active transaction number is {}", session_name(&k), s.num));
         }
         match &s.kind {
             Kind::Open(o) if cx.api() != o.api => {
                 return err(347, format!("API parameter mismatch: {} used params {}, the transaction's first command used {}", cx.name, braced(&cx.api()), braced(&o.api)));
             }
-            Kind::Open(o) => cx.run.view = Some(o.view.clone()),
+            Kind::Open(o) => {
+                makes(cx, &o.level)?;
+                cx.run.view = Some(o.view.clone());
+            }
             Kind::Committed(_) if cx.name == "commitTransaction" => {}
             Kind::Committed(_) => return err(256, format!("Transaction with {{ txnNumber: {num} }} has been committed.")),
             _ => return err(NO_TXN, format!("Transaction with {{ txnNumber: {num} }} has been aborted.")),
@@ -617,9 +634,21 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         Kind::None => Ok(held(&mut s, Kind::Writes(vec![]), None)),
         k => {
             s.kind = k;
-            err(217, format!("Incomplete history detected for transaction {num}: the number was used by a transaction"))
+            err(217, "Cannot retry a retryable write that has been converted into a transaction")
         }
     }
+}
+/// May this command run in a transaction that reads at this level? Collections are made as they are now.
+fn makes(cx: &Cx, level: &str) -> Res<()> {
+    if matches!(cx.name, "create" | "createIndexes") && matches!(level, "majority" | "snapshot") {
+        return err(72, format!("Command {} does not support this transaction's {{ readConcern: {{ level: \"{level}\", provenance: \"clientSupplied\" }} }} :: caused by :: read concern not supported", cx.name));
+    }
+    Ok(())
+}
+/// A session as errors name it: its id, and a hash of its user.
+fn session_name(k: &Key) -> String {
+    let h = hex(&k[..16]);
+    format!("{}-{}-{}-{}-{} - {} -  - ", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..], crate::auth::base64(&k[16..]))
 }
 /// What a new transaction will read, and how it calls that.
 fn at_start(cx: &mut Cx) -> Res<(Snap, String)> {
