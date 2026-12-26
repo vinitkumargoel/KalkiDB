@@ -68,6 +68,7 @@ mod plan;
 mod project;
 mod pull;
 mod quad;
+mod quad_fn;
 mod query;
 mod redact;
 mod regex;

@@ -1,4 +1,4 @@
-//! Numbers with 192 binary digits and the functions of calculus on them.
+//! Numbers with 192 binary digits ; what can be worked out with them is in `quad_fn`.
 //!
 //! MongoDB's library for Decimal128 works these functions out on numbers with 113 binary digits, each rounded from a more
 //! exact result. `Quad::near` does that rounding; all else here is exact enough that nothing can be seen of its errors.
@@ -20,8 +20,34 @@ pub const HALF: Quad = positive(0, [0, 0, 1 << 63]);
 pub const ONE: Quad = positive(1, [0, 0, 1 << 63]);
 pub const LN2: Quad = positive(0, [0x40f343267298b62d, 0xc9e3b39803f2f6af, 0xb17217f7d1cf79ab]);
 pub const LN10: Quad = positive(2, [0xe28fecf9da5df90e, 0xea56d62b82d30a28, 0x935d8dddaaa8ac16]);
+/// 1 / LN10
+pub const LOG10_E: Quad = positive(-1, [0x3ee3460245c9a202, 0x355baaafad33dc32, 0xde5bd8a937287195]);
 pub const HALF_PI: Quad = positive(1, [0x29024e088a67cc74, 0xc4c6628b80dc1cd1, 0xc90fdaa22168c234]);
 
+/// The first 192 bits of a product of fractions, and the next 64.
+#[inline]
+pub fn product(x: &[u64; 3], y: &[u64; 3]) -> ([u64; 3], u64) {
+    let mut p = [0u64; 6];
+    for i in 0..3 {
+        let mut c = 0u128;
+        for k in 0..3 {
+            c += p[i + k] as u128 + x[i] as u128 * y[k] as u128;
+            p[i + k] = c as u64;
+            c >>= 64;
+        }
+        p[i + 3] = c as u64;
+    }
+    ([p[3], p[4], p[5]], p[2])
+}
+/// The first 192 bits of a product, a few of the last too low.
+#[inline]
+pub fn top(x: &[u64; 3], y: &[u64; 3]) -> [u64; 3] {
+    let full = |i: usize, k: usize| x[i] as u128 * y[k] as u128;
+    let (a, b, c) = (full(1, 2), full(2, 1), full(2, 2));
+    let low = (a as u64 as u128) + (b as u64 as u128) + (full(0, 2) >> 64) + (full(1, 1) >> 64) + (full(2, 0) >> 64);
+    let middle = (low >> 64) + (a >> 64) + (b >> 64) + (c as u64 as u128);
+    [low as u64, middle as u64, ((c >> 64) + (middle >> 64)) as u64]
+}
 /// Moves the bits of a number up, by less than all of them.
 fn up<const N: usize>(m: [u64; N], n: u32) -> [u64; N] {
     let (words, bits) = ((n / 64) as usize, n % 64);
@@ -31,7 +57,7 @@ fn up<const N: usize>(m: [u64; N], n: u32) -> [u64; N] {
         if bits == 0 { high } else { high << bits | low >> (64 - bits) }
     })
 }
-fn down<const N: usize>(m: [u64; N], n: u32) -> [u64; N] {
+pub fn down<const N: usize>(m: [u64; N], n: u32) -> [u64; N] {
     let (words, bits) = ((n / 64) as usize, n % 64);
     std::array::from_fn(|i| {
         let at = |i: usize| m.get(i).copied().unwrap_or(0);
@@ -39,7 +65,7 @@ fn down<const N: usize>(m: [u64; N], n: u32) -> [u64; N] {
     })
 }
 /// The bits of a sum, and whether one more is needed.
-fn plus<const N: usize>(a: [u64; N], b: [u64; N]) -> ([u64; N], bool) {
+pub fn plus<const N: usize>(a: [u64; N], b: [u64; N]) -> ([u64; N], bool) {
     let mut c = false;
     let r = std::array::from_fn(|i| {
         let (s, x) = a[i].overflowing_add(b[i]);
@@ -49,7 +75,7 @@ fn plus<const N: usize>(a: [u64; N], b: [u64; N]) -> ([u64; N], bool) {
     });
     (r, c)
 }
-fn minus<const N: usize>(a: [u64; N], b: [u64; N]) -> [u64; N] {
+pub fn minus<const N: usize>(a: [u64; N], b: [u64; N]) -> [u64; N] {
     let mut c = false;
     std::array::from_fn(|i| {
         let (s, x) = a[i].overflowing_sub(b[i]);
@@ -110,7 +136,7 @@ impl Quad {
         }
     }
     /// Is it smaller than 2^e?
-    fn below(&self, e: i32) -> bool {
+    pub fn below(&self, e: i32) -> bool {
         self.is_zero() || self.e <= e
     }
     /// Rounded to n digits, halves to even.
@@ -175,41 +201,45 @@ impl Quad {
         if self.is_zero() || o.is_zero() {
             return Quad { neg: self.neg != o.neg, ..ZERO };
         }
-        let mut p = [0u64; 6];
-        for (i, a) in self.m.iter().enumerate() {
-            let mut c = 0u128;
-            for (k, b) in o.m.iter().enumerate() {
-                c += p[i + k] as u128 + *a as u128 * *b as u128;
-                p[i + k] = c as u64;
-                c >>= 64;
-            }
-            p[i + 3] = c as u64;
-        }
+        let (p, rest) = product(&self.m, &o.m);
         let e = self.e + o.e;
-        let shift = p[5].leading_zeros(); // at most 1
-        let m = if shift == 0 { [p[3], p[4], p[5]] } else { [p[3] << 1 | p[2] >> 63, p[4] << 1 | p[3] >> 63, p[5] << 1 | p[4] >> 63] };
+        let shift = p[2].leading_zeros(); // at most 1
+        let m = if shift == 0 { p } else { [p[0] << 1 | rest >> 63, p[1] << 1 | p[0] >> 63, p[2] << 1 | p[1] >> 63] };
         Quad { neg: self.neg != o.neg, e: e - shift as i32, m }
-    }
-    /// Divides by a small number.
-    fn over(self, k: u64) -> Quad {
-        let (mut q, mut r) = ([0u64; 4], 0u128);
-        for i in (0..4).rev() {
-            let x = r << 64 | if i > 0 { self.m[i - 1] as u128 } else { 0 };
-            q[i] = (x / k as u128) as u64;
-            r = x % k as u128;
-        }
-        Quad::of(self.neg, self.e, q)
     }
     /// Divides by a number that is not zero.
     pub fn div(self, o: Quad) -> Quad {
-        let mut r = Quad::from_f64(1.0 / Quad { e: 0, ..o }.lead());
-        let b = Quad { e: 0, ..o };
-        for _ in 0..2 {
-            r = r.add(r.mul(ONE.sub(b.mul(r)))); // twice the digits
+        if self.is_zero() {
+            return self;
         }
-        let q = self.mul(r);
-        let q = q.add(r.mul(self.sub(q.mul(b))));
-        Quad { e: q.e - o.e, ..q }
+        // as on paper, with words for digits, of a number that is the smaller of the two
+        let (a, b) = (self.m, o.m);
+        let halve = a.iter().rev().cmp(b.iter().rev()).is_ge();
+        let first = if halve { a[0] << 63 } else { 0 };
+        let mut rest = if halve { down(a, 1) } else { a };
+        let digits = [0, 1, 2].map(|i| {
+            let next = if i == 0 { first } else { 0 };
+            let high = (rest[2] as u128) << 64 | rest[1] as u128;
+            // never too low, and at most two too high
+            let mut q = (high / b[2] as u128).min(u64::MAX as u128) as u64;
+            let mut left = [next, rest[0], rest[1], rest[2]];
+            let (mut borrow, mut carry) = (false, 0u128);
+            for k in 0..4 {
+                carry += if k < 3 { b[k] as u128 * q as u128 } else { 0 };
+                let (r, x) = left[k].overflowing_sub(carry as u64);
+                let (r, y) = r.overflowing_sub(borrow as u64);
+                (left[k], borrow) = (r, x || y);
+                carry >>= 64;
+            }
+            while borrow {
+                q -= 1;
+                let (r, more) = plus(left, [b[0], b[1], b[2], 0]);
+                (left, borrow) = (r, !more);
+            }
+            rest = [left[0], left[1], left[2]];
+            q
+        });
+        Quad::of(self.neg != o.neg, self.e - o.e + halve as i32, [digits[2], digits[1], digits[0]])
     }
     pub fn sqrt(self) -> Quad {
         if self.is_zero() {
@@ -225,158 +255,12 @@ impl Quad {
         let s = s.add(r.mul(a.sub(s.mul(s))).half());
         Quad { e: s.e + e, ..s }
     }
-
-    // ---- functions ----
-
-    /// A sum of which each term is the one before times this number over the next `d`.
-    fn series(self, first: Quad, d: impl Fn(u64) -> u64) -> Quad {
-        let (mut term, mut sum, mut i) = (first, first, 1);
-        loop {
-            term = term.mul(self).over(d(i));
-            if term.is_zero() || term.e < sum.e - 192 {
-                return sum;
-            }
-            sum = sum.add(term);
-            i += 1;
-        }
-    }
-    pub fn exp(self) -> Quad {
-        const HALVES: i32 = 8;
-        if self.is_zero() {
-            return ONE;
-        }
-        let k = if self.e < 0 { 0 } else { (self.f64() / std::f64::consts::LN_2).round() as i64 };
-        let mut r = self.sub(LN2.mul(Quad::int(k)));
-        r.e -= HALVES;
-        let mut x = r.series(ONE, |i| i);
-        for _ in 0..HALVES {
-            x = x.mul(x);
-        }
-        Quad { e: x.e + k as i32, ..x }
-    }
-    /// The logarithm of 1 + x, exact for the smallest x too.
-    pub fn ln_1p(self) -> Quad {
-        if !self.below(-8) {
-            return ONE.add(self).ln();
-        }
-        // 2 (s + s^3/3 + s^5/5 ..)
-        let s = self.div(self.add(ONE.twice()));
-        s.powers(s.mul(s)).twice()
-    }
-    /// The number + x/3 + x^2/5 .. times itself
-    fn powers(self, x: Quad) -> Quad {
-        let (mut power, mut sum, mut i) = (self, self, 3);
-        loop {
-            power = power.mul(x);
-            if power.is_zero() || power.e < sum.e - 192 {
-                return sum;
-            }
-            sum = sum.add(power.over(i));
-            i += 2;
-        }
-    }
-    /// The logarithm of a number above zero.
-    pub fn ln(self) -> Quad {
-        // between 3/4 and 3/2
-        let k = if self.m[2] >> 62 == 3 { self.e } else { self.e - 1 };
-        let m = Quad { e: self.e - k, ..self };
-        let d = m.sub(ONE);
-        let l = if d.below(-8) {
-            d.ln_1p()
-        } else {
-            let y = Quad::from_f64(m.f64().ln());
-            let t = m.mul(y.neg().exp()).sub(ONE);
-            let t2 = t.mul(t);
-            y.add(t).sub(t2.half()).add(t2.mul(t).over(3))
-        };
-        if k == 0 { l } else { LN2.mul(Quad::int(k as i64)).add(l) }
-    }
-    /// For numbers up to 2 or so, as are all others here.
-    pub fn sin(self) -> Quad {
-        self.mul(self).neg().series(self, |i| 2 * i * (2 * i + 1))
-    }
-    pub fn cos(self) -> Quad {
-        self.mul(self).neg().series(ONE, |i| 2 * i * (2 * i - 1))
-    }
-    pub fn tan(self) -> Quad {
-        self.sin().div(self.cos())
-    }
-    pub fn sinh(self) -> Quad {
-        self.mul(self).series(self, |i| 2 * i * (2 * i + 1))
-    }
-    pub fn cosh(self) -> Quad {
-        self.mul(self).series(ONE, |i| 2 * i * (2 * i - 1))
-    }
-    /// This one and the next are for all numbers.
-    pub fn tanh(self) -> Quad {
-        if self.below(0) {
-            return self.sinh().div(self.cosh());
-        }
-        if self.e > 7 {
-            return ONE.signed(self.neg);
-        }
-        let t = self.abs().twice().neg().exp();
-        ONE.sub(t).div(ONE.add(t)).signed(self.neg)
-    }
-    pub fn atan(self) -> Quad {
-        let x = self.abs();
-        let r = if x.size(&ONE).is_gt() {
-            HALF_PI.sub(ONE.div(x).atan())
-        } else if x.below(-8) {
-            x.powers(x.mul(x).neg())
-        } else {
-            let y = Quad::from_f64(x.f64().atan());
-            let (s, c) = (y.sin(), y.cos());
-            let d = x.mul(c).sub(s).div(c.add(x.mul(s)));
-            y.add(d).sub(d.mul(d).mul(d).over(3))
-        };
-        r.signed(self.neg)
-    }
-    pub fn asin(self) -> Quad {
-        let rest = ONE.sub(self.mul(self));
-        if rest.is_zero() { HALF_PI.signed(self.neg) } else { self.div(rest.sqrt()).atan() }
-    }
-    pub fn acos(self) -> Quad {
-        HALF_PI.sub(self.asin())
-    }
-    pub fn asinh(self) -> Quad {
-        // x + sqrt(x^2 + 1) - 1, without losing the digits of a small x
-        let (x, sq) = (self.abs(), self.mul(self));
-        x.add(sq.div(ONE.add(ONE.add(sq).sqrt()))).ln_1p().signed(self.neg)
-    }
-    /// For numbers from 1.
-    pub fn acosh(self) -> Quad {
-        self.add(self.mul(self).sub(ONE).sqrt()).ln()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// How many binary digits two numbers have in common.
-    fn same(a: Quad, b: Quad) -> i32 {
-        let d = a.sub(b);
-        if d.is_zero() { 192 } else { a.e - d.e }
-    }
-    #[test]
-    fn functions_undo_each_other() {
-        for x in [1e-12, 0.003, 0.1, 0.5, 0.75, 1.0, 1.37] {
-            let x = Quad::from_f64(x);
-            assert!(same(x.exp().ln(), x) > 140);
-            assert!(same(x.sinh().asinh(), x) > 140);
-            assert!(same(x.tan().atan(), x) > 170);
-            assert!(same(x.sqrt().mul(x.sqrt()), x) > 180);
-            assert!(same(x.sin().mul(x.sin()).add(x.cos().mul(x.cos())), ONE) > 180);
-            assert!(same(ONE.div(x).mul(x), ONE) > 180);
-        }
-    }
-    #[test]
-    fn constants() {
-        assert!(same(Quad::int(2).ln(), LN2) > 180);
-        assert!(same(Quad::int(10).ln(), LN10) > 180);
-        assert!(same(ONE.atan().twice(), HALF_PI) > 180);
-    }
     #[test]
     fn rounds() {
         let tie = ONE.add(Quad { e: -112, ..ONE }); // 1 + 2^-113
@@ -384,5 +268,14 @@ mod tests {
         assert_eq!(tie.round(113).size(&ONE), Ordering::Equal);
         let below = Quad { m: [u64::MAX; 3], ..ONE };
         assert_eq!(below.near().size(&Quad { e: 2, ..ONE }), Ordering::Equal);
+    }
+    #[test]
+    fn divides_and_takes_roots() {
+        for x in [3e-9, 0.7, 1.0, 5.0, 1e30] {
+            let x = Quad::from_f64(x);
+            let close = |a: Quad, b: Quad| a.sub(b).below(b.e - 180);
+            assert!(close(ONE.div(x).mul(x), ONE));
+            assert!(close(x.sqrt().mul(x.sqrt()), x));
+        }
     }
 }

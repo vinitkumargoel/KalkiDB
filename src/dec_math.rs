@@ -3,12 +3,12 @@
 //! MongoDB uses Intel's library for them. That one turns a decimal into a number with 113 binary digits, works out the
 //! function to as many digits and turns the result back, so that the last of the 34 decimal digits is often not the best
 //! one. To give the same digits, each function here takes the same steps with the same roundings: `near` is where a step of
-//! that library ends. What the steps are made of is in `quad`.
+//! that library ends. What the steps are made of is in `quad` and `quad_fn`.
 use crate::dec::Dec::{self, *};
 use crate::dec::Round;
-use crate::quad::{self, HALF, HALF_PI, LN10, ONE, Quad, LN2};
+use crate::quad::{self, HALF, HALF_PI, LN2, LN10, LOG10_E, ONE, Quad};
 use std::cmp::Ordering;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 const EMIN: i32 = -6176;
 const EMAX: i32 = 6111;
@@ -50,12 +50,15 @@ fn power(n: u32) -> Quad {
         }
     }
 }
+/// The powers of ten that most numbers need, and one divided by each.
+static TENS: LazyLock<[(Quad, Quad); 80]> = LazyLock::new(|| std::array::from_fn(|n| (power(n as u32), ONE.div(power(n as u32)))));
 fn scaled(x: Quad, exp: i32) -> Quad {
+    let tens = TENS.get(exp.unsigned_abs() as usize);
     match exp {
         0 => x,
-        1.. => x.mul(power(exp as u32)),
+        1.. => x.mul(tens.map_or_else(|| power(exp as u32), |t| t.0)),
         // what is exact stays exact
-        _ => x.div(power(exp.unsigned_abs())).round(184),
+        _ => tens.map_or_else(|| x.div(power(exp.unsigned_abs())), |t| x.mul(t.1)).round(184),
     }
 }
 /// All digits of a finite number.
@@ -105,6 +108,18 @@ fn dec(x: Quad) -> Dec {
     let coef = shifted(&c, 192 - c.e as u32);
     let (coef, exp) = if coef >= TOP { (coef / 10, exp + 1) } else { (coef, exp) };
     Num { neg: x.neg, coef, exp }
+}
+/// The square root, the exact one if it has few digits.
+pub fn sqrt(x: Dec) -> Dec {
+    let Num { neg: false, coef: coef @ 1.., exp } = x else { return x.sqrt() };
+    let (c, exp) = if exp % 2 == 0 { (coef, exp / 2) } else { (coef * 10, (exp - 1) / 2) };
+    let r = Quad::whole(false, c).sqrt();
+    let whole = shifted(&r.round(r.e as u32), 192 - r.e as u32);
+    if whole * whole == c {
+        return Num { neg: false, coef: whole, exp };
+    }
+    let Num { coef, exp: less, .. } = dec(r) else { return Nan };
+    Num { neg: false, coef, exp: exp + less }
 }
 /// The digits without the last n, of which 128 at most are left.
 fn shifted(x: &Quad, n: u32) -> u128 {
@@ -346,7 +361,7 @@ pub fn ln(x: Dec) -> Dec {
 pub fn log10(x: Dec) -> Dec {
     let Num { .. } = x else { return x };
     let (l, tens) = ln_quad(x);
-    let l = l.mul(ONE.div(LN10).near()).near();
+    let l = l.mul(LOG10_E.near()).near();
     dec(if tens == 0 { l } else { l.add(Quad::int(tens)).near() })
 }
 
@@ -652,7 +667,10 @@ fn hyperbolic(x: Dec, sine: bool) -> Dec {
         return if sine { fma(x, TINY, x) } else { one.add(TINY) };
     }
     if size(&q, &ONE).is_le() {
-        return dec(if sine { q.sinh() } else { q.cosh() }.near());
+        return {
+            let (s, c) = q.sinh_cosh();
+            dec(if sine { s } else { c }.near())
+        };
     }
     let x = x.abs();
     if size(&q, &Quad::int(64)).is_le() {
