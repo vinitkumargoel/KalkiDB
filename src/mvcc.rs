@@ -271,6 +271,7 @@ pub struct View {
 }
 /// The open changes of one transaction.
 pub struct Changes {
+    _claims: crate::work::Claims,
     pub id: u64,
     /// By collection id. Replaced as a whole on a write, so that a running read keeps what it began with.
     pub over: Mutex<HashMap<u32, Arc<Overlay>>>,
@@ -357,7 +358,7 @@ fn conflict<T>() -> Res<T> {
 }
 impl Changes {
     pub fn new(id: u64) -> Changes {
-        Changes { id, over: Mutex::default(), made: Mutex::default(), begun: Mutex::default(), used: Mutex::default(), ops: Mutex::default(), held: Mutex::default() }
+        Changes { _claims: crate::work::Claims::new(), id, over: Mutex::default(), made: Mutex::default(), begun: Mutex::default(), used: Mutex::default(), ops: Mutex::default(), held: Mutex::default() }
     }
     pub fn over(&self, coll: u32) -> Option<Arc<Overlay>> {
         self.over.lock().unwrap().get(&coll).cloned()
@@ -460,6 +461,7 @@ impl Changes {
         let rid = FIRST_NEW + self.over(c.id).map_or(0, |o| o.made);
         let (add, _) = self.check(d, log, c, ts, rid, None, doc)?;
         Data::storable(doc)?;
+        crate::work::pin();
         self.hold(doc.len() * 2)?;
         crate::oplog::describe(c, None, Some(doc), false);
         let new: Arc<[u8]> = doc.into();
@@ -479,6 +481,7 @@ impl Changes {
         self.may_claim(d, log, c, ts, rid)?;
         let (add, lose) = self.check(d, log, c, ts, rid, Some(old), doc)?;
         Data::storable(doc)?;
+        crate::work::pin();
         self.hold(doc.len() * 2)?;
         crate::oplog::describe(c, Some(old), Some(doc), c.images());
         let new: Arc<[u8]> = doc.into();

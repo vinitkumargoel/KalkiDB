@@ -747,6 +747,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     });
     // a limit met where no error could be returned: what was found so far is not the answer
     let r = r.and_then(|_| work::check());
+    work::end();
     let r = if part == Part::Shard {
         drop(shard::leave());
         r.map_err(|e| shard::explained(&cx, e))
@@ -2691,6 +2692,9 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ordered = cx.ordered();
     let (docs, many) = cx.docs("documents")?;
     cx.check_stmts(many)?;
+    if many == 1 {
+        work::lone();
+    }
     let mut docs = docs.enumerate().peekable();
     let mut errs = WriteErrors::default();
     let mut n = 0;
@@ -2931,7 +2935,11 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut ups: Vec<u8> = vec![];
     let mut nups = 0;
     may_upsert(cx)?;
-    for (i, s) in cx.many("updates")?.enumerate() {
+    let mut all = cx.many("updates")?.enumerate().peekable();
+    while let Some((i, s)) = all.next() {
+        if i == 0 && all.peek().is_none() && !opt_bool(s, "multi", false) {
+            work::lone();
+        }
         cx.parts += 1;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
@@ -3028,12 +3036,16 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ordered = cx.ordered();
     let mut n = 0i64;
     let mut errs = WriteErrors::default();
-    for (i, s) in cx.many("deletes")?.enumerate() {
+    let mut all = cx.many("deletes")?.enumerate().peekable();
+    while let Some((i, s)) = all.next() {
         cx.parts += 1;
         if i == 0 && cx.srv.db.profiling.load(Relaxed) {
             cx.command = Some(s.to_vec());
         }
         let many = opt_int(s, "limit", 0) != 1; // MongoDB takes what isn't a number for 0
+        if i == 0 && all.peek().is_none() && !many {
+            work::lone();
+        }
         if let Err(e) = delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n) {
             errs.add(i, e)?;
             if ordered {
@@ -3051,6 +3063,7 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (b, ns) = (cx.body, cx.ns()?);
     writable(cx)?;
+    work::lone();
     let coll = find_coll(&cx.srv.db, &cx.run, &ns)?;
     collate("findAndModify", b, coll.as_deref())?;
     let by = ("findAndModify", opt_bool(b, "bypassDocumentValidation", false));

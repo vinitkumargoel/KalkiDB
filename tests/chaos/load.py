@@ -136,7 +136,8 @@ class Worker:
         ok, e = self.transaction(body, abort=0.07)
         # A router may start a transaction at a time from before what others were told through another router.
         self.log.append(Txn(self.session, t0, time.time(), ok, ops, fresh=not self.opts["routers"]))
-        if e:
+        # The driver drops an empty token, so another router cannot tell, with MongoDB neither, that a transaction has only read.
+        if e and not (getattr(e, "code", None) == 50940 and all(o[0] == "r" for o in ops)):
             raise e
 
     def single(self, op, f, **o):

@@ -22,7 +22,8 @@ const LISTENER: u64 = 1 << 32;
 /// Regular expressions and nested documents recurse.
 const STACK: usize = 16 << 20;
 const MAX_POOL: usize = 128;
-/// The same in a sharded cluster, where most of them only wait for other servers.
+/// The same in a sharded cluster, where most of them only wait for other servers, and while there are transactions: when all
+/// threads waited for one of these to end, the command that ends it would need another.
 const MAX_WAITERS: usize = 4096;
 
 /// How a connection talks.
@@ -194,7 +195,7 @@ impl Pool {
     fn give(self: &Arc<Pool>, srv: &Arc<Server>, j: Job) {
         let mut g = self.jobs.lock().unwrap();
         g.0.push_back(j);
-        if g.0.len() <= g.1 || g.2 >= if crate::mesh::part() == Part::None { MAX_POOL } else { MAX_WAITERS } {
+        if g.0.len() <= g.1 || g.2 >= if crate::mesh::part() == Part::None && !crate::work::claims() { MAX_POOL } else { MAX_WAITERS } {
             self.more.notify_one();
             return;
         }

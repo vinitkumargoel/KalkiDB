@@ -1641,9 +1641,7 @@ impl Data {
     /// The last look at a document before it is stored.
     pub fn storable(doc: &[u8]) -> Res<()> {
         Self::acceptable(doc)?;
-        work::check()?; // a filter that gave up may have led here
-        work::pin();
-        Ok(())
+        work::check() // a filter that gave up may have led here
     }
     /// Refuses an _id too long for the records of a clustered collection.
     pub fn fits(&self, id: &El) -> Res<()> {
@@ -1766,6 +1764,7 @@ impl Data {
         r?;
         self.fits(&id)?;
         Self::storable(doc)?;
+        work::change()?;
         Ok((rid, hash, keys))
     }
     /// Makes a document in the log part of the collection.
@@ -1868,6 +1867,7 @@ impl Data {
         self.extra = extra;
         r?;
         Self::storable(doc)?;
+        work::change()?;
         let p = put(PUT, rid, doc)?;
         self.busy = true;
         self.ids.moved(rid, p.off);
@@ -1912,7 +1912,7 @@ impl Data {
     pub fn remove_by(&mut self, log: &Log, rid: u32, what: &[u8], mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
         let keys = self.keys_of(log, rid)?;
         work::check()?;
-        work::pin();
+        work::change()?;
         let p = put(DEL, rid, what)?;
         self.leave(log, rid, keys, p);
         Ok(())
@@ -1931,7 +1931,7 @@ impl Data {
             all.push((rid, what, flags, extras, self.keys_of(log, rid)?));
         }
         work::check()?;
-        work::pin();
+        work::change()?;
         let mut g = log.group(size, 1)?;
         let n = all.len();
         for (i, (rid, what, flags, extras, keys)) in all.into_iter().enumerate() {
