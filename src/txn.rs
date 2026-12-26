@@ -466,7 +466,7 @@ fn take(cx: &mut Cx, db: Arc<Db>, state: Shared, mut s: std::sync::MutexGuard<St
         }
         s.num = num;
         let id = db.sessions.next.fetch_add(1, Relaxed) + 1;
-        let view = View { snap, txn: Some(Arc::new(Changes::new(id))) };
+        let view = View { snap, txn: Some(Arc::new(Changes::new(id))), told: false };
         cx.run.view = Some(view.clone());
         db.sessions.started.fetch_add(1, Relaxed);
         return Ok(held(&mut s, Kind::Open(Box::new(Open { view, started: Instant::now(), level })), Some(was)));

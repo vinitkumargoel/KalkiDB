@@ -1205,7 +1205,7 @@ pub fn find_coll(db: &Db, run: &Run, ns: &str) -> Res<Option<Arc<Coll>>> {
 pub fn find_any(db: &Db, run: &Run, ns: &str) -> Res<Option<Arc<Coll>>> {
     match &run.view {
         None => db.any(ns),
-        Some(View { txn: Some(t), snap }) => t.coll(db, ns, snap.ts),
+        Some(View { txn: Some(t), snap, .. }) => t.coll(db, ns, snap.ts),
         Some(v) => db.coll_at(ns, v.snap.ts),
     }
 }

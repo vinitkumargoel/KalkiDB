@@ -211,6 +211,8 @@ impl Kept {
 pub struct View {
     pub snap: Snap,
     pub txn: Option<Arc<Changes>>,
+    /// The client asked for one moment and learns which it was.
+    pub told: bool,
 }
 /// The open changes of one transaction.
 pub struct Changes {
