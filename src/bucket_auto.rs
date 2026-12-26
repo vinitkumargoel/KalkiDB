@@ -55,6 +55,9 @@ impl BucketAuto {
             }
         }
         let (Some(by), Some(buckets)) = (by, buckets) else { return err(40246, "$bucketAuto requires 'groupBy' and 'buckets' to be specified") };
+        if out.iter().any(|a| a.n.as_ref().is_some_and(|n| n.constant().is_none())) {
+            return err(4544714, "Can't refer to the group key in $bucketAuto");
+        }
         let mut reads = vec![];
         let part = out.iter().all(|a| a.deps(&mut reads));
         Ok(BucketAuto { by, buckets, out, round, reads: part.then_some(reads), held: vec![], asks: e.v.windows(5).any(|w| w == b"$meta"), rows: vec![] })

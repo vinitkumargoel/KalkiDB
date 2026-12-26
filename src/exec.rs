@@ -1102,7 +1102,7 @@ impl Cursor {
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
         let mut go = true;
         let tell = self.tells();
-        while go && !self.done {
+        while go && !self.done && self.left != 0 {
             if self.gone(run) {
                 return err(KILLED, "query plan killed :: collection dropped");
             }
@@ -1170,7 +1170,8 @@ impl Cursor {
                 }
             }
             if self.left == 0 {
-                self.done = true;
+                self.done = !self.scan.tail; // that cursor stays, though it gives nothing more
+                go = false;
             }
             drop(d);
             if !self.done {

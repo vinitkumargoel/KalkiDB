@@ -221,6 +221,7 @@ fn inputs(name: &str, d: &[u8], at: &At) -> Res<Vec<Input>> {
     for p in iter(d) {
         let own = key_text(&p)?;
         plain_name(name, own)?;
+        crate::stage::short(&p, 7749501)?;
         let mut pipe = pipeline(&p, at).map_err(|e| if e.code == TYPE { e.inside("Error parsing $rankFusion/$scoreFusion.input.pipelines") } else { e })?;
         let sort = pipe.iter().rev().find_map(|s| if let Stage::Sort(s) = s { Some(s.clone()) } else { None });
         crate::optimize::optimize(&mut pipe);
@@ -307,7 +308,7 @@ fn weights(name: &str, d: &[u8], to: &mut [Input]) -> Res<()> {
             return err(12559401, format!("{name}'s pipeline weight must be non-negative, but given {} for pipeline '{n}'.", expr::general(x, 6)));
         }
         if let Some(i) = to.iter_mut().find(|i| i.name == *n) {
-            i.weight = x;
+            i.weight = x + 0.0; // not -0
         }
     }
     if wrong.is_empty() {
@@ -373,6 +374,7 @@ impl Fusion {
                 let (list, vars, _) = &**p.far.as_ref().unwrap();
                 crate::router::other(env.dbname, &self.coll, list.clone(), vars, if self.rank { 0 } else { meta::SCORE | meta::DETAILS | meta::TEXT })?
             }
+            None if env.db.any(&format!("{}.{}", env.dbname, self.coll))?.is_some_and(|c| c.series) => return err(10557301, "$rankFusion and $scoreFusion are unsupported on timeseries collections"),
             None => Agg::open(env, Some(&self.coll), p.pipe.clone(), None, &mut |_, _| Ok(vec![]))?,
         };
         let (mut count, mut rank, mut last) = (0, 0, vec![]);

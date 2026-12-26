@@ -25,6 +25,33 @@ enum N {
     Alt(Vec<N>),
     Rep { n: Box<N>, min: u32, max: u32, how: How },
 }
+impl N {
+    /// About how many bytes PCRE2 makes of it: it writes out what is repeated, and refuses patterns that get larger than
+    /// 64 kB. A set counts as the shortest there is.
+    fn compiled(&self) -> u64 {
+        const LINK: u64 = 3; // an opcode and an offset
+        let sum = |v: &[N]| v.iter().map(N::compiled).fold(0, u64::saturating_add);
+        match self {
+            N::Char(c, _) => 1 + c.len_utf8() as u64,
+            N::Group(n, i) => n.compiled() + 2 * LINK + 2 * i.is_some() as u64,
+            N::Atomic(n) => n.compiled() + 2 * LINK,
+            N::Look(_, n) => n.compiled() + 2 * LINK,
+            N::If(_, a, b) => a.compiled() + b.compiled() + 3 * LINK,
+            N::Back(..) | N::Call(_) => LINK,
+            N::Seq(v) => sum(v),
+            N::Alt(v) => sum(v) + LINK * (v.len() as u64 - 1),
+            N::Rep { n, min, max, .. } => {
+                let (one, min) = (n.compiled(), *min as u64);
+                if !matches!(**n, N::Group(..) | N::Atomic(_) | N::Look(..) | N::If(..)) {
+                    return one + 8;
+                }
+                let more = if *max == u32::MAX { 0 } else { (*max as u64).saturating_sub(min.max(1)) };
+                one.saturating_mul(min.max(1)).saturating_add(more.saturating_mul(one + 7))
+            }
+            _ => 1,
+        }
+    }
+}
 /// Tests of a position.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum At {
@@ -2374,6 +2401,9 @@ impl Regex {
         let mut n = p.alt()?;
         if p.i < p.s.len() {
             return e("unmatched closing parenthesis");
+        }
+        if n.compiled() + 7 > 1 << 16 {
+            return e("regular expression is too large");
         }
         let late = p.late.take();
         p.refs(&mut n, false);

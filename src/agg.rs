@@ -758,6 +758,11 @@ pub fn set_path(doc: &[u8], segs: &[Box<[u8]>], v: Option<&El>, o: &mut Vec<u8>)
     o.end(d);
 }
 
+/// How many pipelines may wait for one another.
+pub const NESTED: usize = 20;
+pub fn too_deep<T>() -> Res<T> {
+    err(232, format!("Maximum number of nested sub-pipelines exceeded. Limit is {NESTED}"))
+}
 /// Counts the pipelines that wait for one another on this thread: views may hold more of them than their text shows.
 struct Deep;
 thread_local! {
@@ -765,8 +770,8 @@ thread_local! {
 }
 impl Deep {
     fn enter() -> Res<Deep> {
-        if DEPTH.get() >= 20 {
-            return err(232, "Maximum number of nested sub-pipelines exceeded. Limit is 20");
+        if DEPTH.get() >= NESTED {
+            return too_deep();
         }
         DEPTH.set(DEPTH.get() + 1);
         Ok(Deep)
