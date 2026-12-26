@@ -308,11 +308,13 @@ impl<'d> Run<'d> {
     fn fill(&mut self, i: usize) -> Res<V<'d>> {
         let (w, p) = (self.w, self.p);
         let State::Line(left, right) = &mut self.s else { return Ok(V::null()) };
-        let x = p.eval(&w.key, i)?;
-        if !x.el().is_num() && x.t != DATE {
-            return err(TYPE, format!("Value of the sortBy field must be numeric or a date, but found {}", type_name(x.t)));
-        }
         let y = p.eval(&w.acc.arg, i)?;
+        let place = |i| {
+            let x = p.eval(&w.key, i)?;
+            let ok = x.el().is_num() || x.t == DATE;
+            if ok { Ok(x) } else { err(TYPE, format!("Value of the sortBy field must be numeric or a date, but found {}", type_name(x.t))) }
+        };
+        let x = place(i)?;
         if !y.is_nullish() && !y.el().is_num() {
             return err(TYPE, format!("Value to be filled must be numeric or nullish, but found {}", type_name(y.t)));
         }
@@ -336,7 +338,7 @@ impl<'d> Run<'d> {
                 work::spend(1)?;
                 let y = p.eval(&w.acc.arg, j)?;
                 if !y.is_nullish() {
-                    next = (j, [p.eval(&w.key, j)?, y]);
+                    next = (j, [place(j)?, y]);
                     break;
                 }
             }

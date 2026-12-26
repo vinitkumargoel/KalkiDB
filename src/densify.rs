@@ -270,7 +270,8 @@ pub fn fill(e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
     if let Some(s) = &sort {
         sort_spec(s)?;
     }
-    if let Some(s) = by.and_then(|b| b.as_str()).filter(|s| !s.starts_with('$')) {
+    // any constant is one partition for the windows, but without them it is read as a path
+    if let Some(s) = by.and_then(|b| b.as_str()).filter(|s| is_empty(&methods) && !s.starts_with('$')) {
         return err(16873, format!("FieldPath '{s}' doesn't start with $"));
     }
     let mut id = EMPTY.to_vec();
