@@ -47,6 +47,8 @@ pub struct Table {
     pub unique: bool,
     /// It is not sharded, but does not live on the database's home shard.
     pub whole: bool,
+    /// The collection's own collation. Another one can only come with another epoch.
+    pub rule: collation::Rule,
     pub chunks: Vec<Chunk>,
 }
 #[derive(Clone)]
@@ -241,9 +243,11 @@ impl Table {
         }
         v
     }
-    /// Does the filter say which one document it is about, as far as finding its shard goes?
+    /// Does the filter say which one document it is about, as far as finding its shard goes? A text that a collation takes for
+    /// others does not.
     pub fn pinned(&self, m: &M) -> bool {
-        self.key.fields.iter().all(|(p, _)| plan::values_of(m, &p.s).is_some_and(|v| v.len() == 1))
+        let same = collation::current().is_none();
+        self.key.fields.iter().all(|(p, _)| plan::values_of(m, &p.s).is_some_and(|v| v.len() == 1 && (same || !plan::worded(&v[0]))))
     }
 }
 impl Route {
@@ -301,7 +305,7 @@ impl Route {
                 }
                 let version = chunks.iter().map(|c| c.at >> 32).max().unwrap();
                 let flag = |k| opt_bool(c.v, k, false);
-                Some(Table { uuid: get(c.v, b"uuid").map_or(vec![], |u| u.v.to_vec()), epoch: get(c.v, b"lastmodEpoch").map_or(vec![], |u| u.v.to_vec()), version, key, unique: flag("unique"), whole: flag("unsplittable"), chunks, doc: c.v.to_vec() })
+                Some(Table { uuid: get(c.v, b"uuid").map_or(vec![], |u| u.v.to_vec()), epoch: get(c.v, b"lastmodEpoch").map_or(vec![], |u| u.v.to_vec()), version, key, unique: flag("unique"), whole: flag("unsplittable"), rule: collation::in_options(opt_doc(c.v, "defaultCollation"))?, chunks, doc: c.v.to_vec() })
             }
         };
         Ok(Route { ns: ns.into(), home, table })
@@ -326,6 +330,10 @@ impl Route {
     /// Is the collection split over shards, so that it has a shard key?
     pub fn sharded(&self) -> Option<&Table> {
         self.table.as_ref().filter(|t| !t.whole)
+    }
+    /// The collation of a sharded collection. Of others only their shard knows it.
+    pub fn rule(&self) -> collation::Rule {
+        self.sharded().and_then(|t| t.rule)
     }
     /// The one shard that has all of a collection that is not sharded.
     pub fn seat(&self) -> &str {
