@@ -144,6 +144,7 @@ mod show;
 mod slide;
 mod slots;
 mod sorting;
+mod spare;
 mod spec;
 mod stage;
 mod state;
@@ -154,6 +155,7 @@ mod string;
 mod sum;
 mod text;
 mod tls;
+mod turns;
 mod txn;
 mod unicode;
 mod unread;
@@ -177,7 +179,7 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --dbpath <dir>     where the data is kept (default: ./data)
   --port <n>         port to listen on (default: 27017)
   --bind_ip <addr>   addresses to listen on, separated by commas (default: 127.0.0.1; 0.0.0.0 for every one)
-  --threads <n>      event loops (default: one per core)
+  --threads <n>      event loops (default: one per core, but at least 4)
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
   --memoryLimit <n>  megabytes that indexes may take before new documents are refused, 0 for any amount (default: three
                      quarters of the machine's or container's memory, less if that is small)
@@ -225,6 +227,8 @@ Environment:
                      turn on --auth, and make this user, who may do everything, when there are no users yet;
                      SANDPIPERDB_ROOT_PASSWORD_FILE names a file with the password instead";
 
+/// So many event loops there are on the smallest machine: one that waits for a disk that stands still leaves the others to go on.
+const LOOPS: usize = 4;
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Relaxed);
@@ -327,7 +331,7 @@ fn main() {
     let (mut set, mut oplog) = (None, 990u64);
     let mut fixed = None;
     let (mut role, mut config) = (mesh::Part::None, None);
-    let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get()).max(LOOPS);
     let mut seen = std::collections::HashSet::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {

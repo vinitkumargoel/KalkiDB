@@ -52,6 +52,8 @@ pub struct Writing<'a, T>(&'a Lock<T>);
 
 thread_local! {
     static HOLDING: Cell<u32> = const { Cell::new(0) };
+    /// The same for reading.
+    static READING: Cell<u32> = const { Cell::new(0) };
     /// The command has given way before: it is a long job of many steps, and short ones go before it.
     static JOB: Cell<bool> = const { Cell::new(false) };
 }
@@ -64,6 +66,11 @@ pub fn begin() {
 #[inline]
 pub fn holding() -> u32 {
     HOLDING.get()
+}
+
+/// Does it hold any?
+pub fn holds() -> bool {
+    HOLDING.get() + READING.get() > 0
 }
 
 /// Milliseconds since the first call.
@@ -196,7 +203,10 @@ impl<T> Lock<T> {
     }
     #[inline]
     pub fn read(&self, limit: Option<Duration>) -> Option<Reading<'_, T>> {
-        (self.enter() || self.wait(Self::enter, &self.readers, &self.read_call, limit)).then(|| Reading(self))
+        (self.enter() || self.wait(Self::enter, &self.readers, &self.read_call, limit)).then(|| {
+            READING.set(READING.get() + 1);
+            Reading(self)
+        })
     }
     #[inline]
     pub fn write(&self, limit: Option<Duration>) -> Option<Writing<'_, T>> {
@@ -267,9 +277,11 @@ impl<T> DerefMut for Writing<'_, T> {
 impl<T> Drop for Reading<'_, T> {
     #[inline]
     fn drop(&mut self) {
+        READING.set(READING.get().saturating_sub(1));
         if self.0.state.fetch_sub(1, SeqCst) == 1 {
             self.0.freed();
         }
+        crate::turns::now();
     }
 }
 impl<T> Drop for Writing<'_, T> {

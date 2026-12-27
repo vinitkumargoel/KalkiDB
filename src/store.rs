@@ -301,6 +301,13 @@ impl Coll {
     fn room(&self) -> Res<()> {
         if !work::crowded() || self.capped.is_some() || matches!(self.db_name(), "admin" | "config" | "local") { Ok(()) } else { work::grow() }
     }
+    /// The same for the keys of one document, which may be a million of an array.
+    fn room_for<'a>(&self, keys: impl Iterator<Item = &'a Keys> + Clone) -> Res<()> {
+        if keys.clone().map(|k| k.v.len()).sum::<usize>() < 10_000 || self.capped.is_some() || matches!(self.db_name(), "admin" | "config" | "local") {
+            return Ok(());
+        }
+        work::grow_much(keys.flat_map(|k| &k.v).map(|k| k.len() + 16).sum())
+    }
     /// Between two steps of a long job, with the collection unlocked: lets those who wait for it go first.
     pub fn give_way(&self) {
         self.data.give_way(TURN);
@@ -969,6 +976,7 @@ impl Db {
                 old.iter().filter(|x| x.0 > c).try_for_each(|x| std::fs::remove_file(&x.1))?;
             }
         }
+        db.log.started();
         Ok(Arc::new(db))
     }
     /// What differs between a catalog and the last one asked about, as Stored::apply takes it. None: nothing other members care for.
@@ -1716,6 +1724,9 @@ impl Db {
         let mut off = Log::first(slot);
         let mut bad = None;
         let mut marked = HashSet::new();
+        // With hundreds of clients somebody always waits. When the files fill up faster than this goes on, they have to wait a little.
+        let (used, live) = self.log.usage(&[]);
+        let calm = used < live * 2 + 4 * crate::log::SEG;
         'all: while off < end {
             let Some(r) = self.log.step(off) else {
                 bad.get_or_insert(off);
@@ -1758,7 +1769,9 @@ impl Db {
                 off += r.size;
             }
             drop(d);
-            c.give_way();
+            if calm {
+                c.give_way();
+            }
         }
         let live = self.log.segs[slot].live.load(Acquire);
         // a damaged number makes a document look unused
@@ -1992,7 +2005,7 @@ impl Data {
         self.idx.iter().filter(|i| i.done())
     }
     pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
-        self.ids.off(rid).map(|o| log.rec(o).data)
+        self.ids.off(rid).map(|o| log.whole(o).data)
     }
     /// Compares _ids the way this collection does.
     pub fn by_rule<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -2159,6 +2172,9 @@ impl Data {
         // what another member has, or a transaction has been promised, gets in all the same
         if at.is_none() && me == 0 {
             c.room()?;
+            if doc.len() > 1 << 20 && !self.idx.is_empty() {
+                work::fits(doc.len() * 4)?; // it may be one array, and each element a key
+            }
         }
         self.ids.up = c.capped.is_some();
         let Some(rid) = at.or_else(|| self.ids.next_rid(None)) else { return err(1, "the collection has reached 4 billion documents") };
@@ -2175,6 +2191,9 @@ impl Data {
         });
         self.extra = extra;
         r?;
+        if at.is_none() && me == 0 {
+            c.room_for(keys.iter())?;
+        }
         self.fits(&id)?;
         Self::storable(doc)?;
         work::change()?;
@@ -2254,6 +2273,9 @@ impl Data {
         let old_off = self.ids.off(rid).unwrap();
         let old = log.rec(old_off).data;
         let mut change = vec![];
+        if doc.len() > 1 << 20 && !self.idx.is_empty() && me == 0 && chooses(log) {
+            work::fits(doc.len() * 4)?;
+        }
         let extra = std::mem::take(&mut self.extra);
         let r: Res<()> = self.trees(rid).enumerate().try_for_each(|(n, i)| {
             // untouched fields mean untouched keys
@@ -2286,6 +2308,9 @@ impl Data {
             if change.iter().map(|(_, a, _)| size(a)).sum::<usize>() < change.iter().map(|(_, _, b)| size(b)).sum::<usize>() {
                 c.room()?;
             }
+        }
+        if me == 0 && chooses(log) && change.iter().any(|(_, a, b)| b.v.len() > a.v.len()) {
+            c.room_for(change.iter().map(|x| &x.2))?;
         }
         Self::storable(doc)?;
         work::change()?;
@@ -2562,6 +2587,7 @@ impl Coll {
             tick()
         };
         let tick: &mut dyn FnMut() -> Res<()> = &mut tick;
+        let _through = log.read_through();
         let failed = |e: Err| {
             note(Event::BuildFailed, (e.code == DUP) as u64);
             e

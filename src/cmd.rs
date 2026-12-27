@@ -60,6 +60,8 @@ use std::time::{Duration, Instant};
 
 pub const MAX_MSG: usize = 48_000_000;
 const BATCH_BYTES: usize = 16 << 20;
+/// What an insert may leave in memory before it hands it to the files.
+const UNWRITTEN: u64 = 4 << 20;
 /// Longest message taken from a client that has yet to sign in.
 pub const MAX_STRANGER: usize = 64 << 10;
 const MAX_WRITES: usize = 100_000;
@@ -227,6 +229,7 @@ impl Server {
                 }
             }
             crate::unread::tidy();
+            crate::spare::tidy();
             crate::recent::tick(self);
             let (n, most) = work::indexed();
             if n > most / 10 * 9 && full.is_none_or(|t| t.elapsed().as_secs() >= 600) {
@@ -256,7 +259,15 @@ impl Server {
                 // one without a time limit ends with its session
                 let kept = |c: &Cur| c.keep && c.session.as_ref().is_none_or(|s| c.used.elapsed().as_millis() < crate::seen::KEPT as u128 || crate::seen::alive(s));
                 all.retain(|_, c| kept(c) || !c.keep && (c.used.elapsed().as_millis() as i64) < idle);
-                status::note(Event::CursorTimeout, (n - all.len()) as u64);
+                let gone = n - all.len();
+                if gone > 1000 && all.capacity() > 4 * all.len() {
+                    all.shrink_to_fit();
+                }
+                drop(all);
+                status::note(Event::CursorTimeout, gone as u64);
+                if gone > 1000 {
+                    crate::net::trim();
+                }
             }
         }
     }
@@ -507,7 +518,7 @@ const LARGE: usize = 256 << 10;
 /// The same for documents to insert, which take less work for their size.
 const LARGE_INSERT: usize = 4 << 20;
 /// Is it so large that reading it alone takes long?
-fn large(m: &[u8]) -> bool {
+pub fn large(m: &[u8]) -> bool {
     m.len() > LARGE && (m.len() > LARGE_INSERT || !m.get(20..32).is_some_and(|h| h[0] == 0 && &h[6..] == b"insert"))
 }
 /// The same for a compressed message, which gets a compressed reply.
@@ -2450,7 +2461,10 @@ impl Cur {
         };
         let start = o.len();
         let tells = self.tells;
-        let full = |o: &[u8], doc: usize| o.len() - start + doc + head > BATCH_BYTES;
+        // With little memory replies are smaller, as many clients may be slow to take theirs. The next batch has the rest, if there is one.
+        let last = cx.name == "find" && opt_bool(cx.body, "singleBatch", false);
+        let most = if last { BATCH_BYTES } else { BATCH_BYTES.min((work::machine() / 32).max(1 << 20) as usize) };
+        let full = |o: &[u8], doc: usize| o.len() - start + doc + head > most;
         let mut i = 0;
         if n == 0 {
             return Ok(!matches!(&self.kind, Kind::List(v, _) if v.is_empty()));
@@ -2472,6 +2486,7 @@ impl Cur {
                 let mut left = vec![];
                 let cmd = if cx.name == "getMore" { "getMore" } else { "find" };
                 c.each(db, &mut cx.run, &mut |rid, d| {
+                    crate::spare::room(o, d.len() + 64);
                     let before = o.len();
                     o.raw(DOC, &idx(i), &[]);
                     let at = o.len();
@@ -2509,6 +2524,7 @@ impl Cur {
                     if i > 0 && full(o, d.len()) {
                         break true;
                     }
+                    crate::spare::room(o, d.len() + 64);
                     o.raw(DOC, &idx(i), d);
                     if tells {
                         let at = o.len() - d.len();
@@ -2659,6 +2675,12 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         if !c.light {
             cx.run.heavy()?; // before the cursor moves: a batch cannot start over
+        } else if !cx.run.pooled() && matches!(c.kind, Kind::Find(..)) {
+            // later it would have to wait for the collection however long that takes
+            let ns = c.ns.clone();
+            if let Some(c) = cx.srv.db.any(&ns)? {
+                drop(c.look()?);
+            }
         }
         all.remove(&id).unwrap()
     };
@@ -3355,6 +3377,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                     && let Some(ts) = d.insert_together(&db.log, &c, &all)
                 {
                     drop(d);
+                    db.log.push_from(UNWRITTEN);
                     for ((i, _), m) in left.drain(..).zip(&all) {
                         oplog::wrote(ts, m.flags);
                         cx.did(i);
@@ -3364,13 +3387,18 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                 }
             }
         }
+        let mut size = 0;
         for _ in 0..64 {
+            if size > UNWRITTEN as usize {
+                break;
+            }
             let Some((i, doc)) = left.front().copied().or_else(|| if group { None } else { docs.peek().copied() }) else { break };
             if cx.held.is_some() && cx.done(i).is_some() {
                 left.pop_front().or_else(|| docs.next());
                 report(i, Ok(()))?;
                 continue;
             }
+            size += doc.len();
             let r = ready(doc, stamp, &mut buf).and_then(|x| fit(&c, x, None, unchecked)).and_then(|x| Target::new(&mut d, db, &c, view.as_ref()).insert(&x));
             match r {
                 Ok(_) => {
@@ -3391,6 +3419,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             left.pop_front().or_else(|| docs.next());
         }
         drop(d);
+        db.log.push_from(UNWRITTEN);
         if wait {
             db.wait()?;
         }

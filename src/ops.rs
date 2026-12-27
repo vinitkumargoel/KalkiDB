@@ -203,8 +203,8 @@ pub fn values<'a>(v: &'a [Ex], c: &Ctx<'a>) -> Res<Vec<V<'a>>> {
     let mut o = Vec::with_capacity(v.len());
     for x in v {
         let v = x.eval(c)?;
-        if let Bytes::Owned(b) = &v.b {
-            size += b.len();
+        if let Bytes::Owned(_) | Bytes::Long(_) = &v.b {
+            size += v.b.len();
             work::room(size)?;
         }
         o.push(v);

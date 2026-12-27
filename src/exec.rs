@@ -211,7 +211,10 @@ impl Asked {
                 self.0.resize(word + 1, 0);
             }
             self.0[word] |= bit;
-            log.prefetch(off >> 20 << 20, 1 << 20);
+            // while large commands come and go, this can wait long for them
+            if !work::movable() {
+                log.prefetch(off >> 20 << 20, 1 << 20);
+            }
         }
     }
 }
@@ -453,7 +456,7 @@ impl Scan {
                             left -= per;
                             self.asked.ask(log, off);
                             run.docs += 1;
-                            let doc = log.rec(off).data;
+                            let doc = log.whole(off).data;
                             if just.is_some_and(|j| j.test(doc) == Some(false)) {
                                 continue;
                             }
@@ -507,7 +510,7 @@ impl Scan {
                         }
                         self.asked.ask(log, off);
                         run.docs += 1;
-                        if !give(rid, log.rec(off).data, run, &mut self.seen, None)? {
+                        if !give(rid, log.whole(off).data, run, &mut self.seen, None)? {
                             return Ok(false);
                         }
                     }
@@ -589,7 +592,7 @@ impl Scan {
                             i += 1;
                             run.keys += 1;
                             run.docs += 1;
-                            let doc = log.rec(off).data;
+                            let doc = log.whole(off).data;
                             let hit = if exact { just.check(doc)? } else { just.matches(doc) };
                             work::check()?;
                             let go = !hit || self.seen.as_mut().is_some_and(|s| !s.insert(rid)) || f(rid, doc, run)?;
@@ -2049,4 +2052,5 @@ pub fn limit(run: &mut Run, ms: i64) {
         run.deadline = Some(work::came() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
     }
     work::begin(!run.pooled(), run.deadline, run.killed.iter().chain(&run.gone).cloned().collect());
+    work::capped();
 }

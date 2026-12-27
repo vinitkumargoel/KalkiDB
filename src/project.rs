@@ -4,6 +4,7 @@ use crate::err::*;
 use crate::expr::{self, Ctx, Ex};
 use crate::query::{self, M, key_str};
 use crate::work;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 enum Child {
@@ -416,13 +417,19 @@ impl Proj {
         let last = |k: &[u8]| !self.last.is_empty() && self.last.iter().any(|l| **l == *k) && std::ptr::eq(n, &self.n);
         let mut left = n.iter().filter(|x| !computed(x)).count();
         let mut fields = iter(doc);
+        // with many of them a search through the list for each field of the document would take long
+        let table: Option<HashMap<&[u8], &Child>> = (n.len() > 32).then(|| n.iter().rev().filter(|x| !computed(x)).map(|x| (&*x.0, &x.1)).collect());
         while (left > 0 || self.mode != Mode::Include)
             && let Some(e) = fields.next()
         {
-            if n.len() > 16 {
-                work::spend(n.len() / 8)?;
-            }
-            let Some((_, ch)) = n.iter().find(|x| *x.0 == *e.key && !computed(x)) else {
+            let found = match &table {
+                Some(t) => {
+                    work::spend(1)?;
+                    t.get(e.key).copied()
+                }
+                None => n.iter().find(|x| *x.0 == *e.key && !computed(x)).map(|x| &x.1),
+            };
+            let Some(ch) = found else {
                 if self.mode != Mode::Include {
                     o.el(&e);
                 }

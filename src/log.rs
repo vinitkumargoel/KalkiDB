@@ -47,6 +47,8 @@ pub use salvage::{Bad, Found, Salvage};
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
+/// A document longer than this is worth a call to the kernel to have it read in one go.
+const LONG: usize = 16 << 10;
 const SLOTS: usize = 8192; // 512 GB
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
@@ -294,6 +296,16 @@ impl Drop for Snap {
     }
 }
 
+/// Somebody reads the files from one end to the other.
+pub struct Through<'a>(&'a Log);
+impl Drop for Through<'_> {
+    fn drop(&mut self) {
+        if self.0.through.fetch_sub(1, SeqCst) == 1 && self.0.large() {
+            self.0.advise(libc::MADV_RANDOM);
+        }
+    }
+}
+
 /// Bytes from..to of a slot, in the window but not in the file.
 struct Part {
     file: Arc<File>,
@@ -340,6 +352,10 @@ pub struct Log {
     gone: AtomicBool,
     /// No other member of a replica set has the data.
     pub alone: AtomicBool,
+    /// The kernel has been told to read single pages.
+    apart: AtomicBool,
+    /// Jobs that read the files from one end to the other, among them the start.
+    through: AtomicUsize,
     /// A file handle that is given up when a program has used up all of its own.
     spare: Mutex<Option<File>>,
     want: Mutex<u64>,
@@ -597,6 +613,8 @@ impl Log {
             has_list: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             alone: AtomicBool::new(true),
+            through: AtomicUsize::new(1),
+            apart: AtomicBool::new(false),
             spare: Mutex::new(File::open("/dev/null").ok()),
             want: Mutex::new(0),
             wake: Condvar::new(),
@@ -900,13 +918,39 @@ impl Log {
             if r == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            // Data that fits in memory is read in larger pieces, so a file cache that was
-            // emptied fills again quickly. Beyond that a miss should cost one page only.
-            if self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).count() as u64 * SEG > self.roomy {
+            if self.through.load(Relaxed) == 0 && self.large() {
+                self.apart.store(true, Relaxed);
                 libc::madvise(at, n, libc::MADV_RANDOM);
             }
         }
         Ok(())
+    }
+    /// Data that fits in memory is read in larger pieces, so a file cache that was emptied fills again quickly. Beyond that a miss
+    /// should cost one page only, except to those who need the other pages too.
+    fn large(&self) -> bool {
+        self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).count() as u64 * SEG > self.roomy
+    }
+    /// Says how the files that are full will be read.
+    fn advise(&self, how: i32) {
+        let _still = self.reading.read().unwrap();
+        self.apart.store(how == libc::MADV_RANDOM, Relaxed);
+        for (slot, s) in self.segs.iter().enumerate() {
+            if s.seq.load(Acquire) != 0 {
+                // SAFETY: a hint about our own reservation.
+                unsafe { libc::madvise(self.addr(slot as u64 * SEG).cast(), SEG as usize, how) };
+            }
+        }
+    }
+    /// From here on, until what this returns is dropped, much will be read in the order it was written.
+    pub fn read_through(&self) -> Through<'_> {
+        if self.through.fetch_add(1, SeqCst) == 0 && self.large() {
+            self.advise(libc::MADV_NORMAL);
+        }
+        Through(self)
+    }
+    /// The start is over, which read everything.
+    pub fn started(&self) {
+        drop(Through(self));
     }
     /// Lays window memory over from..to of a slot that nobody reads yet.
     fn lay(&self, slot: usize, from: u64, to: u64) -> io::Result<()> {
@@ -1001,6 +1045,19 @@ impl Log {
     }
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
+        self.at(off)
+    }
+    /// The same for a record that will be read to its end.
+    #[inline]
+    pub fn whole(&self, off: u64) -> Rec<'_> {
+        let r = self.at(off);
+        if r.data.len() > LONG && self.through.load(Relaxed) == 0 && self.apart.load(Relaxed) {
+            self.prefetch(off, r.data.len() + RHDR);
+        }
+        r
+    }
+    #[inline]
+    fn at(&self, off: u64) -> Rec<'_> {
         // SAFETY: off came from a record written by put() or accepted by valid(). Segments are unmapped only once no
         // index points into them, and index entries are read and followed under the collection's lock.
         unsafe {
@@ -1403,6 +1460,13 @@ impl Log {
         }
         self.push_with(self.push_lock.lock().unwrap(), upto);
     }
+    /// The same, once so many bytes wait for it: until then they take memory.
+    #[inline]
+    pub fn push_from(&self, bytes: u64) {
+        if self.written() - self.pushed.load(Acquire) > bytes {
+            self.push();
+        }
+    }
     pub fn all_pushed(&self) -> bool {
         self.pushed.load(Acquire) >= self.written()
     }
@@ -1798,8 +1862,11 @@ impl Log {
     pub fn prefetch(&self, off: u64, len: usize) {
         let a = off & !4095;
         let len = len.min((SEG - a % SEG) as usize);
-        // SAFETY: advice only, inside one slot of the reservation.
-        unsafe { libc::madvise(self.addr(a).cast(), len, libc::MADV_WILLNEED) };
+        // the kernel reads no more than a few megabytes for one call
+        for at in (0..len).step_by(1 << 20) {
+            // SAFETY: advice only, inside one slot of the reservation.
+            unsafe { libc::madvise(self.addr(a + at as u64).cast(), (len - at).min(1 << 20), libc::MADV_WILLNEED) };
+        }
     }
     /// How many entries the oplog has.
     pub fn entries(&self) -> i64 {

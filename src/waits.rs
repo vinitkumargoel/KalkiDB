@@ -162,6 +162,7 @@ pub struct Wait {
 }
 /// `by`: what doing() said to whoever is in the way. `reads`: it is reading.
 pub fn wait(why: Why, by: u32, reads: bool) -> Wait {
+    crate::turns::leave();
     let w = Wait { why, by: if reads { READS } else { by }, start: Instant::now() };
     SHOWN.with_borrow(|s| s.iter().for_each(|s| *s.0.lock().unwrap() = Some((why, w.by, w.since()))));
     w
