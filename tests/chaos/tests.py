@@ -1009,6 +1009,47 @@ def readers_that_the_log_overtakes(cx):
     return bad
 
 
+@test("Change streams")
+def a_short_wait_does_not_end_work(cx):
+    """maxAwaitTimeMS says how long to wait when there is nothing. While there is something to do, a cursor that waits takes the time it needs, at a router too."""
+    from shards import two_shards
+    rs, one, bad = cx.sharded(args=["--setParameter", "enableTestCommands=1"]), cx.set(1), []
+    c = rs.client()
+    two_shards(rs, c, "app.s")
+    c.app.s.insert_many([{"_id": i, "k": i} for i in range(-20, 30)])
+    slow = {"configureFailPoint": "failCommand", "mode": "alwaysOn", "data": {"failCommands": ["find", "aggregate"], "blockConnection": True, "blockTimeMS": 10}}
+    with c.app.s.watch(full_document="updateLookup", max_await_time_ms=50) as w:
+        w.try_next()
+        [admin(s.primary(), slow) for s in rs.sets[:2]]
+        c.app.s.update_many({}, {"$set": {"v": 1}})
+        got, end = [], time.time() + 20
+        try:
+            while len(got) < 50 and time.time() < end:
+                got += [e["fullDocument"] for e in [w.try_next()] if e]
+        except PyMongoError as e:
+            bad.append(f"the stream: {e}"[:200])
+        [admin(s.primary(), {**slow, "mode": "off"}) for s in rs.sets[:2]]
+    if not bad and sorted(d["_id"] for d in got if d["v"] == 1) != list(range(-20, 30)):
+        bad.append(f"the stream: {len(got)} events, {got[:3]}")
+    no = {"$expr": {"$eq": [{"$sum": {"$map": {"input": {"$range": [0, 200]}, "in": "$$this"}}}, "$i"]}}
+    for where, d in ("router", rs.routers[0].client().app), ("member", one.client().app):
+        d.create_collection("cap", capped=True, size=1 << 24)
+        d.cap.insert_many([{"i": -i} for i in range(20000)])
+        cur = d.command({"find": "cap", "filter": {"$or": [{"i": 0}, {"last": 1}, no]}, "tailable": True, "awaitData": True, "batchSize": 1})["cursor"]
+        try:
+            more = lambda: d.command({"getMore": cur["id"], "collection": "cap", "maxTimeMS": 1})["cursor"]["nextBatch"]
+            seen = more()
+            d.cap.insert_one({"last": 1})
+            end = time.time() + 5
+            while not seen and time.time() < end:
+                seen += more()
+            if [x.get("last") for x in seen] != [1]:
+                bad.append(f"the tailable cursor at a {where}: {seen[:3]}")
+        except PyMongoError as e:
+            bad.append(f"the tailable cursor at a {where}: {e}"[:200])
+    return bad
+
+
 # ---- waiting for transactions
 @test("Transactions")
 def writes_wait_for_transactions(cx):
