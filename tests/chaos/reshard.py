@@ -313,13 +313,18 @@ def an_update_of_all_while_pieces_move(cx):
     rs.admin({"shardCollection": "app.u", "key": {"_id": 1}})
     for at in (500, 1000, 1500):
         rs.admin({"split": "app.u", "middle": {"_id": at}})
-    c.app.u.insert_many([{"_id": i, "x": 0} for i in range(n)])
+    with c.start_session() as first:
+        c.app.u.insert_many([{"_id": i, "x": 0} for i in range(n)], session=first)
+        after = first.cluster_time
 
     def update(s, c, R, i):
-        with c.start_session() as x, x.start_transaction(read_concern=ReadConcern(R.choice(["local", "snapshot"]))):
+        with c.start_session() as x:
+            x.advance_cluster_time(after)  # the other router may not have heard of the documents, and choose a snapshot from before
+            x.start_transaction(read_concern=ReadConcern(R.choice(["local", "snapshot"])))
             got = c.app.u.update_many({}, {"$inc": {"x": 1}}, session=x).matched_count
             if got != n:
                 s.bad.append(f"an update met {got} of {n} documents")
+            x.commit_transaction()
 
     s = Crowd(cx, rs, [(update, 4)], fine={112, 246, 251, 239, 13388, 314})
     end = time.time() + cx.seconds

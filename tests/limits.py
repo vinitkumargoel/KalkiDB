@@ -96,7 +96,7 @@ def heavy():
     s.end()
 
 def neighbours():
-    s = Server("--replSet", "rs"); c = s.set_(); d = c.t; d.a.insert_many([{"_id": i, "x": i} for i in range(3000)])
+    s = Server("--replSet", "rs"); c = s.set_(); d = c.t; d.a.insert_many([{"_id": i, "x": i} for i in range(3000)]); d.b.insert_one({})
     # many queries that never end
     look = lambda op: {"$lookup": {"from": "a", "let": {"v": "$x"}, "pipeline": [{"$match": {"$expr": {"$lt": [{op: ["$x", "$$v"]}, -1]}}}], "as": "r"}}
     crowd = [threading.Thread(target=timed, args=(lambda: list(d.a.aggregate([look("$add"), look("$multiply")] * 3, maxTimeMS=12000)),)) for _ in range(150)]; [t.start() for t in crowd]; time.sleep(2)
@@ -158,9 +158,10 @@ def files():
         check(all(e["n"] == e["_id"] for e in d.c.find({}, {"n": 1})) and not d.d.count_documents({"v": 1}), f"{name}: wrong or old documents"); x.end()
     # damage to a server that runs
     s.start(); d = s.client().t; os.truncate(f"{base}/{segs[0]}", 1 << 20); timed(lambda: list(d.c.find())); time.sleep(1)
-    check(not s.alive() and segs[0] in s.text()[-2000:], f"a file cut while running: {s.text()[-300:]}"); s.alive() and s.stop(9); s.clear()
-    s = Server(); d = s.client().t; d.c.insert_one({}); shutil.rmtree(s.dir); got = [timed(lambda: d.get_collection("c", write_concern=WriteConcern(1, j=True)).insert_one({}).inserted_id)[0] for _ in range(20)]
-    time.sleep(1); check(not s.alive(), f"the folder is gone and writes go on: {got[-1]}"); s.alive() and s.stop(9); s.clear()
+    check(not s.alive() and "cut short" in s.text(), f"a file cut while running: {s.text()[-300:]}"); s.alive() and s.stop(9); s.clear()
+    s = Server(); d = s.client().t; d.c.insert_one({}); shutil.rmtree(s.dir); got = 0
+    while got < 20 and s.alive(): got += 1; timed(lambda: d.get_collection("c", write_concern=WriteConcern(1, j=True)).insert_one({}).inserted_id); time.sleep(.1)
+    check(not s.alive(), f"the folder is gone and {got} writes went on"); s.alive() and s.stop(9); s.clear()
 
 def users():
     # who restores users with mongorestore stays signed in
