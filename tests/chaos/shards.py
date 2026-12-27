@@ -675,7 +675,7 @@ def two_shards(rs, c, name):
     rs.admin({"shardCollection": name, "key": {"k": 1}})
     rs.admin({"split": name, "middle": {"k": 0}})
     on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
-    rs.admin({"moveChunk": name, "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
+    rs.admin({"moveChunk": name, "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0", "_waitForDelete": True})
 
 
 @test("Sharding")
