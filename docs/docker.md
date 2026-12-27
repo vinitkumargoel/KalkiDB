@@ -96,8 +96,13 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "sandpiperdb:27017" }] })
 
 ## Look after it
 
-- **Is it well?** `docker ps` says `healthy` when the server answers. A server that hangs becomes `unhealthy` after about 90 seconds. Docker only reports that and restarts nothing for it.
+- **Is it well?** `docker ps` says `healthy` when the server answers. A server that hangs becomes `unhealthy` after about 90 seconds.
   A long start, with much data to check, shows as `starting`.
+- **Restart it when it hangs.** Docker restarts a server that crashes, but only reports one that hangs. This line in root's `crontab -e` does the rest:
+
+  ```
+  * * * * * docker ps -q -f name=^sandpiperdb$ -f health=unhealthy | xargs -r docker restart -t 10
+  ```
 - **Log:** `docker logs sandpiperdb`.
 - **Back up** while it runs. The name has to begin with `backup`:
 
@@ -118,12 +123,19 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "sandpiperdb:27017" }] })
 - **Update:** make a backup, change the version in `compose.yaml`, then `docker compose pull && docker compose up -d`. The database is away for as long as a start takes.
   To go back, name the old version again; [limits.md](limits.md#data-and-memory) says when older versions can read the data.
 
+## Known faults of 0.1.0
+
+- **It can freeze for good** when a collection is renamed, replaced with `$out` or turned into a capped one after about 130,000 documents have been deleted. It did in 2 of 6 runs made to
+  provoke it. Only a kill ends it, and nothing that was confirmed is lost. Avoid these commands until 0.1.1, and set up the restart above. `docker stop` waits for its full time and then kills.
+- **A damaged document** can keep the server from starting again, even after it was replaced as the log says. Keep [backups](backups.md).
+
 ## What is in it, and why
 
 - **Base:** [distroless](https://github.com/GoogleContainerTools/distroless) Debian 13 with glibc, time zones and certificate authorities. Without a shell or package manager there is little
   to attack and to update. A static program in an empty image would be 8 MB smaller, but the server uses glibc's settings for its memory, and glibc can't look up host names well in static programs.
 - **User:** never root, and it needs no capability and no writable file system but `/data`.
-- **Health check:** a program of our own ([docker/health.rs](../docker/health.rs)) that says hello to the server, since there is no shell or client to do it.
+- **Health check:** a program of our own ([docker/health.rs](../docker/health.rs)), since there is no shell or client to do it. It sends the first step of a sign-in, for which the
+  server has to look into its data. With `--tlsMode requireTLS` it only sees whether the server still takes connections.
 - **Fixed base images:** the Dockerfile names them by digest, so that a build can be repeated. Dependabot proposes newer ones each month.
 - **Published images** carry a list of their parts (SBOM) and say which commit they were built from:
   `docker buildx imagetools inspect ghcr.io/vinitkumargoel/sandpiperdb:0.1.0 --format '{{json .Provenance}}'`.
