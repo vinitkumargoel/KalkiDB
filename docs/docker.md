@@ -65,7 +65,7 @@ and `--auth`. Don't repeat these: the server refuses an option that comes twice.
 - **Data** is in `/data`. Always name a volume for it. A directory of the machine works too, after `chown 65532:65532`.
 - **Memory:** the server goes by the container's limit. Documents stay on disk, in the system's cache, but [indexes must fit in memory](limits.md#data-and-memory).
   Give it 512 MB or more: with 128 MB, one very large insert after heavy queries could end the server in our tests.
-- **With a single core**, add `--threads 4`. Otherwise a disk that stands still for a moment silences the whole server.
+- **With a single core**, leave `--threads` alone: with one thread, a disk that stands still for a moment silences the whole server. [small-servers.md](small-servers.md) tells what 1 core and 1 GB can do.
 - **Ports:** Docker opens published ports past the machine's firewall (`ufw`). Keep `127.0.0.1:` in front of them unless other machines need the database, and then use TLS.
 - **Without a first user** nobody can sign in, because the image has no shell or `mongosh` to make one with. So set the two `SANDPIPERDB_ROOT_` variables.
 
