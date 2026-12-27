@@ -84,7 +84,8 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 - A read at a time for which there is a promise waits until it is known what came of it, so a transaction appears on all shards at once.
 - **Snapshot reads** of a chunk that has moved since go to the shard that had it at that time.
 - **Change streams** follow every shard and the list of shards, and give events in the order of their times. An event waits until no shard can have an earlier
-  one; a shard where nothing happens is asked to let its clock go on.
+  one; a shard where nothing happens is asked to let its clock go on, which takes an empty entry in its oplog, one in 10 ms at most. For
+  `fullDocument: "updateLookup"` the router asks for the documents of up to 256 updates at once.
 
 ## What must always hold
 
