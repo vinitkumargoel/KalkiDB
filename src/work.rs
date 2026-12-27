@@ -4,8 +4,7 @@
 use crate::err::*;
 use crate::fail;
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Instant;
 
@@ -51,6 +50,8 @@ thread_local! {
     static VARIES: Cell<bool> = const { Cell::new(false) };
     /// It is counted in ROUND.
     static ROUNDS: Cell<bool> = const { Cell::new(false) };
+    /// How often something was worked out that may be different the next time.
+    static CHANCES: Cell<u64> = const { Cell::new(0) };
     /// Counts the commands this thread has started, from a number of the thread's own.
     static SERIAL: Cell<u64> = Cell::new(THREADS.fetch_add(1 << 40, Relaxed));
 }
@@ -105,6 +106,7 @@ pub fn varied() -> bool {
 }
 pub fn vary() {
     VARIES.set(true);
+    chance();
 }
 type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
@@ -251,6 +253,15 @@ pub fn aside<T>(most: std::time::Duration, f: impl FnOnce() -> T) -> T {
     ENDS.set(was.1);
     r
 }
+/// Something gives a value that may be another one the next time, though it is asked the same: chance, a clock, a script.
+#[inline]
+pub fn chance() {
+    CHANCES.set(CHANCES.get() + 1);
+}
+/// How often that was so in this thread.
+pub fn chances() -> u64 {
+    CHANCES.get()
+}
 /// Tells commands apart.
 pub fn serial() -> u64 {
     SERIAL.get()
@@ -354,6 +365,39 @@ fn stopped() -> Res<()> {
 
 const MEMORY: i32 = 292;
 const FULL: &str = "The server has too little memory left for this operation; try again when fewer large ones are running.";
+
+/// Long replies that pool threads put together just now, or that leave without a pause. Each takes tens of MB, so only two
+/// at once for each processor: with more, none would be done sooner.
+static BULKY: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+pub struct Bulky;
+thread_local! {
+    static MINE: RefCell<Option<Bulky>> = const { RefCell::new(None) };
+}
+impl Drop for Bulky {
+    fn drop(&mut self) {
+        *BULKY.0.lock().unwrap() -= 1;
+        BULKY.1.notify_one();
+    }
+}
+/// Waits for the turn to put a long reply together, which lasts until handed() and what it gives is dropped. Not to be called
+/// with a lock held.
+pub fn bulky() -> Res<()> {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    let most = *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| 2 * n.get()));
+    let mut n = BULKY.0.lock().unwrap();
+    while *n >= most {
+        n = BULKY.1.wait_timeout(n, std::time::Duration::from_millis(100)).unwrap().0;
+        look()?;
+    }
+    *n += 1;
+    drop(n);
+    MINE.set(Some(Bulky));
+    Ok(())
+}
+/// The reply is complete.
+pub fn handed() -> Option<Bulky> {
+    MINE.take()
+}
 /// Largest value an expression may make on its way to a result.
 pub const MAX_VALUE: usize = 64 << 20;
 /// What one stage of a pipeline may hold.

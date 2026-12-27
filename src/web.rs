@@ -643,6 +643,7 @@ fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> 
         let mut o = vec![];
         waits::resume(&held);
         let r = handle(srv, sess, stats, &m, true, until, &mut o);
+        drop(crate::work::handed());
         if !matches!(r, Outcome::Later(..)) {
             waits::released(&held);
         }
@@ -655,7 +656,7 @@ fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> 
                 until = Some(t);
                 continue;
             }
-            Outcome::Offload | Outcome::Close => return None,
+            Outcome::Offload | Outcome::Packs(..) | Outcome::Close => return None,
         };
         // nobody may hear of a write before it is safe
         srv.db.log.push();

@@ -416,7 +416,8 @@ def works(x):
 
 def leave():
     c = client(); c.t.c.insert_many([{"_id": i, "a": i} for i in range(20000)])
-    slow = {"aggregate": "c", "pipeline": [{"$lookup": {"from": "c", "pipeline": [{"$match": {"$expr": {"$eq": ["$a", -1]}}}], "as": "x"}}, {"$count": "n"}], "cursor": {}, "$db": "t"}
+    # each document has to go through all others: their sum can't be looked up
+    slow = {"aggregate": "c", "pipeline": [{"$lookup": {"from": "c", "let": {"b": "$a"}, "pipeline": [{"$match": {"$expr": {"$eq": [{"$add": ["$a", "$$b"]}, -1]}}}], "as": "x"}}, {"$count": "n"}], "cursor": {}, "$db": "t"}
     socks = [raw() for _ in range(40)]
     for s in socks: s.sendall(msg(slow))
     time.sleep(.5); busy = lambda: sum("aggregate" in str(o.get("command")) for o in c.admin.command("currentOp")["inprog"]); n = busy(); check(n >= 30, f"{n} running")
