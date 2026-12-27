@@ -433,14 +433,6 @@ def limits_behind_other_stages_reach_the_shards(cx):
     return bad
 
 
-def two_shards(rs, c, name):
-    """A collection with key k: what is below 0 on one shard, the rest on the other."""
-    rs.admin({"shardCollection": name, "key": {"k": 1}})
-    rs.admin({"split": name, "middle": {"k": 0}})
-    on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
-    rs.admin({"moveChunk": name, "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
-
-
 @test("Sharding")
 def shards_send_only_the_fields_that_a_group_reads(cx):
     """A $group that only the router can do gets the fields it reads and no others, and answers what it does with whole documents."""
@@ -507,6 +499,14 @@ def shards_send_only_the_fields_that_a_group_reads(cx):
         if (found := [d.get("g") for d in got]) != [7]:
             bad.append(f"{what} of a document that has a field twice: g is {found}")
     return bad
+
+
+def two_shards(rs, c, name):
+    """A collection with key k: what is below 0 on one shard, the rest on the other."""
+    rs.admin({"shardCollection": name, "key": {"k": 1}})
+    rs.admin({"split": name, "middle": {"k": 0}})
+    on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
+    rs.admin({"moveChunk": name, "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
 
 
 @test("Sharding")
