@@ -726,6 +726,31 @@ def a_moment_shows_nothing_undone(cx):
     return bad
 
 
+@test("Replication")
+def two_who_stand_at_the_same_moment(cx):
+    """The primary is cut off, and the other two, far from each other, stand at once and vote for themselves. They must not go on like that."""
+    rs, bad = cx.set(3), []
+    far = apart(rs, 0.1)
+    for turn in range(3):
+        old = rs.wait_healthy()
+        rest = [s for s in rs.servers if s is not old]
+        time.sleep(1)  # until both know the new primary's configuration: nobody votes for one with an older one
+        for s in rest:
+            s.raw({"replSetFreeze": 60})
+        rs.net.split([old], [far[s] for s in rest])
+        rs.net.split(rest, [far[old]])
+        time.sleep(2.5)  # until both have done without a primary for longer than they are patient
+        term, start = max(s.raw({"replSetGetStatus": 1})["term"] for s in rest), time.time()
+        ts = [threading.Thread(target=s.raw, args=({"replSetFreeze": 0},)) for s in rest]
+        [t.start() for t in ts]
+        try:
+            new = rs.primary(15, among=rest)
+            cx.note.append(f"{time.time() - start:.1f} s, {new.raw({'replSetGetStatus': 1})['term'] - term} terms")
+        except RuntimeError as e:
+            bad.append(f"turn {turn}: {e}")
+        rs.net.heal()
+
+
 OPEN = 1 << 16  # the flag of a message that may get several answers
 
 

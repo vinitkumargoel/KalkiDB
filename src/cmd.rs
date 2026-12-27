@@ -2773,7 +2773,8 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     // for a cursor that waits for more, the time limit is how long
     let wait = get(cx.body, b"maxTimeMS").and_then(|e| e.as_i64()).filter(|n| *n > 0).map(|n| Duration::from_millis(n as u64));
     if cur.waits {
-        cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
+        // with other members that rings those who wait, this command too, and happens after each flush anyway
+        cx.srv.repl.iter().filter(|r| !r.several()).for_each(|r| r.commit(cx.srv));
         cx.run.deadline = None;
         work::until(None); // or a moment's delay ends the cursor
     } else if let Some(left) = cur.left {
@@ -2832,7 +2833,8 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cur.used = Instant::now();
         cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
         let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
-        let waits = cx.nret == 0 && cur.waits && !tells;
+        // (the shard of a router's tailable cursor has waited this long already)
+        let waits = cx.nret == 0 && cur.waits && !tells && !matches!(cur.kind, Kind::Far(..));
         let place = match &cur.kind {
             Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
             _ => stands.map(|(c, ver)| Place::Tail(c, ver)),

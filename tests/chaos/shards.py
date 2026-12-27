@@ -1236,7 +1236,7 @@ def limits_behind_other_stages_reach_the_shards(cx):
 
 @test("Sharding")
 def shards_send_only_the_fields_that_a_group_reads(cx):
-    """A $group that only the router can do gets the fields it reads and no others, and answers what it does with whole documents."""
+    """A $group that only the router can do, a $facet or a $bucketAuto gets the fields it reads and no others, and answers what it does with whole documents."""
     import bson
     from bson.raw_bson import RawBSONDocument
 
@@ -1302,6 +1302,26 @@ def shards_send_only_the_fields_that_a_group_reads(cx):
     for what, got in (("find", at.find(me, a_g)), ("$project", at.aggregate([{"$match": me}, {"$project": a_g}])), ("$group", at.aggregate([{"$match": me}, group(g={"$first": "$g"}, a={"$push": "$a"})]))):
         if (found := [d.get("g") for d in got]) != [7]:
             bad.append(f"{what} of a document that has a field twice: g is {found}")
+
+    # $facet and $bucketAuto answer as they do for a collection that is not sharded, to the order of the fields
+    c.app.u.insert_one(RawBSONDocument((len(two) + 5).to_bytes(4, "little") + two + b"\0"))
+    push, count = {"$push": "$b"}, [{"$count": "n"}]
+    facet = lambda **f: {"$facet": f}
+    auto = {"$bucketAuto": {"groupBy": "$g", "buckets": 3, "output": {"f": push, "a": {"$push": "$a"}}}}
+    stored = [{"$match": {"g": {"$lt": 4}}}, {"$project": {"b": 1, "a.x": 1}}]
+    index = {"$unwind": {"path": "$a.x", "includeArrayIndex": "b"}}
+    added = {"$addFields": {"g": {"$add": ["$g", 1]}, "b": "$k"}}
+    shown = facet(p=[{"$project": {"k": 1, "g": 1, "b": 1, "t": 1}}], s=[{"$sortByCount": "$g"}])
+    for narrow, stages in ((True, [by("k"), facet(n=count, f=[group(f=push), {"$sort": {"_id": 1}}], p=stored)]), (True, [by("k"), auto]),
+                           (False, [by("k"), facet(e=[], n=count)]), (False, [by("k"), facet(r=[group(f={"$push": "$$ROOT"})], n=count)]),
+                           (False, [index, by("k"), shown]), (False, [added, by("k"), shown]), (True, [index, by("k"), facet(f=[group(f=push)])]),
+                           (None, [{"$match": me}, facet(p=[{"$project": a_g}], f=[group(a={"$push": "$a"})])]), (None, [{"$match": me}, auto])):
+        got, want = ([bson.encode(d) for d in c.app[name].aggregate(stages)] for name in ("g", "u"))
+        if got != want:
+            bad.append(f"{stages}: {str([bson.decode(d) for d in got])[:200]}, unsharded {str([bson.decode(d) for d in want])[:200]}")
+        n = [] if narrow is None else sent(stages)
+        if not all(0 < x < 100000 if narrow else x > 500000 for x in n):
+            bad.append(f"{stages}: the shards sent {n} bytes, whole documents have 600000 each")
     return bad
 
 
