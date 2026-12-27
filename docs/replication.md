@@ -53,7 +53,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   as at a start. For that, a cleaned segment is deleted only once the copies made from it are committed, and older catalogs are kept as long.
   What was cut is saved under `rollback/`, as MongoDB does.
 - **First sync:** the new member copies every document while writes go on, then the log since the copy began. Records say which version of which record
-  they are, so applying some twice does no harm.
+  they are, so applying some twice does no harm. The documents are as they were when the copy ended, so the member can't go back to an earlier
+  place: if the source has to undo changes from before that, the member copies everything again by itself.
 
 - **Places** in the log are ordered by term, then optime, as after a failover the clocks need not agree. Each message between members carries the
   sender's term; a primary that hears of a later one steps down before it does anything else.
