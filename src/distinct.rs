@@ -10,6 +10,8 @@ use crate::store::{Coll, Data, Db};
 
 pub struct Leap {
     name: String,
+    /// The number of that index: another may get its name.
+    born: u64,
     ranges: Vec<Range>,
     /// Which of the index's fields is asked for.
     n: usize,
@@ -48,7 +50,7 @@ pub fn leap(c: &Coll, plan: &Plan, filter: &M, key: &str, run: &mut Run) -> Res<
         return Ok(None);
     }
     let first = |m: &M| matches!(m, M::Path(p, _) if p.s == i.def.key[0].0.s);
-    let l = Leap { name: i.def.name.clone(), ranges: ranges.clone(), n, exact: all.iter().all(first) };
+    let l = Leap { name: i.def.name.clone(), born: i.born, ranges: ranges.clone(), n, exact: all.iter().all(first) };
     let access = Access::Index { name: l.name.clone(), ranges, skip: 0, back: false, dedup: false, covered: true, on_key: None, key_doc: i.def.key_doc.clone() };
     run.plan = access.summary().replacen("IXSCAN", "DISTINCT_SCAN", 1);
     let p = Plan { access, sorted: true, near: None, rivals: false, lead: None, other: None };
@@ -102,7 +104,7 @@ impl Leap {
         Ok(())
     }
     fn some(&self, db: &Db, d: &Data, m: &M, run: &mut Run, (r, at): (&mut usize, &mut Vec<u8>), f: &mut dyn FnMut(&El) -> Res<bool>) -> Res<bool> {
-        let Some(i) = d.idx.iter().find(|i| i.def.name == self.name) else { return err(KILLED, format!("query plan killed :: index '{}' dropped", self.name)) };
+        let Some(i) = d.ready().find(|i| i.born == self.born) else { return err(KILLED, format!("query plan killed :: index '{}' dropped", self.name)) };
         let t = &i.tree;
         let (mut key, mut next, mut val) = (vec![], vec![], vec![]);
         let mut p = t.seek(at);
