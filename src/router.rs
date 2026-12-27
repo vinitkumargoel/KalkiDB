@@ -353,6 +353,9 @@ impl Arm {
     }
     fn load(&mut self, d: &[u8], sort: &By) -> Res<()> {
         let c = opt_doc(d, "cursor");
+        if opt_bool(d, "_varies", false) {
+            work::vary();
+        }
         self.id = opt_int(c, "id", 0);
         self.buf.clear();
         self.pos = 0;
@@ -1180,6 +1183,9 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
                     Some(v) => {
                         coll = opt_str(v.v, "ns").and_then(|n| n.split_once('.')).map_or("", |x| x.1).into();
                         let mut all: Vec<Vec<u8>> = get(v.v, b"pipeline").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect();
+                        if all.iter().any(|s| agg::fickle(s)) {
+                            work::vary();
+                        }
                         all.append(&mut p);
                         p = all;
                     }

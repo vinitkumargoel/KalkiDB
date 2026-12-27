@@ -493,6 +493,9 @@ fn main() {
     let end = net::serve(srv, &bind, threads, parsed);
     own_dir.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
     if let Err(e) = end {
+        if e.raw_os_error() == Some(libc::EAGAIN) {
+            fail("no more threads can be started: allow this user or container more of them (ulimit -u, TasksMax, pids limit)");
+        }
         fail(format!("{bind}:{port}: {e}"));
     }
 }

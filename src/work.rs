@@ -47,6 +47,8 @@ thread_local! {
     static KEPT: Cell<usize> = const { Cell::new(0) };
     /// It ends when it takes too much memory. Work that has to be finished does not.
     static CAPPED: Cell<bool> = const { Cell::new(false) };
+    /// The command read a view that may show something else each time.
+    static VARIES: Cell<bool> = const { Cell::new(false) };
     /// It is counted in ROUND.
     static ROUNDS: Cell<bool> = const { Cell::new(false) };
     /// Counts the commands this thread has started, from a number of the thread's own.
@@ -98,6 +100,12 @@ pub fn strict() -> bool {
 pub fn set_strict(on: bool) {
     STRICT.set(on);
 }
+pub fn varied() -> bool {
+    VARIES.get()
+}
+pub fn vary() {
+    VARIES.set(true);
+}
 type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
 /// Starts the account of a command. Any of the flags ends it early.
@@ -111,6 +119,7 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
     LONE.set(false);
     STRICT.set(false);
     CAPPED.set(false);
+    VARIES.set(false);
     end();
     ENDS.set((deadline, flags));
     SERIAL.set(SERIAL.get() + 1);

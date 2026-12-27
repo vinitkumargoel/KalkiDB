@@ -151,6 +151,14 @@ impl Conn {
     fn unsent(&self) -> bool {
         matches!(&self.line, Line::Tls(s) if s.unsent())
     }
+    /// Is the next thing it sends a part of its greeting?
+    fn greets(&self) -> bool {
+        match &self.line {
+            Line::New => true,
+            Line::Plain => false,
+            Line::Tls(s) => s.greets(),
+        }
+    }
     /// Has the other side closed? Looks without taking any input.
     fn left(&self) -> bool {
         matches!(self.sock.peek(&mut [0]), Ok(0))
@@ -1261,6 +1269,7 @@ impl Loop {
                 return Ok(());
             }
             busy.fetch_add(1, SeqCst);
+            let mut greeted = Duration::ZERO;
             for ev in ready {
                 let (token, bits) = (ev.u64, ev.events as i32);
                 match token {
@@ -1269,6 +1278,14 @@ impl Loop {
                         // the listener stays ready while still more are waiting
                         let l = &listeners[(token - LISTENER) as usize];
                         _ = (0..ACCEPTS).all(|_| accept(l, &self.all, &self.srv));
+                    }
+                    fd if self.srv.tls.is_some() && self.conns.get(fd as usize).is_some_and(|c| c.as_ref().is_some_and(|c| c.greets())) => {
+                        // after an outage hundreds come back at once: those who are in come first, and the rest is ready again next time
+                        if greeted < TURN {
+                            let since = Instant::now();
+                            self.event(fd as usize, bits);
+                            greeted += since.elapsed();
+                        }
                     }
                     fd => self.event(fd as usize, bits),
                 }
