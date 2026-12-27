@@ -1626,7 +1626,13 @@ impl Db {
         let (used, live) = self.log.usage(&held);
         // one marker for each unused record id is enough
         let markers: u64 = self.log.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).map(|s| s.tomb.load(Relaxed) as u64).sum();
-        let needed = if markers > MARKERS { self.cat.read(None).unwrap().colls.values().map(|c| c.read().ids.spare() as u64 * crate::log::MARKER).sum() } else { u64::MAX };
+        let needed = if markers > MARKERS {
+            // (without the catalog: whoever renames a collection has that locked and waits for the catalog)
+            let all: Vec<Arc<Coll>> = self.cat.read(None).unwrap().colls.values().cloned().collect();
+            all.iter().map(|c| c.read().ids.spare() as u64 * crate::log::MARKER).sum()
+        } else {
+            u64::MAX
+        };
         let mut best: Option<(f64, usize)> = None;
         let mut oldest = (u64::MAX, 0);
         for (i, s) in self.log.segs.iter().enumerate() {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that what eleven tests made to break the server have found stays fixed: wrong answers, queries that never end, neighbours
 that wait, memory and disk that grow without need, and damaged files.
-usage: limits.py <server binary> <free port> [section]...      sections: answers heavy neighbours grow files users
+usage: limits.py <server binary> <free port> [section]...      sections: answers heavy neighbours cleaner grow files users
 Uses up to 3 ports from the given one on, 8 GB of disk and up to 3 GB of memory. `tests/chaos/` has those for clusters."""
 import os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 import bson, pymongo
@@ -119,6 +119,25 @@ def neighbours():
     check(n.worst < 1, f"beside 150 clients that change one array: {n.worst:.2f} s")
     s.end()
 
+def cleaner():
+    # collections are renamed and replaced while the cleaner looks for a file to empty: both need the catalog and the collections
+    s = Server(); d = s.client().t; d.old.insert_many([{"_id": i} for i in range(400000)]); d.old.delete_many({}); d.few.insert_many([{"_id": i} for i in range(20)])
+    for i in range(500): d[f"c{i}"].insert_one({})
+    end = time.time() + 10; last = [time.time()] * 6
+    def client(w):
+        d = s.client().t; d[f"a{w}"].insert_one({})
+        while time.time() < end:
+            try:
+                if w < 2: d.command("compact", "old", force=True)
+                elif w == 2: d.few.aggregate([{"$out": "out"}])
+                else: d[f"a{w}"].rename(f"b{w}"); d[f"b{w}"].rename(f"a{w}")
+            except PyMongoError: return
+            last[w] = time.time()
+    crowd = [threading.Thread(target=client, args=(w,), daemon=True) for w in range(6)]; [t.start() for t in crowd]; [t.join(max(0, end + 5 - time.time())) for t in crowd]
+    froze = any(t.is_alive() for t in crowd); check(not froze and min(last) > end - 2, f"renaming beside the cleaner: the last answers came {[round(end - x, 1) for x in last]} s before the end")
+    if froze: s.stop(9); s.clear()
+    else: s.end()
+
 def grow():
     # a queue beside old data that nobody changes: markers for deleted documents
     s = Server(); c = s.client(); d = c.t; old = [{"_id": i, "p": os.urandom(1000)} for i in range(100000)]; d.old.insert_many(old); docs = [{"_id": i} for i in range(20000)]
@@ -177,7 +196,7 @@ def users():
     c.admin.command({"_mergeAuthzCollections": 1, "tempUsersCollection": "admin.tempusers", "drop": False, "db": ""})
     got = timed(lambda: c.t.x.insert_one({}).acknowledged)[0]; check(got is True, f"signed out after a restore of users: {got}"); s.end()
 
-for name, f in {"answers": answers, "heavy": heavy, "neighbours": neighbours, "grow": grow, "files": files, "users": users}.items():
+for name, f in {"answers": answers, "heavy": heavy, "neighbours": neighbours, "cleaner": cleaner, "grow": grow, "files": files, "users": users}.items():
     if wanted and name not in wanted: continue
     before, t = (bad, done), time.time(); servers.clear()
     try: f()
