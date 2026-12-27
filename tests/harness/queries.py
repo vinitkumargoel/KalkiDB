@@ -53,6 +53,8 @@ QUERIES = [
     ("$project with arithmetic", [], agg({"$project": {"v": {"$multiply": ["$price", {"$add": ["$n", 1]}]}}}, {"$match": {"v": -1}})),
     ("$sort and $limit", [], agg({"$sort": {"price": -1}}, {"$limit": 10})),
     ("$lookup by _id", [], agg({"$limit": 5000}, {"$lookup": {"from": "small", "localField": "n", "foreignField": "_id", "as": "r"}}, {"$match": {"r": []}})),
+    ("$lookup without an index", [], agg({"$limit": 2000}, {"$lookup": {"from": "small", "localField": "n", "foreignField": "k", "as": "r"}}, {"$match": {"r": []}})),
+    ("$lookup, the same for all", [], agg({"$limit": 2000}, {"$lookup": {"from": "small", "pipeline": [{"$match": {"parent": 7}}], "as": "r"}}, {"$match": {"r": []}})),
     ("$graphLookup", [], agg({"$limit": 200}, {"$graphLookup": {"from": "small", "startWith": "$n", "connectFromField": "parent", "connectToField": "_id", "as": "r"}}, {"$count": "c"})),
     ("$facet", [], agg({"$facet": {"a": [{"$group": {"_id": "$city"}}], "b": [{"$count": "c"}]}})),
     ("$group by a computed date, with sums of numbers", [], agg({"$set": {"k": {"$cond": [{"$lt": ["$t", START + datetime.timedelta(days=9)]}, 1, {"$cond": [{"$lt": ["$t", START + datetime.timedelta(days=20)]}, 2, 3]}]}}}, {"$group": {"_id": "$k", "s": {"$sum": {"$subtract": ["$u", "$n"]}}, "c": {"$sum": {"$cond": [{"$gt": ["$n", 500]}, 1, 0]}}}})),

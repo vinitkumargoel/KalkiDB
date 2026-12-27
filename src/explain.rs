@@ -551,6 +551,7 @@ impl Tree<'_> {
             Access::Index { name, back, ranges, .. } if clustered && name == "_id_" => direct(if matches!(&ranges[..], [(lo, _)] if lo.is_empty()) { "COLLSCAN" } else { "CLUSTERED_IXSCAN" }, *back),
             Access::Ids(v) if clustered => direct(if v.len() == 1 { "EXPRESS_CLUSTERED_IXSCAN" } else { "CLUSTERED_IXSCAN" }, false),
             Access::Scan { back } => direct("COLLSCAN", *back),
+            Access::Records(_) => direct("COLLSCAN", false),
             Access::Ids(v) => {
                 let (scan, left) = self.ids(v, filter);
                 self.fetch(&left, scan)

@@ -766,7 +766,7 @@ fn lookup(e: &El, at: &At) -> Res<Stage> {
     meta::place(&mut pipe, asked);
     let far = far(given);
     let memo = far.as_ref().filter(|_| !given.is_some_and(|p| fickle(p.v))).map(|_| Default::default());
-    Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to, far, table: Default::default(), memo })))
+    Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to, far, memo })))
 }
 /// A pipeline on another collection, which may only be left out when the pipeline brings its own documents.
 fn nested(stage: &str, p: &El, from: Option<&str>, at: &At, part: In) -> Res<Vec<Stage>> {
