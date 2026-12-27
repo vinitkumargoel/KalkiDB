@@ -27,7 +27,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
 | `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |
 | `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
-| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
+| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory |
 | `tests/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |
 | `tests/upgrade.py` | another version opens the same data, and then the first one again: documents, indexes, users, the oplog, resume tokens and repeated writes, also after kills, with old backups, and with three members that change one by one. `--kept` does it with the data in `tests/versions/`, which each version has left |
 | `tests/faults.py` | faults that once hid damage, lost confirmed writes or kept a server from starting: damaged records, a catalog or a segment that was not flushed, unreadable pages, memory running out, a first copy that never ended |
@@ -48,6 +48,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/parallel.py` | random pipelines read by several threads must answer, to the byte, what one thread does, also beside writers |
 | `tests/shares.py` | many large sorts and groups at once with little memory must all get their answers, also when the indexes have taken what they may |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
+| `tests/streams.py` | many change streams that wait must be told of exactly what concerns them, and soon, while writers drop, rename and commit; also with three members, or `--on cluster` while chunks move |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |
 | `tests/drivers/run.py` | the same program with eight of MongoDB's drivers and mongoose, and with old versions of three of them ([more](../tests/drivers/README.md)) |
