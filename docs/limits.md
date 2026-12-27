@@ -69,11 +69,12 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **A damaged file** is noticed at a start, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
 - **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space is free a few seconds after it
   ends. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
+  Each read by an index in it also looks at every document that others have deleted since, or given other keys in any index.
 
 ## Crowds
 
 What a 4-core machine with 16 GB does when far more is asked of it than it can do. Nothing here stops the server or loses a write.
-  Each read by an index in it also looks at every document that others have deleted since, or changed so that some index has other keys for it.
+
 - **128 commands at a time** may work for long or wait, of which 32 may use one collection. Status commands, `killOp` and those that end a
   transaction come first. Others wait until one ends, so set `maxTimeMS` on queries that users can start: it counts while they wait too.
 - **Long commands take turns** once there are more than two for each core, so short ones beside them wait less. Beside 128 of the worst queries we know, a read by `_id`
