@@ -17,15 +17,13 @@ const LONG: Duration = Duration::from_millis(50);
 const JAM: u64 = 20;
 /// So long a long job waits behind everyone else. Then it stands in line with them, or readers that keep coming could hold it up forever.
 const LAST: Duration = Duration::from_millis(100);
-/// So long a reader waits behind the writers. If one of them has had the lock meanwhile, the reader then goes before those that come
-/// after, or it would hardly ever get in where many clients keep changing something. Those that a writer has gone before are never
-/// more than were waiting at the time, so readers that keep coming do not hold up the writers in turn.
-const POLITE: Duration = Duration::from_millis(4);
-/// The more readers wait, the longer each of them does: by so much for each, up to HUNGRY. So together they stop the writers no
-/// more often than a few readers would, for each stop costs the writers the time that all of those readers take.
-const SHARE: Duration = Duration::from_micros(1500);
-/// So long waits a reader that no writer has gone before, as the first writer still waits for other readers to leave. Nobody
-/// waits longer.
+/// So long a reader waits behind the writers when only a FEW readers wait. If two of them have begun meanwhile, the reader then goes
+/// before those that come after, or it would hardly ever get in where many clients keep changing something. Those that writers have
+/// gone before are never more than were waiting at the time, so readers that keep coming do not hold up the writers in turn.
+const POLITE: Duration = Duration::from_millis(6);
+const FEW: u32 = 8;
+/// The same when more readers wait, for each stop costs the writers the time that all of those readers take. And when writers have
+/// not gone before the reader, but wait themselves for other readers to leave.
 const HUNGRY: Duration = Duration::from_millis(50);
 const WRITER: u32 = 1 << 31;
 
@@ -85,9 +83,13 @@ pub fn holds() -> bool {
     HOLDING.get() + READING.get() > 0
 }
 
+/// How many writers have begun between two states of `by`.
+fn gone(last: u32, first: u32) -> u32 {
+    (last >> 16).wrapping_sub(first >> 16) & 0xffff
+}
 /// How long a reader is polite when so many wait.
 fn polite(readers: u32) -> Duration {
-    (SHARE * readers.min(1000)).clamp(POLITE, HUNGRY)
+    if readers > FEW { HUNGRY } else { POLITE }
 }
 /// Milliseconds since the first call.
 fn now() -> u64 {
@@ -201,7 +203,7 @@ impl<T> Lock<T> {
                 sleep(call, seen, until);
             } else if time < due {
                 sleep(call, seen, Some(until.map_or(due, |u| u.min(due))));
-            } else if held == WRITER || self.by.load(Relaxed) >> 16 != by >> 16 || time - start >= HUNGRY {
+            } else if gone(self.by.load(Relaxed), by) >= 2 || time - start >= HUNGRY {
                 hungry = true;
                 self.jammed.store(now() + JAM, Relaxed); // it will be a while for the next one too
                 self.hungry.fetch_add(1, SeqCst);
@@ -219,7 +221,7 @@ impl<T> Lock<T> {
         // Whoever changes something as the wait begins is most likely the one who does so for long. But between two steps of a
         // long change others may read for a moment, and that is not what the wait was about.
         let last = self.by.load(Relaxed);
-        let writers = (last >> 16).wrapping_sub(by >> 16) & 0xffff;
+        let writers = gone(last, by);
         if held != WRITER && writers > read as u32 {
             wait.blame(last & 0xffff);
         }
@@ -508,9 +510,8 @@ mod tests {
     }
     #[test]
     fn many_readers_wait_as_long_as_ever() {
-        assert_eq!([0, 1, 2].map(polite), [POLITE; 3]);
-        assert!((2..200).all(|n| polite(n) <= polite(n + 1)));
-        assert_eq!([34, 64, u32::MAX].map(polite), [HUNGRY; 3]);
+        assert_eq!([1, FEW, FEW + 1, u32::MAX].map(polite), [POLITE, POLITE, HUNGRY, HUNGRY]);
+        assert_eq!((gone(5 << 16 | 7, 5 << 16 | 9), gone(1 << 16, 0xffff << 16)), (0, 2)); // the count starts again
     }
     #[test]
     fn readers_that_come_later_do_not_go_before_a_writer() {
