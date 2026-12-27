@@ -1451,7 +1451,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
     let m = cx.srv.mesh.as_ref().unwrap();
     let ordered = cx.ordered();
     let mut out = Outcome::default();
-    let mut todo: Vec<(usize, std::borrow::Cow<[u8]>)> = vec![];
+    let mut todo: std::collections::VecDeque<(usize, std::borrow::Cow<[u8]>)> = Default::default();
     for (i, d) in all.iter().enumerate() {
         let mut buf = vec![];
         if act == Act::Insert && get(d, b"_id").is_none() {
@@ -1466,9 +1466,9 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                     continue;
                 }
             }
-            todo.push((i, buf.into()));
+            todo.push_back((i, buf.into()));
         } else {
-            todo.push((i, (*d).into()));
+            todo.push_back((i, (*d).into()));
         }
     }
     let makes = act == Act::Insert || all.iter().any(|s| opt_bool(s, "upsert", false));
@@ -1651,11 +1651,21 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
             m.forget(ns);
             std::thread::sleep(Duration::from_millis(2));
         }
+        gone.sort_unstable();
+        gone.dedup();
+        // unless something has to be sent again, those that are done are the first ones
+        if !stale && gone.last().is_none_or(|k| k + 1 == gone.len()) {
+            todo.drain(..gone.len());
+            if ordered && !out.errors.is_empty() {
+                break;
+            }
+            continue;
+        }
         // a statement for many documents stays until every shard it is for has done it
         let r = route(m, ns)?;
         let open: Vec<bool> = (0..todo.len())
             .map(|k| {
-                if !gone.contains(&k) {
+                if gone.binary_search(&k).is_err() {
                     return true;
                 }
                 let (i, d) = &todo[k];

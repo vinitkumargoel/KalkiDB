@@ -8,7 +8,7 @@ import uuid
 
 from bson import Binary, Int64
 from pymongo import ReturnDocument, UpdateOne
-from pymongo.errors import PyMongoError
+from pymongo.errors import BulkWriteError, PyMongoError
 
 import load
 from tests import test
@@ -388,3 +388,122 @@ def repeats_whose_search_goes_wrong(cx):
         if len(bad) > 4:
             break
     return bad
+
+
+def two_shards(rs, c, name):
+    """A collection with key k: what is below 0 on one shard, the rest on the other."""
+    rs.admin({"shardCollection": name, "key": {"k": 1}})
+    rs.admin({"split": name, "middle": {"k": 0}})
+    on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
+    rs.admin({"moveChunk": name, "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
+
+
+@test("Sharding")
+def statements_of_one_command_over_both_shards(cx):
+    """Statements go to one shard and the other by turns: an ordered command ends at its first error, keeps the order around one for both, and a repeat does only what is not done."""
+    rs, bad = cx.sharded(), []
+    c = rs.client(w="majority")
+    two_shards(rs, c, "app.b")
+    at = c.app.b
+    at.insert_one({"_id": 100, "k": 5})
+    docs = [{"_id": i, "k": i if i // 3 % 2 else -i - 1} for i in range(20)]
+    docs[10] = {"_id": 100, "k": 5}
+    try:
+        at.insert_many(docs)
+        bad.append("a duplicate was inserted")
+    except BulkWriteError as e:
+        errors = [(w["index"], w["code"]) for w in e.details["writeErrors"]]
+        if e.details["nInserted"] != 10 or errors != [(10, 11000)]:
+            bad.append(f"ordered insert with a duplicate: n {e.details['nInserted']}, errors {errors}")
+    if (got := sorted(d["_id"] for d in at.find())) != [*range(10), 100]:
+        bad.append(f"ordered insert with a duplicate left {got}")
+
+    at.delete_many({})
+    at.insert_many([{"_id": k, "k": k, "v": 0} for k in (-2, -1, 1, 2)])
+    one = lambda k, u: {"q": {"k": k}, "u": u}
+    r = c.app.command({"update": "b", "updates": [one(-1, {"$set": {"v": 1}}), {"q": {}, "u": [{"$set": {"v": {"$add": [{"$multiply": ["$v", 10]}, 1]}}}], "multi": True},
+                                                  one(1, {"$inc": {"v": 5}}), one(-1, {"$inc": {"v": 2}})]})
+    got = {d["_id"]: d["v"] for d in at.find()}
+    if (r["n"], r["nModified"]) != (7, 7) or got != {-2: 1, -1: 13, 1: 6, 2: 1}:
+        bad.append(f"one update for both shards between others: n {r['n']}, {r['nModified']} modified, {got}")
+
+    keys = [-1, 1, -2, -3, 2, 3, -4, 4]
+    ids = [6, 2, 7, 0, 5, 1, 4, 3]
+    for name, field, all_ in (("insert", "documents", [{"_id": 10 + k, "k": 10 * k, "v": 1} for k in keys]),
+                              ("update", "updates", [one(10 * k, {"$inc": {"v": 1}}) for k in keys])):
+        cmd = {name: "b", "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1)}
+        for i, part in ((0, 4), (1, 8), (0, 8)):
+            r = rs.routers[i].raw({**cmd, field: all_[:part], "stmtIds": ids[:part]}, "app")
+            if r["ok"] != 1 or r.get("writeErrors") or r["n"] != part:
+                bad.append(f"{name} of the first {part}, numbered: {r}"[:400])
+    got = {d["_id"]: d["v"] for d in at.find({"k": {"$in": [10 * k for k in keys]}})}
+    if got != {10 + k: 2 for k in keys}:
+        bad.append(f"inserted and updated once each, repeats included: {got}")
+    return bad
+
+
+@test("Sharding")
+def a_large_ordered_insert_costs_its_router_little(cx):
+    """By a hashed key, an ordered insert goes to the shards a few documents at a time. What is still to go must not be gone over each time."""
+    rs, n = cx.sharded(), 100000
+    rs.admin({"shardCollection": "app.c", "key": {"_id": "hashed"}})
+    router = rs.routers[0]
+
+    def cpu():
+        with open(f"/proc/{router.process.pid}/stat") as f:
+            fields = f.read().rsplit(") ", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+    with router.client(socketTimeoutMS=300000) as c:
+        c.app.c.insert_one({"_id": -1})
+        before = cpu()
+        c.app.c.insert_many([{"_id": i} for i in range(n)])
+        took, count = cpu() - before, c.app.c.count_documents({})
+    cx.note.append(f"the router worked {took:.1f} s")
+    bad = [f"{count} documents, {n + 1} were inserted"] if count != n + 1 else []
+    # 2 to 3 s on 4 busy cores, about 18 s when the list of what is left is rebuilt after each command
+    if not os.path.isdir(cx.binary) and took > 8:
+        bad.append(f"the router worked {took:.1f} s for an ordered insert of {n} documents")
+    return bad
+
+
+@test("Sharding")
+def batches_while_pieces_move(cx):
+    """Ordered and unordered inserts and updates of many documents, while the piece that half of them go to moves to and fro. Each is done once."""
+    rs, bad, stop, batches = cx.sharded(), [], threading.Event(), []
+    c = rs.client(w="majority")
+    two_shards(rs, c, "app.m")
+    c.app.m.create_index("b")
+
+    def write():
+        R = random.Random(cx.seed)
+        try:
+            while not stop.is_set() and not bad:
+                b, ordered = len(batches), R.random() < 0.7
+                docs = [{"_id": b * 1000 + i, "k": R.randrange(-50, 50), "b": b, "v": 0} for i in range(200)]
+                c.app.m.insert_many(docs, ordered=ordered)
+                r = c.app.m.bulk_write([UpdateOne({"_id": d["_id"], "k": d["k"]}, {"$inc": {"v": 1}}) for d in docs], ordered=ordered)
+                got = list(c.app.m.find({"b": b}))
+                if r.matched_count != 200 or sorted(got, key=lambda d: d["_id"]) != [{**d, "v": 1} for d in docs]:
+                    bad.append(f"batch {b}, ordered {ordered}: {r.matched_count} matched, {len(got)} there, {sum(d['v'] for d in got)} updates")
+                batches.append(b)
+        except PyMongoError as e:
+            bad.append(f"batch {len(batches)}: {e!r}"[:400])
+
+    writer, moves, end = threading.Thread(target=write, daemon=True), 0, time.time() + cx.seconds
+    writer.start()
+    while time.time() < end and not bad:
+        on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
+        try:
+            rs.admin({"moveChunk": "app.m", "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
+            moves += 1
+        except PyMongoError as e:
+            if getattr(e, "code", None) not in RACES:
+                raise
+        time.sleep(cx.R.uniform(0, 0.3))
+    stop.set()
+    writer.join(60)
+    cx.note.append(f"{len(batches)} batches, {moves} moves")
+    if writer.is_alive():
+        bad.append("a client still waits after a minute")
+    return bad + ([] if batches and moves else [f"too little happened: {len(batches)} batches, {moves} moves"])
