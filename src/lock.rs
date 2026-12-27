@@ -20,8 +20,12 @@ const LAST: Duration = Duration::from_millis(100);
 /// So long a reader waits behind the writers. If one of them has had the lock meanwhile, the reader then goes before those that come
 /// after, or it would hardly ever get in where many clients keep changing something. Those that a writer has gone before are never
 /// more than were waiting at the time, so readers that keep coming do not hold up the writers in turn.
-const POLITE: Duration = Duration::from_millis(1);
-/// The same for a reader that no writer has gone before: the first of them still waits for other readers to leave.
+const POLITE: Duration = Duration::from_millis(4);
+/// The more readers wait, the longer each of them does: by so much for each, up to HUNGRY. So together they stop the writers no
+/// more often than a few readers would, for each stop costs the writers the time that all of those readers take.
+const SHARE: Duration = Duration::from_micros(1500);
+/// So long waits a reader that no writer has gone before, as the first writer still waits for other readers to leave. Nobody
+/// waits longer.
 const HUNGRY: Duration = Duration::from_millis(50);
 const WRITER: u32 = 1 << 31;
 
@@ -81,6 +85,10 @@ pub fn holds() -> bool {
     HOLDING.get() + READING.get() > 0
 }
 
+/// How long a reader is polite when so many wait.
+fn polite(readers: u32) -> Duration {
+    (SHARE * readers.min(1000)).clamp(POLITE, HUNGRY)
+}
 /// Milliseconds since the first call.
 fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -175,7 +183,7 @@ impl<T> Lock<T> {
         let mut wait = waits::wait(self.kind, by & 0xffff, read);
         let start = Instant::now();
         let until = limit.map(|l| start + l);
-        let (mut hungry, mut patient) = (false, start + POLITE);
+        let (mut hungry, mut patient) = (false, start);
         let job = JOB.get();
         self.long.fetch_add(job as u32, SeqCst); // before the other, so that nobody gives way to it
         count.fetch_add(1, SeqCst);
@@ -184,19 +192,21 @@ impl<T> Lock<T> {
             if get(self) || hungry && self.enter_first() {
                 break true;
             }
-            let now = Instant::now();
-            if until.is_some_and(|u| now >= u) {
+            let time = Instant::now();
+            if until.is_some_and(|u| time >= u) {
                 break false;
             }
+            let due = patient.max(start + polite(self.readers.load(SeqCst)));
             if !reads || hungry {
                 sleep(call, seen, until);
-            } else if now < patient {
-                sleep(call, seen, Some(until.map_or(patient, |u| u.min(patient))));
-            } else if held == WRITER || self.by.load(Relaxed) >> 16 != by >> 16 || now - start >= HUNGRY {
+            } else if time < due {
+                sleep(call, seen, Some(until.map_or(due, |u| u.min(due))));
+            } else if held == WRITER || self.by.load(Relaxed) >> 16 != by >> 16 || time - start >= HUNGRY {
                 hungry = true;
+                self.jammed.store(now() + JAM, Relaxed); // it will be a while for the next one too
                 self.hungry.fetch_add(1, SeqCst);
             } else {
-                patient = (now + (now - start)).min(start + HUNGRY); // looks again after twice the time
+                patient = (time + (time - start)).min(start + HUNGRY); // looks again after twice the time
             }
         };
         self.hungry.fetch_sub(hungry as u32, SeqCst); // before the call below, which has to reach the writers that stood back
@@ -490,11 +500,17 @@ mod tests {
         // one that gives up leaves nothing behind that would keep a writer out
         std::thread::scope(|s| {
             let d = l.write(None).unwrap();
-            s.spawn(|| assert!(l.read(Some(POLITE * 20)).is_none())).join().unwrap();
+            s.spawn(|| assert!(l.read(Some(HUNGRY * 2)).is_none())).join().unwrap();
             waiter(s, &l, 1, true);
             drop(d);
         });
         assert_eq!((l.hungry.load(SeqCst), l.waiting(), l.state.load(SeqCst)), (0, 0, 0));
+    }
+    #[test]
+    fn many_readers_wait_as_long_as_ever() {
+        assert_eq!([0, 1, 2].map(polite), [POLITE; 3]);
+        assert!((2..200).all(|n| polite(n) <= polite(n + 1)));
+        assert_eq!([34, 64, u32::MAX].map(polite), [HUNGRY; 3]);
     }
     #[test]
     fn readers_that_come_later_do_not_go_before_a_writer() {
@@ -502,7 +518,7 @@ mod tests {
         std::thread::scope(|s| {
             let d = l.read(None).unwrap();
             waiter(s, &l, 1, true);
-            s.spawn(|| assert!(l.read(Some(POLITE * 10)).is_none())).join().unwrap();
+            s.spawn(|| assert!(l.read(Some(HUNGRY / 2)).is_none())).join().unwrap();
             assert_eq!(l.hungry.load(SeqCst), 0);
             drop(d);
         });
