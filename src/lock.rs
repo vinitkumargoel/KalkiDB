@@ -22,6 +22,9 @@ pub struct Lock<T> {
     /// What the two kinds sleep on: changes with each wake-up call.
     write_call: AtomicU32,
     read_call: AtomicU32,
+    /// Counts those who have stopped waiting. Who gives way sleeps on it, and says so in `giving`.
+    turns: AtomicU32,
+    giving: AtomicU32,
     /// Someone waited here for longer than a network thread may. Others need not try that again until the lock is free.
     jammed: AtomicBool,
     data: UnsafeCell<T>,
@@ -49,13 +52,17 @@ fn sleep(word: &AtomicU32, seen: u32, until: Option<Instant>) {
 }
 fn wake(word: &AtomicU32, n: i32) {
     word.fetch_add(1, SeqCst);
+    rouse(word, n);
+}
+fn rouse(word: &AtomicU32, n: i32) {
     // SAFETY: a plain call on our own word.
     unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, n) };
 }
 
 impl<T> Lock<T> {
     pub fn new(data: T) -> Lock<T> {
-        Lock { state: AtomicU32::new(0), writers: AtomicU32::new(0), readers: AtomicU32::new(0), write_call: AtomicU32::new(0), read_call: AtomicU32::new(0), jammed: AtomicBool::new(false), data: UnsafeCell::new(data) }
+        let n = || AtomicU32::new(0);
+        Lock { state: n(), writers: n(), readers: n(), write_call: n(), read_call: n(), turns: n(), giving: n(), jammed: AtomicBool::new(false), data: UnsafeCell::new(data) }
     }
     #[inline]
     fn enter(&self) -> bool {
@@ -97,6 +104,10 @@ impl<T> Lock<T> {
             sleep(call, seen, until);
         };
         count.fetch_sub(1, SeqCst);
+        self.turns.fetch_add(1, SeqCst);
+        if self.giving.load(SeqCst) > 0 {
+            rouse(&self.turns, i32::MAX);
+        }
         if !got {
             // (set for longer waits too, which come here again and again)
             self.jammed.store(true, Relaxed);
@@ -125,6 +136,33 @@ impl<T> Lock<T> {
             HOLDING.set(HOLDING.get() + 1);
             Writing(self)
         })
+    }
+    fn waiting(&self) -> u32 {
+        self.writers.load(SeqCst) + self.readers.load(SeqCst)
+    }
+    /// For a job of many steps, between two of them, when it has let go of the lock: those who wait already go first, but it
+    /// waits no longer than `most` for that. Without this the job has the lock back before the first of them is awake. Others
+    /// may keep coming, so it waits for as many turns as there were waiters, not until nobody waits.
+    #[inline]
+    pub fn give_way(&self, most: Duration) {
+        // they may be waiting for another lock that this thread holds
+        if self.waiting() > 0 && holding() == 0 {
+            self.let_in(most);
+        }
+    }
+    #[cold]
+    fn let_in(&self, most: Duration) {
+        let until = Instant::now() + most;
+        self.giving.fetch_add(1, SeqCst);
+        let (all, start) = (self.waiting(), self.turns.load(SeqCst)); // in this order: one turn too many does no harm
+        loop {
+            let seen = self.turns.load(SeqCst);
+            if self.waiting() == 0 || seen.wrapping_sub(start) >= all || Instant::now() >= until {
+                break;
+            }
+            sleep(&self.turns, seen, Some(until));
+        }
+        self.giving.fetch_sub(1, SeqCst);
     }
     fn freed(&self) {
         if self.jammed.load(Relaxed) {
@@ -206,5 +244,70 @@ mod tests {
         });
         let d = l.read(None).unwrap();
         assert_eq!(d[0] + gave_up.load(Relaxed) as u64, 12 * 15_000);
+    }
+    const EVER: Duration = Duration::from_secs(3600);
+    /// Starts someone who waits for the lock, which the caller holds, and comes back once they do.
+    fn waiter<'s>(s: &'s std::thread::Scope<'s, '_>, l: &'s Lock<Vec<u32>>, id: u32, writes: bool) {
+        let before = l.waiting();
+        s.spawn(move || {
+            if writes {
+                l.write(None).unwrap().push(id);
+            } else {
+                let d = l.read(None).unwrap();
+                assert!(!d.contains(&99));
+            }
+        });
+        while l.waiting() == before {
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    fn a_long_job_lets_those_who_wait_go_first() {
+        for round in 0..200 {
+            let l = Lock::new(vec![]);
+            std::thread::scope(|s| {
+                let d = l.write(None).unwrap();
+                (0..4).for_each(|i| waiter(s, &l, i, (i + round) % 3 == 0));
+                drop(d);
+                l.give_way(EVER);
+                assert_eq!(l.waiting(), 0);
+                l.write(None).unwrap().push(99); // the readers would see it
+            });
+            assert_eq!(l.read(None).unwrap().last(), Some(&99));
+            assert_eq!(l.giving.load(SeqCst), 0);
+        }
+    }
+    #[test]
+    fn giving_way_ends_though_others_keep_coming() {
+        let (l, stop) = (Lock::new(0u64), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (l, stop) = (&l, &stop);
+                s.spawn(move || {
+                    while !stop.load(SeqCst) {
+                        if t == 0 {
+                            l.read(None).unwrap();
+                        } else {
+                            *l.write(None).unwrap() += 1;
+                        }
+                    }
+                });
+            }
+            for _ in 0..5_000 {
+                *l.write(None).unwrap() += 1;
+                l.give_way(EVER);
+            }
+            stop.store(true, SeqCst);
+        });
+    }
+    #[test]
+    fn nobody_gives_way_with_another_lock_in_hand() {
+        let (l, other) = (Lock::new(vec![]), Lock::new(0));
+        std::thread::scope(|s| {
+            let (d, o) = (l.write(None).unwrap(), other.write(None).unwrap());
+            waiter(s, &l, 1, false);
+            l.give_way(EVER); // would not come back: the lock itself is still held
+            drop((d, o));
+        });
     }
 }

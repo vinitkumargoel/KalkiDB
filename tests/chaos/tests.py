@@ -713,6 +713,7 @@ def same_write_sent_to_the_next_primary(cx):
         "upsert that updates": {"update": "c", "updates": [{"q": {"_id": 7}, "u": inc, "upsert": True}]},
         "two upserts of the same": {"update": "c", "updates": [{"q": {"_id": "up2"}, "u": inc, "upsert": True}, {"q": {"_id": "up2"}, "u": inc, "upsert": True}]},
         "insert of many": {"insert": "c", "documents": [{"_id": f"i{i}"} for i in range(50)]},
+        "insert of many, numbered out of order": {"insert": "c", "documents": [{"_id": f"o{i}"} for i in range(300)], "stmtIds": [i * 77 % 300 for i in range(300)]},
         "insert, one of them a double": {"insert": "c", "documents": [{"_id": "j1"}, {"_id": 1}, {"_id": "j2"}], "ordered": False},
         "delete": {"delete": "c", "deletes": [{"q": {"n": 0, "_id": {"$gte": 20}}, "limit": 1}]},
         "delete of nothing": {"delete": "c", "deletes": [{"q": {"_id": "none"}, "limit": 1}]},

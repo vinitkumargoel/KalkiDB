@@ -1,6 +1,6 @@
 """Many clients at once, with sums that must come out right whatever the order things happened in.
 usage: stress.py <port> <seconds> [processes] [threads]"""
-import multiprocessing as mp, random, sys, threading, time
+import bson, multiprocessing as mp, random, sys, threading, time
 import pymongo
 from pymongo import ReturnDocument, UpdateOne, InsertOne, DeleteOne
 port, secs = int(sys.argv[1]), float(sys.argv[2])
@@ -67,6 +67,27 @@ def work(p, out):
     [t.start() for t in ts]; [t.join() for t in ts]
     out.put(res)
 
+def long_jobs(d):
+    """Index builds and changes to many documents let others in between their steps. They must still end while documents pour in, and miss none."""
+    x = d.steps; x.insert_many([{"_id": i, "a": -i, "l": [i, i + 1], "n": 0} for i in range(30000)]); bad, over = [], threading.Event()
+    def pour(t):
+        n = 0
+        while not over.is_set():
+            x.insert_many([{"a": i, "l": [i], "n": 0} for i in range(n, n + 700)]); n += 700
+            if (y := x.find_one({"_id": t}, {"n": 1})) is None or y["n"] not in (0, 1): bad.append(f"long jobs: found {y}")
+    ts = [threading.Thread(target=pour, args=(t,)) for t in range(5)]; [t.start() for t in ts]
+    jobs = {"index": lambda: x.create_index("a"), "index on arrays": lambda: x.create_index("l"), "_id index": lambda: x.find_one(sort=[("_id", 1)]),
+            "update": lambda: x.update_many({"_id": {"$lt": 30000}}, {"$inc": {"n": 1}}), "delete": lambda: x.delete_many({"_id": {"$gte": 100, "$lt": 30000}})}
+    for name, job in jobs.items():
+        t = threading.Thread(target=job, daemon=True); t.start(); t.join(300)
+        if t.is_alive(): bad.append(f"long jobs: {name} does not end"); break
+    over.set(); [t.join() for t in ts]
+    n = x.count_documents({}, hint=[("$natural", 1)])
+    found = {"by a": x.count_documents({"a": {"$gte": -10**9}}, hint="a_1"), "by l": x.count_documents({"l": {"$gte": 0}}, hint="l_1"), "by _id": x.count_documents({"_id": {"$gte": bson.MinKey()}}, hint="_id_")} if not bad else {}
+    bad += [f"long jobs: {k} {v} != {n}" for k, v in found.items() if v != n]
+    if (k := [x.count_documents({"n": i, "_id": {"$lt": 30000}}) for i in range(3)]) != [0, 100, 0]: bad.append(f"long jobs: updated {k}")
+    return bad
+
 if __name__ == "__main__":
     c = pymongo.MongoClient("127.0.0.1", port); c.drop_database("stress"); d = c.stress
     d.jobs.create_index([("state", 1), ("pri", -1)]); d.unique.create_index("u", unique=True)
@@ -80,6 +101,7 @@ if __name__ == "__main__":
         "unique values": (len(d.unique.distinct("u")), tot("unique")), "bank": (sum(sum(x["acc"].values()) for x in d.bank.find()), 80000),
         "counts agree": (d.churn.estimated_document_count(), sum(1 for _ in d.churn.find()))}
     bad = [f"{k}: {a} != {b}" for k, (a, b) in checks.items() if a != b] + [e for x in r for e in x["errors"]][:5]
+    bad += long_jobs(d)
     bad += [f"invalid: {v}" for n in d.list_collection_names() for v in [d.command("validate", n, full=True)] if not v["valid"]]
     s = c.admin.command("serverStatus")
     print(f"{tot('ops')} operations by {procs * threads} clients, resident {s['mem']['resident']} MB;", "OK" if not bad else "\n".join(bad))
