@@ -2427,7 +2427,14 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         o.raw(TS, b"atClusterTime", &t.to_le_bytes());
     }
     o.end(c);
+    varies(o);
     Ok(())
+}
+/// Tells a router not to keep the answer for the next time it asks the same.
+fn varies(o: &mut Vec<u8>) {
+    if work::varied() && mesh::part() == Part::Shard {
+        o.bool("_varies", true);
+    }
 }
 /// The number of the transaction a command belongs to.
 fn txn_number(b: &[u8]) -> Option<i64> {
@@ -2508,7 +2515,7 @@ impl Cur {
                 let cmd = if cx.name == "getMore" { "getMore" } else { "aggregate" };
                 let mut env = Env::new(cx.srv, &mut cx.run, &self.db);
                 a.tells = tells;
-                loop {
+                let more = loop {
                     if i >= n {
                         // a stream that has come to its end says so in the next batch
                         break a.tails() || !a.finished();
@@ -2524,7 +2531,9 @@ impl Cur {
                     }
                     a.took();
                     i += 1;
-                }
+                };
+                a.rest();
+                more
             }
             Kind::Far(m, p) => {
                 let mut left = std::mem::take(&mut self.held);
@@ -2739,14 +2748,12 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.raw(TS, b"atClusterTime", &t.to_le_bytes());
     }
     o.end(c);
+    varies(o);
     if more {
         cur.used = Instant::now();
         cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
         let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
         let waits = cx.nret == 0 && cur.waits && !tells;
-        if let Kind::Agg(a) = &mut cur.kind {
-            a.rest();
-        }
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.open = true;
         if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
