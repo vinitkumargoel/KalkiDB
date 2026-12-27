@@ -889,11 +889,16 @@ pub fn hash_bytes(seed: u64, p: &[u8]) -> u64 {
     h
 }
 
-/// Hash for tables that hold what clients send. Its key is new in each process, so nobody can prepare values that all
-/// meet in one place of a table.
-pub fn hash_secret(seed: u64, p: &[u8]) -> u64 {
+/// The key of hash_secret(). The first call settles it for the life of this process: it becomes `old`, the one that saved indexes
+/// were made with, or a new one.
+pub fn hash_key(old: Option<[u64; 3]>) -> &'static [u64; 3] {
     static KEY: std::sync::OnceLock<[u64; 3]> = std::sync::OnceLock::new();
-    let k = KEY.get_or_init(|| std::array::from_fn(|_| u64::from_le_bytes(random_bytes())));
+    KEY.get_or_init(|| old.unwrap_or_else(|| std::array::from_fn(|_| u64::from_le_bytes(random_bytes()))))
+}
+/// Hash for tables that hold what clients send. Its key is a random one that only the data directory knows, so nobody can
+/// prepare values that all meet in one place of a table.
+pub fn hash_secret(seed: u64, p: &[u8]) -> u64 {
+    let k = hash_key(None);
     let fold = |a: u64, b: u64| {
         let r = a as u128 * b as u128;
         r as u64 ^ (r >> 64) as u64

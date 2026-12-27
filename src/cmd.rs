@@ -1,4 +1,6 @@
 //! Wire messages in, replies out: command dispatch, reads and writes. Administration is in admin.rs.
+use crate::fail;
+use crate::lock::Mutex;
 use crate::admin;
 use crate::agg::{self, Agg, Env, Stage};
 use crate::analyze;
@@ -45,13 +47,15 @@ use crate::txn::{self, Held};
 use crate::update::{Update, new_oid};
 use crate::upkeep;
 use crate::users;
+use crate::waits;
 use crate::work;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter::Peekable;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const MAX_MSG: usize = 48_000_000;
@@ -73,8 +77,8 @@ pub struct OpInfo {
     pub ns: String,
     pub command: Vec<u8>,
     pub killed: Arc<AtomicBool>,
-    /// Does it wait for a transaction to end?
-    pub waits: Arc<AtomicBool>,
+    /// What it waits for now.
+    pub waits: Arc<waits::Now>,
     /// The plan and the description of the cursor it reads on with.
     pub cursor: Mutex<(String, Vec<u8>)>,
 }
@@ -115,6 +119,8 @@ pub struct Server {
     abouts: Mutex<HashSet<Arc<[u8]>>>,
     pub conns_made: AtomicI64,
     pub quit: AtomicBool,
+    /// Expiry is to end, which it does before anything else.
+    pub expired: Arc<AtomicBool>,
     /// Most clients at a time, and how many were turned away.
     pub max_conns: i64,
     pub refused: AtomicI64,
@@ -150,6 +156,7 @@ impl Server {
             abouts: Mutex::default(),
             conns_made: AtomicI64::new(0),
             quit: AtomicBool::new(false),
+            expired: Arc::default(),
             max_conns,
             refused: AtomicI64::new(0),
             compacting: Mutex::default(),
@@ -194,14 +201,23 @@ impl Server {
         all.retain(|x| !Arc::ptr_eq(x, s));
         self.retired.absorb(s);
     }
-    /// Timed work until the server stops: cleaning the log, expiring documents, closing idle cursors.
-    pub fn chores(&self, stop: impl Fn()) {
-        let mut ttl = Instant::now();
+    /// Timed work until the server stops: cleaning the log, ending transactions and cursors that took too long.
+    /// `expiry`: the thread that expires documents, if this one is to end it.
+    pub fn chores(&self, expiry: Option<JoinHandle<()>>, stop: impl Fn()) {
         let mut said = (String::new(), Instant::now());
+        let mut full: Option<Instant> = None;
         loop {
             for _ in 0..5 {
                 std::thread::park_timeout(Duration::from_millis(200)); // whoever sets `quit` may wake it
+                if fail::failed() {
+                    return stop();
+                }
                 if self.quit.load(Acquire) || crate::stopped() {
+                    if let Some(t) = expiry {
+                        self.expired.store(true, Release);
+                        t.thread().unpark();
+                        _ = t.join();
+                    }
                     if !self.quit.load(Acquire) {
                         self.repl.iter().for_each(|r| r.leave(self));
                     }
@@ -209,7 +225,14 @@ impl Server {
                     return stop();
                 }
             }
+            crate::unread::tidy();
             crate::recent::tick(self);
+            let (n, most) = work::indexed();
+            if n > most / 10 * 9 && full.is_none_or(|t| t.elapsed().as_secs() >= 600) {
+                full = Some(Instant::now());
+                let then = if n < most { "at the limit, new documents will be refused" } else { "new documents are refused" };
+                server::say('W', "STORAGE", &format!("the indexes take {} MB of memory, and the limit (--memoryLimit) is {} MB: {then}", n >> 20, most >> 20));
+            }
             if crate::gate::shut() {
                 continue;
             }
@@ -219,14 +242,9 @@ impl Server {
                     said = (e.msg, Instant::now());
                 }
             }
+            self.db.save_indexes(false);
             if self.repl.is_some() {
                 self.db.sessions.expire(&self.db);
-            }
-            if ttl.elapsed().as_secs() as i64 >= params::int("ttlMonitorSleepSecs") {
-                ttl = Instant::now();
-                if params::on("ttlMonitorEnabled") {
-                    admin::expire(&self.db);
-                }
             }
             let idle = params::int("cursorTimeoutMillis");
             if idle > 0 {
@@ -597,11 +615,15 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
 fn guarded(srv: &Server, o: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>) -> Ran) -> Ran {
     let mark = o.len();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(o))).unwrap_or_else(|_| {
-        if !srv.db.log.sound() {
-            eprintln!("fatal: a command failed while it changed shared data; stopping, a restart recovers");
-            std::process::abort();
+        if !fail::failed() && !srv.db.log.sound() {
+            fail::mark(format_args!("a command failed while it changed shared data; stopping, a restart recovers"));
         }
+        work::end();
         o.truncate(mark);
+        if fail::failed() {
+            write_error(&fail::error(), o);
+            return Ran::Done(0);
+        }
         write_error(&Err { code: 1, msg: "internal error; the server's log says more".into(), extra: vec![] }, o);
         Ran::Done(0)
     })
@@ -856,6 +878,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
+    let before = waits::begin(name);
     let start = (profiling || weight > 0).then(Instant::now);
     let about = crate::recent::clock();
     let op = if pooled {
@@ -867,7 +890,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         let ns = format!("{db}.{}", coll.unwrap_or(whole));
         let command = shown(name, body);
         cx.run.gone = matches!(name, "find" | "getMore" | "aggregate" | "count" | "distinct" | "explain" | "validate").then(|| cx.sess.gone.clone());
-        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now(), kind: op_kind(name), ns, command, killed, waits: work::waits(), cursor: Mutex::default() };
+        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now().checked_sub(before).unwrap_or_else(Instant::now), kind: op_kind(name), ns, command, killed, waits: waits::show(), cursor: Mutex::default() };
         srv.ops.lock().unwrap().insert(id, Arc::new(i));
         Some(Listed(srv, id))
     } else {
@@ -929,7 +952,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let mut unmet = false;
     let failed = match r {
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
-        Err(e) if e.code == LATER => return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster")),
+        Err(e) if e.code == LATER => {
+            waits::over();
+            return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster"));
+        }
         Err(e) => {
             // a command that got as far as running waits for its concern even so
             let short = match (&cx.concern, &srv.repl) {
@@ -1109,11 +1135,12 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         stats.add(status::TIMEOUTS, 1);
     }
     if profiling && !crate::gate::shut() {
-        admin::profile(&mut cx, start.unwrap().elapsed(), o.len() - mark, failed.as_ref());
+        admin::profile(&mut cx, start.unwrap().elapsed() + before, o.len() - mark, failed.as_ref());
     }
-    if let Some(took) = crate::recent::slow_since(about, start) {
+    if let Some(took) = crate::recent::slow_since(about, start, before) {
         crate::recent::keep(&mut cx, took, o.len() - mark, failed.as_ref());
     }
+    waits::over();
     let exact = opt_str(opt_doc(body, "readConcern"), "level") == Some("linearizable");
     if !several && (exact || cx.concern.as_ref().is_some_and(|c| c.j || c.majority())) {
         cx.lsn = srv.db.log.written();
@@ -1142,7 +1169,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             }
             let until = (concern.most > 0).then(|| Instant::now() + Duration::from_millis(concern.most as u64));
             cx.lsn = if concern.j && !concern.majority() { now } else { 0 };
-            let w = Owed { ts: srv.db.log.last().ts, term: r.term(), concern, until, at: 0, doc: 0, whole: exact, retry: txn == Some(false) || ends };
+            let w = Owed { ts: srv.db.log.last().ts, term: r.term(), concern, until, at: 0, doc: 0, whole: exact, retry: txn == Some(false) || ends, since: Instant::now(), tail: None };
             if !matches!(r.settled(srv, &w), Some(Ok(()))) {
                 srv.db.log.ask_sync(srv.db.log.written());
                 owes = Some(Box::new(w));
@@ -1175,6 +1202,15 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if part == Part::Router {
         mesh::put_times(o);
     }
+    if (cx.lsn > 0 || owes.is_some()) && crate::recent::watched() {
+        // the reply is held back until the write is safe, by a thread that no longer has the command
+        let ns = cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd"), |c| format!("{db}.{c}")));
+        let tail = waits::Tail { name: name.into(), ns, who: cx.sess.who.clone() };
+        match &mut owes {
+            Some(w) => w.tail = Some(tail),
+            None => waits::set_tail(tail),
+        }
+    }
     match owes {
         Some(w) => Ran::Owes(cx.lsn, w),
         None => Ran::Done(cx.lsn),
@@ -1196,6 +1232,7 @@ struct Listed<'a>(&'a Server, i64);
 impl Drop for Listed<'_> {
     fn drop(&mut self) {
         self.0.ops.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        waits::hide();
     }
 }
 pub fn op_kind(name: &str) -> &'static str {
@@ -1437,6 +1474,7 @@ impl<'a> Cx<'a> {
             {
                 if t > log.ts.load(Acquire) {
                     if !log.can_write() {
+                        waits::sleeps(waits::Why::Members);
                         return Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
                     }
                     txn::reach(self.srv, t, "afterClusterTime")?;
@@ -1495,6 +1533,7 @@ impl<'a> Cx<'a> {
             return Ok(());
         }
         db.log.ask_sync(db.log.written());
+        waits::sleeps(waits::Why::Members);
         Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
     }
     /// Must clients name a version of the API, and has this one not? Other members of a cluster need not.
@@ -1901,6 +1940,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "rotateCertificates" => &["message"],
         "connectionStatus" => &["showPrivileges"],
         "fsync" => &["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"],
+        "createBackup" => &["backupDir"],
         "fsyncUnlock" => return None, // it takes anything
         "ping" | "dropDatabase" | "endSessions" | "refreshSessions" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
         _ => return cluster::options(name).or_else(|| shard::options(name)).or_else(|| users::options(name)).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
@@ -2111,7 +2151,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    let mut q = Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by };
+    let mut q = Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by, among: None };
     if q.any_order() {
         q.fields = None; // in the order of the documents, not of an index
     }

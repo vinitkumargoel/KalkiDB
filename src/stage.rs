@@ -764,7 +764,7 @@ fn lookup(e: &El, at: &At) -> Res<Stage> {
         return err(40603, geonear::LATE); // the match on foreignField goes before it
     }
     meta::place(&mut pipe, asked);
-    Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to, far: far(given) })))
+    Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to, far: far(given), table: Default::default() })))
 }
 /// A pipeline on another collection, which may only be left out when the pipeline brings its own documents.
 fn nested(stage: &str, p: &El, from: Option<&str>, at: &At, part: In) -> Res<Vec<Stage>> {

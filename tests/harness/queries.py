@@ -30,6 +30,7 @@ QUERIES = [
     ("full scan, number", [], find({"price": -1})),
     ("full scan, nested field", [], find({"o.y.z": 11})),
     ("full scan, $regex", [], find({"text": {"$regex": "zebra"}})),
+    ("full scan, $regex before a number", [], find({"text": {"$regex": "river.*stone$"}, "n": -1})),
     ("full scan, $in and $nin", [], find({"n": {"$in": [-1, -2, -3]}, "city": {"$nin": ["Oslo"]}})),
     ("full scan, $elemMatch", [], find({"lines": {"$elemMatch": {"sku": 7, "q": 99}}})),
     ("full scan, $expr", [], find({"$expr": {"$gt": ["$n", {"$add": ["$price", 5000]}]}})),

@@ -1,4 +1,5 @@
 //! What this server remembers of its clients: their sessions, the queries that several indexes could serve, and a sample of all queries.
+use crate::lock::Mutex;
 use crate::own::own;
 use crate::bson::*;
 use crate::cmd::Cx;
@@ -8,7 +9,7 @@ use crate::query::{M, P};
 use crate::store::Coll;
 use crate::{explain, expr, state, txn};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, RwLock};
+use std::sync::RwLock;
 
 // Sessions
 

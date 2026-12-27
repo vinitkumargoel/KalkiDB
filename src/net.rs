@@ -6,7 +6,8 @@ use crate::member::Owed;
 use crate::mesh::Part;
 use crate::status::Stats;
 use crate::tls::Secure;
-use crate::work::Mem;
+use crate::unread::Unread;
+use crate::waits::{self, Tail, Why};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -20,7 +21,7 @@ const WAKE: u64 = u64::MAX;
 /// Listeners' tokens start here; below are the connections, by descriptor.
 const LISTENER: u64 = 1 << 32;
 /// Regular expressions and nested documents recurse.
-const STACK: usize = 16 << 20;
+pub const STACK: usize = 16 << 20;
 const MAX_POOL: usize = 128;
 /// The same in a sharded cluster, where most of them only wait for other servers, and while there are transactions: when all
 /// threads waited for one of these to end, the command that ends it would need another.
@@ -34,6 +35,8 @@ enum Line {
     Tls(Box<Secure>),
 }
 struct Conn {
+    /// Accounts for `out` while the client does not take it. Before `sock`, so that it goes first.
+    held: Unread,
     sock: TcpStream,
     line: Line,
     /// Away while a pool thread runs the connection's command.
@@ -43,11 +46,11 @@ struct Conn {
     sent: usize,
     /// The reply in `out` waits for the log to be on disk up to here.
     wait: u64,
+    /// Since when it does, and for which command.
+    since: Option<Box<(Instant, Option<Tail>)>>,
     /// Events are switched off, because more input came while a command was running.
     muted: bool,
     dead: bool,
-    /// Accounts for `out`.
-    held: Mem,
     /// A command that waits for news, and until when.
     sleeps: Option<Box<Sleep>>,
     /// The last reply in `out` waits until other members have its write.
@@ -60,8 +63,14 @@ struct Sleep {
     msg: Vec<u8>,
     until: Instant,
     calm: bool,
+    /// Why it can't go on and since when, if that is no more than having nothing to tell.
+    held: waits::Held,
 }
 impl Conn {
+    /// Its reply waits for the disk from now on, if it doesn't already.
+    fn park(&mut self, t: Option<Tail>) {
+        self.since.get_or_insert_with(|| Box::new((Instant::now(), t)));
+    }
     /// Has the session back after a command, and maybe with a message to go on with.
     fn has(&mut self, mut sess: Box<Session>) {
         if let Some(m) = sess.next.take() {
@@ -121,13 +130,13 @@ impl Conn {
         !self.busy() && self.input.is_empty() && self.wait == 0 && !self.muted && !self.dead
     }
 }
-/// Ends the process when a thread it cannot do without ends in a panic. A restart recovers; half a server would not.
+/// Ends the process when a thread it cannot do without ends in a panic. A restart recovers; half a server would not. In an
+/// application the database fails.
 pub struct Vital(pub &'static str);
 impl Drop for Vital {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            eprintln!("fatal: the {} thread failed; stopping", self.0);
-            std::process::abort();
+            crate::fail::mark(format_args!("the {} thread failed; stopping", self.0));
         }
     }
 }
@@ -163,6 +172,7 @@ struct Back {
     /// It waits for news instead.
     sleeps: Option<Box<Sleep>>,
     owes: Option<Box<Owed>>,
+    tail: Option<Tail>,
 }
 struct Job {
     worker: Arc<Worker>,
@@ -170,6 +180,7 @@ struct Job {
     sess: Box<Session>,
     msg: Vec<u8>,
     until: Option<Instant>,
+    moving: waits::Moving,
 }
 /// What other threads see of an event loop.
 struct Worker {
@@ -208,11 +219,16 @@ impl Pool {
         }
         g.2 += 1;
         drop(g);
+        _ = self.hire(srv); // without room for one more, an existing thread gets to it
+    }
+    /// One more thread, which has been counted already.
+    fn hire(self: &Arc<Pool>, srv: &Arc<Server>) -> io::Result<()> {
         let (p, s) = (self.clone(), srv.clone());
         let t = std::thread::Builder::new().name("pool".into()).stack_size(STACK).spawn(move || p.run(&s));
         if t.is_err() {
-            self.jobs.lock().unwrap().2 -= 1; // an existing thread gets to it
+            self.jobs.lock().unwrap().2 -= 1;
         }
+        t.map(|_| ())
     }
     fn run(&self, srv: &Server) {
         let _vital = Vital("pool");
@@ -236,23 +252,26 @@ impl Pool {
                 g.1 -= 1;
                 match g.0.pop_front() {
                     Some(j) => j,
+                    // the last one stays: there may be no memory for another when a command needs it
+                    None if g.2 == 1 => continue,
                     None => {
                         g.2 -= 1;
                         break;
                     }
                 }
             };
-            let Job { worker, fd, mut sess, msg, until } = job;
+            let Job { worker, fd, mut sess, msg, until, moving } = job;
+            moving.arrive();
             let mut out = vec![];
             let r = handle(srv, &mut sess, &stats, &msg, true, until, &mut out);
             let (mut lsn, mut close, mut sleeps, mut owes) = (0, false, None, None);
             match r {
                 Outcome::Done(l) => lsn = l,
                 Outcome::Owes(l, w) => (lsn, owes) = (l, Some(w)),
-                Outcome::Later(until, calm) => sleeps = Some(Box::new(Sleep { msg, until, calm })),
+                Outcome::Later(until, calm) => sleeps = Some(Box::new(Sleep { msg, until, calm, held: waits::held() })),
                 _ => close = true,
             }
-            worker.inbox.lock().unwrap().push(Back { fd, sess, out, lsn, close, sleeps, owes });
+            worker.inbox.lock().unwrap().push(Back { fd, sess, out, lsn, close, sleeps, owes, tail: waits::tail() });
             worker.ring();
         }
         srv.retire(&stats);
@@ -261,6 +280,7 @@ impl Pool {
 }
 /// Gives memory that big queries used back to the system.
 pub fn trim() {
+    let _work = waits::work(waits::Work::Trim);
     // SAFETY: a plain call.
     unsafe { libc::malloc_trim(0) };
 }
@@ -322,6 +342,7 @@ fn sync_alone(log: &crate::log::Log, slow: &mut Option<Instant>) {
     let t = Instant::now();
     if slow.is_none_or(|s| s <= t) {
         log.sync();
+        waits::waited(Why::Disk, t, waits::tail().as_ref(), true);
         *slow = (t.elapsed() > SLOW).then(|| t + REST);
     }
 }
@@ -337,6 +358,8 @@ impl Loop {
             // its command is still running: the descriptor must stay ours until that is over
             c.dead = true;
             c.gone.store(true, Relaxed);
+            (c.out, c.sent) = (Vec::new(), 0);
+            c.held.done();
             let _ = self.me.ep.ctl(libc::EPOLL_CTL_DEL, fd as RawFd, 0, 0);
             return;
         }
@@ -399,6 +422,7 @@ impl Loop {
                 Some(Err(e)) => w.fail(&e, &mut c.out),
                 Some(Ok(())) => {}
             }
+            waits::waited(Why::Members, w.since, w.tail.as_ref(), true);
             self.srv.asleep.fetch_sub(1, SeqCst);
             if c.wait == 0 {
                 self.drain(fd);
@@ -442,12 +466,12 @@ impl Loop {
                     break;
                 }
                 Outcome::Offload => {
-                    self.pool.give(&self.srv, Job { worker: self.me.clone(), fd, sess, msg: m.to_vec(), until: None });
+                    self.pool.give(&self.srv, Job { worker: self.me.clone(), fd, sess, msg: m.to_vec(), until: None, moving: waits::leave() });
                     break;
                 }
                 Outcome::Later(until, calm) => {
                     c.sess = Some(sess);
-                    sleeps = Some(Box::new(Sleep { msg: m.to_vec(), until, calm }));
+                    sleeps = Some(Box::new(Sleep { msg: m.to_vec(), until, calm, held: waits::held() }));
                     break;
                 }
                 Outcome::Close => {
@@ -467,6 +491,7 @@ impl Loop {
                 self.out.truncate(start);
                 if late {
                     c.wait = wait;
+                    c.park(waits::tail());
                     self.parked.push(fd);
                     self.srv.db.log.ask_sync(wait);
                 }
@@ -580,9 +605,7 @@ impl Loop {
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) if would_block(&e) => {
                         c.muted = true; // wants its reading switched on again afterwards
-                        if c.held.set(c.out.len()).is_err() {
-                            return self.close(fd);
-                        }
+                        c.held.keep(&c.sock, c.out.capacity());
                         return self.events(fd, libc::EPOLLOUT);
                     }
                     Err(_) => return self.close(fd),
@@ -590,7 +613,7 @@ impl Loop {
             }
             c.out = Vec::new();
             c.sent = 0;
-            let _ = c.held.set(0);
+            c.held.done();
             if c.muted {
                 c.muted = false;
                 self.events(fd, libc::EPOLLIN);
@@ -673,6 +696,7 @@ impl Loop {
             c.out.extend_from_slice(&b.out);
             if c.wait == 0 && b.lsn > self.srv.db.log.synced() {
                 self.parked.push(b.fd);
+                c.park(b.tail);
                 self.srv.db.log.ask_sync(b.lsn);
             }
             c.wait = c.wait.max(if b.lsn > self.srv.db.log.synced() { b.lsn } else { 0 });
@@ -701,13 +725,20 @@ impl Loop {
                 }
                 continue;
             };
-            let Sleep { msg: m, until, .. } = *s;
+            let Sleep { msg: m, until, held, .. } = *s;
+            waits::resume(&held);
             let mut sess = c.sess.take().unwrap();
             let mut out = vec![];
-            match handle(&self.srv, &mut sess, &self.stats, &m, false, Some(until), &mut out) {
+            let r = handle(&self.srv, &mut sess, &self.stats, &m, false, Some(until), &mut out);
+            if !matches!(r, Outcome::Later(..)) {
+                waits::released(&held);
+            }
+            match r {
                 Outcome::Later(until, calm) => {
+                    let now = waits::held();
+                    let held = if held.is_some() { held } else { now };
                     c.sess = Some(sess);
-                    c.sleeps = Some(Box::new(Sleep { msg: m, until, calm }));
+                    c.sleeps = Some(Box::new(Sleep { msg: m, until, calm, held }));
                     if calm {
                         self.first = if self.calm.is_empty() { until } else { self.first.min(until) };
                         self.calm.push(fd);
@@ -716,7 +747,7 @@ impl Loop {
                     }
                     continue;
                 }
-                Outcome::Offload => self.pool.give(&self.srv, Job { worker: self.me.clone(), fd, sess, msg: m, until: Some(until) }),
+                Outcome::Offload => self.pool.give(&self.srv, Job { worker: self.me.clone(), fd, sess, msg: m, until: Some(until), moving: waits::leave() }),
                 Outcome::Close => {
                     c.sess = Some(sess);
                     self.srv.asleep.fetch_sub(!calm as usize, SeqCst);
@@ -729,6 +760,7 @@ impl Loop {
                     c.out.extend_from_slice(&out);
                     if lsn > self.srv.db.log.synced() {
                         c.wait = lsn;
+                        c.park(waits::tail());
                         self.parked.push(fd);
                         self.srv.db.log.ask_sync(lsn);
                     }
@@ -739,6 +771,7 @@ impl Loop {
                     c.out.extend_from_slice(&out);
                     if lsn > self.srv.db.log.synced() {
                         c.wait = lsn;
+                        c.park(waits::tail());
                         self.parked.push(fd);
                         self.srv.db.log.ask_sync(lsn);
                     }
@@ -801,7 +834,11 @@ impl Loop {
             c => c.is_some(),
         });
         for fd in go {
-            self.conns[fd].as_mut().unwrap().wait = 0;
+            let c = self.conns[fd].as_mut().unwrap();
+            c.wait = 0;
+            if let Some(s) = c.since.take() {
+                waits::waited(Why::Disk, s.0, s.1.as_ref(), c.owes.is_none());
+            }
             self.drain(fd);
         }
     }
@@ -827,10 +864,7 @@ impl Loop {
                     c.out.extend_from_slice(&self.out[a + w..b]);
                     c.muted = true;
                     // many clients that do not read must not fill the memory
-                    if c.held.set(c.out.len()).is_err() {
-                        self.close(fd);
-                        continue;
-                    }
+                    c.held.keep(&c.sock, c.out.capacity());
                     self.events(fd, libc::EPOLLOUT);
                 } else if b - a > BACKLOG {
                     self.drain(fd); // messages held back for this reply can go on
@@ -952,7 +986,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server) {
         next: None,
         last: Default::default(),
     };
-    let c = Conn { sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, muted: false, sleeps: None, owes: None, dead: false, held: Mem::default(), gone };
+    let c = Conn { held: Unread::default(), sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, since: None, muted: false, sleeps: None, owes: None, dead: false, gone };
     let w = all.iter().min_by_key(|w| w.conns.load(Relaxed)).unwrap();
     w.conns.fetch_add(1, Relaxed);
     w.moved.lock().unwrap().push((c.sock.as_raw_fd() as usize, Box::new(c)));
@@ -1006,6 +1040,8 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         all[0].ep.ctl(libc::EPOLL_CTL_ADD, l.as_raw_fd(), libc::EPOLLIN, LISTENER + i as u64)?;
     }
     let pool = Arc::new(Pool::default());
+    pool.jobs.lock().unwrap().2 = 1;
+    pool.hire(&srv)?;
     {
         let all = all.clone();
         let _ = srv.bell.set(Box::new(move |every| {
@@ -1049,10 +1085,15 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         })?;
     }
     {
+        let s = srv.clone();
+        let expiry = std::thread::Builder::new().name("expiry".into()).stack_size(crate::expire::STACK).spawn(move || {
+            let _vital = Vital("expiry");
+            crate::expire::run(&s.db, &s.expired)
+        })?;
         let (all, srv) = (all.clone(), srv.clone());
         std::thread::Builder::new().name("chores".into()).stack_size(STACK).spawn(move || {
             let _vital = Vital("chores");
-            srv.chores(|| all.iter().for_each(|w| w.ring()))
+            srv.chores(Some(expiry), || all.iter().for_each(|w| w.ring()))
         })?;
     }
     let mut hands = vec![];
@@ -1067,5 +1108,6 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
         r = r.and(x);
     }
     srv.db.log.close();
+    srv.db.save_indexes(true);
     r
 }

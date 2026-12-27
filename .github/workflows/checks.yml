@@ -1,0 +1,57 @@
+# What every change has to pass. docs/testing.md tells how to run each of these, and the larger tests that take too long for here.
+name: checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency: # a newer push to a pull request ends the checks of the older one
+  group: checks-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - id: rust
+        run: echo "version=$(rustc --version | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build with small segments
+        id: build
+        run: |
+          cargo build --locked --features tiny-segments
+          mkdir -p "$RUNNER_TEMP/t"
+          cp target/debug/sandpiperdb "$RUNNER_TEMP/t/"
+          for f in sweep fail powercut; do cc -shared -fPIC -O2 -w -o "$RUNNER_TEMP/t/$f.so" tests/$f.c -ldl; done
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q pymongo
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      # saved here and not at the end, because a run whose tests fail would not save it
+      - uses: actions/cache/save@v6
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      # each of these runs even if one before it failed, so that one run tells everything
+      - name: Unit tests and the Rust package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test --locked --workspace
+      - name: Every system call fails in turn
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/sweep.py "$RUNNER_TEMP/t/sandpiperdb" "$RUNNER_TEMP/t/sweep.so" 21000
+      - name: Random failing calls and damaged files
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: FAILSO="$RUNNER_TEMP/t/fail.so" python3 tests/disk.py "$RUNNER_TEMP/t/sandpiperdb" 24000 fail damage
+      - name: Kills and power cuts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/crash.py "$RUNNER_TEMP/t/sandpiperdb" "$RUNNER_TEMP/t/powercut.so" 24500 60

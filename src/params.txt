@@ -88,8 +88,8 @@ tlsWithholdClientCertificate b s false
 tlsX509ExpirationWarningThresholdDays i s 30
 traceExceptions b sr false
 transactionLifetimeLimitSeconds i sre 60 >=1
-ttlIndexDeleteTargetDocs i sr 50000 >=0
-ttlIndexDeleteTargetTimeMS i sr 1000 >=0
+ttlIndexDeleteTargetDocs i sre 50000 >=0
+ttlIndexDeleteTargetTimeMS i sre 1000 >=0
 ttlMonitorBatchDeletes b sr true
 ttlMonitorEnabled b sre true
 ttlMonitorSleepSecs i sre 60 >0

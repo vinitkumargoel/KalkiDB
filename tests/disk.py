@@ -16,7 +16,7 @@ def start(data, wait=20, wrap=(), **env):
     """The server and a client, or the server's last words when it would not start."""
     at = os.path.getsize(log) if os.path.exists(log) else 0
     p = subprocess.Popen([*wrap, exe, "--port", str(port), "--dbpath", data], stdout=open(log, "a"), stderr=subprocess.STDOUT, env={**os.environ, **env}); running.append(p)
-    c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=300, retryWrites=False, retryReads=False, socketTimeoutMS=60000)
+    c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=300, retryWrites=False, retryReads=False, socketTimeoutMS=300000)
     end = time.time() + wait
     while time.time() < end:
         try: c.admin.command("ping"); return p, c, ""

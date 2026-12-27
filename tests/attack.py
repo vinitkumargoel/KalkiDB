@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Attacks a server the way a hostile client would, and checks that it keeps its secrets, its limits and its other clients.
-usage: attack.py <server binary> <free port> [section]...      sections: rights signin wire heavy script crowd leave
+usage: attack.py <server binary> <free port> [section]...      sections: rights signin wire slow heavy script crowd leave
        attack.py --other <port> rights                         the same rights on an empty MongoDB started with --auth"""
 import base64, hashlib, hmac, os, random, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 import bson, pymongo
@@ -283,6 +283,45 @@ def scripts(d):
     }
     return A
 def script(): heavy(scripts)
+def slow():
+    """Clients that do not read their replies must not fill the memory, and it is they who have to go."""
+    c = client(); c.t.big.insert_many([{"_id": i, "x": "y" * 1_000_000} for i in range(15)])
+    whole, base = msg({"find": "big", "batchSize": 15, "$db": "t"}), server.rss()
+    def lazy(*m):
+        s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536); s.settimeout(10); s.connect(("127.0.0.1", port))
+        s.sendall(b"".join(m)); return s
+    def closed(s):
+        """Did the server close it? Reads what had been sent before."""
+        try:
+            while s.recv(1 << 20): pass
+            return True
+        except TimeoutError: return False
+        except OSError: return True
+    said = lambda: server.text().count("the slowest reader")
+    # twelve keep all that is allowed; then five busy clients need up to 75 MB of it
+    idle = [lazy(whole) for _ in range(12)]; time.sleep(1); wrong, reads = [], [0]
+    def busy():
+        try:
+            k = client()
+            for _ in range(40):
+                if len(list(k.t.big.find(batch_size=15))) != 15: wrong.append("documents are missing")
+                reads[0] += 1
+        except PyMongoError as e: wrong.append(repr(e)[:200])
+    th = [threading.Thread(target=busy) for _ in range(5)]; [t.start() for t in th]; [t.join() for t in th]
+    check(not wrong and reads[0] == 200, f"clients that read are closed instead of those that don't: {reads[0]} of 200 reads, {wrong[:2]}")
+    check(server.p.poll() is None and 1 <= said() <= 12, f"{said()} connections closed")
+    # a crowd: the memory stays within the limit, and most of them go
+    crowd = [lazy(whole) for _ in range(40)]; time.sleep(2)
+    m = server.rss(); check(m < base + 100 + 120, f"unread replies pile up: {base} to {m} MB")
+    t = time.time(); c.admin.command("ping"); check(time.time() - t < .3, "unread replies hold others up")
+    n = said(); check(n >= 30, f"only {n} of 52 were closed")
+    # unread replies are not counted as memory of commands
+    check(code(lambda: list(c.t.big.aggregate([{"$group": {"_id": None, "x": {"$push": "$x"}}}, {"$project": {"n": {"$size": "$x"}}}]))) == 0, "a command fails because others do not read")
+    for s in crowd: s.settimeout(.5)
+    n = sum(closed(s) for s in crowd); check(n >= 30, f"{n} of 40 see the end of their connection"); [s.close() for s in idle + crowd]
+    # one alone may take its time, and gets all of it
+    s = lazy(whole); time.sleep(1); x = take(s); check(x and len(x["cursor"]["firstBatch"]) == 15, "a slow reader on its own"); s.close()
+
 def heavy(kinds=None):
     client().admin.command("createUser", "root", pwd="pw", roles=["root"]); c = client("root", "pw", socketTimeoutMS=60000)
     d = c.h
@@ -390,7 +429,7 @@ def leave():
     t = time.time(); check(code(lambda: c.t.command({**{k: v for k, v in slow.items() if k != "$db"}, "maxTimeMS": 200})) == 50 and time.time() - t < 1, "maxTimeMS")
     check(c.t.c.count_documents({}) == 20000, "data")
 
-S = {"rights": (rights, ["--auth"], None), "signin": (signin, ["--auth"], None), "wire": (wire, ["--auth"], None), "heavy": (heavy, ["--auth"], None), "script": (script, ["--auth"], None), "crowd": (crowd, [], 300), "leave": (leave, [], None)}
+S = {"rights": (rights, ["--auth"], None), "signin": (signin, ["--auth"], None), "wire": (wire, ["--auth"], None), "slow": (slow, ["--replyMemory", "100"], None), "heavy": (heavy, ["--auth"], None), "script": (script, ["--auth"], None), "crowd": (crowd, [], 300), "leave": (leave, [], None)}
 for name, (f, flags, limit) in S.items():
     if wanted and name not in wanted: continue
     before = bad, done; t = time.time()

@@ -7,7 +7,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | --- | --- |
 | Overview | operations, response times, memory and connections, live or for the last hour or day |
 | Collections | documents to find, add, change and delete; pipelines; indexes; sizes. Deleting a collection needs its name typed |
-| Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster |
+| Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster and [what they waited for](slow.md) |
 | Connections | which programs are connected, and what runs now, with a way to stop it |
 | Users | users, roles and passwords |
 | Replication | the members of a replica set and how far behind they are |
@@ -49,7 +49,7 @@ gave has to work. Servers with `--shardsvr`, `--configsvr` or `--configdb` have 
 
 It adds 1% to the program and at most 400 KB of memory while in use. No library was added for it.
 
-- The server keeps numbers for the last day, and the slow queries, in memory only. Each of these is cut to about 1 KB and can hold values that
+- The server keeps numbers for the last day, and the slow queries, in memory only. It keeps the slow ones with the dashboard off too. Each of these is cut to about 1 KB and can hold values that
   someone looked for; only users who may see running operations see them. Commands that carry passwords are left out.
 - What the page asks for by itself is not counted in the numbers it shows.
 - A page that is open asks once a second at most, and a hidden one not at all.
