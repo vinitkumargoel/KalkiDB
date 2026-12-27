@@ -382,12 +382,14 @@ pub fn was_big() -> bool {
 }
 
 /// A value of n bytes was made. The command ends soon if all together hold too much with it.
+#[cold]
 pub fn value(n: usize) {
     let all = HELD.fetch_add(n, Relaxed) + n;
     if (took(n) && n > 1 << 20 || all > most()) && CAPPED.get() {
         stop(MEMORY);
     }
 }
+#[cold]
 pub fn value_gone(n: usize) {
     HELD.fetch_sub(n, Relaxed);
     freed(n);

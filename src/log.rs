@@ -1051,10 +1051,17 @@ impl Log {
     #[inline]
     pub fn whole(&self, off: u64) -> Rec<'_> {
         let r = self.at(off);
-        if r.data.len() > LONG && self.through.load(Relaxed) == 0 && self.apart.load(Relaxed) {
-            self.prefetch(off, r.data.len() + RHDR);
+        if r.data.len() > LONG {
+            self.fetch_long(off, r.data.len());
         }
         r
+    }
+    #[cold]
+    #[inline(never)]
+    fn fetch_long(&self, off: u64, n: usize) {
+        if self.through.load(Relaxed) == 0 && self.apart.load(Relaxed) {
+            self.prefetch(off, n + RHDR);
+        }
     }
     #[inline]
     fn at(&self, off: u64) -> Rec<'_> {

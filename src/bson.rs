@@ -1022,8 +1022,7 @@ impl std::ops::Deref for Idx {
 #[derive(Clone)]
 pub enum Bytes<'a> {
     Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
-    Long(Long),
+    Owned(Own),
     B4([u8; 4]),
     B8([u8; 8]),
     B16([u8; 16]),
@@ -1034,8 +1033,7 @@ impl std::ops::Deref for Bytes<'_> {
     fn deref(&self) -> &[u8] {
         match self {
             Bytes::Borrowed(b) => b,
-            Bytes::Owned(b) => b,
-            Bytes::Long(b) => &b.0,
+            Bytes::Owned(b) => &b.0,
             Bytes::B4(b) => b,
             Bytes::B8(b) => b,
             Bytes::B16(b) => b,
@@ -1060,30 +1058,35 @@ impl<'a> From<&'a [u8]> for Bytes<'a> {
 impl From<Vec<u8>> for Bytes<'_> {
     #[inline]
     fn from(b: Vec<u8>) -> Self {
-        if b.len() < LONG { Bytes::Owned(b) } else { Bytes::Long(Long::new(b)) }
+        Bytes::Owned(Own::new(b))
     }
 }
 /// From this size on a value counts among the memory that commands hold.
 const LONG: usize = 1 << 16;
-/// Such a value, and what it was counted as.
+/// The bytes of a value that has its own. Whether they are counted shows in their capacity, which stays as it is: another variant of
+/// Bytes that needs to be dropped would make every report slower by a tenth.
 #[derive(Debug)]
-pub struct Long(Vec<u8>, usize);
-impl Long {
-    #[cold]
-    fn new(b: Vec<u8>) -> Long {
-        let n = b.capacity();
-        crate::work::value(n);
-        Long(b, n)
+pub struct Own(Vec<u8>);
+impl Own {
+    #[inline]
+    fn new(b: Vec<u8>) -> Own {
+        if b.capacity() >= LONG {
+            crate::work::value(b.capacity());
+        }
+        Own(b)
     }
 }
-impl Clone for Long {
-    fn clone(&self) -> Long {
-        Long::new(self.0.clone())
+impl Clone for Own {
+    fn clone(&self) -> Own {
+        Own::new(self.0.clone())
     }
 }
-impl Drop for Long {
+impl Drop for Own {
+    #[inline]
     fn drop(&mut self) {
-        crate::work::value_gone(self.1);
+        if self.0.capacity() >= LONG {
+            crate::work::value_gone(self.0.capacity());
+        }
     }
 }
 impl Bytes<'_> {
@@ -1100,18 +1103,17 @@ impl Bytes<'_> {
         match self {
             Bytes::Borrowed(b) => Bytes::copy(b),
             Bytes::Owned(b) => Bytes::Owned(b),
-            Bytes::Long(b) => Bytes::Long(b),
             Bytes::B4(b) => Bytes::B4(b),
             Bytes::B8(b) => Bytes::B8(b),
             Bytes::B16(b) => Bytes::B16(b),
         }
     }
     pub fn into_owned(self) -> Vec<u8> {
-        match self {
-            Bytes::Owned(b) => b,
-            Bytes::Long(mut b) => std::mem::take(&mut b.0),
-            b => b.to_vec(),
+        let Bytes::Owned(mut b) = self else { return self.to_vec() };
+        if b.0.capacity() >= LONG {
+            crate::work::value_gone(b.0.capacity());
         }
+        std::mem::take(&mut b.0)
     }
 }
 
