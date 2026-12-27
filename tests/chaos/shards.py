@@ -6,9 +6,10 @@ import threading
 import time
 import uuid
 
-from bson import Binary, Int64
+from bson import Binary, Code, Decimal128, Int64
 from pymongo import ReturnDocument, UpdateOne
 from pymongo.errors import BulkWriteError, PyMongoError
+from pymongo.read_concern import ReadConcern
 
 import load
 from tests import test
@@ -387,6 +388,98 @@ def repeats_whose_search_goes_wrong(cx):
             bad.append(f"the repeats changed {[b for b in got if b not in want][:4]}, gone {[b for b in want if b not in got][:4]}"[:600])
         if len(bad) > 4:
             break
+    return bad
+
+
+@test("Sharding")
+def lookups_that_ask_the_same_again(cx):
+    """Many documents of a $lookup at a router have the same key. The shards are asked once for each key and batch, and every document finds what it would find alone."""
+    rs, bad, real = cx.sharded(), [], os.path.isdir(cx.binary)
+    c = rs.client()
+    app = c.app
+    rs.spread("app.c", "app.many")
+    rs.admin({"shardCollection": "app.o", "key": {"k": 1}})
+    rs.admin({"split": "app.o", "middle": {"k": 3}})
+    rs.admin({"moveChunk": "app.o", "find": {"k": 3}, "to": "shard1" if c.config.chunks.find_one({"min": {"k": 3}})["shard"] == "shard0" else "shard0"})
+    kinds = [1, 1.0, Int64(1), Decimal128("1"), Decimal128("1.0"), "1", True, None, [], [1], [1, 2], [2, 1], [[1]], {"a": 1}, {"a": 1.0}, {"b": 1}]
+    app.c.insert_many([{"_id": i, "k": i % 5, "two": i % 2, **({"any": kinds[i % 17]} if i % 17 < 16 else {})} for i in range(68)])
+    app.many.insert_many([{"_id": i, "k": 0} for i in range(1000)])
+    app.o.insert_many([{"_id": i, "k": i % 5, "n": 0} for i in range(15)])
+    app.big.insert_many([{"_id": i, "k": min(i, 5), "x": "x" * 300000} for i in range(9)])
+    app.u.insert_many([{"_id": i, "k": i} for i in range(5)])
+    count = lambda: sum(s.primary().client().admin.command("serverStatus")["metrics"]["commands"]["aggregate"]["total"] for s in rs.sets[:2])
+    look = lambda of="o", field="k", **more: {"$lookup": {"from": of, "localField": field, "foreignField": "k", "as": "j", **more}}
+    first = {"$sort": {"_id": 1}}
+
+    def ask(what, *stages, least, most, same=True):
+        """Asks for all, which should take so many questions beside the two for the documents, and for each document alone."""
+        before = count()
+        got = list(app.c.aggregate([first, *stages]))
+        asked = count() - before - 2
+        if not real and not least <= asked <= most:
+            bad.append(f"{what}: {asked} questions, not {least} to {most}")
+        cx.note.append(f"{what}: {asked}")
+        if same and got != (want := [d for i in range(68) for d in app.c.aggregate([{"$match": {"_id": i}}, *stages])]):
+            bad.append(f"{what}: {[(a, b) for a, b in zip(got, want) if a != b][:2]}, {len(got)} and {len(want)}"[:600])
+        return got
+
+    typed = {"let": {"v": "$any"}, "pipeline": [first, {"$limit": 1}, {"$project": {"t": {"$type": "$$v"}, "v": "$$v"}}]}
+    unwind = {"$unwind": "$j"}
+    ask("five keys", look(pipeline=[first]), least=5, most=5)
+    ask("five keys, unwound", look(pipeline=[first]), unwind, least=5, most=5)
+    ask("no more wanted after the first", look(pipeline=[first]), unwind, {"$limit": 1}, least=1, most=1, same=False)
+    ask("kinds of keys", look(field="any", pipeline=[first]), least=15, most=30)  # 1 and [1] ask for the same, and so do null, [] and nothing
+    ask("kinds of variables", {"$lookup": {"from": "o", "as": "j", **typed}}, least=17, most=34)
+    ask("two variables", look(let={"a": "$two", "b": "$_id"}, pipeline=[first, {"$project": {"s": {"$add": ["$n", "$$a"]}}}]), least=68, most=68)
+    ask("a variable and a key", look(let={"a": "$two"}, pipeline=[first, {"$project": {"s": {"$add": ["$n", "$$a"]}}}]), least=10, most=10)
+    ask("a pipeline inside", look(let={"a": "$two"}, pipeline=[first, look("u", let={"b": "$n"}, pipeline=[{"$set": {"s": ["$$a", "$$b"]}}])]), least=20, most=60)
+    ask("more than 1 MB", look("big", pipeline=[first]), least=6, most=68)
+    app.c.update_many({"_id": {"$gte": 60}}, {"$set": {"k": 5}})
+    ask("one answer of more than 1 MB", look("big", pipeline=[first]), unwind, least=13, most=68)
+
+    # what may be something else each time is asked for each time
+    r = {"$set": {"r": {"$rand": {}}}}
+    js = {"lang": "js", "args": []}
+    app.command("create", "shown", viewOn="o", pipeline=[r])
+    app.command("create", "here", viewOn="u", pipeline=[r])  # one shard has all of it, and only that shard knows what it shows
+    app.command("create", "over", viewOn="u", pipeline=[look("here", pipeline=[]), {"$set": {"r": "$j.r"}}])
+    for what, of, p in (("$rand", "o", [r]), ("a view", "shown", []), ("a view on one shard", "here", []), ("a view of a view", "over", []), ("a view inside", "o", [look("here"), {"$set": {"r": "$j.r"}}]),
+                        ("$function", "o", [{"$set": {"r": {"$function": {"body": Code("function() { return Math.random() }"), **js}}}}])):
+        got = ask(what, {"$match": {"_id": {"$lt": 60}}}, look(of, pipeline=p), unwind, least=60, most=1000, same=False)
+        if len({str(d["j"]["r"]) for d in got}) != len(got):
+            bad.append(f"{what}: the same comes twice")
+    group = {"$group": {"_id": None, "a": {"$accumulator": {"init": Code("function() { return 0 }"), "accumulate": Code("function(s) { return s + 1 }"), "accumulateArgs": [], "merge": Code("function(a, b) { return a + b }"), "lang": "js"}}}}
+    for what, p in (("$sample", [{"$sample": {"size": 1}}]), ("$sampleRate", [{"$match": {"$sampleRate": 0.5}}]), ("$accumulator", [group]), ("$collStats", [{"$collStats": {"count": {}}}])):
+        ask(what, {"$lookup": {"from": "o", "pipeline": p, "as": "j"}}, least=68, most=1000, same=False)
+
+    # a batch may keep what it has found, the next one looks again
+    c.close()
+    c = rs.client(retryWrites=False)
+    app, write = c.app, lambda n: c.app.o.update_one({"k": 0, "_id": 0}, {"$set": {"n": n}})
+    for how, more, n in (("whole", [], lambda d: d["j"][0]["n"]), ("unwound", [unwind], lambda d: d["j"]["n"])):
+        p = [first, look(pipeline=[{"$match": {"_id": 0}}]), *more]
+        once = lambda s: {n(d) for d in app.many.aggregate(p, batchSize=2000, session=s)}
+        write(1)
+        cur = app.many.aggregate(p, batchSize=2)
+        seen = [n(next(cur))]
+        write(2)
+        seen += [n(d) for d in cur]
+        if not real and (seen[0] != 1 or seen[-1] != 2 or seen != sorted(seen)):  # a shard of MongoDB has looked for them all by then
+            bad.append(f"{how}, in batches: {collections.Counter(seen)}")
+        for kind, o in (("snapshot", {"snapshot": True}), ("transaction", {})):
+            write(2)
+            with c.start_session(**o) as s:
+                if not o:
+                    s.start_transaction(ReadConcern("snapshot"))
+                seen = [once(s)]
+                write(3)
+                seen.append(once(s))
+                if not o:
+                    app.o.insert_one({"_id": 100, "k": 0, "n": 4}, session=s)
+                    seen.append({n(d) for d in app.many.aggregate([first, look(pipeline=[{"$match": {"_id": 100}}]), *more], batchSize=2000, session=s)})
+                    s.abort_transaction()
+            if seen != [{2}, {2}, {4}][:len(seen)]:
+                bad.append(f"{how}, in a {kind}: {seen}")
     return bad
 
 
