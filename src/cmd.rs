@@ -25,7 +25,7 @@ use crate::hash::crc32c;
 use crate::log::PUT;
 use crate::member::Owed;
 use crate::meta;
-use crate::news::{self, Book, News, Place, Watch};
+use crate::news::{self, Book, News, Place};
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::oplog;
 use crate::options::{Options, invalid};
@@ -435,7 +435,7 @@ pub struct Cx<'a> {
     /// A getMore of a change stream.
     streaming: bool,
     /// What it waits for, when that is known.
-    news: Option<Watch>,
+    news: Option<News>,
 }
 #[derive(Default)]
 struct Asks {
@@ -1025,7 +1025,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => {
             waits::over();
-            return Ran::Waits(cx.until.unwrap(), if matches!(name, "hello" | "isMaster" | "ismaster") { News::Set } else { cx.news.take().map_or(News::Any, News::Of) });
+            return Ran::Waits(cx.until.unwrap(), if matches!(name, "hello" | "isMaster" | "ismaster") { News::Set } else { cx.news.take().unwrap_or(News::Any) });
         }
         Err(e) => {
             // a command that got as far as running waits for its concern even so
@@ -2838,7 +2838,10 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
             _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
         };
-        cx.news = place.filter(|_| waits).map(|p| cx.srv.news.watch(p, turn));
+        cx.news = match place.filter(|_| waits) {
+            Some(p) => Some(News::Of(cx.srv.news.watch(p, turn))),
+            None => matches!(&cur.kind, Kind::Agg(a) if a.asked()).then_some(News::Since(turn)),
+        };
         {
             let mut all = cx.srv.cursors.lock().unwrap();
             // whoever ended it meanwhile did not find it there

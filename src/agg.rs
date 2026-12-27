@@ -1488,6 +1488,10 @@ impl Agg {
     pub fn watches(&self) -> Option<(&str, u64)> {
         if let Some(Tap::Stream(s)) = &self.tap { s.watches() } else { None }
     }
+    /// At a router: is it a change stream that only waits for answers of the shards, each of which rings?
+    pub fn asked(&self) -> bool {
+        matches!(&self.tap, Some(Tap::Flow(f)) if self.dry && f.asked())
+    }
     /// Is an empty batch news for the router that waits for it?
     pub fn tells(&mut self, sent: bool) -> bool {
         if let Some(Tap::Stream(s)) = &mut self.tap { s.tells(sent) } else { false }

@@ -25,6 +25,8 @@ pub enum News {
     /// Changes of the replica set itself.
     Set,
     Any,
+    /// Any after this turn, which was the last one before the command looked.
+    Since(u64),
     /// Changes in one place.
     Of(Watch),
 }

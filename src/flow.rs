@@ -292,9 +292,13 @@ impl Flow {
         self.pace()?;
         Ok(Step::Dry)
     }
+    /// The time of the first event that waits for other shards.
+    fn held(&self) -> Option<u64> {
+        self.arms.iter().filter(|a| a.head().is_some()).map(Arm::next).min().map(|t| t.ts)
+    }
     /// Has the shards that hold an event back write something, so that they are past it.
     fn pace(&mut self) -> Res<()> {
-        let Some(ts) = self.arms.iter().filter(|a| a.head().is_some()).map(Arm::next).min().map(|t| t.ts) else { return Ok(()) };
+        let Some(ts) = self.held() else { return Ok(()) };
         for a in self.arms.iter_mut().filter(|a| a.head().is_none() && a.upto.ts <= ts && a.paced.is_none()) {
             let d = doc(|o| {
                 o.raw(TS, b"_pace", &ts.to_le_bytes());
@@ -358,5 +362,10 @@ impl Flow {
     }
     pub fn token(&self) -> Token {
         self.token
+    }
+    /// Is a question on its way to every shard that it has to hear from? If one could not be sent, it has to try again soon.
+    pub fn asked(&self) -> bool {
+        let held = self.held();
+        !self.ended && self.first().is_none() && self.arms.iter().all(|a| a.head().is_some() || a.asked.is_some() && (a.paced.is_some() || held.is_none_or(|ts| a.upto.ts > ts)))
     }
 }

@@ -45,6 +45,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   once for all change streams (`src/news.rs`), and only those look that a record may concern: by its collection or database, or all of them after a change of the
   catalog. The place and the resume token of the others move on when their wait ends. Tailable cursors look when their collection has changed.
 - Whoever waits for something else looks after every write: tailable readers of the oplog, and on the servers of a sharded cluster the change streams of routers.
+  A router's own change streams sleep until a shard answers.
 - Record numbers in capped collections only go up (and begin again at 0 after 4 billion), so a tailable cursor's place is the last number it saw.
 
 ## Replication

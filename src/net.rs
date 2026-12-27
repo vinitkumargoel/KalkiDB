@@ -91,7 +91,7 @@ struct Sleep {
 }
 impl Sleep {
     fn new(srv: &Arc<Server>, msg: Vec<u8>, until: Instant, news: News) -> Box<Sleep> {
-        let _waits = matches!(news, News::Any).then(|| Waits::new(srv));
+        let _waits = matches!(news, News::Any | News::Since(_)).then(|| Waits::new(srv));
         Box::new(Sleep { msg, until, look: look(until), news, _waits, held: waits::held() })
     }
     /// Only news of the replica set counts.
@@ -742,7 +742,11 @@ impl Loop {
         self.rest(fd, s.look, s.calm());
         if !s.calm() {
             self.me.asleep.store(true, SeqCst);
-            self.me.rung.store(true, SeqCst); // there may have been news just before
+            // there may have been news just before. Where it is known that there was none, whatever comes from here on finds
+            // `asleep`, as it moves the turn first and looks for sleepers after that
+            if !matches!(s.news, News::Since(t) if t == self.srv.news.turn.load(SeqCst)) {
+                self.me.rung.store(true, SeqCst);
+            }
         }
         self.conns[fd].as_mut().unwrap().sleeps = Some(s);
     }

@@ -771,8 +771,9 @@ impl Stream {
         }
         if self.todo.is_empty() {
             self.seen = self.seen.max(upto);
-            if upto >= self.token.ts && upto >= self.count.0 && !(self.token.event && upto == self.token.ts) {
-                // nothing up to there concerns this stream
+            if upto >= self.token.ts && upto >= self.count.0 && !(self.at == 0 && self.token.event && upto == self.token.ts) {
+                // nothing up to there concerns this stream (a client's token stays that of the last event; a router has to hear
+                // that this shard is past it, or the events of others at the same moment would wait for the next write)
                 self.token = self.token.max(Token::before(upto + 1));
             }
             return Ok(Step::Dry);
