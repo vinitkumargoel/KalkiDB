@@ -485,7 +485,9 @@ pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
     for rid in d.ids.all() {
         let Some(doc) = d.doc(log, rid) else { continue };
         cx.run.tick(1)?;
-        let ok = d.ids.off(rid).is_none_or(|o| log.intact(o)) && validate(doc).is_ok_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
+        let hurt = d.ids.off(rid).filter(|o| !log.intact(*o));
+        hurt.iter().for_each(|o| cx.srv.db.found_hurt(*o));
+        let ok = hurt.is_none() && validate(doc).is_ok_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
         if !ok {
             errors.push(format!("record {rid} is damaged or cannot be found by its _id"));
         }
@@ -576,7 +578,7 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         "Detected one or more documents not compliant with the collection's schema with '{}' validation action. Check logs for log id 5363500.",
         kept.action.unwrap_or(Action::Error).name()
     );
-    o.raw(ARRAY, b"warnings", &V::array((misfits > 0).then(|| V::str(&warning))).b);
+    o.raw(ARRAY, b"warnings", &V::array((misfits > 0).then_some(&warning).into_iter().chain(&cx.srv.db.still_hurt()).map(|w| V::str(w))).b);
     o.raw(ARRAY, b"errors", &V::array(errors.iter().map(|e| V::str(e))).b);
     o.raw(ARRAY, b"extraIndexEntries", EMPTY);
     o.raw(ARRAY, b"missingIndexEntries", EMPTY);

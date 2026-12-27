@@ -141,6 +141,26 @@ extern "C" fn child() {
     if let Some(mut g) = unsafe { (*HELD.0.get()).take() } {
         *g = None; // these are open in the other process
     }
+    renew(&FAILED, None);
+    crate::collation::forked();
+    crate::crew::forked();
+    crate::fail::forked();
+    crate::failpoint::forked();
+    crate::recent::forked();
+    crate::server::forked();
+    crate::status::forked();
+    crate::waits::forked();
+    crate::work::forked();
+    crate::zone::forked();
+}
+/// For a new process that a fork has made. A lock that another thread had at that moment stays closed there, as that thread is not in
+/// it, and what is behind the lock may be half changed: both begin anew. All locks that databases share have to come through here.
+/// Keeping them over a fork instead, as the one above, could wait forever: a thread may have one while it calls the application.
+pub fn renew<T>(m: &'static Mutex<T>, new: T) {
+    if let Err(TryLockError::WouldBlock) = m.try_lock() {
+        // SAFETY: this is the only thread, and it is in the handler above. What was there is not dropped, as it may be broken.
+        unsafe { std::ptr::write(std::ptr::from_ref(m).cast_mut(), Mutex::new(new)) };
+    }
 }
 
 thread_local! {

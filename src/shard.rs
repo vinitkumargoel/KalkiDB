@@ -454,6 +454,10 @@ impl Shard {
                 }
                 return Ok(None);
             };
+            if writes && !srv.db.log.can_write() {
+                // the change goes on with the new primary, and nobody ends it here
+                return err(NOT_PRIMARY, "not primary any more");
+            }
             if work::movable() {
                 return err(OFFLOAD, "");
             }

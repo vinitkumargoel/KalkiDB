@@ -61,6 +61,8 @@ use std::time::{Duration, Instant};
 
 pub const MAX_MSG: usize = 48_000_000;
 const BATCH_BYTES: usize = 16 << 20;
+/// What an insert may leave in memory before it hands it to the files.
+const UNWRITTEN: u64 = 4 << 20;
 /// Longest message taken from a client that has yet to sign in.
 pub const MAX_STRANGER: usize = 64 << 10;
 const MAX_WRITES: usize = 100_000;
@@ -225,9 +227,10 @@ impl Server {
     pub fn chores(&self, expiry: Option<JoinHandle<()>>, stop: impl Fn()) {
         let mut said = (String::new(), Instant::now());
         let mut full: Option<Instant> = None;
+        let mut more = false;
         loop {
-            for _ in 0..5 {
-                std::thread::park_timeout(Duration::from_millis(200)); // whoever sets `quit` may wake it
+            for _ in 0..if more { 1 } else { 5 } {
+                std::thread::park_timeout(Duration::from_millis(if more { 0 } else { 200 })); // whoever sets `quit` may wake it
                 if fail::failed() {
                     return stop();
                 }
@@ -245,6 +248,7 @@ impl Server {
                 }
             }
             crate::unread::tidy();
+            crate::spare::tidy();
             crate::recent::tick(self);
             let (n, most) = work::indexed();
             if n > most / 10 * 9 && full.is_none_or(|t| t.elapsed().as_secs() >= 600) {
@@ -255,7 +259,9 @@ impl Server {
             if crate::gate::shut() {
                 continue;
             }
-            if let Err(e) = self.db.tidy() {
+            let r = self.db.tidy_for(Duration::from_secs(1));
+            more = matches!(r, Ok(true));
+            if let Err(e) = r {
                 if said.0 != e.msg || said.1.elapsed().as_secs() >= 600 {
                     server::say('E', "STORAGE", &format!("cleaning up: {}", e.msg));
                     said = (e.msg, Instant::now());
@@ -272,7 +278,15 @@ impl Server {
                 // one without a time limit ends with its session
                 let kept = |c: &Cur| c.keep && c.session.as_ref().is_none_or(|s| c.used.elapsed().as_millis() < crate::seen::KEPT as u128 || crate::seen::alive(s));
                 all.retain(|_, c| kept(c) || !c.keep && (c.used.elapsed().as_millis() as i64) < idle);
-                status::note(Event::CursorTimeout, (n - all.len()) as u64);
+                let gone = n - all.len();
+                if gone > 1000 && all.capacity() > 4 * all.len() {
+                    all.shrink_to_fit();
+                }
+                drop(all);
+                status::note(Event::CursorTimeout, gone as u64);
+                if gone > 1000 {
+                    crate::net::trim();
+                }
             }
         }
     }
@@ -530,7 +544,7 @@ pub const LARGE: usize = 256 << 10;
 /// The same for documents to insert, which take less work for their size.
 const LARGE_INSERT: usize = 4 << 20;
 /// Is it so large that reading it alone takes long?
-fn large(m: &[u8]) -> bool {
+pub fn large(m: &[u8]) -> bool {
     m.len() > LARGE && (m.len() > LARGE_INSERT || !m.get(20..32).is_some_and(|h| h[0] == 0 && &h[6..] == b"insert"))
 }
 /// Batches of documents that are only copied are left to the pool from here on. Less than this takes no longer than the way there
@@ -908,6 +922,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let test = failpoint::any();
     work::urgent(match name {
         "currentOp" | "killOp" | "serverStatus" | "replSetGetStatus" | "killSessions" | "killAllSessions" | "killAllSessionsByPattern" | "shutdown" => true,
+        // others may wait for what the transaction holds, on every thread there is
+        "commitTransaction" | "abortTransaction" => true,
         "aggregate" => db == "admin" && get(body, b"pipeline").and_then(|p| iter(p.v).next()).is_some_and(|s| s.t == DOC && get(s.v, b"$currentOp").is_some()),
         "getMore" => db == "admin" && opt_str(body, "collection") == Some("$cmd.aggregate"), // the rest of its list
         _ => false,
@@ -931,6 +947,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
     let before = waits::begin(name);
+    crate::lock::begin();
     let start = (profiling || weight > 0).then(Instant::now);
     let about = crate::recent::clock();
     let op = if pooled {
@@ -959,6 +976,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     expr::set_cluster_time(if replicated { srv.db.log.ts.load(Acquire) } else { 0 });
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
+    let gone = srv.db.log.gone();
     let right = |cx: &mut Cx| if matches!(name, "find" | "aggregate" | "createIndexes" | "dropIndexes" | "collMod" | "drop") && arg.t == STR { cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns)) } else { Ok(()) };
     let r = cx.versioned().and_then(|_| cx.allowed(sp.1)).and_then(|_| if test && until.is_none() { failpoint::command(&mut cx) } else { Ok(()) }).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
         if test {
@@ -1256,6 +1274,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     if part == Part::Router {
         mesh::put_times(o);
+    }
+    if gone {
+        cx.lsn = 0; // it cannot have written anything, and the reply says so
     }
     if (cx.lsn > 0 || owes.is_some()) && crate::recent::watched() {
         // the reply is held back until the write is safe, by a thread that no longer has the command
@@ -2495,7 +2516,10 @@ impl Cur {
         };
         let start = o.len();
         let tells = self.tells;
-        let full = |o: &[u8], doc: usize| o.len() - start + doc + head > BATCH_BYTES;
+        // With little memory replies are smaller, as many clients may be slow to take theirs. The next batch has the rest, if there is one.
+        let last = cx.name == "find" && opt_bool(cx.body, "singleBatch", false);
+        let most = if last { BATCH_BYTES } else { BATCH_BYTES.min((work::machine() / 32).max(1 << 20) as usize) };
+        let full = |o: &[u8], doc: usize| o.len() - start + doc + head > most;
         let mut i = 0;
         if n == 0 {
             return Ok(!matches!(&self.kind, Kind::List(v, _) if v.is_empty()));
@@ -2517,6 +2541,7 @@ impl Cur {
                 let mut left = vec![];
                 let cmd = if cx.name == "getMore" { "getMore" } else { "find" };
                 c.each(db, &mut cx.run, &mut |rid, d| {
+                    crate::spare::room(o, d.len() + 64);
                     let before = o.len();
                     o.raw(DOC, &idx(i), &[]);
                     let at = o.len();
@@ -2558,6 +2583,7 @@ impl Cur {
                     if i > 0 && full(o, d.len()) {
                         break true;
                     }
+                    crate::spare::room(o, d.len() + 64);
                     o.raw(DOC, &idx(i), d);
                     if tells {
                         let at = o.len() - d.len();
@@ -2724,6 +2750,12 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let long = c.long(batch);
         if long {
             cx.run.heavy()?; // before the cursor moves: a batch cannot start over
+        } else if !cx.run.pooled() && matches!(c.kind, Kind::Find(..)) {
+            // later it would have to wait for the collection however long that takes
+            let ns = c.ns.clone();
+            if let Some(c) = cx.srv.db.any(&ns)? {
+                drop(c.look()?);
+            }
         }
         let bulky = long && c.light;
         (all.remove(&id).unwrap(), bulky)
@@ -3440,6 +3472,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                     && let Some(ts) = d.insert_together(&db.log, &c, &all)
                 {
                     drop(d);
+                    db.log.push_from(UNWRITTEN);
                     for ((i, _), m) in left.drain(..).zip(&all) {
                         oplog::wrote(ts, m.flags);
                         cx.did(i);
@@ -3449,13 +3482,18 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                 }
             }
         }
+        let mut size = 0;
         for _ in 0..64 {
+            if size > UNWRITTEN as usize {
+                break;
+            }
             let Some((i, doc)) = left.front().copied().or_else(|| if group { None } else { docs.peek().copied() }) else { break };
             if cx.held.is_some() && cx.done(i).is_some() {
                 left.pop_front().or_else(|| docs.next());
                 report(i, Ok(()))?;
                 continue;
             }
+            size += doc.len();
             let r = ready(doc, stamp, &mut buf).and_then(|x| fit(&c, x, None, unchecked)).and_then(|x| Target::new(&mut d, db, &c, view.as_ref()).insert(&x));
             match r {
                 Ok(_) => {
@@ -3476,6 +3514,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             left.pop_front().or_else(|| docs.next());
         }
         drop(d);
+        db.log.push_from(UNWRITTEN);
         if wait {
             db.wait()?;
         }
@@ -3681,7 +3720,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let many = opt_bool(s, "multi", false);
             shard::many(many);
             let up = opt_bool(s, "upsert", false);
-            let supplied = supplied(cx, s)?;
+            let supplied = supplied(cx, s, at.c)?;
             if let Some(c) = coll.filter(|c| c.series) {
                 series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;
             }
@@ -3748,9 +3787,10 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
     cx.did(i);
     r
 }
-/// What to insert may come along with an update, for when its pipeline finds nothing to change.
-pub fn supplied(cx: &Cx, s: &[u8]) -> Res<Option<Update>> {
-    match get(opt_doc(s, "c"), b"new").filter(|n| n.t == DOC) {
+/// What to insert may come along with an update, for when its pipeline finds nothing to change. `c`: the name of its constants, which
+/// is another in a bulkWrite.
+pub fn supplied(cx: &Cx, s: &[u8], c: &[u8]) -> Res<Option<Update>> {
+    match get(s, c).and_then(|c| get(c.v, b"new")).filter(|n| n.t == DOC) {
         _ if !opt_bool(s, "upsertSupplied", false) => Ok(None),
         _ if !opt_bool(s, "upsert", false) => err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation"),
         None => err(PARSE, "the parameter 'upsertSupplied' is set to 'true', but no document was supplied"),
