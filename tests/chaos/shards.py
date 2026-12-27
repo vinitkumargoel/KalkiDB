@@ -198,6 +198,45 @@ def pieces_move_under_load(cx):
 
 
 @test("Sharding")
+def a_deep_skip_takes_few_round_trips(cx):
+    """What a router skips comes from the shards in larger batches, and a find with $skip, $limit and any batch size still gives the right documents."""
+    rs, bad = cx.sharded(), []
+    c = rs.client()
+    two_shards(rs, c, "app.s")
+    at = c.app.s
+    at.insert_many([{"_id": i, "k": i if i % 2 else -i - 1, "o": i * 7919 % 12000, "pad": "x" * 200} for i in range(12000)])
+    on = [s.primary().client().app for s in rs.sets[:2]]
+    for sort in [("_id", 1)], None:
+        for d in on:
+            d.command("profile", 0)
+            d.system.profile.drop()
+            d.command("profile", 2)
+        got = [d["_id"] for d in at.find(sort=sort).skip(10000).limit(10)]
+        n = sum(d.system.profile.count_documents({"op": "getmore", "ns": "app.s"}) for d in on)
+        cx.note.append(f"{n} getMores")
+        if len(set(got)) != 10 or sort and got != list(range(10000, 10010)):
+            bad.append(f"sort {sort}, skip 10000: {got}")
+        if not os.path.isdir(cx.binary) and not 0 < n <= 30:  # 98 when each batch has 101 documents
+            bad.append(f"sort {sort}, skip 10000: {n} getMores")
+    for d in on:
+        d.command("profile", 0)
+
+    # all of the first filter is on both shards, all of the second on one
+    small = {"_id": {"$lt": 700}}
+    for q, ids in (small, range(700)), ({**small, "k": {"$gt": 0}}, range(1, 700, 2)):
+        for sort in [("_id", 1)], [("o", -1)], None:
+            want = sorted(ids, key=lambda i: -(i * 7919 % 12000)) if sort and sort[0][0] == "o" else list(ids)
+            for skip in 0, 1, 101, 333, len(want) - 1, len(want), 5000:
+                for limit in 0, 1, 150:
+                    for size in 0, 1, 7, 101, 1000:
+                        got = [d["_id"] for d in at.find(q, sort=sort, skip=skip, limit=limit, batch_size=size)]
+                        right = want[skip:][:limit or None]
+                        if got != right if sort else (len(got), len(set(got) & set(want))) != (len(right), len(right)):
+                            bad.append(f"{q}, sort {sort}, skip {skip}, limit {limit}, batches of {size}: {len(got)} documents, {got[:5]}, expected {len(right)}, {right[:5]}"[:400])
+    return bad[:5]
+
+
+@test("Sharding")
 def pieces_move_while_servers_die(cx):
     """The same, while shards, the config server and routers are killed or lose power, often in the middle of a move."""
     def trouble(rs, p):
@@ -437,45 +476,6 @@ def two_shards(rs, c, name):
     rs.admin({"split": name, "middle": {"k": 0}})
     on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
     rs.admin({"moveChunk": name, "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
-
-
-@test("Sharding")
-def a_deep_skip_takes_few_round_trips(cx):
-    """What a router skips comes from the shards in larger batches, and a find with $skip, $limit and any batch size still gives the right documents."""
-    rs, bad = cx.sharded(), []
-    c = rs.client()
-    two_shards(rs, c, "app.s")
-    at = c.app.s
-    at.insert_many([{"_id": i, "k": i if i % 2 else -i - 1, "o": i * 7919 % 12000, "pad": "x" * 200} for i in range(12000)])
-    on = [s.primary().client().app for s in rs.sets[:2]]
-    for sort in [("_id", 1)], None:
-        for d in on:
-            d.command("profile", 0)
-            d.system.profile.drop()
-            d.command("profile", 2)
-        got = [d["_id"] for d in at.find(sort=sort).skip(10000).limit(10)]
-        n = sum(d.system.profile.count_documents({"op": "getmore", "ns": "app.s"}) for d in on)
-        cx.note.append(f"{n} getMores")
-        if len(set(got)) != 10 or sort and got != list(range(10000, 10010)):
-            bad.append(f"sort {sort}, skip 10000: {got}")
-        if not os.path.isdir(cx.binary) and not 0 < n <= 30:  # 98 when each batch has 101 documents
-            bad.append(f"sort {sort}, skip 10000: {n} getMores")
-    for d in on:
-        d.command("profile", 0)
-
-    # all of the first filter is on both shards, all of the second on one
-    small = {"_id": {"$lt": 700}}
-    for q, ids in (small, range(700)), ({**small, "k": {"$gt": 0}}, range(1, 700, 2)):
-        for sort in [("_id", 1)], [("o", -1)], None:
-            want = sorted(ids, key=lambda i: -(i * 7919 % 12000)) if sort and sort[0][0] == "o" else list(ids)
-            for skip in 0, 1, 101, 333, len(want) - 1, len(want), 5000:
-                for limit in 0, 1, 150:
-                    for size in 0, 1, 7, 101, 1000:
-                        got = [d["_id"] for d in at.find(q, sort=sort, skip=skip, limit=limit, batch_size=size)]
-                        right = want[skip:][:limit or None]
-                        if got != right if sort else (len(got), len(set(got) & set(want))) != (len(right), len(right)):
-                            bad.append(f"{q}, sort {sort}, skip {skip}, limit {limit}, batches of {size}: {len(got)} documents, {got[:5]}, expected {len(right)}, {right[:5]}"[:400])
-    return bad[:5]
 
 
 @test("Sharding")
