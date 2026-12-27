@@ -243,6 +243,10 @@ impl<T> Lock<T> {
             Reading(self)
         })
     }
+    /// Reads if that is possible at once.
+    pub fn glance(&self) -> Option<Reading<'_, T>> {
+        self.enter().then(|| Reading(self))
+    }
     #[inline]
     pub fn write(&self, limit: Option<Duration>) -> Option<Writing<'_, T>> {
         let got = if JOB.get() { self.seize_last() || self.wait_last(limit) } else { self.seize() || self.wait(Self::seize, &self.writers, &self.write_call, limit) };

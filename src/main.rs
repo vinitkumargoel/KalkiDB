@@ -98,6 +98,7 @@ mod meta;
 mod moving;
 mod mvcc;
 mod net;
+mod news;
 mod num;
 mod objects;
 mod oplog;

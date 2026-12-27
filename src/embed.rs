@@ -3,6 +3,7 @@
 use crate::bson::*;
 use crate::cmd::{self, Outcome, Server, Session, Who};
 use crate::err::*;
+use crate::news::{self, Waits};
 use crate::own::{self, Own};
 use crate::repl::Repl;
 use crate::status::Stats;
@@ -470,16 +471,28 @@ impl Engine {
                 Outcome::Done(lsn) => break lsn,
                 _ if quick => return Ok(Ran::Later),
                 Outcome::Offload if !listed => listed = true,
-                Outcome::Later(t, _) => {
+                Outcome::Later(t, what) => {
                     fail::check()?;
-                    if sess.gone.load(SeqCst) {
-                        return err(INTERRUPTED, "operation was interrupted");
-                    }
                     until = Some(t);
-                    match &waits {
-                        // there may have been news before anyone listened
-                        None => waits = Some(Waits::new(srv)),
-                        Some(_) => self.news.wait(seen, t),
+                    let look = news::look(t);
+                    let gone = || sess.gone.load(SeqCst);
+                    if let news::News::Of(w) = what {
+                        loop {
+                            let seen = self.news.count();
+                            if gone() || fail::failed() || Instant::now() >= look || srv.news.open(&srv.db).concerns(&w) {
+                                break;
+                            }
+                            self.news.wait(seen, look);
+                        }
+                    } else if !gone() {
+                        match &waits {
+                            // there may have been news before anyone listened
+                            None => waits = Some(Waits::new(&self.srv)),
+                            Some(_) => self.news.wait(seen, look),
+                        }
+                    }
+                    if gone() {
+                        return err(INTERRUPTED, "operation was interrupted");
                     }
                 }
                 // there are no other members to wait for, and no message that could be broken
@@ -549,19 +562,6 @@ impl Drop for Engine {
         _ = lock.map(|l| l.unlock());
         OPEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().remove(&path);
         CHANGED.notify_all();
-    }
-}
-/// Counts a command that waits for news, for as long as it does.
-struct Waits<'a>(&'a Server);
-impl Waits<'_> {
-    fn new(srv: &Server) -> Waits<'_> {
-        srv.asleep.fetch_add(1, SeqCst);
-        Waits(srv)
-    }
-}
-impl Drop for Waits<'_> {
-    fn drop(&mut self) {
-        self.0.asleep.fetch_sub(1, SeqCst);
     }
 }
 impl Seat {

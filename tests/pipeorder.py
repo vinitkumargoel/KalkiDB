@@ -1,5 +1,6 @@
 """Stages may run in another order than they are written in, which must not change the answer. Runs random pipelines as they are
-and with a barrier between the stages that nothing can move across. With a second port the answers are compared with MongoDB's too.
+and with a barrier between the stages that nothing can move across. Those that need few documents of many, such as a $group that only
+wants the first of each group, must answer what the same pipeline does when it has to read all. With a second port the answers are compared with MongoDB's too.
 python3 tests/pipeorder.py <port> <seconds> <seed> [<MongoDB port>]"""
 import random, sys, time
 import pymongo
@@ -71,9 +72,125 @@ def shuffled(d):
     return [shuffled(x) for x in d] if isinstance(d, list) else float(d) if not isinstance(d, (str, bool, type(None))) else d   # equal numbers of a group may lend it any type
 
 
+def wide_docs():
+    """Few values and many documents with each, so that an index has long runs of the same key."""
+    pool = [value(R.choice([2, 3, 3])) for _ in range(R.choice([2, 5, 12, 200]))] + [None] * R.randrange(2)
+    if R.random() < 0.7: pool = [v for v in pool if not isinstance(v, list)] or [1]
+    if R.random() < 0.1: pool.append("long" * 2000)
+    some = lambda: R.choice(pool)
+    d = [{"_id": i, "k": i, **({"g": some()} if R.random() < 0.95 else {}), **({"v": some()} if R.random() < 0.9 else {}), "b": {"x": some()} if R.random() < 0.9 else some()} for i in range(R.choice([40, 400, 900]))]
+    R.shuffle(d)
+    return d
+
+
+def wide_index():
+    keys = R.choice([["g"], ["g", "v"], ["g", "v", "_id"], ["g", "_id"], ["v", "g", "_id"], ["b.x", "_id"], ["b.x", "g"], ["k"], ["k", "_id"], ["v", "_id"], ["k", "g"]])
+    o = R.choice([{}, {}, {}, {}, {"sparse": True}, {"partialFilterExpression": {"g": {"$gt": 1}}}, {"collation": {"locale": "en", "strength": 2}}])
+    return [(k, R.choice([1, 1, -1])) for k in keys], o
+
+
+def few_groups():
+    """A $group, and the same with something in it for which every document has to be read."""
+    k, turn = R.choice(["g", "g", "g", "v", "b.x"]), R.choice([1, -1])
+    p = [{"$match": R.choice([{"g": {"$gte": 1}}, {"g": R.choice([1, 2, "p", None])}, {"g": {"$in": [1, "p"]}}, {"v": {"$ne": 2}}, {"k": {"$gt": 9}}])}] if R.random() < 0.4 else []
+    if R.random() < 0.7: p.append({"$sort": R.choice([{k: turn, "_id": turn}, {k: turn, "v": turn, "_id": turn}, {k: 1, "_id": -1}, {"v": turn, k: turn, "_id": turn}, {"_id": turn}])})
+    of = lambda: R.choice(["$$ROOT", "$_id", "$v", "$g", {"$ifNull": ["$v", 7]}, {"$add": ["$k", 1]}, {"$divide": [1, "$k"]}])
+    ends = {n: {R.choice(["$first", "$last"]): of()} for n in R.sample(["x", "y", "z"], R.choice([0, 1, 1, 2]))}
+    return p, {"_id": R.choice(["$" + k, "$" + k, {"q": "$" + k}]), **ends}
+
+
+def few_first():
+    """Projections in front of an order and a limit."""
+    f = lambda: "$" + R.choice(["g", "v", "b.x", "b", "k"])
+    p = [{"$match": R.choice([{"g": {"$gte": 1}}, {"k": {"$gt": 9}}, {"v": {"$ne": None}}])}] if R.random() < 0.4 else []
+    for _ in range(R.choice([1, 1, 2])):
+        p.append(R.choice([{"$addFields": {"z": f()}}, {"$addFields": {"g": f()}}, {"$addFields": {"b.y": f()}}, {"$addFields": {"z": {"$cond": [{"$gt": [f(), 1]}, f(), {"$type": f()}]}}}, {"$addFields": {"z": {"$divide": [1, "$k"]}}}, {"$addFields": {"z": {"$add": ["$v", 1]}}},
+            {"$project": {"g": 1, "k": 1}}, {"$project": {"k": 1, "v": 1, "z": f()}}, {"$project": {"v": 0}}, {"$project": {"b.x": 0}}, {"$project": {"b.x": 1, "g": 1}}, {"$unset": "g"}, {"$unset": ["b", "v"]}, {"$addFields": {"z": "$$ROOT"}}]))
+    turn = R.choice([1, -1])
+    dropped = any("$project" in s and "k" not in s["$project"] and 1 in s["$project"].values() for s in p)
+    return p, [{"$sort": R.choice([{"_id": 1} if dropped else {"k": turn}, {"k": turn, "_id": turn}, {"g": turn, "_id": turn}, {"v": turn, "_id": turn}, {"b.x": turn, "_id": turn}, {"g": 1, "v": 1, "_id": 1}, {"_id": turn}])}] + ([{"$skip": R.randrange(9)}] if R.random() < 0.3 else []) + [{"$limit": R.randrange(1, 9)}]
+
+
+def told(what, p, a, b):
+    print(what, p, "\n  as written", a if isinstance(a, int) else [decode(x) for x in a][:6], "\n  should be ", b if isinstance(b, int) else [decode(x) for x in b][:6])
+
+
+def wide():
+    """How many of these pipelines ran, and how many answers were wrong."""
+    global ordered
+    ordered, runs, bad = True, 0, 0
+    docs, indexes = wide_docs(), [wide_index() for _ in range(R.randrange(4))]
+    for c in filter(None, (us, them)):
+        t = c[name].wide
+        t.drop()
+        t.insert_many(docs)
+        for keys, o in indexes:
+            try: t.create_index(keys, **o)
+            except pymongo.errors.OperationFailure as e:
+                if e.code not in (85, 86, 171): raise   # there already in another way, or arrays in both fields
+        R2 = random.Random(len(docs))
+        for i in R2.sample(range(len(docs)), 20): t.delete_one({"_id": i})
+    t = us[name].wide
+    with us.start_session() as s:
+        for part in range(2):
+            # the second time from a snapshot that others have changed since, and that has changes of its own
+            o = {"session": s} if part else {}
+            if part:
+                if not in_set or R.random() < 0.5: break
+                s.start_transaction()
+                t.insert_one({"_id": -1, "k": -1, "g": 1, "v": 0}, session=s)
+                t.delete_one({"_id": 30}, session=s)
+                t.update_many({"k": {"$gt": 35}}, {"$set": {"g": R.choice([1, "p", None])}})
+            for _ in range(25):
+                c = {**o, "collation": {"locale": "en", "strength": 2}} if R.random() < 0.15 else o
+                p, g = few_groups()
+                a, b = answer(t, p + [{"$group": g}], c), answer(t, p + [{"$group": {**g, "all": {"$sum": 1}}}, {"$unset": "all"}], c)
+                runs += 1
+                if c.get("collation") and 175 in (a, b):   # known: text in an index without a collation, for a command that has one
+                    if part: return runs, bad
+                    continue
+                if part and (isinstance(a, int) or isinstance(b, int)): return runs, bad   # an error ends the transaction, which may be the first or the second time
+                if a != b:
+                    bad += 1
+                    told("GROUPS", p + [{"$group": g}], a, b)
+                # only an order that leaves no ties says which is the first, and MongoDB may work out what $first takes for all of them
+                if them and not part and any("$sort" in x for x in p) and not any(k in str(g) for k in ("$add", "$divide")):
+                    ordered = False
+                    m, a = answer(them[name].wide, p + [{"$group": g}], c), answer(t, p + [{"$group": g}], c)
+                    ordered = True
+                    # null and a missing value are one group, which MongoDB calls {} or {q: null} depending on its plan
+                    # and which of "p" and "P" names a group where they are equal: MongoDB takes the last one with an index and the first without
+                    null = lambda i: {"q": None} if i == {} and isinstance(g["_id"], dict) else i
+                    named = lambda i: str(shuffled(null(i))).lower() if c.get("collation") else null(i)
+                    same = lambda all: sorted(encode({"": shuffled({**d, "_id": named(d["_id"])})}) for d in map(decode, all))
+                    if type(m) != type(a) or isinstance(a, list) and same(a) != same(m):
+                        bad += 1
+                        told("MONGODB", p + [{"$group": g}], a, m)
+                p, last = few_first()
+                a, b = answer(t, p + last, c), answer(t, p + BARRIER + last, c)
+                runs += 1
+                if part and (isinstance(a, int) or isinstance(b, int)): return runs, bad
+                # two engines word their errors in two ways
+                if a != b and not (isinstance(a, int) and isinstance(b, int)):
+                    bad += 1
+                    told("FIRST", p + last, a, b)
+                if them and not part:
+                    m = answer(them[name].wide, p + last, c)
+                    if type(m) != type(a) or isinstance(a, list) and [shuffled(decode(x)) for x in a] != [shuffled(decode(x)) for x in m]:
+                        bad += 1
+                        told("MONGODB", p + last, a, m)
+            a, b = answer(t, [{"$count": "n"}], o), len(list(t.find({}, {"_id": 1}, **o)))
+            runs += 1
+            if [decode(x) for x in a] != [{"n": b}]:
+                bad += 1
+                told("COUNT", [], a, b)
+    return runs, bad
+
+
 us = pymongo.MongoClient("127.0.0.1", port, directConnection=True)
 them = pymongo.MongoClient("127.0.0.1", int(sys.argv[4]), directConnection=True) if len(sys.argv) > 4 else None
 name = f"order{seed}"
+in_set = "setName" in us.admin.command("hello")   # only a set has transactions
 end, runs, bad, odd, refused = time.time() + seconds, 0, 0, 0, 0
 while time.time() < end:
     docs = [doc(i) for i in range(14)]
@@ -106,6 +223,8 @@ while time.time() < end:
                 if m2 != b or m == m2:
                     odd += 1
                     if odd <= 5: print("MONGODB", first, "|", last, o, "\n  ours   ", a if isinstance(a, int) else [decode(x) for x in a][:6], "\n  mongodb", m if isinstance(m, int) else [decode(x) for x in m][:6])
+    n, wrong = wide()
+    runs, bad = runs + n, bad + wrong
 for c in filter(None, (us, them)): c.drop_database(name)
 print(f"seed {seed}: {'OK' if not bad and not odd else 'FAILED'}, {runs} pipelines, {refused} refused, {bad} change with the order, {odd} differ from MongoDB")
 sys.exit(bool(bad or odd))

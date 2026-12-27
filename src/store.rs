@@ -316,6 +316,10 @@ impl Coll {
     pub fn look(&self) -> Res<Reading<'_, Data>> {
         or_move(self.id, |t| self.data.read(t))
     }
+    /// The version of its data, or None when somebody is changing it.
+    pub fn version(&self) -> Option<u64> {
+        self.data.glance().map(|d| d.ver)
+    }
     pub fn change(&self) -> Res<Changing<'_>> {
         loop {
             let d = or_move(self.id, |t| self.data.write(t))?;
@@ -2535,8 +2539,8 @@ impl Data {
         let most = (work::spare() / 4).max(4 << 20);
         let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count.min(most / 32)); // first 8 bytes, start / 4, length
         let (mut parts, mut asked) = (false, crate::log::Asked::default());
-        for rid in self.ids.all() {
-            if rid % 4096 == 0 {
+        for (i, &rid) in self.ids.order(log).iter().enumerate() {
+            if i % 4096 == 0 {
                 tick()?;
             }
             if buf.len() + at.len() * 16 > most {
@@ -2611,7 +2615,14 @@ impl Coll {
             {
                 let d = self.read();
                 let from = d.idx.iter().chain(d.by_id.as_deref()).filter(|i| !i.done()).map(|i| i.upto).min().unwrap_or(0);
-                (0..1024).filter_map(|n| d.ids.off(d.ids.at(from as i64 + n))).for_each(|off| _ = asked.lacks(log, off, &mut want));
+                let next: Vec<u64> = (0..1024).filter_map(|n| d.ids.off(d.ids.at(from as i64 + n))).collect();
+                let (low, high) = (next.iter().min().unwrap_or(&0), next.iter().max().unwrap_or(&0));
+                if log.is_wide() && high - low > (next.len() * d.usual() * 4) as u64 {
+                    // they lie far apart, and what was read around those before them may be gone again
+                    next.iter().for_each(|&off| _ = log.lacks(off, d.usual(), &mut want));
+                } else {
+                    next.iter().for_each(|&off| _ = asked.lacks(log, off, &mut want));
+                }
             }
             crate::log::fetch(&mut want);
             let mut d = self.write();

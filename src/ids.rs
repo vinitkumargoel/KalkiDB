@@ -691,12 +691,22 @@ impl Ids {
     fn there(&self) -> usize {
         (0..self.len()).filter(|&p| self.loc.get(p).is_some()).count()
     }
+    /// All record ids, in the order to read their documents in, those without one first. Updates scatter documents over the log,
+    /// and a file cache that can't hold them all would read most pages again and again.
+    pub fn order(&self, log: &Log) -> Vec<u32> {
+        let mut v: Vec<u32> = self.all().collect();
+        if log.is_wide() {
+            v.sort_unstable_by_key(|&r| (self.off(r), r));
+        }
+        v
+    }
     /// Recovery: the lookup table of _ids, for join().
     pub fn table(&self, log: &Log) -> Ids {
         let mut t = Ids::default();
         let mut asked = crate::log::Asked::default();
-        for rid in self.all() {
-            if let Some(o) = self.off(rid.saturating_add(8)) {
+        let order = self.order(log);
+        for (i, &rid) in order.iter().enumerate() {
+            if let Some(o) = order.get(i + 8).and_then(|&r| self.off(r)) {
                 log.soon(o);
             }
             match self.off(rid) {

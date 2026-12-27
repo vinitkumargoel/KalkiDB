@@ -223,6 +223,17 @@ read("getMore", "a batch size below zero", {"run": find(batchSize=1), "as": "f"}
 read("getMore", "another collection", {"run": find(batchSize=1), "as": "f"}, no({"getMore": Ref("f.cursor.id"), "collection": "d"}), setup=KEYS)
 read("getMore", "a cursor that is no number", no({"getMore": 5, "collection": "c"}), no({"getMore": Int64(0), "collection": "c"}), setup=KEYS)
 
+# Pipelines that need few documents of many: each has to answer what it would after reading them all.
+MANY = [{"_id": i, "k": i, "g": [1, "p", None, {"x": 1}, 2.5][i % 5], "v": i % 7, "t": datetime.datetime(2025, 1, 1, 0, 0, i)} for i in range(60)]
+def rest(*p, coll="c", **more): return {"run": {"aggregate": coll, "pipeline": list(p), "cursor": {}, **more}, "all": True, "unordered": "$group" in p[-1]}
+FEW = [[{"$count": "n"}], [{"$count": "n"}, {"$project": {"m": {"$add": ["$n", 1]}}}], [{"$group": {"_id": "$g"}}], [{"$sort": {"g": 1, "v": 1, "_id": 1}}, {"$group": {"_id": "$g", "x": {"$first": "$_id"}}}], [{"$sort": {"g": -1, "v": -1, "_id": -1}}, {"$group": {"_id": "$g", "x": {"$first": "$$ROOT"}, "y": {"$last": "$$ROOT"}}}],
+       [{"$unset": "v"}, {"$sort": {"k": -1}}, {"$limit": 4}], [{"$addFields": {"z": "$g"}}, {"$sort": {"k": 1}}, {"$skip": 3}, {"$limit": 4}], [{"$project": {"k": 1, "g": 1}}, {"$sort": {"k": -1}}, {"$limit": 4}], [{"$addFields": {"k": "$v"}}, {"$sort": {"k": -1, "_id": 1}}, {"$limit": 4}]]
+INDEXED = {"createIndexes": "c", "indexes": [{"key": {"g": 1, "v": 1, "_id": 1}, "name": "gv"}, {"key": {"k": 1}, "name": "k"}]}
+for what, setup in (("a plain collection", []), ("a capped one", [{"create": "c", "capped": True, "size": 1 << 20, "max": 50}]), ("a time series", [{"create": "c", "timeseries": {"timeField": "t", "metaField": "g"}}])):
+    stage("$group", f"few documents of many, {what}", *setup, *([] if "series" in what else [INDEXED]), {"insert": "c", "documents": MANY}, *[rest(*p) for p in (FEW[:4] if "series" in what else FEW)], *([] if "capped" in what or "series" in what else [{"delete": "c", "deletes": [{"q": {"v": 3}, "limit": 0}]}, *[rest(*p) for p in FEW]]), state=False)
+stage("$group", "few documents of many, a view", INDEXED, {"insert": "c", "documents": MANY}, {"create": "w", "viewOn": "c", "pipeline": [{"$unset": "v"}]}, {"create": "x", "viewOn": "c", "pipeline": [{"$match": {"v": {"$gt": 1}}}, {"$addFields": {"z": "$g"}}]}, *[rest(*p, coll=c) for c in "wx" for p in FEW], state=False)
+stage("$addFields", "an error in a document that a later limit leaves out", INDEXED, {"insert": "c", "documents": MANY}, *[no({"aggregate": "c", "pipeline": [{"$project": {"k": 1, "z": e}}, {"$sort": {"k": -1}}, {"$limit": 2}], "cursor": {}}) for e in ({"$divide": [1, "$v"]}, {"$ifNull": [None, {"$toInt": "$g"}]})], state=False)
+
 other, others = area(OTHER, setup=KEYS)
 other("currentOp", "open cursors", {"run": find(batchSize=1, comment="@db mine"), "as": "f"},
       {"run": {"aggregate": 1, "pipeline": [{"$currentOp": {"idleCursors": True}}, {"$match": {"type": "idleCursor", "ns": "@db.c"}}, {"$project": {"_id": 0, "ns": 1, "op": 1, "cursor.nDocsReturned": 1, "cursor.nBatchesReturned": 1, "cursor.tailable": 1, "cursor.awaitData": 1, "cursor.noCursorTimeout": 1, "cursor.originatingCommand.find": 1, "cursor.originatingCommand.batchSize": 1}}], "cursor": {}, "$db": "admin"}},
