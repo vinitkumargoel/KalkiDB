@@ -6,9 +6,7 @@ import threading
 import time
 import uuid
 
-import bson
 from bson import Binary, Int64
-from bson.raw_bson import RawBSONDocument
 from pymongo import ReturnDocument, UpdateOne
 from pymongo.errors import BulkWriteError, PyMongoError
 
@@ -436,6 +434,9 @@ def limits_behind_other_stages_reach_the_shards(cx):
 @test("Sharding")
 def shards_send_only_the_fields_that_a_group_reads(cx):
     """A $group that only the router can do gets the fields it reads and no others, and answers what it does with whole documents."""
+    import bson
+    from bson.raw_bson import RawBSONDocument
+
     rs, bad = cx.sharded(), []
     c = rs.client()
     two_shards(rs, c, "app.g")
