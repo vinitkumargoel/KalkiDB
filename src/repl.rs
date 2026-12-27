@@ -620,12 +620,12 @@ impl Repl {
             self.advance(srv, &st);
             self.tell(&mut st);
             drop(st);
-            srv.ring();
+            srv.wrote();
             return;
         }
         let safe = srv.db.log.safe_ts.load(Acquire);
-        if srv.db.committed.fetch_max(safe, AcqRel) < safe {
-            srv.ring();
+        if srv.db.committed.fetch_max(safe, SeqCst) < safe {
+            srv.wrote();
         }
     }
     /// Where the primary is, when this member knows of one.

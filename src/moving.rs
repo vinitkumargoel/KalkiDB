@@ -660,7 +660,7 @@ pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -
         }),
         LONG,
     )?;
-    let specs: Vec<V> = get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).filter(|e| opt_str(e.v, "name") != Some("_id_")).map(|e| V::new(DOC, e.v)).collect();
+    let specs: Vec<V> = get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).filter(|e| opt_str(e.v, "name") != Some("_id_")).map(|e| V::own(DOC, crate::index::to_copy(e.v))).collect();
     if !specs.is_empty() {
         to.ask(
             &doc(|o| {
