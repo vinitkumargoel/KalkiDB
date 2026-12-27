@@ -1934,6 +1934,7 @@ fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
                     let x = o.begin_el(DOC, b"0");
                     o.doc("key", k);
                     o.str("name", &name);
+                    o.doc("collation", &doc(|o| o.str("locale", "simple"))); // whatever the collection has
                     o.end(x);
                     o.end(a);
                     put_majority(o);
