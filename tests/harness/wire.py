@@ -28,19 +28,20 @@ class Wire:
             if not d: raise Lost("the server closed the connection")
             b += d
         return bytes(b)
-    def raw(self, cmd):
-        """Sends a command and gives the reply's bytes."""
+    def raw(self, cmd=None, flags=0):
+        """Sends a command and gives the reply's bytes. Without a command: the next reply, after one that said that more come (`more`)."""
         self.id += 1
-        body = b"\0" * 5 + bson.encode(cmd, codec_options=CODEC)
+        body = cmd and struct.pack("<Ix", flags) + bson.encode(cmd, codec_options=CODEC)
         try:
-            self.sock.sendall(struct.pack("<iiii", 16 + len(body), self.id, 0, 2013) + body)
+            if cmd: self.sock.sendall(struct.pack("<iiii", 16 + len(body), self.id, 0, 2013) + body)
             size, _, _, op = struct.unpack("<iiii", self.read(16))
             reply = self.read(size - 16)
         except TimeoutError: raise Lost(f"no answer in {self.sock.gettimeout():g} seconds") from None
         except OSError as e: raise Lost(f"connection lost: {e.strerror or e}") from None
         if op != 2013 or reply[4] != 0: raise Lost(f"an answer in another format: opcode {op}")
+        self.more = reply[0] & 2 != 0
         return reply[5:]
-    def run(self, cmd): return bson.decode(self.raw(cmd), codec_options=CODEC)
+    def run(self, cmd=None, flags=0): return bson.decode(self.raw(cmd, flags), codec_options=CODEC)
     def sign_in(self, user, password, db="admin"):
         nonce = base64.b64encode(os.urandom(18)).decode(); first = f"n={user.replace('=', '=3D').replace(',', '=2C')},r={nonce}"
         r = self.check(self.run({"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": ("n,," + first).encode(), "options": {"skipEmptyExchange": True}, "$db": db}))

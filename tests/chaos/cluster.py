@@ -278,10 +278,12 @@ class Server:
 
 
 class Far:
-    """An address from which a server is far away: what comes in there goes on after half of `trip`, and so do the answers."""
+    """An address from which a server is far away: what comes in there goes on after half of `trip`, and so do the answers.
+    Questions for records take `slow` longer. Net can cut it off like a server."""
 
     def __init__(self, server, trip):
-        self.trip, self.server, self.port, self.asked = trip, server, free_port(), 0
+        self.trip, self.server, self.port, self.asked, self.pulls, self.slow = trip, server, free_port(), 0, 0, 0
+        self.group, self.group_name = next(_groups), server.group_name
         self.address = f"127.0.0.1:{self.port}"
         self.loop = asyncio.new_event_loop()
         self.loop.run_until_complete(asyncio.start_server(self.come, "127.0.0.1", self.port))
@@ -305,7 +307,9 @@ class Far:
                     b = await r.read(1 << 20)
                 except OSError:
                     b = b""
-                q.put_nowait((self.loop.time() + self.trip / 2, b))
+                pulls = asks and b.count(b"\x10_pullRecords\0")
+                self.pulls += pulls
+                q.put_nowait((self.loop.time() + self.trip / 2 + (self.slow if pulls else 0), b))
         reader = asyncio.ensure_future(read())
         try:
             while (x := await q.get())[1]:
