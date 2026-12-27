@@ -7,7 +7,7 @@ use crate::err::*;
 use crate::exec::{self, sort_key};
 use crate::expr::{self, SortSpec};
 use crate::follow::{Step, Tap};
-use crate::mesh::{self, Choice, Mesh, Part, Prefer, Set};
+use crate::mesh::{self, Choice, Mesh, Part, Set, Want};
 use crate::mvcc::CONFLICT;
 use crate::oplog::doc;
 use crate::geo::Near;
@@ -652,7 +652,7 @@ fn start_all(m: &Mesh, to: &[(&str, Vec<u8>)], reads: bool) -> Asked {
     all.into_iter().zip(to).map(|(c, (s, b))| start_at(c?, s, b, &[])).collect()
 }
 fn choose(m: &Mesh, shard: &str, body: &[u8], reads: bool) -> Res<Choice> {
-    Ok(m.set(shard)?.choose(if reads && get(body, b"autocommit").is_none() { Prefer::of(body) } else { Prefer::Primary }))
+    Ok(m.set(shard)?.choose(if reads && get(body, b"autocommit").is_none() { Want::of(body) } else { Want::PRIMARY }))
 }
 fn start(m: &Mesh, shard: &str, body: &[u8], seqs: &[(&str, &[u8])], reads: bool) -> Res<mesh::Sent> {
     start_at(choose(m, shard, body, reads)?, shard, body, seqs)
