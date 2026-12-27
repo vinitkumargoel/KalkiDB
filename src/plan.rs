@@ -475,6 +475,8 @@ struct Cand<'a> {
     skip: usize,
 }
 const MAX_RANGES: usize = 5000;
+/// The same where one list of values makes them all, which are then no more than the client sent.
+const MAX_VALUES: usize = 100_000;
 /// How many keys to count at most before a sort is chosen or avoided.
 const LOOK: usize = 5_000;
 /// How many keys to count one by one before their number is only estimated.
@@ -752,7 +754,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         if iv.is_empty() {
             return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), lead: None, fields, near: None, loose: false, skip: 0 });
         }
-        if iv.iter().all(Iv::is_point) && pre.len() * iv.len() <= MAX_RANGES {
+        if iv.iter().all(Iv::is_point) && (pre.len() * iv.len() <= MAX_RANGES || pre.len() == 1 && wild.is_none() && apart(i, &pre[0], iv, *desc)) {
             single.push(iv.len() == 1);
             pre = pre
                 .iter()
@@ -861,6 +863,13 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         }
     }
     Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, lead, fields, near, loose: weak, skip })
+}
+/// Do so many values lie so far apart in the index that looking each up is faster than reading all between them?
+fn apart(i: &Index, before: &[u8], iv: &[Iv], desc: bool) -> bool {
+    let ends = |x: &Iv| x.range(desc);
+    let (Some(lo), Some(hi)) = (iv.iter().map(|x| ends(x).0).min(), iv.iter().map(|x| ends(x).1).max()) else { return false };
+    let most = iv.len() * 10;
+    iv.len() <= MAX_VALUES && matches!(i.def.kind, Kind::Plain) && i.tree.count(&[before, &lo].concat(), &[before, &hi].concat(), most) == most
 }
 fn points(v: &[Iv]) -> usize {
     v.iter()
@@ -988,6 +997,26 @@ fn skipping<'a>(d: &'a Data, w: &Want, all: &[M], ps: &[Pred], best: Option<&Can
     }
     found.map(|f| f.1)
 }
+/// Without a filter: does the index, which gives the order but for the last fields of the sort, have few keys up to the last
+/// document wanted, with all those that are equal to it in the first fields? These are read one by one, all over the log.
+fn leads(d: &Data, c: &Cand, w: &Want) -> bool {
+    let (Some((n, back)), t, all) = (c.lead, &c.i.tree, d.ids.count) else { return false };
+    if !matches!(w.filter, M::True) || !(1..=TRY).contains(&w.limit) || all < 1000 || t.len != all {
+        return false;
+    }
+    let mut key = vec![];
+    let mut p = if back { t.seek_back(&[255; 8]) } else { t.seek(&[]) };
+    for _ in 1..w.limit {
+        p = if back { t.prev(p) } else { t.next(p) };
+    }
+    if !t.read(p, &mut key) {
+        return false;
+    }
+    let Some(len) = c.i.first_fields(&key, n) else { return false };
+    key.truncate(len);
+    let most = (all / 10).min(10_000);
+    t.count(&key, &after(&key), most) + (w.limit as usize) < most
+}
 /// Is there any condition that might narrow this field of an index?
 fn mentioned(all: &[M], ps: &[Pred], path: &str) -> bool {
     ps.iter().any(|p| p.path == path) || all.iter().any(|m| mentions(m, path))
@@ -1010,6 +1039,8 @@ pub struct Want<'a> {
     pub scored: bool,
     /// An index may be used although its first fields have no condition.
     pub skips: bool,
+    /// An index may be read just until the first of the sort's fields change, see `Plan::lead`.
+    pub leads: bool,
 }
 
 /// The field a $geoNear without a key means, that of the only 2d index, or else of the only 2dsphere one.
@@ -1200,7 +1231,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     let either = wild.is_some() && c.is_empty() && all.iter().any(|m| matches!(m, M::Or(_)));
     if hinted.is_none() || either {
-        c.retain(|c| c.bound > 0 || c.near.is_some() || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w));
+        c.retain(|c| c.bound > 0 || c.near.is_some() || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w) || w.leads && leads(d, c, w));
     } else if c.is_empty() && d.ready().any(|i| Some(&i.def.name) == hinted.as_ref() && !matches!(i.def.kind, Kind::Plain | Kind::Hashed | Kind::Text(_) | Kind::Geo(_))) {
         let why = if wild.is_some() { "$hint: refusing to build whole-index solution, because it's a wildcard index" } else { "No query solutions" };
         return err(291, format!("error enumerating plans for query: planner returned error :: caused by :: {why}"));
@@ -1317,7 +1348,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             }
             let (mut subs, mut found) = (vec![], 0);
             let size = |a: &Access| match a {
-                Access::Index { ranges, .. } => ranges.len(),
+                Access::Index { ranges, .. } => ranges.len().min(MAX_RANGES), // more come from one list
                 Access::Ids(v) => v.len(),
                 _ => 0,
             };
@@ -1330,7 +1361,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 // the other conditions narrow each branch too
                 let mut f: Vec<M> = b.conjuncts().to_vec();
                 f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).cloned());
-                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None, scored: w.scored, skips: false })? {
+                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None, scored: w.scored, skips: false, leads: false })? {
                     Choice::NeedById => return Ok(Choice::NeedById),
                     Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) => break,
                     Choice::Ready(Plan { access: Access::Or(v), .. }) => {
