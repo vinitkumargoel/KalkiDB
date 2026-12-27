@@ -51,6 +51,8 @@ thread_local! {
     static VARIES: Cell<bool> = const { Cell::new(false) };
     /// It is counted in ROUND.
     static ROUNDS: Cell<bool> = const { Cell::new(false) };
+    /// How often something was worked out that may be different the next time.
+    static CHANCES: Cell<u64> = const { Cell::new(0) };
     /// Counts the commands this thread has started, from a number of the thread's own.
     static SERIAL: Cell<u64> = Cell::new(THREADS.fetch_add(1 << 40, Relaxed));
 }
@@ -105,6 +107,7 @@ pub fn varied() -> bool {
 }
 pub fn vary() {
     VARIES.set(true);
+    chance();
 }
 type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
@@ -250,6 +253,15 @@ pub fn aside<T>(most: std::time::Duration, f: impl FnOnce() -> T) -> T {
     STOP.set(was.0);
     ENDS.set(was.1);
     r
+}
+/// Something gives a value that may be another one the next time, though it is asked the same: chance, a clock, a script.
+#[inline]
+pub fn chance() {
+    CHANCES.set(CHANCES.get() + 1);
+}
+/// How often that was so in this thread.
+pub fn chances() -> u64 {
+    CHANCES.get()
 }
 /// Tells commands apart.
 pub fn serial() -> u64 {

@@ -42,6 +42,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
 | `tests/filterorder.py` | filters whose conditions stand in any order must find what the conditions find one by one |
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
+| `tests/joins.py` | the same as `tests/lookup.py`, and inner pipelines that find the same for every document, in views, transactions and snapshots, and always with the newest writes |
 | `tests/lookup.py` | random joins must find with their temporary table what going through the collection finds, also beside writes |
 | `tests/spill.py` | sorts too large for memory must answer what Python's sort does, groups too large for it what they answer without the disk, and leave nothing on disk |
 | `tests/parallel.py` | random pipelines read by several threads must answer, to the byte, what one thread does, also beside writers |

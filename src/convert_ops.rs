@@ -31,9 +31,13 @@ pub const OPS: &[Op] = &[
     }),
     Op::list("$tsSecond", 1, 1, |f, a| half(f, &a[0], 5687301, 32)),
     Op::list("$tsIncrement", 1, 1, |f, a| half(f, &a[0], 5687302, 0)),
-    Op::own("$createObjectId", read_oid, |_, _| Ok(V::new(OID, &crate::update::new_oid()))).impure(),
+    Op::own("$createObjectId", read_oid, |_, _| {
+        crate::work::vary();
+        Ok(V::new(OID, &crate::update::new_oid()))
+    }).impure(),
     Op::own("$createUUID", |o, e| nothing(o, e, "$createUUID does not accept arguments", 10081901), |_, _| Ok(uuid())).impure(),
     Op::own("$currentDate", |o, e| nothing(o, e, "$currentDate does not currently accept arguments", 9428201), |_, _| {
+        crate::work::vary();
         Ok(V::date(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)))
     })
     .impure(),
@@ -212,6 +216,7 @@ fn uuid() -> V<'static> {
         /// Random bytes for the next ones, as asking the system for few or for many takes about as long.
         static POOL: RefCell<([u8; 256], usize)> = const { RefCell::new(([0; 256], 256)) };
     }
+    crate::work::vary();
     let mut b = POOL.with_borrow_mut(|(pool, used)| {
         if *used == pool.len() {
             (*pool, *used) = (random_bytes(), 0);
