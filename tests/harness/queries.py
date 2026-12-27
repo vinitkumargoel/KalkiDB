@@ -60,6 +60,7 @@ QUERIES = [
     ("$group on part of an index", [{"n": 1, "t": 1, "u": 1, "big": 1}], agg({"$match": {"n": {"$lt": 300}, "u": {"$gt": 100}}}, {"$group": {"_id": "$n", "s": {"$sum": "$u"}}}, {"$count": "c"})),
     ("count on part of an index", [{"n": 1, "t": 1, "u": 1}], {"count": "d", "query": {"n": {"$lt": 300}, "u": {"$gt": 25000}}}),
     ("sort that an index gives in part", [{"city": 1, "n": 1}], find({"city": "Pune"}, sort={"n": -1, "_id": 1}, limit=50)),
+    ("sort by one index, few matches in another", [{"n": 1}, {"t": 1}], find({"n": 5}, sort={"t": -1}, limit=10)),
     ("$facet of groups by a computed field", [], agg({"$set": {"k": {"$cond": [{"$lt": ["$price", 300]}, "low", "high"]}}}, {"$facet": {"a": [{"$group": {"_id": None, "s": {"$sum": "$n"}}}], "b": [{"$group": {"_id": "$k", "s": {"$sum": "$n"}}}]}})),
     ("$bucketAuto", [], agg({"$bucketAuto": {"groupBy": "$price", "buckets": 10}})),
     ("$setWindowFields", [], agg(FIRST, {"$setWindowFields": {"partitionBy": "$city", "sortBy": {"t": 1}, "output": {"s": {"$sum": "$n", "window": {"documents": [-10, 0]}}}}}, {"$match": {"s": -1}})),

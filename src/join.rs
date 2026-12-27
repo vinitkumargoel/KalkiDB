@@ -253,7 +253,7 @@ impl Join {
         }
         self.scans = false;
         self.used = self.used.saturating_add(1);
-        run.scans -= 1;
+        run.scans = run.scans.saturating_sub(1);
         Ok(Some(found))
     }
     /// Tables have been of little use: wait longer before the next.

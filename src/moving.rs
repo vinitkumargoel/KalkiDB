@@ -544,7 +544,8 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 let x = o.begin_el(DOC, &idx(n));
                 n += 1;
                 o.raw(BIN, b"s", &[&[56, 0, 0, 0, 0][..], part].concat());
-                o.i32("t", was.stmt);
+                // documents inserted together share their time: only the record itself tells which statement it is
+                o.i32("t", p.stmt.unwrap_or(was.stmt));
                 o.i32("f", s.flags as i32);
                 o.doc("d", d);
                 if let Some(b) = p.before {

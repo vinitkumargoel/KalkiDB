@@ -390,11 +390,11 @@ class ReplicaSet:
 class Sharded:
     """Two shards, a config server and two routers. A router is mongos, or our server started with --configdb."""
 
-    def __init__(self, binary, disk_mb=None, members=1):
+    def __init__(self, binary, disk_mb=None, members=1, extra=None):
         self.binary, self.net, self.name = binary, None, "sharded"
         fast = ["--setParameter", "orphanCleanupDelaySecs=1"]
         quick = ["--setParameter", "reshardingMinimumOperationDurationMillis=0"] if os.path.isdir(binary) else []
-        self.sets = [ReplicaSet(binary, members, disk_mb, ["--shardsvr", *fast], name=f"shard{i}", net=False) for i in range(2)] + [ReplicaSet(binary, 1, disk_mb, ["--configsvr", *quick], name="config", net=False)]
+        self.sets = [ReplicaSet(binary, members, disk_mb, ["--shardsvr", *fast], members=extra, name=f"shard{i}", net=False) for i in range(2)] + [ReplicaSet(binary, 1, disk_mb, ["--configsvr", *quick], name="config", net=False)]
         where = "{}/{}".format("config", self.sets[2].servers[0].address)
         self.routers = [Server(binary, ["--configdb", where], program="mongos", name=f"router{GROUP}-{i}").start() for i in range(2)]
         for s in self.sets[:2]:
