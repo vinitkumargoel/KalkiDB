@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Checks that the serious bugs an audit of the source found stay fixed. Each case once stopped the server, took all of its
 memory, lost documents or gave rights away.
-usage: audit.py <server binary> <free port> [section]...      sections: script query wire rights set cluster
+usage: audit.py <server binary> <free port> [section]...      sections: script query wire replies rights set cluster
 Uses up to 5 ports from the given one on."""
-import hashlib, os, random, resource, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, uuid
+import hashlib, os, random, resource, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, uuid, zlib
 import bson, pymongo
 from bson import Binary, Timestamp
 from bson.raw_bson import RawBSONDocument
@@ -200,6 +200,77 @@ def wire():
     time.sleep(.3); check(answer(lambda: client(tls=True, tlsAllowInvalidCertificates=True).admin.command("ping")["ok"]) == 1, "others are held up by who goes on after the end")
     s.end(); shutil.rmtree(d)
 
+# ---- long messages and replies, which leave the network thread ----
+
+def replies():
+    s = Server(port, "--threads", "1"); t = client().t; R = random.Random(5)
+    docs = [{"_id": i, "x": R.randbytes(300).hex() + "e" * 400} for i in range(12_000)]; t.c.insert_many(docs)
+    def message(cmd, n, packed, flags=0):
+        b = struct.pack("<IB", flags, 0) + bson.encode({**cmd, "$db": "t"})
+        if packed: z = zlib.compress(b, 1); return struct.pack("<iiiiiiB", 25 + len(z), n, 0, 2012, 2013, len(b), 2) + z
+        return struct.pack("<iiii", 16 + len(b), n, 0, 2013) + b
+    def exactly(k, n):
+        b = bytearray()
+        while len(b) < n:
+            x = k.recv(min(n - len(b), 1 << 20))
+            if not x: raise EOFError
+            b += x
+        return bytes(b)
+    def reply(k):
+        """Which message it answers, whether it was compressed, whether more follow, and the document."""
+        size, _, to, op = struct.unpack("<iiii", exactly(k, 16)); b = exactly(k, size - 16)
+        if op == 2012: n = struct.unpack("<i", b[4:8])[0]; b = zlib.decompress(b[9:]); check(len(b) == n, f"{len(b)} bytes, not {n}")
+        return to, op == 2012, bool(b[0] & 2), bson.decode(b[5:])
+    connect = lambda: socket.create_connection(("127.0.0.1", port), 60)
+    def opened(n):
+        with connect() as k: k.sendall(message({"find": "c", "batchSize": n}, 1, False)); return reply(k)[3]["cursor"]["id"]
+    # whatever a client sends without waiting is answered in that order, wherever it runs
+    for turn in range(12):
+        k, plan, out, have, name = connect(), [], [], 0, f"n{turn}"; at = {opened(1): 1 for _ in range(3)}
+        for n in range(1, 60):
+            what, packed = R.choice(["ping", "ping", "count", "one", "many", "many", "silent", "find", "more", "more"]), R.random() < .5
+            if what in ("one", "many", "silent"):
+                m = 1 if what == "one" else R.choice([2, 900, 1500, 4000]); pad = "p" * R.choice([0, 300]); have += m
+                out.append(message({"insert": name, "documents": [{"_id": have - i, "p": pad} for i in range(m)], **({"writeConcern": {"w": 0}} if what == "silent" else {})}, n, packed, 2 * (what == "silent")))
+                if what != "silent": plan.append((n, packed, lambda d, m=m: d.get("n") == m))
+            elif what == "find":
+                m = R.choice([3, 400, 3000]); out.append(message({"find": "c", "batchSize": m, "singleBatch": True}, n, packed)); plan.append((n, packed, lambda d, m=m: d["cursor"]["firstBatch"] == docs[:m]))
+            elif what == "more" and (c := R.choice(list(at))) and at[c] < len(docs):
+                m = R.choice([5, 700, 6000, 0]); a = at[c]; most = len(docs) - a; at[c] = a + min(m or most, most)
+                out.append(message({"getMore": c, "collection": "c", **({"batchSize": m} if m else {})}, n, packed)); plan.append((n, packed, lambda d, a=a, b=at[c]: d["cursor"]["nextBatch"] == docs[a:b]))
+            elif what == "count": out.append(message({"count": name}, n, packed)); plan.append((n, packed, lambda d, m=have: d.get("n") == m))
+            else: out.append(message({"ping": 1}, n, packed)); plan.append((n, packed, lambda d: d == {"ok": 1}))
+        th = threading.Thread(target=lambda: k.sendall(b"".join(out))); th.start()
+        for n, packed, right in plan:
+            to, was, _, d = reply(k); check(to == n and was == packed and right(d), f"message {n} of turn {turn}: answer to {to}, compressed: {was}, {str(d)[:150]}")
+            if to != n: break
+        th.join(); k.close()
+    # a cursor that sends its batches unasked
+    for packed in False, True:
+        k, c, got, last = connect(), opened(1), docs[:1], 1; k.sendall(message({"getMore": c, "collection": "c", "batchSize": 3000}, 1, packed, 1 << 16)); more = True
+        while more: _, _, more, d = reply(k); got += d["cursor"]["nextBatch"]
+        check(got == docs and d["cursor"]["id"] == 0, f"an exhaust cursor gave {len(got)} documents"); k.close()
+    # nobody waits for the long commands of others, though there is one network thread
+    fresh, many = iter(range(1 << 30)), [{"_id": i} for i in range(20_000)]; t.l.insert_one({})
+    for name, cmd in {"a compressed batch": lambda: {"getMore": opened(1), "collection": "c"}, "a large insert": lambda: {"insert": "l", "documents": [{"_id": next(fresh)} for _ in range(100_000)]}}.items():
+        first = 0
+        for _ in range(5):
+            a, b, m = connect(), connect(), message(cmd(), 1, name != "a large insert"); a.sendall(m); time.sleep(.01); b.sendall(message({"ping": 1}, 1, False)); reply(b)
+            a.setblocking(False)
+            try: a.recv(1, socket.MSG_PEEK)
+            except BlockingIOError: first += 1
+            a.settimeout(60); check(reply(a)[3]["ok"] == 1, name); a.close(); b.close()
+        check(first >= 3, f"{name} held up a ping {5 - first} times of 5")
+    # clients that leave in the middle, before the answer or during it
+    for i in range(60):
+        k = connect(); k.sendall(message({"getMore": opened(1), "collection": "c"}, 1, i % 2) if i % 3 else message({"insert": "g", "documents": many}, 1, i % 2))
+        if i % 4: k.recv(1000)
+        k.close()
+    end = time.time() + 20
+    while (n := client().admin.command("serverStatus")["connections"]["current"]) > 20 and time.time() < end: time.sleep(.1)
+    check(n <= 20, f"{n} connections are left")
+    s.end()
+
 # ---- rights ----
 
 def rights():
@@ -300,7 +371,7 @@ def cluster():
     time.sleep(1); check(c.count_documents({"_id": 2}) == 1 and c.count_documents({"_id": "old"}) == 0, f"after the drop: {got}")
     for s in [*routers, b, a, config]: s.end()
 
-for name, f in {"script": script, "query": query, "wire": wire, "rights": rights, "set": set_, "cluster": cluster}.items():
+for name, f in {"script": script, "query": query, "wire": wire, "replies": replies, "rights": rights, "set": set_, "cluster": cluster}.items():
     if wanted and name not in wanted: continue
     before, t = (bad, done), time.time(); servers.clear()
     try: f()
