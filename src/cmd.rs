@@ -3703,6 +3703,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             return Ok(Wrote { n: 1, modified: 1, made: None });
         }
     }
+    let mut kind = (false, false);
     let r = loop {
         let before = cx.run.changes;
         let mut one = || -> Res<Wrote> {
@@ -3731,9 +3732,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let Some(u) = get(s, at.u) else { return err(40414, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
             let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
             let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
-            if matches!(u, Update::Pipe(_)) || get(s, b"arrayFilters").is_some() {
-                status::note_update(cx.name, matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
-            }
+            kind = (matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
             if let Update::Replace(_, stamp) = &mut u {
                 *stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
             }
@@ -3767,12 +3766,11 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                 if let Some(c) = coll {
                     let db = &cx.srv.db;
                     if many {
-                        if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
-                            cx.run.heavy()?;
-                        }
                         let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
                         let mut changed = 0;
-                        exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
+                        // these may take long for each document
+                        let few = if matches!(u, Update::Pipe(_)) || get(s, at.u).is_some_and(|u| u.v.len() > 4096) { 1 } else { exec::FEW };
+                        exec::change_many(db, &c, q2, &mut cx.run, few, &mut |d, rid, old| {
                             let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                             changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)?.modified | wrote) as i64;
                             hits += 1;
@@ -3805,8 +3803,15 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             r => break r,
         }
     };
+    if (kind.0 || kind.1) && !starts_over(&r) {
+        status::note_update(cx.name, kind.0, kind.1);
+    }
     cx.did(i);
     r
+}
+/// Has it got nowhere yet, and will run again on a thread of the pool? Then nothing of it may be counted or listed here.
+pub fn starts_over<T>(r: &Res<T>) -> bool {
+    matches!(r, Err(e) if e.code == OFFLOAD)
 }
 /// What to insert may come along with an update, for when its pipeline finds nothing to change. `c`: the name of its constants, which
 /// is another in a bulkWrite.
@@ -3837,14 +3842,14 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             work::lone();
         } else {
             work::several()?;
-            if cx.srv.db.log.is_cold() {
+            if (i > 0 || all.peek().is_some()) && cx.srv.db.log.is_cold() {
                 work::pool()?; // after the first of them it could not move any more to wait for the disk
             }
         }
         cx.parts += 1;
         let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
         let r = cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i));
-        if let Some(start) = start {
+        if let Some(start) = start.filter(|_| !starts_over(&r)) {
             let new = r.as_ref().map_or((0, 0, 0), |w| (w.made.is_some() as i64, w.n, w.modified));
             (cx.did, cx.nmod) = ([nups as i64 + new.0, n - nups as i64 + new.1 - new.0, 0], modified + new.2);
             admin::profile_part(cx, s, start.elapsed(), r.as_ref().err());
@@ -3910,13 +3915,10 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
                 *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old)).map_err(|e| refused(e, "delete"))?.is_some() as i64;
                 return Ok(());
             }
-            if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
-                cx.run.heavy()?;
-            }
             if db.log.replicated() && cx.run.view.is_none() && c.capped.is_none() && !c.local() && !c.images() {
                 return exec::remove_many(db, &c, q, &mut cx.run, n);
             }
-            exec::change_many(db, &c, q, &mut cx.run, &mut |d, rid, old| {
+            exec::change_many(db, &c, q, &mut cx.run, exec::FEW, &mut |d, rid, old| {
                 d.remove(rid, old)?;
                 *n += 1;
                 Ok(())
@@ -3950,12 +3952,12 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             work::lone();
         } else {
             work::several()?;
-            if cx.srv.db.log.is_cold() {
+            if (i > 0 || all.peek().is_some()) && cx.srv.db.log.is_cold() {
                 work::pool()?; // after the first of them it could not move any more to wait for the disk
             }
         }
         let r = cx.meant("collectionUUID", &ns).and_then(|_| cx.vars(cx.body)).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n));
-        if let Some(start) = start {
+        if let Some(start) = start.filter(|_| !starts_over(&r)) {
             cx.did[2] = n;
             admin::profile_part(cx, s, start.elapsed(), r.as_ref().err());
         }

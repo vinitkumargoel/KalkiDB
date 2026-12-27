@@ -67,10 +67,12 @@ pub struct Run {
     pub reads: Option<Vec<crate::join::Read>>,
     /// Documents that were not in memory. tick() waits for them, or moves the command from a network thread to one that can.
     pub cold: log::Want,
+    /// The command may yet start over for what its search finds, and notes the index it used only when it will not.
+    pub trying: bool,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![] }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![], trying: false }
     }
 }
 impl Run {
@@ -1118,7 +1120,7 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
                 if p.rivals && run.new.is_none() {
                     run.new = crate::seen::is_new(c, q);
                 }
-                if p.other.is_none() {
+                if p.other.is_none() && !run.trying {
                     used(&d, &p.access);
                 }
                 return Ok(p);
@@ -2178,12 +2180,82 @@ pub fn warm(db: &Db, c: &Coll, rids: &[u32], ready: &mut usize, run: &mut Run) -
     *ready += n;
     run.tick(0)
 }
-/// Changes every match, a group of records per lock.
-pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
+/// Collections with more documents than this are not searched on a network thread for all that match, unless `find_few` can do it.
+const LARGE: usize = 2000;
+/// How many documents, bytes of them, and keys of theirs a command may change there on a network thread, all with the collection
+/// locked once: what takes about as long as moving to the pool. It does not wait there for the lock either.
+pub const FEW: usize = 10;
+const FEW_BYTES: usize = 16 << 10;
+const FEW_KEYS: usize = 50;
+/// Documents and keys that it may look at for that.
+const FEW_LOOKED: i64 = 200;
+/// Before the first change: the records that match, and whether they are few enough for a network thread. If they may not be, the
+/// command moves to the pool, and has changed nothing yet.
+fn find_many(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize) -> Res<(Vec<u32>, bool)> {
+    // (when documents may have left memory, all but the first to change would be waited for right here, however small the collection)
+    let small = run.pooled() || single_id(&q.filter).is_some() && !c.series || !db.log.is_cold() && c.look()?.ids.count <= LARGE;
+    if !small {
+        if run.changes == 0 && run.view.is_none() && !work::claims() {
+            run.trying = true;
+            work::hurry();
+            let r = find_few(db, c, q, run, few);
+            run.trying = false;
+            if let Some(v) = r? {
+                return Ok((v, true));
+            }
+        }
+        run.heavy()?;
+    }
+    Ok((list(db, c, q, run)?, false))
+}
+/// The records that match, if an index or their _ids lead to them soon and they are few.
+fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize) -> Res<Option<Vec<u32>>> {
+    if q.filter.has_text() || q.filter.near().is_some() {
+        return Ok(None);
+    }
+    let few = {
+        let d = c.look()?;
+        // the keys of texts and shapes take long to make
+        if !d.idx.iter().all(|i| matches!(i.def.kind, Kind::Plain | Kind::Hashed)) {
+            return Ok(None);
+        }
+        few.min(FEW_KEYS / (d.idx.len() + 1)).max(1)
+    };
+    let q = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
+    let mut cu = Cursor::open(db, c.clone(), q, run)?;
+    let short = match &cu.plan.access {
+        Access::Ids(v) => v.len() <= FEW,
+        Access::Index { ranges, skip: 0, .. } => ranges.len() <= FEW,
+        _ => false,
+    };
+    if !short {
+        return Ok(None);
+    }
+    let (mut rids, mut size, mut fits) = (vec![], 0, true);
+    let budget = std::mem::replace(&mut run.budget, FEW_LOOKED);
+    cu.scan.most = FEW_LOOKED / 2;
+    let r = cu.each(db, run, &mut |rid, doc| {
+        rids.push(rid);
+        size += doc.len();
+        fits = rids.len() <= few && size <= FEW_BYTES;
+        Ok(fits)
+    });
+    run.budget = budget;
+    match r {
+        Err(e) if e.code == KILLED => return Ok(None), // the pool makes another plan
+        r => r?,
+    }
+    if fits && rids.is_empty() {
+        used(&*c.look()?, &cu.plan.access);
+    }
+    Ok(fits.then_some(rids))
+}
+/// Changes every match, a group of records per lock. `few`: how many of them a network thread may change in a large collection.
+pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usize, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
     // the full list first, so that documents an update moves in an index are not met again
-    let rids = list(db, c, &q, run)?;
+    let (rids, quick) = find_many(db, c, &q, run, few)?;
     let (mut left, mut ready) = (&rids[..], 0);
     let view = run.view.clone();
     while !left.is_empty() {
@@ -2192,8 +2264,12 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut 
         if view.is_none() {
             check_live(c)?;
         }
+        if quick {
+            used(&d, &run.plan_detail.as_ref().unwrap().access);
+        }
         let (mut n, start, mut wait, mut step, mut size) = (0, work::done(), false, Step::new(), 0);
-        while n < left.len().min(64) && work::done() - start < 100_000 && !step.over(size) {
+        // (a network thread shall not have to wait for the lock again)
+        while n < left.len().min(64) && (quick || work::done() - start < 100_000 && !step.over(size)) {
             let rid = left[n];
             n += 1;
             if let Some(v) = &view {
@@ -2265,13 +2341,16 @@ pub fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
 pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut i64) -> Res<()> {
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
-    let rids = list(db, c, &q, run)?;
+    let (rids, quick) = find_many(db, c, &q, run, FEW)?;
     let (mut left, mut ready) = (&rids[..], 0);
     while !left.is_empty() {
         warm(db, c, left, &mut ready, run)?;
         let had = left.len();
         let mut d = c.change()?;
         check_live(c)?;
+        if quick {
+            used(&d, &run.plan_detail.as_ref().unwrap().access);
+        }
         let (start, mut wait, mut step) = (work::done(), false, Step::new());
         for _ in 0..8 {
             let (mut at, mut some) = (0, vec![]);

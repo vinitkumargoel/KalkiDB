@@ -190,6 +190,9 @@ impl Drop for Changing<'_> {
 /// waits until the command is given up.
 fn or_move<T>(at: u32, got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
     if work::movable() {
+        if work::hurries() {
+            return got(Some(Duration::ZERO)).map_or_else(|| err(OFFLOAD, ""), Ok);
+        }
         return got(Some(if work::brief() { PATIENCE / 40 } else { PATIENCE })).map_or_else(
             || {
                 work::held_up(at);
