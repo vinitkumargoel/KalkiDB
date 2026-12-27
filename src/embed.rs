@@ -3,6 +3,7 @@
 use crate::bson::*;
 use crate::cmd::{self, Outcome, Server, Session, Who};
 use crate::err::*;
+use crate::news::{self, Waits};
 use crate::own::{self, Own};
 use crate::repl::Repl;
 use crate::status::Stats;
@@ -139,6 +140,26 @@ extern "C" fn child() {
     // SAFETY: see Held.
     if let Some(mut g) = unsafe { (*HELD.0.get()).take() } {
         *g = None; // these are open in the other process
+    }
+    renew(&FAILED, None);
+    crate::collation::forked();
+    crate::crew::forked();
+    crate::fail::forked();
+    crate::failpoint::forked();
+    crate::recent::forked();
+    crate::server::forked();
+    crate::status::forked();
+    crate::waits::forked();
+    crate::work::forked();
+    crate::zone::forked();
+}
+/// For a new process that a fork has made. A lock that another thread had at that moment stays closed there, as that thread is not in
+/// it, and what is behind the lock may be half changed: both begin anew. All locks that databases share have to come through here.
+/// Keeping them over a fork instead, as the one above, could wait forever: a thread may have one while it calls the application.
+pub fn renew<T>(m: &'static Mutex<T>, new: T) {
+    if let Err(TryLockError::WouldBlock) = m.try_lock() {
+        // SAFETY: this is the only thread, and it is in the handler above. What was there is not dropped, as it may be broken.
+        unsafe { std::ptr::write(std::ptr::from_ref(m).cast_mut(), Mutex::new(new)) };
     }
 }
 
@@ -450,16 +471,28 @@ impl Engine {
                 Outcome::Done(lsn) => break lsn,
                 _ if quick => return Ok(Ran::Later),
                 Outcome::Offload if !listed => listed = true,
-                Outcome::Later(t, _) => {
+                Outcome::Later(t, what) => {
                     fail::check()?;
-                    if sess.gone.load(SeqCst) {
-                        return err(INTERRUPTED, "operation was interrupted");
-                    }
                     until = Some(t);
-                    match &waits {
-                        // there may have been news before anyone listened
-                        None => waits = Some(Waits::new(srv)),
-                        Some(_) => self.news.wait(seen, t),
+                    let look = news::look(t);
+                    let gone = || sess.gone.load(SeqCst);
+                    if let news::News::Of(w) = what {
+                        loop {
+                            let seen = self.news.count();
+                            if gone() || fail::failed() || Instant::now() >= look || srv.news.open(&srv.db).concerns(&w) {
+                                break;
+                            }
+                            self.news.wait(seen, look);
+                        }
+                    } else if !gone() {
+                        match &waits {
+                            // there may have been news before anyone listened
+                            None => waits = Some(Waits::new(&self.srv)),
+                            Some(_) => self.news.wait(seen, look),
+                        }
+                    }
+                    if gone() {
+                        return err(INTERRUPTED, "operation was interrupted");
                     }
                 }
                 // there are no other members to wait for, and no message that could be broken
@@ -529,19 +562,6 @@ impl Drop for Engine {
         _ = lock.map(|l| l.unlock());
         OPEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().remove(&path);
         CHANGED.notify_all();
-    }
-}
-/// Counts a command that waits for news, for as long as it does.
-struct Waits<'a>(&'a Server);
-impl Waits<'_> {
-    fn new(srv: &Server) -> Waits<'_> {
-        srv.asleep.fetch_add(1, SeqCst);
-        Waits(srv)
-    }
-}
-impl Drop for Waits<'_> {
-    fn drop(&mut self) {
-        self.0.asleep.fetch_sub(1, SeqCst);
     }
 }
 impl Seat {

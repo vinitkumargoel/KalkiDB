@@ -38,9 +38,9 @@ pub struct Reader {
 }
 /// Where a record is. The segment's number tells whether it is still the one that was meant.
 #[derive(Clone, Copy)]
-struct At {
-    seq: u64,
-    off: u64,
+pub struct At {
+    pub seq: u64,
+    pub off: u64,
 }
 impl Reader {
     /// Starts behind an optime.
@@ -63,8 +63,18 @@ impl Reader {
         let (seq, before) = db.log.floor();
         Reader { at: db.log.first_of(seq), after: before, half: db.log.starts_inside(seq), names: HashMap::new(), version: 0 }
     }
+    /// Where the next group begins, unless the one there is to be passed over.
+    pub fn place(&self) -> Option<(u64, u64)> {
+        (!self.half).then_some(self.at)
+    }
+    /// Goes on from another place if that is further. Groups that end at `upto` or before are passed over.
+    fn skip(&mut self, at: (u64, u64), upto: u64) {
+        if at > self.at {
+            (self.at, self.after, self.half) = (at, self.after.max(upto), false);
+        }
+    }
     /// Hands groups of records up to optime `upto` to f until it says stop.
-    fn read(&mut self, db: &Db, upto: u64, f: &mut dyn FnMut(&Log, &[At]) -> bool) -> Res<()> {
+    pub fn read(&mut self, db: &Db, upto: u64, f: &mut dyn FnMut(&Log, &[At]) -> bool) -> Res<()> {
         let log = &db.log;
         let _still = log.reading.read().unwrap();
         let mut at = self.at;
@@ -94,7 +104,7 @@ impl Reader {
         if !there { overtaken() } else { Ok(()) }
     }
     /// A collection as it was called at an optime.
-    fn name(&mut self, db: &Db, id: u32, ts: u64) -> Option<Arc<Named>> {
+    pub fn name(&mut self, db: &Db, id: u32, ts: u64) -> Option<Arc<Named>> {
         let v = db.version.load(Acquire);
         if self.version != v {
             self.names.clear();
@@ -544,6 +554,9 @@ pub struct Stream {
     at: u32,
     /// How far the router knows that this shard is.
     told: u64,
+    /// What it is about, as `news` has it, and up to where the log has been read.
+    scope: String,
+    seen: u64,
 }
 /// Where an event belongs.
 struct Place<'a> {
@@ -705,7 +718,12 @@ impl Stream {
         let start = from.unwrap_or_else(|| Token::before(db.log.last().ts + 1));
         let r = Reader::after(db, start.ts.saturating_sub(1))?;
         let db = if all { None } else { Some(dbname.into()) };
-        Ok(Stream { r, db, coll: coll.map(Into::into), full, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts })
+        let scope = if all { String::new() } else { coll.map_or(dbname.into(), |c| format!("{dbname}.{c}")) };
+        Ok(Stream { r, db, coll: coll.map(Into::into), full, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts, scope, seen: 0 })
+    }
+    /// What it waits for once it has given everything. None: any news, as a router may want to know how far this shard is.
+    pub fn watches(&self) -> Option<(&str, u64)> {
+        (self.at == 0 && !self.ended && self.todo.is_empty() && self.seen > 0).then_some((&self.scope[..], self.seen))
     }
     /// Must a router hear that this shard is past the time it asked about, though there is no event?
     pub fn tells(&mut self, sent: bool) -> bool {
@@ -721,6 +739,14 @@ impl Stream {
         }
         let upto = env.db.committed.load(Acquire);
         if self.todo.is_empty() {
+            // what is known to be about other places need not be read again for each stream
+            if self.seen > 0
+                && !self.sought
+                && let Some((at, seen)) = env.srv.news.past(env.db, &self.scope, self.seen)
+            {
+                self.r.skip(at, seen);
+                self.seen = seen;
+            }
             let todo = &mut self.todo;
             self.r.read(env.db, upto, &mut |log, group| {
                 // all of a transaction happens at the moment of its last record
@@ -744,6 +770,7 @@ impl Stream {
             })?;
         }
         if self.todo.is_empty() {
+            self.seen = self.seen.max(upto);
             if upto >= self.token.ts && upto >= self.count.0 && !(self.token.event && upto == self.token.ts) {
                 // nothing up to there concerns this stream
                 self.token = self.token.max(Token::before(upto + 1));

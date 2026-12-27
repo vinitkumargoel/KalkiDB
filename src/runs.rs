@@ -119,6 +119,16 @@ pub struct Runs {
     file: File,
     /// Where each run ends in the file.
     ends: Vec<u64>,
+    room: Vec<Room>,
+}
+/// What all of these files hold together, and what is being written to them.
+static ON_DISK: AtomicU64 = AtomicU64::new(0);
+/// Bytes counted there.
+struct Room(u64);
+impl Drop for Room {
+    fn drop(&mut self) {
+        ON_DISK.fetch_sub(self.0, Relaxed);
+    }
 }
 impl Runs {
     fn open(log: &Log) -> Res<Runs> {
@@ -131,14 +141,16 @@ impl Runs {
             let f = new.create(true).truncate(true).open(&path)?;
             std::fs::remove_file(path).map(|_| f)
         })?;
-        Ok(Runs { file, ends: vec![] })
+        Ok(Runs { file, ends: vec![], room: vec![] })
     }
     pub fn count(&self) -> u64 {
         self.ends.len() as u64
     }
     /// Writes a run of `size` bytes: key, number and document of each item, in order. The first run makes the file.
     pub fn add<'a>(runs: &mut Option<Runs>, log: &Log, size: usize, items: impl Iterator<Item = (&'a [u8], u64, &'a [u8])>) -> Res<()> {
-        if log.tight_for(size as u64) {
+        // half of the room is for the data, however many large queries there are
+        let room = Room(size as u64);
+        if log.tight_for(ON_DISK.fetch_add(room.0, Relaxed) + room.0) {
             return err(14031, "The disk is too full to go on there with what does not fit in memory");
         }
         let r = match runs {
@@ -157,6 +169,7 @@ impl Runs {
             end += (HEAD + key.len() + doc.len()) as u64;
         }
         w.flush()?;
+        r.room.push(room);
         r.ends.push(end);
         Ok(())
     }

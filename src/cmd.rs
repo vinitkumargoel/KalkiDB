@@ -25,6 +25,7 @@ use crate::hash::crc32c;
 use crate::log::PUT;
 use crate::member::Owed;
 use crate::meta;
+use crate::news::{Book, News, Place, Watch};
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::oplog;
 use crate::options::{Options, invalid};
@@ -60,6 +61,8 @@ use std::time::{Duration, Instant};
 
 pub const MAX_MSG: usize = 48_000_000;
 const BATCH_BYTES: usize = 16 << 20;
+/// What an insert may leave in memory before it hands it to the files.
+const UNWRITTEN: u64 = 4 << 20;
 /// Longest message taken from a client that has yet to sign in.
 pub const MAX_STRANGER: usize = 64 << 10;
 const MAX_WRITES: usize = 100_000;
@@ -98,9 +101,11 @@ pub struct Server {
     pub db: Arc<Db>,
     /// The replica set this server is a member of.
     pub repl: Option<Arc<Repl>>,
-    /// Commands that wait for news, and what wakes the threads that have them.
+    /// Commands that wait for any news, and what wakes the threads that have them.
     pub asleep: AtomicUsize,
     pub bell: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
+    /// What those wait for that need not hear of everything.
+    pub news: Arc<Book>,
     /// How often there was news of the replica set.
     pub turn: AtomicU64,
     pub auth: bool,
@@ -142,6 +147,7 @@ impl Server {
             repl,
             asleep: AtomicUsize::new(0),
             bell: OnceLock::new(),
+            news: Arc::default(),
             turn: AtomicU64::new(0),
             auth,
             port,
@@ -166,15 +172,30 @@ impl Server {
     /// Has the commands that wait for news look again.
     #[inline]
     pub fn ring(&self) {
-        if self.asleep.load(SeqCst) > 0
+        self.news.turn.fetch_add(1, SeqCst);
+        if self.awaited()
             && let Some(b) = self.bell.get()
         {
             b(false);
         }
     }
+    /// The same after changes to documents, for those that they may concern. No lock on data may be held.
+    #[inline]
+    pub fn wrote(&self) {
+        if (self.asleep.load(SeqCst) > 0 || self.news.waiting.load(SeqCst) > 0 && self.news.due(&self.db))
+            && let Some(b) = self.bell.get()
+        {
+            b(false);
+        }
+    }
+    /// Does any command wait for news?
+    pub fn awaited(&self) -> bool {
+        self.asleep.load(SeqCst) > 0 || self.news.waiting.load(SeqCst) > 0
+    }
     /// The same when the replica set itself has changed.
     pub fn turned(&self) {
         self.turn.fetch_add(1, SeqCst);
+        self.news.turn.fetch_add(1, SeqCst);
         if let Some(b) = self.bell.get() {
             b(true);
         }
@@ -206,9 +227,10 @@ impl Server {
     pub fn chores(&self, expiry: Option<JoinHandle<()>>, stop: impl Fn()) {
         let mut said = (String::new(), Instant::now());
         let mut full: Option<Instant> = None;
+        let mut more = false;
         loop {
-            for _ in 0..5 {
-                std::thread::park_timeout(Duration::from_millis(200)); // whoever sets `quit` may wake it
+            for _ in 0..if more { 1 } else { 5 } {
+                std::thread::park_timeout(Duration::from_millis(if more { 0 } else { 200 })); // whoever sets `quit` may wake it
                 if fail::failed() {
                     return stop();
                 }
@@ -226,6 +248,7 @@ impl Server {
                 }
             }
             crate::unread::tidy();
+            crate::spare::tidy();
             crate::recent::tick(self);
             let (n, most) = work::indexed();
             if n > most / 10 * 9 && full.is_none_or(|t| t.elapsed().as_secs() >= 600) {
@@ -236,7 +259,9 @@ impl Server {
             if crate::gate::shut() {
                 continue;
             }
-            if let Err(e) = self.db.tidy() {
+            let r = self.db.tidy_for(Duration::from_secs(1));
+            more = matches!(r, Ok(true));
+            if let Err(e) = r {
                 if said.0 != e.msg || said.1.elapsed().as_secs() >= 600 {
                     server::say('E', "STORAGE", &format!("cleaning up: {}", e.msg));
                     said = (e.msg, Instant::now());
@@ -253,7 +278,15 @@ impl Server {
                 // one without a time limit ends with its session
                 let kept = |c: &Cur| c.keep && c.session.as_ref().is_none_or(|s| c.used.elapsed().as_millis() < crate::seen::KEPT as u128 || crate::seen::alive(s));
                 all.retain(|_, c| kept(c) || !c.keep && (c.used.elapsed().as_millis() as i64) < idle);
-                status::note(Event::CursorTimeout, (n - all.len()) as u64);
+                let gone = n - all.len();
+                if gone > 1000 && all.capacity() > 4 * all.len() {
+                    all.shrink_to_fit();
+                }
+                drop(all);
+                status::note(Event::CursorTimeout, gone as u64);
+                if gone > 1000 {
+                    crate::net::trim();
+                }
             }
         }
     }
@@ -322,6 +355,8 @@ pub struct Cur {
     given: i64,
     pub keep: bool,
     light: bool,
+    /// Bytes that each document of the last batch took.
+    each: usize,
     /// $$NOW, which stays the same for all batches.
     now: i64,
     /// It goes on when all has been given; and a getMore waits for more.
@@ -399,6 +434,8 @@ pub struct Cx<'a> {
     pub fault: Failure,
     /// A getMore of a change stream.
     streaming: bool,
+    /// What it waits for, when that is known.
+    news: Option<Watch>,
 }
 #[derive(Default)]
 struct Asks {
@@ -415,11 +452,12 @@ pub enum Outcome {
     Done(u64),
     /// Needs a pool thread. Nothing was changed or written.
     Offload,
+    /// The reply is written like that of Done, but is large and has yet to be compressed in this way.
+    Packs(u64, u8),
     /// The reply is written, but waits until other members have the write.
     Owes(u64, Box<Owed>),
-    /// Has nothing to say yet: run it again when there is news, or at this time at the latest.
-    /// The command waits for news until then. `bool`: only for news of the replica set itself.
-    Later(Instant, bool),
+    /// Has nothing to say yet: run it again when there is such news, or at this time at the latest.
+    Later(Instant, News),
     Close,
 }
 
@@ -501,14 +539,17 @@ pub fn write_error(e: &Err, o: &mut Vec<u8>) {
 pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     if rd32(&m[12..]) == compress::OP { packed(srv, sess, stats, m, pooled, until, o) } else { plain(srv, sess, stats, m, pooled, until, o) }
 }
-/// Messages that hold more than this are left to the pool.
-const LARGE: usize = 256 << 10;
+/// Compressed messages that hold more than this are left to the pool, and so is compressing such replies.
+pub const LARGE: usize = 256 << 10;
 /// The same for documents to insert, which take less work for their size.
 const LARGE_INSERT: usize = 4 << 20;
 /// Is it so large that reading it alone takes long?
-fn large(m: &[u8]) -> bool {
+pub fn large(m: &[u8]) -> bool {
     m.len() > LARGE && (m.len() > LARGE_INSERT || !m.get(20..32).is_some_and(|h| h[0] == 0 && &h[6..] == b"insert"))
 }
+/// Batches of documents that are only copied are left to the pool from here on. Less than this takes no longer than the way there
+/// and back.
+const LONG: usize = 1 << 20;
 /// The same for a compressed message, which gets a compressed reply.
 fn packed(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     let Some((h, data)) = m.split_at_checked(16 + compress::HEAD) else { return Outcome::Close };
@@ -533,19 +574,25 @@ fn packed(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: boo
         compress::count(kind, false, data.len(), size);
     }
     // a reply that is not finished goes as it is; it is short
-    if matches!(r, Outcome::Done(_)) && o.len() > start {
-        let reply = o.split_off(start + 16);
-        o.extend_from_slice(&o[start + 12..start + 16].to_vec());
-        o.extend_from_slice(&(reply.len() as u32).to_le_bytes());
-        o.push(kind);
-        let at = o.len();
-        compress::compress(kind, &reply, o);
-        compress::count(kind, true, reply.len(), o.len() - at);
-        let n = (o.len() - start) as u32;
-        o[start..start + 4].copy_from_slice(&n.to_le_bytes());
-        o[start + 12..start + 16].copy_from_slice(&compress::OP.to_le_bytes());
+    match r {
+        Outcome::Done(lsn) if !pooled && o.len() - start > LARGE => return Outcome::Packs(lsn, kind),
+        Outcome::Done(_) if o.len() > start => pack(kind, start, o),
+        _ => {}
     }
     r
+}
+/// Compresses the reply that begins at `start`.
+pub fn pack(kind: u8, start: usize, o: &mut Vec<u8>) {
+    let reply = o.split_off(start + 16);
+    o.extend_from_slice(&o[start + 12..start + 16].to_vec());
+    o.extend_from_slice(&(reply.len() as u32).to_le_bytes());
+    o.push(kind);
+    let at = o.len();
+    compress::compress(kind, &reply, o);
+    compress::count(kind, true, reply.len(), o.len() - at);
+    let n = (o.len() - start) as u32;
+    o[start..start + 4].copy_from_slice(&n.to_le_bytes());
+    o[start + 12..start + 16].copy_from_slice(&compress::OP.to_le_bytes());
 }
 fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     if !pooled && large(m) {
@@ -591,9 +638,9 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
             o.truncate(start);
             return Outcome::Offload;
         }
-        Ran::Waits(t, calm) => {
+        Ran::Waits(t, news) => {
             o.truncate(start);
-            return Outcome::Later(t, calm);
+            return Outcome::Later(t, news);
         }
         Ran::Closes => {
             o.truncate(start);
@@ -666,7 +713,7 @@ pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list
         Ran::Done(lsn) => Outcome::Done(lsn),
         Ran::Owes(lsn, w) => Outcome::Owes(lsn, w),
         Ran::Moves => Outcome::Offload,
-        Ran::Waits(t, calm) => Outcome::Later(t, calm),
+        Ran::Waits(t, news) => Outcome::Later(t, news),
         Ran::Closes => Outcome::Close,
     };
     if matches!(r, Outcome::Offload | Outcome::Later(..) | Outcome::Close) {
@@ -793,7 +840,7 @@ enum Ran {
     Done(u64),
     Owes(u64, Box<Owed>),
     Moves,
-    Waits(Instant, bool),
+    Waits(Instant, News),
     /// The connection ends without an answer.
     Closes,
 }
@@ -875,6 +922,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let test = failpoint::any();
     work::urgent(match name {
         "currentOp" | "killOp" | "serverStatus" | "replSetGetStatus" | "killSessions" | "killAllSessions" | "killAllSessionsByPattern" | "shutdown" => true,
+        // others may wait for what the transaction holds, on every thread there is
+        "commitTransaction" | "abortTransaction" => true,
         "aggregate" => db == "admin" && get(body, b"pipeline").and_then(|p| iter(p.v).next()).is_some_and(|s| s.t == DOC && get(s.v, b"$currentOp").is_some()),
         "getMore" => db == "admin" && opt_str(body, "collection") == Some("$cmd.aggregate"), // the rest of its list
         _ => false,
@@ -892,12 +941,13 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         }
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
     let before = waits::begin(name);
+    crate::lock::begin();
     let start = (profiling || weight > 0).then(Instant::now);
     let about = crate::recent::clock();
     let op = if pooled {
@@ -926,6 +976,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     expr::set_cluster_time(if replicated { srv.db.log.ts.load(Acquire) } else { 0 });
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
+    let gone = srv.db.log.gone();
     let right = |cx: &mut Cx| if matches!(name, "find" | "aggregate" | "createIndexes" | "dropIndexes" | "collMod" | "drop") && arg.t == STR { cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns)) } else { Ok(()) };
     let r = cx.versioned().and_then(|_| cx.allowed(sp.1)).and_then(|_| if test && until.is_none() { failpoint::command(&mut cx) } else { Ok(()) }).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
         if test {
@@ -974,7 +1025,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => {
             waits::over();
-            return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster"));
+            return Ran::Waits(cx.until.unwrap(), if matches!(name, "hello" | "isMaster" | "ismaster") { News::Set } else { cx.news.take().map_or(News::Any, News::Of) });
         }
         Err(e) => {
             // a command that got as far as running waits for its concern even so
@@ -1165,7 +1216,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if !several && (exact || cx.concern.as_ref().is_some_and(|c| c.j || c.majority())) {
         cx.lsn = srv.db.log.written();
     }
-    if op_writes(name) {
+    if matches!(name, "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "commitTransaction" | "abortTransaction") {
+        srv.wrote();
+    } else if op_writes(name) {
         srv.ring();
     }
     if cx.fault.close || matches!(halt, Halt::After(_)) {
@@ -1199,7 +1252,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if replicated {
         // a replica set's own default is to wait for a majority
         let now = srv.db.log.written();
-        if !several && now != wrote && srv.asleep.load(SeqCst) > 0 {
+        if !several && now != wrote && srv.awaited() {
             // change streams tell of a write once it is safe
             srv.db.log.ask_sync(now);
             srv.repl.iter().for_each(|r| r.commit(srv));
@@ -1221,6 +1274,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     if part == Part::Router {
         mesh::put_times(o);
+    }
+    if gone {
+        cx.lsn = 0; // it cannot have written anything, and the reply says so
     }
     if (cx.lsn > 0 || owes.is_some()) && crate::recent::watched() {
         // the reply is held back until the write is safe, by a thread that no longer has the command
@@ -1297,7 +1353,7 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None };
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -1306,7 +1362,7 @@ impl<'a> Cx<'a> {
     pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let arg = iter(body).next().unwrap_or(El::MISSING);
         let name = std::str::from_utf8(arg.key).unwrap_or("");
-        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false })
+        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None })
     }
     /// The API parameters as errors show them. Shards don't hear of them.
     pub fn api(&self) -> String {
@@ -2191,7 +2247,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    let mut q = Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by, among: None };
+    let mut q = Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by };
     if q.any_order() {
         q.fields = None; // in the order of the documents, not of an index
     }
@@ -2363,6 +2419,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         given: 0,
         keep,
         light: light || tails,
+        each: 0,
         now: expr::now(),
         tails,
         waits: tails && (cx.name == "aggregate" || opt_bool(cx.body, "awaitData", false)),
@@ -2459,7 +2516,10 @@ impl Cur {
         };
         let start = o.len();
         let tells = self.tells;
-        let full = |o: &[u8], doc: usize| o.len() - start + doc + head > BATCH_BYTES;
+        // With little memory replies are smaller, as many clients may be slow to take theirs. The next batch has the rest, if there is one.
+        let last = cx.name == "find" && opt_bool(cx.body, "singleBatch", false);
+        let most = if last { BATCH_BYTES } else { BATCH_BYTES.min((work::machine() / 32).max(1 << 20) as usize) };
+        let full = |o: &[u8], doc: usize| o.len() - start + doc + head > most;
         let mut i = 0;
         if n == 0 {
             return Ok(!matches!(&self.kind, Kind::List(v, _) if v.is_empty()));
@@ -2481,6 +2541,7 @@ impl Cur {
                 let mut left = vec![];
                 let cmd = if cx.name == "getMore" { "getMore" } else { "find" };
                 c.each(db, &mut cx.run, &mut |rid, d| {
+                    crate::spare::room(o, d.len() + 64);
                     let before = o.len();
                     o.raw(DOC, &idx(i), &[]);
                     let at = o.len();
@@ -2498,11 +2559,15 @@ impl Cur {
                         o.truncate(before);
                         return Ok(false);
                     }
+                    if i > 0 && o.len() - start > LONG {
+                        work::pool()?; // a first batch can still start over there
+                    }
                     i += 1;
                     Ok(i < n)
                 })
                 .map_err(|e| e.during(cmd, &self.ns))?;
                 self.held = left;
+                self.each = (o.len() - start) / i.max(1);
                 !c.done || !self.held.is_empty()
             }
             Kind::Agg(a) => {
@@ -2518,6 +2583,7 @@ impl Cur {
                     if i > 0 && full(o, d.len()) {
                         break true;
                     }
+                    crate::spare::room(o, d.len() + 64);
                     o.raw(DOC, &idx(i), d);
                     if tells {
                         let at = o.len() - d.len();
@@ -2565,6 +2631,18 @@ impl Cur {
         cx.nret = i as i64;
         self.given += i as i64;
         Ok(more)
+    }
+    /// May a batch of up to n documents take long to put together? The size of the documents is a guess.
+    fn long(&self, n: usize) -> bool {
+        match &self.kind {
+            Kind::Find(c, _) if self.light && !self.tails => {
+                let (count, bytes) = c.size;
+                let most = if c.left < 0 { count } else { count.min(c.left as usize) };
+                let n = most.min(n);
+                n > BUDGET as usize || n.saturating_mul(self.each.max(bytes / count.max(1))) > LONG
+            }
+            _ => !self.light,
+        }
     }
     /// What currentOp tells about it. `op`: the operation that reads on with it.
     fn about(&self, id: i64, op: Option<i64>) -> Vec<u8> {
@@ -2632,7 +2710,8 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         n if n < 0 => return bad("Batch size for getMore must be nonnegative"),
         n => n as usize,
     };
-    let mut cur = {
+    let turn = cx.srv.news.turn.load(SeqCst);
+    let (mut cur, bulky) = {
         let mut all = cx.srv.cursors.lock().unwrap();
         let Some(c) = all.get(&id) else { return err(CURSOR_NOT_FOUND, format!("cursor id {id} not found")) };
         if cx.srv.auth && c.owner != cx.sess.users {
@@ -2668,11 +2747,23 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if !c.waits && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
             return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
         }
-        if !c.light {
+        let long = c.long(batch);
+        if long {
             cx.run.heavy()?; // before the cursor moves: a batch cannot start over
+        } else if !cx.run.pooled() && matches!(c.kind, Kind::Find(..)) {
+            // later it would have to wait for the collection however long that takes
+            let ns = c.ns.clone();
+            if let Some(c) = cx.srv.db.any(&ns)? {
+                drop(c.look()?);
+            }
         }
-        all.remove(&id).unwrap()
+        let bulky = long && c.light;
+        (all.remove(&id).unwrap(), bulky)
     };
+    // an application's own threads are as many as it wants
+    if bulky && !cfg!(feature = "embed") {
+        work::bulky()?;
+    }
     if cx.srv.db.profiling.load(Relaxed) {
         cx.cursor = (id, Some(cur.command.clone()).filter(|c| !c.is_empty()));
     }
@@ -2681,6 +2772,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cur.waits {
         cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
         cx.run.deadline = None;
+        work::until(None); // or a moment's delay ends the cursor
     } else if let Some(left) = cur.left {
         cx.run.deadline = Some(Instant::now() + left);
         work::until(cx.run.deadline);
@@ -2706,6 +2798,11 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.run.view = cur.view.clone();
     }
     collation::set(cur.rule);
+    // before it looks, so that nothing is missed that comes meanwhile
+    let stands = match &cur.kind {
+        Kind::Find(c, _) if cur.waits && cur.view.is_none() => c.stands(),
+        _ => None,
+    };
     if router::on() {
         router::resume(&cur.options, cx.body);
     }
@@ -2733,6 +2830,11 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
         let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
         let waits = cx.nret == 0 && cur.waits && !tells;
+        let place = match &cur.kind {
+            Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
+            _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
+        };
+        cx.news = place.filter(|_| waits).map(|p| cx.srv.news.watch(p, turn));
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.open = true;
         if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
@@ -2779,6 +2881,9 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         } else {
             none.push(V::i64(id));
         }
+    }
+    if !gone.is_empty() {
+        cx.srv.ring(); // a getMore may wait with one of them
     }
     for (k, v) in [("cursorsKilled", gone), ("cursorsNotFound", none), ("cursorsAlive", vec![]), ("cursorsUnknown", vec![])] {
         o.raw(ARRAY, k.as_bytes(), &V::array(v).b);
@@ -3367,6 +3472,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                     && let Some(ts) = d.insert_together(&db.log, &c, &all)
                 {
                     drop(d);
+                    db.log.push_from(UNWRITTEN);
                     for ((i, _), m) in left.drain(..).zip(&all) {
                         oplog::wrote(ts, m.flags);
                         cx.did(i);
@@ -3376,13 +3482,18 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                 }
             }
         }
+        let mut size = 0;
         for _ in 0..64 {
+            if size > UNWRITTEN as usize {
+                break;
+            }
             let Some((i, doc)) = left.front().copied().or_else(|| if group { None } else { docs.peek().copied() }) else { break };
             if cx.held.is_some() && cx.done(i).is_some() {
                 left.pop_front().or_else(|| docs.next());
                 report(i, Ok(()))?;
                 continue;
             }
+            size += doc.len();
             let r = ready(doc, stamp, &mut buf).and_then(|x| fit(&c, x, None, unchecked)).and_then(|x| Target::new(&mut d, db, &c, view.as_ref()).insert(&x));
             match r {
                 Ok(_) => {
@@ -3403,6 +3514,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             left.pop_front().or_else(|| docs.next());
         }
         drop(d);
+        db.log.push_from(UNWRITTEN);
         if wait {
             db.wait()?;
         }
@@ -3423,6 +3535,9 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         work::lone();
     } else {
         work::several()?;
+        if many > BUDGET as usize {
+            cx.run.heavy()?; // after the first change it has to stay on its thread
+        }
     }
     let mut docs = docs.enumerate().peekable();
     let mut errs = WriteErrors::default();
@@ -3605,7 +3720,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let many = opt_bool(s, "multi", false);
             shard::many(many);
             let up = opt_bool(s, "upsert", false);
-            let supplied = supplied(cx, s)?;
+            let supplied = supplied(cx, s, at.c)?;
             if let Some(c) = coll.filter(|c| c.series) {
                 series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;
             }
@@ -3672,9 +3787,10 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
     cx.did(i);
     r
 }
-/// What to insert may come along with an update, for when its pipeline finds nothing to change.
-pub fn supplied(cx: &Cx, s: &[u8]) -> Res<Option<Update>> {
-    match get(opt_doc(s, "c"), b"new").filter(|n| n.t == DOC) {
+/// What to insert may come along with an update, for when its pipeline finds nothing to change. `c`: the name of its constants, which
+/// is another in a bulkWrite.
+pub fn supplied(cx: &Cx, s: &[u8], c: &[u8]) -> Res<Option<Update>> {
+    match get(s, c).and_then(|c| get(c.v, b"new")).filter(|n| n.t == DOC) {
         _ if !opt_bool(s, "upsertSupplied", false) => Ok(None),
         _ if !opt_bool(s, "upsert", false) => err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation"),
         None => err(PARSE, "the parameter 'upsertSupplied' is set to 'true', but no document was supplied"),

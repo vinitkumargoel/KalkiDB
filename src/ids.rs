@@ -403,6 +403,8 @@ pub struct Ids {
     last: u32,
     /// How many places there were when the collection was last empty.
     low: usize,
+    /// Every record id that the log may tell of is below this.
+    most: usize,
     /// Another member chose the record ids, so `free` has yet to be worked out.
     loose: bool,
     /// The page for each beginning of a hash, `depth` bits long. Pages that go by fewer bits are listed several times.
@@ -428,7 +430,7 @@ impl Ids {
     }
     /// At most so many record ids have been used and are not now.
     pub fn spare(&self) -> usize {
-        self.base as usize + self.len() - self.count
+        (self.base as usize + self.len()).max(self.most) - self.count
     }
     /// A record's place. Beyond len() when it has none.
     #[inline]
@@ -652,7 +654,9 @@ impl Ids {
         self.count -= 1;
         self.tally();
         if self.count == 0 {
-            *self = if self.up { Ids { base: self.at(self.len() as i64), up: true, ..Ids::default() } } else { Ids { last: self.last, low: self.low.max(self.len()), ..Ids::default() } };
+            // the deletions stay in the log for as long as the documents do
+            let most = self.spare();
+            *self = if self.up { Ids { base: self.at(self.len() as i64), up: true, most, ..Ids::default() } } else { Ids { last: self.last, low: self.low.max(self.len()), most, ..Ids::default() } };
         } else if self.up {
             self.trim(1024);
         } else if !self.loose {
@@ -662,6 +666,7 @@ impl Ids {
     /// Recovery: remembers where rid's newest version is, before any lookup table exists.
     pub fn recover(&mut self, rid: u32, at: Option<u64>) -> Option<u64> {
         let old = self.off(rid);
+        self.most = self.most.max(rid as usize + 1);
         if at.is_some() || old.is_some() {
             let p = self.widen(rid);
             self.loc.set(p, at.map(|off| off >> 3));
@@ -686,12 +691,22 @@ impl Ids {
     fn there(&self) -> usize {
         (0..self.len()).filter(|&p| self.loc.get(p).is_some()).count()
     }
+    /// All record ids, in the order to read their documents in, those without one first. Updates scatter documents over the log,
+    /// and a file cache that can't hold them all would read most pages again and again.
+    pub fn order(&self, log: &Log) -> Vec<u32> {
+        let mut v: Vec<u32> = self.all().collect();
+        if log.is_wide() {
+            v.sort_unstable_by_key(|&r| (self.off(r), r));
+        }
+        v
+    }
     /// Recovery: the lookup table of _ids, for join().
     pub fn table(&self, log: &Log) -> Ids {
         let mut t = Ids::default();
         let mut asked = crate::log::Asked::default();
-        for rid in self.all() {
-            if let Some(o) = self.off(rid.saturating_add(8)) {
+        let order = self.order(log);
+        for (i, &rid) in order.iter().enumerate() {
+            if let Some(o) = order.get(i + 8).and_then(|&r| self.off(r)) {
                 log.soon(o);
             }
             match self.off(rid) {

@@ -22,12 +22,12 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients, clients that don't read their replies |
 | `tests/audit.py` | the serious bugs that an audit of the source found: memory and time that nothing counted, depth, rights, and what sets and clusters lost |
-| `tests/limits.py` | what eleven attempts to break the server found: null for missing fields, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair |
+| `tests/limits.py` | what the attempts to break the server found: null for missing fields, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair |
 | `tests/dashboard.mjs` | uses the dashboard in a browser: every screen, both themes, desktop to phone, values that try to become part of the page |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
 | `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |
 | `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
-| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
+| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory |
 | `tests/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |
 | `tests/upgrade.py` | another version opens the same data, and then the first one again: documents, indexes, users, the oplog, resume tokens and repeated writes, also after kills, with old backups, and with three members that change one by one. `--kept` does it with the data in `tests/versions/`, which each version has left |
 | `tests/faults.py` | faults that once hid damage, lost confirmed writes or kept a server from starting: damaged records, a catalog or a segment that was not flushed, unreadable pages, memory running out, a first copy that never ended |
@@ -42,11 +42,13 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
 | `tests/filterorder.py` | filters whose conditions stand in any order must find what the conditions find one by one |
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
+| `tests/joins.py` | the same as `tests/lookup.py`, and inner pipelines that find the same for every document, in views, transactions and snapshots, and always with the newest writes |
 | `tests/lookup.py` | random joins must find with their temporary table what going through the collection finds, also beside writes |
 | `tests/spill.py` | sorts too large for memory must answer what Python's sort does, groups too large for it what they answer without the disk, and leave nothing on disk |
 | `tests/parallel.py` | random pipelines read by several threads must answer, to the byte, what one thread does, also beside writers |
 | `tests/shares.py` | many large sorts and groups at once with little memory must all get their answers, also when the indexes have taken what they may |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
+| `tests/streams.py` | many change streams that wait must be told of exactly what concerns them, and soon, while writers drop, rename and commit; also with three members, or `--on cluster` while chunks move |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |
 | `tests/drivers/run.py` | the same program with eight of MongoDB's drivers and mongoose, and with old versions of three of them ([more](../tests/drivers/README.md)) |

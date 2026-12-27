@@ -32,6 +32,21 @@ pub struct Def {
     /// Options without a meaning here, for listings.
     pub extra: Vec<u8>,
 }
+/// An index as listIndexes shows it, for createIndexes on a copy of its collection. That one takes an index without a collation to
+/// have the collection's, so an index that has none must say so. One of the old version can't, and never takes the collection's.
+pub fn to_copy(d: &[u8]) -> Vec<u8> {
+    if get(d, b"collation").is_some() || opt_int(d, "v", 2) == 1 {
+        return d.to_vec();
+    }
+    let mut o = vec![];
+    let all = o.begin();
+    iter(d).for_each(|e| o.el(&e));
+    let c = o.begin_el(DOC, b"collation");
+    o.str("locale", "simple");
+    o.end(c);
+    o.end(all);
+    o
+}
 impl Def {
     pub fn parse(d: &[u8]) -> Res<Def> {
         let Some(k) = get(d, b"key").filter(|k| k.t == DOC && !is_empty(k.v)) else { return err(67, format!("Error in specification {} :: caused by :: Index keys cannot be empty.", crate::expr::json(&El { t: DOC, key: b"", v: d }))) };

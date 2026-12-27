@@ -8,7 +8,7 @@
 //! 2 bytes to spare, u64 checksum of all that but the magic, u8 the segment before is on disk, 7 bytes unused, u64 optime and u32 term
 //! of the newest record before it, u32 checksum of those two. A program refuses a format or a feature it doesn't know, before it
 //! changes anything, so the first 40 bytes must mean the same in every format. The bytes to spare were always 0 and are not looked
-//! at: they can tell what a program may as well not know. Programs from before there was a format, which wrote 0 there, look at
+//! at: they can tell what a program may as well not know. The first of them is 1 when "list" was there before the segment. Programs from before there was a format, which wrote 0 there, look at
 //! neither format nor features. Only a new magic keeps those out.
 //!
 //! Formats: 0 and 1 are the same. Since 2 the checksum of a record covers all of it, see fold(); its magic is new, because programs
@@ -18,7 +18,8 @@
 //! rec() splits off. Records of one transaction form a group, written in one go: all but the last say that more follow, and a
 //! segment's header says whether it starts inside a group. A group without its end at the end of the log never happened.
 //! The file "list" names the segments there must be and how far the log had certainly got. It is replaced when a segment
-//! is completed or deleted and when the server stops. The segments left over can't tell by themselves that one is lost.
+//! is completed or deleted and when the server stops. The segments left over can't tell by themselves that one is lost. It is there
+//! before the first segment is, whose header says so: when it is missing later, others may be too.
 //!
 //! A backup shares the files of full segments through hard links. So a file may be written to only while it has a single name:
 //! while it is being filled. What has to change an older one, such as a rollback, puts a new file in its place.
@@ -46,10 +47,11 @@ pub use salvage::{Bad, Found, Salvage};
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
+
 const SLOTS: usize = 8192; // 512 GB
 const SHDR: u64 = 64;
 const RHDR: usize = 16;
-const RESTORE: &str = "Restore a backup, or save what can be read with --repairTo <new directory>";
+pub const RESTORE: &str = "Restore a backup, or save what can be read with --repairTo <new directory>";
 const MAGIC: &[u8; 8] = b"SPDBSEG2";
 /// Up to format 1.
 const MAGIC_1: &[u8; 8] = b"SPDBSEG1";
@@ -472,6 +474,8 @@ pub struct Log {
     base: *mut u8,
     tail: Apart<Mutex<Tail>>,
     pub segs: Box<[SegInfo]>,
+    /// The sequence number of the newest segment, times SLOTS, and its slot.
+    newest: AtomicU64,
     /// Half of the machine's memory: up to here the documents are taken to fit in the file cache.
     roomy: u64,
     /// They have outgrown it.
@@ -486,6 +490,12 @@ pub struct Log {
     sync_lock: Mutex<()>,
     /// How far the file "list" says the log had got: sequence number, position.
     listed: Mutex<(u64, u64)>,
+    /// There is such a file.
+    has_list: AtomicBool,
+    /// Someone has deleted the files under the running server. What is in them can still be read, but nothing new would last.
+    gone: AtomicBool,
+    /// No other member of a replica set has the data.
+    pub alone: AtomicBool,
     /// A file handle that is given up when a program has used up all of its own.
     spare: Mutex<Option<File>>,
     want: Mutex<u64>,
@@ -636,24 +646,24 @@ fn copy_start(from: &File, mut to: &File, len: u64) -> io::Result<()> {
 fn check(r: i32) -> io::Result<()> {
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
-/// How far the log in a directory had got, and the sequence numbers of the segments there must be.
-fn read_list(dir: &std::path::Path) -> io::Result<((u64, u64), Vec<u64>)> {
+/// How far the log in a directory had got, and the sequence numbers of the segments there must be. None: there is no such file.
+fn read_list(dir: &std::path::Path) -> io::Result<Option<((u64, u64), Vec<u64>)>> {
     let b = match std::fs::read(dir.join("list")) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(((0, 0), vec![])),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         b => b?,
     };
     let n = b.len().saturating_sub(8);
     if n < 16 || n % 8 != 0 || hash_bytes(2, &b[..n]) != rd64(&b[n..]) {
         return Err(io::Error::other(format!("the file \"list\" is damaged, and others may be too. {RESTORE}")));
     }
-    Ok(((rd64(&b), rd64(&b[8..])), b[16..n].chunks(8).map(rd64).collect()))
+    Ok(Some(((rd64(&b), rd64(&b[8..])), b[16..n].chunks(8).map(rd64).collect())))
 }
 /// Puts on disk what the files hold, after a flush has failed. The kernel may take what it could not write for written: it shows it
 /// to readers, but no later flush would try again, and what is confirmed after it would be lost together with it. So everything
 /// behind the place up to which the log was certainly on disk is written once more.
 pub fn settle(dir: &std::path::Path) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
-    let sure = read_list(dir)?.0.0;
+    let sure = read_list(dir)?.map_or(0, |l| l.0.0);
     let mut b = vec![0; 1 << 20];
     for e in std::fs::read_dir(dir)? {
         let path = e?.path();
@@ -688,6 +698,8 @@ struct Head {
     safe: bool,
     /// It starts inside a group.
     inside: bool,
+    /// The file "list" was there before it.
+    listed: bool,
     /// The newest optime before it, in case all records that have one are cleaned away.
     start: Stamp,
 }
@@ -699,7 +711,7 @@ impl Head {
         }
         let known = sum_before(h) == rd32(&h[60..]);
         let start = if known { Stamp { ts: rd64(&h[48..]), term: rd32(&h[56..]), ..NEVER } } else { NEVER };
-        Some(Head { seq: rd64(&h[8..]), want: rd64(&h[16..]), safe: h[40] == 1, inside: h[24] == 1, start })
+        Some(Head { seq: rd64(&h[8..]), want: rd64(&h[16..]), safe: h[40] == 1, inside: h[24] == 1, listed: h[30] == 1, start })
     }
 }
 /// Puts the file "list" into a directory, in the place of the one there.
@@ -738,6 +750,7 @@ impl Log {
             base: base.cast(),
             tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
             segs,
+            newest: AtomicU64::new(0),
             written: Apart(AtomicU64::new(0)),
             pushed: Apart(AtomicU64::new(0)),
             push_lock: Mutex::new(()),
@@ -745,6 +758,9 @@ impl Log {
             synced: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
             listed: Mutex::new((0, 0)),
+            has_list: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+            alone: AtomicBool::new(true),
             spare: Mutex::new(File::open("/dev/null").ok()),
             want: Mutex::new(0),
             wake: Condvar::new(),
@@ -798,7 +814,12 @@ impl Log {
         let mut log = Log::blank(dir)?;
         #[cfg(feature = "embed")]
         fail::watch(log.base, SEG as usize * SLOTS);
-        let (end, listed) = read_list(&log.dir)?;
+        let list = read_list(&log.dir)?;
+        if list.is_none() && found.values().any(|f| f.3.listed) {
+            return Err(io::Error::other(format!("the file \"list\" is missing, which says what data files there have to be: some of those may be missing too. {RESTORE}")));
+        }
+        log.has_list.store(list.is_some(), Relaxed);
+        let (end, listed) = list.unwrap_or_default();
         *log.listed.get_mut().unwrap() = end;
         if let Some(seq) = listed.iter().find(|&s| !found.contains_key(s)) {
             return Err(io::Error::other(format!("a data file, segment number {seq}, is missing or cut short. {RESTORE}")));
@@ -991,6 +1012,9 @@ impl Log {
         if last.is_none() {
             reached(0, 0)?;
         }
+        if let Some((slot, seq, ..)) = &last {
+            log.newest.store(seq * SLOTS as u64 + *slot as u64, Relaxed);
+        }
         // new records go behind its last one
         let last = last.filter(|_| !only).map(|(slot, seq, pos, file)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, file, pos)?))).transpose()?;
         // (what lies behind a cut is no longer there)
@@ -1079,6 +1103,10 @@ impl Log {
         if all().count() as u64 * SEG > self.roomy && !self.wide.swap(true, Relaxed) {
             all().for_each(|slot| self.advise(slot, libc::MADV_RANDOM));
         }
+    }
+    /// Is there more data than fits in memory?
+    pub fn is_wide(&self) -> bool {
+        self.wide.load(Relaxed)
     }
     /// Lets go of a part of a file in memory.
     fn forget(&self, slot: usize, file: &File, from: u64, len: u64) {
@@ -1296,6 +1324,9 @@ impl Log {
     }
     fn append(&self, t: &mut Tail, new: &New, sum: u32, spare: bool) -> Res<Place> {
         fail::check()?;
+        if self.gone() {
+            return Err(self.lost());
+        }
         let (extras, stamp) = new.op.map_or((&[][..], None), |(e, s)| (e, Some(s)));
         let n = new.data.len() + stamp.map_or(0, |_| extras.len() + STAMP);
         let size = rec_size(n);
@@ -1530,6 +1561,13 @@ impl Log {
             None if t.next_slot < SLOTS => t.next_slot,
             None => return Err(io::Error::other("the database is full (512 GB)")),
         };
+        if !self.has_list.load(Relaxed) && t.seq == 0 {
+            match self.write_list(None) {
+                // it is only missing then
+                Err(e) if !matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => return Err(e),
+                _ => {}
+            }
+        }
         let path = self.path(slot);
         let file = private(&path)?;
         let mut h = [0u8; SHDR as usize];
@@ -1538,6 +1576,7 @@ impl Log {
         h[16..24].copy_from_slice(&t.pos.to_le_bytes());
         h[24] = t.group as u8;
         h[25] = FORMAT;
+        h[30] = self.has_list.load(Relaxed) as u8;
         h[48..56].copy_from_slice(&t.last.ts.to_le_bytes());
         h[56..60].copy_from_slice(&t.last.term.to_le_bytes());
         let sum = sum_before(&h);
@@ -1566,6 +1605,7 @@ impl Log {
         i.tomb.store(0, Relaxed);
         i.chain.store(0, Relaxed);
         i.seq.store(t.seq + 1, Release);
+        self.newest.store((t.seq + 1) * SLOTS as u64 + slot as u64, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, SHDR, file, true);
         (t.window, t.pushed, t.old) = (CHUNK, SHDR, false);
         self.measure();
@@ -1581,6 +1621,13 @@ impl Log {
             return;
         }
         self.push_with(self.push_lock.lock().unwrap(), upto);
+    }
+    /// The same, once so many bytes wait for it: until then they take memory.
+    #[inline]
+    pub fn push_from(&self, bytes: u64) {
+        if self.written() - self.pushed.load(Acquire) > bytes {
+            self.push();
+        }
     }
     pub fn all_pushed(&self) -> bool {
         self.pushed.load(Acquire) >= self.written()
@@ -1689,6 +1736,9 @@ impl Log {
             return at;
         }
         let stopping = self.stop.load(Relaxed);
+        if self.gone() {
+            return at;
+        }
         if at.0 == 0 || self.synced() >= upto && sealed.is_empty() && !stopping {
             return at;
         }
@@ -1716,14 +1766,14 @@ impl Log {
         };
         let r = run();
         self.flushing.store(0, Relaxed);
+        // a folder that is deleted under a running server takes writes until the next start, which finds nothing
+        if active.metadata().is_ok_and(|m| m.nlink() == 0) {
+            self.deleted();
+            return at;
+        }
         if let Err(e) = r {
             fail::leave(format_args!("flushing to disk failed: {e}"));
             return at;
-        }
-        // a folder that is deleted under a running server takes writes until the next start, which finds nothing
-        if active.metadata().is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) == 0) {
-            eprintln!("fatal: the data files in {} have been deleted. Nothing written from now on would last", self.dir.display());
-            std::process::abort();
         }
         self.fsyncs.fetch_add(1, Relaxed);
         self.safe_ts.fetch_max(ts, Release);
@@ -1732,6 +1782,26 @@ impl Log {
         drop(self.want.lock().unwrap());
         self.wake.notify_one();
         at
+    }
+    /// The files are no longer there. Where other members have the data, one of them takes over once this server has ended. The only
+    /// one that has it stays, without taking any more writes, so that everything can be read out of it.
+    fn deleted(&self) {
+        let dir = self.dir.display();
+        if crate::server::is_inside() || !self.alone.load(Relaxed) {
+            return fail::leave(format_args!("the data files in {dir} have been deleted. Nothing written from now on would last"));
+        }
+        if !self.gone.swap(true, SeqCst) {
+            crate::server::say('E', "STORAGE", &format!("the data files in {dir} have been deleted. Do not stop this server: it still has all data until then. Save it with mongodump. Writes are refused from now on"));
+        }
+    }
+    /// Have the files been deleted? Then no write gets on disk any more.
+    #[inline]
+    pub fn gone(&self) -> bool {
+        self.gone.load(Relaxed)
+    }
+    pub fn lost(&self) -> crate::err::Err {
+        let msg = format!("the data files in {} have been deleted, so nothing can be written any more. The data can still be read: save it with mongodump before the server is stopped", self.dir.display());
+        crate::err::Err { code: fail::FAILED, msg, extra: vec![] }
     }
     /// Puts the log as it is now into another directory of the same file system, without holding up writes: links to the full
     /// segments, which no longer change, and a copy of the newest one up to the last record on disk. `catalog` adds the catalog
@@ -1797,6 +1867,7 @@ impl Log {
         fail::check()?;
         write_list_to(&self.dir, end, seqs)?;
         *listed = end;
+        self.has_list.store(true, Relaxed);
         Ok(())
     }
     /// Asks the sync thread to flush up to `upto` soon.
@@ -1814,6 +1885,11 @@ impl Log {
         while !self.stop.load(Relaxed) {
             if fail::failed() {
                 return fail::tell(); // a file that could not be read has been noted only
+            }
+            if self.gone() {
+                done(); // whoever waits for a flush is told that there will be none
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
             }
             let g = self.want.lock().unwrap();
             drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), |w| *w <= self.synced() && self.synced() == told).unwrap());
@@ -1839,6 +1915,10 @@ impl Log {
         }
     }
 
+    /// Ends the newest segment, so that the cleaner can go to work on it.
+    pub fn turn(&self) -> Res<()> {
+        Ok(self.roll(&mut self.tail.lock().unwrap())?)
+    }
     pub fn active_slot(&self) -> usize {
         self.tail.lock().unwrap().slot
     }
@@ -1879,7 +1959,15 @@ impl Log {
     /// Copies the records from `at` on into `f`, in the order they were written, until it says stop or the log ends. `at` is a
     /// segment's sequence number and a position in it, and is moved on. Hold `reading` meanwhile. False: the place is gone.
     pub fn walk(&self, at: &mut (u64, u64), f: &mut dyn FnMut(u64, &Rec) -> bool) -> bool {
-        let find = |seq: u64| self.segs.iter().position(|s| s.seq.load(Acquire) == seq);
+        // most readers are at the end: only others look through all slots
+        let find = |seq: u64| {
+            let new = self.newest.load(Acquire);
+            match new / SLOTS as u64 {
+                n if n == seq && n > 0 => Some((new % SLOTS as u64) as usize),
+                n if n < seq => None,
+                _ => self.segs.iter().position(|s| s.seq.load(Acquire) == seq),
+            }
+        };
         let Some(mut slot) = find(at.0) else { return false };
         loop {
             // the segment after this one is looked for first: once it is there, this one no longer grows
@@ -1908,7 +1996,7 @@ impl Log {
         }
     }
     fn newest_seq(&self) -> u64 {
-        self.segs.iter().map(|s| s.seq.load(Acquire)).max().unwrap_or(0)
+        self.newest.load(Acquire) / SLOTS as u64
     }
     /// Where to start walking to meet every record newer than `ts`: a place at or before the first of them.
     pub fn seek(&self, ts: u64) -> (u64, u64) {
@@ -2097,6 +2185,19 @@ mod tests {
         drop(log);
         let (log, after) = open();
         assert_eq!((before, after), (2, 3));
+        // who reads on finds the second segment from the first, and nothing at the end
+        let walk = |mut at| {
+            let mut n = 0;
+            assert!(log.walk(&mut at, &mut |_, _| (n += 1, true).1));
+            (n, at)
+        };
+        assert_eq!((walk(log.first_of(1)), walk(log.here())), ((3, log.here()), (0, log.here())));
+        drop(log);
+        // the same for a log that is only looked at, as a restore does
+        let log = Log::look(dir.to_str().unwrap()).unwrap();
+        let mut n = 0;
+        assert!(log.walk(&mut log.first_of(1), &mut |_, _| (n += 1, true).1));
+        assert_eq!(n, 3);
         drop(log);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2113,7 +2214,7 @@ mod tests {
         drop(log);
         let seg = dir.join("00000.seg");
         let new = std::fs::read(&seg).unwrap();
-        assert_eq!(new[25..32], [FORMAT, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(new[25..32], [FORMAT, 0, 0, 0, 0, 1, 0]); // the list was there before it
         let with = |b: [u8; 7]| {
             let mut s = new.clone();
             s[25..32].copy_from_slice(&b);

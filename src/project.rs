@@ -4,6 +4,7 @@ use crate::err::*;
 use crate::expr::{self, Ctx, Ex};
 use crate::query::{self, M, key_str};
 use crate::work;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 enum Child {
@@ -452,13 +453,19 @@ impl Proj {
         let mut left = n.iter().filter(|x| !computed(x)).count();
         let mut met = 0u64;
         let mut fields = iter(doc);
+        // with many of them a search through the list for each field of the document would take long
+        let table: Option<HashMap<&[u8], (usize, &Child)>> = (n.len() > 32).then(|| n.iter().enumerate().rev().filter(|(_, x)| !computed(x)).map(|(i, x)| (&*x.0, (i, &x.1))).collect());
         while (left > 0 || self.mode != Mode::Include)
             && let Some(e) = fields.next()
         {
-            if n.len() > 16 {
-                work::spend(n.len() / 8)?;
-            }
-            let Some((i, (_, ch))) = n.iter().enumerate().find(|(_, x)| *x.0 == *e.key && !computed(x)) else {
+            let found = match &table {
+                Some(t) => {
+                    work::spend(1)?;
+                    t.get(e.key).copied()
+                }
+                None => n.iter().enumerate().find(|(_, x)| *x.0 == *e.key && !computed(x)).map(|(i, x)| (i, &x.1)),
+            };
+            let Some((i, ch)) = found else {
                 if self.mode != Mode::Include {
                     o.el(&e);
                 }
@@ -685,6 +692,17 @@ impl Proj {
             Some((_, Child::Expr(Ex::Path(None, p)))) if p.len() == 1 => std::str::from_utf8(&p[0]).ok().map(|k| format!("{k}{rest}")),
             _ => self.keeps(path).then(|| path.to_string()),
         }
+    }
+    /// Can it never fail, whatever is in a document? A field computed inside another may lie too deep.
+    pub fn safe(&self) -> bool {
+        fn plain(n: &[(Box<[u8]>, Child)]) -> bool {
+            n.iter().all(|(_, c)| match c {
+                Child::Keep | Child::Drop => true,
+                Child::Sub(s) => plain(s),
+                _ => false,
+            })
+        }
+        self.n.iter().all(|x| if let Child::Expr(e) = &x.1 { e.safe() } else { plain(std::slice::from_ref(x)) })
     }
     /// Is the value at a path the same after this projection?
     pub fn keeps(&self, path: &str) -> bool {

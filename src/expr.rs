@@ -10,6 +10,7 @@ use crate::work;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -52,16 +53,37 @@ pub struct Held<'a> {
     pub v: &'a [V<'a>],
     pub up: Option<&'a Held<'a>>,
 }
+/// An item of an array: where its value begins, how long that is, and its type.
+pub type Item = (u32, u32, u8);
+/// The items of a document's arrays, while an expression that takes them one by one is worked out many times.
+#[derive(Default)]
+pub struct Places(RefCell<Vec<(*const [u8], Option<Rc<[Item]>>)>>);
+impl Places {
+    /// Known from the second time on, for once is no reason to look at all of them.
+    fn of(&self, a: &[u8]) -> Option<Rc<[Item]>> {
+        const MOST: usize = 8;
+        let mut all = self.0.borrow_mut();
+        let Some((_, items)) = all.iter_mut().find(|x| std::ptr::eq(x.0, a)) else {
+            if all.len() < MOST {
+                all.push((a, None));
+            }
+            return None;
+        };
+        let start = a.as_ptr() as usize;
+        Some(items.get_or_insert_with(|| iter(a).map(|x| ((x.v.as_ptr() as usize - start) as u32, x.v.len() as u32, x.t)).collect()).clone())
+    }
+}
 #[derive(Clone, Copy)]
 pub struct Ctx<'a> {
     root: &'a [u8],
     vars: Option<&'a Scope<'a>>,
     given: &'a [(&'a str, V<'a>)],
     held: Option<&'a Held<'a>>,
+    places: Option<&'a Places>,
 }
 impl<'a> Ctx<'a> {
     pub fn new(root: &'a [u8]) -> Ctx<'a> {
-        Ctx { root, vars: None, given: &[], held: None }
+        Ctx { root, vars: None, given: &[], held: None, places: None }
     }
     /// For expressions that `Ex::hold` has changed.
     pub fn holding(h: &'a Held<'a>) -> Ctx<'a> {
@@ -69,6 +91,16 @@ impl<'a> Ctx<'a> {
     }
     pub fn held(&self) -> Option<&'a Held<'a>> {
         self.held
+    }
+    /// For an expression that is worked out for each item of an array.
+    pub fn repeated(&self, p: &'a Places) -> Ctx<'a> {
+        Ctx { places: self.places.or(Some(p)), ..*self }
+    }
+    /// Where the items of this array are, if it is one of the document's that was asked for before.
+    pub fn places(&self, v: &V) -> Option<Rc<[Item]>> {
+        let Bytes::Borrowed(b) = v.b else { return None };
+        // nothing else is sure to stay where it is
+        self.places.filter(|_| self.root.as_ptr_range().contains(&b.as_ptr()))?.of(b)
     }
     pub fn with(&self, s: &'a Scope<'a>) -> Ctx<'a> {
         Ctx { vars: Some(s), ..*self }
@@ -245,6 +277,7 @@ pub fn now() -> i64 {
     NOW.get()
 }
 pub fn random_u64() -> u64 {
+    work::chance();
     let mut x = RND.get();
     if x == 0 {
         // SAFETY: fills our own 8 bytes.
@@ -773,6 +806,16 @@ impl Ex {
                 Ex::Call(c)
             }
         })
+    }
+    /// Can it never fail, whatever is in the document, nor give anything that is nested as deep as that?
+    pub fn safe(&self) -> bool {
+        match self {
+            Ex::Path(None, p) if p.is_empty() => return false,
+            Ex::Const(_) | Ex::Path(None, _) | Ex::Compare(..) | Ex::And(_) | Ex::Or(_) => {}
+            Ex::Call(f) if matches!(f.name(), "$not" | "$cond" | "$ifNull" | "$type" | "$isArray") => {}
+            _ => return false,
+        }
+        self.parts().into_iter().all(Ex::safe)
     }
     /// Fields of the document this reads; None when it needs the whole document.
     pub fn deps(&self, out: &mut Vec<String>) -> bool {

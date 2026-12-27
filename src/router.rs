@@ -2132,7 +2132,7 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
         return Ok(());
     }
     let up = act == Act::Update && opt_bool(s, "upsert", false);
-    let new = if up { cmd::supplied(cx, s)? } else { None };
+    let new = if up { cmd::supplied(cx, s, b"c")? } else { None };
     loop {
         work::look()?;
         let Some((at, d)) = found(shards, s, early.take().unwrap_or_else(search))? else {
@@ -2439,11 +2439,20 @@ impl<'a> R<'a, '_> {
             let body = self.body(&r, &[], |o| o.bool("_there", true));
             let shards = self.m.shards();
             let to: Vec<_> = shards.iter().map(|s| (&s[..], body.clone())).collect();
-            let mut all = vec![];
+            let (mut all, mut without) = (vec![], vec![]);
             for (s, d) in shards.iter().zip(self.all(&to, false)) {
                 match d.and_then(mesh::good) {
-                    Err(e) if e.code == NS_NOT_FOUND && !r.table.as_ref().unwrap().owners().contains(&&s[..]) => {}
+                    Err(e) if e.code == NS_NOT_FOUND && !r.table.as_ref().unwrap().owners().contains(&&s[..]) => without.push(&s[..]),
                     d => all.push((s.clone(), d?)),
+                }
+            }
+            // The first chunk may have been on its way to one of those: moving::make() has made the collection there since then, perhaps
+            // with the indexes from before this change. Whoever begins to only now finds the change on the others.
+            let to: Vec<_> = without.iter().map(|s| (*s, body.clone())).collect();
+            for (s, d) in without.iter().zip(self.all(&to, false)) {
+                match d.and_then(mesh::good) {
+                    Err(e) if matches!(e.code, NS_NOT_FOUND | 27) => {} // no such index: the change was there before it
+                    d => all.push((s.to_string(), d?)),
                 }
             }
             Ok(all)

@@ -12,6 +12,11 @@ use std::thread::{Builder, Scope};
 
 /// Threads that work here: commands that could use help, and their helpers.
 static BUSY: AtomicUsize = AtomicUsize::new(0);
+/// After a fork: the threads that were at work are not in the new process.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    BUSY.store(0, SeqCst);
+}
 fn most() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     // tests are to meet every order of events, on any machine

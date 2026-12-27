@@ -40,13 +40,15 @@ impl Salvage {
     /// Hands everything there is to `on`. Records of a transaction come once its end was met.
     pub fn read(dir: &str, mut on: impl FnMut(&Log, Found)) -> io::Result<Salvage> {
         let mut s = Salvage { log: Log::blank(dir.into())?, runs: vec![], order: HashMap::new(), said: vec![] };
-        let (end, listed) = read_list(&s.log.dir).unwrap_or_else(|e| {
+        let list = read_list(&s.log.dir).unwrap_or_else(|e| {
             s.said.push(format!("list: the file cannot be read, so a missing data file would go unnoticed ({e})"));
-            ((0, 0), vec![])
+            None
         });
+        let missing = list.is_none() && s.said.is_empty();
+        let (end, listed) = list.unwrap_or_default();
         let segs = s.segments(&listed)?;
-        // written when the first segment is full, at the latest
-        if end.0 == 0 && s.said.is_empty() && segs.iter().any(|g| g.seq != Some(1)) {
+        // older versions wrote it when the first segment was full, at the latest
+        if missing && segs.iter().any(|g| g.seq != Some(1) || g.head.as_ref().is_some_and(|h| h.listed)) {
             s.said.push("list: the file is missing, so another missing data file would go unnoticed".into());
         }
         let mut group: Vec<u64> = vec![];

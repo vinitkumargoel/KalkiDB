@@ -160,8 +160,11 @@ class Client:
                 import traceback
                 if isinstance(e, OperationFailure) and e.code in (175, 43): self.maybe = self.maybe or {}; continue  # its index was dropped
                 wrong(f"round {self.r.n}: " + traceback.format_exc()[-800:]); return
-        try: self.settle() if self.maybe is not None else self.same(list(self.t.find({"o": self.k})), self.m.values(), "at the end")
-        except PyMongoError as e: wrong(repr(e))
+        for last in (False, False, True):  # trouble() may still stop the server once more
+            try: self.settle() if self.maybe is not None else self.same(list(self.t.find({"o": self.k})), self.m.values(), "at the end"); break
+            except PyMongoError as e:
+                if last or not isinstance(e, AutoReconnect): wrong(repr(e)); break
+                time.sleep(.1); self.r.up.wait(20)
     def step(self, f):
         R, t, m = self.R, self.t, self.m; i = f"{self.k}/{R.randrange(self.r.ids)}"; old = m.get(i); new = copy.deepcopy(old); mine = {"o": self.k}
         if f == "insert":

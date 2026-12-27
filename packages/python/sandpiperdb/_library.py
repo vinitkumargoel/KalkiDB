@@ -89,7 +89,7 @@ class Handle:
         if did == UNFLUSHED:
             if _flush(self._db):
                 # what the reply promises is not true; the next one says why
-                _call(self._db, PING, len(PING), None, None, 0, 0, self._local.ref)
+                _call(self._db, PING, len(PING), None, None, 0, 0, ref)
         elif did:
             raise RuntimeError("the library failed; this is a bug in SandpiperDB")
         answer = string_at(reply.data, reply.length)

@@ -7,6 +7,7 @@ use crate::expr;
 use crate::geo::Near;
 use crate::geokeys::Geo;
 use crate::index::{Index, NO_RID};
+use crate::join::Join;
 use crate::meta;
 use crate::log::{self, Asked, Log};
 use crate::plan::{self, Access, Choice, Plan, Want};
@@ -62,12 +63,14 @@ pub struct Run {
     pub score: Option<f64>,
     /// Why the command may not write, if it may not.
     pub blocked: Option<Box<str>>,
+    /// The collections that pipelines read, while a $lookup wants to know.
+    pub reads: Option<Vec<crate::join::Read>>,
     /// Documents that were not in memory. tick() waits for them, or moves the command from a network thread to one that can.
     pub cold: log::Want,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, cold: vec![] }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![] }
     }
 }
 impl Run {
@@ -139,8 +142,6 @@ pub struct Query {
     pub bounds: Option<Box<[Vec<u8>; 2]>>,
     /// What `$meta` wants to know of each document.
     pub asks: u8,
-    /// All records that can match, in the order of the collection: they are read when the plan would be to go through all of it.
-    pub among: Option<Vec<u32>>,
 }
 impl Query {
     /// Does it leave all to the server: which documents, in what order and how to find them?
@@ -155,7 +156,7 @@ impl Query {
 }
 impl Default for Query {
     fn default() -> Query {
-        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None, asks: 0, among: None }
+        Query { filter: M::True, sort: vec![], skip: 0, limit: 0, hint: None, fields: None, proj: None, nulls: false, keys: false, bounds: None, asks: 0 }
     }
 }
 
@@ -221,10 +222,9 @@ pub struct Scan {
     /// What a $text has found.
     hits: Option<Box<Hits>>,
     asked: Asked,
+    leap: Option<Leap>,
     /// Entries to look at under one lock.
     most: i64,
-    /// The only records that a scan has to look at.
-    among: Option<Vec<u32>>,
     /// How many documents to ask for when one is not in memory. More each time, as it is not known how many will be wanted.
     ahead: usize,
     /// How often that has been done for the next one.
@@ -235,6 +235,32 @@ pub const TRIES: u8 = 3;
 /// The most documents to ask for at once.
 const MANY: usize = 64;
 const CHUNK: i64 = 512;
+/// For whoever wants only the first document of each group in an index, or the first and the last: those between are passed
+/// over. Meeting some of them all the same does no harm.
+struct Leap {
+    /// How many of the index's fields tell the groups apart.
+    fields: usize,
+    last: bool,
+    /// Groups that were long enough for it, and those that weren't.
+    won: u32,
+    lost: u32,
+}
+impl Leap {
+    /// So many keys of a group are gone through one by one, which is faster than looking for its end.
+    const FEW: usize = 8;
+    /// The part of a key that all of its group have. None: it can't be told.
+    fn group(&self, i: &Index, key: &[u8]) -> Option<usize> {
+        let mut at = 0;
+        for (_, desc) in &i.def.key[..self.fields] {
+            at += encoded_len(&key[at..], *desc)?;
+        }
+        Some(at)
+    }
+    /// With few long groups it only costs time.
+    fn pays(&self) -> bool {
+        self.lost < 64 + self.won
+    }
+}
 
 impl Scan {
     fn new(a: Access, q: &Query) -> Scan {
@@ -244,7 +270,7 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, among: None, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0 }
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None }
     }
     /// Is the first of these records not in memory? Then the next ones are asked for with it, and the scan has to let go of its lock.
     fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
@@ -268,7 +294,7 @@ impl Scan {
         let Some(v) = run.view.clone() else { return self.walk(d, log, m, run, f) };
         let over = v.txn.as_ref().and_then(|t| t.over(c.id));
         let seen = Seen { d, log, ts: v.snap.ts, over: over.as_deref() };
-        if let [Access::Ids(_) | Access::Scan { .. }] = &self.access[..] {
+        if let [Access::Ids(_) | Access::Scan { .. } | Access::Records(_)] = &self.access[..] {
             return self.walk_seen(&seen, m, run, f);
         }
         if self.past.rest.is_none() {
@@ -344,6 +370,17 @@ impl Scan {
                     run.keys += 1;
                     seen.find(&id.el())
                 }
+                Access::Records(v) => {
+                    let Some(rid) = v.get(at.n) else {
+                        self.done = true;
+                        return Ok(true);
+                    };
+                    if Scan::lacks(&mut self.ahead, &mut self.tries, seen.d, seen.log, v[at.n..].iter().copied(), run) {
+                        return Ok(true);
+                    }
+                    at.n += 1;
+                    Some(*rid)
+                }
                 Access::Scan { back } => {
                     if !at.begun {
                         (at.begun, at.rid) = (true, if *back { u32::MAX } else { self.past.span.0 });
@@ -409,12 +446,14 @@ impl Scan {
             }
             let at = &mut self.at;
             let tested = std::cell::Cell::new(false); // by its key
+            let given = std::cell::Cell::new(false);
             let mut give = |rid: u32, doc: &[u8], run: &mut Run, seen: &mut Option<HashSet<u32>>, by: Option<(&Index, &[u8])>| -> Res<bool> {
                 let hit = tested.get() || if exact { m.check(doc)? } else { m.matches(doc) };
                 work::check()?;
                 if !hit || seen.as_mut().is_some_and(|s| !s.insert(rid)) {
                     return Ok(true);
                 }
+                given.set(true);
                 if keys {
                     return f(rid, &by.map_or_else(|| if by_id { only_id(doc) } else { EMPTY.to_vec() }, |(i, k)| i.def.values_of(doc, k).unwrap_or(EMPTY.to_vec())), run);
                 }
@@ -454,8 +493,8 @@ impl Scan {
                         }
                     }
                 }
-                Access::Scan { .. } if let Some(v) = &self.among => {
-                    let Some(&rid) = v.get(at.n) else {
+                Access::Records(v) => {
+                    let Some(rid) = v.get(at.n) else {
                         self.branch += 1;
                         *at = At::default();
                         continue;
@@ -465,9 +504,12 @@ impl Scan {
                     }
                     at.n += 1;
                     left -= per;
-                    if let Some(doc) = d.doc(log, rid) {
+                    if let Some(o) = v.get(at.n + 8).and_then(|r| d.ids.off(*r)) {
+                        log.soon(o);
+                    }
+                    if let Some(doc) = d.doc(log, *rid) {
                         run.docs += 1;
-                        if !give(rid, doc, run, &mut self.seen, None)? {
+                        if !give(*rid, doc, run, &mut self.seen, None)? {
                             return Ok(false);
                         }
                     }
@@ -607,7 +649,10 @@ impl Scan {
                     };
                     at.begun = true;
                     let step = |p| if *back { t.prev(p) } else { t.next(p) };
-                    if !*covered && on_key.is_none() && !keys {
+                    // the last of a group is known without looking only where the filter leaves none out
+                    let mut leap = self.leap.as_mut().filter(|l| l.pays() && !ix.multikey && !ix.cut && (!l.last || matches!(m, M::True) || ix.implies(m, lo, hi)));
+                    let mut then = None;
+                    if !*covered && on_key.is_none() && !keys && leap.is_none() {
                         // only the documents count: the keys in between need not be read
                         let empty = lo >= hi;
                         let stop = if *back { t.seek_back(lo) } else { t.seek(hi) };
@@ -687,12 +732,13 @@ impl Scan {
                             }
                         }
                     };
-                    if !*covered {
+                    let near = !*covered && leap.is_none();
+                    if near {
                         look(AHEAD - 1);
                     }
                     let parts = self.fields.as_ref().filter(|_| *covered).and_then(|f| Parts::new(ix, m, f, lo, hi));
                     loop {
-                        if !*covered {
+                        if near {
                             look(1);
                         }
                         if !t.read(p, &mut buf) || (if *back { buf < *lo } else { buf >= *hi }) {
@@ -747,8 +793,8 @@ impl Scan {
                         }
                         if !*covered && on_key.as_ref().is_none_or(|m| untold || m.matches(&fake)) {
                             if rid > 0 && self.tries < TRIES && !log.there(d.ids.off(rid).unwrap()) && {
-                                // of those that follow, the keys may rule out some
-                                let next = std::iter::successors(Some(p), |p| Some(step(*p)).filter(|p| *p != Pos::END && on_key.is_none())).skip(1).map_while(|p| t.rid(p));
+                                // of those that follow, the keys may rule out some, and some are passed over
+                                let next = std::iter::successors(Some(p), |p| Some(step(*p)).filter(|p| *p != Pos::END && on_key.is_none() && near)).skip(1).map_while(|p| t.rid(p));
                                 Scan::lacks(&mut self.ahead, &mut self.tries, d, log, [rid].into_iter().chain(next), run)
                             } {
                                 run.keys -= 1;
@@ -764,7 +810,39 @@ impl Scan {
                             std::mem::swap(&mut at.key, &mut buf);
                             return Ok(go);
                         }
+                        let (here, met) = (p, given.replace(false));
+                        if let Some(next) = then.take() {
+                            p = next; // that was the last of a group
+                            continue;
+                        }
                         p = step(p);
+                        let Some(l) = leap.as_mut().filter(|_| met) else { continue };
+                        let Some(n) = l.group(ix, &buf[..buf.len() - 4]) else { continue };
+                        let (mut end, mut few) = (here, 0);
+                        while few < Leap::FEW && t.read(p, &mut fake) && fake.starts_with(&buf[..n]) && if *back { fake >= *lo } else { fake < *hi } {
+                            (end, p, few) = (p, step(p), few + 1);
+                        }
+                        run.keys += few as u64;
+                        left -= few as i64;
+                        if few < Leap::FEW {
+                            l.lost += 1;
+                        } else {
+                            l.won += 1;
+                            if *back {
+                                let edge = lo.as_slice().max(&buf[..n]);
+                                (end, p) = (t.seek(edge), t.seek_back(edge));
+                            } else {
+                                let edge = plan::after(&buf[..n]).min(hi.clone());
+                                (end, p) = (t.seek_back(&edge), t.seek(&edge));
+                            }
+                        }
+                        if l.last && end != here {
+                            then = Some(std::mem::replace(&mut p, end));
+                        } else if !l.pays() {
+                            // on from here in the way that is faster for all
+                            t.read(end, &mut at.key);
+                            break;
+                        }
                     }
                 }
                 Access::Text(_) | Access::Or(_) => unreachable!(),
@@ -1348,25 +1426,39 @@ pub struct Cursor {
     /// Whoever shows the documents is to add their record ids.
     pub rids: bool,
     pub done: bool,
+    /// How many documents the collection had when it was last read from, and their bytes.
+    pub size: (usize, usize),
 }
 
 impl Cursor {
-    pub fn open(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run) -> Res<Cursor> {
+    pub fn open(db: &Db, c: Arc<Coll>, q: Query, run: &mut Run) -> Res<Cursor> {
+        Cursor::joined(db, c, q, run, None)
+    }
+    /// Gives all documents in the order of a scan. No plan is made for it.
+    pub fn whole(c: Arc<Coll>) -> Cursor {
+        let (q, access) = (Query::default(), Access::Scan { back: false });
+        let plan = Plan::new(access.clone(), true);
+        Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) }
+    }
+    /// The query of a $lookup, which may know already where to look in place of a scan.
+    pub fn joined(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run, join: Option<&mut Join>) -> Res<Cursor> {
         aim(&c, &mut q.filter)?;
         let mut plan = make_plan(db, &c, &q, run)?;
-        let among = q.among.take().filter(|_| run.view.is_none() && plan.whole(&q));
-        if among.is_some() {
-            plan = Plan { access: Access::Scan { back: false }, sorted: q.sort.is_empty(), lead: None, other: None, ..plan };
-        }
+        let only = join.map(|j| j.pick(db, &c, &q, &plan, run)).transpose()?.flatten();
         let mut scan = Scan::new(plan.access.clone(), &q);
-        scan.among = among;
+        if let Some(v) = only {
+            if !matches!(plan.access, Access::Scan { .. }) {
+                plan = Plan { access: Access::Scan { back: false }, sorted: false, lead: None, ..plan };
+            }
+            (plan.other, scan) = (None, Scan::new(Access::Records(v), &q));
+        }
         // not for documents by _id, which are few
         let quick = (!matches!(plan.access, Access::Ids(_)) && q.filter.waits()).then(|| {
             let mut m = q.filter.clone();
             m.quick_first();
             m
         });
-        let mut cu = Cursor { quick, scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false };
+        let mut cu = Cursor { quick, scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) };
         if let Some(other) = cu.plan.other.take() {
             cu.attempt(db, run, *other)?;
             if cu.list.is_some() {
@@ -1442,14 +1534,14 @@ impl Cursor {
     pub fn places(&self, run: &Run) -> Res<Option<usize>> {
         let Cursor { scan, list, rings, skip, left, rids, .. } = self;
         let plain = matches!(scan.access[..], [Access::Scan { back: false }]) && list.is_none() && rings.is_none() && !scan.tail && !scan.keys && !scan.sorts;
-        let fresh = !scan.at.begun && scan.among.is_none() && scan.branch == 0 && !scan.done && !self.done;
+        let fresh = !scan.at.begun && !matches!(scan.access[..], [Access::Records(_)]) && scan.branch == 0 && !scan.done && !self.done;
         let all = *skip == 0 && *left == -1 && !rids && !self.tells();
         if plain && fresh && all && run.view.is_none() && self.c.capped.is_none() { Ok(Some(self.c.look()?.ids.len())) } else { Ok(None) }
     }
     /// Another one that finds the same, for another thread.
     pub fn again(&self) -> Cursor {
         let q = Query { filter: self.q.filter.clone(), ..Query::default() };
-        Cursor { quick: self.quick.clone(), scan: Scan::new(Access::Scan { back: false }, &q), rids: false, skip: 0, left: -1, c: self.c.clone(), q, plan: self.plan.clone(), rings: None, list: None, more: false, ver: None, done: false }
+        Cursor { quick: self.quick.clone(), scan: Scan::new(Access::Scan { back: false }, &q), rids: false, skip: 0, left: -1, c: self.c.clone(), q, plan: self.plan.clone(), rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) }
     }
     /// Has it read these places next, and then end. False: the collection ends before them.
     pub fn only(&mut self, from: usize, to: usize) -> Res<bool> {
@@ -1472,11 +1564,15 @@ impl Cursor {
     pub fn follows(&self) -> bool {
         self.scan.tail
     }
+    /// The collection and the version of its data that a cursor which waits for more has come to.
+    pub fn stands(&self) -> Option<(Arc<Coll>, u64)> {
+        self.scan.tail.then(|| Some((self.c.clone(), self.c.version()?))).flatten()
+    }
     /// An index gives a snapshot in order only as long as no record differs from its newest version.
     fn order_seen(&mut self, db: &Db, v: &View, run: &mut Run) -> Res<()> {
         let c = self.c.clone();
         let Some(Access::Index { name, back, .. }) = self.scan.access.first().filter(|_| self.scan.access.len() == 1) else {
-            return if self.plan.sorted && (self.q.sort.is_empty() || matches!(self.scan.access[..], [Access::Scan { .. }])) { Ok(()) } else { self.sort(db, run, None) };
+            return if self.plan.sorted && (self.q.sort.is_empty() || matches!(self.scan.access[..], [Access::Scan { .. } | Access::Records(_)])) { Ok(()) } else { self.sort(db, run, None) };
         };
         let d = c.look()?;
         let over = v.txn.as_ref().and_then(|t| t.over(c.id));
@@ -1515,6 +1611,27 @@ impl Cursor {
     fn gone(&self, run: &Run) -> bool {
         // a snapshot from before the drop goes on
         self.c.drop.load(Acquire) && run.view.as_ref().is_none_or(|v| v.snap.ts >= self.c.gone.load(Acquire))
+    }
+    /// Asks for nothing but the first document for each value of a field, or the first and the last, of those that follow one
+    /// another in the index. It may give more. Only where it leaves out no error, and no document in place of another.
+    pub fn leap(&mut self, path: &str, last: bool, run: &mut Run) -> Res<()> {
+        let Cursor { q, scan, .. } = self;
+        let [Access::Index { name, dedup: false, .. }] = &scan.access[..] else { return Ok(()) };
+        if run.view.is_some() || self.list.is_some() || self.skip > 0 || self.left >= 0 || scan.keys || q.asks != 0 || q.filter.has_expr() || !plan::filter_fields(&q.filter, &mut vec![]) {
+            return Ok(());
+        }
+        let d = self.c.look()?;
+        let numbered = |p: &Path| p.segs.iter().any(|s| crate::query::seg_index(s).is_some());
+        let Some(i) = d.idx.iter().find(|i| i.def.name == *name) else { return Ok(()) };
+        let Some(n) = i.def.key.iter().position(|(p, _)| p.s == path && !numbered(p)) else { return Ok(()) };
+        if matches!(i.def.kind, Kind::Plain) && i.def.rule.is_none() && !i.multikey && !i.cut {
+            scan.leap = Some(Leap { fields: n + 1, last, won: 0, lost: 0 });
+            run.plan = run.plan.replacen("IXSCAN", "DISTINCT_SCAN", 1);
+        }
+        Ok(())
+    }
+    pub fn leaps(&self) -> bool {
+        self.scan.leap.is_some()
     }
     /// Does `$meta` have anything to give for the documents this finds?
     pub fn tells(&self) -> bool {
@@ -1640,8 +1757,9 @@ impl Cursor {
             let looked = run.docs + run.keys;
             let c = self.c.clone();
             let d = c.look()?;
-            let Cursor { skip, left, q, quick, scan, list, ver, .. } = self;
+            let Cursor { skip, left, q, quick, scan, list, ver, size, .. } = self;
             let m = quick.as_ref().unwrap_or(&q.filter);
+            *size = (d.ids.count, d.bytes as usize);
             let same = *ver == Some(d.ver);
             let index = (q.asks & crate::meta::INDEX != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
             let (q, met) = (&*q, index.as_ref().map(|a| (&*d, &a[..])));
@@ -2166,4 +2284,5 @@ pub fn limit(run: &mut Run, ms: i64) {
         run.deadline = Some(work::came() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
     }
     work::begin(!run.pooled(), run.deadline, run.killed.iter().chain(&run.gone).cloned().collect());
+    work::capped();
 }
