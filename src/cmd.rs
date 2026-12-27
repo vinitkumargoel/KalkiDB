@@ -1419,7 +1419,7 @@ impl<'a> Cx<'a> {
     }
     /// Works the signed-in users' rights out again after any change to users or roles.
     pub fn refresh(&mut self) -> Res<()> {
-        let v = self.srv.db.version.load(Acquire);
+        let v = self.srv.db.people.load(Acquire);
         if self.sess.ver != v {
             if self.sess.ids.iter().any(auth::is_member) {
                 (self.sess.privs, self.sess.ver) = (rights::all(), v);
