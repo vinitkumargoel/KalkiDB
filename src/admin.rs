@@ -433,7 +433,7 @@ pub fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
 }
 /// The size of the oplog, which is the log that the data itself is in.
 pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
-    let ((used, _), n) = (db.log.usage(), db.log.entries());
+    let ((used, _), n) = (db.log.usage(&[]), db.log.entries());
     o.int("size", used as i64 / scale);
     o.int("count", n);
     o.int("avgObjSize", used as i64 / n.max(1));
@@ -1061,9 +1061,9 @@ fn compact(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.int("estimatedBytesFreed", 0);
         return Ok(());
     }
-    let before = cx.srv.db.log.usage().0;
+    let before = cx.srv.db.log.usage(&[]).0;
     cx.srv.db.tidy()?;
-    o.int("bytesFreed", before.saturating_sub(cx.srv.db.log.usage().0) as i64);
+    o.int("bytesFreed", before.saturating_sub(cx.srv.db.log.usage(&[]).0) as i64);
     Ok(())
 }
 

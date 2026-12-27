@@ -363,3 +363,32 @@ def a_secondary_starts_again_during_an_out(cx):
             bad.append(f"round {n}: the secondary has {got} of 40000 documents")
     cx.note.append(f"{n} rounds")
     return bad
+
+
+@test("Replication")
+def a_moment_shows_nothing_undone(cx):
+    """A primary that is cut off holds a write that is undone later. A read at a moment that the new primary chose must not show it."""
+    rs, bad, seen, n, end = cx.set(3), [], collections.Counter(), 0, time.time() + cx.seconds
+    while (time.time() < end or n < 3) and not bad:
+        n += 1
+        old, c = rs.wait_healthy(), f"c{n}"
+        rest = [s for s in rs.servers if s is not old]
+        old.raw({"insert": c, "documents": [{"_id": "sure"}], "writeConcern": {"w": "majority"}}, "app")
+        old.raw({"find": c, "readConcern": {"level": "snapshot"}}, "app")
+        time.sleep(0.4)  # every member remembers old versions from here on
+        rs.net.split([old], rest)
+        old.raw({"insert": c, "documents": [{"_id": "undone"}], "writeConcern": {"w": 1}}, "app")
+        # it goes on writing until it notices, so that its own time passes the moment asked for
+        i = 0
+        while old.raw({"insert": c, "documents": [{"_id": i}], "writeConcern": {"w": 1}}, "app").get("ok"):
+            i += 1
+        new = rs.primary(among=rest)
+        new.raw({"insert": c, "documents": [{"_id": "new"}], "writeConcern": {"w": "majority"}}, "app")
+        t = new.raw({"find": c, "readConcern": {"level": "snapshot"}}, "app")["cursor"]["atClusterTime"]
+        a = old.raw({"find": c, "filter": {"_id": "undone"}, "readConcern": {"level": "snapshot", "atClusterTime": t}, "maxTimeMS": 1500, **SECONDARY}, "app")
+        seen["answered" if a.get("ok") else a.get("code")] += 1
+        if a.get("ok") and a["cursor"]["firstBatch"]:
+            bad.append(f"round {n}: the old primary showed at {t} a write that is undone later")
+        rs.net.heal()
+    cx.note.append(f"{n} rounds: {dict(seen)}")
+    return bad

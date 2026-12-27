@@ -19,7 +19,9 @@ SandpiperDB is one program, written in Rust, that speaks the MongoDB 9.0 protoco
 
 ## Get started
 
-You need Linux, [Rust](https://rustup.rs) and a C compiler. There are no ready-made downloads yet; the build takes a few minutes.
+**With Docker**, there is a ready-made image of 14 MB: `ghcr.io/vinitkumargoel/sandpiperdb`. [docker.md](docs/docker.md) says how to run it in production.
+
+**Without**, you need Linux, [Rust](https://rustup.rs) and a C compiler. The build takes a few minutes.
 
 ```bash
 git clone https://github.com/vinitkumargoel/sandpiperdb
@@ -152,6 +154,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 
 ## Learn more
 
+- [Docker](docs/docker.md): running the image, updates, backups, and making a new version
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
 - [Compatibility](docs/compatibility.md): what works, feature by feature
@@ -160,6 +163,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
 - [Backups](docs/backups.md): copying the data while it is in use, restoring it, and undoing a mistake
+- [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Limits](docs/limits.md): what differs from MongoDB
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests
 - How it works inside: [transactions and replication](docs/replication.md), [sharding](docs/sharding.md)

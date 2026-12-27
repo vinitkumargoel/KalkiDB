@@ -3,7 +3,7 @@ usage: run.py [--server <binary>] [--only <text>] [--seed n] [--seconds n] [--jo
 --server takes our binary (default target/release/sandpiperdb), or "mongodb": the real one that the comparison harness
 downloads must pass every test, which is how the tests themselves are tested. Prints one JSON object per test; exit code 1 if any failed.
 Needs root on Linux with iptables, ext4 and loop devices. KEEP=1 keeps the servers' files and logs."""
-import argparse, json, os, subprocess, sys, time, traceback
+import argparse, json, multiprocessing, os, subprocess, sys, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -42,6 +42,8 @@ def main():
         try:
             cx.close()
         finally:
+            for p in multiprocessing.active_children():
+                p.kill()  # clients of a test that failed halfway: they would keep our output open
             cluster.clean()
             os._exit(bool(bad or gone))
 

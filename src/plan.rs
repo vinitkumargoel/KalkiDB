@@ -309,15 +309,29 @@ fn prefix(s: &str) -> Vec<u8> {
     k.truncate(k.len() - 2);
     k
 }
+/// What lies both in one of `a` and in one of `b`.
 fn both(a: Vec<Iv>, b: &[Iv]) -> Vec<Iv> {
     // as half-open byte ranges, which compare exactly
+    let mut ys: Vec<(Range, &Iv)> = b.iter().map(|y| (y.range(false), y)).collect();
+    ys.sort_unstable_by(|p, q| p.0.cmp(&q.0));
+    ys.dedup_by(|p, q| p.0 == q.0);
+    // the farthest end of each and those before it: it only goes up, so the first one that can meet a range is found quickly
+    let mut far: Vec<&Vec<u8>> = Vec::with_capacity(ys.len());
+    for ((_, hi), _) in &ys {
+        far.push(far.last().map_or(hi, |f| hi.max(f)));
+    }
     let mut out = vec![];
     for x in &a {
-        for y in b {
-            let ((xl, xh), (yl, yh)) = (x.range(false), y.range(false));
-            let lo = if xl >= yl { &x.lo } else { &y.lo };
-            let hi = if xh <= yh { &x.hi } else { &y.hi };
-            if xl.max(yl) < xh.min(yh) {
+        let (xl, xh) = x.range(false);
+        let (from, to) = (far.partition_point(|f| **f <= xl), ys.partition_point(|y| y.0.0 < xh));
+        // when that stops the command, whoever asked for a plan finds out
+        if !crate::work::more(16 + 4 * to.saturating_sub(from)) {
+            return a;
+        }
+        for ((yl, yh), y) in ys.get(from..to).unwrap_or_default() {
+            let lo = if xl >= *yl { &x.lo } else { &y.lo };
+            let hi = if xh <= *yh { &x.hi } else { &y.hi };
+            if (&xl).max(yl) < (&xh).min(yh) {
                 out.push(Iv { lo: lo.clone(), hi: hi.clone() });
             }
         }
@@ -1024,6 +1038,7 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         not_natural(w)?;
     }
     let c = pick(d, w)?;
+    crate::work::check()?;
     // a clustered collection is read along its _ids
     if d.clustered.is_some()
         && let Choice::Ready(Plan { access: Access::Scan { back }, sorted, .. }) = c

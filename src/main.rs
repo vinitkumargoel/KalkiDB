@@ -414,6 +414,8 @@ fn main() {
         libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
         // few arenas: idle memory in each would add up
         libc::mallopt(libc::M_ARENA_MAX, 4);
+        // each time one grows, every thread that needs a new page waits
+        libc::mallopt(libc::M_TOP_PAD, 1 << 20);
         let mut r: libc::rlimit = std::mem::zeroed();
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
             r.rlim_cur = r.rlim_max;
@@ -432,6 +434,9 @@ fn main() {
         Some((r, cut)) => (Some(Arc::new(r)), cut),
         None => (None, None),
     };
+    if std::fs::read_dir(&dir).is_err() {
+        server::say('W', "STORAGE", &format!("{dir} does not exist: starting without any data. If there should be some, look for the folder or the disk it is on"));
+    }
     let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
     if cut.is_some() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
