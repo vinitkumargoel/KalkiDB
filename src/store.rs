@@ -2504,7 +2504,13 @@ impl Coll {
             {
                 let d = self.read();
                 let from = d.idx.iter().chain(d.by_id.as_deref()).filter(|i| !i.done()).map(|i| i.upto).min().unwrap_or(0);
-                (0..1024).filter_map(|n| d.ids.off(d.ids.at(from as i64 + n))).for_each(|off| _ = asked.lacks(log, off, &mut want));
+                let next = (0..1024).filter_map(|n| d.ids.off(d.ids.at(from as i64 + n)));
+                if log.is_wide() {
+                    // what was read around the documents before these may be gone again
+                    next.for_each(|off| _ = log.lacks(off, d.usual(), &mut want));
+                } else {
+                    next.for_each(|off| _ = asked.lacks(log, off, &mut want));
+                }
             }
             crate::log::fetch(&mut want);
             let mut d = self.write();
