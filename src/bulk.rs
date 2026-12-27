@@ -201,6 +201,9 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     Ok(w) => (w, Ok(())),
                     Err(e) => (Default::default(), Err(e)),
                 };
+                if cmd::starts_over(&r) {
+                    return r;
+                }
                 note(cx, "update", r.as_ref().err(), if w.made.is_some() { [1, 0, 0] } else { [0, w.n, 0] }, w.modified);
                 all.add(does, i, w.n, w.modified, w.made, r)?;
                 i += 1;
@@ -208,6 +211,9 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             Does::Delete => {
                 let mut n = 0;
                 let r = cmd::delete_one(cx, ns, s, (AT.name, AT.q), opt_bool(s, "multi", false), i, &mut n);
+                if cmd::starts_over(&r) {
+                    return r;
+                }
                 note(cx, "delete", r.as_ref().err(), [0, 0, n], 0);
                 all.add(does, i, n, 0, None, r)?;
                 i += 1;

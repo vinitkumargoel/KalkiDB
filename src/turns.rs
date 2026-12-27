@@ -121,3 +121,15 @@ fn give() {
     l.free += 1;
     call(&mut l);
 }
+/// Runs something while others seem to have all the turns.
+#[cfg(test)]
+pub fn none_left<T>(f: impl FnOnce() -> T) -> T {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let all = std::mem::take(&mut line().lock().unwrap().free);
+    let r = f();
+    let mut l = line().lock().unwrap();
+    l.free += all;
+    call(&mut l);
+    r
+}

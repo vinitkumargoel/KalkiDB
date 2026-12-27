@@ -197,6 +197,7 @@ impl<'d> Js<'d> {
             self.value(e, &Src::Arg(0), 0, e.v)?
         } else if self.vm.rooted {
             // what stays after the call must not point at documents that go
+            self.grow(e.v.len())?;
             self.value(e, &Src::Own(e.v.into()), 0, e.v)?
         } else {
             self.docs.push(e.v);
@@ -335,6 +336,7 @@ impl<'d> Js<'d> {
         vm.frames.clear();
         vm.temp.clear();
         vm.joining.clear();
+        vm.subject = None;
         vm.jobs.clear();
         vm.jobs.shrink_to(1024);
         (vm.doc, vm.ended, vm.nest) = (Undef, Undef, 0);
@@ -729,6 +731,99 @@ mod tests {
                 assert!(run(&s.repeat(50_000)).is_err(), "{s}");
             }
         });
+    }
+    /// A document with this many nested ones in `items`, and `pad` bytes of text in each.
+    fn items(n: i32, pad: usize) -> Vec<u8> {
+        let mut o = vec![];
+        let at = o.begin();
+        let l = o.begin_el(ARRAY, b"items");
+        for i in 0..n {
+            let d = o.begin_el(DOC, i.to_string().as_bytes());
+            o.i32("q", i);
+            o.str("s", &"x".repeat(pad));
+            o.end(d);
+        }
+        o.end(l);
+        o.end(at);
+        o
+    }
+    #[test]
+    fn large_documents_leave_nothing_behind() {
+        work::begin(false, None, vec![]);
+        // the library's functions are first used behind the objects of a large document, and stay there
+        let f = Func::new("function(d) { var t = typeof left; return [d.items.some(x => x.q > 1e6), d.items.map(x => x.s + x.q).pop(), t, /q(.)/.exec('aq' + d.items.length)[1], new Error('e').message + ''].join() }")
+            .unwrap();
+        for (i, n) in [3, 20_000, 1, 2, 3000, 2, 90_000, 1, 1, 7].into_iter().enumerate() {
+            let d = items(n, 1);
+            let r = f.call(None, &[El { t: DOC, key: b"", v: &d }]).unwrap();
+            assert_eq!(json(&r.el()), format!("\"false,x{},undefined,{},e\"", n - 1, n.to_string().as_bytes()[0] as char), "{i}");
+        }
+    }
+    #[test]
+    fn shared_documents_count_once() {
+        // a script with global variables gets copies of its documents, and all their objects are in the one copy
+        let scope = {
+            let mut o = vec![];
+            let at = o.begin();
+            let l = o.begin_el(ARRAY, b"all");
+            o.end(l);
+            o.end(at);
+            o
+        };
+        let call = |f: &Func, d: &[u8]| f.call(Some(&El { t: DOC, key: b"", v: d }), &[]).map(|v| json(&v.el())).map_err(|e| e.msg);
+        let d = items(2000, 100);
+        let f = Func::scoped("function() { var s = 0; for (var i = 0; i < 3 * this.items.length; i++) s += this.items[i % 2000].q; for (i = 0; i < 1e5; i++) [i]; return '' + s }", &scope).unwrap();
+        work::begin(false, None, vec![]);
+        for _ in 0..30 {
+            assert_eq!(call(&f, &d).as_deref(), Ok("\"5997000\""));
+        }
+        // but keeping them all is too much, also when nothing in them is looked at
+        for s in ["all.push(this)", "all.push(this.items[5])"] {
+            let f = Func::scoped(&format!("function() {{ {s}; return all.length }}"), &scope).unwrap();
+            work::begin(false, None, vec![]);
+            let n = (0..2000).take_while(|_| call(&f, &d).is_ok()).count();
+            assert!((300..900).contains(&n), "{s}: {n} of {} bytes", d.len());
+        }
+    }
+    #[test]
+    fn deleted_properties_are_gone() {
+        for (src, want) in [
+            // from the front, from the back, from the middle, and added again: always in the order of adding
+            ("for (i = 0; i < 100; i++) delete o['k' + i]; return Object.keys(o).length + ' ' + JSON.stringify(o)", "\"0 {}\""),
+            ("for (i = 99; i > 1; i--) delete o['k' + i]; return Object.keys(o).join()", "\"k0,k1\""),
+            (
+                "for (i = 0; i < 100; i++) if (i % 9) delete o['k' + i]; o.k1 = 'x'; o.k9 = 'y'; delete o.k0; o.k0 = 'z'; return JSON.stringify(o)",
+                "\"{\"k9\":\"y\",\"k18\":18,\"k27\":27,\"k36\":36,\"k45\":45,\"k54\":54,\"k63\":63,\"k72\":72,\"k81\":81,\"k90\":90,\"k99\":99,\"k1\":\"x\",\"k0\":\"z\"}\"",
+            ),
+            (
+                "for (i = 0; i < 30; i++) delete o['k' + i]; var n = 0; for (var k in o) n++; return [n, 'k5' in o, o.k5, 'k30' in o, Object.keys({...o}).length, Object.isFrozen(Object.freeze(o))].join()",
+                "\"70,false,,true,70,true\"",
+            ),
+            ("for (i = 0; i < 1000; i++) { delete o['k' + i]; o['k' + (i + 100)] = i + 100 } return Object.keys(o).length + Object.keys(o)[0] + o.k1050 + o.k999", "\"100k10001050undefined\""),
+        ] {
+            assert_eq!(run(&format!("var o = {{}}, i; for (i = 0; i < 100; i++) o['k' + i] = i; {src}")).as_deref(), Ok(want), "{src}");
+        }
+        // a name that is twice in a document shows again
+        let mut d = vec![];
+        let at = d.begin();
+        (0..20).for_each(|i| d.i32(&format!("k{}", i % 19), i));
+        d.end(at);
+        let f = Func::new("function(d) { delete d.k3; delete d.k0; return '' + d.k0 + d.k3 + d.k4 }").unwrap();
+        assert_eq!(json(&f.call(None, &[El { t: DOC, key: b"", v: &d }]).unwrap().el()), "\"19undefined4\"");
+    }
+    #[test]
+    fn searches_mind_the_text() {
+        for (src, want) in [
+            ("var r = /b/g, a = 'ab b', b = 'bbbb', o = []; for (var i = 0; i < 4; i++) { var m = r.exec(i % 2 ? a : b); o.push(m && m.index, r.lastIndex) } return o.join()", "\"0,1,1,2,2,3,3,4\""),
+            ("var r = /é(.)/g, s = '𝒳é1é2 é3'.repeat(3), m, o = []; while ((m = r.exec(s))) o.push(m.index + m[1]); return o.join()", "\"21,42,73,111,132,163,201,222,253\""),
+            // the text's place in memory is used again while the pattern is the same
+            (
+                "var r = /\\d+/g, n = 0, m; for (var i = 0; i < 2e5; i++) { var s = 'n'.repeat(i % 7) + i; r.lastIndex = 0; m = r.exec(s); if (m[0] != i || m.input !== s || m.index != i % 7) return 'wrong ' + i + ' ' + m[0] } return '' + i",
+                "\"200000\"",
+            ),
+        ] {
+            assert_eq!(run(src).as_deref(), Ok(want), "{src}");
+        }
     }
     #[test]
     fn nothing_eats_the_memory() {

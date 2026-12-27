@@ -1645,7 +1645,8 @@ fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             let defs = c.read_defs();
             defs.iter().filter(|d| opt_str(d, "name").is_some_and(|n| mine.iter().any(|m| m == n))).for_each(|d| oplog::indexed(&c, d));
         }
-        if txn.is_some() { Ok(()) } else { db.save(&db.change_catalog()) }
+        // applications ask for their indexes at every start, and mostly they are all there
+        if txn.is_some() || mine.is_empty() && db.has_filed(&c) { Ok(()) } else { db.save(&db.change_catalog()) }
     };
     if let Err(e) = build() {
         // all of them or none
@@ -1893,7 +1894,9 @@ fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.extend_from_slice(&did[4..did.len() - 1]);
     } else if !options && limits.is_none() {
         // change streams tell of it all the same
-        cx.srv.db.save(&cx.srv.db.change_catalog())?;
+        if cx.srv.db.log.replicated() || !cx.srv.db.has_filed(&c) {
+            cx.srv.db.save(&cx.srv.db.change_catalog())?;
+        }
     }
     Ok(())
 }

@@ -12,7 +12,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/compare.py` | sends the same random commands to SandpiperDB and MongoDB and compares the answers |
 | `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
 | `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on SandpiperDB and MongoDB and compared |
-| `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write |
+| `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write, and every index that a client was told of |
 | `tests/saved.py` | indexes saved on disk, also damaged, old and swapped files, must say what indexes built from the documents say |
 | `tests/embedded/library.c` | the library: opening and closing at any time, forks, two processes on one directory, threads with little room |
 | `tests/embedded/failing.c` | the library on a disk that fails: every command gets an answer, other databases go on, and what was confirmed is there after opening again |
@@ -22,33 +22,40 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients, clients that don't read their replies |
 | `tests/audit.py` | the serious bugs that an audit of the source found: memory and time that nothing counted, depth, rights, and what sets and clusters lost |
-| `tests/limits.py` | what the attempts to break the server found: null for missing fields, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair |
+| `tests/limits.py` | what the attempts to break the server found: null for missing fields, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair, commands that change nothing but write to the disk |
 | `tests/dashboard.mjs` | uses the dashboard in a browser: every screen, both themes, desktop to phone, values that try to become part of the page |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
 | `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |
 | `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory |
+| `tests/catalog.py` | collections are made, changed, renamed and dropped, and roles given and taken, on a slow disk (`fail.c`): once a client has its answer all others must see the change, transactions must see all of it or nothing, and nobody else may wait for the disk |
 | `tests/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |
 | `tests/upgrade.py` | another version opens the same data, and then the first one again: documents, indexes, users, the oplog, resume tokens and repeated writes, also after kills, with old backups, and with three members that change one by one. `--kept` does it with the data in `tests/versions/`, which each version has left |
 | `tests/faults.py` | faults that once hid damage, lost confirmed writes or kept a server from starting: damaged records, a catalog or a segment that was not flushed, unreadable pages, memory running out, a first copy that never ended |
 | `tests/expire.py` | expired documents (TTL) must go, and only they, while other work, transactions and a shutdown go on |
 | `tests/sweep.py` | makes every system call on the database directory fail in turn (`sweep.c`), once and for good, and checks after a restart that what was confirmed is there and what was refused is not |
+| `tests/sample.py` | `$sample` must give each document as often as any other (a chi-square test), none twice and as many as asked for: after deletes, in capped collections, time series, views and transactions, and beside writers |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
+| `tests/sameindex.py` | an index is dropped and made again under the same name, by another field, while others read: they get every document or an error |
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
+| `tests/countscan.py` | counts by an index, with `count` and in pipelines, must say what a scan and MongoDB say, also in transactions and while others write |
 | `tests/snapscan.py` | random reads in transactions, of snapshots and with open cursors, while others write: they must find what a simple model holds |
+| `tests/builds.py` | builds and drops indexes, and changes and deletes documents in masses, while others read and write: indexes must find what scans find, and nobody may wait for long |
 | `tests/planscan.py` | matches that are few or many, spread out or all at one end of the order asked for: which index is used may change how much is read, never the answer, and `explain` must show that little is read |
+| `tests/oddplans.py` | random indexes of every kind over values of every type: whichever plan is tried or given up, the answer and its order must be a scan's, also in transactions, beside writers and for `findAndModify` |
 | `tests/skipscan.py` | filters on later fields of an index only: hopping from one value of the first field to the next must find what a scan finds, in the right order, also while others write |
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
+| `tests/many.py` | `updateMany` and `deleteMany` in collections of all sizes, by one client against a model and by many at once, with transactions: each match must be changed once, and an index counted once, also when the command moves to another thread |
 | `tests/filterorder.py` | filters whose conditions stand in any order must find what the conditions find one by one |
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
-| `tests/joins.py` | the same as `tests/lookup.py`, and inner pipelines that find the same for every document, in views, transactions and snapshots, and always with the newest writes |
+| `tests/joins.py` | the same as `tests/lookup.py`, and inner pipelines that find the same for every document, in views, transactions and snapshots, and always with the newest writes. `tests/joinstate.py` changes everything that such a pipeline reads between the batches |
 | `tests/lookup.py` | random joins must find with their temporary table what going through the collection finds, also beside writes |
 | `tests/spill.py` | sorts too large for memory must answer what Python's sort does, groups too large for it what they answer without the disk, and leave nothing on disk |
 | `tests/parallel.py` | random pipelines read by several threads must answer, to the byte, what one thread does, also beside writers |
 | `tests/shares.py` | many large sorts and groups at once with little memory must all get their answers, also when the indexes have taken what they may |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
-| `tests/streams.py` | many change streams that wait must be told of exactly what concerns them, and soon, while writers drop, rename and commit; also with three members, or `--on cluster` while chunks move |
+| `tests/streams.py` | many change streams that wait must be told of exactly what concerns them, and soon, while writers drop, rename, merge and commit; also with three members, or `--on cluster` while chunks move |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |
 | `tests/drivers/run.py` | the same program with eight of MongoDB's drivers and mongoose, and with old versions of three of them ([more](../tests/drivers/README.md)) |
@@ -73,6 +80,7 @@ python3 tests/sweep.py target/debug/sandpiperdb target/sweep.so 21000
 ```
 
 A build with `tiny-segments` also says of one document in 16 that it is not in memory, so that all tests try what happens while the disk is read.
+Its members keep their questions for records open ([how](replication.md#replication)) however near they are to each other, which others only do from a millisecond on.
 
 It prints each failure that broke a promise in a form that repeats it alone. `new` is the situation it happened in:
 

@@ -26,19 +26,21 @@ def query():
 end, n, plans = time.time() + secs, 0, [0, 0]
 while time.time() < end:
     c.drop(); docs = [{"_id": i, **{f: val() for f in "ab" if R.random() < .9}} for i in range(R.choice([5, 60, 300]))]
-    key = [(p, R.choice([1, -1])) for p in R.sample(PATHS, R.choice([1, 1, 2, 3]))]
+    key = [(p, R.choice([1, -1])) for p in R.sample(PATHS, R.choice([1, 1, 2, 3]))]; wild = R.random() < .15
+    if wild: key = [(R.choice(["$**", "a.$**"]), 1)]
     ok = []
-    try: c.create_index(key, sparse=R.random() < .1)
+    try: c.create_index(key, **({"sparse": True} if not wild and R.random() < .1 else {}))
     except pymongo.errors.OperationFailure: continue
     for d in docs:
         try: c.insert_one(d); ok.append(d)
         except pymongo.errors.OperationFailure as e: assert e.code in (171, 11000, 16746), e
     for _ in range(60):
         q = query(); n += 1
+        if R.random() < .1: f = R.choice("ab"); v = R.choice(docs).get(f); q = {f: R.choice([{"$eq": v}, {"$in": [v, num()]}])}   # an array or a document as a whole
         scan = sorted(x["_id"] for x in c.find(q, hint=[("$natural", 1)])); cur = c.find(q); idx = sorted(x["_id"] for x in cur)
         if scan != idx: print("seed", seed, "index", key, "filter", q, len(scan), len(idx), cur.explain()["queryPlanner"]["winningPlan"], "\nmissing", [d for d in ok if d["_id"] in set(scan) - set(idx)][:2], "extra", [d for d in ok if d["_id"] in set(idx) - set(scan)][:2]); sys.exit(1)
         # the same order too: what the documents are sorted by, one after the other
-        by = [(p, d * R.choice([1, 1, -1]) if R.random() < .1 else d) for p, d in key[R.choice([0, 0, 0, 1]):][:R.choice([1, 2, 3])]] or [(R.choice(PATHS), 1)]
+        by = [(p, d * R.choice([1, 1, -1]) if R.random() < .1 else d) for p, d in ([] if wild else key)[R.choice([0, 0, 0, 1]):][:R.choice([1, 2, 3])]] or [(R.choice(PATHS), 1)]
         if R.random() < .3: by = [(p, -d) for p, d in by]
         lim = R.choice([0, 1, 3, 10]); f = q if R.random() < .6 else {}; s = []
         for h in ([("$natural", 1)], None):

@@ -896,6 +896,48 @@ def views_of_both_shards_in_a_transaction(cx):
 
 
 @test("Sharding")
+def reads_go_to_members_with_the_tags_asked_for(cx):
+    """$readPreference's tag sets: the first one that a member fits decides, also for later batches, $lookup and change streams."""
+    from pymongo.read_preferences import Nearest, PrimaryPreferred, Secondary, SecondaryPreferred
+
+    other = {"votes": 0, "priority": 0}
+    rs, bad = cx.sharded(members=3, extra=[{}, {**other, "tags": {"use": "web"}}, {**other, "tags": {"use": "report"}}]), []
+    rs.spread("app.c", "app.o")
+    c = rs.client(w=3)
+    c.app.c.insert_many([{"_id": i} for i in range(40)])
+    c.app.o.insert_many([{"_id": i} for i in range(40)])
+    rs.wait_healthy()
+    on = [[s.client().app for s in r.servers] for r in rs.sets[:2]]  # no other member than the first can be primary
+    for d in (d for m in on for d in m):
+        d.command("profile", 2)
+    web, report, no = {"use": "web"}, {"use": "report"}, {"use": "nothing"}
+    cases = [(Secondary([report]), {2}), (Secondary([no, web]), {1}), (Secondary([web, report]), {1}), (SecondaryPreferred([report]), {2}), (SecondaryPreferred([no]), {0}),
+             (PrimaryPreferred([no]), {0}), (Nearest([report]), {2}), (Nearest([no, {}]), {0, 1, 2}), (Secondary([{}]), {1, 2})]
+    for n, (pref, want) in enumerate(cases):
+        what, k = f"{pref.mongos_mode} {pref.tag_sets}", c.app.get_collection("c", read_preference=pref)
+        try:
+            for _ in range(8):
+                if len(list(k.find({}, batch_size=7, comment=f"r{n}"))) != 40:
+                    bad.append(f"{what}: documents are missing")
+            list(k.aggregate([{"$lookup": {"from": "o", "localField": "_id", "foreignField": "_id", "as": "j"}}], batchSize=7, comment=f"r{n}"))
+            with k.watch(comment=f"r{n}", max_await_time_ms=100) as w:
+                w.try_next()
+        except PyMongoError as e:
+            bad.append(f"{what}: {str(e)[:200]}")
+        got = [{i for i, d in enumerate(m) if d.system.profile.find_one({"command.comment": f"r{n}", "ns": {"$ne": "app.system.profile"}})} for m in on]
+        if got != [want, want]:
+            bad.append(f"{what}: members {got} of the shards were read, not {want}")
+    for pref, code in (({"mode": "secondary", "tags": [no]}, 133), ({"mode": "primary", "tags": [report]}, 2)):
+        try:
+            c.app.command({"find": "c", "filter": {"_id": 1}, "$readPreference": pref})  # one shard: one wait for a member
+            bad.append(f"{pref} succeeded")
+        except PyMongoError as e:
+            if e.code != code:
+                bad.append(f"{pref}: {str(e)[:200]}")
+    return bad
+
+
+@test("Sharding")
 def reads_go_around_members_that_do_not_answer(cx):
     """Secondaries of a shard freeze or are killed: reads through routers go on elsewhere, and only the first may wait for them."""
     rs, bad, real = cx.sharded(members=3, extra=[{}, *[{"votes": 0, "priority": 0}] * 2]), [], os.path.isdir(cx.binary)

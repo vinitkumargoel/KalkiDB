@@ -76,10 +76,11 @@ pub fn wait(command: bool) -> Res<()> {
     let _wait = waits::wait(waits::Why::Fsync, 0, false);
     let mut r = Ok(());
     while r.is_ok() && shut() && !crate::stopped() && !fail::failed() {
-        n = own().gate.opened.wait_timeout(n, STEP).unwrap().0;
+        drop(own().gate.opened.wait_timeout(n, STEP).unwrap());
         if command {
             r = work::look();
         }
+        n = own().gate.count.lock().unwrap();
     }
     r
 }

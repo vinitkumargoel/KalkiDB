@@ -180,7 +180,8 @@ impl<T> Lock<T> {
                 return true;
             }
         }
-        if limit.is_some_and(|l| l < LONG) && self.jammed.load(Relaxed) > now() {
+        // who does not wait at all says nothing about how long the others would have to
+        if limit.is_some_and(|l| l.is_zero() || l < LONG && self.jammed.load(Relaxed) > now()) {
             return false;
         }
         let (by, held) = (self.by.load(Relaxed), self.state.load(Relaxed));

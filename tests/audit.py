@@ -3,7 +3,7 @@
 memory, lost documents or gave rights away.
 usage: audit.py <server binary> <free port> [section]...      sections: script query wire replies rights set cluster
 Uses up to 5 ports from the given one on."""
-import hashlib, os, random, resource, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, uuid, zlib
+import ctypes, ctypes.util, hashlib, os, random, resource, select, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, uuid, zlib
 import bson, pymongo
 from bson import Binary, Timestamp
 from bson.raw_bson import RawBSONDocument
@@ -69,6 +69,12 @@ def cases(all_, ask, server, most=700):
         check(want is ... or (isinstance(got, (int, str)) and got not in ("AutoReconnect", 1) if want is None else got == want), f"{name}: {str(got)[:200]}, not {want}")
         check(took < 15 and server.peak() < most, f"{name}: {took:.1f} s, {server.peak()} MB")
         open(f"/proc/{server.p.pid}/clear_refs", "w").write("5")
+
+def certificate():
+    """A directory with a key and a certificate that signs itself."""
+    d = tempfile.mkdtemp(prefix="audit"); subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", "k", "-out", "c", "-subj", "/CN=localhost"], cwd=d, check=True, capture_output=True)
+    open(d + "/kc", "w").write(open(d + "/k").read() + open(d + "/c").read()); return d
+def encrypted(mode, d): return "--tlsMode", mode, "--tlsCertificateKeyFile", d + "/kc", "--tlsCAFile", d + "/c", "--tlsAllowConnectionsWithoutCertificates"
 
 # documents that no driver would send: elements by hand
 el = lambda t, k, v=b"": bytes([t]) + k.encode() + b"\0" + v
@@ -185,9 +191,7 @@ def wire():
     check(answer(lambda: change(l)) == 10334 and s.peak() < 700, f"a long array in a difference: {s.peak()} MB"); change({"a": True, "l": 3}); check(c.d.e.find_one()["a"][1:] == [None, None], "a longer array")
     s.end()
     # bytes behind the end of an encrypted connection
-    d = tempfile.mkdtemp(prefix="audit"); subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", "k", "-out", "c", "-subj", "/CN=localhost"], cwd=d, check=True, capture_output=True)
-    open(d + "/kc", "w").write(open(d + "/k").read() + open(d + "/c").read())
-    s = Server(port, "--tlsMode", "requireTLS", "--tlsCertificateKeyFile", d + "/kc", "--tlsCAFile", d + "/c", "--tlsAllowConnectionsWithoutCertificates", "--threads", "2"); x = ssl._create_unverified_context(); ends = []
+    d = certificate(); s = Server(port, *encrypted("requireTLS", d), "--threads", "2"); x = ssl._create_unverified_context(); ends = []
     for _ in range(8):
         k = socket.create_connection(("127.0.0.1", port), 5); i, o = ssl.MemoryBIO(), ssl.MemoryBIO(); t = x.wrap_bio(i, o)
         while True:
@@ -202,12 +206,48 @@ def wire():
 
 # ---- long messages and replies, which leave the network thread ----
 
+class Sealed:
+    """An encrypted connection that takes everything to send at once, and sends it while it waits for replies."""
+    def __init__(self, k):
+        self.k, self.i, self.o, self.rest = k, ssl.MemoryBIO(), ssl.MemoryBIO(), b""; self.t = ssl._create_unverified_context().wrap_bio(self.i, self.o)
+        self.until(self.t.do_handshake)
+    def until(self, f):
+        while True:
+            try: return f()
+            except ssl.SSLWantReadError: pass
+            except ssl.SSLZeroReturnError: return b""
+            finally: self.rest += self.o.read()
+            r, w, _ = select.select([self.k], [self.k] if self.rest else [], [], 60)
+            if not r and not w: raise TimeoutError
+            if w: self.k.setblocking(False); n = self.k.send(self.rest[:1 << 16]); self.k.setblocking(True); self.rest = self.rest[n:]
+            if r:
+                x = self.k.recv(1 << 18)
+                if not x: return b""
+                self.i.write(x)
+    def sendall(self, b): self.t.write(b); self.rest += self.o.read()
+    def recv(self, n): return self.until(lambda: self.t.read(n))
+    def close(self): self.k.close()
+
+def packers():
+    """How messages may be compressed: number: (compress, decompress to n bytes). snappy and zstd only where their libraries are."""
+    v, size, room = {2: (lambda b: zlib.compress(b, 1), lambda b, n: zlib.decompress(b))}, ctypes.c_size_t, ctypes.create_string_buffer
+    if name := ctypes.util.find_library("snappy"):
+        y = ctypes.CDLL(name); y.snappy_max_compressed_length.restype = size
+        def run(f, b, n): o, m = room(max(n, 1)), size(n); r = f(b, size(len(b)), o, ctypes.byref(m)); return o.raw[:m.value] if r == 0 else b""
+        v[1] = lambda b: run(y.snappy_compress, b, y.snappy_max_compressed_length(size(len(b)))), lambda b, n: run(y.snappy_uncompress, b, n)
+    if name := ctypes.util.find_library("zstd"):
+        z = ctypes.CDLL(name); z.ZSTD_compress.restype = z.ZSTD_decompress.restype = z.ZSTD_compressBound.restype = size
+        def pack(b): n = z.ZSTD_compressBound(size(len(b))); o = room(n); m = z.ZSTD_compress(o, size(n), b, size(len(b)), 1); return o.raw[:m]
+        def unpack(b, n): o = room(max(n, 1)); m = z.ZSTD_decompress(o, size(n), b, size(len(b))); return o.raw[:m] if m <= n else b""
+        v[3] = pack, unpack
+    return v
+
 def replies():
-    s = Server(port, "--threads", "1"); t = client().t; R = random.Random(5)
+    keys, kinds = certificate(), packers(); s = Server(port, "--threads", "1", *encrypted("allowTLS", keys)); t = client().t; R = random.Random(5)
     docs = [{"_id": i, "x": R.randbytes(300).hex() + "e" * 400} for i in range(12_000)]; t.c.insert_many(docs)
     def message(cmd, n, packed, flags=0):
         b = struct.pack("<IB", flags, 0) + bson.encode({**cmd, "$db": "t"})
-        if packed: z = zlib.compress(b, 1); return struct.pack("<iiiiiiB", 25 + len(z), n, 0, 2012, 2013, len(b), 2) + z
+        if packed: kind = 2 if packed is True else packed; z = kinds[kind][0](b); return struct.pack("<iiiiiiB", 25 + len(z), n, 0, 2012, 2013, len(b), kind) + z
         return struct.pack("<iiii", 16 + len(b), n, 0, 2013) + b
     def exactly(k, n):
         b = bytearray()
@@ -217,18 +257,18 @@ def replies():
             b += x
         return bytes(b)
     def reply(k):
-        """Which message it answers, whether it was compressed, whether more follow, and the document."""
-        size, _, to, op = struct.unpack("<iiii", exactly(k, 16)); b = exactly(k, size - 16)
-        if op == 2012: n = struct.unpack("<i", b[4:8])[0]; b = zlib.decompress(b[9:]); check(len(b) == n, f"{len(b)} bytes, not {n}")
-        return to, op == 2012, bool(b[0] & 2), bson.decode(b[5:])
-    connect = lambda: socket.create_connection(("127.0.0.1", port), 60)
+        """Which message it answers, how it was compressed, whether more follow, and the document."""
+        kind = 0; size, _, to, op = struct.unpack("<iiii", exactly(k, 16)); b = exactly(k, size - 16)
+        if op == 2012: n = struct.unpack("<i", b[4:8])[0]; kind = b[8]; b = kinds[kind][1](b[9:], n); check(len(b) == n, f"{len(b)} bytes, not {n}")
+        return to, kind, bool(b[0] & 2), bson.decode(b[5:])
+    connect = lambda sealed=False: (Sealed if sealed else lambda k: k)(socket.create_connection(("127.0.0.1", port), 60))
     def opened(n):
         with connect() as k: k.sendall(message({"find": "c", "batchSize": n}, 1, False)); return reply(k)[3]["cursor"]["id"]
     # whatever a client sends without waiting is answered in that order, wherever it runs
-    for turn in range(12):
-        k, plan, out, have, name = connect(), [], [], 0, f"n{turn}"; at = {opened(1): 1 for _ in range(3)}
+    for turn in range(24):
+        k, plan, out, have, name = connect(turn % 2), [], [], 0, f"n{turn}"; at = {opened(1): 1 for _ in range(3)}
         for n in range(1, 60):
-            what, packed = R.choice(["ping", "ping", "count", "one", "many", "many", "silent", "find", "more", "more"]), R.random() < .5
+            what, packed = R.choice(["ping", "ping", "count", "one", "many", "many", "silent", "find", "more", "more"]), R.choice([0, 0, 0, *kinds])
             if what in ("one", "many", "silent"):
                 m = 1 if what == "one" else R.choice([2, 900, 1500, 4000]); pad = "p" * R.choice([0, 300]); have += m
                 out.append(message({"insert": name, "documents": [{"_id": have - i, "p": pad} for i in range(m)], **({"writeConcern": {"w": 0}} if what == "silent" else {})}, n, packed, 2 * (what == "silent")))
@@ -240,14 +280,15 @@ def replies():
                 out.append(message({"getMore": c, "collection": "c", **({"batchSize": m} if m else {})}, n, packed)); plan.append((n, packed, lambda d, a=a, b=at[c]: d["cursor"]["nextBatch"] == docs[a:b]))
             elif what == "count": out.append(message({"count": name}, n, packed)); plan.append((n, packed, lambda d, m=have: d.get("n") == m))
             else: out.append(message({"ping": 1}, n, packed)); plan.append((n, packed, lambda d: d == {"ok": 1}))
-        th = threading.Thread(target=lambda: k.sendall(b"".join(out))); th.start()
+        th = threading.Thread(target=lambda: turn % 2 or k.sendall(b"".join(out))); th.start()
+        if turn % 2: k.sendall(b"".join(out))
         for n, packed, right in plan:
             to, was, _, d = reply(k); check(to == n and was == packed and right(d), f"message {n} of turn {turn}: answer to {to}, compressed: {was}, {str(d)[:150]}")
             if to != n: break
         th.join(); k.close()
     # a cursor that sends its batches unasked
-    for packed in False, True:
-        k, c, got, last = connect(), opened(1), docs[:1], 1; k.sendall(message({"getMore": c, "collection": "c", "batchSize": 3000}, 1, packed, 1 << 16)); more = True
+    for packed, sealed in [(k, x) for k in (0, *kinds) for x in (False, True)]:
+        k, c, got, last = connect(sealed), opened(1), docs[:1], 1; k.sendall(message({"getMore": c, "collection": "c", "batchSize": 3000}, 1, packed, 1 << 16)); more = True
         while more: _, _, more, d = reply(k); got += d["cursor"]["nextBatch"]
         check(got == docs and d["cursor"]["id"] == 0, f"an exhaust cursor gave {len(got)} documents"); k.close()
     # nobody waits for the long commands of others, though there is one network thread
@@ -263,13 +304,32 @@ def replies():
         check(first >= 3, f"{name} held up a ping {5 - first} times of 5")
     # clients that leave in the middle, before the answer or during it
     for i in range(60):
-        k = connect(); k.sendall(message({"getMore": opened(1), "collection": "c"}, 1, i % 2) if i % 3 else message({"insert": "g", "documents": many}, 1, i % 2))
+        k = connect(); k.sendall(message({"getMore": opened(1), "collection": "c"}, 1, bool(i % 2)) if i % 3 else message({"insert": "g", "documents": many}, 1, bool(i % 2)))
         if i % 4: k.recv(1000)
         k.close()
     end = time.time() + 20
     while (n := client().admin.command("serverStatus")["connections"]["current"]) > 20 and time.time() < end: time.sleep(.1)
     check(n <= 20, f"{n} connections are left")
-    s.end()
+    # many that ask for as much as there is and read nothing of it: others get their long replies all the same
+    big = t.big; big.insert_many([{"_id": i, "x": R.randbytes(1 << 19).hex()} for i in range(20)]); slow = []
+    def asks(k, coll):
+        k.sendall(message({"find": coll, "batchSize": 1}, 1, False)); id = reply(k)[3]["cursor"]["id"]; k.sendall(message({"getMore": id, "collection": coll}, 2, False)); return k
+    for i in range(3 * os.cpu_count() + 4): slow.append(asks(connect(i % 2), "big")); time.sleep(.05)
+    time.sleep(.5); k = asks(connect(), "c"); k.settimeout(10)
+    try: got = len(reply(k)[3]["cursor"]["nextBatch"])
+    except OSError as e: got = repr(e)
+    check(got == len(docs) - 1, f"a long reply beside clients that read nothing: {got}")
+    # and those that begin to read get all of it
+    for x in slow[-2:]: check(len(reply(x)[3]["cursor"]["nextBatch"]) == 15, "a long reply that was read late")
+    for x in slow: x.close()
+    # a cursor can be ended while a batch is being made
+    heavy = [{"$match": {"$expr": {"$gte": [{"$sum": {"$map": {"input": {"$range": [0, 1000]}, "in": "$$this"}}}, 0]}}}]
+    k, x = connect(), client(); k.sendall(message({"aggregate": "c", "pipeline": heavy, "cursor": {"batchSize": 1}}, 1, False)); id = reply(k)[3]["cursor"]["id"]
+    k.sendall(message({"getMore": id, "collection": "c", "batchSize": 11_000}, 2, False)); time.sleep(.1)
+    r = x.t.command({"killCursors": "c", "cursors": [bson.Int64(id)]}); check(r["cursorsKilled"] == [id], f"ending a cursor in use: {r}")
+    r = reply(k)[3]; check(r["ok"] == 0 and r["code"] == 11601, f"a batch of a cursor that was ended: {str(r)[:200]}")
+    r = answer(lambda: x.t.command({"getMore": bson.Int64(id), "collection": "c"})); check(r == 43, f"a cursor that was ended: {str(r)[:200]}")
+    s.end(); shutil.rmtree(keys)
 
 # ---- rights ----
 

@@ -425,10 +425,12 @@ fn re_of<'j>(js: &'j mut Js, this: Val, name: &str) -> R<&'j mut Re> {
 }
 
 /// Text as the engine wants it, and where each of JavaScript's units is in it when those differ.
-struct Subject {
+pub struct Subject {
     s: String,
     at: Option<Vec<u32>>,
 }
+/// Most bytes kept for the next search, as nothing counts them.
+const KEPT: usize = 4 << 20;
 type Found = Vec<Option<(usize, usize)>>;
 impl Subject {
     fn new(js: &mut Js, s: Id) -> R<Subject> {
@@ -504,8 +506,16 @@ fn exec(js: &mut Js, this: Val, s: Id) -> R<Option<Found>> {
     let m = if from > js.len(s) as f64 || from < 0.0 {
         None
     } else {
-        let t = Subject::new(js, s)?;
-        t.find(js, &re, from as usize)?.filter(|m| !sticky || m[0].unwrap().0 == from as usize)
+        // a loop looks for one match after the other in the same text
+        let t = match js.vm.subject.take() {
+            Some((i, t)) if i == s => t,
+            _ => Subject::new(js, s)?,
+        };
+        let m = t.find(js, &re, from as usize)?.filter(|m| !sticky || m[0].unwrap().0 == from as usize);
+        if t.s.capacity() + t.at.as_ref().map_or(0, |a| 4 * a.capacity()) <= KEPT {
+            js.vm.subject = Some((s, t));
+        }
+        m
     };
     if moves {
         re_of(js, this, "exec")?.last = m.as_ref().map_or(0.0, |m| m[0].unwrap().1 as f64);

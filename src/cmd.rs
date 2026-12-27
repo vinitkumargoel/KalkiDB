@@ -25,7 +25,7 @@ use crate::hash::crc32c;
 use crate::log::PUT;
 use crate::member::Owed;
 use crate::meta;
-use crate::news::{Book, News, Place, Watch};
+use crate::news::{self, Book, News, Place, Watch};
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::oplog;
 use crate::options::{Options, invalid};
@@ -726,17 +726,20 @@ pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list
 }
 type Parsed<'a> = (&'a [u8], Vec<(&'a str, &'a [u8])>);
 const CHECKSUM: u32 = 1;
-const MORE_TO_COME: u32 = 2;
-const EXHAUST: u32 = 1 << 16;
+pub const MORE_TO_COME: u32 = 2;
+pub const EXHAUST: u32 = 1 << 16;
 /// Flags in the lower half change what a message means, so one we don't know can't be passed over.
 const REQUIRED: u32 = 0xFFFF;
 
 /// The message that a client would send after this reply, when it is one that goes on without asking: the next getMore of a cursor
-/// that has more, or, after a hello that waits for news, one that knows this reply's topology version.
+/// that has more, or, after a hello that waits for news, one that knows this reply's topology version. Another member that waits for
+/// records goes on waiting when all it got is a newer commit point: a write that comes next then finds it here.
 fn once_more(body: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
     let more = iter(body).next().is_some_and(|e| e.key == b"getMore") && get_path(&reply[21..], b"cursor.id").is_some_and(|e| e.as_i64() != Some(0));
     let seen = get(&reply[21..], b"topologyVersion").filter(|_| opt_int(body, "maxAwaitTimeMS", 0) > 0);
-    let seen = if more { El::MISSING } else { seen? };
+    let safe = crate::pull::only_news(body, &reply[21..]).map(|s| V::i64(s as i64));
+    let safe = safe.as_ref().map(|v| El { key: b"known", ..v.el() });
+    let seen = if more { El::MISSING } else { seen.or(safe)? };
     let mut m = [&[0; 4], &reply[4..8], &[0; 4], &2013u32.to_le_bytes(), &EXHAUST.to_le_bytes()].concat();
     m.push(0);
     let d = m.begin();
@@ -1216,7 +1219,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if !several && (exact || cx.concern.as_ref().is_some_and(|c| c.j || c.majority())) {
         cx.lsn = srv.db.log.written();
     }
-    if matches!(name, "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "commitTransaction" | "abortTransaction") {
+    if matches!(name, "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "commitTransaction" | "abortTransaction") || name == "aggregate" && agg_writes(body) {
         srv.wrote();
     } else if op_writes(name) {
         srv.ring();
@@ -1416,7 +1419,7 @@ impl<'a> Cx<'a> {
     }
     /// Works the signed-in users' rights out again after any change to users or roles.
     pub fn refresh(&mut self) -> Res<()> {
-        let v = self.srv.db.version.load(Acquire);
+        let v = self.srv.db.people.load(Acquire);
         if self.sess.ver != v {
             if self.sess.ids.iter().any(auth::is_member) {
                 (self.sess.privs, self.sess.ver) = (rights::all(), v);
@@ -2832,12 +2835,23 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
         // (the shard of a router's tailable cursor has waited this long already)
         let waits = cx.nret == 0 && cur.waits && !tells && !matches!(cur.kind, Kind::Far(..));
+        if waits {
+            // it is in use until the command looks again, however soon others are taken for forgotten
+            cur.used = news::look(cx.until.unwrap_or(cur.used + wait.unwrap_or(Duration::from_secs(1))));
+        }
         let place = match &cur.kind {
             Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
             _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
         };
         cx.news = place.filter(|_| waits).map(|p| cx.srv.news.watch(p, turn));
-        cx.srv.cursors.lock().unwrap().insert(id, cur);
+        {
+            let mut all = cx.srv.cursors.lock().unwrap();
+            // whoever ended it meanwhile did not find it there
+            if cx.run.killed.as_ref().is_some_and(|k| k.load(SeqCst)) {
+                return err(INTERRUPTED, "operation was interrupted");
+            }
+            all.insert(id, cur);
+        }
         cx.open = true;
         if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
             return Err(wait);
@@ -2857,8 +2871,10 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(e) = all.items().find(|e| e.t != I64 && !e.is_nullish()) {
         return err(TYPE, format!("BSON field 'killCursors.cursors.{}' is the wrong type '{}', expected type 'long'", String::from_utf8_lossy(e.key), type_name(e.t)));
     }
+    // the command that has a cursor just now
+    let user = |id: i64| cx.srv.ops.lock().unwrap().values().find(|i| i.kind == "getmore" && opt_int(&i.command, "getMore", 0) == id).cloned();
     if cx.srv.auth {
-        let foreign = |id: i64| cx.srv.cursors.lock().unwrap().get(&id).is_some_and(|c| c.owner != cx.sess.users);
+        let foreign = |id: i64| cx.srv.cursors.lock().unwrap().get(&id).is_some_and(|c| c.owner != cx.sess.users) || user(id).is_some_and(|i| i.users != cx.sess.users);
         if ids.iter().flat_map(|e| e.items()).any(|e| foreign(e.as_i64().unwrap_or(0))) {
             cx.need(On::Ns(cx.db, cx.arg.as_str().unwrap_or("")), "killAnyCursor")?;
         }
@@ -2879,6 +2895,9 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if c.is_some() {
             drop(all);
             drop(c);
+            gone.push(V::i64(id));
+        } else if let Some(i) = user(id) {
+            i.killed.store(true, SeqCst); // with the table locked, so that the cursor does not come back
             gone.push(V::i64(id));
         } else {
             none.push(V::i64(id));
@@ -3684,6 +3703,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             return Ok(Wrote { n: 1, modified: 1, made: None });
         }
     }
+    let mut kind = (false, false);
     let r = loop {
         let before = cx.run.changes;
         let mut one = || -> Res<Wrote> {
@@ -3712,9 +3732,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let Some(u) = get(s, at.u) else { return err(40414, format!("BSON field '{}.{}' is missing but a required field", at.name, String::from_utf8_lossy(at.u))) };
             let own: Vec<_> = get(s, at.c).iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
             let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&u, get(s, b"arrayFilters")))?;
-            if matches!(u, Update::Pipe(_)) || get(s, b"arrayFilters").is_some() {
-                status::note_update(cx.name, matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
-            }
+            kind = (matches!(u, Update::Pipe(_)), get(s, b"arrayFilters").is_some());
             if let Update::Replace(_, stamp) = &mut u {
                 *stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
             }
@@ -3748,12 +3766,11 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
                 if let Some(c) = coll {
                     let db = &cx.srv.db;
                     if many {
-                        if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
-                            cx.run.heavy()?;
-                        }
                         let q2 = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
                         let mut changed = 0;
-                        exec::change_many(db, &c, q2, &mut cx.run, &mut |d, rid, old| {
+                        // these may take long for each document
+                        let few = if matches!(u, Update::Pipe(_)) || get(s, at.u).is_some_and(|u| u.v.len() > 4096) { 1 } else { exec::FEW };
+                        exec::change_many(db, &c, q2, &mut cx.run, few, &mut |d, rid, old| {
                             let (new, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
                             changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)?.modified | wrote) as i64;
                             hits += 1;
@@ -3786,8 +3803,15 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             r => break r,
         }
     };
+    if (kind.0 || kind.1) && !starts_over(&r) {
+        status::note_update(cx.name, kind.0, kind.1);
+    }
     cx.did(i);
     r
+}
+/// Has it got nowhere yet, and will run again on a thread of the pool? Then nothing of it may be counted or listed here.
+pub fn starts_over<T>(r: &Res<T>) -> bool {
+    matches!(r, Err(e) if e.code == OFFLOAD)
 }
 /// What to insert may come along with an update, for when its pipeline finds nothing to change. `c`: the name of its constants, which
 /// is another in a bulkWrite.
@@ -3818,14 +3842,14 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             work::lone();
         } else {
             work::several()?;
-            if cx.srv.db.log.is_cold() {
+            if (i > 0 || all.peek().is_some()) && cx.srv.db.log.is_cold() {
                 work::pool()?; // after the first of them it could not move any more to wait for the disk
             }
         }
         cx.parts += 1;
         let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
         let r = cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i));
-        if let Some(start) = start {
+        if let Some(start) = start.filter(|_| !starts_over(&r)) {
             let new = r.as_ref().map_or((0, 0, 0), |w| (w.made.is_some() as i64, w.n, w.modified));
             (cx.did, cx.nmod) = ([nups as i64 + new.0, n - nups as i64 + new.1 - new.0, 0], modified + new.2);
             admin::profile_part(cx, s, start.elapsed(), r.as_ref().err());
@@ -3891,13 +3915,10 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
                 *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old)).map_err(|e| refused(e, "delete"))?.is_some() as i64;
                 return Ok(());
             }
-            if exec::single_id(&q.filter).is_none() && c.look()?.ids.count > 2000 {
-                cx.run.heavy()?;
-            }
             if db.log.replicated() && cx.run.view.is_none() && c.capped.is_none() && !c.local() && !c.images() {
                 return exec::remove_many(db, &c, q, &mut cx.run, n);
             }
-            exec::change_many(db, &c, q, &mut cx.run, &mut |d, rid, old| {
+            exec::change_many(db, &c, q, &mut cx.run, exec::FEW, &mut |d, rid, old| {
                 d.remove(rid, old)?;
                 *n += 1;
                 Ok(())
@@ -3931,12 +3952,12 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             work::lone();
         } else {
             work::several()?;
-            if cx.srv.db.log.is_cold() {
+            if (i > 0 || all.peek().is_some()) && cx.srv.db.log.is_cold() {
                 work::pool()?; // after the first of them it could not move any more to wait for the disk
             }
         }
         let r = cx.meant("collectionUUID", &ns).and_then(|_| cx.vars(cx.body)).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n));
-        if let Some(start) = start {
+        if let Some(start) = start.filter(|_| !starts_over(&r)) {
             cx.did[2] = n;
             admin::profile_part(cx, s, start.elapsed(), r.as_ref().err());
         }

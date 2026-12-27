@@ -170,6 +170,12 @@ impl Conn {
     fn unsent(&self) -> bool {
         matches!(&self.line, Line::Tls(s) if s.unsent())
     }
+    /// Will the socket say at once that it takes more?
+    fn roomy(&self) -> bool {
+        let mut p = libc::pollfd { fd: self.sock.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+        // SAFETY: a plain call on our own descriptor, and p outlives it.
+        unsafe { libc::poll(&mut p, 1, 0) > 0 }
+    }
     /// Is the next thing it sends a part of its greeting?
     fn greets(&self) -> bool {
         match &self.line {
@@ -1022,8 +1028,8 @@ impl Loop {
             c.wrote = false;
             while c.sent < c.out.len() || c.unsent() {
                 let out = std::mem::take(&mut c.out);
-                // the socket has room, so this goes on in the next round
-                let pause = sent >= PIECE;
+                // while the socket has room this goes on in the next round; without, the client is slow
+                let pause = sent >= PIECE && c.roomy();
                 let r = if pause { Err(ErrorKind::WouldBlock.into()) } else { c.send(&out[c.sent..out.len().min(c.sent + PIECE)]) };
                 c.out = out;
                 match r {

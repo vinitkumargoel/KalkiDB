@@ -50,8 +50,10 @@ ssize_t pread64(int fd, void *b, size_t n, off_t at) {
     }
     return REAL(ssize_t (*)(int, void *, size_t, off_t), "pread64")(fd, b, n, at);
 }
-int fsync(int fd) { return fails("fsync") ? -1 : REAL(int (*)(int), "fsync")(fd); }
-int fdatasync(int fd) { return fails("fdatasync") ? -1 : REAL(int (*)(int), "fdatasync")(fd); }
+// SLOW=<milliseconds>: a disk that takes so much longer for each flush, for catalog.py.
+static void slow(void) { if (getenv("SLOW")) usleep(atoi(getenv("SLOW")) * 1000); }
+int fsync(int fd) { slow(); return fails("fsync") ? -1 : REAL(int (*)(int), "fsync")(fd); }
+int fdatasync(int fd) { slow(); return fails("fdatasync") ? -1 : REAL(int (*)(int), "fdatasync")(fd); }
 int rename(const char *a, const char *b) { return fails("rename") ? -1 : REAL(int (*)(const char *, const char *), "rename")(a, b); }
 int fallocate(int fd, int m, off_t a, off_t n) { return fails("fallocate") ? -1 : REAL(int (*)(int, int, off_t, off_t), "fallocate")(fd, m, a, n); }
 int ftruncate64(int fd, off_t n) { return fails("ftruncate") ? -1 : REAL(int (*)(int, off_t), "ftruncate64")(fd, n); }

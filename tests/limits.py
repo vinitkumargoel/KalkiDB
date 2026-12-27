@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that what the tests made to break the server have found stays fixed: wrong answers, queries that never end, neighbours
 that wait, memory and disk that grow without need, and damaged files.
-usage: limits.py <server binary> <free port> [section]...      sections: answers heavy neighbours crowds cleaner grow files rescue users
+usage: limits.py <server binary> <free port> [section]...      sections: answers heavy neighbours crowds cleaner grow files rescue users nothing
 Uses up to 3 ports from the given one on, 8 GB of disk and up to 3 GB of memory. `tests/chaos/` has those for clusters."""
 import os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 import bson, pymongo
@@ -251,6 +251,44 @@ def rescue():
         if s.alive(): d = s.client().t; v = d.command("validate", "c"); check(v["valid"] and not v["warnings"] and d.c.count_documents({}) == 60000 - (how == "delete"), f"{at}, {how}: {v['valid']} {v['warnings']}"); s.end()
         else: s.clear()
 
+def nothing():
+    """Commands that ask for what is there already write nothing: the catalog's file stays the one it was. What changes something writes it."""
+    for member in (False, True):
+        s = Server(*(["--replSet", "rs"] if member else [])); c = s.set_() if member else s.client(); t, d = c.t, s.dir + "/catalog"
+        def writes(f, what, want):
+            was = os.stat(d).st_ino; keep = open(d); got, _ = timed(f); new = os.stat(d).st_ino != was; keep.close()  # held open, or its number would be used again
+            check(new == want and not isinstance(got, (int, str)), f"{what} {'did not write' if want else 'wrote'} the catalog ({'member' if member else 'alone'}): {got}")
+            return got
+        specs = [{"key": {"a": 1}, "name": "a"}, {"key": {"b": -1, "c": 1}, "name": "b"}, {"key": {"x": "text"}, "name": "x"}]
+        ensure = lambda n=3, c="c": t.command("createIndexes", c, indexes=specs[:n])
+        t.first.insert_one({})  # before there is a collection there is no file
+        role = lambda n: t.command("grantRolesToUser", "u", roles=n)
+        got = writes(lambda: ensure(2), "new indexes", True); check(got["numIndexesAfter"] == 3 and got["createdCollectionAutomatically"], got)
+        got = writes(lambda: ensure(2), "the same indexes", False); check(got["numIndexesBefore"] == got["numIndexesAfter"] == 3 and got["note"] == "all indexes already exist", got)
+        writes(lambda: t.command("createIndexes", "c", indexes=[{"key": {"_id": 1}, "name": "_id_"}]), "the index on _id", False)
+        got = writes(ensure, "one more index", True); check(got["note"] == "index already exists", got)
+        writes(lambda: t.command("createIndexes", "new", indexes=[{"key": {"_id": 1}, "name": "_id_"}]), "a collection for the index on _id", True)
+        writes(lambda: t.command("create", "o", validator={"a": 1}), "a new collection", True)
+        writes(lambda: t.command("create", "o", validator={"a": 1}), "the same collection", False)
+        writes(lambda: t.command("collMod", "o", validator={"a": 2}), "another validator", True)
+        writes(lambda: t.command("collMod", "o", validator={"a": 2}), "the same validator", member)  # a member writes it down for change streams
+        writes(lambda: t.command("collMod", "c", index={"name": "a", "hidden": True}), "hiding an index", True)
+        writes(lambda: t.command("collMod", "c", index={"name": "a", "hidden": True}), "hiding it again", member)
+        writes(lambda: t.command("collMod", "c", index={"name": "a", "hidden": False}), "showing it", True)
+        writes(ensure, "the same indexes after a change", False)
+        writes(lambda: t.command("createUser", "u", pwd="p", roles=["read"]), "a new user", True)
+        writes(lambda: role(["read"]), "a role it has", False); writes(lambda: role(["dbAdmin"]), "a role it has not", True)
+        writes(lambda: t.command("dropIndexes", "c", index="x"), "dropping an index", True); writes(ensure, "that index again", True)
+        if member:
+            def within():
+                with c.start_session() as x, x.start_transaction(): return t.command("createIndexes", "c", indexes=specs[:1], session=x)
+            writes(within, "the same index in a transaction", False)
+        info = t.c.index_information(); c.close(); s.stop(signal.SIGKILL); s.start(); c = s.client(); t = c.t
+        while member and not c.admin.command("hello").get("isWritablePrimary"): time.sleep(.05)
+        check(t.c.index_information() == info and len(info) == 4, f"after a kill: {t.c.index_information()}")
+        check([r["role"] for r in t.command("usersInfo", "u")["users"][0]["roles"]] == ["read", "dbAdmin"], "roles after a kill")
+        ensure(); writes(ensure, "the same indexes after a restart", False); c.close(); s.end()
+
 def users():
     # who restores users with mongorestore stays signed in
     s = Server("--auth"); c = s.client(); c.admin.command("createUser", "root", pwd="pw", roles=["root"]); c = s.client(username="root", password="pw")
@@ -258,7 +296,7 @@ def users():
     c.admin.command({"_mergeAuthzCollections": 1, "tempUsersCollection": "admin.tempusers", "drop": False, "db": ""})
     got = timed(lambda: c.t.x.insert_one({}).acknowledged)[0]; check(got is True, f"signed out after a restore of users: {got}"); s.end()
 
-for name, f in {"answers": answers, "heavy": heavy, "neighbours": neighbours, "crowds": crowds, "cleaner": cleaner, "grow": grow, "files": files, "rescue": rescue, "users": users}.items():
+for name, f in {"answers": answers, "heavy": heavy, "neighbours": neighbours, "crowds": crowds, "cleaner": cleaner, "grow": grow, "files": files, "rescue": rescue, "users": users, "nothing": nothing}.items():
     if wanted and name not in wanted: continue
     before, t = (bad, done), time.time(); servers.clear()
     try: f()

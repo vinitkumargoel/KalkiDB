@@ -246,18 +246,40 @@ pub enum Prefer {
     Any,
 }
 impl Prefer {
-    pub fn of(body: &[u8]) -> Prefer {
-        match opt_str(opt_doc(body, "$readPreference"), "mode") {
+    fn name(self) -> &'static str {
+        ["primary", "primaryPreferred", "secondary", "secondaryPreferred", "nearest"][self as usize]
+    }
+}
+
+/// What a command's $readPreference asks of the member that it is read from.
+#[derive(Clone)]
+pub struct Want {
+    how: Prefer,
+    /// The array of tag sets, which are tried in order. Empty: any member.
+    tags: Vec<u8>,
+    /// How many milliseconds a secondary's last write may be older than the primary's. 0: any number.
+    stale: i64,
+}
+impl Want {
+    pub const PRIMARY: Want = Want { how: Prefer::Primary, tags: Vec::new(), stale: 0 };
+    pub fn of(body: &[u8]) -> Want {
+        let p = opt_doc(body, "$readPreference");
+        let how = match opt_str(p, "mode") {
             Some("primaryPreferred") => Prefer::PrimaryFirst,
             Some("secondary") => Prefer::Secondary,
             Some("secondaryPreferred") => Prefer::SecondaryFirst,
             Some("nearest") => Prefer::Any,
-            _ => Prefer::Primary,
-        }
+            _ => return Want::PRIMARY,
+        };
+        let tags = get(p, b"tags").filter(|t| t.t == ARRAY && t.items().next().is_some()).map_or(vec![], |t| t.v.to_vec());
+        Want { how, tags, stale: opt_int(p, "maxStalenessSeconds", 0).max(0).saturating_mul(1000) }
     }
-    /// Is this what it asks for, rather than what it takes if there is nothing better?
-    fn likes(self, primary: bool) -> bool {
-        self == Prefer::Any || primary == matches!(self, Prefer::Primary | Prefer::PrimaryFirst)
+    /// The first of the tag sets that a member with these tags fits. {} fits every member.
+    fn rank(&self, tags: &[u8]) -> Option<usize> {
+        if self.tags.is_empty() {
+            return Some(0);
+        }
+        iter(&self.tags).position(|set| set.t == DOC && iter(set.v).all(|want| want.as_str().is_some_and(|v| get(tags, want.key).and_then(|t| t.as_str()) == Some(v))))
     }
 }
 
@@ -417,8 +439,9 @@ impl Set {
         }
         if seen.is_empty() { Err(last) } else { Ok(seen) }
     }
-    fn nobody<T>(&self, mode: &str) -> Res<T> {
-        err(133, format!("Could not find host matching read preference {{ mode: \"{mode}\" }} for set {}", self.name))
+    fn nobody<T>(&self, how: Prefer, tags: &[u8]) -> Res<T> {
+        let tags = if tags.is_empty() { String::new() } else { format!(", tags: {}", crate::expr::json(&V::new(ARRAY, tags).el())) };
+        err(133, format!("Could not find host matching read preference {{ mode: \"{}\"{tags} }} for set {}", how.name(), self.name))
     }
     pub fn primary(&self, until: Instant) -> Res<String> {
         loop {
@@ -431,14 +454,15 @@ impl Set {
             }
             work::look()?;
             if Instant::now() >= until || crate::stopped() {
-                return self.nobody("primary");
+                return self.nobody(Prefer::Primary, &[]);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
     /// Begins to look for a member to read from. Every member is asked, so that nobody reads from one that is down or behind in copying.
-    pub fn choose(self: &Arc<Set>, how: Prefer) -> Choice {
-        let mut c = Choice { set: self.clone(), how, end: Instant::now(), open: vec![], asked: vec![], seen: vec![], news: None };
+    pub fn choose(self: &Arc<Set>, want: Want) -> Choice {
+        let how = want.how;
+        let mut c = Choice { set: self.clone(), want, end: Instant::now(), open: vec![], asked: vec![], seen: vec![], news: None };
         if how != Prefer::Primary && c.known().is_none() {
             c.ask(self.hosts().into_iter().filter(|h| self.ill(h) == 0).collect());
         }
@@ -496,21 +520,30 @@ struct Open {
     /// False as long as there are too many of these threads.
     sent: bool,
 }
+/// What a member that may be read from said of itself.
+struct Seen {
+    host: String,
+    primary: bool,
+    /// The first of the wanted tag sets that it fits.
+    rank: Option<usize>,
+    /// The date of the last write it has, in milliseconds.
+    wrote: Option<i64>,
+}
 /// The search for a member to read from. All are asked at once.
 pub struct Choice {
     pub set: Arc<Set>,
-    how: Prefer,
+    want: Want,
     end: Instant,
     open: Vec<Open>,
     asked: Vec<String>,
-    /// Who may be read from, and whether it is primary.
-    seen: Vec<(String, bool)>,
+    /// Who may be read from.
+    seen: Vec<Seen>,
     news: Option<(mpsc::Receiver<(String, Res<Vec<u8>>)>, PipeReader, News)>,
 }
 impl Choice {
     /// The primary, for those who want it before all others.
     fn known(&self) -> Option<String> {
-        self.set.first.lock().unwrap().clone().filter(|_| self.how == Prefer::PrimaryFirst)
+        self.set.first.lock().unwrap().clone().filter(|_| self.want.how == Prefer::PrimaryFirst)
     }
     fn ask(&mut self, hosts: Vec<String>) {
         self.end = Instant::now() + HELLO;
@@ -539,7 +572,16 @@ impl Choice {
             return;
         }
         let first = opt_bool(&d, "isWritablePrimary", false);
-        if self.how == Prefer::PrimaryFirst {
+        if first && !self.want.tags.is_empty() {
+            // one that the tags ask for may be a member that this server was not told of
+            let mut hosts = self.set.hosts.lock().unwrap();
+            for h in members(&d) {
+                if !hosts.contains(&h) {
+                    hosts.push(h);
+                }
+            }
+        }
+        if self.want.how == Prefer::PrimaryFirst {
             if first && opt_str(&d, "setName").is_some() {
                 self.set.leads(&host, &d);
             } else if let Some(p) = opt_str(&d, "primary").filter(|p| !self.asked.iter().any(|h| h == p) && self.set.ill(p) == 0) {
@@ -547,16 +589,41 @@ impl Choice {
             }
         }
         if first || opt_bool(&d, "secondary", false) {
-            self.seen.push((host, first));
+            let wrote = get(opt_doc(&d, "lastWrite"), b"lastWriteDate").filter(|e| e.t == DATE).map(|e| rd64(e.v) as i64);
+            self.seen.push(Seen { host, primary: first, rank: self.want.rank(opt_doc(&d, "tags")), wrote });
         }
+    }
+    /// Those that it likes to read from, and those that it takes if there is none of these. Tags choose among secondaries,
+    /// and with nearest among all; a secondary that is too far behind the primary, or else the newest one, is out.
+    fn fit(&self) -> (Vec<&Seen>, Vec<&Seen>) {
+        let primary = || self.seen.iter().filter(|x| x.primary).collect::<Vec<_>>();
+        let newest = primary().first().map_or_else(|| self.seen.iter().filter_map(|x| x.wrote).max(), |p| p.wrote);
+        let fresh = |x: &Seen| x.primary || self.want.stale == 0 || newest.zip(x.wrote).is_none_or(|(n, w)| n - w <= self.want.stale);
+        let tagged = |all: bool| {
+            let may = || self.seen.iter().filter(|x| (all || !x.primary) && x.rank.is_some() && fresh(x));
+            let best = may().filter_map(|x| x.rank).min();
+            may().filter(|x| x.rank == best).collect::<Vec<_>>()
+        };
+        match self.want.how {
+            Prefer::Primary => (primary(), vec![]),
+            Prefer::PrimaryFirst => (primary(), tagged(false)),
+            Prefer::Secondary => (tagged(false), vec![]),
+            Prefer::SecondaryFirst => (tagged(false), primary()),
+            Prefer::Any => (tagged(true), vec![]),
+        }
+    }
+    /// Is there one that no answer still to come would put aside? (The primary says how old is too old.)
+    fn found(&self) -> bool {
+        let top = |x: &&Seen| self.want.how == Prefer::PrimaryFirst || x.rank == Some(0) && (self.want.stale == 0 || self.seen.iter().any(|p| p.primary));
+        self.fit().0.first().is_some_and(top)
     }
     /// Waits until everybody has answered, or for as long as it makes sense.
     fn wait(&mut self, last: bool) -> Res<()> {
         let mut since = None;
         while !self.open.is_empty() {
             let now = Instant::now();
-            let found = self.seen.iter().any(|x| self.how.likes(x.1));
-            if found && self.how == Prefer::PrimaryFirst {
+            let found = self.found();
+            if found && self.want.how == Prefer::PrimaryFirst {
                 self.open.clear();
                 break;
             }
@@ -616,7 +683,7 @@ impl Choice {
         Ok(())
     }
     pub fn member(mut self, until: Instant) -> Res<String> {
-        if self.how == Prefer::Primary {
+        if self.want.how == Prefer::Primary {
             return self.set.primary(until);
         }
         loop {
@@ -629,19 +696,21 @@ impl Choice {
                     self.ask(self.set.hosts().into_iter().filter(|h| !self.asked.contains(h) && self.set.ill(h) <= level).collect());
                 }
                 self.wait(level == 2)?;
-                let good = self.seen.iter().any(|x| self.how.likes(x.1));
-                if good || level > 0 && self.how != Prefer::Secondary && !self.seen.is_empty() {
-                    self.seen.retain(|x| !good || self.how.likes(x.1));
-                    self.seen.sort();
-                    return Ok(self.seen.swap_remove(self.set.turn.fetch_add(1, Relaxed) % self.seen.len()).0);
+                let (mut may, other) = self.fit();
+                if may.is_empty() && level > 0 {
+                    may = other;
+                }
+                if !may.is_empty() {
+                    may.sort_by(|a, b| a.host.cmp(&b.host));
+                    return Ok(may[self.set.turn.fetch_add(1, Relaxed) % may.len()].host.clone());
                 }
             }
             work::look()?;
             if Instant::now() >= until || crate::stopped() {
-                return self.set.nobody(if self.how == Prefer::Secondary { "secondary" } else { "nearest" });
+                return self.set.nobody(self.want.how, &self.want.tags);
             }
             std::thread::sleep(Duration::from_millis(50));
-            self = self.set.choose(self.how);
+            self = self.set.choose(self.want);
         }
     }
 }
