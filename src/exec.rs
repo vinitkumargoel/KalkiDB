@@ -1193,13 +1193,15 @@ pub struct Cursor {
     /// Whoever shows the documents is to add their record ids.
     pub rids: bool,
     pub done: bool,
+    /// How many documents the collection had when it was last read from, and their bytes.
+    pub size: (usize, usize),
 }
 
 impl Cursor {
     pub fn open(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run) -> Res<Cursor> {
         aim(&c, &mut q.filter)?;
         let plan = make_plan(db, &c, &q, run)?;
-        let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, ver: None, done: false };
+        let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, ver: None, done: false, size: (usize::MAX, usize::MAX) };
         if cu.q.sort.is_empty() && run.view.is_some() && cu.q.filter.near().is_some() {
             cu.sort(db, run, None)?;
         } else if let Some(v) = &run.view {
@@ -1384,7 +1386,8 @@ impl Cursor {
             let looked = run.docs + run.keys;
             let c = self.c.clone();
             let d = c.look()?;
-            let Cursor { skip, left, q, scan, list, ver, .. } = self;
+            let Cursor { skip, left, q, scan, list, ver, size, .. } = self;
+            *size = (d.ids.count, d.bytes as usize);
             let same = *ver == Some(d.ver);
             let index = (q.asks & crate::meta::INDEX != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
             let (q, met) = (&*q, index.as_ref().map(|a| (&*d, &a[..])));

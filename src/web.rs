@@ -590,7 +590,9 @@ fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> 
     let mut until = None;
     loop {
         let mut o = vec![];
-        let (lsn, owes) = match handle(srv, sess, stats, &m, true, until, &mut o) {
+        let r = handle(srv, sess, stats, &m, true, until, &mut o);
+        drop(crate::work::handed());
+        let (lsn, owes) = match r {
             Outcome::Done(l) => (l, None),
             Outcome::Owes(l, w) => (l, Some(w)),
             Outcome::Later(t, _) => {
@@ -598,7 +600,7 @@ fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> 
                 until = Some(t);
                 continue;
             }
-            Outcome::Offload | Outcome::Close => return None,
+            Outcome::Offload | Outcome::Packs(..) | Outcome::Close => return None,
         };
         // nobody may hear of a write before it is safe
         srv.db.log.push();
