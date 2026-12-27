@@ -1,6 +1,6 @@
 # Sharding: how it works
 
-Sharding is the newest part of SandpiperDB. Earlier builds could lose a confirmed write when a chunk moved; those faults are fixed, and
+Sharding is the newest part of KalkiDB. Earlier builds could lose a confirmed write when a chunk moved; those faults are fixed, and
 the tests in `tests/chaos` now move thousands of chunks, under load and while servers are killed, without losing one. It has had no
 real use yet, so try it beside your data before you rely on it.
 
@@ -8,9 +8,9 @@ A sharded cluster is one program in three parts, as in MongoDB: shards (`--shard
 (`--configsvr --replSet <name>`) and routers (`--configdb <name>/<host>`). A router keeps no data and needs no `--dbpath`. Shards and
 config servers are ordinary replica sets, so everything in [replication.md](replication.md) holds for each of them.
 
-    sandpiperdb --configsvr --replSet config --port 27019 --dbpath /data/config
-    sandpiperdb --shardsvr --replSet a --port 27018 --dbpath /data/a
-    sandpiperdb --configdb config/localhost:27019 --port 27017
+    kalkidb --configsvr --replSet config --port 27019 --dbpath /data/config
+    kalkidb --shardsvr --replSet a --port 27018 --dbpath /data/a
+    kalkidb --configdb config/localhost:27019 --port 27017
 
 Run `replSetInitiate` on the first two, then `sh.addShard("a/localhost:27018")` on the router. A server without these options takes
 one branch per command for all of this and no memory.
@@ -99,7 +99,7 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 
 ## Not the same as MongoDB
 
-- A cluster cannot mix `mongod` or `mongos` with sandpiperdb.
+- A cluster cannot mix `mongod` or `mongos` with kalkidb.
 - `configureQueryAnalyzer` is refused: no samples of queries are kept, so that they cost nothing. `analyzeShardKey` judges a key by the documents, and says
   nothing about reads and writes.
 - `defragmentCollection` in `configureCollectionBalancing` is refused: chunks cost nothing here, so there is nothing to gain.

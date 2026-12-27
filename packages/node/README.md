@@ -1,15 +1,15 @@
-# SandpiperDB for Node.js
+# KalkiDB for Node.js
 
 MongoDB's queries on a local directory, inside your program. There is no server to start, and the methods are those of MongoDB's driver.
 
 ```js
-const { MongoClient } = require("sandpiperdb");
+const { MongoClient } = require("kalkidb");
 
 const client = await MongoClient.connect("./data");
 const birds = client.db("shore").collection("birds");
-await birds.insertOne({ name: "sandpiper", legs: 2 });
+await birds.insertOne({ name: "heron", legs: 2 });
 await birds.createIndex({ name: 1 }, { unique: true });
-console.log(await birds.findOne({ name: "sandpiper" }));
+console.log(await birds.findOne({ name: "heron" }));
 await client.close();
 ```
 

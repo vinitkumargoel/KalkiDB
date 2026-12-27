@@ -1,11 +1,11 @@
 # Benchmark against MongoDB 9.0.9 and DocumentDB 1.3.0
 
 One 4-core Linux machine: the server had 2 cores and the load generator the other 2, over loopback, with 1 million
-documents. Figures are medians of three rounds that took turns on 26 December 2026, on a Xeon at 2.1 GHz, with SandpiperDB at commit
-[`d0a6768`](https://github.com/vinitkumargoel/sandpiperdb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50). Each connection sends one request and waits for its answer.
+documents. Figures are medians of three rounds that took turns on 26 December 2026, on a Xeon at 2.1 GHz, with KalkiDB at commit
+[`d0a6768`](https://github.com/vinitkumargoel/kalkidb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50). Each connection sends one request and waits for its answer.
 DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 with DocumentDB's extensions and gateway.
 
-| Work | MongoDB | DocumentDB | SandpiperDB | against MongoDB | against DocumentDB |
+| Work | MongoDB | DocumentDB | KalkiDB | against MongoDB | against DocumentDB |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Bulk load, documents/s | 339,200 | 180,800 | 1,013,000 | 3.0x | 5.6x |
 | Read by id, 64 connections, /s | 37,000 | 13,600 | 224,500 | 6.1x | 16x |
@@ -21,7 +21,7 @@ DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 w
 | Build an index on 1M documents | 1.22 s | 6.0 s | 1.11 s | 1.1x | 5.4x |
 | Slowest 1% of reads take at least | 2.5 ms | 8.4 ms | 0.51 ms | 4.8x | 17x |
 
-| Footprint | MongoDB | DocumentDB | SandpiperDB |
+| Footprint | MongoDB | DocumentDB | KalkiDB |
 | --- | ---: | ---: | ---: |
 | Own memory, idle | 78 MB | 34 MB | 0.6 MB |
 | Own memory, 1M documents loaded | 702 MB | 182 MB | 10 MB |
@@ -36,18 +36,18 @@ DocumentDB is the open source one, in its official Docker image: PostgreSQL 17 w
 - DocumentDB's connections were signed in before the clock started; the other two ran without users. No connection was encrypted.
 - DocumentDB's own memory is that of all its processes with shared pages counted once. Its disk space includes PostgreSQL's
   write-ahead log. Its index time includes waiting for the background job that builds indexes.
-- In the rows above, SandpiperDB's three rounds differ by up to 13%. MongoDB's differ by up to a third, and its full scans by half;
+- In the rows above, KalkiDB's three rounds differ by up to 13%. MongoDB's differ by up to a third, and its full scans by half;
   DocumentDB's by up to 13%, but with one connection by up to three quarters. The medians even that out only in part.
 - The rounds are timed, so by the end of a round a faster server has inserted more documents.
-- SandpiperDB leaves documents in the operating system's file cache instead of a cache of its own. That memory counts as
+- KalkiDB leaves documents in the operating system's file cache instead of a cache of its own. That memory counts as
   resident, but the system takes it back whenever another program needs it. Reads are slower until it fills again.
-- Why reads stop short of 10x MongoDB's: about 70% of SandpiperDB's time per read is spent in the kernel's network code. An empty
+- Why reads stop short of 10x MongoDB's: about 70% of KalkiDB's time per read is spent in the kernel's network code. An empty
   command (`ping`) reaches 319,900 a second, so a database that did no work would be about 9x here. The lead depends on the machine:
   an earlier round on a slower one gave 7.1x for reads and 9.8x for indexed queries.
 - Through one Node.js process the difference is small (from 11% slower to 75% faster in a benchmark of one application),
   because the driver is the bottleneck.
 
-SQLite is a library, not a server, so it has [a page of its own](sqlite.md).
+SQLite is a library, not a server, so it has [a page of its own](sqlite.md). So has [a server with 1 core and 1 GB](small-servers.md).
 
 ## Run it yourself
 

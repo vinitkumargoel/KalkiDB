@@ -1,11 +1,11 @@
 """Speed, memory and disk of one server, one JSON line per workload appended to the results file.
-usage: run.py <results.jsonl> <round> sandpiperdb <our binary>
+usage: run.py <results.jsonl> <round> kalkidb <our binary>
        run.py <results.jsonl> <round> mongodb <folder with MongoDB's root file system>
        run.py <results.jsonl> <round> documentdb <Docker image, such as ghcr.io/documentdb/documentdb/documentdb-local:latest>
        run.py <results.jsonl> <round> documentdb-tuned <Docker image>     with PostgreSQL's shared_buffers at a quarter of the memory
        run.py <results.jsonl> <round> sqlite <sqlite.c, built>     a table with a column for each field and the random ids that the others get;
                                                           sqlite-integer: with whole numbers as ids, its best case; sqlite-json: binary JSON documents
-       run.py <results.jsonl> <round> inside <load.c, built with -DINSIDE>     SandpiperDB as a library; inside-transactions: with that option
+       run.py <results.jsonl> <round> inside <load.c, built with -DINSIDE>     KalkiDB as a library; inside-transactions: with that option
 SQLite has no server: it runs in the threads of sqlite.c, on all four CPUs, so nothing is sent anywhere. Its first lines say how to build it.
 The server gets CPUs 0-1 and the load generator CPUs 2-3 of the same machine. Build the generator first: cc -O2 -pthread -o load load.c
 The servers confirm writes the same way: a power cut may lose the last 100 ms, except in "insertj", where a write is on disk before the answer.
@@ -83,13 +83,13 @@ if name.startswith(("sqlite", "inside")): in_process(); sys.exit()
 d = os.environ.get("DATA", "/tmp/bench-data") if name != "mongodb" else where + "/data/bench"
 if name.startswith("documentdb"): subprocess.run(["docker", "run", "--rm", "--user", "0", "-v", f"{os.path.dirname(d)}:/mnt", "--entrypoint", "rm", where, "-rf", f"/mnt/{os.path.basename(d)}"], check=True)
 shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
-if name == "sandpiperdb": ours = [where, "--port", str(port), "--dbpath", d, "--threads", "2"]; server = Program(ours)
+if name == "kalkidb": ours = [where, "--port", str(port), "--dbpath", d, "--threads", "2"]; server = Program(ours)
 elif name == "mongodb": server = Program(["chroot", where, "/usr/bin/mongod", "--dbpath", "/data/bench", "--port", str(port), "--bind_ip", "127.0.0.1"])
 else: server = DocumentDB(where, name.endswith("tuned"))
 for _ in range(300):
     try: socket.create_connection(("127.0.0.1", port), 1).close(); break
     except OSError: time.sleep(.1)
-time.sleep(.5 if name == "sandpiperdb" else 3)
+time.sleep(.5 if name == "kalkidb" else 3)
 
 def client(): return pymongo.MongoClient("127.0.0.1", port, directConnection=True, **(dict(username=server.user[0], password=server.user[1]) if server.user else {}))
 def stolen(): return int(open("/proc/stat").readline().split()[8]) / 100  # time the host gave to other machines
@@ -142,5 +142,5 @@ try:
     workloads([("load", 8, 2, 0, 0), ("ping", 64, 2, 2, 0), ("read", 64, 2, 4, 0), ("read1", 1, 1, 2, 0), ("scan", 2, 1, 3, 0), ("scan1", 1, 1, 2, 0), ("index", 0, 0, 0, 0), ("query", 64, 2, 4, 0), ("query1", 1, 1, 2, 0), ("group", 16, 2, 3, 0), ("group1", 1, 1, 2, 0), ("drop", 0, 0, 0, 0), ("insert", 64, 2, 4, 0), ("insertj", 64, 2, 4, 1), ("update", 64, 2, 4, 0), ("mixed", 64, 2, 4, 0)])
     time.sleep(1); rec("end", disk=disk())
     workloads([("insert1", 1, 1, 2, 0), ("insertj1", 1, 1, 2, 1), ("update1", 1, 1, 2, 0), ("mixed1", 1, 1, 2, 0)])
-    if name == "sandpiperdb" and not only: start()
+    if name == "kalkidb" and not only: start()
 finally: server.stop()

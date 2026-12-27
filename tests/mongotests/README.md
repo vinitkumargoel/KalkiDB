@@ -1,7 +1,7 @@
 # MongoDB's own server tests
 
 MongoDB tests its server with thousands of JavaScript programs, the "jstests". `run.py` runs those that a single server or a replica set can
-run on a real MongoDB 9.0.9 and on SandpiperDB, and lists the ones that only MongoDB passes.
+run on a real MongoDB 9.0.9 and on KalkiDB, and lists the ones that only MongoDB passes.
 
 ```bash
 cargo build --release
@@ -11,8 +11,8 @@ python3 tests/mongotests/run.py --failed last.json --logs /tmp/logs    # again t
 python3 tests/mongotests/run.py --all core/index                   # also those that are known to fail
 ```
 
-It needs Linux on x86-64 and Node.js 22 or later. The tests and MongoDB are downloaded on the first run into `~/.cache/sandpiperdb-harness/`
-(or set `MONGO_SOURCE` to a copy of MongoDB's source). What MongoDB answered is kept there, so later runs need only SandpiperDB.
+It needs Linux on x86-64 and Node.js 22 or later. The tests and MongoDB are downloaded on the first run into `~/.cache/kalkidb-harness/`
+(or set `MONGO_SOURCE` to a copy of MongoDB's source). What MongoDB answered is kept there, so later runs need only KalkiDB.
 
 | File | What it is |
 | --- | --- |

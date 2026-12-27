@@ -1,15 +1,15 @@
 [package]
-name = "sandpiperdb-library"
+name = "kalkidb-library"
 version = "0.1.0"
-description = "SandpiperDB inside an application, for languages that can call C"
+description = "KalkiDB inside an application, for languages that can call C"
 license = "Apache-2.0"
-repository = "https://github.com/vinitkumargoel/sandpiperdb"
+repository = "https://github.com/vinitkumargoel/kalkidb"
 edition = "2024"
 build = "../build.rs"
 
 [lib]
-# libsandpiperdb.so and libsandpiperdb.a, from the source of the server
-name = "sandpiperdb"
+# libkalkidb.so and libkalkidb.a, from the source of the server
+name = "kalkidb"
 path = "../src/main.rs"
 crate-type = ["cdylib", "staticlib"]
 test = false

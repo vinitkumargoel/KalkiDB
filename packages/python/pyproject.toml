@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sandpiperdb"
+name = "kalkidb"
 version = "0.1.0"
-description = "SandpiperDB inside your program: MongoDB's queries on a local directory, without a server"
+description = "KalkiDB inside your program: MongoDB's queries on a local directory, without a server"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
@@ -13,8 +13,8 @@ requires-python = ">=3.10"
 dependencies = ["pymongo>=4.9"]
 
 [project.urls]
-Homepage = "https://github.com/vinitkumargoel/sandpiperdb"
+Homepage = "https://github.com/vinitkumargoel/kalkidb"
 
 [tool.setuptools]
-packages = ["sandpiperdb"]
-package-data = { sandpiperdb = ["libsandpiperdb.so", "py.typed"] }
+packages = ["kalkidb"]
+package-data = { kalkidb = ["libkalkidb.so", "py.typed"] }

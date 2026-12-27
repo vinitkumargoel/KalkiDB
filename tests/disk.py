@@ -136,7 +136,7 @@ def damage():
     print("damage: OK", N, "rounds", seen)
 
 def memory():
-    g = f"/sys/fs/cgroup/memory/sandpiper-{port}"; os.makedirs(g, exist_ok=True); open(g + "/memory.limit_in_bytes", "w").write(str(160 << 20))
+    g = f"/sys/fs/cgroup/memory/kalkidb-{port}"; os.makedirs(g, exist_ok=True); open(g + "/memory.limit_in_bytes", "w").write(str(160 << 20))
     p, c, why = start(root + "/mem", wrap=("sh", "-c", f'echo $$ > {g}/cgroup.procs; exec "$@"', "sh")); assert p, why
     n, deaths = 0, 0; stats = {}
     def again():
@@ -156,13 +156,13 @@ def memory():
     no_panic("memory")
 def cold():
     # the limit is what the server sees of its container; version 1 and 2 of cgroups name it differently
-    g = f"/sys/fs/cgroup/memory/sandpiper-{port}"; seen, name = ("/sys/fs/cgroup/memory", "/memory.limit_in_bytes") if os.path.exists("/sys/fs/cgroup/memory/tasks") else ("/sys/fs/cgroup", "/memory.max")
-    if seen == "/sys/fs/cgroup": g = f"/sys/fs/cgroup/sandpiper-{port}"
+    g = f"/sys/fs/cgroup/memory/kalkidb-{port}"; seen, name = ("/sys/fs/cgroup/memory", "/memory.limit_in_bytes") if os.path.exists("/sys/fs/cgroup/memory/tasks") else ("/sys/fs/cgroup", "/memory.max")
+    if seen == "/sys/fs/cgroup": g = f"/sys/fs/cgroup/kalkidb-{port}"
     os.makedirs(g, exist_ok=True); open(g + name, "w").write(str(80 << 20)); data = root + "/cold"
     wrap = ("unshare", "-m", "sh", "-c", f'echo $$ > {g}/cgroup.procs; mount --bind {g} {seen}; exec "$@"', "sh")
     begin = lambda: start(data, wait=60, wrap=wrap)
     faults = lambda: int(open(f"/proc/{p.pid}/stat").read().rsplit(")", 1)[1].split()[9])
-    live = lambda: c.admin.command("serverStatus")["sandpiperdb"]["liveBytes"]
+    live = lambda: c.admin.command("serverStatus")["kalkidb"]["liveBytes"]
     p, c, why = begin(); assert p, why; have = {"a": {}, "b": {}, "ring": {}}; most = 0
     c.db.create_collection("ring", capped=True, size=20 << 20); c.db.a.create_index("k"); c.db.a.create_index([("u", 1)], unique=True); c.db.b.create_index("l")
     doc = lambda i: {"_id": i, "k": R.randrange(1000), "u": f"u{i}", "l": [R.randrange(50), R.randrange(50)], "s": R.randbytes(R.choice([10, 900, 1100, 1300, 9000]))}

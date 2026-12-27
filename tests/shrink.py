@@ -26,7 +26,7 @@ def disk(name, mb):
     with open(f, "wb") as x: x.truncate(mb << 20)
     subprocess.run(["mkfs.btrfs", "-q", f], check=True); subprocess.run(["mount", "-o", "loop,noatime", f, d], check=True); return d
 def used(d): os.sync(); s = os.statvfs(d); return (s.f_blocks - s.f_bfree) * s.f_frsize
-def shrunk(c): return c.admin.command("serverStatus")["sandpiperdb"]["segmentsCompressed"]
+def shrunk(c): return c.admin.command("serverStatus")["kalkidb"]["segmentsCompressed"]
 def value(r, kind): return " ".join(r.choices(WORDS, k=r.randrange(20, 900))) if kind == "text" else r.randbytes(r.randrange(2000, 40000))
 
 def same(kind, args=("--compress",)):
@@ -54,7 +54,7 @@ def same(kind, args=("--compress",)):
     while args and n != shrunk(c): n = shrunk(c); time.sleep(4)
     got = {x["_id"]: x["v"] for x in c.db.c.find()}; [got.pop(s[0], None) for s in sure if s]; want = {k: v for m in have for k, v in m.items() if k not in [s[0] for s in sure if s]}
     assert got == want; assert c.db.command("validate", "c", full=True)["valid"]
-    took, files = used(d) - before, c.admin.command("serverStatus")["sandpiperdb"]["logBytes"]; total += shrunk(c); end(p, c, signal.SIGTERM); subprocess.run(["umount", d], check=True)
+    took, files = used(d) - before, c.admin.command("serverStatus")["kalkidb"]["logBytes"]; total += shrunk(c); end(p, c, signal.SIGTERM); subprocess.run(["umount", d], check=True)
     print(f"{kind} {' '.join(args) or 'without'}: OK, {turns} starts, {total} files compressed, {files >> 20} MB of files take {took >> 20} MB"); return total, took / files
 
 def full(args):

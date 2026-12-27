@@ -1,6 +1,6 @@
-# SandpiperDB design
+# KalkiDB design
 
-How SandpiperDB looks: the logo, the colours, and the rules for the dashboard that ships with the server ([dashboard.md](docs/dashboard.md)).
+How KalkiDB looks: the logo, the colours, and the rules for the dashboard that ships with the server ([dashboard.md](docs/dashboard.md)).
 Change this file in the same commit as the design it describes.
 
 ## 1. Feel
@@ -12,7 +12,7 @@ A screen with red in more than two or three places has too much of it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
-  <img src="docs/brand/logo-light.svg" alt="SandpiperDB" height="120">
+  <img src="docs/brand/logo-light.svg" alt="KalkiDB" height="120">
 </picture>
 
 Kalki, the tenth avatar of Vishnu, gallops over a database on his horse Devadatta with his sword forward. The cape, mane and tail are the red.
@@ -104,7 +104,7 @@ Series colours, in this order. Use no more than five; put the rest in "Other".
 
 ## 8. The dashboard must stay light
 
-SandpiperDB is chosen for its small footprint, and its dashboard has to match.
+KalkiDB is chosen for its small footprint, and its dashboard has to match.
 
 - Served by the database itself, with every font, script and image bundled: no requests to other sites, so it works offline.
 - Plain numbers refresh at most once a second, and a hidden tab stops refreshing.

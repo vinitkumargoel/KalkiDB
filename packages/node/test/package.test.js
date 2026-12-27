@@ -12,7 +12,7 @@ const { MongoClient, MongoServerError, MongoBulkWriteError, MongoAPIError, Objec
 
 let dir, client, c;
 beforeEach(async () => {
-  dir = mkdtempSync("/tmp/sandpiperdb-node-");
+  dir = mkdtempSync("/tmp/kalkidb-node-");
   client = await MongoClient.connect(`${dir}/db`, { transactions: true });
   c = client.db("shore").collection("birds");
 });

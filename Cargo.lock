@@ -257,6 +257,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "kalkidb"
+version = "0.1.1"
+dependencies = [
+ "aws-lc-rs",
+ "aws-lc-sys",
+ "libc",
+ "psm",
+ "rustls",
+ "stringprep",
+]
+
+[[package]]
+name = "kalkidb-embedded"
+version = "0.1.0"
+dependencies = [
+ "bson",
+ "kalkidb-engine",
+ "serde",
+]
+
+[[package]]
+name = "kalkidb-engine"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "aws-lc-sys",
+ "libc",
+ "psm",
+ "rustls",
+ "stringprep",
+]
+
+[[package]]
+name = "kalkidb-library"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "aws-lc-sys",
+ "libc",
+ "psm",
+ "rustls",
+ "stringprep",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -445,51 +490,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "sandpiperdb"
-version = "0.1.1"
-dependencies = [
- "aws-lc-rs",
- "aws-lc-sys",
- "libc",
- "psm",
- "rustls",
- "stringprep",
-]
-
-[[package]]
-name = "sandpiperdb-embedded"
-version = "0.1.0"
-dependencies = [
- "bson",
- "sandpiperdb-engine",
- "serde",
-]
-
-[[package]]
-name = "sandpiperdb-engine"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "aws-lc-sys",
- "libc",
- "psm",
- "rustls",
- "stringprep",
-]
-
-[[package]]
-name = "sandpiperdb-library"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "aws-lc-sys",
- "libc",
- "psm",
- "rustls",
- "stringprep",
-]
 
 [[package]]
 name = "serde"

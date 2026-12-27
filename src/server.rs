@@ -54,7 +54,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
 
 /// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
 /// What stands where MongoDB has the commit it was built from.
-pub const BUILD: &str = concat!("sandpiperdb-", env!("CARGO_PKG_VERSION"));
+pub const BUILD: &str = concat!("kalkidb-", env!("CARGO_PKG_VERSION"));
 const TABLE: &str = include_str!("commands.txt");
 
 /// The names of all commands of MongoDB, in order.
@@ -196,7 +196,7 @@ pub fn tell(line: std::fmt::Arguments) {
     match &*HEARS.lock().unwrap_or_else(|e| e.into_inner()) {
         Some(f) => f(&line.to_string()),
         // the database has failed, and somebody will ask why
-        None if line.to_string().starts_with("fatal") => std::eprintln!("sandpiperdb: {line}"),
+        None if line.to_string().starts_with("fatal") => std::eprintln!("kalkidb: {line}"),
         None => {}
     }
 }
@@ -259,7 +259,7 @@ fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("gitVersion", BUILD);
     o.raw(ARRAY, b"modules", EMPTY);
     o.str("allocator", "system");
-    o.str("javascriptEngine", "sandpiperdb");
+    o.str("javascriptEngine", "kalkidb");
     o.str("sysinfo", "deprecated");
     let d = o.begin_el(DOC, b"openssl");
     o.str("running", "rustls");
@@ -273,7 +273,7 @@ fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i32("bits", 64);
     o.bool("debug", cfg!(debug_assertions));
     o.i64("maxBsonObjectSize", crate::store::MAX_DOC as i64);
-    o.raw(ARRAY, b"storageEngines", &V::array([V::str("sandpiperdb")]).b);
+    o.raw(ARRAY, b"storageEngines", &V::array([V::str("kalkidb")]).b);
     o.bool("opentelemetry", false);
     Ok(())
 }
