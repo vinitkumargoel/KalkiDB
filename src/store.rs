@@ -2516,8 +2516,8 @@ impl Data {
             // an empty index can forget what it once held
             for i in self.trees(0) {
                 let def = std::mem::replace(&mut i.def, id_def());
-                let (uses, since, upto) = (i.uses.load(Relaxed), i.since, i.upto);
-                *i = Index { uses: AtomicU64::new(uses), since, upto, ..Index::new(def) };
+                let (uses, since, upto, born) = (i.uses.load(Relaxed), i.since, i.upto, i.born);
+                *i = Index { uses: AtomicU64::new(uses), since, upto, born, ..Index::new(def) };
             }
         }
         self.ver += 1;
