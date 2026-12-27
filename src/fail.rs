@@ -149,7 +149,7 @@ impl From<Err> for io::Error {
 // has made of them goes nowhere: replies are replaced by the error, and the log takes nothing more.
 
 #[cfg(feature = "embed")]
-pub use bus::{unwatch, watch};
+pub use bus::{forked, unwatch, watch};
 #[cfg(feature = "embed")]
 mod bus {
     use crate::own::{Own, own};
@@ -167,6 +167,10 @@ mod bus {
     }
     static ALL: AtomicPtr<Watched> = AtomicPtr::new(null_mut());
     static CHANGING: Mutex<()> = Mutex::new(());
+    /// See embed::renew. What it guards is changed in single steps.
+    pub fn forked() {
+        crate::embed::renew(&CHANGING, ());
+    }
     static PAGE: AtomicUsize = AtomicUsize::new(4096);
     /// Who handled the signal before.
     struct Before(UnsafeCell<std::mem::MaybeUninit<libc::sigaction>>);

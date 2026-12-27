@@ -833,10 +833,8 @@ impl Query {
             plain(&o, v, &mut p);
             p
         };
-        let folded = |list: &[String], lang: Lang| list.iter().map(|p| fold(p, lang)).collect::<Vec<_>>();
-        let mut lang = spec.language;
-        let (mut phrases, mut against) = (folded(&self.phrases, lang), folded(&self.negated_phrases, lang));
-        let mut found = vec![false; phrases.len()];
+        let quotes = !self.phrases.is_empty() || !self.negated_phrases.is_empty();
+        let mut texts: Vec<(Lang, String)> = vec![];
         // with neither option the index has shown that a term is there
         let mut term = !self.case_sensitive && !self.diacritic_sensitive;
         let mut maker = Maker::new(v, spec.language, self.case_sensitive, self.diacritic_sensitive);
@@ -858,22 +856,24 @@ impl Query {
                         term |= has(&self.terms, t);
                     }
                 }
-                if !phrases.is_empty() || !against.is_empty() {
-                    if f.lang.dotless() != lang.dotless() {
-                        (phrases, against) = (folded(&self.phrases, f.lang), folded(&self.negated_phrases, f.lang));
-                    }
-                    lang = f.lang;
-                    let text = fold(&raw, lang);
-                    if against.iter().any(|p| text.contains(&p[..])) {
-                        return Ok(false);
-                    }
-                    phrases.iter().zip(&mut found).for_each(|(p, y)| *y = *y || text.contains(&p[..]));
+                if quotes {
+                    texts.push((f.lang, fold(&raw, f.lang)));
                 }
                 Ok(true)
             },
         }
         .doc(doc, spec.language);
-        fine.is_ok_and(|y| y) && term && found.iter().all(|y| *y)
+        // one phrase after the other, as there may be thousands and most documents lack the first
+        let said = |p: &String| {
+            let mut last: Option<(bool, String)> = None;
+            texts.iter().any(|(lang, text)| {
+                if last.as_ref().is_none_or(|l| l.0 != lang.dotless()) {
+                    last = Some((lang.dotless(), fold(p, *lang)));
+                }
+                crate::work::more(1 + (p.len() + text.len()) / 64) && text.contains(&last.as_ref().unwrap().1[..])
+            })
+        };
+        fine.is_ok_and(|y| y) && term && self.phrases.iter().all(said) && !self.negated_phrases.iter().any(said)
     }
     /// The search as explain shows it under parsedQuery.
     pub fn write(&self, o: &mut Vec<u8>) {

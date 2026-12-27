@@ -173,6 +173,12 @@ const LINKS: [(&str, &str); 22] = [
     ("WET", "Europe/Lisbon"),
 ];
 
+static KNOWN: Mutex<Vec<(String, Zone)>> = Mutex::new(vec![]);
+/// See embed::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::embed::renew(&KNOWN, vec![]);
+}
 impl Zone {
     /// A zone by its name, or by its offset such as +05:30.
     pub fn get(name: &str) -> Res<Zone> {
@@ -197,7 +203,6 @@ impl Zone {
     }
     /// There are only so many files, so what was read of them stays for good.
     fn load(name: &str) -> Option<Zone> {
-        static KNOWN: Mutex<Vec<(String, Zone)>> = Mutex::new(vec![]);
         let plain = name.split('/').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-+".contains(&b)));
         if !plain || NO_ZONES.iter().any(|n| name.starts_with(n)) {
             return None;

@@ -11,7 +11,7 @@ use crate::log::{Log, NOTE, Rec, SEG, Stamp};
 use crate::pull::{Place, place};
 use crate::repl::Repl;
 use crate::replay::Applier;
-use crate::store::Db;
+use crate::store::{Db, RESTORING as STAGE};
 use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -30,8 +30,6 @@ const HELP: &str = "sandpiperdb restore: makes a new data directory with the dat
 The server must have run with --replSet, if only as a set of one member. Neither backup is changed.";
 /// Bytes of records made ready at once.
 const BATCH: u64 = 4 << 20;
-/// Where the new directory is put together, inside itself.
-const STAGE: &str = "restoring";
 
 /// The first moment that is left out.
 #[derive(Clone, Copy, PartialEq, Debug)]

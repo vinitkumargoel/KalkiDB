@@ -361,6 +361,11 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                 if x.t != ARRAY {
                     return bad(format!("{k} needs an array"));
                 }
+                if x.v.len() > 1 << 16 {
+                    // the values, and what the plans make of them
+                    work::keep(x.v.len() * 24);
+                    work::check()?;
+                }
                 let (mut vals, mut res) = (vec![], vec![]);
                 for i in iter(x.v) {
                     if i.t == REGEX {

@@ -477,6 +477,10 @@ impl Secure {
         }
         Ok(n)
     }
+    /// The two are still greeting each other, which takes a thousand times as long as a small command.
+    pub fn greets(&self) -> bool {
+        !self.ready
+    }
     pub fn unsent(&self) -> bool {
         self.conn.wants_write()
     }

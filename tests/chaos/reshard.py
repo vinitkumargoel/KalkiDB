@@ -1,5 +1,6 @@
 """Documents that change shards by themselves, collections that get another shard key, snapshots over shards, and results that a failover cuts short."""
 import collections
+import os
 import random
 import threading
 import time
@@ -506,6 +507,75 @@ def pieces_move_after_a_primary_steps_down(cx):
     return bad
 
 
+def tried(f):
+    """The error of a call, if it has one."""
+    try:
+        f()
+    except PyMongoError as e:
+        return e
+
+
+@test("Sharding")
+def indexes_made_while_a_piece_moves(cx):
+    """An index is made or dropped just as the first piece of a collection goes to a shard that has nothing of it yet. Both shards
+    must have the same indexes then: without a unique one, one of them would let in doubles."""
+    rs = cx.sharded()
+    c, bad, R = rs.client(w="majority"), [], random.Random(cx.seed)
+    end, n = time.time() + cx.seconds, 0
+    while time.time() < end:
+        n, name = n + 1, f"i{n}"
+        x, drops = c.app[name], n % 3 == 0
+        rs.admin({"shardCollection": f"app.{name}", "key": {"u": 1}})
+        rs.admin({"split": f"app.{name}", "middle": {"u": 10000}})
+        x.insert_many([{"u": i, "v": i, "pad": "x" * 100} for i in range(20000)])
+        if drops:
+            x.create_index("v", name="old")
+        home = c.config.databases.find_one({"_id": "app"})["primary"]
+        move = threading.Timer(R.uniform(0, 0.06), lambda: tried(lambda: rs.admin({"moveChunk": f"app.{name}", "find": {"u": 15000}, "to": "shard1" if home == "shard0" else "shard0", "_waitForDelete": True})))
+        move.start()
+        said = tried(lambda: x.drop_index("old") if drops else x.create_index([("u", 1), ("v", 1)], unique=True, name="new"))
+        move.join()
+        at = [s.primary().client().app[name] for s in rs.sets[:2]]
+        has = [sorted(i["name"] for i in k.list_indexes()) for k in at if k.count_documents({})]
+        if said is None and any(h != has[0] or ("old" if drops else "new") in h == drops for h in has):
+            bad.append(f"{'dropped' if drops else 'made'} an index while a piece moved: the shards have {has}")
+        x.drop()
+    cx.note.append(f"{n} collections")
+    return bad
+
+
+@test("Sharding")
+def documents_come_back_while_a_piece_moves(cx):
+    """Documents are deleted and inserted again while their piece is copied, so that the copy meets some of them twice."""
+    rs = cx.sharded()
+    c, bad, n, stop = rs.client(w="majority"), [], 3000, []
+    rs.admin({"shardCollection": "app.b", "key": {"_id": 1}})
+    c.app.b.insert_many([{"_id": i, "p": "x" * 500} for i in range(n)])
+
+    def again(k):
+        at, r = rs.client(), random.Random(cx.seed + k)
+        while not stop:
+            i = r.randrange(n // 4) * 4 + k
+            if at.app.b.delete_one({"_id": i}).deleted_count != 1:
+                bad.append(f"document {i} was not there")
+            at.app.b.insert_one({"_id": i, "p": "x" * 500})
+
+    ts = [threading.Thread(target=again, args=(k,)) for k in range(4)]
+    [t.start() for t in ts]
+    end, moves = time.time() + cx.seconds, 0
+    while time.time() < end and not bad:
+        to = "shard1" if c.config.chunks.find_one()["shard"] == "shard0" else "shard0"
+        if e := tried(lambda: rs.admin({"moveChunk": "app.b", "find": {"_id": 0}, "to": to, "_waitForDelete": True})):
+            bad.append(f"move {moves} failed: {e}"[:300])
+        moves += 1
+    stop.append(1)
+    [t.join() for t in ts]
+    if (have := c.app.b.count_documents({})) != n:
+        bad.append(f"{have} documents, not {n}")
+    cx.note.append(f"{moves} moves")
+    return bad
+
+
 def resharding(cx, trouble=None, **o):
     rs = cx.sharded(**o)
     n, writers = 1200, 6
@@ -708,6 +778,62 @@ def a_new_name_after_a_move(cx):
             time.sleep(0.2)
         if there != n:
             bad.append(f"the shards still have {there} documents of {d}, not {n}")
+    return bad
+
+
+@test("Sharding")
+def indexes_keep_their_collation(cx):
+    """In a collection with a collation, an index that has none stays without one, and the others keep theirs: where a chunk arrives, after
+    another shard key, and in what $out replaces."""
+    rs, bad = cx.sharded(), []
+    c = rs.client(w="majority")
+    simple, weak = {"locale": "simple"}, {"locale": "en", "strength": 2}
+    words = [w for i in range(20) for w in (f"w{i}", f"W{i}")]
+    shown = lambda at, name: {x["name"]: (x.get("collation") or {}).get("strength") for x in at.app[name].list_indexes()}
+    had = {"_id_": 2, "k_1": None, "own": 2, "bytes": None, "words": None, "other": 3}
+
+    def fill(name):
+        c.app.create_collection(name, collation=weak)
+        t = c.app[name]
+        t.create_index("k", collation=simple)
+        t.create_index("a", name="own")
+        t.create_index("b", name="bytes", collation=simple)
+        t.create_index([("s", "text")], name="words", collation=simple)
+        t.create_index("c", name="other", collation={"locale": "en"})
+        t.insert_many([{"_id": i, "k": w, "a": w, "b": w, "c": w, "s": w, "n": i} for i, w in enumerate(words)])
+
+    def look(when, name, want):
+        for at in [c] + [r.primary().client() for r in rs.sets[:2]]:
+            if name in at.app.list_collection_names() and shown(at, name) != want:
+                bad.append(f"{when}: the indexes have the strengths {shown(at, name)}, not {want}")
+        for q, how, n in (({"b": "w1"}, simple, 1), ({"b": "w1"}, None, 2), ({"k": "W2"}, simple, 1), ({"a": "W2"}, None, 2)):
+            got = len(list(c.app[name].find(q, collation=how)))
+            if got != n:
+                bad.append(f"{when}: {got} documents for {q} by {how}, not {n}")
+
+    fill("t")
+    rs.admin({"shardCollection": "app.t", "key": {"k": 1}, "collation": simple})
+    rs.admin({"split": "app.t", "middle": {"k": "a"}})
+    home = c.config.databases.find_one({"_id": "app"})["primary"]
+    try:
+        rs.admin({"moveChunk": "app.t", "find": {"k": "w1"}, "to": "shard1" if home == "shard0" else "shard0"})
+        look("after a move", "t", had)
+    except PyMongoError as e:
+        bad.append(f"moveChunk: {e!r}"[:250])
+    try:
+        rs.admin({"reshardCollection": "app.t", "key": {"n": 1}, "numInitialChunks": 2})
+        look("after another shard key", "t", {**had, "n_1": None})
+    except PyMongoError as e:
+        bad.append(f"reshardCollection: {e!r}"[:250])
+    if os.path.isdir(cx.binary):
+        cx.note.append("MongoDB's $out gives them the collation of the collection, and fails with a text index")
+        return bad
+    fill("o")
+    try:
+        c.app.t.aggregate([{"$out": "o"}])
+        look("after $out", "o", had)
+    except PyMongoError as e:
+        bad.append(f"$out: {e!r}"[:250])
     return bad
 
 
