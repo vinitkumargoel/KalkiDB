@@ -1633,6 +1633,38 @@ impl Cursor {
     pub fn leaps(&self) -> bool {
         self.scan.leap.is_some()
     }
+    /// How many documents it will give, when an index can tell that by whole leaves: where every key in its ranges is that of a
+    /// match. None when it takes a look at each, and then nothing has been read yet.
+    pub fn tally(&self, run: &mut Run) -> Res<Option<i64>> {
+        const STEP: usize = 1 << 18; // about 0.1 ms, as writers wait meanwhile
+        let Cursor { scan, q, left, .. } = self;
+        let [Access::Index { name, ranges, skip: 0, dedup: false, .. }] = &scan.access[..] else { return Ok(None) };
+        if run.view.is_some() || self.done || self.list.is_some() || self.rings.is_some() || scan.leap.is_some() || scan.seen.is_some() || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
+            return Ok(None);
+        }
+        let skip = self.skip.max(0) as usize;
+        let want = if *left < 0 { usize::MAX } else { skip.saturating_add(*left as usize) };
+        let mut n = 0;
+        for (lo, hi) in ranges {
+            let mut from = Some(lo.clone());
+            while let Some(key) = from.take().filter(|_| n < want) {
+                let d = self.c.look()?;
+                // each time, as others may have written since: an array, say
+                let ix = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name);
+                let Some(ix) = ix.filter(|i| !self.gone(run) && i.tells(&q.filter, lo, hi)) else { return Ok(None) };
+                let (some, next) = ix.tree.count_on(&key, hi, STEP.min(want - n));
+                drop(d);
+                n += some;
+                if next.is_some() {
+                    run.tick(some as i64 / 64)?;
+                }
+                from = next;
+            }
+        }
+        let n = n.min(want);
+        run.keys += n as u64;
+        Ok(Some(n.saturating_sub(skip) as i64))
+    }
     /// Does `$meta` have anything to give for the documents this finds?
     pub fn tells(&self) -> bool {
         self.q.asks != 0 || self.q.filter.has_text()
@@ -1929,6 +1961,9 @@ pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
     }
     let mut n = 0;
     let mut cu = Cursor::open(db, c.clone(), Query { fields: Some(vec![]), ..q }, run)?;
+    if let Some(n) = cu.tally(run)? {
+        return Ok(n);
+    }
     cu.each(db, run, &mut |_, _| {
         n += 1;
         Ok(true)

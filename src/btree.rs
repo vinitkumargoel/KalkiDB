@@ -438,6 +438,24 @@ impl Tree {
         }
         n.min(most)
     }
+    /// The same by whole leaves: once there are `most` or more it stops, and gives the key to go on from if some are left.
+    pub fn count_on(&self, lo: &[u8], hi: &[u8], most: usize) -> (usize, Option<Vec<u8>>) {
+        if lo >= hi {
+            return (0, None);
+        }
+        let (mut p, end, mut n) = (self.seek(lo), self.seek(hi), 0);
+        while p.node != NONE && p.node != end.node {
+            if n >= most {
+                let mut key = vec![];
+                self.read(p, &mut key);
+                return (n, Some(key));
+            }
+            let all = self.nodes[p.node as usize].n();
+            n += all - p.i;
+            p = self.settle(Pos { node: p.node, i: all });
+        }
+        (if p.node == NONE { n } else { n + end.i - p.i }, None)
+    }
     /// Roughly how many entries there are from lo up to hi, from the nodes on the way down to both.
     pub fn guess(&self, lo: &[u8], hi: &[u8]) -> usize {
         if lo >= hi {
@@ -831,6 +849,13 @@ mod tests {
                     let to = key(&mut r, mode);
                     let want = if k < to { m.range(k.clone()..to.clone()).count() } else { 0 };
                     assert_eq!((t.count(&k, &to, usize::MAX), t.count(&k, &to, 300)), (want, want.min(300)));
+                    let (mut on, mut n) = (Some(k.clone()), 0);
+                    while let Some(at) = on {
+                        let (some, next) = t.count_on(&at, &to, 300);
+                        assert!(next.as_ref().is_none_or(|x| some >= 300 && m.contains(x)));
+                        (on, n) = (next, n + some);
+                    }
+                    assert_eq!((n, t.count_on(&k, &to, usize::MAX)), (want, (want, None)));
                 }
             }
             same(&t, &m);
