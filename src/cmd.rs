@@ -2646,6 +2646,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cur.waits {
         cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
         cx.run.deadline = None;
+        work::until(None); // or a moment's delay ends the cursor
     } else if let Some(left) = cur.left {
         cx.run.deadline = Some(Instant::now() + left);
         work::until(cx.run.deadline);

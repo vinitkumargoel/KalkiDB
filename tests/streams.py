@@ -33,7 +33,7 @@ class Stream(threading.Thread):
     """Reads a change stream until told to stop, with waits of random length, and sometimes goes on from its last token with a new cursor."""
     def __init__(self, port, db, coll, since, rnd):
         super().__init__(daemon=True); self.port, self.db, self.coll, self.since, self.rnd = port, db, coll, since, rnd
-        self.got, self.resume, self.name, self.late, self.token, self.halt, self.gave_up = [], None, f"{db}.{coll}" if db else "cluster", 0, None, False, 0
+        self.got, self.resume, self.name, self.late, self.token, self.halt = [], None, f"{db}.{coll}" if db else "cluster", 0, None, False
         self.expanded = rnd.random() < .3; self.lens = rnd.choice([[LONG], [LONG], [20, 300, LONG], [100]])
         self.ready = threading.Event()
     def open(self, w, first=0):
@@ -59,8 +59,6 @@ class Stream(threading.Thread):
                     if r["ok"] != 1: return wrong(f"{self.name}: {r}")
                     id = self.take(r["cursor"]); self.ready.set(); continue
                 r = w.run({"getMore": Int64(id), "collection": self.coll or "$cmd.aggregate", "maxTimeMS": self.rnd.choice(self.lens), "$db": self.db or "admin"})
-                if r.get("code") == 50 and a.on == "cluster":   # known: the router may give up while collections are dropped and moved. No event is lost
-                    self.gave_up += 1; id = 0; self.resume = {"startAfter": {"_data": self.token}}; continue
                 if r["ok"] != 1: return wrong(f"{self.name}: {r}")
                 id = self.take(r["cursor"])
                 if id and self.rnd.random() < .02:
@@ -154,6 +152,11 @@ def singles(port):
     s = w.run({"aggregate": "quiet", "pipeline": [{"$changeStream": {}}], "cursor": {}, "$db": "one"})
     kill = lambda: x.run({"killCursors": "quiet", "cursors": [Int64(s["cursor"]["id"])], "$db": "one"})
     wait_for(w, more(s, "one.quiet"), kill, "killed cursor", lambda r: r["ok"] == 0 and r["code"] in (43, 237))
+    # how long it may wait is no limit for its work
+    s = w.run({"aggregate": 1, "pipeline": [{"$changeStream": {}}, {"$match": {"$expr": {"$eq": [{"$sum": {"$map": {"input": {"$range": [0, 2000]}, "in": "$$this"}}}, -1]}}}], "cursor": {}, "$db": "two"})
+    x.run({"insert": "many", "documents": [{"n": k} for k in range(1000)], "$db": "two"})
+    r = w.run(more(s, "two.$cmd.aggregate", 1))
+    if r["ok"] != 1: wrong(f"a getMore of 1 ms that has much to read: {r}")
     # one that a write to another place must not wake, but its time does
     s = w.run({"aggregate": "quiet", "pipeline": [{"$changeStream": {}}], "cursor": {}, "$db": "one"}); t = time.time(); r = w.run(more(s, "one.quiet", 700))
     if docs(r) or not .6 < time.time() - t < SOON: wrong(f"an idle getMore of 700 ms took {time.time() - t:.2f} s: {r}")
@@ -222,7 +225,7 @@ def main():
         if s.name == "cluster":
             have = {(e[2]["db"], e[2]["coll"], e[4]["_id"]) for e in got if e[1] == "insert"}; lost = [x for x in sent if x not in have]
             if lost: wrong(f"cluster: {len(lost)} confirmed inserts were not told, such as {lost[:3]}")
-    print(f"{len(sent)} confirmed inserts, {total} events to {len(streams)} streams, the latest after {max(s.late for s in streams):.2f} s, {sum(s.gave_up for s in streams)} resumed after a timeout", flush=True)
+    print(f"{len(sent)} confirmed inserts, {total} events to {len(streams)} streams, the latest after {max(s.late for s in streams):.2f} s", flush=True)
     if a.on != "cluster": singles(P)
     if a.on == "three": majority(P, procs[1:])
     for p in procs:
