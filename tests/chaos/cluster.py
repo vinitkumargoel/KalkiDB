@@ -1,7 +1,7 @@
 """Starts servers and replica sets, ours or MongoDB's, and does to them what machines and networks do: kills, power cuts,
 failing and full disks, pauses and network splits. Needs root on Linux: every server runs under its own group, so
 iptables can cut single links, and gets its own small file system when a test wants to cut its power."""
-import atexit, ctypes, errno, fcntl, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time, urllib.parse
+import asyncio, atexit, ctypes, errno, fcntl, os, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse
 import pymongo
 from pymongo.errors import PyMongoError
 
@@ -277,6 +277,48 @@ class Server:
         self.disk.remount()
 
 
+class Far:
+    """An address from which a server is far away: what comes in there goes on after half of `trip`, and so do the answers."""
+
+    def __init__(self, server, trip):
+        self.trip, self.server, self.port, self.asked = trip, server, free_port(), 0
+        self.address = f"127.0.0.1:{self.port}"
+        self.loop = asyncio.new_event_loop()
+        self.loop.run_until_complete(asyncio.start_server(self.come, "127.0.0.1", self.port))
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+
+    async def come(self, r, w):
+        try:
+            await asyncio.sleep(self.trip)
+            there, back = await asyncio.open_connection("127.0.0.1", self.server.port)
+        except OSError:
+            return w.close()
+        await asyncio.gather(self.carry(r, back, 1), self.carry(there, w, 0))
+
+    async def carry(self, r, w, asks):
+        q = asyncio.Queue()
+
+        async def read():
+            b = b"-"
+            while b:
+                try:
+                    b = await r.read(1 << 20)
+                except OSError:
+                    b = b""
+                q.put_nowait((self.loop.time() + self.trip / 2, b))
+        reader = asyncio.ensure_future(read())
+        try:
+            while (x := await q.get())[1]:
+                await asyncio.sleep(x[0] - self.loop.time())
+                w.write(x[1])
+                await w.drain()
+                self.asked += asks  # questions are small and come in one piece
+        except OSError:
+            pass
+        reader.cancel()
+        w.close()
+
+
 class ReplicaSet:
     """A set whose members notice each other's failure within a second or two instead of ten."""
 
@@ -390,9 +432,9 @@ class ReplicaSet:
 class Sharded:
     """Two shards, a config server and two routers. A router is mongos, or our server started with --configdb."""
 
-    def __init__(self, binary, disk_mb=None, members=1, extra=None):
+    def __init__(self, binary, disk_mb=None, members=1, extra=None, args=()):
         self.binary, self.net, self.name = binary, None, "sharded"
-        fast = ["--setParameter", "orphanCleanupDelaySecs=1"]
+        fast = ["--setParameter", "orphanCleanupDelaySecs=1", *args]
         quick = ["--setParameter", "reshardingMinimumOperationDurationMillis=0"] if os.path.isdir(binary) else []
         self.sets = [ReplicaSet(binary, members, disk_mb, ["--shardsvr", *fast], members=extra, name=f"shard{i}", net=False) for i in range(2)] + [ReplicaSet(binary, 1, disk_mb, ["--configsvr", *quick], name="config", net=False)]
         where = "{}/{}".format("config", self.sets[2].servers[0].address)

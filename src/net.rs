@@ -456,7 +456,11 @@ impl Pool {
             Outcome::Later(until, calm) => sleeps = Some(Box::new(Sleep { msg, until, calm, held: waits::held() })),
             _ => close = true,
         }
-        worker.inbox.lock().unwrap().push(Back { fd, sess, out, lsn, close, wrote: crate::work::has_written(), sleeps, owes, tail: waits::tail() });
+        let wrote = crate::work::has_written();
+        if wrote && srv.db.log.lags() {
+            lsn = lsn.max(srv.db.log.written());
+        }
+        worker.inbox.lock().unwrap().push(Back { fd, sess, out, lsn, close, wrote, sleeps, owes, tail: waits::tail() });
         worker.ring();
     }
 }
@@ -679,6 +683,10 @@ impl Loop {
             }
         }
         if self.out.len() > start {
+            let wrote = crate::work::has_written();
+            if wrote && self.srv.db.log.lags() {
+                wait = wait.max(self.srv.db.log.written());
+            }
             if wait > self.srv.db.log.synced() && self.srv.repl.is_none() && self.me.conns.load(Relaxed) <= FEW && self.parked.is_empty() {
                 sync_alone(&self.srv.db.log, &mut self.slow);
             }
@@ -697,7 +705,7 @@ impl Loop {
                     self.owe(fd, w, by);
                 }
             } else {
-                self.sends.push((fd, start, self.out.len(), crate::work::has_written()));
+                self.sends.push((fd, start, self.out.len(), wrote));
             }
         }
         if let Some(s) = sleeps {

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 /// Bytes of records in one answer, about.
 const BATCH: usize = 4 << 20;
+/// How long a first copy goes on before it gets the log as well, if it has not got so many bytes before.
+const LOG_EVERY: Duration = Duration::from_secs(1);
 /// Records at the end of the log that are compared at once to find the last common one.
 const COMPARE: usize = 100_000;
 /// Behind records on their way: kind (and whether more of its group follow), collection, record id, sizes of document and trailer.
@@ -467,6 +469,13 @@ impl Repl {
             }
             // up to its own end this member now has the same records as the other
             self.committed(srv, (opt_int(&d, "safe", 0) as u64).min(db.log.last().ts));
+            let mut st = self.lock();
+            if st.kept.copied.is_some_and(|c| c <= db.committed.load(Acquire)) {
+                let mut next = st.kept.clone();
+                next.copied = None;
+                self.keep(&next)?;
+                st.kept = next;
+            }
         }
         Ok(())
     }
@@ -514,7 +523,18 @@ impl Repl {
         let r = self.find_common(srv, p);
         let mut st = self.lock();
         match r {
-            Ok(cut) => {
+            // the documents came as they were when the copy ended, and maybe with changes that are undone now
+            Ok(cut) if st.kept.copied.is_some_and(|c| cut.is_none_or(|x| x < c)) => {
+                if st.role != Role::Rollback {
+                    return Ok(());
+                }
+                let mut next = st.kept.clone();
+                (next.copying, next.copied) = (if next.led { 1 } else { 2 }, None);
+                self.keep(&next)?;
+                st.kept = next;
+                start_over(srv, "the first copy has changes that never reached a majority; making way for another copy")
+            }
+            Ok(Some(cut)) => {
                 if st.role != Role::Rollback {
                     return Ok(());
                 }
@@ -525,14 +545,15 @@ impl Repl {
                 // nothing that depends on the records that go may leave any more
                 start_over(srv, &format!("undoing changes after {}:{} that never reached a majority; now at {}:{}", cut >> 32, cut as u32, db.log.last().ts >> 32, db.log.last().ts as u32))
             }
-            Err(e) => {
+            r => {
                 st.role = Role::Recovering;
                 self.changed(srv);
-                Err(e)
+                r.and_then(|_| err(1, "there is no common record left in the logs, so this member cannot go back; it has to start again with an empty directory"))
             }
         }
     }
-    fn find_common(&self, srv: &Server, p: &mut Peer) -> Res<u64> {
+    /// The newest record that both have, if there is one.
+    fn find_common(&self, srv: &Server, p: &mut Peer) -> Res<Option<u64>> {
         let log = &srv.db.log;
         let safe = srv.db.committed.load(Acquire);
         let mut own: Vec<(u64, u32)> = vec![];
@@ -564,10 +585,10 @@ impl Repl {
             )?;
             let s = get_stamp(&d, "last");
             if s.ts != 0 {
-                return Ok(s.ts);
+                return Ok(Some(s.ts));
             }
         }
-        err(1, "there is no common record left in the logs, so this member cannot go back; it has to start again with an empty directory")
+        Ok(None)
     }
 
     // ---- the first copy ----
@@ -643,17 +664,26 @@ impl Repl {
             }
         };
         let mut n = 0;
+        // the log comes now and then, as after each of many small collections it would take as long as they do
+        let (mut drained, mut fresh) = (Instant::now(), 0);
         let r = (|| {
             for e in get(cat, b"colls").iter().flat_map(|a| a.items()) {
                 let (id, mut from) = (opt_int(e.v, "id", 0), -1);
                 loop {
+                    // Never ask for this ahead, while records of the log are on their way or not yet written. Of a document's records
+                    // the last one in the files wins, so a copy from before a change, written behind it, undoes the change, and
+                    // nothing notices: a version that sent its requests ahead lost data in this way.
                     let d = ask(p, id, from)?;
                     for r in get_recs(recs_of(&d)?)? {
                         db.log.keep(PUT, r.coll, r.rid, r.data)?;
                         n += 1;
                     }
                     upto = get_stamp(&d, "last");
-                    drain(p, &upto)?;
+                    fresh += d.len();
+                    if fresh >= BATCH || drained.elapsed() >= LOG_EVERY {
+                        drain(p, &upto)?;
+                        (drained, fresh) = (Instant::now(), 0);
+                    }
                     from = opt_int(&d, "next", -1);
                     if from < 0 {
                         break;
@@ -666,7 +696,13 @@ impl Repl {
             start_over(srv, &format!("the first copy from {} failed: {}", src.host, e.msg));
         }
         db.log.sync();
-        set(0)?;
+        {
+            let mut st = self.lock();
+            let mut next = st.kept.clone();
+            (next.copying, next.copied, next.led) = (0, Some(upto.ts), false);
+            self.keep(&next)?;
+            st.kept = next;
+        }
         start_over(srv, &format!("copied {n} documents"))
     }
 }
@@ -695,7 +731,7 @@ pub fn make_way(dir: &std::path::Path, copying: i64) -> std::io::Result<()> {
         std::fs::rename(f.path(), to.join(&*name))?;
     }
     if moved {
-        eprintln!("replication: the data this server had before it joined the set is in {}", to.display());
+        eprintln!("replication: the data this server had before the copy is in {}", to.display());
     }
     Ok(())
 }

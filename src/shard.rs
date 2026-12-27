@@ -415,13 +415,20 @@ impl Shard {
         slot.st.lock().unwrap().writers += 1;
         Pass(slot)
     }
-    /// Does a query still go by a time when this range was this shard's?
-    pub fn in_use(&self, ns: &str, me: &str, lo: &[u8], hi: &[u8]) -> bool {
-        let mine = |r: &Arc<Route>| r.table.as_ref().map_or_else(|| r.home.as_ref().is_some_and(|h| h.primary == me), |t| t.chunks.iter().any(|c| *c.shard == *me && *c.lo < *hi && *t.key.bound(&c.max) > *lo));
-        let slot = self.slot(ns);
-        let mut s = slot.st.lock().unwrap();
-        s.route = s.route.take().filter(|r| !mine(r));
-        s.old.iter().filter_map(Weak::upgrade).any(|r| mine(&r))
+    /// Does a query still go by a time when this range was this shard's? The collection may have had another name then.
+    pub fn in_use(&self, ns: &str, uuid: &[u8], me: &str, lo: &[u8], hi: &[u8]) -> bool {
+        let slots: Vec<(bool, Arc<Slot>)> = self.slots.read().unwrap().iter().map(|(n, s)| (n == ns, s.clone())).collect();
+        let mut used = false;
+        for (same, slot) in slots {
+            let mine = |r: &Arc<Route>| match &r.table {
+                Some(t) => t.uuid == uuid && t.chunks.iter().any(|c| *c.shard == *me && *c.lo < *hi && *t.key.bound(&c.max) > *lo),
+                None => same && r.home.as_ref().is_some_and(|h| h.primary == me),
+            };
+            let mut s = slot.st.lock().unwrap();
+            s.route = s.route.take().filter(|r| !mine(r));
+            used |= s.old.iter().filter_map(Weak::upgrade).any(|r| mine(&r));
+        }
+        used
     }
     /// Documents that are not yet this shard's are about to come in.
     pub fn coming(&self, ns: &str) {
@@ -473,11 +480,16 @@ impl Shard {
         Ok(ranges(srv, ns)?.next().is_some())
     }
 }
-/// The ranges of a collection that wait to be cleaned, or are being filled.
+/// The ranges of a collection that wait to be cleaned, or are being filled. It may have got its name since they were noted.
 pub fn ranges<'a>(srv: &Server, ns: &'a str) -> Res<impl Iterator<Item = Vec<u8>> + use<'a>> {
     let some = srv.db.coll(RANGES)?.is_some_and(|c| c.look().is_ok_and(|d| d.ids.count > 0));
     let v = if some { state::rows(srv, RANGES, vec![])? } else { vec![] };
-    Ok(v.into_iter().filter(move |x| ns.is_empty() || opt_str(x, "nss") == Some(ns)))
+    let uuid = if v.is_empty() || ns.is_empty() { None } else { srv.db.any(ns)?.map(|c| c.uuid) };
+    Ok(v.into_iter().filter(move |x| ns.is_empty() || opt_str(x, "nss") == Some(ns) || uuid.is_some_and(|u| of(x, &u))))
+}
+/// Is this range one of the collection with this id?
+fn of(range: &[u8], uuid: &[u8; 16]) -> bool {
+    get(range, b"uuid").is_some_and(|u| u.v.get(5..) == Some(&uuid[..]))
 }
 pub fn put_majority(o: &mut Vec<u8>) {
     let w = o.begin_el(DOC, b"writeConcern");
@@ -806,7 +818,10 @@ fn tend_moved(srv: &Server, last: &mut Instant) -> Res<()> {
 fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> Res<()> {
     let m = srv.mesh.as_ref().unwrap();
     let id = opt_str(d, "_id").unwrap_or("");
-    let ns = opt_str(d, "nss").unwrap_or("");
+    let name = || -> Res<Option<String>> { Ok(srv.db.catalog()?.colls.values().find(|c| of(d, &c.uuid)).map(|c| c.ns.to_string())) };
+    let found = name()?;
+    let ns = found.as_deref().or(opt_str(d, "nss")).unwrap_or("");
+    let uuid = get(d, b"uuid").map_or(EMPTY, |u| u.v);
     let _one = m.shard.cleaning.lock().unwrap();
     // it may have gone while this waited
     if state::one(&srv.db, RANGES, id)?.is_none() {
@@ -816,6 +831,10 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
     let (r, pending) = m.shard.ask(srv, ns, None, Ends::Nothing)?;
     // documents that are on their way here belong to nobody yet
     if pending.is_some() {
+        return Ok(());
+    }
+    // it has got another name while that was asked for
+    if name()? != found {
         return Ok(());
     }
     // whoever fetches these has been given up
@@ -834,7 +853,7 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
             && get(d, b"uuid").is_some_and(|u| u.v[5..] == c.uuid)
         {
             // queries that began before the move may still read it
-            if m.shard.in_use(ns, &me, &[], &[]) {
+            if m.shard.in_use(ns, uuid, &me, &[], &[]) {
                 return Ok(());
             }
             srv.db.drop_coll(ns)?;
@@ -845,7 +864,7 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
     let foreign: Vec<&crate::route::Chunk> = t.chunks.iter().filter(|c| *c.shard != *me && c.lo < hi && t.key.bound(&c.max) > lo).collect();
     if !foreign.is_empty() {
         // queries that began before the move may still read these
-        if foreign.iter().any(|c| m.shard.in_use(ns, &me, &c.lo, &t.key.bound(&c.max))) {
+        if foreign.iter().any(|c| m.shard.in_use(ns, uuid, &me, &c.lo, &t.key.bound(&c.max))) {
             return Ok(());
         }
         let from = *since.entry(id.into()).or_insert_with(Instant::now);

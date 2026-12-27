@@ -821,7 +821,7 @@ impl Db {
         };
         let base = stored.ts;
         // with the size of the documents
-        let mut seen: HashMap<u32, (Ids, u64)> = HashMap::new();
+        let mut seen: HashMap<u32, (Ids, u64, Sizes)> = HashMap::new();
         let mut lost = Lost::new(dir);
         let sessions = crate::txn::Sessions::default();
         let mut past = Past::new();
@@ -830,8 +830,8 @@ impl Db {
             kept.clear();
         }
         let mut history = History { from: kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX), ..Default::default() };
-        let mut replay = |seen: &mut HashMap<u32, (Ids, u64)>, log: &Log, off: u64, r: &crate::log::Rec| {
-            let (ids, bytes) = seen.entry(r.coll).or_default();
+        let mut replay = |seen: &mut HashMap<u32, (Ids, u64, Sizes)>, log: &Log, off: u64, r: &crate::log::Rec| {
+            let (ids, bytes, sizes) = seen.entry(r.coll).or_default();
             let at = match r.kind {
                 PUT => {
                     *bytes += r.data.len() as u64;
@@ -845,9 +845,14 @@ impl Db {
                 _ => return,
             };
             let old = ids.recover(r.rid, at);
+            let had = sizes.set(r.rid, at.map(|_| (r.data.len(), r.size)));
             if let Some(old) = old {
-                *bytes -= log.rec(old).data.len() as u64;
-                log.dead(old);
+                let (len, size) = had.unwrap_or_else(|| {
+                    let r = log.rec(old);
+                    (r.data.len(), r.size)
+                });
+                *bytes -= len as u64;
+                log.dead_by(old, size);
             }
             if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
                 history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.unwrap_or(0) }, r.part);
@@ -893,7 +898,7 @@ impl Db {
             }
             let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
             let mut d = c.write();
-            (d.ids, d.bytes) = seen.remove(&id).unwrap_or_default();
+            (d.ids, d.bytes, _) = seen.remove(&id).unwrap_or_default();
             drop(d);
             defs.push((c.clone(), v));
             cat.colls.insert(ns, c);
@@ -901,8 +906,13 @@ impl Db {
         cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         // what is left belongs to dropped collections
-        for (d, _) in seen.into_values() {
-            d.all().filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
+        for (d, _, mut sizes) in seen.into_values() {
+            for (rid, off) in d.all().filter_map(|r| Some((r, d.off(r)?))) {
+                match sizes.set(rid, None) {
+                    Some((_, size)) => log.dead_by(off, size),
+                    None => log.dead(off),
+                }
+            }
         }
         // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
         history.from = history.from.max(gone);
@@ -1533,7 +1543,11 @@ impl Db {
         let accounted = !gone.is_empty();
         for c in gone {
             let d = std::mem::take(&mut *c.write());
-            d.ids.all().filter_map(|r| d.ids.off(r)).for_each(|off| self.log.dead(off));
+            let mut asked = crate::log::Asked::default();
+            for off in d.ids.all().filter_map(|r| d.ids.off(r)) {
+                asked.ask(&self.log, off);
+                self.log.dead(off);
+            }
             self.unsave(&c);
         }
         if self.behind.load(Acquire) {
@@ -1666,7 +1680,13 @@ impl Db {
         let mut off = Log::first(slot);
         let mut bad = None;
         let mut marked = HashSet::new();
+        let mut ready = off;
         'all: while off < end {
+            // from the disk while nothing is locked, a megabyte at a time
+            while ready < end && ready < off + (256 << 10) {
+                crate::log::fetch(&mut vec![self.log.part(ready, (1 << 20).min(end - ready))]);
+                ready += 1 << 20;
+            }
             let Some(r) = self.log.step(off) else {
                 bad.get_or_insert(off);
                 break;
@@ -1823,6 +1843,44 @@ impl Lost {
     }
 }
 /// Nobody else can open the directory for as long as the file is.
+/// While the log is read: how large each document and its record are. The record would have to be read once more when a newer one
+/// replaces it, and with data larger than memory each of those is another place on the disk.
+#[derive(Default)]
+struct Sizes(Vec<Option<Box<SizePage>>>);
+struct SizePage {
+    used: u32,
+    /// 25 bits for the document, 7 for what the record has besides it, in steps of 8 bytes. 0: there is none, or it does not fit.
+    v: [u32; 1024],
+}
+impl Sizes {
+    /// Notes the sizes of a document, or that it is gone, and returns those from before if they are known.
+    fn set(&mut self, rid: u32, new: Option<(usize, u64)>) -> Option<(usize, u64)> {
+        let (page, i) = (rid as usize / 1024, rid as usize % 1024);
+        let x = new.map_or(0, |(len, size)| {
+            let more = (size - crate::log::rec_size(len)) / 8;
+            if len < 1 << 25 && more < 1 << 7 { (len as u32) << 7 | more as u32 } else { 0 }
+        });
+        if page >= self.0.len() {
+            if x == 0 {
+                return None;
+            }
+            self.0.resize_with(page + 1, || None);
+        }
+        if x == 0 && self.0[page].is_none() {
+            return None;
+        }
+        let p = self.0[page].get_or_insert_with(|| Box::new(SizePage { used: 0, v: [0; 1024] }));
+        let old = std::mem::replace(&mut p.v[i], x);
+        p.used = p.used + (x != 0) as u32 - (old != 0) as u32;
+        if p.used == 0 {
+            self.0[page] = None; // a capped collection leaves its first pages behind
+        }
+        (old != 0).then(|| {
+            let len = (old >> 7) as usize;
+            (len, crate::log::rec_size(len) + (old & 127) as u64 * 8)
+        })
+    }
+}
 fn lock_dir(dir: &str) -> io::Result<std::fs::File> {
     let f = std::fs::File::options().write(true).create(true).truncate(false).open(Path::new(dir).join("lock"))?;
     f.try_lock().map_err(|_| io::Error::other("another server or application is using this directory"))?;
@@ -1919,6 +1977,32 @@ impl Data {
     }
     pub fn doc<'a>(&self, log: &'a Log, rid: u32) -> Option<&'a [u8]> {
         self.ids.off(rid).map(|o| log.rec(o).data)
+    }
+    /// The usual size of a document here.
+    pub fn usual(&self) -> usize {
+        self.bytes as usize / self.ids.count.max(1) + 64
+    }
+    /// Is the first of these records not in memory? Then `want` gets all of them that are not.
+    pub fn lacks(&self, log: &Log, rids: impl Iterator<Item = u32>, want: &mut crate::log::Want) -> bool {
+        if !log.is_cold() {
+            return false;
+        }
+        let mut all = rids.filter_map(|r| self.ids.off(r));
+        let size = || self.usual();
+        if !all.next().is_some_and(|off| log.lacks(off, size(), want)) {
+            return false;
+        }
+        all.for_each(|off| _ = log.lacks(off, size(), want));
+        true
+    }
+    /// The same for what find_id() will look at.
+    pub fn lacks_id(&self, log: &Log, id: &El, want: &mut crate::log::Want) -> bool {
+        if !log.is_cold() {
+            return false;
+        }
+        let mut lacks = false;
+        self.by_rule(|| self.ids.among(id.hash(), |off| lacks |= log.lacks(off, self.usual(), want)));
+        lacks
     }
     /// Compares _ids the way this collection does.
     pub fn by_rule<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -2343,7 +2427,7 @@ impl Data {
         // with little memory left they go into the tree in several parts, which takes longer
         let most = (work::spare() / 4).max(4 << 20);
         let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count.min(most / 32)); // first 8 bytes, start / 4, length
-        let mut parts = false;
+        let (mut parts, mut asked) = (false, crate::log::Asked::default());
         for rid in self.ids.all() {
             if rid % 4096 == 0 {
                 tick()?;
@@ -2353,8 +2437,9 @@ impl Data {
                 buf.clear();
                 parts = true;
             }
-            let Some(doc) = self.doc(log, rid) else { continue };
-            let k = ix.keys(doc)?;
+            let Some(off) = self.ids.off(rid) else { continue };
+            asked.ask(log, off);
+            let k = ix.keys(log.rec(off).data)?;
             ix.note(&k);
             for key in &k.v {
                 buf.resize(buf.len().div_ceil(4) * 4, 0);
@@ -2413,7 +2498,15 @@ impl Coll {
     /// Fills an index that is already in place, a few records per lock, while reads and writes go on.
     fn fill(&self, log: &Log, name: &str, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
         let mut seen = u32::MAX;
+        let (mut asked, mut want) = (crate::log::Asked::default(), vec![]);
         loop {
+            // what it reads next, from the disk while nothing is locked
+            {
+                let d = self.read();
+                let from = d.idx.iter().chain(d.by_id.as_deref()).filter(|i| !i.done()).map(|i| i.upto).min().unwrap_or(0);
+                (0..1024).filter_map(|n| d.ids.off(d.ids.at(from as i64 + n))).for_each(|off| _ = asked.lacks(log, off, &mut want));
+            }
+            crate::log::fetch(&mut want);
             let mut d = self.write();
             let end = d.ids.len() as u32;
             let gone = || err(27, format!("index {name} was dropped while it was built"));

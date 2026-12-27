@@ -27,17 +27,22 @@ one branch per command for all of this and no memory.
 ## Commands at a router
 
 - A filter on the shard key goes to the shards that can have matches, everything else to all of them. Sorted answers are merged as they
-  come in; `skip` and `limit` are done at the router, which asks each shard for no more than it needs.
+  come in; `skip` and `limit` are done at the router, which asks each shard for no more than it needs. While there is
+  more to skip, it asks for larger batches, of up to about 256 KB from each shard.
 - **Pipelines** are cut in two: stages that look at one document at a time, `$sort`, `$limit`, `$geoNear` and the first half of `$group` run on the
-  shards, the rest at the router. A `$limit` behind `$project`, `$set`, `$unset`, `$replaceRoot` or `$lookup` reaches the shards too. If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`,
+  shards, the rest at the router. A `$limit` behind `$project`, `$set`, `$unset`, `$replaceRoot` or `$lookup` reaches the shards too. For a `$group` that
+  only the router can do, such as one with `$push`, the shards of a sharded collection send no fields but those it reads. If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`,
   `$graphLookup` and `$unionWith` reach any collection, sharded or not.
   A `$lookup` at the router asks the shards for each document, but only once in a batch for documents with the same key and the same `let` variables.
   It keeps up to 1 MB of answers for this; when they are more, it starts over. So what others write while a batch is made may be missed for a key that came
   before, never for longer than that batch. A pipeline or view with `$rand`, `$sample`, scripts or statistics is asked for every document.
+  A `$graphLookup` keeps answers in the same way, for each list of links that documents follow at one level.
   What `$meta` knows of a document (its text score, its distance) comes along from the shard when a stage at the router asks for it. The scripts of a `mapReduce`
   run at the router.
 - A **write** without the shard key that is for one document looks for it first and then changes it where it was found. When a change of its shard key gives
   a document to another shard, it is deleted here and inserted there in one transaction.
+- A **`bulkWrite`** for which only errors are listed (`errorsOnly`, as drivers ask unless told otherwise, or `w: 0`) sends neighbouring updates or deletes of one
+  collection together. Those for many documents, by a pipeline or with a collation go one at a time, and so do all others.
 - **Rights** are checked at the router, with the users and roles that the config servers keep. Shards trust the router, which signs in with the key file.
 
 ## Moving a chunk
@@ -48,10 +53,15 @@ one branch per command for all of this and no memory.
 3. When little is left, writes to the chunk are held back at the old shard, the last changes and the records of retryable writes come over, and then reads
    are held back as well.
 4. The config servers commit, and everyone goes on with the new version.
-5. The old shard deletes its copy after `orphanCleanupDelaySecs`, and not before the queries that began earlier have ended.
+5. The old shard deletes its copy after `orphanCleanupDelaySecs`, and not before the queries that began earlier have ended. What waits to be
+   deleted is noted with the collection's id, so a new name changes nothing about it.
 
 If anyone in this fails, the change is undone simply because it was not committed: who takes over asks, and clears away what was copied. A shard key is
 changed in the same way (`reshardCollection`), with the copies going to a new collection that then takes the name.
+
+What was decided about whole collections (a new shard key, a new name, a drop) is noted by the config servers in the same commit, and then carried out on every
+shard. If a shard can't be reached for that, whoever is primary goes on trying. Nothing else changes the collection before it is done, as that shard still
+has the old one under the name.
 
 The **balancer** is a thread at the primary of the config servers. It empties shards that are to be removed, brings chunks to the shards of their zones,
 and evens out sizes. `balancerStart`, `balancerStop`, the active window and the chunk size work as in MongoDB.

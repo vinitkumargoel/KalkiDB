@@ -102,13 +102,20 @@ static IDLE: Condvar = Condvar::new();
 /// The right to change a namespace.
 pub struct Hold(String);
 impl Hold {
+    /// What was decided about the namespace before has been carried out by then: until that, a shard may have the old
+    /// collection under the name, and a copy of that would lose what the others have.
     pub fn new(ns: &str) -> Res<Hold> {
-        Hold::get(ns, false)
+        let one = Hold::get(ns, false)?;
+        finish(|d| waits_for(d, ns) || !ns.contains('.') && opt_str(d, "ns").is_some_and(|n| n.split('.').next() == Some(ns)))?;
+        Ok(one)
     }
     /// Keeps a database where it is while one of its collections changes. Others may do the same. Comes before the hold on
     /// the collection.
     pub fn share(ns: &str) -> Res<Hold> {
-        Hold::get(ns.split('.').next().unwrap(), true)
+        let db = ns.split('.').next().unwrap();
+        let one = Hold::get(db, true)?;
+        finish(|d| waits_for(d, db))?;
+        Ok(one)
     }
     fn get(ns: &str, share: bool) -> Res<Hold> {
         let mut b = BUSY.lock().unwrap();
@@ -138,6 +145,18 @@ impl Drop for Hold {
         drop(b);
         IDLE.notify_all();
     }
+}
+
+fn waits_for(d: &[u8], ns: &str) -> bool {
+    get(d, b"wait").iter().flat_map(|a| a.items()).any(|e| e.as_str() == Some(ns))
+}
+/// Carries out what has been decided, as far as it is still to be done.
+fn finish(which: impl Fn(&[u8]) -> bool) -> Res<()> {
+    let srv = mesh::srv().unwrap();
+    for d in rows(srv, "ddl", EMPTY)?.iter().filter(|d| which(d)) {
+        carry_out(&Boss::new(srv)?, d)?;
+    }
+    Ok(())
 }
 
 /// A write to one of the collections about the cluster.
@@ -849,7 +868,7 @@ fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec<u8>> {
                 _ => Ok(d),
             };
         }
-        let one = Hold::new(name)?;
+        let one = Hold::get(name, false)?;
         // While the last database of this name is still being dropped, that would take what is written to a new one.
         if boss.one("databases", name)?.is_none() && boss.rows("ddl", &doc(|o| o.str("wait", name)))?.is_empty() {
             break one;
@@ -1551,6 +1570,11 @@ pub fn give(boss: &Boss, t: &Table, ns: &str, c: &crate::route::Chunk, to: &str,
 /// Things that have been decided, and are now done on the shards, by whoever is primary.
 fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
     let text = |k: &str| opt_str(d, k).unwrap_or("");
+    // by one at a time, and not again: the names may belong to other collections by then
+    let _one = Hold::get(&format!("/{}", text("_id")), false)?;
+    if boss.one("ddl", text("_id"))?.is_none() {
+        return Ok(());
+    }
     let uuid = get(d, b"uuid").map_or(vec![], |u| u.v.to_vec());
     let db = text("ns").split('.').next().unwrap();
     let shards: Vec<String> = get(d, b"shards").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).collect();
