@@ -886,7 +886,13 @@ fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             cat.roles.retain(|r| !(drop && here(&r.db)) && !v.iter().any(|x| x.name == r.name && x.db == r.db));
             cat.roles.extend(v);
         }
-        if let Some(v) = users {
+        if let Some(mut v) = users {
+            // a user of the same name stays the one that is signed in: the restore itself, as a rule
+            for x in &mut v {
+                if let Some(old) = cat.users.iter().find(|r| x.name == r.name && x.db == r.db) {
+                    x.id = old.id;
+                }
+            }
             cat.users.retain(|r| !(drop && here(&r.db)) && !v.iter().any(|x| x.name == r.name && x.db == r.db));
             cat.users.extend(v);
         }

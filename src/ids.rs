@@ -5,6 +5,7 @@
 use crate::work::Share;
 use crate::bson::*;
 use crate::log::{Log, prefetch};
+use std::collections::VecDeque;
 
 /// Record ids are below this.
 const LIMIT: u32 = crate::mvcc::FIRST_NEW;
@@ -396,7 +397,12 @@ pub struct Ids {
     skip: usize,
     /// The collection is capped.
     pub up: bool,
-    free: Vec<u32>,
+    /// Places given up and the second that happened, the oldest first.
+    free: VecDeque<(u32, u32)>,
+    /// The second of the newest removal.
+    last: u32,
+    /// How many places there were when the collection was last empty.
+    low: usize,
     /// Another member chose the record ids, so `free` has yet to be worked out.
     loose: bool,
     /// The page for each beginning of a hash, `depth` bits long. Pages that go by fewer bits are listed several times.
@@ -419,6 +425,10 @@ impl Ids {
     #[inline]
     pub fn len(&self) -> usize {
         self.loc.len
+    }
+    /// At most so many record ids have been used and are not now.
+    pub fn spare(&self) -> usize {
+        self.base as usize + self.len() - self.count
     }
     /// A record's place. Beyond len() when it has none.
     #[inline]
@@ -489,15 +499,20 @@ impl Ids {
     }
     /// The record id the next new document will get. Freed ids are reused only once they are plentiful, so that small
     /// collections list in insertion order. None: there are none left.
-    pub fn next_rid(&mut self) -> Option<u32> {
+    /// `at`: a transaction over several shards commits at this time, which may be before the newest changes here. An id given up
+    /// since then would stand for two documents at the times between, so it doesn't get one of those.
+    pub fn next_rid(&mut self, at: Option<u64>) -> Option<u32> {
         if self.loose && !self.up {
             self.loose = false;
-            self.free = (0..self.len()).rev().filter(|&p| self.loc.get(p).is_none()).map(|p| p as u32).collect();
+            self.free = (0..self.len()).filter(|&p| self.loc.get(p).is_none()).map(|p| (p as u32, self.last)).collect();
         }
-        match self.free.last() {
-            Some(&r) if self.free.len() > 1024 + self.count / 4 => Some(r),
-            _ => (self.len() < LIMIT as usize - 1).then(|| self.at(self.len() as i64)),
+        let second = at.map_or(u32::MAX, |t| (t >> 32) as u32);
+        match self.free.front() {
+            Some(&(r, gone)) if self.free.len() > 1024 + self.count / 4 && gone < second => return Some(r),
+            _ => {}
         }
+        let next = if self.last < second { self.len() } else { self.len().max(self.low) };
+        (next < LIMIT as usize - 1).then(|| self.at(next as i64))
     }
     /// How many more documents there is certainly room for.
     pub fn room(&self) -> usize {
@@ -551,12 +566,12 @@ impl Ids {
         let p = if p == self.len() {
             self.loc.resize(p + 1);
             p
-        } else if self.free.last() == Some(&rid) {
-            self.free.pop();
+        } else if self.free.front().is_some_and(|f| f.0 == rid) {
+            self.free.pop_front();
             p
         } else {
             self.loose = true;
-            self.free = vec![];
+            self.free = VecDeque::new();
             self.widen(rid)
         };
         self.loc.set(p, Some(off >> 3));
@@ -609,7 +624,9 @@ impl Ids {
     pub fn moved(&mut self, rid: u32, off: u64) {
         self.loc.set(self.place(rid), Some(off >> 3));
     }
-    pub fn remove(&mut self, rid: u32, hash: u64) {
+    /// `ts`: when that happened, 0 if there are no such times here.
+    pub fn remove(&mut self, rid: u32, hash: u64, ts: u64) {
+        self.last = self.last.max((ts >> 32) as u32);
         let h = kept(hash);
         let at = self.page(h);
         let p = &mut self.pages[at];
@@ -618,11 +635,11 @@ impl Ids {
         self.count -= 1;
         self.tally();
         if self.count == 0 {
-            *self = if self.up { Ids { base: self.at(self.len() as i64), up: true, ..Ids::default() } } else { Ids::default() };
+            *self = if self.up { Ids { base: self.at(self.len() as i64), up: true, ..Ids::default() } } else { Ids { last: self.last, low: self.low.max(self.len()), ..Ids::default() } };
         } else if self.up {
             self.trim(1024);
         } else if !self.loose {
-            self.free.push(rid);
+            self.free.push_back((rid, self.last));
         }
     }
     /// Recovery: remembers where rid's newest version is, before any lookup table exists.
@@ -662,7 +679,7 @@ impl Ids {
             match self.off(rid) {
                 Some(off) => t.relink(log, rid, off),
                 None if self.up => {}
-                None => t.free.push(rid),
+                None => t.free.push_back((rid, 0)),
             }
         }
         t
@@ -703,7 +720,7 @@ impl Ids {
     /// `missing`: the documents that entry() was not called for.
     pub fn end(&mut self, log: &Log, missing: &[u32]) {
         if !self.up {
-            self.free = (0..self.len()).filter(|&p| self.loc.get(p).is_none()).map(|p| p as u32).collect();
+            self.free = (0..self.len()).filter(|&p| self.loc.get(p).is_none()).map(|p| (p as u32, 0)).collect();
         }
         for &rid in missing {
             if let Some(off) = self.off(rid) {
@@ -743,7 +760,7 @@ impl Ids {
     }
     pub fn mem(&self) -> usize {
         let pages = self.pages.capacity() * size_of::<Page>() + self.pages.iter().map(|p| p.rest.as_ref().map_or(0, |r| size_of::<Vec<u32>>() + r.capacity() * 4)).sum::<usize>() + self.pool.mem();
-        self.loc.mem() + self.free.capacity() * 4 + self.dir.capacity() * 4 + pages
+        self.loc.mem() + self.free.capacity() * 8 + self.dir.capacity() * 4 + pages
     }
 }
 
@@ -769,14 +786,14 @@ mod tests {
             let mut d = Ids { base: start, up: true, ..Ids::default() };
             let mut want = std::collections::VecDeque::new();
             for n in 0..20_000u64 {
-                let rid = d.next_rid().unwrap();
+                let rid = d.next_rid(None).unwrap();
                 assert_eq!(rid, ((start as u64 + n) % LIMIT as u64) as u32);
                 d.add(rid, mix(n), (n + 1) * 8);
                 want.push_back((rid, n));
                 if want.len() > 700 {
                     let (rid, n) = want.pop_front().unwrap();
                     assert_eq!(d.oldest(), Some(rid));
-                    d.remove(rid, mix(n));
+                    d.remove(rid, mix(n), 0);
                     assert_eq!(d.off(rid), None);
                     assert!(d.from_start(rid) <= 1024);
                 }
@@ -795,6 +812,38 @@ mod tests {
             assert!(e.len() < 1 << 21 && want.iter().all(|(rid, n)| e.off(*rid) == Some((n + 1) * 8)));
         }
     }
+    /// A transaction that commits at an earlier time than a removal must not get the place that was given up.
+    #[test]
+    fn no_place_twice_at_one_time() {
+        let sec = |s: u64| s << 32 | 1;
+        let mut d = Ids::default();
+        for n in 0..6000 {
+            let rid = d.next_rid(None).unwrap();
+            d.add(rid, mix(n), (n + 1) * 8);
+        }
+        for n in 0..4000 {
+            d.remove(n as u32, mix(n), sec(if n < 2000 { 10 } else { 20 }));
+        }
+        assert_eq!(d.next_rid(None), Some(0));
+        assert_eq!(d.next_rid(Some(sec(11))), Some(0));
+        assert_eq!(d.next_rid(Some(sec(10))), Some(6000));
+        for n in 0..2000 {
+            d.add(d.len() as u32, mix(9000 + n), 8);
+            assert!(d.free.pop_front().is_some_and(|f| f.1 == 10));
+        }
+        assert_eq!(d.next_rid(Some(sec(15))), Some(8000));
+        // nor when the collection was empty in between, or another member had chosen the ids
+        d.loose = true;
+        assert_eq!(d.next_rid(Some(sec(20))), Some(8000));
+        let all: Vec<(u32, u64)> = (4000..6000).map(|n| (n as u32, mix(n))).chain((0..2000).map(|n| (6000 + n as u32, mix(9000 + n)))).collect();
+        all.into_iter().for_each(|(rid, hash)| d.remove(rid, hash, sec(30)));
+        assert_eq!((d.count, d.next_rid(None), d.next_rid(Some(sec(31)))), (0, Some(0), Some(0)));
+        assert_eq!(d.next_rid(Some(sec(29))), Some(8000));
+        d.add(0, mix(1), 8);
+        d.add(8000, mix(2), 16);
+        assert_eq!((d.off(0), d.off(8000), d.count), (Some(8), Some(16), 2));
+        assert_eq!(d.next_rid(None), Some(1));
+    }
     /// The list that is saved, copied in pieces while others write, holds every document that stays, once and in order.
     #[test]
     fn listed_while_it_changes() {
@@ -802,7 +851,7 @@ mod tests {
             let mut d = Ids { up, base: if up { LIMIT - 5000 } else { 0 }, ..Ids::default() };
             let mut hashes = std::collections::HashMap::new();
             for i in 0..n {
-                let rid = d.next_rid().unwrap();
+                let rid = d.next_rid(None).unwrap();
                 d.add(rid, mix(i), i * 8);
                 hashes.insert(rid, mix(i));
             }
@@ -812,13 +861,13 @@ mod tests {
                 from = d.listing(at, out.len() + 500, &mut out);
                 // many new ones split pages that were listed, and some go
                 for _ in 0..(n / 100).min(400) {
-                    let rid = d.next_rid().unwrap();
+                    let rid = d.next_rid(None).unwrap();
                     d.add(rid, mix(more), more * 8);
                     hashes.insert(rid, mix(more));
                     more += 1;
                     let old = more as u32 * 3 % n as u32 / 3 * 3;
                     if let Some(h) = hashes.get(&old).filter(|_| !up && !stay.contains_key(&old) && d.off(old).is_some()) {
-                        d.remove(old, *h);
+                        d.remove(old, *h, 0);
                     }
                 }
             }
@@ -844,7 +893,7 @@ mod tests {
             let off = (r >> 20) % if step % 1000 < 990 { 1 << 24 } else { 1 << 36 };
             let grow = if step < 250_000 { 7 } else { 2 };
             if r % 10 < grow || m.is_empty() {
-                let rid = d.next_rid().unwrap();
+                let rid = d.next_rid(None).unwrap();
                 d.add(rid, mix(step), off * 8);
                 assert!(m.insert(rid, (mix(step), off * 8)).is_none());
             } else {
@@ -853,7 +902,7 @@ mod tests {
                     d.moved(rid, off * 8);
                     m.get_mut(&rid).unwrap().1 = off * 8;
                 } else {
-                    d.remove(rid, hash);
+                    d.remove(rid, hash, 0);
                     m.remove(&rid);
                 }
             }
@@ -883,16 +932,16 @@ mod tests {
     fn hard_cases() {
         let mut d = Ids::default();
         for n in 0..50_000 {
-            let rid = d.next_rid().unwrap();
+            let rid = d.next_rid(None).unwrap();
             d.add(rid, if n % 10 == 0 { mix(n) } else { 5 }, n * 8 + 8);
         }
         assert_eq!(listed(&d, 5).len(), 45_000);
         assert!(d.dir.len() <= 4096);
-        (0..50_000).for_each(|n| d.remove(n as u32, if n % 10 == 0 { mix(n) } else { 5 }));
+        (0..50_000).for_each(|n| d.remove(n as u32, if n % 10 == 0 { mix(n) } else { 5 }, 0));
         assert_eq!(d.count, 0);
         let mut d = Ids { base: LIMIT - 5000, up: true, ..Ids::default() };
         for n in 0..4000 {
-            let rid = d.next_rid().unwrap();
+            let rid = d.next_rid(None).unwrap();
             d.add(rid, mix(n), n * 8 + 8);
             assert_eq!(listed(&d, mix(n)), [rid]);
         }
@@ -902,7 +951,7 @@ mod tests {
     fn small() {
         let mut d = Ids::default();
         for n in 0..1_000_000 {
-            let rid = d.next_rid().unwrap();
+            let rid = d.next_rid(None).unwrap();
             d.add(rid, mix(n), n * 320);
         }
         assert!(d.mem() < 9_000_000, "{}", d.mem());

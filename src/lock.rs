@@ -5,14 +5,16 @@ use crate::waits::{self, Why};
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
 use std::ptr::null;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
-use std::sync::{self, LockResult, MutexGuard, TryLockError, TryLockResult};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{self, LockResult, MutexGuard, OnceLock, TryLockError, TryLockResult};
 use std::time::{Duration, Instant};
 
 /// Tries at a busy lock before sleeping on it, a few microseconds in all.
 const SPINS: u32 = 100;
 /// Waits shorter than this are those of network threads.
 const LONG: Duration = Duration::from_millis(50);
+/// For so many milliseconds a lock counts as jammed.
+const JAM: u64 = 20;
 const WRITER: u32 = 1 << 31;
 
 #[derive(Default)]
@@ -28,8 +30,9 @@ pub struct Lock<T> {
     /// Counts those who have stopped waiting. Who gives way sleeps on it, and says so in `giving`.
     turns: AtomicU32,
     giving: AtomicU32,
-    /// Someone waited here for longer than a network thread may. Others need not try that again until the lock is free.
-    jammed: AtomicBool,
+    /// Someone waited here for longer than a network thread may. Until this moment others need not try that again: with many
+    /// clients at one collection the waits would add up, for everyone else on that thread too.
+    jammed: AtomicU64,
     /// What it is to those who wait for it. What its last writer does, in the lower half, and how many there were in the upper.
     kind: Why,
     by: AtomicU32,
@@ -50,6 +53,11 @@ pub fn holding() -> u32 {
     HOLDING.get()
 }
 
+/// Milliseconds since the first call.
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 /// Sleeps until `word` is no longer `seen`, or a wake-up, or the time is over.
 fn sleep(word: &AtomicU32, seen: u32, until: Option<Instant>) {
     let t = until.map(|u| u.saturating_duration_since(Instant::now())).map(|d| libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ });
@@ -68,7 +76,7 @@ fn rouse(word: &AtomicU32, n: i32) {
 impl<T> Lock<T> {
     pub fn new(kind: Why, data: T) -> Lock<T> {
         let n = || AtomicU32::new(0);
-        Lock { kind, by: n(), state: n(), writers: n(), readers: n(), write_call: n(), read_call: n(), turns: n(), giving: n(), jammed: AtomicBool::new(false), data: UnsafeCell::new(data) }
+        Lock { kind, by: n(), state: n(), writers: n(), readers: n(), write_call: n(), read_call: n(), turns: n(), giving: n(), jammed: AtomicU64::new(0), data: UnsafeCell::new(data) }
     }
     #[inline]
     fn enter(&self) -> bool {
@@ -94,7 +102,7 @@ impl<T> Lock<T> {
                 return true;
             }
         }
-        if limit.is_some_and(|l| l < LONG) && self.jammed.load(Relaxed) {
+        if limit.is_some_and(|l| l < LONG) && self.jammed.load(Relaxed) > now() {
             return false;
         }
         let (by, held) = (self.by.load(Relaxed), self.state.load(Relaxed));
@@ -119,15 +127,15 @@ impl<T> Lock<T> {
         }
         // Whoever changes something as the wait begins is most likely the one who does so for long. But between two steps of a
         // long change others may read for a moment, and that is not what the wait was about.
-        let now = self.by.load(Relaxed);
-        let writers = (now >> 16).wrapping_sub(by >> 16) & 0xffff;
+        let last = self.by.load(Relaxed);
+        let writers = (last >> 16).wrapping_sub(by >> 16) & 0xffff;
         if held != WRITER && writers > reads as u32 {
-            wait.blame(now & 0xffff);
+            wait.blame(last & 0xffff);
         }
         drop(wait);
         if !got {
             // (set for longer waits too, which come here again and again)
-            self.jammed.store(true, Relaxed);
+            self.jammed.store(now() + JAM, Relaxed);
             // a wake-up meant for this thread, or readers kept out by it, must not be forgotten
             if self.state.load(SeqCst) != WRITER {
                 self.call();
@@ -183,9 +191,6 @@ impl<T> Lock<T> {
         self.giving.fetch_sub(1, SeqCst);
     }
     fn freed(&self) {
-        if self.jammed.load(Relaxed) {
-            self.jammed.store(false, Relaxed);
-        }
         self.call();
     }
 }
@@ -264,6 +269,7 @@ impl<T> Mutex<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     #[test]
     fn keeps_writers_apart_and_loses_no_wake_up() {
         let l = Lock::new(Why::Collection, [0u64; 2]);

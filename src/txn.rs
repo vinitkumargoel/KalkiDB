@@ -122,6 +122,7 @@ pub struct Sessions {
     pub committed: AtomicU64,
     pub aborted: AtomicU64,
     pub promises: crate::prepare::Promises,
+    swept: AtomicU64,
 }
 impl Sessions {
     fn part(&self, k: &Key) -> &Mutex<HashMap<Key, Shared>> {
@@ -269,7 +270,9 @@ impl Sessions {
         let n = self.end(db, |_, s| s.began.is_some_and(|t| t.elapsed() > life));
         crate::status::note(crate::status::Event::TxnPass, 1);
         crate::status::note(crate::status::Event::TxnExpired, n as u64);
-        for p in &self.parts {
+        // there may be a million of them: a part each time
+        let turn = self.swept.fetch_add(1, Relaxed) as usize;
+        if let Some(p) = self.parts.get(turn % self.parts.len()) {
             p.lock().unwrap().retain(|_, s| Arc::strong_count(s) > 1 || s.lock().unwrap().used.elapsed() < IDLE || s.lock().unwrap().alive());
         }
     }
@@ -277,7 +280,9 @@ impl Sessions {
     fn end(&self, db: &Db, which: impl Fn(&Key, &State) -> bool) -> usize {
         let mut n = 0;
         for p in &self.parts {
-            let all: Vec<(Key, Shared)> = p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect();
+            // most have nothing open; one that is in use may
+            let open = |s: &Shared| s.try_lock().map_or(true, |s| s.began.is_some());
+            let all: Vec<(Key, Shared)> = p.lock().unwrap().iter().filter(|x| open(x.1)).map(|(k, s)| (*k, s.clone())).collect();
             for (k, s) in all {
                 let mut s = s.lock().unwrap();
                 if s.began.is_none() || !which(&k, &s) {
@@ -993,7 +998,8 @@ impl Changes {
             };
             match &op.kind {
                 Change::Insert(doc) => {
-                    let r = sure(d.insert_by(&db.log, c, doc, self.id, None, &mut put));
+                    let place = at.and_then(|_| d.ids.next_rid(at));
+                    let r = sure(d.insert_by(&db.log, c, doc, self.id, place, &mut put));
                     real.insert((op.coll, op.rid), r);
                 }
                 Change::Replace(doc) => _ = sure(d.replace_by(&db.log, c, rid, doc, self.id, &mut put).map(|_| 0)),

@@ -253,6 +253,108 @@ def snapshots_while_pieces_move(cx):
 
 
 @test("Sharding")
+def groups_replaced_over_two_shards(cx):
+    """Nothing moves and nothing fails. Transactions put five new documents in the place of five old ones, or add one to each, on one shard,
+    and write to the other shard too. Every group has five documents at any time."""
+    rs = cx.sharded()
+    groups, five = 60, 5
+    c = rs.client(w="majority")
+    for name, shard in (("docs", "shard1"), ("other", "shard0")):
+        rs.admin({"shardCollection": f"app.{name}", "key": {"g": 1}})
+        rs.admin({"moveChunk": f"app.{name}", "find": {"g": 0}, "to": shard})
+    c.app.docs.insert_many([{"_id": f"first-{g}-{i}", "g": g, "n": 0} for g in range(groups) for i in range(five)])
+    added, ids, lock = collections.Counter(), iter(range(1 << 60)), threading.Lock()
+
+    def change(s, c, R, i):
+        g, early, add = R.randrange(groups), R.random() < 0.5, R.random() < 0.5
+        with c.start_session() as x:
+            with x.start_transaction():
+                if early:  # the shard written to first sees the transaction through
+                    c.app.other.insert_one({"g": 0}, session=x)
+                if add:
+                    n = c.app.docs.update_many({"g": g}, {"$inc": {"n": 1}}, session=x).matched_count
+                else:
+                    old = list(c.app.docs.find({"g": g}, session=x))
+                    n = sum(d["g"] == g for d in old)
+                    with lock:
+                        new = [f"new-{next(ids)}" for _ in range(five)]
+                    c.app.docs.insert_many([{"_id": k, "g": g, "n": old[0]["n"]} for k in new], session=x)
+                    gone = c.app.docs.delete_many({"g": g, "_id": {"$in": [d["_id"] for d in old]}}, session=x).deleted_count
+                    n = n if gone == len(old) else -gone
+                if n != five:
+                    s.bad.append(f"a group of {n} documents")
+                if not early:
+                    c.app.other.insert_one({"g": 0}, session=x)
+            if add:
+                with lock:
+                    added[g] += 1
+
+    s = Crowd(cx, rs, [(change, 12)], fine={112, 246, 251})
+    end = time.time() + cx.seconds
+    while time.time() < end and len(s.bad) < 5:
+        time.sleep(0.2)
+    bad = s.end()
+    there = list(c.app.docs.find())
+    have = collections.Counter(d["g"] for d in there)
+    if wrong := {g: have[g] for g in range(groups) if have[g] != five}:
+        bad.append(f"groups without five documents: {str(wrong)[:200]}")
+    if wrong := [(d["g"], d["n"], added[d["g"]]) for d in there if d["n"] != added[d["g"]]]:
+        bad.append(f"{len(wrong)} documents count something else than was confirmed: (g, there, confirmed) {wrong[:3]}")
+    cx.note.append(str(dict(s.count)))
+    return bad + ([] if s.count["change"] > 50 else [f"too little happened: {dict(s.count)}"])
+
+
+@test("Sharding")
+def an_update_of_all_while_pieces_move(cx):
+    """Transactions update every document while pieces move. Each must meet all of them, or be refused."""
+    rs = cx.sharded()
+    n = 2000
+    c = rs.client(w="majority")
+    rs.admin({"shardCollection": "app.u", "key": {"_id": 1}})
+    for at in (500, 1000, 1500):
+        rs.admin({"split": "app.u", "middle": {"_id": at}})
+    with c.start_session() as first:
+        c.app.u.insert_many([{"_id": i, "x": 0} for i in range(n)], session=first)
+        after = first.cluster_time
+
+    def update(s, c, R, i):
+        with c.start_session() as x:
+            x.advance_cluster_time(after)  # the other router may not have heard of the documents, and choose a snapshot from before
+            x.start_transaction(read_concern=ReadConcern(R.choice(["local", "snapshot"])))
+            got = c.app.u.update_many({}, {"$inc": {"x": 1}}, session=x).matched_count
+            if got != n:
+                s.bad.append(f"an update met {got} of {n} documents")
+            x.commit_transaction()
+
+    s = Crowd(cx, rs, [(update, 4)], fine={112, 246, 251, 239, 13388, 314})
+    end = time.time() + cx.seconds
+    while time.time() < end and len(s.bad) < 5:
+        moving(cx, rs, s.count, "app.u")
+    bad = s.end()
+    x = collections.Counter(d["x"] for d in c.app.u.find())
+    if len(x) != 1:
+        bad.append(f"documents were updated a different number of times: {dict(x)}")
+    cx.note.append(str(dict(s.count)))
+    return bad + s.bad[len(bad):] + ([] if min(s.count[k] for k in ("update", "move")) > 2 else [f"too little happened: {dict(s.count)}"])
+
+
+@test("Sharding")
+def majority_writes_keep_their_pace(cx):
+    """A write that waits for a majority is not held up on a cluster whose shards have three members."""
+    rs = cx.sharded(members=3)
+    rs.admin({"shardCollection": "app.p", "key": {"_id": "hashed"}})
+
+    def write(s, c, R, i):
+        c.app.p.insert_one({"x": i})
+
+    s = Crowd(cx, rs, [(write, 8)])
+    time.sleep(5)
+    bad = s.end()
+    cx.note.append(f"{s.count['write'] / 5:.0f} writes a second")
+    return bad + ([] if s.count["write"] > 1000 else [f"{s.count['write']} writes in 5 seconds"])
+
+
+@test("Sharding")
 def documents_change_their_shard(cx):
     """Clients change shard keys, so that documents go from shard to shard, by several commands, alone and in transactions, several clients on one document."""
     rs = cx.sharded()

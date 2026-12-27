@@ -56,6 +56,25 @@ What to know before you move an application over. [compatibility.md](compatibili
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
   database alone loses nothing that was answered.
 
+- **When memory is nearly full**, big queries that cannot go to disk are refused: once the whole server has taken seven eighths of what the machine or the container has.
+- **A damaged file** is noticed at a start, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
+- **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space is free a few seconds after it
+  ends. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
+
+## Crowds
+
+What a 4-core machine with 16 GB does when far more is asked of it than it can do. Nothing here stops the server or loses a write.
+
+- **128 commands at a time** may work for long or wait, of which 32 may use one collection. Status commands, `killOp` and those that end a
+  transaction come first, in about 2 seconds beside 200 endless queries. Others wait until one ends, so set `maxTimeMS` on queries that users can start.
+- **Hundreds of sorts whose clients have gone** end at their next look, but can hold up others for 1 to 3 seconds.
+- **While the disk stands still**, a quarter of the open connections wait for it. New ones are answered.
+- **Change streams that wait** slow each write to what they watch: 0.02 ms for 10 of them, nearly 1 ms for 100, 50 to 100 ms for 1,000.
+- **Updates of many documents go on** when their client has gone, as in MongoDB.
+- **There is no limit on open cursors and sessions.** A million idle sessions cost little, but are only forgotten after 30 minutes.
+- **A limit on a process's memory** (`ulimit -v`, `RLIMIT_DATA`) is a poor fit: each running command reserves a stack of 16 MB and uses little of it. Use a control group, as containers do.
+  Below 256 MB, run few heavy queries at a time.
+
 ## Features
 
 - **The dashboard** shows one server. It has no alerts, no restore button and no view across a cluster, and forgets its history when the server
