@@ -1,4 +1,5 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
+use crate::baton::Baton;
 use crate::bson::rd32;
 use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle, pack};
 use crate::err::Err;
@@ -692,6 +693,9 @@ const REST: Duration = Duration::from_secs(1);
 /// One event loop with its connections.
 struct Loop {
     me: Arc<Worker>,
+    /// Its number, and by what the loops take turns.
+    at: usize,
+    baton: Arc<Baton>,
     srv: Arc<Server>,
     pool: Arc<Pool>,
     stats: Arc<Stats>,
@@ -931,7 +935,7 @@ impl Loop {
     /// Few clients that wait for each answer send the next message at once. Seeing it without having slept saves much of
     /// its time, but costs that of a processor: it is only done while it helps.
     fn linger(&mut self, evs: &mut [libc::epoll_event]) -> usize {
-        if !self.ready.is_empty() || !self.reads.is_empty() || self.me.conns.load(Relaxed) > FEW || self.rounds == 0 || self.vain >= 3 && self.rounds % 64 != 0 {
+        if !self.ready.is_empty() || !self.reads.is_empty() || self.me.conns.load(Relaxed) > FEW || self.rounds == 0 || self.vain >= 3 && self.rounds % 64 != 0 || !self.baton.alone(self.at) {
             return 0;
         }
         let t = Instant::now();
@@ -945,6 +949,14 @@ impl Loop {
         }
         self.vain += 1;
         0
+    }
+    /// Another loop that has something to do.
+    fn pending(&self) -> Option<usize> {
+        let n = self.all.len();
+        let mut fds: Vec<_> = (1..n).map(|i| libc::pollfd { fd: self.all[(self.at + i) % n].ep.0.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
+        // SAFETY: a plain system call that does not wait, on descriptors that live as long as the loops.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) };
+        fds.iter().position(|f| f.revents != 0).map(|i| (self.at + 1 + i) % n)
     }
     fn read(&mut self, fd: usize) -> Next {
         let c = self.conns[fd].as_mut().unwrap();
@@ -1449,6 +1461,13 @@ impl Loop {
             if self.srv.quit.load(Acquire) {
                 return Ok(());
             }
+            let ready = match ready.len() {
+                n if self.baton.take(self.at, || self.pending()) => match me.ep.wait(&mut evs, 0) {
+                    Ok(r) => r,
+                    Err(_) => &evs[..n],
+                },
+                _ => ready,
+            };
             busy.fetch_add(1, SeqCst);
             let mut greeted = Duration::ZERO;
             for ev in ready {
@@ -1519,6 +1538,7 @@ impl Loop {
                 self.unpark(); // the flush may have finished before the flag was up
             }
             busy.fetch_add(1, SeqCst);
+            self.baton.give(self.at);
         }
     }
 }
@@ -1696,9 +1716,10 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
             srv.chores(Some(expiry), || all.iter().for_each(|w| w.ring()))
         })?;
     }
+    let baton = Arc::new(Baton::new(threads));
     let mut hands = vec![];
     for (i, me) in all.iter().enumerate() {
-        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], reads: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None };
+        let mut l = Loop { me: me.clone(), at: i, baton: baton.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], reads: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None };
         let listeners = listeners.clone();
         hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listeners))?);
     }
