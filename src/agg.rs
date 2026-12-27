@@ -87,6 +87,48 @@ pub struct Lookup {
     pub to: Path,
     pub far: Far,
     pub table: Arc<Mutex<Table>>,
+    /// At a router, unless the pipeline may answer the same question in another way. Copies of the stage share it.
+    pub memo: Option<Arc<Mutex<Memo>>>,
+}
+/// What the shards have answered since the batch began, by all that a document has to do with the answer.
+#[derive(Default)]
+pub struct Memo {
+    list: HashMap<Vec<u8>, Vec<u8>>,
+    mem: Mem,
+    /// The command that asked: a client that asks for more sees what was written before.
+    by: u64,
+}
+/// A memo that would take more starts over.
+const MEMO: usize = 1 << 20;
+/// Stages, operators and values that may be something else each time, with the zero that ends a name.
+const FICKLE: [&str; 22] = [
+    "$rand\0",
+    "randVal\0",
+    "$sample\0",
+    "$sampleRate\0",
+    "$createObjectId\0",
+    "$createUUID\0",
+    "$function\0",
+    "$accumulator\0",
+    "$where\0",
+    "$out\0",
+    "$merge\0",
+    "$collStats\0",
+    "$indexStats\0",
+    "$planCacheStats\0",
+    "$currentOp\0",
+    "$queryStats\0",
+    "$querySettings\0",
+    "$listSessions\0",
+    "$listLocalSessions\0",
+    "$listCatalog\0",
+    "$listClusterCatalog\0",
+    "$shardedDataDistribution\0",
+];
+/// May a pipeline give something else when it runs again on the same documents? Views in it are not known here: who reads them
+/// tells `work::vary`.
+pub fn fickle(p: &[u8]) -> bool {
+    FICKLE.iter().any(|w| p.windows(w.len()).any(|x| x == w.as_bytes()))
 }
 /// Stands in for an index on the foreign field while a $lookup runs, once it has gone through the collection a few times.
 /// Copies of the stage share it.
@@ -538,8 +580,9 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         (Stage::Lookup(l), _) if matches!(rest.first(), Some(Op { s: Stage::Unwind { path, index: None, .. }, .. }) if *path == l.to) => {
             // one after another, for the array would only be taken apart again
             let had = env.as_ref().unwrap().run.docs;
-            let mut a = l.open(doc, env.as_mut().unwrap())?;
+            let (mut a, key) = l.open(doc, env.as_mut().unwrap())?;
             l.looked(had, env.as_ref().unwrap());
+            let mut all = key.map(|k| (k, vec![]));
             let mut any = false;
             loop {
                 // what comes after this stage waits for it, but does not lie in it
@@ -550,6 +593,11 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                 let Some(d) = d else { break };
                 drop(deep);
                 any = true;
+                all = all.filter(|(_, v)| v.len() + d.len() <= MEMO);
+                if let Some((_, v)) = &mut all {
+                    v.extend_from_slice(d);
+                    mem.set(v.len())?;
+                }
                 buf.clear();
                 set_path(doc, &l.to.segs, Some(&El { t: DOC, key: b"", v: d }), buf);
                 a.took();
@@ -557,6 +605,10 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                 if !feed(rest, buf, out, env)? {
                     return Ok(false);
                 }
+            }
+            mem.set(0)?;
+            if let Some((k, v)) = all {
+                l.keep(k, &v);
             }
             if any {
                 return Ok(true);
@@ -928,8 +980,8 @@ impl Made {
     }
 }
 impl Lookup {
-    /// The pipeline that finds the documents for this one.
-    fn open(&self, doc: &[u8], env: &mut Env) -> Res<Agg> {
+    /// The pipeline that finds the documents for this one, and under which key to keep them once all are there.
+    fn open(&self, doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
         work::spend(200)?;
         if let Some(f) = &self.far {
             return self.open_far(f, doc, env);
@@ -968,7 +1020,7 @@ impl Lookup {
                 *t = Table { of: Some(c.clone()), looks: true, ..Table::default() };
             }
         }
-        Ok(a)
+        Ok((a, None))
     }
     /// Counts the documents looked at since there were `had`.
     fn looked(&self, had: u64, env: &Env) {
@@ -1016,14 +1068,13 @@ impl Lookup {
         Ok(Some((c, v)))
     }
     /// The same at a router, which has the shards look.
-    fn open_far(&self, f: &(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8), doc: &[u8], env: &mut Env) -> Res<Agg> {
+    fn open_far(&self, f: &(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8), doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
         let mut vars = f.1.clone();
         for (n, e) in &self.lets {
             vars.push((n.clone(), e.run(doc)?));
         }
-        let mut pipe = f.0.clone();
-        if let (Some(l), Some(f)) = (&self.local, &self.foreign) {
-            let mut v = vec![];
+        let mut v = vec![];
+        if let Some(l) = &self.local {
             values(&El { t: DOC, key: b"", v: doc }, &l.segs, &mut |x| match x.t {
                 MISSING | UNDEF => {}
                 _ => v.push(V::new(x.t, x.v)),
@@ -1031,6 +1082,25 @@ impl Lookup {
             if v.is_empty() {
                 v.push(V::null());
             }
+        }
+        let mut key = None;
+        if let Some(m) = self.memo.as_ref().filter(|_| !work::varied()) {
+            let k = crate::oplog::doc(|o| {
+                vars.iter().for_each(|(n, x)| o.raw(x.t, n.as_bytes(), &x.b));
+                v.iter().for_each(|x| o.raw(x.t, b"", &x.b));
+            });
+            let mut m = m.lock().unwrap();
+            if m.by != work::serial() {
+                *m = Memo { by: work::serial(), ..Memo::default() };
+            }
+            if let Some(d) = m.list.get(&k) {
+                work::spend(d.len() / 64)?;
+                return Ok((Agg::over(d.clone(), vec![]), None));
+            }
+            key = Some(k);
+        }
+        let mut pipe = f.0.clone();
+        if let Some(f) = self.foreign.as_ref().filter(|_| !v.is_empty()) {
             let eq = |x: &V| crate::oplog::doc(|o| o.doc(&f.s, &crate::oplog::doc(|o| o.raw(x.t, b"$eq", &x.b))));
             let m = match &v[..] {
                 [x] => eq(x),
@@ -1040,15 +1110,32 @@ impl Lookup {
             };
             pipe.insert(0, crate::oplog::doc(|o| o.doc("$match", &m)));
         }
-        crate::router::other(env.dbname, &self.from, pipe, &vars, 0)
+        Ok((crate::router::other(env.dbname, &self.from, pipe, &vars, 0)?, key))
+    }
+    fn keep(&self, key: Vec<u8>, docs: &[u8]) {
+        let n = key.len() + docs.len() + 100;
+        let Some(m) = self.memo.as_ref().filter(|_| n <= MEMO && !work::varied()) else { return };
+        let mut m = m.lock().unwrap();
+        if m.mem.held() + n > MEMO {
+            m.list.clear();
+            let _ = m.mem.set(0);
+        }
+        if m.mem.add(n).is_ok() {
+            m.list.insert(key, docs.to_vec());
+        } else {
+            *m = Memo::default();
+        }
     }
     fn find(&self, doc: &[u8], env: &mut Env) -> Res<V<'static>> {
         let _deep = Deep::enter()?;
         let had = env.run.docs;
-        let mut a = self.open(doc, env)?;
+        let (mut a, key) = self.open(doc, env)?;
         let mut o = vec![];
         a.all(env, &mut o)?;
         self.looked(had, env);
+        if let Some(k) = key {
+            self.keep(k, &o);
+        }
         let mut arr = Vec::with_capacity(o.len() + 16);
         let d = arr.begin();
         each_doc(&o, |i, x| arr.raw(DOC, &idx(i), x));
@@ -1078,6 +1165,15 @@ impl Stage {
             Stage::Facet(f) => f.iter_mut().map(|x| &mut x.1).collect(),
             _ => vec![],
         }
+    }
+    /// Lets go of what only the batch needed that has just ended.
+    fn rest(&self) {
+        if let Stage::Lookup(l) = self
+            && let Some(m) = &l.memo
+        {
+            *m.lock().unwrap() = Memo::default();
+        }
+        self.inner().into_iter().flatten().for_each(Stage::rest);
     }
     /// Does it make its own documents?
     pub fn source(&self) -> bool {
@@ -1457,6 +1553,9 @@ impl Agg {
                 return err(165, "View depth too deep or view cycle detected; maximum depth is 20");
             }
             let p = El { t: ARRAY, key: b"", v: &v.pipeline };
+            if fickle(p.v) {
+                work::vary();
+            }
             crate::shard::reads(env.dbname, &p)?;
             let mut all = parse(&p, &At { db: env.dbname, coll: Some(&v.on) })?;
             all.append(&mut stages);
@@ -1654,6 +1753,7 @@ impl Agg {
     }
     /// Gives back what the results so far took, before the cursor waits for its client.
     pub fn rest(&mut self) {
+        self.pipe.ops.iter().for_each(|o| o.s.rest());
         let out = &mut self.pipe.out;
         if out.buf.capacity() > KEPT && self.pos > out.buf.len() / 2 {
             out.buf = out.buf.split_off(self.pos);

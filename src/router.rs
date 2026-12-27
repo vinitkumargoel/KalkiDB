@@ -95,7 +95,9 @@ pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
 fn go(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
     if cx.name == "getMore" || cx.name == "bulkWrite" {
         cx.run.heavy()?;
-        keep_options(cx);
+        if cx.name == "bulkWrite" {
+            keep_options(cx); // a getMore has its cursor's
+        }
         return local(cx, o);
     }
     if own(cx.name) {
@@ -196,8 +198,6 @@ thread_local! {
     static OPTIONS: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
 }
 fn keep_options(cx: &Cx) {
-    let kept = options();
-    let more = cx.name == "getMore";
     let mut o = vec![];
     for e in iter(cx.body) {
         match e.key {
@@ -216,9 +216,14 @@ fn keep_options(cx: &Cx) {
             _ => {}
         }
     }
-    if !more || kept.is_empty() {
-        OPTIONS.set(o);
-    }
+    OPTIONS.set(o);
+}
+/// A later batch goes by what the cursor's own command said. Only a comment may be new.
+pub fn resume(of: &[u8], b: &[u8]) {
+    let new = get(b, b"comment");
+    let mut o = vec![];
+    elements(of).filter(|e| new.is_none() || e.key != b"comment").chain(new).for_each(|e| o.el(&e));
+    OPTIONS.set(o);
 }
 pub fn options() -> Vec<u8> {
     OPTIONS.with_borrow(Clone::clone)
@@ -311,7 +316,6 @@ pub struct Merge {
     turn: usize,
     /// It goes on when all has been given.
     tail: bool,
-    options: Vec<u8>,
 }
 /// Cursors at shards that nobody will ask any more.
 static DEAD: Mutex<Vec<(Arc<Set>, String, String, String, i64)>> = Mutex::new(vec![]);
@@ -353,6 +357,9 @@ impl Arm {
     }
     fn load(&mut self, d: &[u8], sort: &By) -> Res<()> {
         let c = opt_doc(d, "cursor");
+        if opt_bool(d, "_varies", false) {
+            work::vary();
+        }
         self.id = opt_int(c, "id", 0);
         self.buf.clear();
         self.pos = 0;
@@ -428,7 +435,7 @@ impl Merge {
                 if let Some(w) = wait.filter(|_| self.tail) {
                     o.i64("maxTimeMS", w);
                 }
-                for e in elements(&self.options) {
+                for e in elements(&options()) {
                     if matches!(e.key, b"lsid" | b"txnNumber" | b"autocommit" | b"comment") {
                         o.el(&e);
                     }
@@ -663,7 +670,7 @@ pub fn know_shards(m: &Mesh) -> Res<()> {
 }
 /// Opens a cursor at each of these shards.
 fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: impl Into<By>, skip: i64, limit: i64, tail: bool) -> Res<Merge> {
-    let mut g = Merge { arms: vec![], db: String::new(), coll: String::new(), sort: sort.into(), skip, left: if limit > 0 { limit } else { -1 }, turn: 0, tail, options: options() };
+    let mut g = Merge { arms: vec![], db: String::new(), coll: String::new(), sort: sort.into(), skip, left: if limit > 0 { limit } else { -1 }, turn: 0, tail };
     let sent: Vec<(Arc<Set>, Res<mesh::Sent>)> = to.iter().map(|(s, _)| m.set(s)).collect::<Res<Vec<_>>>()?.into_iter().zip(start_all(m, to, true)).collect();
     let mut bad = None;
     for (set, s) in sent {
@@ -889,8 +896,11 @@ impl<'a> R<'a, '_> {
         }
         let (Some(coll), Some(p)) = (self.cx.arg.as_str(), get(b, b"pipeline").filter(|p| p.t == ARRAY)) else { return local(self.cx, o) };
         let ns = self.cx.ns()?;
-        // what is wrong with it is said here
-        let mut stages = stage::parse(&p, &At { db: self.cx.db, coll: Some(coll) })?;
+        // what is wrong with it is said here, of the names of the stages first
+        let vars = self.cx.vars(b);
+        let read = stage::parse(&p, &At { db: self.cx.db, coll: Some(coll) });
+        let vars = if matches!(&read, Err(e) if matches!(e.code, 40323 | 40324)) { vec![] } else { vars? };
+        let mut stages = read?;
         collation::set(self.rule(b)?);
         if matches!(stages.first(), Some(Stage::Source(n, _)) if !matches!(&n[..], "$changeStream" | "$collStats" | "$indexStats")) {
             return local(self.cx, o);
@@ -924,7 +934,7 @@ impl<'a> R<'a, '_> {
         {
             s.open(&mut Env::new(self.cx.srv, &mut self.cx.run, self.cx.db))?;
         }
-        let a = far(self.cx.srv, self.cx.db, coll, list, &rest, &[], 0)?;
+        let a = far(self.cx.srv, self.cx.db, coll, list, &rest, &vars, 0)?;
         cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), ns, batch, false, false, o)
     }
 }
@@ -1180,6 +1190,9 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
                     Some(v) => {
                         coll = opt_str(v.v, "ns").and_then(|n| n.split_once('.')).map_or("", |x| x.1).into();
                         let mut all: Vec<Vec<u8>> = get(v.v, b"pipeline").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect();
+                        if all.iter().any(|s| agg::fickle(s)) {
+                            work::vary();
+                        }
                         all.append(&mut p);
                         p = all;
                     }
@@ -1420,9 +1433,10 @@ impl<'a> R<'a, '_> {
     }
 }
 /// Fields of a write command that say how all of its statements are carried out.
-fn put_how(cx: &Cx, o: &mut Vec<u8>) {
+fn put_how(cx: &Cx, name: &str, o: &mut Vec<u8>) {
     for e in iter(cx.body) {
-        if matches!(e.key, b"let" | b"bypassDocumentValidation" | b"bypassEmptyTsReplacement" | b"writeConcern" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"readConcern") {
+        // an insert, which a bulkWrite or an upsert can lead to, has no variables
+        if e.key == b"let" && name != "insert" || matches!(e.key, b"bypassDocumentValidation" | b"bypassEmptyTsReplacement" | b"writeConcern" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"readConcern") {
             o.el(&e);
         }
     }
@@ -1567,7 +1581,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
             let body = doc(|o| {
                 o.str(act.names().0, ns.split_once('.').map_or("", |x| x.1));
                 o.bool("ordered", ordered);
-                put_how(cx, o);
+                put_how(cx, act.names().0, o);
                 if get(cx.body, b"txnNumber").is_some() {
                     o.raw(ARRAY, b"stmtIds", &V::array(ks.iter().map(|&k| V::i32(cx.stmt(from + todo[k].0)))).b);
                 }
@@ -1965,7 +1979,7 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
     let send = |to: &str, name: &str, list: &str, stmt: &[u8]| {
         let b = doc(|o| {
             o.str(name, coll);
-            put_how(cx, o);
+            put_how(cx, name, o);
             if get(cx.body, b"txnNumber").is_some() {
                 o.raw(ARRAY, b"stmtIds", &V::array([V::i32(cx.stmt(i))]).b);
             }
@@ -1995,6 +2009,8 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
     };
     let (name, list) = act.names();
     let q = opt_doc(s, "q");
+    // the statements behind it have been read already
+    collation::set(cmd::collation(name, s)?.flatten());
     let (search, mut early) = (|| seek(cx, m, r, ns, shards, q, s), None);
     if let Some(at) = did_before(cx, m, &t.owners(), cx.stmt(i), || early = Some(search()))? {
         drop(early);
