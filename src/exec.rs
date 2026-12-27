@@ -1557,7 +1557,7 @@ impl Cursor {
             // what was read in vain, or is read again for its keys, is not part of the plan
             (run.keys, run.docs, run.budget, self.ver) = (keys, docs, budget, None);
             if !found {
-                (self.plan.access, self.plan.sorted, self.plan.lead) = (other, false, lead);
+                (self.plan.access, self.plan.sorted, self.plan.lead, self.plan.trimmed) = (other, false, lead, false);
                 if run.plan == first.summary() {
                     run.plan.clear();
                 }
@@ -2408,7 +2408,7 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None, scored: false, skips: true, leads: false };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
-        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None, rivals: false, lead: None, other: None },
+        Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None, rivals: false, lead: None, other: None, trimmed: false },
     };
     let mut s = Scan::new(p.access, &Query::default());
     let mut hit = false;

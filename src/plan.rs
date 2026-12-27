@@ -57,17 +57,20 @@ pub struct Plan {
     pub lead: Option<(usize, bool)>,
     /// What to do instead when the matches are not among the first keys of the index that gives the order.
     pub other: Option<Box<Other>>,
+    /// It would go through a whole index if the branches of an $or did not say where in it to begin or end.
+    pub trimmed: bool,
 }
 /// Another way to the documents, how many keys to look at before taking it, which is no more than takes about as long, and its `lead`.
 pub type Other = (Access, usize, Option<(usize, bool)>);
 impl Plan {
     pub fn new(access: Access, sorted: bool) -> Plan {
-        Plan { access, sorted, near: None, rivals: false, lead: None, other: None }
+        Plan { access, sorted, near: None, rivals: false, lead: None, other: None, trimmed: false }
     }
     /// Does it go through the whole collection, at most in the order of a sort?
     pub fn whole(&self, q: &crate::exec::Query) -> bool {
         match &self.access {
             Access::Scan { .. } => true,
+            Access::Index { skip: 0, .. } if self.trimmed => true,
             Access::Index { ranges, skip: 0, .. } => !q.sort.is_empty() && matches!(&ranges[..], [(lo, _)] if lo.is_empty()),
             _ => false,
         }
@@ -1409,11 +1412,72 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     let free = best.as_ref().is_none_or(|b| b.bound == 0) && other.is_none();
     let hopping = if w.skips && !near && free { skipping(d, w, all, &ps, best.as_ref(), &|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)) } else { None };
-    let Some(b) = hopping.or(best) else { return ready(Access::Scan { back: false }, !sorts) };
+    let Some(mut b) = hopping.or(best) else { return ready(Access::Scan { back: false }, !sorts) };
+    let mut trimmed = false;
+    if sorts
+        && !near
+        && !w.filter.has_expr()
+        && w.filter.weight() <= 5000
+        && (b.sorted.is_some() || b.lead.is_some())
+        && let Some((_, _, ranges)) = trim(&b, all)
+    {
+        (b.ranges, trimmed) = (ranges, b.bound == 0);
+    }
     let sorted = !sorts || b.sorted.is_some();
     let near = b.near.clone().filter(|_| near && !sorts);
     let lead = b.lead;
-    Ok(Choice::Ready(Plan { access: reach(b, w, all), sorted, near, rivals, lead, other: other.map(Box::new) }))
+    Ok(Choice::Ready(Plan { access: reach(b, w, all), sorted, near, rivals, lead, other: other.map(Box::new), trimmed }))
+}
+/// Where the matches lie in an index that is read for its order, when each branch of an $or says something of the next field of
+/// its keys, as in the usual way to ask for the next page: {$or: [{a: {$gt: x}}, {a: x, _id: {$gt: y}}]}. Gives that field, what
+/// all branches together allow it to be, and the ranges. This only leaves out keys that no match has, so it changes no choice
+/// between plans. Not for fields with arrays, whose items may meet different branches.
+fn trim(c: &Cand, all: &[M]) -> Option<(usize, Vec<Iv>, Vec<Range>)> {
+    let i = c.i;
+    if !matches!(i.def.kind, Kind::Plain) || i.cut || c.skip > 0 || c.ranges.is_empty() || !all.iter().any(|m| matches!(m, M::Or(_))) {
+        return None;
+    }
+    let mut before = vec![];
+    let mut n = 0;
+    while let Some([x]) = c.fields.get(n)?.as_deref()
+        && x.is_point()
+    {
+        before.extend(x.range(i.def.key[n].1).0);
+        n += 1;
+    }
+    let (path, desc) = i.def.key.get(n)?;
+    if c.bound > n + 1 || before.len() > MAX_KEY / 2 || i.arrays.get(n).is_some_and(|a| *a != 0) || path.segs.iter().any(|s| crate::query::seg_index(s).is_some()) {
+        return None;
+    }
+    let branch = |m: &M| {
+        let mut ps = vec![];
+        preds(m.conjuncts(), &mut ps);
+        ps.iter().filter(|p| p.path == path.s && p.elem.is_none()).filter_map(|p| bounds(p.p, i.def.rule)).reduce(|a, b| both(a, &b))
+    };
+    // a page is asked for with a few branches, and to look at very many would take longer than it may save
+    let ors = all.iter().filter_map(|m| if let M::Or(v) = m { Some(v) } else { None }).filter(|v| v.len() <= 100);
+    let allowed = ors.filter_map(|v| Some(v.iter().map(branch).collect::<Option<Vec<_>>>()?.concat())).reduce(|a, b| both(a, &b))?;
+    let iv = match &c.fields[n] {
+        Some(own) => both(own.clone(), &allowed),
+        None => allowed,
+    };
+    if iv.is_empty() || iv.len() > 1000 {
+        return None;
+    }
+    let mut ranges: Vec<Range> = vec![];
+    let mut each: Vec<Range> = iv.iter().map(|x| x.range(*desc)).collect();
+    each.sort();
+    for (lo, hi) in each {
+        if lo.len().max(hi.len()) > MAX_KEY / 2 {
+            return None; // longer ones would have to be cut as the keys are
+        }
+        let (lo, hi) = ([&before[..], &lo].concat(), [&before[..], &hi].concat());
+        match ranges.last_mut() {
+            Some(l) if lo <= l.1 => l.1 = hi.max(std::mem::take(&mut l.1)),
+            _ => ranges.push((lo, hi)),
+        }
+    }
+    Some((n, iv, ranges))
 }
 /// How the documents are reached through an index.
 fn reach(b: Cand, w: &Want, all: &[M]) -> Access {
@@ -1515,8 +1579,8 @@ pub struct Shown {
     cells: Option<(Vec<String>, Option<u32>)>,
     pub ranges: Vec<Range>,
 }
-/// Works out again how `filter` narrows the keys that `key_doc` describes. `skip`: as in Access.
-pub fn shown(i: &Index, filter: &M, key_doc: &[u8], skip: usize) -> Shown {
+/// Works out again how `filter` narrows the keys that `key_doc` describes. `skip` and `read`, its ranges: as in Access.
+pub fn shown(i: &Index, filter: &M, key_doc: &[u8], skip: usize, read: &[Range]) -> Shown {
     fn values(m: &M, rule: Rule, out: &mut HashMap<Vec<u8>, V<'static>>) {
         let mut add = |v: &V| {
             let mut one = |e: &El| collation::under(rule, || out.insert(Iv::point(e).lo.0, V::new(e.t, e.v)));
@@ -1556,6 +1620,12 @@ pub fn shown(i: &Index, filter: &M, key_doc: &[u8], skip: usize) -> Shown {
     let mut ps = vec![];
     preds(filter.conjuncts(), &mut ps);
     let mut c = candidates(i, filter.conjuncts(), &ps, &[]).into_iter().find(|c| c.key_doc.as_deref().unwrap_or(&i.def.key_doc) == key_doc);
+    if let Some(c) = &mut c
+        && c.ranges != read
+        && let Some((n, iv, ranges)) = trim(c, filter.conjuncts()).filter(|t| t.2 == read)
+    {
+        (c.fields[n], c.ranges) = (Some(iv), ranges);
+    }
     // without a condition on the first field the whole index is read, unless it is skipped
     let mut fields = c.as_mut().map_or(vec![], |c| std::mem::take(&mut c.fields));
     fields = if fields.get(skip).is_some_and(Option::is_some) { fields } else { vec![] };
