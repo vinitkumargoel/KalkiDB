@@ -355,6 +355,8 @@ pub struct Cur {
     api: String,
     /// The collation it compares with.
     rule: Rule,
+    /// What a router tells the shards of how to read and write for it.
+    options: Vec<u8>,
     /// A document that didn't fit into the last batch.
     held: Vec<u8>,
 }
@@ -2385,6 +2387,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         txn: txn_number(cx.body),
         api: cx.api(),
         rule: collation::current(),
+        options: router::options(),
         held: vec![],
     });
     let c = o.begin_el(DOC, b"cursor");
@@ -2726,6 +2729,9 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.run.view = cur.view.clone();
     }
     collation::set(cur.rule);
+    if router::on() {
+        router::resume(&cur.options, cx.body);
+    }
     let c = o.begin_el(DOC, b"cursor");
     let a = o.begin_el(ARRAY, b"nextBatch");
     let more = cur.fill(cx, batch, wait.map(|w| w.as_millis() as i64), o)?;
