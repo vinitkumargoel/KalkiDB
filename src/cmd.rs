@@ -2734,7 +2734,8 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     // for a cursor that waits for more, the time limit is how long
     let wait = get(cx.body, b"maxTimeMS").and_then(|e| e.as_i64()).filter(|n| *n > 0).map(|n| Duration::from_millis(n as u64));
     if cur.waits {
-        cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
+        // with other members that rings those who wait, this command too, and happens after each flush anyway
+        cx.srv.repl.iter().filter(|r| !r.several()).for_each(|r| r.commit(cx.srv));
         cx.run.deadline = None;
         work::until(None); // or a moment's delay ends the cursor
     } else if let Some(left) = cur.left {
