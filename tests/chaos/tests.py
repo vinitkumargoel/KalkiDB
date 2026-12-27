@@ -1009,6 +1009,133 @@ def readers_that_the_log_overtakes(cx):
     return bad
 
 
+@test("Change streams")
+def a_short_wait_does_not_end_work(cx):
+    """maxAwaitTimeMS says how long to wait when there is nothing. While there is something to do, a cursor that waits takes the time it needs, at a router too."""
+    from shards import two_shards
+    rs, one, bad = cx.sharded(args=["--setParameter", "enableTestCommands=1"]), cx.set(1), []
+    c = rs.client()
+    two_shards(rs, c, "app.s")
+    c.app.s.insert_many([{"_id": i, "k": i} for i in range(-20, 30)])
+    slow = {"configureFailPoint": "failCommand", "mode": "alwaysOn", "data": {"failCommands": ["find", "aggregate"], "blockConnection": True, "blockTimeMS": 10}}
+    with c.app.s.watch(full_document="updateLookup", max_await_time_ms=50) as w:
+        w.try_next()
+        [admin(s.primary(), slow) for s in rs.sets[:2]]
+        c.app.s.update_many({}, {"$set": {"v": 1}})
+        got, end = [], time.time() + 20
+        try:
+            while len(got) < 50 and time.time() < end:
+                got += [e["fullDocument"] for e in [w.try_next()] if e]
+        except PyMongoError as e:
+            bad.append(f"the stream: {e}"[:200])
+        [admin(s.primary(), {**slow, "mode": "off"}) for s in rs.sets[:2]]
+    if not bad and sorted(d["_id"] for d in got if d["v"] == 1) != list(range(-20, 30)):
+        bad.append(f"the stream: {len(got)} events, {got[:3]}")
+    no = {"$expr": {"$eq": [{"$sum": {"$map": {"input": {"$range": [0, 200]}, "in": "$$this"}}}, "$i"]}}
+    for where, d in ("router", rs.routers[0].client().app), ("member", one.client().app):
+        d.create_collection("cap", capped=True, size=1 << 24)
+        d.cap.insert_many([{"i": -i} for i in range(20000)])
+        cur = d.command({"find": "cap", "filter": {"$or": [{"i": 0}, {"last": 1}, no]}, "tailable": True, "awaitData": True, "batchSize": 1})["cursor"]
+        try:
+            more = lambda: d.command({"getMore": cur["id"], "collection": "cap", "maxTimeMS": 1})["cursor"]["nextBatch"]
+            seen = more()
+            d.cap.insert_one({"last": 1})
+            end = time.time() + 5
+            while not seen and time.time() < end:
+                seen += more()
+            if [x.get("last") for x in seen] != [1]:
+                bad.append(f"the tailable cursor at a {where}: {seen[:3]}")
+        except PyMongoError as e:
+            bad.append(f"the tailable cursor at a {where}: {e}"[:200])
+    return bad
+
+
+@test("Change streams")
+def the_last_event_of_two_shards(cx):
+    """Both shards of an idle cluster have their last event at the same cluster time. A stream over them must give both at once, and not ask the shards without end."""
+    from shards import two_shards
+    theirs = os.path.isdir(cx.binary)
+    rs, bad = cx.sharded(args=["--setParameter", "periodicNoopIntervalSecs=1"] if theirs else []), []
+    c = rs.client()
+    two_shards(rs, c, "app.s")
+    c.app.s.insert_many([{"_id": i, "k": i} for i in range(-50, 50)])
+    on = [s.primary().client() for s in rs.sets]
+    asked = lambda: sum(x.admin.command("serverStatus")["opcounters"]["command"] for x in on)
+    written = lambda: sum(x.local["oplog.rs"].count_documents({"op": "n"}) for x in on)
+    a, w, slowest = asked(), written(), 0
+    for n in range(10):
+        with c.app.s.watch(max_await_time_ms=200) as s:
+            s.try_next()
+            time.sleep(1.02 - time.time() % 1)  # the times of a new second begin with 1 on both
+            c.app.s.update_many({}, {"$inc": {"v": 1}})
+            got, t0 = 0, time.time()
+            while got < 100 and time.time() - t0 < 3:
+                got += s.try_next() is not None
+            took = time.time() - t0
+        slowest = max(slowest, took)
+        if got < 100 or took > 1 and not theirs:
+            bad.append(f"update {n}: {got} of 100 events after {took:.1f} s")
+    a, w = asked() - a, written() - w
+    cx.note.append(f"{a} commands and {w} empty writes at the shards, {slowest * 1000:.0f} ms at most")
+    return bad + ([cx.note[-1]] if (a > 400 or w > 100) and not theirs else [])
+
+
+@test("Change streams")
+def who_waits_does_no_work(cx):
+    """Streams and tailable cursors wait at every member of a set and at a router, also for a shard that has lost its majority. None of the servers may be busy meanwhile."""
+    from shards import two_shards
+
+    def used(p):
+        with open(f"/proc/{p.process.pid}/stat") as f:
+            return sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+
+    def busy(what, servers, waits):
+        ts = [threading.Thread(target=w) for w in waits]
+        [t.start() for t in ts]
+        time.sleep(0.5)
+        a = [used(p) for p in servers]
+        time.sleep(2)
+        a = [(used(p) - x) / 2 for p, x in zip(servers, a)]
+        [t.join() for t in ts]
+        cx.note.append(f"{what}: {max(a):.2f} processors")
+        if max(a) > 0.25:
+            bad.append(f"{what}: {[round(x, 2) for x in a]} processors")
+    one, rs, bad = cx.set(3), cx.sharded(members=3), []
+    c, m = rs.client(w="majority"), one.client(w=3)
+    m.app.create_collection("cap", capped=True, size=1 << 20)
+    m.app.cap.insert_one({})
+    two_shards(rs, c, "app.cap")
+    c.app.cap.insert_many([{"_id": k, "k": k} for k in (-1, 1)])
+
+    def stream(at):
+        s = at.app.cap.watch(max_await_time_ms=3000)
+        s.try_next()
+        return s.try_next
+    ends = [p.client() for p in one.servers]
+    tail = lambda at, name="cap": lambda: list(at.app[name].find({}, cursor_type=pymongo.CursorType.TAILABLE_AWAIT).max_await_time_ms(3000))
+    busy("streams", one.servers, [stream(x) for x in ends])
+    busy("tailable cursors", one.servers, [tail(x) for x in ends])
+    for how in "primary", "secondary":
+        busy(f"a router with {how} reads", rs.servers, [stream(rs.routers[0].client(readPreference=how))])
+    c.app.create_collection("log", capped=True, size=1 << 20)
+    c.app.log.insert_one({})
+    t0 = time.time()
+    busy("a router's tailable cursor", rs.servers, [tail(rs.routers[0].client(), "log")])
+    if time.time() - t0 > 5:
+        bad.append(f"a tailable cursor at a router waited {time.time() - t0:.1f} s instead of 3")
+    # what happens on one shard has to wait for the other, which can't confirm anything
+    on = int(c.config.chunks.find_one({"min": {"k": 0}})["shard"][-1])
+    s, off = stream(rs.routers[0].client()), rs.sets[1 - on].secondaries()
+    [p.pause() for p in off]
+    c.app.cap.with_options(write_concern=WriteConcern(1)).update_one({"_id": 1, "k": 1}, {"$set": {"v": 1}})
+    busy("a shard without a majority", [p for p in rs.servers if p not in off], [s])
+    [p.resume() for p in off]
+    end = time.time() + 20
+    while not (e := s()) and time.time() < end:
+        pass
+    return bad + ([] if e else ["the event that had to wait never came"])
+
+
 # ---- waiting for transactions
 @test("Transactions")
 def writes_wait_for_transactions(cx):

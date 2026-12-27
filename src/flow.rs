@@ -296,18 +296,21 @@ impl Flow {
     fn pace(&mut self) -> Res<()> {
         let Some(ts) = self.arms.iter().filter(|a| a.head().is_some()).map(Arm::next).min().map(|t| t.ts) else { return Ok(()) };
         for a in self.arms.iter_mut().filter(|a| a.head().is_none() && a.upto.ts <= ts && a.paced.is_none()) {
-            let d = doc(|o| {
-                o.raw(TS, b"_pace", &ts.to_le_bytes());
-                router::put_common(o, "admin");
-            });
+            let ask = |wait| {
+                doc(|o| {
+                    o.raw(TS, b"_pace", &ts.to_le_bytes());
+                    o.i32("wait", wait);
+                    router::put_common(o, "admin");
+                })
+            };
             // a member that only copies has to hear from the primary
             if let Ok(p) = a.set.primary(Instant::now())
                 && p != a.host
-                && let Ok(s) = a.set.send(&p, &d, &[])
+                && let Ok(s) = a.set.send(&p, &ask(0), &[])
             {
                 let _ = s.answer(Duration::from_secs(2));
             }
-            if let Ok(s) = a.set.send(&a.host, &d, &[]) {
+            if let Ok(s) = a.set.send(&a.host, &ask(100), &[]) {
                 s.watch();
                 a.paced = Some(s);
             }
