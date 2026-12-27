@@ -520,10 +520,12 @@ fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(
     let (before, after) = (&i.def.key[..w.at], &i.def.key[w.at + 1..]);
     let has_array = |path: &str| i.paths.iter().any(|a| path == &**a || path.strip_prefix(&**a).is_some_and(|r| r.starts_with('.')));
     let mut tried: Vec<&str> = vec![];
-    // documents have no key of their own, only what is in them has
+    // documents have no key of their own, only what is in them has; an array would be looked for by its first item
+    let inner = |v: &V| v.t == DOC || v.t == ARRAY && iter(&v.b).next().is_some_and(|x| x.t == DOC);
     let whole = |p: &P| match p {
+        P::Cmp(Cmp::Eq, v) => inner(v),
         P::Cmp(_, v) => v.t == DOC,
-        P::In(v, _) => v.iter().any(|v| v.t == DOC),
+        P::In(v, _) => v.iter().any(inner),
         P::Type(t) => t.contains(&DOC),
         _ => false,
     };
@@ -539,7 +541,8 @@ fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(
         }
         tried.push(&p.path);
         // what is asked of the items of an array is not asked of what is missing
-        let inside = |x: &Pred| x.elem.is_some_and(|e| e.1 == path.segs.len());
+        let deep = path.segs.len();
+        let inside = |x: &Pred| x.elem.is_some_and(|e| e.1 == deep);
         let mine = || ps.iter().filter(|x| x.path == p.path && (!x.p.test(&El::MISSING) || inside(x)));
         let point = |s: &[u8]| {
             let mut k = vec![];
@@ -563,7 +566,9 @@ fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(
         key.push((path, i.def.key[w.at].1));
         key.extend_from_slice(after);
         let arrays = has_array(&p.path);
-        let ps: Vec<Pred> = ps.iter().filter(|x| x.path != p.path || !whole(x.p)).cloned().collect();
+        // an item without the field has no key either, not even null
+        let missed = |x: &Pred| arrays && x.p.test(&El::MISSING) && !inside(x);
+        let ps: Vec<Pred> = ps.iter().filter(|x| x.path != p.path || !whole(x.p) && !missed(x)).cloned().collect();
         if let Some(mut c) = candidate(i, &key, Some((paths, arrays)), 0, all, &ps, sort) {
             if c.bound <= w.at && !c.ranges.is_empty() {
                 continue; // a field before the path is free, so the path narrows nothing
