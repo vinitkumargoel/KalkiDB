@@ -2,8 +2,9 @@
 import collections, os, random, re, shutil, subprocess, sys, threading, time
 from bson import Int64
 from pymongo.errors import OperationFailure, PyMongoError
+from pymongo.write_concern import WriteConcern
 import load
-from cluster import Far, Lost, Server, key_file
+from cluster import Far, Lost, Server, Wire, key_file
 from load import TROUBLE
 from tests import admin, test
 
@@ -167,6 +168,18 @@ def failovers_while_members_copy(cx):
     return cx.storm(rs, trouble, watch=3, every=(1, 4), pause=0.005)
 
 
+def apart(rs, trip):
+    """Moves the members of a set away from each other. Returns the address of each."""
+    far = {s: Far(s, trip) for s in rs.servers}
+    for s in rs.servers:
+        for x in rs.servers:
+            if x is not s:
+                rs.net.link(s, far[x])
+    reconfig(rs, lambda c: [m.update(host=next(f.address for s, f in far.items() if s.address == m["host"])) for m in c["members"]] and None)
+    rs.wait_healthy()
+    return far
+
+
 COPIED = 150  # small collections, each of which takes a new member a round trip
 
 
@@ -182,11 +195,8 @@ class Busy:
         c.many.c0.create_index("n")
         c.many.big.insert_many([{"_id": i, "n": 0, "p": "x" * 1000} for i in range(ballast)])
         self.ballast = ballast
-        for s in self.rs.servers if trip else []:
-            self.far[s] = Far(s, trip)
         if trip:
-            reconfig(self.rs, lambda c: [m.update(host=next(f.address for s, f in self.far.items() if s.address == m["host"])) for m in c["members"]] and None)
-            self.rs.wait_healthy()
+            self.far = apart(self.rs, trip)
         self.threads = [threading.Thread(target=self.write, args=(k,), daemon=True) for k in range(writers)]
         [t.start() for t in self.threads]
 
@@ -714,3 +724,134 @@ def a_moment_shows_nothing_undone(cx):
         rs.net.heal()
     cx.note.append(f"{n} rounds: {dict(seen)}")
     return bad
+
+
+OPEN = 1 << 16  # the flag of a message that may get several answers
+
+
+@test("Replication")
+def a_question_for_records_stays_open(cx):
+    """News of the commit point alone leaves a member's question open, if it asked for that. Records end it, the end of its time, and an old primary answers it too."""
+    if os.path.isdir(cx.binary):
+        cx.note.append("only our members ask in this way")
+        return []
+    rs, bad = cx.set(3), []
+    c = rs.client(w="majority").app.c
+    c.insert_one({"_id": 0})
+    p = rs.wait_healthy()
+    w = Wire(p.port, timeout=5)
+
+    def ask(after, wait, flags=OPEN, known=Int64(0)):
+        return w.run({"_pullRecords": 1, "id": Int64(99), "term": Int64(0), "after": after, "skip": Int64(0), "known": known, "wait": Int64(wait), "$db": "admin"}, flags)
+
+    def judge(what, r, recs, more):
+        if not r.get("ok") or r.get("verdict") or bool(r["recs"]) != recs or w.more != more:
+            bad.append(f"{what}: {'more to come' if w.more else 'no more to come'}, {str(r)[:300]}")
+
+    def silent(what):
+        w.sock.settimeout(0.5)
+        try:
+            bad.append(f"{what}: another answer, {str(w.run())[:200]}")
+        except Lost:
+            pass
+        w.sock.settimeout(5)
+    end = admin(p, "replSetGetStatus")["optimes"]["appliedOpTime"]
+    judge("without the flag", ask(end, 3000, 0), False, False)
+    judge("without a wait", ask(end, 0), False, False)
+    silent("a plain question")
+    judge("news", ask(end, 3000), False, True)
+    silent("nothing new")
+    c.insert_one({"_id": 1})
+    r = w.run()
+    judge("records", r, True, False)
+    silent("after records")  # not even that they are committed
+    end = r["last"]
+    judge("the same connection", ask(end, 300), False, True)
+    t = time.time()
+    judge("the end of its time", w.run(), False, False)
+    if not 0.1 < time.time() - t < 2:
+        bad.append(f"its time of 0.3 s ended after {time.time() - t:.2f} s")
+    judge("a place that isn't there", {**(r := ask({**end, "t": Int64(77)}, 3000)), "verdict": None if r.get("verdict") == "behind" else "none"}, False, False)
+    # whoever was asked is no longer primary when the answer comes
+    judge("before the step-down", ask(end, 30000), False, True)
+    admin(p, "replSetStepDown", 5, force=True)
+    q = rs.primary(among=[s for s in rs.servers if s is not p])
+    q.client(w="majority").app.c.insert_one({"_id": 2})
+    r = w.run()
+    judge("after the step-down", r, True, False)
+    if r["last"]["t"] <= end["t"]:
+        bad.append(f"after the step-down: still in term {r['last']['t']}")
+    w.close()
+    rs.wait_healthy()
+    return bad + load.same_everywhere(rs)
+
+
+@test("Replication")
+def the_next_write_finds_a_question(cx):
+    """Members far from each other: one majority write after the other takes one round trip each, not two, also after the primary has stepped down while it had questions."""
+    trip, n, bad = 0.05, 20, []
+    rs = cx.set(3)
+    far = apart(rs, trip)
+    time.sleep(1)  # until they know how far away they are
+    for turn in range(3):
+        p = rs.wait_healthy()
+        c = p.client().app.get_collection("c", write_concern=WriteConcern("majority"))
+        c.insert_one({"turn": turn})
+        time.sleep(4 * trip)
+        before, took = far[p].pulls, []
+        for i in range(n):
+            t = time.time()
+            c.insert_one({"turn": turn, "i": i})
+            took.append(time.time() - t)
+        pulls, mid = (far[p].pulls - before) / n / 2, sorted(took)[n // 2]
+        cx.note.append(f"{mid / trip:.2f} round trips, {pulls:.2f} questions of each member for a write")
+        if not os.path.isdir(cx.binary) and (pulls > 1.4 or mid > 1.6 * trip):
+            bad.append(f"turn {turn}: a write took {mid / trip:.2f} round trips and {pulls:.2f} questions of each member")
+        admin(p, "replSetStepDown", 3, force=True)
+        if rs.primary(among=[s for s in rs.servers if s is not p]).raw({"insert": "c", "documents": [{"after": turn}], "writeConcern": {"w": "majority", "wtimeout": 5000}}, "app").get("writeConcernError"):
+            bad.append(f"turn {turn}: no majority within 5 s after the step-down")
+    rs.wait_healthy()
+    return bad + load.same_everywhere(rs)
+
+
+@test("Replication")
+def an_old_primary_whose_questions_take_long(cx):
+    """It has a write that is to be undone, and reports how far it is long before it hears that its records differ. It must not take the write for committed."""
+    # (one of the other two can't be elected: when both stand at once and the third doesn't answer, they can keep each other from it for long)
+    rs, bad, reads = cx.set(3, members=[{}, {}, {"priority": 0}]), [], 0
+    far = apart(rs, 0.01)
+    for turn in range(3):
+        old, c = rs.wait_healthy(), f"c{turn}"
+        rest = [s for s in rs.servers if s is not old]
+        old.raw({"insert": c, "documents": [{"_id": "sure"}], "writeConcern": {"w": "majority"}}, "app")
+        time.sleep(0.3)
+        rs.net.split([old], [far[s] for s in rest])
+        rs.net.split(rest, [far[old]])
+        old.raw({"insert": c, "documents": [{"_id": "undone"}], "writeConcern": {"w": 1}}, "app")
+        new = rs.primary(among=rest)
+        time.sleep(1.2)
+        new.raw({"insert": c, "documents": [{"_id": "new"}], "writeConcern": {"w": "majority"}}, "app")
+        for s in rest:
+            far[s].slow = 1
+        rs.net.heal()
+        end, ids = time.time() + 20, []
+        while "new" not in ids and time.time() < end:
+            try:
+                r = old.raw({"find": c, "readConcern": {"level": "majority"}, "maxTimeMS": 300, **SECONDARY}, "app")
+            except (Lost, OSError):
+                continue  # it starts over
+            ids = [d["_id"] for d in r["cursor"]["firstBatch"]] if r.get("ok") else []
+            reads += bool(ids)
+            time.sleep(0.005)
+            if "undone" in ids:
+                bad.append(f"turn {turn}: a majority read shows the write that is to be undone")
+                break
+        for s in rest:
+            far[s].slow = 0
+        if not bad and "new" not in ids:
+            bad.append(f"turn {turn}: the old primary did not catch up within 20 s")
+        if bad:
+            break
+    cx.note.append(f"{reads} reads")
+    rs.wait_healthy()
+    return bad + load.same_everywhere(rs)

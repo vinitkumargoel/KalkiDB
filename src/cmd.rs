@@ -726,17 +726,20 @@ pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list
 }
 type Parsed<'a> = (&'a [u8], Vec<(&'a str, &'a [u8])>);
 const CHECKSUM: u32 = 1;
-const MORE_TO_COME: u32 = 2;
-const EXHAUST: u32 = 1 << 16;
+pub const MORE_TO_COME: u32 = 2;
+pub const EXHAUST: u32 = 1 << 16;
 /// Flags in the lower half change what a message means, so one we don't know can't be passed over.
 const REQUIRED: u32 = 0xFFFF;
 
 /// The message that a client would send after this reply, when it is one that goes on without asking: the next getMore of a cursor
-/// that has more, or, after a hello that waits for news, one that knows this reply's topology version.
+/// that has more, or, after a hello that waits for news, one that knows this reply's topology version. Another member that waits for
+/// records goes on waiting when all it got is a newer commit point: a write that comes next then finds it here.
 fn once_more(body: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
     let more = iter(body).next().is_some_and(|e| e.key == b"getMore") && get_path(&reply[21..], b"cursor.id").is_some_and(|e| e.as_i64() != Some(0));
     let seen = get(&reply[21..], b"topologyVersion").filter(|_| opt_int(body, "maxAwaitTimeMS", 0) > 0);
-    let seen = if more { El::MISSING } else { seen? };
+    let safe = crate::pull::only_news(body, &reply[21..]).map(|s| V::i64(s as i64));
+    let safe = safe.as_ref().map(|v| El { key: b"known", ..v.el() });
+    let seen = if more { El::MISSING } else { seen.or(safe)? };
     let mut m = [&[0; 4], &reply[4..8], &[0; 4], &2013u32.to_le_bytes(), &EXHAUST.to_le_bytes()].concat();
     m.push(0);
     let d = m.begin();

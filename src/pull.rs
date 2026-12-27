@@ -20,6 +20,8 @@ const BATCH: usize = 4 << 20;
 const LOG_EVERY: Duration = Duration::from_secs(1);
 /// Records at the end of the log that are compared at once to find the last common one.
 const COMPARE: usize = 100_000;
+/// Milliseconds to another member from which on questions to it stay open, see `ask_for`. Test builds do it with all.
+const FAR: i64 = if cfg!(feature = "tiny-segments") { 0 } else { 1 };
 /// Behind records on their way: kind (and whether more of its group follow), collection, record id, sizes of document and trailer.
 const HEAD: usize = 20;
 
@@ -193,6 +195,14 @@ pub fn pull(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
+/// The commit point in an answer to `pull` that has nothing else to tell. The member that gets it is still where it was, so its
+/// next request would differ in nothing but that.
+pub fn only_news(body: &[u8], reply: &[u8]) -> Option<u64> {
+    let asked = iter(body).next().is_some_and(|e| e.key == b"_pullRecords") && opt_int(body, "wait", 0) > 0;
+    let none = asked && get(reply, b"verdict").is_none() && get(reply, b"recs").is_some_and(|e| e.v.len() == 5);
+    let safe = none.then(|| opt_int(reply, "safe", 0) as u64)?;
+    (safe > opt_int(body, "known", 0) as u64).then_some(safe)
+}
 /// Finds the newest of the given records that is here too.
 pub fn common(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     repl(cx)?;
@@ -353,9 +363,10 @@ impl Repl {
     /// Asks for the records after a place. While it waits it looks whether it should stop: `moves` has changed since.
     #[allow(clippy::too_many_arguments)]
     fn ask_for(&self, srv: &Server, moves: Option<u64>, me: i64, p: &mut Peer, after: &Stamp, skip: usize, wait: Duration) -> Res<Vec<u8>> {
-        let (term, limit) = {
+        let (term, limit, far) = {
             let st = self.lock();
-            (st.kept.term, st.timeout())
+            let from = st.source.as_ref().and_then(|h| st.others.iter().find(|x| x.host == *h));
+            (st.kept.term, st.timeout(), from.is_some_and(|x| x.ping >= FAR))
         };
         let body = oplog::doc(|o| {
             o.i32("_pullRecords", 1);
@@ -367,7 +378,10 @@ impl Repl {
             o.i64("wait", wait.as_millis() as i64);
             o.str("$db", "admin");
         });
-        let d = p.call_while(&body, wait + limit, &|| moves.is_none_or(|m| self.moves.load(Acquire) == m) && !srv.quit.load(Acquire))?;
+        // A source a millisecond or more away goes on waiting for records after a mere word of the commit point: what it was asked
+        // still holds, as no record has come since. Nearby that saves nothing, and more writes go together without it.
+        let go = || moves.is_none_or(|m| self.moves.load(Acquire) == m) && !srv.quit.load(Acquire);
+        let d = if p.more || far && !wait.is_zero() { p.call_more(&body, wait + limit, &go) } else { p.call_while(&body, wait + limit, &go) }?;
         let mut st = self.lock();
         st.see_term(self, srv, opt_int(&d, "term", -1));
         // a member that sees the primary is as good as the primary
