@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 /// Bytes of records in one answer, about.
 const BATCH: usize = 4 << 20;
+/// How long a first copy goes on before it gets the log as well, if it has not got so many bytes before.
+const LOG_EVERY: Duration = Duration::from_secs(1);
 /// Records at the end of the log that are compared at once to find the last common one.
 const COMPARE: usize = 100_000;
 /// Behind records on their way: kind (and whether more of its group follow), collection, record id, sizes of document and trailer.
@@ -644,17 +646,26 @@ impl Repl {
             }
         };
         let mut n = 0;
+        // the log comes now and then, as after each of many small collections it would take as long as they do
+        let (mut drained, mut fresh) = (Instant::now(), 0);
         let r = (|| {
             for e in get(cat, b"colls").iter().flat_map(|a| a.items()) {
                 let (id, mut from) = (opt_int(e.v, "id", 0), -1);
                 loop {
+                    // Never ask for this ahead, while records of the log are on their way or not yet written. Of a document's records
+                    // the last one in the files wins, so a copy from before a change, written behind it, undoes the change, and
+                    // nothing notices: a version that sent its requests ahead lost data in this way.
                     let d = ask(p, id, from)?;
                     for r in get_recs(recs_of(&d)?)? {
                         db.log.keep(PUT, r.coll, r.rid, r.data)?;
                         n += 1;
                     }
                     upto = get_stamp(&d, "last");
-                    drain(p, &upto)?;
+                    fresh += d.len();
+                    if fresh >= BATCH || drained.elapsed() >= LOG_EVERY {
+                        drain(p, &upto)?;
+                        (drained, fresh) = (Instant::now(), 0);
+                    }
                     from = opt_int(&d, "next", -1);
                     if from < 0 {
                         break;

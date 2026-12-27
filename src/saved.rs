@@ -404,7 +404,9 @@ fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: us
             return Err("an index lacks a key");
         }
     }
+    let mut asked = crate::log::Asked::default();
     for &rid in changed {
+        d.ids.off(rid).iter().for_each(|&off| asked.ask(log, off));
         // An error here is one for build() to tell of.
         let Some(Ok(k)) = d.doc(log, rid).map(|x| i.keys(x)) else { return Ok(None) };
         if i.def.unique && k.v.iter().any(|k| !i.holders(k).is_empty()) {
@@ -421,7 +423,12 @@ fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: us
 fn tested(d: &Data, log: &Log, all: &HashMap<usize, Index>) -> bool {
     let step = (d.ids.len() / TESTED).max(1);
     let mut b = vec![];
-    (0..d.ids.len()).step_by(step).map(|p| d.ids.at(p as i64)).all(|rid| {
+    let some: Vec<u32> = (0..d.ids.len()).step_by(step).map(|p| d.ids.at(p as i64)).collect();
+    // from the disk in one go, which takes far less time than one after the other
+    let mut want = vec![];
+    some.iter().for_each(|r| _ = d.lacks(log, [*r].into_iter(), &mut want));
+    crate::log::fetch(&mut want);
+    some.into_iter().all(|rid| {
         let Some(doc) = d.doc(log, rid) else { return true };
         let found = d.loose || get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
         found

@@ -343,7 +343,8 @@ fn catalog(srv: &Server, all: bool, v: &mut HashMap<&str, V<'static>>) -> Res<()
 }
 /// One counter, of all threads together.
 pub fn count(srv: &Server, what: usize) -> u64 {
-    srv.retired.0[what].load(Relaxed) + srv.stats.lock().unwrap().iter().map(|s| s.0[what].load(Relaxed)).sum::<u64>()
+    let all = srv.stats.lock().unwrap(); // first: a thread that ends now moves its counts to `retired` under this lock
+    srv.retired.0[what].load(Relaxed) + all.iter().map(|s| s.0[what].load(Relaxed)).sum::<u64>()
 }
 /// How often these commands ran.
 pub fn ran(srv: &Server, names: &[&str]) -> u64 {
