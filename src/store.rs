@@ -2303,6 +2303,8 @@ impl Data {
     #[cold]
     fn remember(&mut self, log: &Log, f: impl FnOnce(&mut Extra)) {
         let x = self.extra.get_or_insert_default();
+        // what came before an index was complete has not been compared with its keys
+        self.idx.iter_mut().chain(self.by_id.as_deref_mut()).filter(|i| i.done() && i.from == u64::MAX).for_each(|i| i.from = x.last());
         f(x);
         if x.long() {
             self.trim(log);
@@ -2503,6 +2505,7 @@ impl Data {
         let p = put(PUT, rid, doc)?;
         self.busy = true;
         self.ids.moved(rid, p.off);
+        let moves = !change.is_empty();
         let mut change = change.into_iter().peekable();
         let mut freed = vec![];
         for (n, i) in self.trees(rid).enumerate() {
@@ -2528,6 +2531,9 @@ impl Data {
         if p.keep {
             self.remember(log, |x| {
                 x.replaced(rid, p.ts, old_off);
+                if moves {
+                    x.moved(rid, p.ts);
+                }
                 freed.into_iter().for_each(|k| x.freed(k, p.ts));
             });
         }
@@ -2606,8 +2612,8 @@ impl Data {
             // an empty index can forget what it once held
             for i in self.trees(0) {
                 let def = std::mem::replace(&mut i.def, id_def());
-                let (uses, since, upto, born) = (i.uses.load(Relaxed), i.since, i.upto, i.born);
-                *i = Index { uses: AtomicU64::new(uses), since, upto, born, ..Index::new(def) };
+                let (uses, since, upto, born, from) = (i.uses.load(Relaxed), i.since, i.upto, i.born, i.from);
+                *i = Index { uses: AtomicU64::new(uses), since, upto, born, from, ..Index::new(def) };
             }
         }
         self.ver += 1;
@@ -2615,6 +2621,7 @@ impl Data {
         if p.keep {
             self.remember(log, |x| {
                 x.replaced(rid, p.ts, off);
+                x.moved(rid, p.ts);
                 x.removed(hash, rid, p.ts);
                 freed.into_iter().chain([id_key]).for_each(|k| x.freed(k, p.ts));
             });

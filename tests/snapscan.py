@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reads in transactions and at older moments, compared with a simple model: a copy of the collection from when the snapshot was
 taken, with the transaction's own changes made to it. Meanwhile other clients insert, change and remove documents, now and then
-all of them. Half of the collections are capped, so that their oldest documents go.
+all of them. Half of the collections are capped, so that their oldest documents go. Every other round has indexes of all kinds, some
+made after the snapshot was taken: they must find what a scan of the same snapshot finds.
 
 Usage: snapscan.py <port of a replica set's primary> [seconds] [seed]
 """
@@ -177,9 +178,183 @@ def look(docs, w, **how):
     same("sort by _id", list(db.c.find({}, **how).sort("_id", 1)), want)
 
 
+INDEXES = [([("a", 1)], {}), ([("a", -1), ("b", 1)], {}), ([("b", 1), ("a", 1), ("_id", 1)], {}), ([("a", 1)], {"sparse": True}), ([("b", 1)], {"partialFilterExpression": {"a": {"$gte": 5}}}), ([("$**", 1)], {}),
+           ([("w.$**", 1)], {}), ([("t", "text")], {}), ([("g", "2dsphere")], {}), ([("b", "hashed")], {}), ([("w.x", 1), ("a", 1)], {}), ([("u", 1)], {"unique": True}), ([("a", 1)], {"collation": {"locale": "en", "strength": 2}})]
+WORDS = ["red", "green", "blue", "grey"]
+
+
+def value():
+    return R.choice([R.randrange(12), R.randrange(12), float(R.randrange(12)), [R.randrange(12) for _ in range(R.randrange(4))], R.choice(WORDS), R.choice(WORDS).upper(), None])
+
+
+class Indexed:
+    """A collection with indexes of many kinds, some of which come and go."""
+    def __init__(self):
+        db.drop_collection("i")
+        self.c, self.next, self.n, self.mine = db.i, 0, 0, set()
+        self.insert(R.choice([5, 300, 1200]))
+        for _ in range(R.randrange(1, 5)):
+            self.index()
+
+    def index(self):
+        old = [i for i in self.c.index_information() if i != "_id_"]
+        if len(old) > 4 or old and R.random() < .2:
+            return self.c.drop_index(R.choice(old), maxTimeMS=300)
+        keys, options = R.choice(INDEXES)
+        self.n += 1
+        try:
+            # some have the name of one that is gone, and other keys
+            self.c.create_index(keys, name=R.choice(["x", f"i{self.n}"]), maxTimeMS=300, **options)
+        except OperationFailure as e:
+            if e.code not in (50, 67, 85, 86):
+                raise
+
+    def doc(self, i):
+        d = {"_id": i, "b": R.randrange(6), "n": 0, "u": R.choice([i, float(i)]), "t": " ".join(R.sample(WORDS, 2)), "g": [R.randrange(-20, 20), R.randrange(-20, 20)], "w": {"x": R.randrange(9), "y": R.randrange(9)}}
+        return d if R.random() < .2 else {**d, "a": value()}
+
+    def insert(self, n, **how):
+        gone = set(R.sample(range(self.next), min(4, self.next))) - set(self.c.distinct("_id")) - self.mine if not how else []
+        self.next += n
+        if how:
+            self.mine.update(range(self.next - n, self.next))  # which others do not see
+        self.c.insert_many([self.doc(i) for i in [*gone, *range(self.next - n, self.next)]], **how)
+
+    def write(self, own=False, **how):
+        """Most changes leave all keys as they are. A transaction keeps to every fifth document, which others leave alone."""
+        k, a = R.random(), R.randrange(self.next)
+        some = {"_id": {"$gte": a, "$lt": a + R.choice([1, 30, 2000]), "$mod": [5, 0]} if own else {"$gte": a, "$lt": a + R.choice([1, 30, 2000]), "$not": {"$mod": [5, 0]}}}
+        if k < .4:
+            self.c.update_many(some, {"$inc": {"n": 1}}, **how)
+        elif k < .5:
+            self.c.update_many(some, [{"$set": {"a": {"$cond": [{"$isNumber": "$a"}, {"$toDouble": "$a"}, "$a"]}}}], **how)  # the same key for another value
+        elif k < .7:
+            field = R.choice(["a", "b", "w.x", "t", "g", "u"])
+            new = {"a": value(), "b": R.randrange(6), "w.x": R.randrange(9), "t": R.choice(WORDS), "g": [R.randrange(-20, 20), 0], "u": -R.randrange(1, 1 << 40)}[field]
+            (self.c.update_one if field == "u" else self.c.update_many)(some, {"$set": {field: new}}, **how)
+        elif k < .75:
+            self.c.update_many(some, {"$unset": {"a": 1}}, **how)
+        elif k < .85:
+            self.c.delete_many(some, **how)
+        elif k < .88 and not own:
+            self.c.delete_many({"_id": {"$not": {"$mod": [5, 0]}}})
+        elif k < .95:
+            self.insert(R.choice([1, 50]), **how)
+        elif not own:
+            self.index()
+
+
+def query():
+    a, b, x = R.randrange(12), R.randrange(6), R.randrange(9)
+    parts = [{"a": a}, {"a": {"$gte": a}}, {"a": {"$gte": a, "$lt": a + 3}}, {"a": {"$in": [a, R.choice(WORDS), None]}}, {"a": R.choice(WORDS)}, {"a": {"$exists": True}}, {"b": b}, {"b": {"$gt": b}}, {"b": b, "a": {"$gte": 5}}, {"w.x": x}, {"w.y": {"$lt": x}}, {"n": 0}, {"n": {"$gte": 1}},
+             {"g": {"$geoWithin": {"$centerSphere": [[a, b], .1]}}}, {"u": {"$lt": a * 9}}, {"$or": [{"a": a}, {"w.x": x}]}, {"$or": [{"b": b}, {"_id": a}]}, {"a": {"$ne": a}}, {"_id": {"$gt": a * 30}}]
+    return {"$and": R.sample(parts, R.choice([1, 1, 2]))}
+
+
+def by_index(c, was, words, **how):
+    """What indexes find in a snapshot. `was`: all that is in it."""
+    plain = lambda docs: sorted(map(repr, docs))
+    same("a scan", plain(c.find({}, **how).hint([("$natural", 1)])), plain(was))
+    for _ in range(4):
+        q = query()
+        scan = lambda *p: c.find(q, *p, **how).hint([("$natural", 1)])
+        found = list(scan())
+        same(f"find {q}", plain(c.find(q, **how)), plain(found))
+        same(f"count {q}", c.count_documents(q, **how), len(found))
+        order = R.choice([[("a", 1), ("_id", 1)], [("b", -1), ("a", -1), ("_id", -1)], [("_id", 1)], [("w.x", 1), ("_id", 1)]])
+        n = R.choice([0, 0, 5])
+        same(f"find {q} sorted by {order}", list(map(repr, c.find(q, **how).sort(order).limit(n))), list(map(repr, scan().sort(order).limit(n))))
+        # b is always there, so an index may answer without the documents
+        q = {"$and": [q, {"b": {"$gte": 0}}]}
+        only = {"_id": 0, "b": 1}
+        same(f"find only b by {q}", plain(c.find(q, only, **how)), plain(scan(only)))
+        q = {"a": {"$gte": R.randrange(12)}, "b": R.randrange(6)}
+        only = {"_id": 0, "a": 1, "b": 1}
+        order = lambda docs: sorted(repr(sorted(d.items())) for d in docs)
+        same(f"find only a and b by {q}", order(c.find(q, only, **how)), order(scan(only)))
+    w = R.choice(WORDS)
+    case = {"locale": "en", "strength": 2}
+    same(f"find {w} or {w.upper()}", plain(c.find({"a": w}, **how).collation(case)), plain(c.find({"a": w}, **how).collation(case).hint([("$natural", 1)])))
+    if words:
+        same(f"find the text {w}", plain(c.find({"$text": {"$search": w}}, **how)), plain(d for d in was if w in d["t"].split()))
+
+
+def beside_indexes():
+    w = Indexed()
+    own = R.random() < .6
+    with client.start_session(snapshot=not own) as s:
+        if own:
+            s.start_transaction()
+        c, cursors = w.c, []
+        was = list(c.find({}, session=s).hint([("$natural", 1)]))
+        words = any(i.get("textIndexVersion") for i in c.index_information().values())
+        for _ in range(12):
+            for _ in range(R.randrange(4)):
+                try:
+                    w.write()
+                except OperationFailure as e:
+                    if e.code not in (11000, 50):
+                        raise
+            if own and R.random() < .3:
+                w.write(True, session=s)
+                was = list(c.find({}, session=s).hint([("$natural", 1)]))
+                cursors = []
+            by_index(c, was, words and any(i.get("textIndexVersion") for i in c.index_information().values()), session=s)
+            if R.random() < .5:
+                q = query()
+                cur = c.find(q, session=s, batch_size=R.choice([2, 40]))
+                cursors.append((q, cur, [d for _, d in zip(range(R.randrange(1, 60)), cur)], list(c.find(q, session=s).hint([("$natural", 1)]))))
+            elif cursors:
+                q, cur, got, want = cursors.pop(0)
+                try:
+                    got += cur
+                except OperationFailure as e:
+                    if e.code != 175:  # its index is gone
+                        raise
+                    continue
+                same(f"a cursor for {q}", sorted(map(repr, got)), sorted(map(repr, want)))
+
+
+def index_made_later():
+    """An index that was made after others changed its field knows nothing of what a snapshot from before sees there."""
+    for n in 10, 3000:
+        db.drop_collection("later")
+        c = db.later
+        c.insert_many([{"_id": i, "k": i, "z": 0} for i in range(n)])
+        with client.start_session(snapshot=True) as s:
+            c.find_one({"_id": 1}, session=s)
+            c.update_many({}, {"$inc": {"k": 10000}})
+            c.create_index("k")
+            for _ in range(3):
+                same("find by a later index", list(c.find({"k": {"$lt": 5}}, session=s).hint("k_1")), [{"_id": i, "k": i, "z": 0} for i in range(5)])
+                c.update_many({"_id": {"$gt": 5}}, {"$inc": {"z": 1}})
+
+
+def reads_little():
+    """Changes by others that leave the keys alone must not be gone through for each find by an index."""
+    looked = lambda: client.admin.command("serverStatus")["metrics"]["queryExecutor"]["scannedObjects"]
+    db.drop_collection("little")
+    c = db.little
+    c.create_index("k")
+    c.insert_many([{"_id": i, "k": i, "n": 0} for i in range(5000)])
+    with client.start_session() as s, s.start_transaction():
+        c.find_one({"_id": 1}, session=s)
+        c.update_many({}, {"$inc": {"n": 1}})
+        c.insert_many([{"_id": i, "k": i, "n": 0} for i in range(5000, 7000)])
+        before = looked()
+        for i in range(20):
+            same("find by an index", list(c.find({"k": i}, session=s)), [{"_id": i, "k": i, "n": 0}])
+        n = looked() - before
+        if n > 1000:
+            sys.exit(f"20 finds by an index in a transaction looked at {n} documents")
+
+
 end, rounds = time.time() + seconds, 0
 try:
+    index_made_later()
+    reads_little()
     while time.time() < end:
+        beside_indexes()
         w = World(R.choice([0, 5, 600, 3000]))
         rounds += 1
         for _ in range(60):
@@ -206,4 +381,4 @@ try:
         look(w.now, w)
 except OperationFailure as e:
     sys.exit(f"seed {seed}: {e}")
-print(f"seed {seed}: {rounds} collections, {checks} answers as expected")
+print(f"seed {seed}: {rounds * 2} collections, {checks} answers as expected")

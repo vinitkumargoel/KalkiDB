@@ -186,6 +186,8 @@ impl At {
 struct Past {
     given: Vec<u64>,
     rest: Option<std::vec::IntoIter<u32>>,
+    /// Those of them that a walk through indexes has come by.
+    met: HashSet<u32>,
     /// Seen::span() when a scan began, as record ids: it looks at every changed record, and places move in a capped collection.
     span: (u32, u32),
 }
@@ -294,15 +296,18 @@ impl Scan {
     }
     /// Looks at up to CHUNK entries under one lock, passing each match on until f says stop.
     fn step(&mut self, c: &Coll, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
-        let Some(v) = run.view.clone() else { return self.walk(d, log, m, run, f) };
+        let Some(v) = run.view.clone() else { return self.walk(d, log, m, None, run, f) };
         let over = v.txn.as_ref().and_then(|t| t.over(c.id));
         let seen = Seen { d, log, ts: v.snap.ts, over: over.as_deref() };
         if let [Access::Ids(_) | Access::Scan { .. } | Access::Records(_)] = &self.access[..] {
             return self.walk_seen(&seen, m, run, f);
         }
         if self.past.rest.is_none() {
+            let by_index = self.access.iter().all(|a| matches!(a, Access::Index { .. }));
             let mut past = std::mem::take(&mut self.past);
-            let r = self.walk(d, log, m, run, &mut |rid, doc, run| {
+            let mut met = std::mem::take(&mut past.met);
+            let aside = (by_index && seen.any()).then_some((&seen, &mut met));
+            let r = self.walk(d, log, m, aside, run, &mut |rid, doc, run| {
                 // looked at below, as it was
                 if seen.differs(rid) {
                     return Ok(true);
@@ -310,14 +315,17 @@ impl Scan {
                 past.give(rid);
                 f(rid, doc, run)
             });
-            self.past = past;
+            self.past = Past { met, ..past };
             if !r? {
                 return Ok(false);
             }
             if !std::mem::take(&mut self.done) {
                 return Ok(true);
             }
-            self.past.rest = Some(seen.others().into_iter());
+            // where the walk goes by the keys of each version, it has missed only those whose keys are others now
+            let known = |a: &Access| matches!(a, Access::Index { name, .. } if d.idx.iter().chain(d.by_id.as_deref()).any(|i| i.def.name == *name && i.from <= seen.ts));
+            let met = std::mem::take(&mut self.past.met);
+            self.past.rest = Some(if self.access.iter().all(known) { seen.others_than(met) } else { seen.others() }.into_iter());
         }
         for _ in 0..CHUNK {
             let Some(rid) = self.past.rest.as_mut().unwrap().next() else {
@@ -425,7 +433,8 @@ impl Scan {
         }
         Ok(true)
     }
-    fn walk(&mut self, d: &Data, log: &Log, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
+    /// Records that `aside` sees in another version are not looked at when an index leads to them, only noted there.
+    fn walk(&mut self, d: &Data, log: &Log, m: &M, mut aside: Option<(&Seen, &mut HashSet<u32>)>, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
         let exact = m.has_expr(); // expressions can fail, and then the query does
         // costly filters and stages look at fewer documents per lock
         let mut left = self.most;
@@ -693,6 +702,19 @@ impl Scan {
                                 break;
                             }
                             let (here, rid, off) = ring[i % AHEAD];
+                            if let Some((seen, met)) = &mut aside
+                                && seen.differs(rid)
+                            {
+                                met.insert(rid);
+                                i += 1;
+                                run.keys += 1;
+                                left -= per;
+                                if left <= 0 {
+                                    t.read(here, &mut at.key);
+                                    return Ok(true);
+                                }
+                                continue;
+                            }
                             let off = if off == 0 { d.ids.off(rid).unwrap() } else { off };
                             if rid > 0 && self.tries < TRIES && !log.there(off) {
                                 let next = std::iter::successors(Some(here), |p| Some(step(*p)).filter(|p| *p != stop && *p != Pos::END));
@@ -757,6 +779,17 @@ impl Scan {
                         let units = (work::done() - from) / 4000;
                         left -= per + units - paid;
                         paid = units;
+                        if let Some((seen, met)) = &mut aside
+                            && seen.differs(rid)
+                        {
+                            met.insert(rid);
+                            if left <= 0 {
+                                std::mem::swap(&mut at.key, &mut buf);
+                                return Ok(true);
+                            }
+                            p = step(p);
+                            continue;
+                        }
                         let (mut go, mut untold) = (true, false);
                         let read = parts.as_ref().map_or(Entry::Unknown, |p| p.read(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake));
                         if read == Entry::Out {
@@ -1627,7 +1660,7 @@ impl Cursor {
             let m = quick.as_ref().unwrap_or(&q.filter);
             let mut go = true;
             while go && !scan.done {
-                go = scan.walk(&d, &db.log, m, run, &mut |rid, _, _| {
+                go = scan.walk(&d, &db.log, m, None, run, &mut |rid, _, _| {
                     list.push(rid);
                     Ok((list.len() as i64) < top)
                 })?;
