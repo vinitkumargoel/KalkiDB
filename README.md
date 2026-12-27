@@ -160,6 +160,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [Compatibility](docs/compatibility.md): what works, feature by feature
 - [Storing more on a small disk](docs/compression.md): what compression saves, and what to do with pictures
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
+- [On a small server](docs/small-servers.md): 1 core and 1 GB, beside MongoDB, with the drawbacks of both
 - [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
