@@ -22,6 +22,8 @@ pub enum Access {
     Scan {
         back: bool,
     },
+    /// In place of a scan: the only records that can match, in its order. No plan has this, see `Join`.
+    Records(Vec<u32>),
     Index {
         name: String,
         ranges: Vec<Range>,
@@ -52,7 +54,7 @@ pub struct Plan {
     pub lead: Option<(usize, bool)>,
 }
 impl Plan {
-    fn new(access: Access, sorted: bool) -> Plan {
+    pub fn new(access: Access, sorted: bool) -> Plan {
         Plan { access, sorted, near: None, rivals: false, lead: None }
     }
 }
@@ -1493,7 +1495,7 @@ impl Access {
         match self {
             Access::Ids(v) if v.len() == 1 => "IDHACK".into(),
             Access::Ids(_) => "IXSCAN { _id: 1 }".into(),
-            Access::Scan { .. } => "COLLSCAN".into(),
+            Access::Scan { .. } | Access::Records(_) => "COLLSCAN".into(),
             Access::Index { key_doc, .. } => format!("IXSCAN {}", key_text(key_doc)),
             Access::Text(s) => format!("IXSCAN {}", key_text(&s.key_doc)),
             Access::Or(v) => v.iter().map(Access::summary).collect::<Vec<_>>().join(", "),

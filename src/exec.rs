@@ -7,6 +7,7 @@ use crate::expr;
 use crate::geo::Near;
 use crate::geokeys::Geo;
 use crate::index::{Index, NO_RID};
+use crate::join::Join;
 use crate::meta;
 use crate::log::Log;
 use crate::plan::{self, Access, Choice, Plan, Want};
@@ -61,10 +62,12 @@ pub struct Run {
     pub score: Option<f64>,
     /// Why the command may not write, if it may not.
     pub blocked: Option<Box<str>>,
+    /// The collections that pipelines read, while a $lookup wants to know.
+    pub reads: Option<Vec<crate::join::Read>>,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None }
     }
 }
 impl Run {
@@ -230,7 +233,7 @@ impl Scan {
         let Some(v) = run.view.clone() else { return self.walk(d, log, m, run, f) };
         let over = v.txn.as_ref().and_then(|t| t.over(c.id));
         let seen = Seen { d, log, ts: v.snap.ts, over: over.as_deref() };
-        if let [Access::Ids(_) | Access::Scan { .. }] = &self.access[..] {
+        if let [Access::Ids(_) | Access::Scan { .. } | Access::Records(_)] = &self.access[..] {
             return self.walk_seen(&seen, m, run, f);
         }
         if self.past.rest.is_none() {
@@ -293,6 +296,14 @@ impl Scan {
                     at.n += 1;
                     run.keys += 1;
                     seen.find(&id.el())
+                }
+                Access::Records(v) => {
+                    let Some(rid) = v.get(at.n) else {
+                        self.done = true;
+                        return Ok(true);
+                    };
+                    at.n += 1;
+                    Some(*rid)
                 }
                 Access::Scan { back } => {
                     if !at.begun {
@@ -389,6 +400,24 @@ impl Scan {
                                 return Ok(false);
                             }
                         } else if !give(rid, doc, run, &mut self.seen, None)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Access::Records(v) => {
+                    let Some(rid) = v.get(at.n) else {
+                        self.branch += 1;
+                        *at = At::default();
+                        continue;
+                    };
+                    at.n += 1;
+                    left -= per;
+                    if let Some(o) = v.get(at.n + 8).and_then(|r| d.ids.off(*r)) {
+                        log.soon(o);
+                    }
+                    if let Some(doc) = d.doc(log, *rid) {
+                        run.docs += 1;
+                        if !give(*rid, doc, run, &mut self.seen, None)? {
                             return Ok(false);
                         }
                     }
@@ -1196,10 +1225,23 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    pub fn open(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run) -> Res<Cursor> {
+    pub fn open(db: &Db, c: Arc<Coll>, q: Query, run: &mut Run) -> Res<Cursor> {
+        Cursor::joined(db, c, q, run, None)
+    }
+    /// Gives all documents in the order of a scan. No plan is made for it.
+    pub fn whole(c: Arc<Coll>) -> Cursor {
+        let (q, access) = (Query::default(), Access::Scan { back: false });
+        let plan = Plan::new(access.clone(), true);
+        Cursor { scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, ver: None, done: false }
+    }
+    /// The query of a $lookup, which may know already where to look in place of a scan.
+    pub fn joined(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run, join: Option<&mut Join>) -> Res<Cursor> {
         aim(&c, &mut q.filter)?;
         let plan = make_plan(db, &c, &q, run)?;
         let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, ver: None, done: false };
+        if let Some(v) = join.map(|j| j.pick(db, &cu.c, &cu.q, &cu.plan, run)).transpose()?.flatten() {
+            cu.scan.access = vec![Access::Records(v)];
+        }
         if cu.q.sort.is_empty() && run.view.is_some() && cu.q.filter.near().is_some() {
             cu.sort(db, run, None)?;
         } else if let Some(v) = &run.view {
@@ -1232,7 +1274,7 @@ impl Cursor {
     fn order_seen(&mut self, db: &Db, v: &View, run: &mut Run) -> Res<()> {
         let c = self.c.clone();
         let Some(Access::Index { name, back, .. }) = self.scan.access.first().filter(|_| self.scan.access.len() == 1) else {
-            return if self.plan.sorted && (self.q.sort.is_empty() || matches!(self.scan.access[..], [Access::Scan { .. }])) { Ok(()) } else { self.sort(db, run, None) };
+            return if self.plan.sorted && (self.q.sort.is_empty() || matches!(self.scan.access[..], [Access::Scan { .. } | Access::Records(_)])) { Ok(()) } else { self.sort(db, run, None) };
         };
         let d = c.look()?;
         let over = v.txn.as_ref().and_then(|t| t.over(c.id));

@@ -20,6 +20,10 @@ What to know before you move an application over. [compatibility.md](compatibili
   name in the data folder, unless `allowDiskUse` is false. On a `mongos` router it can't. Every other stage, such as `$group`, and the results of a pipeline
   that ends in one of these stages may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
   The memory goes back to the system about a second after the query.
+- **`$lookup` without an index** reads the other collection a few times, then holds the places of its values in memory: about 12 bytes for each
+  document, 100 MB at most and less on a small machine. Past that, and after each change to that collection, it reads the collection again, so
+  give the field an index if the collection is large or written to all the time. Unlike MongoDB, which goes on with what it read first, a
+  `$lookup` finds what others write while the cursor is open.
 - No compression of data files.
 - At most 512 GB of data files.
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the

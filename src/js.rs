@@ -152,6 +152,7 @@ impl Func {
         self.run(None, &args, Some(&calls[1..]), None, |js, v| to_bson(js, v))
     }
     fn run<T>(&self, this: Option<&El>, args: &[El], more: Option<&[V]>, emit: Option<Emit>, f: impl FnOnce(&mut Js, Val) -> R<T>) -> Res<T> {
+        work::vary();
         let now = work::serial();
         let kept = {
             let mut p = self.0.pool.lock().unwrap_or_else(|e| e.into_inner());

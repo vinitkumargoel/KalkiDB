@@ -129,6 +129,8 @@ pub fn value(name: &str) -> Res<V<'static>> {
     if name.starts_with("$$") {
         return err(51144, format!("Builtin variable '{name}' is not available"));
     }
+    // it may be the document around a sub-pipeline of which it tells something
+    crate::work::vary();
     let v = NOW.with_borrow(|m| get(m, name.as_bytes()).map(|e| V::of(e).owned()));
     match v {
         None if matches!(name, "score" | "scoreDetails") && is_foreign() => missing(name),
@@ -144,6 +146,7 @@ fn is_foreign() -> bool {
 /// The value to sort by when the name is one from `sort_path`.
 pub fn sorted_by(seg: &[u8]) -> Option<V<'static>> {
     let name = seg.strip_prefix(&[MARK])?;
+    crate::work::vary();
     Some(NOW.with_borrow(|m| get(m, name).map(|e| V::of(e).owned())).unwrap_or(V::new(MISSING, b"")))
 }
 /// What a filter tells the parts after it.
