@@ -353,6 +353,24 @@ def a_cursor_keeps_the_options_it_was_opened_with(cx):
 
 
 @test("Sharding")
+def statements_and_pipelines_keep_their_collation_and_variables(cx):
+    """Where the router compares or computes by itself, it goes by the statement's own collation and by the command's variables."""
+    rs, bad = cx.sharded(), []
+    c = rs.client()
+    two_shards(rs, c, "app.s")
+    s = c.app.s
+    mine, other = {"q": {"g": 1}, "u": {"$set": {"hit": 1}}, "sort": {"v": 1}}, {"q": {"g": 2}, "u": {"$set": {"hit": 1}}}
+    for ordered in False, True:
+        for a, b, want in (({"locale": "en"}, None, [-1]), (None, {"locale": "en"}, [1])):
+            s.delete_many({})
+            s.insert_many([{"_id": -1, "k": -1, "v": "a", "g": 1}, {"_id": 1, "k": 1, "v": "B", "g": 1}])
+            c.app.command("update", "s", updates=[{**x, **({"collation": y} if y else {})} for x, y in ((mine, a), (other, b))], ordered=ordered)
+            if (got := [d["_id"] for d in s.find({"hit": 1})]) != want:
+                bad.append(f"sorted by {a}, before a statement with {b}, ordered: {ordered}: changed {got}, not {want}")
+    return bad
+
+
+@test("Sharding")
 def reads_go_around_members_that_do_not_answer(cx):
     """Secondaries of a shard freeze or are killed: reads through routers go on elsewhere, and only the first may wait for them."""
     rs, bad, real = cx.sharded(members=3, extra=[{}, *[{"votes": 0, "priority": 0}] * 2]), [], os.path.isdir(cx.binary)

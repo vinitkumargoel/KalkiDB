@@ -1999,6 +1999,8 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
     };
     let (name, list) = act.names();
     let q = opt_doc(s, "q");
+    // the statements behind it have been read already
+    collation::set(cmd::collation(name, s)?.flatten());
     let (search, mut early) = (|| seek(cx, m, r, ns, shards, q, s), None);
     if let Some(at) = did_before(cx, m, &t.owners(), cx.stmt(i), || early = Some(search()))? {
         drop(early);
