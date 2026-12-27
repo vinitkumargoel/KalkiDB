@@ -597,6 +597,78 @@ def a_router_goes_by_the_collections_own_collation(cx):
 
 
 @test("Sharding")
+def views_of_both_shards_in_a_transaction(cx):
+    """A view of a sharded collection, or one that joins it, is read in a transaction: as the first statement, after others, before writes. The transaction goes on."""
+    rs, bad = cx.sharded(), []
+    c = rs.routers[0].client()
+    two_shards(rs, c, "app.s")
+    db, everything = c.app, list(range(-3, 4))
+    db.s.insert_many([{"_id": i, "k": i, "a": abs(i)} for i in everything])
+    db.u.insert_many([{"_id": i, "a": i} for i in range(4)])
+    join = {"$lookup": {"from": "s", "localField": "a", "foreignField": "a", "as": "j"}}
+    for name, on, p in ("v", "s", [{"$match": {"a": {"$gte": 0}}}]), ("vv", "v", [{"$set": {"b": 1}}]), ("w", "u", [join]):
+        db.command({"create": name, "viewOn": on, "pipeline": p})
+    ids = lambda docs: sorted(d["_id"] for d in docs)
+    reads = {
+        "find": lambda s, v: ids(db[v].find({}, session=s, batch_size=2)),
+        "find with a sort": lambda s, v: [d["_id"] for d in db[v].find({}, session=s).sort("_id", 1)],
+        "count": lambda s, v: list(range(db[v].count_documents({}, session=s))),
+        "distinct": lambda s, v: sorted(db[v].distinct("_id", session=s)),
+        "aggregate": lambda s, v: ids(db[v].aggregate([{"$match": {"a": {"$lt": 9}}}], session=s, batchSize=2)),
+        "a $lookup into the view": lambda s, v: sorted({x["_id"] for d in db.u.aggregate([{**join, "$lookup": {**join["$lookup"], "from": v}}], session=s) for x in d["j"]}),
+    }
+
+    def check(what, got, want):
+        if got != want:
+            bad.append(f"{what}: {got}, not {want}")
+
+    for (what, read), v, first, level in ((r, v, f, l) for r in reads.items() for v in ("v", "vv", "w") for f in ("nothing", "a read", "a write") for l in ("local", "snapshot")):
+        if v == "w" and "view" in what:
+            continue
+        here = f"{what} of {v} after {first}, {level}"
+        shown = lambda more=(): list(range(4)) + [9] * bool(more) if v == "w" else list(range(7 + len(more))) if what == "count" else sorted([*everything, *more])
+        try:
+            with c.start_session() as s:
+                s.start_transaction(read_concern=ReadConcern(level))
+                if first == "a read":
+                    db.s.find_one({"k": 1}, session=s)
+                elif first == "a write":
+                    db.s.insert_one({"_id": 9, "k": 9, "a": 2}, session=s)
+                more = [9] * (first == "a write" and v != "w")
+                check(here, read(s, v), shown(more))
+                db.s.insert_one({"_id": -9, "k": -9, "a": 2}, session=s)
+                check(f"{here}, after its own write", read(s, v), shown([*more, -9] if v != "w" else more))
+                if db.s.count_documents({}) != 7:
+                    bad.append(f"{here}: others see what is not committed")
+                s.commit_transaction()
+            check(f"{here}, committed", ids(db.s.find()), sorted([*everything, -9, *[9] * (first == "a write")]))
+        except PyMongoError as e:
+            bad.append(f"{here}: {str(e)[:200]}")
+        db.s.delete_many({"_id": {"$in": [9, -9]}})
+
+    # given up, or ended by a mistake, such a transaction leaves nothing behind
+    for how in "given up", "a mistake":
+        with c.start_session() as s:
+            s.start_transaction()
+            db.v.find_one({}, session=s)
+            db.s.update_many({}, {"$set": {"hit": 1}}, session=s)
+            try:
+                if how == "a mistake":
+                    list(db.v.aggregate([{"$set": {"x": {"$divide": [1, "$a"]}}}], session=s))
+                    bad.append("a division by zero in a transaction went well")
+                s.abort_transaction()
+            except PyMongoError as e:
+                check(how, how, "a mistake")
+        check(f"{how}: changed", db.s.count_documents({"hit": 1}), 0)
+        db.s.update_many({}, {"$inc": {"n": 1}})
+    db.v.drop()
+    db.command({"collMod": "s", "validator": {}})  # waits for all that still read it
+    left = [n for r in rs.sets[:2] if (n := r.primary().client().admin.command("serverStatus")["transactions"]["currentOpen"])]
+    check("transactions left open at the shards", left, [])
+    return bad
+
+
+@test("Sharding")
 def reads_go_around_members_that_do_not_answer(cx):
     """Secondaries of a shard freeze or are killed: reads through routers go on elsewhere, and only the first may wait for them."""
     rs, bad, real = cx.sharded(members=3, extra=[{}, *[{"votes": 0, "priority": 0}] * 2]), [], os.path.isdir(cx.binary)
