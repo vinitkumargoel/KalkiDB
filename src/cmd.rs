@@ -25,7 +25,7 @@ use crate::hash::crc32c;
 use crate::log::PUT;
 use crate::member::Owed;
 use crate::meta;
-use crate::news::{Book, News, Place, Watch};
+use crate::news::{self, Book, News, Place, Watch};
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::oplog;
 use crate::options::{Options, invalid};
@@ -1216,7 +1216,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if !several && (exact || cx.concern.as_ref().is_some_and(|c| c.j || c.majority())) {
         cx.lsn = srv.db.log.written();
     }
-    if matches!(name, "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "commitTransaction" | "abortTransaction") {
+    if matches!(name, "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "commitTransaction" | "abortTransaction") || name == "aggregate" && agg_writes(body) {
         srv.wrote();
     } else if op_writes(name) {
         srv.ring();
@@ -2832,12 +2832,23 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
         // (the shard of a router's tailable cursor has waited this long already)
         let waits = cx.nret == 0 && cur.waits && !tells && !matches!(cur.kind, Kind::Far(..));
+        if waits {
+            // it is in use until the command looks again, however soon others are taken for forgotten
+            cur.used = news::look(cx.until.unwrap_or(cur.used + wait.unwrap_or(Duration::from_secs(1))));
+        }
         let place = match &cur.kind {
             Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
             _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
         };
         cx.news = place.filter(|_| waits).map(|p| cx.srv.news.watch(p, turn));
-        cx.srv.cursors.lock().unwrap().insert(id, cur);
+        {
+            let mut all = cx.srv.cursors.lock().unwrap();
+            // whoever ended it meanwhile did not find it there
+            if cx.run.killed.as_ref().is_some_and(|k| k.load(SeqCst)) {
+                return err(INTERRUPTED, "operation was interrupted");
+            }
+            all.insert(id, cur);
+        }
         cx.open = true;
         if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
             return Err(wait);
@@ -2857,8 +2868,10 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(e) = all.items().find(|e| e.t != I64 && !e.is_nullish()) {
         return err(TYPE, format!("BSON field 'killCursors.cursors.{}' is the wrong type '{}', expected type 'long'", String::from_utf8_lossy(e.key), type_name(e.t)));
     }
+    // the command that has a cursor just now
+    let user = |id: i64| cx.srv.ops.lock().unwrap().values().find(|i| i.kind == "getmore" && opt_int(&i.command, "getMore", 0) == id).cloned();
     if cx.srv.auth {
-        let foreign = |id: i64| cx.srv.cursors.lock().unwrap().get(&id).is_some_and(|c| c.owner != cx.sess.users);
+        let foreign = |id: i64| cx.srv.cursors.lock().unwrap().get(&id).is_some_and(|c| c.owner != cx.sess.users) || user(id).is_some_and(|i| i.users != cx.sess.users);
         if ids.iter().flat_map(|e| e.items()).any(|e| foreign(e.as_i64().unwrap_or(0))) {
             cx.need(On::Ns(cx.db, cx.arg.as_str().unwrap_or("")), "killAnyCursor")?;
         }
@@ -2879,6 +2892,9 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if c.is_some() {
             drop(all);
             drop(c);
+            gone.push(V::i64(id));
+        } else if let Some(i) = user(id) {
+            i.killed.store(true, SeqCst); // with the table locked, so that the cursor does not come back
             gone.push(V::i64(id));
         } else {
             none.push(V::i64(id));
