@@ -367,6 +367,29 @@ impl Def {
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         if collation::same(self.rule, collation::current()) { self.make(doc) } else { collation::under(self.rule, || self.make(doc)) }
     }
+    /// Is all that the keys of a text or a place are made of the same in a document's new version? Making them takes far longer
+    /// than comparing. False also where that is not certain, and for other kinds of index, where the keys are soon made.
+    pub fn untouched(&self, old: &[u8], new: &[u8]) -> bool {
+        let mut names: Vec<&[u8]> = self.key.iter().map(|(p, _)| &*p.segs[0]).collect();
+        match &self.kind {
+            Kind::Text(t) if !t.spec.wildcard => {
+                // a document inside a field can name its language too, but then it is a part of that field
+                names.push(t.spec.language_override.as_bytes());
+                names.extend(t.spec.weights.iter().filter_map(|(p, _)| p.as_bytes().split(|b| *b == b'.').next()));
+            }
+            Kind::Geo(_) => {}
+            _ => return false,
+        }
+        if self.partial.as_ref().is_some_and(|(_, m)| !tops(m, &mut names)) {
+            return false;
+        }
+        names.sort_unstable();
+        names.dedup();
+        // a name can be there twice, and a text index reads both; it also takes names that are not UTF-8 for what they look like
+        let reads = |e: &El| names.contains(&e.key) || !e.key.is_ascii() && names.iter().any(|n| *n == String::from_utf8_lossy(e.key).as_bytes());
+        let read = |d| iter(d).filter(reads).map(|e| (e.key, e.t, e.v));
+        read(old).eq(read(new))
+    }
     fn make(&self, doc: &[u8]) -> Res<Keys> {
         let mut k = Keys { seen: vec![0; self.key.len()], ..Default::default() };
         if self.partial.as_ref().is_some_and(|(_, m)| !m.matches(doc)) {
@@ -518,6 +541,16 @@ impl Def {
         Ok(())
     }
 }
+/// Adds the fields of a document that a filter reads, without what follows in their paths. False: it may read others too.
+fn tops<'a>(m: &'a M, names: &mut Vec<&'a [u8]>) -> bool {
+    match m {
+        M::True | M::False => true,
+        M::And(v) | M::Or(v) => v.iter().all(|m| tops(m, names)),
+        M::Not(m) => tops(m, names),
+        M::Path(p, _) => p.segs.first().map(|s| names.push(s)).is_some(),
+        _ => false,
+    }
+}
 /// Cuts a long key, keeping it unique with a hash of all of it.
 pub fn cut_key(k: &mut Vec<u8>) {
     let (a, b) = (hash_bytes(1, k), hash_bytes(2, k));
@@ -530,4 +563,115 @@ pub fn cut_key(k: &mut Vec<u8>) {
 pub fn sort_keys(doc: &[u8], sort: &[(Path, bool)]) -> Res<Vec<Vec<u8>>> {
     let d = Def { key: sort.to_vec(), rule: collation::current(), ..Default::default() };
     Ok(d.keys(doc)?.v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oplog::doc;
+    /// Indexes on texts and places; the last two are over all fields.
+    fn defs() -> Vec<Def> {
+        let def = |key: &[(&str, &str)], more: &dyn Fn(&mut Vec<u8>)| {
+            let key = doc(|o| key.iter().for_each(|(k, v)| if v.is_empty() { o.i32(k, 1) } else { o.str(k, v) }));
+            let d = doc(|o| {
+                o.doc("key", &key);
+                more(o);
+            });
+            Def::parse(&d).unwrap_or_else(|e| panic!("{}", e.msg))
+        };
+        let some = doc(|o| o.doc("p", &doc(|o| o.i32("$gt", 1))));
+        let b = doc(|o| o.doc("a.b", &doc(|o| o.bool("$exists", true))));
+        let either = doc(|o| {
+            let v = doc(|o| [&some, &b].iter().zip(["0", "1"]).for_each(|(d, k)| o.doc(k, d)));
+            o.raw(ARRAY, b"$or", &v);
+        });
+        let only = |d: &Vec<u8>| {
+            let d = d.clone();
+            move |o: &mut Vec<u8>| o.doc("partialFilterExpression", &d)
+        };
+        vec![
+            def(&[("a", "text")], &|_| {}),
+            def(&[("a.b", "text"), ("p", "")], &|o| o.doc("weights", &doc(|o| o.i32("d.b", 3)))),
+            def(&[("p", ""), ("a", "text")], &|o| o.str("language_override", "d")),
+            def(&[("a", "text"), ("d.b", "text")], &|o| o.i32("textIndexVersion", 1)),
+            def(&[("\u{fffd}", "text")], &|_| {}),
+            def(&[("a", "text")], &only(&some)),
+            def(&[("g", "2dsphere")], &|_| {}),
+            def(&[("g", "2dsphere"), ("a.b", "")], &only(&some)),
+            def(&[("g", "2d"), ("d", "")], &|_| {}),
+            def(&[("d.b", "text")], &only(&either)),
+            def(&[("$**", "text")], &|_| {}),
+            def(&[("$**", "")], &|_| {}),
+        ]
+    }
+    #[test]
+    fn an_unrelated_change_needs_no_keys() {
+        let of = |views| {
+            doc(|o| {
+                o.str("a", "some words");
+                o.i32("views", views);
+                o.str("language", "spanish");
+            })
+        };
+        let defs = defs();
+        for (i, d) in defs.iter().enumerate() {
+            assert_eq!(d.untouched(&of(1), &of(2)), i < defs.len() - 2, "{i}");
+        }
+    }
+    /// Documents get fields in any order, some of them twice, and lose, change and swap them.
+    #[test]
+    fn what_counts_as_untouched_has_the_same_keys() {
+        let mut seed = 7u64;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let field = |rnd: &mut dyn FnMut(usize) -> usize| {
+            const TEXTS: [&str; 5] = ["running dogs", "la casa", "the running", "spanish", "none"];
+            const NAMES: [&[u8]; 9] = [b"a", b"d", b"p", b"g", b"language", b"views", b"a.b", b"\xff", b"\xfe"];
+            let (key, mut o) = (NAMES[rnd(NAMES.len())], vec![]);
+            let text = |s: &str| doc(|o| o.str("", s))[6..].split_last().unwrap().1.to_vec();
+            match if key == b"g" { 0 } else { rnd(4) } {
+                0 => o.raw(ARRAY, key, &doc(|o| ["0", "1"].iter().for_each(|k| o.f64(k, rnd(3) as f64)))),
+                1 => o.raw(I32, key, &(rnd(4) as i32).to_le_bytes()),
+                2 => o.raw(STR, key, &text(TEXTS[rnd(5)])),
+                _ => {
+                    let inside = doc(|o| {
+                        o.str("language", TEXTS[3 + rnd(2)]);
+                        o.str("b", TEXTS[rnd(5)]);
+                    });
+                    o.raw(DOC, key, &inside)
+                }
+            }
+            o
+        };
+        let whole = |f: &[Vec<u8>]| doc(|o| f.iter().for_each(|f| o.extend_from_slice(f)));
+        let defs = defs();
+        let (mut same, mut kept) = (vec![0; defs.len()], vec![0; defs.len()]);
+        for _ in 0..40_000 {
+            let mut fields: Vec<Vec<u8>> = (0..1 + rnd(6)).map(|_| field(&mut rnd)).collect();
+            let old = whole(&fields);
+            let (i, j) = (rnd(fields.len()), rnd(fields.len()));
+            match rnd(4) {
+                0 => _ = fields.remove(i),
+                1 => fields.swap(i, j),
+                2 => fields[i] = field(&mut rnd),
+                _ => fields.insert(i, field(&mut rnd)),
+            }
+            let new = whole(&fields);
+            for (n, d) in defs.iter().enumerate() {
+                let Ok(a) = d.keys(&old) else { continue };
+                let all = |k: Keys| (k.v, k.multikey, k.arrays, k.cut, k.seen, k.paths);
+                let b = d.keys(&new).ok().map(all);
+                let equal = b == Some(all(a));
+                same[n] += usize::from(equal);
+                if d.untouched(&old, &new) {
+                    kept[n] += 1;
+                    assert!(equal, "index {n}: {old:?} {new:?}");
+                }
+            }
+        }
+        // it was put to use, and there were changes that it must see
+        assert!(kept[..defs.len() - 2].iter().zip(&same).all(|(k, s)| *k > 1000 && k < s) && same.iter().all(|s| *s < 40_000), "{kept:?} {same:?}");
+    }
 }

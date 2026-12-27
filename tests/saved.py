@@ -21,9 +21,10 @@ KINDS = [
     ([("s", 1)], {"collation": FRENCH}), ([("s", "text")], {}), ([("a", "hashed")], {}), ([("$**", 1)], {}), ([("o.$**", 1)], {}),
     ([("b", 1)], {"partialFilterExpression": {"a": {"$gt": 50}}}), ([("u", 1)], {"unique": True, "sparse": True}), ([("d", 1)], {"expireAfterSeconds": 10**8}),
     ([("at", "2dsphere")], {}), ([("p", "2d")], {}), ([("s", 1), ("l", 1)], {}),
+    ([("s", "text"), ("b", 1)], {"weights": {"t.s": 3}, "partialFilterExpression": {"b": {"$gt": 20}}}), ([("at", "2dsphere"), ("b", 1)], {"partialFilterExpression": {"o.q": {"$gt": 1}}}),
 ]
 # what random documents may run into: a unique index, arrays where an index allows none, and the like
-FINE = (2, 9, 14, 20, 26, 28, 67, 72, 171, 11000, 16755, 16766, 17280)
+FINE = (2, 9, 14, 20, 26, 28, 67, 72, 171, 510, 11000, 13068, 16755, 16766, 17280)
 used = 0
 
 def start(d, p):
@@ -67,7 +68,9 @@ def change(c, few):
     b = d[name]
     k = R.uniform(.35, .55) if few else R.random()
     if k < .35: b.insert_many([doc() for _ in range(R.choice([1, 5, 200]))], ordered=False)
-    elif k < .55: b.update_many({"b": {"$gte": (x := R.randrange(100)), "$lt": x + R.choice([1, 20])}}, R.choice([{"$inc": {"b": 1}}, {"$set": {"a": value()}}, {"$push": {"l": {"x": 5}}}, {"$unset": {"s": 1}}, {"$set": {"s": "été"}}]))
+    elif k < .55: b.update_many({"b": {"$gte": (x := R.randrange(100)), "$lt": x + R.choice([1, 20])}}, R.choice([{"$inc": {"b": 1}}, {"$set": {"a": value()}}, {"$push": {"l": {"x": 5}}}, {"$unset": {"s": 1}}, {"$set": {"s": "été"}},
+        {"$inc": {"views": 1}}, {"$set": {"language": R.choice(["french", "none"])}}, {"$unset": {"language": 1}}, {"$set": {"t": {"language": R.choice(["french", "english"]), "s": "the running cote"}}}, {"$set": {"t.language": "none"}}, {"$rename": {"s": "t.s"}},
+        {"$set": {"at": [R.random() * 90, R.random() * 80]}}, {"$set": {"p.0": R.random() * 90}}, {"$inc": {"o.q": 1}}, [{"$set": {"s": {"$ifNull": ["$t.s", "zebra"]}, "at": "$p"}}]]))
     elif k < .7: b.delete_many({"b": {"$gte": (x := R.randrange(100)), "$lt": x + R.choice([1, 20, 60])}})
     elif k < .8: index(b, *R.choice(KINDS))
     elif k < .86:
@@ -101,10 +104,10 @@ def state(c):
             stats["indexes"] += 1
             o = {"collation": x["collation"]} if "collation" in x else {}
             kind = [v for _, v in x["key"]]
-            show = [repr(x["key"]), x.get("hidden")]
+            show, only = [repr(x["key"]), x.get("hidden")], dict(x.get("partialFilterExpression", {}))
             if x.get("hidden"): pass
-            elif "text" in kind: show += [[repr(y["_id"]) for y in b.find({"$text": {"$search": w}})] for w in ("zebra", "ete", "run")]
-            elif "2dsphere" in kind or "2d" in kind: show += [repr(y["_id"]) for y in b.find({x["key"][0][0]: {"$geoWithin": {"$center": [[45, 40], 30]}}}, hint=i)]
+            elif "text" in kind: show += [[repr(y["_id"]) for y in b.find({"$text": {"$search": w}, **only})] for w in ("zebra", "ete", "run")]
+            elif "2dsphere" in kind or "2d" in kind: show += [repr(y["_id"]) for y in b.find({x["key"][0][0]: {"$geoWithin": {"$center": [[45, 40], 30]}}, **only}, hint=i)]
             elif "$**" in x["key"][0][0]: show += [repr(y["_id"]) for f in ("o.p", "o.q") for y in b.find({f: {"$gt": 1}}, hint=i)]
             elif "hashed" in kind: show += [repr(y["_id"]) for v in range(100) for y in b.find({"a": v}, hint=i)]
             else:

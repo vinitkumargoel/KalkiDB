@@ -2381,6 +2381,7 @@ impl Data {
                     let f = |d| get(d, &p.segs[0]).map(|e| (e.t, e.v));
                     f(old) == f(doc)
                 })
+                || i.def.untouched(old, doc)
             {
                 return Ok(());
             }
