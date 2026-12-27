@@ -548,3 +548,33 @@ def batches_while_pieces_move(cx):
     if writer.is_alive():
         bad.append("a client still waits after a minute")
     return bad + ([] if batches and moves else [f"too little happened: {len(batches)} batches, {moves} moves"])
+
+
+def bulk(ops, names=("app.b",), **more):
+    """A bulkWrite as a driver sends it: it may be repeated, and only errors are listed."""
+    return {"bulkWrite": 1, "ops": ops, "nsInfo": [{"ns": n} for n in names], "errorsOnly": True, "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1), **more}
+
+
+def told(r):
+    """What a bulkWrite answered: matched, modified, upserted and deleted, and the errors."""
+    return [r.get(f"n{k}") for k in ("Matched", "Modified", "Upserted", "Deleted")], [(e["idx"], e["code"]) for e in r.get("cursor", {}).get("firstBatch", []) if not e["ok"]] if r["ok"] else r
+
+
+@test("Sharding")
+def shard_keys_changed_by_one_bulk_write(cx):
+    """Several operations of one bulkWrite each give a document to the other shard. Repeated through another router, none is done again."""
+    rs, bad = cx.sharded(), []
+    c = rs.client(w="majority")
+    two_shards(rs, c, "app.b")
+    to = lambda i, k: {"update": 0, "filter": {"_id": i, "k": i}, "updateMods": {"$set": {"k": k}, "$inc": {"v": 1}}}
+    for ordered in (True, False):
+        for more in ({}, {"stmtIds": [7, 0, 5, 1]}):
+            c.app.b.delete_many({})
+            c.app.b.insert_many([{"_id": i, "k": i, "v": 0} for i in range(1, 5)])
+            cmd = bulk([to(1, 10), to(2, -2), to(3, -3), to(4, -4)], ordered=ordered, **more)
+            for i in (0, 1):
+                r = told(rs.routers[i].raw(cmd))
+                got = {d["_id"]: (d["k"], d["v"]) for d in c.app.b.find()}
+                if r != ([4, 4, 0, 0], []) or got != {1: (10, 1), 2: (-2, 1), 3: (-3, 1), 4: (-4, 1)}:
+                    bad.append(f"ordered {ordered}, {more}, time {i + 1}: {r}, {got}"[:400])
+    return bad

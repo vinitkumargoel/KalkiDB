@@ -1631,7 +1631,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                 out.errors.push((at, Err { code: 72, msg: e.msg, extra: vec![] }));
                 continue;
             }
-            match re_home(cx, m, ns, retry, act.names().0, all[0], &e) {
+            match re_home(cx, m, ns, retry.then(|| cx.stmt(at)), act.names().0, all[0], &e) {
                 Ok(_) => (out.n, out.modified) = (1, 1),
                 Err(e) if again(e.code) && !across::on() && Instant::now() < end => {
                     stale = true;
@@ -1714,8 +1714,8 @@ fn together(all: Vec<(usize, Err)>) -> (usize, Err) {
     (all[0].0, Err { code: 65, msg, extra })
 }
 /// Gives a document that an update moves out of its shard its new place. In a transaction, that removes it on one shard and
-/// adds it on the other. A retryable write gets a transaction of its own. Gives that one's answer.
-fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, retry: bool, name: &str, s: &[u8], e: &Err) -> Res<Vec<u8>> {
+/// adds it on the other. A retryable write, whose statement has the number `stmt`, gets a transaction of its own. Gives that one's answer.
+fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: &str, s: &[u8], e: &Err) -> Res<Vec<u8>> {
     let e = doc(|o| o.extend_from_slice(&e.extra));
     let (pre, post) = (opt_doc(&e, "preImage"), opt_doc(&e, "postImage"));
     let (db, coll) = ns.split_once('.').unwrap();
@@ -1753,14 +1753,12 @@ fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, retry: bool, name: &str, s: &[u8], e
         HOMED.set(true);
         return Ok(vec![]);
     }
-    if !retry {
-        return err(20, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.");
-    }
+    let Some(stmt) = stmt else { return err(20, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.") };
     let kept = options();
     let (mut turn, end) = (0, Instant::now() + mesh::PATIENCE);
     let r = loop {
         turn += 1;
-        match own_txn(cx, db, name, coll, s) {
+        match own_txn(cx, db, name, coll, s, stmt) {
             // whoever sent the write knows of no transaction, so it is begun again here
             Err(e) if Instant::now() < end && across::transient(e.code) && !mesh::lost(e.code) => {
                 work::look()?;
@@ -1777,7 +1775,7 @@ thread_local! {
     static HOMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 /// Runs a statement of a retryable write in a transaction of the router's own.
-fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8]) -> Res<Vec<u8>> {
+fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], stmt: i32) -> Res<Vec<u8>> {
     let mut id = random_bytes::<16>();
     (id[6], id[8]) = (id[6] & 15 | 64, id[8] & 63 | 128);
     let put_session = |o: &mut Vec<u8>| {
@@ -1787,7 +1785,6 @@ fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8]) -> Res<Vec<u
         o.i64("txnNumber", 1);
         o.bool("autocommit", false);
     };
-    let stmt = cx.stmt(0);
     let b = doc(|o| {
         o.str(name, coll);
         if name == "update" {
@@ -2111,7 +2108,7 @@ impl<'a> R<'a, '_> {
             if e.code != MOVES {
                 return Err(e);
             }
-            let d = re_home(self.cx, self.m, &ns, retry, "findAndModify", EMPTY, &e)?;
+            let d = re_home(self.cx, self.m, &ns, retry.then(|| self.cx.stmt(0)), "findAndModify", EMPTY, &e)?;
             if !across::on() {
                 return Ok(d);
             }
