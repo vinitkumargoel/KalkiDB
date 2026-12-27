@@ -185,6 +185,7 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
   --memoryLimit <n>  megabytes that indexes may take before new documents are refused, 0 for any amount (default: three
                      quarters of the machine's or container's memory, less if that is small)
+  --compress         have full data files compressed in the background; --dbpath has to be on a btrfs file system (docs/compression.md)
   --auth             require users to sign in
   --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
                      opening it to other machines needs --auth
@@ -327,7 +328,7 @@ fn main() {
     let root = root_user();
     auth |= root.is_some();
     let mut dash = None;
-    let mut key = false;
+    let (mut key, mut shrink) = (false, false);
     let mut max = None;
     let mut tls = tls::Options::default();
     let (mut set, mut oplog) = (None, 990u64);
@@ -361,6 +362,7 @@ fn main() {
                 }
             }
             "--auth" => auth = true,
+            "--compress" => shrink = true,
             "--replyMemory" => {
                 let least = unread::LEAST_MB;
                 unread::allow(val().parse::<usize>().ok().filter(|n| (least..1 << 30).contains(n)).unwrap_or_else(|| fail(format!("--replyMemory needs a number of megabytes from {least}"))) << 20)
@@ -396,6 +398,7 @@ fn main() {
     match role {
         mesh::Part::Shard | mesh::Part::Config if set.is_none() => fail("--shardsvr and --configsvr need --replSet"),
         mesh::Part::Router if set.is_some() => fail("--configdb and --replSet cannot be given together: a router keeps no data"),
+        mesh::Part::Router if shrink => fail("--configdb and --compress cannot be given together: a router keeps no data"),
         mesh::Part::Router if seen.contains("--dbpath") => fail("--configdb and --dbpath cannot be given together: a router keeps no data"),
         _ => {}
     }
@@ -453,6 +456,9 @@ fn main() {
     if cut.is_some() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
     }
+    if shrink && !log::on_btrfs(std::path::Path::new(&dir)) {
+        fail(format!("--compress needs --dbpath on a btrfs file system, and {dir} is not on one. docs/compression.md says how to make one"));
+    }
     db.oplog.store(oplog << 20, Release);
     repl.iter().for_each(|r| r.limit(&db));
     state::load(&db).unwrap_or_else(|e| fail(format!("{dir}: {}", e.msg)));
@@ -473,6 +479,10 @@ fn main() {
         }
         web::make_root(&srv, &name, &pw).unwrap_or_else(|e| fail(format!("SANDPIPERDB_ROOT_USERNAME: {}", e.msg)));
         server::say('I', "ACCESS", &format!("made the first user, {name}"));
+    }
+    if shrink {
+        let at = srv.clone();
+        std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop()).unwrap_or_else(|e| bad(e));
     }
     let msg = format!(
         "sandpiperdb {}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",

@@ -158,12 +158,14 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
 - [Compatibility](docs/compatibility.md): what works, feature by feature
+- [Storing more on a small disk](docs/compression.md): what compression saves, and what to do with pictures
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
 - [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
 - [Backups](docs/backups.md): copying the data while it is in use, restoring it, and undoing a mistake
 - [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
+- [Images and websites](docs/images-and-websites.md): keeping files, or a whole site, in the database
 - [Limits](docs/limits.md): what differs from MongoDB
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests
 - How it works inside: [transactions and replication](docs/replication.md), [sharding](docs/sharding.md)

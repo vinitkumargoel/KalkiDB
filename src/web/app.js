@@ -184,7 +184,7 @@ function indexFor(d) {
   return !groups && !Object.keys(sort).length && back * 5 > d.docsExamined ? null : key;
 }
 const WAITS = { collectionLock: "Another change to the collection", catalogLock: "A change to the list of collections", transaction: "An open transaction", fsyncLock: "The lock of fsync", freeThread: "A free thread", chunkMigration: "Documents moving to another shard", diskFlush: "The disk", otherMembers: "Other members of the replica set" };
-const WORK = { cleaning: "Cleaning up data files", expiry: "Deleting expired documents", indexBuild: "Building an index", diskFlush: "Flushing to disk", catalogSave: "Saving the list of collections", memoryReturn: "Returning memory to the system" };
+const WORK = { cleaning: "Cleaning up data files", expiry: "Deleting expired documents", indexBuild: "Building an index", diskFlush: "Flushing to disk", catalogSave: "Saving the list of collections", memoryReturn: "Returning memory to the system", compression: "Compressing a data file" };
 const took = us => (us = Number(us), us < 1e6 ? `${num(us / 1000, us < 1e4 ? 2 : 0)} ms` : `${num(us / 1e6, 1)} s`);
 /** Who was in the way: a command, the server's own work, or reads. */
 const blamed = by => !by ? "" : by === "reads" ? ", behind reads" : `, held up by ${WORK[by] ? WORK[by][0].toLowerCase() + WORK[by].slice(1) : by}`;

@@ -15,7 +15,8 @@ What to know before you move an application over. [compatibility.md](compatibili
 ## Data and memory
 
 - **Indexes live in memory**, so memory grows with the data: a million documents with one extra index take 23 MB. They are also saved in the data
-  folder, in a file `<number>.idx` for each collection of 10,000 documents or more, so that a start need not build them again.
+  folder, in a file `<number>.idx` for each collection of 10,000 documents or 64 MB or more, so that a start need not build them again. When the data is
+  larger than memory, collections from 100 documents on have such a file.
 - **A start still reads and checks all data**, so it takes longer as the data grows: 0.6 seconds for 3 million documents (0.9 GB, in the system's cache)
   with three extra indexes. It takes 4.5 seconds when it has to build them. That is so on the first start of another version of SandpiperDB, after
   most documents of a collection changed shortly before a crash, after a power cut or a rollback took the newest changes, and when a file is missing
@@ -23,7 +24,8 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **On a hard disk** a start takes as long as reading all data does, about 10 seconds for each GB. When the indexes have to be built and the data is
   larger than memory, it reads the data more than once and takes about three times as long.
 - **Documents that are not in memory** cost a hard disk about 10 ms each, so it finds a hundred or a few hundred of them in a second. Others need not wait
-  meanwhile: reads of what is in memory and inserts go on. The first range query or sort on `_id` after a start reads the whole collection once.
+  meanwhile: reads of what is in memory and inserts go on. Inserts stay fast when `_id`s grow with time, as `ObjectId`s, counters and version 7
+  UUIDs do. With random ones about one insert in 100 has to look at an old document, once there are ten million. The first range query or sort on `_id` after a start reads the whole collection once.
 - The `.idx` files take about 40 bytes for each of those documents. They hold nothing that the data files don't, so you can delete them while the
   server is stopped and leave them out of backups. They hold values of your documents, so keep them as private as the data.
 - All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
@@ -55,7 +57,10 @@ What to know before you move an application over. [compatibility.md](compatibili
   what the other commands leave, never less than 4 MB, and those that already run give some back when another one starts. With one or a few, nothing changes. When the
   indexes take more than a third of the memory, all commands together get half of what is left instead. A command that may not go to
   disk, and stages that can't, still fail when the memory is used up.
-- No compression of data files.
+- **A document holds 16 MB at most**, as in MongoDB, and every change to one writes all of it again. [Images and websites](images-and-websites.md) says
+  what that means for large files.
+- **A text index lives in memory too**, and can take more than the text itself: 1.4 times as much in one test.
+- **Data files are compressed only on btrfs**, with `--compress`. [compression.md](compression.md) says how much it saves and how to set it up.
 - At most 512 GB of data files.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they
   need, and a version that doesn't know them refuses to start, says so, and leaves the data as it is.

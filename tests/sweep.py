@@ -214,7 +214,7 @@ def attempt(name, fail=None, seen=None):
         try:
             s = Server(home, port, in_set, fail, seen)
             states = work(s, state, killed, bool(fail) and fail.endswith(":1")) if s.up else [state]
-            hit = s.failed(); s.stop()
+            s.stop(); hit = s.failed()   # what is saved at the end can fail too
             if s.p.returncode: did = "stopped"
             s = Server(home, port, in_set)
             if not s.up: raise Wrong("does not start again")
