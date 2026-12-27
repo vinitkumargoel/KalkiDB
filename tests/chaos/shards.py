@@ -261,6 +261,67 @@ def pieces_move_while_servers_die(cx):
 
 
 @test("Sharding")
+def merged_documents_without_an_id(cx):
+    """$merge and $out give each document that has no _id one of its own, wherever they write: through a router and at a secondary too. None may be taken for a document whose _id is null, nor for another."""
+    rs, two, bad = cx.sharded(), cx.set(2, net=False), []
+    c, p = rs.client(), two.client(w=2)
+    rs.admin({"shardCollection": "app.to", "key": {"_id": 1}})
+    rs.admin({"shardCollection": "app.both", "key": {"k": 1}})
+    at = two.secondaries()[0].client(readPreference="secondary")
+    add = [{"$set": {"n": {"$add": ["$n", "$$new.n"]}}}]
+    modes = [{}, {"whenMatched": "replace"}, {"whenMatched": "keepExisting"}, {"whenMatched": "fail"}, {"whenMatched": add},
+             {"whenNotMatched": "discard"}, {"whenMatched": add, "whenNotMatched": "discard"}]
+    for where, a, b in (("sharded", c.app, c.app.to), ("not sharded", c.app, c.app.one), ("by another key", c.app, c.app.both), ("at a secondary", at.app, p.app.one)):
+        b.database.s.insert_many([{"_id": i, "k": i % 2, "n": i} for i in range(6)])
+        for less in ({"$project": {"_id": 0}}, {"$unset": "_id"}):
+            for o in modes:
+                b.delete_many({})
+                b.insert_one({"_id": None, "k": 0, "n": 50})
+                try:
+                    a.s.aggregate([less, {"$merge": {"into": b.name, **o}}])
+                    got = sorted((d["n"], d["_id"] is None) for d in b.find())
+                except PyMongoError as e:
+                    got = str(e)[:300]
+                want = ([] if "whenNotMatched" in o else [(i, False) for i in range(6)]) + [(50, True)]
+                if got != want:
+                    bad.append(f"{where}, {less}, {o}: {got}")
+        a.s.aggregate([{"$unset": "_id"}, {"$out": "out"}])
+        if (got := sorted(d["n"] for d in b.database.out.find())) != list(range(6)):
+            bad.append(f"{where}, $out: {got}")
+        b.database.s.drop()
+    return bad
+
+
+@test("Sharding")
+def an_update_that_brings_what_to_add(cx):
+    """An update whose filter does not name the shard key brings the document to add when none is found (upsertSupplied). The router adds it as it is, and changes one that is there."""
+    rs, bad = cx.sharded(), []
+    c = rs.client()
+    two_shards(rs, c, "app.u")
+    add = [{"$set": {"n": {"$add": ["$n", "$$new.n"]}}}]
+    ask = lambda new, **o: rs.routers[0].raw({"update": "u", "updates": [{"q": {"g": 1}, "u": add, "c": new, "upsert": True, "upsertSupplied": True, **o}]}, "app")
+    for k in (-5, 5):
+        c.app.u.delete_many({})
+        new = {"_id": k, "k": k, "g": 1, "n": 1}
+        for n, up in ((1, True), (2, False)):
+            r = ask({"new": new})
+            if (r.get("n"), "upserted" in r) != (1, up) or list(c.app.u.find()) != [{**new, "n": n}]:
+                bad.append(f"k {k}, time {n}: {r}, there is {list(c.app.u.find())}"[:500])
+        for there in (True, False):
+            if not there:
+                c.app.u.delete_many({})
+            before = list(c.app.u.find())
+            for what, r in (("no document", ask({"x": 1})), *([("no upsert", ask({"new": new}, upsert=False))] if there else [])):
+                code = r["writeErrors"][0]["code"] if r.get("writeErrors") else r.get("code")
+                if code != 9 or list(c.app.u.find()) != before:
+                    bad.append(f"k {k}, {what}, {'one' if there else 'none'} there: {r}"[:500])
+        r = ask({"new": new}, u=[{"$set": {"k": "$$new.k", "n": 7}}], upsertSupplied=False)
+        if [(d["g"], d["k"], d["n"]) for d in c.app.u.find()] != [(1, k, 7)]:
+            bad.append(f"k {k}, made by the pipeline: {r}"[:500])
+    return bad
+
+
+@test("Sharding")
 def writes_repeated_after_their_piece_moved(cx):
     """A driver repeats a write whose answer was lost, through another router, after the document went to the other shard, there and back. It is done once."""
     rs, bad = cx.sharded(), []
