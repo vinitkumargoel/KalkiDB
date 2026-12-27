@@ -1,5 +1,5 @@
 //! $graphLookup: follows links from document to document and collects all it reaches.
-use crate::agg::{Agg, Deep, Env, Need, Sink, Stage, Step, made, set_path};
+use crate::agg::{Agg, Deep, Env, Memo, Need, Sink, Stage, Step, made, set_path};
 use crate::bson::*;
 use crate::err::*;
 use crate::exec::{Cursor, Query, values};
@@ -10,7 +10,7 @@ use crate::stage::{At, named, path};
 use crate::store::Coll;
 use crate::work::{self, Mem};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const NAME: &str = "$graphLookup";
 
@@ -25,6 +25,8 @@ pub struct Graph {
     max: i64,
     only: M,
     table: Option<Table>,
+    /// At a router: what the shards have answered since the batch began, by the links they were asked about.
+    memo: Mutex<Memo>,
 }
 /// Where each value of the field links lead to is found, for when no index knows it: half of the value's hash, then the
 /// record, in order. Eight bytes for each, whatever the values are.
@@ -81,7 +83,7 @@ impl Graph {
         let (Some(start), Some(out), Some(to), Some(into)) = (start, out, to, into) else {
             return err(12109300, format!("{NAME} is missing required field(s): {}", lacks.join(", ")));
         };
-        Ok(Graph { from, start, out, to, into, depth, max, only, table: None })
+        Ok(Graph { from, start, out, to, into, depth, max, only, table: None, memo: Default::default() })
     }
     /// Takes a document that a link leads to.
     fn reach(&self, w: &mut Walk, rid: u32, doc: &[u8], level: i64) -> Res<()> {
@@ -219,7 +221,7 @@ impl Graph {
         while !w.next.is_empty() {
             let links = std::mem::take(&mut w.next);
             let null = links.iter().any(|v| v.t == NULL);
-            let found = crate::afar::linked(env, &self.from, &self.to.s, &links)?;
+            let found = self.linked(&links, env)?;
             for d in crate::agg::docs(&found) {
                 if self.only.check(d)? && (!null || links.iter().any(|v| self.holds(d, &v.el()))) {
                     let id = w.number(d);
@@ -229,6 +231,21 @@ impl Graph {
             level += 1;
         }
         Ok(())
+    }
+    /// The documents that the shards find for some links.
+    fn linked(&self, links: &[V<'static>], env: &mut Env) -> Res<Vec<u8>> {
+        let k = crate::oplog::doc(|o| links.iter().for_each(|x| o.raw(x.t, b"", &x.b)));
+        if !work::varied()
+            && let Some(d) = self.memo.lock().unwrap().get(&k)?
+        {
+            return Ok(d);
+        }
+        let found = crate::afar::linked(env, &self.from, &self.to.s, links)?;
+        // (only the answer tells whether a view may give another one next time)
+        if !work::varied() {
+            self.memo.lock().unwrap().keep(k, &found);
+        }
+        Ok(found)
     }
     /// The array of all that a document leads to.
     fn walk(&mut self, doc: &[u8], env: &mut Env) -> Res<Vec<u8>> {
@@ -307,6 +324,7 @@ impl Step for Graph {
             max: self.max,
             only: self.only.clone(),
             table: None,
+            memo: Default::default(),
         })
     }
     fn bind(&mut self, vars: &[(String, V<'static>)]) {
@@ -322,6 +340,9 @@ impl Step for Graph {
         drop(found);
         made(&o)?;
         sink(&o, env)
+    }
+    fn rest(&self) {
+        *self.memo.lock().unwrap() = Memo::default();
     }
     fn aside(&self) -> bool {
         true
