@@ -2347,6 +2347,7 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 cx.run.keys = 1;
                 o.raw(DOC, b"0", &[]);
                 let doc = d.doc(&srv.db.log, rid).unwrap();
+                crate::spare::room(o, doc.len() + 64);
                 exec::emit(doc, &proj, &M::True, o).map_err(|e| e.during("find", &ns))?;
                 cx.run.docs = 1;
                 cx.nret = 1;

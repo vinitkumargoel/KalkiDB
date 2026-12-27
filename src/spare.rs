@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 const LARGE: usize = 128 << 10;
 /// So many are kept at most.
 const MOST: usize = 8;
+/// What comes after the last document of a reply takes less.
+const REST: usize = 1024;
 static KEPT: Mutex<Vec<Vec<u8>>> = Mutex::new(vec![]);
 /// One was asked for since the last tidy().
 static USED: AtomicBool = AtomicBool::new(false);
@@ -32,7 +34,9 @@ fn change(o: &mut Vec<u8>, more: usize) {
             b.extend_from_slice(o);
             put(std::mem::replace(o, b));
         }
-        None => o.reserve(more),
+        // Twice what is in it, not twice the room it has, and enough for what ends a reply. Else one with a single large document
+        // would keep double its size in memory for as long as a slow client takes to read it.
+        None => o.reserve_exact(more.max(o.len()) + REST),
     }
 }
 /// Takes a buffer that is no longer needed.
