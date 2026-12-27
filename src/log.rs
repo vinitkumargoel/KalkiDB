@@ -1326,6 +1326,8 @@ impl Log {
         let file = Arc::new(file);
         // the last segment that failed to start may have left something here
         self.lay(slot, 0, CHUNK)?;
+        // SAFETY: just laid there, and nobody reads this slot yet. The header says how to check what follows it.
+        unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), self.addr(slot as u64 * SEG), h.len()) };
         if t.seq > 0 {
             t.file.set_len(t.pos)?;
             let old = (t.file.clone(), file.clone());
@@ -1683,6 +1685,23 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Members read the newest records from memory that has not reached the file yet, and check each one.
+    #[test]
+    fn records_can_be_checked_at_once() {
+        let dir = std::env::temp_dir().join(format!("sandpiperdb-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
+        for _ in 0..2 {
+            let first = log.put(NOTE, 0, 0, &[5, 0, 0, 0, 0]).unwrap().off;
+            assert!(log.intact(first));
+            let left = SEG - log.tail.lock().unwrap().pos;
+            let mut fill = vec![0; left as usize - RHDR];
+            fill[..4].copy_from_slice(&(left as u32 - RHDR as u32).to_le_bytes());
+            assert!(log.put(NOTE, 0, 0, &fill).is_ok_and(|p| log.intact(p.off)));
+        }
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     /// The last segment may be full to its last byte. The next record then begins a new one.
     #[test]
     fn opens_when_the_last_segment_is_full() {
