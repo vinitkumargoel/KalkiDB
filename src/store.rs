@@ -2428,8 +2428,8 @@ impl Data {
         let most = (work::spare() / 4).max(4 << 20);
         let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count.min(most / 32)); // first 8 bytes, start / 4, length
         let (mut parts, mut asked) = (false, crate::log::Asked::default());
-        for rid in self.ids.all() {
-            if rid % 4096 == 0 {
+        for (i, &rid) in self.ids.order(log).iter().enumerate() {
+            if i % 4096 == 0 {
                 tick()?;
             }
             if buf.len() + at.len() * 16 > most {
