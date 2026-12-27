@@ -75,7 +75,7 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 4. A transaction over several shards is committed on all of them or on none, through crashes and changes of primary.
 5. A repeated retryable write is done once, also when its document has moved in between.
 
-`tests/chaos/run.py --only pieces,shards,after-their-piece` checks these while shards, config servers and routers are killed and lose power.
+`tests/chaos/run.py --only pieces,shards,after-their-piece,repeats-whose` checks these while shards, config servers and routers are killed and lose power.
 
 ## Not the same as MongoDB
 
