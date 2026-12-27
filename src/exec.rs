@@ -1426,6 +1426,8 @@ pub struct Cursor {
     /// Whoever shows the documents is to add their record ids.
     pub rids: bool,
     pub done: bool,
+    /// How many documents the collection had when it was last read from, and their bytes.
+    pub size: (usize, usize),
 }
 
 impl Cursor {
@@ -1436,7 +1438,7 @@ impl Cursor {
     pub fn whole(c: Arc<Coll>) -> Cursor {
         let (q, access) = (Query::default(), Access::Scan { back: false });
         let plan = Plan::new(access.clone(), true);
-        Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false }
+        Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: 0 }
     }
     /// The query of a $lookup, which may know already where to look in place of a scan.
     pub fn joined(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run, join: Option<&mut Join>) -> Res<Cursor> {
@@ -1456,7 +1458,7 @@ impl Cursor {
             m.quick_first();
             m
         });
-        let mut cu = Cursor { quick, scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false };
+        let mut cu = Cursor { quick, scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) };
         if let Some(other) = cu.plan.other.take() {
             cu.attempt(db, run, *other)?;
             if cu.list.is_some() {
@@ -1539,7 +1541,7 @@ impl Cursor {
     /// Another one that finds the same, for another thread.
     pub fn again(&self) -> Cursor {
         let q = Query { filter: self.q.filter.clone(), ..Query::default() };
-        Cursor { quick: self.quick.clone(), scan: Scan::new(Access::Scan { back: false }, &q), rids: false, skip: 0, left: -1, c: self.c.clone(), q, plan: self.plan.clone(), rings: None, list: None, more: false, ver: None, done: false }
+        Cursor { quick: self.quick.clone(), scan: Scan::new(Access::Scan { back: false }, &q), rids: false, skip: 0, left: -1, c: self.c.clone(), q, plan: self.plan.clone(), rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) }
     }
     /// Has it read these places next, and then end. False: the collection ends before them.
     pub fn only(&mut self, from: usize, to: usize) -> Res<bool> {
@@ -1755,8 +1757,9 @@ impl Cursor {
             let looked = run.docs + run.keys;
             let c = self.c.clone();
             let d = c.look()?;
-            let Cursor { skip, left, q, quick, scan, list, ver, .. } = self;
+            let Cursor { skip, left, q, quick, scan, list, ver, size, .. } = self;
             let m = quick.as_ref().unwrap_or(&q.filter);
+            *size = (d.ids.count, d.bytes as usize);
             let same = *ver == Some(d.ver);
             let index = (q.asks & crate::meta::INDEX != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
             let (q, met) = (&*q, index.as_ref().map(|a| (&*d, &a[..])));

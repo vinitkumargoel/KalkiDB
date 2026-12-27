@@ -4,8 +4,7 @@
 use crate::err::*;
 use crate::fail;
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Instant;
 
@@ -345,6 +344,39 @@ fn stopped() -> Res<()> {
 }
 
 // ---- memory ----
+
+/// Long replies that pool threads put together just now, or that leave without a pause. Each takes tens of MB, so only two
+/// at once for each processor: with more, none would be done sooner.
+static BULKY: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+pub struct Bulky;
+thread_local! {
+    static MINE: RefCell<Option<Bulky>> = const { RefCell::new(None) };
+}
+impl Drop for Bulky {
+    fn drop(&mut self) {
+        *BULKY.0.lock().unwrap() -= 1;
+        BULKY.1.notify_one();
+    }
+}
+/// Waits for the turn to put a long reply together, which lasts until handed() and what it gives is dropped. Not to be called
+/// with a lock held.
+pub fn bulky() -> Res<()> {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    let most = *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| 2 * n.get()));
+    let mut n = BULKY.0.lock().unwrap();
+    while *n >= most {
+        n = BULKY.1.wait_timeout(n, std::time::Duration::from_millis(100)).unwrap().0;
+        look()?;
+    }
+    *n += 1;
+    drop(n);
+    MINE.set(Some(Bulky));
+    Ok(())
+}
+/// The reply is complete.
+pub fn handed() -> Option<Bulky> {
+    MINE.take()
+}
 
 /// Largest value an expression may make on its way to a result.
 pub const MAX_VALUE: usize = 64 << 20;

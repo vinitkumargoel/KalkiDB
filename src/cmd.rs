@@ -341,6 +341,8 @@ pub struct Cur {
     given: i64,
     pub keep: bool,
     light: bool,
+    /// Bytes that each document of the last batch took.
+    each: usize,
     /// $$NOW, which stays the same for all batches.
     now: i64,
     /// It goes on when all has been given; and a getMore waits for more.
@@ -436,6 +438,8 @@ pub enum Outcome {
     Done(u64),
     /// Needs a pool thread. Nothing was changed or written.
     Offload,
+    /// The reply is written like that of Done, but is large and has yet to be compressed in this way.
+    Packs(u64, u8),
     /// The reply is written, but waits until other members have the write.
     Owes(u64, Box<Owed>),
     /// Has nothing to say yet: run it again when there is such news, or at this time at the latest.
@@ -521,14 +525,17 @@ pub fn write_error(e: &Err, o: &mut Vec<u8>) {
 pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     if rd32(&m[12..]) == compress::OP { packed(srv, sess, stats, m, pooled, until, o) } else { plain(srv, sess, stats, m, pooled, until, o) }
 }
-/// Messages that hold more than this are left to the pool.
-const LARGE: usize = 256 << 10;
+/// Compressed messages that hold more than this are left to the pool, and so is compressing such replies.
+pub const LARGE: usize = 256 << 10;
 /// The same for documents to insert, which take less work for their size.
 const LARGE_INSERT: usize = 4 << 20;
 /// Is it so large that reading it alone takes long?
 fn large(m: &[u8]) -> bool {
     m.len() > LARGE && (m.len() > LARGE_INSERT || !m.get(20..32).is_some_and(|h| h[0] == 0 && &h[6..] == b"insert"))
 }
+/// Batches of documents that are only copied are left to the pool from here on. Less than this takes no longer than the way there
+/// and back.
+const LONG: usize = 1 << 20;
 /// The same for a compressed message, which gets a compressed reply.
 fn packed(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     let Some((h, data)) = m.split_at_checked(16 + compress::HEAD) else { return Outcome::Close };
@@ -553,19 +560,25 @@ fn packed(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: boo
         compress::count(kind, false, data.len(), size);
     }
     // a reply that is not finished goes as it is; it is short
-    if matches!(r, Outcome::Done(_)) && o.len() > start {
-        let reply = o.split_off(start + 16);
-        o.extend_from_slice(&o[start + 12..start + 16].to_vec());
-        o.extend_from_slice(&(reply.len() as u32).to_le_bytes());
-        o.push(kind);
-        let at = o.len();
-        compress::compress(kind, &reply, o);
-        compress::count(kind, true, reply.len(), o.len() - at);
-        let n = (o.len() - start) as u32;
-        o[start..start + 4].copy_from_slice(&n.to_le_bytes());
-        o[start + 12..start + 16].copy_from_slice(&compress::OP.to_le_bytes());
+    match r {
+        Outcome::Done(lsn) if !pooled && o.len() - start > LARGE => return Outcome::Packs(lsn, kind),
+        Outcome::Done(_) if o.len() > start => pack(kind, start, o),
+        _ => {}
     }
     r
+}
+/// Compresses the reply that begins at `start`.
+pub fn pack(kind: u8, start: usize, o: &mut Vec<u8>) {
+    let reply = o.split_off(start + 16);
+    o.extend_from_slice(&o[start + 12..start + 16].to_vec());
+    o.extend_from_slice(&(reply.len() as u32).to_le_bytes());
+    o.push(kind);
+    let at = o.len();
+    compress::compress(kind, &reply, o);
+    compress::count(kind, true, reply.len(), o.len() - at);
+    let n = (o.len() - start) as u32;
+    o[start..start + 4].copy_from_slice(&n.to_le_bytes());
+    o[start + 12..start + 16].copy_from_slice(&compress::OP.to_le_bytes());
 }
 fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     if !pooled && large(m) {
@@ -2385,6 +2398,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         given: 0,
         keep,
         light: light || tails,
+        each: 0,
         now: expr::now(),
         tails,
         waits: tails && (cx.name == "aggregate" || opt_bool(cx.body, "awaitData", false)),
@@ -2520,11 +2534,15 @@ impl Cur {
                         o.truncate(before);
                         return Ok(false);
                     }
+                    if i > 0 && o.len() - start > LONG {
+                        work::pool()?; // a first batch can still start over there
+                    }
                     i += 1;
                     Ok(i < n)
                 })
                 .map_err(|e| e.during(cmd, &self.ns))?;
                 self.held = left;
+                self.each = (o.len() - start) / i.max(1);
                 !c.done || !self.held.is_empty()
             }
             Kind::Agg(a) => {
@@ -2587,6 +2605,18 @@ impl Cur {
         cx.nret = i as i64;
         self.given += i as i64;
         Ok(more)
+    }
+    /// May a batch of up to n documents take long to put together? The size of the documents is a guess.
+    fn long(&self, n: usize) -> bool {
+        match &self.kind {
+            Kind::Find(c, _) if self.light && !self.tails => {
+                let (count, bytes) = c.size;
+                let most = if c.left < 0 { count } else { count.min(c.left as usize) };
+                let n = most.min(n);
+                n > BUDGET as usize || n.saturating_mul(self.each.max(bytes / count.max(1))) > LONG
+            }
+            _ => !self.light,
+        }
     }
     /// What currentOp tells about it. `op`: the operation that reads on with it.
     fn about(&self, id: i64, op: Option<i64>) -> Vec<u8> {
@@ -2655,7 +2685,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         n => n as usize,
     };
     let turn = cx.srv.news.turn.load(SeqCst);
-    let mut cur = {
+    let (mut cur, bulky) = {
         let mut all = cx.srv.cursors.lock().unwrap();
         let Some(c) = all.get(&id) else { return err(CURSOR_NOT_FOUND, format!("cursor id {id} not found")) };
         if cx.srv.auth && c.owner != cx.sess.users {
@@ -2691,11 +2721,17 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if !c.waits && get(cx.body, b"maxTimeMS").is_some_and(|e| e.t != NULL) {
             return bad("cannot set maxTimeMS on getMore command for a non-awaitData cursor");
         }
-        if !c.light {
+        let long = c.long(batch);
+        if long {
             cx.run.heavy()?; // before the cursor moves: a batch cannot start over
         }
-        all.remove(&id).unwrap()
+        let bulky = long && c.light;
+        (all.remove(&id).unwrap(), bulky)
     };
+    // an application's own threads are as many as it wants
+    if bulky && !cfg!(feature = "embed") {
+        work::bulky()?;
+    }
     if cx.srv.db.profiling.load(Relaxed) {
         cx.cursor = (id, Some(cur.command.clone()).filter(|c| !c.is_empty()));
     }
@@ -3460,6 +3496,9 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         work::lone();
     } else {
         work::several()?;
+        if many > BUDGET as usize {
+            cx.run.heavy()?; // after the first change it has to stay on its thread
+        }
     }
     let mut docs = docs.enumerate().peekable();
     let mut errs = WriteErrors::default();
