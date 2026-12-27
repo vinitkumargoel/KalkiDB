@@ -159,7 +159,10 @@ def wide():
                     m, a = answer(them[name].wide, p + [{"$group": g}], c), answer(t, p + [{"$group": g}], c)
                     ordered = True
                     # null and a missing value are one group, which MongoDB calls {} or {q: null} depending on its plan
-                    same = lambda all: sorted(encode({"": shuffled({**d, "_id": {"q": None}} if d["_id"] == {} and isinstance(g["_id"], dict) else d)}) for d in map(decode, all))
+                    # and which of "p" and "P" names a group where they are equal: MongoDB takes the last one with an index and the first without
+                    null = lambda i: {"q": None} if i == {} and isinstance(g["_id"], dict) else i
+                    named = lambda i: str(shuffled(null(i))).lower() if c.get("collation") else null(i)
+                    same = lambda all: sorted(encode({"": shuffled({**d, "_id": named(d["_id"])})}) for d in map(decode, all))
                     if type(m) != type(a) or isinstance(a, list) and same(a) != same(m):
                         bad += 1
                         told("MONGODB", p + [{"$group": g}], a, m)
