@@ -501,8 +501,9 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
         }
         match runs.get(part) {
             Some(Run::Going) => {
-                runs = p.ended.wait_timeout(runs, Duration::from_millis(50)).unwrap().0;
+                drop(p.ended.wait_timeout(runs, Duration::from_millis(50)).unwrap());
                 work::look()?;
+                runs = p.runs.lock().unwrap();
                 continue;
             }
             Some(Run::Refused(_)) => {
