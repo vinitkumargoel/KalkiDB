@@ -2,6 +2,7 @@
 use crate::agg::{self, Env, Need, Sink, Stage, Step, fits};
 use crate::bson::*;
 use crate::cmd::ready;
+use crate::collation::{self, Rule};
 use crate::err::*;
 use crate::expr::{self, Ex};
 use crate::index::Index;
@@ -56,6 +57,9 @@ struct Rules {
     named: bool,
     /// At a router: has the collection been looked at?
     seen: bool,
+    /// The collations of the indexes that keep the fields unique, or of a sharded collection. That of the pipeline has to be one
+    /// of them, and may be known only when documents come.
+    rules: Vec<Rule>,
     /// At a router: must each document be looked for and then added, as one update can't do both?
     lone: bool,
     /// Was the collection not there at first? Then its rule for comparing text doesn't matter, as on MongoDB.
@@ -71,7 +75,7 @@ pub struct Merge {
 
 impl Merge {
     pub fn parse(e: &El, at: &At) -> Res<Merge> {
-        let mut r = Rules { db: at.db.into(), coll: String::new(), on: vec![Path::new("_id")], matched: Matched::Merge, missed: Missed::Insert, lets: vec![], vars: vec![], nulls: None, named: false, seen: false, lone: false, new: false };
+        let mut r = Rules { db: at.db.into(), coll: String::new(), on: vec![Path::new("_id")], matched: Matched::Merge, missed: Missed::Insert, lets: vec![], vars: vec![], nulls: None, named: false, seen: false, lone: false, rules: vec![], new: false };
         match e.t {
             STR => {
                 r.coll = named(NAME, e.as_str().unwrap_or(""), at).map_err(|x| if e.as_str() == Some("") { Err { msg: format!("Invalid {NAME} target namespace: '{}'", at.db), ..x } } else { x })?.into();
@@ -153,6 +157,10 @@ impl Merge {
     /// The same at a router, as commands to the shards.
     fn write_far(&mut self) -> Res<()> {
         let r = &self.r;
+        let rule = collation::current();
+        if !r.rules.is_empty() && !r.rules.iter().any(|x| collation::same(*x, rule)) {
+            return if r.named { err(51183, "Cannot find index to verify that join fields will be unique") } else { err(11749300, "$merge aggregation pipeline collation does not match destination collection collation") };
+        }
         let mut docs = agg::docs(&self.batch).peekable();
         let (mut first, mut alone) = (None, false);
         let up = r.missed == Missed::Insert;
@@ -228,6 +236,7 @@ impl Rules {
         self.lone = self.on.iter().any(|p| p.s.starts_with("_id.")) || key.as_ref().is_some_and(|k| iter(k).any(|e| e.key.starts_with(b"_id.") || self.named && !has(e.key)));
         if !self.named {
             if let Some(k) = &key {
+                self.rules = crate::router::rule_of(&self.ns())?.into_iter().collect();
                 self.on = iter(k).map(|e| path(std::str::from_utf8(e.key).unwrap_or(""))).collect::<Res<_>>()?;
                 if !self.on.iter().any(|p| p.s == "_id") {
                     self.on.push(Path::new("_id"));
@@ -245,6 +254,7 @@ impl Rules {
             let k = opt_doc(d, "key");
             opt_bool(d, "unique", false) && get(d, b"partialFilterExpression").is_none() && iter(k).count() == self.on.len() && self.on.iter().all(|p| get(k, p.s.as_bytes()).is_some_and(|e| e.is_num()))
         };
+        self.rules = all.iter().filter(fits).map(|i| collation::in_options(opt_doc(i, "collation"))).collect::<Res<_>>()?;
         let Some(i) = all.iter().find(fits) else { return err(51183, "Cannot find index to verify that join fields will be unique") };
         self.nulls = self.nulls.or(Some(!opt_bool(i, "sparse", false)));
         Ok(())
@@ -281,6 +291,11 @@ impl Rules {
                 }
             }
             o.bool("upsert", up);
+            // the pipeline's; but an _id that nobody named is compared as the collection does, if at least one of them has a rule
+            let rule = collation::current();
+            if self.named || rule.is_none() {
+                o.doc("collation", &collation::spelled(rule));
+            }
         })
     }
     /// Would the update that looks for this document make another one than this? A part of _id can't be given in this way, and of
@@ -390,14 +405,14 @@ impl Rules {
         if c.is_some_and(|c| c.series) {
             return err(1074330, "Cannot find index to verify that join fields will be unique: Timeseries collections cannot have unique indexes ");
         }
-        let rule = crate::collation::current();
+        let rule = collation::current();
         if let [p] = &self.on[..]
             && p.s == "_id"
-            && (self.new || c.is_none_or(|c| crate::collation::same(c.rule, rule)))
+            && (self.new || c.is_none_or(|c| collation::same(c.rule, rule)))
         {
             return Ok(None);
         }
-        let fits = |i: &Index| i.done() && i.def.unique && matches!(i.def.kind, crate::spec::Kind::Plain) && crate::collation::same(i.def.rule, rule) && i.def.partial.is_none() && i.def.key.len() == self.on.len() && self.on.iter().all(|p| i.def.key.iter().any(|k| k.0 == *p));
+        let fits = |i: &Index| i.done() && i.def.unique && matches!(i.def.kind, crate::spec::Kind::Plain) && collation::same(i.def.rule, rule) && i.def.partial.is_none() && i.def.key.len() == self.on.len() && self.on.iter().all(|p| i.def.key.iter().any(|k| k.0 == *p));
         d.idx.iter().position(fits).map_or_else(|| err(51183, "Cannot find index to verify that join fields will be unique"), |i| Ok(Some(i)))
     }
     /// Can the document be looked for? No value may be an array.
