@@ -4,7 +4,7 @@ The image is `ghcr.io/vinitkumargoel/sandpiperdb`, for Linux on x86-64. It is 14
 
 | Tag | What you get |
 | --- | --- |
-| `0.1.0` | this version. Use this one in production, and change it when you decide to |
+| `0.1.1` | this version. Use this one in production, and change it when you decide to |
 | `0.1` | the newest `0.1.x` |
 | `latest` | the newest version |
 
@@ -54,7 +54,7 @@ docker run -d --name sandpiperdb --restart unless-stopped --stop-timeout 60 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -e SANDPIPERDB_ROOT_USERNAME=admin -e SANDPIPERDB_ROOT_PASSWORD_FILE=/run/secrets/password \
   -v "$PWD/sandpiperdb-password:/run/secrets/password:ro" \
-  ghcr.io/vinitkumargoel/sandpiperdb:0.1.0
+  ghcr.io/vinitkumargoel/sandpiperdb:0.1.1
 ```
 
 ## Settings
@@ -127,11 +127,12 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "sandpiperdb:27017" }] })
   leaves the data as it is. Then name the newer version again, or restore the backup, which lacks everything written since.
   [More about this](limits.md#data-and-memory)
 
-## Known faults of 0.1.0
+## Known faults of 0.1.1
 
-- **It can freeze for good** when a collection is renamed, replaced with `$out` or turned into a capped one after about 130,000 documents have been deleted. It did in 2 of 6 runs made to
-  provoke it. Only a kill ends it, and nothing that was confirmed is lost. Avoid these commands until 0.1.1, and set up the restart above. `docker stop` waits for its full time and then kills.
-- **A damaged document** can keep the server from starting again, even after it was replaced as the log says. Keep [backups](backups.md).
+- **One delete of about 300,000 `_id`s** can stop a server of 512 MB whose indexes are at their limit. Give it 1 GB, and delete in smaller pieces.
+- **In a sharded cluster**, config servers restored from a backup that is older than their shards give wrong answers without a warning. [recovery.md](recovery.md#backups) says how to back up a cluster.
+
+Fixed since 0.1.0: the server could freeze for good after a collection was renamed or replaced with `$out`, and the cleanup of data files could run without end after millions of deletes.
 
 ## What is in it, and why
 
@@ -142,7 +143,7 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "sandpiperdb:27017" }] })
   server has to look into its data. With `--tlsMode requireTLS` it only sees whether the server still takes connections.
 - **Fixed base images:** the Dockerfile names them by digest, so that a build can be repeated. Dependabot proposes newer ones each month.
 - **Published images** carry a list of their parts (SBOM) and say which commit they were built from:
-  `docker buildx imagetools inspect ghcr.io/vinitkumargoel/sandpiperdb:0.1.0 --format '{{json .Provenance}}'`.
+  `docker buildx imagetools inspect ghcr.io/vinitkumargoel/sandpiperdb:0.1.1 --format '{{json .Provenance}}'`.
 
 There is no ARM image, because none of our tests have run on ARM.
 
@@ -150,9 +151,9 @@ There is no ARM image, because none of our tests have run on ARM.
 
 1. Try the way there and back with the version before, `python3 tests/upgrade.py <old binary> <new binary>`. The binary is in the image:
    `docker cp $(docker create <image>):/usr/bin/sandpiperdb old`.
-2. Keep what the new version writes, for all later ones to be tested with: `python3 tests/upgrade.py --make <new binary> tests/versions/0.1.1.tar.xz`.
+2. Keep what the new version writes, for all later ones to be tested with: `python3 tests/upgrade.py --make <new binary> tests/versions/0.1.2.tar.xz`.
 3. Set `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, and merge all that into `main`.
-4. Tag the commit: `git tag v0.1.1 && git push origin v0.1.1`.
+4. Tag the commit: `git tag v0.1.2 && git push origin v0.1.2`.
 
 GitHub then [builds, tests and publishes](../.github/workflows/image.yml) the image. It publishes nothing if a test fails. To build and test one yourself:
 
