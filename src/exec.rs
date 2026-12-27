@@ -326,9 +326,15 @@ impl Scan {
                 return Ok(true);
             }
             // where the walk goes by the keys of each version, it has missed only those whose keys are others now
-            let known = |a: &Access| matches!(a, Access::Index { name, .. } if d.idx.iter().chain(d.by_id.as_deref()).any(|i| i.def.name == *name && i.from <= seen.ts));
+            let known = |a: &Access| if let Access::Index { name, .. } = a { d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name && i.from <= seen.ts) } else { None };
             let met = std::mem::take(&mut self.past.met);
-            self.past.rest = Some(if self.access.iter().all(known) { seen.others_than(met) } else { seen.others() }.into_iter());
+            self.past.rest = Some(if let Some(by) = self.access.iter().map(known).collect::<Option<Vec<_>>>() {
+                let v = seen.others_than(met);
+                debug_assert!(by.iter().all(|i| seen.missed(i, &v).is_none()), "a snapshot would lack a document, which has other keys by now");
+                v
+            } else {
+                seen.others()
+            }.into_iter());
         }
         for _ in 0..CHUNK {
             let Some(rid) = self.past.rest.as_mut().unwrap().next() else {

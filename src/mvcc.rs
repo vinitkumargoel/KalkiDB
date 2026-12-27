@@ -48,15 +48,14 @@ enum What {
     Freed(Vec<u8>, u64),
 }
 impl Extra {
-    /// Remembers what was at rid until ts.
-    pub fn replaced(&mut self, rid: u32, ts: u64, off: u64) {
+    /// Remembers what was at rid until ts. `moved`: is there an index that may no longer lead to it? When in doubt, there is.
+    pub fn replaced(&mut self, rid: u32, ts: u64, off: u64, moved: bool) {
         self.past.entry(rid).or_default().push_back(Old { until: ts, off });
+        if moved {
+            let last = self.moved.entry(rid).or_default();
+            *last = ts.max(*last);
+        }
         self.then(ts, What::Version(rid));
-    }
-    /// An index may no longer lead to what was at rid until ts.
-    pub fn moved(&mut self, rid: u32, ts: u64) {
-        let last = self.moved.entry(rid).or_default();
-        *last = ts.max(*last);
     }
     /// The optime of the last thing remembered.
     pub fn last(&self) -> u64 {
@@ -381,6 +380,12 @@ impl<'a> Seen<'a> {
         v.dedup();
         v
     }
+    /// Did a walk through index i pass by a record that belongs in it? `found` is what others_than() gave, in order. For
+    /// debug builds only: some change was not told to Extra::replaced() as one of the keys.
+    pub fn missed(&self, i: &Index, found: &[u32]) -> Option<u32> {
+        let gone = |r: &u32| self.d.doc(self.log, *r).is_none_or(|now| self.doc(*r).is_some_and(|was| i.keys(was).ok().map(|k| k.v) != i.keys(now).ok().map(|k| k.v)));
+        self.others().into_iter().filter(|r| found.binary_search(r).is_err() && self.doc(*r).is_some()).find(gone)
+    }
     /// The places (see Ids) between which there may be documents, not counting the transaction's own new ones.
     pub fn span(&self) -> (i64, i64) {
         let ids = &self.d.ids;
@@ -582,7 +587,7 @@ mod tests {
         let n = STEP as u64 * 3;
         let mut x = Extra::default();
         for ts in 1..=n {
-            x.replaced(if ts % 8 == 0 { 2 } else { 1 }, ts, ts * 10);
+            x.replaced(if ts % 8 == 0 { 2 } else { 1 }, ts, ts * 10, false);
         }
         // a snapshot at `open` stays, so what was replaced later must stay readable after every step
         let open = n - 100;
@@ -604,10 +609,7 @@ mod tests {
         let mut x = Extra::default();
         // one moves now and then, one early, one never
         for ts in 1..=30 {
-            x.replaced(ts as u32 % 3, ts, ts);
-            if ts % 6 == 0 || ts == 4 {
-                x.moved(ts as u32 % 3, ts);
-            }
+            x.replaced(ts as u32 % 3, ts, ts, ts % 6 == 0 || ts == 4);
         }
         for open in 0..30 {
             assert!(!x.trim(open));
@@ -621,7 +623,7 @@ mod tests {
         let mut x = Extra::default();
         // the same _id comes and goes, in two records by turns
         for ts in 1..=10 {
-            x.replaced(ts as u32 % 2, ts, ts);
+            x.replaced(ts as u32 % 2, ts, ts, true);
             x.removed(7, ts as u32 % 2, ts);
             x.freed(vec![7], ts);
         }

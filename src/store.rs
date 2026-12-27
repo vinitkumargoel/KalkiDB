@@ -2270,7 +2270,7 @@ impl Data {
         }
         let mut x = Box::<Extra>::default();
         for w in was {
-            x.replaced(w.rid, w.until, w.old);
+            x.replaced(w.rid, w.until, w.old, true);
             if w.old == 0 {
                 continue;
             }
@@ -2401,7 +2401,7 @@ impl Data {
         self.bytes += doc.len() as u64;
         self.ver += 1;
         if p.keep {
-            self.remember(log, |x| x.replaced(rid, p.ts, 0));
+            self.remember(log, |x| x.replaced(rid, p.ts, 0, false));
         }
     }
     /// Stores several documents at the same moment and says when that was. None: something is in the way of one of them, or
@@ -2532,10 +2532,7 @@ impl Data {
         log.dead(old_off);
         if p.keep {
             self.remember(log, |x| {
-                x.replaced(rid, p.ts, old_off);
-                if moves {
-                    x.moved(rid, p.ts);
-                }
+                x.replaced(rid, p.ts, old_off, moves);
                 freed.into_iter().for_each(|k| x.freed(k, p.ts));
             });
         }
@@ -2622,8 +2619,7 @@ impl Data {
         log.dead(off);
         if p.keep {
             self.remember(log, |x| {
-                x.replaced(rid, p.ts, off);
-                x.moved(rid, p.ts);
+                x.replaced(rid, p.ts, off, true);
                 x.removed(hash, rid, p.ts);
                 freed.into_iter().chain([id_key]).for_each(|k| x.freed(k, p.ts));
             });

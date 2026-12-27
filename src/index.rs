@@ -181,7 +181,7 @@ pub struct Index {
     pub upto: u32,
     /// No other index has this number, also none made later under the same name.
     pub born: u64,
-    /// Whatever a snapshot at this optime or later sees in another version is noted in Extra::moved if its keys here changed.
+    /// Of whatever a snapshot at this optime or later sees in another version, Extra::replaced() was told if its keys here changed.
     /// Known from the first change on that is remembered while the index is complete.
     pub from: u64,
 }
