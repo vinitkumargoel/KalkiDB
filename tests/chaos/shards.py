@@ -468,6 +468,12 @@ def statements_of_one_command_over_both_shards(cx):
     if (r["n"], r["nModified"]) != (7, 7) or got != {-2: 1, -1: 13, 1: 6, 2: 1}:
         bad.append(f"one update for both shards between others: n {r['n']}, {r['nModified']} modified, {got}")
 
+    # it speaks of a stage of a pipeline, but fails alone
+    at.insert_one({"_id": "$merge", "k": 4, "v": "x"})
+    r = c.app.command({"update": "b", "updates": [one(k, {"$inc": {"v": 1}}) for k in (1, 4)]}, check=False)
+    if r["ok"] != 1 or r["n"] != 1 or [e["code"] for e in r["writeErrors"]] != [14]:
+        bad.append(f"an update that fails after another one: {r}")
+
     keys = [-1, 1, -2, -3, 2, 3, -4, 4]
     ids = [6, 2, 7, 0, 5, 1, 4, 3]
     for name, field, all_ in (("insert", "documents", [{"_id": 10 + k, "k": 10 * k, "v": 1} for k in keys]),
