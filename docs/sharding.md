@@ -34,6 +34,7 @@ one branch per command for all of this and no memory.
   A `$lookup` at the router asks the shards for each document, but only once in a batch for documents with the same key and the same `let` variables.
   It keeps up to 1 MB of answers for this; when they are more, it starts over. So what others write while a batch is made may be missed for a key that came
   before, never for longer than that batch. A pipeline or view with `$rand`, `$sample`, scripts or statistics is asked for every document.
+  A `$graphLookup` keeps answers in the same way, for each list of links that documents follow at one level.
   What `$meta` knows of a document (its text score, its distance) comes along from the shard when a stage at the router asks for it. The scripts of a `mapReduce`
   run at the router.
 - A **write** without the shard key that is for one document looks for it first and then changes it where it was found. When a change of its shard key gives
