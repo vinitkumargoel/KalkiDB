@@ -1,6 +1,6 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
 use crate::bson::rd32;
-use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle, pack};
+use crate::cmd::{LARGE, MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle, pack};
 use crate::err::Err;
 use crate::member::Owed;
 use crate::mesh::Part;
@@ -216,6 +216,8 @@ struct Job {
     sess: Box<Session>,
     msg: Vec<u8>,
     until: Option<Instant>,
+    /// Room for the reply: memory that has been used before.
+    out: Vec<u8>,
     /// The command is done, and `msg` is its reply.
     packs: Option<Packs>,
     /// Its time limit counts from here, however long it waits for a thread.
@@ -230,7 +232,7 @@ impl Job {
     fn new(worker: &Arc<Worker>, fd: usize, sess: Box<Session>, msg: Vec<u8>, until: Option<Instant>) -> Job {
         let mut held = Mem::default();
         held.input(msg.len());
-        Job { worker: worker.clone(), fd, sess, msg, until, packs: None, since: Instant::now(), at: crate::work::held_up_at(), _held: held, moving: waits::leave() }
+        Job { worker: worker.clone(), fd, sess, msg, until, out: vec![], packs: None, since: Instant::now(), at: crate::work::held_up_at(), _held: held, moving: waits::leave() }
     }
     fn packs(worker: &Arc<Worker>, fd: usize, sess: Box<Session>, reply: Vec<u8>, p: Packs) -> Job {
         Job { packs: Some(p), at: 0, ..Job::new(worker, fd, sess, reply, None) }
@@ -459,11 +461,10 @@ impl Pool {
         trim();
     }
     fn work(srv: &Server, stats: &Stats, job: Job) {
-        let Job { worker, fd, mut sess, mut msg, until, packs, since, at: _, _held, moving } = job;
+        let Job { worker, fd, mut sess, mut msg, until, mut out, packs, since, at: _, _held, moving } = job;
         moving.arrive();
         crate::work::since(Some(since));
         _ = crate::work::has_written();
-        let mut out = vec![];
         let r = if let Some(p) = packs {
             waits::over();
             p.tail.into_iter().for_each(waits::set_tail);
@@ -495,6 +496,13 @@ pub fn trim() {
     unsafe { libc::malloc_trim(0) };
 }
 
+/// Keeps the memory of a reply if it is worth it, and not too much.
+fn keep(spare: &mut Vec<u8>, mut v: Vec<u8>) {
+    if (LARGE..=BACKLOG).contains(&v.capacity()) && v.capacity() > spare.capacity() {
+        v.clear();
+        *spare = v;
+    }
+}
 fn would_block(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
 }
@@ -529,6 +537,8 @@ struct Loop {
     conns: Vec<Option<Box<Conn>>>, // by file descriptor
     rbuf: Vec<u8>,
     out: Vec<u8>,
+    /// What a long reply was in, for the next one of a pool thread: new memory would cost as much time as filling it.
+    spare: Vec<u8>,
     /// Replies in `out` to send at the end of the round: connection, start, end, whether they tell of a change.
     sends: Vec<(usize, usize, usize, bool)>,
     parked: Vec<usize>,
@@ -694,7 +704,7 @@ impl Loop {
                     break;
                 }
                 Outcome::Offload => {
-                    self.pool.give(&self.srv, Job::new(&self.me, fd, sess, m.to_vec(), None));
+                    self.pool.give(&self.srv, Job { out: std::mem::take(&mut self.spare), ..Job::new(&self.me, fd, sess, m.to_vec(), None) });
                     break;
                 }
                 Outcome::Packs(lsn, kind) => {
@@ -880,7 +890,7 @@ impl Loop {
                     Err(_) => return self.close(fd),
                 }
             }
-            c.out = Vec::new();
+            keep(&mut self.spare, std::mem::take(&mut c.out));
             c.sent = 0;
             c.bulky = None;
             c.held.done();
@@ -970,10 +980,11 @@ impl Loop {
                 continue;
             }
             let by = c.out.len() as isize;
-            if c.out.is_empty() {
+            if c.out.is_empty() && b.out.len() >= b.out.capacity() / 4 {
                 c.out = b.out;
             } else {
                 c.out.extend_from_slice(&b.out);
+                keep(&mut self.spare, b.out);
             }
             c.wrote |= b.wrote;
             if c.wait == 0 && b.lsn > self.srv.db.log.synced() {
@@ -1412,7 +1423,7 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
     }
     let mut hands = vec![];
     for (i, me) in all.iter().enumerate() {
-        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], asleep: vec![], calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None };
+        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], spare: vec![], sends: vec![], parked: vec![], asleep: vec![], calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None };
         let listeners = listeners.clone();
         hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listeners))?);
     }

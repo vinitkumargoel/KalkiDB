@@ -504,7 +504,7 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
     if rd32(&m[12..]) == compress::OP { packed(srv, sess, stats, m, pooled, until, o) } else { plain(srv, sess, stats, m, pooled, until, o) }
 }
 /// Compressed messages that hold more than this are left to the pool, and so is compressing such replies.
-const LARGE: usize = 256 << 10;
+pub const LARGE: usize = 256 << 10;
 /// The same for documents to insert, which take less work for their size.
 const LARGE_INSERT: usize = 4 << 20;
 /// Is it so large that reading it alone takes long?
