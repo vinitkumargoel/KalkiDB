@@ -264,6 +264,95 @@ def writes_repeated_after_their_piece_moved(cx):
 
 
 @test("Sharding")
+def a_cursor_keeps_the_options_it_was_opened_with(cx):
+    """What a router reads and writes for a later batch goes by the options of the cursor's own command, whatever its threads did in between."""
+    from pymongo import ReadPreference, WriteConcern
+
+    rs, bad = cx.sharded(), []
+    c = rs.routers[0].client()
+    two_shards(rs, c, "app.c")
+    two_shards(rs, c, "app.o")
+    for name in "c", "u":
+        c.app[name].insert_many([{"_id": i, "k": i if i % 2 else -i - 1, "a": 1} for i in range(300)])
+    c.app.o.insert_one({"_id": 0, "k": 1, "a": 1, "n": 0})
+    by, o = {"$sort": {"_id": 1}}, c.app.o
+    c.app.command({"create": "v", "viewOn": "c", "pipeline": [by, {"$lookup": {"from": "o", "localField": "a", "foreignField": "a", "as": "j"}}]})
+    stages = {
+        "$lookup": ("c", [by, {"$lookup": {"from": "o", "localField": "a", "foreignField": "a", "as": "j"}}]),
+        "$lookup in a view": ("v", []),
+        "$graphLookup": ("c", [by, {"$graphLookup": {"from": "o", "startWith": "$a", "connectFromField": "none", "connectToField": "a", "as": "j"}}]),
+        "$unionWith": ("c", [by, {"$unionWith": {"coll": "o", "pipeline": [{"$set": {"j": [{"n": "$n"}]}}]}}]),
+        "$unionWith of an unsharded one": ("u", [by, {"$unionWith": {"coll": "o", "pipeline": [{"$set": {"j": [{"n": "$n"}]}}]}}]),
+    }
+
+    def between():
+        """What others have the same router do."""
+        o.update_one({"_id": 0}, {"$inc": {"n": 1}})
+        list(c.app.c.find({}, comment="another").limit(1))
+        with c.start_session(snapshot=True) as s:
+            list(c.app.c.aggregate([{"$limit": 1}], session=s))
+        with c.start_session() as s, s.start_transaction():
+            c.app.c.find_one({"k": 1}, session=s)
+        o.update_one({"_id": 0}, {"$inc": {"n": 1}})
+
+    def seen(docs):
+        return sorted({x["n"] for d in docs for x in d.get("j", [])})
+
+    for what, (name, p) in stages.items():
+        for how in ("no session", "snapshot", *["transaction"] * (what in ("$lookup", "$graphLookup"))) * 2:
+            try:
+                n = o.find_one()["n"]
+                with c.start_session(snapshot=how == "snapshot") as s:
+                    if how == "transaction":
+                        s.start_transaction()
+                        c.app.o.insert_one({"_id": 1, "k": -1, "a": 1, "n": -1}, session=s)
+                    cur = c.app[name].aggregate(p, batchSize=2, session=None if how == "no session" else s)
+                    docs = [next(cur)]
+                    between()
+                    docs += cur
+                    if how == "transaction":
+                        s.abort_transaction()
+                got, want = seen(docs), {"snapshot": [n], "transaction": [-1]}.get(how)
+                if not got or want and (got if how == "snapshot" else got[:1]) != want:
+                    bad.append(f"{what}, {how}: saw {got}, n was {n} at first")
+            except PyMongoError as e:
+                bad.append(f"{what}, {how}: {str(e)[:200]}")
+
+    # what the shards are asked for a later batch
+    on = [s.primary().client().app for s in rs.sets[:2]]
+    for own in None, "of the batch":
+        with c.start_session() as s:
+            r = c.app.command("aggregate", "c", pipeline=stages["$lookup"][1], cursor={"batchSize": 2}, comment="mine", readConcern={"level": "majority"}, session=s, read_preference=ReadPreference.SECONDARY_PREFERRED)
+            between()
+            for d in on:
+                d.command("profile", 2)
+            try:
+                c.app.command({"getMore": Int64(r["cursor"]["id"]), "collection": "c", **({"comment": own} if own else {})}, session=s)
+            except PyMongoError as e:
+                bad.append(f"a later batch, its comment {own}: {str(e)[:200]}")
+            asked = [x["command"] for d in on for x in d.system.profile.find({"ns": "app.o"})]
+            for d in on:
+                d.command("profile", 0)
+                d.system.profile.drop()
+            got = {(x.get("comment"), x.get("readConcern", {}).get("level"), x.get("$readPreference", {}).get("mode"), x.get("lsid", {}).get("id") == s.session_id["id"], "txnNumber" in x) for x in asked}
+            if got != {(own or "mine", "majority", "secondaryPreferred", True, False)}:
+                bad.append(f"a later batch, its comment {own}, asked with {got or 'nothing'}")
+
+    # nothing is written before the first batch that is asked for
+    for w, stage in ((w, stage) for stage in ({"$merge": "m"}, {"$out": "x"}) for w in (1, 3)):
+        r = c.app.command("aggregate", "c", pipeline=[by, {"$limit": 5}, stage], cursor={"batchSize": 0}, writeConcern={"w": w, "wtimeout": 100})
+        c.app.w.with_options(write_concern=WriteConcern(4 - w, wtimeout=100)).aggregate([{"$merge": "none"}])
+        try:
+            c.app.command({"getMore": Int64(r["cursor"]["id"]), "collection": "c"})
+            failed = None
+        except PyMongoError as e:
+            failed = e.code
+        if (failed is None) != (w == 1):
+            bad.append(f"{stage} with w: {w} in a later batch: error {failed}")
+    return bad
+
+
+@test("Sharding")
 def reads_go_around_members_that_do_not_answer(cx):
     """Secondaries of a shard freeze or are killed: reads through routers go on elsewhere, and only the first may wait for them."""
     rs, bad, real = cx.sharded(members=3, extra=[{}, *[{"votes": 0, "priority": 0}] * 2]), [], os.path.isdir(cx.binary)

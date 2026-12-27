@@ -95,7 +95,9 @@ pub fn run(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
 fn go(cx: &mut Cx, local: Run1, o: &mut Vec<u8>) -> Res<()> {
     if cx.name == "getMore" || cx.name == "bulkWrite" {
         cx.run.heavy()?;
-        keep_options(cx);
+        if cx.name == "bulkWrite" {
+            keep_options(cx); // a getMore has its cursor's
+        }
         return local(cx, o);
     }
     if own(cx.name) {
@@ -196,8 +198,6 @@ thread_local! {
     static OPTIONS: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
 }
 fn keep_options(cx: &Cx) {
-    let kept = options();
-    let more = cx.name == "getMore";
     let mut o = vec![];
     for e in iter(cx.body) {
         match e.key {
@@ -216,9 +216,14 @@ fn keep_options(cx: &Cx) {
             _ => {}
         }
     }
-    if !more || kept.is_empty() {
-        OPTIONS.set(o);
-    }
+    OPTIONS.set(o);
+}
+/// A later batch goes by what the cursor's own command said. Only a comment may be new.
+pub fn resume(of: &[u8], b: &[u8]) {
+    let new = get(b, b"comment");
+    let mut o = vec![];
+    elements(of).filter(|e| new.is_none() || e.key != b"comment").chain(new).for_each(|e| o.el(&e));
+    OPTIONS.set(o);
 }
 pub fn options() -> Vec<u8> {
     OPTIONS.with_borrow(Clone::clone)
@@ -311,7 +316,6 @@ pub struct Merge {
     turn: usize,
     /// It goes on when all has been given.
     tail: bool,
-    options: Vec<u8>,
 }
 /// Cursors at shards that nobody will ask any more.
 static DEAD: Mutex<Vec<(Arc<Set>, String, String, String, i64)>> = Mutex::new(vec![]);
@@ -431,7 +435,7 @@ impl Merge {
                 if let Some(w) = wait.filter(|_| self.tail) {
                     o.i64("maxTimeMS", w);
                 }
-                for e in elements(&self.options) {
+                for e in elements(&options()) {
                     if matches!(e.key, b"lsid" | b"txnNumber" | b"autocommit" | b"comment") {
                         o.el(&e);
                     }
@@ -666,7 +670,7 @@ pub fn know_shards(m: &Mesh) -> Res<()> {
 }
 /// Opens a cursor at each of these shards.
 fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: impl Into<By>, skip: i64, limit: i64, tail: bool) -> Res<Merge> {
-    let mut g = Merge { arms: vec![], db: String::new(), coll: String::new(), sort: sort.into(), skip, left: if limit > 0 { limit } else { -1 }, turn: 0, tail, options: options() };
+    let mut g = Merge { arms: vec![], db: String::new(), coll: String::new(), sort: sort.into(), skip, left: if limit > 0 { limit } else { -1 }, turn: 0, tail };
     let sent: Vec<(Arc<Set>, Res<mesh::Sent>)> = to.iter().map(|(s, _)| m.set(s)).collect::<Res<Vec<_>>>()?.into_iter().zip(start_all(m, to, true)).collect();
     let mut bad = None;
     for (set, s) in sent {
