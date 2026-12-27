@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Checks that what eleven tests made to break the server have found stays fixed: wrong answers, queries that never end, neighbours
+"""Checks that what the tests made to break the server have found stays fixed: wrong answers, queries that never end, neighbours
 that wait, memory and disk that grow without need, and damaged files.
-usage: limits.py <server binary> <free port> [section]...      sections: answers heavy neighbours cleaner grow files rescue users
+usage: limits.py <server binary> <free port> [section]...      sections: answers heavy neighbours crowds cleaner grow files rescue users
 Uses up to 3 ports from the given one on, 8 GB of disk and up to 3 GB of memory. `tests/chaos/` has those for clusters."""
 import os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 import bson, pymongo
@@ -36,7 +36,12 @@ class Server:
         return self.client()
     def alive(self): return self.p.poll() is None
     def own(self): return next(int(l.split()[1]) // 1024 for l in open(f"/proc/{self.p.pid}/status") if l.startswith("RssAnon"))
-    def disk(self): return sum(f.stat().st_blocks * 512 for f in os.scandir(self.dir) if f.is_file()) >> 20
+    def disk(self):
+        n = 0
+        for f in os.scandir(self.dir):
+            try: n += f.stat().st_blocks * 512 if f.is_file() else 0
+            except FileNotFoundError: pass # the cleaner was faster
+        return n >> 20
     def text(self): return open(self.dir + ".log", errors="replace").read()
     def stop(self, sig=signal.SIGTERM): self.p.send_signal(sig); return self.p.wait(30)
     def end(self):
@@ -118,6 +123,33 @@ def neighbours():
     with Neighbour(s) as n: crowd = [threading.Thread(target=push) for _ in range(150)]; [t.start() for t in crowd]; [t.join() for t in crowd]
     check(n.worst < 1, f"beside 150 clients that change one array: {n.worst:.2f} s")
     s.end()
+
+def crowds():
+    # one small query that would take all memory, and lists of a million numbers
+    s = Server("--memoryLimit", "300"); c = s.client(); d = c.t; d.a.insert_many([{"_id": i, "k": i, "s": f"stone {i}"} for i in range(20000)]); d.a.create_index("k"); d.a.create_index([("s", "text")]); all_ = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") >> 20
+    big = {"$range": [0, {"$add": ["$k", 3000000]}]}
+    for what, stage in ("$zip", {"$project": {"n": {"$size": {"$zip": {"inputs": [big] * 400}}}}}), ("$lookup with let", {"$lookup": {"from": "a", "let": {f"v{i}": big for i in range(400)}, "pipeline": [{"$limit": 1}, {"$project": {"n": {"$add": [{"$size": f"$$v{i}"} for i in range(400)]}}}], "as": "r"}}):
+        got, took = timed(lambda: list(d.a.aggregate([{"$limit": 1}, stage], maxTimeMS=50000))); check(got == 292 and s.alive(), f"{what} of 400 long arrays: {str(got)[:80]}, {took:.1f} s, {s.own()} of {all_} MB")
+    # a search for thousands of phrases ends with the first that is missing
+    got, took = timed(lambda: list(d.a.find({"$text": {"$search": "stone " + " ".join(f'"stone x{i}"' for i in range(5000))}}))); check(got == [] and took < 3, f"5,000 phrases: {str(got)[:80]}, {took:.1f} s")
+    # those who wait for a thread hear of their time limit
+    endless = [threading.Thread(target=timed, args=(lambda: list(d.a.find({"$where": "while(true){}"}, max_time_ms=9000)),)) for _ in range(180)]; [t.start() for t in endless]; time.sleep(3)
+    got, took = timed(lambda: list(s.client().t.a.aggregate([{"$group": {"_id": "$k"}}, {"$sort": {"_id": 1}}], maxTimeMS=500))); check(got == 50 and took < 3, f"a limit of 500 ms beside 180 endless queries: {str(got)[:80]} after {took:.1f} s"); [t.join() for t in endless]
+    # slow reports on a collection leave those who write to it their places
+    d.v.insert_many([{"_id": i, "g": i % 1000, "p": "x" * 100} for i in range(200000)]); end = time.time() + 12
+    def report():
+        k = s.client()
+        while time.time() < end: timed(lambda: list(k.t.v.aggregate([{"$sort": {"p": 1, "g": 1, "_id": -1}}, {"$group": {"_id": "$g", "n": {"$sum": {"$sqrt": "$_id"}}}}], maxTimeMS=9000)))
+    crowd = [threading.Thread(target=report) for _ in range(60)]; [t.start() for t in crowd]; time.sleep(1); worst = max(timed(lambda: d.v.insert_one({}).acknowledged)[1] for _ in range(60)); [t.join() for t in crowd]; check(worst < 5, f"an insert beside 60 slow reports took {worst:.1f} s")
+    s.end()
+    # the disk while hundreds change one large document
+    s = Server(); d = s.client().t; d.p.insert_one({"_id": 1, "a": ["x" * 30] * 8000}); end, most = time.time() + 12, 0
+    def like():
+        k = s.client()
+        while time.time() < end: k.t.p.update_one({"_id": 1}, {"$push": {"a": "x"}})
+    crowd = [threading.Thread(target=like) for _ in range(200)]; [t.start() for t in crowd]
+    while time.time() < end: most = max(most, s.disk()); time.sleep(.2)
+    [t.join() for t in crowd]; check(most < 1500, f"{most} MB on disk while 200 clients change one document"); s.end()
 
 def cleaner():
     # collections are renamed and replaced while the cleaner looks for a file to empty: both need the catalog and the collections
@@ -226,7 +258,7 @@ def users():
     c.admin.command({"_mergeAuthzCollections": 1, "tempUsersCollection": "admin.tempusers", "drop": False, "db": ""})
     got = timed(lambda: c.t.x.insert_one({}).acknowledged)[0]; check(got is True, f"signed out after a restore of users: {got}"); s.end()
 
-for name, f in {"answers": answers, "heavy": heavy, "neighbours": neighbours, "cleaner": cleaner, "grow": grow, "files": files, "rescue": rescue, "users": users}.items():
+for name, f in {"answers": answers, "heavy": heavy, "neighbours": neighbours, "crowds": crowds, "cleaner": cleaner, "grow": grow, "files": files, "rescue": rescue, "users": users}.items():
     if wanted and name not in wanted: continue
     before, t = (bad, done), time.time(); servers.clear()
     try: f()

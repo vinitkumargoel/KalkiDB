@@ -1727,11 +1727,20 @@ impl Db {
         // With hundreds of clients somebody always waits. When the files fill up faster than this goes on, they have to wait a little.
         let (used, live) = self.log.usage(&[]);
         let calm = used < live * 2 + 4 * crate::log::SEG;
+        if !calm {
+            crate::lock::begin(); // it stands in line with the others
+        }
+        // where no document is in use any more, only the deletions are looked at, and nobody's lock is needed for the rest
+        let dead = self.log.segs[slot].live.load(Acquire) == 0;
         'all: while off < end {
             let Some(r) = self.log.step(off) else {
                 bad.get_or_insert(off);
                 break;
             };
+            if dead && r.kind == PUT && r.data.len() >= 5 {
+                off += r.size;
+                continue;
+            }
             let coll = r.coll;
             let Some(c) = by_id.get(&coll) else {
                 // of a dropped collection, unless that number is what is damaged

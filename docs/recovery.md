@@ -33,7 +33,7 @@ damage does not spread. When it finds some, the log or the answer of `validate` 
 
 **With neither,** [`--repairTo`](repair.md) saves what can still be read to a new folder and says what was lost. It does not change the damaged one.
 
-**The files were deleted, but the server still runs:** do not stop it. `mongodump` still gets everything out.
+**The files were deleted, but the server still runs:** do not stop it. It goes on answering reads and refuses writes with code 39, unless it is a member of a larger set: then it ends, and copies the data from the others at its next start. `mongodump` still gets everything out.
 
 ## Lost members
 

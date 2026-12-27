@@ -17,6 +17,9 @@ const LONG: Duration = Duration::from_millis(50);
 const JAM: u64 = 20;
 /// So long a long job waits behind everyone else. Then it stands in line with them, or readers that keep coming could hold it up forever.
 const LAST: Duration = Duration::from_millis(100);
+/// So long a reader waits behind the writers. Then it goes before those that come after, or it would never get in where dozens of
+/// clients keep changing something.
+const HUNGRY: Duration = Duration::from_millis(50);
 const WRITER: u32 = 1 << 31;
 
 #[derive(Default)]
@@ -26,6 +29,8 @@ pub struct Lock<T> {
     /// Writers and readers waiting. Waiting writers go first.
     writers: AtomicU32,
     readers: AtomicU32,
+    /// Readers that have waited for so long that no writer may begin before them.
+    hungry: AtomicU32,
     /// Long jobs that wait to write, and are not in line yet. How many of those in line are long jobs too.
     jobs: AtomicU32,
     long: AtomicU32,
@@ -96,7 +101,7 @@ fn rouse(word: &AtomicU32, n: i32) {
 impl<T> Lock<T> {
     pub fn new(kind: Why, data: T) -> Lock<T> {
         let n = || AtomicU32::new(0);
-        Lock { kind, by: n(), state: n(), writers: n(), readers: n(), jobs: n(), long: n(), write_call: n(), read_call: n(), job_call: n(), turns: n(), giving: n(), jammed: AtomicU64::new(0), data: UnsafeCell::new(data) }
+        Lock { kind, by: n(), state: n(), writers: n(), readers: n(), hungry: n(), jobs: n(), long: n(), write_call: n(), read_call: n(), job_call: n(), turns: n(), giving: n(), jammed: AtomicU64::new(0), data: UnsafeCell::new(data) }
     }
     #[inline]
     fn enter(&self) -> bool {
@@ -109,14 +114,42 @@ impl<T> Lock<T> {
         }
         false
     }
+    /// enter() for a hungry reader.
+    fn enter_first(&self) -> bool {
+        let mut s = self.state.load(SeqCst);
+        while s != WRITER {
+            match self.state.compare_exchange_weak(s, s + 1, SeqCst, Relaxed) {
+                Ok(_) => return true,
+                Err(now) => s = now,
+            }
+        }
+        false
+    }
     #[inline]
     fn seize(&self) -> bool {
-        self.state.load(SeqCst) == 0 && self.state.compare_exchange(0, WRITER, SeqCst, Relaxed).is_ok()
+        self.state.load(SeqCst) == 0 && self.hungry.load(SeqCst) == 0 && self.state.compare_exchange(0, WRITER, SeqCst, Relaxed).is_ok()
     }
     /// seize() for a long job: nobody else may be in line.
     #[inline]
     fn seize_last(&self) -> bool {
         self.writers.load(SeqCst) == 0 && self.seize()
+    }
+    #[cold]
+    fn wait_to_read(&self, limit: Option<Duration>) -> bool {
+        let wait = |get, limit| self.wait(get, &self.readers, &self.read_call, limit);
+        if limit.is_some_and(|l| l <= HUNGRY) {
+            return wait(Self::enter, limit);
+        }
+        if wait(Self::enter, Some(HUNGRY)) {
+            return true;
+        }
+        self.hungry.fetch_add(1, SeqCst);
+        let got = wait(Self::enter_first, limit.map(|l| l - HUNGRY));
+        self.hungry.fetch_sub(1, SeqCst);
+        if !got && self.state.load(SeqCst) == 0 {
+            self.call(); // writers have stood back
+        }
+        got
     }
     /// Lets a long job write.
     #[cold]
@@ -193,7 +226,9 @@ impl<T> Lock<T> {
     }
     /// Wakes whoever is next.
     fn call(&self) {
-        if self.writers.load(SeqCst) > 0 {
+        if self.hungry.load(SeqCst) > 0 {
+            wake(&self.read_call, i32::MAX);
+        } else if self.writers.load(SeqCst) > 0 {
             wake(&self.write_call, 1);
         } else if self.readers.load(SeqCst) > 0 {
             wake(&self.read_call, i32::MAX);
@@ -203,7 +238,7 @@ impl<T> Lock<T> {
     }
     #[inline]
     pub fn read(&self, limit: Option<Duration>) -> Option<Reading<'_, T>> {
-        (self.enter() || self.wait(Self::enter, &self.readers, &self.read_call, limit)).then(|| {
+        (self.enter() || self.wait_to_read(limit)).then(|| {
             READING.set(READING.get() + 1);
             Reading(self)
         })
@@ -414,6 +449,26 @@ mod tests {
             }
             stop.store(true, SeqCst);
         });
+    }
+    #[test]
+    fn readers_get_in_though_writers_keep_coming() {
+        let (l, stop) = (Lock::new(Why::Collection, 0u64), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    while !stop.load(SeqCst) {
+                        let mut d = l.write(None).unwrap();
+                        *d += 1;
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                });
+            }
+            for _ in 0..5 {
+                assert!(l.read(Some(Duration::from_secs(20))).is_some());
+            }
+            stop.store(true, SeqCst);
+        });
+        assert_eq!(l.hungry.load(SeqCst), 0);
     }
     #[test]
     fn nobody_gives_way_with_another_lock_in_hand() {

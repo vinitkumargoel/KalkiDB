@@ -25,25 +25,27 @@ What to know before you move an application over. [compatibility.md](compatibili
 - All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
   documents with 3 extra indexes that were not saved took up to 390 MB instead of 209 MB on 4 cores. When too little is left, large indexes are built one after the other.
 - **New documents are refused when indexes fill the memory**, with code 146, instead of the system ending the server, which could then not start
-  again. The limit is three quarters of the machine's or container's memory and leaves at least 128 MB of it. `--memoryLimit <megabytes>` sets
+  again. The limit is three quarters of the machine's or container's memory and leaves at least 128 MB of it, or half of a machine with less than 256 MB. `--memoryLimit <megabytes>` sets
   another, and 0 turns it off. Reads, deletes and updates that need no more index memory go on. The log warns from 90% on. Only indexes and the
   table of `_id`s count, not queries, so a limit close to the machine's memory can still be too much. Changes that a secondary copies are never refused.
 - **A damaged document keeps its data file.** The cleaner names it in the log and leaves the file as it is, until the document is replaced or deleted.
 - **Only sorts and groups go to disk.** A sort that needs more than 100 MB and a `$group` that needs more than 400 MB, or either one more than an eighth
   of a small machine's memory, goes on in a file without a name in the data folder, unless `allowDiskUse` is false. On a `mongos` router they can't.
-  The file can grow larger than the data that is read. One group still has to fit in memory. Every other stage, and the results of a pipeline
+  The file can grow larger than the data that is read. All such files together may take half of the free disk; past that a query fails with code 14031. One group still has to fit in memory. Every other stage, and the results of a pipeline
   that ends in one of these stages, may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
   The memory goes back to the system about a second after the query.
 - **A `$lookup` without an index** on the foreign field makes a temporary table once it has gone through the other collection about 16 times. The table takes 8 bytes for each value of
   the field, more for arrays, as long as the query runs; if that is too much, it goes through the collection each time. What others add or change there may be missed for 50 ms, or for ten times as long as making the
   table took, but never past the end of the batch. Transactions, snapshot reads, views, clustered collections and equalities inside `$expr` do without the table. An index is still better when few documents are joined.
 - **Replies that clients read too slowly** wait in memory, at most a sixth of the machine's (and at least 64 MB) for all clients together. Past that the
-  connections of the slowest readers are closed, and the log names them: first who has kept the most memory for the longest time, where all
+  connections of the slowest readers are closed (on a machine with less than 256 MB past a quarter of the memory), and the log names them: first who has kept the most memory for the longest time, where all
   that have waited for ten seconds count as equally slow. One client alone is never closed for this. `--replyMemory` sets another limit, in megabytes.
 - **A large `$group` or `$count` uses more than one core**, up to half of the machine's for all of them together, so that short commands beside
   them keep the others. It does so when it reads a whole collection of 16,000 documents or more, and only `$match`, `$project`, `$set`, `$unset`,
   `$unwind` or `$replaceRoot` come before it. It stays on one core when an index is read, in snapshots and transactions, on capped collections, inside
   `$facet`, with JavaScript, with `$top`, `$bottom` and their kind, and once its groups go to disk.
+- **Messages that clients have only sent in part** count too. When they and the running commands take more than half of what the indexes leave, further ones are closed, and the log says so.
+  Long values, and lists of values for `$in`, count towards what a command holds: code 292 says that the server has too little memory left for it now.
 - **Large commands share that third.** The more sorts and groups of 4 MB or more run at once, the sooner each goes to disk: they get equal parts of
   what the other commands leave, never less than 4 MB, and those that already run give some back when another one starts. With one or a few, nothing changes. When the
   indexes take more than a third of the memory, all commands together get half of what is left instead. A command that may not go to
@@ -66,14 +68,16 @@ What to know before you move an application over. [compatibility.md](compatibili
 What a 4-core machine with 16 GB does when far more is asked of it than it can do. Nothing here stops the server or loses a write.
 
 - **128 commands at a time** may work for long or wait, of which 32 may use one collection. Status commands, `killOp` and those that end a
-  transaction come first, in about 2 seconds beside 200 endless queries. Others wait until one ends, so set `maxTimeMS` on queries that users can start.
+  transaction come first. Others wait until one ends, so set `maxTimeMS` on queries that users can start: it counts while they wait too.
+- **Long commands take turns** once there are more than two for each core, so short ones beside them wait less. Beside 128 of the worst queries we know, a read by `_id`
+  waited 1 to 6 seconds at worst.
 - **Hundreds of sorts whose clients have gone** end at their next look, but can hold up others for 1 to 3 seconds.
 - **While the disk stands still**, a quarter of the open connections wait for it. New ones are answered.
 - **Change streams that wait** slow each write to what they watch: 0.02 ms for 10 of them, nearly 1 ms for 100, 50 to 100 ms for 1,000.
 - **Updates of many documents go on** when their client has gone, as in MongoDB.
 - **There is no limit on open cursors and sessions.** A million idle sessions cost little, but are only forgotten after 30 minutes.
 - **A limit on a process's memory** (`ulimit -v`, `RLIMIT_DATA`) is a poor fit: each running command reserves a stack of 16 MB and uses little of it. Use a control group, as containers do.
-  Below 256 MB, run few heavy queries at a time.
+  Below 256 MB, run few heavy queries at a time, and send no more than about 40 MB in one message.
 
 ## Features
 
