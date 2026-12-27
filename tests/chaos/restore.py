@@ -178,14 +178,16 @@ def moment(c):
 @test("Replication")
 def restored_to_a_moment(cx):
     """Backups are made while everything changes. Whatever two of them are taken, the data between them comes back exactly, and only that."""
-    rs = cx.set(1, net=False, args=["--oplogSize", str(cx.R.choice([100, 300]))])
+    rs = cx.set(1, net=False, args=["--oplogSize", str(cx.R.choice([400, 800]))])
     s, c, bad = rs.servers[0], rs.servers[0].client(), []
     w = Work(s, cx.seed)
-    backups, moments, entries, gaps, end = [backup(cx, s)], [], [], 0, time.time() + cx.seconds
+    backups, moments, entries, holes, gaps, end = [backup(cx, s)], [], [], [], 0, time.time() + cx.seconds
     while time.time() < end and not w.bad:
         for _ in range(2):
             time.sleep(cx.R.uniform(0.3, 1))
             moments.append((len(backups), *w.hold(lambda: moment(c))))
+            first = w.hold(lambda: c.local["oplog.rs"].find_one({}, {"ts": 1}, sort=[("$natural", 1)]))["ts"]
+            holes += [(entries[-1]["ts"], first)] if entries and first > entries[-1]["ts"] else []
             entries += w.hold(lambda: list(c.local["oplog.rs"].find({"ts": {"$gt": entries[-1]["ts"] if entries else Timestamp(0, 0)}}, {"ts": 1, "op": 1, "ns": 1, "o._id": 1, "o.applyOps.op": 1, "o.applyOps.ns": 1, "o.applyOps.o._id": 1})))
         time.sleep(cx.R.uniform(0.1, 0.5))
         backups.append(backup(cx, s))
@@ -204,6 +206,8 @@ def restored_to_a_moment(cx):
             gaps += 1  # the oplog is short, and that is what must be said
         bad += found
     # and in the middle of everything
+    if holes:
+        bad.append(f"the oplog is too short for this test: changes between {holes[0][0]} and {holes[0][1]} are gone")
     for _ in range(4):
         i = cx.R.randrange(1, len(backups))
         begin, stop = (Timestamp(*map(int, moments[2 * i - k][2][0].split(":"))) for k in (2, 1))
