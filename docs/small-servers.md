@@ -3,7 +3,7 @@
 What to expect from the smallest server one can rent, with 1 core, 1 GB of memory and a 50 GB SSD or NVMe drive, and how MongoDB 9.0.9 does there.
 
 **In short:** SandpiperDB does 1.6 to 19 times MongoDB's work on one core, and leaves most of the memory to your application. The lead is small when the
-disk sets the pace, or when an application on the same server uses most of the core. MongoDB starts faster, compresses its data, takes any number of indexes,
+disk sets the pace, or when an application on the same server uses most of the core. MongoDB starts faster, compresses its data on any file system ([ours only on btrfs](compression.md)), takes any number of indexes,
 and has years of production use behind it, which SandpiperDB has not.
 
 ## Which to take
@@ -83,7 +83,7 @@ Rounds of the same server differ by up to a third, those of the web application 
 | Own memory, idle | 2 MB | 80 MB |
 | Own memory, after the work on 500,000 documents | 26 MB | 394 MB |
 | Own memory, 8 million documents and one more index | 205 MB | 447 to 454 MB |
-| Disk, 8 million documents | 2.5 GB | 1.5 GB |
+| Disk, 8 million documents, SandpiperDB without `--compress` | 2.5 GB | 1.5 GB |
 | Start with 8 million documents | 3.1 to 6.5 s | 0.8 to 1.4 s |
 | Start after a kill | 6.5 to 9.8 s | 0.9 to 1.4 s |
 | Confirmed inserts lost by the kill | 0 | 48 to 143 |
