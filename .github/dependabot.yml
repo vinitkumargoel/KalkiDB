@@ -1,0 +1,7 @@
+# Newer base images for the Dockerfile, which names them by digest and so would never get their security fixes otherwise.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
