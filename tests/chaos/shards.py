@@ -709,6 +709,77 @@ def limits_behind_other_stages_reach_the_shards(cx):
     return bad
 
 
+@test("Sharding")
+def shards_send_only_the_fields_that_a_group_reads(cx):
+    """A $group that only the router can do gets the fields it reads and no others, and answers what it does with whole documents."""
+    import bson
+    from bson.raw_bson import RawBSONDocument
+
+    rs, bad = cx.sharded(), []
+    c = rs.client()
+    two_shards(rs, c, "app.g")
+    at = c.app.g
+    docs = [{"_id": i, "k": i if i % 2 else -i - 1, "g": i % 5, **({"b": i % 7} if i % 3 else {}), "a": {"x": [i % 4, {"y": i % 3}]}, "t": "word " * (i % 6 + 1), "pad": "x" * 2000} for i in range(600)]
+    at.insert_many(docs)
+    c.app.u.insert_many(docs)
+    for name in "g", "u":
+        c.app[name].create_index([("b", 1), ("_id", 1)])
+        c.app[name].create_index([("t", "text")])
+    c.app.command({"create": "v", "viewOn": "g", "pipeline": [{"$match": {"g": {"$gt": 1}}}, {"$set": {"w": {"$add": ["$g", 1]}}}]})
+    on = [s.primary().client().app for s in rs.sets[:2]]
+
+    def sent(stages):
+        for d in on:
+            d.command("profile", 0)
+            d.system.profile.drop()
+            d.command("profile", 2)
+        list(at.aggregate(stages))
+        n = [sum(x.get("responseLength", 0) for x in d.system.profile.find({"ns": "app.g"})) for d in on]
+        for d in on:
+            d.command("profile", 0)
+        return n
+
+    by = lambda *k: {"$sort": {**{f: 1 for f in k}, "_id": 1}}
+    group = lambda key="$g", **f: {"$group": {"_id": key, **f}}
+    first = {"$first": "$a.x"}
+    for what, stages in (("$first", [by("k"), group(f=first)]), ("$push", [by("k"), group(f={"$push": "$b"})]), ("$addToSet", [group(f={"$addToSet": "$b"})])):
+        n = sent(stages)
+        if not all(0 < x < 100000 for x in n):
+            bad.append(f"{what}: the shards sent {n} bytes, whole documents have 600000 each")
+
+    # with $$ROOT the shards send whole documents
+    score = {"$sort": {"s": {"$meta": "textScore"}, "_id": 1}}
+    for where, stages in (("g", [by("k"), group(f=first, l={"$last": "$b"})]), ("g", [by("b"), group(None, f={"$push": "$b"})]), ("g", [by("k"), group(None, f={"$push": 5})]),
+                          ("g", [by("a.x.1.y", "b"), group(f={"$push": "$_id"})]), ("g", [by("a.x.0"), group("$a.x.y", f=first)]), ("g", [by("b"), {"$limit": 50}, group(f={"$push": "$b"})]),
+                          ("g", [{"$match": {"$text": {"$search": "word"}}}, score, group(f={"$push": "$_id"})]), ("g", [{"$match": {"$text": {"$search": "word"}}}, by("k"), group(f={"$push": {"$meta": "textScore"}})]),
+                          ("g", [{"$set": {"b": {"$add": ["$b", "$$v"]}}}, by("k"), group(f={"$push": "$b"})]), ("g", [{"$project": {"g": 1, "k": 1}}, by("k"), group(f={"$push": "$b"}, h={"$first": "$k"})]),
+                          ("v", [by("k"), group("$w", f={"$push": "$b"})])):
+        got, want = [], []
+        for out, last in (got, {}), (want, {"all": {"$last": "$$ROOT"}}):
+            try:
+                out += [{k: v for k, v in d.items() if k != "all"} for d in c.app[where].aggregate([*stages[:-1], {"$group": {**stages[-1]["$group"], **last}}, {"$sort": {"_id": 1}}], let={"v": 3})]
+            except PyMongoError as e:
+                out.append(str(e)[:200])
+        if got != want or not got or isinstance(got[0], str):
+            bad.append(f"{where}, {stages}: {str(got)[:200]}, with whole documents {str(want)[:200]}")
+
+    # an index alone could answer here, and does not know which fields are missing
+    want = [i % 7 for i in sorted(range(600), key=lambda i: (i % 3 > 0, i % 7 if i % 3 else 0, i)) if i % 3]
+    for name in "g", "u":
+        c.app[name].aggregate([by("b"), group(None, f={"$push": "$b"}), {"$out": "o"}])
+        if (got := c.app.o.find_one()["f"]) != want:
+            bad.append(f"$group and $out of {name}: {str(got)[:100]}, expected {str(want)[:100]}")
+
+    # a field that is there twice hides no other
+    two = b"".join(bson.encode({k: v})[4:-1] for k, v in (("_id", 1000), ("k", 1), ("a", 1), ("a", 2), ("g", 7)))
+    at.insert_one(RawBSONDocument((len(two) + 5).to_bytes(4, "little") + two + b"\0"))
+    me, a_g = {"_id": 1000}, {"a": 1, "g": 1}
+    for what, got in (("find", at.find(me, a_g)), ("$project", at.aggregate([{"$match": me}, {"$project": a_g}])), ("$group", at.aggregate([{"$match": me}, group(g={"$first": "$g"}, a={"$push": "$a"})]))):
+        if (found := [d.get("g") for d in got]) != [7]:
+            bad.append(f"{what} of a document that has a field twice: g is {found}")
+    return bad
+
+
 def two_shards(rs, c, name):
     """A collection with key k: what is below 0 on one shard, the rest on the other."""
     rs.admin({"shardCollection": name, "key": {"k": 1}})

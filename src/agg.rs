@@ -455,8 +455,8 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Project(p), _) => {
             buf.clear();
-            p.apply(doc, &M::True, buf)?;
-            feed(rest, buf, out, env)
+            let new = p.changes(doc, &M::True, buf)?;
+            feed(rest, if new { buf } else { doc }, out, env)
         }
         (Stage::GeoNear(g), _) => {
             buf.clear();
