@@ -169,6 +169,7 @@ struct At {
     begun: bool,
     span: Option<plan::Range>, // the keys being read, where an index is read in hops
     again: bool,  // the key is one before the next one, which is still to be read
+    born: u64,    // the index read so far: another of the same name has other keys
 }
 impl At {
     /// The key is that of this record, which was not given yet: makes it the one before.
@@ -613,9 +614,11 @@ impl Scan {
                     }
                 }
                 Access::Index { name, ranges, skip, back, covered, on_key, .. } => {
-                    let Some(ix) = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name) else {
+                    let ix = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name && i.done() && (at.born == 0 || at.born == i.born));
+                    let Some(ix) = ix else {
                         return err(KILLED, format!("query plan killed :: index '{name}' dropped"));
                     };
+                    at.born = ix.born;
                     if *skip > 0 && !at.begun {
                         at.span = ix.hop(*skip, ranges, at.span.as_ref(), *back);
                         if at.span.as_ref().is_some_and(|(lo, hi)| lo >= hi) {
@@ -1318,7 +1321,7 @@ impl Rings {
     fn widen(&mut self, d: &Data, q: &Query) -> Res<()> {
         let Access::Index { name, .. } = &self.access else { return Ok(()) };
         let gone = || err(KILLED, "query plan killed :: index dropped");
-        let Some(i) = d.idx.iter().find(|i| i.def.name == *name) else { return gone() };
+        let Some(i) = d.ready().find(|i| i.def.name == *name) else { return gone() };
         let Kind::Geo(g) = &i.def.kind else { return gone() };
         let far = if self.far < 0.0 {
             let want = if q.limit > 0 { q.limit.saturating_add(q.skip).clamp(8, 200) } else { 50 };
@@ -1622,7 +1625,7 @@ impl Cursor {
         }
         let d = self.c.look()?;
         let numbered = |p: &Path| p.segs.iter().any(|s| crate::query::seg_index(s).is_some());
-        let Some(i) = d.idx.iter().find(|i| i.def.name == *name) else { return Ok(()) };
+        let Some(i) = d.ready().find(|i| i.def.name == *name) else { return Ok(()) };
         let Some(n) = i.def.key.iter().position(|(p, _)| p.s == path && !numbered(p)) else { return Ok(()) };
         if matches!(i.def.kind, Kind::Plain) && i.def.rule.is_none() && !i.multikey && !i.cut {
             scan.leap = Some(Leap { fields: n + 1, last, won: 0, lost: 0 });
