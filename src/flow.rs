@@ -6,7 +6,7 @@ use crate::bson::*;
 use crate::cmd::Server;
 use crate::err::*;
 use crate::follow::{self, Asked, Step, Tap, Token};
-use crate::mesh::{self, Prefer, Sent, Set};
+use crate::mesh::{self, Sent, Set, Want};
 use crate::oplog::doc;
 use crate::router;
 use crate::work;
@@ -176,10 +176,10 @@ impl Flow {
     fn open_arms(&self, srv: &Server, to: &[(String, Token)]) -> Res<Vec<Arm>> {
         let m = srv.mesh.as_ref().unwrap();
         let end = Instant::now() + mesh::PATIENCE;
-        let how = Prefer::of(&self.options);
+        let how = Want::of(&self.options);
         let start = |shard: &str, from: Token| -> Res<(Arc<Set>, Sent)> {
             let set = m.set(shard)?;
-            let host = set.choose(if shard == CONFIG { Prefer::Primary } else { how }).member(end)?;
+            let host = set.choose(if shard == CONFIG { Want::PRIMARY } else { how.clone() }).member(end)?;
             let s = set.send(&host, &self.body(shard, from), &[])?;
             Ok((set, s))
         };
