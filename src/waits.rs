@@ -164,6 +164,7 @@ pub struct Wait {
 }
 /// `by`: what doing() said to whoever is in the way. `reads`: it is reading.
 pub fn wait(why: Why, by: u32, reads: bool) -> Wait {
+    crate::turns::leave();
     let w = Wait { why, by: if reads { READS } else { by }, start: Instant::now() };
     SHOWN.with_borrow(|s| s.iter().for_each(|s| *s.0.lock().unwrap() = Some((why, w.by, w.since()))));
     w
@@ -345,7 +346,16 @@ struct Did {
     last: (u64, i64),
     running: u32,
 }
-static DID: [Mutex<Did>; WORKS.len()] = [const { Mutex::new(Did { runs: 0, micros: 0, longest: (0, 0), last: (0, 0), running: 0 }) }; WORKS.len()];
+const NEVER: Did = Did { runs: 0, micros: 0, longest: (0, 0), last: (0, 0), running: 0 };
+static DID: [Mutex<Did>; WORKS.len()] = [const { Mutex::new(NEVER) }; WORKS.len()];
+/// See embed::renew. The threads that were at work are not in this process.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    for d in &DID {
+        crate::embed::renew(d, NEVER);
+        d.lock().unwrap_or_else(|e| e.into_inner()).running = 0;
+    }
+}
 /// Times a piece of work until it is dropped, and gives it as the reason to those who have to wait for this thread meanwhile.
 pub struct Doing(Work, Instant, u32);
 pub fn work(w: Work) -> Doing {

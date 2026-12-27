@@ -34,7 +34,10 @@ pub fn allow(n: usize) {
 }
 fn limit() -> usize {
     match LIMIT.load(Relaxed) {
-        0 => (crate::work::machine() as usize / 6).max(LEAST_MB << 20),
+        0 => {
+            let all = crate::work::machine() as usize;
+            (all / 6).max((LEAST_MB << 20).min(all / 4))
+        }
         n => n,
     }
 }

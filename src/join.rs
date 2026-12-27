@@ -193,7 +193,7 @@ impl Join {
         if self.may_keep() && room(&mut self.mem, all.capacity()) {
             return Bytes::Borrowed(self.kept.insert(all));
         }
-        Bytes::Owned(all)
+        all.into()
     }
     pub fn fits(n: usize) -> bool {
         n <= most()

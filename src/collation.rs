@@ -407,10 +407,15 @@ pub fn same(a: Rule, b: Rule) -> bool {
         _ => false,
     }
 }
+static ALL: Mutex<Vec<&'static Collation>> = Mutex::new(vec![]);
+/// See embed::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::embed::renew(&ALL, vec![]);
+}
 /// The collation a BSON document describes. Each one is kept for good, as there are only so many, so that comparing two is
 /// comparing addresses.
 pub fn read(doc: &[u8]) -> Res<Rule> {
-    static ALL: Mutex<Vec<&'static Collation>> = Mutex::new(vec![]);
     let Some(c) = Collation::parse(doc)? else { return Ok(None) };
     let mut all = ALL.lock().unwrap();
     if let Some(x) = all.iter().find(|x| ***x == c) {

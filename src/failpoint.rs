@@ -49,6 +49,12 @@ static POINTS: [Mutex<Point>; 4] = [point("failCommand"), point("onPrimaryTransa
 /// One bit for each point that is not off.
 static SET: AtomicU32 = AtomicU32::new(0);
 
+/// See embed::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    POINTS.iter().for_each(|p| crate::embed::renew(p, Point { name: "", mode: Mode::Off, data: vec![], met: 0 }));
+}
+
 /// Is any point set? Otherwise there is nothing else to ask here.
 #[inline]
 pub fn any() -> bool {

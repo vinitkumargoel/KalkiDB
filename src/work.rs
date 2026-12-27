@@ -42,6 +42,10 @@ thread_local! {
     static LONE: Cell<bool> = const { Cell::new(false) };
     /// The command asks for MongoDB's stable API only.
     static STRICT: Cell<bool> = const { Cell::new(false) };
+    /// What the command keeps until it is over and counts all at once.
+    static KEPT: Cell<usize> = const { Cell::new(0) };
+    /// It ends when it takes too much memory. Work that has to be finished does not.
+    static CAPPED: Cell<bool> = const { Cell::new(false) };
     /// The command read a view that may show something else each time.
     static VARIES: Cell<bool> = const { Cell::new(false) };
     /// It is counted in ROUND.
@@ -116,6 +120,7 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
     MOVABLE.set(movable);
     LONE.set(false);
     STRICT.set(false);
+    CAPPED.set(false);
     VARIES.set(false);
     end();
     ENDS.set((deadline, flags));
@@ -131,6 +136,14 @@ pub fn end() {
     if ROUNDS.replace(false) {
         ROUND.fetch_sub(1, SeqCst);
     }
+    crate::turns::leave();
+    if KEPT.get() > 0 {
+        value_gone(KEPT.replace(0));
+    }
+}
+/// The command that just began may be ended for the memory it takes.
+pub fn capped() {
+    CAPPED.set(true);
 }
 /// Counts index keys that came and went.
 #[inline]
@@ -314,6 +327,10 @@ fn ask() -> bool {
         }
     });
     STOP.set(why);
+    if why == 0 && CAPPED.get() {
+        crate::net::settled();
+        crate::turns::due();
+    }
     why == 0
 }
 /// Gives the command up for a reason found where no error can be returned.
@@ -337,6 +354,7 @@ fn stopped() -> Res<()> {
         match c {
             TIMEOUT => "operation exceeded time limit",
             INTERRUPTED => "operation was interrupted",
+            MEMORY => FULL,
             REGEX_LIMIT => "Error occurred while executing the regular expression. Result code: match limit exceeded",
             _ => "",
         },
@@ -344,6 +362,9 @@ fn stopped() -> Res<()> {
 }
 
 // ---- memory ----
+
+const MEMORY: i32 = 292;
+const FULL: &str = "The server has too little memory left for this operation; try again when fewer large ones are running.";
 
 /// Long replies that pool threads put together just now, or that leave without a pause. Each takes tens of MB, so only two
 /// at once for each processor: with more, none would be done sooner.
@@ -377,12 +398,13 @@ pub fn bulky() -> Res<()> {
 pub fn handed() -> Option<Bulky> {
     MINE.take()
 }
-
 /// Largest value an expression may make on its way to a result.
 pub const MAX_VALUE: usize = 64 << 20;
 /// What one stage of a pipeline may hold.
 const MAX_STAGE: usize = 512 << 20;
 static HELD: AtomicUsize = AtomicUsize::new(0);
+/// How much of that is messages from clients.
+static INPUT: AtomicUsize = AtomicUsize::new(0);
 /// The stages that can go to disk and hold more than a little right now, and how much of HELD is theirs.
 static SHARERS: AtomicUsize = AtomicUsize::new(0);
 static SHARED: AtomicUsize = AtomicUsize::new(0);
@@ -403,6 +425,26 @@ pub fn was_big() -> bool {
     HELD.load(Relaxed) < MUCH && WAS_BIG.swap(false, Relaxed)
 }
 
+/// A value of n bytes was made. The command ends soon if all together hold too much with it.
+#[cold]
+pub fn value(n: usize) {
+    let all = HELD.fetch_add(n, Relaxed) + n;
+    if (took(n) && n > 1 << 20 || all > most()) && CAPPED.get() {
+        stop(MEMORY);
+    }
+}
+#[cold]
+pub fn value_gone(n: usize) {
+    HELD.fetch_sub(n, Relaxed);
+    freed(n);
+}
+/// The command keeps about n bytes more until it is over.
+pub fn keep(n: usize) {
+    if CAPPED.get() {
+        KEPT.set(KEPT.get() + n);
+        value(n);
+    }
+}
 pub fn room(n: usize) -> Res<()> {
     if n > MAX_VALUE { err(13548, format!("BufBuilder attempted to grow() to {n} bytes, past the 64MB limit.")) } else { Ok(()) }
 }
@@ -433,6 +475,17 @@ fn own() -> u64 {
     // SAFETY: a plain query.
     pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
+/// Is there room for n bytes that are needed at once, going by what the process really has?
+pub fn fits(n: usize) -> Res<()> {
+    let full = || own() + n as u64 > machine() / 16 * 15;
+    if full() {
+        crate::net::trim();
+        if full() {
+            return err(MEMORY, FULL);
+        }
+    }
+    Ok(())
+}
 /// Memory that is left for this process now: what the system can hand out, and what machine() has beside what is in use here.
 pub fn free() -> u64 {
     let all = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()));
@@ -443,6 +496,12 @@ pub fn free() -> u64 {
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
 /// The process has nearly all of the memory it may have.
 static SCARCE: AtomicBool = AtomicBool::new(false);
+/// After a fork: what was open and under way in the other process does not count in the new one.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    [&ROUND, &OPEN, &HELD, &INPUT, &SHARERS, &SHARED, &TAKEN, &INDEXED].iter().for_each(|n| n.store(0, SeqCst));
+    SCARCE.store(false, Relaxed);
+}
 /// Notes that n bytes more were taken. Is memory about to run out?
 fn took(n: usize) -> bool {
     let step = (machine() / 64) as usize;
@@ -509,6 +568,8 @@ enum Way {
     Can,
     /// It is one of SHARERS.
     Shares,
+    /// It counts what a client has sent.
+    Input,
 }
 /// What all indexes and lookup tables hold.
 static INDEXED: AtomicUsize = AtomicUsize::new(0);
@@ -524,7 +585,7 @@ pub fn indexed() -> (u64, u64) {
     let most = match MOST_INDEXED.load(Relaxed) {
         0 => {
             // what the server needs besides does not shrink with the machine
-            let n = (machine() / 4 * 3).min(machine().saturating_sub(128 << 20)).max(machine() / 4);
+            let n = (machine() / 4 * 3).min(machine().saturating_sub(128 << 20)).max(machine() / 2);
             MOST_INDEXED.store(n, Relaxed);
             n
         }
@@ -546,10 +607,15 @@ pub fn crowded() -> bool {
 pub fn grow() -> Res<()> {
     if crowded() { no_room() } else { Ok(()) }
 }
+/// The same for a document that brings a great many keys: is there room for n bytes of them, here and until they are in the indexes?
+pub fn grow_much(n: usize) -> Res<()> {
+    let (have, most) = indexed();
+    if have + n as u64 >= most || took(n) { no_room() } else { Ok(()) }
+}
 #[cold]
 fn no_room() -> Res<()> {
     let (n, most) = indexed();
-    err(146, format!("The indexes take {} MB of memory, and the limit is {} MB: delete documents or indexes, or start the server with a higher --memoryLimit", n >> 20, most >> 20))
+    err(146, format!("The indexes take {} MB of memory, and the limit is {} MB: delete indexes or a large part of the documents, or start the server with a higher --memoryLimit", n >> 20, most >> 20))
 }
 /// The part of INDEXED that one index or table has reported.
 #[derive(Default)]
@@ -573,6 +639,7 @@ impl Share {
 }
 impl Drop for Share {
     fn drop(&mut self) {
+        freed(self.0);
         self.set(0);
     }
 }
@@ -637,9 +704,20 @@ impl Mem {
             return true;
         }
         let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };
+        self.2 = Way::Input;
+        let old = self.0;
         let grew = n > self.0;
+        if grew { INPUT.fetch_add(n - self.0, Relaxed) } else { INPUT.fetch_sub(self.0 - n, Relaxed) };
         self.0 = n;
-        !(grew && n > 1 << 20 && all as u64 > machine() / 2)
+        // what the commands themselves hold is limited elsewhere, and goes when they are done
+        if !grew || n <= 1 << 16 {
+            return true;
+        }
+        if n > 1 << 20 && took(n - old) {
+            return false;
+        }
+        let free = spare().saturating_sub(32 << 20).max(16 << 20);
+        !(all > free / 2 && INPUT.load(Relaxed) > free / 4)
     }
     pub fn set(&mut self, n: usize) -> Res<()> {
         let more = n.saturating_sub(self.0);
@@ -658,13 +736,16 @@ impl Mem {
         let scarce = more > 0 && took(more);
         // what can go to disk does that instead of failing
         if grew && n > 1 << 20 && (scarce || all > most()) && self.2 == Way::No {
-            return err(292, "The server has too little memory left for this operation; try again when fewer large ones are running.");
+            return err(MEMORY, FULL);
         }
         Ok(())
     }
 }
 impl Drop for Mem {
     fn drop(&mut self) {
+        if self.2 == Way::Input {
+            INPUT.fetch_sub(self.0, Relaxed);
+        }
         self.settle();
         HELD.fetch_sub(self.0, Relaxed);
     }

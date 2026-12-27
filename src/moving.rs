@@ -309,7 +309,9 @@ impl Take {
             self.stopped()?;
             let c = opt_doc(&d, "cursor");
             let docs: Vec<u8> = get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).flat_map(|e| e.v.to_vec()).collect();
-            // it has come from another shard meanwhile, or two of them have it
+            // It has come from another shard meanwhile, or two of them have it. From a single shard one comes twice when it was deleted
+            // and inserted again while this read. What is here may also be the copy that a document left behind when its shard key
+            // changed, or one with another shard key: those are not in this range, stay, and make this fail.
             let twice = self.store(own, &docs)?;
             self.renew(ask, own, &twice)?;
             let id = opt_int(c, "id", 0);
@@ -370,7 +372,7 @@ impl Take {
             after = opt_int(&d, "after", 0) as u64;
         }
     }
-    /// Inserts documents that are not there yet. In a copy that several fill some may be: gives the _ids of those.
+    /// Inserts documents that are not there yet. Gives the _ids of those that are.
     fn store(&self, own: &Arc<Set>, docs: &[u8]) -> Res<Vec<V<'static>>> {
         let (db, coll) = self.here();
         let mut twice = vec![];
@@ -385,7 +387,7 @@ impl Take {
             let (now, later) = rest.split_at(n);
             let body = doc(|o| {
                 o.str("insert", coll);
-                o.bool("ordered", self.donors.is_empty());
+                o.bool("ordered", false);
                 o.bool("_quiet", true);
                 o.bool("bypassDocumentValidation", true);
                 let w = o.begin_el(DOC, b"writeConcern");
@@ -400,7 +402,7 @@ impl Take {
             let h = own.hosts()[0].clone();
             let d = own.send(&h, &body, &[("documents", now)])?.answer(LONG).and_then(mesh::good)?;
             let errors: Vec<El> = get(&d, b"writeErrors").iter().flat_map(|a| a.items()).collect();
-            if !self.donors.is_empty() && !errors.is_empty() && errors.iter().all(|e| opt_int(e.v, "code", 0) == DUP as i64) {
+            if !errors.is_empty() && errors.iter().all(|e| opt_int(e.v, "code", 0) == DUP as i64) {
                 let at: std::collections::HashSet<i64> = errors.iter().map(|e| opt_int(e.v, "index", 0)).collect();
                 let mut p = now;
                 for i in 0..count {
@@ -650,28 +652,55 @@ pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -
             )?;
         }
     }
-    let list = from.ask(
-        &doc(|o| {
-            o.str("listIndexes", coll);
-            let c = o.begin_el(DOC, b"cursor");
-            o.i32("batchSize", 1000);
-            o.end(c);
-            o.str("$db", db);
-        }),
-        LONG,
-    )?;
-    let specs: Vec<V> = get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).filter(|e| opt_str(e.v, "name") != Some("_id_")).map(|e| V::own(DOC, crate::index::to_copy(e.v))).collect();
-    if !specs.is_empty() {
-        to.ask(
+    // An index that is made or dropped meanwhile is caught here, or by the router, which asks once more those that had no such
+    // collection: see everywhere() there.
+    let mut had: Vec<V> = vec![];
+    for _ in 0..10 {
+        let list = from.ask(
             &doc(|o| {
-                o.str("createIndexes", new);
-                o.raw(ARRAY, b"indexes", &V::array(specs).b);
-                o.bool("_quiet", true);
-                put_majority(o);
+                o.str("listIndexes", coll);
+                let c = o.begin_el(DOC, b"cursor");
+                o.i32("batchSize", 1000);
+                o.end(c);
                 o.str("$db", db);
             }),
             LONG,
         )?;
+        let now: Vec<V> = get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).filter(|e| opt_str(e.v, "name") != Some("_id_")).map(|e| V::own(DOC, crate::index::to_copy(e.v))).collect();
+        let only = |a: &[V], b: &[V]| -> Vec<V> { a.iter().filter(|x| !b.iter().any(|y| x.b == y.b)).map(|x| V::new(DOC, &x.b)).collect() };
+        let (old, new_ones) = (only(&had, &now), only(&now, &had));
+        if old.is_empty() && new_ones.is_empty() {
+            break;
+        }
+        for i in &old {
+            let gone = to.ask(
+                &doc(|o| {
+                    o.str("dropIndexes", new);
+                    o.str("index", opt_str(&i.b, "name").unwrap_or(""));
+                    put_majority(o);
+                    o.str("$db", db);
+                }),
+                LONG,
+            );
+            if let Err(e) = gone
+                && e.code != 27
+            {
+                return Err(e);
+            }
+        }
+        if !new_ones.is_empty() {
+            to.ask(
+                &doc(|o| {
+                    o.str("createIndexes", new);
+                    o.raw(ARRAY, b"indexes", &V::array(new_ones).b);
+                    o.bool("_quiet", true);
+                    put_majority(o);
+                    o.str("$db", db);
+                }),
+                LONG,
+            )?;
+        }
+        had = now;
     }
     Ok(())
 }
