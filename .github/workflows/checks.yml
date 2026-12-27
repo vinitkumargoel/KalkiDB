@@ -42,6 +42,12 @@ jobs:
             ~/.cargo/registry
             target
           key: ${{ steps.cache.outputs.cache-primary-key }}
+      # with segments as people have them, for the data that older versions have made
+      - name: Data of older versions
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          cargo build --locked
+          python3 tests/upgrade.py --kept target/debug/sandpiperdb 26000
       # each of these runs even if one before it failed, so that one run tells everything
       - name: Unit tests and the Rust package
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
