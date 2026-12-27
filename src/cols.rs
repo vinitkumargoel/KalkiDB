@@ -59,7 +59,16 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 pub fn limit(bytes: u64) {
     LIMIT.store(bytes.saturating_add(1), Relaxed);
 }
-/// Bytes held by columns, and how many they may hold: an eighth of the memory if nothing else was said.
+pub fn used() -> u64 {
+    USED.load(Relaxed) as u64
+}
+/// After a fork: the columns of the other process do not count in the new one.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    USED.store(0, Relaxed);
+}
+/// Bytes held by columns, and how many they may hold: an eighth of the memory if nothing else was said, and never more than a
+/// quarter of what the indexes leave.
 pub fn held() -> (u64, u64) {
     let most = match LIMIT.load(Relaxed) {
         0 => {
@@ -69,7 +78,8 @@ pub fn held() -> (u64, u64) {
         }
         n => n - 1,
     };
-    (USED.load(Relaxed) as u64, most)
+    let used = used();
+    (used, if work::scarce() { 0 } else { most.min((work::spare() as u64 + used) / 4) })
 }
 fn seconds() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -599,7 +609,11 @@ impl Columns {
         if self.store.read().is_ok_and(|s| s.held == 0) {
             return;
         }
-        let idle = if seconds() < FULL.load(Relaxed) + 60 && FULL.load(Relaxed) > 0 { IDLE_FULL } else { IDLE };
+        // memory runs out, or the indexes want it
+        let (used, most) = held();
+        let idle = if used > most + most / 8 {
+            0
+        } else if seconds() < FULL.load(Relaxed) + 60 && FULL.load(Relaxed) > 0 { IDLE_FULL } else { IDLE };
         let Ok(mut s) = self.store.write() else { return };
         s.cols.retain(|c| c.used.load(Relaxed) + idle > seconds());
         if s.cols.is_empty() {

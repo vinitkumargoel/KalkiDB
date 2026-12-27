@@ -604,9 +604,13 @@ pub fn indexed() -> (u64, u64) {
     };
     (INDEXED.load(Relaxed) as u64, most)
 }
-/// Memory that indexes do not take yet.
+/// Memory that neither indexes nor columns take yet.
 pub fn spare() -> usize {
-    machine().saturating_sub(indexed().0) as usize
+    machine().saturating_sub(indexed().0 + crate::cols::used()) as usize
+}
+/// Has the process nearly all of the memory it may have?
+pub fn scarce() -> bool {
+    SCARCE.load(Relaxed)
 }
 #[inline]
 pub fn crowded() -> bool {
