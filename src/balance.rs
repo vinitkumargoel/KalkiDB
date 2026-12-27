@@ -80,7 +80,7 @@ fn size_at(boss: &Boss, t: &Table, ns: &str, at: &str) -> Res<(i64, i64)> {
         at,
         &doc(|o| {
             o.str("find", "rangeDeletions");
-            o.doc("filter", &doc(|o| o.str("nss", ns)));
+            o.doc("filter", &doc(|o| o.raw(BIN, b"uuid", &t.uuid)));
             o.i32("batchSize", 10_000);
             o.str("$db", "config");
         }),
