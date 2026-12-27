@@ -401,13 +401,48 @@ impl Proj {
     }
     /// Projects doc into o as a complete document. `m` is the query, for positional projections.
     pub fn apply(&self, doc: &[u8], m: &M, o: &mut Vec<u8>) -> Res<()> {
+        if !self.changes(doc, m, o)? {
+            o.extend_from_slice(doc);
+        }
+        Ok(())
+    }
+    /// The same, but false, and nothing in o, for a document that stays as it is, where that is found on the way.
+    pub fn changes(&self, doc: &[u8], m: &M, o: &mut Vec<u8>) -> Res<bool> {
+        if self.mode == Mode::Include && self.n.len() <= 16 && self.n.iter().all(|x| matches!(x.1, Child::Keep)) {
+            work::check()?;
+            return Ok(self.keep(doc, o));
+        }
         let at = self.first.then(|| m.position(doc));
         let from = o.len();
         self.node(&self.n, doc, &Ctx::new(doc), at, o)?;
         if runs_deep(&o[from..]) {
             return err(15, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
         }
-        work::check()
+        work::check().map(|_| true)
+    }
+    /// An inclusion of a few whole fields: those that stand together are copied at once.
+    fn keep(&self, doc: &[u8], o: &mut Vec<u8>) -> bool {
+        let mut fields = iter(doc);
+        let (mut run, mut left, mut met, mut start) = (fields.rest, self.n.len(), 0u32, None);
+        while left > 0 {
+            let here = fields.rest;
+            let Some(e) = fields.next() else { break };
+            if let Some(i) = self.n.iter().position(|x| *x.0 == *e.key) {
+                left -= usize::from(met & 1 << i == 0); // a name can be there twice
+                met |= 1 << i;
+            } else {
+                start.get_or_insert_with(|| o.begin());
+                o.extend_from_slice(&run[..run.len() - here.len()]);
+                run = fields.rest;
+            }
+        }
+        if start.is_none() && fields.rest.is_empty() {
+            return false;
+        }
+        let start = start.unwrap_or_else(|| o.begin());
+        o.extend_from_slice(&run[..run.len() - fields.rest.len()]);
+        o.end(start);
+        true
     }
     fn node(&self, n: &Node, doc: &[u8], c: &Ctx, at: At, o: &mut Vec<u8>) -> Res<()> {
         let start = o.begin();
@@ -745,10 +780,13 @@ mod tests {
         };
         assert_eq!(kept(&["a", "g"], &["_id", "a", "a", "g", "x"]), "_id a a g");
         assert_eq!(kept(&["a", "g"], &["a", "a", "a", "x", "g", "_id"]), "a a a g _id");
-        // more fields than there are bits
+        assert_eq!(kept(&["a", "g"], &["x", "a", "y", "y", "a", "g", "a"]), "a a g a");
+        // more fields than there are bits, and fewer
         let many: Vec<String> = (0..70).map(|i| format!("f{i}")).collect();
         let many: Vec<&str> = many.iter().map(|s| &s[..]).collect();
         let twice = [&many[69..], &many[..]].concat();
         assert_eq!(kept(&many, &twice), twice.join(" "));
+        assert_eq!(kept(&many[..20], &twice), many[..20].join(" "));
+        assert_eq!(kept(&many[..20], &[&many[3..4], &many[..]].concat()), [&many[3..4], &many[..20]].concat().join(" "));
     }
 }

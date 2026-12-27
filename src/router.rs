@@ -1056,6 +1056,20 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
         _ => Ok((there, vec![], parsed(db, coll, &p[i..])?)),
     }
 }
+/// A $project of the fields that a $group here reads, where the shards would send whole documents. Of any other stage the order
+/// of the fields could show.
+fn needed(there: &[Vec<u8>], sort: &SortSpec, here: &[Stage]) -> Option<Vec<u8>> {
+    if !matches!(here.first(), Some(Stage::Group(..))) || there.last().is_some_and(|s| matches!(stage_of(s).0, "$group" | "$count")) {
+        return None;
+    }
+    let mut v = crate::optimize::wanted(here)?;
+    v.extend(sort.iter().map(|s| s.0.s.split('.').next().unwrap_or_default().to_string()));
+    v.push("_id".into()); // without any field it would be an exclusion
+    v.sort();
+    v.dedup();
+    // what a sort by $meta is called
+    (!v.iter().any(|n| n.starts_with(['\0', '$']))).then(|| doc(|o| o.doc("$project", &doc(|o| v.iter().for_each(|n| o.i32(n, 1))))))
+}
 /// A $group as one that each shard does and one that puts their groups together.
 fn halves(name: &str, arg: &El) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
     let one = |o: &mut Vec<u8>, f: &str, op: &str, e: &El| {
@@ -1257,6 +1271,10 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
         return Ok(Agg::over(vec![], here).leading(true));
     }
     there.extend(most(&here).map(|n| doc(|o| o.i64("$limit", n))));
+    // an index alone, which has null for missing fields, answers for no sharded collection
+    if r.sharded().is_some() {
+        there.extend(needed(&there, &sort, &here));
+    }
     let b = body(&there);
     let g = open(m, &to.iter().map(|s| (&s[..], b.clone())).collect::<Vec<_>>(), By { sort, near: None, asks }, 0, 0, false)?;
     // MongoDB has a shard do the last half of these, which orders the fields of the answer in another way
