@@ -158,6 +158,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
 - [Compatibility](docs/compatibility.md): what works, feature by feature
+- [Storing more on a small disk](docs/compression.md): what compression saves, and what to do with pictures
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
 - [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server

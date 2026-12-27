@@ -480,6 +480,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("sandpiperdb/logBytes", used as i64);
     put("sandpiperdb/liveBytes", live as i64);
     put("sandpiperdb/segmentsCleaned", srv.db.cleaned.load(Relaxed) as i64);
+    put("sandpiperdb/segmentsCompressed", srv.db.log.shrunk.load(Relaxed) as i64);
     put("sandpiperdb/flushes", srv.db.log.fsyncs.load(Relaxed) as i64);
     put("sandpiperdb/openCursors", open.len() as i64);
     let (sessions, open, idle) = srv.db.sessions.count();

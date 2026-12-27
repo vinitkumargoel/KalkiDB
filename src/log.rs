@@ -43,7 +43,9 @@ use std::sync::{Arc, Condvar, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 mod salvage;
+mod shrink;
 pub use salvage::{Bad, Found, Salvage};
+pub use shrink::on_btrfs;
 
 /// Small in crash tests, so that segments fill, get cleaned and are reused quickly.
 pub const SEG: u64 = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 64 << 20 };
@@ -510,6 +512,10 @@ pub struct Log {
     around: AtomicI64,
     /// They have outgrown it.
     wide: AtomicBool,
+    /// On btrfs: what has been reserved since it last counted how much space is free.
+    uncounted: Option<AtomicU64>,
+    /// Segments compressed since the start.
+    pub shrunk: AtomicU64,
     /// Total bytes ever appended, how many of them the files have, and how many are on disk.
     written: Apart<AtomicU64>,
     pushed: Apart<AtomicU64>,
@@ -776,6 +782,8 @@ impl Log {
         Ok(Log {
             roomy: crate::work::machine() / 2,
             wide: AtomicBool::new(false),
+            uncounted: on_btrfs(&dir).then(AtomicU64::default),
+            shrunk: AtomicU64::new(0),
             around: AtomicI64::new(crate::work::machine() as i64 / 2),
             dir,
             base: base.cast(),
@@ -1557,15 +1565,25 @@ impl Log {
     pub fn tight_for(&self, more: u64) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let Ok(p) = std::ffi::CString::new(self.dir.as_os_str().as_bytes()) else { return false };
-        // SAFETY: a plain C struct filled in by the call.
-        unsafe {
-            let mut s: libc::statvfs = std::mem::zeroed();
-            if libc::statvfs(p.as_ptr(), &mut s) != 0 {
-                return false;
+        let short = |taken: u64| {
+            // SAFETY: a plain C struct filled in by the call.
+            unsafe {
+                let mut s: libc::statvfs = std::mem::zeroed();
+                if libc::statvfs(p.as_ptr(), &mut s) != 0 {
+                    return false;
+                }
+                let b = s.f_frsize as u64;
+                (s.f_bavail as u64 * b) < SPARE.min(s.f_blocks as u64 * b / 4) + more + taken
             }
-            let b = s.f_frsize as u64;
-            (s.f_bavail as u64 * b) < SPARE.min(s.f_blocks as u64 * b / 4) + more
+        };
+        let taken = self.uncounted.as_ref().map_or(0, |u| u.load(Relaxed));
+        if taken == 0 || short(0) || !short(taken) {
+            return short(0);
         }
+        // Only if it may be so: this takes as long as a flush. The fuller the disk, the sooner it comes again.
+        shrink::settle_space(&self.dir);
+        self.uncounted.as_ref().inspect(|u| _ = u.fetch_sub(taken, Relaxed));
+        short(0)
     }
     /// False when a thread failed while it held the log: what is in memory can no longer be trusted.
     pub fn sound(&self) -> bool {
@@ -1582,6 +1600,7 @@ impl Log {
             }
             t.file.set_len(want)?;
         }
+        self.uncounted.as_ref().inspect(|u| _ = u.fetch_add(want - t.alloc, Relaxed));
         t.alloc = want;
         Ok(())
     }
