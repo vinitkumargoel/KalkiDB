@@ -3,26 +3,27 @@
 Every feature is run on SandpiperDB and on a real MongoDB 9.0.9, and the full answers are compared, along with what is stored afterwards
 ([how](../tests/harness/README.md)). A feature **works** if every one of its cases gives MongoDB's answer. It is **partly** there if some do.
 
-12,465 of 12,520 cases give the same answer.
+14,369 of 14,423 cases give the same answer (26 December 2026, commit [`d0a6768`](https://github.com/vinitkumargoel/sandpiperdb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50)).
+Two of them, a time limit across batches and a `wtimeout` of -1, depend on timing: they failed in the full run and passed when repeated alone.
 
 | Area | Works | Partly | Not yet | Cases passed |
 | --- | ---: | ---: | ---: | ---: |
-| Reading and writing | 12 | 1 | 0 | 363 of 366 |
-| Other commands | 68 | 10 | 0 | 1,599 of 1,629 |
-| Query and projection operators | 37 | 0 | 0 | 683 of 683 |
-| Update operators | 23 | 0 | 0 | 835 of 835 |
-| Aggregation stages | 43 | 0 | 0 | 609 of 609 |
+| Reading and writing | 12 | 1 | 0 | 680 of 683 |
+| Other commands | 68 | 10 | 0 | 1,830 of 1,860 |
+| Query and projection operators | 37 | 0 | 0 | 774 of 774 |
+| Update operators | 23 | 0 | 0 | 955 of 955 |
+| Aggregation stages | 43 | 0 | 0 | 693 of 693 |
 | Accumulators | 25 | 0 | 0 | 380 of 380 |
 | Window functions | 36 | 0 | 0 | 569 of 569 |
-| Expression operators | 170 | 0 | 0 | 4,102 of 4,102 |
+| Expression operators | 170 | 0 | 0 | 4,137 of 4,137 |
 | Aggregation variables | 7 | 0 | 0 | 16 of 16 |
-| Index types and options | 13 | 5 | 0 | 491 of 499 |
-| Collection types, validation and collation | 16 | 2 | 0 | 537 of 541 |
+| Index types and options | 13 | 5 | 0 | 734 of 742 |
+| Collection types, validation and collation | 16 | 2 | 0 | 721 of 724 |
 | BSON types | 25 | 0 | 0 | 471 of 471 |
-| Users and security | 43 | 1 | 0 | 791 of 794 |
-| Large features and tools | 17 | 4 | 0 | 956 of 963 |
+| Users and security | 43 | 1 | 0 | 792 of 795 |
+| Large features and tools | 17 | 4 | 0 | 1,554 of 1,561 |
 | Moving an application (what breaks in practice) | 3 | 0 | 0 | 63 of 63 |
-| **Total** | **538** | **23** | **0** | **12,465 of 12,520** |
+| **Total** | **538** | **23** | **0** | **14,369 of 14,423** |
 
 ## What is only partly there
 
@@ -35,7 +36,7 @@ wildcard indexes and covered queries.
 | `buildInfo` | says `opentelemetry: false` |
 | `create` | a refused view doesn't leave a `system.views` collection behind |
 | `validate` | one field of the reply is missing (`fastCountType`) |
-| `serverStatus` | lacks the parts about MongoDB's own storage engine and locks |
+| `serverStatus` | lacks the parts about MongoDB's own storage engine and locks; its `sandpiperdb` part tells [what operations waited for](slow.md) |
 | `profile` | a recorded query lacks fields such as `execStats` and `cpuNanos` |
 | `setQuerySettings` | choosing the engine `sbe` changes nothing |
 | `removeQuerySettings` | outside the `admin` database it is refused, with another answer |
@@ -61,8 +62,9 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 
 - **Change streams:** several indexes built by one `createIndexes` on a collection with documents are several events, not one. A rename to another
   database is one event. There are no `startIndexBuild` events.
-- **Profiler:** the updates that `$merge` makes have no entries of their own, and `writeConcern`, `resolvedViews` and `queues` are missing.
-- **Sorting without `allowDiskUse`:** a large sort works where MongoDB refuses it for its limit on memory.
+- **Sorting and grouping without `allowDiskUse`:** a large sort or `$group` works where MongoDB refuses it for its limit on memory.
+- **Profiler:** the updates that `$merge` makes have no entries of their own, and `writeConcern`, `resolvedViews` and `queues` are missing. An
+  operation that had to wait has one field more, [`waits`](slow.md).
 - **Regular expressions:** the options `(*LIMIT_MATCH)`, `(*LIMIT_RECURSION)` and `(*BSR_ANYCRLF)` at the start of a pattern are refused.
 - **Scripts:** `ArrayBuffer` and typed arrays do not exist in server-side JavaScript.
 - **Documents over 16 MB:** the limits between two stages of a pipeline are a little different, as is the limit of `distinct` on a view.

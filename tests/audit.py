@@ -274,8 +274,8 @@ def cluster():
             i = R.randrange(n // 4) * 4 + me; k = moved.get(i, -1 if i % 2 else 1)
             try: moved[i] = -k if mine.update_one({"_id": i, "k": k}, {"$set": {"k": -k}}).modified_count else k
             except PyMongoError: unsure.add(i)
-    th = [threading.Thread(target=move, args=(i,)) for i in range(4)]; [t.start() for t in th]; threading.Timer(.7, lambda: stop.__setitem__(0, True)).start()
-    got = answer(lambda: r.admin.command("reshardCollection", "app.c", key={"z": 1}, numInitialChunks=4)["ok"]); stop[0] = True; [t.join() for t in th]; have = {x["_id"]: x["k"] for x in c.find({}, {"k": 1})}
+    th = [threading.Thread(target=move, args=(i,)) for i in range(4)]; [t.start() for t in th]; late = threading.Timer(.7, lambda: stop.__setitem__(0, True)); late.start()
+    got = answer(lambda: r.admin.command("reshardCollection", "app.c", key={"z": 1}, numInitialChunks=4)["ok"]); late.cancel(); stop[0] = True; [t.join() for t in th]; have = {x["_id"]: x["k"] for x in c.find({}, {"k": 1})}
     check(got == 1, f"resharding under load: {got}"); check(len(have) == n and all(have[i] == k for i, k in moved.items() if i not in unsure), f"{len(have)} of {n} documents after resharding, {len(moved)} moved meanwhile")
     for x in -1, 0, 2_000_000_000, 2.5: check(answer(lambda: r.admin.command("reshardCollection", "app.c", key={"_id": "hashed"}, numInitialChunks=x)) == 2, f"{x} chunks")
     # a database and one of its collections move at the same time

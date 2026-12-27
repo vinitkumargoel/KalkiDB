@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Encrypted connections: who gets in, large messages both ways, slow and broken clients, and certificate sign-in.
 usage: tls.py <server binary>     needs pymongo and the openssl command"""
-import atexit, os, socket, ssl, struct, subprocess, sys, tempfile, threading, time
+import atexit, os, re, socket, ssl, struct, subprocess, sys, tempfile, threading, time
 import bson, pymongo
 
 d = tempfile.mkdtemp(prefix="tls-")
@@ -116,6 +116,52 @@ def noise():
         s = raw(prefer); s.sendall(msg({"ping": 1, "$db": "admin"})[:9]); s.close()
     return client(prefer).admin.command("ping")["ok"]
 check("broken handshakes and messages", 1.0, noise)
+
+def greets(groups, *a, port=prefer):
+    """How often a client that likes these groups, best first, has to greet, and the group that is taken."""
+    o = subprocess.run(["openssl", "s_client", "-connect", f"127.0.0.1:{port}", "-CAfile", f("ca.pem"), "-groups", groups, "-msg", *a], stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+    return len(re.findall("^>>>.*ClientHello", o, re.M)), *re.findall("Temp Key: (?:ECDH, )?(.*?),", o)
+for groups, got in [("X25519:P-256:P-384", "X25519"), ("P-256:P-384", "prime256v1"), ("P-384", "secp384r1"), ("P-384:X25519", "secp384r1"), ("X448:P-384", None), ("X25519", "X25519")]:
+    for v in ("-tls1_3", "-tls1_2"):
+        # nothing can be done about a guess that this server does not know
+        check(f"greets once: {groups} {v}", (1 if got or v == "-tls1_2" else 2, got or "secp384r1"), lambda: greets(groups, v))
+s = socket.socket(); s.bind(("127.0.0.1", 0)); page = s.getsockname()[1]; s.close(); serve("--tlsMode", "requireTLS", "--auth", "--dashboard", f"127.0.0.1:{page}"); time.sleep(0.3)
+check("the dashboard: greets once", [(1, "X25519"), (1, "secp384r1")], lambda: [greets(g, port=page) for g in ("X25519:P-256:P-384", "P-384:X25519")])
+def p384(cert=None):
+    c = ssl.create_default_context(cafile=f("ca.pem")); c.set_ecdh_curve("secp384r1")
+    if cert: c.load_cert_chain(f(cert))
+    try: s = c.wrap_socket(socket.create_connection(("127.0.0.1", need)), server_hostname="localhost"); s.sendall(msg({"ping": 1, "$db": "admin"})); return reply(s)[1]["ok"]
+    except (OSError, SystemExit): return "refused"
+check("only secp384r1: certificates are required too", ["refused", "refused", 1.0], lambda: [p384(), p384("stranger"), p384("client")])
+def greeting(version=None):
+    c = ssl.create_default_context(cafile=f("ca.pem"))
+    if version: c.maximum_version = version
+    i, o = ssl.MemoryBIO(), ssl.MemoryBIO(); s = c.wrap_bio(i, o, server_hostname="localhost")
+    try: s.do_handshake()
+    except ssl.SSLWantReadError: return s, i, o, o.read()
+def pieces(size):
+    s, i, o, p = greeting()
+    k = socket.create_connection(("127.0.0.1", prefer)); k.settimeout(20); k.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    for n in range(0, len(p), size): k.sendall(p[n:n + size]); time.sleep(0.002)
+    while True:
+        i.write(k.recv(65536) or sys.exit("closed early"))
+        try: s.do_handshake(); break
+        except ssl.SSLWantReadError: k.sendall(o.read())
+    s.write(msg({"ping": 1, "$db": "admin"})); k.sendall(o.read())
+    while True:
+        try: return bson.decode(s.read(65536)[21:])["ok"]
+        except ssl.SSLWantReadError: i.write(k.recv(65536) or sys.exit("closed early"))
+check("a greeting in pieces", [1.0] * 3, lambda: [pieces(n) for n in (1, 40, 300)])
+def answer(p):
+    k = socket.create_connection(("127.0.0.1", prefer)); k.settimeout(20); k.sendall(p)
+    return k.recv(5)[0]
+check("a broken greeting gets an alert", 0x15, lambda: answer(b"\x16\3\1\0\5\1\0\0\1\0"))
+def later():
+    # X25519MLKEM768 is of no use to TLS 1.2, so that secp384r1 is what remains; the others mean nothing
+    p = greeting(ssl.TLSVersion.TLSv1_2)[3]
+    m = next(m for m in re.finditer(b"\0\x0a\0(.)\0(.)", p, re.S) if m[1][0] == m[2][0] + 2)
+    return answer(p[:m.end()] + b"\x11\xec\0\x18".ljust(m[2][0], b"\x0a") + p[m.end() + m[2][0]:])
+check("a post-quantum group and secp384r1 with TLS 1.2", 0x16, later)
 
 root = client(need, "client")
 root.admin.command("createUser", "root", pwd="p", roles=["root"])

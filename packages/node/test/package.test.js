@@ -3,7 +3,7 @@
 "use strict";
 const { test, beforeEach, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtempSync, rmSync } = require("node:fs");
+const { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, truncateSync, writeFileSync } = require("node:fs");
 const { execFileSync, spawnSync } = require("node:child_process");
 const { Worker } = require("node:worker_threads");
 const { setTimeout: sleep } = require("node:timers/promises");
@@ -291,6 +291,16 @@ test("change streams", async () => {
   assert.equal((await Promise.all(next)).length, 20);
   assert.ok(Date.now() - begin < 1000);
   await Promise.all(many.map((x) => x.close()));
+  // and more than the threads that work: what has to reach the disk doesn't wait for them
+  const crowd = Array.from({ length: 200 }, () => client.db("shore").collection("quiet").watch([], { maxAwaitTimeMS: 5000 }));
+  const heard = crowd.map((x) => x.next());
+  await sleep(200);
+  const start = Date.now();
+  await c.insertOne({ _id: 4 }, { writeConcern: { j: true } });
+  assert.ok(Date.now() - start < 1000, `${Date.now() - start} ms`);
+  await client.db("shore").collection("quiet").insertOne({ _id: 1 });
+  assert.equal((await Promise.all(heard)).length, 200);
+  await Promise.all(crowd.map((x) => x.close()));
 });
 
 test("closing", async () => {
@@ -326,6 +336,43 @@ test("worker threads", async () => {
       for (let i = 0; i < 200; i++) await c.insertOne({ _id: workerData.n + "-" + i }); if (workerData.n % 2) await client.close(); parentPort.postMessage(0); })()`;
   await Promise.all(Array.from({ length: 6 }, (_, n) => new Promise((yes, no) => new Worker(code, { eval: true, workerData: { n, path: `${dir}/db`, module: path.join(__dirname, "..") } }).on("exit", yes).on("error", no))));
   assert.equal(await c.countDocuments(), 1200);
+});
+
+test("worker threads that end in the middle of their work", async () => {
+  const code = `const { workerData } = require("node:worker_threads"); const { MongoClient } = require(workerData.module);
+    (async () => { const c = (await MongoClient.connect(workerData.path)).db("shore").collection("ends"); const large = "x".repeat(300000);
+      for (let i = 0; i < 30; i++) c.insertOne({ large }).catch(() => {}); setTimeout(() => process.exit(), workerData.n % 7); })()`;
+  const end = (n) => new Promise((yes, no) => new Worker(code, { eval: true, workerData: { n, path: `${dir}/ends`, module: path.join(__dirname, "..") } }).on("exit", yes).on("error", no));
+  for (let n = 0; n < 60; n += 6) await Promise.all([0, 1, 2, 3, 4, 5].map((i) => end(n + i)));
+  // ended from outside too, while slow commands are under way: Node.js then refuses what the package asks of it
+  const busy = `const { workerData, parentPort } = require("node:worker_threads"); const { MongoClient } = require(workerData.module);
+    (async () => { const c = (await MongoClient.connect(workerData.path)).db("shore").collection("busy"); const pad = "x".repeat(2000);
+      for (;;) { await Promise.all([c.insertMany(Array.from({ length: 200 }, () => ({ pad }))), c.countDocuments({ pad: /y$/ }), c.insertOne({ pad }, { writeConcern: { j: true } })]); parentPort.postMessage(1); } })()`;
+  const cut = (n) => new Promise((yes, no) => {
+    const w = new Worker(busy, { eval: true, workerData: { path: `${dir}/ends${n}`, module: path.join(__dirname, "..") } });
+    w.once("message", () => setTimeout(() => w.terminate(), n % 41)).on("exit", yes).on("error", no);
+  });
+  for (let n = 0; n < 120; n += 2) await Promise.all([cut(n), cut(n + 1)]);
+  // their databases close when the last command has ended; the directory may only go after that
+  const open = () => readdirSync("/proc/self/fd").some((f) => { try { return readlinkSync(`/proc/self/fd/${f}`).includes("/ends"); } catch { return false; } });
+  for (let i = 0; i < 1000 && open(); i++) await new Promise((yes) => setTimeout(yes, 10));
+  assert.equal(open(), false);
+});
+
+test("a data file that cannot be read", async () => {
+  const big = "x".repeat(1000000);
+  for (let i = 0; i < 7; i++) await c.insertMany(Array.from({ length: 10 }, () => ({ big })));
+  await client.flush();
+  const file = `${dir}/db/00000.seg`, whole = readFileSync(file);
+  truncateSync(file, 8192);
+  const failed = (e) => e instanceof MongoServerError && e.code === 39 && /00000.seg cannot be read/.test(e.message);
+  await assert.rejects(c.find().toArray(), failed);
+  await assert.rejects(c.insertOne({}), failed);
+  await assert.rejects(client.flush(), failed);
+  await client.close();
+  writeFileSync(file, whole);
+  await client.connect();
+  assert.equal(await c.countDocuments(), 70);
 });
 
 test("errors when numbers stay objects", async () => {

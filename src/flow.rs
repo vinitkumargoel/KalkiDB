@@ -179,7 +179,7 @@ impl Flow {
         let how = Prefer::of(&self.options);
         let start = |shard: &str, from: Token| -> Res<(Arc<Set>, Sent)> {
             let set = m.set(shard)?;
-            let host = set.member(if shard == CONFIG { &Prefer::Primary } else { &how }, end)?;
+            let host = set.choose(if shard == CONFIG { Prefer::Primary } else { how }).member(end)?;
             let s = set.send(&host, &self.body(shard, from), &[])?;
             Ok((set, s))
         };

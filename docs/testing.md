@@ -13,23 +13,38 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
 | `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on SandpiperDB and MongoDB and compared |
 | `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write |
+| `tests/saved.py` | indexes saved on disk, also damaged, old and swapped files, must say what indexes built from the documents say |
 | `tests/embedded/library.c` | the library: opening and closing at any time, forks, two processes on one directory, threads with little room |
+| `tests/embedded/failing.c` | the library on a disk that fails: every command gets an answer, other databases go on, and what was confirmed is there after opening again |
 | `tests/embedded/bridge.c` | lets the library answer in the place of the server, so that most tests here can run against it: give them `target/bridge` as the server |
 | `packages/*/test*` | the packages for Python (`pytest packages/python`), Node.js (`npm test`) and Rust (`cargo test --workspace`) |
 | `tests/fuzz.py` | sends damaged messages |
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
-| `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients |
+| `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients, clients that don't read their replies |
 | `tests/audit.py` | the serious bugs that an audit of the source found: memory and time that nothing counted, depth, rights, and what sets and clusters lost |
+| `tests/limits.py` | what eleven attempts to break the server found: null for missing fields, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair |
 | `tests/dashboard.mjs` | uses the dashboard in a browser: every screen, both themes, desktop to phone, values that try to become part of the page |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
+| `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |
+| `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
+| `tests/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |
+| `tests/faults.py` | faults that once hid damage, lost confirmed writes or kept a server from starting: damaged records, a catalog or a segment that was not flushed, unreadable pages, memory running out, a first copy that never ended |
+| `tests/expire.py` | expired documents (TTL) must go, and only they, while other work, transactions and a shutdown go on |
+| `tests/sweep.py` | makes every system call on the database directory fail in turn (`sweep.c`), once and for good, and checks after a restart that what was confirmed is there and what was refused is not |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
 | `tests/snapscan.py` | random reads in transactions, of snapshots and with open cursors, while others write: they must find what a simple model holds |
+| `tests/planscan.py` | matches that are few or many, spread out or all at one end of the order asked for: which index is used may change how much is read, never the answer, and `explain` must show that little is read |
+| `tests/skipscan.py` | filters on later fields of an index only: hopping from one value of the first field to the next must find what a scan finds, in the right order, also while others write |
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
+| `tests/filterorder.py` | filters whose conditions stand in any order must find what the conditions find one by one |
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
-| `tests/spill.py` | sorts too large for memory must answer what Python's sort does, and leave nothing on disk |
+| `tests/lookup.py` | random joins must find with their temporary table what going through the collection finds, also beside writes |
+| `tests/spill.py` | sorts too large for memory must answer what Python's sort does, groups too large for it what they answer without the disk, and leave nothing on disk |
+| `tests/parallel.py` | random pipelines read by several threads must answer, to the byte, what one thread does, also beside writers |
+| `tests/shares.py` | many large sorts and groups at once with little memory must all get their answers, also when the indexes have taken what they may |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |
@@ -40,3 +55,44 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/driverspecs/run.py` | runs the tests that all of MongoDB's drivers share, with retries and failures made on purpose ([how](../tests/driverspecs/README.md)) |
 | `tests/documentdb/sql.py` | sends the 37,000 commands of DocumentDB's SQL tests to SandpiperDB and MongoDB and compares the answers |
 | `tests/harness/speed.py` | compares the speed and memory of two builds, or of a build and MongoDB, with one kind of query at a time and under load |
+
+## Checks on every change
+
+GitHub runs [these](../.github/workflows/checks.yml) for each pull request and each change to `main`: `cargo test --workspace`, `tests/sweep.py`, `tests/disk.py`
+with `fail` and `damage`, and a minute of `tests/crash.py`. Changes to the Docker image are also [built and tested](../.github/workflows/image.yml) with `tests/image.py`. The other tests need MongoDB, hours or root, so run those that fit your change yourself.
+
+To run the sweep, which takes about five minutes on four cores:
+
+```bash
+cargo build --features tiny-segments
+cc -shared -fPIC -O2 -o target/sweep.so tests/sweep.c -ldl
+python3 tests/sweep.py target/debug/sandpiperdb target/sweep.so 21000
+```
+
+It prints each failure that broke a promise in a form that repeats it alone. `new` is the situation it happened in:
+
+```bash
+ONLY="fsync directory:6:5:1" python3 tests/sweep.py target/debug/sandpiperdb target/sweep.so 21000 new
+```
+
+## The last full run
+
+Everything below ran once on 26 December 2026 against commit [`d0a6768`](https://github.com/vinitkumargoel/sandpiperdb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50), on one 4-core Linux machine.
+
+| Test | Result |
+| --- | --- |
+| Every feature against MongoDB 9.0.9 | 14,369 of 14,423 cases give the same answer ([what differs](compatibility.md)) |
+| DocumentDB's driver tests | 62,447 run, no failure that isn't in the list of known ones; 182 are in it, and 745 fail on MongoDB too |
+| DocumentDB's SQL tests | 37,384 commands, 53 known differences; one more was found, see below |
+| Killed, cut off, frozen, out of disk | 70 of 71 tests of sets and clusters pass. In the other, a snapshot was refused as too old after members restarted; nothing was lost |
+| Kills and power cuts of one server | no confirmed write lost |
+| Full disk, failing system calls, damaged files, 160 MB of memory | nothing confirmed lost; damaged files are refused at the start or told in the log |
+| Attacks | 106 checks of rights, 481 of sign-in, 188 from the audit and 177 with heavy commands and crowds pass |
+| Damaged messages | 458,000 to a build that checks itself: no crash, no hang |
+| Who may do what, against MongoDB | 732,662 combinations; in 41 a user learns names of collections that MongoDB would keep back ([limits](limits.md)) |
+| Unit tests | 79 of 79 |
+| The library and its packages | all pass, but a Node.js program could abort when a worker thread ended in the middle of its work, see below |
+
+The run found two bugs, which are fixed since: that one in the Node.js package, and `$merge` with a collation into a collection that isn't there yet,
+which was refused. Tests inside an application found two more right after, also fixed since: a Node.js program could crash when it ended a worker
+thread during slow commands, and a database whose last data file was full to the last byte did not open again. None of the four is in a path that the [benchmarks](benchmarks.md) measure, so their numbers are those of the same commit.

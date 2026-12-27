@@ -1,13 +1,15 @@
 """Sharded collections without transactions: pieces move and split, and servers die, while clients write and read."""
 import collections
+import os
 import random
 import threading
 import time
 import uuid
 
-from bson import Binary, Int64
+from bson import Binary, Code, Decimal128, Int64
 from pymongo import ReturnDocument, UpdateOne
-from pymongo.errors import PyMongoError
+from pymongo.errors import BulkWriteError, PyMongoError
+from pymongo.read_concern import ReadConcern
 
 import load
 from tests import test
@@ -241,6 +243,8 @@ def writes_repeated_after_their_piece_moved(cx):
             "delete": {"delete": "r", "deletes": [{"q": key(8), "limit": 1}]},
             "insert": {"insert": "r", "documents": [{"_id": 2000 + at + i, "k": 2000 + at + i, "n": 1} for i in (0, 1)]},
             "upsert": {"update": "r", "updates": [{"q": {"_id": 3000 + at, "k": 3000 + at}, "u": one, "upsert": True}]},
+            **{f"insert into both pieces, {name}": {"insert": "r", "documents": [{"_id": k, "k": k, "n": 1} for i in range(200) for k in (base + at * 10 + i, -base - at * 10 - i)], **more}
+               for name, base, more in (("in order", 10000, {}), ("numbered backwards", 20000, {"stmtIds": list(range(399, -1, -1))}))},
         }
         cmds = {k: {**v, "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1)} for k, v in cmds.items()}
         first = {k: {p: r.get(p) for p in parts} for k, r in ((k, rs.routers[0].raw(v, "app")) for k, v in cmds.items())}
@@ -257,3 +261,383 @@ def writes_repeated_after_their_piece_moved(cx):
         if got != want:
             bad.append(f"after {turn + 1} moves the repeats changed {[b for b in got if b not in want][:4]}, gone {[a['_id'] for a in want if a['_id'] not in {b['_id'] for b in got}]}")
     return bad
+
+
+@test("Sharding")
+def reads_go_around_members_that_do_not_answer(cx):
+    """Secondaries of a shard freeze or are killed: reads through routers go on elsewhere, and only the first may wait for them."""
+    rs, bad, real = cx.sharded(members=3, extra=[{}, *[{"votes": 0, "priority": 0}] * 2]), [], os.path.isdir(cx.binary)
+    rs.spread("app.near")
+    c = rs.client(w="majority")
+    c.app.near.insert_many([{"_id": i} for i in range(100)])
+    rs.wait_healthy()
+    first, others = rs.sets[0].primary(), rs.sets[0].secondaries()
+    modes = ["primaryPreferred", "secondaryPreferred", "nearest", "secondary"]
+
+    def reads(what, router, mode, seconds, limits):
+        """limits: for the slowest read, and for the slowest after the first of them that took long."""
+        took, end = [], time.time() + seconds
+        try:
+            with router.client(readPreference=mode, socketTimeoutMS=30000, retryReads=False) as k:
+                while time.time() < end:
+                    t = time.time()
+                    n = len(list(k.app.near.find({})))
+                    took.append(time.time() - t)
+                    if n != 100:
+                        bad.append(f"{what}, {mode}: {n} documents of 100")
+                        return
+                    time.sleep(0.01)
+        except PyMongoError as e:
+            bad.append(f"{what}, {mode}: after {len(took)} reads {str(e)[:200]}")
+            return
+        took = sorted(took + [0])  # there may be a single one
+        cx.note.append(f"{what}, {mode}: {len(took)} reads, median {took[len(took) // 2] * 1000:.1f} ms, slowest {took[-1] * 1000:.0f} and {took[-2] * 1000:.0f} ms")
+        if not real and (took[-1] > limits[0] or took[-2] > limits[1]):
+            bad.append(cx.note[-1])
+
+    def everybody(what, router, seconds, limits, modes=modes):
+        ts = [threading.Thread(target=reads, args=(f"{what}, {router.name}", router, m, seconds, limits)) for m in modes]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+
+    a, b = rs.routers
+    for how, down, up in (("frozen", lambda s: s.pause(), lambda s: s.resume()), ("killed", lambda s: s.kill(), lambda s: s.start())):
+        everybody("all well", a, 1, (1, 1))
+        down(others[0])
+        everybody(f"one {how}", a, 9, (0.6, 0.6))  # long enough for it to be asked again
+        b.kill()
+        b.start()  # it knows nobody yet, nor who is primary
+        everybody(f"one {how}", b, 2, (2.7, 0.6))
+        down(others[1])
+        everybody(f"both {how}", a, 9, (2.7, 0.6), modes[:3])
+        t = time.time()
+        try:
+            with a.client(readPreference="secondary", retryReads=False) as k:
+                list(k.app.near.find({}, max_time_ms=1000))
+            bad.append(f"both {how}: a secondary was read from")
+        except PyMongoError as e:
+            if time.time() - t > 5:
+                bad.append(f"both {how}: it took {time.time() - t:.1f} s to say {e}")
+        [up(s) for s in others]
+        rs.wait_healthy()
+        # they are read from again before long, each of them
+        count = lambda: [s.client().admin.command("serverStatus")["opcounters"]["query"] for s in others]
+        time.sleep(1)
+        before, end = count(), time.time() + 20
+        with a.client(readPreference="secondary") as k:
+            while min(n - m for m, n in zip(before, count())) < 5 and time.time() < end:
+                list(k.app.near.find({}))
+                time.sleep(0.02)
+        if time.time() >= end:
+            bad.append(f"after {how}: {before} reads, then {count()}")
+    if rs.sets[0].primary() is not first:
+        return bad + ["the shard got another primary"]
+    first.kill()  # nobody else may be elected
+    others[0].pause()
+    everybody("no primary, one frozen", a, 9, (2.7, 0.6))
+    rs.heal()
+    return bad
+
+
+@test("Sharding")
+def repeats_whose_search_goes_wrong(cx):
+    """A write for one document that does not name the shard key is repeated. Meanwhile the search for it would fail, or find another document. It is done once, and the answers that follow belong to their questions."""
+    rs, bad, real = cx.sharded(), [], os.path.isdir(cx.binary)
+    c = rs.client()
+    rs.admin({"shardCollection": "app.o", "key": {"k": 1}})
+    rs.admin({"split": "app.o", "middle": {"k": 0}})
+    rs.admin({"moveChunk": "app.o", "find": {"k": 1}, "to": "shard1" if c.config.chunks.find_one({"min": {"k": 0}})["shard"] == "shard0" else "shard0"})
+    done = {"$set": {"g": "done"}, "$inc": {"n": 1}}
+    cmds = {
+        "update": lambda q: {"update": "o", "updates": [{"q": q, "u": done}]},
+        "two updates": lambda q: {"update": "o", "updates": [{"q": q, "u": done}, {"q": q, "u": done}]},
+        "upsert": lambda q: {"update": "o", "updates": [{"q": {**q, "new": True}, "u": {"$set": {"z": 1}, "$inc": {"n": 1}}, "upsert": True}]},
+        "delete": lambda q: {"delete": "o", "deletes": [{"q": q, "limit": 1}]},
+        "modify, new": lambda q: {"findAndModify": "o", "query": q, "sort": {"k": 1}, "update": done, "new": True},
+        "modify, old": lambda q: {"findAndModify": "o", "query": q, "sort": {"k": -1}, "update": done},
+        "modify, remove": lambda q: {"findAndModify": "o", "query": q, "remove": True},
+    }
+    if real:  # it repeats an upsert as an update, and answers a repeat with the error of its search
+        del cmds["upsert"]
+    parts = ("ok", "code", "n", "nModified", "value", "writeErrors", "upserted")
+    see = lambda: list(c.app.o.find().sort("_id"))
+    for turn in range(int(cx.seconds)):
+        c.app.o.delete_many({})
+        c.app.o.insert_many([{"_id": f"{g} {k}", "g": g, "k": k, "n": 0, "z": 1} for g in cmds for k in (-3, -2, -1, 1, 2, 3)])
+        fresh = lambda k: {**cmds[k]({"g": k, **({} if real else {"$expr": {"$gt": [{"$divide": [1, "$z"]}, 0]}})}), "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1)}
+        all_ = {k: fresh(k) for k in cmds}
+        ask = lambda i, k: (lambda r: {p: r.get(p) for p in parts})(rs.routers[i].raw(all_[k], "app"))
+        first = {k: ask(0, k) for k in cmds}
+        bad += [f"{k}: {r}" for k, r in first.items() if r["ok"] != 1 or r["writeErrors"] or not (r["n"] or r["value"])]
+        fails = turn % 2 == 0 and not real
+        if fails:
+            c.app.o.update_many({}, {"$set": {"z": 0}})
+            r = rs.routers[0].raw(fresh("update"), "app")
+            if r["ok"] and not r.get("writeErrors"):
+                bad.append(f"the search was to fail: {r}"[:400])
+        want = see()
+        for i in (0, 1, 0):
+            for k in cx.R.sample(list(cmds), len(cmds)):
+                if (r := ask(i, k)) != first[k]:
+                    bad.append(f"{k}, repeated when the search {'fails' if fails else 'finds another'}: first {first[k]}, then {r}"[:400])
+                n, x = cx.R.randrange(10**9), cx.R.choice(want)
+                got = rs.routers[i].raw({"aggregate": "o", "pipeline": [{"$match": {"_id": x["_id"]}}, {"$set": {"x": n}}], "cursor": {}}, "app")
+                if got.get("cursor", {}).get("firstBatch") != [{**x, "x": n}]:
+                    bad.append(f"after '{k}' repeated, the answer to another question is {got}"[:400])
+        if (got := see()) != want:
+            bad.append(f"the repeats changed {[b for b in got if b not in want][:4]}, gone {[b for b in want if b not in got][:4]}"[:600])
+        if len(bad) > 4:
+            break
+    return bad
+
+
+@test("Sharding")
+def lookups_that_ask_the_same_again(cx):
+    """Many documents of a $lookup at a router have the same key. The shards are asked once for each key and batch, and every document finds what it would find alone."""
+    rs, bad, real = cx.sharded(), [], os.path.isdir(cx.binary)
+    c = rs.client()
+    app = c.app
+    rs.spread("app.c", "app.many")
+    rs.admin({"shardCollection": "app.o", "key": {"k": 1}})
+    rs.admin({"split": "app.o", "middle": {"k": 3}})
+    rs.admin({"moveChunk": "app.o", "find": {"k": 3}, "to": "shard1" if c.config.chunks.find_one({"min": {"k": 3}})["shard"] == "shard0" else "shard0"})
+    kinds = [1, 1.0, Int64(1), Decimal128("1"), Decimal128("1.0"), "1", True, None, [], [1], [1, 2], [2, 1], [[1]], {"a": 1}, {"a": 1.0}, {"b": 1}]
+    app.c.insert_many([{"_id": i, "k": i % 5, "two": i % 2, **({"any": kinds[i % 17]} if i % 17 < 16 else {})} for i in range(68)])
+    app.many.insert_many([{"_id": i, "k": 0} for i in range(1000)])
+    app.o.insert_many([{"_id": i, "k": i % 5, "n": 0} for i in range(15)])
+    app.big.insert_many([{"_id": i, "k": min(i, 5), "x": "x" * 300000} for i in range(9)])
+    app.u.insert_many([{"_id": i, "k": i} for i in range(5)])
+    count = lambda: sum(s.primary().client().admin.command("serverStatus")["metrics"]["commands"]["aggregate"]["total"] for s in rs.sets[:2])
+    look = lambda of="o", field="k", **more: {"$lookup": {"from": of, "localField": field, "foreignField": "k", "as": "j", **more}}
+    first = {"$sort": {"_id": 1}}
+
+    def ask(what, *stages, least, most, same=True):
+        """Asks for all, which should take so many questions beside the two for the documents, and for each document alone."""
+        before = count()
+        got = list(app.c.aggregate([first, *stages]))
+        asked = count() - before - 2
+        if not real and not least <= asked <= most:
+            bad.append(f"{what}: {asked} questions, not {least} to {most}")
+        cx.note.append(f"{what}: {asked}")
+        if same and got != (want := [d for i in range(68) for d in app.c.aggregate([{"$match": {"_id": i}}, *stages])]):
+            bad.append(f"{what}: {[(a, b) for a, b in zip(got, want) if a != b][:2]}, {len(got)} and {len(want)}"[:600])
+        return got
+
+    typed = {"let": {"v": "$any"}, "pipeline": [first, {"$limit": 1}, {"$project": {"t": {"$type": "$$v"}, "v": "$$v"}}]}
+    unwind = {"$unwind": "$j"}
+    ask("five keys", look(pipeline=[first]), least=5, most=5)
+    ask("five keys, unwound", look(pipeline=[first]), unwind, least=5, most=5)
+    ask("no more wanted after the first", look(pipeline=[first]), unwind, {"$limit": 1}, least=1, most=1, same=False)
+    ask("kinds of keys", look(field="any", pipeline=[first]), least=15, most=30)  # 1 and [1] ask for the same, and so do null, [] and nothing
+    ask("kinds of variables", {"$lookup": {"from": "o", "as": "j", **typed}}, least=17, most=34)
+    ask("two variables", look(let={"a": "$two", "b": "$_id"}, pipeline=[first, {"$project": {"s": {"$add": ["$n", "$$a"]}}}]), least=68, most=68)
+    ask("a variable and a key", look(let={"a": "$two"}, pipeline=[first, {"$project": {"s": {"$add": ["$n", "$$a"]}}}]), least=10, most=10)
+    ask("a pipeline inside", look(let={"a": "$two"}, pipeline=[first, look("u", let={"b": "$n"}, pipeline=[{"$set": {"s": ["$$a", "$$b"]}}])]), least=20, most=60)
+    ask("more than 1 MB", look("big", pipeline=[first]), least=6, most=68)
+    app.c.update_many({"_id": {"$gte": 60}}, {"$set": {"k": 5}})
+    ask("one answer of more than 1 MB", look("big", pipeline=[first]), unwind, least=13, most=68)
+
+    # what may be something else each time is asked for each time
+    r = {"$set": {"r": {"$rand": {}}}}
+    js = {"lang": "js", "args": []}
+    app.command("create", "shown", viewOn="o", pipeline=[r])
+    app.command("create", "here", viewOn="u", pipeline=[r])  # one shard has all of it, and only that shard knows what it shows
+    app.command("create", "over", viewOn="u", pipeline=[look("here", pipeline=[]), {"$set": {"r": "$j.r"}}])
+    for what, of, p in (("$rand", "o", [r]), ("a view", "shown", []), ("a view on one shard", "here", []), ("a view of a view", "over", []), ("a view inside", "o", [look("here"), {"$set": {"r": "$j.r"}}]),
+                        ("$function", "o", [{"$set": {"r": {"$function": {"body": Code("function() { return Math.random() }"), **js}}}}])):
+        got = ask(what, {"$match": {"_id": {"$lt": 60}}}, look(of, pipeline=p), unwind, least=60, most=1000, same=False)
+        if len({str(d["j"]["r"]) for d in got}) != len(got):
+            bad.append(f"{what}: the same comes twice")
+    group = {"$group": {"_id": None, "a": {"$accumulator": {"init": Code("function() { return 0 }"), "accumulate": Code("function(s) { return s + 1 }"), "accumulateArgs": [], "merge": Code("function(a, b) { return a + b }"), "lang": "js"}}}}
+    for what, p in (("$sample", [{"$sample": {"size": 1}}]), ("$sampleRate", [{"$match": {"$sampleRate": 0.5}}]), ("$accumulator", [group]), ("$collStats", [{"$collStats": {"count": {}}}])):
+        ask(what, {"$lookup": {"from": "o", "pipeline": p, "as": "j"}}, least=68, most=1000, same=False)
+
+    # a batch may keep what it has found, the next one looks again
+    c.close()
+    c = rs.client(retryWrites=False)
+    app, write = c.app, lambda n: c.app.o.update_one({"k": 0, "_id": 0}, {"$set": {"n": n}})
+    for how, more, n in (("whole", [], lambda d: d["j"][0]["n"]), ("unwound", [unwind], lambda d: d["j"]["n"])):
+        p = [first, look(pipeline=[{"$match": {"_id": 0}}]), *more]
+        once = lambda s: {n(d) for d in app.many.aggregate(p, batchSize=2000, session=s)}
+        write(1)
+        cur = app.many.aggregate(p, batchSize=2)
+        seen = [n(next(cur))]
+        write(2)
+        seen += [n(d) for d in cur]
+        if not real and (seen[0] != 1 or seen[-1] != 2 or seen != sorted(seen)):  # a shard of MongoDB has looked for them all by then
+            bad.append(f"{how}, in batches: {collections.Counter(seen)}")
+        for kind, o in (("snapshot", {"snapshot": True}), ("transaction", {})):
+            write(2)
+            with c.start_session(**o) as s:
+                if not o:
+                    s.start_transaction(ReadConcern("snapshot"))
+                seen = [once(s)]
+                write(3)
+                seen.append(once(s))
+                if not o:
+                    app.o.insert_one({"_id": 100, "k": 0, "n": 4}, session=s)
+                    seen.append({n(d) for d in app.many.aggregate([first, look(pipeline=[{"$match": {"_id": 100}}]), *more], batchSize=2000, session=s)})
+                    s.abort_transaction()
+            if seen != [{2}, {2}, {4}][:len(seen)]:
+                bad.append(f"{how}, in a {kind}: {seen}")
+    return bad
+
+
+@test("Sharding")
+def limits_behind_other_stages_reach_the_shards(cx):
+    """A $limit behind a $sort and stages that give one document for each one they get: no shard returns more than $skip and $limit take."""
+    rs, bad = cx.sharded(), []
+    rs.spread("app.l")
+    c = rs.client()
+    k = lambda i: i * 7919 % 1000  # all of 0..999, each once
+    c.app.l.insert_many([{"_id": i, "k": k(i), "t": [1, 2] if k(i) % 3 == 0 else []} for i in range(1000)])
+    c.app.names.insert_many([{"_id": i} for i in range(1000)])
+    on = [s.primary().client().app for s in rs.sets[:2]]
+
+    def ask(what, stages, want, most=None):
+        for d in on:
+            d.command("profile", 0)
+            d.system.profile.drop()
+            d.command("profile", 2)
+        try:
+            got = [d["k"] for d in c.app.l.aggregate([{"$sort": {"k": 1}}, *stages])]
+        except PyMongoError as e:
+            got = str(e)[:200]
+        sent = [sum(x.get("nreturned", 0) for x in d.system.profile.find({"ns": "app.l"})) for d in on]
+        if got != want:
+            bad.append(f"{what}: {str(got)[:200]}, expected {want}"[:400])
+        if most and not all(0 < n <= most for n in sent):
+            bad.append(f"{what}: the shards returned {sent} documents, {most} from each would do")
+
+    one_each = {"$project": {"k": 1}}, {"$set": {"x": 1}}, {"$unset": "t"}, {"$replaceRoot": {"newRoot": {"k": "$k"}}}, {"$lookup": {"from": "names", "localField": "_id", "foreignField": "_id", "as": "j"}}
+    for s in one_each:
+        name = next(iter(s))
+        ask(name, [s, {"$limit": 10}], list(range(10)), 10)
+        ask(f"{name} and $skip", [s, {"$skip": 5}, {"$limit": 10}], list(range(5, 15)), 15)
+    # an $unwind makes more documents of one, or none: the limit stays behind it
+    joined = {"$lookup": {"from": "names", "localField": "t", "foreignField": "_id", "as": "j"}}
+    ask("$lookup and $unwind", [joined, {"$unwind": "$j"}, {"$limit": 9}], [0, 0, 3, 3, 6, 6, 9, 9, 12])
+    ask("$set of the sorted field", [{"$set": {"k": {"$subtract": [0, "$k"]}}}, {"$limit": 10}], [-i for i in range(10)], 10)
+    most = {"$skip": Int64(2**63 - 1)}
+    ask("the largest $skip twice", [{"$project": {"k": 1}}, most, most, {"$limit": 10}], [])
+    ask("an error beyond the limit", [{"$set": {"x": {"$divide": [1, {"$subtract": ["$k", 20]}]}}}, {"$limit": 10}], list(range(10)), 10)
+    return bad
+
+
+def two_shards(rs, c, name):
+    """A collection with key k: what is below 0 on one shard, the rest on the other."""
+    rs.admin({"shardCollection": name, "key": {"k": 1}})
+    rs.admin({"split": name, "middle": {"k": 0}})
+    on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
+    rs.admin({"moveChunk": name, "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
+
+
+@test("Sharding")
+def statements_of_one_command_over_both_shards(cx):
+    """Statements go to one shard and the other by turns: an ordered command ends at its first error, keeps the order around one for both, and a repeat does only what is not done."""
+    rs, bad = cx.sharded(), []
+    c = rs.client(w="majority")
+    two_shards(rs, c, "app.b")
+    at = c.app.b
+    at.insert_one({"_id": 100, "k": 5})
+    docs = [{"_id": i, "k": i if i // 3 % 2 else -i - 1} for i in range(20)]
+    docs[10] = {"_id": 100, "k": 5}
+    try:
+        at.insert_many(docs)
+        bad.append("a duplicate was inserted")
+    except BulkWriteError as e:
+        errors = [(w["index"], w["code"]) for w in e.details["writeErrors"]]
+        if e.details["nInserted"] != 10 or errors != [(10, 11000)]:
+            bad.append(f"ordered insert with a duplicate: n {e.details['nInserted']}, errors {errors}")
+    if (got := sorted(d["_id"] for d in at.find())) != [*range(10), 100]:
+        bad.append(f"ordered insert with a duplicate left {got}")
+
+    at.delete_many({})
+    at.insert_many([{"_id": k, "k": k, "v": 0} for k in (-2, -1, 1, 2)])
+    one = lambda k, u: {"q": {"k": k}, "u": u}
+    r = c.app.command({"update": "b", "updates": [one(-1, {"$set": {"v": 1}}), {"q": {}, "u": [{"$set": {"v": {"$add": [{"$multiply": ["$v", 10]}, 1]}}}], "multi": True},
+                                                  one(1, {"$inc": {"v": 5}}), one(-1, {"$inc": {"v": 2}})]})
+    got = {d["_id"]: d["v"] for d in at.find()}
+    if (r["n"], r["nModified"]) != (7, 7) or got != {-2: 1, -1: 13, 1: 6, 2: 1}:
+        bad.append(f"one update for both shards between others: n {r['n']}, {r['nModified']} modified, {got}")
+
+    keys = [-1, 1, -2, -3, 2, 3, -4, 4]
+    ids = [6, 2, 7, 0, 5, 1, 4, 3]
+    for name, field, all_ in (("insert", "documents", [{"_id": 10 + k, "k": 10 * k, "v": 1} for k in keys]),
+                              ("update", "updates", [one(10 * k, {"$inc": {"v": 1}}) for k in keys])):
+        cmd = {name: "b", "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1)}
+        for i, part in ((0, 4), (1, 8), (0, 8)):
+            r = rs.routers[i].raw({**cmd, field: all_[:part], "stmtIds": ids[:part]}, "app")
+            if r["ok"] != 1 or r.get("writeErrors") or r["n"] != part:
+                bad.append(f"{name} of the first {part}, numbered: {r}"[:400])
+    got = {d["_id"]: d["v"] for d in at.find({"k": {"$in": [10 * k for k in keys]}})}
+    if got != {10 + k: 2 for k in keys}:
+        bad.append(f"inserted and updated once each, repeats included: {got}")
+    return bad
+
+
+@test("Sharding")
+def a_large_ordered_insert_costs_its_router_little(cx):
+    """By a hashed key, an ordered insert goes to the shards a few documents at a time. What is still to go must not be gone over each time."""
+    rs, n = cx.sharded(), 100000
+    rs.admin({"shardCollection": "app.c", "key": {"_id": "hashed"}})
+    router = rs.routers[0]
+
+    def cpu():
+        with open(f"/proc/{router.process.pid}/stat") as f:
+            fields = f.read().rsplit(") ", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+    with router.client(socketTimeoutMS=300000) as c:
+        c.app.c.insert_one({"_id": -1})
+        before = cpu()
+        c.app.c.insert_many([{"_id": i} for i in range(n)])
+        took, count = cpu() - before, c.app.c.count_documents({})
+    cx.note.append(f"the router worked {took:.1f} s")
+    bad = [f"{count} documents, {n + 1} were inserted"] if count != n + 1 else []
+    # 2 to 3 s on 4 busy cores, about 18 s when the list of what is left is rebuilt after each command
+    if not os.path.isdir(cx.binary) and took > 8:
+        bad.append(f"the router worked {took:.1f} s for an ordered insert of {n} documents")
+    return bad
+
+
+@test("Sharding")
+def batches_while_pieces_move(cx):
+    """Ordered and unordered inserts and updates of many documents, while the piece that half of them go to moves to and fro. Each is done once."""
+    rs, bad, stop, batches = cx.sharded(), [], threading.Event(), []
+    c = rs.client(w="majority")
+    two_shards(rs, c, "app.m")
+    c.app.m.create_index("b")
+
+    def write():
+        R = random.Random(cx.seed)
+        try:
+            while not stop.is_set() and not bad:
+                b, ordered = len(batches), R.random() < 0.7
+                docs = [{"_id": b * 1000 + i, "k": R.randrange(-50, 50), "b": b, "v": 0} for i in range(200)]
+                c.app.m.insert_many(docs, ordered=ordered)
+                r = c.app.m.bulk_write([UpdateOne({"_id": d["_id"], "k": d["k"]}, {"$inc": {"v": 1}}) for d in docs], ordered=ordered)
+                got = list(c.app.m.find({"b": b}))
+                if r.matched_count != 200 or sorted(got, key=lambda d: d["_id"]) != [{**d, "v": 1} for d in docs]:
+                    bad.append(f"batch {b}, ordered {ordered}: {r.matched_count} matched, {len(got)} there, {sum(d['v'] for d in got)} updates")
+                batches.append(b)
+        except PyMongoError as e:
+            bad.append(f"batch {len(batches)}: {e!r}"[:400])
+
+    writer, moves, end = threading.Thread(target=write, daemon=True), 0, time.time() + cx.seconds
+    writer.start()
+    while time.time() < end and not bad:
+        on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
+        try:
+            rs.admin({"moveChunk": "app.m", "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
+            moves += 1
+        except PyMongoError as e:
+            if getattr(e, "code", None) not in RACES:
+                raise
+        time.sleep(cx.R.uniform(0, 0.3))
+    stop.set()
+    writer.join(60)
+    cx.note.append(f"{len(batches)} batches, {moves} moves")
+    if writer.is_alive():
+        bad.append("a client still waits after a minute")
+    return bad + ([] if batches and moves else [f"too little happened: {len(batches)} batches, {moves} moves"])

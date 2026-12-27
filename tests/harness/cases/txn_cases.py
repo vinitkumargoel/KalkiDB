@@ -71,6 +71,9 @@ case(TX, "a document changed many times", B(ins({"_id": 9, "a": 1})), *[T(upd({"
 case(TX, "an update that depends on earlier ones", B(upd({}, {"$inc": {"a": 1}}, multi=True)), T(upd({"a": 3}, [{"$set": {"b": {"$multiply": ["$a", 2]}}}])), T(upd({"b": 6}, {"$unset": {"a": 1}})), commit(), find())
 case(TX, "several collections and databases", B(ins({"_id": 1}, c="d")), T({**ins({"_id": 1}, c="e"), "$db": "@db_2"}), T({"find": "e", "$db": "@db_2"}), {"find": "e", "$db": "@db_2"}, commit(), {"find": "e", "$db": "@db_2"}, find(), setup={"c": C, "d": []})
 case(TX, "two sessions change different documents", B(upd({"_id": 1}, INC), s="s"), B(upd({"_id": 2}, INC), s="t"), T(find(), s="s"), T(find(), s="t"), commit(s="t"), T(find(), s="s"), commit(s="s"), find(), sessions="st")
+many = lambda n: {"update": "c", "updates": [{"q": {"_id": 1}, "u": INC}] * n}
+case(TX, "old versions of a much changed document, while older ones are forgotten", B(find()), many(6000), dele({"_id": 2}), ins({"_id": 2, "a": 7}), B(find(), s="t"), many(6000), dele({"_id": 2}), ins({"_id": 2, "a": 8}),
+     T(find()), abort(), *[x for _ in range(4) for x in (many(1), T(find(), s="t"), T(find({"_id": 2}), s="t"))], {"sleep": 1.5}, T(find(), s="t"), abort(s="t"), many(300), {"sleep": 1.5}, find(), sessions="st")
 case(TX, "write skew is allowed", B(find({"_id": {"$in": [1, 2]}})), B(find({"_id": {"$in": [1, 2]}}), s="t"), T(upd({"_id": 1}, INC)), T(upd({"_id": 2}, INC), s="t"), commit(), commit(s="t"), find(), sessions="st")
 case(TX, "one after the other in a session", *[x for n in range(1, 6) for x in (B(upd({"_id": 1}, INC), n), T(ins({"_id": 100 + n}), n), commit(n) if n % 2 else abort(n))], find())
 case(TX, "nothing done and committed", B(find({"_id": 1})), commit(), commit())

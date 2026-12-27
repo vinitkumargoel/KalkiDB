@@ -237,6 +237,84 @@ const tests = {
     await ended(p);
   },
 
+  async "large documents can all be reached, page by page"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async () => { for (let i = 0; i < 40; i++) await cmd("shop", { insert: "big", documents: [{ _id: i, pad: "x".repeat(1e6) }] }) });
+    await p.screen("collections");
+    const range = () => p.evaluate(() => [...document.querySelectorAll("main .help")].map(e => e.textContent).find(t => /^Documents \d/.test(t)));
+    const ids = () => p.evaluate(() => D.rows.slice(0, 20).map(d => Number(d.get("_id"))));
+    const press = async which => {
+      const was = await range();
+      await p.click(`button:text('${which}')`);
+      await p.waitForFunction(was => [...document.querySelectorAll("main .help")].some(e => /^Documents \d/.test(e.textContent) && e.textContent !== was), was);
+    };
+    await p.waitForSelector("tr[data-act=doc]");
+    const pages = [await ids()], ranges = [await range()];
+    while (await p.isEnabled("button:text('Next')")) { await press("Next"); pages.push(await ids()); ranges.push(await range()) }
+    same(pages.flat(), Array.from({ length: 40 }, (_, i) => i));
+    same(ranges, ["Documents 1 to 16", "Documents 17 to 32", "Documents 33 to 40"]);
+    for (let i = pages.length - 2; i >= 0; i--) { await press("Previous"); same([await range(), await ids()], [ranges[i], pages[i]]) }
+    same(await p.isEnabled("button:text('Previous')"), false);
+    // no cursor is left open on the server
+    same(await p.evaluate(async () => Number((await look("admin", { serverStatus: 1 })).metrics.cursor.open.total)), 0);
+    await ended(p);
+  },
+
+  async "a double click on Next goes one page on"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "c", documents: [${Array.from({ length: 50 }, (_, i) => `{ _id: ${i} }`)}] }`, "shop");
+    await p.screen("collections");
+    await p.waitForSelector("text=Documents 1 to 20");
+    await p.route("**/api/command", async r => { await wait(300); await r.continue() });   // both clicks come before the answer
+    await p.dblclick("button:text('Next')");
+    await wait(1000);
+    await p.waitForSelector("text=Documents 21 to 40");
+    await p.click("button:text('Next')");
+    await p.waitForSelector("text=Documents 41 to 50");
+    same(await p.isEnabled("button:text('Next')"), false);
+    await p.click("button:text('Previous')");
+    await p.waitForSelector("text=Documents 21 to 40");
+    await p.click("button:text('Previous')");
+    await p.waitForSelector("text=Documents 1 to 20");
+    await ended(p);
+  },
+
+  async "an answer that comes late changes nothing"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    for (const c of ["a_first", "b_slow", "c_last"]) await p.run(`{ insert: "${c}", documents: [{ _id: 1, of: "${c}" }] }`, "shop");
+    await p.screen("collections");
+    await p.waitForSelector("td:has-text('a_first')");
+    // the find of b_slow is answered after the person has gone on to c_last
+    await p.route("**/api/command", async r => { const body = r.request().postDataBuffer(); if (body.includes("find") && body.includes("b_slow")) await wait(1000); await r.continue() });
+    const slow = r => { const body = r.postDataBuffer(); return !!body && body.includes("find") && body.includes("b_slow") };
+    const asked = p.waitForRequest(slow), answered = p.waitForResponse(r => slow(r.request()));
+    await p.click(".tree [title=b_slow]");
+    await asked;
+    await p.click(".tree [title=c_last]");
+    await p.waitForSelector("td:has-text('c_last')");
+    await (await answered).finished();
+    await wait(200);
+    await p.click("tr[data-act=doc]");
+    same(/of: "(\w+)"/.exec(await p.inputValue("#doc"))[1], "c_last");
+    // the same for an error: a filter that is wrong for one collection says nothing on the next
+    await p.unroute("**/api/command");
+    await p.click("[data-act=close]");
+    await p.route("**/api/command", async r => { if (!slow(r.request())) return r.continue(); await wait(1000); await r.fulfill({ status: 403, body: "late refusal" }) });
+    p.refused = true;
+    const refused = p.waitForResponse(r => slow(r.request())), sent = p.waitForRequest(slow);
+    await p.click(".tree [title=b_slow]");
+    await sent;
+    await p.click(".tree [title=c_last]");
+    await p.waitForSelector("td:has-text('c_last')");
+    await (await refused).finished();
+    await wait(200);
+    same(await p.evaluate(() => [D.wrong, D.rows.map(d => d.get("of"))]), ["", ["c_last"]]);
+    await ended(p);
+  },
+
   async "names and values can't become part of the page"() {
     const server = await serve(), p = await open(server), evil = `<img src=x onerror=alert(1)>"'&`;
     const doc = JSON.stringify({ [evil]: evil, a: { [evil]: [evil] } });
@@ -273,6 +351,28 @@ const tests = {
     }
   },
 
+  async "requests share connections, and none is lost or sent twice"() {
+    const server = await serve(), p = await open(server), made = [];
+    await p.waitForSelector(".tiles");
+    p.on("requestfinished", r => made.push(r.timing().connectStart >= 0));
+    await wait(4000);
+    if (made.length < 4 || made.filter(x => x).length > 1) throw Error(`${made.filter(x => x).length} connections for ${made.length} requests`);
+    // the server hangs up after 5 seconds: requests just then
+    await p.screen("users");   // it asks for nothing by itself
+    const waits = [4900, 4980, 4995, 5000, 5005, 5020, 5100];
+    const found = await p.evaluate(async waits => {
+      let n = 0;
+      for (const ms of waits) {
+        await Promise.all([1, 2, 3, 4].map(() => look("shop", { ping: 1 })));
+        await new Promise(r => setTimeout(r, ms));
+        await Promise.all([1, 2, 3, 4].map(() => cmd("shop", { insert: "once", documents: [{ n: n++ }] })));
+      }
+      return Number((await look("shop", { count: "once" })).n);
+    }, waits);
+    same(found, waits.length * 4);
+    await ended(p);
+  },
+
   async "it only asks while someone looks"() {
     const server = await serve(), p = await open(server), asked = [];
     await p.waitForSelector(".tiles");
@@ -300,12 +400,14 @@ const tests = {
     await p.click("tr[data-act=slow]:has-text('Add an index')");
     await p.waitForSelector("text=This index would help");
     await p.shot("slow-query");
+    // why something took long: it had to wait for a transaction, a lock or the disk
+    same(/The server's own work[^]*Flushing to disk/.test(await p.innerText("main")), true);
     await p.click("button:text('Create')");
     await p.waitForFunction(async () => (await list("shop", { listIndexes: "orders" })).some(i => i.name === "city_1"));
     // one that would never end
     const other = await open(server), endless = other.run(`{ find: "orders", filter: { $where: "while (true) {}" } }`, "shop").catch(e => e.message);
     await p.screen("connections");
-    await p.click("[data-act=stop]");
+    await p.click("tr:has-text('while (true)') [data-act=stop]");
     await p.shot("stop");
     await p.click("dialog button.danger, dialog button.main");
     await p.toast("Operation stopped");
@@ -315,6 +417,24 @@ const tests = {
     await wait(5500);
     for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
     await ended(p);
+  },
+
+  async "what slow operations waited for"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "birds", documents: [{ _id: 1 }] }`, "shop");
+    await p.run(`{ fsync: 1, lock: true }`);
+    const other = await open(server), late = other.run(`{ insert: "birds", documents: [{ _id: 2 }], writeConcern: { w: 1, j: true } }`, "shop");
+    await wait(300);
+    await p.run(`{ fsyncUnlock: 1 }`);
+    await late;
+    await p.screen("slow-queries");
+    await p.waitForSelector("td:has-text('The lock of fsync')");
+    await p.shot("waits");
+    await p.click("tr[data-act=slow]:has-text('insert')");
+    await p.waitForSelector("text=/The lock of fsync: [0-9]+ ms on average/");
+    await p.shot("waits-one");
+    await ended(other); await ended(p);
   },
 
   async "a replica set"() {

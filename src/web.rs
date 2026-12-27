@@ -8,7 +8,7 @@ use crate::err::*;
 use crate::rights::On;
 use crate::store::User;
 use crate::tls::Secure;
-use crate::{recent, server, status};
+use crate::{recent, server, status, waits};
 use aws_lc_rs::constant_time;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write as _};
@@ -31,7 +31,7 @@ const FILES: &[File] = &[
 ];
 const BSON: &str = "application/bson";
 /// The pages can load and do nothing but what comes from here, and no other page can show them inside itself.
-const ALWAYS: &str = "Connection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\
+const ALWAYS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\
     Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
 
 /// Requests at a time. A few are left for browsers at the machine itself.
@@ -41,6 +41,12 @@ const MOST_FAR: usize = 24;
 const HEAD_TIME: Duration = Duration::from_secs(10);
 const BODY_TIME: Duration = Duration::from_secs(60);
 const MAX_HEAD: usize = 16 << 10;
+/// Connections that wait for another request, all together, and how long each does. They are not among those of MOST, and one that
+/// would be too many ends with its answer. Browsers are told a second less, so that they don't ask just as it ends.
+const MOST_IDLE: usize = 4;
+const IDLE_TIME: Duration = Duration::from_secs(5);
+/// A larger answer is the last one of its connection.
+const LARGE: usize = 256 << 10;
 /// Regular expressions and nested documents recurse, as in the threads of the pool.
 const STACK: usize = 16 << 20;
 
@@ -66,6 +72,7 @@ struct Web {
     /// Wrong passwords of each address, and when the last one came.
     wrong: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     busy: AtomicUsize,
+    idle: AtomicUsize,
 }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -93,7 +100,7 @@ pub fn listen(at: &str, auth: bool) -> io::Result<Vec<TcpListener>> {
 pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>) -> io::Result<()> {
     recent::start(srv);
     let port = all[0].local_addr()?.port();
-    let web = Arc::new(Web { srv: srv.clone(), port, logins: Mutex::default(), wrong: Mutex::default(), busy: AtomicUsize::new(0) });
+    let web = Arc::new(Web { srv: srv.clone(), port, logins: Mutex::default(), wrong: Mutex::default(), busy: AtomicUsize::new(0), idle: AtomicUsize::new(0) });
     for l in all {
         let at = l.local_addr()?;
         let web = web.clone();
@@ -117,20 +124,26 @@ enum Line {
     Plain,
     Tls(Box<Secure>),
 }
-/// A connection, which has one request and ends with its answer.
+/// A connection. It has one request at a time, and each is checked as if it were the first.
 struct Visit {
     web: Arc<Web>,
     sock: TcpStream,
     from: IpAddr,
     line: Line,
     input: Vec<u8>,
+    /// Nothing has been read yet.
+    new: bool,
+    /// No other request may follow this one.
+    last: bool,
+    /// It is counted in `idle`, not in `busy`.
+    idle: bool,
 }
 impl Drop for Visit {
     fn drop(&mut self) {
         if let Line::Tls(s) = &mut self.line {
             s.bye(&self.sock);
         }
-        self.web.busy.fetch_sub(1, SeqCst);
+        if self.idle { &self.web.idle } else { &self.web.busy }.fetch_sub(1, SeqCst);
     }
 }
 #[derive(Default)]
@@ -146,6 +159,8 @@ struct Request {
     len: usize,
     /// Another web server has passed it on, so that its sender may be anywhere.
     passed: bool,
+    /// The sender wants no other answer on this connection, or doesn't say that it can take one.
+    last: bool,
 }
 struct Answer {
     code: &'static str,
@@ -165,22 +180,33 @@ fn reply(f: impl FnOnce(&mut Vec<u8>)) -> Answer {
 }
 
 impl Web {
+    /// Counts one more request, if there is room for it.
+    fn admit(&self, from: IpAddr) -> bool {
+        let most = if from.is_loopback() { MOST } else { MOST_FAR };
+        let ok = self.busy.fetch_add(1, SeqCst) < most && !self.srv.quit.load(Acquire);
+        if !ok {
+            self.busy.fetch_sub(1, SeqCst);
+        }
+        ok
+    }
     fn meet(self: &Arc<Web>, sock: TcpStream, from: SocketAddr) {
         let from = from.ip().to_canonical();
-        let most = if from.is_loopback() { MOST } else { MOST_FAR };
-        if self.busy.fetch_add(1, SeqCst) >= most || self.srv.quit.load(Acquire) {
-            self.busy.fetch_sub(1, SeqCst);
+        if !self.admit(from) {
             return;
         }
-        let v = Visit { web: self.clone(), sock, from, line: Line::Plain, input: vec![] };
+        let v = Visit { web: self.clone(), sock, from, line: Line::Plain, input: vec![], new: true, last: true, idle: false };
         // when there is no thread to be had, the visit is dropped and the browser tries again
         let _ = std::thread::Builder::new().name("dashboard".into()).stack_size(STACK).spawn(move || {
-            let mut v = v;
-            if let Ok(Some(a)) = v.serve() {
-                let _ = v.send(a);
+            let (mut v, mut big) = (v, false);
+            while let Ok(Some(a)) = v.serve() {
+                big = crate::work::was_big();
+                v.last |= big;
+                if v.send(a).is_err() || !v.rest() {
+                    break;
+                }
             }
-            if crate::work::was_big() {
-                drop(v);
+            drop(v);
+            if big || crate::work::was_big() {
                 crate::net::trim();
             }
         });
@@ -210,8 +236,27 @@ impl Visit {
         }
         Ok(())
     }
+    /// Has the client sent nothing beyond its request?
+    fn quiet(&self) -> bool {
+        self.input.is_empty() && self.sock.set_nonblocking(true).is_ok() && matches!(self.sock.peek(&mut [0]), Err(e) if e.kind() == ErrorKind::WouldBlock) && self.sock.set_nonblocking(false).is_ok()
+    }
+    /// Waits for another request. False: the connection ends here.
+    fn rest(&mut self) -> bool {
+        let came = self.idle && self.sock.set_read_timeout(Some(IDLE_TIME)).is_ok() && matches!(self.sock.peek(&mut [0]), Ok(1)) && self.web.admit(self.from);
+        if came {
+            self.web.idle.fetch_sub(1, SeqCst);
+            self.idle = false;
+        }
+        came
+    }
     fn send(&mut self, a: Answer) -> io::Result<()> {
-        let mut o = format!("HTTP/1.1 {}\r\n{ALWAYS}Content-Type: {}\r\nContent-Length: {}\r\n{}\r\n", a.code, a.kind, a.body.len(), a.more).into_bytes();
+        let web = &self.web;
+        if !self.last && matches!(a.code, "200 OK" | "304 Not Modified") && a.body.len() <= LARGE && self.quiet() && !web.srv.quit.load(Acquire) {
+            self.idle = web.idle.fetch_add(1, SeqCst) < MOST_IDLE;
+            if self.idle { &web.busy } else { &web.idle }.fetch_sub(1, SeqCst);
+        }
+        let stays = if self.idle { "keep-alive\r\nKeep-Alive: timeout=4" } else { "close" };
+        let mut o = format!("HTTP/1.1 {}\r\nConnection: {stays}\r\n{ALWAYS}Content-Type: {}\r\nContent-Length: {}\r\n{}\r\n", a.code, a.kind, a.body.len(), a.more).into_bytes();
         o.extend_from_slice(&a.body);
         drop(a.body);
         match &mut self.line {
@@ -235,11 +280,13 @@ impl Visit {
         self.sock.set_nodelay(true)?;
         self.sock.set_write_timeout(Some(BODY_TIME))?;
         let until = Instant::now() + HEAD_TIME;
-        if let Some(t) = &srv.tls {
+        self.last = true;
+        if let Some(t) = srv.tls.as_ref().filter(|_| std::mem::take(&mut self.new)) {
             self.sock.set_read_timeout(Some(HEAD_TIME))?;
-            let mut first = [0];
-            if self.sock.peek(&mut first)? == 1 && first[0] == 0x16 {
-                self.line = Line::Tls(Box::new(Secure::web(t)?));
+            let mut first = [0; 4 << 10];
+            let n = self.sock.peek(&mut first)?;
+            if first[..n].starts_with(&[0x16]) {
+                self.line = Line::Tls(Box::new(Secure::web(t, &first[..n])?));
             }
         }
         let end = loop {
@@ -273,6 +320,7 @@ impl Visit {
             return Ok(Some(refuse("403 Forbidden", "This server doesn't ask for a sign-in, so its dashboard only opens on the machine itself, as http://localhost.")));
         }
         if !r.post {
+            self.last = r.last || r.len > 0;
             return Ok(Some(file(&r)));
         }
         // the browser says which page sends this: it has to be one of ours
@@ -289,8 +337,10 @@ impl Visit {
         while self.input.len() < r.len {
             self.more(until)?;
         }
-        let body = std::mem::take(&mut self.input);
-        let body = if r.len == 0 { EMPTY } else { &body[..r.len] };
+        let more = self.input.split_off(r.len);
+        let body = std::mem::replace(&mut self.input, more);
+        let body = if r.len == 0 { EMPTY } else { &body[..] };
+        self.last = r.last;
         if validate_sent(body).map_or(true, |d| d.len() != body.len()) {
             return Ok(Some(refuse("400 Bad Request", "This is no BSON document.")));
         }
@@ -306,14 +356,14 @@ fn read(head: &str) -> Option<Request> {
     if first.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") || !path.starts_with('/') || path.bytes().any(|c| c <= b' ' || c > b'~') {
         return None;
     }
-    let mut r = Request { path: path.split('?').next()?.into(), post: method == "POST", ..Default::default() };
+    let mut r = Request { path: path.split('?').next()?.into(), post: method == "POST", last: version == "HTTP/1.0", ..Default::default() };
     if !matches!(method, "GET" | "POST") {
         return None;
     }
     let (mut hosts, mut lens) = (0, 0);
     for l in lines {
         let (name, v) = l.split_once(':')?;
-        let v = v.trim();
+        let v = v.trim_matches([' ', '\t']);
         // a stray line break or NUL would let one request pass for two
         if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)) || v.bytes().any(|c| c < b' ' && c != b'\t') {
             return None;
@@ -333,7 +383,9 @@ fn read(head: &str) -> Option<Request> {
             "content-type" => r.kind = v.into(),
             "cookie" => r.cookie = v.into(),
             "if-none-match" => r.tag = v.into(),
-            "forwarded" | "x-forwarded-for" | "x-real-ip" | "x-forwarded-host" | "via" => r.passed = true,
+            "connection" => r.last |= v.to_ascii_lowercase().contains("close"),
+            // (what another server sends on one connection may come from many people)
+            "forwarded" | "x-forwarded-for" | "x-real-ip" | "x-forwarded-host" | "via" => (r.passed, r.last) = (true, true),
             _ => {}
         }
     }
@@ -586,13 +638,19 @@ fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> 
     m[..4].copy_from_slice(&((HEAD + body.len()) as u32).to_le_bytes());
     m[12..16].copy_from_slice(&2013u32.to_le_bytes());
     m.extend_from_slice(body);
-    let mut until = None;
+    let (mut until, mut held) = (None, None);
     loop {
         let mut o = vec![];
-        let (lsn, owes) = match handle(srv, sess, stats, &m, true, until, &mut o) {
+        waits::resume(&held);
+        let r = handle(srv, sess, stats, &m, true, until, &mut o);
+        if !matches!(r, Outcome::Later(..)) {
+            waits::released(&held);
+        }
+        let (lsn, owes) = match r {
             Outcome::Done(l) => (l, None),
             Outcome::Owes(l, w) => (l, Some(w)),
             Outcome::Later(t, _) => {
+                held = held.or(waits::held());
                 std::thread::sleep(Duration::from_millis(20).min(t.saturating_duration_since(Instant::now())));
                 until = Some(t);
                 continue;
@@ -602,7 +660,9 @@ fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> 
         // nobody may hear of a write before it is safe
         srv.db.log.push();
         if lsn > srv.db.log.synced() {
+            let start = Instant::now();
             srv.db.log.sync();
+            waits::waited(waits::Why::Disk, start, waits::tail().as_ref(), owes.is_none());
         }
         if let (Some(w), Some(r)) = (owes, &srv.repl) {
             let done = loop {
@@ -612,6 +672,7 @@ fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> 
                     None => std::thread::sleep(Duration::from_millis(5)),
                 }
             };
+            waits::waited(waits::Why::Members, w.since, w.tail.as_ref(), true);
             if let Err(e) = done {
                 w.fail(&e, &mut o);
             }
@@ -665,7 +726,11 @@ mod tests {
         for bad in ["Host: b", "Content-Length: +1", "Content-Length: 1\r\nContent-Length: 1", "Transfer-Encoding: chunked", "No colon", "Space : x", " folded: x", "X: a\nb", "X: a\0"] {
             assert!(head(bad).is_none(), "{bad:?}");
         }
-        assert!(head("X-Forwarded-For: 1.2.3.4").unwrap().passed);
+        for bad in ["1, 1", "", "1\r", "\x0b1", "\u{a0}1"] {
+            assert!(head(&format!("Content-Length: {bad}")).is_none(), "{bad:?}");
+        }
+        assert!(head("X-Forwarded-For: 1.2.3.4").is_some_and(|r| r.passed && r.last));
+        assert!(!r.last && head("Connection: x, Close").unwrap().last && read("GET / HTTP/1.0\r\nHost: a").unwrap().last);
         for bad in ["GET / HTTP/1.1", "GET http://a/ HTTP/1.1\r\nHost: a", "PUT / HTTP/1.1\r\nHost: a", "GET /  HTTP/1.1\r\nHost: a", "GET / HTTP/2\r\nHost: a", "GET / HTTP/1.1\r\nHost: a/b"] {
             assert!(read(bad).is_none(), "{bad:?}");
         }

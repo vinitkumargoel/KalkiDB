@@ -1,15 +1,20 @@
 //! A readers-writer lock whose waiting can have a limit. Network threads serve many clients, so they must not sleep behind
 //! one slow command: they give up after a moment and hand their command to a pool thread, which may wait.
+use crate::fail;
+use crate::waits::{self, Why};
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
 use std::ptr::null;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{self, LockResult, MutexGuard, OnceLock, TryLockError, TryLockResult};
 use std::time::{Duration, Instant};
 
 /// Tries at a busy lock before sleeping on it, a few microseconds in all.
 const SPINS: u32 = 100;
 /// Waits shorter than this are those of network threads.
 const LONG: Duration = Duration::from_millis(50);
+/// For so many milliseconds a lock counts as jammed.
+const JAM: u64 = 20;
 const WRITER: u32 = 1 << 31;
 
 #[derive(Default)]
@@ -22,8 +27,15 @@ pub struct Lock<T> {
     /// What the two kinds sleep on: changes with each wake-up call.
     write_call: AtomicU32,
     read_call: AtomicU32,
-    /// Someone waited here for longer than a network thread may. Others need not try that again until the lock is free.
-    jammed: AtomicBool,
+    /// Counts those who have stopped waiting. Who gives way sleeps on it, and says so in `giving`.
+    turns: AtomicU32,
+    giving: AtomicU32,
+    /// Someone waited here for longer than a network thread may. Until this moment others need not try that again: with many
+    /// clients at one collection the waits would add up, for everyone else on that thread too.
+    jammed: AtomicU64,
+    /// What it is to those who wait for it. What its last writer does, in the lower half, and how many there were in the upper.
+    kind: Why,
+    by: AtomicU32,
     data: UnsafeCell<T>,
 }
 // SAFETY: the state lets in one writer or any number of readers.
@@ -41,6 +53,11 @@ pub fn holding() -> u32 {
     HOLDING.get()
 }
 
+/// Milliseconds since the first call.
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 /// Sleeps until `word` is no longer `seen`, or a wake-up, or the time is over.
 fn sleep(word: &AtomicU32, seen: u32, until: Option<Instant>) {
     let t = until.map(|u| u.saturating_duration_since(Instant::now())).map(|d| libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ });
@@ -49,13 +66,17 @@ fn sleep(word: &AtomicU32, seen: u32, until: Option<Instant>) {
 }
 fn wake(word: &AtomicU32, n: i32) {
     word.fetch_add(1, SeqCst);
+    rouse(word, n);
+}
+fn rouse(word: &AtomicU32, n: i32) {
     // SAFETY: a plain call on our own word.
     unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, n) };
 }
 
 impl<T> Lock<T> {
-    pub fn new(data: T) -> Lock<T> {
-        Lock { state: AtomicU32::new(0), writers: AtomicU32::new(0), readers: AtomicU32::new(0), write_call: AtomicU32::new(0), read_call: AtomicU32::new(0), jammed: AtomicBool::new(false), data: UnsafeCell::new(data) }
+    pub fn new(kind: Why, data: T) -> Lock<T> {
+        let n = || AtomicU32::new(0);
+        Lock { kind, by: n(), state: n(), writers: n(), readers: n(), write_call: n(), read_call: n(), turns: n(), giving: n(), jammed: AtomicU64::new(0), data: UnsafeCell::new(data) }
     }
     #[inline]
     fn enter(&self) -> bool {
@@ -81,9 +102,12 @@ impl<T> Lock<T> {
                 return true;
             }
         }
-        if limit.is_some_and(|l| l < LONG) && self.jammed.load(Relaxed) {
+        if limit.is_some_and(|l| l < LONG) && self.jammed.load(Relaxed) > now() {
             return false;
         }
+        let (by, held) = (self.by.load(Relaxed), self.state.load(Relaxed));
+        let reads = held != 0 && held != WRITER;
+        let mut wait = waits::wait(self.kind, by & 0xffff, reads);
         let until = limit.map(|l| Instant::now() + l);
         count.fetch_add(1, SeqCst);
         let got = loop {
@@ -97,9 +121,21 @@ impl<T> Lock<T> {
             sleep(call, seen, until);
         };
         count.fetch_sub(1, SeqCst);
+        self.turns.fetch_add(1, SeqCst);
+        if self.giving.load(SeqCst) > 0 {
+            rouse(&self.turns, i32::MAX);
+        }
+        // Whoever changes something as the wait begins is most likely the one who does so for long. But between two steps of a
+        // long change others may read for a moment, and that is not what the wait was about.
+        let last = self.by.load(Relaxed);
+        let writers = (last >> 16).wrapping_sub(by >> 16) & 0xffff;
+        if held != WRITER && writers > reads as u32 {
+            wait.blame(last & 0xffff);
+        }
+        drop(wait);
         if !got {
             // (set for longer waits too, which come here again and again)
-            self.jammed.store(true, Relaxed);
+            self.jammed.store(now() + JAM, Relaxed);
             // a wake-up meant for this thread, or readers kept out by it, must not be forgotten
             if self.state.load(SeqCst) != WRITER {
                 self.call();
@@ -123,13 +159,38 @@ impl<T> Lock<T> {
     pub fn write(&self, limit: Option<Duration>) -> Option<Writing<'_, T>> {
         (self.seize() || self.wait(Self::seize, &self.writers, &self.write_call, limit)).then(|| {
             HOLDING.set(HOLDING.get() + 1);
+            self.by.store((self.by.load(Relaxed) & !0xffff).wrapping_add(1 << 16) | waits::doing(), Relaxed);
             Writing(self)
         })
     }
-    fn freed(&self) {
-        if self.jammed.load(Relaxed) {
-            self.jammed.store(false, Relaxed);
+    fn waiting(&self) -> u32 {
+        self.writers.load(SeqCst) + self.readers.load(SeqCst)
+    }
+    /// For a job of many steps, between two of them, when it has let go of the lock: those who wait already go first, but it
+    /// waits no longer than `most` for that. Without this the job has the lock back before the first of them is awake. Others
+    /// may keep coming, so it waits for as many turns as there were waiters, not until nobody waits.
+    #[inline]
+    pub fn give_way(&self, most: Duration) {
+        // they may be waiting for another lock that this thread holds
+        if self.waiting() > 0 && holding() == 0 {
+            self.let_in(most);
         }
+    }
+    #[cold]
+    fn let_in(&self, most: Duration) {
+        let until = Instant::now() + most;
+        self.giving.fetch_add(1, SeqCst);
+        let (all, start) = (self.waiting(), self.turns.load(SeqCst)); // in this order: one turn too many does no harm
+        loop {
+            let seen = self.turns.load(SeqCst);
+            if self.waiting() == 0 || seen.wrapping_sub(start) >= all || Instant::now() >= until {
+                break;
+            }
+            sleep(&self.turns, seen, Some(until));
+        }
+        self.giving.fetch_sub(1, SeqCst);
+    }
+    fn freed(&self) {
         self.call();
     }
 }
@@ -173,12 +234,45 @@ impl<T> Drop for Writing<'_, T> {
     }
 }
 
+/// The standard mutex, for what belongs to one database. When that has failed, threads left while they had it, and it is no news
+/// that what it holds may be half changed: those who come after must find their way out, and destructors must not panic.
+#[derive(Default)]
+pub struct Mutex<T>(sync::Mutex<T>);
+impl<T> Mutex<T> {
+    pub const fn new(data: T) -> Mutex<T> {
+        Mutex(sync::Mutex::new(data))
+    }
+    #[inline]
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+        match self.0.lock() {
+            Err(e) if fail::failed() => Ok(e.into_inner()),
+            r => r,
+        }
+    }
+    pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
+        match self.0.try_lock() {
+            Err(TryLockError::Poisoned(e)) if fail::failed() => Ok(e.into_inner()),
+            r => r,
+        }
+    }
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        self.0.get_mut()
+    }
+    pub fn into_inner(self) -> LockResult<T> {
+        self.0.into_inner()
+    }
+    pub fn is_poisoned(&self) -> bool {
+        self.0.is_poisoned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     #[test]
     fn keeps_writers_apart_and_loses_no_wake_up() {
-        let l = Lock::new([0u64; 2]);
+        let l = Lock::new(Why::Collection, [0u64; 2]);
         let gave_up = AtomicU32::new(0);
         std::thread::scope(|s| {
             for t in 0..12u64 {
@@ -206,5 +300,70 @@ mod tests {
         });
         let d = l.read(None).unwrap();
         assert_eq!(d[0] + gave_up.load(Relaxed) as u64, 12 * 15_000);
+    }
+    const EVER: Duration = Duration::from_secs(3600);
+    /// Starts someone who waits for the lock, which the caller holds, and comes back once they do.
+    fn waiter<'s>(s: &'s std::thread::Scope<'s, '_>, l: &'s Lock<Vec<u32>>, id: u32, writes: bool) {
+        let before = l.waiting();
+        s.spawn(move || {
+            if writes {
+                l.write(None).unwrap().push(id);
+            } else {
+                let d = l.read(None).unwrap();
+                assert!(!d.contains(&99));
+            }
+        });
+        while l.waiting() == before {
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    fn a_long_job_lets_those_who_wait_go_first() {
+        for round in 0..200 {
+            let l = Lock::new(Why::Collection, vec![]);
+            std::thread::scope(|s| {
+                let d = l.write(None).unwrap();
+                (0..4).for_each(|i| waiter(s, &l, i, (i + round) % 3 == 0));
+                drop(d);
+                l.give_way(EVER);
+                assert_eq!(l.waiting(), 0);
+                l.write(None).unwrap().push(99); // the readers would see it
+            });
+            assert_eq!(l.read(None).unwrap().last(), Some(&99));
+            assert_eq!(l.giving.load(SeqCst), 0);
+        }
+    }
+    #[test]
+    fn giving_way_ends_though_others_keep_coming() {
+        let (l, stop) = (Lock::new(Why::Collection, 0u64), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (l, stop) = (&l, &stop);
+                s.spawn(move || {
+                    while !stop.load(SeqCst) {
+                        if t == 0 {
+                            l.read(None).unwrap();
+                        } else {
+                            *l.write(None).unwrap() += 1;
+                        }
+                    }
+                });
+            }
+            for _ in 0..5_000 {
+                *l.write(None).unwrap() += 1;
+                l.give_way(EVER);
+            }
+            stop.store(true, SeqCst);
+        });
+    }
+    #[test]
+    fn nobody_gives_way_with_another_lock_in_hand() {
+        let (l, other) = (Lock::new(Why::Collection, vec![]), Lock::new(Why::Collection, 0));
+        std::thread::scope(|s| {
+            let (d, o) = (l.write(None).unwrap(), other.write(None).unwrap());
+            waiter(s, &l, 1, false);
+            l.give_way(EVER); // would not come back: the lock itself is still held
+            drop((d, o));
+        });
     }
 }

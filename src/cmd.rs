@@ -1,4 +1,6 @@
 //! Wire messages in, replies out: command dispatch, reads and writes. Administration is in admin.rs.
+use crate::fail;
+use crate::lock::Mutex;
 use crate::admin;
 use crate::agg::{self, Agg, Env, Stage};
 use crate::analyze;
@@ -45,13 +47,15 @@ use crate::txn::{self, Held};
 use crate::update::{Update, new_oid};
 use crate::upkeep;
 use crate::users;
+use crate::waits;
 use crate::work;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter::Peekable;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const MAX_MSG: usize = 48_000_000;
@@ -73,8 +77,8 @@ pub struct OpInfo {
     pub ns: String,
     pub command: Vec<u8>,
     pub killed: Arc<AtomicBool>,
-    /// Does it wait for a transaction to end?
-    pub waits: Arc<AtomicBool>,
+    /// What it waits for now.
+    pub waits: Arc<waits::Now>,
     /// The plan and the description of the cursor it reads on with.
     pub cursor: Mutex<(String, Vec<u8>)>,
 }
@@ -115,6 +119,8 @@ pub struct Server {
     abouts: Mutex<HashSet<Arc<[u8]>>>,
     pub conns_made: AtomicI64,
     pub quit: AtomicBool,
+    /// Expiry is to end, which it does before anything else.
+    pub expired: Arc<AtomicBool>,
     /// Most clients at a time, and how many were turned away.
     pub max_conns: i64,
     pub refused: AtomicI64,
@@ -150,6 +156,7 @@ impl Server {
             abouts: Mutex::default(),
             conns_made: AtomicI64::new(0),
             quit: AtomicBool::new(false),
+            expired: Arc::default(),
             max_conns,
             refused: AtomicI64::new(0),
             compacting: Mutex::default(),
@@ -194,14 +201,23 @@ impl Server {
         all.retain(|x| !Arc::ptr_eq(x, s));
         self.retired.absorb(s);
     }
-    /// Timed work until the server stops: cleaning the log, expiring documents, closing idle cursors.
-    pub fn chores(&self, stop: impl Fn()) {
-        let mut ttl = Instant::now();
+    /// Timed work until the server stops: cleaning the log, ending transactions and cursors that took too long.
+    /// `expiry`: the thread that expires documents, if this one is to end it.
+    pub fn chores(&self, expiry: Option<JoinHandle<()>>, stop: impl Fn()) {
         let mut said = (String::new(), Instant::now());
+        let mut full: Option<Instant> = None;
         loop {
             for _ in 0..5 {
                 std::thread::park_timeout(Duration::from_millis(200)); // whoever sets `quit` may wake it
+                if fail::failed() {
+                    return stop();
+                }
                 if self.quit.load(Acquire) || crate::stopped() {
+                    if let Some(t) = expiry {
+                        self.expired.store(true, Release);
+                        t.thread().unpark();
+                        _ = t.join();
+                    }
                     if !self.quit.load(Acquire) {
                         self.repl.iter().for_each(|r| r.leave(self));
                     }
@@ -209,7 +225,14 @@ impl Server {
                     return stop();
                 }
             }
+            crate::unread::tidy();
             crate::recent::tick(self);
+            let (n, most) = work::indexed();
+            if n > most / 10 * 9 && full.is_none_or(|t| t.elapsed().as_secs() >= 600) {
+                full = Some(Instant::now());
+                let then = if n < most { "at the limit, new documents will be refused" } else { "new documents are refused" };
+                server::say('W', "STORAGE", &format!("the indexes take {} MB of memory, and the limit (--memoryLimit) is {} MB: {then}", n >> 20, most >> 20));
+            }
             if crate::gate::shut() {
                 continue;
             }
@@ -219,20 +242,17 @@ impl Server {
                     said = (e.msg, Instant::now());
                 }
             }
+            self.db.save_indexes(false);
             if self.repl.is_some() {
                 self.db.sessions.expire(&self.db);
-            }
-            if ttl.elapsed().as_secs() as i64 >= params::int("ttlMonitorSleepSecs") {
-                ttl = Instant::now();
-                if params::on("ttlMonitorEnabled") {
-                    admin::expire(&self.db);
-                }
             }
             let idle = params::int("cursorTimeoutMillis");
             if idle > 0 {
                 let mut all = self.cursors.lock().unwrap();
                 let n = all.len();
-                all.retain(|_, c| c.keep || (c.used.elapsed().as_millis() as i64) < idle);
+                // one without a time limit ends with its session
+                let kept = |c: &Cur| c.keep && c.session.as_ref().is_none_or(|s| c.used.elapsed().as_millis() < crate::seen::KEPT as u128 || crate::seen::alive(s));
+                all.retain(|_, c| kept(c) || !c.keep && (c.used.elapsed().as_millis() as i64) < idle);
                 status::note(Event::CursorTimeout, (n - all.len()) as u64);
             }
         }
@@ -365,6 +385,8 @@ pub struct Cx<'a> {
     pub failed: bool,
     /// Statements that had been carried out before.
     retried: Vec<i32>,
+    /// The command's stmtIds, once they are needed.
+    stmts: std::cell::OnceCell<Vec<Option<i32>>>,
     /// The command may wait for news until then; None: this is its first run.
     pub until: Option<Instant>,
     /// What an aggregation reads, for its cursor.
@@ -479,6 +501,12 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
 }
 /// Messages that hold more than this are left to the pool.
 const LARGE: usize = 256 << 10;
+/// The same for documents to insert, which take less work for their size.
+const LARGE_INSERT: usize = 4 << 20;
+/// Is it so large that reading it alone takes long?
+fn large(m: &[u8]) -> bool {
+    m.len() > LARGE && (m.len() > LARGE_INSERT || !m.get(20..32).is_some_and(|h| h[0] == 0 && &h[6..] == b"insert"))
+}
 /// The same for a compressed message, which gets a compressed reply.
 fn packed(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     let Some((h, data)) = m.split_at_checked(16 + compress::HEAD) else { return Outcome::Close };
@@ -518,6 +546,9 @@ fn packed(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: boo
     r
 }
 fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
+    if !pooled && large(m) {
+        return Outcome::Offload;
+    }
     let op = rd32(&m[12..]);
     let start = o.len();
     let parsed = parse_message(op, m);
@@ -595,11 +626,15 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
 fn guarded(srv: &Server, o: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>) -> Ran) -> Ran {
     let mark = o.len();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(o))).unwrap_or_else(|_| {
-        if !srv.db.log.sound() {
-            eprintln!("fatal: a command failed while it changed shared data; stopping, a restart recovers");
-            std::process::abort();
+        if !fail::failed() && !srv.db.log.sound() {
+            fail::mark(format_args!("a command failed while it changed shared data; stopping, a restart recovers"));
         }
+        work::end();
         o.truncate(mark);
+        if fail::failed() {
+            write_error(&fail::error(), o);
+            return Ran::Done(0);
+        }
         write_error(&Err { code: 1, msg: "internal error; the server's log says more".into(), extra: vec![] }, o);
         Ran::Done(0)
     })
@@ -836,6 +871,12 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     };
     // a command that a fail point meets may have to sleep, and batches that follow each other would hold up other clients
     let test = failpoint::any();
+    work::urgent(match name {
+        "currentOp" | "killOp" | "serverStatus" | "replSetGetStatus" | "killSessions" | "killAllSessions" | "killAllSessionsByPattern" | "shutdown" => true,
+        "aggregate" => db == "admin" && get(body, b"pipeline").and_then(|p| iter(p.v).next()).is_some_and(|s| s.t == DOC && get(s.v, b"$currentOp").is_some()),
+        "getMore" => db == "admin" && opt_str(body, "collection") == Some("$cmd.aggregate"), // the rest of its list
+        _ => false,
+    });
     if (sp.2 || test || sess.exhaust && name == "getMore") && !pooled {
         return Ran::Moves;
     }
@@ -849,11 +890,12 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         }
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
+    let before = waits::begin(name);
     let start = (profiling || weight > 0).then(Instant::now);
     let about = crate::recent::clock();
     let op = if pooled {
@@ -865,7 +907,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         let ns = format!("{db}.{}", coll.unwrap_or(whole));
         let command = shown(name, body);
         cx.run.gone = matches!(name, "find" | "getMore" | "aggregate" | "count" | "distinct" | "explain" | "validate").then(|| cx.sess.gone.clone());
-        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now(), kind: op_kind(name), ns, command, killed, waits: work::waits(), cursor: Mutex::default() };
+        let i = OpInfo { id, conn: cx.sess.id, who: cx.sess.who.clone(), users: cx.sess.users.clone(), start: Instant::now().checked_sub(before).unwrap_or_else(Instant::now), kind: op_kind(name), ns, command, killed, waits: waits::show(), cursor: Mutex::default() };
         srv.ops.lock().unwrap().insert(id, Arc::new(i));
         Some(Listed(srv, id))
     } else {
@@ -927,7 +969,10 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let mut unmet = false;
     let failed = match r {
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
-        Err(e) if e.code == LATER => return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster")),
+        Err(e) if e.code == LATER => {
+            waits::over();
+            return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster"));
+        }
         Err(e) => {
             // a command that got as far as running waits for its concern even so
             let short = match (&cx.concern, &srv.repl) {
@@ -1107,11 +1152,12 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         stats.add(status::TIMEOUTS, 1);
     }
     if profiling && !crate::gate::shut() {
-        admin::profile(&mut cx, start.unwrap().elapsed(), o.len() - mark, failed.as_ref());
+        admin::profile(&mut cx, start.unwrap().elapsed() + before, o.len() - mark, failed.as_ref());
     }
-    if let Some(took) = crate::recent::slow_since(about, start) {
+    if let Some(took) = crate::recent::slow_since(about, start, before) {
         crate::recent::keep(&mut cx, took, o.len() - mark, failed.as_ref());
     }
+    waits::over();
     let exact = opt_str(opt_doc(body, "readConcern"), "level") == Some("linearizable");
     if !several && (exact || cx.concern.as_ref().is_some_and(|c| c.j || c.majority())) {
         cx.lsn = srv.db.log.written();
@@ -1140,7 +1186,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
             }
             let until = (concern.most > 0).then(|| Instant::now() + Duration::from_millis(concern.most as u64));
             cx.lsn = if concern.j && !concern.majority() { now } else { 0 };
-            let w = Owed { ts: srv.db.log.last().ts, term: r.term(), concern, until, at: 0, doc: 0, whole: exact, retry: txn == Some(false) || ends };
+            let w = Owed { ts: srv.db.log.last().ts, term: r.term(), concern, until, at: 0, doc: 0, whole: exact, retry: txn == Some(false) || ends, since: Instant::now(), tail: None };
             if !matches!(r.settled(srv, &w), Some(Ok(()))) {
                 srv.db.log.ask_sync(srv.db.log.written());
                 owes = Some(Box::new(w));
@@ -1173,6 +1219,15 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if part == Part::Router {
         mesh::put_times(o);
     }
+    if (cx.lsn > 0 || owes.is_some()) && crate::recent::watched() {
+        // the reply is held back until the write is safe, by a thread that no longer has the command
+        let ns = cx.ns.take().unwrap_or_else(|| arg.as_str().map_or_else(|| format!("{db}.$cmd"), |c| format!("{db}.{c}")));
+        let tail = waits::Tail { name: name.into(), ns, who: cx.sess.who.clone() };
+        match &mut owes {
+            Some(w) => w.tail = Some(tail),
+            None => waits::set_tail(tail),
+        }
+    }
     match owes {
         Some(w) => Ran::Owes(cx.lsn, w),
         None => Ran::Done(cx.lsn),
@@ -1194,6 +1249,7 @@ struct Listed<'a>(&'a Server, i64);
 impl Drop for Listed<'_> {
     fn drop(&mut self) {
         self.0.ops.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        waits::hide();
     }
 }
 pub fn op_kind(name: &str) -> &'static str {
@@ -1238,7 +1294,7 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -1247,7 +1303,7 @@ impl<'a> Cx<'a> {
     pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let arg = iter(body).next().unwrap_or(El::MISSING);
         let name = std::str::from_utf8(arg.key).unwrap_or("");
-        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false })
+        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false })
     }
     /// The API parameters as errors show them. Shards don't hear of them.
     pub fn api(&self) -> String {
@@ -1435,7 +1491,8 @@ impl<'a> Cx<'a> {
             {
                 if t > log.ts.load(Acquire) {
                     if !log.can_write() {
-                        return Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
+                        waits::sleeps(waits::Why::Members);
+                        return self.await_others();
                     }
                     txn::reach(self.srv, t, "afterClusterTime")?;
                 }
@@ -1448,6 +1505,9 @@ impl<'a> Cx<'a> {
                 let (at, _) = txn::snapshot_of(self)?;
                 if shared && at.is_none() {
                     return self.common_view(after, true);
+                }
+                if let Some(t) = at.filter(|_| shared) {
+                    self.is_common(t)?;
                 }
                 let snap = txn::snapshot(self, at)?;
                 self.keep(&snap);
@@ -1463,6 +1523,23 @@ impl<'a> Cx<'a> {
         {
             r.beat_now(&mut r.lock());
         }
+    }
+    /// Waits until a majority of the members has everything up to `t`. A primary that has been cut off may hold older writes that
+    /// are undone later.
+    fn is_common(&mut self, t: u64) -> Res<()> {
+        let db = &self.srv.db;
+        if let Some(r) = self.srv.repl.as_ref().filter(|r| !r.several()) {
+            r.commit(self.srv);
+        }
+        if db.committed.load(Acquire) >= t {
+            return Ok(());
+        }
+        db.log.ask_sync(db.log.written());
+        self.await_others()
+    }
+    /// The command starts over when there is news from the other members, until its time is up.
+    fn await_others(&mut self) -> Res<()> {
+        Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
     }
     /// Reads what a majority of the members has, once that includes `after`.
     fn common_view(&mut self, mut after: u64, told: bool) -> Res<()> {
@@ -1493,6 +1570,7 @@ impl<'a> Cx<'a> {
             return Ok(());
         }
         db.log.ask_sync(db.log.written());
+        waits::sleeps(waits::Why::Members);
         Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
     }
     /// Must clients name a version of the API, and has this one not? Other members of a cluster need not.
@@ -1536,7 +1614,7 @@ impl<'a> Cx<'a> {
     /// The number of a statement in its retryable write.
     pub fn stmt(&self, i: usize) -> i32 {
         match get(self.body, b"stmtIds") {
-            Some(a) if a.t == ARRAY => iter(a.v).nth(i).and_then(|e| e.as_i64()).unwrap_or(i as i64) as i32,
+            Some(a) if a.t == ARRAY => self.stmts.get_or_init(|| iter(a.v).map(|e| e.as_i64().map(|n| n as i32)).collect()).get(i).copied().flatten().unwrap_or(i as i32),
             _ => opt_int(self.body, "stmtId", 0) as i32 + i as i32,
         }
     }
@@ -1899,6 +1977,7 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
         "rotateCertificates" => &["message"],
         "connectionStatus" => &["showPrivileges"],
         "fsync" => &["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"],
+        "createBackup" => &["backupDir"],
         "fsyncUnlock" => return None, // it takes anything
         "ping" | "dropDatabase" | "endSessions" | "refreshSessions" | "buildInfo" | "buildinfo" | "hostInfo" => &[],
         _ => return cluster::options(name).or_else(|| shard::options(name)).or_else(|| users::options(name)).or_else(|| server::options(name)).or_else(|| upkeep::options(name)).or_else(|| state::options(name)),
@@ -2109,7 +2188,7 @@ pub fn find_query(cx: &Cx, b: &[u8]) -> Res<(Query, Option<Proj>)> {
             Some(Box::new([a.to_vec(), z.to_vec()]))
         }
     };
-    let mut q = Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by };
+    let mut q = Query { filter, sort, skip, limit, hint: hint(b)?, fields, proj: state::projection(b), nulls: true, keys, bounds, asks: asks | by, among: None };
     if q.any_order() {
         q.fields = None; // in the order of the documents, not of an index
     }
@@ -2334,7 +2413,14 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         o.raw(TS, b"atClusterTime", &t.to_le_bytes());
     }
     o.end(c);
+    varies(o);
     Ok(())
+}
+/// Tells a router not to keep the answer for the next time it asks the same.
+fn varies(o: &mut Vec<u8>) {
+    if work::varied() && mesh::part() == Part::Shard {
+        o.bool("_varies", true);
+    }
 }
 /// The number of the transaction a command belongs to.
 fn txn_number(b: &[u8]) -> Option<i64> {
@@ -2411,7 +2497,7 @@ impl Cur {
                 let cmd = if cx.name == "getMore" { "getMore" } else { "aggregate" };
                 let mut env = Env::new(cx.srv, &mut cx.run, &self.db);
                 a.tells = tells;
-                loop {
+                let more = loop {
                     if i >= n {
                         // a stream that has come to its end says so in the next batch
                         break a.tails() || !a.finished();
@@ -2427,7 +2513,9 @@ impl Cur {
                     }
                     a.took();
                     i += 1;
-                }
+                };
+                a.rest();
+                more
             }
             Kind::Far(m, p) => {
                 let mut left = std::mem::take(&mut self.held);
@@ -2624,6 +2712,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.raw(TS, b"atClusterTime", &t.to_le_bytes());
     }
     o.end(c);
+    varies(o);
     if more {
         cur.used = Instant::now();
         cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));

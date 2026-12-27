@@ -10,16 +10,18 @@
 SandpiperDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. Point your application at it and keep your code.
 
 - **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load.
-- **Light:** about 10 MB of its own memory with a million documents loaded, where MongoDB uses 611 MB.
+- **Light:** 10 MB of its own memory with a million documents loaded, where MongoDB uses 702 MB.
 - **Compatible:** MongoDB's drivers, `mongosh`, `mongodump` and `mongorestore` work with it, and
-  12,465 of 12,520 test cases give the same answer as a real MongoDB.
+  14,369 of 14,423 test cases give the same answer as a real MongoDB.
 
 > **Beta.** A single server is ready for a trial beside MongoDB, not yet to replace it: nobody has run it in production.
 > Use data you have a copy of. [What to know first](#before-you-rely-on-it)
 
 ## Get started
 
-You need Linux, [Rust](https://rustup.rs) and a C compiler. There are no ready-made downloads yet; the build takes a few minutes.
+**With Docker**, there is a ready-made image of 14 MB: `ghcr.io/vinitkumargoel/sandpiperdb`. [docker.md](docs/docker.md) says how to run it in production.
+
+**Without**, you need Linux, [Rust](https://rustup.rs) and a C compiler. The build takes a few minutes.
 
 ```bash
 git clone https://github.com/vinitkumargoel/sandpiperdb
@@ -93,17 +95,17 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
-  <img alt="Reads by id per second: SandpiperDB 243,400, MongoDB 39,200, DocumentDB 14,700. Inserts per second: 224,700, 35,200 and 14,600. Own memory with 1 million documents: 22, 611 and 182 MB." src="docs/images/benchmark-light.svg">
+  <img alt="Reads by id per second: SandpiperDB 224,500, MongoDB 37,000, DocumentDB 13,600. Inserts per second: 196,600, 32,500 and 13,700. Own memory with 1 million documents: 10, 702 and 182 MB." src="docs/images/benchmark-light.svg">
 </picture>
 
 MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the same machine, 1 million documents and 64 connections.
 
-- **You see the gain under load.** With a single connection, reads are 1.5 times as fast as MongoDB's, and behind one
+- **You see the gain under load.** With a single connection, reads and inserts are twice as fast as MongoDB's, and behind one
   Node.js process the difference is small, because the driver is the bottleneck.
 - **Own memory leaves out the file cache.** SandpiperDB lets the operating system cache the data files. That counts as the
   program's memory in some tools, but the system takes it back when another program needs it.
 
-[All results and how they were measured](docs/benchmarks.md)
+Measured on 26 December 2026 with commit [`d0a6768`](https://github.com/vinitkumargoel/sandpiperdb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50). [All results and how they were measured](docs/benchmarks.md)
 
 ### Or SQLite?
 
@@ -111,12 +113,12 @@ As a library, SandpiperDB does the same job as SQLite. On one machine with 1 mil
 
 | Compared with SQLite 3.54.1 | SandpiperDB is |
 | --- | --- |
-| Inserts and updates, one thread | **3 to 4 times as fast** |
-| Inserts and updates, four threads | **8 times as fast** |
-| Reads by id | 1.1 times as fast with one thread, 1.5 times with four |
+| Inserts and updates, one thread | **4 to 5 times as fast** |
+| Inserts and updates, four threads | **6 to 7 times as fast** |
+| Reads by id | 0.9 times as fast with one thread, 1.4 times with four |
 | Reads by id from Python or Node.js | 30 to 60% as fast |
 | Own memory | 11 MB, where SQLite uses 2.5 MB |
-| Opening the data | 293 ms, where SQLite takes 1 ms |
+| Opening the data | 389 ms, where SQLite takes 2 ms |
 
 SQLite also runs on phones, Windows and Macs, and has two decades of use behind it. [The full comparison](docs/sqlite.md)
 
@@ -139,22 +141,29 @@ Of the 561 features we test, 538 give MongoDB's answer in every case and 23 diff
 
 ## Before you rely on it
 
-A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so keep backups and check these:
+A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so keep [backups](docs/backups.md) and check these:
 
 - **Sharding is the newest part.** Its known faults are fixed and it passes our tests, but use a single server or a replica set where you can.
-- **Indexes must fit in memory.** They are rebuilt at every start, so big collections start more slowly.
-- **Big groups must fit in memory too.** One may use 512 MB; past that the query fails, even with `allowDiskUse`. Big sorts go to disk.
+- **Indexes must fit in memory.** A start also reads and checks all data, so big collections start more slowly.
+- **Some big queries must fit in memory too.** Big sorts and `$group` stages go to disk. Every other stage may use 512 MB; past that the query fails, even with `allowDiskUse`.
 - **A power cut can lose the last 100 ms of writes**, as with MongoDB's defaults. Write with `j: true` for what must not be lost.
+
+If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md).
 
 [All limits and differences](docs/limits.md)
 
 ## Learn more
 
+- [Docker](docs/docker.md): running the image, updates, backups, and making a new version
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
+- [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
 - [Compatibility](docs/compatibility.md): what works, feature by feature
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
+- [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
+- [Backups](docs/backups.md): copying the data while it is in use, restoring it, and undoing a mistake
+- [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Limits](docs/limits.md): what differs from MongoDB
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests
 - How it works inside: [transactions and replication](docs/replication.md), [sharding](docs/sharding.md)
