@@ -12,5 +12,5 @@ python3 tests/drivers/run.py                  # all that can be built here; --on
 python3 tests/drivers/run.py > results.jsonl; python3 tests/harness/run.py --include results.jsonl
 ```
 
-Libraries are downloaded and programs built in `~/.cache/sandpiperdb-harness/drivers`. What can't be built is reported as skipped. If PHP's `mongodb` extension
+Libraries are downloaded and programs built in `~/.cache/kalkidb-harness/drivers`. What can't be built is reported as skipped. If PHP's `mongodb` extension
 is not in `php.ini`, `PHP_MONGODB=/path/to/mongodb.so` names it.

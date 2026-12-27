@@ -9,7 +9,7 @@ from bson import Binary, Decimal128, Int64, MaxKey, MinKey, ObjectId, Regex, Tim
 
 seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 20
-where = sys.argv[3] if len(sys.argv) > 3 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/sandpiperdb")
+where = sys.argv[3] if len(sys.argv) > 3 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/kalkidb")
 R = random.Random(seed)
 proc = None
 if where.isdigit():

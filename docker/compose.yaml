@@ -1,15 +1,15 @@
-# SandpiperDB in production on one machine. docs/docker.md explains it.
+# KalkiDB in production on one machine. docs/docker.md explains it.
 services:
-  sandpiperdb:
-    image: ghcr.io/vinitkumargoel/sandpiperdb:0.1.1
-    container_name: sandpiperdb
+  kalkidb:
+    image: ghcr.io/vinitkumargoel/kalkidb:0.1.1
+    container_name: kalkidb
     restart: unless-stopped
     command: ["--dashboard", "0.0.0.0:28017"]
     environment:
-      SANDPIPERDB_ROOT_USERNAME: admin
-      SANDPIPERDB_ROOT_PASSWORD_FILE: /run/secrets/sandpiperdb-password
-    secrets: [sandpiperdb-password]
-    ports: # this machine only: other containers use sandpiperdb:27017
+      KALKIDB_ROOT_USERNAME: admin
+      KALKIDB_ROOT_PASSWORD_FILE: /run/secrets/kalkidb-password
+    secrets: [kalkidb-password]
+    ports: # this machine only: other containers use kalkidb:27017
       - 127.0.0.1:27017:27017
       - 127.0.0.1:28017:28017
     volumes:
@@ -24,7 +24,7 @@ services:
       options: { max-size: 20m, max-file: "5" }
 volumes:
   data:
-    name: sandpiperdb-data
+    name: kalkidb-data
 secrets:
-  sandpiperdb-password:
-    file: ./sandpiperdb-password
+  kalkidb-password:
+    file: ./kalkidb-password

@@ -24,8 +24,8 @@ order" counts those whose answers have the same content in another order. A cras
 ## Speed and memory
 
 ```bash
-python3 tests/harness/speed.py /tmp/main/sandpiperdb target/release/sandpiperdb   # did this change make anything slower or bigger? exit code 1 if so
-python3 tests/harness/speed.py mongodb target/release/sandpiperdb --queries       # which kinds of query are slower than in MongoDB?
+python3 tests/harness/speed.py /tmp/main/kalkidb target/release/kalkidb   # did this change make anything slower or bigger? exit code 1 if so
+python3 tests/harness/speed.py mongodb target/release/kalkidb --queries       # which kinds of query are slower than in MongoDB?
 ```
 
 It needs `cc`, takes about two minutes, and should have the machine to itself. `--load` or `--queries` runs one half, `--only text` a part of it.

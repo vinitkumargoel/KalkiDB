@@ -1,12 +1,12 @@
 # Why was it slow?
 
-SandpiperDB keeps the last 200 operations that took 100 ms or longer, and says what each had to wait for. The
+KalkiDB keeps the last 200 operations that took 100 ms or longer, and says what each had to wait for. The
 [dashboard](dashboard.md) shows all of this under "Slow queries". From `mongosh`:
 
 ```js
 db.adminCommand({ serverStatus: 1, slowOperations: 1 }).slowOperations   // the newest first
-db.adminCommand({ serverStatus: 1 }).sandpiperdb.waits                   // all waits since the start
-db.adminCommand({ serverStatus: 1 }).sandpiperdb.internalWork            // how long the server's own work takes
+db.adminCommand({ serverStatus: 1 }).kalkidb.waits                   // all waits since the start
+db.adminCommand({ serverStatus: 1 }).kalkidb.internalWork            // how long the server's own work takes
 db.currentOp({ waitingFor: { $exists: true } })                          // who waits right now
 ```
 

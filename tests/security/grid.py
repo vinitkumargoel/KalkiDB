@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs every command as every kind of user on this server and on a real MongoDB, and compares who is refused.
-usage: grid.py [--part roles|actions|narrow|nobody] [--show] [--binary target/release/sandpiperdb]
+usage: grid.py [--part roles|actions|narrow|nobody] [--show] [--binary target/release/kalkidb]
        grid.py --ours <port> --mongodb <port> [--user boss --password pw]     on servers already running with --auth
 
 The users are:
@@ -27,7 +27,7 @@ from bson import Int64, ObjectId
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../harness"))
 P = argparse.ArgumentParser()
-P.add_argument("--binary", default=os.path.join(HERE, "../../target/release/sandpiperdb"))
+P.add_argument("--binary", default=os.path.join(HERE, "../../target/release/kalkidb"))
 P.add_argument("--ours", type=int)
 P.add_argument("--mongodb", type=int)
 P.add_argument("--user", default="boss")

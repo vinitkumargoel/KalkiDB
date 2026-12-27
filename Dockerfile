@@ -7,21 +7,21 @@ WORKDIR /build
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/build/target <<'RUN'
 set -eu
-mkdir -p out/usr/bin out/usr/lib/x86_64-linux-gnu out/usr/share/doc/sandpiperdb out/data
+mkdir -p out/usr/bin out/usr/lib/x86_64-linux-gnu out/usr/share/doc/kalkidb out/data
 cargo build --release --locked
 # the names of functions stay, for the traces of a crash
-strip --strip-debug -o out/usr/bin/sandpiperdb target/release/sandpiperdb
-rustc --edition 2024 -O -C panic=abort -C strip=symbols -o out/usr/bin/sandpiperdb-health docker/health.rs
+strip --strip-debug -o out/usr/bin/kalkidb target/release/kalkidb
+rustc --edition 2024 -O -C panic=abort -C strip=symbols -o out/usr/bin/kalkidb-health docker/health.rs
 # the one library that the server needs and the image below doesn't have
 cp -L /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 out/usr/lib/x86_64-linux-gnu/
-cp LICENSE src/*LICENSE.txt out/usr/share/doc/sandpiperdb/
+cp LICENSE src/*LICENSE.txt out/usr/share/doc/kalkidb/
 RUN
 
 # Debian 13 with nothing but glibc, time zones and certificate authorities
 FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
-LABEL org.opencontainers.image.title="SandpiperDB" \
+LABEL org.opencontainers.image.title="KalkiDB" \
       org.opencontainers.image.description="A small, fast database that speaks MongoDB's protocol" \
-      org.opencontainers.image.source="https://github.com/vinitkumargoel/sandpiperdb" \
+      org.opencontainers.image.source="https://github.com/vinitkumargoel/kalkidb" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build /build/out/usr /usr
 # a new volume takes over the owner of this directory
@@ -32,7 +32,7 @@ VOLUME /data
 EXPOSE 27017 28017
 STOPSIGNAL SIGTERM
 # a start reads all data, so it may take a while
-HEALTHCHECK --interval=30s --timeout=6s --retries=3 --start-period=10m --start-interval=2s CMD ["/usr/bin/sandpiperdb-health"]
+HEALTHCHECK --interval=30s --timeout=6s --retries=3 --start-period=10m --start-interval=2s CMD ["/usr/bin/kalkidb-health"]
 # What a container can't do without is fixed here, so that nobody loses data or opens the database to all by leaving it out.
 # The arguments of `docker run` are added to it.
-ENTRYPOINT ["/usr/bin/sandpiperdb", "--dbpath", "/data", "--bind_ip", "0.0.0.0", "--auth"]
+ENTRYPOINT ["/usr/bin/kalkidb", "--dbpath", "/data", "--bind_ip", "0.0.0.0", "--auth"]

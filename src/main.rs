@@ -16,6 +16,7 @@ mod arrays;
 mod auth;
 mod backup;
 mod balance;
+mod baton;
 mod bson;
 mod btree;
 mod bucket_auto;
@@ -47,7 +48,7 @@ mod ejson;
 // The program is also the root of the library, which is built from it as a crate of its own (library/, packages/rust/engine/):
 // the compiler makes slower code of what is spread over two.
 #[cfg(feature = "c")]
-#[allow(clippy::missing_safety_doc)] // sandpiperdb.h says what the callers must see to
+#[allow(clippy::missing_safety_doc)] // kalkidb.h says what the callers must see to
 pub mod c;
 #[cfg(feature = "embed")]
 pub mod embed;
@@ -176,7 +177,7 @@ mod zone;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
-const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's protocol
+const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's protocol
 
   --dbpath <dir>     where the data is kept (default: ./data)
   --port <n>         port to listen on (default: 27017)
@@ -197,7 +198,7 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
 
 Undoing a mistake (docs/backups.md):
-  sandpiperdb restore --backup <dir> --changes <dir> --before <moment> --dbpath <new dir>
+  kalkidb restore --backup <dir> --changes <dir> --before <moment> --dbpath <new dir>
                      makes a new data directory out of a backup and the changes that a later one holds, up to a moment
 
 Replica sets (transactions and change streams need one, if only of one member):
@@ -226,11 +227,12 @@ Encrypted connections:
   The older names of these options (--sslMode requireSSL, --sslPEMKeyFile and so on) work too.
 
 Environment:
-  SANDPIPERDB_ROOT_USERNAME, SANDPIPERDB_ROOT_PASSWORD
+  KALKIDB_ROOT_USERNAME, KALKIDB_ROOT_PASSWORD
                      turn on --auth, and make this user, who may do everything, when there are no users yet;
-                     SANDPIPERDB_ROOT_PASSWORD_FILE names a file with the password instead";
+                     KALKIDB_ROOT_PASSWORD_FILE names a file with the password instead";
 
 /// So many event loops there are on the smallest machine: one that waits for a disk that stands still leaves the others to go on.
+/// On a single core they take turns ([baton]).
 const LOOPS: usize = 4;
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
@@ -260,7 +262,7 @@ pub fn stopped() -> bool {
     STOP.load(Relaxed)
 }
 fn fail(m: impl std::fmt::Display) -> ! {
-    eprintln!("sandpiperdb: {m}");
+    eprintln!("kalkidb: {m}");
     std::process::exit(1)
 }
 /// The options in the form of MongoDB's configuration file.
@@ -294,12 +296,12 @@ fn parsed(dir: &str, port: u16, bind: &str, auth: bool, tls: &tls::Options) -> V
 }
 /// The first user, as the environment names them.
 fn root_user() -> Option<(String, String)> {
-    let get = |k: &str| std::env::var(format!("SANDPIPERDB_ROOT_{k}")).ok().filter(|v| !v.is_empty());
-    let file = get("PASSWORD_FILE").map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| fail(format!("SANDPIPERDB_ROOT_PASSWORD_FILE {f}: {e}"))).trim_end_matches(['\r', '\n']).to_string());
+    let get = |k: &str| std::env::var(format!("KALKIDB_ROOT_{k}")).ok().filter(|v| !v.is_empty());
+    let file = get("PASSWORD_FILE").map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| fail(format!("KALKIDB_ROOT_PASSWORD_FILE {f}: {e}"))).trim_end_matches(['\r', '\n']).to_string());
     match (get("USERNAME"), get("PASSWORD").or(file)) {
         (Some(n), Some(p)) => Some((n, p)),
         (None, None) => None,
-        _ => fail("SANDPIPERDB_ROOT_USERNAME and SANDPIPERDB_ROOT_PASSWORD have to be set together"),
+        _ => fail("KALKIDB_ROOT_USERNAME and KALKIDB_ROOT_PASSWORD have to be set together"),
     }
 }
 /// Saves what can be read of a damaged database, and ends: with 0 when nothing was lost, with 2 when something was.
@@ -382,7 +384,7 @@ fn main() {
             "--oplogSize" => oplog = val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--oplogSize needs a number of megabytes")),
             "--setParameter" => params::startup(&val()).unwrap_or_else(|e| fail(e)),
             "--help" | "-h" => return println!("{USAGE}"),
-            "--version" => return println!("sandpiperdb {} (MongoDB {} protocol)", env!("CARGO_PKG_VERSION"), admin::VERSION),
+            "--version" => return println!("kalkidb {} (MongoDB {} protocol)", env!("CARGO_PKG_VERSION"), admin::VERSION),
             _ => tls.set(&k, &mut val).unwrap_or_else(|| Err(format!("unknown option {k}\n\n{USAGE}"))).unwrap_or_else(|e| fail(e)),
         }
     }
@@ -405,7 +407,7 @@ fn main() {
     let mut own_dir = None;
     if role == mesh::Part::Router {
         // its few files are gone when it ends
-        dir = std::env::temp_dir().join(format!("sandpiperdb-router-{}-{port}", std::process::id())).to_string_lossy().into_owned();
+        dir = std::env::temp_dir().join(format!("kalkidb-router-{}-{port}", std::process::id())).to_string_lossy().into_owned();
         own_dir = Some(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -475,9 +477,9 @@ fn main() {
     };
     if let Some((name, pw)) = root.filter(|_| !srv.settled.load(Relaxed)) {
         if srv.repl.is_some() {
-            fail("SANDPIPERDB_ROOT_USERNAME can't make a user in a replica set: run rs.initiate() from this machine, then create the user");
+            fail("KALKIDB_ROOT_USERNAME can't make a user in a replica set: run rs.initiate() from this machine, then create the user");
         }
-        web::make_root(&srv, &name, &pw).unwrap_or_else(|e| fail(format!("SANDPIPERDB_ROOT_USERNAME: {}", e.msg)));
+        web::make_root(&srv, &name, &pw).unwrap_or_else(|e| fail(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
         server::say('I', "ACCESS", &format!("made the first user, {name}"));
     }
     if shrink {
@@ -485,7 +487,7 @@ fn main() {
         std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop()).unwrap_or_else(|e| bad(e));
     }
     let msg = format!(
-        "sandpiperdb {}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
+        "kalkidb {}: {docs} documents in {n} collections, ready in {} ms on {bind}:{port} with {threads} threads{}",
         env!("CARGO_PKG_VERSION"),
         start.elapsed().as_millis(),
         if auth { "" } else { ", no sign-in required" }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Encrypted connections and certificate sign-in, on this server and on a real MongoDB with the same options and certificates.
-usage: tls.py [--only text] [--show] [--binary target/release/sandpiperdb]
+usage: tls.py [--only text] [--show] [--binary target/release/kalkidb]
 
 Every check does one thing to both servers and compares what came of it: an answer, an error code, a closed connection, a server
 that doesn't start. Prints one JSON object per check and exits with 1 if one differs. Needs the Python package cryptography."""
@@ -916,7 +916,7 @@ class Runner:
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/sandpiperdb"))
+    p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/kalkidb"))
     p.add_argument("--only", default="", help="only checks whose name contains this text")
     p.add_argument("--show", action="store_true", help="also show the differences on stderr")
     p.add_argument("--jobs", type=int, default=4)

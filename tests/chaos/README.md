@@ -5,7 +5,7 @@ or loses its primary. Then the tests prove that nothing confirmed was lost and n
 
 ```bash
 pip install pymongo
-sudo python3 tests/chaos/run.py                              # every test on target/release/sandpiperdb
+sudo python3 tests/chaos/run.py                              # every test on target/release/kalkidb
 sudo python3 tests/chaos/run.py --only power,split --seed 7 --seconds 60
 sudo python3 tests/chaos/run.py --server mongodb             # on MongoDB 9.0.9, which must pass: this tests the tests
 sudo python3 tests/chaos/run.py > results.jsonl; python3 tests/harness/run.py --include results.jsonl
@@ -19,7 +19,7 @@ It needs root on Linux with iptables, ext4 and loop devices. `--list` names the 
 | `load.py` | The clients: lists, money transfers, tickets that move between collections, claims under a unique index, causal and snapshot reads. `judge()` checks what is left, that all members hold the same bytes and that indexes agree with documents. |
 | `history.py` | Decides whether a recorded history can have happened under snapshot isolation, and shows the cycle if not. |
 | `streams.py` | Change streams that are interrupted all the time. Replaying their events must rebuild every document. |
-| `tests.py` | The tests. `Sharded` in `cluster.py` starts routers of ours as `sandpiperdb --configdb config/<address>`, and members with `--shardsvr` and `--configsvr`. |
+| `tests.py` | The tests. `Sharded` in `cluster.py` starts routers of ours as `kalkidb --configdb config/<address>`, and members with `--shardsvr` and `--configsvr`. |
 | `members.py` | Members come and go, copy from each other and answer reads. For `first-copy-while-the-log-rolls-over`, build the server with `--features tiny-segments`: otherwise its log is too large to. |
 | `keyfile.py` | Sets that sign in: strangers, wrong keys, keys replaced while running. |
 | `shards.py` | Pieces of sharded collections move, split and join under load, without transactions. Repeated writes, also when the search for their document would now fail or find another one. Reads through routers while secondaries are frozen or dead. How often a `$lookup` asks the shards. Commands of many statements that go to both shards: order, repeats, moves under them, and what they cost a router. |

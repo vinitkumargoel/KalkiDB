@@ -1,6 +1,6 @@
 //! The same as bench.py for Rust, with rusqlite. usage: cargo run --release [rounds]
 use rusqlite::{Connection, params};
-use sandpiperdb_embedded::{Client, bson::doc};
+use kalkidb_embedded::{Client, bson::doc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -32,8 +32,8 @@ fn time(all: &mut Results, work: &'static str, name: &'static str, mut f: impl F
     }
     all.entry(work).or_default().entry(name).or_default().push(n as f64 / start.elapsed().as_secs_f64());
 }
-fn sandpiper(dir: &Path, all: &mut Results) {
-    const NAME: &str = "SandpiperDB";
+fn kalkidb(dir: &Path, all: &mut Results) {
+    const NAME: &str = "KalkiDB";
     let c = Client::open(dir).unwrap();
     let t = c.database("bench").collection::<Doc>("docs");
     t.insert_many(&(0..N).map(make).collect::<Vec<_>>()).unwrap();
@@ -68,7 +68,7 @@ fn main() {
         let dir = std::env::temp_dir().join(format!("bench-{}-{n}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         sqlite(&dir.join("db"), &mut all);
-        sandpiper(&dir.join("data"), &mut all);
+        kalkidb(&dir.join("data"), &mut all);
         std::fs::remove_dir_all(&dir).unwrap();
     }
     for (work, r) in &mut all {

@@ -1,15 +1,15 @@
 [package]
-name = "sandpiperdb-embedded"
+name = "kalkidb-embedded"
 version = "0.1.0"
-description = "SandpiperDB inside your program: MongoDB's queries on a local directory, without a server"
+description = "KalkiDB inside your program: MongoDB's queries on a local directory, without a server"
 license = "Apache-2.0"
-repository = "https://github.com/vinitkumargoel/sandpiperdb"
+repository = "https://github.com/vinitkumargoel/kalkidb"
 readme = "README.md"
 edition = "2024"
 
 [dependencies]
 bson = { version = "3", features = ["serde"] }
-sandpiperdb-engine = { path = "engine" }
+kalkidb-engine = { path = "engine" }
 serde = "1"
 
 [dev-dependencies]

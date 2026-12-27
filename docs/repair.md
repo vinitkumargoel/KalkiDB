@@ -8,8 +8,8 @@ could lose more. In this order:
 3. **Neither, or the backup is too old:** save what can be read.
 
 ```bash
-sandpiperdb --dbpath ./data --repairTo ./repaired
-sandpiperdb --dbpath ./repaired
+kalkidb --dbpath ./data --repairTo ./repaired
+kalkidb --dbpath ./repaired
 ```
 
 The damaged directory is only read, never changed, so nothing gets worse and you can look at it again later. The new directory must be empty

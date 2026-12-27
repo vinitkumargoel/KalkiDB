@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-sandpiperdb-embedded = { path = "../../../../packages/rust" }
+kalkidb-embedded = { path = "../../../../packages/rust" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 

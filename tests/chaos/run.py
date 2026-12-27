@@ -1,6 +1,6 @@
 """Kills, cuts, fills and splits, with many clients at work, and then proves that nothing was lost, doubled or half done.
 usage: run.py [--server <binary>] [--only <text>] [--seed n] [--seconds n] [--jobs n] [--list]
---server takes our binary (default target/release/sandpiperdb), or "mongodb": the real one that the comparison harness
+--server takes our binary (default target/release/kalkidb), or "mongodb": the real one that the comparison harness
 downloads must pass every test, which is how the tests themselves are tested. Prints one JSON object per test; exit code 1 if any failed.
 Needs root on Linux with iptables, ext4 and loop devices. KEEP=1 keeps the servers' files and logs."""
 import argparse, json, multiprocessing, os, subprocess, sys, time, traceback
@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     a = argparse.ArgumentParser(usage=__doc__)
-    a.add_argument("--server", default=f"{here}/../../target/release/sandpiperdb")
+    a.add_argument("--server", default=f"{here}/../../target/release/kalkidb")
     a.add_argument("--only", default="")
     a.add_argument("--seed", type=int, default=1)
     a.add_argument("--seconds", type=float, default=15, help="how long the load runs in a test")

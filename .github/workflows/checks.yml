@@ -29,7 +29,7 @@ jobs:
         run: |
           cargo build --locked --features tiny-segments
           mkdir -p "$RUNNER_TEMP/t"
-          cp target/debug/sandpiperdb "$RUNNER_TEMP/t/"
+          cp target/debug/kalkidb "$RUNNER_TEMP/t/"
           for f in sweep fail powercut; do cc -shared -fPIC -O2 -w -o "$RUNNER_TEMP/t/$f.so" tests/$f.c -ldl; done
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install -q pymongo
@@ -47,17 +47,17 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           cargo build --locked
-          python3 tests/upgrade.py --kept target/debug/sandpiperdb 26000
+          python3 tests/upgrade.py --kept target/debug/kalkidb 26000
       # each of these runs even if one before it failed, so that one run tells everything
       - name: Unit tests and the Rust package
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: cargo test --locked --workspace
       - name: Every system call fails in turn
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 tests/sweep.py "$RUNNER_TEMP/t/sandpiperdb" "$RUNNER_TEMP/t/sweep.so" 21000
+        run: python3 tests/sweep.py "$RUNNER_TEMP/t/kalkidb" "$RUNNER_TEMP/t/sweep.so" 21000
       - name: Random failing calls and damaged files
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: FAILSO="$RUNNER_TEMP/t/fail.so" python3 tests/disk.py "$RUNNER_TEMP/t/sandpiperdb" 24000 fail damage
+        run: FAILSO="$RUNNER_TEMP/t/fail.so" python3 tests/disk.py "$RUNNER_TEMP/t/kalkidb" 24000 fail damage
       - name: Kills and power cuts
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 tests/crash.py "$RUNNER_TEMP/t/sandpiperdb" "$RUNNER_TEMP/t/powercut.so" 24500 60
+        run: python3 tests/crash.py "$RUNNER_TEMP/t/kalkidb" "$RUNNER_TEMP/t/powercut.so" 24500 60

@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 172" width="900" height="172" role="img" aria-label="Reads by id per second: SandpiperDB 224,500, MongoDB 37,000, DocumentDB 13,600; Inserts per second: SandpiperDB 196,600, MongoDB 32,500, DocumentDB 13,700; Own memory, 1M documents: SandpiperDB 10 MB, MongoDB 702 MB, DocumentDB 182 MB" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13">
-<text x="86" y="79" text-anchor="end" fill="#191919" font-weight="600">SandpiperDB</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 172" width="900" height="172" role="img" aria-label="Reads by id per second: KalkiDB 224,500, MongoDB 37,000, DocumentDB 13,600; Inserts per second: KalkiDB 196,600, MongoDB 32,500, DocumentDB 13,700; Own memory, 1M documents: KalkiDB 10 MB, MongoDB 702 MB, DocumentDB 182 MB" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13">
+<text x="86" y="79" text-anchor="end" fill="#191919" font-weight="600">KalkiDB</text>
 <text x="86" y="113" text-anchor="end" fill="#191919">MongoDB</text>
 <text x="86" y="147" text-anchor="end" fill="#191919">DocumentDB</text>
 <text x="96" y="22" font-size="14" font-weight="600" fill="#191919">Reads by id per second</text><text x="96" y="41" font-size="12" fill="#666666">higher is better</text>

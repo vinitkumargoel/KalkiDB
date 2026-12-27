@@ -1,4 +1,4 @@
-// The functions of sandpiperdb.h for Node.js. A command first tries its luck on the thread that gives it: most take a few microseconds, less than
+// The functions of kalkidb.h for Node.js. A command first tries its luck on the thread that gives it: most take a few microseconds, less than
 // it takes to hand them to another thread. Those that would take longer, wait, or have to reach the disk go to threads of our own, because Node.js
 // has only four for all files, and a change stream may wait for hours.
 #define NAPI_VERSION 8
@@ -9,32 +9,32 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "sandpiperdb.h"
+#include "kalkidb.h"
 
 #define MOST_THREADS 128 // that work at the same time
 #define MOST_WAITS 512   // threads that wait for the next change of a stream or a capped collection
 #define LARGE (256 << 10) // more bytes than this are not written by the thread of the program
 enum { OPEN, CALL, FLUSH, CLOSE };
 
-typedef struct { sandpiperdb *db; atomic_int users; } Handle;
+typedef struct { kalkidb *db; atomic_int users; } Handle;
 typedef struct Job {
   struct Job *next;
   int kind, result, flags;
   Handle *h;
   napi_deferred promise;
   struct Env *env;
-  sandpiperdb_reply reply;
+  kalkidb_reply reply;
   char error[1024], list[64];
   size_t length, size; int has_list;
   uint8_t data[]; // the command and then the items, or the directory
 } Job;
 // One for each thread of JavaScript. Such a thread can end while our threads still work for it, and Node.js frees `back` then, even when it was
 // acquired: `ended` says so, and `lock` keeps it from happening during a call.
-typedef struct Env { napi_threadsafe_function back; int running; sandpiperdb_reply reply; pthread_mutex_t lock; int ended; atomic_int users; } Env;
+typedef struct Env { napi_threadsafe_function back; int running; kalkidb_reply reply; pthread_mutex_t lock; int ended; atomic_int users; } Env;
 
-static void leave(Handle *h) { if (h && atomic_fetch_sub(&h->users, 1) == 1) { sandpiperdb_free(h->db); free(h); } }
-static void drop(Env *e) { if (e && atomic_fetch_sub(&e->users, 1) == 1) { sandpiperdb_reply_free(&e->reply); pthread_mutex_destroy(&e->lock); free(e); } }
-static void done(Job *j) { leave(j->h); drop(j->env); sandpiperdb_reply_free(&j->reply); free(j); }
+static void leave(Handle *h) { if (h && atomic_fetch_sub(&h->users, 1) == 1) { kalkidb_free(h->db); free(h); } }
+static void drop(Env *e) { if (e && atomic_fetch_sub(&e->users, 1) == 1) { kalkidb_reply_free(&e->reply); pthread_mutex_destroy(&e->lock); free(e); } }
+static void done(Job *j) { leave(j->h); drop(j->env); kalkidb_reply_free(&j->reply); free(j); }
 
 // ---- threads ----
 
@@ -55,14 +55,14 @@ static const uint8_t ping[] = "\x1e\0\0\0\x10ping\0\1\0\0\0\x02$db\0\6\0\0\0admi
 
 static void work(Job *j) {
   switch (j->kind) {
-  case OPEN: j->result = sandpiperdb_open((char *)j->data, j->flags, &j->h->db, j->error, sizeof j->error); break;
-  case CALL: j->result = sandpiperdb_call(j->h->db, j->data, j->length, j->has_list ? j->list : NULL, j->data + j->length, j->size, 0, &j->reply); break;
+  case OPEN: j->result = kalkidb_open((char *)j->data, j->flags, &j->h->db, j->error, sizeof j->error); break;
+  case CALL: j->result = kalkidb_call(j->h->db, j->data, j->length, j->has_list ? j->list : NULL, j->data + j->length, j->size, 0, &j->reply); break;
   case FLUSH:
-    j->result = sandpiperdb_flush(j->h->db);
+    j->result = kalkidb_flush(j->h->db);
     // what the reply of a command promises is not true then; the next one says why
-    if (j->result != SANDPIPERDB_OK && j->reply.length) j->result = sandpiperdb_run(j->h->db, ping, sizeof ping, &j->reply);
+    if (j->result != KALKIDB_OK && j->reply.length) j->result = kalkidb_run(j->h->db, ping, sizeof ping, &j->reply);
     break;
-  case CLOSE: sandpiperdb_close(j->h->db); break;
+  case CLOSE: kalkidb_close(j->h->db); break;
   }
   Env *e = j->env; atomic_fetch_add(&e->users, 1); // the job may be gone once it is handed over
   pthread_mutex_lock(&e->lock);
@@ -107,7 +107,7 @@ static void give(Job *j) {
 // ---- JavaScript ----
 
 static napi_value fail(napi_env env, const char *why) { napi_throw_error(env, NULL, why); return NULL; }
-static napi_value bytes(napi_env env, sandpiperdb_reply *r) { napi_value v = NULL; napi_create_buffer_copy(env, r->length, r->data, NULL, &v); return v; }
+static napi_value bytes(napi_env env, kalkidb_reply *r) { napi_value v = NULL; napi_create_buffer_copy(env, r->length, r->data, NULL, &v); return v; }
 static void free_handle(napi_env env, void *h, void *_) { leave(h); }
 
 // A job is over: settles its promise. The thread of the program does this.
@@ -117,7 +117,7 @@ static void settle(napi_env env, napi_value _f, void *_c, void *data) {
   Env *e; napi_get_instance_data(env, (void **)&e);
   if (--e->running == 0) napi_unref_threadsafe_function(env, e->back);
   napi_value v = NULL;
-  if (j->result != SANDPIPERDB_OK) {
+  if (j->result != KALKIDB_OK) {
     napi_value text = NULL; napi_create_string_utf8(env, j->kind == OPEN ? j->error : "the database is closed", NAPI_AUTO_LENGTH, &text);
     napi_create_error(env, NULL, text, &v); napi_reject_deferred(env, j->promise, v);
   } else {
@@ -161,12 +161,12 @@ static napi_value js_call(napi_env env, napi_callback_info info) {
   napi_typeof(env, a[2], &t);
   if (t == napi_string && (napi_get_value_string_utf8(env, a[2], list, sizeof list, &named) != napi_ok || napi_get_buffer_info(env, a[3], &items, &size) != napi_ok)) return fail(env, "a list needs its documents");
   Env *e; napi_get_instance_data(env, (void **)&e);
-  int r = length + size > LARGE ? SANDPIPERDB_LATER : sandpiperdb_call(h->db, command, length, named ? list : NULL, items, size, SANDPIPERDB_QUICK, &e->reply);
-  if (r == SANDPIPERDB_OK) return bytes(env, &e->reply);
-  if (r == SANDPIPERDB_ERROR) return fail(env, "the library failed; this is a bug in SandpiperDB");
-  if (r == SANDPIPERDB_UNFLUSHED) {
+  int r = length + size > LARGE ? KALKIDB_LATER : kalkidb_call(h->db, command, length, named ? list : NULL, items, size, KALKIDB_QUICK, &e->reply);
+  if (r == KALKIDB_OK) return bytes(env, &e->reply);
+  if (r == KALKIDB_ERROR) return fail(env, "the library failed; this is a bug in KalkiDB");
+  if (r == KALKIDB_UNFLUSHED) {
     Job *j = job(FLUSH, h, 0);
-    if (j) { j->reply = e->reply; e->reply = (sandpiperdb_reply){0}; }
+    if (j) { j->reply = e->reply; e->reply = (kalkidb_reply){0}; }
     return start(env, j);
   }
   Job *j = job(CALL, h, length + size);
@@ -186,7 +186,7 @@ static void gone(napi_env env, void *data, void *_) { ends(data); drop(data); }
 
 NAPI_MODULE_INIT() {
   Env *e = calloc(1, sizeof *e); if (!e) return fail(env, "out of memory");
-  napi_value name; napi_create_string_utf8(env, "sandpiperdb", NAPI_AUTO_LENGTH, &name);
+  napi_value name; napi_create_string_utf8(env, "kalkidb", NAPI_AUTO_LENGTH, &name);
   if (napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, NULL, NULL, NULL, settle, &e->back) != napi_ok) { free(e); return fail(env, "cannot reach this thread from others"); }
   napi_unref_threadsafe_function(env, e->back);
   pthread_mutex_init(&e->lock, NULL); atomic_init(&e->users, 1);

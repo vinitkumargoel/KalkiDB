@@ -8,7 +8,7 @@ from servers import Lab
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/sandpiperdb"), help="our server")
+    p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/kalkidb"), help="our server")
     p.add_argument("--documentdb", metavar="IMAGE", help="test DocumentDB from this Docker image in the place of our server")
     p.add_argument("--area", default="", help="only areas with this text in their name")
     p.add_argument("--feature", help="only this feature")

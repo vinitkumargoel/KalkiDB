@@ -4,7 +4,7 @@
 [btrfs](https://btrfs.readthedocs.io) file system, which Debian, Ubuntu, Fedora and most others have, but Red Hat Enterprise Linux and its copies do not. Pictures don't get smaller this way: [see below](#pictures).
 
 ```bash
-sandpiperdb --dbpath /srv/sandpiperdb/data --compress
+kalkidb --dbpath /srv/kalkidb/data --compress
 ```
 
 ## How much it saves
@@ -33,8 +33,8 @@ newest 64 MB are not compressed yet, and after a large import it takes a moment 
 - **Nothing is lost** when the server is killed or the power fails meanwhile: btrfs lets go of the old copy only when the new one is written.
 - **Files that would hardly get smaller are left alone**, such as those full of pictures.
 - **Data that is there already** is compressed too, oldest first, when you start with the option. Without the option the files stay as they are, and can be read all the same.
-- `db.serverStatus().sandpiperdb.segmentsCompressed` counts the files compressed since the start.
-- `du` and `ls` show the size before compression. `df` shows what is taken, and `compsize /srv/sandpiperdb/data` how well it compresses.
+- `db.serverStatus().kalkidb.segmentsCompressed` counts the files compressed since the start.
+- `du` and `ls` show the size before compression. `df` shows what is taken, and `compsize /srv/kalkidb/data` how well it compresses.
 - Mounting btrfs with `compress` instead of using the option does nothing for the data files: the server reserves their space first, so that a full disk can't stop it, and btrfs
   does not compress what goes to reserved space.
 - A backup that is copied to another disk is as large as without compression, unless that disk compresses too.
@@ -67,22 +67,22 @@ With a disk, a volume of your provider or a partition that has nothing on it yet
 ```bash
 sudo apt install btrfs-progs
 sudo mkfs.btrfs /dev/vdb
-sudo mkdir -p /srv/sandpiperdb
-echo '/dev/vdb /srv/sandpiperdb btrfs noatime,nofail 0 0' | sudo tee -a /etc/fstab
-sudo mount /srv/sandpiperdb
+sudo mkdir -p /srv/kalkidb
+echo '/dev/vdb /srv/kalkidb btrfs noatime,nofail 0 0' | sudo tee -a /etc/fstab
+sudo mount /srv/kalkidb
 ```
 
 Without one, a large file can take its place. It has a fixed size, here 30 GB:
 
 ```bash
-sudo fallocate -l 30G /srv/sandpiperdb.img
-sudo mkfs.btrfs /srv/sandpiperdb.img
-sudo mkdir -p /srv/sandpiperdb
-echo '/srv/sandpiperdb.img /srv/sandpiperdb btrfs loop,noatime,nofail 0 0' | sudo tee -a /etc/fstab
-sudo mount /srv/sandpiperdb
+sudo fallocate -l 30G /srv/kalkidb.img
+sudo mkfs.btrfs /srv/kalkidb.img
+sudo mkdir -p /srv/kalkidb
+echo '/srv/kalkidb.img /srv/kalkidb btrfs loop,noatime,nofail 0 0' | sudo tee -a /etc/fstab
+sudo mount /srv/kalkidb
 ```
 
-To move your data there, stop the server, `sudo cp -a <old folder> /srv/sandpiperdb/data`, and start it with the new `--dbpath` and `--compress`. Keep the old folder until
+To move your data there, stop the server, `sudo cp -a <old folder> /srv/kalkidb/data`, and start it with the new `--dbpath` and `--compress`. Keep the old folder until
 you have seen that everything is there. In Docker, mount the new folder as `/data` and add `--compress` behind the name of the image.
 
 ## Pictures

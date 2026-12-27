@@ -1,6 +1,6 @@
-# SandpiperDB in Docker
+# KalkiDB in Docker
 
-The image is `ghcr.io/vinitkumargoel/sandpiperdb`, for Linux on x86-64. It is 14 MB to download, and an idle server takes about 3 MB of memory.
+The image is `ghcr.io/vinitkumargoel/kalkidb`, for Linux on x86-64. It is 14 MB to download, and an idle server takes about 3 MB of memory.
 
 | Tag | What you get |
 | --- | --- |
@@ -12,7 +12,7 @@ The image is `ghcr.io/vinitkumargoel/sandpiperdb`, for Linux on x86-64. It is 14
 
 The image is private, as the repository is. On each machine that pulls it, once:
 
-1. Make a [classic token](https://github.com/settings/tokens/new?scopes=read:packages&description=pull%20sandpiperdb) with the scope `read:packages` alone. GitHub's fine-grained tokens don't work for images.
+1. Make a [classic token](https://github.com/settings/tokens/new?scopes=read:packages&description=pull%20kalkidb) with the scope `read:packages` alone. GitHub's fine-grained tokens don't work for images.
 2. Sign in with it as the password:
 
    ```bash
@@ -24,8 +24,8 @@ The image is private, as the repository is. On each machine that pulls it, once:
 Copy [docker/compose.yaml](../docker/compose.yaml) to the server and run this beside it:
 
 ```bash
-openssl rand -hex 24 > sandpiperdb-password
-sudo chown 65532 sandpiperdb-password && sudo chmod 400 sandpiperdb-password
+openssl rand -hex 24 > kalkidb-password
+sudo chown 65532 kalkidb-password && sudo chmod 400 kalkidb-password
 docker compose up -d --wait
 ```
 
@@ -35,10 +35,10 @@ The server runs as user 65532, so that user has to be able to read the password 
 Connect from the same machine:
 
 ```bash
-mongosh "mongodb://admin:$(sudo cat sandpiperdb-password)@localhost:27017"
+mongosh "mongodb://admin:$(sudo cat kalkidb-password)@localhost:27017"
 ```
 
-An application in the same Compose project uses `mongodb://<user>:<password>@sandpiperdb:27017/<database>?authSource=admin`. Give it a user of its own:
+An application in the same Compose project uses `mongodb://<user>:<password>@kalkidb:27017/<database>?authSource=admin`. Give it a user of its own:
 
 ```js
 db.getSiblingDB("admin").createUser({ user: "app", pwd: passwordPrompt(), roles: [{ role: "readWrite", db: "shop" }] })
@@ -49,12 +49,12 @@ The dashboard is at <http://localhost:28017> on the server. From your own machin
 ### Without Compose
 
 ```bash
-docker run -d --name sandpiperdb --restart unless-stopped --stop-timeout 60 \
-  -p 127.0.0.1:27017:27017 -v sandpiperdb-data:/data --memory 1g \
+docker run -d --name kalkidb --restart unless-stopped --stop-timeout 60 \
+  -p 127.0.0.1:27017:27017 -v kalkidb-data:/data --memory 1g \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -e SANDPIPERDB_ROOT_USERNAME=admin -e SANDPIPERDB_ROOT_PASSWORD_FILE=/run/secrets/password \
-  -v "$PWD/sandpiperdb-password:/run/secrets/password:ro" \
-  ghcr.io/vinitkumargoel/sandpiperdb:0.1.1
+  -e KALKIDB_ROOT_USERNAME=admin -e KALKIDB_ROOT_PASSWORD_FILE=/run/secrets/password \
+  -v "$PWD/kalkidb-password:/run/secrets/password:ro" \
+  ghcr.io/vinitkumargoel/kalkidb:0.1.1
 ```
 
 ## Settings
@@ -65,9 +65,9 @@ and `--auth`. Don't repeat these: the server refuses an option that comes twice.
 - **Data** is in `/data`. Always name a volume for it. A directory of the machine works too, after `chown 65532:65532`.
 - **Memory:** the server goes by the container's limit. Documents stay on disk, in the system's cache, but [indexes must fit in memory](limits.md#data-and-memory).
   Give it 512 MB or more: with 128 MB, one very large insert after heavy queries could end the server in our tests.
-- **With a single core**, add `--threads 4`. Otherwise a disk that stands still for a moment silences the whole server.
+- **With a single core**, leave `--threads` alone: with one thread, a disk that stands still for a moment silences the whole server. [small-servers.md](small-servers.md) tells what 1 core and 1 GB can do.
 - **Ports:** Docker opens published ports past the machine's firewall (`ufw`). Keep `127.0.0.1:` in front of them unless other machines need the database, and then use TLS.
-- **Without a first user** nobody can sign in, because the image has no shell or `mongosh` to make one with. So set the two `SANDPIPERDB_ROOT_` variables.
+- **Without a first user** nobody can sign in, because the image has no shell or `mongosh` to make one with. So set the two `KALKIDB_ROOT_` variables.
 
 ### TLS
 
@@ -82,14 +82,14 @@ command: ["--tlsMode", "requireTLS", "--tlsCertificateKeyFile", "/run/secrets/se
 They need a replica set, if only of one member. Start the server once as above, so that it has its first user. Then make a key file:
 
 ```bash
-openssl rand -base64 32 > sandpiperdb-key
-sudo chown 65532 sandpiperdb-key && sudo chmod 400 sandpiperdb-key
+openssl rand -base64 32 > kalkidb-key
+sudo chown 65532 kalkidb-key && sudo chmod 400 kalkidb-key
 ```
 
-Mount it like the password, add `--replSet rs0 --keyFile /run/secrets/sandpiperdb-key` to `command:`, run `docker compose up -d`, and then once in `mongosh`:
+Mount it like the password, add `--replSet rs0 --keyFile /run/secrets/kalkidb-key` to `command:`, run `docker compose up -d`, and then once in `mongosh`:
 
 ```js
-rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "sandpiperdb:27017" }] })
+rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "kalkidb:27017" }] })
 ```
 
 `host` is the name by which applications reach the server. From elsewhere, connect with `directConnection=true`.
@@ -101,25 +101,25 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "sandpiperdb:27017" }] })
 - **Restart it when it hangs.** Docker restarts a server that crashes, but only reports one that hangs. This line in root's `crontab -e` does the rest:
 
   ```
-  * * * * * docker ps -q -f name=^sandpiperdb$ -f health=unhealthy | xargs -r docker restart -t 10
+  * * * * * docker ps -q -f name=^kalkidb$ -f health=unhealthy | xargs -r docker restart -t 10
   ```
-- **Log:** `docker logs sandpiperdb`.
+- **Log:** `docker logs kalkidb`.
 - **Back up** while it runs. The name has to begin with `backup`:
 
   ```bash
   mongosh "<address>" --eval 'db.adminCommand({ createBackup: 1, backupDir: "/data/backup-monday" })'
-  docker cp sandpiperdb:/data/backup-monday ./
+  docker cp kalkidb:/data/backup-monday ./
   ```
 
   Take the copy to another machine, and then delete the one in the volume, which keeps old data on the disk:
-  `docker run --rm -v sandpiperdb-data:/data busybox rm -r /data/backup-monday`. `mongodump` works too. [More about backups](backups.md)
+  `docker run --rm -v kalkidb-data:/data busybox rm -r /data/backup-monday`. `mongodump` works too. [More about backups](backups.md)
 - **Restore** into a new volume, and name that one in `compose.yaml`:
 
   ```bash
-  docker run --rm -v sandpiperdb-restored:/data -v "$PWD/backup-monday:/from:ro" busybox sh -c 'cp -r /from/. /data/ && chown -R 65532:65532 /data'
+  docker run --rm -v kalkidb-restored:/data -v "$PWD/backup-monday:/from:ro" busybox sh -c 'cp -r /from/. /data/ && chown -R 65532:65532 /data'
   ```
 
-- **Repairing and going back to a moment** are commands of the same program: `docker run --rm --entrypoint sandpiperdb -v sandpiperdb-data:/data <image> restore ...`
+- **Repairing and going back to a moment** are commands of the same program: `docker run --rm --entrypoint kalkidb -v kalkidb-data:/data <image> restore ...`
 - **Update:** make a backup, change the version in `compose.yaml`, then `docker compose pull && docker compose up -d --wait`. The database was away for 2 seconds with
   300,000 documents. With millions it takes longer than other starts, 10 seconds instead of 3 with 3 million small ones, because a new version builds all indexes again.
   In a replica set of several members, change one at a time, the primary last, and wait until each is `SECONDARY` again.
@@ -143,14 +143,14 @@ Fixed since 0.1.0: the server could freeze for good after a collection was renam
   server has to look into its data. With `--tlsMode requireTLS` it only sees whether the server still takes connections.
 - **Fixed base images:** the Dockerfile names them by digest, so that a build can be repeated. Dependabot proposes newer ones each month.
 - **Published images** carry a list of their parts (SBOM) and say which commit they were built from:
-  `docker buildx imagetools inspect ghcr.io/vinitkumargoel/sandpiperdb:0.1.1 --format '{{json .Provenance}}'`.
+  `docker buildx imagetools inspect ghcr.io/vinitkumargoel/kalkidb:0.1.1 --format '{{json .Provenance}}'`.
 
 There is no ARM image, because none of our tests have run on ARM.
 
 ## Make a new version
 
 1. Try the way there and back with the version before, `python3 tests/upgrade.py <old binary> <new binary>`. The binary is in the image:
-   `docker cp $(docker create <image>):/usr/bin/sandpiperdb old`.
+   `docker cp $(docker create <image>):/usr/bin/kalkidb old`.
 2. Keep what the new version writes, for all later ones to be tested with: `python3 tests/upgrade.py --make <new binary> tests/versions/0.1.2.tar.xz`.
 3. Set `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, and merge all that into `main`.
 4. Tag the commit: `git tag v0.1.2 && git push origin v0.1.2`.
@@ -158,6 +158,6 @@ There is no ARM image, because none of our tests have run on ARM.
 GitHub then [builds, tests and publishes](../.github/workflows/image.yml) the image. It publishes nothing if a test fails. To build and test one yourself:
 
 ```bash
-docker build -t sandpiperdb:test .
-python3 tests/image.py sandpiperdb:test      # needs pip install pymongo; as root, because it gives a file to user 65532
+docker build -t kalkidb:test .
+python3 tests/image.py kalkidb:test      # needs pip install pymongo; as root, because it gives a file to user 65532
 ```

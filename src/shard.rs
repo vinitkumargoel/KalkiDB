@@ -956,7 +956,7 @@ pub mod tests {
     use crate::{store::Db, turns};
     /// While a shard's command waits, and all turns are taken, how long does somebody else wait for the lock at worst?
     pub fn worst(name: &str, body: &[u8], before: impl FnOnce(&Server), run: fn(&mut Cx, &mut Vec<u8>) -> Res<()>, lock: impl Fn(&Server)) -> (Duration, Res<()>) {
-        let dir = std::env::temp_dir().join(format!("sandpiperdb-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kalkidb-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let srv = Server::new(Db::open(dir.to_str().unwrap(), false, None).unwrap(), None, false, 0, None, 1, Some(mesh::Mesh::new(Part::Shard, None)));
         srv.db.log.allow(Some(0));
