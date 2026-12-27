@@ -1438,7 +1438,7 @@ impl Cursor {
     pub fn whole(c: Arc<Coll>) -> Cursor {
         let (q, access) = (Query::default(), Access::Scan { back: false });
         let plan = Plan::new(access.clone(), true);
-        Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false }
+        Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) }
     }
     /// The query of a $lookup, which may know already where to look in place of a scan.
     pub fn joined(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run, join: Option<&mut Join>) -> Res<Cursor> {
