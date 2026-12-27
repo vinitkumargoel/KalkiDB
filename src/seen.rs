@@ -39,7 +39,7 @@ impl Own {
     }
 }
 /// Sessions end when they weren't used for so long.
-const KEPT: i64 = 30 * 60_000;
+pub const KEPT: i64 = 30 * 60_000;
 /// More than this are not remembered.
 const MOST: usize = 1_000_000;
 
@@ -79,6 +79,12 @@ pub fn note(cx: &mut Cx, id: &[u8]) {
         s.last.insert(k, now);
     }
     cx.sess.last = (id, now);
+}
+/// Has the session been used of late, by anyone? `id`: as cursors remember it, a length and a kind before the 16 bytes.
+pub fn alive(id: &[u8]) -> bool {
+    let Ok(id) = <[u8; 16]>::try_from(id.get(5..).unwrap_or_default()) else { return false };
+    let s = own().seen.sessions.lock().unwrap();
+    (0..s.users.len() as u32).any(|u| s.last.get(&(id, u)).is_some_and(|t| *t > expr::now() - KEPT))
 }
 pub fn end(cx: &mut Cx, id: &[u8]) {
     let Ok(id) = <[u8; 16]>::try_from(id) else { return };
@@ -641,4 +647,25 @@ pub fn list_queries(how: &[u8]) -> Vec<u8> {
         o.end(d);
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_finds_its_session() {
+        let id = [7u8; 16];
+        // as in a command: {id: UUID}
+        let mut kept = vec![16, 0, 0, 0, 4];
+        kept.extend(id);
+        assert!(!alive(&kept));
+        let mut s = own().seen.sessions.lock().unwrap();
+        let u = s.user(&[]);
+        s.last.insert((id, u), expr::now());
+        drop(s);
+        assert!(alive(&kept));
+        own().seen.sessions.lock().unwrap().last.insert((id, u), expr::now() - KEPT - 1);
+        assert!(!alive(&kept));
+    }
 }
