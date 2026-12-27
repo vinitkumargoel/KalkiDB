@@ -25,6 +25,8 @@ db.photos.createIndex({ album: 1, created: -1 })
 
 **Store files as binary, not as base64 text.** Text takes a third more space, and a document then holds an image of 12 MB at most.
 
+**Compression helps pages, hardly images.** [compression.md](compression.md) says how to turn it on and what to do with pictures.
+
 **Let browsers and a proxy cache.** Send an `ETag` and a `Cache-Control` header with each file, so that the database is not asked for the same image again.
 
 ## Pages

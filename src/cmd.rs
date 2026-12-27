@@ -329,8 +329,8 @@ pub struct Session {
 }
 
 pub enum Kind {
-    /// Cursors of other servers, and a projection still to be done.
-    Far(Box<router::Merge>, Option<Proj>),
+    /// Cursors of other servers, and a projection still to be done, with the filter if it needs that.
+    Far(Box<router::Merge>, Option<Proj>, M),
     Find(Box<Cursor>, Option<Proj>),
     Agg(Box<Agg>),
     List(Vec<Vec<u8>>, usize),
@@ -1701,13 +1701,13 @@ impl<'a> Cx<'a> {
         Ok(d)
     }
     /// The answer to a findAndModify that changed `d.pre` into `d.post`.
-    pub fn put_modified(&self, d: &[u8], new: bool, proj: &Option<Proj>, o: &mut Vec<u8>) -> Res<()> {
+    pub fn put_modified(&self, d: &[u8], new: bool, proj: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {
         let l = o.begin_el(DOC, b"lastErrorObject");
         o.i32("n", 1);
         o.bool("updatedExisting", true);
         o.end(l);
         o.raw(DOC, b"value", &[]);
-        exec::emit(opt_doc(d, if new { "post" } else { "pre" }), proj, &M::True, o)
+        exec::emit(opt_doc(d, if new { "post" } else { "pre" }), proj, m, o)
     }
     fn did(&mut self, i: usize) {
         if self.held.is_some() {
@@ -2406,7 +2406,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     let tails = match &kind {
         Kind::Agg(a) => a.tails(),
         Kind::Find(c, _) => c.follows(),
-        Kind::Far(m, _) => m.tails(),
+        Kind::Far(m, ..) => m.tails(),
         _ => false,
     };
     let mut cur = Box::new(Cur {
@@ -2599,7 +2599,7 @@ impl Cur {
                 a.rest();
                 more
             }
-            Kind::Far(m, p) => {
+            Kind::Far(m, p, met) => {
                 let mut left = std::mem::take(&mut self.held);
                 if !left.is_empty() {
                     o.raw(DOC, &idx(i), &left);
@@ -2611,7 +2611,7 @@ impl Cur {
                         let before = o.len();
                         o.raw(DOC, &idx(i), &[]);
                         let at = o.len();
-                        exec::emit(d, p, &M::True, o)?;
+                        exec::emit(d, p, met, o)?;
                         if i > 0 && full(&o[..before], o.len() - at) {
                             left = o.split_off(at);
                             o.truncate(before);
@@ -3453,19 +3453,15 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
         }
         while docs.next().is_some() {}
     }
+    // `left` was just filled for one entry of the oplog
+    let mut fresh = false;
     'all: while !left.is_empty() || docs.peek().is_some() {
-        let mut d = c.change()?;
-        if c.drop.load(Acquire) && view.is_none() {
-            drop(d);
-            c = cx.coll_or_new(ns)?;
-            continue;
-        }
-        let mut wait = false;
         // the oplog shows documents inserted together as one entry, so they go into the log together
         let group = db.log.replicated() && view.is_none() && c.capped.is_none() && !c.local();
-        if group && left.is_empty() {
-            let mut size = 0;
-            while left.len() < TOGETHER && size < TOGETHER_BYTES {
+        let cold = db.log.is_cold() && view.is_none();
+        if left.is_empty() && (group || cold) {
+            let (mut size, most) = (0, if group { (TOGETHER, TOGETHER_BYTES) } else { (64, UNWRITTEN as usize) });
+            while left.len() < most.0 && size < most.1 {
                 let Some((i, doc)) = docs.next() else { break };
                 if cx.held.is_some() && cx.done(i).is_some() {
                     report(i, Ok(()))?;
@@ -3474,6 +3470,31 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                 size += doc.len();
                 left.push_back((i, doc));
             }
+            fresh = group;
+        }
+        if cold {
+            // an _id may look like that of an old document, which is read before others would have to wait for that too
+            for _ in 0..exec::TRIES {
+                let d = c.look()?;
+                let mut lacks = false;
+                for id in left.iter().take(64).filter_map(|x| get(x.1, b"_id")) {
+                    lacks |= d.lacks_id(&db.log, &id, &mut cx.run.cold);
+                }
+                drop(d);
+                if !lacks {
+                    break;
+                }
+                cx.run.tick(0)?;
+            }
+        }
+        let mut d = c.change()?;
+        if c.drop.load(Acquire) && view.is_none() {
+            drop(d);
+            c = cx.coll_or_new(ns)?;
+            continue;
+        }
+        let mut wait = false;
+        if std::mem::take(&mut fresh) {
             if left.len() > 1 {
                 let mut all: Vec<Made> = Vec::with_capacity(left.len());
                 let fine = left.iter().try_for_each(|&(i, doc)| {
@@ -3557,6 +3578,9 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         work::lone();
     } else {
         work::several()?;
+        if cx.srv.db.log.is_cold() {
+            work::pool()?; // after the first change it could not move any more to wait for the disk
+        }
         if many > BUDGET as usize {
             cx.run.heavy()?; // after the first change it has to stay on its thread
         }
@@ -4083,7 +4107,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return modified_before(cx, was, up, new, o);
         }
         if let Some(d) = cx.moved_on(0)? {
-            return cx.put_modified(&d, new, &proj, o);
+            return cx.put_modified(&d, new, &proj, &q.filter, o);
         }
         // the answer to a retry may need the document as it was
         oplog::marks(if new { oplog::MODIFY | oplog::AFTER } else { oplog::MODIFY });

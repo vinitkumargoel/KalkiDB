@@ -229,6 +229,13 @@ impl Epoll {
         let n = unsafe { libc::epoll_wait(self.0.as_raw_fd(), evs.as_mut_ptr(), evs.len() as i32, most) };
         if n < 0 { Err(io::Error::last_os_error()) } else { Ok(&evs[..n as usize]) }
     }
+    /// The same for a time shorter than a millisecond, if the kernel can do that.
+    fn glance<'a>(&self, evs: &'a mut [libc::epoll_event], most: Duration) -> io::Result<&'a [libc::epoll_event]> {
+        let t = libc::timespec { tv_sec: 0, tv_nsec: most.subsec_nanos() as _ };
+        // SAFETY: the kernel fills at most evs.len() entries, and t outlives the call. No signal mask is given.
+        let n = unsafe { libc::syscall(libc::SYS_epoll_pwait2, self.0.as_raw_fd(), evs.as_mut_ptr(), evs.len(), &raw const t, std::ptr::null::<u8>(), 8usize) };
+        if n < 0 { self.wait(evs, 1) } else { Ok(&evs[..n as usize]) }
+    }
 }
 /// A finished pool command on its way back to its connection.
 struct Back {
@@ -286,6 +293,20 @@ impl Job {
         self.worker.ring();
     }
 }
+/// A command that waits on its network thread for a document from a fast disk.
+struct Reading {
+    job: Job,
+    /// Where that will be in memory.
+    at: (usize, usize),
+    /// Since when it waits, and how often it has had to.
+    since: Instant,
+    times: u32,
+}
+/// Longer than this, or more often, it waits on a pool thread.
+const PATIENCE: Duration = Duration::from_millis(4);
+const READS: u32 = 3;
+/// How often a network thread looks for them.
+const GLANCE: Duration = Duration::from_micros(25);
 /// The time limit a command brings along.
 fn limit_of(msg: &[u8]) -> Option<Duration> {
     let body = msg.get(21..).filter(|b| rd32(&msg[12..]) == 2013 && msg[20] == 0 && b.len() > 4)?;
@@ -615,6 +636,13 @@ impl Pool {
             handle(srv, &mut sess, stats, &msg, true, until, &mut out)
         };
         crate::work::since(None);
+        worker.inbox.lock().unwrap().push(Back::of(srv, fd, sess, msg, r, out));
+        worker.ring();
+    }
+}
+impl Back {
+    /// What has come of a command.
+    fn of(srv: &Arc<Server>, fd: usize, sess: Box<Session>, msg: Vec<u8>, r: Outcome, out: Vec<u8>) -> Back {
         let (mut lsn, mut close, mut sleeps, mut owes) = (0, false, None, None);
         match r {
             Outcome::Done(l) => lsn = l,
@@ -626,8 +654,7 @@ impl Pool {
         if wrote && srv.db.log.lags() {
             lsn = lsn.max(srv.db.log.written());
         }
-        worker.inbox.lock().unwrap().push(Back { fd, sess, out, lsn, close, wrote, sleeps, owes, bulky: crate::work::handed(), tail: waits::tail() });
-        worker.ring();
+        Back { fd, sess, out, lsn, close, wrote, sleeps, owes, bulky: crate::work::handed(), tail: waits::tail() }
     }
 }
 /// Gives memory that big queries used back to the system.
@@ -674,6 +701,7 @@ struct Loop {
     /// Replies in `out` to send at the end of the round: connection, start, end, whether they tell of a change.
     sends: Vec<(usize, usize, usize, bool)>,
     parked: Vec<usize>,
+    reads: Vec<Reading>,
     /// Connections whose command waits for news. None of them looks again by itself before `next`.
     asleep: Vec<usize>,
     next: Instant,
@@ -823,6 +851,7 @@ impl Loop {
             let mut sess = c.sess.take().unwrap();
             let mut mark = self.out.len();
             crate::work::allow(alone);
+            crate::log::missed();
             let mut r = handle(&self.srv, &mut sess, &self.stats, m, false, None, &mut self.out);
             crate::work::paid(matches!(r, Outcome::Offload));
             let mut more = None;
@@ -844,7 +873,11 @@ impl Loop {
                     break;
                 }
                 Outcome::Offload => {
-                    self.pool.give(&self.srv, Job::new(&self.me, fd, sess, m.to_vec(), None));
+                    let job = Job::new(&self.me, fd, sess, m.to_vec(), None);
+                    match crate::log::missed() {
+                        Some(at) => self.reads.push(Reading { job, at, since: Instant::now(), times: 1 }),
+                        None => self.pool.give(&self.srv, job),
+                    }
                     break;
                 }
                 Outcome::Packs(lsn, kind) => {
@@ -898,7 +931,7 @@ impl Loop {
     /// Few clients that wait for each answer send the next message at once. Seeing it without having slept saves much of
     /// its time, but costs that of a processor: it is only done while it helps.
     fn linger(&mut self, evs: &mut [libc::epoll_event]) -> usize {
-        if !self.ready.is_empty() || self.me.conns.load(Relaxed) > FEW || self.rounds == 0 || self.vain >= 3 && self.rounds % 64 != 0 {
+        if !self.ready.is_empty() || !self.reads.is_empty() || self.me.conns.load(Relaxed) > FEW || self.rounds == 0 || self.vain >= 3 && self.rounds % 64 != 0 {
             return 0;
         }
         let t = Instant::now();
@@ -1126,7 +1159,53 @@ impl Loop {
             }
         }
         let back = std::mem::take(&mut *self.me.inbox.lock().unwrap());
-        for b in back {
+        back.into_iter().for_each(|b| self.land(b));
+        self.unpark();
+    }
+    /// Goes on with the commands whose documents have come from the disk.
+    fn arrived(&mut self) {
+        for mut w in std::mem::take(&mut self.reads) {
+            let took = w.since.elapsed();
+            let late = took > PATIENCE;
+            if !late && !crate::log::in_memory(w.at.0, w.at.1) {
+                self.reads.push(w);
+                continue;
+            }
+            crate::log::paced(took);
+            w.job.moving.waited(Why::Read);
+            if late {
+                self.pool.give(&self.srv, w.job);
+                continue;
+            }
+            let mut out = vec![];
+            std::mem::replace(&mut w.job.moving, waits::leave()).arrive();
+            crate::work::allow(false);
+            crate::work::since(Some(w.job.since));
+            _ = crate::work::has_written();
+            crate::log::missed();
+            let r = handle(&self.srv, &mut w.job.sess, &self.stats, &w.job.msg, false, w.job.until, &mut out);
+            crate::work::since(None);
+            crate::work::paid(matches!(r, Outcome::Offload));
+            let Job { fd, sess, msg, .. } = match r {
+                Outcome::Offload => {
+                    w.job.moving = waits::leave();
+                    w.job.at = crate::work::held_up_at();
+                    match crate::log::missed().filter(|_| w.times < READS) {
+                        Some(at) => self.reads.push(Reading { at, since: Instant::now(), times: w.times + 1, ..w }),
+                        None => self.pool.give(&self.srv, w.job),
+                    }
+                    continue;
+                }
+                _ => w.job,
+            };
+            match r {
+                Outcome::Packs(lsn, kind) => self.pool.give(&self.srv, Job::packs(&self.me, fd, sess, out, Packs { kind, lsn, wrote: crate::work::has_written(), tail: waits::tail() })),
+                r => self.land(Back::of(&self.srv, fd, sess, msg, r, out)),
+            }
+        }
+    }
+    /// Takes in one finished command.
+    fn land(&mut self, b: Back) {
             let c = self.conns[b.fd].as_mut().unwrap();
             c.has(b.sess);
             c.bulky = b.bulky;
@@ -1136,12 +1215,12 @@ impl Loop {
             if let Some(mut s) = b.sleeps.filter(|_| !b.close && !c.dead) {
                 s.held = held.or(s.held);
                 self.sleep(b.fd, s, was.map(|w| w.seen));
-                continue;
+                return;
             }
             waits::released(&held);
             if b.close || c.dead {
                 self.close(b.fd);
-                continue;
+                return;
             }
             let by = c.out.len() as isize;
             c.reply(b.out);
@@ -1158,8 +1237,6 @@ impl Loop {
             } else if go {
                 self.drain(b.fd);
             }
-        }
-        self.unpark();
     }
     /// Runs commands that wait for news once more: those that it may concern if there is any, or else those whose time is up.
     fn look_again(&mut self, all: bool, calm: bool) {
@@ -1357,10 +1434,12 @@ impl Loop {
         let _vital = Vital("network");
         let busy = crate::gate::join();
         let mut evs = vec![libc::epoll_event { events: 0, u64: 0 }; 256];
+        // SAFETY: a plain call. Its short waits end on time, instead of 50 microseconds late.
+        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1) };
         let me = self.me.clone();
         loop {
             let ready = match self.linger(&mut evs) {
-                0 => match me.ep.wait(&mut evs, if self.ready.is_empty() { self.patience() } else { 0 }) {
+                0 => match if self.ready.is_empty() && !self.reads.is_empty() { me.ep.glance(&mut evs, GLANCE) } else { me.ep.wait(&mut evs, if self.ready.is_empty() { self.patience() } else { 0 }) } {
                     Ok(r) => r,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
@@ -1394,6 +1473,9 @@ impl Loop {
                 if self.out.len() > BACKLOG {
                     self.flush();
                 }
+            }
+            if !self.reads.is_empty() {
+                self.arrived();
             }
             for fd in std::mem::take(&mut self.ready) {
                 let Some(c) = &mut self.conns[fd] else { continue };
@@ -1616,7 +1698,7 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
     }
     let mut hands = vec![];
     for (i, me) in all.iter().enumerate() {
-        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None };
+        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], reads: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None };
         let listeners = listeners.clone();
         hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listeners))?);
     }

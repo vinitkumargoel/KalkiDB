@@ -24,7 +24,8 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **On a hard disk** a start takes as long as reading all data does, about 10 seconds for each GB. When the indexes have to be built and the data is
   larger than memory, it reads the data more than once and takes about three times as long.
 - **Documents that are not in memory** cost a hard disk about 10 ms each, so it finds a hundred or a few hundred of them in a second. Others need not wait
-  meanwhile: reads of what is in memory and inserts go on. The first range query or sort on `_id` after a start reads the whole collection once.
+  meanwhile: reads of what is in memory and inserts go on. Inserts stay fast when `_id`s grow with time, as `ObjectId`s, counters and version 7
+  UUIDs do. With random ones about one insert in 100 has to look at an old document, once there are ten million. The first range query or sort on `_id` after a start reads the whole collection once.
 - The `.idx` files take about 40 bytes for each of those documents. They hold nothing that the data files don't, so you can delete them while the
   server is stopped and leave them out of backups. They hold values of your documents, so keep them as private as the data.
 - All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
@@ -56,10 +57,10 @@ What to know before you move an application over. [compatibility.md](compatibili
   what the other commands leave, never less than 4 MB, and those that already run give some back when another one starts. With one or a few, nothing changes. When the
   indexes take more than a third of the memory, all commands together get half of what is left instead. A command that may not go to
   disk, and stages that can't, still fail when the memory is used up.
-- No compression of data files.
 - **A document holds 16 MB at most**, as in MongoDB, and every change to one writes all of it again. [Images and websites](images-and-websites.md) says
   what that means for large files.
 - **A text index lives in memory too**, and can take more than the text itself: 1.4 times as much in one test.
+- **Data files are compressed only on btrfs**, with `--compress`. [compression.md](compression.md) says how much it saves and how to set it up.
 - At most 512 GB of data files.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they
   need, and a version that doesn't know them refuses to start, says so, and leaves the data as it is.
