@@ -56,6 +56,8 @@ struct Rules {
     named: bool,
     /// At a router: has the collection been looked at?
     seen: bool,
+    /// At a router: must each document be looked for and then added, as one update can't do both?
+    lone: bool,
     /// Was the collection not there at first? Then its rule for comparing text doesn't matter, as on MongoDB.
     new: bool,
 }
@@ -69,7 +71,7 @@ pub struct Merge {
 
 impl Merge {
     pub fn parse(e: &El, at: &At) -> Res<Merge> {
-        let mut r = Rules { db: at.db.into(), coll: String::new(), on: vec![Path::new("_id")], matched: Matched::Merge, missed: Missed::Insert, lets: vec![], vars: vec![], nulls: None, named: false, seen: false, new: false };
+        let mut r = Rules { db: at.db.into(), coll: String::new(), on: vec![Path::new("_id")], matched: Matched::Merge, missed: Missed::Insert, lets: vec![], vars: vec![], nulls: None, named: false, seen: false, lone: false, new: false };
         match e.t {
             STR => {
                 r.coll = named(NAME, e.as_str().unwrap_or(""), at).map_err(|x| if e.as_str() == Some("") { Err { msg: format!("Invalid {NAME} target namespace: '{}'", at.db), ..x } } else { x })?.into();
@@ -157,8 +159,8 @@ impl Merge {
         while docs.peek().is_some() {
             work::look()?;
             let (mut all, mut size) = (vec![], 0);
-            let pipe = matches!(r.matched, Matched::Pipe(_));
-            while all.len() < if pipe { 1 } else { 500 } && size < 8 << 20 {
+            let lone = up && r.lone && matches!(r.matched, Matched::Pipe(_));
+            while all.len() < if lone { 1 } else { 500 } && size < 8 << 20 {
                 let Some(d) = docs.next() else { break };
                 let vars = if r.lets.is_empty() { None } else { docs.next() };
                 // null would find another one, and be the _id of what is added
@@ -169,15 +171,15 @@ impl Merge {
                     })
                 });
                 let d = made.as_deref().unwrap_or(d);
-                let v = if matches!(r.matched, Matched::Fail) { V::new(DOC, d) } else { V::own(DOC, r.statement(d, vars, up && !pipe)) };
+                let v = if matches!(r.matched, Matched::Fail) { V::new(DOC, d) } else { V::own(DOC, r.statement(d, vars, up && !lone)) };
                 size += v.b.len();
                 all.push(v);
             }
             let n = all.len() as i64;
             let fails = matches!(r.matched, Matched::Fail);
-            let again = pipe.then(|| all[0].clone());
+            let again = lone.then(|| all[0].clone());
             let (mut did, mut e) = crate::afar::write(&r.db, &r.coll, fails, all)?;
-            while let Some(s) = again.as_ref().filter(|_| up && did == 0 && e.is_none()) {
+            while let Some(s) = again.as_ref().filter(|_| did == 0 && e.is_none()) {
                 // it is added as it is, and not as the pipeline would make it
                 (did, e) = crate::afar::write(&r.db, &r.coll, true, vec![V::new(DOC, opt_doc(opt_doc(&s.b, "c"), "new"))])?;
                 if e.as_ref().is_some_and(|e| e.code == DUP) {
@@ -213,6 +215,8 @@ impl Rules {
         }
         self.seen = true;
         let key = crate::afar::shard_key(&self.ns())?;
+        let has = |k: &[u8]| self.on.iter().any(|p| p.s.as_bytes() == k);
+        self.lone = self.on.iter().any(|p| p.s.starts_with("_id.")) || key.as_ref().is_some_and(|k| iter(k).any(|e| e.key.starts_with(b"_id.") || self.named && !has(e.key)));
         if !self.named {
             if let Some(k) = &key {
                 self.on = iter(k).map(|e| path(std::str::from_utf8(e.key).unwrap_or(""))).collect::<Res<_>>()?;
@@ -262,6 +266,9 @@ impl Rules {
                     vars.iter().flat_map(|v| iter(v)).for_each(|e| o.el(&e));
                     self.vars.iter().for_each(|(n, v)| o.raw(v.t, n.as_bytes(), &v.b));
                     o.end(c);
+                    if up {
+                        o.bool("upsertSupplied", true); // it is added as it is, and not as the pipeline would make it
+                    }
                 }
             }
             o.bool("upsert", up);
@@ -480,7 +487,7 @@ impl Rules {
             _ => "",
         };
         let whole = e.code == 121 && self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge | Matched::Keep);
-        let e = if fails || whole { e } else { e.writing("update") };
+        let e = if fails || whole || e.msg.starts_with("Plan executor error during update") { e } else { e.writing("update") };
         if what.is_empty() { e } else { e.inside(what) }
     }
 }
