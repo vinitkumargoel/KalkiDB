@@ -34,6 +34,10 @@ one branch per command for all of this and no memory.
   only the router can do, such as one with `$push`, and for a `$bucketAuto` or a `$facet`, the shards of a sharded collection send no fields but those it
   reads. Output that may need whole documents (`$$ROOT`, `$meta`) gets them, as does a `$facet` with a branch that can give documents as they are, or one
   that ends in a `$project` when a stage before it, in the branch or ahead of the `$facet`, may compute fields.
+  A sorted page with an inclusion projection gets them too: from a `find` on several shards, and from `$sort`, `$skip`, `$limit`, `$project` on a sharded
+  collection, where nothing but `$match`, `$sort` and `$limit` runs on the shards and nothing but `$skip` and `$limit` stands before the `$project`. The
+  shards send `_id`, what the projection reads, the fields inside which it computes others and the fields of the sort, each as a whole. Exclusions,
+  `$slice`, `$elemMatch`, the positional `$`, `$$ROOT`, `$meta`, a `find` with `$near` and names that begin with `$` get whole documents.
   If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`, `$graphLookup` and `$unionWith` reach any collection, sharded or not.
   A `$lookup` at the router asks the shards for each document, but only once in a batch for documents with the same key and the same `let` variables.
   It keeps up to 1 MB of answers for this; when they are more, it starts over. So what others write while a batch is made may be missed for a key that came

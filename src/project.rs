@@ -618,6 +618,14 @@ impl Proj {
         }
         self.mode == Mode::Include && go(&self.n, "", out)
     }
+    /// What of a document an inclusion can tell from its absence: what it reads, and the fields inside which it computes others.
+    pub fn all_deps(&self) -> Option<Vec<String>> {
+        let (mut v, mut new) = (vec![], vec![]);
+        (self.deps(&mut v) && self.computed(&mut new)).then(|| {
+            v.extend(new.into_iter().filter(|p| p.contains('.')));
+            v
+        })
+    }
     /// Its rules, if none is about what is inside a field.
     pub fn top(&self) -> Option<Vec<(&[u8], Top<'_>)>> {
         let rule = |c| match c {
