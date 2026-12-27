@@ -966,6 +966,19 @@ fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
 fn alone(name: &str) -> bool {
     matches!(name, "$match" | "$project" | "$addFields" | "$set" | "$unset" | "$replaceRoot" | "$replaceWith" | "$unwind" | "$redact")
 }
+/// How many documents these stages need at most, in the order that they run in: there a limit already stands before the stages
+/// that give one document for each.
+fn most(v: &[Stage]) -> Option<i64> {
+    let mut skip = 0i64;
+    for s in v {
+        match s {
+            Stage::Skip(n) => skip = skip.saturating_add(*n),
+            Stage::Limit(n) => return Some(n.saturating_add(skip)),
+            _ => return None,
+        }
+    }
+    None
+}
 /// How a pipeline is divided: what the shards do, how their results are ordered, and what is left to do here.
 type Split = (Vec<Vec<u8>>, SortSpec, Vec<Stage>);
 fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
@@ -976,23 +989,9 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
     let mut there = p[..i].to_vec();
     let Some(s) = p.get(i) else { return Ok((there, vec![], vec![])) };
     let (name, arg) = stage_of(s);
-    // the documents that a $skip and a $limit after this one leave need no more than so many from each shard
-    let most = |from: usize| {
-        let mut skip = 0;
-        for s in &p[from..] {
-            match stage_of(s) {
-                ("$skip", n) => skip += n.as_i64()?,
-                ("$limit", n) => return Some(n.as_i64()?.saturating_add(skip)),
-                _ => return None,
-            }
-        }
-        None
-    };
-    let limit = |n: i64| doc(|o| o.i64("$limit", n));
     match name {
         "$sort" => {
             there.push(s.clone());
-            there.extend(most(i + 1).map(limit));
             let Some(Stage::Sort(sort)) = parsed(db, coll, &p[i..=i])?.pop() else { return Ok((there, vec![], vec![])) };
             if sort.iter().any(|s| s.0.s.starts_with('$')) {
                 there.truncate(i);
@@ -1001,12 +1000,10 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
             Ok((there, sort, parsed(db, coll, &p[i + 1..])?))
         }
         "$geoNear" => {
-            let limit = most(i + 1).map(limit);
             let by = |f: &str| vec![(Path::new(f), false)];
             match opt_str(arg.v, "distanceField") {
                 Some(f) => {
                     there.push(s.clone());
-                    there.extend(limit);
                     Ok((there, by(f), parsed(db, coll, &p[i + 1..])?))
                 }
                 None => {
@@ -1018,7 +1015,6 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
                         o.str("distanceField", f);
                         o.end(g);
                     }));
-                    there.extend(limit);
                     let mut here = vec![doc(|o| o.str("$unset", f))];
                     here.extend_from_slice(&p[i + 1..]);
                     Ok((there, by(f), parsed(db, coll, &here)?))
@@ -1028,8 +1024,6 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
         "$limit" | "$skip" | "$sample" => {
             if name == "$sample" {
                 there.push(s.clone());
-            } else {
-                there.extend(most(i).map(limit));
             }
             Ok((there, vec![], parsed(db, coll, &p[i..])?))
         }
@@ -1252,7 +1246,7 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
             return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![])?.leading(true));
         }
     }
-    let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
+    let (mut there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
     agg::bind(&mut here, vars);
     if let Some(Stage::Step(s)) = here.first_mut()
         && there.is_empty()
@@ -1262,6 +1256,7 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
         s.place(ns);
         return Ok(Agg::over(vec![], here).leading(true));
     }
+    there.extend(most(&here).map(|n| doc(|o| o.i64("$limit", n))));
     let b = body(&there);
     let g = open(m, &to.iter().map(|s| (&s[..], b.clone())).collect::<Vec<_>>(), By { sort, near: None, asks }, 0, 0, false)?;
     // MongoDB has a shard do the last half of these, which orders the fields of the answer in another way

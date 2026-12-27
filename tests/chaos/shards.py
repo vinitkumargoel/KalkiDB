@@ -388,3 +388,44 @@ def repeats_whose_search_goes_wrong(cx):
         if len(bad) > 4:
             break
     return bad
+
+
+@test("Sharding")
+def limits_behind_other_stages_reach_the_shards(cx):
+    """A $limit behind a $sort and stages that give one document for each one they get: no shard returns more than $skip and $limit take."""
+    rs, bad = cx.sharded(), []
+    rs.spread("app.l")
+    c = rs.client()
+    k = lambda i: i * 7919 % 1000  # all of 0..999, each once
+    c.app.l.insert_many([{"_id": i, "k": k(i), "t": [1, 2] if k(i) % 3 == 0 else []} for i in range(1000)])
+    c.app.names.insert_many([{"_id": i} for i in range(1000)])
+    on = [s.primary().client().app for s in rs.sets[:2]]
+
+    def ask(what, stages, want, most=None):
+        for d in on:
+            d.command("profile", 0)
+            d.system.profile.drop()
+            d.command("profile", 2)
+        try:
+            got = [d["k"] for d in c.app.l.aggregate([{"$sort": {"k": 1}}, *stages])]
+        except PyMongoError as e:
+            got = str(e)[:200]
+        sent = [sum(x.get("nreturned", 0) for x in d.system.profile.find({"ns": "app.l"})) for d in on]
+        if got != want:
+            bad.append(f"{what}: {str(got)[:200]}, expected {want}"[:400])
+        if most and not all(0 < n <= most for n in sent):
+            bad.append(f"{what}: the shards returned {sent} documents, {most} from each would do")
+
+    one_each = {"$project": {"k": 1}}, {"$set": {"x": 1}}, {"$unset": "t"}, {"$replaceRoot": {"newRoot": {"k": "$k"}}}, {"$lookup": {"from": "names", "localField": "_id", "foreignField": "_id", "as": "j"}}
+    for s in one_each:
+        name = next(iter(s))
+        ask(name, [s, {"$limit": 10}], list(range(10)), 10)
+        ask(f"{name} and $skip", [s, {"$skip": 5}, {"$limit": 10}], list(range(5, 15)), 15)
+    # an $unwind makes more documents of one, or none: the limit stays behind it
+    joined = {"$lookup": {"from": "names", "localField": "t", "foreignField": "_id", "as": "j"}}
+    ask("$lookup and $unwind", [joined, {"$unwind": "$j"}, {"$limit": 9}], [0, 0, 3, 3, 6, 6, 9, 9, 12])
+    ask("$set of the sorted field", [{"$set": {"k": {"$subtract": [0, "$k"]}}}, {"$limit": 10}], [-i for i in range(10)], 10)
+    most = {"$skip": Int64(2**63 - 1)}
+    ask("the largest $skip twice", [{"$project": {"k": 1}}, most, most, {"$limit": 10}], [])
+    ask("an error beyond the limit", [{"$set": {"x": {"$divide": [1, {"$subtract": ["$k", 20]}]}}}, {"$limit": 10}], list(range(10)), 10)
+    return bad
