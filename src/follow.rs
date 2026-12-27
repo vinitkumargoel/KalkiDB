@@ -39,7 +39,7 @@ pub struct Reader {
 /// Where a record is. The segment's number tells whether it is still the one that was meant.
 #[derive(Clone, Copy)]
 pub struct At {
-    seq: u64,
+    pub seq: u64,
     pub off: u64,
 }
 impl Reader {
@@ -67,9 +67,11 @@ impl Reader {
     pub fn place(&self) -> Option<(u64, u64)> {
         (!self.half).then_some(self.at)
     }
-    /// Goes on from another place. Groups that end at `upto` or before are passed over.
+    /// Goes on from another place if that is further. Groups that end at `upto` or before are passed over.
     fn skip(&mut self, at: (u64, u64), upto: u64) {
-        (self.at, self.after, self.half) = (at, self.after.max(upto), false);
+        if at > self.at {
+            (self.at, self.after, self.half) = (at, self.after.max(upto), false);
+        }
     }
     /// Hands groups of records up to optime `upto` to f until it says stop.
     pub fn read(&mut self, db: &Db, upto: u64, f: &mut dyn FnMut(&Log, &[At]) -> bool) -> Res<()> {

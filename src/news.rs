@@ -2,10 +2,10 @@
 //! once for all of them. In doubt they look: an event that nobody is told of is worse than a look in vain.
 use crate::cmd::Server;
 use crate::follow::Reader;
-use crate::log::NOTE;
+use crate::log::{NOTE, SEG};
 use crate::oplog::HIDDEN;
 use crate::store::{Coll, Db};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -16,6 +16,8 @@ const MOST: usize = 200_000;
 const SCOPES: usize = 10_000;
 /// However quiet it is, a waiting command looks this often. Its cursor would be taken for forgotten otherwise.
 const LOOK: Duration = Duration::from_secs(10);
+/// Places remembered of one scope.
+const PLACES: usize = 32;
 
 /// What a waiting command has to hear of.
 pub enum News {
@@ -74,11 +76,36 @@ impl Drop for Waits {
     }
 }
 
+/// A place in the log: a segment's number and a position in it.
+type At = (u64, u64);
 #[derive(Default)]
 struct Scope {
-    /// The optime of the last change there.
-    last: u64,
     waiting: usize,
+    /// The optime of the last change of which it is not known where it is.
+    lost: u64,
+    /// Changes after that: the optime of the last of some, and where the first of them is. Who has slept for long goes there at once.
+    places: VecDeque<(u64, At)>,
+}
+impl Scope {
+    fn last(&self) -> u64 {
+        self.places.back().map_or(self.lost, |p| p.0)
+    }
+    /// Notes a change. `known`: the changes before this optime have been noted in an earlier round of reading.
+    fn note(&mut self, ts: u64, at: At, known: u64) {
+        match self.places.back_mut() {
+            Some(p) if p.0 > known => p.0 = ts,
+            _ => self.places.push_back((ts, at)),
+        }
+        if self.places.len() > PLACES
+            && let Some((_, at)) = self.places.pop_front()
+        {
+            self.places[0].1 = at; // the oldest two become one
+        }
+    }
+    /// Where the first change behind an optime is, or something before it.
+    fn first(&self, seen: u64) -> Option<At> {
+        self.places.iter().find(|p| p.0 > seen).map(|p| p.1)
+    }
 }
 struct Tail {
     coll: Arc<Coll>,
@@ -101,8 +128,8 @@ pub struct Pages {
     log: Option<Reader>,
     names: Option<Reader>,
     upto: u64,
-    /// The optime of the last change that everyone has to look at: of the catalog, or one that has not been read.
-    all: u64,
+    /// The changes that everyone has to look at: of the catalog, or those that have not been read.
+    all: Scope,
     scopes: HashMap<String, Scope>,
     tails: HashMap<usize, Tail>,
     /// Something has been read that somebody waits for, and the bell has not been rung for it.
@@ -121,7 +148,7 @@ impl Book {
                 Some(s) => s.waiting += 1,
                 None => {
                     // nothing is known of it: that is why it is not here
-                    p.scopes.insert(s.clone(), Scope { last: 0, waiting: 1 });
+                    p.scopes.insert(s.clone(), Scope { waiting: 1, ..Scope::default() });
                 }
             },
             Place::Tail(c, ver) => p.tails.entry(Arc::as_ptr(c) as usize).or_insert_with(|| Tail { coll: c.clone(), ver: *ver, waiting: 0 }).waiting += 1,
@@ -146,17 +173,24 @@ impl Book {
         }
         due
     }
-    /// Where to go on in the log for who has read it up to `seen`, and up to where nothing before that concerns the scope.
-    pub fn past(&self, db: &Db, scope: &str, seen: u64) -> Option<((u64, u64), u64)> {
+    /// Where to go on in the log for who has read it up to `seen`, and up to where nothing on the way concerns the scope.
+    pub fn past(&self, db: &Db, scope: &str, seen: u64) -> Option<(At, u64)> {
         let p = self.open(db);
-        let at = p.log.as_ref()?.place()?;
-        (p.upto > seen && !p.told(scope, seen)).then_some((at, p.upto))
+        let end = p.log.as_ref()?.place()?;
+        let of = p.scopes.get(scope);
+        if p.all.lost > seen || of.is_some_and(|s| s.lost > seen) {
+            return None;
+        }
+        match [p.all.first(seen), of.and_then(|s| s.first(seen))].into_iter().flatten().min() {
+            Some(at) => Some((at, seen)),
+            None => (p.upto > seen).then_some((end, p.upto)),
+        }
     }
 }
 impl Pages {
     /// Has something happened there behind an optime?
     fn told(&self, scope: &str, seen: u64) -> bool {
-        self.all > seen || self.scopes.get(scope).is_some_and(|s| s.last > seen)
+        self.all.last() > seen || self.scopes.get(scope).is_some_and(|s| s.last() > seen)
     }
     pub fn concerns(&self, w: &Watch) -> bool {
         w.turn != w.book.turn.load(SeqCst)
@@ -165,14 +199,20 @@ impl Pages {
                 Place::Tail(c, ver) => c.drop.load(Acquire) || c.version() != Some(*ver),
             }
     }
-    /// Notes a change in a scope.
-    fn note(&mut self, scope: &str, ts: u64) {
+    /// Notes a change in a scope, or one for everyone.
+    fn note(&mut self, scope: Option<&str>, ts: u64, at: At) {
+        let known = self.upto;
+        let Some(scope) = scope else {
+            self.due = true;
+            return self.all.note(ts, at, known);
+        };
         match self.scopes.get_mut(scope) {
-            Some(s) => {
-                s.last = ts;
-                self.due |= s.waiting > 0;
+            Some(s) if s.waiting > 0 => {
+                self.due = true;
+                s.note(ts, at, known);
             }
-            None => _ = self.scopes.insert(scope.into(), Scope { last: ts, waiting: 0 }),
+            Some(s) => *s = Scope { lost: ts, ..Scope::default() },
+            None => _ = self.scopes.insert(scope.into(), Scope { lost: ts, ..Scope::default() }),
         }
     }
     /// Reads what is new in the log, as far as change streams may tell of it.
@@ -186,24 +226,25 @@ impl Pages {
         if let (Some(mut log), Some(mut names)) = (log, names) {
             let r = log.read(db, upto, &mut |log, group| {
                 let ts = log.rec(group[group.len() - 1].off).stamp().unwrap().ts;
+                let at = (group[0].seq, group[0].off % SEG);
                 for a in group {
                     let r = log.rec(a.off);
                     let s = r.stamp().unwrap();
                     if r.kind == NOTE {
                         // a message, or the reply to a write, is no event; all else is about the catalog
                         if crate::bson::get(r.data, b"n").or(crate::bson::get(r.data, b"d")).is_none() {
-                            (self.all, self.due) = (ts, true);
+                            self.note(None, ts, at);
                         }
                     } else if s.flags as u8 != HIDDEN {
                         let Some(n) = names.name(db, r.coll, s.ts) else {
-                            (self.all, self.due) = (ts, true);
+                            self.note(None, ts, at);
                             continue;
                         };
                         let d = n.ns.split_once('.').map_or(&n.ns[..], |x| x.0);
-                        self.note(&n.ns, ts);
-                        self.note(d, ts);
+                        self.note(Some(&n.ns), ts, at);
+                        self.note(Some(d), ts, at);
                         if !matches!(d, "admin" | "config" | "local") {
-                            self.note("", ts);
+                            self.note(Some(""), ts, at);
                         }
                     }
                 }
@@ -218,6 +259,6 @@ impl Pages {
         // from here on, then
         self.scopes.retain(|_, s| s.waiting > 0);
         (self.log, self.names) = (Reader::after(db, upto).ok(), Reader::after(db, upto).ok());
-        (self.upto, self.all, self.due) = (upto, upto, true);
+        (self.upto, self.all, self.due) = (upto, Scope { lost: upto, ..Scope::default() }, true);
     }
 }

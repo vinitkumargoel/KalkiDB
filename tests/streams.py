@@ -135,6 +135,15 @@ def singles(port):
     for i in range(5): wait_for(w, more(r, "local.oplog.rs"), both("x", {"_id": i}), "oplog", lambda r: [d["o"]["_id"] for d in docs(r)] == [i])
     s = w.run({"aggregate": "quiet", "pipeline": [{"$changeStream": {}}], "cursor": {}, "$db": "one"})
     for i in range(10): wait_for(w, more(s, "one.quiet"), both("quiet", {"_id": i}), "first event of a collection", lambda r: [d["documentKey"]["_id"] for d in docs(r)] == [i])
+    # one that has slept through many writes to other places finds each of its own, however many come at once
+    for n in (1, 40, 300):
+        for i in range(500): add("other", {"n": 1})()
+        got, out = [], []; t = threading.Thread(target=lambda: out.append(w.run(more(s, "one.quiet"))), daemon=True); t.start(); time.sleep(.2)
+        for i in range(n): add("quiet", {"_id": f"{n}/{i}"})(); add("other", {"n": 1})()
+        t.join(SOON)
+        if not out: wrong(f"not told of {n} events in {SOON} seconds"); raise SystemExit(1)
+        while out: got += [d["documentKey"]["_id"] for d in docs(out.pop())]; out += [w.run(more(s, "one.quiet", 300))] if len(got) < n else []
+        if got != [f"{n}/{i}" for i in range(n)]: wrong(f"{n} events at once: got {len(got)}: {got[:5]}")
     # an idle token goes on, so that a resume does not need the old log
     last = ""
     for i in range(5):
