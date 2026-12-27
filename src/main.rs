@@ -16,6 +16,7 @@ mod arrays;
 mod auth;
 mod backup;
 mod balance;
+mod baton;
 mod bson;
 mod btree;
 mod bucket_auto;
@@ -231,6 +232,7 @@ Environment:
                      KALKIDB_ROOT_PASSWORD_FILE names a file with the password instead";
 
 /// So many event loops there are on the smallest machine: one that waits for a disk that stands still leaves the others to go on.
+/// On a single core they take turns ([baton]).
 const LOOPS: usize = 4;
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
