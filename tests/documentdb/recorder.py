@@ -19,4 +19,4 @@ def pytest_sessionfinish(session):
     if not hasattr(session.config, "workerinput"): session.config.option.numprocesses = None
 def pytest_configure(config):
     # with several workers, only the process that gathers their reports writes
-    if not hasattr(config, "workerinput"): config.pluginmanager.register(Recorder(os.environ["RECORD"]), "sandpiperdb-recorder")
+    if not hasattr(config, "workerinput"): config.pluginmanager.register(Recorder(os.environ["RECORD"]), "kalkidb-recorder")

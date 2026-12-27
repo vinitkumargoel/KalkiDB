@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compares the speed and memory of two builds, or of a build and MongoDB, on the same machine at the same time.
 usage: speed.py <before> <after> [options]     <before> and <after> are server binaries; "mongodb" is the real MongoDB 9.0.9
-  python3 speed.py /tmp/main/sandpiperdb target/release/sandpiperdb     is this change slower, or bigger? Exit code 1 if so
-  python3 speed.py mongodb target/release/sandpiperdb --queries         which kinds of query are slower than in MongoDB?
+  python3 speed.py /tmp/main/kalkidb target/release/kalkidb     is this change slower, or bigger? Exit code 1 if so
+  python3 speed.py mongodb target/release/kalkidb --queries         which kinds of query are slower than in MongoDB?
 Both servers run all the time and take turns in short slices, so that a busy moment of the machine hits both. The servers use
 the first half of the CPUs and the clients the other half. Work runs on several servers of each build, because how the
 system happened to lay out one server's data can alone make 30% difference."""

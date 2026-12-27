@@ -1,9 +1,9 @@
 [package]
-name = "sandpiperdb-engine"
+name = "kalkidb-engine"
 version = "0.1.0"
-description = "The engine of sandpiperdb-embedded, which is the one to use"
+description = "The engine of kalkidb-embedded, which is the one to use"
 license = "Apache-2.0"
-repository = "https://github.com/vinitkumargoel/sandpiperdb"
+repository = "https://github.com/vinitkumargoel/kalkidb"
 edition = "2024"
 build = "../../../build.rs"
 

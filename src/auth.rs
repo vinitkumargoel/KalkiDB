@@ -49,7 +49,7 @@ fn keys() -> &'static [Key] {
     KEYS.get().map_or(&[], |k| k)
 }
 /// Every member uses the same salt for all keys: when it is sent, the key is not known yet. Keys are random already.
-const KEY_SALT: &[u8; 28] = b"sandpiperdb: members' keys  ";
+const KEY_SALT: &[u8; 28] = b"kalkidb: members' keys      ";
 /// The user that members sign in as.
 const MEMBER: (&str, &str) = ("__system", "local");
 const MEMBER_ID: [u8; 16] = [0xFF; 16];

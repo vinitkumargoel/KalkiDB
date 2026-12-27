@@ -123,7 +123,7 @@ def work(job):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--binary", default=f"{HERE}/../../target/release/sandpiperdb"); p.add_argument("--file", default="", help="only files whose name matches this")
+    p.add_argument("--binary", default=f"{HERE}/../../target/release/kalkidb"); p.add_argument("--file", default="", help="only files whose name matches this")
     p.add_argument("--jobs", type=int, default=2); p.add_argument("--json", help="write every difference to this file"); p.add_argument("--verbose", action="store_true", help="show every difference")
     p.add_argument("--remember", action="store_true", help="write what differs to known.txt")
     a = p.parse_args(); files = tests(a.file); count, seen = collections.Counter(), []; begun = time.time()

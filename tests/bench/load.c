@@ -1,10 +1,12 @@
 // Closed-loop load generator for any MongoDB-compatible server.
 // usage: load port workload conns threads seconds ndocs [journal]
-// workloads: load ping read insert update mixed scan query group (the last two want an index on group, created)
+// workloads: load ping read insert update mixed scan query group page many bulkup (query, group and page want an index on group, created)
+// page is query from a random date on, many reads 100 documents by _id in one command, bulkup updates 100 in one; both count documents.
+// ORDERED=1 in the environment: ascending _ids as drivers make them, instead of random ones. It must be the same for load and what follows.
 // SOCKETS=3,4,... in the environment: connections to use that the caller has opened and signed in, for servers that need a user.
 // Built with -DINSIDE, the commands go to the library in this process instead, a thread for each connection, and "port" is the directory of the
 // data. It then also has the workloads open, index and drop, as sqlite.c has, and prints this process's memory:
-//   cc -O2 -pthread -DINSIDE -I../../library/include -o load-inside load.c -L../../target/release -lsandpiperdb -Wl,-rpath,../../target/release
+//   cc -O2 -pthread -DINSIDE -I../../library/include -o load-inside load.c -L../../target/release -lkalkidb -Wl,-rpath,../../target/release
 // Prints one JSON line. Every reply is checked for ok:1 and the expected n.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -21,12 +23,12 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef INSIDE
-#include "sandpiperdb.h"
-static sandpiperdb *db;
+#include "kalkidb.h"
+static kalkidb *db;
 #endif
 typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
-enum { LOAD, PING, READ, INSERT, UPDATE, MIXED, SCAN, QUERY, GROUP };
-static const char *names[] = {"load", "ping", "read", "insert", "update", "mixed", "scan", "query", "group"};
+enum { LOAD, PING, READ, INSERT, UPDATE, MIXED, SCAN, QUERY, GROUP, PAGE, MANY, BULKUP };
+static const char *names[] = {"load", "ping", "read", "insert", "update", "mixed", "scan", "query", "group", "page", "many", "bulkup"};
 static int port, wl, conns, threads, journal; static double secs; static u64 ndocs;
 static u64 now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
 static u64 mix(u64 x) { x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull; x ^= x >> 27; x *= 0x94d049bb133111ebull; return x ^ x >> 31; }
@@ -40,11 +42,16 @@ static void str(B *b, const char *k, const char *s) { key(b, 2, k); int n = strl
 static size_t beg(B *b) { put(b, "\0\0\0\0", 4); return b->n - 4; }
 static size_t sub(B *b, u8 t, const char *k) { key(b, t, k); return beg(b); }
 static void end(B *b, size_t a) { put(b, "", 1); int n = b->n - a; memcpy(b->p + a, &n, 4); }
-static void oid(B *b, u64 i) { u8 o[12]; u64 h = mix(i + 1); memcpy(o, &h, 8); u32 c = i; memcpy(o + 8, &c, 4); key(b, 7, "_id"); put(b, o, 12); }
+static int ordered;
+static void idof(u64 i, u8 *o) {
+  if (!ordered) { u64 h = mix(i + 1); memcpy(o, &h, 8); u32 c = i; memcpy(o + 8, &c, 4); return; }
+  u32 t = htonl(0x65000000u + i / 1000), c = htonl(i << 8); memcpy(o, &t, 4); memcpy(o + 4, "\x7a\x11\xc3\x5e\x09", 5); memcpy(o + 9, &c, 3);
+}
+static void oid(B *b, const char *k, u64 i) { u8 o[12]; idof(i, o); key(b, 7, k); put(b, o, 12); }
 // ~290 byte document with 10 fields
 static void doc(B *b, u64 i) {
   size_t d = beg(b); char s[120];
-  oid(b, i);
+  oid(b, "_id", i);
   snprintf(s, sizeof s, "user%012llu", (unsigned long long)i); str(b, "username", s);
   snprintf(s, sizeof s, "user%llu@example.com", (unsigned long long)i); str(b, "email", s);
   i32(b, "age", 18 + mix(i) % 60); i32(b, "group", mix(i ^ 7) % 1000);
@@ -78,9 +85,9 @@ static void build(T *t, C *c) {
   case LOAD: msg(&c->out, "insert", &b); wc(&c->out); fin(&c->out, b); s = seq(&c->out, "documents");
     for (int i = 0; i < batch; i++) doc(&c->out, c->id + i); seqend(&c->out, s); break;
   case INSERT: msg(&c->out, "insert", &b); wc(&c->out); fin(&c->out, b); s = seq(&c->out, "documents"); doc(&c->out, next_id++); seqend(&c->out, s); break;
-  case READ: msg(&c->out, "find", &b); a = sub(&c->out, 3, "filter"); oid(&c->out, c->id); end(&c->out, a); i32(&c->out, "limit", 1); bol(&c->out, "singleBatch", 1); fin(&c->out, b); break;
+  case READ: msg(&c->out, "find", &b); a = sub(&c->out, 3, "filter"); oid(&c->out, "_id", c->id); end(&c->out, a); i32(&c->out, "limit", 1); bol(&c->out, "singleBatch", 1); fin(&c->out, b); break;
   case UPDATE: { msg(&c->out, "update", &b); wc(&c->out); fin(&c->out, b); s = seq(&c->out, "updates"); size_t d = beg(&c->out);
-    a = sub(&c->out, 3, "q"); oid(&c->out, c->id); end(&c->out, a);
+    a = sub(&c->out, 3, "q"); oid(&c->out, "_id", c->id); end(&c->out, a);
     a = sub(&c->out, 3, "u"); size_t i = sub(&c->out, 3, "$inc"); i32(&c->out, "age", 1); end(&c->out, i);
     i = sub(&c->out, 3, "$set"); double v = r % 1000 / 7.0; key(&c->out, 1, "balance"); put(&c->out, &v, 8); end(&c->out, i); end(&c->out, a);
     end(&c->out, d); seqend(&c->out, s); break; }
@@ -90,6 +97,16 @@ static void build(T *t, C *c) {
     a = sub(&c->out, 3, "$match"); i32(&c->out, "group", r % 1000); end(&c->out, a); end(&c->out, m);
     m = sub(&c->out, 3, "1"); a = sub(&c->out, 3, "$group"); str(&c->out, "_id", "$age"); size_t i = sub(&c->out, 3, "total"); str(&c->out, "$sum", "$balance"); end(&c->out, i); end(&c->out, a); end(&c->out, m);
     end(&c->out, p); a = sub(&c->out, 3, "cursor"); end(&c->out, a); fin(&c->out, b); break; }
+  case PAGE: { msg(&c->out, "find", &b); a = sub(&c->out, 3, "filter"); i32(&c->out, "group", r % 1000); size_t x = sub(&c->out, 3, "created");
+    long long ts = 1700000000000ll + ndocs / 20 + mix(r) % (ndocs - ndocs / 20); key(&c->out, 9, "$lt"); put(&c->out, &ts, 8); end(&c->out, x); end(&c->out, a);
+    a = sub(&c->out, 3, "sort"); i32(&c->out, "created", -1); end(&c->out, a); i32(&c->out, "limit", 20); bol(&c->out, "singleBatch", 1); fin(&c->out, b); break; }
+  case MANY: { msg(&c->out, "find", &b); a = sub(&c->out, 3, "filter"); size_t x = sub(&c->out, 3, "_id"), y = sub(&c->out, 4, "$in");
+    for (int i = 0; i < 100; i++) { char k[8]; sprintf(k, "%d", i); oid(&c->out, k, mix(r + i) % ndocs); }
+    end(&c->out, y); end(&c->out, x); end(&c->out, a); i32(&c->out, "batchSize", 200); fin(&c->out, b); break; }
+  case BULKUP: msg(&c->out, "update", &b); wc(&c->out); fin(&c->out, b); s = seq(&c->out, "updates");
+    for (int i = 0; i < 100; i++) { size_t d = beg(&c->out); a = sub(&c->out, 3, "q"); oid(&c->out, "_id", mix(r + i) % ndocs); end(&c->out, a);
+      a = sub(&c->out, 3, "u"); size_t z = sub(&c->out, 3, "$inc"); i32(&c->out, "age", 1); end(&c->out, z); end(&c->out, a); end(&c->out, d); }
+    seqend(&c->out, s); break;
   case SCAN: msg(&c->out, "find", &b); a = sub(&c->out, 3, "filter"); str(&c->out, "username", "nobody"); end(&c->out, a); fin(&c->out, b); break;
   }
   len(&c->out); c->sent = 0;
@@ -97,8 +114,8 @@ static void build(T *t, C *c) {
 static int check(C *c, const u8 *p, size_t n) { // reply body starts at 21
   static const u8 ok[] = {1, 'o', 'k', 0, 0, 0, 0, 0, 0, 0, 0xF0, 0x3F};
   if (n < 33 || !memmem(p + 21, n - 21, ok, 12) || memmem(p + 21, n - 21, "writeErrors", 11)) return 0;
-  if (c->kind == READ) { u8 o[12]; u64 h = mix(c->id + 1); memcpy(o, &h, 8); u32 x = c->id; memcpy(o + 8, &x, 4); return memmem(p, n, o, 12) != 0; }
-  if (c->kind == LOAD || c->kind == INSERT || c->kind == UPDATE) { u8 k[7] = {16, 'n', 0}; int want = c->kind == LOAD ? batch : 1; memcpy(k + 3, &want, 4); return memmem(p + 21, n - 21, k, 7) != 0; }
+  if (c->kind == READ) { u8 o[12]; idof(c->id, o); return memmem(p, n, o, 12) != 0; }
+  if (c->kind == LOAD || c->kind == INSERT || c->kind == UPDATE || c->kind == BULKUP) { u8 k[7] = {16, 'n', 0}; int want = c->kind == LOAD ? batch : c->kind == BULKUP ? 100 : 1; memcpy(k + 3, &want, 4); return memmem(p + 21, n - 21, k, 7) != 0; }
   return 1;
 }
 static void step_send(C *c) {
@@ -106,26 +123,26 @@ static void step_send(C *c) {
 }
 #ifdef INSIDE
 static int start_op(T *t, C *c);
-static size_t call(C *c, sandpiperdb_reply *r) { // the message without what the network needs; the reply is where check expects it
+static size_t call(C *c, kalkidb_reply *r) { // the message without what the network needs; the reply is where check expects it
   const u8 *body = c->out.p + 21, *more = body + *(u32 *)body, *end = c->out.p + c->out.n; const char *list = more < end ? (char *)more + 5 : 0; const u8 *items = list ? (u8 *)list + strlen(list) + 1 : 0;
-  if (sandpiperdb_call(db, body, more - body, list, items, list ? end - items : 0, 0, r)) { fprintf(stderr, "failed\n"); exit(1); }
+  if (kalkidb_call(db, body, more - body, list, items, list ? end - items : 0, 0, r)) { fprintf(stderr, "failed\n"); exit(1); }
   return r->length;
 }
 static void *inside(void *arg) {
-  T *t = arg; C c = {0}; sandpiperdb_reply r = {0};
+  T *t = arg; C c = {0}; kalkidb_reply r = {0};
   while (start_op(t, &c)) {
     size_t n = call(&c, &r); u64 us = (now() - c.t0) / 1000; t->hist[us < HB ? us : HB]++;
     if (check(&c, r.data - 21, n + 21)) t->ops++; else t->errs++;
   }
-  sandpiperdb_reply_free(&r); return 0;
+  kalkidb_reply_free(&r); return 0;
 }
 static long memory(const char *key) { char l[200]; long v = 0; FILE *f = fopen("/proc/self/status", "r"); while (fgets(l, sizeof l, f)) if (!strncmp(l, key, strlen(key))) v = atol(l + strlen(key) + 1); fclose(f); return v; }
 static int once(const char *dir, const char *w) { // open, index and drop
-  char e[300], c[300]; sandpiperdb_reply r = {0}; u64 t0 = now(); if (sandpiperdb_open(dir, getenv("TRANSACTIONS") ? SANDPIPERDB_TRANSACTIONS : 0, &db, e, sizeof e)) { fprintf(stderr, "%s\n", e); exit(1); }
+  char e[300], c[300]; kalkidb_reply r = {0}; u64 t0 = now(); if (kalkidb_open(dir, getenv("TRANSACTIONS") ? KALKIDB_TRANSACTIONS : 0, &db, e, sizeof e)) { fprintf(stderr, "%s\n", e); exit(1); }
   if (!w) return 0;
   snprintf(c, sizeof c, "%s", !strcmp(w, "open") ? "{\"find\":\"docs\",\"limit\":1,\"$db\":\"bench\"}" : !strcmp(w, "index") ? "{\"createIndexes\":\"docs\",\"indexes\":[{\"key\":{\"group\":1,\"created\":-1},\"name\":\"i\"}],\"$db\":\"bench\"}" : "{\"dropIndexes\":\"docs\",\"index\":\"i\",\"$db\":\"bench\"}");
-  sandpiperdb_run_json(db, c, &r); if (!strstr((char *)r.data, "\"ok\":1")) { fprintf(stderr, "%s\n", r.data); exit(1); }
-  printf("{\"secs\":%.5f,\"own\":%ld,\"rss\":%ld}\n", (now() - t0) / 1e9, memory("RssAnon:"), memory("VmRSS:")); sandpiperdb_free(db); return 1;
+  kalkidb_run_json(db, c, &r); if (!strstr((char *)r.data, "\"ok\":1")) { fprintf(stderr, "%s\n", r.data); exit(1); }
+  printf("{\"secs\":%.5f,\"own\":%ld,\"rss\":%ld}\n", (now() - t0) / 1e9, memory("RssAnon:"), memory("VmRSS:")); kalkidb_free(db); return 1;
 }
 #define step_send(c)
 #define run inside
@@ -168,7 +185,7 @@ int main(int c, char **v) {
 #ifdef INSIDE
   if (once(v[1], !strcmp(v[2], "open") || !strcmp(v[2], "index") || !strcmp(v[2], "drop") ? v[2] : 0)) return 0;
 #endif
-  port = atoi(v[1]); for (wl = 0; strcmp(names[wl], v[2]); wl++) ; conns = atoi(v[3]); threads = atoi(v[4]); secs = atof(v[5]); ndocs = strtoull(v[6], 0, 10); journal = c > 7 && atoi(v[7]);
+  ordered = getenv("ORDERED") != 0; port = atoi(v[1]); for (wl = 0; strcmp(names[wl], v[2]); wl++) ; conns = atoi(v[3]); threads = atoi(v[4]); secs = atof(v[5]); ndocs = strtoull(v[6], 0, 10); journal = c > 7 && atoi(v[7]);
   next_id = wl == LOAD ? 0 : ndocs + (now() & 0xffffffffull) * 64;
   char *env = getenv("SOCKETS"); if (env) { sockets = calloc(conns, sizeof(int)); for (char *x = strtok(env, ","); x && nsockets < conns; x = strtok(0, ",")) sockets[nsockets++] = atoi(x); if (nsockets < conns) return 1; }
   T *ts = calloc(threads, sizeof *ts); u64 t0 = now(); t_end = t0 + secs * 1e9;
@@ -179,8 +196,9 @@ int main(int c, char **v) {
   u64 q[3] = {tot / 2, tot * 99 / 100, tot * 999 / 1000}, acc = 0; int pv[3] = {0}, k = 0;
   for (int j = 0; j <= HB && k < 3; j++) { acc += ts[0].hist[j]; while (k < 3 && acc > q[k]) pv[k++] = j; }
   if (wl == LOAD) ops *= batch;
+  if (wl == MANY || wl == BULKUP) ops *= 100;
 #ifdef INSIDE
-  printf("{\"own\":%ld,\"rss\":%ld,", memory("RssAnon:"), memory("VmRSS:")); sandpiperdb_free(db);
+  printf("{\"own\":%ld,\"rss\":%ld,", memory("RssAnon:"), memory("VmRSS:")); kalkidb_free(db);
 #else
   printf("{");
 #endif

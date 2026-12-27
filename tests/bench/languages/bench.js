@@ -5,7 +5,7 @@ const fs = require("node:fs"), os = require("node:os"), path = require("node:pat
 const { MongoClient } = require("../../../packages/node");
 const N = 50_000, SECS = 1;
 const doc = (i) => ({ _id: i, username: `user${String(i).padStart(12, "0")}`, email: `user${i}@example.com`, age: i % 60, group: (i * 7919) % 1000, balance: i / 7, created: 1700000000000 + i, active: 1, city: "Bengaluru", bio: "x".repeat(80) });
-async function* sandpiper(folder) {
+async function* kalkidb(folder) {
   const c = await MongoClient.connect(folder), t = c.db("bench").collection("docs");
   await t.insertMany(Array.from({ length: N }, (_, i) => doc(i))); await t.createIndex({ group: 1, created: -1 });
   yield ["Insert", (i) => t.insertOne(doc(N + i))];
@@ -28,7 +28,7 @@ const sqlite = (open) => async function* (folder) {
 const kinds = {};
 try { const { DatabaseSync } = require("node:sqlite"); kinds["node:sqlite"] = sqlite((f) => new DatabaseSync(f)); } catch {}
 try { const Better = require(require.resolve("better-sqlite3", { paths: [process.env.PACKAGES ?? "."] })); kinds["better-sqlite3"] = sqlite((f) => new Better(f)); } catch {}
-kinds.SandpiperDB = sandpiper;
+kinds.KalkiDB = kalkidb;
 (async () => {
   const results = {};
   for (let round = +(process.argv[2] ?? 3); round > 0; round--) for (const [name, make] of Object.entries(kinds)) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs MongoDB's own server tests (jstests) on a real MongoDB and on SandpiperDB, and lists those that only MongoDB passes.
+"""Runs MongoDB's own server tests (jstests) on a real MongoDB and on KalkiDB, and lists those that only MongoDB passes.
 
   python3 tests/mongotests/run.py core aggregation            # directories or files under jstests/
   python3 tests/mongotests/run.py --failed last.json          # only those that failed in that run
@@ -88,7 +88,7 @@ def reason(out):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("tests", nargs="*", default=[]); ap.add_argument("--binary", default=f"{ROOT}/target/release/sandpiperdb"); ap.add_argument("--jobs", type=int, default=os.cpu_count())
+    ap.add_argument("tests", nargs="*", default=[]); ap.add_argument("--binary", default=f"{ROOT}/target/release/kalkidb"); ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--timeout", type=float, default=90); ap.add_argument("--json"); ap.add_argument("--failed", help="run again what failed in this result file"); ap.add_argument("--logs", help="directory for the output of tests that fail on ours")
     ap.add_argument("--option", action="append", default=[], help="an option for our server"); ap.add_argument("--again", action="store_true", help="run MongoDB again too"); ap.add_argument("--all", action="store_true", help="also those in skip.txt"); ap.add_argument("--only-mongodb", action="store_true"); ap.add_argument("--tmp", default="/dev/shm" if os.path.isdir("/dev/shm") else None)
     args = ap.parse_args(); args.source = source(); args.binary = os.path.abspath(args.binary); base = f"{args.source}/jstests"

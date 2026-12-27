@@ -1,4 +1,4 @@
-# How SandpiperDB is tested
+# How KalkiDB is tested
 
 Most of these are Python programs and need `pip install pymongo`. The first lines of each say how to run it. Start with these two:
 
@@ -9,9 +9,9 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 
 | Test | What it does |
 | --- | --- |
-| `tests/compare.py` | sends the same random commands to SandpiperDB and MongoDB and compares the answers |
+| `tests/compare.py` | sends the same random commands to KalkiDB and MongoDB and compares the answers |
 | `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
-| `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on SandpiperDB and MongoDB and compared |
+| `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on KalkiDB and MongoDB and compared |
 | `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write, and every index that a client was told of |
 | `tests/saved.py` | indexes saved on disk, also damaged, old and swapped files, must say what indexes built from the documents say |
 | `tests/embedded/library.c` | the library: opening and closing at any time, forks, two processes on one directory, threads with little room |
@@ -38,6 +38,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/sample.py` | `$sample` must give each document as often as any other (a chi-square test), none twice and as many as asked for: after deletes, in capped collections, time series, views and transactions, and beside writers |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
+| `tests/textbest.py` | the best results of a `$text` search, of which only those that can be among them are read, must be the first of all its results, and come once each beside writers |
 | `tests/sameindex.py` | an index is dropped and made again under the same name, by another field, while others read: they get every document or an error |
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
 | `tests/countscan.py` | counts by an index, with `count` and in pipelines, must say what a scan and MongoDB say, also in transactions and while others write |
@@ -60,11 +61,11 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |
 | `tests/drivers/run.py` | the same program with eight of MongoDB's drivers and mongoose, and with old versions of three of them ([more](../tests/drivers/README.md)) |
-| `tests/apps/shadow.py` | stands between an application and MongoDB, sends every command to SandpiperDB too and compares the answers ([how](../tests/apps/README.md)) |
+| `tests/apps/shadow.py` | stands between an application and MongoDB, sends every command to KalkiDB too and compares the answers ([how](../tests/apps/README.md)) |
 | `tests/documentdb/suites.py` | runs DocumentDB's 62,000 driver tests and FerretDB's 130,000 checks, which other people wrote ([how](../tests/documentdb/README.md)) |
 | `tests/mongotests/run.py` | runs MongoDB's own server tests, the "jstests", on both and lists those that only MongoDB passes ([how](../tests/mongotests/README.md)) |
 | `tests/driverspecs/run.py` | runs the tests that all of MongoDB's drivers share, with retries and failures made on purpose ([how](../tests/driverspecs/README.md)) |
-| `tests/documentdb/sql.py` | sends the 37,000 commands of DocumentDB's SQL tests to SandpiperDB and MongoDB and compares the answers |
+| `tests/documentdb/sql.py` | sends the 37,000 commands of DocumentDB's SQL tests to KalkiDB and MongoDB and compares the answers |
 | `tests/harness/speed.py` | compares the speed and memory of two builds, or of a build and MongoDB, with one kind of query at a time and under load |
 
 ## Checks on every change
@@ -77,7 +78,7 @@ To run the sweep, which takes about five minutes on four cores:
 ```bash
 cargo build --features tiny-segments
 cc -shared -fPIC -O2 -o target/sweep.so tests/sweep.c -ldl
-python3 tests/sweep.py target/debug/sandpiperdb target/sweep.so 21000
+python3 tests/sweep.py target/debug/kalkidb target/sweep.so 21000
 ```
 
 A build with `tiny-segments` also says of one document in 16 that it is not in memory, so that all tests try what happens while the disk is read.
@@ -86,12 +87,12 @@ Its members keep their questions for records open ([how](replication.md#replicat
 It prints each failure that broke a promise in a form that repeats it alone. `new` is the situation it happened in:
 
 ```bash
-ONLY="fsync directory:6:5:1" python3 tests/sweep.py target/debug/sandpiperdb target/sweep.so 21000 new
+ONLY="fsync directory:6:5:1" python3 tests/sweep.py target/debug/kalkidb target/sweep.so 21000 new
 ```
 
 ## The last full run
 
-Everything below ran once on 26 December 2026 against commit [`d0a6768`](https://github.com/vinitkumargoel/sandpiperdb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50), on one 4-core Linux machine.
+Everything below ran once on 26 December 2026 against commit [`d0a6768`](https://github.com/vinitkumargoel/kalkidb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50), on one 4-core Linux machine.
 
 | Test | Result |
 | --- | --- |

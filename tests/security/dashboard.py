@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Attacks the dashboard's web server: who gets in, who may do what, requests from other websites, broken requests, floods.
-usage: dashboard.py [--show] [--binary target/release/sandpiperdb] [--seconds 10] [--seed 1]
+usage: dashboard.py [--show] [--binary target/release/kalkidb] [--seconds 10] [--seed 1]
 
 Prints one JSON object per check and exits with 1 if one fails. tests/dashboard.mjs tries the pages themselves in a browser."""
 import argparse
@@ -171,7 +171,7 @@ def signing_in(b):
     same(Web(port).sign_in("elsewhere", db="shop"), "ok")
     status, h, _ = w.send("/api/signin", bson.encode({"user": "boss", "pwd": PW}))
     cookie = h["Set-Cookie"]
-    assert re.fullmatch(rf"sandpiperdb_{port}=[0-9a-f]{{64}}; Path=/; Max-Age=43200; HttpOnly; SameSite=Strict", cookie), cookie
+    assert re.fullmatch(rf"kalkidb_{port}=[0-9a-f]{{64}}; Path=/; Max-Age=43200; HttpOnly; SameSite=Strict", cookie), cookie
     same(w.run({"ping": 1}), "ok")
     token = w.cookie
     for bad in (token[:-1], token + "0", token[:-1] + ("0" if token[-1] != "0" else "1"), token.upper(), token.split("=")[0] + "=", "x" + token, token.replace("=", "=" * 2)):
@@ -264,7 +264,7 @@ def the_first_user(b):
 
 @test
 def a_user_from_the_environment(b):
-    env = {"SANDPIPERDB_ROOT_USERNAME": "admin", "SANDPIPERDB_ROOT_PASSWORD": PW}
+    env = {"KALKIDB_ROOT_USERNAME": "admin", "KALKIDB_ROOT_PASSWORD": PW}
     s, port = b.start(env=env)
     w = Web(port)
     same(w.ask("state"), {"auth": True, "first": False})
@@ -277,10 +277,10 @@ def a_user_from_the_environment(b):
     with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
         f.write(PW + "\n")
         f.flush()
-        s, port = b.start(env={"SANDPIPERDB_ROOT_USERNAME": "admin", "SANDPIPERDB_ROOT_PASSWORD_FILE": f.name})
+        s, port = b.start(env={"KALKIDB_ROOT_USERNAME": "admin", "KALKIDB_ROOT_PASSWORD_FILE": f.name})
         same(Web(port).sign_in("admin"), "ok")
-    assert "together" in b.refuses(env={"SANDPIPERDB_ROOT_USERNAME": "admin"})
-    assert "SANDPIPERDB_ROOT_PASSWORD_FILE" in b.refuses(env={"SANDPIPERDB_ROOT_USERNAME": "admin", "SANDPIPERDB_ROOT_PASSWORD_FILE": "/no/such/file"})
+    assert "together" in b.refuses(env={"KALKIDB_ROOT_USERNAME": "admin"})
+    assert "KALKIDB_ROOT_PASSWORD_FILE" in b.refuses(env={"KALKIDB_ROOT_USERNAME": "admin", "KALKIDB_ROOT_PASSWORD_FILE": "/no/such/file"})
 
 
 @test
@@ -740,7 +740,7 @@ def encrypted(b):
 @test
 def replica_set(b):
     """Writes wait for the other members as they do for drivers."""
-    assert "replica set" in (b.refuses("--replSet", "r", "--keyFile", make_key(b), env={"SANDPIPERDB_ROOT_USERNAME": "a", "SANDPIPERDB_ROOT_PASSWORD": "b"}) or "")
+    assert "replica set" in (b.refuses("--replSet", "r", "--keyFile", make_key(b), env={"KALKIDB_ROOT_USERNAME": "a", "KALKIDB_ROOT_PASSWORD": "b"}) or "")
     s, port = b.start("--replSet", "r")
     w = Web(port)
     same(w.ask("state")["set"], "r")
@@ -791,7 +791,7 @@ def memory(b):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/sandpiperdb"))
+    p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/kalkidb"))
     p.add_argument("--show", action="store_true", help="also show what went wrong on stderr")
     p.add_argument("--seconds", type=float, default=10, help="for random requests")
     p.add_argument("--seed", type=int, default=1)

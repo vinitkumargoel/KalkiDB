@@ -669,7 +669,7 @@ pub fn readable(dir: &Path) -> io::Result<()> {
             _ => continue,
         };
         return Err(io::Error::other(format!(
-            "{} was written by a newer version of SandpiperDB: {what}. The data is not damaged and nothing was changed. Open it with the newer version",
+            "{} was written by a newer version of KalkiDB: {what}. The data is not damaged and nothing was changed. Open it with the newer version",
             path.display()
         )));
     }
@@ -840,7 +840,7 @@ impl Log {
             let h = if slot < SLOTS { header(&file)? } else { [0; SHDR as usize] };
             let Some(head) = Head::read(&h) else {
                 if len > SHDR && h.iter().any(|&b| b != 0) {
-                    return Err(io::Error::other(format!("{} is not a SandpiperDB segment, or its beginning is damaged. {RESTORE}", path.display())));
+                    return Err(io::Error::other(format!("{} is not a KalkiDB segment, or its beginning is damaged. {RESTORE}", path.display())));
                 }
                 if !only {
                     std::fs::remove_file(&path)?; // created just before a crash, never used
@@ -2178,7 +2178,7 @@ mod tests {
     /// A catalog change flushes the log itself. Those who wait for that flush must hear of it all the same.
     #[test]
     fn flushes_by_others_are_told() {
-        let dir = std::env::temp_dir().join(format!("sandpiperdb-log-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kalkidb-log-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
         let (tell, told) = mpsc::channel();
@@ -2203,7 +2203,7 @@ mod tests {
     /// Members read the newest records from memory that has not reached the file yet, and check each one.
     #[test]
     fn records_can_be_checked_at_once() {
-        let dir = std::env::temp_dir().join(format!("sandpiperdb-fresh-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kalkidb-fresh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
         for _ in 0..2 {
@@ -2220,7 +2220,7 @@ mod tests {
     /// The last segment may be full to its last byte. The next record then begins a new one.
     #[test]
     fn opens_when_the_last_segment_is_full() {
-        let dir = std::env::temp_dir().join(format!("sandpiperdb-full-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kalkidb-full-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let open = || {
             let n = std::cell::Cell::new(0);
@@ -2262,7 +2262,7 @@ mod tests {
     /// Data from a newer program is refused, whatever else is new about it, and stays as it is.
     #[test]
     fn refuses_only_what_is_newer() {
-        let dir = std::env::temp_dir().join(format!("sandpiperdb-format-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kalkidb-format-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let open = |n: &mut usize| Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| *n += 1, |_| {}).unwrap();
         let log = open(&mut 0);
@@ -2304,7 +2304,7 @@ mod tests {
     /// Segments of formats 0 and 1 are read as they are, and what is written next goes to a new one.
     #[test]
     fn goes_on_after_older_formats() {
-        let dir = std::env::temp_dir().join(format!("sandpiperdb-older-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kalkidb-older-{}", std::process::id()));
         for format in [0, 1] {
             std::fs::create_dir_all(&dir).unwrap();
             let open = |n: &mut usize| Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| *n += 1, |_| {}).unwrap();
@@ -2384,7 +2384,7 @@ mod tests {
     /// A backup shares files with the log it was made of. Whichever of the two is rolled back, the other must not notice.
     #[test]
     fn a_rollback_leaves_backups_alone() {
-        let root = std::env::temp_dir().join(format!("sandpiperdb-shared-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("kalkidb-shared-{}", std::process::id()));
         let (here, there) = (root.join("data"), root.join("backup"));
         [&here, &there].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
         let open = |dir: &Path, cut: Option<u64>| {
@@ -2428,7 +2428,7 @@ mod tests {
     /// A group of records that goes on in a second segment, of which only the beginning has reached the files.
     #[test]
     fn half_a_group_never_happened() {
-        let dir = std::env::temp_dir().join(format!("sandpiperdb-half-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kalkidb-half-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let open = |kept: &mut usize| Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| *kept += 1, |_| {}).unwrap();
         let data = |n: usize| {

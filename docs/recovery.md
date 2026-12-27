@@ -17,7 +17,7 @@ Times are for a million documents (1 GB, two more indexes) on 4 cores.
 
 ## Undoing a mistake
 
-Something was dropped, deleted or overwritten, and there is a backup from before. `sandpiperdb restore` brings the data back as it was just before the
+Something was dropped, deleted or overwritten, and there is a backup from before. `kalkidb restore` brings the data back as it was just before the
 mistake: [the steps](backups.md#undoing-a-mistake). It needs `--replSet`.
 
 A member with `secondaryDelaySecs` and priority 0 still has what the others dropped a moment ago, without any of this.

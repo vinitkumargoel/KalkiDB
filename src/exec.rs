@@ -229,6 +229,8 @@ pub struct Scan {
     hits: Option<Box<Hits>>,
     asked: Asked,
     leap: Option<Leap>,
+    /// So many documents with the best text scores are all that is wanted. 0: there is no telling.
+    best: usize,
     /// Entries to look at under one lock.
     most: i64,
     /// How many documents to ask for when one is not in memory. More each time, as it is not known how many will be wanted.
@@ -239,7 +241,7 @@ pub struct Scan {
 /// So often a document is asked for before it is read from the disk with the collection locked, should it leave memory again at once.
 pub const TRIES: u8 = 3;
 /// The most documents to ask for at once.
-const MANY: usize = 64;
+pub const MANY: usize = 64;
 const CHUNK: i64 = 512;
 /// For whoever wants only the first document of each group in an index, or the first and the last: those between are passed
 /// over. Meeting some of them all the same does no harm.
@@ -276,7 +278,7 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None }
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None, best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
     }
     /// Is the first of these records not in memory? Then the next ones are asked for with it, and the scan has to let go of its lock.
     fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
@@ -452,7 +454,8 @@ impl Scan {
             if let Access::Text(s) = a {
                 let hits = self.hits.get_or_insert_default();
                 let (seen, sorts) = (&mut self.seen, self.sorts || self.access.len() > 1);
-                let go = hits.step(s, d, log, sorts, run, &mut |rid, doc, run| if seen.as_mut().is_some_and(|s| !s.insert(rid)) { Ok(true) } else { f(rid, if keys { EMPTY } else { doc }, run) })?;
+                let best = if self.access.len() == 1 && run.view.is_none() { self.best } else { 0 };
+                let go = hits.step(s, d, log, sorts, best, run, &mut |rid, doc, run| if seen.as_mut().is_some_and(|s| !s.insert(rid)) { Ok(true) } else { f(rid, if keys { EMPTY } else { doc }, run) })?;
                 run.score = None;
                 self.branch += hits.done as usize;
                 return Ok(go);

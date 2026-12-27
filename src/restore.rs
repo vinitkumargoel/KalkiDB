@@ -1,4 +1,4 @@
-//! `sandpiperdb restore`: the data as it was at a moment in the past, to undo a mistake.
+//! `kalkidb restore`: the data as it was at a moment in the past, to undo a mistake.
 //!
 //! The log of a member of a replica set says when each change was made, but the cleaner lets go of old versions, so a database
 //! can't go back by itself. It can go forward: this takes a backup from before the mistake and makes the changes after it once
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
 
-const HELP: &str = "sandpiperdb restore: makes a new data directory with the data as it was just before a moment, to undo a mistake
+const HELP: &str = "kalkidb restore: makes a new data directory with the data as it was just before a moment, to undo a mistake
 
   --backup <dir>     a backup from before that moment (createBackup makes them)
   --changes <dir>    a later backup of the same server, or the data directory of a server that has stopped
@@ -116,7 +116,7 @@ pub fn command(args: impl Iterator<Item = String>) {
     }
     let (to, set) = (ask.to.display(), done.set.unwrap_or("rs0".into()));
     println!(
-        "Look at it with a server of its own:  sandpiperdb --dbpath {to} --port 27117 --replSet {set}\nIt belongs to no replica set yet: run rs.initiate() there. Do not add it to the old set, whose members would bring the mistake back."
+        "Look at it with a server of its own:  kalkidb --dbpath {to} --port 27117 --replSet {set}\nIt belongs to no replica set yet: run rs.initiate() there. Do not add it to the old set, whose members would bring the mistake back."
     );
 }
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Ask>, String> {

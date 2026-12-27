@@ -1,9 +1,9 @@
 # Compatibility
 
-Every feature is run on SandpiperDB and on a real MongoDB 9.0.9, and the full answers are compared, along with what is stored afterwards
+Every feature is run on KalkiDB and on a real MongoDB 9.0.9, and the full answers are compared, along with what is stored afterwards
 ([how](../tests/harness/README.md)). A feature **works** if every one of its cases gives MongoDB's answer. It is **partly** there if some do.
 
-14,369 of 14,423 cases give the same answer (26 December 2026, commit [`d0a6768`](https://github.com/vinitkumargoel/sandpiperdb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50)).
+14,369 of 14,423 cases give the same answer (26 December 2026, commit [`d0a6768`](https://github.com/vinitkumargoel/kalkidb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50)).
 Two of them, a time limit across batches and a `wtimeout` of -1, depend on timing: they failed in the full run and passed when repeated alone.
 
 | Area | Works | Partly | Not yet | Cases passed |
@@ -36,7 +36,7 @@ wildcard indexes and covered queries.
 | `buildInfo` | says `opentelemetry: false` |
 | `create` | a refused view doesn't leave a `system.views` collection behind |
 | `validate` | one field of the reply is missing (`fastCountType`) |
-| `serverStatus` | lacks the parts about MongoDB's own storage engine and locks; its `sandpiperdb` part tells [what operations waited for](slow.md) |
+| `serverStatus` | lacks the parts about MongoDB's own storage engine and locks; its `kalkidb` part tells [what operations waited for](slow.md) |
 | `profile` | a recorded query lacks fields such as `execStats` and `cpuNanos` |
 | `setQuerySettings` | choosing the engine `sbe` changes nothing |
 | `removeQuerySettings` | outside the `admin` database it is refused, with another answer |
@@ -179,15 +179,15 @@ Transactions, Retryable writes, Change streams, Sessions with causal consistency
 ## Beside DocumentDB
 
 The open source DocumentDB 1.3.0 ran the 1,385 cases there were at commit e62d1e1, over 554 features. The stricter cases added since then haven't been run on it,
-so its figures can't be set beside the ones at the top of this page. SandpiperDB's figures for the same cases are from an early commit, aac8f3e.
+so its figures can't be set beside the ones at the top of this page. KalkiDB's figures for the same cases are from an early commit, aac8f3e.
 
 | | Works | Partly | Not at all |
 | --- | ---: | ---: | ---: |
 | DocumentDB 1.3.0 | 310 | 93 | 151 |
-| SandpiperDB at aac8f3e | 356 | 36 | 162 |
+| KalkiDB at aac8f3e | 356 | 36 | 162 |
 
 Leaving out differences in form only, such as the order of fields, DocumentDB has 320, 83 and 151. It has transactions and text and geo queries, which
-SandpiperDB didn't have at that commit but has now.
+KalkiDB didn't have at that commit but has now.
 
 <details>
 <summary><b>DocumentDB by area</b></summary>

@@ -3,11 +3,11 @@ Checks the package, not the database: that arguments arrive, results have PyMong
 import datetime, gc, multiprocessing, os, signal, subprocess, sys, tempfile, threading, time, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-import sandpiperdb
+import kalkidb
 from bson import ObjectId, SON
 from bson.codec_options import CodecOptions
 from pymongo.errors import BulkWriteError, CollectionInvalid, DuplicateKeyError, ExecutionTimeout, InvalidOperation, OperationFailure, WriteError
-from sandpiperdb import Client, DeleteOne, IndexModel, InsertOne, ReplaceOne, ReturnDocument, UpdateMany, UpdateOne, WriteConcern
+from kalkidb import Client, DeleteOne, IndexModel, InsertOne, ReplaceOne, ReturnDocument, UpdateMany, UpdateOne, WriteConcern
 
 
 class Base(unittest.TestCase):
@@ -247,8 +247,8 @@ class Opening(Base):
             c.close()
 
     def test_another_process(self):
-        code = "import sys; from sandpiperdb import Client; Client(sys.argv[1])"
-        env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(sandpiperdb.__file__))}
+        code = "import sys; from kalkidb import Client; Client(sys.argv[1])"
+        env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(kalkidb.__file__))}
         run = lambda: subprocess.run([sys.executable, "-c", code, self.client.path], capture_output=True, text=True, env=env)
         self.assertIn("another server or application is using this directory", run().stderr)
         self.client.close()
@@ -281,9 +281,9 @@ class Opening(Base):
 
     def test_log(self):
         lines = []
-        sandpiperdb.log_to(lines.append)
+        kalkidb.log_to(lines.append)
         try: Client(self.dir.name + "/t", transactions=True).close()
-        finally: sandpiperdb.log_to(None)
+        finally: kalkidb.log_to(None)
         self.assertTrue(any("primary" in x for x in lines))
 
 
@@ -313,9 +313,9 @@ def heard(client):
         time.sleep(.0002)  # lets other threads run while the engine waits for this
 
     def switch():
-        sandpiperdb.log_to(hear)
+        kalkidb.log_to(hear)
         time.sleep(.005)
-        sandpiperdb.log_to(None)
+        kalkidb.log_to(None)
 
     def speak():
         client.admin.command("setParameter", check=False, wiredTigerConcurrentReadTransactions=len(lines) % 100 + 5)
@@ -324,10 +324,10 @@ def heard(client):
 
     short = lambda: (c.insert_one({}), c.find_one())
     assert all(together(switch, switch, speak, speak, short, short))
-    sandpiperdb.log_to(hear)
+    kalkidb.log_to(hear)
     n = len(lines)
     assert all(together(speak, speak, short, short, seconds=1)) and len(lines) > n
-    sandpiperdb.log_to(None)
+    kalkidb.log_to(None)
 
 
 def locked(client):

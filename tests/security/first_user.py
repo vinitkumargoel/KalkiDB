@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What a server with --auth allows before it has a user, and right after: every row starts an empty server of both kinds.
-usage: first_user.py [--show] [--binary target/release/sandpiperdb]
+usage: first_user.py [--show] [--binary target/release/kalkidb]
 
 Without any user, a connection from the same machine may make the first one and nothing else. That door must close behind it.
 Prints one JSON object per row and exits with 1 if one differs from MongoDB."""
@@ -78,7 +78,7 @@ def run(process, steps):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/sandpiperdb"))
+    p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/kalkidb"))
     p.add_argument("--show", action="store_true", help="also show the differences on stderr")
     args = p.parse_args()
     binary = os.path.abspath(args.binary)

@@ -13,7 +13,7 @@ def start(port, *more):
     p = subprocess.Popen([exe, "--port", str(port), "--dbpath", data, "--dashboard", "off", *more], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); running.append((p, data))
     return pymongo.MongoClient("127.0.0.1", port, directConnection=True, retryReads=False, serverSelectionTimeoutMS=15000)
 def status(c): return c.admin.command("serverStatus", slowOperations=1)
-def waits(c): return status(c)["sandpiperdb"]["waits"]
+def waits(c): return status(c)["kalkidb"]["waits"]
 def slow(c, name): return [d for d in status(c)["slowOperations"]["list"] if name in d["command"]]
 def aside(f):
     def run():
@@ -32,7 +32,7 @@ try:
     c = start(port); c.admin.command("ping")
     s = status(c); assert s["slowOperations"] == {"ms": 100, "list": []}, s["slowOperations"]
     assert "slowOperations" not in c.admin.command("serverStatus"), "shown without being asked for"
-    assert all(w["count"] == 0 for k, w in s["sandpiperdb"]["waits"].items() if k != "freeThread"), s["sandpiperdb"]["waits"]
+    assert all(w["count"] == 0 for k, w in s["kalkidb"]["waits"].items() if k != "freeThread"), s["kalkidb"]["waits"]
     # writes wait for an unlock
     c.admin.command("fsync", lock=True)
     t = aside(lambda: c.t.a.insert_one({"_id": 1})); time.sleep(0.5); c.admin.command("fsyncUnlock"); t.join()
@@ -60,12 +60,12 @@ try:
     ts = [aside(lambda: many.t.a.find_one({"$where": "(() => { for (const t = Date.now(); Date.now() - t < 60;); return true })()"})) for _ in range(k)]
     [t.join() for t in ts]; w = waits(c)["freeThread"]; assert w["count"] > 0 and w["longestMicros"] >= 1000, w
     # writes that have to be on disk, and the work that takes
-    n = status(c)["sandpiperdb"]["internalWork"]["diskFlush"]["runs"]
+    n = status(c)["kalkidb"]["internalWork"]["diskFlush"]["runs"]
     for i in range(50): c.t.get_collection("j", write_concern=WriteConcern(1, j=True)).insert_one({"_id": i})
-    s = status(c)["sandpiperdb"]; assert s["waits"]["diskFlush"]["count"] >= 50 and s["internalWork"]["diskFlush"]["runs"] >= n + 25, s
+    s = status(c)["kalkidb"]; assert s["waits"]["diskFlush"]["count"] >= 50 and s["internalWork"]["diskFlush"]["runs"] >= n + 25, s
     # internal work
     c.t.big.create_index("a")
-    k = status(c)["sandpiperdb"]["internalWork"]
+    k = status(c)["kalkidb"]["internalWork"]
     assert k["indexBuild"]["runs"] == 1 and k["indexBuild"]["longestMicros"] == k["indexBuild"]["totalMicros"] == k["indexBuild"]["lastMicros"] > 0, k
     assert k["catalogSave"]["runs"] >= 3 and k["cleaning"]["running"] in (0, 1), k
     # transactions and members
@@ -88,7 +88,7 @@ try:
     a = start(port + 2, "--auth"); a.admin.command("createUser", "root", pwd="p", roles=["root"])
     a = pymongo.MongoClient(f"mongodb://root:p@127.0.0.1:{port + 2}/?directConnection=true"); a.admin.command("serverStatus", slowOperations=1)
     a.admin.command("createRole", "stats", privileges=[{"resource": {"cluster": True}, "actions": ["serverStatus"]}], roles=[]); a.admin.command("createUser", "m", pwd="p", roles=["stats"])
-    m = pymongo.MongoClient(f"mongodb://m:p@127.0.0.1:{port + 2}/?directConnection=true"); assert "waits" in m.admin.command("serverStatus")["sandpiperdb"]
+    m = pymongo.MongoClient(f"mongodb://m:p@127.0.0.1:{port + 2}/?directConnection=true"); assert "waits" in m.admin.command("serverStatus")["kalkidb"]
     try: m.admin.command("serverStatus", slowOperations=1); raise AssertionError("shown to someone without the right")
     except OperationFailure as e: assert e.code == 13, e
     print("ok")

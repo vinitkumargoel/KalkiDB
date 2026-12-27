@@ -375,9 +375,9 @@ impl Engine {
             None => out::sweep(&srv.db),
         }
         let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, expiry: None, path: path.clone(), forks: FORKS.load(Relaxed) };
-        e.sync = Some(e.thread("sandpiperdb-sync", 256 << 10, |srv| srv.db.log.sync_loop(|| srv.repl.iter().for_each(|r| r.commit(srv))))?);
-        e.chores = Some(e.thread("sandpiperdb-tidy", STACK, |srv| srv.chores(None, || {}))?);
-        e.expiry = Some(e.thread("sandpiperdb-ttl", crate::expire::STACK, |srv| crate::expire::run(&srv.db, &srv.expired))?);
+        e.sync = Some(e.thread("kalkidb-sync", 256 << 10, |srv| srv.db.log.sync_loop(|| srv.repl.iter().for_each(|r| r.commit(srv))))?);
+        e.chores = Some(e.thread("kalkidb-tidy", STACK, |srv| srv.chores(None, || {}))?);
+        e.expiry = Some(e.thread("kalkidb-ttl", crate::expire::STACK, |srv| crate::expire::run(&srv.db, &srv.expired))?);
         Ok(e)
     }
     /// A thread of the database's own. The application's signals are none of its business.

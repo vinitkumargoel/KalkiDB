@@ -1,6 +1,6 @@
-# SandpiperDB inside your application
+# KalkiDB inside your application
 
-SandpiperDB is also a library: your program opens a directory, as it would open a SQLite file, and there is no server to run. It has the same
+KalkiDB is also a library: your program opens a directory, as it would open a SQLite file, and there is no server to run. It has the same
 engine and data files as the server, and takes the same commands.
 
 | Language | Package | Looks like |
@@ -8,30 +8,30 @@ engine and data files as the server, and takes the same commands.
 | Python | [`packages/python`](../packages/python/README.md) | PyMongo |
 | Node.js, TypeScript | [`packages/node`](../packages/node/README.md) | MongoDB's Node.js driver |
 | Rust | [`packages/rust`](../packages/rust/README.md) | MongoDB's Rust driver, without async |
-| C, and whatever can call it | [`library`](../library/include/sandpiperdb.h) | ten functions; commands as BSON or JSON |
+| C, and whatever can call it | [`library`](../library/include/kalkidb.h) | ten functions; commands as BSON or JSON |
 
 There are no ready-made packages yet: each page says how to build its own. All of them need Linux.
 
 ```python
-import sandpiperdb
+import kalkidb
 
-client = sandpiperdb.Client("./data")
-client.shore.birds.insert_one({"name": "sandpiper", "legs": 2})
+client = kalkidb.Client("./data")
+client.shore.birds.insert_one({"name": "heron", "legs": 2})
 ```
 
-From C, after `cargo build --release -p sandpiperdb-library`, which makes `target/release/libsandpiperdb.so` (13 MB once stripped) and `libsandpiperdb.a`:
+From C, after `cargo build --release -p kalkidb-library`, which makes `target/release/libkalkidb.so` (13 MB once stripped) and `libkalkidb.a`:
 
 ```c
-#include "sandpiperdb.h"
+#include "kalkidb.h"
 
-sandpiperdb *db;
-sandpiperdb_reply reply = {0};
+kalkidb *db;
+kalkidb_reply reply = {0};
 char why[200];
-if (sandpiperdb_open("./data", 0, &db, why, sizeof why)) return puts(why), 1;
-sandpiperdb_run_json(db, "{\"find\": \"birds\", \"filter\": {\"legs\": 2}, \"$db\": \"shore\"}", &reply);
+if (kalkidb_open("./data", 0, &db, why, sizeof why)) return puts(why), 1;
+kalkidb_run_json(db, "{\"find\": \"birds\", \"filter\": {\"legs\": 2}, \"$db\": \"shore\"}", &reply);
 puts((char *)reply.data);
-sandpiperdb_reply_free(&reply);
-sandpiperdb_free(db);
+kalkidb_reply_free(&reply);
+kalkidb_free(db);
 ```
 
 ## Library or server?

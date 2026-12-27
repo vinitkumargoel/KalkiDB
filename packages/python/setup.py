@@ -1,4 +1,4 @@
-"""Puts the library into the package. SANDPIPERDB_LIBRARY names one that is built already; otherwise cargo builds it."""
+"""Puts the library into the package. KALKIDB_LIBRARY names one that is built already; otherwise cargo builds it."""
 import os, pathlib, shutil, subprocess
 from setuptools import Distribution, setup
 from setuptools.command.bdist_wheel import bdist_wheel
@@ -10,12 +10,12 @@ here = pathlib.Path(__file__).resolve().parent
 class Build(build_py):
     def run(self):
         super().run()
-        given = os.environ.get("SANDPIPERDB_LIBRARY")
+        given = os.environ.get("KALKIDB_LIBRARY")
         root = here.parent.parent
         if not given:
-            subprocess.run(["cargo", "build", "--release", "-p", "sandpiperdb-library"], cwd=root, check=True)
-            given = root / "target/release/libsandpiperdb.so"
-        to = pathlib.Path(self.build_lib) / "sandpiperdb/libsandpiperdb.so"
+            subprocess.run(["cargo", "build", "--release", "-p", "kalkidb-library"], cwd=root, check=True)
+            given = root / "target/release/libkalkidb.so"
+        to = pathlib.Path(self.build_lib) / "kalkidb/libkalkidb.so"
         shutil.copyfile(given, to)
         if shutil.which("strip"):
             subprocess.run(["strip", "--strip-unneeded", to], check=True)

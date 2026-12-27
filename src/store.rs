@@ -1987,7 +1987,7 @@ fn readable_id(doc: &[u8]) -> Option<String> {
     validate(doc).ok()?;
     get(doc, b"_id").map(|e| crate::expr::json(&e))
 }
-/// Where `sandpiperdb restore` puts a new directory together, inside itself.
+/// Where `kalkidb restore` puts a new directory together, inside itself.
 pub const RESTORING: &str = "restoring";
 /// Catalogs from before the newest one, by optime.
 pub fn older_catalogs(dir: impl AsRef<Path>) -> io::Result<Vec<(u64, PathBuf)>> {

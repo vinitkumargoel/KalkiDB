@@ -3,7 +3,7 @@
 usage: python3 tools/readme_chart.py     writes docs/images/benchmark-light.svg and benchmark-dark.svg"""
 import os
 
-NAMES = ("SandpiperDB", "MongoDB", "DocumentDB")
+NAMES = ("KalkiDB", "MongoDB", "DocumentDB")
 PANELS = [("Reads by id per second", "higher is better", (224_500, 37_000, 13_600), "{:,}"),
           ("Inserts per second", "higher is better", (196_600, 32_500, 13_700), "{:,}"),
           ("Own memory, 1M documents", "lower is better", (10, 702, 182), "{} MB")]
