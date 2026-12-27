@@ -1,13 +1,13 @@
 <h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
-    <img src="docs/brand/logo-light.svg" alt="SandpiperDB" height="150">
+    <img src="docs/brand/logo-light.svg" alt="KalkiDB" height="150">
   </picture>
 </h1>
 
 **A small, fast database that your MongoDB drivers already know how to talk to.**
 
-SandpiperDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. Point your application at it and keep your code.
+KalkiDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. Point your application at it and keep your code.
 
 - **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load.
 - **Light:** 10 MB of its own memory with a million documents loaded, where MongoDB uses 702 MB.
@@ -19,15 +19,15 @@ SandpiperDB is one program, written in Rust, that speaks the MongoDB 9.0 protoco
 
 ## Get started
 
-**With Docker**, there is a ready-made image of 14 MB: `ghcr.io/vinitkumargoel/sandpiperdb`. [docker.md](docs/docker.md) says how to run it in production.
+**With Docker**, there is a ready-made image of 14 MB: `ghcr.io/vinitkumargoel/kalkidb`. [docker.md](docs/docker.md) says how to run it in production.
 
 **Without**, you need Linux, [Rust](https://rustup.rs) and a C compiler. The build takes a few minutes.
 
 ```bash
-git clone https://github.com/vinitkumargoel/sandpiperdb
-cd sandpiperdb
+git clone https://github.com/vinitkumargoel/kalkidb
+cd kalkidb
 cargo build --release
-./target/release/sandpiperdb --dbpath ./data
+./target/release/kalkidb --dbpath ./data
 ```
 
 It now listens on `localhost:27017`, like MongoDB. If MongoDB is already running there, add `--port 27018` and use that port below.
@@ -43,8 +43,8 @@ import { MongoClient } from "mongodb";
 
 const client = await MongoClient.connect("mongodb://localhost:27017");
 const birds = client.db("shore").collection("birds");
-await birds.insertOne({ name: "sandpiper", legs: 2 });
-console.log(await birds.findOne({ name: "sandpiper" }));
+await birds.insertOne({ name: "heron", legs: 2 });
+console.log(await birds.findOne({ name: "heron" }));
 await client.close();
 ```
 
@@ -59,20 +59,20 @@ nothing to install, and it loads nothing from the internet. [dashboard.md](docs/
 
 ### Or without a server
 
-SandpiperDB is also a library that keeps its data in a directory, as SQLite does in a file:
+KalkiDB is also a library that keeps its data in a directory, as SQLite does in a file:
 
 ```python
-import sandpiperdb
+import kalkidb
 
-client = sandpiperdb.Client("./data")
-client.shore.birds.insert_one({"name": "sandpiper", "legs": 2})
+client = kalkidb.Client("./data")
+client.shore.birds.insert_one({"name": "heron", "legs": 2})
 ```
 
 There are packages for Python, Node.js, Rust and C. [How to build and use them](docs/embedded.md)
 
 ### Try it with your own data
 
-Copy a database over from MongoDB, here with SandpiperDB on port 27018, then run your application's tests against the copy:
+Copy a database over from MongoDB, here with KalkiDB on port 27018, then run your application's tests against the copy:
 
 ```bash
 mongodump --uri mongodb://localhost:27017 --db shop --archive |
@@ -89,29 +89,29 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 | Use transactions and change streams | `--replSet rs0`, then run `rs.initiate()` once in `mongosh` |
 | Encrypt connections | `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`, and `--tlsAllowConnectionsWithoutCertificates` if clients have none |
 
-`sandpiperdb --help` lists them all.
+`kalkidb --help` lists them all.
 
 ## How fast, how small
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
-  <img alt="Reads by id per second: SandpiperDB 224,500, MongoDB 37,000, DocumentDB 13,600. Inserts per second: 196,600, 32,500 and 13,700. Own memory with 1 million documents: 10, 702 and 182 MB." src="docs/images/benchmark-light.svg">
+  <img alt="Reads by id per second: KalkiDB 224,500, MongoDB 37,000, DocumentDB 13,600. Inserts per second: 196,600, 32,500 and 13,700. Own memory with 1 million documents: 10, 702 and 182 MB." src="docs/images/benchmark-light.svg">
 </picture>
 
 MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the same machine, 1 million documents and 64 connections.
 
 - **You see the gain under load.** With a single connection, reads and inserts are twice as fast as MongoDB's, and behind one
   Node.js process the difference is small, because the driver is the bottleneck.
-- **Own memory leaves out the file cache.** SandpiperDB lets the operating system cache the data files. That counts as the
+- **Own memory leaves out the file cache.** KalkiDB lets the operating system cache the data files. That counts as the
   program's memory in some tools, but the system takes it back when another program needs it.
 
-Measured on 26 December 2026 with commit [`d0a6768`](https://github.com/vinitkumargoel/sandpiperdb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50). [All results and how they were measured](docs/benchmarks.md)
+Measured on 26 December 2026 with commit [`d0a6768`](https://github.com/vinitkumargoel/kalkidb/commit/d0a6768a39c9e8a72192f69d4fb7fddb9493ab50). [All results and how they were measured](docs/benchmarks.md)
 
 ### Or SQLite?
 
-As a library, SandpiperDB does the same job as SQLite. On one machine with 1 million documents, called from C:
+As a library, KalkiDB does the same job as SQLite. On one machine with 1 million documents, called from C:
 
-| Compared with SQLite 3.54.1 | SandpiperDB is |
+| Compared with SQLite 3.54.1 | KalkiDB is |
 | --- | --- |
 | Inserts and updates, one thread | **4 to 5 times as fast** |
 | Inserts and updates, four threads | **6 to 7 times as fast** |
@@ -163,7 +163,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [On a small server](docs/small-servers.md): 1 core and 1 GB, beside MongoDB, with the drawbacks of both
 - [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
-- [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
+- [KalkiDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
 - [Backups](docs/backups.md): copying the data while it is in use, restoring it, and undoing a mistake
 - [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Images and websites](docs/images-and-websites.md): keeping files, or a whole site, in the database
@@ -171,7 +171,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests
 - How it works inside: [transactions and replication](docs/replication.md), [sharding](docs/sharding.md)
 
-Found an answer that differs from MongoDB's? [Open an issue](https://github.com/vinitkumargoel/sandpiperdb/issues) with the command and both answers.
+Found an answer that differs from MongoDB's? [Open an issue](https://github.com/vinitkumargoel/kalkidb/issues) with the command and both answers.
 
 ## License
 

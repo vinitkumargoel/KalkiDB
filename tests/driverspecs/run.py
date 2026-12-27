@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the test suite of PyMongo, MongoDB's own driver for Python, on a real MongoDB and on SandpiperDB, and lists the tests that
+"""Runs the test suite of PyMongo, MongoDB's own driver for Python, on a real MongoDB and on KalkiDB, and lists the tests that
 only MongoDB passes. The suite holds the specification tests that all official drivers share.
 
   python3 tests/driverspecs/run.py                         # everything that talks to a server
@@ -59,7 +59,7 @@ class Server:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("files", nargs="*", help="names without test_ and .py"); ap.add_argument("--binary", default=f"{ROOT}/target/release/sandpiperdb"); ap.add_argument("--jobs", type=int, default=os.cpu_count())
+    ap.add_argument("files", nargs="*", help="names without test_ and .py"); ap.add_argument("--binary", default=f"{ROOT}/target/release/kalkidb"); ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--timeout", type=float, default=45); ap.add_argument("--json", help="write every result to this file"); ap.add_argument("--failed", help="run the files with failures in this result file")
     ap.add_argument("--again", action="store_true", help="run MongoDB again too"); ap.add_argument("--tmp", default="/dev/shm" if os.path.isdir("/dev/shm") else None)
     args = ap.parse_args(); args.source = source(); args.binary = os.path.abspath(args.binary); begin = time.time()

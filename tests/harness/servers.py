@@ -106,7 +106,7 @@ class Lab:
         p = Process(name, cmd, f"{self.home}/{next(self.numbers)}-{name}"); self.procs.append(p); return p
     def mongod(self, name, *more):
         return self.add(name, [*mongodb.program("mongod"), "--dbpath", "{data}", "--port", "{port}", "--bind_ip", "127.0.0.1", "--wiredTigerCacheSizeGB", "0.25", *more])
-    def sandpiper(self, name, *more):
+    def kalkidb(self, name, *more):
         """Ours, without the options that it doesn't know yet: cases that need them then show as missing."""
         if self.documentdb:
             p = DocumentDB(name, self.documentdb, f"{self.home}/{next(self.numbers)}-{name}", "--auth" in more, self.server_pem if "--tlsMode" in more else None); self.procs.append(p); return p
@@ -117,7 +117,7 @@ class Lab:
             i += n
         return self.add(name, [self.binary, "--dbpath", "{data}", "--port", "{port}", *known])
     def both(self, name, *more):
-        return self.sandpiper(f"ours-{name}", *more), self.mongod(f"mongodb-{name}", *more)
+        return self.kalkidb(f"ours-{name}", *more), self.mongod(f"mongodb-{name}", *more)
     def pair(self, on, lane=None):
         if (on, lane) not in self.pairs: 
             pair = self.pairs[on, lane] = getattr(self, "make_" + on)()
@@ -133,8 +133,8 @@ class Lab:
         pair = Pair(*self.both("testing", "--replSet", "rs", "--setParameter", "enableTestCommands=1")); initiate([pair.ours]); initiate([pair.real]); return pair
     def make_replset3(self):
         real = [self.mongod(f"mongodb-member{i}", "--replSet", "rs", "--oplogSize", "990") for i in range(3)]; initiate(real)
-        if "--replSet" not in self.flags: return Pair(self.sandpiper("ours-member"), real[0])
-        ours = [self.sandpiper(f"ours-member{i}", "--replSet", "rs", "--oplogSize", "990") for i in range(3)]
+        if "--replSet" not in self.flags: return Pair(self.kalkidb("ours-member"), real[0])
+        ours = [self.kalkidb(f"ours-member{i}", "--replSet", "rs", "--oplogSize", "990") for i in range(3)]
         try: initiate(ours)
         except SystemExit as e:   # not written yet: a set of one, and what needs others fails
             print(e, file=sys.stderr); initiate(ours[:1])
@@ -148,8 +148,8 @@ class Lab:
         for i, s in enumerate(shards): command(router, {"addShard": f"shard{i}/127.0.0.1:{s.port}"})
         return Pair(self.our_cluster(), router)
     def our_cluster(self):
-        config = self.sandpiper("ours-config", "--configsvr", "--replSet", "config"); initiate([config], "config", configsvr=True)
-        shards = [self.sandpiper(f"ours-shard{i}", "--shardsvr", "--replSet", f"shard{i}", "--setParameter", "orphanCleanupDelaySecs=1") for i in range(2)]
+        config = self.kalkidb("ours-config", "--configsvr", "--replSet", "config"); initiate([config], "config", configsvr=True)
+        shards = [self.kalkidb(f"ours-shard{i}", "--shardsvr", "--replSet", f"shard{i}", "--setParameter", "orphanCleanupDelaySecs=1") for i in range(2)]
         for i, s in enumerate(shards): initiate([s], f"shard{i}")
         router = self.add("ours-router", [self.binary, "--port", "{port}", "--configdb", f"config/127.0.0.1:{config.port}"])
         for i, s in enumerate(shards): command(router, {"addShard": f"shard{i}/127.0.0.1:{s.port}"})

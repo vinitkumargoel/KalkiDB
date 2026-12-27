@@ -1,4 +1,4 @@
-# Builds the Docker image and tests it. A tag such as v0.1.0 also publishes it, as ghcr.io/vinitkumargoel/sandpiperdb:0.1.0.
+# Builds the Docker image and tests it. A tag such as v0.1.0 also publishes it, as ghcr.io/vinitkumargoel/kalkidb:0.1.0.
 # docs/docker.md tells how to make a new version.
 name: image
 on:
@@ -30,7 +30,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/vinitkumargoel/sandpiperdb
+          images: ghcr.io/vinitkumargoel/kalkidb
           # 0.1.0, 0.1 and latest
           tags: |
             type=semver,pattern={{version}}
@@ -40,13 +40,13 @@ jobs:
         with:
           context: .
           load: true
-          tags: sandpiperdb:test
+          tags: kalkidb:test
           labels: ${{ steps.meta.outputs.labels }}
       - name: Test
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install -q pymongo
-          sudo "$RUNNER_TEMP/venv/bin/python" tests/image.py sandpiperdb:test
+          sudo "$RUNNER_TEMP/venv/bin/python" tests/image.py kalkidb:test
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: github.ref_type == 'tag'
         with:

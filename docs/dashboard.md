@@ -22,10 +22,10 @@ You sign in as a user of the database, and may do there what that user may do an
 - **In a container** or a script, name the first user in the environment. This turns on `--auth` as well:
 
   ```bash
-  SANDPIPERDB_ROOT_USERNAME=admin SANDPIPERDB_ROOT_PASSWORD_FILE=/run/secrets/db sandpiperdb --dbpath /data
+  KALKIDB_ROOT_USERNAME=admin KALKIDB_ROOT_PASSWORD_FILE=/run/secrets/db kalkidb --dbpath /data
   ```
 
-  `SANDPIPERDB_ROOT_PASSWORD` takes the password itself. Once there are users, these change nothing.
+  `KALKIDB_ROOT_PASSWORD` takes the password itself. Once there are users, these change nothing.
 
 A sign-in lasts 12 hours, and ends when the password changes, the user is dropped or the server restarts. After five wrong passwords, that
 address waits a minute.
@@ -35,7 +35,7 @@ address waits a minute.
 Opening it needs `--auth`; the server refuses to start otherwise:
 
 ```bash
-sandpiperdb --auth --dashboard 0.0.0.0:28017
+kalkidb --auth --dashboard 0.0.0.0:28017
 ```
 
 With `--tlsMode` and a certificate, the dashboard takes `https` too, and with `requireTLS` nothing else. Browsers need no certificate of

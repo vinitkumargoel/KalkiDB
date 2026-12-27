@@ -44,7 +44,7 @@ def file(name, text):
 
 def alone():
     password = file("password", "s3cret\n")
-    root = ["-e", "SANDPIPERDB_ROOT_USERNAME=admin", "-e", "SANDPIPERDB_ROOT_PASSWORD_FILE=/run/secrets/db", "-v", f"{password}:/run/secrets/db:ro"]
+    root = ["-e", "KALKIDB_ROOT_USERNAME=admin", "-e", "KALKIDB_ROOT_PASSWORD_FILE=/run/secrets/db", "-v", f"{password}:/run/secrets/db:ro"]
     name, p = run("one", "--dashboard", "0.0.0.0:28017", opts=root)
     db = client(p)
     db.shop.birds.insert_many([{"_id": i, "text": "x" * 100} for i in range(20000)])
@@ -61,7 +61,7 @@ def alone():
     check("it does not run as root", c["Config"]["User"] == "65532:65532")
     check("it becomes healthy", until(lambda: state(name)["Health"]["Status"] == "healthy", 20), state(name)["Health"])
     docker("kill", "-s", "STOP", name)
-    r = docker("exec", name, "/usr/bin/sandpiperdb-health", ok=False)
+    r = docker("exec", name, "/usr/bin/kalkidb-health", ok=False)
     check("a server that hangs is not healthy", r.returncode == 1, r)
     docker("kill", "-s", "CONT", name)
     docker("kill", name)
@@ -90,7 +90,7 @@ def alone():
     docker("rm", "-f", name)
     name = f"{tag}-back"
     names.add(name)
-    docker("run", "-d", "--name", name, *HARD, "-p", "127.0.0.1::27017", "-v", f"{tag}-one:/data", "--entrypoint", "/usr/bin/sandpiperdb",
+    docker("run", "-d", "--name", name, *HARD, "-p", "127.0.0.1::27017", "-v", f"{tag}-one:/data", "--entrypoint", "/usr/bin/kalkidb",
            image, "--dbpath", "/data/backup-a", "--bind_ip", "0.0.0.0", "--auth")
     check("a backup starts as a server of its own", client(port(name)).shop.birds.count_documents({}) == 20000)
 
@@ -99,7 +99,7 @@ def encrypted():
                     "-keyout", f"{work}/k", "-out", f"{work}/ca.pem"], check=True, capture_output=True)
     pem = file("server.pem", open(f"{work}/k").read() + open(f"{work}/ca.pem").read())
     name, p = run("tls", "--tlsMode", "requireTLS", "--tlsCertificateKeyFile", "/run/secrets/pem", "--tlsCAFile", "/run/secrets/pem", "--tlsAllowConnectionsWithoutCertificates",
-                  opts=["-e", "SANDPIPERDB_ROOT_USERNAME=admin", "-e", "SANDPIPERDB_ROOT_PASSWORD=s3cret", "-v", f"{pem}:/run/secrets/pem:ro"])
+                  opts=["-e", "KALKIDB_ROOT_USERNAME=admin", "-e", "KALKIDB_ROOT_PASSWORD=s3cret", "-v", f"{pem}:/run/secrets/pem:ro"])
     check("TLS works", client(p, tls=True, tlsCAFile=f"{work}/ca.pem").admin.command("ping")["ok"] == 1)
     check("and is healthy too", until(lambda: state(name)["Health"]["Status"] == "healthy", 20), state(name)["Health"])
 

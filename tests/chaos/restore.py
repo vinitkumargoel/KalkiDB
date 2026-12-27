@@ -1,4 +1,4 @@
-"""Mistakes undone with `sandpiperdb restore`: the data must be exactly what it was, whatever went on around the backups."""
+"""Mistakes undone with `kalkidb restore`: the data must be exactly what it was, whatever went on around the backups."""
 import os
 import random
 import shutil

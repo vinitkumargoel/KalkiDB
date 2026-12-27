@@ -18,7 +18,7 @@ What to know before you move an application over. [compatibility.md](compatibili
   folder, in a file `<number>.idx` for each collection of 10,000 documents or 64 MB or more, so that a start need not build them again. When the data is
   larger than memory, collections from 100 documents on have such a file.
 - **A start still reads and checks all data**, so it takes longer as the data grows: 0.6 seconds for 3 million documents (0.9 GB, in the system's cache)
-  with three extra indexes. It takes 4.5 seconds when it has to build them. That is so on the first start of another version of SandpiperDB, after
+  with three extra indexes. It takes 4.5 seconds when it has to build them. That is so on the first start of another version of KalkiDB, after
   most documents of a collection changed shortly before a crash, after a power cut or a rollback took the newest changes, and when a file is missing
   or damaged. Geo indexes are always built.
 - **On a hard disk** a start takes as long as reading all data does, about 10 seconds for each GB. When the indexes have to be built and the data is
@@ -64,7 +64,7 @@ What to know before you move an application over. [compatibility.md](compatibili
 - At most 512 GB of data files.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they
   need, and a version that doesn't know them refuses to start, says so, and leaves the data as it is.
-  Versions from before December 27, 2026 open older data only until a newer version has written to it. They then say that a file "is not a SandpiperDB segment".
+  Versions from before December 27, 2026 open older data only until a newer version has written to it. They then say that a file is not one of theirs.
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
   database alone loses nothing that was answered. When the disk can't keep up and a flush takes longer than 250 ms, all writes wait for the disk,
   so that a power cut takes a second or two at most and not all that has piled up. A program that uses the library has to use `j: true` for that.
@@ -99,7 +99,7 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
 - **Names of collections:** a user who may list databases or collections, but not read them, can also use `$listCatalog` and `$listClusterCatalog`, for which MongoDB
   asks for more rights. They show names and options, never documents.
 - **An index can serve a query that leaves out its first field.** With an index on `{status: 1, day: 1}` and a filter on `day` alone, MongoDB reads
-  the whole collection. SandpiperDB looks up the day under each status when there are few of them: at most one for every 1,024 documents, and never more
+  the whole collection. KalkiDB looks up the day under each status when there are few of them: at most one for every 1,024 documents, and never more
   than 1,000. `explain` then shows an `IXSCAN` with `[MinKey, MaxKey]` for `status` and the bounds of `day`, and without a sort the documents come in the
   order of that index. Collections of fewer than 1,000 documents and capped ones are read as in MongoDB. A hint of `{$natural: 1}` asks for the scan.
 - **An index can serve a sort by more fields than it has.** For the first documents by `{ts: 1, _id: 1}`, an index on `ts` is read until enough are found and

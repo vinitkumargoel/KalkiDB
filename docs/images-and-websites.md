@@ -1,6 +1,6 @@
 # Images and websites
 
-You can keep images, films and all the content of a website in SandpiperDB. This page says how to lay them out, what limits there are, and
+You can keep images, films and all the content of a website in KalkiDB. This page says how to lay them out, what limits there are, and
 what a small server with a hard disk can do.
 
 ## What goes where
@@ -67,7 +67,7 @@ A full disk refuses new files, while reads and deletes go on. In our test upload
 ## Restarts
 
 A start reads and checks all data, and nobody is served meanwhile. On a hard disk that is about 14 seconds for each GB with large files in it, and an
-SSD is several times faster. The indexes are saved, so they need not be built from the images again. They do have to be built after an update of SandpiperDB, and the
+SSD is several times faster. The indexes are saved, so they need not be built from the images again. They do have to be built after an update of KalkiDB, and the
 first start then takes two to three times as long, so do that at a quiet time.
 
 If a minute is too long for your site, use a [replica set](replication.md): with three members, the others serve while one restarts.

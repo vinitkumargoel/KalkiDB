@@ -34,7 +34,7 @@ class Server:
         self.begun = time.time()
         with open(self.log, "ab") as log:
             self.p = subprocess.Popen([binary, "--port", str(port), "--dbpath", d, "--dashboard", "off", *more, *args], stdout=log, stderr=log,
-                                      env={**os.environ, **({} if member else {"SANDPIPERDB_ROOT_USERNAME": "admin", "SANDPIPERDB_ROOT_PASSWORD": "s3cret"})})
+                                      env={**os.environ, **({} if member else {"KALKIDB_ROOT_USERNAME": "admin", "KALKIDB_ROOT_PASSWORD": "s3cret"})})
         running.append(self.p)
         self.c = self.client()
         end = time.time() + 60

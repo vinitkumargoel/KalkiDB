@@ -10,7 +10,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// The first step of a sign-in as a user who isn't there, as an OP_MSG. Anyone may send it, and unlike hello it looks into the
 /// catalog of the database, so a server that has locked itself out of its data does not answer.
 fn question() -> Vec<u8> {
-    const SAYS: &[u8] = b"n,,n=health,r=sandpiperdb-health";
+    const SAYS: &[u8] = b"n,,n=health,r=kalkidb-health";
     let mut doc = b"\x10saslStart\0\x01\0\0\0\x02mechanism\0\x0e\0\0\0SCRAM-SHA-256\0\x05payload\0".to_vec();
     doc.extend((SAYS.len() as u32).to_le_bytes());
     doc.push(0);
@@ -37,7 +37,7 @@ fn ask(port: u16) -> std::io::Result<()> {
 }
 fn main() -> ExitCode {
     let port = std::env::args().nth(1).map_or(Ok(27017), |p| p.parse());
-    match port.map_err(|_| "usage: sandpiperdb-health [port]".to_string()).and_then(|p| ask(p).map_err(|e| format!("no answer on port {p}: {e}"))) {
+    match port.map_err(|_| "usage: kalkidb-health [port]".to_string()).and_then(|p| ask(p).map_err(|e| format!("no answer on port {p}: {e}"))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(m) => {
             eprintln!("{m}");

@@ -74,7 +74,7 @@ def remember(suite, who, tests):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__); p.add_argument("suite", choices=("drivers", "ferretdb")); p.add_argument("path", nargs="*", help="files or directories of the driver tests")
-    p.add_argument("--binary", default=f"{HERE}/../../target/release/sandpiperdb"); p.add_argument("--only", help="tests whose name matches: pytest's -k or Go's -test.run"); p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--binary", default=f"{HERE}/../../target/release/kalkidb"); p.add_argument("--only", help="tests whose name matches: pytest's -k or Go's -test.run"); p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--mongodb", action="store_true", help="run them on MongoDB, to see what fails there too"); p.add_argument("--alone", action="store_true", help="a server that is no replica set, for the driver tests")
     p.add_argument("--remember", action="store_true", help="write what failed to known.txt"); p.add_argument("--verbose", action="store_true", help="show why they failed")
     a = p.parse_args(); begun = time.time(); who = "mongodb" if a.mongodb else "ours"
@@ -85,7 +85,7 @@ def main():
         # the tests make tens of thousands of collections, and MongoDB stops for good when it can open no more files
         idle = ["--wiredTigerEngineConfigString", "file_manager=(close_idle_time=3,close_scan_interval=1,close_handle_minimum=100)", "--setParameter", "minSnapshotHistoryWindowInSeconds=0", "--syncdelay", "5"]
         real = lab.mongod("mongodb", *sets, *idle) if a.mongodb or a.suite == "ferretdb" else None
-        server = real if a.mongodb else lab.sandpiper("ours", *sets)
+        server = real if a.mongodb else lab.kalkidb("ours", *sets)
         if sets: initiate([server])
         with tempfile.TemporaryDirectory(dir=lab.home) as home: got = globals()[a.suite](a, server, real, home)
         crashed = [p.name for p in lab.procs if p.proc.poll() is not None]

@@ -32,5 +32,5 @@ fn main() {
     }
     add(std::env::var("TARGET").unwrap().as_bytes());
     add(&[std::env::var_os("CARGO_FEATURE_GEO_SCAN").is_some() as u8]);
-    println!("cargo:rustc-env=SANDPIPERDB_SOURCE={h}");
+    println!("cargo:rustc-env=KALKIDB_SOURCE={h}");
 }

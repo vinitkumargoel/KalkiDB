@@ -1,4 +1,4 @@
-"""The functions of sandpiperdb.h. ctypes lets other threads run while one of them is at work, except for short commands: giving Python's lock
+"""The functions of kalkidb.h. ctypes lets other threads run while one of them is at work, except for short commands: giving Python's lock
 away and getting it back takes longer than they do, and much longer when other threads want it."""
 from __future__ import annotations
 
@@ -31,15 +31,15 @@ class Reply(ctypes.Structure):
 
 
 def _find() -> str:
-    given = os.environ.get("SANDPIPERDB_LIBRARY")
+    given = os.environ.get("KALKIDB_LIBRARY")
     if given:
         return given
     here = pathlib.Path(__file__).resolve().parent
-    # the second one: the repository itself, after `cargo build --release -p sandpiperdb-library`
-    for path in (here / "libsandpiperdb.so", here.parent.parent.parent / "target/release/libsandpiperdb.so"):
+    # the second one: the repository itself, after `cargo build --release -p kalkidb-library`
+    for path in (here / "libkalkidb.so", here.parent.parent.parent / "target/release/libkalkidb.so"):
         if path.exists():
             return str(path)
-    raise ImportError("libsandpiperdb.so is not in the package; SANDPIPERDB_LIBRARY can say where it is")
+    raise ImportError("libkalkidb.so is not in the package; KALKIDB_LIBRARY can say where it is")
 
 
 _lib = ctypes.CDLL(_find())
@@ -51,17 +51,17 @@ def _function(name: str, result, *args, lib=_lib):
     return f
 
 
-_open = _function("sandpiperdb_open", c_int, c_char_p, c_int, POINTER(c_void_p), c_char_p, c_size_t)
-_call = _function("sandpiperdb_call", c_int, c_void_p, c_char_p, c_size_t, c_char_p, c_char_p, c_size_t, c_int, POINTER(Reply))
+_open = _function("kalkidb_open", c_int, c_char_p, c_int, POINTER(c_void_p), c_char_p, c_size_t)
+_call = _function("kalkidb_call", c_int, c_void_p, c_char_p, c_size_t, c_char_p, c_char_p, c_size_t, c_int, POINTER(Reply))
 # the same with the lock held, for the flag BRIEF; where Python has no such lock there is nothing to win
-_brief = _function("sandpiperdb_call", _call.restype, *_call.argtypes, lib=ctypes.PyDLL(_lib._name)) if getattr(sys, "_is_gil_enabled", lambda: True)() else None
-_flush = _function("sandpiperdb_flush", c_int, c_void_p)
-_close = _function("sandpiperdb_close", None, c_void_p)
-_free = _function("sandpiperdb_free", None, c_void_p)
-_free_reply = _function("sandpiperdb_reply_free", None, POINTER(Reply))
-_version = _function("sandpiperdb_version", c_char_p)
+_brief = _function("kalkidb_call", _call.restype, *_call.argtypes, lib=ctypes.PyDLL(_lib._name)) if getattr(sys, "_is_gil_enabled", lambda: True)() else None
+_flush = _function("kalkidb_flush", c_int, c_void_p)
+_close = _function("kalkidb_close", None, c_void_p)
+_free = _function("kalkidb_free", None, c_void_p)
+_free_reply = _function("kalkidb_reply_free", None, POINTER(Reply))
+_version = _function("kalkidb_version", c_char_p)
 _HEAR = ctypes.CFUNCTYPE(None, c_void_p, c_char_p)
-_log = _function("sandpiperdb_log", None, _HEAR, c_void_p)
+_log = _function("kalkidb_log", None, _HEAR, c_void_p)
 
 
 class Handle:
@@ -91,7 +91,7 @@ class Handle:
                 # what the reply promises is not true; the next one says why
                 _call(self._db, PING, len(PING), None, None, 0, 0, ref)
         elif did:
-            raise RuntimeError("the library failed; this is a bug in SandpiperDB")
+            raise RuntimeError("the library failed; this is a bug in KalkiDB")
         answer = string_at(reply.data, reply.length)
         self._local.reply = reply
         return answer

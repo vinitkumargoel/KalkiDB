@@ -477,12 +477,12 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     put("metrics/ttl/passes", event(Event::TtlPass) as i64);
     put("metrics/ttl/deletedDocuments", event(Event::TtlDeleted) as i64);
     let (used, live) = srv.db.log.usage(&[]);
-    put("sandpiperdb/logBytes", used as i64);
-    put("sandpiperdb/liveBytes", live as i64);
-    put("sandpiperdb/segmentsCleaned", srv.db.cleaned.load(Relaxed) as i64);
-    put("sandpiperdb/segmentsCompressed", srv.db.log.shrunk.load(Relaxed) as i64);
-    put("sandpiperdb/flushes", srv.db.log.fsyncs.load(Relaxed) as i64);
-    put("sandpiperdb/openCursors", open.len() as i64);
+    put("kalkidb/logBytes", used as i64);
+    put("kalkidb/liveBytes", live as i64);
+    put("kalkidb/segmentsCleaned", srv.db.cleaned.load(Relaxed) as i64);
+    put("kalkidb/segmentsCompressed", srv.db.log.shrunk.load(Relaxed) as i64);
+    put("kalkidb/flushes", srv.db.log.fsyncs.load(Relaxed) as i64);
+    put("kalkidb/openCursors", open.len() as i64);
     let (sessions, open, idle) = srv.db.sessions.count();
     put("logicalSessionRecordCache/activeSessionsCount", crate::seen::sessions() as i64);
     put("logicalSessionRecordCache/sessionCatalogSize", sessions as i64);
@@ -525,7 +525,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         x.end(d);
         v.insert("metrics/apiVersions", V::new(DOC, &x));
     }
-    v.insert("storageEngine/name", V::str("sandpiperdb"));
+    v.insert("storageEngine/name", V::str("kalkidb"));
     v.insert("storageEngine/persistent", V::bool(true));
     for (k, n) in ["querySettings/count", "querySettings/size", "querySettings/rejectCount"].into_iter().zip(crate::state::count_settings()) {
         v.insert(k, V::i64(n));
@@ -557,7 +557,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     x.i64("<UNKNOWN>", EVENTS[Event::UnknownCommand as usize].load(Relaxed) as i64);
     x.end(d);
     v.insert("metrics/commands", V::new(DOC, &x));
-    for (k, put) in [("sandpiperdb/waits", crate::waits::put_totals as fn(&mut Vec<u8>)), ("sandpiperdb/internalWork", crate::waits::put_work)] {
+    for (k, put) in [("kalkidb/waits", crate::waits::put_totals as fn(&mut Vec<u8>)), ("kalkidb/internalWork", crate::waits::put_work)] {
         let mut x = vec![];
         let d = x.begin();
         put(&mut x);

@@ -419,7 +419,7 @@ type Known = ((String, String), [u8; 16]);
 impl Web {
     /// Browsers send cookies to every port of a machine, so each server needs a name of its own.
     fn cookie(&self) -> String {
-        format!("sandpiperdb_{}", self.port)
+        format!("kalkidb_{}", self.port)
     }
     /// The user whom this cookie belongs to.
     fn who(&self, cookies: &str) -> Option<Known> {
@@ -601,7 +601,7 @@ fn session(srv: &Server, addr: &str, client: IpAddr, server: IpAddr, user: Optio
     let about = ABOUT.get_or_init(|| {
         crate::oplog::doc(|o| {
             let a = o.begin_el(DOC, b"application");
-            o.str("name", "SandpiperDB dashboard");
+            o.str("name", "KalkiDB dashboard");
             o.end(a);
         })
     });

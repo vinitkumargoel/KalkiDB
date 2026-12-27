@@ -1,7 +1,7 @@
-//! SandpiperDB inside your program: MongoDB's queries on a local directory, without a server.
+//! KalkiDB inside your program: MongoDB's queries on a local directory, without a server.
 //!
 //! ```
-//! use sandpiperdb_embedded::{Client, bson::doc};
+//! use kalkidb_embedded::{Client, bson::doc};
 //! use serde::{Deserialize, Serialize};
 //!
 //! #[derive(Serialize, Deserialize)]
@@ -9,10 +9,10 @@
 //!     name: String,
 //!     legs: i32,
 //! }
-//! # let dir = std::env::temp_dir().join(format!("sandpiperdb-doc-{}", std::process::id()));
+//! # let dir = std::env::temp_dir().join(format!("kalkidb-doc-{}", std::process::id()));
 //! let client = Client::open(&dir)?;
 //! let birds = client.database("shore").collection::<Bird>("birds");
-//! birds.insert_one(&Bird { name: "sandpiper".into(), legs: 2 })?;
+//! birds.insert_one(&Bird { name: "heron".into(), legs: 2 })?;
 //! for bird in birds.find(doc! { "legs": 2 }).sort(doc! { "name": 1 }).run()? {
 //!     println!("{}", bird?.name);
 //! }
@@ -24,7 +24,7 @@
 //! `spawn_blocking`. A [`Client`] and what comes from it can be cloned, and used by any number of threads.
 pub use bson;
 use bson::{Bson, Document, RawDocument, doc, oid::ObjectId};
-use sandpiperdb_engine::embed;
+use kalkidb_engine::embed;
 use serde::{Serialize, de::DeserializeOwned};
 use std::cell::RefCell;
 use std::marker::PhantomData;

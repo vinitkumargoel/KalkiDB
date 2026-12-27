@@ -147,7 +147,7 @@ async function pollTop() {
   D.hot = all.sort((a, b) => b.time - a.time).slice(0, 6).map(h => ({ ...h, share: 100 * h.time / sum }));
 }
 async function pollConns() {
-  D.conns = await list("admin", { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true, idleConnections: true } }, { $match: { client: { $exists: true }, appName: { $ne: "SandpiperDB dashboard" } } },
+  D.conns = await list("admin", { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true, idleConnections: true } }, { $match: { client: { $exists: true }, appName: { $ne: "KalkiDB dashboard" } } },
     { $group: { _id: { app: "$appName", driver: "$clientMetadata.driver.name", version: "$clientMetadata.driver.version", user: { $first: "$effectiveUsers.user" }, from: { $first: { $getField: { field: "captures", input: { $regexFind: { input: "$client", regex: "^(.*):[0-9]+$" } } } } } }, n: { $sum: 1 } } },
     { $sort: { n: -1 } }, { $limit: 100 }], cursor: { batchSize: 100 } });
 }
@@ -331,7 +331,7 @@ const V = {
       const [all, host, opts, disk, log, tls] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, may(look("admin", { getLog: "global" })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null]);
       Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, log: log?.log.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean).reverse() });
     },
-    html: () => head("Server", `SandpiperDB ${esc(ME.version)}, speaks the MongoDB 9.0 protocol`)
+    html: () => head("Server", `KalkiDB ${esc(ME.version)}, speaks the MongoDB 9.0 protocol`)
       + `<div class="two"><section><h2>This server</h2>${facts([["Address", esc(address())], D.opts && ["Data folder", esc(D.opts.parsed.storage?.dbPath || "")], D.disk && ["Disk", `${D.used != null ? `${size(D.used)} used by the database, ` : ""}${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} free of ${size(D.disk.fsTotalSize)}`], D.host && ["Machine", `${many(D.host.system.numCores, "core")}, ${size(Number(D.host.system.memLimitMB) * 1048576)} of memory, ${esc(D.host.os.name)} ${esc(D.host.os.version)}`],
         ["Sign-in", ME.auth ? state("ok", "Required") : state("warn", "Off: start with --auth to require it")], ["Encryption", ME.tls ? state("ok", D.tls?.SSLServerCertificateExpirationDate ? `On, certificate valid until ${D.tls.SSLServerCertificateExpirationDate.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}` : "On") : '<span class="help">Off</span>']])}${D.host ? "" : `<p class="help">Your user may see no more than this.</p>`}</section>
 <section><h2>Back up and restore</h2><p class="help">Run these on any machine that has MongoDB's tools.${ME.auth ? " They ask for the password." : ""}</p>${copy(`mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}${copy(`mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</section></div>
@@ -355,7 +355,7 @@ async function loadReplication() {
   if (first?.length && last?.length) D.oplog = { secs: secs(last) - secs(first), stats };
 }
 function replication() {
-  if (!ME.set) return head("Replication", "This server is not in a replica set.") + `<p>A replica set keeps the same data on several servers, so that one can fail. Transactions and change streams need one too, if only of one member.</p><section><h2>Start one</h2>${copy("sandpiperdb --replSet rs0 …")}<p class="help">Add --replSet to the options that this server is started with, then run this once in mongosh:</p>${copy("rs.initiate()")}</section>`;
+  if (!ME.set) return head("Replication", "This server is not in a replica set.") + `<p>A replica set keeps the same data on several servers, so that one can fail. Transactions and change streams need one too, if only of one member.</p><section><h2>Start one</h2>${copy("kalkidb --replSet rs0 …")}<p class="help">Add --replSet to the options that this server is started with, then run this once in mongosh:</p>${copy("rs.initiate()")}</section>`;
   const r = D.set;
   if (!r) return head("Replication", `Replica set ${esc(ME.set)}`, btn("reload", "Refresh")) + (D.fresh ? `<p>This server knows the set's name, but not yet its members. Run this once in mongosh, on one member:</p>${copy("rs.initiate()")}` : "");
   const first = r.members.find(m => m.stateStr === "PRIMARY"), ill = r.members.filter(m => m.health !== 1 && !m.self).length;
@@ -413,7 +413,7 @@ const cell = v => {
 
 // ---- the door ----
 const here = () => /^(localhost|127\..*|\[::1\])$/.test(location.hostname);
-const door = () => { const first = ME.first; return `<div class="door"><div class="brand"><img src="logo.svg" alt="SandpiperDB"></div><div><form data-form="${first ? "first" : "signin"}"><div><h1>${first ? "Create the first user" : "Sign in"}</h1><p class="help">${first ? "This database has no users yet. The first one may do everything, here and in mongosh." : esc(location.host)}</p></div>
+const door = () => { const first = ME.first; return `<div class="door"><div class="brand"><img src="logo.svg" alt="KalkiDB"></div><div><form data-form="${first ? "first" : "signin"}"><div><h1>${first ? "Create the first user" : "Sign in"}</h1><p class="help">${first ? "This database has no users yet. The first one may do everything, here and in mongosh." : esc(location.host)}</p></div>
 ${location.protocol === "http:" && !here() ? alert("<b>This connection isn't encrypted.</b> Others on the network could read your password. Start the server with --tlsMode, or come through an SSH tunnel.", "warn") : ""}
 <label>Username<input name="user" autocomplete="username" ${first ? 'value="admin"' : ""} required autofocus></label><label>Password<input name="pwd" type="password" autocomplete="${first ? "new-password" : "current-password"}" ${first ? 'minlength="12"' : ""} required>${first ? '<span class="help">At least 12 characters.</span>' : ""}</label><p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button><p class="help">${first ? "Only a browser on the server's own machine sees this page." : "Use the name and password of any database user. You see what that user may see."}</p></form></div></div>` };
 
@@ -425,10 +425,10 @@ let turn = 0;
 function draw(keep = true) {
   const app = $("#app"), y = scrollY, w = where();
   closeSide();
-  if (!inside()) { document.title = "Sign in · SandpiperDB"; app.innerHTML = ME.auth ? door() : `<main>${alert(esc(ME.failed || "Loading."), ME.failed ? "bad" : "info")}</main>`; return }
-  document.title = `${NAV[w]} · SandpiperDB`;
+  if (!inside()) { document.title = "Sign in · KalkiDB"; app.innerHTML = ME.auth ? door() : `<main>${alert(esc(ME.failed || "Loading."), ME.failed ? "bad" : "info")}</main>`; return }
+  document.title = `${NAV[w]} · KalkiDB`;
   const body = D.fail ? head(NAV[w]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : head(NAV[w], "Loading.");
-  app.innerHTML = `<div class="shell"><header class="nav"><div><img src="logo.svg" alt="SandpiperDB"><button type="button" id="menu" data-act="menu" aria-expanded="false">Menu</button><nav class="links" aria-label="Main">${Object.entries(NAV).map(([k, t]) => `<a href="#${k}" ${k === w ? 'aria-current="page"' : ""}>${t}${k === "slow-queries" && missing().length ? `<span>${missing().length}</span>` : ""}</a>`).join("")}</nav><div class="who">${ME.auth ? `<span>Signed in as <b>${esc(ME.user)}</b></span>${btn("signout", "Sign out", "link")}` : "<span>No sign-in required</span>"}</div></div></header><main>${body}</main></div>`;
+  app.innerHTML = `<div class="shell"><header class="nav"><div><img src="logo.svg" alt="KalkiDB"><button type="button" id="menu" data-act="menu" aria-expanded="false">Menu</button><nav class="links" aria-label="Main">${Object.entries(NAV).map(([k, t]) => `<a href="#${k}" ${k === w ? 'aria-current="page"' : ""}>${t}${k === "slow-queries" && missing().length ? `<span>${missing().length}</span>` : ""}</a>`).join("")}</nav><div class="who">${ME.auth ? `<span>Signed in as <b>${esc(ME.user)}</b></span>${btn("signout", "Sign out", "link")}` : "<span>No sign-in required</span>"}</div></div></header><main>${body}</main></div>`;
   finish(app);
   scrollTo(0, keep ? y : 0);
 }

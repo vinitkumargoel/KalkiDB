@@ -4,7 +4,7 @@ There are two ways to back up a server while it is in use:
 
 | | `createBackup` | `mongodump` |
 | --- | --- | --- |
-| What you get | a copy of the data directory | the documents and index definitions, for SandpiperDB or MongoDB |
+| What you get | a copy of the data directory | the documents and index definitions, for KalkiDB or MongoDB |
 | Speed | milliseconds, whatever the size | reads every document |
 | Holds | the whole server at one moment | what each collection held when its turn came |
 | Restoring | start a server on it | `mongorestore` into a running server |
@@ -37,7 +37,7 @@ Copy the backup and start a server on the copy:
 
 ```bash
 cp -r /data/backup-monday /data/restored
-sandpiperdb --dbpath /data/restored
+kalkidb --dbpath /data/restored
 ```
 
 You can also start on the backup itself. The server then goes on writing there, so it is no longer a backup.
@@ -47,7 +47,7 @@ network, start it on a backup of another member and add it with `rs.add()`.
 
 ## Undoing a mistake
 
-Someone dropped a collection, or an update hit every document. `sandpiperdb restore` makes a new data directory with the data as it was just before
+Someone dropped a collection, or an update hit every document. `kalkidb restore` makes a new data directory with the data as it was just before
 that. It takes a backup from before the mistake and applies the changes made after it, up to the moment you name. This needs a server that runs
 with `--replSet`, if only as a set of one member, because only then does it keep a log of changes.
 
@@ -68,7 +68,7 @@ db.getSiblingDB("local").oplog.rs.find({ op: "d", ns: "shop.orders" })          
 **3. Restore.** Changes from the moment on are left out, so give the `ts` of the mistake itself as `t:i`, or a time with its zone:
 
 ```bash
-sandpiperdb restore --backup /data/backup-monday --changes /data/backup-now \
+kalkidb restore --backup /data/backup-monday --changes /data/backup-now \
   --before 1798293900:3 --dbpath /data/restored        # or --before 2026-12-26T14:05:00+05:30
 ```
 
@@ -78,7 +78,7 @@ leaves no directory behind.
 **4. Look at the result and use it.** Start a server of its own on it, with another port:
 
 ```bash
-sandpiperdb --dbpath /data/restored --port 27117 --replSet rs0     # then rs.initiate() in mongosh
+kalkidb --dbpath /data/restored --port 27117 --replSet rs0     # then rs.initiate() in mongosh
 ```
 
 What was written after the mistake is not in it. So you often want to copy back only what was lost, for example a dropped collection:
