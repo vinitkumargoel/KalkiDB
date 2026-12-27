@@ -594,8 +594,7 @@ def operations_of_one_bulk_write_go_together(cx):
     c, router = rs.client(w="majority"), rs.routers[0]
     two_shards(rs, c, "app.b")
     names, on = ("app.b", "app.u"), [s.primary().client() for s in rs.sets[:2]]
-    # read twice, since what a thread counted is missing for a moment when it ends
-    received = lambda: max(sum(s.admin.command("serverStatus")["metrics"]["commands"][k]["total"] for s in on for k in ("update", "delete")) for _ in range(2))
+    received = lambda: sum(s.admin.command("serverStatus")["metrics"]["commands"][k]["total"] for s in on for k in ("update", "delete"))
     see = lambda: {(n, d["k"], d["_id"], d["v"]) for n in names for d in c.app[n[4:]].find()}
     up = lambda k, u={"$inc": {"v": 1}}, at=0, **more: {"update": at, "filter": {"k": k}, "updateMods": u, **more}
     gone = lambda k, **more: {"delete": 0, "filter": {"k": k}, **more}
