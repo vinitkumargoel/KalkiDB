@@ -37,6 +37,9 @@ pub mod repair;
 const PATIENCE: Duration = Duration::from_millis(2);
 /// Bytes of markers for deleted documents that are not worth a look at how many of them are needed.
 const MARKERS: u64 = 4 << 20;
+/// After so many segments in a row whose cleaning gained nothing, the cleaner rests for so long.
+const VAIN: u32 = 16;
+const REST: Duration = Duration::from_secs(60);
 /// How long a job of many steps waits for others to have their turn before it goes on.
 const TURN: Duration = Duration::from_millis(100);
 /// How long one such step may keep a collection locked, about.
@@ -702,6 +705,8 @@ pub struct Db {
     dropped: Mutex<Vec<Arc<Coll>>>,
     /// Segments with documents of those, which cannot be emptied before they are accounted for.
     stuck: Mutex<Vec<usize>>,
+    /// Cleaning went on and on and gained nothing: until when to leave it.
+    rest: Mutex<Option<Instant>>,
     /// Names that collections had, and until when, as long as a snapshot may ask for them.
     pub moved: Mutex<Vec<(String, u64)>>,
     pub profiles: RwLock<HashMap<String, Profile>>,
@@ -937,6 +942,7 @@ impl Db {
             window: Default::default(),
             dropped: Mutex::default(),
             stuck: Mutex::default(),
+            rest: Mutex::default(),
             moved: Mutex::default(),
             profiles: RwLock::default(),
             profiling: AtomicBool::new(false),
@@ -1522,18 +1528,22 @@ impl Db {
 
     /// Accounts for dropped collections, then rewrites the emptiest segments while a third of the space is dead.
     pub fn tidy(&self) -> Res<()> {
+        self.tidy_for(Duration::MAX).map(|_| ())
+    }
+    /// The same for about so long, for a thread that has other things to do. Is there more to clean?
+    pub fn tidy_for(&self, most: Duration) -> Res<bool> {
         let _busy = self.tidying.lock().unwrap();
         fail::check()?;
-        if gate::shut() { Ok(()) } else { gate::free(|| self.tidy_up()) }
+        if gate::shut() { Ok(false) } else { gate::free(|| self.tidy_up(most)) }
     }
     /// The same for a server that stops, if it has damage: once nothing uses that any more it can go, and else would keep the server
     /// from starting again.
     pub fn mend(&self) -> Res<()> {
         if self.hurt.lock().unwrap().is_empty() { Ok(()) } else { self.tidy() }
     }
-    fn tidy_up(&self) -> Res<()> {
+    fn tidy_up(&self, most: Duration) -> Res<bool> {
         if self.log.gone() {
-            return Ok(());
+            return Ok(false);
         }
         let gone: Vec<Arc<Coll>> = {
             let oldest = self.log.oldest();
@@ -1583,12 +1593,30 @@ impl Db {
         if !self.log.replicated() && self.healed(self.log.active_slot()) == Some(true) {
             self.log.turn()?;
         }
+        let start = Instant::now();
+        let mut rest = self.rest.lock().unwrap();
+        if rest.is_some_and(|t| t > start) {
+            return Ok(false);
+        }
+        *rest = None;
+        let mut vain = 0;
         while let Some(slot) = self.victim(&stuck) {
+            let (used, before) = (self.log.segs[slot].used.load(Relaxed) as u64, self.log.written());
             if !self.clean(slot)? {
                 stuck.push(slot);
             }
+            // What victim() takes for waste may turn out to be needed. Copying that round and round would never end. (what others
+            // write meanwhile counts too, so it takes several in a row)
+            vain = if self.log.written() - before < used / 10 * 9 { 0 } else { vain + 1 };
+            if vain == VAIN {
+                *rest = Some(Instant::now() + REST);
+                return Ok(false);
+            }
+            if start.elapsed() > most {
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
     /// The optime up to which nobody needs what the log has: no rollback goes there, and the catalog's file has it.
     fn settled_to(&self) -> u64 {

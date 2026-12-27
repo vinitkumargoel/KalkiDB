@@ -206,9 +206,10 @@ impl Server {
     pub fn chores(&self, expiry: Option<JoinHandle<()>>, stop: impl Fn()) {
         let mut said = (String::new(), Instant::now());
         let mut full: Option<Instant> = None;
+        let mut more = false;
         loop {
-            for _ in 0..5 {
-                std::thread::park_timeout(Duration::from_millis(200)); // whoever sets `quit` may wake it
+            for _ in 0..if more { 1 } else { 5 } {
+                std::thread::park_timeout(Duration::from_millis(if more { 0 } else { 200 })); // whoever sets `quit` may wake it
                 if fail::failed() {
                     return stop();
                 }
@@ -236,7 +237,9 @@ impl Server {
             if crate::gate::shut() {
                 continue;
             }
-            if let Err(e) = self.db.tidy() {
+            let r = self.db.tidy_for(Duration::from_secs(1));
+            more = matches!(r, Ok(true));
+            if let Err(e) = r {
                 if said.0 != e.msg || said.1.elapsed().as_secs() >= 600 {
                     server::say('E', "STORAGE", &format!("cleaning up: {}", e.msg));
                     said = (e.msg, Instant::now());
@@ -873,6 +876,8 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     let test = failpoint::any();
     work::urgent(match name {
         "currentOp" | "killOp" | "serverStatus" | "replSetGetStatus" | "killSessions" | "killAllSessions" | "killAllSessionsByPattern" | "shutdown" => true,
+        // others may wait for what the transaction holds, on every thread there is
+        "commitTransaction" | "abortTransaction" => true,
         "aggregate" => db == "admin" && get(body, b"pipeline").and_then(|p| iter(p.v).next()).is_some_and(|s| s.t == DOC && get(s.v, b"$currentOp").is_some()),
         "getMore" => db == "admin" && opt_str(body, "collection") == Some("$cmd.aggregate"), // the rest of its list
         _ => false,
@@ -896,6 +901,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     // one of 16 short commands is timed for all of them
     let weight = if pooled { 1 } else { 16 * (stats.get(status::REQUESTS) % 16 == 0) as u64 };
     let before = waits::begin(name);
+    crate::lock::begin();
     let start = (profiling || weight > 0).then(Instant::now);
     let about = crate::recent::clock();
     let op = if pooled {

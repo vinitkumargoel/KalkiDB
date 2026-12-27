@@ -592,7 +592,7 @@ impl Mem {
         let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };
         let grew = n > self.0;
         self.0 = n;
-        !(grew && n > 1 << 20 && all as u64 > machine() / 2)
+        !(grew && n > 1 << 16 && all as u64 > machine() / 2)
     }
     pub fn set(&mut self, n: usize) -> Res<()> {
         let more = n.saturating_sub(self.0);
