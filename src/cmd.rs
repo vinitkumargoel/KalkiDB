@@ -2417,6 +2417,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     }
     o.end(c);
     varies(o);
+    shard::tell_rule(cx, o);
     Ok(())
 }
 /// Tells a router not to keep the answer for the next time it asks the same.

@@ -1152,7 +1152,7 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             moving::make(&boss.m.set(&home)?, &boss.m.set(s)?, ns, ns, &uuid)?;
         }
     }
-    let mut w = vec![set("collections", &with_id(ns), &collection(cx.srv, ns, &uuid, k, unique, false, opt_doc(b, "collation")))];
+    let mut w = vec![set("collections", &with_id(ns), &collection(cx.srv, ns, &uuid, k, unique, false, opt_doc(opt_doc(&now, "options"), "collation")))];
     w.extend(parts.iter().enumerate().map(|(i, (min, max))| put_chunk(&chunk(cx.srv, &uuid, min, max, &at(i), (1, i as u64)))));
     op.commit(&w, None)?;
     o.str("collectionsharded", ns);
@@ -1829,6 +1829,7 @@ fn redo(boss: &Boss, ns: &str, k: &[u8], unique: bool, whole: bool, places: &dyn
     let donors: Vec<String> = r.table.as_ref().map_or_else(|| vec![r.seat().to_string()], |t| t.owners().iter().map(|s| s.to_string()).collect());
     let key = Key::parse(k);
     let op = boss.begin(ns, donors.clone())?;
+    let had = listed(boss, &donors[0], ns)?.unwrap_or(EMPTY.to_vec());
     let db = ns.split('.').next().unwrap();
     let uuid = new_uuid();
     let into = format!("{db}.system.resharding.{}", crate::txn::hex(&uuid[5..]));
@@ -1863,7 +1864,7 @@ fn redo(boss: &Boss, ns: &str, k: &[u8], unique: bool, whole: bool, places: &dyn
     }
     let home = r.home.as_ref().map_or("", |h| &h.primary);
     if !(whole && parts[0].2 == home) {
-        w.push(set("collections", &with_id(ns), &collection(boss.srv, ns, &uuid, k, unique, whole, EMPTY)));
+        w.push(set("collections", &with_id(ns), &collection(boss.srv, ns, &uuid, k, unique, whole, opt_doc(opt_doc(&had, "options"), "collation"))));
         w.extend(parts.iter().enumerate().map(|(i, p)| put_chunk(&chunk(boss.srv, &uuid, &p.0, &p.1, &p.2, (1, i as u64)))));
     }
     w.push(unset("ddl", &with_id(&id)));

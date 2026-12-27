@@ -409,6 +409,194 @@ def statements_and_pipelines_keep_their_collation_and_variables(cx):
 
 
 @test("Sharding")
+def a_router_goes_by_the_collections_own_collation(cx):
+    """What a router compares, groups or looks for by itself follows the default collation of the collection or view, unless the command names one."""
+    rs, bad = cx.sharded(), []
+    c, second = (r.client() for r in rs.routers)
+    db, en, simple = c.app, {"locale": "en", "strength": 2}, {"locale": "simple"}
+
+    def make(name, docs=(), how=en, sharded=True):
+        db.command({"create": name, **({"collation": how} if how else {})})
+        if sharded:
+            rs.admin({"shardCollection": f"app.{name}", "key": {"k": 1}, **({"collation": simple} if how else {})})
+            rs.admin({"split": f"app.{name}", "middle": {"k": 0}})
+            on = c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": f"app.{name}"})["uuid"], "min": {"k": 0}})["shard"]
+            rs.admin({"moveChunk": f"app.{name}", "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
+        if docs:
+            db[name].insert_many(docs)
+
+    def same(what, got, want):
+        if got != want:
+            bad.append(f"{what}: {str(got)[:300]}, not {str(want)[:300]}")
+
+    def attempt(f):
+        try:
+            return f()
+        except PyMongoError as e:
+            return f"error {e.code}: {str(e)[:150]}"
+
+    words = [{"_id": i, "k": -i if i % 2 else i, "v": v, "n": i} for i, v in enumerate("B a D c b A d C".split(), 1)]
+    more = [{"_id": i, "k": i if i % 2 else -i, "v": v, "to": to} for i, (v, to) in enumerate((("A", "B"), ("b", "c"), ("C", "D"), ("x", "a")), 1)]
+    for name, docs in ("s", words), ("t", more):
+        make(name, docs)
+        make(name + "0", docs, None)
+        make("u" + name, docs, sharded=False)
+        make("u" + name + "0", docs, None, sharded=False)
+    for name, on, how in ("w", "s0", en), ("w0", "s", None), ("uw", "us0", en), ("uw0", "us", None):
+        db.command({"create": name, "viewOn": on, "pipeline": [{"$match": {"n": {"$gt": 0}}}], **({"collation": how} if how else {})})
+
+    # what one server says of all of it is what a router has to say of its parts
+    by, low, tidy = {"$sort": {"v": 1, "_id": 1}}, {"$toLower": "$v"}, {"$sort": {"_id": 1}}
+    push = {"$push": "$_id"}
+    pipelines = {
+        "$sort": lambda t: [by],
+        "$sort and $limit": lambda t: [by, {"$limit": 3}, {"$project": {"v": 1}}],
+        "$match after a $limit": lambda t: [by, {"$limit": 8}, {"$match": {"v": {"$in": ["a", "C"]}}}],
+        "$match by $expr": lambda t: [tidy, {"$limit": 8}, {"$match": {"$expr": {"$lt": ["$v", "C"]}}}],
+        "$group": lambda t: [{"$group": {"_id": "$v", "n": {"$sum": "$n"}}}, {"$sort": {"n": 1}}, {"$project": {"_id": 0}}],
+        "$group with $push": lambda t: [by, {"$group": {"_id": "$v", "n": push}}, {"$sort": {"n": 1}}, {"$project": {"_id": 0}}],
+        "$min and $max": lambda t: [{"$group": {"_id": None, "a": {"$min": "$v"}, "z": {"$max": "$v"}}}, {"$set": {"a": {"$toLower": "$a"}, "z": {"$toLower": "$z"}}}],
+        "$addToSet": lambda t: [{"$group": {"_id": None, "a": {"$addToSet": "$v"}}}, {"$project": {"n": {"$size": "$a"}}}],
+        "$sortByCount": lambda t: [{"$match": {"n": {"$ne": 8}}}, {"$sortByCount": "$v"}, {"$match": {"count": 1}}, {"$project": {"_id": 0}}],
+        "$bucket": lambda t: [{"$bucket": {"groupBy": "$v", "boundaries": ["a", "c", "e"], "default": "other", "output": {"n": {"$sum": 1}}}}],
+        "$setWindowFields": lambda t: [{"$setWindowFields": {"partitionBy": "$v", "sortBy": {"n": 1}, "output": {"r": {"$sum": "$n", "window": {"documents": ["unbounded", "current"]}}}}}, tidy],
+        "$setWindowFields by text": lambda t: [{"$match": {"n": {"$lt": 5}}}, {"$setWindowFields": {"sortBy": {"v": 1}, "output": {"r": {"$rank": {}}}}}, tidy],
+        "$lookup": lambda t: [by, {"$lookup": {"from": t, "localField": "v", "foreignField": "v", "as": "j"}}],
+        "$lookup with a pipeline": lambda t: [by, {"$lookup": {"from": t, "let": {"v": "$v"}, "pipeline": [{"$match": {"$expr": {"$eq": ["$v", "$$v"]}}}, by], "as": "j"}}],
+        "$graphLookup": lambda t: [by, {"$graphLookup": {"from": t, "startWith": "$v", "connectFromField": "to", "connectToField": "v", "depthField": "d", "as": "j"}}, {"$unwind": "$j"}, {"$sort": {"n": 1, "j._id": 1}}],
+        "$unionWith": lambda t: [{"$unionWith": {"coll": t, "pipeline": [{"$match": {"v": "a"}}]}}, {"$sort": {"v": 1, "_id": 1, "k": 1}}],
+        "$facet": lambda t: [{"$facet": {"a": [by, {"$match": {"v": "b"}}]}}],
+    }
+    asks = {
+        "find": lambda n, o: list(db[n].find({}, **o).sort([("v", 1), ("_id", 1)])),
+        "find, batch by batch": lambda n, o: list(db[n].find({}, batch_size=2, **o).sort([("v", 1), ("_id", 1)])),
+        "find with a filter": lambda n, o: list(db[n].find({"v": {"$gte": "b", "$lt": "D"}}, **o).sort([("v", -1), ("_id", 1)]).skip(1).limit(3)),
+        "distinct": lambda n, o: sorted(x.lower() for x in db[n].distinct("v", **o)),
+        "count": lambda n, o: db[n].count_documents({"v": {"$in": ["a", "D"]}}, **o),
+        "count, the command": lambda n, o: db.command({"count": n, "query": {"v": {"$in": ["a", "D"]}}, **o})["n"],
+        **{k: lambda n, o, p=p: list(db[n].aggregate(p("u" * (n[0] == "u") + "t" + "0" * (n[-1] == "0")), batchSize=3, **o)) for k, p in pipelines.items()},
+    }
+    first = [d["v"] for d in db.s.find({"_id": {"$in": [1, 2, 3, 4]}}).sort("v")]
+    same("a sorted find", first, ["a", "B", "c", "D"])
+    for what, ask in asks.items():
+        for name in "s", "s0", "w", "w0":
+            for o in ({}, {"collation": simple}, {"collation": en}) if name[0] == "s" else ({},):
+                same(f"{what} of {name} with {o}", attempt(lambda: ask(name, o)), attempt(lambda: ask("u" + name, o)))
+    # the collection it starts from is on one shard, the other on both, and the other way round
+    for what in "$lookup", "$lookup with a pipeline", "$graphLookup", "$unionWith":
+        for a, b, one in (("us", "t", "ut"), ("us", "t0", "ut"), ("us0", "t", "ut0"), ("s", "ut", "ut"), ("s", "ut0", "ut"), ("s0", "ut", "ut0"), ("uw", "t0", "ut")):
+            alone = "us" if one == "ut" else "us0"
+            same(f"{what} from {a} into {b}", attempt(lambda: list(db[a].aggregate(pipelines[what](b), batchSize=3))), attempt(lambda: list(db[alone].aggregate(pipelines[what](one)))))
+    same("another collation for a view", attempt(lambda: list(db.w.find({}, collation=simple)))[:9], "error 167")
+    same("a stage at the router behind $merge's source", attempt(lambda: list(db.us.aggregate([by, {"$limit": 3}, {"$match": {"v": "A"}}, {"$merge": "m"}]))), [])
+    same("what that wrote", sorted(d["_id"] for d in db.m.find()), [2, 6])
+
+    # writes that pick one document
+    pick = lambda name, o: {
+        "update": lambda: (db.command({"update": name, "updates": [{"q": {"k": {"$ne": 99}}, "u": {"$set": {"hit": 1}}, "sort": {"v": 1}, **o}]}), db[name].find_one({"hit": 1})["_id"])[1],
+        "findAndModify": lambda: db.command({"findAndModify": name, "query": {}, "sort": {"v": -1}, "update": {"$set": {"hit": 2}}, **o})["value"]["_id"],
+        "findAndModify, remove": lambda: db.command({"findAndModify": name, "query": {}, "sort": {"v": 1}, "remove": True, **o})["value"]["_id"],
+        "bulkWrite": lambda: (c.admin.command({"bulkWrite": 1, "ops": [{"update": 0, "filter": {}, "updateMods": {"$set": {"hit": 3}}, "sort": {"v": 1}, **o}], "nsInfo": [{"ns": f"app.{name}"}]}), db[name].find_one({"hit": 3})["_id"])[1],
+        "delete of many": lambda: db.command({"delete": name, "deletes": [{"q": {"v": "C"}, "limit": 0, **o}]})["n"],
+        "delete of one": lambda: db.command({"delete": name, "deletes": [{"q": {"v": "b"}, "limit": 1, **o}]})["n"],
+    }
+    four = [{"_id": v, "k": k, "v": v} for v, k in (("B", -1), ("a", 1), ("D", 2), ("c", -2))]
+    make("p"), make("p0", how=None)
+    for name, o, plain in ("p", {}, False), ("p", {"collation": simple}, True), ("p0", {}, True), ("p0", {"collation": en}, False):
+        for what, want in {"update": "Ba", "findAndModify": "cD", "findAndModify, remove": "Ba", "bulkWrite": "Ba", "delete of many": [0, 1], "delete of one": [0, 1]}.items():
+            db[name].delete_many({})
+            db[name].insert_many(four)
+            same(f"{what} of {name} with {o}", attempt(pick(name, o)[what]), want[0 if plain else 1])
+
+    # texts in the shard key: a chunk ends between two that the collation takes for one
+    db.command({"create": "g", "collation": en})
+    rs.admin({"shardCollection": "app.g", "key": {"k": 1}, "collation": simple})
+    rs.admin({"split": "app.g", "middle": {"k": "a"}})
+    on = c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": "app.g"})["uuid"], "min": {"k": "a"}})["shard"]
+    rs.admin({"moveChunk": "app.g", "find": {"k": "a"}, "to": "shard1" if on == "shard0" else "shard0"})
+
+    def texts():
+        db.g.delete_many({})
+        db.g.insert_many([{"_id": i, "k": k, "n": 0} for i, k in enumerate(("A", "a", "B", "b"))])
+
+    texts()
+    ids = lambda q, **o: sorted(d["_id"] for d in db.g.find(q, **o))
+    same("find by a shard key that is text", ids({"k": "a"}), [0, 1])
+    same("find in a range of it", ids({"k": {"$gte": "a", "$lt": "B"}}), [0, 1])
+    same("the same by simple comparison", ids({"k": "a"}, collation=simple), [1])
+    same("aggregate by it", sorted(d["_id"] for d in db.g.aggregate([{"$match": {"k": {"$in": ["a", "x"]}}}])), [0, 1])
+    same("count by it", db.command({"count": "g", "query": {"k": "B"}})["n"], 2)
+    same("distinct by it", len(db.g.distinct("_id", {"k": "B"})), 2)
+    same("update of many by it", db.g.update_many({"k": "a"}, {"$set": {"n": 1}}).modified_count, 2)
+    same("delete by it", db.g.delete_many({"k": "B"}).deleted_count, 2)
+    same("findAndModify by it", db.command({"findAndModify": "g", "query": {"k": "A"}, "sort": {"_id": -1}, "update": {"$set": {"n": 2}}})["value"]["_id"], 1)
+    same("an upsert that finds one", db.g.update_one({"k": "a", "_id": 0}, {"$set": {"n": 3}}, upsert=True).matched_count, 1)
+    same("an upsert of many by it", attempt(lambda: db.g.update_many({"k": "z"}, {"$set": {"n": 3}}, upsert=True))[:8], "error 61")
+    texts()
+    same("an update of one that is there", [db.g.replace_one({"_id": 0, "k": "a"}, {"k": "A", "n": 5}).matched_count, ids({"n": 5})], [1, [0]])
+
+    # two _ids that the collation takes for one, on two shards or on one: the document found is the one changed
+    make("i", [{"_id": "x", "k": 1, "v": 2}, {"_id": "X", "k": -1, "v": 1}])
+    db.command({"update": "i", "updates": [{"q": {"v": {"$gt": 0}}, "u": {"$set": {"hit": 1}}, "sort": {"v": -1}}]})
+    same("an update of one of two such _ids", [d["_id"] for d in db.i.find({"hit": 1})], ["x"])
+    make("j", [{"_id": "x", "k": 1, "v": 2}, {"_id": "X", "k": 1, "v": 1}, {"_id": "y", "k": -1, "v": 3}], None)
+    db.command({"update": "j", "updates": [{"q": {"_id": "x"}, "u": {"$set": {"hit": 1}}, "sort": {"v": 1}, "collation": en}]})
+    same("the same on one shard", [d["_id"] for d in db.j.find({"hit": 1})], ["X"])
+    same("an upsert whose _id the collation takes for another one's", attempt(lambda: db.command({"findAndModify": "i", "query": {"v": 9}, "update": {"$setOnInsert": {"_id": "X", "k": 2}}, "upsert": True}))[:11], "error 11000")
+
+    # another collection of that name, made through the other router
+    for how, sharded, want in ((None, True, "BDac"), (en, True, "aBcD"), (None, False, "BDac"), (en, False, "aBcD"), (simple, True, "BDac")):
+        second.app.drop_collection("p")
+        second.app.command({"create": "p", **({"collation": how} if how else {})})
+        if sharded:
+            second.admin.command({"shardCollection": "app.p", "key": {"k": 1}, "collation": simple})
+            second.admin.command({"split": "app.p", "middle": {"k": 0}})
+            second.admin.command({"moveChunk": "app.p", "find": {"k": 1}, "to": "shard1"})
+        second.app.p.insert_many(four)
+        for r, x in enumerate((c, second)):
+            same(f"router {r}, made again with {how}, sharded: {sharded}, find", "".join(d["v"] for d in x.app.p.find().sort("v")), want)
+            same(f"router {r}, made again with {how}, sharded: {sharded}, aggregate", "".join(d["v"] for d in x.app.p.aggregate([{"$unionWith": "none"}, {"$sort": {"v": 1}}])), want)
+    second.app.command({"create": "z", "viewOn": "s0", "collation": en})
+    same("a view", [d["_id"] for d in db.z.find().sort([("v", 1), ("_id", 1)])], [2, 6, 1, 5, 4, 8, 3, 7])
+    second.app.drop_collection("z")
+    second.app.command({"create": "z", "viewOn": "s0"})
+    same("the view made again without one", [d["_id"] for d in db.z.find().sort([("v", 1), ("_id", 1)])], [6, 1, 8, 3, 2, 5, 4, 7])
+
+    # what $merge writes: "A" is another one than "a", unless the pipeline goes by a collation that takes them for one
+    make("e", [{"_id": "x", "k": 1, "v": "a"}])
+    for on, keys in ("e", [("k", 1), ("v", 1)]), ("f", [("v", 1)]):
+        db[on].create_index(keys, unique=True, name="by_v", collation=simple if on == "e" else en)
+    db.f.insert_one({"_id": 1, "v": "a"})
+    into = lambda name, to, **o: attempt(lambda: list(db[name].aggregate([{"$match": {"v": "A", "k": {"$gt": 1}}}, {"$set": {"_id": "$n", "k": 1}}, {"$merge": {"into": to, **o}}])))
+    same("$merge without a collation, by an index without one", [into("s0", "e", on=["k", "v"]), sorted(d["v"] for d in db.e.find())], [[], ["A", "a"]])
+    same("$merge without a collation into a collection with one", str(into("s0", "e"))[:14], "error 11749300")
+    same("$merge by the collection's collation", [into("us", "f", on="v", whenMatched=[{"$set": {"hit": 1}}]), list(db.f.find())], [[], [{"_id": 1, "v": "a", "hit": 1}]])
+
+    # a change stream shows the document that changed, not one that the collation takes for it
+    db.g.delete_many({})
+    db.g.insert_many([{"_id": "x", "k": "a"}, {"_id": "X", "k": "A"}])
+    with db.g.watch(full_document="updateLookup", max_await_time_ms=500) as w:
+        for d in list(db.g.find()):
+            db.g.update_one({"_id": d["_id"], "k": d["k"]}, {"$set": {"by": d["_id"]}}, collation=simple)
+        same("what a change stream shows", sorted((e["documentKey"]["_id"], e["fullDocument"]["_id"]) for e in (next(w), next(w))), [("X", "X"), ("x", "x")])
+
+    # another shard key, another name
+    rs.admin({"reshardCollection": "app.s", "key": {"n": 1}, "numInitialChunks": 1})
+    rs.admin({"split": "app.s", "middle": {"n": 5}})
+    on = c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": "app.s"})["uuid"], "min": {"n": 5}})["shard"]
+    rs.admin({"moveChunk": "app.s", "find": {"n": 5}, "to": "shard1" if on == "shard0" else "shard0", "_waitForDelete": True})
+    same("after another shard key", [d["_id"] for d in db.s.find().sort([("v", 1), ("_id", 1)])], [2, 6, 1, 5, 4, 8, 3, 7])
+    rs.admin({"renameCollection": "app.s", "to": "app.r"})
+    same("after another name", [d["_id"] for d in db.r.find().sort([("v", 1), ("_id", 1)])], [2, 6, 1, 5, 4, 8, 3, 7])
+    if not os.path.isdir(cx.binary):
+        # earlier versions kept what shardCollection was told, which had to be "simple"
+        rs.sets[2].primary().client().config.collections.update_one({"_id": "app.r"}, {"$set": {"defaultCollation": simple}})
+        second.admin.command("flushRouterConfig")
+        same("as earlier versions kept it", [d["_id"] for d in second.app.r.find().sort([("v", 1), ("_id", 1)])], [2, 6, 1, 5, 4, 8, 3, 7])
+    return bad
+
+
+@test("Sharding")
 def reads_go_around_members_that_do_not_answer(cx):
     """Secondaries of a shard freeze or are killed: reads through routers go on elsewhere, and only the first may wait for them."""
     rs, bad, real = cx.sharded(members=3, extra=[{}, *[{"votes": 0, "priority": 0}] * 2]), [], os.path.isdir(cx.binary)

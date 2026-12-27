@@ -10,7 +10,7 @@ use crate::oplog::doc;
 use crate::query::M;
 use crate::route::{Key, Route, STALE};
 use crate::router::ELSEWHERE;
-use crate::{params, session, state, work};
+use crate::{collation, params, session, state, work};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -295,6 +295,18 @@ pub fn reads(db: &str, p: &El) -> Res<()> {
     others(p, &mut all);
     all.iter().filter(|n| !n.is_empty()).try_for_each(|n| all_here(&format!("{db}.{n}")))
 }
+/// Tells the router by which collation an aggregation goes that names none: a router does not know that of a view, or of a
+/// collection without a shard key.
+pub fn tell_rule(cx: &Cx, o: &mut Vec<u8>) {
+    if cx.name == "aggregate"
+        && ON.get()
+        && let Some(r) = collation::current()
+        && matches!(crate::cmd::collation(cx.name, cx.body), Ok(None))
+        && NOW.with_borrow(|n| n.routed)
+    {
+        o.doc("_rule", &r.to_doc());
+    }
+}
 /// Tells the router what the view stands for that it asked for.
 pub fn explained(cx: &Cx, mut e: Err) -> Err {
     if e.code == ELSEWHERE
@@ -305,6 +317,7 @@ pub fn explained(cx: &Cx, mut e: Err) -> Err {
         let d = doc(|o| {
             o.str("ns", &format!("{}.{}", cx.db, v.on));
             o.raw(ARRAY, b"pipeline", &v.pipeline);
+            o.doc("collation", &collation::spelled(c.rule));
         });
         e.extra.doc("resolvedView", &d);
     }
