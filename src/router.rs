@@ -771,6 +771,13 @@ impl<'a> R<'a, '_> {
                     o.i64("limit", q.limit + q.skip);
                 }
                 put_asks(o, asks);
+                if late
+                    && q.filter.near().is_none()
+                    && asks == 0
+                    && let Some(p) = proj.as_ref().and_then(|p| p.all_deps()).and_then(|v| only(v, &q.sort))
+                {
+                    o.doc("projection", &p);
+                }
             });
             let to: Vec<(&str, Vec<u8>)> = to.iter().map(|s| (&s[..], body.clone())).collect();
             let g = open(self.m, &to, By { sort: q.sort.clone(), near, asks }, q.skip, q.limit, false)?;
@@ -1109,17 +1116,29 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
         _ => Ok((there, vec![], parsed(db, coll, &p[i..])?)),
     }
 }
-/// A $project of the fields that a $group, $bucketAuto or $facet of such here reads, where the shards would send whole documents.
-/// Of any other stage the order of the fields could show.
+/// An inclusion of the whole fields in which these paths and those of a sort begin.
+fn only(v: Vec<String>, sort: &SortSpec) -> Option<Vec<u8>> {
+    let mut v: Vec<&str> = v.iter().chain(sort.iter().map(|s| &s.0.s)).map(|p| p.split('.').next().unwrap_or_default()).collect();
+    v.push("_id"); // without any field it would be an exclusion
+    v.sort();
+    v.dedup();
+    // what a sort by $meta is called
+    (!v.iter().any(|n| n.starts_with(['\0', '$']))).then(|| doc(|o| v.iter().for_each(|n| o.i32(n, 1))))
+}
+/// A $project of the fields that a $group, $bucketAuto or $facet of such here reads, or a $project that nothing but $skip and
+/// $limit stand before, where the shards would send whole documents. Of any other stage the order of the fields could show.
 fn needed(there: &[Vec<u8>], sort: &SortSpec, here: &[Stage]) -> Option<Vec<u8>> {
     if there.last().is_some_and(|s| matches!(stage_of(s).0, "$group" | "$count")) {
         return None;
     }
-    let mut v = match here.first()? {
+    // documents show the order of their fields, which stays only where nothing has computed any
+    let stored = there.iter().all(|s| matches!(stage_of(s).0, "$match" | "$sort" | "$limit"));
+    let v = match here.iter().find(|s| !matches!(s, Stage::Skip(_) | Stage::Limit(_)))? {
+        Stage::Project(p) if stored => p.all_deps()?,
+        // whole documents were sent for the others behind a $skip or $limit
+        _ if matches!(here[0], Stage::Skip(_) | Stage::Limit(_)) => return None,
         Stage::Group(..) => crate::optimize::wanted(here)?,
         Stage::Facet(f) => {
-            // a branch that ends in documents shows the order of their fields, which stays only where nothing has computed any
-            let stored = there.iter().all(|s| matches!(stage_of(s).0, "$match" | "$sort" | "$limit"));
             let shows = |v: &[Stage]| match v.iter().find(|s| !matches!(s, Stage::Match(_) | Stage::Sort(_) | Stage::Limit(_) | Stage::Skip(_))) {
                 Some(Stage::Project(p)) if p.includes() => !stored,
                 _ => v
@@ -1143,12 +1162,7 @@ fn needed(there: &[Vec<u8>], sort: &SortSpec, here: &[Stage]) -> Option<Vec<u8>>
         }
         _ => return None,
     };
-    v.extend(sort.iter().map(|s| s.0.s.split('.').next().unwrap_or_default().to_string()));
-    v.push("_id".into()); // without any field it would be an exclusion
-    v.sort();
-    v.dedup();
-    // what a sort by $meta is called
-    (!v.iter().any(|n| n.starts_with(['\0', '$']))).then(|| doc(|o| o.doc("$project", &doc(|o| v.iter().for_each(|n| o.i32(n, 1))))))
+    only(v, sort).map(|p| doc(|o| o.doc("$project", &p)))
 }
 /// A $group as one that each shard does and one that puts their groups together.
 fn halves(name: &str, arg: &El) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {

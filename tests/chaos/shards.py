@@ -1325,6 +1325,102 @@ def shards_send_only_the_fields_that_a_group_reads(cx):
     return bad
 
 
+@test("Sharding")
+def shards_send_only_the_fields_that_a_sorted_page_needs(cx):
+    """A sorted page with an inclusion projection gets no more from the shards than it needs, and answers as an unsharded collection does."""
+    import bson
+    from bson.codec_options import CodecOptions
+    from bson.raw_bson import RawBSONDocument
+
+    rs, bad = cx.sharded(), []
+    c = rs.client()
+    two_shards(rs, c, "app.p")
+    some_a = lambda i: ({"a": [{"x": i, "z": 1}, 2]}, {"a": []}, {"a": i}, {"a": {"x": 1, "0": 2, "y": i}}, {})[i % 5]
+    some_b = lambda i: ({"b": None}, {}, {"b": i % 7})[i % 3]
+    docs = [{"_id": i, **some_b(i), **some_a(i), "u": i * 37 % 400, "k": i if i % 2 else -i - 1, "arr": [i % 4, i % 9], "d": {"x": i % 11, "y": 1}, "s": "Ab"[i % 2] + "x", "pad": "x" * 2000} for i in range(400)]
+    pairs = (("_id", 1000), ("u", 7), ("a", 1), ("k", 1), ("a", 2), ("b", 3), ("u", 8), ("arr", []), ("pad", ""))
+    two = b"".join(bson.encode({k: v})[4:-1] for k, v in pairs)
+    for name in "p", "n":
+        c.app[name].insert_many(docs)
+        c.app[name].insert_one(RawBSONDocument((len(two) + 5).to_bytes(4, "little") + two + b"\0"))
+    for name, of in ("v", "p"), ("w", "n"):
+        c.app.command({"create": name, "viewOn": of, "pipeline": [{"$match": {"u": {"$gte": 0}}}]})
+    on = [s.primary().client().app for s in rs.sets[:2]]
+    raw = CodecOptions(document_class=RawBSONDocument)
+
+    def find(name, projection, sort=None, skip=0, limit=0, filter=None, **o):
+        return [d.raw for d in c.app.get_collection(name, codec_options=raw).find(filter or {}, projection, sort=list((sort or {"u": 1, "_id": 1}).items()), skip=skip, limit=limit, **o)]
+
+    def agg(name, projection, sort=None, before=(), page=(), **o):
+        return [d.raw for d in c.app.get_collection(name, codec_options=raw).aggregate([*before, {"$sort": sort or {"u": 1, "_id": 1}}, *page, {"$project": projection}], **o)]
+
+    def same(what, ask, name="p", *a, **o):
+        got, want = ask(name, *a, **o), ask({"p": "n", "v": "w"}[name], *a, **o)
+        if got != want or not got:
+            i = next((i for i, (x, y) in enumerate(zip(got, want)) if x != y), 0)
+            bad.append(f"{what}: {len(got)} documents, {str([bson.decode(d) for d in got[i:i+1]])[:200]}, unsharded {len(want)}, {str([bson.decode(d) for d in want[i:i+1]])[:200]}")
+
+    def sent(ask):
+        for d in on:
+            d.command("profile", 0)
+            d.system.profile.drop()
+            d.command("profile", 2)
+        ask()
+        n = [sum(x.get("responseLength", 0) for x in d.system.profile.find({"ns": "app.p"})) for d in on]
+        for d in on:
+            d.command("profile", 0)
+        return n
+
+    few, page = {"u": 1, "d.x": 1}, [{"$skip": 10}, {"$limit": 100}]
+    narrow = {"find": lambda: find("p", few, skip=10, limit=100), "find without a limit": lambda: find("p", few), "find of a view": lambda: find("v", few, skip=10, limit=100),
+              "$project": lambda: agg("p", few, page=page), "$project without a limit": lambda: agg("p", few), "$project of a view": lambda: agg("v", few, page=page)}
+    for what, ask in narrow.items():
+        n = sent(ask)
+        if not all(0 < x < 50000 for x in n):
+            bad.append(f"{what}: the shards sent {n} bytes")
+    meta = {"u": 1, "m": {"$meta": "sortKey"}}
+    for what, projection in ("exclusion", {"d": 0}), ("$slice", {"arr": {"$slice": 1}, "u": 1}), ("$elemMatch", {"arr": {"$elemMatch": {"$gt": 1}}, "u": 1}), ("$$ROOT", {"r": "$$ROOT"}), ("$meta", meta):
+        asks = [lambda: find("p", projection)] + ([lambda: agg("p", projection)] if what in ("exclusion", "$$ROOT", "$meta") else [])
+        for ask in asks:
+            n = sent(ask)
+            if not all(x > 300000 for x in n):
+                bad.append(f"{what}: the shards sent {n} bytes, not whole documents")
+
+    for projection in {"a.x": "$u"}, {"a.0": "lit"}, {"a": {"q": "$b"}}:
+        for ask in find, agg:
+            same(f"{ask.__name__} {projection}", ask, "p", projection)
+    for projection, sort in (({"s": 1}, {"d.x": 1, "_id": -1}), ({"s": 1, "_id": 0}, {"arr": -1, "_id": 1}), ({"d.y": 1, "a.x": 1}, {"a": 1, "u": 1, "_id": 1}),
+                             ({"arr": 1, "u": 1, "a": 1, "b": 1}, None), ({"x": "$a", "y": "$u", "_id": 0}, {"b": 1, "_id": 1})):
+        for ask in find, agg:
+            same(f"{ask.__name__} {projection} by {sort}", ask, "p", projection, sort)
+        same(f"a view, {projection} by {sort}", find, "v", projection, sort, skip=5, limit=50)
+    for stage, after in (({"$set": {"a": "$u", "new": 1}}, lambda d: {**d, "a": d["u"], "new": 1}), ({"$unset": "b"}, lambda d: {k: v for k, v in d.items() if k != "b"}),
+                         ({"$replaceRoot": {"newRoot": {"u": "$u", "_id": "$_id", "b": "$b", "a": "$a"}}}, lambda d: {k: d[k] for k in ("u", "_id", "b", "a") if k in d})):
+        keep = {"a": 1, "b": 1, "new": 1, "u": 1}
+        got = [list(bson.decode(d).items()) for d in agg("p", keep, before=[{"$match": {"_id": {"$lt": 1000}}}, stage])]
+        want = [[(k, v) for k, v in after(d).items() if k == "_id" or k in keep] for d in sorted(docs, key=lambda d: d["u"])]
+        if got != want:
+            bad.append(f"{stage} before $sort: {str([(x, y) for x, y in zip(got, want) if x != y][:2])[:300]}")
+    for what, o in ("collation", {"collation": {"locale": "en", "strength": 2}}), ("transaction", {}), ("snapshot", {}):
+        with c.start_session(snapshot=what == "snapshot") as session:
+            if what == "transaction":
+                session.start_transaction()
+            same(what, find, "p", {"s": 1, "a.x": 1}, {"s": 1, "_id": -1}, skip=3, limit=150, session=session, **o)
+            if what == "transaction":
+                session.abort_transaction()
+
+    # an index covers all of this, and does not know which fields are missing
+    c.app.p.create_index([("k", 1), ("b", 1), ("_id", 1)], name="kb")
+    mine = sorted(docs, key=lambda d: d["k"])
+    for projection, name in ({"b": 1, "k": 1}, "b"), ({"x": "$b", "k": 1}, "x"):
+        kept = lambda d: {name: d["b"]} if "b" in d else {}
+        want = [{"_id": d["_id"], **(kept(d) if name == "b" else {}), "k": d["k"], **(kept(d) if name == "x" else {})} for d in mine]
+        got = [bson.decode(d) for d in find("p", projection, {"k": 1}, filter={"k": {"$gte": -1000}, "_id": {"$lt": 1000}}, hint="kb")]
+        if [list(d.items()) for d in got] != [list(d.items()) for d in want]:
+            bad.append(f"{projection} with a covering index: {str([x for x, y in zip(got, want) if x != y][:3])[:300]}")
+    return bad
+
+
 def two_shards(rs, c, name):
     """A collection with key k: what is below 0 on one shard, the rest on the other."""
     rs.admin({"shardCollection": name, "key": {"k": 1}})
