@@ -1222,6 +1222,30 @@ impl Stage {
             _ => {}
         }
     }
+    /// Is the number of documents all that it asks for?
+    fn counts(&self) -> bool {
+        match self {
+            Stage::Count(_) => true,
+            Stage::Group(Key::Ex(Ex::Const(_)), acc) => acc.iter().all(|a| a.op == crate::acc::Op::Sum && matches!(&a.arg, Ex::Const(v) if v.el().is_int())),
+            _ => false,
+        }
+    }
+    /// What such a stage makes of so many documents.
+    fn count(&self, n: i64) -> Vec<u8> {
+        crate::oplog::doc(|d| match self {
+            Stage::Count(f) => d.int(f, n),
+            Stage::Group(Key::Ex(Ex::Const(id)), acc) => {
+                d.raw(if id.t == MISSING { NULL } else { id.t }, b"_id", &id.b);
+                for a in acc {
+                    if let Ex::Const(v) = &a.arg {
+                        let v = expr::multiply(&V::int(n).el(), &v.el());
+                        d.raw(v.t, a.name.as_bytes(), &v.b);
+                    }
+                }
+            }
+            _ => {}
+        })
+    }
     fn needs_db(&self) -> bool {
         match self {
             Stage::Lookup(_) | Stage::Union(..) => true,
@@ -1278,6 +1302,22 @@ fn deps(v: &[Stage], unwind: bool) -> Option<Vec<String>> {
     None
 }
 
+/// Does some index have all of these fields?
+fn held_by_index(c: &crate::store::Coll, fields: Option<Vec<String>>) -> Res<bool> {
+    let Some(f) = fields else { return Ok(false) };
+    Ok(c.look()?.idx.iter().any(|i| f.iter().all(|f| i.def.key.iter().any(|(p, _)| p.s == *f))))
+}
+/// For a $group by a field that only looks at the first document of each group, or at the first and the last: that field, and
+/// whether the last one counts. What it reads of the others must not be an error, for they may be passed over.
+fn ends_only(key: &Key, accs: &[AccDef]) -> Option<(String, bool)> {
+    use crate::acc::Op::{First, Last};
+    let (Key::Ex(Ex::Path(None, p)) | Key::Field(_, Ex::Path(None, p))) = key else { return None };
+    if p.is_empty() || !accs.iter().all(|a| a.op == First || a.op == Last && (a.arg.safe() || matches!(&a.arg, Ex::Path(None, p) if p.is_empty()))) {
+        return None;
+    }
+    let path = p.iter().map(|s| std::str::from_utf8(s).ok()).collect::<Option<Vec<_>>>()?.join(".");
+    Some((path, accs.iter().any(|a| a.op == Last)))
+}
 /// Is the result the same whatever the order of the documents is?
 fn any_order(v: &[Stage]) -> bool {
     for s in v {
@@ -1306,6 +1346,10 @@ pub struct Agg {
     pipe: Pipe,
     aside: bool,
     pub covered: bool,
+    /// How many documents the collection has, when that was all it had to know.
+    pub counted: Option<i64>,
+    /// Its $sort and $limit went before the projections in front of them.
+    pub moved: bool,
     pos: usize,
     given: usize,
     done: bool,
@@ -1491,7 +1535,7 @@ impl Agg {
             _ if part > 0 => return err(280, "To resume from a split event, the $changeStream pipeline must include a $changeStreamSplitLargeEvent stage"),
             _ => {}
         }
-        Ok(Agg { cursor: None, token, next: None, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false })
+        Ok(Agg { cursor: None, token, next: None, tap: Some(tap), dry: false, input: vec![], aside: false, pipe: Pipe::new(stages), covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false })
     }
     /// Runs more stages after its own.
     pub fn then(mut self, more: Vec<Stage>, env: &mut Env) -> Res<Agg> {
@@ -1527,7 +1571,7 @@ impl Agg {
     }
     /// `among`: all records of a collection that the first stage can let through, if that is known.
     fn open_among(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source, among: Option<(Arc<Coll>, Vec<u32>)>) -> Res<Agg> {
-        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, next: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, pos: 0, given: 0, done: false, lead: false, tells: false };
+        let mut a = Agg { cursor: None, tap: None, dry: false, token: None, next: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false };
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
         }
@@ -1606,29 +1650,18 @@ impl Agg {
             return Ok(a);
         };
         // counting everything needs no documents
-        if matches!(q.filter, M::True)
-            && q.hint.is_none()
-            && let Some(Stage::Group(Key::Ex(Ex::Const(id)), acc)) = stages.first()
-            && acc.iter().all(|a| a.op == crate::acc::Op::Sum && matches!(&a.arg, Ex::Const(v) if v.el().is_int()))
-        {
+        if matches!(q.filter, M::True) && q.hint.is_none() && stages.first().is_some_and(Stage::counts) {
             let n = crate::exec::total(env.db, &c, env.run)?;
-            let id = if id.t == MISSING { V::null() } else { id.clone() };
-            let mut d = vec![];
-            if n > 0 {
-                let x = d.begin();
-                d.raw(id.t, b"_id", &id.b);
-                for a in acc {
-                    if let Ex::Const(v) = &a.arg {
-                        let v = expr::multiply(&V::int(n).el(), &v.el());
-                        d.raw(v.t, a.name.as_bytes(), &v.b);
-                    }
-                }
-                d.end(x);
-            }
+            a.counted = Some(n);
+            a.input = if n > 0 { stages[0].count(n) } else { vec![] };
             stages.remove(0);
-            a.input = d;
             a.pipe = Pipe::new(stages);
             return Ok(a);
+        }
+        // With the order first, only the documents that it wants are projected, and an index may give them. An index that could
+        // stand in for the documents shows null for missing fields, so what it is asked for must not change then.
+        if matches!(q.filter, M::True) && q.hint.is_none() || !held_by_index(&c, deps(&stages, false).or_else(|| crate::optimize::wanted(&stages)))? {
+            a.moved = crate::optimize::order_first(&mut stages);
         }
         if let Some(Stage::Sort(s)) = stages.first() {
             q.sort = s.clone();
@@ -1645,7 +1678,9 @@ impl Agg {
         // Equalities on computed constants inside $expr can use an index too.
         q.filter = q.filter.with_expr_hints();
         q.fields = deps(&stages, false).or_else(|| crate::optimize::wanted(&stages));
-        if q.any_order() {
+        if a.moved {
+            q.fields = None;
+        } else if q.any_order() {
             // MongoDB reads the documents then: an index may only be read in their place where nobody can see it
             q.fields = q.fields.filter(|_| any_order(&stages));
         } else {
@@ -1655,7 +1690,12 @@ impl Agg {
         a.aside |= sorts(&stages);
         a.pipe = Pipe::new(stages);
         q.among = among.filter(|(of, _)| Arc::ptr_eq(of, &c)).map(|x| x.1);
-        let cu = Cursor::open(env.db, c, q, env.run)?;
+        let mut cu = Cursor::open(env.db, c, q, env.run)?;
+        if let Some(Op { s: Stage::Group(key, accs), .. }) = a.pipe.ops.first()
+            && let Some((path, last)) = ends_only(key, accs)
+        {
+            cu.leap(&path, last, env.run)?;
+        }
         a.covered = matches!(cu.plan.access, crate::plan::Access::Index { covered: true, .. });
         a.cursor = Some(cu);
         Ok(a)
@@ -1665,7 +1705,7 @@ impl Agg {
     }
     /// Runs stages on these documents.
     pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, tap: None, dry: false, token: None, next: None, input, pipe: Pipe::new(stages), aside: true, covered: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Agg { cursor: None, tap: None, dry: false, token: None, next: None, input, pipe: Pipe::new(stages), aside: true, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
     }
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {

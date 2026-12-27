@@ -81,6 +81,13 @@ for op in ("$top", "$topN", "$bottom", "$bottomN"):
         case(EXPR, op, "orders and outputs", {"c": O3}, [maybe(project({op: {"input": "$d", "sortBy": s, **o, **k}})) for s in ({"g": 1}, {"g": -1}, {"h": 1, "g": -1}, {"g.x": 1}, {}, 1, -1) for o in ({}, {"output": "$$this.g"}, {"output": {"a": "$$this.h", "i": "$_id"}}, {"as": "e", "output": "$$e.g"})], state=False))
     if k: add(case(EXPR, op, "counts", {"c": O3}, [maybe(project({op: {"input": "$d", "sortBy": {"g": 1}, "n": n}})) for n in (1, 3, 100, L(2), 2.0, 0, -1, 1.5, "$n", None, "x", {"$add": [1, 1]})], state=False))
 
+# Items of long arrays that are asked for by their place again and again: of one array, of several at once, from the end, past it.
+LONG = [{"_id": 1, "a": list(range(100, 160)), "b": ["%d" % i * (i % 9) for i in range(60)], "o": [{"k": i, "in": [i, [i]]} for i in range(60)]}, {"_id": 2, "a": [None, {"x": 1}] * 40, "b": ["y" * 300], "o": []}, {"_id": 3, "a": [7] * 60, "b": None}]
+def each_place(e, n=66): return {"$map": {"input": {"$range": [-n, n, 3]}, "in": e}}
+add(exprs("$arrayElemAt", "every place of long arrays", LONG, [each_place({"$arrayElemAt": ["$a", "$$this"]}), each_place([{"$arrayElemAt": ["$a", "$$this"]}, {"$arrayElemAt": ["$b", "$$this"]}, {"$arrayElemAt": ["$o.k", "$$this"]}, {"$arrayElemAt": ["$o", "$$this"]}]),
+        {"$map": {"input": "$o", "as": "x", "in": each_place({"$arrayElemAt": ["$$x.in", "$$this"]}, 3)}}, {"$reduce": {"input": {"$range": [0, 60]}, "initialValue": [], "in": {"$concatArrays": ["$$value", [{"$arrayElemAt": ["$a", "$$this"]}]]}}}, {"$filter": {"input": {"$range": [0, 60]}, "cond": {"$gt": [{"$arrayElemAt": ["$a", "$$this"]}, 120]}}},
+        {"$let": {"vars": {"r": {"$range": [0, 200, 2]}}, "in": each_place({"$arrayElemAt": ["$$r", "$$this"]})}}]),
+    exprs("$slice", "every place of long arrays", LONG, [each_place({"$slice": ["$a", "$$this", 3]}), each_place({"$slice": ["$a", "$$this"]}), each_place([{"$slice": ["$b", "$$this", 2]}, {"$slice": ["$o", "$$this", 1]}]), each_place({"$slice": ["$a", "$$this", 1000]})]))
 # Sets.
 SETS = [{"_id": i, "a": a, "b": b, "z": None} for i, (a, b) in enumerate([([1, 2, 3], [3, 2]), ([1, 1, 2], [2, 1]), ([], []), ([], [1]), ([1, 1.0, L(1), Dec("1")], [1]), ([[1, 2], [3]], [[2, 1], [3]]), ([{"a": 1, "b": 2}], [{"b": 2, "a": 1}]), ([None], [None, None]), ([NAN], [NAN]), ([-0.0], [0]), (["a", "A"], ["a"]), ([3, 1, 2, "b", None, [1], {"x": 1}, True], ["b", True, 7]), ([D(2024, 1, 1), O(1)], [O(1)])])]
 for op in ("$setDifference", "$setEquals", "$setIsSubset", "$setUnion", "$setIntersection"):

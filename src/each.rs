@@ -4,7 +4,7 @@ use crate::acc::show;
 use crate::arrays::small;
 use crate::bson::*;
 use crate::err::*;
-use crate::expr::{Ctx, Ex, Scope, SortSpec, parse, scoped, var_name};
+use crate::expr::{Ctx, Ex, Places, Scope, SortSpec, parse, scoped, var_name};
 use crate::ops::{Call, List, Op, fault, parts};
 use crate::query::key_str;
 use crate::sorting;
@@ -58,6 +58,8 @@ fn map<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         return err(16883, format!("input to $map must be an array not {}", type_name(v.t)));
     }
     let mut o = List::new(v.b.len());
+    let places = Places::default();
+    let c = &c.repeated(&places);
     for (i, x) in iter(&v.b).enumerate() {
         work::spend(20)?;
         let vars = [V::of(x), V::i32(i as i32)];
@@ -100,6 +102,8 @@ fn filter<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         };
     }
     let mut o = List::new(v.b.len());
+    let places = Places::default();
+    let c = &c.repeated(&places);
     for (i, x) in iter(&v.b).enumerate() {
         work::spend(20)?;
         let vars = [V::of(x), V::i32(i as i32)];
@@ -140,6 +144,8 @@ fn reduce<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
         return err(40080, format!("$reduce requires that 'input' be an array, found: {}", show(&v.el())));
     }
     let mut acc = f.args[1].eval(c)?.owned();
+    let places = Places::default();
+    let c = &c.repeated(&places);
     for (i, x) in iter(&v.b).enumerate() {
         work::spend(20 + acc.b.len() / 64)?;
         let vars = [V::of(x), acc, V::i32(i as i32)];
