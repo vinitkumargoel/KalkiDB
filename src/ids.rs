@@ -5,6 +5,7 @@
 use crate::work::Share;
 use crate::bson::*;
 use crate::collation;
+use crate::cols::Marks;
 use crate::log::{Log, prefetch};
 use std::collections::VecDeque;
 
@@ -469,6 +470,8 @@ pub struct Ids {
     steps: usize,
     share: Share,
     spans: Spans,
+    /// Tells the columns made of these documents what has changed.
+    pub marks: Marks,
 }
 /// The part of a hash that is kept.
 #[inline(always)]
@@ -653,6 +656,7 @@ impl Ids {
             self.widen(rid)
         };
         self.loc.set(p, Some(off >> 3));
+        self.marks.touch(rid);
         self.link(rid, hash);
     }
     fn link(&mut self, rid: u32, hash: u64) {
@@ -698,9 +702,14 @@ impl Ids {
         self.dir[first + span / 2..first + span].fill(self.pages.len() as u32 - 1);
         true
     }
-    /// The document moved to a new place in the log.
+    /// The document moved to a new place in the log, as it was.
     pub fn moved(&mut self, rid: u32, off: u64) {
         self.loc.set(self.place(rid), Some(off >> 3));
+    }
+    /// A new version of the document is at this place in the log.
+    pub fn changed(&mut self, rid: u32, off: u64) {
+        self.moved(rid, off);
+        self.marks.touch(rid);
     }
     /// `ts`: when that happened, 0 if there are no such times here.
     pub fn remove(&mut self, rid: u32, hash: u64, ts: u64) {
@@ -710,6 +719,7 @@ impl Ids {
         let p = &mut self.pages[at];
         p.remove(&mut self.pool, h & ((1 << p.bits().0) - 1), rid);
         self.loc.set(self.place(rid), None);
+        self.marks.touch(rid);
         self.count -= 1;
         self.tally();
         if self.count == 0 {
@@ -731,6 +741,7 @@ impl Ids {
         let old = self.off(rid);
         self.most = self.most.max(rid as usize + 1);
         if at.is_some() || old.is_some() {
+            self.marks.touch(rid);
             let p = self.widen(rid);
             self.loc.set(p, at.map(|off| off >> 3));
         }

@@ -26,6 +26,8 @@ mod check;
 mod cluster;
 mod cmd;
 mod collation;
+mod cols;
+mod gather;
 mod compress;
 mod config;
 mod convert;
@@ -186,6 +188,8 @@ const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's proto
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
   --memoryLimit <n>  megabytes that indexes may take before new documents are refused, 0 for any amount (default: three
                      quarters of the machine's or container's memory, less if that is small)
+  --columnMemory <n>  megabytes for columns: copies of the fields that queries over whole collections ask for, which make these many
+                     times as fast (docs/columns.md). 0 for none (default: an eighth of the memory)
   --compress         have full data files compressed in the background; --dbpath has to be on a btrfs file system (docs/compression.md)
   --auth             require users to sign in
   --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
@@ -357,6 +361,7 @@ fn main() {
             "--bind_ip" => bind = val(),
             "--threads" => threads = val().parse().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| fail("--threads needs a number from 1")),
             "--maxConns" => max = Some(val().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--maxConns needs a number from 1"))),
+            "--columnMemory" => cols::limit(val().parse::<u64>().ok().filter(|n| *n < 1 << 40).unwrap_or_else(|| fail("--columnMemory needs a number of megabytes")) << 20),
             "--memoryLimit" => work::limit_indexes(val().parse::<u64>().ok().filter(|n| *n < 1 << 40).unwrap_or_else(|| fail("--memoryLimit needs a number of megabytes")) << 20),
             "--networkMessageCompressors" => {
                 if !compress::choose(&val()) {

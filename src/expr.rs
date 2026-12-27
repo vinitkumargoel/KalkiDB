@@ -739,7 +739,7 @@ impl Ex {
     pub fn run_with(&self, doc: &[u8], vars: &[(&str, V)]) -> Res<V<'static>> {
         Ok(self.eval(&Ctx { given: vars, ..Ctx::new(doc) })?.owned())
     }
-    fn parts(&self) -> Vec<&Ex> {
+    pub fn parts(&self) -> Vec<&Ex> {
         match self {
             Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Held(..) | Ex::Now | Ex::ClusterTime | Ex::Meta(_) => vec![],
             Ex::Obj(f) => f.iter().map(|x| &x.1).collect(),

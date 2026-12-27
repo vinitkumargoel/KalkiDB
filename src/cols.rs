@@ -1,0 +1,1540 @@
+//! Columns: the values of single fields, side by side in memory, so that a query which goes through a whole collection need not
+//! look at its documents. They are made for the fields that such queries ask for again and again, and hold nothing that the
+//! documents don't: they can be dropped at any time, and are made anew after a start.
+//!
+//! A write only marks its record (`Marks`). The next query looks at the marked documents again before it uses the columns, all
+//! under the collection's lock, so what it finds is what the documents say. Where a column can't tell (an array on the way to
+//! the field, say), the document is asked.
+use crate::bson::*;
+use crate::err::*;
+use crate::exec::Run;
+use crate::log::Log;
+use crate::query::{Cmp, M, P, Path};
+use crate::store::{Coll, Data};
+use crate::work;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
+use std::time::Instant;
+
+/// Rows whose answers fit in one word.
+const WORD: usize = 64;
+/// Rows of a zone, for which a column of numbers knows the least and the greatest.
+const ZONE: usize = 4096;
+/// Collections with fewer documents are read as fast without this.
+pub const LEAST: usize = if cfg!(feature = "tiny-segments") { 8 } else { 4096 };
+/// So many times as many documents as there are have to be read for a field before it gets a column.
+const ASKED: usize = if cfg!(feature = "tiny-segments") { 1 } else { 2 };
+/// Documents to read under one lock while a column is made.
+const STEP: usize = if cfg!(feature = "tiny-segments") { 16 } else { 2048 };
+/// Rows that a query goes through under one lock.
+pub const REGION: usize = if cfg!(feature = "tiny-segments") { 128 } else { 1 << 18 };
+/// Collections with more rows are for the pool's threads.
+pub const QUICK: usize = 1 << 14;
+/// Up to so many rows are gone through under one lock where it can't be let go of.
+pub const WHOLE: usize = 1 << 24;
+/// Changed documents that a query looks at again while it has the lock.
+const BEHIND: usize = 1 << 15;
+/// Different numbers from which on they are kept as such, and different values of any kind that are kept at all.
+const FEW: usize = if cfg!(feature = "tiny-segments") { 24 } else { 4096 };
+const MOST: usize = if cfg!(feature = "tiny-segments") { 60 } else { 60_000 };
+/// Bytes of the different values of a column, and of one of them.
+const ROOM: usize = 8 << 20;
+const LONG: usize = 1 << 10;
+/// Fields of a collection that are remembered for how often they were asked for.
+const KNOWN: usize = 64;
+/// Seconds that a column is kept without being used: as a rule, and when there is no room for others.
+const IDLE: u64 = 900;
+const IDLE_FULL: u64 = 30;
+
+// ---- memory ----
+
+/// How often a query was given columns to read.
+pub static READS: AtomicU64 = AtomicU64::new(0);
+static USED: AtomicUsize = AtomicUsize::new(0);
+/// What all columns may hold, in bytes, and one more. 0: not decided yet.
+static LIMIT: AtomicU64 = AtomicU64::new(0);
+/// Another column wanted room.
+static FULL: AtomicU64 = AtomicU64::new(0);
+pub fn limit(bytes: u64) {
+    LIMIT.store(bytes.saturating_add(1), Relaxed);
+}
+/// Bytes held by columns, and how many they may hold: an eighth of the memory if nothing else was said.
+pub fn held() -> (u64, u64) {
+    let most = match LIMIT.load(Relaxed) {
+        0 => {
+            let n = work::machine() / 8;
+            limit(n);
+            n
+        }
+        n => n - 1,
+    };
+    (USED.load(Relaxed) as u64, most)
+}
+fn seconds() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs() + 1
+}
+
+// ---- marks ----
+
+#[derive(Default)]
+struct Changed {
+    list: Vec<u32>,
+    /// One bit for each record in the list.
+    bits: Vec<u64>,
+}
+/// The records that were written since the columns looked at them.
+#[derive(Default)]
+pub struct Marks {
+    /// Records from here on are not in any column yet. 0: there are no columns, or too much has changed for them to be of use.
+    upto: AtomicU32,
+    changed: Mutex<Changed>,
+}
+impl Marks {
+    #[inline(always)]
+    pub fn touch(&mut self, rid: u32) {
+        if rid < *self.upto.get_mut() {
+            self.note(rid);
+        }
+    }
+    fn note(&mut self, rid: u32) {
+        let upto = *self.upto.get_mut() as usize;
+        let c = self.changed.get_mut().unwrap();
+        let (w, bit) = (rid as usize / 64, 1 << (rid % 64));
+        if c.bits.len() <= w {
+            c.bits.resize(upto.div_ceil(64), 0);
+        }
+        if c.bits[w] & bit != 0 {
+            return;
+        }
+        c.bits[w] |= bit;
+        c.list.push(rid);
+        // to read them all again takes no longer then
+        if c.list.len() > (upto / 4).max(1024) {
+            *c = Changed::default();
+            *self.upto.get_mut() = 0;
+        }
+    }
+    fn any(&self) -> bool {
+        !self.changed.lock().unwrap().list.is_empty()
+    }
+}
+
+// ---- columns ----
+
+/// What a document has at a path.
+enum Got<'a> {
+    Here(El<'a>),
+    /// There is an array on the way.
+    Odd,
+}
+fn fetch<'a>(doc: &'a [u8], segs: &[Box<[u8]>]) -> Got<'a> {
+    let (last, first) = segs.split_last().unwrap();
+    let mut d = doc;
+    for s in first {
+        match get(d, s) {
+            Some(e) if e.t == DOC => d = e.v,
+            Some(e) if e.t == ARRAY => return Got::Odd,
+            _ => return Got::Here(El::MISSING),
+        }
+    }
+    Got::Here(get(d, last).unwrap_or(El::MISSING))
+}
+
+/// Numbers that stand for values begin with those for rows without a document and rows of which only the document can tell.
+const ABSENT: u16 = 0;
+const ODD: u16 = 1;
+const FIRST: usize = 2;
+#[derive(Default)]
+struct Dict {
+    codes: Vec<u16>,
+    vals: Vec<(u8, Box<[u8]>)>,
+    find: HashMap<u64, u16, std::hash::BuildHasherDefault<crate::agg::Hash64>>,
+    bytes: usize,
+}
+impl Dict {
+    fn new() -> Dict {
+        Dict { vals: vec![(MISSING, Box::default()); FIRST], ..Dict::default() }
+    }
+    fn el(&self, c: u16) -> El<'_> {
+        let (t, v) = &self.vals[c as usize];
+        El { t: *t, key: b"", v }
+    }
+    /// The number of a value, and whether it is a new one. None: there are too many different ones.
+    fn code(&mut self, e: &El) -> Option<(u16, bool)> {
+        if e.v.len() > LONG {
+            return Some((ODD, false));
+        }
+        let h = hash_secret(e.t as u64, e.v);
+        if let Some(&c) = self.find.get(&h) {
+            let (t, v) = &self.vals[c as usize];
+            // two values with one hash are next to impossible, but must not be taken for one
+            return Some((if *t == e.t && **v == *e.v { c } else { ODD }, false));
+        }
+        if self.vals.len() >= MOST || self.bytes > ROOM {
+            return None;
+        }
+        let c = self.vals.len() as u16;
+        self.vals.push((e.t, e.v.into()));
+        self.find.insert(h, c);
+        self.bytes += e.v.len() + 48;
+        Some((c, true))
+    }
+    /// Drops the values that no row has any more.
+    fn compact(&mut self) {
+        let mut to = vec![0; self.vals.len()];
+        self.codes.iter().for_each(|c| to[*c as usize] = 1);
+        let old = std::mem::replace(self, Dict::new());
+        self.codes = old.codes;
+        for (i, (t, v)) in old.vals.into_iter().enumerate() {
+            to[i] = if i < FIRST { i as u16 } else if to[i] == 1 { self.code(&El { t, key: b"", v: &v }).map_or(ODD, |c| c.0) } else { ABSENT };
+        }
+        self.codes.iter_mut().for_each(|c| *c = to[*c as usize]);
+    }
+}
+
+/// How the row of a column of numbers differs from the others. Those that are absent look like any other: `live` knows them.
+const PLAIN: u8 = 0;
+const NONE: u8 = 1;
+const NIL: u8 = 2;
+const SHORT: u8 = 3; // an int among doubles or longs
+const OTHER: u8 = 4;
+struct Num {
+    /// The type of the plain ones.
+    t: u8,
+    /// The bits of a double, or a whole number.
+    vals: Vec<u64>,
+    tags: Option<Vec<u8>>,
+    /// The least and greatest of each zone. They may lie farther apart than the values do. NaN is not among them.
+    zones: Vec<(u64, u64)>,
+}
+impl Num {
+    fn new(t: u8) -> Num {
+        Num { t, vals: vec![], tags: None, zones: vec![] }
+    }
+    fn tag(&self, i: usize) -> u8 {
+        self.tags.as_ref().map_or(PLAIN, |t| t[i])
+    }
+    fn set_tag(&mut self, i: usize, tag: u8) {
+        if tag != PLAIN && self.tags.is_none() {
+            self.tags = Some(vec![PLAIN; self.vals.len()]);
+        }
+        if let Some(t) = &mut self.tags {
+            t[i] = tag;
+        }
+    }
+    fn is_double(&self) -> bool {
+        self.t == DOUBLE
+    }
+    fn value(&self, i: usize) -> V<'static> {
+        let (x, tag) = (self.vals[i], self.tag(i));
+        match tag {
+            NIL => V::null(),
+            NONE | OTHER => V::missing(),
+            SHORT if self.is_double() => V::i32(f64::from_bits(x) as i32),
+            SHORT => V::i32(x as i32),
+            _ => match self.t {
+                DOUBLE => V::f64(f64::from_bits(x)),
+                I32 => V::i32(x as i32),
+                DATE => V::date(x as i64),
+                _ => V::i64(x as i64),
+            },
+        }
+    }
+    /// Longs or doubles from here on, with the ints there are among them.
+    fn widen(&mut self, t: u8, rows: usize) {
+        for i in 0..rows {
+            if t == DOUBLE {
+                self.vals[i] = (self.vals[i] as i64 as f64).to_bits();
+            }
+            if self.tag(i) == PLAIN {
+                self.set_tag(i, SHORT);
+            }
+        }
+        if t == DOUBLE {
+            self.zones.iter_mut().for_each(|z| *z = if z.0 as i64 <= z.1 as i64 { ((z.0 as i64 as f64).to_bits(), (z.1 as i64 as f64).to_bits()) } else { EMPTY_F });
+        }
+        self.t = t;
+    }
+    /// Notes a value in its zone.
+    fn note(&mut self, i: usize, x: u64) {
+        let empty = if self.is_double() { EMPTY_F } else { EMPTY_I };
+        if self.zones.len() <= i / ZONE {
+            self.zones.resize(i / ZONE + 1, empty);
+        }
+        let z = &mut self.zones[i / ZONE];
+        if self.t == DOUBLE {
+            let x = f64::from_bits(x);
+            if x < f64::from_bits(z.0) {
+                z.0 = x.to_bits();
+            }
+            if x > f64::from_bits(z.1) {
+                z.1 = x.to_bits();
+            }
+        } else {
+            *z = ((z.0 as i64).min(x as i64) as u64, (z.1 as i64).max(x as i64) as u64);
+        }
+    }
+    fn put(&mut self, i: usize, e: &El, rows: usize) {
+        match (self.t, e.t) {
+            (I32, DOUBLE | I64) => self.widen(e.t, rows),
+            _ => {}
+        }
+        let (x, tag) = match (self.t, e.t) {
+            (a, b) if a == b && a == I32 => (rd32(e.v) as i32 as i64 as u64, PLAIN),
+            (a, b) if a == b => (rd64(e.v), PLAIN),
+            (DOUBLE, I32) => ((rd32(e.v) as i32 as f64).to_bits(), SHORT),
+            (I64, I32) => (rd32(e.v) as i32 as i64 as u64, SHORT),
+            (_, MISSING) => (0, NONE),
+            (_, NULL) => (0, NIL),
+            _ => (0, OTHER),
+        };
+        self.vals[i] = x;
+        self.set_tag(i, tag);
+        if matches!(tag, PLAIN | SHORT) {
+            self.note(i, x);
+        }
+    }
+}
+const EMPTY_F: (u64, u64) = (0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000); // infinity to minus infinity
+const EMPTY_I: (u64, u64) = (i64::MAX as u64, i64::MIN as u64);
+
+/// Hashes begin with those for rows without a document, for those only the document can tell of, and for no value and null.
+const NO_ROW: u32 = 0;
+const ASK: u32 = 1;
+const H_NONE: u32 = 2;
+const H_NIL: u32 = 3;
+fn hash32(e: &El) -> u32 {
+    match e.t {
+        MISSING => H_NONE,
+        NULL => H_NIL,
+        ARRAY | DOC | UNDEF | REGEX | CODEWS | DEC => ASK,
+        _ => (e.hash() >> 32) as u32 | 4,
+    }
+}
+enum Body {
+    Dict(Dict),
+    Num(Num),
+    /// For fields with many different values: enough to pass over those that are not equal to one.
+    Hash(Vec<u32>),
+}
+struct Column {
+    path: Path,
+    rows: usize,
+    body: Body,
+    /// Rows of which only the document can tell.
+    odd: usize,
+    /// When it was last asked for, in seconds().
+    used: AtomicU64,
+}
+impl Column {
+    fn room(&mut self, n: usize) {
+        let n = n.next_multiple_of(WORD);
+        match &mut self.body {
+            Body::Dict(d) if d.codes.len() < n => d.codes.resize(n, ABSENT),
+            Body::Num(x) if x.vals.len() < n => {
+                x.vals.resize(n, 0);
+                if let Some(t) = &mut x.tags {
+                    t.resize(n, PLAIN);
+                }
+            }
+            Body::Hash(h) if h.len() < n => h.resize(n, NO_ROW),
+            _ => {}
+        }
+    }
+    fn is_odd(&self, i: usize) -> bool {
+        match &self.body {
+            Body::Dict(d) => d.codes[i] == ODD,
+            Body::Num(n) => n.tag(i) == OTHER,
+            Body::Hash(h) => h[i] == ASK,
+        }
+    }
+    /// Notes what a row has; None: there is no document. True: the numbers of values have changed.
+    fn put(&mut self, i: usize, doc: Option<&[u8]>) -> bool {
+        self.odd -= (i < self.rows && self.is_odd(i)) as usize;
+        let got = doc.map(|d| fetch(d, &self.path.segs));
+        let mut anew = false;
+        loop {
+            match (&mut self.body, &got) {
+                (Body::Dict(d), None) => d.codes[i] = ABSENT,
+                (Body::Dict(d), Some(Got::Odd)) => d.codes[i] = ODD,
+                (Body::Dict(d), Some(Got::Here(e))) => {
+                    let c = d.code(e);
+                    if let Some((c, _)) = c {
+                        d.codes[i] = c;
+                    }
+                    // a look at all values now and then, as more of them come
+                    let many = c.is_some_and(|c| c.1 && d.vals.len() % FEW == 0) && self.numbers();
+                    if c.is_none() || many {
+                        self.convert(i);
+                        anew = true;
+                        if c.is_none() {
+                            continue;
+                        }
+                    }
+                }
+                (Body::Num(n), None) => {
+                    n.vals[i] = 0;
+                    n.set_tag(i, PLAIN);
+                }
+                (Body::Num(n), Some(Got::Odd)) => {
+                    n.vals[i] = 0;
+                    n.set_tag(i, OTHER);
+                }
+                (Body::Num(n), Some(Got::Here(e))) => n.put(i, e, self.rows),
+                (Body::Hash(h), None) => h[i] = NO_ROW,
+                (Body::Hash(h), Some(Got::Odd)) => h[i] = ASK,
+                (Body::Hash(h), Some(Got::Here(e))) => h[i] = hash32(e),
+            }
+            break;
+        }
+        self.odd += self.is_odd(i) as usize;
+        anew
+    }
+    /// Are nearly all of the different values numbers, or nearly all dates?
+    fn numbers(&self) -> bool {
+        let Body::Dict(d) = &self.body else { return false };
+        let of = |ts: &[u8]| d.vals.iter().filter(|v| ts.contains(&v.0)).count() * 10 >= d.vals.len() * 9;
+        of(&[DOUBLE, I32, I64]) || of(&[DATE])
+    }
+    /// There are too many different values to number them. The row `at` is just being put in.
+    #[cold]
+    fn convert(&mut self, at: usize) {
+        let numbers = self.numbers();
+        let Body::Dict(d) = &mut self.body else { return };
+        if !numbers {
+            d.compact();
+            if d.vals.len() < MOST / 4 * 3 && d.bytes < ROOM / 4 * 3 {
+                return;
+            }
+        }
+        let n = self.rows.max(at + 1);
+        self.body = if numbers {
+            let has = |t: u8| d.vals.iter().skip(FIRST).any(|v| v.0 == t);
+            let mut x = Num::new([DOUBLE, I64, I32].into_iter().find(|t| has(*t)).unwrap_or(DATE));
+            x.vals = vec![0; d.codes.len()];
+            for i in 0..n {
+                match d.codes[i] {
+                    ABSENT => {}
+                    ODD => x.set_tag(i, OTHER),
+                    c => x.put(i, &d.el(c), n),
+                }
+            }
+            Body::Num(x)
+        } else {
+            let to: Vec<u32> = (0..d.vals.len()).map(|c| if c < FIRST { c as u32 } else { hash32(&d.el(c as u16)) }).collect();
+            Body::Hash(d.codes.iter().map(|c| to[*c as usize]).collect())
+        };
+        self.odd = (0..self.rows).filter(|i| *i != at && self.is_odd(*i)).count();
+    }
+    fn size(&self) -> usize {
+        match &self.body {
+            Body::Dict(d) => d.codes.capacity() * 2 + d.bytes + d.find.capacity() * 16,
+            Body::Num(n) => n.vals.capacity() * 8 + n.tags.as_ref().map_or(0, |t| t.capacity()) + n.zones.capacity() * 16,
+            Body::Hash(h) => h.capacity() * 4,
+        }
+    }
+    /// The value of a row that is neither absent nor odd. A hash has none.
+    fn value(&self, i: usize) -> V<'_> {
+        match &self.body {
+            Body::Dict(d) => V::of(d.el(d.codes[i])),
+            Body::Num(n) => n.value(i),
+            Body::Hash(_) => V::missing(),
+        }
+    }
+    /// Can it give the value of every row?
+    fn tells(&self) -> bool {
+        self.odd == 0 && !matches!(self.body, Body::Hash(_))
+    }
+}
+
+/// How many documents were read for a field that has no column, and when it last got no room.
+#[derive(Default)]
+struct Heat(usize, u64);
+#[derive(Default)]
+pub struct Store {
+    cols: Vec<Column>,
+    /// Rows that have a document, and how many rows have been looked at.
+    live: Vec<u64>,
+    rows: usize,
+    heat: HashMap<String, Heat>,
+    /// How many documents were read because the columns were too far behind.
+    spent: usize,
+    /// What is counted in USED.
+    held: usize,
+    /// Another number each time that anything in the columns changes, and never 0.
+    turn: u64,
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        USED.fetch_sub(self.held, Relaxed);
+    }
+}
+impl Store {
+    fn col(&self, path: &str) -> Option<usize> {
+        self.cols.iter().position(|c| c.path.s == path)
+    }
+    fn ready(&self, path: &str) -> Option<usize> {
+        self.col(path).filter(|i| self.cols[*i].rows == self.rows)
+    }
+    fn tally(&mut self) {
+        let n = self.cols.iter().map(Column::size).sum::<usize>() + self.live.capacity() * 8;
+        USED.fetch_add(n, Relaxed);
+        USED.fetch_sub(std::mem::replace(&mut self.held, n), Relaxed);
+    }
+    fn clear(&mut self) {
+        (self.cols, self.live, self.rows) = (vec![], vec![], 0);
+        self.tally();
+    }
+    fn has(&self, i: usize) -> bool {
+        self.live[i / WORD] >> (i % WORD) & 1 != 0
+    }
+    /// Has it seen all there is, for these fields?
+    fn fresh(&self, d: &Data, paths: &[&str]) -> bool {
+        let n = d.ids.len();
+        d.ids.marks.upto.load(Relaxed) as usize >= n && n > 0 && self.rows == n && !d.ids.marks.any() && paths.iter().all(|p| self.col(p).is_none_or(|i| self.cols[i].rows == n))
+    }
+    /// How many documents it would have to look at to have seen all there is.
+    fn behind(&self, d: &Data) -> usize {
+        let n = d.ids.len();
+        self.cols.iter().map(|c| n - c.rows.min(n)).max().unwrap_or(0) + d.ids.marks.changed.lock().unwrap().list.len()
+    }
+    /// Were the marks lost, or the collection emptied?
+    fn lost(&self, d: &Data) -> bool {
+        self.rows > 0 && (d.ids.marks.upto.load(Relaxed) as usize) < self.rows || self.rows > d.ids.len()
+    }
+    /// Looks at up to `most` documents that are new or have changed. False: there are more.
+    fn follow(&mut self, d: &Data, log: &Log, mut most: usize) -> bool {
+        static TURNS: AtomicU64 = AtomicU64::new(1);
+        self.turn = TURNS.fetch_add(1, Relaxed);
+        if self.lost(d) {
+            self.clear();
+        }
+        let ids = &d.ids;
+        let mut c = ids.marks.changed.lock().unwrap();
+        while let Some(rid) = c.list.pop() {
+            c.bits[rid as usize / 64] &= !(1 << (rid % 64));
+            let (i, off) = (rid as usize, ids.off(rid));
+            if i < self.rows {
+                let bit = 1 << (i % WORD);
+                if off.is_some() { self.live[i / WORD] |= bit } else { self.live[i / WORD] &= !bit }
+            }
+            if let Some(o) = c.list.len().checked_sub(8).and_then(|k| ids.off(c.list[k])) {
+                log.soon(o);
+            }
+            let doc = off.map(|o| log.rec(o).data);
+            for col in self.cols.iter_mut().filter(|c| i < c.rows) {
+                col.put(i, doc);
+            }
+            most -= 1;
+            if most == 0 {
+                return false;
+            }
+        }
+        if c.bits.len() > 1 << 16 {
+            c.bits = vec![];
+        }
+        drop(c);
+        let n = ids.len();
+        if self.rows < n {
+            self.live.resize(n.div_ceil(WORD), 0);
+            let mut offs = [0; WORD];
+            while self.rows < n {
+                let (from, k) = (self.rows, (WORD - self.rows % WORD).min(n - self.rows));
+                ids.offs(from, false, &mut offs[..k]);
+                for (j, o) in offs[..k].iter().enumerate() {
+                    self.live[from / WORD] |= ((*o != 0) as u64) << ((from + j) % WORD);
+                }
+                self.rows += k;
+            }
+        }
+        // those that are the farthest behind first
+        let mut offs = [0; WORD];
+        while let Some(from) = self.cols.iter().map(|c| c.rows).filter(|r| *r < n).min() {
+            if most == 0 {
+                break;
+            }
+            let next = self.cols.iter().map(|c| c.rows).filter(|r| *r > from).min().unwrap_or(n);
+            let k = (next.min(n) - from).min(WORD).min(most);
+            ids.offs(from, false, &mut offs[..k]);
+            self.cols.iter_mut().filter(|c| c.rows == from).for_each(|c| c.room(from + k));
+            for (j, &o) in offs[..k].iter().enumerate() {
+                if let Some(&o) = offs[..k].get(j + 8).filter(|o| **o != 0) {
+                    log.near(o, 4);
+                }
+                let doc = (o != 0).then(|| log.rec(o).data);
+                for c in self.cols.iter_mut().filter(|c| c.rows == from + j) {
+                    c.put(from + j, doc);
+                    c.rows += 1;
+                }
+            }
+            most -= k;
+        }
+        ids.marks.upto.store(self.rows as u32, Relaxed);
+        self.tally();
+        self.cols.iter().all(|c| c.rows == n)
+    }
+    /// Makes room for more columns among those of this collection, but not these.
+    fn yield_some(&mut self, but: &[&str], bytes: usize) {
+        while held().0 + bytes as u64 > held().1 {
+            let old = self.cols.iter().enumerate().filter(|c| !but.contains(&&*c.1.path.s)).min_by_key(|c| c.1.used.load(Relaxed)).map(|c| c.0);
+            let Some(i) = old else { return };
+            self.cols.remove(i);
+            self.tally();
+        }
+    }
+}
+
+/// The columns of a collection.
+#[derive(Default)]
+pub struct Columns {
+    store: RwLock<Store>,
+    /// Held by the query that makes columns. Others go on without meanwhile.
+    making: Mutex<()>,
+}
+impl Columns {
+    /// Forgets columns that nobody has asked for lately.
+    pub fn rest(&self) {
+        if self.store.read().is_ok_and(|s| s.held == 0) {
+            return;
+        }
+        let idle = if seconds() < FULL.load(Relaxed) + 60 && FULL.load(Relaxed) > 0 { IDLE_FULL } else { IDLE };
+        let Ok(mut s) = self.store.write() else { return };
+        s.cols.retain(|c| c.used.load(Relaxed) + idle > seconds());
+        if s.cols.is_empty() {
+            s.clear();
+        }
+        s.tally();
+    }
+    /// The columns as of the data that is locked. None: too much has changed.
+    pub fn view(&self, d: &Data, log: &Log, paths: &[&str]) -> Option<RwLockReadGuard<'_, Store>> {
+        for tries in 0..3 {
+            let s = self.store.read().ok()?;
+            if s.fresh(d, paths) {
+                READS.fetch_add(1, Relaxed);
+                return Some(s);
+            }
+            if s.rows == 0 || tries == 2 {
+                return None;
+            }
+            drop(s);
+            let mut s = self.store.write().ok()?;
+            if s.lost(d) || !s.fresh(d, paths) && !s.follow(d, log, BEHIND) {
+                return None;
+            }
+        }
+        None
+    }
+}
+/// Can these paths have columns? Names that are numbers may be places in arrays.
+fn plain(p: &str) -> bool {
+    !p.is_empty() && !p.starts_with(['$', '\0']) && p.split('.').all(|s| !s.is_empty() && crate::query::seg_index(s.as_bytes()).is_none())
+}
+/// Does it ask nothing of any field that could have a column?
+pub fn blind(m: &M) -> bool {
+    let mut f = vec![];
+    fields(m, &mut f);
+    f.is_empty()
+}
+/// The fields that a filter asks something of.
+pub fn fields(m: &M, out: &mut Vec<String>) {
+    match m {
+        M::And(v) | M::Or(v) => v.iter().for_each(|m| fields(m, out)),
+        M::Not(m) => fields(m, out),
+        M::Path(p, _) if plain(&p.s) && !out.contains(&p.s) => out.push(p.s.clone()),
+        _ => {}
+    }
+}
+/// Sees to it that the columns for these fields are there and nearly up to date, if they are worth it. False: do without.
+/// `must`: without all of them there is no point. `instead`: how many documents the query reads without columns, if not all: to
+/// make them or bring them up to date must not cost more than what such queries take together. No lock may be held.
+pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, instead: Option<usize>, run: &mut Run) -> Res<bool> {
+    if paths.is_empty() || run.view.is_some() || c.capped.is_some() || crate::collation::current().is_some() || held().1 == 0 || must && !paths.iter().all(|p| plain(p)) {
+        return Ok(false);
+    }
+    let names: Vec<&str> = paths.iter().map(|p| &p[..]).filter(|p| plain(p)).collect();
+    {
+        let d = c.look()?;
+        if d.ids.count < LEAST || d.ids.up || d.ids.count < d.ids.len() / 8 {
+            return Ok(false);
+        }
+        let Ok(s) = d.cols.store.read() else { return Ok(false) };
+        s.cols.iter().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.used.store(seconds(), Relaxed));
+        if s.fresh(&d, &names) && names.iter().all(|p| s.ready(p).is_some()) {
+            return Ok(true);
+        }
+        drop(s);
+        let Ok(mut s) = d.cols.store.write() else { return Ok(false) };
+        if s.lost(&d) {
+            s.clear();
+        }
+        let now = seconds();
+        if s.heat.len() > KNOWN {
+            s.heat.clear();
+        }
+        let mut all = true;
+        let n = d.ids.len();
+        let instead = instead.unwrap_or(n);
+        let need = n * 3 * names.iter().filter(|p| s.col(p).is_none()).count();
+        for p in &names {
+            if s.col(p).is_some() {
+                continue;
+            }
+            let h = s.heat.entry(p.to_string()).or_default();
+            h.0 += instead;
+            all &= h.0 >= ASKED * n - n / 4 && (h.1 == 0 || h.1 + 60 < now);
+        }
+        if !all && must {
+            return Ok(false);
+        }
+        // what takes long begins again in another thread: before anything is settled here
+        let away = !run.stays();
+        if need > 0 && all && n > 4 * STEP && away {
+            drop(s);
+            drop(d);
+            run.heavy()?;
+            return Ok(false);
+        }
+        if need > 0 && all {
+            s.yield_some(&names, need);
+            if held().0 + need as u64 > held().1 {
+                FULL.store(now, Relaxed);
+                names.iter().for_each(|p| _ = s.heat.get_mut(*p).map(|h| h.1 = now));
+                return Ok(false);
+            }
+            for p in &names {
+                if s.col(p).is_none() {
+                    s.heat.remove(*p);
+                    s.cols.push(Column { path: Path::new(p), rows: 0, body: Body::Dict(Dict::new()), odd: 0, used: AtomicU64::new(now) });
+                }
+            }
+        }
+        if !names.iter().any(|p| s.col(p).is_some()) {
+            return Ok(false);
+        }
+        if need == 0 || !all {
+            s.spent += instead;
+            let behind = s.behind(&d);
+            if behind > s.spent {
+                return Ok(false);
+            }
+            if behind > 4 * STEP && away {
+                drop(s);
+                drop(d);
+                run.heavy()?;
+                return Ok(false);
+            }
+        }
+        s.spent = 0;
+    }
+    let (mut waits, away) = (0, !run.stays());
+    loop {
+        let d = c.look()?;
+        if d.ids.up {
+            return Ok(false);
+        }
+        let Ok(making) = d.cols.making.try_lock() else { return Ok(false) };
+        let (n, from) = {
+            let Ok(s) = d.cols.store.read() else { return Ok(false) };
+            if s.cols.is_empty() {
+                return Ok(false); // others wanted the room
+            }
+            (s.behind(&d), s.cols.iter().map(|c| c.rows).min().unwrap_or(0))
+        };
+        if n <= STEP {
+            return Ok(true);
+        }
+        // a wait for the disk is for when no lock is held
+        if waits < 3 && d.lacks(log, (from as u32..d.ids.len() as u32).take(STEP), &mut run.cold) {
+            drop(making);
+            drop(d);
+            waits += 1;
+            run.tick(1)?;
+            continue;
+        }
+        if n > 4 * STEP && away {
+            drop(making);
+            drop(d);
+            run.heavy()?;
+            continue;
+        }
+        {
+            let Ok(mut s) = d.cols.store.write() else { return Ok(false) };
+            s.follow(&d, log, STEP);
+            if held().0 > held().1 {
+                s.yield_some(&names, 0);
+                if held().0 > held().1 {
+                    FULL.store(seconds(), Relaxed);
+                    names.iter().for_each(|p| s.heat.entry(p.to_string()).or_default().1 = seconds());
+                    s.cols.retain(|c| !names.contains(&&*c.path.s));
+                    s.tally();
+                    return Ok(false);
+                }
+            }
+        }
+        waits = 0;
+        drop(making);
+        drop(d);
+        run.tick(STEP as i64 / 16)?;
+        work::spend(STEP * 8)?;
+    }
+}
+
+// ---- filters ----
+
+/// What the columns can tell of a filter.
+enum Test<'a> {
+    /// Nothing: any row may match.
+    Any,
+    All,
+    And(Vec<Test<'a>>),
+    Or(Vec<Test<'a>>),
+    Not(Box<Test<'a>>),
+    /// Which numbers of values match, and the only ones that do when these are few.
+    Codes(&'a [u16], Vec<u8>, Vec<u16>),
+    /// The same, one bit for each number, when there are at most 256.
+    Bits(&'a [u16], [u8; 32]),
+    /// From the first to the second, both included; and which rows without a number match, by their tag.
+    Whole(&'a Num, i64, i64, [bool; 5]),
+    Real(&'a Num, f64, f64, [bool; 5]),
+    Each(&'a Num, &'a P),
+    Hashes(&'a [u32], Vec<u32>),
+}
+/// Rows that match for certain, and rows that may match.
+type Two = (u64, u64);
+fn compile<'a>(s: &'a Store, m: &'a M) -> Res<Test<'a>> {
+    let all = |v: &'a [M]| v.iter().map(|m| compile(s, m)).collect::<Res<Vec<_>>>();
+    Ok(match m {
+        M::True => Test::All,
+        M::False => Test::Not(Box::new(Test::All)),
+        // Those with an expression come last, and may fail: a row must not be passed over for what comes after them.
+        M::And(v) if m.has_expr() => {
+            let mut t = v.iter().filter(|m| !m.has_expr()).map(|m| compile(s, m)).collect::<Res<Vec<_>>>()?;
+            t.push(Test::Any);
+            Test::And(t)
+        }
+        _ if m.has_expr() => Test::Any,
+        M::And(v) => Test::And(all(v)?),
+        M::Or(v) => Test::Or(all(v)?),
+        M::Not(m) => Test::Not(Box::new(compile(s, m)?)),
+        M::Path(p, x) => match s.ready(&p.s) {
+            Some(i) if plain(&p.s) => leaf(&s.cols[i], x)?,
+            _ => Test::Any,
+        },
+        _ => Test::Any,
+    })
+}
+fn leaf<'a>(c: &'a Column, p: &'a P) -> Res<Test<'a>> {
+    Ok(match &c.body {
+        Body::Dict(d) => {
+            let mut ok = vec![0; d.vals.len()];
+            let mut few = vec![];
+            for (i, ok) in ok.iter_mut().enumerate().skip(FIRST) {
+                work::spend(4)?;
+                if p.test(&d.el(i as u16)) {
+                    *ok = 1;
+                    if few.len() < 4 {
+                        few.push(i as u16);
+                    }
+                }
+            }
+            work::check()?;
+            if few.len() == 4 && ok.len() <= 256 {
+                let mut bits = [0; 32];
+                ok.iter().enumerate().for_each(|(i, x)| bits[i / 8] |= x << (i % 8));
+                return Ok(Test::Bits(&d.codes, bits));
+            }
+            Test::Codes(&d.codes, ok, few)
+        }
+        Body::Num(n) => {
+            let tags = [false, p.test(&El::MISSING), p.test(&V::null().el()), false, false];
+            let whole = |lo, hi| Test::Whole(n, lo, hi, tags);
+            let real = |lo, hi| Test::Real(n, lo, hi, tags);
+            const SAFE: f64 = (1u64 << 53) as f64;
+            match p {
+                P::Cmp(c, v) if n.t == DATE && v.t == DATE => {
+                    let x = v.el().millis();
+                    match c {
+                        Cmp::Eq => whole(x, x),
+                        Cmp::Gte => whole(x, i64::MAX),
+                        Cmp::Lte => whole(i64::MIN, x),
+                        Cmp::Gt if x < i64::MAX => whole(x + 1, i64::MAX),
+                        Cmp::Lt if x > i64::MIN => whole(i64::MIN, x - 1),
+                        _ => Test::Each(n, p),
+                    }
+                }
+                P::Cmp(c, v) if n.t != DATE && matches!(v.t, I32 | I64 | DOUBLE) && v.el().as_f64().abs() < SAFE => {
+                    let x = v.el().as_f64();
+                    if n.is_double() {
+                        match c {
+                            Cmp::Eq => real(x, x),
+                            Cmp::Gte => real(x, f64::INFINITY),
+                            Cmp::Lte => real(f64::NEG_INFINITY, x),
+                            Cmp::Gt => real(x.next_up(), f64::INFINITY),
+                            Cmp::Lt => real(f64::NEG_INFINITY, x.next_down()),
+                        }
+                    } else {
+                        let (lo, hi) = (x.floor() as i64, x.ceil() as i64);
+                        match c {
+                            Cmp::Eq if lo == hi => whole(lo, hi),
+                            Cmp::Eq => whole(1, 0),
+                            Cmp::Gte => whole(hi, i64::MAX),
+                            Cmp::Lte => whole(i64::MIN, lo),
+                            Cmp::Gt => whole(lo + 1, i64::MAX),
+                            Cmp::Lt => whole(i64::MIN, hi - 1),
+                        }
+                    }
+                }
+                _ => Test::Each(n, p),
+            }
+        }
+        Body::Hash(h) => {
+            let one = |v: &V, to: &mut Vec<u32>| match hash32(&v.el()) {
+                ASK => false,
+                H_NIL => {
+                    to.extend([H_NIL, H_NONE]);
+                    true
+                }
+                x => {
+                    to.push(x);
+                    true
+                }
+            };
+            let mut set = vec![ASK];
+            let known = match p {
+                P::Cmp(Cmp::Eq, v) => one(v, &mut set),
+                P::In(v, r) => r.is_empty() && v.len() <= 16 && v.iter().all(|v| one(v, &mut set)),
+                _ => false,
+            };
+            if known { Test::Hashes(h, set) } else { Test::Any }
+        }
+    })
+}
+impl Test<'_> {
+    /// Does it know nothing of any row?
+    fn blind(&self) -> bool {
+        match self {
+            Test::Any => true,
+            Test::And(v) => v.iter().all(Test::blind),
+            Test::Or(v) => v.iter().any(Test::blind),
+            Test::Not(t) => t.blind(),
+            _ => false,
+        }
+    }
+    /// What it says of the 64 rows of a word.
+    fn word(&self, w: usize) -> Two {
+        let at = w * WORD;
+        match self {
+            Test::Any => (0, !0),
+            Test::All => (!0, !0),
+            Test::And(v) => {
+                let mut r = (!0, !0);
+                for t in v {
+                    let x = t.word(w);
+                    r = (r.0 & x.0, r.1 & x.1);
+                    if r.1 == 0 {
+                        break;
+                    }
+                }
+                r
+            }
+            Test::Or(v) => {
+                let mut r = (0, 0);
+                for t in v {
+                    let x = t.word(w);
+                    r = (r.0 | x.0, r.1 | x.1);
+                    if r.0 == !0 {
+                        break;
+                    }
+                }
+                r
+            }
+            Test::Not(t) => {
+                let x = t.word(w);
+                (!x.1, !x.0)
+            }
+            Test::Codes(codes, ok, few) => {
+                let c: &[u16; WORD] = codes[at..at + WORD].try_into().unwrap();
+                let mut sure = 0;
+                if few.len() < 4 {
+                    few.iter().for_each(|x| sure |= simd::eq16(c, *x));
+                } else {
+                    c.iter().enumerate().for_each(|(i, c)| sure |= (ok[*c as usize] as u64) << i);
+                }
+                (sure, sure | simd::eq16(c, ODD))
+            }
+            Test::Bits(codes, bits) => {
+                let c: &[u16; WORD] = codes[at..at + WORD].try_into().unwrap();
+                let sure = simd::among(c, bits);
+                (sure, sure | simd::eq16(c, ODD))
+            }
+            Test::Whole(n, lo, hi, tags) => {
+                let (a, b) = n.zones.get(at / ZONE).copied().unwrap_or(EMPTY_I);
+                let x = if (a as i64) > *hi || (b as i64) < *lo {
+                    0
+                } else if a as i64 >= *lo && b as i64 <= *hi {
+                    !0
+                } else {
+                    simd::whole(n.vals[at..at + WORD].try_into().unwrap(), *lo, *hi)
+                };
+                tagged(n, at, x, tags)
+            }
+            Test::Real(n, lo, hi, tags) => {
+                let (a, b) = n.zones.get(at / ZONE).copied().unwrap_or(EMPTY_F);
+                // (a zone does not know of NaN, so that it can only say no)
+                let x = if f64::from_bits(a) > *hi || f64::from_bits(b) < *lo { 0 } else { simd::real(n.vals[at..at + WORD].try_into().unwrap(), *lo, *hi) };
+                tagged(n, at, x, tags)
+            }
+            Test::Each(n, p) => {
+                let (mut sure, mut odd) = (0, 0);
+                for i in 0..WORD {
+                    if n.tag(at + i) == OTHER {
+                        odd |= 1 << i;
+                    } else {
+                        sure |= (p.test(&n.value(at + i).el()) as u64) << i;
+                    }
+                }
+                (sure, sure | odd)
+            }
+            Test::Hashes(h, set) => {
+                let h = h[at..at + WORD].try_into().unwrap();
+                (0, set.iter().fold(0, |m, x| m | simd::eq32(h, *x)))
+            }
+        }
+    }
+}
+/// Corrects what was found for the numbers of 64 rows where these have no plain number.
+#[inline]
+fn tagged(n: &Num, at: usize, x: u64, ok: &[bool; 5]) -> Two {
+    let Some(t) = &n.tags else { return (x, x) };
+    let t: &[u8; WORD] = t[at..at + WORD].try_into().unwrap();
+    let is = |tag| simd::eq8(t, tag);
+    let (none, nil, other) = (is(NONE), is(NIL), is(OTHER));
+    let put = |on: bool, m: u64| if on { m } else { 0 };
+    let sure = x & !(none | nil | other) | put(ok[NONE as usize], none) | put(ok[NIL as usize], nil);
+    (sure, sure | other)
+}
+
+/// Looks for equal values and for those in a range, 64 at a time: one bit for each.
+mod simd {
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn can() -> bool {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    /// Asks each value.
+    #[inline(always)]
+    fn each<T: Copy>(v: &[T; 64], is: impl Fn(T) -> bool) -> u64 {
+        v.iter().enumerate().fold(0, |m, (i, x)| m | (is(*x) as u64) << i)
+    }
+    /// The 32 bytes at i times 32.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn load<T>(v: &[T; 64], i: usize) -> __m256i {
+        assert!((i + 1) * 32 <= size_of_val(v));
+        // SAFETY: they are there, see above, and need not be aligned.
+        unsafe { _mm256_loadu_si256(v.as_ptr().cast::<__m256i>().add(i)) }
+    }
+    pub fn eq8(v: &[u8; 64], want: u8) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if can() {
+            #[target_feature(enable = "avx2")]
+            fn fast(v: &[u8; 64], want: u8) -> u64 {
+                let w = _mm256_set1_epi8(want as i8);
+                let half = |i| _mm256_movemask_epi8(_mm256_cmpeq_epi8(load(v, i), w)) as u32 as u64;
+                half(0) | half(1) << 32
+            }
+            // SAFETY: the processor has these instructions.
+            return unsafe { fast(v, want) };
+        }
+        each(v, |x| x == want)
+    }
+    pub fn eq16(v: &[u16; 64], want: u16) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if can() {
+            #[target_feature(enable = "avx2")]
+            fn fast(v: &[u16; 64], want: u16) -> u64 {
+                let w = _mm256_set1_epi16(want as i16);
+                let half = |i| {
+                    let (a, b) = (_mm256_cmpeq_epi16(load(v, i), w), _mm256_cmpeq_epi16(load(v, i + 1), w));
+                    // packing goes by halves of 16 bytes
+                    _mm256_movemask_epi8(_mm256_permute4x64_epi64(_mm256_packs_epi16(a, b), 0b11_01_10_00)) as u32 as u64
+                };
+                half(0) | half(2) << 32
+            }
+            // SAFETY: the processor has these instructions.
+            return unsafe { fast(v, want) };
+        }
+        each(v, |x| x == want)
+    }
+    /// Those whose bit is set, of numbers below 256.
+    pub fn among(v: &[u16; 64], bits: &[u8; 32]) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if can() {
+            #[target_feature(enable = "avx2")]
+            fn fast(v: &[u16; 64], bits: &[u8; 32]) -> u64 {
+                let half = |i: usize| {
+                    let (lo, hi) = (u128::from_le_bytes(bits[..16].try_into().unwrap()), u128::from_le_bytes(bits[16..].try_into().unwrap()));
+                    let both = |x: u128| _mm256_set_epi64x((x >> 64) as i64, x as i64, (x >> 64) as i64, x as i64);
+                    // the upper five bits of a number say which byte, the lower three which bit of it
+                    let c = _mm256_permute4x64_epi64(_mm256_packus_epi16(load(v, i), load(v, i + 1)), 0b11_01_10_00);
+                    let byte = _mm256_and_si256(_mm256_srli_epi16(c, 3), _mm256_set1_epi8(31));
+                    let second = _mm256_cmpgt_epi8(byte, _mm256_set1_epi8(15));
+                    let have = _mm256_blendv_epi8(_mm256_shuffle_epi8(both(lo), byte), _mm256_shuffle_epi8(both(hi), byte), second);
+                    let bit = _mm256_shuffle_epi8(_mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64), _mm256_and_si256(c, _mm256_set1_epi8(7)));
+                    _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(have, bit), bit)) as u32 as u64
+                };
+                half(0) | half(2) << 32
+            }
+            // SAFETY: the processor has these instructions.
+            return unsafe { fast(v, bits) };
+        }
+        each(v, |x| bits[x as usize / 8] >> (x % 8) & 1 != 0)
+    }
+    pub fn eq32(v: &[u32; 64], want: u32) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if can() {
+            #[target_feature(enable = "avx2")]
+            fn fast(v: &[u32; 64], want: u32) -> u64 {
+                let w = _mm256_set1_epi32(want as i32);
+                (0..8).fold(0, |m, i| m | (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(load(v, i), w))) as u64) << (8 * i))
+            }
+            // SAFETY: the processor has these instructions.
+            return unsafe { fast(v, want) };
+        }
+        each(v, |x| x == want)
+    }
+    /// Whole numbers from lo to hi.
+    pub fn whole(v: &[u64; 64], lo: i64, hi: i64) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if can() {
+            #[target_feature(enable = "avx2")]
+            fn fast(v: &[u64; 64], lo: i64, hi: i64) -> u64 {
+                let (lo, hi) = (_mm256_set1_epi64x(lo), _mm256_set1_epi64x(hi));
+                let out = (0..16).fold(0, |m, i| {
+                    let x = load(v, i);
+                    let out = _mm256_or_si256(_mm256_cmpgt_epi64(lo, x), _mm256_cmpgt_epi64(x, hi));
+                    m | (_mm256_movemask_pd(_mm256_castsi256_pd(out)) as u64) << (4 * i)
+                });
+                !out
+            }
+            // SAFETY: the processor has these instructions.
+            return unsafe { fast(v, lo, hi) };
+        }
+        each(v, |x| (lo..=hi).contains(&(x as i64)))
+    }
+    /// Doubles from lo to hi, given as their bits. NaN is never among them.
+    pub fn real(v: &[u64; 64], lo: f64, hi: f64) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if can() {
+            #[target_feature(enable = "avx2")]
+            fn fast(v: &[u64; 64], lo: f64, hi: f64) -> u64 {
+                let (lo, hi) = (_mm256_set1_pd(lo), _mm256_set1_pd(hi));
+                (0..16).fold(0, |m, i| {
+                    let x = _mm256_castsi256_pd(load(v, i));
+                    let is = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(x, lo), _mm256_cmp_pd::<_CMP_LE_OQ>(x, hi));
+                    m | (_mm256_movemask_pd(is) as u64) << (4 * i)
+                })
+            }
+            // SAFETY: the processor has these instructions.
+            return unsafe { fast(v, lo, hi) };
+        }
+        each(v, |x| (lo..=hi).contains(&f64::from_bits(x)))
+    }
+}
+
+// ---- what queries do with them ----
+
+/// The part of a word's rows that lies from `from` up to `to`.
+fn within(w: usize, from: usize, to: usize) -> u64 {
+    let at = w * WORD;
+    let low = if from > at { !0 << (from - at) } else { !0 };
+    let high = if to < at + WORD { !(!0 << (to - at)) } else { !0 };
+    low & high
+}
+/// A filter over the columns of a collection that is locked.
+pub struct Pick<'a> {
+    pub s: &'a Store,
+    test: Test<'a>,
+    m: &'a M,
+    exact: bool,
+    d: &'a Data,
+    log: &'a Log,
+}
+impl<'a> Pick<'a> {
+    /// None: the columns say nothing about the filter.
+    pub fn new(s: &'a Store, d: &'a Data, log: &'a Log, m: &'a M) -> Res<Option<Pick<'a>>> {
+        let test = compile(s, m)?;
+        Ok((!test.blind()).then(|| Pick { s, test, m, exact: m.has_expr(), d, log }))
+    }
+    pub fn rows(&self) -> usize {
+        self.s.rows
+    }
+    /// Where a record is.
+    pub fn off(&self, rid: u32) -> Option<u64> {
+        self.d.ids.off(rid)
+    }
+    /// Gives the words of the rows from `from` up to `to`, with a bit for each match. The document decides where the columns can't.
+    /// Gives the number of documents there.
+    fn matches(&self, from: usize, to: usize, f: &mut dyn FnMut(usize, u64) -> Res<()>) -> Res<u64> {
+        let mut docs = 0;
+        for w in from / WORD..to.div_ceil(WORD) {
+            let live = self.s.live[w] & within(w, from, to);
+            docs += live.count_ones() as u64;
+            let (sure, may) = self.test.word(w);
+            let (mut hits, mut ask) = (live & sure, live & may & !sure);
+            while ask != 0 {
+                let i = ask.trailing_zeros() as usize;
+                ask &= ask - 1;
+                let Some(doc) = self.d.doc(self.log, (w * WORD + i) as u32) else { continue };
+                work::spend(2)?;
+                hits |= ((if self.exact { self.m.check(doc)? } else { self.m.matches(doc) }) as u64) << i;
+            }
+            work::spend(4)?;
+            if hits != 0 {
+                f(w, hits)?;
+            }
+        }
+        work::check()?;
+        Ok(docs)
+    }
+    /// How many match, and how many documents there are.
+    pub fn count(&self, from: usize, to: usize) -> Res<(u64, u64)> {
+        let mut n = 0;
+        let docs = self.matches(from, to, &mut |_, bits| {
+            n += bits.count_ones() as u64;
+            Ok(())
+        })?;
+        Ok((n, docs))
+    }
+    /// The records that match.
+    pub fn list(&self, from: usize, to: usize, out: &mut Vec<u32>) -> Res<u64> {
+        self.matches(from, to, &mut |w, bits| {
+            push(w, bits, out);
+            Ok(())
+        })
+    }
+    /// Is there a document in each of these rows, and does each match for certain?
+    pub fn all(&self, from: usize, to: usize) -> bool {
+        matches!(self.test, Test::All) && (from / WORD..to.div_ceil(WORD)).all(|w| self.s.live[w] & within(w, from, to) == within(w, from, to))
+    }
+    /// The records that may match: the rest is for whoever reads their documents. Gives the number of documents there.
+    pub fn maybe(&self, from: usize, to: usize, out: &mut Vec<u32>) -> Res<u64> {
+        let mut docs = 0;
+        for w in from / WORD..to.div_ceil(WORD) {
+            let live = self.s.live[w] & within(w, from, to);
+            docs += live.count_ones() as u64;
+            push(w, live & self.test.word(w).1, out);
+        }
+        work::spend((to - from) / 16 + 1)?;
+        Ok(docs)
+    }
+}
+#[inline]
+fn push(w: usize, mut bits: u64, out: &mut Vec<u32>) {
+    out.reserve(WORD);
+    while bits != 0 {
+        out.push((w * WORD) as u32 + bits.trailing_zeros());
+        bits &= bits - 1;
+    }
+}
+
+/// A number whose order is that of the values in a sort, except that some different values may have the same.
+fn order(n: &Num, i: usize) -> u64 {
+    if matches!(n.tag(i), NONE | NIL) {
+        return 0;
+    }
+    if !n.is_double() {
+        return n.vals[i] ^ 1 << 63;
+    }
+    let x = f64::from_bits(n.vals[i]);
+    let b = (if x == 0.0 { 0.0 } else { x }).to_bits();
+    match b >> 63 {
+        _ if x.is_nan() => 1,
+        1 => !b,
+        _ => b | 1 << 63,
+    }
+}
+/// For the numbers of values of a column: their places in the order of a sort. None: arrays are among them, which sort by their items.
+fn ranks(d: &Dict) -> Option<Vec<u64>> {
+    if d.vals.iter().any(|v| v.0 == ARRAY) {
+        return None;
+    }
+    // no value sorts as null does
+    let el = |c: usize| if d.vals[c].0 == MISSING { El { t: NULL, key: b"", v: b"" } } else { d.el(c as u16) };
+    let mut by: Vec<usize> = (FIRST..d.vals.len()).collect();
+    by.sort_by(|a, b| el(*a).cmp(&el(*b)));
+    let mut r = vec![0; d.vals.len()];
+    for (k, c) in by.iter().enumerate() {
+        r[*c] = if k > 0 && el(by[k - 1]).cmp(&el(*c)).is_eq() { r[by[k - 1]] } else { k as u64 + 1 };
+    }
+    Some(r)
+}
+/// Could a value be taken for null in that order?
+fn low(n: &Num) -> bool {
+    !n.is_double() && n.tags.is_some() && n.zones.iter().any(|z| z.0 as i64 == i64::MIN)
+}
+/// The first `top` records in the order of a field, and all others that may be among these, in the order of the collection.
+/// `more`: other fields decide between equal ones, so all of them are wanted. None: the columns can't tell.
+pub fn first(p: &Pick, path: &str, down: bool, top: usize, more: bool) -> Res<Option<(Vec<u32>, u64)>> {
+    let Some(c) = p.s.ready(path).map(|i| &p.s.cols[i]).filter(|c| c.tells()) else { return Ok(None) };
+    let of: Box<dyn Fn(usize) -> u64> = match &c.body {
+        Body::Num(n) if low(n) => return Ok(None),
+        Body::Num(n) => Box::new(move |i| order(n, i)),
+        Body::Dict(d) => {
+            let Some(r) = ranks(d) else { return Ok(None) };
+            Box::new(move |i| r[d.codes[i] as usize])
+        }
+        Body::Hash(_) => return Ok(None),
+    };
+    // the least first
+    let of = |i: usize| if down { !of(i) } else { of(i) };
+    // how equal ones are told apart: not at all, or by their place
+    let place = |rid: u32| if more { 0 } else { rid };
+    let (mut best, mut worst): (Vec<(u64, u32, u32)>, _) = (vec![], (u64::MAX, u32::MAX));
+    // the value of the worst of the best so far: most rows are passed over because theirs is worse
+    let mut edge = None::<u64>;
+    let (mut full, mut many) = (top * 2 + 64, false);
+    let docs = p.matches(0, p.s.rows, &mut |w, mut bits| {
+        if many {
+            return Ok(());
+        }
+        if let (Some(x), Body::Num(n)) = (edge, &c.body) {
+            let v: &[u64; WORD] = n.vals[w * WORD..(w + 1) * WORD].try_into().unwrap();
+            let (real, whole) = (f64::from_bits(x), x as i64);
+            // others than plain numbers come first in one direction, and last in the other
+            bits &= match (n.is_double(), down) {
+                (true, true) => simd::real(v, real, f64::INFINITY),
+                (true, false) => simd::real(v, f64::NEG_INFINITY, real) | !simd::real(v, f64::NEG_INFINITY, f64::INFINITY),
+                (false, true) => simd::whole(v, whole, i64::MAX),
+                (false, false) => simd::whole(v, i64::MIN, whole),
+            };
+        }
+        while bits != 0 {
+            let rid = (w * WORD) as u32 + bits.trailing_zeros();
+            bits &= bits - 1;
+            let k = (of(rid as usize), place(rid));
+            if k <= worst {
+                best.push((k.0, k.1, rid));
+            }
+        }
+        if best.len() >= full {
+            let (_, at, _) = best.select_nth_unstable(top - 1);
+            worst = (at.0, at.1);
+            let row = at.2 as usize;
+            best.retain(|b| (b.0, b.1) <= worst);
+            work::spend(best.len())?;
+            // when many are equal to the last one, to read them all is no better than the usual way
+            many = best.len() > top + p.s.rows / 8;
+            full = best.len() * 2 + 64;
+            if let Body::Num(n) = &c.body
+                && (down || n.tags.is_none())
+                && matches!(n.tag(row), PLAIN | SHORT)
+                && !(n.is_double() && f64::from_bits(n.vals[row]).is_nan())
+            {
+                edge = Some(n.vals[row]);
+            }
+        }
+        Ok(())
+    })?;
+    if many {
+        return Ok(None);
+    }
+    if best.len() > top {
+        let (_, at, _) = best.select_nth_unstable(top - 1);
+        worst = (at.0, at.1);
+        best.retain(|b| (b.0, b.1) <= worst);
+    }
+    let mut l: Vec<u32> = best.into_iter().map(|b| b.2).collect();
+    l.sort_unstable();
+    Ok(Some((l, docs)))
+}
+/// Gives each value of a field in the documents that match, those of equal ones that came first. None: the columns can't tell.
+pub fn values(p: &Pick, path: &str, f: &mut dyn FnMut(&El) -> Res<bool>) -> Res<Option<u64>> {
+    let Some(c) = p.s.ready(path).map(|i| &p.s.cols[i]).filter(|c| c.tells()) else { return Ok(None) };
+    let mut met = std::collections::HashSet::new();
+    let mut seen = if let Body::Dict(d) = &c.body { vec![false; d.vals.len()] } else { vec![] };
+    let mut go = true;
+    let docs = p.matches(0, p.s.rows, &mut |w, mut bits| {
+        while bits != 0 && go {
+            let i = w * WORD + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let new = match &c.body {
+                Body::Dict(d) => !std::mem::replace(&mut seen[d.codes[i] as usize], true),
+                Body::Num(n) => met.insert((n.vals[i], n.tag(i))),
+                Body::Hash(_) => false,
+            };
+            if new {
+                go = f(&c.value(i).el())?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(Some(docs))
+}
+
+// ---- for those that group ----
+
+/// A column that can give every row's value.
+#[derive(Clone, Copy)]
+pub struct Field<'a>(&'a Column);
+impl<'a> Field<'a> {
+    pub fn value(&self, i: usize) -> V<'a> {
+        self.0.value(i)
+    }
+    /// Its values are numbered, from 0 up to this.
+    pub fn numbered(&self) -> Option<usize> {
+        if let Body::Dict(d) = &self.0.body { Some(d.vals.len()) } else { None }
+    }
+    pub fn codes(&self) -> Option<&'a [u16]> {
+        if let Body::Dict(d) = &self.0.body { Some(&d.codes) } else { None }
+    }
+    pub fn of_code(&self, c: usize) -> V<'a> {
+        if let Body::Dict(d) = &self.0.body { V::of(d.el(c as u16)) } else { V::missing() }
+    }
+    /// The bits of doubles, when all rows have one.
+    pub fn reals(&self) -> Option<&'a [u64]> {
+        if let Body::Num(n) = &self.0.body { (n.is_double() && n.tags.is_none()).then_some(&n.vals[..]) } else { None }
+    }
+    /// Whole numbers, when all rows have one of the same type, and whether they are longs.
+    pub fn wholes(&self) -> Option<(&'a [u64], bool)> {
+        if let Body::Num(n) = &self.0.body { (matches!(n.t, I32 | I64) && n.tags.is_none()).then_some((&n.vals[..], n.t == I64)) } else { None }
+    }
+    /// Dates, when all rows have one, with the least and the greatest.
+    pub fn dates(&self) -> Option<(&'a [u64], i64, i64)> {
+        let Body::Num(n) = &self.0.body else { return None };
+        let (lo, hi) = n.zones.iter().fold(EMPTY_I, |a, z| ((a.0 as i64).min(z.0 as i64) as u64, (a.1 as i64).max(z.1 as i64) as u64));
+        (n.t == DATE && n.tags.is_none() && lo as i64 <= hi as i64).then_some((&n.vals[..], lo as i64, hi as i64))
+    }
+    /// No number of it is farther from zero. NaN is not looked at.
+    pub fn size(&self) -> f64 {
+        match &self.0.body {
+            Body::Num(n) => {
+                let real = |x: u64| if n.is_double() { f64::from_bits(x) } else { x as i64 as f64 };
+                let empty = if n.is_double() { EMPTY_F } else { EMPTY_I };
+                n.zones.iter().filter(|z| **z != empty).fold(0.0, |m, z| m.max(real(z.0).abs()).max(real(z.1).abs()))
+            }
+            Body::Dict(d) => d.vals.iter().filter(|v| matches!(v.0, I32 | I64 | DOUBLE)).fold(0.0, |m, v| m.max(El { t: v.0, key: b"", v: &v.1 }.as_f64().abs())),
+            Body::Hash(_) => 0.0,
+        }
+    }
+    /// For the numbers of its values: numbers in the same order, or in reverse, with the least for no value and null. None: different
+    /// values are equal, and it matters which one is taken.
+    pub fn ranks(&self, up: bool, matters: bool) -> Option<Vec<i64>> {
+        let Body::Dict(d) = &self.0.body else { return None };
+        let mut by: Vec<usize> = (FIRST..d.vals.len()).filter(|c| !d.el(*c as u16).is_nullish()).collect();
+        by.sort_by(|a, b| d.el(*a as u16).cmp(&d.el(*b as u16)));
+        let (mut r, mut k) = (vec![i64::MIN; d.vals.len()], 0);
+        for (i, c) in by.iter().enumerate() {
+            if i > 0 && d.el(by[i - 1] as u16).cmp(&d.el(*c as u16)).is_eq() {
+                if matters {
+                    return None;
+                }
+            } else {
+                k += 1;
+            }
+            r[*c] = if up { k } else { -k };
+        }
+        Some(r)
+    }
+    /// What tells a row's number from others.
+    pub fn bits(&self, i: usize) -> (u64, u8) {
+        if let Body::Num(n) = &self.0.body { (n.vals[i], n.tag(i)) } else { (0, 0) }
+    }
+}
+impl Store {
+    pub fn field(&self, path: &str) -> Option<Field<'_>> {
+        self.ready(path).map(|i| &self.cols[i]).filter(|c| c.tells()).map(Field)
+    }
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+    pub fn turn(&self) -> u64 {
+        self.turn
+    }
+    pub fn there(&self, i: usize) -> bool {
+        i < self.rows && self.has(i)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::random;
+
+    fn some<T>(f: impl Fn(u64) -> T) -> [T; 64] {
+        std::array::from_fn(|_| f((random() * 1e15) as u64))
+    }
+    #[test]
+    fn rows_are_found_64_at_a_time() {
+        let bit = |i: usize, is: bool| (is as u64) << i;
+        for _ in 0..500 {
+            let b = some(|r| (r % 5) as u8);
+            assert_eq!(simd::eq8(&b, 3), (0..64).fold(0, |m, i| m | bit(i, b[i] == 3)));
+            let c = some(|r| (r % 300) as u16);
+            assert_eq!(simd::eq16(&c, c[9]), (0..64).fold(0, |m, i| m | bit(i, c[i] == c[9])));
+            let (c, set) = (some(|r| (r % 256) as u16), std::array::from_fn(|_| (random() * 256.0) as u8));
+            assert_eq!(simd::among(&c, &set), (0..64).fold(0, |m, i| m | bit(i, set[c[i] as usize / 8] >> (c[i] % 8) & 1 != 0)));
+            let h = some(|r| (r % 3) as u32 * 0x4000_0001);
+            assert_eq!(simd::eq32(&h, h[5]), (0..64).fold(0, |m, i| m | bit(i, h[i] == h[5])));
+            let w = some(|r| [r % 9, u64::MAX - r % 9, i64::MIN as u64, i64::MAX as u64][r as usize / 9 % 4]);
+            let (lo, hi) = (w[1] as i64, w[2] as i64);
+            assert_eq!(simd::whole(&w, lo, hi), (0..64).fold(0, |m, i| m | bit(i, lo <= w[i] as i64 && w[i] as i64 <= hi)));
+            let x = some(|r| [r as f64 % 7.0 - 3.0, f64::NAN, -0.0, f64::INFINITY, -f64::INFINITY][r as usize / 9 % 5].to_bits());
+            let (lo, hi) = (f64::from_bits(x[1]), f64::from_bits(x[2]));
+            assert_eq!(simd::real(&x, lo, hi), (0..64).fold(0, |m, i| m | bit(i, lo <= f64::from_bits(x[i]) && f64::from_bits(x[i]) <= hi)));
+        }
+    }
+    /// Whatever comes into a column and in which order: it gives it back, or knows that it can't.
+    #[test]
+    fn a_column_gives_back_what_went_in() {
+        let kinds: [fn(f64) -> V<'static>; 8] = [
+            |r| V::i32((r * 20.0) as i32),
+            |r| V::f64(r),
+            |r| V::i64((r * 1e18) as i64),
+            |r| V::date((r * 1e12) as i64),
+            |r| V::i32((r * 2e9) as i32),
+            |r| V::str(&format!("{}", (r * 1e5) as u32)),
+            |r| if r < 0.5 { V::null() } else { V::missing() },
+            |r| V::array(vec![V::f64(r)]),
+        ];
+        for round in 0..60 {
+            let mut c = Column { path: Path::new("a"), rows: 0, body: Body::Dict(Dict::new()), odd: 0, used: AtomicU64::new(0) };
+            let (n, own, other) = ((random() * 9000.0) as usize + 1, kinds[round % 8], kinds[(random() * 8.0) as usize]);
+            let mut rows: Vec<Option<Vec<u8>>> = vec![];
+            for i in 0..n + n / 2 {
+                let v = if random() < [0.0, 0.01][round / 8 % 2] { other(random()) } else { own(random()) };
+                let doc = (random() > 0.02).then(|| {
+                    let mut o = vec![];
+                    let d = o.begin();
+                    if v.t != MISSING {
+                        o.raw(v.t, "a".as_bytes(), &v.b);
+                    }
+                    o.end(d);
+                    o
+                });
+                let row = if i < n { i } else { (random() * n as f64) as usize };
+                c.room(row + 1);
+                c.put(row, doc.as_deref());
+                if i < n {
+                    c.rows += 1;
+                    rows.push(doc);
+                } else {
+                    rows[row] = doc;
+                }
+            }
+            assert_eq!(c.odd, (0..n).filter(|i| c.is_odd(*i)).count());
+            for (i, doc) in rows.iter().enumerate().filter(|(i, _)| !c.is_odd(*i)) {
+                let (have, want) = (c.value(i), doc.as_ref().and_then(|d| get(d, b"a")).unwrap_or(El::MISSING));
+                match &c.body {
+                    Body::Hash(h) => assert_eq!(h[i], if doc.is_some() { hash32(&want) } else { NO_ROW }),
+                    _ if doc.is_some() => assert_eq!((have.t, &have.b[..]), (want.t, want.v), "round {round}, row {i}"),
+                    _ => {}
+                }
+            }
+        }
+    }
+}

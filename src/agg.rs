@@ -6,6 +6,7 @@ use crate::err::*;
 use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::follow::{Tap, Token};
+use crate::gather;
 use crate::geonear::GeoNear;
 use crate::groups::Groups;
 use crate::held::Fast;
@@ -1448,6 +1449,101 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>
     cu.done = !more;
     Ok(Some(crew))
 }
+/// Has the $group that comes first take what it reads from columns, instead of the documents. If that can't be done, or not to
+/// the end, nothing has happened.
+fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
+    let Some(Op { s: Stage::Group(key, accs), w: Work::Groups(g), mem, .. }) = pipe.ops.first_mut() else { return Ok(()) };
+    let Some(mut names) = gather::fields(key, accs).filter(|_| g.list.is_empty() && env.run.view.is_none()) else { return Ok(()) };
+    let (docs, keys) = (env.run.docs, env.run.keys);
+    let places = cu.places(env.run)?;
+    if places.is_some() {
+        crate::cols::fields(&cu.q.filter, &mut names);
+        if !crate::cols::prepare(&cu.c, &env.db.log, &names, true, None, env.run)? {
+            return Ok(());
+        }
+    }
+    let mut way = gather::Way::new(cu.c.look()?.ids.len());
+    loop {
+        let done = if places.is_some() { grouped_by_scan(cu, &names, (key, accs), g, &mut way, mem, env) } else { grouped_by_index(cu, &names, (key, accs), g, &mut way, mem, env) };
+        match done {
+            Ok(true) if way.settle(g) => {
+                cu.done = true;
+                return Ok(());
+            }
+            Err(e) if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) => return Err(e),
+            _ => {}
+        }
+        // the usual way finds the error that comes first, if it was one
+        (*g, env.run.docs, env.run.keys) = (Groups::new(), docs, keys);
+        mem.set(0)?;
+        if !way.again() {
+            return Ok(());
+        }
+    }
+}
+/// Groups what a scan of the whole collection finds. False: it can't be done.
+fn grouped_by_scan(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]), g: &mut Groups, way: &mut gather::Way, mem: &mut Mem, env: &mut Env) -> Res<bool> {
+    let mut from = 0;
+    cu.over_columns(env.db, env.run, names, &mut |p, run| {
+        if from == 0 && !p.all(0, 1) {
+            // so many of them match, going by the first ones
+            let some = p.rows().min(4 * gather::BATCH);
+            way.likely = p.count(0, some)?.0 as usize * (way.rows / some.max(1));
+        }
+        let to = (from + crate::cols::REGION).min(p.rows());
+        let mut rids = Vec::with_capacity(gather::BATCH + 64);
+        let grew = gather::group(p.s, key, accs, g, way, &mut |f| {
+            for at in (from..to).step_by(gather::BATCH) {
+                let end = to.min(at + gather::BATCH);
+                if p.all(at, end) {
+                    run.docs += (end - at) as u64;
+                    f(gather::Rows::Span(at, end - at))?;
+                    continue;
+                }
+                rids.clear();
+                run.docs += p.list(at, end, &mut rids)?;
+                f(gather::Rows::List(&rids))?;
+            }
+            Ok(())
+        })?;
+        let Some(grew) = grew else { return Ok(None) };
+        from = to;
+        mem.grow(grew)?;
+        Ok((!g.full(mem)).then_some(to < p.rows()))
+    })
+}
+/// The same for the documents that an index finds by its keys alone. False: it can't be done.
+fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]), g: &mut Groups, way: &mut gather::Way, mem: &mut Mem, env: &mut Env) -> Res<bool> {
+    /// Keys to read under one lock.
+    const PART: usize = 1 << 14;
+    let (mut at, mut rids) = (Some((0, vec![])), vec![]);
+    let can = cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut rids);
+    let Some(n) = (if can { cu.tally(env.run)? } else { None }) else { return Ok(false) };
+    if !crate::cols::prepare(&cu.c, &env.db.log, names, true, Some(n as usize), env.run)? {
+        return Ok(false);
+    }
+    env.run.keys -= n as u64;
+    way.likely = n as usize;
+    let names: Vec<&str> = names.iter().map(|n| &n[..]).collect();
+    while at.is_some() {
+        rids.clear();
+        let d = cu.c.look()?;
+        let Some(s) = d.cols.view(&d, &env.db.log, &names) else { return Ok(false) };
+        if !cu.records(&d, env.run, &mut at, PART, &mut rids) || !rids.iter().all(|r| s.there(*r as usize)) {
+            return Ok(false);
+        }
+        let Some(grew) = gather::group(&s, key, accs, g, way, &mut |f| rids.chunks(gather::BATCH).try_for_each(|l| f(gather::Rows::List(l))))? else { return Ok(false) };
+        env.run.docs += rids.len() as u64;
+        mem.grow(grew)?;
+        if g.full(mem) {
+            return Ok(false);
+        }
+        drop(s);
+        drop(d);
+        env.run.tick(rids.len() as i64 / 4)?;
+    }
+    Ok(true)
+}
 /// Is there JavaScript in a filter?
 fn scripts(m: &M) -> bool {
     m.any(&|m| match m {
@@ -1715,7 +1811,10 @@ impl Agg {
         if let Some(cu) = cursor {
             if !pipe.closed
                 && pipe.ops.first().is_some_and(|o| o.s.counts())
-                && let Some(n) = cu.tally(env.run)?
+                && let Some(n) = match cu.tally(env.run)? {
+                    Some(n) => Some(n),
+                    None => cu.reckon(env.db, env.run)?,
+                }
             {
                 cu.done = true;
                 if n > 0 {
@@ -1723,6 +1822,9 @@ impl Agg {
                     let doc = pipe.ops[0].s.count(n);
                     pipe.closed = !feed(&mut pipe.ops[1..], &doc, &mut pipe.out, &mut Some(env.again()))?;
                 }
+            }
+            if !cu.done && !pipe.closed {
+                by_columns(cu, pipe, env)?;
             }
             let _place = if cu.done || pipe.closed { None } else { together(cu, pipe, env)? };
             if !*aside {

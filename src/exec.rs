@@ -2,6 +2,7 @@
 use crate::bson::*;
 use crate::btree::Pos;
 use crate::collation;
+use crate::cols::{self, Pick};
 use crate::err::*;
 use crate::expr;
 use crate::geo::Near;
@@ -107,6 +108,10 @@ impl Run {
     /// Is this already a pool thread? Its budget starts at the largest number and never gets near zero.
     pub fn pooled(&self) -> bool {
         self.budget > i64::MAX / 2
+    }
+    /// Is there no other thread for it: because it is with the pool already, or has written something?
+    pub fn stays(&self) -> bool {
+        self.pooled() || self.changes != 0
     }
     /// For work that is always too long for a network thread.
     pub fn heavy(&mut self) -> Res<()> {
@@ -235,6 +240,12 @@ pub struct Scan {
     ahead: usize,
     /// How often that has been done for the next one.
     tries: u8,
+    /// The fields whose columns tell which documents can't match, in a scan that has them.
+    picks: Option<Vec<String>>,
+    /// Records that may match, up to where the scan has got, and how many of them were looked at.
+    picked: (Vec<u32>, usize),
+    /// Where it was before these.
+    before: At,
 }
 /// So often a document is asked for before it is read from the disk with the collection locked, should it leave memory again at once.
 pub const TRIES: u8 = 3;
@@ -269,6 +280,16 @@ impl Leap {
 }
 
 impl Scan {
+    /// Forgets which records the columns have named: that may be long ago.
+    fn settle(&mut self) {
+        if self.picked.1 < self.picked.0.len() {
+            self.at = match self.picked.1.checked_sub(1) {
+                Some(n) => At { begun: true, rid: self.picked.0[n], ..At::default() },
+                None => std::mem::take(&mut self.before),
+            };
+        }
+        self.picked = (vec![], 0);
+    }
     fn new(a: Access, q: &Query) -> Scan {
         let seen = match &a {
             Access::Or(_) | Access::Index { dedup: true, .. } => Some(HashSet::new()),
@@ -276,7 +297,7 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None, best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, picks: None, picked: (vec![], 0), before: At::default(), leap: None, best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
     }
     /// Is the first of these records not in memory? Then the next ones are asked for with it, and the scan has to let go of its lock.
     fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
@@ -520,6 +541,57 @@ impl Scan {
                             return Ok(false);
                         }
                     }
+                }
+                Access::Scan { back } if !d.ids.up && !self.tail && (self.picks.is_some() || self.picked.1 < self.picked.0.len()) => {
+                    // at.rid is the last record of the part that was looked at in the columns
+                    if let Some(&rid) = self.picked.0.get(self.picked.1) {
+                        let (picked, n) = &mut self.picked;
+                        if Scan::lacks(&mut self.ahead, &mut self.tries, d, log, picked[*n..].iter().copied(), run) {
+                            return Ok(true);
+                        }
+                        *n += 1;
+                        left -= per;
+                        if let Some(o) = picked.get(*n + 8).and_then(|r| d.ids.off(*r)) {
+                            log.soon(o);
+                        }
+                        if let Some(doc) = d.doc(log, rid) {
+                            run.docs += 1;
+                            if !give(rid, doc, run, &mut self.seen, None)? {
+                                return Ok(false);
+                            }
+                        }
+                        continue;
+                    }
+                    let (ids, end) = (&d.ids, d.ids.len().min(self.end));
+                    let rest = match (at.begun, *back) {
+                        (false, true) => 0..end,
+                        (true, true) => 0..ids.place(at.rid).min(end),
+                        (false, false) => 0..end,
+                        (true, false) => (ids.place(at.rid) + 1).min(end)..end,
+                    };
+                    if rest.is_empty() {
+                        self.branch += 1;
+                        *at = At::default();
+                        continue;
+                    }
+                    let part = if *back { rest.end.saturating_sub(cols::REGION).max(rest.start)..rest.end } else { rest.start..rest.end.min(rest.start + cols::REGION) };
+                    let names: Vec<&str> = self.picks.iter().flatten().map(|p| &p[..]).collect();
+                    let view = d.cols.view(d, log, &names);
+                    let Some(p) = view.as_ref().map(|s| Pick::new(s, d, log, m)).transpose()?.flatten().filter(|p| p.rows() >= part.end) else {
+                        self.picks = None;
+                        continue;
+                    };
+                    let list = &mut self.picked.0;
+                    list.clear();
+                    let docs = p.maybe(part.start, part.end, list)?;
+                    if *back {
+                        list.reverse();
+                    }
+                    run.docs += docs - list.len() as u64;
+                    self.picked.1 = 0;
+                    self.before = std::mem::take(at);
+                    (at.begun, at.rid) = (true, ids.at(if *back { part.start } else { part.end - 1 } as i64));
+                    left -= CHUNK / 4;
                 }
                 Access::Scan { back } if !d.ids.up && !self.tail => {
                     // at.rid is the record looked at last
@@ -1437,6 +1509,8 @@ pub struct Cursor {
     pub done: bool,
     /// How many documents the collection had when it was last read from, and their bytes.
     pub size: (usize, usize),
+    /// It has looked whether columns can help.
+    aided: bool,
 }
 
 impl Cursor {
@@ -1447,7 +1521,7 @@ impl Cursor {
     pub fn whole(c: Arc<Coll>) -> Cursor {
         let (q, access) = (Query::default(), Access::Scan { back: false });
         let plan = Plan::new(access.clone(), true);
-        Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) }
+        Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX), aided: false }
     }
     /// Gives a little more than k random documents, each as likely as any other. None: all have to be read for that, or as good
     /// as all. Not in a snapshot, whose documents need not be those of now.
@@ -1501,7 +1575,7 @@ impl Cursor {
             m.quick_first();
             m
         });
-        let mut cu = Cursor { quick, scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) };
+        let mut cu = Cursor { quick, scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX), aided: false };
         if let Some(other) = cu.plan.other.take() {
             cu.attempt(db, run, *other)?;
             if cu.list.is_some() {
@@ -1584,7 +1658,7 @@ impl Cursor {
     /// Another one that finds the same, for another thread.
     pub fn again(&self) -> Cursor {
         let q = Query { filter: self.q.filter.clone(), ..Query::default() };
-        Cursor { quick: self.quick.clone(), scan: Scan::new(Access::Scan { back: false }, &q), rids: false, skip: 0, left: -1, c: self.c.clone(), q, plan: self.plan.clone(), rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) }
+        Cursor { quick: self.quick.clone(), scan: Scan::new(Access::Scan { back: false }, &q), rids: false, skip: 0, left: -1, c: self.c.clone(), q, plan: self.plan.clone(), rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX), aided: false }
     }
     /// Has it read these places next, and then end. False: the collection ends before them.
     pub fn only(&mut self, from: usize, to: usize) -> Res<bool> {
@@ -1593,6 +1667,7 @@ impl Cursor {
         }
         let at = if from == 0 { At::default() } else { At { begun: true, rid: from as u32 - 1, ..At::default() } };
         (self.scan.at, self.scan.end, self.scan.branch, self.scan.done, self.done) = (at, to, 0, false, false);
+        self.scan.picked = (vec![], 0);
         Ok(true)
     }
     /// Stays open at the end, for the documents that come later. An empty collection has no end to wait at.
@@ -1676,6 +1751,145 @@ impl Cursor {
     pub fn leaps(&self) -> bool {
         self.scan.leap.is_some()
     }
+    /// Has columns made for the fields of its filter, if it is going to read a whole collection for it.
+    fn aid(&mut self, db: &Db, run: &mut Run) -> Res<()> {
+        if self.aided {
+            return Ok(());
+        }
+        self.aided = true;
+        let mut names = vec![];
+        cols::fields(&self.q.filter, &mut names);
+        if !self.scans(run) || cols::blind(&self.q.filter) {
+            return Ok(());
+        }
+        if !run.pooled() && self.c.look()?.ids.len() > cols::QUICK {
+            run.heavy()?;
+        }
+        if cols::prepare(&self.c, &db.log, &names, false, None, run)? {
+            self.scan.picks = Some(names);
+        }
+        Ok(())
+    }
+    /// Is it about to read a whole collection, with nothing but its filter to go by?
+    fn scans(&self, run: &Run) -> bool {
+        let Cursor { scan, list, rings, .. } = self;
+        matches!(scan.access[..], [Access::Scan { .. }]) && scan.branch == 0 && !scan.done && !self.done && list.is_none() && rings.is_none() && !scan.tail && run.view.is_none() && self.c.capped.is_none()
+    }
+    /// How many documents it will give, when columns can tell. None: nothing has been read yet.
+    pub fn reckon(&self, db: &Db, run: &mut Run) -> Res<Option<i64>> {
+        if matches!(self.q.filter, M::True) || self.places(run)?.is_none() || self.gone(run) {
+            return Ok(None);
+        }
+        let mut names = vec![];
+        cols::fields(&self.q.filter, &mut names);
+        if !cols::prepare(&self.c, &db.log, &names, false, None, run)? {
+            return Ok(None);
+        }
+        let (mut n, mut from, looked) = (0, 0, run.docs);
+        self.over_columns(db, run, &names, &mut |p, run| {
+            let to = (from + cols::REGION).min(p.rows());
+            let (some, docs) = p.count(from, to)?;
+            (n, from) = (n + some, to);
+            run.docs += docs;
+            Ok(Some(to < p.rows()))
+        })
+        .map(|done| {
+            if done {
+                return Some(n as i64);
+            }
+            run.docs = looked;
+            None
+        })
+    }
+    /// Lets `f` look at the columns of these fields with its filter, each time under another lock, for as long as it says that
+    /// there is more. False: they can't be used, or `f` said None.
+    pub fn over_columns(&self, db: &Db, run: &mut Run, names: &[String], f: &mut dyn FnMut(&Pick, &mut Run) -> Res<Option<bool>>) -> Res<bool> {
+        let names: Vec<&str> = names.iter().map(|n| &n[..]).collect();
+        if !run.pooled() && self.c.look()?.ids.len() > cols::QUICK {
+            run.heavy()?;
+        }
+        loop {
+            let d = self.c.look()?;
+            if self.gone(run) {
+                return Ok(false);
+            }
+            let Some(s) = d.cols.view(&d, &db.log, &names) else { return Ok(false) };
+            let Some(p) = Pick::new(&s, &d, &db.log, &self.q.filter)? else { return Ok(false) };
+            let more = f(&p, run)?;
+            drop(p);
+            drop(s);
+            drop(d);
+            match more {
+                Some(true) => run.tick(0)?,
+                more => return Ok(more.is_some()),
+            }
+        }
+    }
+    /// Gives each value that a field has in the documents it would give at least once. False: the columns can't tell, but may
+    /// have given some of them.
+    pub fn different(&self, db: &Db, run: &mut Run, path: &str, f: &mut dyn FnMut(&El) -> Res<bool>) -> Res<bool> {
+        let mut names = vec![path.to_string()];
+        cols::fields(&self.q.filter, &mut names);
+        if self.places(run)?.is_none_or(|n| n > cols::WHOLE) || !cols::prepare(&self.c, &db.log, &names, true, None, run)? {
+            return Ok(false);
+        }
+        self.over_columns(db, run, &names, &mut |p, run| {
+            Ok(cols::values(p, path, f)?.map(|docs| {
+                run.docs += docs;
+                false
+            }))
+        })
+    }
+    /// Before a sort: the records that can be among the first `top`, and where they are, if columns tell which these are.
+    fn narrow(&self, db: &Db, run: &mut Run, top: usize) -> Res<Option<Vec<(u32, u64)>>> {
+        let [(first, down), rest @ ..] = &self.q.sort[..] else { return Ok(None) };
+        let fresh = self.scans(run) && !self.scan.at.begun && matches!(self.scan.access[..], [Access::Scan { back: false }]) && !self.scan.keys;
+        let n = self.c.look()?.ids.len();
+        // with two arrays among the other fields there may be an error to report
+        let unsure = rest.iter().filter(|(p, _)| p.s != "_id").count() > 1;
+        if !fresh || unsure || top > n / 8 || n > cols::WHOLE || self.tells() || self.q.filter.near().is_some() {
+            return Ok(None);
+        }
+        let mut names = vec![first.s.clone()];
+        cols::fields(&self.q.filter, &mut names);
+        if !cols::prepare(&self.c, &db.log, &names, true, None, run)? {
+            return Ok(None);
+        }
+        let mut found = None;
+        self.over_columns(db, run, &names, &mut |p, run| {
+            if let Some((list, docs)) = cols::first(p, &first.s, *down, top, !rest.is_empty())? {
+                run.docs += docs - list.len() as u64;
+                found = Some(list.into_iter().filter_map(|r| Some((r, p.off(r)?))).collect());
+            }
+            Ok(Some(false))
+        })?;
+        Ok(found)
+    }
+    /// The records of the documents it will give, when an index can tell these by its keys alone: up to `most` from where `at` says,
+    /// under the lock of `d`. False: it can't. At the end `at` is None.
+    pub fn records(&self, d: &Data, run: &mut Run, at: &mut Option<(usize, Vec<u8>)>, most: usize, out: &mut Vec<u32>) -> bool {
+        let Cursor { scan, q, .. } = self;
+        let [Access::Index { name, ranges, skip: 0, back: false, dedup: false, covered: false, .. }] = &scan.access[..] else { return false };
+        let fresh = self.skip == 0 && self.left == -1 && !self.rids && !self.tells() && !self.done && self.list.is_none() && self.rings.is_none() && !scan.done && scan.leap.is_none() && scan.seen.is_none() && scan.branch == 0 && scan.at.n == 0 && !scan.at.begun && !scan.keys;
+        let Some(ix) = d.idx.iter().find(|i| i.def.name == *name).filter(|_| fresh && run.view.is_none() && !self.gone(run)) else { return false };
+        while let Some((r, key)) = at {
+            let Some((lo, hi)) = ranges.get(*r) else {
+                *at = None;
+                break;
+            };
+            if !ix.tells(&q.filter, lo, hi) {
+                return false;
+            }
+            if let Some(next) = ix.tree.rids(if key.is_empty() { lo } else { key }, hi, most, out) {
+                *key = next;
+                run.keys += out.len() as u64;
+                return true;
+            }
+            (*r, *key) = (*r + 1, vec![]);
+        }
+        run.keys += out.len() as u64;
+        true
+    }
     /// How many documents it will give, when an index can tell that by whole leaves: where every key in its ranges is that of a
     /// match. None when it takes a look at each, and then nothing has been read yet.
     pub fn tally(&self, run: &mut Run) -> Res<Option<i64>> {
@@ -1714,6 +1928,25 @@ impl Cursor {
     }
     /// With `lead`, documents come in the order of that many of the first fields, so that not all need to be looked at.
     fn sort(&mut self, db: &Db, run: &mut Run, lead: Option<usize>) -> Res<()> {
+        let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
+        for _ in 0..3 {
+            let some = if lead.is_none() && top < 100_000 { self.narrow(db, run, top)? } else { None };
+            let Some(some) = some else { break };
+            let all = std::mem::replace(&mut self.scan.access, vec![Access::Records(some.iter().map(|x| x.0).collect())]);
+            self.sort_all(db, run, None)?;
+            let Scan { access, at, branch, done, seen, .. } = &mut self.scan;
+            (*access, *at, *branch, *seen) = (all, At::default(), 0, None);
+            // if one of them was written meanwhile, another may come before it now
+            let d = self.c.look()?;
+            if some.iter().all(|(rid, off)| d.ids.off(*rid) == Some(*off)) {
+                return Ok(());
+            }
+            (*done, self.list) = (false, None);
+            run.sorts -= 1;
+        }
+        self.sort_all(db, run, lead)
+    }
+    fn sort_all(&mut self, db: &Db, run: &mut Run, lead: Option<usize>) -> Res<()> {
         let tell = self.tells() && self.q.sort.iter().any(|(p, _)| p.s.starts_with('\0'));
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) as usize } else { usize::MAX };
         let mut v: Vec<(Box<[u8]>, u32)> = vec![];
@@ -1728,6 +1961,7 @@ impl Cursor {
             *v = vec![];
             Ok::<_, Err>(())
         };
+        self.aid(db, run)?;
         let Cursor { scan, q, quick, c, ver, .. } = self;
         let m = quick.as_ref().unwrap_or(&q.filter);
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
@@ -1822,7 +2056,13 @@ impl Cursor {
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
         let mut go = true;
         let tell = self.tells();
+        self.scan.settle();
+        let before = run.docs;
         while go && !self.done && self.left != 0 {
+            // many queries find what they want at once
+            if run.docs - before >= cols::LEAST as u64 / 4 {
+                self.aid(db, run)?;
+            }
             if self.gone(run) {
                 if let Some(now) = db.catalog()?.colls.values().find(|c| c.uuid == self.c.uuid && c.ns != self.c.ns && c.db_name() == self.c.db_name()) {
                     return err(KILLED, format!("collection renamed from '{}' to '{}'. UUID {}", self.c.ns, now.ns, crate::options::shown_uuid(&now.uuid)));
@@ -2005,6 +2245,9 @@ pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
     let mut n = 0;
     let mut cu = Cursor::open(db, c.clone(), Query { fields: Some(vec![]), ..q }, run)?;
     if let Some(n) = cu.tally(run)? {
+        return Ok(n);
+    }
+    if let Some(n) = cu.reckon(db, run)? {
         return Ok(n);
     }
     cu.each(db, run, &mut |_, _| {

@@ -86,17 +86,8 @@ impl Sum {
     pub fn add(&mut self, e: &El) -> bool {
         match e.t {
             I32 | I64 => {
-                let x = if e.t == I32 { rd32(e.v) as i32 as i64 } else { rd64(e.v) as i64 };
-                if e.t == I64 && self.kind == I32 {
-                    self.kind = I64;
-                }
-                let r = self.int.wrapping_add(x);
-                if !self.wide && r.unsigned_abs() <= TWO53 && x.unsigned_abs() <= TWO53 {
-                    self.int = r;
-                } else {
-                    self.widen();
-                    if e.t == I32 { self.all.add(x as f64) } else { self.all.add_i64(x) }
-                }
+                self.add_whole(if e.t == I32 { rd32(e.v) as i32 as i64 } else { rd64(e.v) as i64 }, e.t == I64);
+                return true;
             }
             DOUBLE => {
                 self.add_f64(e.as_f64());
@@ -111,6 +102,34 @@ impl Sum {
         self.n += 1;
         true
     }
+    /// Adds an int or a long.
+    #[inline]
+    pub fn add_whole(&mut self, x: i64, long: bool) {
+        if long && self.kind == I32 {
+            self.kind = I64;
+        }
+        let r = self.int.wrapping_add(x);
+        if !self.wide && r.unsigned_abs() <= TWO53 && x.unsigned_abs() <= TWO53 {
+            self.int = r;
+        } else {
+            self.widen();
+            if long { self.all.add_i64(x) } else { self.all.add(x as f64) }
+        }
+        self.n += 1;
+    }
+    /// The same number so many times.
+    pub fn add_times(&mut self, x: i64, long: bool, n: u64) {
+        let all = x as i128 * n as i128;
+        if n > 0 && !self.wide && self.int as i128 * all >= 0 && (self.int as i128 + all).unsigned_abs() <= TWO53 as u128 && x.unsigned_abs() <= TWO53 {
+            self.int += all as i64;
+            self.n += n;
+            if long && self.kind == I32 {
+                self.kind = I64;
+            }
+            return;
+        }
+        (0..n).for_each(|_| self.add_whole(x, long));
+    }
     #[inline]
     pub fn add_f64(&mut self, x: f64) {
         self.widen();
@@ -119,6 +138,10 @@ impl Sum {
             self.kind = DOUBLE;
         }
         self.n += 1;
+    }
+    /// That of so many doubles, when it is known what adding them up gives.
+    pub fn of(sum: f64, n: u64) -> Sum {
+        Sum { all: Double { sum, rest: 0.0, plain: sum }, n, kind: DOUBLE, wide: true, ..Sum::ZERO }
     }
     /// Does it hold whole numbers only, and so small a sum that a `Few` can come on top?
     pub fn exact(&self) -> bool {
@@ -193,6 +216,10 @@ pub struct Few {
 }
 impl Few {
     const MOST: u64 = TWO53 / 2;
+    /// So many numbers whose sum is known.
+    pub fn of(sum: i64, n: u64, long: bool) -> Few {
+        Few { sum, size: sum.unsigned_abs(), n, long }
+    }
     /// Adds a number, and passes over other values. False: it takes a `Sum`, which has to see all numbers one by one.
     #[inline]
     pub fn add(&mut self, e: &El) -> bool {

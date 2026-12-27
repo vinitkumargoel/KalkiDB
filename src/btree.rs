@@ -456,6 +456,24 @@ impl Tree {
         }
         (if p.node == NONE { n } else { n + end.i - p.i }, None)
     }
+    /// The record ids of the entries from lo up to hi, until there are `most` in the list. Gives the key to go on from if some are left.
+    pub fn rids(&self, lo: &[u8], hi: &[u8], most: usize, out: &mut Vec<u32>) -> Option<Vec<u8>> {
+        if lo >= hi {
+            return None;
+        }
+        let (mut p, end) = (self.seek(lo), self.seek(hi));
+        while p.node != NONE && p != end {
+            if out.len() >= most {
+                let mut key = vec![];
+                self.read(p, &mut key);
+                return Some(key);
+            }
+            let last = if p.node == end.node { end.i } else { self.nodes[p.node as usize].n() }.min(p.i + most - out.len());
+            out.extend((p.i..last).map(|i| self.rid_at(Pos { node: p.node, i })));
+            p = self.settle(Pos { node: p.node, i: last });
+        }
+        None
+    }
     /// Roughly how many entries there are from lo up to hi, from the nodes on the way down to both.
     pub fn guess(&self, lo: &[u8], hi: &[u8]) -> usize {
         if lo >= hi {
