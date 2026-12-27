@@ -309,11 +309,10 @@ impl Take {
             let c = opt_doc(&d, "cursor");
             let docs: Vec<u8> = get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).flat_map(|e| e.v.to_vec()).collect();
             // It has come from another shard meanwhile, or two of them have it. From a single shard one comes twice when it was deleted
-            // and inserted again while this read: the changes since before the copy began bring its last state.
+            // and inserted again while this read. What is here may also be the copy that a document left behind when its shard key
+            // changed, or one with another shard key: those are not in this range, stay, and make this fail.
             let twice = self.store(own, &docs)?;
-            if !self.donors.is_empty() {
-                self.renew(ask, own, &twice)?;
-            }
+            self.renew(ask, own, &twice)?;
             let id = opt_int(c, "id", 0);
             if id == 0 {
                 return Ok(());
