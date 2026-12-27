@@ -1,0 +1,54 @@
+# Backups, and what to do after a disaster
+
+Times are for a million documents (1 GB, two more indexes) on 4 cores.
+
+## Backups
+
+| | How | Time |
+| --- | --- | --- |
+| **One server or a set, with the tools** | `mongodump --oplog --gzip --archive=file`, and back with `mongorestore --gzip --archive=file --oplogReplay` | 5 s, 13 s |
+| **While it is in use, all at one moment** | [`createBackup`](backups.md). Start a server on a copy of it | milliseconds, 1 s and the time to copy |
+
+- `--oplog` needs `--replSet`, which works with one member too. Without it a backup made while others write can hold half of what they did at one moment.
+- Don't just copy the files of a running server: the copy may not start, or lack documents. `createBackup` makes one that does.
+- Restore a backup now and then to see that it works. `mongorestore --dryRun` does not notice a damaged archive.
+- A backup of a sharded cluster needs the config servers and all shards from the same time, with the balancer stopped. Config servers that are older than their
+  shards do not know where pieces have gone since: documents are then missing from answers or come twice, and nothing warns of it.
+
+## Undoing a mistake
+
+Something was dropped, deleted or overwritten, and there is a backup from before. `sandpiperdb restore` brings the data back as it was just before the
+mistake: [the steps](backups.md#undoing-a-mistake). It needs `--replSet`.
+
+A member with `secondaryDelaySecs` and priority 0 still has what the others dropped a moment ago, without any of this.
+
+## Damaged files
+
+Every record has a checksum. The server checks them all at a start, `validate` does so while it runs, and so do the cleaner and the copy to a new member, so that
+damage does not spread. When it finds some, the log or the answer of `validate` names the file.
+
+**In a replica set,** stop the damaged member, empty its folder and start it. It copies everything from the others.
+
+**With a backup,** restore it.
+
+**With neither,** [`--repairTo`](repair.md) saves what can still be read to a new folder and says what was lost. It does not change the damaged one.
+
+**The files were deleted, but the server still runs:** do not stop it. `mongodump` still gets everything out.
+
+## Lost members
+
+- **Fewer than half are lost:** nothing to do but start new ones with the same names. They fill themselves, a gigabyte in 3 seconds.
+- **Most are lost:** on a survivor, `cfg = rs.conf()`, take the lost ones out of `cfg.members`, then `rs.reconfig(cfg, {force: true})`. Add new ones back one at a
+  time. Writes that a majority had confirmed are there only if this survivor had them.
+- **A backup from before the oplog's start** is of no use for a member: it says so. Empty its folder instead.
+- **What a member had to undo** after a failover is in its folder under `rollback/`, as BSON.
+
+## Access
+
+- **The administrator's password is lost:** start the server without `--auth` on an address that nobody else reaches, set a new one with `updateUser`, and start it again with `--auth`.
+- **The key file is lost:** give all members a new one and restart them.
+- **The certificate has expired:** replace the file and run `db.adminCommand({rotateCertificates: 1})`. No restart is needed.
+
+## A clock that is wrong
+
+A clock that jumps ahead ends the life of every document with an expiry date. Set `ttlMonitorEnabled` to false before you start a server on a machine whose clock you doubt.

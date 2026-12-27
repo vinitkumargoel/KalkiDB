@@ -621,6 +621,17 @@ impl Proj {
         }
         go(&self.n, out)
     }
+    /// Is there JavaScript in it?
+    pub fn scripts(&self) -> bool {
+        fn go(n: &Node) -> bool {
+            n.iter().any(|(_, c)| match c {
+                Child::Expr(x) => x.scripts(),
+                Child::Sub(s) => go(s),
+                _ => false,
+            })
+        }
+        go(&self.n)
+    }
     /// Computed fields other than these come after all others, also where the document has them.
     pub fn move_last(&mut self, but: &[String]) {
         if self.mode == Mode::Add {

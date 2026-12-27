@@ -17,6 +17,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **Records without a trailer** are copies the cleaner moved. They are not in the oplog.
 - **Catalog changes** are records too: MongoDB's command for the oplog, and the catalog entry it led to for other members.
 - **Size:** the cleaner leaves the newest `--oplogSize` megabytes of segments alone. That is the oplog.
+  While a new member makes its first copy, the log from where that has got to is kept too, up to 8 GB more.
 
 ## Transactions
 
@@ -57,7 +58,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **Places** in the log are ordered by term, then optime, as after a failover the clocks need not agree. Each message between members carries the
   sender's term; a primary that hears of a later one steps down before it does anything else.
 - A copying member asks for records and the answer waits until there are some (`_pullRecords`), so a write is on its way at once. How far
-  each member has got travels back the same way, through a chain when members copy from each other.
+  each member has got travels back the same way, through a chain when members copy from each other. Two such reports may be on their way at a
+  time: the one that a write is on disk does not wait for the answer to the one that it has arrived.
 - **After a rollback or a first copy** the server starts itself again, in the same process: reading the log from the start is a path that is
   tested by every crash, and nothing in memory can be left over from what was undone.
 - A write concern does not hold a thread: the answer is put aside and sent when enough members have the write.
@@ -74,6 +76,10 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **`fsync` with `lock`** shuts a gate (`gate.rs`). Network threads turn writing commands away at their start, and these sleep like any command that
   waits. Pool threads and the ones that copy the log, expire documents or clean segments stop where they take a collection to change it. The
   lock is held once every network thread has finished what it was doing and every collection was free once. From then on no file changes.
+- **`createBackup`** needs no lock ([backups.md](backups.md)). A new member can start on a backup of another one and catches up from there.
+- **`sandpiperdb restore`** ([backups.md](backups.md#undoing-a-mistake)) opens a copy of one backup as a secondary, and hands it the records from the log of
+  a later backup, up to a moment. It only reads that log. The result has no configuration but keeps its term, so that the new set it begins
+  goes on with later ones.
 - **Compressed messages** (snappy, zstd, zlib) are unpacked, handled like others and answered in the same way. An answer that waits for other
   members goes as it is. Members do not compress what they send each other.
 - **`hello` with a `topologyVersion`** waits until the set changes. Every client keeps one waiting, so these are in a list of their own that writes never look at.
@@ -84,7 +90,9 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 2. A member never votes twice in a term, and never forgets a vote (on disk before the answer).
 3. The log of a member is a prefix of the primary's log up to its last common optime, in the same order.
 4. A transaction is visible as a whole or not at all: to snapshots, to secondaries, after a crash and after a rollback.
-5. A segment is deleted only if no snapshot, no uncommitted copy and no first sync still needs it.
+5. A segment is deleted only if no snapshot and no uncommitted copy still needs it. For a first sync it is kept as well, but only as long as that
+   takes up to 8 GB more than the oplog, the disk has room, and the new member has asked for something in the last ten minutes. After that
+   the first sync starts over.
 
 ## Not the same as MongoDB
 

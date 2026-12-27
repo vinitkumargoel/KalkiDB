@@ -1,5 +1,5 @@
 //! Aggregation pipelines. Documents are pushed through the stages one at a time.
-use crate::acc::{AccDef, St};
+use crate::acc::AccDef;
 use crate::bson::*;
 use crate::cmd::Server;
 use crate::err::*;
@@ -7,18 +7,24 @@ use crate::exec::{Cursor, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::follow::{Tap, Token};
 use crate::geonear::GeoNear;
+use crate::groups::Groups;
 use crate::held::Fast;
+use crate::crew::{self, Crew, Slice};
 use crate::meta;
+use crate::part::{Listed, Part};
 use crate::project::Proj;
 use crate::query::{Cmp, M, P, Path, among};
 use crate::runs::{self, Items, Runs};
 use crate::search::absent;
 use crate::stage::{self, At, parse};
-use crate::store::{Db, MAX_DOC};
+use crate::store::{Coll, Db, MAX_DOC};
 use crate::window::windows;
 use crate::window_parse::Win;
 use crate::work::{self, Mem};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Acquire};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub enum Key {
@@ -31,6 +37,11 @@ impl Key {
     pub fn deps(&self, out: &mut Vec<String>) -> bool {
         match self {
             Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e.deps(out),
+        }
+    }
+    fn ex(&self) -> &Ex {
+        match self {
+            Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e,
         }
     }
     pub fn ex_mut(&mut self) -> &mut Ex {
@@ -75,7 +86,77 @@ pub struct Lookup {
     pub pipe: Vec<Stage>,
     pub to: Path,
     pub far: Far,
+    pub table: Arc<Mutex<Table>>,
+    /// At a router, unless the pipeline may answer the same question in another way. Copies of the stage share it.
+    pub memo: Option<Arc<Mutex<Memo>>>,
 }
+/// What the shards have answered since the batch began, by all that a document has to do with the answer.
+#[derive(Default)]
+pub struct Memo {
+    list: HashMap<Vec<u8>, Vec<u8>>,
+    mem: Mem,
+    /// The command that asked: a client that asks for more sees what was written before.
+    by: u64,
+}
+/// A memo that would take more starts over.
+const MEMO: usize = 1 << 20;
+/// Stages, operators and values that may be something else each time, with the zero that ends a name.
+const FICKLE: [&str; 22] = [
+    "$rand\0",
+    "randVal\0",
+    "$sample\0",
+    "$sampleRate\0",
+    "$createObjectId\0",
+    "$createUUID\0",
+    "$function\0",
+    "$accumulator\0",
+    "$where\0",
+    "$out\0",
+    "$merge\0",
+    "$collStats\0",
+    "$indexStats\0",
+    "$planCacheStats\0",
+    "$currentOp\0",
+    "$queryStats\0",
+    "$querySettings\0",
+    "$listSessions\0",
+    "$listLocalSessions\0",
+    "$listCatalog\0",
+    "$listClusterCatalog\0",
+    "$shardedDataDistribution\0",
+];
+/// May a pipeline give something else when it runs again on the same documents? Views in it are not known here: who reads them
+/// tells `work::vary`.
+pub fn fickle(p: &[u8]) -> bool {
+    FICKLE.iter().any(|w| p.windows(w.len()).any(|x| x == w.as_bytes()))
+}
+/// Stands in for an index on the foreign field while a $lookup runs, once it has gone through the collection a few times.
+/// Copies of the stage share it.
+#[derive(Default)]
+pub struct Table {
+    /// The collection, if going through all of it is how documents are found there.
+    of: Option<Arc<Coll>>,
+    /// How many documents that has looked at, and whether it is what happens now.
+    looked: u64,
+    looks: bool,
+    /// It takes too much memory.
+    no: bool,
+    made: Option<Made>,
+}
+struct Made {
+    /// The hash of each value and the record that has it, in order.
+    list: Vec<u64>,
+    _mem: Mem,
+    /// The collection's state before, and the command that made it.
+    ver: u64,
+    by: u64,
+    at: Instant,
+    took: Duration,
+}
+/// A table costs about as much as going through the collection this often.
+const SCANS: u64 = 16;
+/// For how long a command may miss what others write after the table was made. If making it takes long, it is ten times that.
+const STALE: Duration = Duration::from_millis(50);
 /// At a router: a pipeline as it was given, for the shards, the values of variables around it, and what `$meta` asks for behind it.
 pub type Far = Option<Box<(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8)>>;
 pub fn far(p: Option<El>) -> Far {
@@ -192,15 +273,12 @@ impl std::hash::Hasher for Hash64 {
     }
 }
 pub type ByHash = HashMap<u64, u32, std::hash::BuildHasherDefault<Hash64>>;
-#[derive(Default)]
-struct Groups {
-    find: ByHash,
-    list: Vec<(V<'static>, u32, Vec<St>)>, // id, next with the same hash, accumulators
-}
 enum Work {
     None,
     Left(i64),
     Groups(Groups),
+    /// What a $group or $count in another thread has of the documents.
+    Part(Box<Part>, Listed),
     /// Sort: `top` to keep, 0 for all, and what was sorted before and is on disk now.
     Sort {
         v: Items,
@@ -227,6 +305,8 @@ struct Out {
     buf: Vec<u8>,
     n: usize,
     mem: Mem,
+    /// A $group has to write to disk, which it can't as long as a lock is held.
+    full: bool,
     /// Is what `$meta` knows of each document to follow it?
     meta: bool,
 }
@@ -271,11 +351,14 @@ impl Pipe {
         let mut ops: Vec<Op> = vec![];
         let mut it = stages.into_iter();
         let mut fast = Fast::new(it.as_slice());
-        while let Some(s) = it.next() {
+        while let Some(mut s) = it.next() {
+            if let Stage::Match(m) = &mut s {
+                m.quick_first();
+            }
             let w = match &s {
                 Stage::Limit(n) | Stage::Skip(n) => Work::Left(*n),
                 Stage::Count(_) => Work::Left(0),
-                Stage::Group(..) => Work::Groups(Groups::default()),
+                Stage::Group(..) => Work::Groups(Groups::new()),
                 Stage::Sort(_) => Work::Sort { v: Items::default(), n: 0, top: most(it.as_slice()), runs: None },
                 Stage::Window { .. } | Stage::Sample(_) => Work::Docs(vec![], 0),
                 Stage::Facet(f) => Work::Facet(f.iter().map(|x| Pipe::new(x.1.clone())).collect()),
@@ -291,6 +374,18 @@ impl Pipe {
             ops.push(Op { s, w, buf: vec![], mem: Mem::default(), fast });
         }
         Pipe { ops, ..Default::default() }
+    }
+    /// The command may write to disk: its sorts and groups do that when they hold more than their share.
+    fn may_spill(&mut self) {
+        for o in &mut self.ops {
+            match (&o.s, &mut o.w) {
+                // a single group would have to be read back whole
+                (Stage::Group(Key::Ex(Ex::Const(_)), _), _) => {}
+                (_, Work::Sort { .. } | Work::Groups(_)) => o.mem.share(),
+                (_, Work::Facet(p)) => p.iter_mut().for_each(Pipe::may_spill),
+                _ => {}
+            }
+        }
     }
     fn feed(&mut self, doc: &[u8], env: &mut Option<Env>) -> Res<bool> {
         if !self.closed && !feed(&mut self.ops, doc, &mut self.out, env)? {
@@ -324,7 +419,7 @@ fn most(rest: &[Stage]) -> usize {
 }
 /// Pushes one document into the stages. False: no more are wanted.
 fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res<bool> {
-    if ops.first().is_some_and(|o| o.fast.is_some()) && fed(ops, doc)? {
+    if ops.first().is_some_and(|o| o.fast.is_some()) && fed(ops, doc, out, env)? {
         return Ok(true);
     }
     let Some((op, rest)) = ops.split_first_mut() else {
@@ -401,6 +496,17 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
             // a constant puts every document in the first group
             let id = if g.list.is_empty() || !matches!(key, Key::Ex(Ex::Const(_))) { Some(key.of(&c)?) } else { None };
             mem.grow(g.add(id, accs, &c, doc)?)?;
+            out.full |= settle(g, mem, env)?;
+            Ok(true)
+        }
+        (Stage::Group(key, accs), Work::Part(p, all)) => {
+            let c = Ctx::new(doc);
+            let id = if p.begun() && matches!(key, Key::Ex(Ex::Const(_))) { None } else { Some(key.of(&c)?) };
+            p.add(id, accs, all, |k| accs[k].arg.eval(&c))?;
+            Ok(true)
+        }
+        (Stage::Count(_), Work::Part(p, _)) => {
+            p.count += 1;
             Ok(true)
         }
         (Stage::Sort(spec), Work::Sort { v, n, top, runs }) => {
@@ -414,8 +520,8 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                 v.keep(*top);
                 mem.set(v.size())?;
             }
-            if v.size() > runs::share()
-                && let Some(e) = env.as_mut().filter(|e| e.run.on_disk && !crate::router::on())
+            if mem.full(runs::share())
+                && let Some(e) = env
             {
                 e.run.heavy()?;
                 v.spill(runs, &e.db.log)?;
@@ -473,14 +579,25 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         (Stage::Step(s), _) => s.each(doc, mem, &mut |d, env| feed(rest, d, out, env), env),
         (Stage::Lookup(l), _) if matches!(rest.first(), Some(Op { s: Stage::Unwind { path, index: None, .. }, .. }) if *path == l.to) => {
             // one after another, for the array would only be taken apart again
-            let mut a = l.open(doc, env.as_mut().unwrap())?;
+            let had = env.as_ref().unwrap().run.docs;
+            let (mut a, key) = l.open(doc, env.as_mut().unwrap())?;
+            l.looked(had, env.as_ref().unwrap());
+            let mut all = key.map(|k| (k, vec![]));
             let mut any = false;
             loop {
                 // what comes after this stage waits for it, but does not lie in it
                 let deep = Deep::enter()?;
-                let Some(d) = a.next(env.as_mut().unwrap(), 100)? else { break };
+                let had = env.as_ref().unwrap().run.docs;
+                let d = a.next(env.as_mut().unwrap(), 100)?;
+                l.looked(had, env.as_ref().unwrap());
+                let Some(d) = d else { break };
                 drop(deep);
                 any = true;
+                all = all.filter(|(_, v)| v.len() + d.len() <= MEMO);
+                if let Some((_, v)) = &mut all {
+                    v.extend_from_slice(d);
+                    mem.set(v.len())?;
+                }
                 buf.clear();
                 set_path(doc, &l.to.segs, Some(&El { t: DOC, key: b"", v: d }), buf);
                 a.took();
@@ -488,6 +605,10 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                 if !feed(rest, buf, out, env)? {
                     return Ok(false);
                 }
+            }
+            mem.set(0)?;
+            if let Some((k, v)) = all {
+                l.keep(k, &v);
             }
             if any {
                 return Ok(true);
@@ -532,11 +653,36 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         _ => feed(rest, doc, out, env),
     }
 }
+/// Lets a $group write to disk if its groups have become too large. True: it has to, but a lock is held.
+#[inline(always)]
+fn settle(g: &mut Groups, mem: &mut Mem, env: &mut Option<Env>) -> Res<bool> {
+    if !g.full(mem) {
+        return Ok(false);
+    }
+    let Some(e) = env else { return Ok(true) };
+    g.spill(mem, e)?;
+    Ok(false)
+}
 /// Takes a document through the projections and the $group or $facet that come first. False: that has to be done one by one.
-fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
+fn fed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res<bool> {
     let Some(f) = ops[0].fast.take() else { return Ok(false) };
     work::spend(1)?;
+    let full = std::cell::Cell::new(false);
     let done = match ops.iter_mut().find(|o| !matches!(o.s, Stage::Project(_))) {
+        Some(Op { w: Work::Part(p, all), .. }) => {
+            let p = std::cell::RefCell::new(p);
+            let first = |p: &Part| p.begun() && matches!(f.groups[0].0, Key::Ex(Ex::Const(_)));
+            let mut one = |_: usize, id: V, c: &Ctx| {
+                let (mut p, accs) = (p.borrow_mut(), &f.groups[0].1);
+                let id = if first(&p) { None } else { Some(id) };
+                p.add(id, accs, all, |k| accs[k].arg.eval(c))
+            };
+            f.each(doc, &mut one, &mut |_, value| {
+                let mut p = p.borrow_mut();
+                let id = if first(&p) { None } else { Some(value(0)).map(|v| if v.t == MISSING { V::null() } else { v }) };
+                p.add(id, &f.groups[0].1, all, |k| Ok(value(k + 1)))
+            })
+        }
         Some(to) => {
             let to = std::cell::RefCell::new(to);
             // a constant puts every document in the first group
@@ -545,7 +691,9 @@ fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
                 let mut to = to.borrow_mut();
                 let to = if let Work::Facet(p) = &mut to.w { &mut p[i].ops[0] } else { &mut **to };
                 let Op { w: Work::Groups(g), mem, .. } = to else { return Ok(()) };
-                mem.grow(f(g, &groups[i].0, &groups[i].1)?)
+                mem.grow(f(g, &groups[i].0, &groups[i].1)?)?;
+                full.set(full.get() | g.full(mem));
+                Ok(())
             };
             let mut one = |i: usize, id: V, c: &Ctx| {
                 let mut id = Some(id);
@@ -556,11 +704,7 @@ fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
                     i,
                     &mut |g, key, accs| {
                         let id = if first(g, key) { None } else { Some(value(0)).map(|v| if v.t == MISSING { V::null() } else { v }) };
-                        let (at, mut grew) = g.place(id, accs);
-                        for (n, (a, s)) in accs.iter().zip(&mut g.list[at].2).enumerate() {
-                            grew += a.take(s, || Ok(value(n + 1)), EMPTY)?;
-                        }
-                        Ok(grew)
+                        g.add_values(id, accs, |n| value(n + 1))
                     },
                     &f.groups,
                 )
@@ -569,49 +713,23 @@ fn fed(ops: &mut [Op], doc: &[u8]) -> Res<bool> {
         None => Ok(false),
     };
     ops[0].fast = Some(f);
-    done
-}
-impl Groups {
-    /// Adds a document to the group with this id, or to the first one. Gives the bytes it took.
-    #[inline(always)]
-    fn add<'a>(&mut self, id: Option<V>, accs: &'a [AccDef], c: &Ctx<'a>, doc: &[u8]) -> Res<isize> {
-        let (i, mut grew) = self.place(id, accs);
-        for (a, s) in accs.iter().zip(&mut self.list[i].2) {
-            grew += a.add(s, c, doc)?;
-        }
-        Ok(grew)
-    }
-    /// Where the group with this id is, or the first one, and the bytes it took if it is new.
-    #[inline(always)]
-    fn place(&mut self, id: Option<V>, accs: &[AccDef]) -> (usize, isize) {
-        let Some(id) = id else { return (0, 0) };
-        let (had, size) = (self.list.len(), id.b.len());
-        let i = self.slot(id, accs);
-        (i, if self.list.len() > had { (size + 100 + accs.len() * std::mem::size_of::<St>()) as isize } else { 0 })
-    }
-    fn slot(&mut self, id: V, accs: &[AccDef]) -> usize {
-        let h = id.el().hash();
-        let new = self.list.len() as u32;
-        let next = match self.find.entry(h) {
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(new);
-                u32::MAX
-            }
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                let mut i = *e.get();
-                while i != u32::MAX {
-                    if self.list[i as usize].0.el().same(&id.el()) {
-                        return i as usize;
+    if full.get() {
+        for o in ops.iter_mut() {
+            match o {
+                Op { w: Work::Groups(g), mem, .. } => out.full |= settle(g, mem, env)?,
+                // no lock is held while there is a $facet
+                Op { w: Work::Facet(p), .. } => {
+                    for Op { w, mem, .. } in p.iter_mut().filter_map(|p| p.ops.first_mut()) {
+                        if let Work::Groups(g) = w {
+                            settle(g, mem, env)?;
+                        }
                     }
-                    i = self.list[i as usize].1;
                 }
-                e.insert(new)
+                _ => {}
             }
-        };
-        let st = accs.iter().map(|a| a.start(&id)).collect();
-        self.list.push((id.owned(), next, st));
-        new as usize
+        }
     }
+    done
 }
 pub type Sink<'s> = dyn FnMut(&[u8], &mut Option<Env>) -> Res<bool> + 's;
 impl Op {
@@ -628,21 +746,24 @@ impl Op {
                 sink(buf, env)?;
             }
             (Stage::Group(_, accs), Work::Groups(g)) => {
-                for (id, _, mut st) in g.list {
-                    buf.clear();
-                    let d = buf.begin();
-                    buf.raw(id.t, b"_id", &id.b);
-                    for (a, s) in accs.iter().zip(&mut st) {
-                        let v = a.finish(s)?;
-                        buf.raw(v.t, a.name.as_bytes(), &v.b);
-                        work::room(buf.len())?;
+                g.give(accs, &mut self.mem, env, &mut |list, env| {
+                    for mut g in list {
+                        buf.clear();
+                        let d = buf.begin();
+                        buf.raw(g.id.t, b"_id", &g.id.b);
+                        for (a, s) in accs.iter().zip(&mut g.st) {
+                            let v = a.finish(s)?;
+                            buf.raw(v.t, a.name.as_bytes(), &v.b);
+                            work::room(buf.len())?;
+                        }
+                        buf.end(d);
+                        made(buf)?;
+                        if !sink(buf, env)? {
+                            return Ok(false);
+                        }
                     }
-                    buf.end(d);
-                    made(buf)?;
-                    if !sink(buf, env)? {
-                        break;
-                    }
-                }
+                    Ok(true)
+                })?;
             }
             (Stage::Sort(_), Work::Sort { mut v, top, mut runs, .. }) => {
                 if let Some(e) = env {
@@ -654,12 +775,14 @@ impl Op {
                 }
                 if let Some(r) = runs {
                     drop(v);
+                    self.mem.set(0)?;
                     let mut given = 0;
                     return r.merge(&mut |_, doc| {
                         given += 1;
                         Ok(meta::give(doc, |d| sink(d, env))? && given != top)
                     });
                 }
+                self.mem.settle();
                 v.sort();
                 for x in v.docs().take(if top > 0 { top } else { usize::MAX }) {
                     if !meta::give(x, |d| sink(d, env))? {
@@ -829,14 +952,42 @@ impl Drop for Deep {
         DEPTH.set(DEPTH.get() - 1);
     }
 }
+/// Half the hash of a value. What null finds has the same as null.
+fn hash(e: &El) -> u64 {
+    if e.is_nullish() { 0 } else { e.hash() >> 32 }
+}
+impl Made {
+    /// None: it takes too much memory.
+    fn new(c: &Arc<Coll>, f: &Path, ver: u64, env: &mut Env) -> Res<Option<Made>> {
+        let (at, mut list, mut mem, mut fits) = (Instant::now(), vec![], Mem::default(), true);
+        Cursor::open(env.db, c.clone(), Query::default(), env.run)?.each(env.db, env.run, &mut |rid, doc| {
+            let mut add = |e: &El| list.push(hash(e) << 32 | rid as u64);
+            f.visit(doc, &mut |e| {
+                add(e);
+                if e.t == ARRAY {
+                    iter(e.v).for_each(|x| add(&x));
+                }
+            });
+            fits = mem.set(list.capacity() * 8).is_ok();
+            Ok(fits)
+        })?;
+        if !fits {
+            return Ok(None);
+        }
+        list.sort_unstable();
+        list.dedup();
+        Ok(Some(Made { list, _mem: mem, ver, by: work::serial(), at, took: at.elapsed() }))
+    }
+}
 impl Lookup {
-    /// The pipeline that finds the documents for this one.
-    fn open(&self, doc: &[u8], env: &mut Env) -> Res<Agg> {
+    /// The pipeline that finds the documents for this one, and under which key to keep them once all are there.
+    fn open(&self, doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
         work::spend(200)?;
         if let Some(f) = &self.far {
             return self.open_far(f, doc, env);
         }
         let mut pipe = self.pipe.clone();
+        let mut only = None;
         if !self.lets.is_empty() {
             let vars = self.lets.iter().map(|(n, e)| Ok((n.clone(), e.run(doc)?))).collect::<Res<Vec<_>>>()?;
             pipe.iter_mut().for_each(|s| s.bind(&vars));
@@ -850,22 +1001,80 @@ impl Lookup {
             if v.is_empty() {
                 v.push(V::null()); // nothing there finds what has nothing or null
             }
+            only = self.among(f, &v, env)?;
             let p = if v.len() == 1 && v[0].t != REGEX { P::Cmp(Cmp::Eq, v.pop().unwrap()) } else { among(v, vec![]) };
             // documents of the pipeline's own are there only after its first stage
             let at = pipe.first().is_some_and(Stage::source) as usize;
             pipe.insert(at, Stage::Match(M::Path(f.clone(), p)));
         }
-        Agg::open(env, Some(&self.from), pipe, None, &mut nothing)
+        let by_table = only.is_some();
+        let a = Agg::open_among(env, Some(&self.from), pipe, None, &mut nothing, only)?;
+        if self.local.is_some() {
+            let mut t = self.table.lock().unwrap();
+            // not the collection that a view shows
+            let of = a.cursor.as_ref().filter(|cu| cu.plan.whole(&cu.q) && env.run.view.is_none() && cu.c.ns == format!("{}.{}", env.dbname, self.from)).map(|cu| &cu.c);
+            t.looks = of.is_some() && !by_table;
+            if let Some(c) = of
+                && t.of.as_ref().is_none_or(|o| !Arc::ptr_eq(o, c))
+            {
+                *t = Table { of: Some(c.clone()), looks: true, ..Table::default() };
+            }
+        }
+        Ok((a, None))
+    }
+    /// Counts the documents looked at since there were `had`.
+    fn looked(&self, had: u64, env: &Env) {
+        let mut t = self.table.lock().unwrap();
+        if t.looks {
+            t.looked += env.run.docs - had;
+        }
+    }
+    /// The records that may hold one of these values, if there is a table or it is time to make one. Documents may have changed
+    /// since, so each has to be looked at again.
+    fn among(&self, f: &Path, vals: &[V], env: &mut Env) -> Res<Option<(Arc<Coll>, Vec<u32>)>> {
+        let mut t = self.table.lock().unwrap();
+        let Some(c) = t.of.clone().filter(|c| !t.no && env.run.view.is_none() && !c.drop.load(Acquire)) else { return Ok(None) };
+        let (ver, count) = {
+            let d = c.look()?;
+            (d.ver, d.ids.count as u64)
+        };
+        if let Some(m) = t.made.as_ref().filter(|m| m.ver != ver) {
+            if m.by != work::serial() {
+                // a client that asks for more sees what was written before
+                (t.made, t.looked) = (None, 0);
+            } else if m.at.elapsed() > STALE.max(m.took * 10) {
+                t.made = None;
+            }
+        }
+        if t.made.is_none() {
+            if t.looked < SCANS * count {
+                return Ok(None);
+            }
+            t.made = Made::new(&c, f, ver, env)?;
+            t.no = t.made.is_none();
+        }
+        let Some(m) = &t.made else { return Ok(None) };
+        let mut v = vec![];
+        for x in vals {
+            let h = hash(&x.el());
+            let from = m.list.partition_point(|x| x >> 32 < h);
+            v.extend(m.list[from..].iter().take_while(|x| *x >> 32 == h).map(|x| *x as u32));
+        }
+        work::spend(v.len() + 8)?;
+        let d = c.look()?;
+        v.sort_unstable_by_key(|r| d.ids.place(*r));
+        v.dedup();
+        drop(d);
+        Ok(Some((c, v)))
     }
     /// The same at a router, which has the shards look.
-    fn open_far(&self, f: &(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8), doc: &[u8], env: &mut Env) -> Res<Agg> {
+    fn open_far(&self, f: &(Vec<Vec<u8>>, Vec<(String, V<'static>)>, u8), doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
         let mut vars = f.1.clone();
         for (n, e) in &self.lets {
             vars.push((n.clone(), e.run(doc)?));
         }
-        let mut pipe = f.0.clone();
-        if let (Some(l), Some(f)) = (&self.local, &self.foreign) {
-            let mut v = vec![];
+        let mut v = vec![];
+        if let Some(l) = &self.local {
             values(&El { t: DOC, key: b"", v: doc }, &l.segs, &mut |x| match x.t {
                 MISSING | UNDEF => {}
                 _ => v.push(V::new(x.t, x.v)),
@@ -873,6 +1082,25 @@ impl Lookup {
             if v.is_empty() {
                 v.push(V::null());
             }
+        }
+        let mut key = None;
+        if let Some(m) = self.memo.as_ref().filter(|_| !work::varied()) {
+            let k = crate::oplog::doc(|o| {
+                vars.iter().for_each(|(n, x)| o.raw(x.t, n.as_bytes(), &x.b));
+                v.iter().for_each(|x| o.raw(x.t, b"", &x.b));
+            });
+            let mut m = m.lock().unwrap();
+            if m.by != work::serial() {
+                *m = Memo { by: work::serial(), ..Memo::default() };
+            }
+            if let Some(d) = m.list.get(&k) {
+                work::spend(d.len() / 64)?;
+                return Ok((Agg::over(d.clone(), vec![]), None));
+            }
+            key = Some(k);
+        }
+        let mut pipe = f.0.clone();
+        if let Some(f) = self.foreign.as_ref().filter(|_| !v.is_empty()) {
             let eq = |x: &V| crate::oplog::doc(|o| o.doc(&f.s, &crate::oplog::doc(|o| o.raw(x.t, b"$eq", &x.b))));
             let m = match &v[..] {
                 [x] => eq(x),
@@ -882,13 +1110,32 @@ impl Lookup {
             };
             pipe.insert(0, crate::oplog::doc(|o| o.doc("$match", &m)));
         }
-        crate::router::other(env.dbname, &self.from, pipe, &vars, 0)
+        Ok((crate::router::other(env.dbname, &self.from, pipe, &vars, 0)?, key))
+    }
+    fn keep(&self, key: Vec<u8>, docs: &[u8]) {
+        let n = key.len() + docs.len() + 100;
+        let Some(m) = self.memo.as_ref().filter(|_| n <= MEMO && !work::varied()) else { return };
+        let mut m = m.lock().unwrap();
+        if m.mem.held() + n > MEMO {
+            m.list.clear();
+            let _ = m.mem.set(0);
+        }
+        if m.mem.add(n).is_ok() {
+            m.list.insert(key, docs.to_vec());
+        } else {
+            *m = Memo::default();
+        }
     }
     fn find(&self, doc: &[u8], env: &mut Env) -> Res<V<'static>> {
         let _deep = Deep::enter()?;
-        let mut a = self.open(doc, env)?;
+        let had = env.run.docs;
+        let (mut a, key) = self.open(doc, env)?;
         let mut o = vec![];
         a.all(env, &mut o)?;
+        self.looked(had, env);
+        if let Some(k) = key {
+            self.keep(k, &o);
+        }
         let mut arr = Vec::with_capacity(o.len() + 16);
         let d = arr.begin();
         each_doc(&o, |i, x| arr.raw(DOC, &idx(i), x));
@@ -918,6 +1165,15 @@ impl Stage {
             Stage::Facet(f) => f.iter_mut().map(|x| &mut x.1).collect(),
             _ => vec![],
         }
+    }
+    /// Lets go of what only the batch needed that has just ended.
+    fn rest(&self) {
+        if let Stage::Lookup(l) = self
+            && let Some(m) = &l.memo
+        {
+            *m.lock().unwrap() = Memo::default();
+        }
+        self.inner().into_iter().flatten().for_each(Stage::rest);
     }
     /// Does it make its own documents?
     pub fn source(&self) -> bool {
@@ -1091,8 +1347,171 @@ pub struct Agg {
 }
 type Source<'s> = dyn FnMut(&str, &El) -> Res<Vec<u8>> + 's;
 
+/// Places of a collection that one thread looks at before it takes others. Tests cut everything finely, to have something to share.
+const SLICE: usize = if cfg!(feature = "tiny-segments") { 2 } else { 2048 };
+/// Fewer are read faster by one thread than others are started.
+const SHARED: usize = if cfg!(feature = "tiny-segments") { 4 } else { 8 * SLICE };
+/// Reads a slice of a collection for the $group or $count at the end of a pipeline.
+struct Reader<'a> {
+    db: &'a Db,
+    cu: Cursor,
+    pipe: Pipe,
+    run: Run,
+    /// Is no lock to be held while a document goes through the stages?
+    aside: bool,
+    spare: &'a Mutex<Vec<Box<Part>>>,
+}
+impl Reader<'_> {
+    fn read(&mut self, n: usize) -> Slice<Box<Part>> {
+        loop {
+            match self.cu.only(n * SLICE, (n + 1) * SLICE) {
+                Ok(true) => {}
+                Ok(false) => return Slice::End,
+                Err(_) => return Slice::Odd,
+            }
+            let Some(Op { w: Work::Part(p, all), .. }) = self.pipe.ops.last_mut() else { return Slice::Odd };
+            p.clear(Some(all));
+            let looked = self.run.docs;
+            let r = pour(self.db, &mut self.cu, &mut self.run, &mut self.pipe, self.aside);
+            let Some(Op { w: Work::Part(p, _), .. }) = self.pipe.ops.last_mut() else { return Slice::Odd };
+            if r.is_err() && p.again() {
+                continue;
+            }
+            p.docs = self.run.docs - looked;
+            if r.and_then(|_| p.full()).is_err() {
+                return Slice::Odd;
+            }
+            let next = self.spare.lock().unwrap().pop().unwrap_or_default();
+            return Slice::Done(std::mem::replace(p, next));
+        }
+    }
+}
+/// Sends all that the cursor finds through stages that need nothing else.
+fn pour(db: &Db, cu: &mut Cursor, run: &mut Run, pipe: &mut Pipe, aside: bool) -> Res<()> {
+    if !aside {
+        return cu.each(db, run, &mut |_, d| pipe.feed(d, &mut None));
+    }
+    while !cu.done {
+        let (mut some, mut n) = (vec![], 0);
+        cu.each(db, run, &mut |_, d| {
+            some.extend_from_slice(d);
+            n += 1;
+            Ok(n < 256 && some.len() < 1 << 20)
+        })?;
+        for d in docs(&some) {
+            pipe.feed(d, &mut None)?;
+        }
+    }
+    Ok(())
+}
+/// Reads a large collection with several threads, if all that is asked of the documents ends in a $group or $count. Others
+/// work out what each document has for it, and the stage itself takes that in here, in the order of the collection. What the
+/// cursor still has afterwards is for this thread alone, which keeps its place among the busy meanwhile.
+fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>> {
+    let alone = |s: &Stage| match s {
+        Stage::Match(m) => !scripts(m),
+        Stage::Project(p) => !p.scripts(),
+        Stage::Root(e, _) => !e.scripts(),
+        Stage::Unwind { .. } => true,
+        _ => false,
+    };
+    let Some(at) = pipe.ops.iter().position(|o| !alone(&o.s)) else { return Ok(None) };
+    let accs = match &pipe.ops[at].s {
+        Stage::Count(_) => vec![],
+        // the variables of scripts live on from one document to the next, and some accumulators want whole documents
+        Stage::Group(k, a) if !k.ex().scripts() && a.iter().all(|a| a.op != crate::acc::Op::Js && a.sort.is_empty() && !a.arg.scripts()) => a.clone(),
+        _ => return Ok(None),
+    };
+    let places = cu.places(env.run)?.filter(|n| *n >= SHARED && !scripts(&cu.q.filter));
+    let Some(places) = places else { return Ok(None) };
+    if cfg!(feature = "tiny-segments") {
+        env.run.heavy()?;
+    }
+    if !env.run.pooled() || work::movable() {
+        return Ok(None);
+    }
+    let mut crew = Crew::new(places / SLICE - 1);
+    if crew.helpers() == 0 {
+        return Ok(Some(crew));
+    }
+    let stages: Vec<Stage> = pipe.ops[..=at].iter().map(|o| o.s.clone()).collect();
+    let aside = stages.iter().any(Stage::aside);
+    let (all, spare, stop) = (Listed::new(&accs), Mutex::new(vec![]), Arc::new(AtomicBool::new(false)));
+    let (db, cursor) = (env.db, cu.again());
+    let (deadline, flags) = (env.run.deadline, env.run.killed.iter().chain(&env.run.gone).cloned().collect::<Vec<_>>());
+    let reader = || {
+        let mut pipe = Pipe::new(stages.clone());
+        pipe.ops[at].w = Work::Part(Box::default(), all.clone());
+        Reader { db, cu: cursor.again(), pipe, run: Run { deadline, killed: Some(stop.clone()), ..Run::default() }, aside, spare: &spare }
+    };
+    let (own, rule, now, cluster) = (crate::own::own(), crate::collation::current(), expr::now(), expr::cluster_time());
+    let helper = || {
+        crate::own::enter(own);
+        crate::collation::set(rule);
+        expr::set_now(now);
+        expr::set_cluster_time(cluster);
+        work::begin(false, deadline, flags.iter().chain([&stop]).cloned().collect());
+        let mut r = reader();
+        Box::new(move |n| r.read(n)) as Box<dyn FnMut(usize) -> Slice<Box<Part>>>
+    };
+    let mut mine = reader();
+    // slices that had to be read here because of what is in them
+    let mut odd = 0;
+    let mut take = |n: usize, p: Option<Box<Part>>| {
+        let op = &mut pipe.ops[at];
+        match p.filter(|p| p.current(&all)) {
+            Some(mut p) => {
+                env.run.docs += p.docs;
+                match &mut op.w {
+                    Work::Groups(g) => {
+                        let place = |g: &mut Groups, id: V| g.place(Some(id), &accs);
+                        op.mem.grow(p.give(&accs, &all, g, place, |g, i| &mut g.list[i].st)?)?;
+                    }
+                    Work::Left(k) => *k += p.count,
+                    _ => {}
+                }
+                p.clear(None);
+                spare.lock().unwrap().push(p);
+            }
+            None => {
+                odd += 1;
+                if cu.only(n * SLICE, (n + 1) * SLICE)? {
+                    pour(db, cu, env.run, pipe, aside)?;
+                }
+                if let Work::Groups(g) = &pipe.ops[at].w {
+                    g.list.iter().for_each(|x| all.look(&x.st));
+                }
+            }
+        }
+        if let Op { w: Work::Groups(g), mem, .. } = &mut pipe.ops[at] {
+            settle(g, mem, &mut Some(env.again()))?;
+            if g.spilled() {
+                // what is to follow the groups on disk is there document by document
+                return Ok(false);
+            }
+        }
+        Ok(odd <= 8 + n / 4)
+    };
+    let left = crew::run(&mut crew, &stop, &helper, &mut |n| mine.read(n), &mut take)?;
+    let more = left.map_or(Ok(false), |n| cu.only(n * SLICE, usize::MAX))?;
+    cu.done = !more;
+    Ok(Some(crew))
+}
+/// Is there JavaScript in a filter?
+fn scripts(m: &M) -> bool {
+    m.any(&|m| match m {
+        M::Expr(e) => e.scripts(),
+        M::Where(_) | M::Schema(_) | M::Text(_) | M::Near(_) => true,
+        _ => false,
+    })
+}
+
 /// How many documents to get ready: every one.
 const ALL: usize = usize::MAX;
+/// How much a change stream reads ahead at once.
+const STEP: usize = 1 << 20;
+/// What a waiting cursor may keep of the memory for its results without a look at how much of it is in use.
+const KEPT: usize = 64 << 10;
 impl Agg {
     /// Runs stages over what comes out of the log.
     pub fn follow(tap: Tap, mut stages: Vec<Stage>) -> Res<Agg> {
@@ -1134,7 +1553,11 @@ impl Agg {
         if let Some(Tap::Stream(s)) = &mut self.tap { s.tells(sent) } else { false }
     }
     /// `from`: the collection's name, or None for a pipeline on the whole database.
-    pub fn open(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
+    pub fn open(env: &mut Env, from: Option<&str>, stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source) -> Res<Agg> {
+        Agg::open_among(env, from, stages, hint, source, None)
+    }
+    /// `among`: all records of a collection that the first stage can let through, if that is known.
+    fn open_among(env: &mut Env, from: Option<&str>, mut stages: Vec<Stage>, hint: Option<Vec<u8>>, source: &mut Source, among: Option<(Arc<Coll>, Vec<u32>)>) -> Res<Agg> {
         let mut a = Agg { cursor: None, tap: None, dry: false, token: None, next: None, input: vec![], pipe: Pipe::default(), aside: stages.iter().any(Stage::aside), covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false };
         if let Some(Stage::Step(s)) = stages.last_mut() {
             s.open(env)?;
@@ -1174,6 +1597,9 @@ impl Agg {
                 return err(165, "View depth too deep or view cycle detected; maximum depth is 20");
             }
             let p = El { t: ARRAY, key: b"", v: &v.pipeline };
+            if fickle(p.v) {
+                work::vary();
+            }
             crate::shard::reads(env.dbname, &p)?;
             let mut all = parse(&p, &At { db: env.dbname, coll: Some(&v.on) })?;
             all.append(&mut stages);
@@ -1250,6 +1676,7 @@ impl Agg {
         }
         a.aside |= sorts(&stages);
         a.pipe = Pipe::new(stages);
+        q.among = among.filter(|(of, _)| Arc::ptr_eq(of, &c)).map(|x| x.1);
         let mut cu = Cursor::open(env.db, c, q, env.run)?;
         if let Some(Op { s: Stage::Group(key, accs), .. }) = a.pipe.ops.first()
             && let Some((path, last)) = ends_only(key, accs)
@@ -1270,9 +1697,14 @@ impl Agg {
     /// Reads input until at least `want` more documents are ready or all is read.
     fn fill(&mut self, env: &mut Env, want: usize) -> Res<()> {
         let Agg { cursor, tap, pipe, aside, input, .. } = self;
+        if env.run.on_disk && !crate::router::on() {
+            pipe.may_spill();
+        }
         let target = pipe.out.n.saturating_add(want);
-        // a batch is 16 MB at most, so there is no point in holding much more
-        let more = move |o: &Out| o.n < target && (want == ALL || o.buf.len() < MAX_DOC);
+        // a batch is 16 MB at most, so there is no point in holding much more. What a batch leaves stays with the cursor, and
+        // streams wait for long, so theirs is filled in small steps.
+        let most = if tap.is_some() { STEP } else { MAX_DOC };
+        let more = move |o: &Out| o.n < target && (want == ALL || o.buf.len() < most);
         let mut end = true;
         if !input.is_empty() {
             let docs = std::mem::take(input);
@@ -1315,6 +1747,11 @@ impl Agg {
             }
         }
         if let Some(cu) = cursor {
+            let _place = if cu.done || pipe.closed { None } else { together(cu, pipe, env)? };
+            if !*aside {
+                cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out) && !pipe.out.full))?;
+                *aside = pipe.out.full;
+            }
             if *aside {
                 // other collections are read with no lock held on this one
                 while !cu.done && !pipe.closed && more(&pipe.out) {
@@ -1343,8 +1780,6 @@ impl Agg {
                         o += n;
                     }
                 }
-            } else {
-                cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out)))?;
             }
             end = cu.done || pipe.closed;
         }
@@ -1355,6 +1790,16 @@ impl Agg {
             self.cursor = None;
         }
         Ok(())
+    }
+    /// Gives back what the results so far took, before the cursor waits for its client.
+    pub fn rest(&mut self) {
+        self.pipe.ops.iter().for_each(|o| o.s.rest());
+        let out = &mut self.pipe.out;
+        if out.buf.capacity() > KEPT && self.pos > out.buf.len() / 2 {
+            out.buf = out.buf.split_off(self.pos);
+            self.pos = 0;
+            let _ = out.mem.set(out.buf.len()); // it only gets less
+        }
     }
     /// The next result, or None at the end.
     pub fn next(&mut self, env: &mut Env, ahead: usize) -> Res<Option<&[u8]>> {
@@ -1369,7 +1814,7 @@ impl Agg {
             self.pipe.out.buf.clear();
             self.pipe.out.mem.set(0)?;
             self.pos = 0;
-            self.fill(env, ahead.max(1))?;
+            self.fill(env, ahead.clamp(1, ALL - 1))?; // ALL would read on for as long as there is something
         }
         let d = &self.pipe.out.buf[self.pos..];
         let d = &d[..rd32(d) as usize];

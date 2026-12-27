@@ -36,7 +36,7 @@ wildcard indexes and covered queries.
 | `buildInfo` | says `opentelemetry: false` |
 | `create` | a refused view doesn't leave a `system.views` collection behind |
 | `validate` | one field of the reply is missing (`fastCountType`) |
-| `serverStatus` | lacks the parts about MongoDB's own storage engine and locks |
+| `serverStatus` | lacks the parts about MongoDB's own storage engine and locks; its `sandpiperdb` part tells [what operations waited for](slow.md) |
 | `profile` | a recorded query lacks fields such as `execStats` and `cpuNanos` |
 | `setQuerySettings` | choosing the engine `sbe` changes nothing |
 | `removeQuerySettings` | outside the `admin` database it is refused, with another answer |
@@ -62,8 +62,9 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 
 - **Change streams:** several indexes built by one `createIndexes` on a collection with documents are several events, not one. A rename to another
   database is one event. There are no `startIndexBuild` events.
-- **Profiler:** the updates that `$merge` makes have no entries of their own, and `writeConcern`, `resolvedViews` and `queues` are missing.
-- **Sorting without `allowDiskUse`:** a large sort works where MongoDB refuses it for its limit on memory.
+- **Sorting and grouping without `allowDiskUse`:** a large sort or `$group` works where MongoDB refuses it for its limit on memory.
+- **Profiler:** the updates that `$merge` makes have no entries of their own, and `writeConcern`, `resolvedViews` and `queues` are missing. An
+  operation that had to wait has one field more, [`waits`](slow.md).
 - **Regular expressions:** the options `(*LIMIT_MATCH)`, `(*LIMIT_RECURSION)` and `(*BSR_ANYCRLF)` at the start of a pattern are refused.
 - **Scripts:** `ArrayBuffer` and typed arrays do not exist in server-side JavaScript.
 - **Documents over 16 MB:** the limits between two stages of a pipeline are a little different, as is the limit of `distinct` on a view.

@@ -1,6 +1,7 @@
 //! Snapshots and claims. A collection's indexes know the newest version of each document only. While a snapshot is open,
 //! `Extra` remembers which versions were replaced since, and which documents and unique keys open transactions have claimed.
 //! What a transaction has written so far stays in its own `Overlay`s until it commits.
+use crate::lock::Mutex;
 use crate::bson::*;
 use crate::err::*;
 use crate::index::{Index, MAX_KEY, cut_key};
@@ -9,7 +10,7 @@ use crate::exec::now_ms;
 use crate::store::{Coll, Data, write_whole};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// A transaction has claimed the document or key: wait for its end and try again.
@@ -226,6 +227,7 @@ impl Window {
     /// Closes snapshots that are too old, or of which too much has to be remembered.
     pub fn trim(&self, held: usize, dir: &Path) {
         let mut w = self.0.lock().unwrap();
+        w.no_later(now_ms());
         let old = now_ms() - window();
         let mut n = w.snaps.iter().take_while(|x| x.0 < old).count();
         if w.asked < old {
@@ -243,6 +245,12 @@ impl Window {
     }
 }
 impl Kept {
+    /// A clock that was ahead for a moment must not keep anything for longer than usual.
+    fn no_later(&mut self, now: i64) {
+        self.snaps.iter_mut().for_each(|x| x.0 = x.0.min(now));
+        (self.used, self.asked) = (self.used.min(now), self.asked.min(now));
+        self.from = self.from.map(|f| (f.0, f.1.min(now)));
+    }
     /// Writes down which snapshots there are, but for the first `n`.
     fn save(&mut self, n: usize, dir: &Path) -> bool {
         let list: Vec<(i64, u64)> = self.snaps.iter().skip(n).map(|x| (x.0, x.1.ts)).collect();

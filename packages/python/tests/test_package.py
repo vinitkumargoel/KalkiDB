@@ -1,6 +1,6 @@
 """python -m unittest discover packages/python/tests
 Checks the package, not the database: that arguments arrive, results have PyMongo's form, and errors are PyMongo's."""
-import datetime, gc, multiprocessing, os, subprocess, sys, tempfile, threading, time, unittest
+import datetime, gc, multiprocessing, os, signal, subprocess, sys, tempfile, threading, time, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import sandpiperdb
@@ -415,8 +415,52 @@ def counted(client):
     assert done[3] > 10, done
 
 
+def interrupted(client):
+    """A signal handler gives commands in the middle of others. Each gets its own answer."""
+    c, log, ran = client.shore.birds, client.shore.log, []
+    c.insert_many({"_id": i, "v": "x" * 50} for i in range(3000))
+
+    def handler(*_):
+        ran.append(c.count_documents({}))
+        log.insert_one({"_id": len(ran)})
+
+    signal.signal(signal.SIGALRM, handler)
+    signal.setitimer(signal.ITIMER_REAL, .0007, .0007)
+    end, i = time.monotonic() + 3, 0
+    while time.monotonic() < end:
+        i += 1
+        assert c.find_one({"_id": i % 3000})["_id"] == i % 3000
+        assert client.shore.others.insert_one({"_id": i}).inserted_id == i
+        assert len(list(c.find({}).limit(500))) == 500
+        assert c.update_one({"_id": i % 3000}, {"$set": {"z": i}}).modified_count == 1
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    assert len(ran) > 50 and set(ran) == {3000}, len(ran)
+    assert log.count_documents({}) == len(ran)
+
+
 def alone(name, transactions):
     with tempfile.TemporaryDirectory() as dir, Client(dir + "/db", transactions) as client: globals()[name](client)
+
+
+class Failing(Base):
+    def test_file_that_cannot_be_read(self):
+        self.c.insert_many({"_id": i, "big": "x" * 1_000_000} for i in range(70))
+        self.client.flush()
+        with Client(self.dir.name + "/other") as other:
+            path = self.dir.name + "/db/00000.seg"
+            with open(path, "rb") as f: whole = f.read()
+            os.truncate(path, 8192)
+            with self.assertRaises(OperationFailure) as e: list(self.c.find())
+            self.assertEqual(e.exception.code, 39)
+            self.assertIn("00000.seg cannot be read", str(e.exception))
+            for f in (lambda: self.c.insert_one({}), lambda: self.c.find_one({"_id": 1}), self.client.flush):
+                with self.assertRaises(OperationFailure) as e: f()
+                self.assertEqual(e.exception.code, 39)
+            other.shore.birds.insert_one({"_id": 1})
+        with self.assertRaisesRegex(OSError, "closed and opened again"): Client(self.dir.name + "/db")
+        self.client.close()
+        with open(path, "r+b") as f: f.write(whole)
+        with Client(self.dir.name + "/db") as again: self.assertEqual(again.shore.birds.count_documents({}), 70)
 
 
 class Threads(unittest.TestCase):
@@ -434,6 +478,7 @@ class Threads(unittest.TestCase):
     def test_fsync_lock(self): self.limited("locked")
     def test_close_during_a_long_write(self): self.limited("closed")
     def test_totals_and_turns(self): self.limited("counted")
+    def test_signal_handlers(self): self.limited("interrupted")
 
 
 if __name__ == "__main__": unittest.main()

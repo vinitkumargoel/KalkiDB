@@ -1,4 +1,6 @@
 //! Sessions: retryable writes, and transactions from their first statement to commit or abort. Only on members of a replica set.
+use crate::fail;
+use crate::lock::Mutex;
 use crate::bson::*;
 use crate::cmd::Cx;
 use crate::err::*;
@@ -10,7 +12,7 @@ use crate::store::{Changing, Coll, Db};
 use crate::work;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const NO_TXN: i32 = 251;
@@ -120,6 +122,7 @@ pub struct Sessions {
     pub committed: AtomicU64,
     pub aborted: AtomicU64,
     pub promises: crate::prepare::Promises,
+    swept: AtomicU64,
 }
 impl Sessions {
     fn part(&self, k: &Key) -> &Mutex<HashMap<Key, Shared>> {
@@ -267,7 +270,9 @@ impl Sessions {
         let n = self.end(db, |_, s| s.began.is_some_and(|t| t.elapsed() > life));
         crate::status::note(crate::status::Event::TxnPass, 1);
         crate::status::note(crate::status::Event::TxnExpired, n as u64);
-        for p in &self.parts {
+        // there may be a million of them: a part each time
+        let turn = self.swept.fetch_add(1, Relaxed) as usize;
+        if let Some(p) = self.parts.get(turn % self.parts.len()) {
             p.lock().unwrap().retain(|_, s| Arc::strong_count(s) > 1 || s.lock().unwrap().used.elapsed() < IDLE || s.lock().unwrap().alive());
         }
     }
@@ -275,7 +280,9 @@ impl Sessions {
     fn end(&self, db: &Db, which: impl Fn(&Key, &State) -> bool) -> usize {
         let mut n = 0;
         for p in &self.parts {
-            let all: Vec<(Key, Shared)> = p.lock().unwrap().iter().map(|(k, s)| (*k, s.clone())).collect();
+            // most have nothing open; one that is in use may
+            let open = |s: &Shared| s.try_lock().map_or(true, |s| s.began.is_some());
+            let all: Vec<(Key, Shared)> = p.lock().unwrap().iter().filter(|x| open(x.1)).map(|(k, s)| (*k, s.clone())).collect();
             for (k, s) in all {
                 let mut s = s.lock().unwrap();
                 if s.began.is_none() || !which(&k, &s) {
@@ -975,10 +982,7 @@ impl Changes {
         let ts = g.last;
         work::begin(false, None, vec![]); // nothing may stop it now
         let sure = |r: Res<u32>| {
-            r.unwrap_or_else(|e| {
-                eprintln!("fatal: a transaction could not be carried out after it was checked: {}", e.msg);
-                std::process::abort()
-            })
+            r.unwrap_or_else(|e| fail::stop(format_args!("a transaction could not be carried out after it was checked: {}", e.msg)))
         };
         if !note.is_empty() {
             g.put(NOTE, 0, 0, &note, 0, oplog::COMMAND as u32 | TXN | oplog::SESSION, who, ops.is_empty());
@@ -994,7 +998,8 @@ impl Changes {
             };
             match &op.kind {
                 Change::Insert(doc) => {
-                    let r = sure(d.insert_by(&db.log, c, doc, self.id, None, &mut put));
+                    let place = at.and_then(|_| d.ids.next_rid(at));
+                    let r = sure(d.insert_by(&db.log, c, doc, self.id, place, &mut put));
                     real.insert((op.coll, op.rid), r);
                 }
                 Change::Replace(doc) => _ = sure(d.replace_by(&db.log, c, rid, doc, self.id, &mut put).map(|_| 0)),
