@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Uses the dashboard in a real browser as a person would, on servers of its own: every screen, both themes, down to a phone's width.
 // Needs Playwright (`npm install playwright && npx playwright install chromium`).
-// usage: node tests/dashboard.mjs [--binary target/release/sandpiperdb] [--shots <folder>] [--only <word>]
+// usage: node tests/dashboard.mjs [--binary target/release/kalkidb] [--shots <folder>] [--only <word>]
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url), { chromium } = require("playwright");
 const here = p => fileURLToPath(new URL(p, import.meta.url));
 const option = (name, or) => { const i = process.argv.indexOf("--" + name); return i > 0 ? process.argv[i + 1] : or };
-const binary = option("binary", here("../target/release/sandpiperdb")), shots = option("shots"), only = option("only", "");
+const binary = option("binary", here("../target/release/kalkidb")), shots = option("shots"), only = option("only", "");
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -100,7 +100,7 @@ const tests = {
     await click("dialog button.main");
     await p.toast("created");
     await click("text=Add document");
-    await p.fill("dialog textarea", '{ _id: 1, name: "sandpiper", legs: 2, big: Long("9007199254740993"), d: 5.0, dec: Decimal128("1.10"), at: ISODate("2026-01-02T03:04:05Z") }');
+    await p.fill("dialog textarea", '{ _id: 1, name: "heron", legs: 2, big: Long("9007199254740993"), d: 5.0, dec: Decimal128("1.10"), at: ISODate("2026-01-02T03:04:05Z") }');
     await click("dialog button.main");
     await p.toast("added");
     await click("tr[data-act=doc]");

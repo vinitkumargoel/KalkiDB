@@ -12,14 +12,14 @@ enum State {
 /// For transactions: what is done with it either all happens, or none of it.
 ///
 /// ```no_run
-/// # use sandpiperdb_embedded::{Client, Options, bson::{Document, doc}};
+/// # use kalkidb_embedded::{Client, Options, bson::{Document, doc}};
 /// # let client = Client::open_with("app.data", Options { transactions: true, ..Default::default() })?;
 /// let accounts = client.database("bank").collection::<Document>("accounts");
 /// client.start_session().with_transaction(|s| {
 ///     accounts.update_with(doc! { "_id": 1 }, doc! { "$inc": { "money": -5 } }, false, doc! {}, Some(s))?;
 ///     accounts.update_with(doc! { "_id": 2 }, doc! { "$inc": { "money": 5 } }, false, doc! {}, Some(s))
 /// })?;
-/// # Ok::<(), sandpiperdb_embedded::Error>(())
+/// # Ok::<(), kalkidb_embedded::Error>(())
 /// ```
 pub struct Session {
     client: Client,

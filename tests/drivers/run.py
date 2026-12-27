@@ -73,7 +73,7 @@ def answers(server, cmd, env):
 
 def main():
     a = argparse.ArgumentParser(usage=__doc__)
-    a.add_argument("--server", default=f"{HERE}/../../target/release/sandpiperdb")
+    a.add_argument("--server", default=f"{HERE}/../../target/release/kalkidb")
     a.add_argument("--only", default="")
     a.add_argument("--show", action="store_true", help="also print MongoDB's answers")
     o = a.parse_args()

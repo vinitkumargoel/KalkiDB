@@ -1,9 +1,9 @@
-# SandpiperDB for Rust
+# KalkiDB for Rust
 
 MongoDB's queries on a local directory, inside your program. There is no server to start, and nothing is async.
 
 ```rust
-use sandpiperdb_embedded::{Client, bson::doc};
+use kalkidb_embedded::{Client, bson::doc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -15,7 +15,7 @@ struct Bird {
 let client = Client::open("./data")?;
 let birds = client.database("shore").collection::<Bird>("birds");
 birds.create_index(doc! { "name": 1 }, doc! { "unique": true })?;
-birds.insert_one(&Bird { name: "sandpiper".into(), legs: 2 })?;
+birds.insert_one(&Bird { name: "heron".into(), legs: 2 })?;
 for bird in birds.find(doc! { "legs": { "$lt": 4 } }).sort(doc! { "name": 1 }).run()? {
     println!("{}", bird?.name);
 }
@@ -37,5 +37,5 @@ It needs Linux and Rust. It is not on crates.io yet:
 
 ```toml
 [dependencies]
-sandpiperdb-embedded = { git = "https://github.com/vinitkumargoel/sandpiperdb" }
+kalkidb-embedded = { git = "https://github.com/vinitkumargoel/kalkidb" }
 ```

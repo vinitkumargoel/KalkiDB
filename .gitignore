@@ -2,10 +2,10 @@ target/
 *.pyc
 __pycache__/
 # what building the packages leaves behind
-packages/node/sandpiperdb.node
+packages/node/kalkidb.node
 packages/python/build/
 packages/python/dist/
 *.egg-info/
-libsandpiperdb.so
+libkalkidb.so
 node_modules/
 tests/bench/languages/rust/Cargo.lock

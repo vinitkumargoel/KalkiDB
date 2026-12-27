@@ -1,15 +1,15 @@
-# SandpiperDB for Python
+# KalkiDB for Python
 
 MongoDB's queries on a local directory, inside your program. There is no server to start, and the methods are PyMongo's.
 
 ```python
-import sandpiperdb
+import kalkidb
 
-client = sandpiperdb.Client("./data")
+client = kalkidb.Client("./data")
 birds = client.shore.birds
-birds.insert_one({"name": "sandpiper", "legs": 2})
+birds.insert_one({"name": "heron", "legs": 2})
 birds.create_index("name", unique=True)
-print(birds.find_one({"name": "sandpiper"}))
+print(birds.find_one({"name": "heron"}))
 client.close()
 ```
 

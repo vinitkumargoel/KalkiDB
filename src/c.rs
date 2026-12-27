@@ -1,4 +1,4 @@
-//! The functions of sandpiperdb.h, which says what they do. All of it happens in the engine; here pointers become slices.
+//! The functions of kalkidb.h, which says what they do. All of it happens in the engine; here pointers become slices.
 use crate::embed::{Database, Options, Pace, Ran, log_to};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -58,7 +58,7 @@ unsafe fn fill(reply: *mut Reply, f: impl FnOnce(&mut Vec<u8>) -> Ran) -> c_int 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sandpiperdb_open(directory: *const c_char, flags: c_int, db: *mut *mut Database, error: *mut c_char, size: usize) -> c_int {
+pub unsafe extern "C" fn kalkidb_open(directory: *const c_char, flags: c_int, db: *mut *mut Database, error: *mut c_char, size: usize) -> c_int {
     let fail = |why: &str| {
         if !error.is_null() && size > 0 {
             // cut at the end of a letter
@@ -87,12 +87,12 @@ pub unsafe extern "C" fn sandpiperdb_open(directory: *const c_char, flags: c_int
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sandpiperdb_run(db: *const Database, command: *const u8, length: usize, reply: *mut Reply) -> c_int {
-    unsafe { sandpiperdb_call(db, command, length, std::ptr::null(), std::ptr::null(), 0, 0, reply) }
+pub unsafe extern "C" fn kalkidb_run(db: *const Database, command: *const u8, length: usize, reply: *mut Reply) -> c_int {
+    unsafe { kalkidb_call(db, command, length, std::ptr::null(), std::ptr::null(), 0, 0, reply) }
 }
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn sandpiperdb_call(db: *const Database, command: *const u8, length: usize, list: *const c_char, items: *const u8, size: usize, flags: c_int, reply: *mut Reply) -> c_int {
+pub unsafe extern "C" fn kalkidb_call(db: *const Database, command: *const u8, length: usize, list: *const c_char, items: *const u8, size: usize, flags: c_int, reply: *mut Reply) -> c_int {
     let Some(db) = (unsafe { db.as_ref() }) else { return ERROR };
     let list = if list.is_null() {
         None
@@ -110,7 +110,7 @@ pub unsafe extern "C" fn sandpiperdb_call(db: *const Database, command: *const u
     unsafe { fill(reply, |o| db.handle(slice(command, length), list, pace, o)) }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sandpiperdb_run_json(db: *const Database, command: *const c_char, reply: *mut Reply) -> c_int {
+pub unsafe extern "C" fn kalkidb_run_json(db: *const Database, command: *const c_char, reply: *mut Reply) -> c_int {
     let (Some(db), false) = (unsafe { db.as_ref() }, command.is_null()) else { return ERROR };
     let command = unsafe { CStr::from_ptr(command) };
     let r = unsafe {
@@ -126,7 +126,7 @@ pub unsafe extern "C" fn sandpiperdb_run_json(db: *const Database, command: *con
     r
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sandpiperdb_flush(db: *const Database) -> c_int {
+pub unsafe extern "C" fn kalkidb_flush(db: *const Database) -> c_int {
     let Some(db) = (unsafe { db.as_ref() }) else { return ERROR };
     match catch_unwind(AssertUnwindSafe(|| db.flush())) {
         Ok(Ok(())) => OK,
@@ -134,19 +134,19 @@ pub unsafe extern "C" fn sandpiperdb_flush(db: *const Database) -> c_int {
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sandpiperdb_close(db: *const Database) {
+pub unsafe extern "C" fn kalkidb_close(db: *const Database) {
     if let Some(db) = unsafe { db.as_ref() } {
         _ = catch_unwind(AssertUnwindSafe(|| db.close()));
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sandpiperdb_free(db: *mut Database) {
+pub unsafe extern "C" fn kalkidb_free(db: *mut Database) {
     if !db.is_null() {
         _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(db) })));
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sandpiperdb_reply_free(reply: *mut Reply) {
+pub unsafe extern "C" fn kalkidb_reply_free(reply: *mut Reply) {
     if let Some(r) = unsafe { reply.as_mut() } {
         drop(unsafe { r.take() });
     }
@@ -155,7 +155,7 @@ struct Context(*mut c_void);
 // SAFETY: the header says that the function is called from any thread.
 unsafe impl Send for Context {}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sandpiperdb_log(hear: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>, context: *mut c_void) {
+pub unsafe extern "C" fn kalkidb_log(hear: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>, context: *mut c_void) {
     let context = Context(context);
     log_to(hear.map(|f| -> Box<dyn Fn(&str) + Send> {
         Box::new(move |line| {
@@ -166,6 +166,6 @@ pub unsafe extern "C" fn sandpiperdb_log(hear: Option<unsafe extern "C" fn(*mut 
     }));
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn sandpiperdb_version() -> *const c_char {
+pub extern "C" fn kalkidb_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }

@@ -367,7 +367,7 @@ mod tests {
     /// with the same _id, as when the record of a removal is lost.
     #[test]
     fn broken_documents_and_doubles() {
-        let dir = std::env::temp_dir().join(format!("sandpiperdb-repair-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kalkidb-repair-{}", std::process::id()));
         let (from, to) = (dir.join("from"), dir.join("to"));
         let doc = |id: i32, n: i32| {
             oplog::doc(|o| {

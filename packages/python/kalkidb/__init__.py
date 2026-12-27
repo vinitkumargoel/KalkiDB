@@ -1,11 +1,11 @@
-"""SandpiperDB inside your program: MongoDB's queries on a local directory, without a server.
+"""KalkiDB inside your program: MongoDB's queries on a local directory, without a server.
 
-    from sandpiperdb import Client
+    from kalkidb import Client
 
     with Client("app.data") as client:
         birds = client.shore.birds
-        birds.insert_one({"name": "sandpiper", "legs": 2})
-        print(birds.find_one({"name": "sandpiper"}))
+        birds.insert_one({"name": "heron", "legs": 2})
+        print(birds.find_one({"name": "heron"}))
 
 The classes have the names, arguments and results of PyMongo's, and raise its errors.
 """

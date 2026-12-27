@@ -7,7 +7,7 @@ use crate::server::say;
 use std::ffi::{CStr, CString};
 
 /// Notes on a file that its turn is over: the number of its segment, as a file can be used again.
-const DONE: &CStr = c"user.sandpiperdb.compressed";
+const DONE: &CStr = c"user.kalkidb.compressed";
 /// So much in one go. Others can use the disk in between.
 const GO: u64 = SEG / 4;
 /// Places looked at to tell whether compressing is worth it, and the size of each.

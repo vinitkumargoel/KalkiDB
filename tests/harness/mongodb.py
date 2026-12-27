@@ -2,7 +2,7 @@
 import concurrent.futures, hashlib, json, os, shutil, sys, tarfile, tempfile, time, urllib.error, urllib.request
 
 VERSION = "9.0.9"
-HOME = os.environ.get("HARNESS_CACHE", os.path.expanduser("~/.cache/sandpiperdb-harness"))
+HOME = os.environ.get("HARNESS_CACHE", os.path.expanduser("~/.cache/kalkidb-harness"))
 ROOT = f"{HOME}/mongodb-{VERSION}"
 HUB = "https://registry-1.docker.io/v2/library/mongo"
 KINDS = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",

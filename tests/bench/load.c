@@ -4,7 +4,7 @@
 // SOCKETS=3,4,... in the environment: connections to use that the caller has opened and signed in, for servers that need a user.
 // Built with -DINSIDE, the commands go to the library in this process instead, a thread for each connection, and "port" is the directory of the
 // data. It then also has the workloads open, index and drop, as sqlite.c has, and prints this process's memory:
-//   cc -O2 -pthread -DINSIDE -I../../library/include -o load-inside load.c -L../../target/release -lsandpiperdb -Wl,-rpath,../../target/release
+//   cc -O2 -pthread -DINSIDE -I../../library/include -o load-inside load.c -L../../target/release -lkalkidb -Wl,-rpath,../../target/release
 // Prints one JSON line. Every reply is checked for ok:1 and the expected n.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -21,8 +21,8 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef INSIDE
-#include "sandpiperdb.h"
-static sandpiperdb *db;
+#include "kalkidb.h"
+static kalkidb *db;
 #endif
 typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
 enum { LOAD, PING, READ, INSERT, UPDATE, MIXED, SCAN, QUERY, GROUP };
@@ -106,26 +106,26 @@ static void step_send(C *c) {
 }
 #ifdef INSIDE
 static int start_op(T *t, C *c);
-static size_t call(C *c, sandpiperdb_reply *r) { // the message without what the network needs; the reply is where check expects it
+static size_t call(C *c, kalkidb_reply *r) { // the message without what the network needs; the reply is where check expects it
   const u8 *body = c->out.p + 21, *more = body + *(u32 *)body, *end = c->out.p + c->out.n; const char *list = more < end ? (char *)more + 5 : 0; const u8 *items = list ? (u8 *)list + strlen(list) + 1 : 0;
-  if (sandpiperdb_call(db, body, more - body, list, items, list ? end - items : 0, 0, r)) { fprintf(stderr, "failed\n"); exit(1); }
+  if (kalkidb_call(db, body, more - body, list, items, list ? end - items : 0, 0, r)) { fprintf(stderr, "failed\n"); exit(1); }
   return r->length;
 }
 static void *inside(void *arg) {
-  T *t = arg; C c = {0}; sandpiperdb_reply r = {0};
+  T *t = arg; C c = {0}; kalkidb_reply r = {0};
   while (start_op(t, &c)) {
     size_t n = call(&c, &r); u64 us = (now() - c.t0) / 1000; t->hist[us < HB ? us : HB]++;
     if (check(&c, r.data - 21, n + 21)) t->ops++; else t->errs++;
   }
-  sandpiperdb_reply_free(&r); return 0;
+  kalkidb_reply_free(&r); return 0;
 }
 static long memory(const char *key) { char l[200]; long v = 0; FILE *f = fopen("/proc/self/status", "r"); while (fgets(l, sizeof l, f)) if (!strncmp(l, key, strlen(key))) v = atol(l + strlen(key) + 1); fclose(f); return v; }
 static int once(const char *dir, const char *w) { // open, index and drop
-  char e[300], c[300]; sandpiperdb_reply r = {0}; u64 t0 = now(); if (sandpiperdb_open(dir, getenv("TRANSACTIONS") ? SANDPIPERDB_TRANSACTIONS : 0, &db, e, sizeof e)) { fprintf(stderr, "%s\n", e); exit(1); }
+  char e[300], c[300]; kalkidb_reply r = {0}; u64 t0 = now(); if (kalkidb_open(dir, getenv("TRANSACTIONS") ? KALKIDB_TRANSACTIONS : 0, &db, e, sizeof e)) { fprintf(stderr, "%s\n", e); exit(1); }
   if (!w) return 0;
   snprintf(c, sizeof c, "%s", !strcmp(w, "open") ? "{\"find\":\"docs\",\"limit\":1,\"$db\":\"bench\"}" : !strcmp(w, "index") ? "{\"createIndexes\":\"docs\",\"indexes\":[{\"key\":{\"group\":1,\"created\":-1},\"name\":\"i\"}],\"$db\":\"bench\"}" : "{\"dropIndexes\":\"docs\",\"index\":\"i\",\"$db\":\"bench\"}");
-  sandpiperdb_run_json(db, c, &r); if (!strstr((char *)r.data, "\"ok\":1")) { fprintf(stderr, "%s\n", r.data); exit(1); }
-  printf("{\"secs\":%.5f,\"own\":%ld,\"rss\":%ld}\n", (now() - t0) / 1e9, memory("RssAnon:"), memory("VmRSS:")); sandpiperdb_free(db); return 1;
+  kalkidb_run_json(db, c, &r); if (!strstr((char *)r.data, "\"ok\":1")) { fprintf(stderr, "%s\n", r.data); exit(1); }
+  printf("{\"secs\":%.5f,\"own\":%ld,\"rss\":%ld}\n", (now() - t0) / 1e9, memory("RssAnon:"), memory("VmRSS:")); kalkidb_free(db); return 1;
 }
 #define step_send(c)
 #define run inside
@@ -180,7 +180,7 @@ int main(int c, char **v) {
   for (int j = 0; j <= HB && k < 3; j++) { acc += ts[0].hist[j]; while (k < 3 && acc > q[k]) pv[k++] = j; }
   if (wl == LOAD) ops *= batch;
 #ifdef INSIDE
-  printf("{\"own\":%ld,\"rss\":%ld,", memory("RssAnon:"), memory("VmRSS:")); sandpiperdb_free(db);
+  printf("{\"own\":%ld,\"rss\":%ld,", memory("RssAnon:"), memory("VmRSS:")); kalkidb_free(db);
 #else
   printf("{");
 #endif

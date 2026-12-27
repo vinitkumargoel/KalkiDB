@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Broken, hostile and unusual messages, sent to this server and to a real MongoDB.
-usage: hostile.py [--only text] [--show] [--seconds 15] [--seed 1] [--binary target/release/sandpiperdb]
+usage: hostile.py [--only text] [--show] [--seconds 15] [--seed 1] [--binary target/release/kalkidb]
 
 Every probe writes bytes to a new connection, then a ping on the same one. What comes back is compared: answers with their error
 codes, an end of the connection, or silence. After each group both servers must still serve others. Some checks have a fixed
@@ -720,7 +720,7 @@ BEFORE_SIGN_IN = ("length", "operation", "flags", "sections", "documents", "dept
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/sandpiperdb"))
+    p.add_argument("--binary", default=os.path.join(HERE, "../../target/release/kalkidb"))
     p.add_argument("--only", default="", help="only checks whose name contains this text")
     p.add_argument("--show", action="store_true", help="also show the differences on stderr")
     p.add_argument("--seconds", type=float, default=15, help="how long to send randomly changed messages")

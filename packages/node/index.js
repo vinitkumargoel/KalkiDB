@@ -1,11 +1,11 @@
-// SandpiperDB inside a program: the classes, methods and results of MongoDB's driver, on a local directory.
+// KalkiDB inside a program: the classes, methods and results of MongoDB's driver, on a local directory.
 "use strict";
 const { EventEmitter } = require("node:events");
 const { randomUUID } = require("node:crypto");
 const { performance } = require("node:perf_hooks");
 const { setImmediate } = require("node:timers"); // the real one, also where tests put others in its place later
 const BSON = require("bson");
-const addon = require("./sandpiperdb.node");
+const addon = require("./kalkidb.node");
 
 const { Long, ObjectId, UUID } = BSON;
 const TRANSACTIONS = 1;

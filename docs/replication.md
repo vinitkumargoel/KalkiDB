@@ -88,7 +88,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   waits. Pool threads and the ones that copy the log, expire documents or clean segments stop where they take a collection to change it. The
   lock is held once every network thread has finished what it was doing and every collection was free once. From then on no file changes.
 - **`createBackup`** needs no lock ([backups.md](backups.md)). A new member can start on a backup of another one and catches up from there.
-- **`sandpiperdb restore`** ([backups.md](backups.md#undoing-a-mistake)) opens a copy of one backup as a secondary, and hands it the records from the log of
+- **`kalkidb restore`** ([backups.md](backups.md#undoing-a-mistake)) opens a copy of one backup as a secondary, and hands it the records from the log of
   a later backup, up to a moment. It only reads that log. The result has no configuration but keeps its term, so that the new set it begins
   goes on with later ones.
 - **Compressed messages** (snappy, zstd, zlib) are unpacked, handled like others and answered in the same way. An answer that waits for other
@@ -115,4 +115,4 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - A member added by `replSetReconfig` votes at once; MongoDB waits until its first copy is done. Until then it refuses to vote here and does not
   count towards a majority of copies, so this cannot lose a write, but with it down the set is one vote shorter.
 - An index is one `createIndexes` entry, without the `startIndexBuild` and `commitIndexBuild` around it.
-- Members talk to each other in their own way. A set cannot mix `mongod` and sandpiperdb.
+- Members talk to each other in their own way. A set cannot mix `mongod` and kalkidb.

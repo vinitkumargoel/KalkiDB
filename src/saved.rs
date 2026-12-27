@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 8] = b"SPDBIDX1";
 /// All the source this program is made of: another one may make other keys. See build.rs.
-const SOURCE: &str = env!("SANDPIPERDB_SOURCE");
+const SOURCE: &str = env!("KALKIDB_SOURCE");
 const TINY: bool = cfg!(feature = "tiny-segments");
 /// The indexes of smaller collections are built in no time, as a rule.
 const LEAST: usize = if TINY { 20 } else { 10_000 };

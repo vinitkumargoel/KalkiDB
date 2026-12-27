@@ -1,6 +1,6 @@
 //! Checks the package, not the database: that arguments arrive, and what becomes of results and errors.
-use sandpiperdb_embedded::bson::{Bson, Document, doc};
-use sandpiperdb_embedded::{Client, Error, Options};
+use kalkidb_embedded::bson::{Bson, Document, doc};
+use kalkidb_embedded::{Client, Error, Options};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ fn bird(i: i32) -> Bird {
 struct Dir(std::path::PathBuf);
 impl Dir {
     fn new(name: &str) -> Dir {
-        Dir(std::env::temp_dir().join(format!("sandpiperdb-rust-{}-{name}", std::process::id())))
+        Dir(std::env::temp_dir().join(format!("kalkidb-rust-{}-{name}", std::process::id())))
     }
     fn open(&self) -> Client {
         Client::open_with(&self.0, Options { transactions: true, ..Default::default() }).unwrap()
