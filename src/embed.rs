@@ -362,22 +362,16 @@ impl Engine {
     /// A thread of the database's own. The application's signals are none of its business.
     fn thread(&self, name: &'static str, stack: usize, f: impl FnOnce(&Server) + Send + 'static) -> io::Result<JoinHandle<()>> {
         let (srv, own) = (Arc::clone(&self.srv), self.own);
-        // SAFETY: plain calls with sets of our own; the caller's set is put back.
-        unsafe {
-            let (mut all, mut was): (libc::sigset_t, libc::sigset_t) = (std::mem::zeroed(), std::mem::zeroed());
-            libc::sigfillset(&mut all);
-            libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut was);
-            let t = std::thread::Builder::new().name(name.into()).stack_size(stack).spawn(move || {
+        crate::crew::quiet(|| {
+            std::thread::Builder::new().name(name.into()).stack_size(stack).spawn(move || {
                 own::enter(own);
                 // when the database fails, the thread just ends
                 _ = fail::caught(|| {
                     let _vital = crate::net::Vital(name);
                     f(&srv)
                 });
-            });
-            libc::pthread_sigmask(libc::SIG_SETMASK, &was, std::ptr::null_mut());
-            t
-        }
+            })
+        })
     }
     fn handle(&self, gone: &Arc<AtomicBool>, body: &[u8], list: Option<(&str, &[u8])>, quick: bool, reply: &mut Vec<u8>) -> Res<Ran> {
         if body.len() + list.map_or(0, |l| l.1.len()) > cmd::MAX_MSG {
