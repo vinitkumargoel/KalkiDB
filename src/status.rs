@@ -156,6 +156,11 @@ pub fn cursor_ends(secs: u64, long: bool) {
 }
 /// The versions of the API that programs asked for, by the name each gave itself: 1 for version 1, 2 for none.
 static APIS: Mutex<BTreeMap<Box<str>, u8>> = Mutex::new(BTreeMap::new());
+/// See embed::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::embed::renew(&APIS, BTreeMap::new());
+}
 pub fn note_api(app: &str, api: u8) {
     let mut all = APIS.lock().unwrap();
     // clients choose the names, so there is an end to them

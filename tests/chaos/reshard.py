@@ -507,6 +507,75 @@ def pieces_move_after_a_primary_steps_down(cx):
     return bad
 
 
+def tried(f):
+    """The error of a call, if it has one."""
+    try:
+        f()
+    except PyMongoError as e:
+        return e
+
+
+@test("Sharding")
+def indexes_made_while_a_piece_moves(cx):
+    """An index is made or dropped just as the first piece of a collection goes to a shard that has nothing of it yet. Both shards
+    must have the same indexes then: without a unique one, one of them would let in doubles."""
+    rs = cx.sharded()
+    c, bad, R = rs.client(w="majority"), [], random.Random(cx.seed)
+    end, n = time.time() + cx.seconds, 0
+    while time.time() < end:
+        n, name = n + 1, f"i{n}"
+        x, drops = c.app[name], n % 3 == 0
+        rs.admin({"shardCollection": f"app.{name}", "key": {"u": 1}})
+        rs.admin({"split": f"app.{name}", "middle": {"u": 10000}})
+        x.insert_many([{"u": i, "v": i, "pad": "x" * 100} for i in range(20000)])
+        if drops:
+            x.create_index("v", name="old")
+        home = c.config.databases.find_one({"_id": "app"})["primary"]
+        move = threading.Timer(R.uniform(0, 0.06), lambda: tried(lambda: rs.admin({"moveChunk": f"app.{name}", "find": {"u": 15000}, "to": "shard1" if home == "shard0" else "shard0", "_waitForDelete": True})))
+        move.start()
+        said = tried(lambda: x.drop_index("old") if drops else x.create_index([("u", 1), ("v", 1)], unique=True, name="new"))
+        move.join()
+        at = [s.primary().client().app[name] for s in rs.sets[:2]]
+        has = [sorted(i["name"] for i in k.list_indexes()) for k in at if k.count_documents({})]
+        if said is None and any(h != has[0] or ("old" if drops else "new") in h == drops for h in has):
+            bad.append(f"{'dropped' if drops else 'made'} an index while a piece moved: the shards have {has}")
+        x.drop()
+    cx.note.append(f"{n} collections")
+    return bad
+
+
+@test("Sharding")
+def documents_come_back_while_a_piece_moves(cx):
+    """Documents are deleted and inserted again while their piece is copied, so that the copy meets some of them twice."""
+    rs = cx.sharded()
+    c, bad, n, stop = rs.client(w="majority"), [], 3000, []
+    rs.admin({"shardCollection": "app.b", "key": {"_id": 1}})
+    c.app.b.insert_many([{"_id": i, "p": "x" * 500} for i in range(n)])
+
+    def again(k):
+        at, r = rs.client(), random.Random(cx.seed + k)
+        while not stop:
+            i = r.randrange(n // 4) * 4 + k
+            if at.app.b.delete_one({"_id": i}).deleted_count != 1:
+                bad.append(f"document {i} was not there")
+            at.app.b.insert_one({"_id": i, "p": "x" * 500})
+
+    ts = [threading.Thread(target=again, args=(k,)) for k in range(4)]
+    [t.start() for t in ts]
+    end, moves = time.time() + cx.seconds, 0
+    while time.time() < end and not bad:
+        to = "shard1" if c.config.chunks.find_one()["shard"] == "shard0" else "shard0"
+        if e := tried(lambda: rs.admin({"moveChunk": "app.b", "find": {"_id": 0}, "to": to, "_waitForDelete": True})):
+            bad.append(f"move {moves} failed: {e}"[:300])
+        moves += 1
+    stop.append(1)
+    [t.join() for t in ts]
+    if (have := c.app.b.count_documents({})) != n:
+        bad.append(f"{have} documents, not {n}")
+    cx.note.append(f"{moves} moves")
+    return bad
+
+
 def resharding(cx, trouble=None, **o):
     rs = cx.sharded(**o)
     n, writers = 1200, 6

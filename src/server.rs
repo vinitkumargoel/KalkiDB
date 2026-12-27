@@ -154,9 +154,20 @@ pub fn no_set(theirs: &'static str) -> &'static str {
 static HEARD: AtomicBool = AtomicBool::new(false);
 /// Commands that run while nobody does.
 static UNHEARD: AtomicUsize = AtomicUsize::new(0);
+/// Changing who hears, one at a time.
+static ONE: Mutex<()> = Mutex::new(());
+/// See embed::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    use crate::embed::renew;
+    renew(&LOG, (0, VecDeque::new(), vec![]));
+    renew(&MACHINE, None);
+    renew(&ONE, ());
+    renew(&HEARS, None);
+    UNHEARD.store(0, SeqCst); // those commands are not in this process
+}
 /// Who gets the lines of the log.
 pub fn hear(f: Option<Hears>) {
-    static ONE: Mutex<()> = Mutex::new(());
     inside();
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let some = f.is_some();
@@ -266,8 +277,8 @@ fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.bool("opentelemetry", false);
     Ok(())
 }
+static MACHINE: Mutex<Option<i32>> = Mutex::new(None);
 fn features(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    static MACHINE: Mutex<Option<i32>> = Mutex::new(None);
     let new = || (crate::expr::random_u64() >> 33) as i32;
     let mut m = MACHINE.lock().unwrap();
     let old = *m.get_or_insert_with(new);

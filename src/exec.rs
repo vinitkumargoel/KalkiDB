@@ -2285,4 +2285,5 @@ pub fn limit(run: &mut Run, ms: i64) {
         run.deadline = Some(work::came() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
     }
     work::begin(!run.pooled(), run.deadline, run.killed.iter().chain(&run.gone).cloned().collect());
+    work::capped();
 }

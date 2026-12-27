@@ -146,6 +146,7 @@ mod show;
 mod slide;
 mod slots;
 mod sorting;
+mod spare;
 mod spec;
 mod stage;
 mod state;
@@ -156,6 +157,7 @@ mod string;
 mod sum;
 mod text;
 mod tls;
+mod turns;
 mod txn;
 mod unicode;
 mod unread;
@@ -179,7 +181,7 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --dbpath <dir>     where the data is kept (default: ./data)
   --port <n>         port to listen on (default: 27017)
   --bind_ip <addr>   addresses to listen on, separated by commas (default: 127.0.0.1; 0.0.0.0 for every one)
-  --threads <n>      event loops (default: one per core)
+  --threads <n>      event loops (default: one per core, but at least 4)
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
   --memoryLimit <n>  megabytes that indexes may take before new documents are refused, 0 for any amount (default: three
                      quarters of the machine's or container's memory, less if that is small)
@@ -227,6 +229,8 @@ Environment:
                      turn on --auth, and make this user, who may do everything, when there are no users yet;
                      SANDPIPERDB_ROOT_PASSWORD_FILE names a file with the password instead";
 
+/// So many event loops there are on the smallest machine: one that waits for a disk that stands still leaves the others to go on.
+const LOOPS: usize = 4;
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Relaxed);
@@ -329,7 +333,7 @@ fn main() {
     let (mut set, mut oplog) = (None, 990u64);
     let mut fixed = None;
     let (mut role, mut config) = (mesh::Part::None, None);
-    let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get()).max(LOOPS);
     let mut seen = std::collections::HashSet::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -435,8 +439,15 @@ fn main() {
         Some((r, cut)) => (Some(Arc::new(r)), cut),
         None => (None, None),
     };
-    if std::fs::read_dir(&dir).is_err() {
-        server::say('W', "STORAGE", &format!("{dir} does not exist: starting without any data. If there should be some, look for the folder or the disk it is on"));
+    let there = std::fs::read_dir(&dir).map(|d| d.flatten().any(|f| f.file_name() == "catalog" || f.path().extension().is_some_and(|x| x == "seg")));
+    let what = match there {
+        Ok(true) => None,
+        Ok(false) => Some("holds no data"),
+        Err(_) => Some("does not exist"),
+    };
+    // (a router has none)
+    if let Some(what) = what.filter(|_| role != mesh::Part::Router) {
+        server::say('W', "STORAGE", &format!("{dir} {what}: starting without any. If there should be some, look for the folder or the disk it is on"));
     }
     let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
     if cut.is_some() {
@@ -484,6 +495,9 @@ fn main() {
     let end = net::serve(srv, &bind, threads, parsed);
     own_dir.iter().for_each(|d| _ = std::fs::remove_dir_all(d));
     if let Err(e) = end {
+        if e.raw_os_error() == Some(libc::EAGAIN) {
+            fail("no more threads can be started: allow this user or container more of them (ulimit -u, TasksMax, pids limit)");
+        }
         fail(format!("{bind}:{port}: {e}"));
     }
 }
