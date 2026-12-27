@@ -977,8 +977,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     // Some(true): in a transaction, Some(false): a write that may be sent again
     let txn = if replicated || part == Part::Router && get(body, b"autocommit").is_some() { get(body, b"txnNumber").map(|_| get(body, b"autocommit").is_some()) } else { None };
     if let Some(h) = cx.held.take() {
-        // a document that belongs on another shard now has not been changed here: the router goes on from there
-        let why = r.as_ref().err().map(|e| e.code).or(cx.failed.then_some(1)).filter(|c| *c != shard::MOVES);
+        // a document that belongs on another shard now has not been changed here, and of a view that is not all here nothing has
+        // been read: the router goes on from there
+        let why = r.as_ref().err().map(|e| e.code).or(cx.failed.then_some(1)).filter(|c| !matches!(*c, shard::MOVES | router::ELSEWHERE));
         txn::leave(h, name, why, moved);
     }
     let mut unmet = false;
@@ -2438,6 +2439,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     }
     o.end(c);
     varies(o);
+    shard::tell_rule(cx, o);
     Ok(())
 }
 /// Tells a router not to keep the answer for the next time it asks the same.
