@@ -483,8 +483,11 @@ pub fn write_error(e: &Err, o: &mut Vec<u8>) {
 pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     if rd32(&m[12..]) == compress::OP { packed(srv, sess, stats, m, pooled, until, o) } else { plain(srv, sess, stats, m, pooled, until, o) }
 }
-/// Messages that hold more than this are left to the pool, and so is compressing such replies.
-pub const LARGE: usize = 256 << 10;
+/// Compressed messages that hold more than this are left to the pool, and so is compressing such replies.
+const LARGE: usize = 256 << 10;
+/// The same for messages that are not compressed. With smaller ones a client that loads much alone would lose more on the way
+/// to the pool and back than others gain.
+pub const WIDE: usize = 2 << 20;
 /// The same for batches of documents that are only copied. Less than this takes no longer than the way to the pool and back.
 const LONG: usize = 1 << 20;
 /// The same for a compressed message, which gets a compressed reply.
@@ -532,7 +535,7 @@ pub fn pack(kind: u8, start: usize, o: &mut Vec<u8>) {
     o[start + 12..start + 16].copy_from_slice(&compress::OP.to_le_bytes());
 }
 fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
-    if m.len() > LARGE && !pooled {
+    if m.len() > WIDE && !pooled {
         return Outcome::Offload; // even checking it takes long
     }
     let op = rd32(&m[12..]);
@@ -3359,7 +3362,7 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         work::lone();
     } else {
         work::several()?;
-        if many > 1000 {
+        if many > BUDGET as usize {
             cx.run.heavy()?; // after the first change it has to stay on its thread
         }
     }

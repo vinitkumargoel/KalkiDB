@@ -1,6 +1,6 @@
 //! Connections: one event loop per core, a pool for long commands, and replies held until the log is on disk.
 use crate::bson::rd32;
-use crate::cmd::{LARGE, MAX_MSG, MAX_STRANGER, Outcome, Server, Session, Who, handle, pack};
+use crate::cmd::{MAX_MSG, MAX_STRANGER, Outcome, Server, Session, WIDE, Who, handle, pack};
 use crate::err::Err;
 use crate::member::Owed;
 use crate::mesh::Part;
@@ -136,7 +136,7 @@ impl Drop for Vital {
 /// Replies to one client, or in one round, that may gather before they are sent.
 const BACKLOG: usize = 4 << 20;
 /// Bytes of a long reply to send before others have their turn.
-const TURN: usize = 512 << 10;
+const TURN: usize = 1 << 20;
 struct Epoll(OwnedFd);
 impl Epoll {
     fn new() -> io::Result<Epoll> {
@@ -575,7 +575,7 @@ impl Loop {
     fn again(&mut self, fd: usize) -> Next {
         let c = self.conns[fd].as_mut().unwrap();
         let input = std::mem::take(&mut c.input);
-        if input.len() > LARGE && input.len() <= c.most(&self.srv) && rd32(&input) as usize == input.len() {
+        if input.len() > WIDE && input.len() <= c.most(&self.srv) && rd32(&input) as usize == input.len() {
             // handle() would say so too, but this way nothing is copied
             let sess = c.sess.take().unwrap();
             self.pool.give(&self.srv, Job { worker: self.me.clone(), fd, sess, msg: input, until: None, packs: None });

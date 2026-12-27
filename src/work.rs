@@ -260,8 +260,8 @@ fn stopped() -> Res<()> {
 
 // ---- memory ----
 
-/// Long replies that pool threads put together just now, or that leave without a pause. Each takes tens of MB, so no more of
-/// them at once than there are processors: with more, none would be done sooner.
+/// Long replies that pool threads put together just now, or that leave without a pause. Each takes tens of MB, so only two
+/// at once for each processor: with more, none would be done sooner.
 static BULKY: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 pub struct Bulky;
 thread_local! {
@@ -276,7 +276,7 @@ impl Drop for Bulky {
 /// Waits for the turn to put a long reply together, which lasts until handed() and what it gives is dropped. Not to be called with a lock held.
 pub fn bulky() -> Res<()> {
     static MOST: OnceLock<usize> = OnceLock::new();
-    let most = *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| n.get().max(2)));
+    let most = *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| 2 * n.get()));
     let mut n = BULKY.0.lock().unwrap();
     while *n >= most {
         n = BULKY.1.wait_timeout(n, std::time::Duration::from_millis(100)).unwrap().0;
