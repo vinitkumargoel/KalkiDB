@@ -11,10 +11,10 @@ def table(lines):
     for r in lines:
         for q, (first, ms) in r["ms"].items(): runs.setdefault(q, {}).setdefault(r["server"] + (" indexed" if r["indexed"] else ""), []).append(ms)
     names = ["mongodb", "mongodb indexed", "kalkidb", "kalkidb indexed"]
-    print("| Query | " + " | ".join(names) + " | without indexes | against its index |\n|" + " --- |" * 7)
+    print("| Query | " + " | ".join(names) + " | without indexes | both indexed |\n|" + " --- |" * 7)
     for q, by in runs.items():
         m = [statistics.median(by[n]) if n in by else float("nan") for n in names]
-        print(f"| {q} | " + " | ".join(f"{x:.2f} ms" for x in m) + f" | {m[0] / m[2]:.0f}x | {m[1] / min(m[2:]):.1f}x |")
+        print(f"| {q} | " + " | ".join(f"{x:.2f} ms" for x in m) + f" | {m[0] / m[2]:.0f}x | {m[1] / m[3]:.1f}x |")
 if len(sys.argv) == 2: table([json.loads(l) for l in open(sys.argv[1])]); sys.exit()
 
 out, server, where = sys.argv[1:4]; indexed = "indexed" in sys.argv; N = next((int(a) for a in sys.argv[4:] if a.isdigit()), 1_000_000)

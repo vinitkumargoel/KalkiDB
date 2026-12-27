@@ -198,7 +198,13 @@ impl Dict {
         let old = std::mem::replace(self, Dict::new());
         self.codes = old.codes;
         for (i, (t, v)) in old.vals.into_iter().enumerate() {
-            to[i] = if i < FIRST { i as u16 } else if to[i] == 1 { self.code(&El { t, key: b"", v: &v }).map_or(ODD, |c| c.0) } else { ABSENT };
+            to[i] = if i < FIRST {
+                i as u16
+            } else if to[i] == 1 {
+                self.code(&El { t, key: b"", v: &v }).map_or(ODD, |c| c.0)
+            } else {
+                ABSENT
+            };
         }
         self.codes.iter_mut().for_each(|c| *c = to[*c as usize]);
     }
@@ -613,7 +619,11 @@ impl Columns {
         let (used, most) = held();
         let idle = if used > most + most / 8 {
             0
-        } else if seconds() < FULL.load(Relaxed) + 60 && FULL.load(Relaxed) > 0 { IDLE_FULL } else { IDLE };
+        } else if seconds() < FULL.load(Relaxed) + 60 && FULL.load(Relaxed) > 0 {
+            IDLE_FULL
+        } else {
+            IDLE
+        };
         let Ok(mut s) = self.store.write() else { return };
         s.cols.retain(|c| c.used.load(Relaxed) + idle > seconds());
         if s.cols.is_empty() {

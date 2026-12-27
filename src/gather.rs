@@ -125,7 +125,18 @@ fn grain(c: &crate::ops::Call) -> Option<(i64, &Ex)> {
         "$dateToString" => {
             let f = text(1)?;
             let letters: Vec<u8> = f.split('%').skip(1).filter_map(|p| p.bytes().next()).collect();
-            (if letters.iter().any(|c| b"SL".contains(c)) || f.contains("%%") { return None } else if letters.contains(&b'M') { MINUTE } else if letters.contains(&b'H') { HOUR } else { DAY }, 2)
+            (
+                if letters.iter().any(|c| b"SL".contains(c)) || f.contains("%%") {
+                    return None;
+                } else if letters.contains(&b'M') {
+                    MINUTE
+                } else if letters.contains(&b'H') {
+                    HOUR
+                } else {
+                    DAY
+                },
+                2,
+            )
         }
         "$dateTrunc" => match &text(1)?[..] {
             "year" | "quarter" | "month" | "week" | "day" => (DAY, 2),

@@ -9,7 +9,8 @@
 
 KalkiDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. Point your application at it and keep your code.
 
-- **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load.
+- **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load. Counts, totals and searches over a whole collection
+  without a fitting index are [73 to 275 times as fast](docs/benchmarks.md#queries-about-a-whole-collection).
 - **Light:** 10 MB of its own memory with a million documents loaded, where MongoDB uses 702 MB.
 - **Compatible:** MongoDB's drivers, `mongosh`, `mongodump` and `mongorestore` work with it, and
   14,369 of 14,423 test cases give the same answer as a real MongoDB.
@@ -100,7 +101,7 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 
 MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the same machine, 1 million documents and 64 connections.
 
-- **You see the gain under load.** With a single connection, reads and inserts are twice as fast as MongoDB's, and behind one
+- **You see the gain under load.** With a single connection, reads of one document and inserts are twice as fast as MongoDB's, and behind one
   Node.js process the difference is small, because the driver is the bottleneck.
 - **Own memory leaves out the file cache.** KalkiDB lets the operating system cache the data files. That counts as the
   program's memory in some tools, but the system takes it back when another program needs it.

@@ -1455,8 +1455,10 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     let Some(Op { s: Stage::Group(key, accs), w: Work::Groups(g), mem, .. }) = pipe.ops.first_mut() else { return Ok(()) };
     let Some(mut names) = gather::fields(key, accs).filter(|_| g.list.is_empty() && env.run.view.is_none()) else { return Ok(()) };
     let (docs, keys) = (env.run.docs, env.run.keys);
-    let places = cu.places(env.run)?;
-    if places.is_some() {
+    // where an index is left aside, documents come in another order: not for $first or $push
+    let any_order = accs.iter().all(|a| matches!(a.op, crate::acc::Op::Sum | crate::acc::Op::Avg | crate::acc::Op::Min | crate::acc::Op::Max));
+    let whole = cu.places(env.run)?.is_some() || any_order && cu.broad(env.run)?;
+    if whole {
         crate::cols::fields(&cu.q.filter, &mut names);
         if !crate::cols::prepare(&cu.c, &env.db.log, &names, true, None, env.run)? {
             return Ok(());
@@ -1464,7 +1466,7 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     }
     let mut way = gather::Way::new(cu.c.look()?.ids.len());
     loop {
-        let done = if places.is_some() { grouped_by_scan(cu, &names, (key, accs), g, &mut way, mem, env) } else { grouped_by_index(cu, &names, (key, accs), g, &mut way, mem, env) };
+        let done = if whole { grouped_by_scan(cu, &names, (key, accs), g, &mut way, mem, env) } else { grouped_by_index(cu, &names, (key, accs), g, &mut way, mem, env) };
         match done {
             Ok(true) if way.settle(g) => {
                 cu.done = true;

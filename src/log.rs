@@ -1675,7 +1675,8 @@ impl Log {
     /// The same, once so many bytes wait for it: until then they take memory.
     #[inline]
     pub fn push_from(&self, bytes: u64) {
-        if self.written() - self.pushed.load(Acquire) > bytes {
+        // another thread may write and push between these two reads
+        if self.written().saturating_sub(self.pushed.load(Acquire)) > bytes {
             self.push();
         }
     }
