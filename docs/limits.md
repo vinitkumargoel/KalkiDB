@@ -38,9 +38,10 @@ What to know before you move an application over. [compatibility.md](compatibili
   The file can grow larger than the data that is read. One group still has to fit in memory. Every other stage, and the results of a pipeline
   that ends in one of these stages, may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
   The memory goes back to the system about a second after the query.
-- **A `$lookup` without an index** on the foreign field makes a temporary table once it has gone through the other collection about 16 times. The table takes 8 bytes for each value of
-  the field, more for arrays, as long as the query runs; if that is too much, it goes through the collection each time. What others add or change there may be missed for 50 ms, or for ten times as long as making the
-  table took, but never past the end of the batch. Transactions, snapshot reads, views, clustered collections and equalities inside `$expr` do without the table. An index is still better when few documents are joined.
+- **`$lookup` without an index** reads the other collection a few times, then holds the places of its values in memory: about 12 bytes for each
+  document, 100 MB at most and less on a small machine. Past that, and after each change to that collection, it reads the collection again, so
+  give the field an index if the collection is large or written to all the time. Unlike MongoDB, which goes on with what it read first, a
+  `$lookup` finds what others write while the cursor is open.
 - **Replies that clients read too slowly** wait in memory, at most a sixth of the machine's (and at least 64 MB) for all clients together. Past that the
   connections of the slowest readers are closed, and the log names them: first who has kept the most memory for the longest time, where all
   that have waited for ten seconds count as equally slow. One client alone is never closed for this. `--replyMemory` sets another limit, in megabytes.
