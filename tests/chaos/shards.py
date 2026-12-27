@@ -712,6 +712,84 @@ def reads_go_around_members_that_do_not_answer(cx):
 
 
 @test("Sharding")
+def graph_lookups_that_ask_the_same_again(cx):
+    """Many documents of a $graphLookup at a router start from the same links, or come to them. The shards are asked once for each list of links and batch, and every document reaches what it would reach alone, in the same order."""
+    from bson import Regex
+    rs, bad, real = cx.sharded(), [], os.path.isdir(cx.binary)
+    c = rs.client()
+    app = c.app
+    rs.spread("app.c")
+    for n in ("app.g", "app.big"):  # whoever has one of the links up to 9 is on one shard, the others on the other
+        rs.admin({"shardCollection": n, "key": {"k": 1}})
+        rs.admin({"split": n, "middle": {"k": 10}})
+        rs.admin({"moveChunk": n, "find": {"k": 10}, "to": "shard1" if c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": n})["uuid"], "min": {"k": 10}})["shard"] == "shard0" else "shard0"})
+    kinds = [1, 1.0, Int64(1), Decimal128("1"), "a", "A", None, [], [1], [2, 1], [1, 2], [None], [None, 1], ["A", 3], {"a": 1}, {"a": 1.0}, True, *(["c", "d"] if real else [Regex("a"), [[1]]])]  # (what MongoDB finds for the last two depends on what it has looked for before)
+    app.c.insert_many([{"_id": i, "five": i % 5, "own": i, "leaf": 10 + i % 5, **({"any": kinds[i % 20]} if i % 20 < 19 else {})} for i in range(60)])
+    # 0..9 lead to their double and one more, and the leaves lead back to where all began
+    app.g.insert_many([{"_id": i, "k": i, "up": [2 * i, 2 * i + 1] if i < 10 else 0, "n": 0, "t": "bA"[i % 2], "any": kinds[i % 20] if i % 20 < 19 else 9, "p": i % 3} for i in range(80)])
+    app.g.insert_many([{"_id": f"none {i}", "k": 100 + i} for i in range(3)] + [{"_id": "null", "k": 104, "any": None}])
+    app.big.insert_many([{"_id": i, "k": i, "x": "x" * 300000} for i in range(6)])
+    count = lambda: sum(s.primary().client().admin.command("serverStatus")["metrics"]["commands"]["aggregate"]["total"] for s in rs.sets[:2])
+    graph = lambda start, to="k", of="g", out="up", **more: {"$graphLookup": {"from": of, "startWith": "$" + start, "connectFromField": out, "connectToField": to, "as": "j", **more}}
+    first = {"$sort": {"_id": 1}}
+
+    def ask(what, *stages, least, most, same=True, **o):
+        """Asks for all, which should take so many commands beside the two for the documents, and for each document alone."""
+        before = count()
+        got = list(app.c.aggregate([first, *stages], **o))
+        asked = count() - before - 2
+        if not real and not least <= asked <= most:
+            bad.append(f"{what}: {asked} commands at the shards, not {least} to {most}")
+        cx.note.append(f"{what}: {asked}")
+        if same:
+            want = [d for i in range(60) for d in app.c.aggregate([{"$match": {"_id": i}}, *stages], **o)]
+            if real:  # it promises no order
+                [d[k].sort(key=repr) for d in got + want for k in "ji" if k in d]
+            if got != want:
+                bad.append(f"{what}: {[(a, b) for a, b in zip(got, want) if a != b][:1]}, {len(got)} and {len(want)}"[:900])
+        return got
+
+    ask("five starts", graph("five", out="none"), least=5, most=5)
+    ask("one level of the leaves", graph("leaf", maxDepth=0), least=5, most=5)
+    ask("depth", graph("five", depthField="d"), least=20, most=25)
+    ask("depth, two levels", graph("five", maxDepth=1, depthField="d.e"), least=9, most=12)
+    ask("a filter", graph("five", restrictSearchWithMatch={"p": {"$ne": 1}}, depthField="d"), least=9, most=12)
+    ask("nothing shared", graph("own", out="none"), least=60, most=60)
+    ask("kinds of links", graph("any", to="any", out="none"), least=17, most=38)
+    ask("kinds of links, on", graph("any", to="any", out="any", depthField="d"), least=17, most=120)
+    ask("a collation", graph("any", to="t", out="none"), least=17, most=38, collation={"locale": "en", "strength": 2})
+    ask("two at once", graph("five", out="none"), {"$graphLookup": {**graph("five", out="none", to="p")["$graphLookup"], "as": "i"}}, least=15, most=15)
+    ask("more than 1 MB", graph("five", of="big", out="none"), least=6, most=60)
+
+    # a view that may show something else each time is asked each time
+    r = {"$set": {"r": {"$rand": {}}}}
+    app.command("create", "shown", viewOn="g", pipeline=[r])
+    app.command("create", "over", viewOn="shown", pipeline=[{"$set": {"y": 1}}])
+    app.command("create", "still", viewOn="g", pipeline=[{"$set": {"y": 1}}])
+    ask("a view", graph("five", of="still", out="none"), least=5, most=20)
+    for of in ("shown", "over"):
+        got = ask(f"a view with $rand, {of}", graph("five", of=of, out="none"), least=60, most=1000, same=False)
+        if not real and len({d["j"][0]["r"] for d in got}) != len(got):
+            bad.append(f"{of}: the same comes twice")
+
+    # a batch may keep what it has found, the next one looks again
+    c.close()
+    c = rs.client(retryWrites=False)
+    app = c.app
+    app.many.insert_many([{"_id": i, "five": 5, "leaf": 10} for i in range(1000)])
+    for what, start in ("the first level", "leaf"), ("the second level", "five"):
+        app.g.update_one({"k": 10}, {"$set": {"n": 1}})
+        cur = app.many.aggregate([first, graph(start, depthField="d")], batchSize=2)
+        n = lambda d: next(x["n"] for x in d["j"] if x["_id"] == 10)
+        seen = [n(next(cur))]
+        app.g.update_one({"k": 10}, {"$set": {"n": 2}})
+        seen += [n(d) for d in cur]
+        if not real and (seen[0] != 1 or seen[-1] != 2 or seen != sorted(seen)):  # a shard of MongoDB has looked for them all by then
+            bad.append(f"{what}, in batches: {collections.Counter(seen)}")
+    return bad
+
+
+@test("Sharding")
 def repeats_whose_search_goes_wrong(cx):
     """A write for one document that does not name the shard key is repeated. Meanwhile the search for it would fail, or find another document. It is done once, and the answers that follow belong to their questions."""
     rs, bad, real = cx.sharded(), [], os.path.isdir(cx.binary)
