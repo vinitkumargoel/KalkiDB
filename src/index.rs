@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::btree::Tree;
 use crate::collation::{self, Rule};
 use crate::err::*;
+use crate::plan::{Range, after};
 use crate::query::{Cmp, M, P, Path, seg_index};
 use crate::spec::{self, Kind};
 use std::sync::atomic::{AtomicU8, AtomicU64};
@@ -245,7 +246,43 @@ impl Index {
             encode_dir(&v.el(), *desc, &mut k);
         }
         // everything in between then begins with it too
-        lo < hi && lo.starts_with(&k) && (hi.starts_with(&k) || hi <= &crate::plan::after(&k)[..])
+        lo < hi && lo.starts_with(&k) && (hi.starts_with(&k) || hi <= &after(&k)[..])
+    }
+    /// How much of a key its first `n` fields take. None where the key alone does not tell.
+    pub fn first_fields(&self, key: &[u8], n: usize) -> Option<usize> {
+        let key = &key[..key.len() - 4];
+        self.def.key[..n].iter().try_fold(0, |at, (_, desc)| Some(at + encoded_len(&key[at..], *desc)?))
+    }
+    /// The next keys to read, when `ranges` say what may follow the first `n` fields, whatever these are. `last` are the keys
+    /// that this gave before. A range with nothing in it means that there may be more behind it, None that there isn't.
+    pub fn hop(&self, n: usize, ranges: &[Range], last: Option<&Range>, back: bool) -> Option<Range> {
+        let mut end = match last {
+            None if back => vec![255; 8],
+            None => vec![],
+            Some((lo, hi)) => if back { lo } else { hi }.clone(),
+        };
+        let mut key = vec![];
+        for _ in 0..2 {
+            let t = &self.tree;
+            if !t.read(if back { t.seek_back(&end) } else { t.seek(&end) }, &mut key) {
+                return None;
+            }
+            // a key that came after planning may not tell where its fields end: then all the rest is read
+            let Some(len) = self.first_fields(&key, n).filter(|_| !self.cut) else { return Some(if back { (vec![], end) } else { (end, vec![255; 8]) }) };
+            let (first, rest) = key.split_at(len);
+            if back {
+                if let Some((lo, hi)) = ranges[..ranges.partition_point(|r| r.0[..] <= *rest)].last() {
+                    return Some(([first, lo].concat(), [first, hi].concat().min(end)));
+                }
+                end = first.to_vec();
+            } else {
+                if let Some((lo, hi)) = ranges[ranges.partition_point(|r| r.1[..] <= *rest)..].first() {
+                    return Some(([first, lo].concat().max(end), [first, hi].concat()));
+                }
+                end = after(first);
+            }
+        }
+        Some((end.clone(), end))
     }
     /// Records under a key.
     pub fn holders(&self, key: &[u8]) -> Vec<u32> {
@@ -322,6 +359,10 @@ impl Def {
     }
     /// The values of a document's fields that gave this key, as a document.
     pub fn values_of(&self, doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        // under the index's own rule, whatever the query's is: else no key made here is the one asked for
+        if collation::same(self.rule, collation::current()) { self.source(doc, key) } else { collation::under(self.rule, || self.source(doc, key)) }
+    }
+    fn source(&self, doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
         match &self.kind {
             Kind::Text(t) => return t.values_of(self, doc, key),
             Kind::Wild(w) => return w.values_of(self, doc, key),

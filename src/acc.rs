@@ -10,6 +10,7 @@ use crate::exec::sort_key;
 use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::heap;
 use crate::js_use;
+use crate::pack::{self, Unpack};
 use crate::percentile::Digest;
 use crate::sum::{Spread, Sum};
 use crate::work;
@@ -58,6 +59,8 @@ pub struct AccDef {
     pub slots: bool,
 }
 
+/// Stands for the type of a value that could not be computed.
+const FAILED: u8 = 0xFE;
 /// What one accumulator may hold for one group.
 const MAX_HELD: usize = 100 << 20;
 /// What each value costs next to its bytes.
@@ -132,6 +135,92 @@ pub enum St {
     Js(Box<RefCell<js_use::State>>),
     /// The arguments were wrong for this group.
     Bad(Box<Err>),
+}
+impl St {
+    /// Memory it holds, as `AccDef::take` counts it.
+    pub fn held(&self) -> usize {
+        match self {
+            St::Sum(s) => s.held(),
+            St::One(v) => v.as_ref().map_or(0, size),
+            St::List(l) | St::First(l, _) => l.b.len(),
+            St::Doc(d) => d.len(),
+            St::Set(_, held) | St::Last(_, _, held) | St::Heap(_, _, held) | St::Tree(_, _, held) | St::Digest(_, held) => *held,
+            St::Js(s) => s.borrow().size(),
+            St::Dev(_) | St::Bad(_) => 0,
+        }
+    }
+    /// Writes down what it is so far, so that a new one can go on from there with `load`.
+    pub fn save(&self, o: &mut Vec<u8>) {
+        let mut put = vec![];
+        match self {
+            St::Sum(s) => s.save(&mut put),
+            St::One(v) => v.iter().for_each(|v| pack::value(&mut put, &v.el())),
+            St::List(l) | St::First(l, _) => {
+                pack::num(&mut put, l.n as u64);
+                put.extend_from_slice(&l.b);
+            }
+            St::Set(l, _) => l.list.iter().for_each(|v| pack::value(&mut put, &v.el())),
+            St::Dev(s) => s.save(&mut put),
+            St::Doc(d) => put.extend_from_slice(d),
+            St::Last(l, ..) => l.iter().for_each(|v| pack::value(&mut put, &v.el())),
+            St::Heap(l, ..) => l.iter().for_each(|(k, v)| {
+                pack::bytes(&mut put, k);
+                pack::value(&mut put, &v.el());
+            }),
+            St::Tree(l, ..) => l.iter().for_each(|((k, n), v)| {
+                pack::bytes(&mut put, k);
+                pack::num(&mut put, *n);
+                pack::value(&mut put, &v.el());
+            }),
+            St::Digest(d, _) => d.save(&mut put),
+            St::Js(s) => s.borrow().save(&mut put),
+            St::Bad(_) => {}
+        }
+        pack::bytes(o, &put);
+    }
+    /// `self` is as `AccDef::start` made it for the same group.
+    pub fn load(&mut self, r: &mut Unpack) {
+        let mut r = Unpack(r.bytes());
+        match self {
+            St::Sum(s) => *s = Sum::load(&mut r),
+            St::One(v) => *v = (!r.is_empty()).then(|| r.value().owned()),
+            St::List(l) | St::First(l, _) => *l = Items { n: r.num() as usize, b: r.0.to_vec() },
+            St::Set(l, held) => {
+                while !r.is_empty() {
+                    *held += l.add(&r.value().el());
+                }
+            }
+            St::Dev(s) => *s = Spread::load(&mut r),
+            St::Doc(d) => *d = r.0.to_vec(),
+            St::Last(l, _, held) => {
+                while !r.is_empty() {
+                    let v = r.value().owned();
+                    *held += size(&v);
+                    l.push_back(v);
+                }
+            }
+            St::Heap(l, _, held) => {
+                while !r.is_empty() {
+                    let (k, v) = (r.bytes().to_vec(), r.value().owned());
+                    *held += k.len() + size(&v);
+                    l.push((k, v));
+                }
+            }
+            St::Tree(l, _, held) => {
+                while !r.is_empty() {
+                    let (k, n, v) = (r.bytes().to_vec(), r.num(), r.value().owned());
+                    *held += k.len() + size(&v);
+                    l.insert((k, n), v);
+                }
+            }
+            St::Digest(d, held) => {
+                **d = Digest::load(&mut r);
+                *held = d.held();
+            }
+            St::Js(s) => s.get_mut().load(&mut r),
+            St::Bad(_) => {}
+        }
+    }
 }
 impl AccDef {
     pub fn new(name: &str, op: Op, arg: Ex) -> AccDef {
@@ -255,6 +344,46 @@ impl AccDef {
         }
         Ok(0)
     }
+    /// Writes what `take` would take in from this document, for `retake`.
+    pub fn put<'v>(&self, v: impl FnOnce() -> Res<V<'v>>, doc: &[u8], o: &mut Vec<u8>) -> Res<()> {
+        let v = match v() {
+            Ok(v) => v,
+            // only the first document's value counts, and whether this is the first is not known here
+            Err(e) if self.op == Op::First && e.code > 0 => {
+                o.push(FAILED);
+                pack::num(o, e.code as u64);
+                pack::bytes(o, e.msg.as_bytes());
+                pack::bytes(o, &e.extra);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        pack::value(o, &v.el());
+        if !self.sort.is_empty() {
+            pack::bytes(o, &self.key(&v, doc)?.unwrap_or_default());
+        }
+        Ok(())
+    }
+    /// Takes in what `put` wrote.
+    pub fn retake(&self, s: &mut St, r: &mut Unpack) -> Res<isize> {
+        if r.0[0] == FAILED {
+            r.byte();
+            let e = Err { code: r.num() as i32, msg: String::from_utf8_lossy(r.bytes()).into_owned(), extra: r.bytes().to_vec() };
+            return self.take(s, || Err(e), EMPTY);
+        }
+        let v = r.value();
+        if self.sort.is_empty() {
+            return self.take(s, || Ok(v), EMPTY);
+        }
+        let k = r.bytes().to_vec();
+        match s {
+            St::Bad(e) => Err(e.as_ref().clone()),
+            _ => match self.rank(s, v, k)? {
+                Some((held, grew)) if held > MAX_HELD && grew > 0 => self.full(held),
+                x => Ok(x.map_or(0, |x| x.1)),
+            },
+        }
+    }
     fn merge(&self, d: &mut Vec<u8>, v: &V) -> Res<isize> {
         match v.t {
             NULL | MISSING | UNDEF => return Ok(0),
@@ -308,10 +437,13 @@ impl AccDef {
                 *held = held.saturating_add_signed(grew);
                 (*held, grew)
             }
-            St::Heap(..) | St::Tree(..) => match self.rank(s, v, doc)? {
-                Some(x) => x,
-                None => return Ok(0),
-            },
+            St::Heap(..) | St::Tree(..) => {
+                let Some(k) = self.key(&v, doc)? else { return Ok(0) };
+                match self.rank(s, v, k)? {
+                    Some(x) => x,
+                    None => return Ok(0),
+                }
+            }
             _ => return Ok(0),
         };
         if held > MAX_HELD && grew > 0 {
@@ -319,11 +451,10 @@ impl AccDef {
         }
         Ok(grew)
     }
-    /// Keeps a value that is among the best few: what is held now, and how much more that is. None when it is not.
-    fn rank(&self, s: &mut St, v: V, doc: &[u8]) -> Res<Option<(usize, isize)>> {
+    /// Keeps a value that is among the best few by its key: what is held now, and how much more that is. None when it is not.
+    fn rank(&self, s: &mut St, v: V, k: Vec<u8>) -> Res<Option<(usize, isize)>> {
         Ok(match s {
             St::Heap(l, n, held) => {
-                let Some(k) = self.key(&v, doc)? else { return Ok(None) };
                 let (up, mut grew) = (self.up(), (size(&v) + k.len()) as isize);
                 let less = |a: &Keyed, b: &Keyed| if up { a.0 < b.0 } else { a.0 > b.0 };
                 if l.len() < *n {
@@ -338,7 +469,6 @@ impl AccDef {
                 Some((*held, grew))
             }
             St::Tree(l, n, held) => {
-                let Some(k) = self.key(&v, doc)? else { return Ok(None) };
                 let (up, mut grew) = (self.up(), (size(&v) + k.len()) as isize);
                 if l.len() == *n {
                     let worst = if up { l.last_entry() } else { l.first_entry() };

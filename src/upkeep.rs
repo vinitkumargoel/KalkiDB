@@ -161,6 +161,9 @@ fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     d.idx = new;
     d.by_id = None;
     c.altered.store(log.last().ts, std::sync::atomic::Ordering::Release);
+    drop(d);
+    // what is saved may have the fault that made someone ask for this
+    cx.srv.db.unsave(c);
     Ok(())
 }
 /// The size of a capped collection to be.

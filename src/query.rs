@@ -1023,6 +1023,50 @@ impl M {
             _ => 1,
         }
     }
+    /// Does it take long to test: a regular expression, geometry or a look at each item of an array? None: whether this runs
+    /// can be noticed, so nothing changes places with it.
+    fn slow(&self) -> Option<bool> {
+        let any = |v: &[M]| v.iter().try_fold(false, |any, m| Some(m.slow()? || any));
+        match self {
+            M::True | M::False => Some(false),
+            M::And(v) | M::Or(v) => Some(any(v)? || self.weight() > 16),
+            M::Not(m) => m.slow(),
+            M::Path(_, P::Regex(r, _)) => Some(!r.only_prefix),
+            M::Path(_, P::In(_, r)) => Some(!r.is_empty()),
+            M::Path(_, p) => Some(matches!(p, P::Elem(_) | P::Geo(..))),
+            _ => None,
+        }
+    }
+    /// Does a quick test wait for a slow one that it could come before?
+    pub fn waits(&self) -> bool {
+        match self {
+            M::And(v) | M::Or(v) => {
+                let mut slow = false;
+                let late = v.iter().any(|m| match m.slow() {
+                    Some(false) => slow,
+                    s => {
+                        slow = s.is_some();
+                        false
+                    }
+                });
+                late || v.iter().any(M::waits)
+            }
+            M::Not(m) => m.waits(),
+            _ => false,
+        }
+    }
+    /// Puts quick tests before slow ones, which leaves the answer as it is. Not for a filter that position() or the planner
+    /// reads, because they go by the order too, and not inside $elemMatch, where matches_item() does.
+    pub fn quick_first(&mut self) {
+        match self {
+            M::And(v) | M::Or(v) => {
+                v.iter_mut().for_each(M::quick_first);
+                v.chunk_by_mut(|a, b| a.slow().is_some() && b.slow().is_some()).for_each(|r| r.sort_by_cached_key(M::slow));
+            }
+            M::Not(m) => m.quick_first(),
+            _ => {}
+        }
+    }
     /// The parts that must all hold.
     pub fn conjuncts(&self) -> &[M] {
         match self {
@@ -1223,5 +1267,56 @@ impl M {
         }
         more.append(&mut v);
         M::And(more)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn at(path: &str, p: P) -> M {
+        M::Path(Path::new(path), p)
+    }
+    fn is(path: &str) -> M {
+        at(path, P::Cmp(Cmp::Eq, V::null()))
+    }
+    fn regex(path: &str, r: &str) -> M {
+        at(path, P::Regex(Box::new(Regex::new(r, "").unwrap()), V::null()))
+    }
+    /// The paths in order, with the parts of lists in brackets.
+    fn told(m: &M) -> String {
+        match m {
+            M::And(v) | M::Or(v) => format!("[{}]", v.iter().map(told).collect::<Vec<_>>().join(" ")),
+            M::Not(m) => format!("!{}", told(m)),
+            M::Path(p, P::Elem(m)) => format!("{}{}", p.s, told(m)),
+            M::Path(p, _) => p.s.clone(),
+            M::Expr(_) => "$expr".into(),
+            _ => "?".into(),
+        }
+    }
+    #[test]
+    fn quick_tests_come_first() {
+        let expr = || M::Expr(Box::new(Ex::Const(V::null())));
+        let elem = |v| at("e", P::Elem(Box::new(M::And(v))));
+        for (m, want) in [
+            (vec![regex("r", "a.*b"), is("a"), is("b")], "[a b r]"),
+            (vec![is("a"), regex("r", "a.*b"), is("b"), regex("q", "x")], "[a b r q]"),
+            // a look at how a text begins is quick
+            (vec![regex("r", "a.*b"), regex("q", "^ab")], "[q r]"),
+            (vec![at("r", P::In(vec![], vec![Regex::new("a", "").unwrap()])), at("i", P::In(vec![V::null()], vec![]))], "[i r]"),
+            // nothing passes an expression, wherever it is
+            (vec![regex("r", "a.*b"), expr(), is("a"), regex("q", "x"), is("b")], "[r $expr a b q]"),
+            (vec![regex("r", "a.*b"), M::Not(Box::new(M::Or(vec![is("x"), expr()]))), is("a")], "[r ![x $expr] a]"),
+            // lists in lists, but not what $elemMatch asks of an item
+            (vec![M::Or(vec![regex("r", "a.*b"), is("a")]), is("b")], "[b [a r]]"),
+            (vec![M::Not(Box::new(M::Or(vec![regex("r", "a.*b"), is("a")]))), is("b")], "[b ![a r]]"),
+            (vec![elem(vec![regex("r", "a.*b"), is("a")]), is("b")], "[b e[r a]]"),
+        ] {
+            let mut m = M::And(m);
+            let was = told(&m);
+            assert!(m.waits() == (was != want), "{was}");
+            m.quick_first();
+            assert_eq!(told(&m), want);
+            assert!(!m.waits(), "{want}");
+        }
     }
 }

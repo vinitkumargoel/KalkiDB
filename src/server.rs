@@ -66,10 +66,22 @@ pub fn names() -> &'static [&'static str] {
 pub fn place(name: &str) -> Option<usize> {
     names().binary_search(&name).ok()
 }
+/// The same, without a search for the most frequent ones.
+pub fn hot(name: &str) -> Option<usize> {
+    static HOT: LazyLock<[Option<usize>; 5]> = LazyLock::new(|| ["find", "insert", "update", "delete", "getMore"].map(place));
+    match name {
+        "find" => HOT[0],
+        "insert" => HOT[1],
+        "update" => HOT[2],
+        "delete" => HOT[3],
+        "getMore" => HOT[4],
+        _ => place(name),
+    }
+}
 /// Is this a command for the admin database alone?
 pub fn admin_only(name: &str) -> bool {
     static NAMES: LazyLock<Vec<bool>> = LazyLock::new(|| TABLE.lines().map(|l| l.split_once(' ').is_some_and(|(_, r)| r.starts_with('a'))).collect());
-    place(name).is_some_and(|i| NAMES[i])
+    name == "createBackup" || place(name).is_some_and(|i| NAMES[i])
 }
 /// The commands about Atlas Search, which only Atlas has.
 fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -130,6 +142,10 @@ static HEARS: Mutex<Option<Hears>> = Mutex::new(None);
 pub fn inside() {
     INSIDE.store(true, Relaxed);
 }
+/// Does the database run inside an application?
+pub fn is_inside() -> bool {
+    INSIDE.load(Relaxed)
+}
 /// Why something cannot be had without a replica set: in MongoDB's words, or for an application.
 pub fn no_set(theirs: &'static str) -> &'static str {
     if INSIDE.load(Relaxed) { "transactions, retryable writes and change streams need a database that is opened with the option for transactions" } else { theirs }
@@ -168,7 +184,7 @@ pub fn tell(line: std::fmt::Arguments) {
     }
     match &*HEARS.lock().unwrap_or_else(|e| e.into_inner()) {
         Some(f) => f(&line.to_string()),
-        // the application is about to end, and somebody will ask why
+        // the database has failed, and somebody will ask why
         None if line.to_string().starts_with("fatal") => std::eprintln!("sandpiperdb: {line}"),
         None => {}
     }

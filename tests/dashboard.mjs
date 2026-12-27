@@ -378,12 +378,14 @@ const tests = {
     await p.click("tr[data-act=slow]:has-text('Add an index')");
     await p.waitForSelector("text=This index would help");
     await p.shot("slow-query");
+    // why something took long: it had to wait for a transaction, a lock or the disk
+    same(/The server's own work[^]*Flushing to disk/.test(await p.innerText("main")), true);
     await p.click("button:text('Create')");
     await p.waitForFunction(async () => (await list("shop", { listIndexes: "orders" })).some(i => i.name === "city_1"));
     // one that would never end
     const other = await open(server), endless = other.run(`{ find: "orders", filter: { $where: "while (true) {}" } }`, "shop").catch(e => e.message);
     await p.screen("connections");
-    await p.click("[data-act=stop]");
+    await p.click("tr:has-text('while (true)') [data-act=stop]");
     await p.shot("stop");
     await p.click("dialog button.danger, dialog button.main");
     await p.toast("Operation stopped");
@@ -393,6 +395,24 @@ const tests = {
     await wait(5500);
     for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
     await ended(p);
+  },
+
+  async "what slow operations waited for"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "birds", documents: [{ _id: 1 }] }`, "shop");
+    await p.run(`{ fsync: 1, lock: true }`);
+    const other = await open(server), late = other.run(`{ insert: "birds", documents: [{ _id: 2 }], writeConcern: { w: 1, j: true } }`, "shop");
+    await wait(300);
+    await p.run(`{ fsyncUnlock: 1 }`);
+    await late;
+    await p.screen("slow-queries");
+    await p.waitForSelector("td:has-text('The lock of fsync')");
+    await p.shot("waits");
+    await p.click("tr[data-act=slow]:has-text('insert')");
+    await p.waitForSelector("text=/The lock of fsync: [0-9]+ ms on average/");
+    await p.shot("waits-one");
+    await ended(other); await ended(p);
   },
 
   async "a replica set"() {

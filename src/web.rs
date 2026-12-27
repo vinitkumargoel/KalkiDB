@@ -8,7 +8,7 @@ use crate::err::*;
 use crate::rights::On;
 use crate::store::User;
 use crate::tls::Secure;
-use crate::{recent, server, status};
+use crate::{recent, server, status, waits};
 use aws_lc_rs::constant_time;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write as _};
@@ -587,15 +587,20 @@ fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> 
     m[..4].copy_from_slice(&((HEAD + body.len()) as u32).to_le_bytes());
     m[12..16].copy_from_slice(&2013u32.to_le_bytes());
     m.extend_from_slice(body);
-    let mut until = None;
+    let (mut until, mut held) = (None, None);
     loop {
         let mut o = vec![];
+        waits::resume(&held);
         let r = handle(srv, sess, stats, &m, true, until, &mut o);
         drop(crate::work::handed());
+        if !matches!(r, Outcome::Later(..)) {
+            waits::released(&held);
+        }
         let (lsn, owes) = match r {
             Outcome::Done(l) => (l, None),
             Outcome::Owes(l, w) => (l, Some(w)),
             Outcome::Later(t, _) => {
+                held = held.or(waits::held());
                 std::thread::sleep(Duration::from_millis(20).min(t.saturating_duration_since(Instant::now())));
                 until = Some(t);
                 continue;
@@ -605,7 +610,9 @@ fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> 
         // nobody may hear of a write before it is safe
         srv.db.log.push();
         if lsn > srv.db.log.synced() {
+            let start = Instant::now();
             srv.db.log.sync();
+            waits::waited(waits::Why::Disk, start, waits::tail().as_ref(), owes.is_none());
         }
         if let (Some(w), Some(r)) = (owes, &srv.repl) {
             let done = loop {
@@ -615,6 +622,7 @@ fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> 
                     None => std::thread::sleep(Duration::from_millis(5)),
                 }
             };
+            waits::waited(waits::Why::Members, w.since, w.tail.as_ref(), true);
             if let Err(e) = done {
                 w.fail(&e, &mut o);
             }

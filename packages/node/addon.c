@@ -42,11 +42,17 @@ static pthread_cond_t more = PTHREAD_COND_INITIALIZER;
 static Job *first, **last = &first;
 static int threads, idle, waiting;
 
+static const uint8_t ping[] = "\x1e\0\0\0\x10ping\0\1\0\0\0\x02$db\0\6\0\0\0admin\0"; // the last zero is that of the string
+
 static void work(Job *j) {
   switch (j->kind) {
   case OPEN: j->result = sandpiperdb_open((char *)j->data, j->flags, &j->h->db, j->error, sizeof j->error); break;
   case CALL: j->result = sandpiperdb_call(j->h->db, j->data, j->length, j->has_list ? j->list : NULL, j->data + j->length, j->size, 0, &j->reply); break;
-  case FLUSH: j->result = sandpiperdb_flush(j->h->db); break;
+  case FLUSH:
+    j->result = sandpiperdb_flush(j->h->db);
+    // what the reply of a command promises is not true then; the next one says why
+    if (j->result != SANDPIPERDB_OK && j->reply.length) j->result = sandpiperdb_run(j->h->db, ping, sizeof ping, &j->reply);
+    break;
   case CLOSE: sandpiperdb_close(j->h->db); break;
   }
   Env *e = j->env; atomic_fetch_add(&e->users, 1); // the job may be gone once it is handed over

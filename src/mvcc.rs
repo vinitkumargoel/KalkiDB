@@ -1,6 +1,7 @@
 //! Snapshots and claims. A collection's indexes know the newest version of each document only. While a snapshot is open,
 //! `Extra` remembers which versions were replaced since, and which documents and unique keys open transactions have claimed.
 //! What a transaction has written so far stays in its own `Overlay`s until it commits.
+use crate::lock::Mutex;
 use crate::bson::*;
 use crate::err::*;
 use crate::index::{Index, MAX_KEY, cut_key};
@@ -9,7 +10,7 @@ use crate::exec::now_ms;
 use crate::store::{Coll, Data, write_whole};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// A transaction has claimed the document or key: wait for its end and try again.

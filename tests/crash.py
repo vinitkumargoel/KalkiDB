@@ -1,6 +1,7 @@
 """Kills the server at random moments and checks what a restart finds. Two kinds of death: the process is killed (all
 answered writes must survive), or the power goes (powercut.c: everything flushed for a j:true answer must survive, and
-what survives must be a prefix of what each client did).
+what survives must be a prefix of what each client did). Saved indexes (*.idx) come through a power cut whole, torn, old or not at all.
+Now and then it is stopped in the ordinary way.
 usage: crash.py <server binary> <powercut.so> <port> [seconds] [seed]
 Build the server with --features tiny-segments, so segments fill up, get cleaned and are reused within seconds."""
 import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
@@ -13,9 +14,10 @@ R = random.Random(seed)
 root = tempfile.mkdtemp(prefix="crash")
 data, shadow = root + "/data", root + "/shadow"
 THREADS, KEYS = 4, 120
-stats = dict(kills=0, power=0, ops=0, lost_unflushed=0)
+stats = dict(kills=0, power=0, stops=0, indexes=0, ops=0, lost_unflushed=0)
 
 def start():
+    stats["indexes"] += len([f for f in os.listdir(data) if f.endswith(".idx")]) if os.path.exists(data) else 0
     shutil.rmtree(shadow, ignore_errors=True)
     if os.path.exists(data): shutil.copytree(data, shadow)
     else: os.mkdir(shadow)
@@ -81,7 +83,7 @@ while time.time() - begin < secs:
     p, c = start(); server = p
     for t in range(THREADS):  # what the last run settled on, or a prefix after a power cut
         have = found(c, t)
-        if stats["kills"] + stats["power"] == 0: continue
+        if stats["kills"] + stats["power"] + stats["stops"] == 0: continue
         s, hist = before[t], hists[t]
         least = max([n + 1 for n, h in enumerate(hist) if h[1]], default=0) if power else len(hist) - 1
         ok = False
@@ -104,9 +106,11 @@ while time.time() - begin < secs:
     for t in ts: t.start()
     time.sleep(R.choice([.05, .3, 1, 2]) * R.random() + .02)
     power = R.random() < .6
-    stop_first = R.random() < .1
+    stop_first = R.random() < .2
     if stop_first: stop.set(); [t.join() for t in ts]
-    p.send_signal(signal.SIGKILL); p.wait(); stop.set()
+    end = stop_first and R.random() < .5
+    if end: power = False
+    p.send_signal(signal.SIGTERM if end else signal.SIGKILL); p.wait(); stop.set()
     for t in ts: t.join()
     c.close()
     if power:
@@ -123,7 +127,15 @@ while time.time() - begin < secs:
             for q in range(0, len(live), 4096):
                 out[q:q + 4096] = live[q:q + 4096] if R.random() < chance or old[q:q + 4096] == live[q:q + 4096] else old[q:q + 4096].ljust(len(live[q:q + 4096]), b"\0")
             open(b, "wb").write(out)
+        for f in os.listdir(data):
+            if not f.endswith(".idx") or R.random() < .3: continue  # it stays as it was at the start, or away
+            b = bytearray(open(f"{data}/{f}", "rb").read())
+            if R.random() < .4:
+                for q in range(0, len(b), 4096):
+                    if R.random() < .2: b[q:q + 4096] = bytes(len(b[q:q + 4096]))
+            open(f"{shadow}/{f}", "wb").write(b)
         shutil.rmtree(data); os.rename(shadow, data)
+    elif end: stats["stops"] += 1
     else:
         stats["kills"] += 1
         if R.random() < .3:  # a torn write at the end
