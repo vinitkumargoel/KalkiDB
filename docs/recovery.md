@@ -1,27 +1,24 @@
 # Backups, and what to do after a disaster
 
-Each of these was tried in a test that did the damage first. Times are for a million documents (1 GB, two more indexes) on 4 cores.
+Times are for a million documents (1 GB, two more indexes) on 4 cores.
 
 ## Backups
 
 | | How | Time |
 | --- | --- | --- |
 | **One server or a set, with the tools** | `mongodump --oplog --gzip --archive=file`, and back with `mongorestore --gzip --archive=file --oplogReplay` | 5 s, 13 s |
-| **By copying files** | `db.fsyncLock()`, copy the data folder, `db.fsyncUnlock()`. Start a server on the copy | under 1 s, 1 s |
+| **While it is in use, all at one moment** | [`createBackup`](backups.md). Start a server on a copy of it | milliseconds, 1 s and the time to copy |
 
 - `--oplog` needs `--replSet`, which works with one member too. Without it a backup made while others write can hold half of what they did at one moment.
-- A copy of the files without the lock may not start, or lack documents.
+- Don't just copy the files of a running server: the copy may not start, or lack documents. `createBackup` makes one that does.
 - Restore a backup now and then to see that it works. `mongorestore --dryRun` does not notice a damaged archive.
 - A backup of a sharded cluster needs the config servers and all shards from the same time, with the balancer stopped. Config servers that are older than their
   shards do not know where pieces have gone since: documents are then missing from answers or come twice, and nothing warns of it.
 
 ## Undoing a mistake
 
-Something was dropped, deleted or overwritten, and there is a backup from before. This needs `--replSet`, and an oplog that goes back to the backup:
-
-1. Dump the oplog from the time of the backup on: `mongodump -d local -c oplog.rs --query '{"ts": {"$gt": {"$timestamp": {"t": 1767225600, "i": 1}}}}'`.
-2. Find the mistake in it, for instance with `bsondump`, and note its `ts`.
-3. Restore the backup on another server. Then replay up to the mistake: `mongorestore --oplogReplay --oplogLimit <t>:<i> --oplogFile oplog.rs.bson <empty folder>`.
+Something was dropped, deleted or overwritten, and there is a backup from before. `sandpiperdb restore` brings the data back as it was just before the
+mistake: [the steps](backups.md#undoing-a-mistake). It needs `--replSet`.
 
 A member with `secondaryDelaySecs` and priority 0 still has what the others dropped a moment ago, without any of this.
 
@@ -34,12 +31,7 @@ damage does not spread. When it finds some, the log or the answer of `validate` 
 
 **With a backup,** restore it.
 
-**With neither,** save a copy of the folder and run `sandpiperdb --dbpath <folder> --repair`. It keeps every document whose record is sound and says what it left
-out. The damaged bytes stay beside the data in files that begin with `damaged-`. A lost or damaged `catalog` comes back from its copy, a lost `list` from the
-files that are there. Two things to know:
-
-- Where a file is lost with newer changes in it, older versions of its documents come back, and deleted ones too. The server says which files are missing.
-- Without both `catalog` and `catalog.copy` nothing says what the data belongs to, and it cannot be repaired.
+**With neither,** [`--repairTo`](repair.md) saves what can still be read to a new folder and says what was lost. It does not change the damaged one.
 
 **The files were deleted, but the server still runs:** do not stop it. `mongodump` still gets everything out.
 

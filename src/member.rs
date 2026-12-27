@@ -513,6 +513,9 @@ pub struct Owed {
     pub whole: bool,
     /// The driver may send the command again.
     pub retry: bool,
+    /// Since when, and for which command.
+    pub since: Instant,
+    pub tail: Option<crate::waits::Tail>,
 }
 impl Owed {
     /// Changes the reply, the last one in `out`, to say that the wait has failed.

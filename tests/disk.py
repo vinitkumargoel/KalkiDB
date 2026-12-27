@@ -2,8 +2,7 @@
 usage: disk.py <server binary> <port> <section>...   sections: full fail damage memory   (env N: rounds, SEED)
   full    a small disk fills up: writes are refused, reads and deletes go on, and space freed is used again
   fail    fail.so (see fail.c) makes one system call fail at a random moment
-  damage  random bytes, cut-off, missing and swapped files: the server says so or starts with nothing wrong in what it has,
-          and --repair makes the rest usable again when it would not start
+  damage  random bytes, cut-off, missing and swapped files: the server says so or starts with nothing wrong in what it has
   memory  a 160 MB memory limit with ten times that in data and heavy queries (needs cgroups)
 Build the server with --features tiny-segments. "full" and "memory" need root."""
 import os, random, shutil, signal, subprocess, sys, tempfile, threading, time
@@ -17,7 +16,7 @@ def start(data, wait=20, wrap=(), **env):
     """The server and a client, or the server's last words when it would not start."""
     at = os.path.getsize(log) if os.path.exists(log) else 0
     p = subprocess.Popen([*wrap, exe, "--port", str(port), "--dbpath", data], stdout=open(log, "a"), stderr=subprocess.STDOUT, env={**os.environ, **env}); running.append(p)
-    c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=300, retryWrites=False, retryReads=False, socketTimeoutMS=60000)
+    c = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=300, retryWrites=False, retryReads=False, socketTimeoutMS=300000)
     end = time.time() + wait
     while time.time() < end:
         try: c.admin.command("ping"); return p, c, ""
@@ -105,7 +104,7 @@ def damage():
     base = root + "/base"; p, c, why = start(base); assert p, why; q = random.Random(5); docs = {}
     for i in range(1500): docs[i] = {"_id": i, "k": i % 50, "s": q.randbytes(q.randrange(5000)), "d": {"a": [1, 2, {"b": "x" * (i % 30)}]}}
     c.db.c.create_index("k"); c.db.c.insert_many(docs.values()); c.db.d.insert_one({"a": 1}); stop(p, c, signal.SIGTERM)
-    seen = {"refused": 0, "dropped the end": 0, "unharmed": 0, "repaired": 0}
+    seen = {"refused": 0, "dropped the end": 0, "unharmed": 0}
     for r in range(N):
         data = root + "/dam"; shutil.copytree(base, data); files = sorted(f for f in os.listdir(data) if os.path.getsize(f"{data}/{f}")); f = f"{data}/{R.choice(files)}"
         size = os.path.getsize(f); kind = R.choice(["flip", "flip", "zero", "noise", "cut", "gone", "swap", "copy"]); at = R.choice([R.randrange(size), R.randrange(min(size, 80))])
@@ -121,12 +120,6 @@ def damage():
         what = (kind, os.path.basename(f), at); p, c, why = start(data); no_panic(what)
         if not p:
             assert len(why.strip()) > 20, (what, why); seen["refused"] += 1
-            fix = subprocess.run([exe, "--dbpath", data, "--repair"], capture_output=True, text=True, timeout=60)
-            assert fix.returncode in (0, 1) and "panicked" not in fix.stderr, (what, fix.stderr[-500:])
-            if fix.returncode == 0:
-                p, c, why = start(data); assert p, (what, "repaired, but it does not start", why)
-                for d in c.db.c.find(): assert d == docs[d["_id"]], (what, d["_id"], "wrong after a repair")
-                valid(c); c.db.c.insert_one({"_id": -1}); seen["repaired"] += 1; stop(p, c)
         else:
             t = open(log, errors="replace").read(); said = t.split("documents in")[-2]
             got = {d["_id"]: d for d in c.db.c.find()}

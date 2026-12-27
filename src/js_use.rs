@@ -3,6 +3,7 @@ use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ctx, Ex};
 use crate::js::{Func, failed};
+use crate::pack::{self, Unpack};
 use crate::work;
 
 #[derive(Debug, Clone)]
@@ -25,6 +26,26 @@ pub struct State {
     key: V0,
     waiting: Vec<V<'static>>,
     size: usize,
+}
+impl State {
+    /// Memory it holds.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+    /// Everything but the group's key, which `start` is given again.
+    pub fn save(&self, o: &mut Vec<u8>) {
+        pack::num(o, self.size as u64);
+        o.push(self.now.is_some() as u8);
+        self.now.iter().chain(&self.waiting).for_each(|v| pack::value(o, &v.el()));
+    }
+    /// Takes all that is left in `r`.
+    pub fn load(&mut self, r: &mut Unpack) {
+        self.size = r.num() as usize;
+        self.now = (r.byte() != 0).then(|| r.value().owned());
+        while !r.is_empty() {
+            self.waiting.push(r.value().owned());
+        }
+    }
 }
 struct V0(V<'static>);
 impl Default for V0 {

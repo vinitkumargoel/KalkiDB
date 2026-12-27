@@ -14,19 +14,49 @@ What to know before you move an application over. [compatibility.md](compatibili
 
 ## Data and memory
 
-- **Indexes live in memory** and are rebuilt at start, so start-up time and memory grow with the data. 2.5 million
-  documents with one extra index took 2.1 seconds. A million of them with one extra index take 23 MB.
-- **Only sorts go to disk.** A sort that needs more than 100 MB, or more than an eighth of a small machine's memory, goes on in a file without a
-  name in the data folder, unless `allowDiskUse` is false. On a `mongos` router it can't. Every other stage, such as `$group`, and the results of a pipeline
-  that ends in one of these stages may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
+- **Indexes live in memory**, so memory grows with the data: a million documents with one extra index take 23 MB. They are also saved in the data
+  folder, in a file `<number>.idx` for each collection of 10,000 documents or more, so that a start need not build them again.
+- **A start still reads and checks all data**, so it takes longer as the data grows: 0.6 seconds for 3 million documents (0.9 GB, in the system's cache)
+  with three extra indexes. It takes 4.5 seconds when it has to build them. That is so on the first start of another version of SandpiperDB, after
+  most documents of a collection changed shortly before a crash, after a power cut or a rollback took the newest changes, and when a file is missing
+  or damaged. Geo indexes are always built.
+- The `.idx` files take about 40 bytes for each of those documents. They hold nothing that the data files don't, so you can delete them while the
+  server is stopped and leave them out of backups. They hold values of your documents, so keep them as private as the data.
+- All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
+  documents with 3 extra indexes that were not saved took up to 390 MB instead of 209 MB on 4 cores. When too little is left, large indexes are built one after the other.
+- **New documents are refused when indexes fill the memory**, with code 146, instead of the system ending the server, which could then not start
+  again. The limit is three quarters of the machine's or container's memory and leaves at least 128 MB of it. `--memoryLimit <megabytes>` sets
+  another, and 0 turns it off. Reads, deletes and updates that need no more index memory go on. The log warns from 90% on. Only indexes and the
+  table of `_id`s count, not queries, so a limit close to the machine's memory can still be too much. Changes that a secondary copies are never refused.
+- **A damaged document keeps its data file.** The cleaner names it in the log and leaves the file as it is, until the document is replaced or deleted.
+- **Only sorts and groups go to disk.** A sort that needs more than 100 MB and a `$group` that needs more than 400 MB, or either one more than an eighth
+  of a small machine's memory, goes on in a file without a name in the data folder, unless `allowDiskUse` is false. On a `mongos` router they can't.
+  The file can grow larger than the data that is read. One group still has to fit in memory. Every other stage, and the results of a pipeline
+  that ends in one of these stages, may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
   The memory goes back to the system about a second after the query.
+- **A `$lookup` without an index** on the foreign field makes a temporary table once it has gone through the other collection about 16 times. The table takes 8 bytes for each value of
+  the field, more for arrays, as long as the query runs; if that is too much, it goes through the collection each time. What others add or change there may be missed for 50 ms, or for ten times as long as making the
+  table took, but never past the end of the batch. Transactions, snapshot reads, views, clustered collections and equalities inside `$expr` do without the table. An index is still better when few documents are joined.
+- **Replies that clients read too slowly** wait in memory, at most a sixth of the machine's (and at least 64 MB) for all clients together. Past that the
+  connections of the slowest readers are closed, and the log names them: first who has kept the most memory for the longest time, where all
+  that have waited for ten seconds count as equally slow. One client alone is never closed for this. `--replyMemory` sets another limit, in megabytes.
+- **A large `$group` or `$count` uses more than one core**, up to half of the machine's for all of them together, so that short commands beside
+  them keep the others. It does so when it reads a whole collection of 16,000 documents or more, and only `$match`, `$project`, `$set`, `$unset`,
+  `$unwind` or `$replaceRoot` come before it. It stays on one core when an index is read, in snapshots and transactions, on capped collections, inside
+  `$facet`, with JavaScript, with `$top`, `$bottom` and their kind, and once its groups go to disk.
+- **Large commands share that third.** The more sorts and groups of 4 MB or more run at once, the sooner each goes to disk: they get equal parts of
+  what the other commands leave, never less than 4 MB, and those that already run give some back when another one starts. With one or a few, nothing changes. When the
+  indexes take more than a third of the memory, all commands together get half of what is left instead. A command that may not go to
+  disk, and stages that can't, still fail when the memory is used up.
 - No compression of data files.
 - At most 512 GB of data files.
+- **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they
+  need, and a version that doesn't know them refuses to start, says so, and leaves the data as it is.
+  Versions from before December 27, 2026 open older data only until a newer version has written to it. They then say that a file "is not a SandpiperDB segment".
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
   database alone loses nothing that was answered.
 
-- **When memory is nearly full**, new documents and indexes are refused with code 146: once what has to stay in memory, which is indexes above all, takes 70% of what the
-  machine or the container has. Reads, updates and deletes go on, and the server can start again. Big queries are refused when the whole server has taken 75%.
+- **When memory is nearly full**, big queries that cannot go to disk are refused: once the whole server has taken seven eighths of what the machine or the container has.
 - **A damaged file** is noticed at a start, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
 - **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space is free a few seconds after it
   ends. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
@@ -53,6 +83,10 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
   `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.
 - **Names of collections:** a user who may list databases or collections, but not read them, can also use `$listCatalog` and `$listClusterCatalog`, for which MongoDB
   asks for more rights. They show names and options, never documents.
+- **An index can serve a query that leaves out its first field.** With an index on `{status: 1, day: 1}` and a filter on `day` alone, MongoDB reads
+  the whole collection. SandpiperDB looks up the day under each status when there are few of them: at most one for every 1,024 documents, and never more
+  than 1,000. `explain` then shows an `IXSCAN` with `[MinKey, MaxKey]` for `status` and the bounds of `day`, and without a sort the documents come in the
+  order of that index. Collections of fewer than 1,000 documents and capped ones are read as in MongoDB. A hint of `{$natural: 1}` asks for the scan.
 - **There is no cache of plans**: each query is planned anew. A sort for which one index has the order and another the matches
   tries the first for about as long as the second would take, and then changes over; `explain` tries it too. `$planCacheStats` lists the queries that several indexes could
   serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.

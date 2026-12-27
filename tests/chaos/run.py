@@ -3,7 +3,7 @@ usage: run.py [--server <binary>] [--only <text>] [--seed n] [--seconds n] [--jo
 --server takes our binary (default target/release/sandpiperdb), or "mongodb": the real one that the comparison harness
 downloads must pass every test, which is how the tests themselves are tested. Prints one JSON object per test; exit code 1 if any failed.
 Needs root on Linux with iptables, ext4 and loop devices. KEEP=1 keeps the servers' files and logs."""
-import argparse, json, os, subprocess, sys, time, traceback
+import argparse, json, multiprocessing, os, subprocess, sys, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -25,7 +25,7 @@ def main():
         o.server = mongodb.ROOT
 
     if o.one:  # a process of its own for each test
-        import backup, cluster, history, keyfile, load, members, reshard, shards, tests
+        import backup, cluster, history, keyfile, load, members, reshard, restore, shards, tests
         history.self_test()
         name, area, feature, f = next(t for t in tests.TESTS if t[0] == o.one)
         cx, t0 = tests.Cx(o.server, o.seed, o.seconds), time.time()
@@ -42,10 +42,12 @@ def main():
         try:
             cx.close()
         finally:
+            for p in multiprocessing.active_children():
+                p.kill()  # clients of a test that failed halfway: they would keep our output open
             cluster.clean()
             os._exit(bool(bad or gone))
 
-    import backup, keyfile, members, reshard, shards, tests
+    import backup, keyfile, members, reshard, restore, shards, tests
     picked = [t for t in tests.TESTS if any(x in t[0] for x in o.only.split(","))]
     if o.list:
         for name, _, feature, f in picked:

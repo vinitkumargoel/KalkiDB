@@ -4,9 +4,10 @@ use crate::bson::*;
 use crate::cmd::{Cx, Server};
 use crate::err::*;
 use crate::exec::now_ms;
+use crate::rights::On;
 use crate::server;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
 pub const BYTES_IN: usize = 16; // what comes before keeps two threads off one cache line
@@ -75,19 +76,7 @@ impl Stats {
         self.0[what].load(Relaxed)
     }
     pub fn command(&self, name: &str, failed: bool) {
-        // the most frequent ones need no search
-        static HOT: LazyLock<[usize; 5]> = LazyLock::new(|| ["find", "insert", "update", "delete", "getMore"].map(|n| server::place(n).unwrap_or(0)));
-        let i = match name {
-            "find" => HOT[0],
-            "insert" => HOT[1],
-            "update" => HOT[2],
-            "delete" => HOT[3],
-            "getMore" => HOT[4],
-            _ => match server::place(name) {
-                Some(i) => i,
-                None => return,
-            },
-        };
+        let Some(i) = server::hot(name) else { return };
         self.add(EACH + 2 * i, 1);
         if failed {
             self.add(EACH + 2 * i + 1, 1);
@@ -104,6 +93,8 @@ impl Stats {
 #[derive(Clone, Copy)]
 pub enum Event {
     TtlPass,
+    /// A turn for each rule that has something left to delete.
+    TtlRound,
     TtlDeleted,
     CursorTimeout,
     Duplicate,
@@ -392,7 +383,7 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         ("metrics/ttl/deletedKeys", Event::TtlKeysDeleted),
         ("metrics/ttl/examinedKeys", Event::TtlKeysSeen),
         ("metrics/ttl/examinedDocuments", Event::TtlDocsSeen),
-        ("metrics/ttl/subPasses", Event::TtlPass),
+        ("metrics/ttl/subPasses", Event::TtlRound),
         ("metrics/abortExpiredTransactions/passes", Event::TxnPass),
         ("metrics/abortExpiredTransactions/successfulKills", Event::TxnExpired),
         ("indexBuilds/total", Event::Build),
@@ -559,12 +550,26 @@ pub fn server_status(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     x.i64("<UNKNOWN>", EVENTS[Event::UnknownCommand as usize].load(Relaxed) as i64);
     x.end(d);
     v.insert("metrics/commands", V::new(DOC, &x));
+    for (k, put) in [("sandpiperdb/waits", crate::waits::put_totals as fn(&mut Vec<u8>)), ("sandpiperdb/internalWork", crate::waits::put_work)] {
+        let mut x = vec![];
+        let d = x.begin();
+        put(&mut x);
+        x.end(d);
+        v.insert(k, V::new(DOC, &x));
+    }
     for l in SHAPE.lines() {
         let shape = l.trim_start_matches('?');
         let name = &shape[..shape.find('{').unwrap_or(0)];
         if wants(name) && (l == shape || get(cx.body, name.as_bytes()).is_some()) {
             section(shape, &v, o);
         }
+    }
+    // only when asked for: these show the values that others looked for, as the list of running operations does
+    if get(cx.body, b"slowOperations").is_some_and(|e| e.truthy()) {
+        cx.need(On::Cluster, "inprog")?;
+        let d = o.begin_el(DOC, b"slowOperations");
+        crate::recent::put_slow(o);
+        o.end(d);
     }
     if srv.repl.is_some() && wants("defaultRWConcern") {
         o.doc("defaultRWConcern", &crate::state::concerns(cx));

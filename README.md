@@ -139,24 +139,29 @@ Of the 561 features we test, 538 give MongoDB's answer in every case and 23 diff
 
 ## Before you rely on it
 
-A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so [keep backups](docs/recovery.md) and check these:
+A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so keep [backups](docs/backups.md) and check these:
 
 - **Sharding is the newest part.** Its known faults are fixed and it passes our tests, but use a single server or a replica set where you can.
-- **Indexes must fit in memory.** They are rebuilt at every start, so big collections start more slowly.
-- **Big groups must fit in memory too.** One may use 512 MB; past that the query fails, even with `allowDiskUse`. Big sorts go to disk.
+- **Indexes must fit in memory.** A start also reads and checks all data, so big collections start more slowly.
+- **Some big queries must fit in memory too.** Big sorts and `$group` stages go to disk. Every other stage may use 512 MB; past that the query fails, even with `allowDiskUse`.
 - **A power cut can lose the last 100 ms of writes**, as with MongoDB's defaults. Write with `j: true` for what must not be lost.
+
+If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md).
 
 [All limits and differences](docs/limits.md)
 
 ## Learn more
 
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
+- [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
 - [Compatibility](docs/compatibility.md): what works, feature by feature
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
+- [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [SandpiperDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
+- [Backups](docs/backups.md): copying the data while it is in use, restoring it, and undoing a mistake
+- [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Limits](docs/limits.md): what differs from MongoDB
-- [Recovery](docs/recovery.md): backups, damaged files, lost members and undoing a mistake
 - [Testing](docs/testing.md): how we try to break it, and how to run the tests
 - How it works inside: [transactions and replication](docs/replication.md), [sharding](docs/sharding.md)
 

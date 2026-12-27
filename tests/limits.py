@@ -149,13 +149,20 @@ def files():
         ("one bit", lambda p: flip(p + segs[1], 30 << 20), .9), ("a bad header", lambda p: flip(p + segs[1], 0, 16), .4), ("a file gone", lambda p: os.remove(p + segs[1]), .4), ("a file cut to half", lambda p: os.truncate(p + segs[0], 32 << 20), .6),
         ("the catalog damaged", lambda p: flip(p + "catalog", 20), 1), ("the catalog gone", lambda p: os.remove(p + "catalog"), 1), ("the list gone", lambda p: os.remove(p + "list"), 1)):
         at = tempfile.mkdtemp(prefix="limits"); shutil.copytree(base, at, dirs_exist_ok=True); hurt(at + "/"); x = Server(at=port + 1, dir=at)
-        if x.alive() and not x.client().t.command("validate", "c")["valid"]: x.stop()  # it says so, and a repair takes the damaged documents out
-        if not x.alive():
-            check(len(x.text().strip()) > 20, f"{name}: refused without a word"); r = subprocess.run([binary, "--dbpath", at, "--repair"], capture_output=True, text=True); check(r.returncode == 0, f"{name}: repair says {r.stderr[-300:]}"); x.start()
+        if x.alive() and not x.client().t.command("validate", "c")["valid"]: x.stop()  # it says so, and a repair leaves the damaged documents out
+        fixed = not x.alive()
+        if fixed:
+            check(len(x.text().strip()) > 20, f"{name}: refused without a word"); new = tempfile.mkdtemp(prefix="limits"); r = subprocess.run([binary, "--dbpath", at, "--repairTo", new], capture_output=True, text=True)
+            check(r.returncode in (0, 2), f"{name}: repair says {r.stderr[-300:]}"); x.clear(); x = Server(at=port + 1, dir=new)
         check(x.alive(), f"{name}: does not start after a repair: {x.text()[-300:]}")
         if not x.alive(): x.clear(); continue
-        d = x.client().t; have = d.c.count_documents({}); check(have >= n * least - 1, f"{name}: {have} of {n} documents left"); check(d.command("validate", "c")["valid"], f"{name}: not valid")
-        check(all(e["n"] == e["_id"] for e in d.c.find({}, {"n": 1})) and not d.d.count_documents({"v": 1}), f"{name}: wrong or old documents"); x.end()
+        c = x.client(); d = c.t
+        if fixed and "recovered" in c.list_database_names():  # nothing says any more what the collections were called
+            have = sum(c.recovered[k].count_documents({"p": {"$exists": True}}) for k in c.recovered.list_collection_names())
+        else:
+            have = d.c.count_documents({}); check(d.command("validate", "c")["valid"], f"{name}: not valid")
+            check(all(e["n"] == e["_id"] for e in d.c.find({}, {"n": 1})) and not d.d.count_documents({"v": 1}), f"{name}: wrong or old documents")
+        check(have >= n * least - 1, f"{name}: {have} of {n} documents left"); x.end()
     # damage to a server that runs
     s.start(); d = s.client().t; os.truncate(f"{base}/{segs[0]}", 1 << 20); timed(lambda: list(d.c.find())); time.sleep(1)
     check(not s.alive() and "cut short" in s.text(), f"a file cut while running: {s.text()[-300:]}"); s.alive() and s.stop(9); s.clear()

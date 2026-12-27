@@ -3,7 +3,7 @@
 "use strict";
 const { test, beforeEach, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtempSync, readdirSync, readlinkSync, rmSync } = require("node:fs");
+const { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, truncateSync, writeFileSync } = require("node:fs");
 const { execFileSync, spawnSync } = require("node:child_process");
 const { Worker } = require("node:worker_threads");
 const { setTimeout: sleep } = require("node:timers/promises");
@@ -357,6 +357,22 @@ test("worker threads that end in the middle of their work", async () => {
   const open = () => readdirSync("/proc/self/fd").some((f) => { try { return readlinkSync(`/proc/self/fd/${f}`).includes("/ends"); } catch { return false; } });
   for (let i = 0; i < 1000 && open(); i++) await new Promise((yes) => setTimeout(yes, 10));
   assert.equal(open(), false);
+});
+
+test("a data file that cannot be read", async () => {
+  const big = "x".repeat(1000000);
+  for (let i = 0; i < 7; i++) await c.insertMany(Array.from({ length: 10 }, () => ({ big })));
+  await client.flush();
+  const file = `${dir}/db/00000.seg`, whole = readFileSync(file);
+  truncateSync(file, 8192);
+  const failed = (e) => e instanceof MongoServerError && e.code === 39 && /00000.seg cannot be read/.test(e.message);
+  await assert.rejects(c.find().toArray(), failed);
+  await assert.rejects(c.insertOne({}), failed);
+  await assert.rejects(client.flush(), failed);
+  await client.close();
+  writeFileSync(file, whole);
+  await client.connect();
+  assert.equal(await c.countDocuments(), 70);
 });
 
 test("errors when numbers stay objects", async () => {

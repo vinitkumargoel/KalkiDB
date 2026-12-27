@@ -55,6 +55,8 @@ pub const NS_NOT_FOUND: i32 = 26;
 pub const CURSOR_NOT_FOUND: i32 = 43;
 pub const TIMEOUT: i32 = 50;
 pub const DUP: i32 = 11000;
+/// What the disk gave back is not what was written.
+pub const DAMAGED: i32 = 301;
 pub const REGEX_LIMIT: i32 = 51156;
 /// Not an answer: the work is too big for a network thread and starts again on a pool thread.
 pub const OFFLOAD: i32 = -1;

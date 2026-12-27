@@ -442,6 +442,27 @@ def alone(name, transactions):
     with tempfile.TemporaryDirectory() as dir, Client(dir + "/db", transactions) as client: globals()[name](client)
 
 
+class Failing(Base):
+    def test_file_that_cannot_be_read(self):
+        self.c.insert_many({"_id": i, "big": "x" * 1_000_000} for i in range(70))
+        self.client.flush()
+        with Client(self.dir.name + "/other") as other:
+            path = self.dir.name + "/db/00000.seg"
+            with open(path, "rb") as f: whole = f.read()
+            os.truncate(path, 8192)
+            with self.assertRaises(OperationFailure) as e: list(self.c.find())
+            self.assertEqual(e.exception.code, 39)
+            self.assertIn("00000.seg cannot be read", str(e.exception))
+            for f in (lambda: self.c.insert_one({}), lambda: self.c.find_one({"_id": 1}), self.client.flush):
+                with self.assertRaises(OperationFailure) as e: f()
+                self.assertEqual(e.exception.code, 39)
+            other.shore.birds.insert_one({"_id": 1})
+        with self.assertRaisesRegex(OSError, "closed and opened again"): Client(self.dir.name + "/db")
+        self.client.close()
+        with open(path, "r+b") as f: f.write(whole)
+        with Client(self.dir.name + "/db") as again: self.assertEqual(again.shore.birds.count_documents({}), 70)
+
+
 class Threads(unittest.TestCase):
     """Short commands run while they hold Python's lock. If one waited for a thread that needs it, this whole process would stand
     still, and could not even say so: hence each test has a process of its own, and a limit."""
