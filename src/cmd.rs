@@ -3644,7 +3644,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let many = opt_bool(s, "multi", false);
             shard::many(many);
             let up = opt_bool(s, "upsert", false);
-            let supplied = supplied(cx, s)?;
+            let supplied = supplied(cx, s, at.c)?;
             if let Some(c) = coll.filter(|c| c.series) {
                 series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;
             }
@@ -3711,9 +3711,10 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
     cx.did(i);
     r
 }
-/// What to insert may come along with an update, for when its pipeline finds nothing to change.
-pub fn supplied(cx: &Cx, s: &[u8]) -> Res<Option<Update>> {
-    match get(opt_doc(s, "c"), b"new").filter(|n| n.t == DOC) {
+/// What to insert may come along with an update, for when its pipeline finds nothing to change. `c`: the name of its constants, which
+/// is another in a bulkWrite.
+pub fn supplied(cx: &Cx, s: &[u8], c: &[u8]) -> Res<Option<Update>> {
+    match get(s, c).and_then(|c| get(c.v, b"new")).filter(|n| n.t == DOC) {
         _ if !opt_bool(s, "upsertSupplied", false) => Ok(None),
         _ if !opt_bool(s, "upsert", false) => err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation"),
         None => err(PARSE, "the parameter 'upsertSupplied' is set to 'true', but no document was supplied"),

@@ -2105,7 +2105,7 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
         return Ok(());
     }
     let up = act == Act::Update && opt_bool(s, "upsert", false);
-    let new = if up { cmd::supplied(cx, s)? } else { None };
+    let new = if up { cmd::supplied(cx, s, b"c")? } else { None };
     loop {
         work::look()?;
         let Some((at, d)) = found(shards, s, early.take().unwrap_or_else(search))? else {
