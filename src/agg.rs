@@ -100,6 +100,31 @@ pub struct Memo {
 }
 /// A memo that would take more starts over.
 const MEMO: usize = 1 << 20;
+impl Memo {
+    pub fn get(&mut self, k: &[u8]) -> Res<Option<Vec<u8>>> {
+        if self.by != work::serial() {
+            *self = Memo { by: work::serial(), ..Memo::default() };
+        }
+        let Some(d) = self.list.get(k) else { return Ok(None) };
+        work::spend(d.len() / 64)?;
+        Ok(Some(d.clone()))
+    }
+    pub fn keep(&mut self, k: Vec<u8>, docs: &[u8]) {
+        let n = k.len() + docs.len() + 100;
+        if n > MEMO {
+            return;
+        }
+        if self.mem.held() + n > MEMO {
+            self.list.clear();
+            let _ = self.mem.set(0);
+        }
+        if self.mem.add(n).is_ok() {
+            self.list.insert(k, docs.to_vec());
+        } else {
+            *self = Memo::default();
+        }
+    }
+}
 /// Stages, operators and values that may be something else each time, with the zero that ends a name.
 const FICKLE: [&str; 22] = [
     "$rand\0",
@@ -204,6 +229,8 @@ pub trait Step: Send + Sync {
     fn bind(&mut self, _vars: &[(String, V<'static>)]) {}
     /// Takes a document. False: no more are wanted.
     fn each(&mut self, doc: &[u8], mem: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool>;
+    /// Lets go of what only the batch needed that has just ended.
+    fn rest(&self) {}
     /// Gives out what is left at the end of the input.
     fn end(&mut self, _mem: &mut Mem, _sink: &mut Sink, _env: &mut Option<Env>) -> Res<()> {
         Ok(())
@@ -455,8 +482,8 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
         }
         (Stage::Project(p), _) => {
             buf.clear();
-            p.apply(doc, &M::True, buf)?;
-            feed(rest, buf, out, env)
+            let new = p.changes(doc, &M::True, buf)?;
+            feed(rest, if new { buf } else { doc }, out, env)
         }
         (Stage::GeoNear(g), _) => {
             buf.clear();
@@ -1089,13 +1116,8 @@ impl Lookup {
                 vars.iter().for_each(|(n, x)| o.raw(x.t, n.as_bytes(), &x.b));
                 v.iter().for_each(|x| o.raw(x.t, b"", &x.b));
             });
-            let mut m = m.lock().unwrap();
-            if m.by != work::serial() {
-                *m = Memo { by: work::serial(), ..Memo::default() };
-            }
-            if let Some(d) = m.list.get(&k) {
-                work::spend(d.len() / 64)?;
-                return Ok((Agg::over(d.clone(), vec![]), None));
+            if let Some(d) = m.lock().unwrap().get(&k)? {
+                return Ok((Agg::over(d, vec![]), None));
             }
             key = Some(k);
         }
@@ -1113,17 +1135,8 @@ impl Lookup {
         Ok((crate::router::other(env.dbname, &self.from, pipe, &vars, 0)?, key))
     }
     fn keep(&self, key: Vec<u8>, docs: &[u8]) {
-        let n = key.len() + docs.len() + 100;
-        let Some(m) = self.memo.as_ref().filter(|_| n <= MEMO && !work::varied()) else { return };
-        let mut m = m.lock().unwrap();
-        if m.mem.held() + n > MEMO {
-            m.list.clear();
-            let _ = m.mem.set(0);
-        }
-        if m.mem.add(n).is_ok() {
-            m.list.insert(key, docs.to_vec());
-        } else {
-            *m = Memo::default();
+        if let Some(m) = self.memo.as_ref().filter(|_| !work::varied()) {
+            m.lock().unwrap().keep(key, docs);
         }
     }
     fn find(&self, doc: &[u8], env: &mut Env) -> Res<V<'static>> {
@@ -1168,10 +1181,10 @@ impl Stage {
     }
     /// Lets go of what only the batch needed that has just ended.
     fn rest(&self) {
-        if let Stage::Lookup(l) = self
-            && let Some(m) = &l.memo
-        {
-            *m.lock().unwrap() = Memo::default();
+        match self {
+            Stage::Lookup(l) => l.memo.iter().for_each(|m| *m.lock().unwrap() = Memo::default()),
+            Stage::Step(s) => s.rest(),
+            _ => {}
         }
         self.inner().into_iter().flatten().for_each(Stage::rest);
     }

@@ -28,9 +28,11 @@ pub enum Why {
     Disk,
     /// The write, or what is to be read, has to be on other members and their disks before the reply.
     Members,
+    /// Documents that are not in memory.
+    Read,
 }
 use Why::*;
-const WHYS: [(Why, &str); 8] = [(Collection, "collectionLock"), (Catalog, "catalogLock"), (Transaction, "transaction"), (Fsync, "fsyncLock"), (Thread, "freeThread"), (Migration, "chunkMigration"), (Disk, "diskFlush"), (Members, "otherMembers")];
+const WHYS: [(Why, &str); 9] = [(Collection, "collectionLock"), (Catalog, "catalogLock"), (Transaction, "transaction"), (Fsync, "fsyncLock"), (Thread, "freeThread"), (Migration, "chunkMigration"), (Disk, "diskFlush"), (Members, "otherMembers"), (Read, "diskRead")];
 /// What the server does by itself, or in the middle of a command.
 #[derive(Clone, Copy)]
 pub enum Work {

@@ -2296,7 +2296,14 @@ fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let a = o.begin_el(ARRAY, b"firstBatch");
         cx.run.plan.push_str("IDHACK");
         if let Some(coll) = coll {
-            let d = coll.look()?;
+            let mut d = coll.look()?;
+            let mut tries = 0;
+            while tries < exec::TRIES && d.lacks_id(&srv.db.log, &id, &mut cx.run.cold) {
+                drop(d);
+                cx.run.tick(0)?;
+                d = coll.look()?;
+                tries += 1;
+            }
             if let Some(rid) = d.find_id(&srv.db.log, &id) {
                 cx.run.keys = 1;
                 o.raw(DOC, b"0", &[]);
@@ -3635,13 +3642,7 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
             let many = opt_bool(s, "multi", false);
             shard::many(many);
             let up = opt_bool(s, "upsert", false);
-            // what to insert may come along, for when the pipeline finds nothing to change
-            let supplied = match constants.and_then(|c| get(c.v, b"new")).filter(|n| n.t == DOC) {
-                _ if !opt_bool(s, "upsertSupplied", false) => None,
-                _ if !up => return err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation"),
-                None => return err(PARSE, "the parameter 'upsertSupplied' is set to 'true', but no document was supplied"),
-                Some(n) => Some(Update::Replace(n.v.to_vec(), !opt_bool(cx.body, "bypassEmptyTsReplacement", false))),
-            };
+            let supplied = supplied(cx, s)?;
             if let Some(c) = coll.filter(|c| c.series) {
                 series(&c, "update", &filter, get(s, at.u).as_ref(), many, up)?;
             }
@@ -3708,6 +3709,15 @@ pub fn update_one(cx: &mut Cx, ns: &str, s: &[u8], at: &Names, i: usize) -> Res<
     cx.did(i);
     r
 }
+/// What to insert may come along with an update, for when its pipeline finds nothing to change.
+pub fn supplied(cx: &Cx, s: &[u8]) -> Res<Option<Update>> {
+    match get(opt_doc(s, "c"), b"new").filter(|n| n.t == DOC) {
+        _ if !opt_bool(s, "upsertSupplied", false) => Ok(None),
+        _ if !opt_bool(s, "upsert", false) => err(PARSE, "cannot specify 'upsertSupplied: true' for a non-upsert operation"),
+        None => err(PARSE, "the parameter 'upsertSupplied' is set to 'true', but no document was supplied"),
+        Some(n) => Ok(Some(Update::Replace(n.v.to_vec(), !opt_bool(cx.body, "bypassEmptyTsReplacement", false)))),
+    }
+}
 fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     const AT: Names = Names { name: "update.updates", q: b"q", u: b"u", c: b"c" };
     let ns = cx.ns()?;
@@ -3727,6 +3737,9 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             work::lone();
         } else {
             work::several()?;
+            if cx.srv.db.log.is_cold() {
+                work::pool()?; // after the first of them it could not move any more to wait for the disk
+            }
         }
         cx.parts += 1;
         let start = cx.srv.db.profiling.load(Relaxed).then(Instant::now);
@@ -3748,8 +3761,8 @@ fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     nups += 1;
                 }
             }
-            // MongoDB ends the whole command here, and keeps what came before
-            Err(e) if agg::early(&e) => return Err(e),
+            // MongoDB ends the whole command at such a pipeline, and keeps what came before
+            Err(e) if get(s, b"u").is_some_and(|u| u.t == ARRAY) && agg::early(&e) => return Err(e),
             Err(e) => {
                 errs.add(i, e)?;
                 if ordered {
@@ -3837,6 +3850,9 @@ fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             work::lone();
         } else {
             work::several()?;
+            if cx.srv.db.log.is_cold() {
+                work::pool()?; // after the first of them it could not move any more to wait for the disk
+            }
         }
         let r = cx.meant("collectionUUID", &ns).and_then(|_| cx.vars(cx.body)).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n));
         if let Some(start) = start {
