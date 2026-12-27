@@ -301,6 +301,8 @@ struct Arm {
     host: String,
     id: i64,
     buf: Vec<u8>,
+    /// How many documents came in the last batch.
+    n: usize,
     pos: usize,
     key: Vec<u8>,
 }
@@ -362,8 +364,13 @@ impl Arm {
         }
         self.id = opt_int(c, "id", 0);
         self.buf.clear();
-        self.pos = 0;
-        get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).for_each(|e| self.buf.extend_from_slice(e.v));
+        (self.n, self.pos) = (0, 0);
+        for e in get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()) {
+            self.buf.extend_from_slice(e.v);
+            self.n += 1;
+        }
+        // not the room that larger batches before it took
+        self.buf.shrink_to(2 * self.buf.len());
         self.rekey(sort)
     }
     fn rekey(&mut self, sort: &By) -> Res<()> {
@@ -425,9 +432,13 @@ impl Merge {
     }
     /// Asks those that have nothing left here for their next batches, all at once.
     fn fetch(&mut self, n: usize, wait: Option<i64>) -> Res<()> {
-        let body = |id: i64| {
+        // what is skipped comes in larger batches, as far as they stay small
+        const ROOM: usize = 256 << 10;
+        let share = self.skip as usize / self.arms.iter().filter(|a| a.id != 0).count().max(1);
+        let body = |a: &Arm| {
+            let n = n.max(n.saturating_add(share).min(ROOM * a.n / a.buf.len().max(1)));
             doc(|o| {
-                o.i64("getMore", id);
+                o.i64("getMore", a.id);
                 o.str("collection", &self.coll);
                 if n < 100_000 {
                     o.i64("batchSize", n as i64);
@@ -443,7 +454,7 @@ impl Merge {
                 put_common(o, &self.db);
             })
         };
-        let sent: Vec<(usize, Res<mesh::Sent>)> = self.arms.iter().enumerate().filter(|(_, a)| a.id != 0 && a.head().is_none()).map(|(i, a)| (i, a.set.send(&a.host, &body(a.id), &[]))).collect();
+        let sent: Vec<(usize, Res<mesh::Sent>)> = self.arms.iter().enumerate().filter(|(_, a)| a.id != 0 && a.head().is_none()).map(|(i, a)| (i, a.set.send(&a.host, &body(a), &[]))).collect();
         for (i, s) in sent {
             let d = match s.and_then(|s| s.answer(LONG)).and_then(mesh::good) {
                 Ok(d) => d,
@@ -681,7 +692,7 @@ fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: impl Into<By>, skip: i64, limit:
                 if let Some((db, coll)) = opt_str(c, "ns").and_then(|n| n.split_once('.')) {
                     (g.db, g.coll) = (db.into(), coll.into());
                 }
-                let mut a = Arm { set, host, id: 0, buf: vec![], pos: 0, key: vec![] };
+                let mut a = Arm { set, host, id: 0, buf: vec![], n: 0, pos: 0, key: vec![] };
                 a.load(&d, &g.sort)?;
                 g.arms.push(a);
             }
