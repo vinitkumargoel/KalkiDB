@@ -425,6 +425,14 @@ pub fn read(doc: &[u8]) -> Res<Rule> {
     all.push(c);
     Ok(Some(c))
 }
+/// The collation in the options of a collection or index, which have none when it is the simple one.
+pub fn in_options(doc: &[u8]) -> Res<Rule> {
+    if is_empty(doc) { Ok(None) } else { of_collection(doc) }
+}
+/// A collation as a command names it, also the simple one.
+pub fn spelled(r: Rule) -> Vec<u8> {
+    r.map_or_else(|| crate::oplog::doc(|o| o.str("locale", "simple")), |r| r.to_doc())
+}
 
 /// What a new collection's collation is: what is not given is as in English, not as the language has it.
 pub fn of_collection(doc: &[u8]) -> Res<Rule> {

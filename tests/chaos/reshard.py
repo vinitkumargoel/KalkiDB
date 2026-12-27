@@ -703,6 +703,120 @@ def another_shard_key_while_servers_die(cx):
     return resharding(cx, trouble)
 
 
+@test("Sharding")
+def another_change_before_the_last_is_carried_out(cx):
+    """A collection has got a new shard key, but one shard could not give the copy its name yet. Whatever changes the collection next
+    must finish that first: what that shard has under the name is still the old collection."""
+    rs, bad, n = cx.sharded(args=["--setParameter", "enableTestCommands=1"]), [], 1000
+    c = rs.client(w="majority")
+    halt = lambda mode: rs.sets[1].primary().client().admin.command({"configureFailPoint": "failCommand", "mode": mode, "data": {"failCommands": ["renameCollection"], "errorCode": 8000, "failInternalCommands": True}})
+    nexts = {
+        "reshardCollection": lambda ns: {"reshardCollection": ns, "key": {"k": 1}, "numInitialChunks": 2},
+        "moveChunk": lambda ns: {"moveChunk": ns, "find": {"k": 1, "j": 0}, "to": "shard1"},
+        "renameCollection": lambda ns: {"renameCollection": ns, "to": ns + "2"},
+    }
+    for name, cmd in nexts.items():
+        ns = f"app.{name}"
+        rs.admin({"shardCollection": ns, "key": {"k": 1}})
+        # few on shard1, so that with the next key many go there and none leaves it
+        rs.admin({"split": ns, "middle": {"k": n - 100}})
+        rs.admin({"moveChunk": ns, "find": {"k": n}, "to": "shard1"})
+        c.app[name].insert_many([{"_id": i, "k": i, "j": 0} for i in range(n)])
+        time.sleep(2.5)  # what the move left behind is cleaned up
+        halt("alwaysOn")
+        for change in ({"reshardCollection": ns, "key": {"k": 1, "j": 1}, "numInitialChunks": 2}, cmd(ns)):
+            try:
+                rs.admin(change)
+                bad.append(f"{next(iter(change))} says that it is done, but shard1 could not do its part")
+            except PyMongoError as e:
+                if e.code != 8000:
+                    bad.append(f"{name}: {e!r}"[:300])
+        halt("off")
+        rs.admin(cmd(ns))
+        got = [d["_id"] for x in (name, name + "2") for d in c.app[x].find()]
+        if sorted(got) != list(range(n)):
+            bad.append(f"after {name} {len(got)} documents, {len(set(got))} different ones, of {n}")
+        if c.config.ddl.count_documents({}):
+            bad.append(f"something is still to be carried out after {name}")
+    return bad
+
+
+@test("Sharding")
+def a_new_name_after_a_move(cx):
+    """A collection is renamed while a shard still has documents that have moved away. They are not seen under the new name, nor after
+    another rename, and are cleaned up in the end. A new collection of the old name is left alone."""
+    rs, bad, n = cx.sharded(), [], 100
+    c = rs.client(w="majority")
+    for wait in (0, 0.3, 0.9):
+        a, b, d = (f"{x}{int(wait * 10)}" for x in "abd")
+        rs.admin({"shardCollection": f"app.{a}", "key": {"k": 1}})
+        rs.admin({"split": f"app.{a}", "middle": {"k": n // 2}})
+        c.app[a].insert_many([{"_id": i, "k": i} for i in range(n)])
+        chunk = c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": f"app.{a}"})["uuid"]})
+        rs.admin({"moveChunk": f"app.{a}", "find": {"k": n}, "to": "shard1" if chunk["shard"] == "shard0" else "shard0"})
+        opened = c.app[a].find({}, batch_size=2)
+        next(opened)
+        time.sleep(wait)
+        for old, new in ((a, b), (b, d)):
+            c.app[old].rename(new)
+            c.app[old].insert_many([{"_id": i, "k": i} for i in range(n)])
+            end = time.time() + (0.5 if new == b else 4)
+            while time.time() < end and not bad:
+                for x in (new, old):
+                    got = [len(list(c.app[x].find())), c.app[x].count_documents({}), c.app[x].count_documents({"k": {"$gte": n // 2}}) * 2]
+                    if got != [n] * 3:
+                        bad.append(f"renamed {wait} s after the move, {x} shows {got} documents, not {n}")
+                time.sleep(0.05)
+        try:
+            opened.close()
+        except PyMongoError:
+            pass
+        end, there = time.time() + 15, None
+        while time.time() < end and there != n:
+            there = sum(len(list(r.primary().client().app[d].find())) for r in rs.sets[:2])
+            time.sleep(0.2)
+        if there != n:
+            bad.append(f"the shards still have {there} documents of {d}, not {n}")
+    return bad
+
+
+@test("$merge", "Aggregation stages")
+def merged_by_part_of_the_id(cx):
+    """$merge through a router, into sharded and other collections, by a part of _id or by a field that some documents lack: what is
+    new is added as it is, and what is there is changed. Many at once, a few of them special."""
+    rs, bad = cx.sharded(), []
+    c = rs.client(w="majority")
+    c.app.parts.insert_many([{"_id": {"k": i, "from": "new"}, "v": i} for i in range(40)])
+    c.app.lacks.insert_many([{"_id": i, **({"k": i} if i != 25 else {}), "v": i} for i in range(40)])
+    changed = {"merge": {"own": 1}, "replace": {}, "keepExisting": {"own": 1, "v": "old"}, "pipeline": {"own": 1, "v": "old", "p": 1}}
+    for source, on in (("parts", "_id.k"), ("lacks", "k")):
+        for sharded in (False, True):
+            for mode, had in changed.items():
+                if on == "_id.k" and mode == "pipeline":
+                    continue  # MongoDB refuses this
+                name = f"{source}_{mode}_{sharded}"
+                if sharded:
+                    c.app[name].create_index(on, unique=True)
+                    rs.admin({"shardCollection": f"app.{name}", "key": {on: 1}})
+                    rs.admin({"split": f"app.{name}", "middle": {on: 20}})
+                    rs.admin({"moveChunk": f"app.{name}", "find": {on: 30}, "to": "shard1" if c.config.databases.find_one({"_id": "app"})["primary"] == "shard0" else "shard0"})
+                else:
+                    c.app[name].create_index(on, unique=True)
+                there = [{**d, "own": 1, "v": "old"} for d in c.app[source].find({"v": {"$lt": 10}})]
+                c.app[name].insert_many(there)
+                want = {d["v"]: {**d, **({"v": d["v"], **had} if d["v"] < 10 else {})} for d in c.app[source].find()}
+                try:
+                    c.app[source].aggregate([{"$merge": {"into": name, "on": on, "whenMatched": [{"$set": {"p": 1}}] if mode == "pipeline" else mode, "whenNotMatched": "insert"}}])
+                except PyMongoError as e:
+                    bad.append(f"{name}: {e!r}"[:250])
+                    continue
+                key = lambda d: repr(sorted(d.items(), key=lambda x: x[0]))
+                got = sorted(map(key, c.app[name].find()))
+                if got != sorted(map(key, want.values())):
+                    bad.append(f"{name}: wrong are {[x for x in got if x not in set(map(key, want.values()))][:2]}, there are {len(got)}")
+    return bad
+
+
 @test("$out", "Aggregation stages")
 def results_cut_short_by_a_failover(cx):
     """$out and $merge, asked at a primary or a secondary, while the primary dies or steps down. $out leaves the old collection or the new one."""

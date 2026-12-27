@@ -318,6 +318,8 @@ pub struct Merge {
     turn: usize,
     /// It goes on when all has been given.
     tail: bool,
+    /// The collation that the shards say they go by.
+    rule: collation::Rule,
 }
 /// Cursors at shards that nobody will ask any more.
 static DEAD: Mutex<Vec<(Arc<Set>, String, String, String, i64)>> = Mutex::new(vec![]);
@@ -521,11 +523,30 @@ fn route(m: &Mesh, ns: &str) -> Res<Arc<Route>> {
         mesh::PATIENCE,
     )?;
     m.learn(&shards_in(&d))?;
-    let r = Arc::new(Route::read(ns, &d)?);
+    let mut r = Route::read(ns, &d)?;
+    if let Some(t) = r.table.as_mut().filter(|t| opt_str(opt_doc(&t.doc, "defaultCollation"), "locale") == Some("simple")) {
+        // the config servers once kept what shardCollection was told, not what the collection has
+        t.rule = rule_at(m, t.owners()[0], ns)?;
+    }
+    let r = Arc::new(r);
     if r.home.is_some() {
         m.routes.write().unwrap().insert(ns.into(), r.clone());
     }
     Ok(r)
+}
+/// Asks a shard for the collation of a collection or view.
+fn rule_at(m: &Mesh, shard: &str, ns: &str) -> Res<collation::Rule> {
+    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
+    let d = m.set(shard)?.ask(
+        &doc(|o| {
+            o.i32("listCollections", 1);
+            o.doc("filter", &doc(|o| o.str("name", coll)));
+            o.str("$db", db);
+        }),
+        mesh::PATIENCE,
+    )?;
+    let one = get(opt_doc(&d, "cursor"), b"firstBatch").and_then(|a| a.items().next());
+    collation::in_options(one.map_or(EMPTY, |e| opt_doc(opt_doc(e.v, "options"), "collation")))
 }
 /// Where a collection is, or was at the time that the command reads at.
 fn placed(m: &Mesh, ns: &str) -> Res<Arc<Route>> {
@@ -648,6 +669,10 @@ fn start_at(c: Choice, shard: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> Res<
 pub fn shard_key(ns: &str) -> Res<Option<Vec<u8>>> {
     Ok(route(mesh::srv().unwrap().mesh.as_ref().unwrap(), ns)?.sharded().map(|t| t.key.doc.clone()))
 }
+/// The collation of a sharded collection. None: it is not sharded.
+pub fn rule_of(ns: &str) -> Res<Option<collation::Rule>> {
+    Ok(route(mesh::srv().unwrap().mesh.as_ref().unwrap(), ns)?.sharded().map(|t| t.rule))
+}
 /// Runs a command at one of the shards that have a collection, for what need not be exact.
 pub fn at_first(ns: &str, body: &[u8]) -> Res<Vec<u8>> {
     let m = mesh::srv().unwrap().mesh.as_ref().unwrap();
@@ -681,7 +706,7 @@ pub fn know_shards(m: &Mesh) -> Res<()> {
 }
 /// Opens a cursor at each of these shards.
 fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: impl Into<By>, skip: i64, limit: i64, tail: bool) -> Res<Merge> {
-    let mut g = Merge { arms: vec![], db: String::new(), coll: String::new(), sort: sort.into(), skip, left: if limit > 0 { limit } else { -1 }, turn: 0, tail };
+    let mut g = Merge { arms: vec![], db: String::new(), coll: String::new(), sort: sort.into(), skip, left: if limit > 0 { limit } else { -1 }, turn: 0, tail, rule: None };
     let sent: Vec<(Arc<Set>, Res<mesh::Sent>)> = to.iter().map(|(s, _)| m.set(s)).collect::<Res<Vec<_>>>()?.into_iter().zip(start_all(m, to, true)).collect();
     let mut bad = None;
     for (set, s) in sent {
@@ -695,6 +720,7 @@ fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: impl Into<By>, skip: i64, limit:
                 let mut a = Arm { set, host, id: 0, buf: vec![], n: 0, pos: 0, key: vec![] };
                 a.load(&d, &g.sort)?;
                 g.arms.push(a);
+                g.rule = collation::in_options(opt_doc(&d, "_rule"))?;
             }
             Err(e) => _ = bad.get_or_insert(e),
         }
@@ -713,15 +739,14 @@ impl<'a> R<'a, '_> {
         if r.home.is_none() {
             return local(self.cx, o);
         }
-        let (q, proj) = cmd::find_query(self.cx, b)?;
-        cmd::known("find", b)?;
         let batch = opt_int(b, "batchSize", 101).max(0) as usize;
         let single = opt_bool(b, "singleBatch", false);
-        let rule = self.rule(b)?;
-        collation::set(rule);
         let safe = !self.in_txn();
         let (g, proj) = repeat(self.m, &[&ns], safe, || {
             let r = self.route(&ns)?;
+            self.collate(b, &r)?;
+            let (q, proj) = cmd::find_query(self.cx, b)?;
+            cmd::known("find", b)?;
             let to: Vec<String> = match r.sharded() {
                 None => vec![r.seat().into()],
                 Some(t) => t.aim(&q.filter).iter().map(|s| s.to_string()).collect(),
@@ -770,17 +795,23 @@ impl<'a> R<'a, '_> {
         };
         cmd::open_cursor(self.cx, Kind::Far(Box::new(g), proj), ns, batch, single, false, o)
     }
-    fn rule(&self, b: &[u8]) -> Res<collation::Rule> {
-        Ok(cmd::collation(self.cx.name, b)?.flatten())
+    /// From here on this compares as the command, or else the collection, says.
+    fn collate(&self, b: &[u8], r: &Route) -> Res<()> {
+        collation::set(cmd::collation(self.cx.name, b)?.unwrap_or(r.rule()));
+        Ok(())
+    }
+    /// The command's filter, read by that collation.
+    fn filter(&self, b: &[u8], r: &Route) -> Res<M> {
+        self.collate(b, r)?;
+        self.cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))
     }
     fn count(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let ns = self.cx.ns()?;
         let b = self.cx.body;
-        let m = self.cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
         let (skip, limit) = (opt_int(b, "skip", 0), opt_int(b, "limit", 0).abs());
-        collation::set(self.rule(b)?);
         let n = repeat(self.m, &[&ns], !self.in_txn(), || {
             let r = self.route(&ns)?;
+            let m = self.filter(b, &r)?;
             if r.home.is_none() {
                 return Ok(0);
             }
@@ -824,10 +855,9 @@ impl<'a> R<'a, '_> {
         let ns = self.cx.ns()?;
         let b = self.cx.body;
         let Some(key) = opt_str(b, "key") else { return err(40414, "BSON field 'distinct.key' is missing but a required field") };
-        let m = self.cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
-        collation::set(self.rule(b)?);
         let r = repeat(self.m, &[&ns], !self.in_txn(), || {
             let r = self.route(&ns)?;
+            let m = self.filter(b, &r)?;
             if r.home.is_none() {
                 return Ok(V::array([]));
             }
@@ -874,6 +904,8 @@ impl<'a> R<'a, '_> {
     fn changes(&mut self, p: &El, e: &El, batch: usize, o: &mut Vec<u8>) -> Res<()> {
         let b = self.cx.body;
         let at = At { db: self.cx.db, coll: self.cx.arg.as_str() };
+        // it does not take on the collation of its collection
+        collation::set(cmd::collation(self.cx.name, b)?.flatten());
         let mut stages = stage::parse(p, &at)?;
         let vars = self.cx.vars(b)?;
         agg::bind(&mut stages, &vars);
@@ -912,7 +944,7 @@ impl<'a> R<'a, '_> {
         let read = stage::parse(&p, &At { db: self.cx.db, coll: Some(coll) });
         let vars = if matches!(&read, Err(e) if matches!(e.code, 40323 | 40324)) { vec![] } else { vars? };
         let mut stages = read?;
-        collation::set(self.rule(b)?);
+        collation::set(cmd::collation(self.cx.name, b)?.flatten());
         if matches!(stages.first(), Some(Stage::Source(n, _)) if !matches!(&n[..], "$changeStream" | "$collStats" | "$indexStats")) {
             return local(self.cx, o);
         }
@@ -1189,6 +1221,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
     let m = srv.mesh.as_ref().unwrap();
     let safe = options_of("autocommit").is_none();
     let named = coll.to_string();
+    let mut rest = std::borrow::Cow::Borrowed(rest);
     let mut coll = coll.to_string();
     let mut depth = 0;
     // what is written goes to its own place
@@ -1201,7 +1234,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
         let others: Vec<String> = names.iter().map(|n| format!("{db}.{n}")).collect();
         let mut all: Vec<&str> = others.iter().map(|s| &s[..]).collect();
         all.push(&ns);
-        let go = || once(m, db, &coll, &named, &ns, &others, &p, rest, vars, asks, apart);
+        let go = || once(m, db, &coll, &named, &ns, &others, &p, &rest, vars, asks, apart);
         // the stages are read here once more, and may use the variables of a $lookup
         let r = repeat(m, &all, safe, || crate::expr::giving(vars.iter().map(|v| &v.0[..]), go));
         match r {
@@ -1214,6 +1247,10 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
                 match get(&d, b"resolvedView").filter(|v| v.t == DOC) {
                     Some(v) => {
                         coll = opt_str(v.v, "ns").and_then(|n| n.split_once('.')).map_or("", |x| x.1).into();
+                        if let Some(c) = get(v.v, b"collation").filter(|c| c.t == DOC) {
+                            // the view's, whatever the collection behind it has
+                            rest = doc(|o| iter(&rest).filter(|e| e.key != c.key).chain([c]).for_each(|e| o.el(&e))).into();
+                        }
                         let mut all: Vec<Vec<u8>> = get(v.v, b"pipeline").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect();
                         if all.iter().any(|s| agg::fickle(s)) {
                             work::vary();
@@ -1231,6 +1268,8 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
 #[allow(clippy::too_many_arguments)]
 fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p: &[Vec<u8>], rest: &[u8], vars: &[(String, V<'static>)], asks: u8, apart: bool) -> Res<Agg> {
     let r = placed(m, ns)?;
+    let named = cmd::collation("aggregate", rest)?;
+    collation::set(named.unwrap_or(r.rule()));
     if r.home.is_none() {
         let mut s = parsed(db, coll, p)?;
         agg::bind(&mut s, vars);
@@ -1284,14 +1323,25 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
             return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![])?.leading(true));
         }
     }
-    let (mut there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
-    agg::bind(&mut here, vars);
+    let cut = || -> Res<Split> {
+        let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
+        agg::bind(&mut here, vars);
+        Ok((there, sort, here))
+    };
+    let (mut there, sort, mut here) = cut()?;
+    let unknown = named.is_none() && r.sharded().is_none();
     if let Some(Stage::Step(s)) = here.first_mut()
         && there.is_empty()
         && s.source()
     {
         // it reads what it needs by itself
-        s.place(ns);
+        if unknown {
+            collation::set(rule_at(m, r.seat(), ns)?);
+            here = cut()?.2;
+        }
+        if let Some(Stage::Step(s)) = here.first_mut() {
+            s.place(ns);
+        }
         return Ok(Agg::over(vec![], here).leading(true));
     }
     there.extend(most(&here).map(|n| doc(|o| o.i64("$limit", n))));
@@ -1301,6 +1351,11 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
     }
     let b = body(&there);
     let g = open(m, &to.iter().map(|s| (&s[..], b.clone())).collect::<Vec<_>>(), By { sort, near: None, asks }, 0, 0, false)?;
+    if unknown && !collation::same(g.rule, collation::current()) {
+        // the shard has said what the collection's own is, so what is left to do is read again by that
+        collation::set(g.rule);
+        here = cut()?.2;
+    }
     // MongoDB has a shard do the last half of these, which orders the fields of the answer in another way
     let lead = p.iter().any(|s| matches!(stage_of(s).0, "$out" | "$merge" | "$unionWith"));
     Ok(Agg::follow(Tap::Far(Box::new(g)), here)?.leading(lead))
@@ -1327,9 +1382,9 @@ fn copy_rest(o: &mut Vec<u8>, rest: &[u8], vars: &[(String, V<'static>)]) {
         o.end(l);
     }
 }
-/// What a stage such as $lookup reads of another collection.
+/// What a stage such as $lookup reads of another collection: by the collation of the pipeline, not that one's own.
 pub fn other(db: &str, coll: &str, p: Vec<Vec<u8>>, vars: &[(String, V<'static>)], asks: u8) -> Res<Agg> {
-    let rest = collation::current().map_or(EMPTY.to_vec(), |r| doc(|o| o.doc("collation", &r.to_doc())));
+    let rest = doc(|o| o.doc("collation", &collation::spelled(collation::current())));
     far(mesh::srv().unwrap(), db, coll, p, &rest, vars, asks)
 }
 
@@ -1522,9 +1577,8 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
         have_db(m, ns)?;
     }
     let retry = get(cx.body, b"txnNumber").is_some() && get(cx.body, b"autocommit").is_none();
-    let filter = |cx: &Cx, s: &[u8]| -> Res<M> {
-        let rule = cmd::collation(act.names().0, s)?.flatten();
-        collation::set(rule);
+    let filter = |cx: &Cx, r: &Route, s: &[u8]| -> Res<M> {
+        collation::set(cmd::collation(act.names().0, s)?.unwrap_or(r.rule()));
         let mut f = cx.filter(get(s, b"q"))?;
         if f.has_expr() {
             f.bind(&cx.vars(cx.body)?);
@@ -1556,7 +1610,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
         }
         let aim = |s: &[u8]| match r.sharded() {
             None => Goal::One(r.seat().into()),
-            Some(t) => goal(t, act, s, |s| filter(cx, s)),
+            Some(t) => goal(t, act, s, |s| filter(cx, &r, s)),
         };
         let mut lots: Vec<(String, Vec<usize>)> = vec![];
         let mut searches = vec![];
@@ -1730,7 +1784,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
                 let (i, d) = &todo[k];
                 stale
                     && many(d)
-                    && r.sharded().is_some_and(|t| if let Goal::Each(v) = goal(t, act, d, |s| filter(cx, s)) { v.iter().any(|s| !done.get(i).is_some_and(|h| h.contains(s))) } else { false })
+                    && r.sharded().is_some_and(|t| if let Goal::Each(v) = goal(t, act, d, |s| filter(cx, &r, s)) { v.iter().any(|s| !done.get(i).is_some_and(|h| h.contains(s))) } else { false })
                     && !out.errors.iter().any(|e| e.0 == from + i)
             })
             .collect();
@@ -1940,6 +1994,10 @@ fn and_this(q: &[u8], key: &Key, d: &[u8]) -> Vec<u8> {
         o.end(a);
     })
 }
+/// Does the shard need the sort as well to find that document again? A collation may take its _id for that of another one.
+fn keep_sort() -> bool {
+    collation::current().is_some()
+}
 /// Has a shard carried out this statement before? Then it is asked again. `meanwhile` runs while the shards think about it.
 fn did_before(cx: &Cx, m: &Mesh, shards: &[&str], stmt: i32, meanwhile: impl FnOnce()) -> Res<Option<String>> {
     if get(cx.body, b"txnNumber").is_none() || get(cx.body, b"autocommit").is_some() {
@@ -2039,7 +2097,7 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
     let (name, list) = act.names();
     let q = opt_doc(s, "q");
     // the statements behind it have been read already
-    collation::set(cmd::collation(name, s)?.flatten());
+    collation::set(cmd::collation(name, s)?.unwrap_or(r.rule()));
     let (search, mut early) = (|| seek(cx, m, r, ns, shards, q, s), None);
     if let Some(at) = did_before(cx, m, &t.owners(), cx.stmt(i), || early = Some(search()))? {
         drop(early);
@@ -2070,7 +2128,7 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
         };
         let this = doc(|o| {
             o.doc("q", &and_this(q, &t.key, &d));
-            iter(s).filter(|e| !matches!(e.key, b"q" | b"upsert" | b"sort") && !(up && e.key == b"upsertSupplied")).for_each(|e| o.el(&e));
+            iter(s).filter(|e| !matches!(e.key, b"q" | b"upsert") && (e.key != b"sort" || keep_sort()) && !(up && e.key == b"upsertSupplied")).for_each(|e| o.el(&e));
         });
         let d = send(&at, name, list, &this)?;
         if opt_int(&d, "n", 0) > 0 {
@@ -2101,12 +2159,11 @@ impl<'a> R<'a, '_> {
         if up {
             have_db(self.m, &ns)?;
         }
-        collation::set(self.rule(b)?);
-        let m = self.cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
         let retry = get(b, b"txnNumber").is_some() && !self.in_txn();
         let q = opt_doc(b, "query");
         let d = repeat(self.m, &[&ns], retry, || {
             let r = if up { self.made(&ns)? } else { self.route(&ns)? };
+            let m = self.filter(b, &r)?;
             if r.home.is_none() {
                 return Ok(doc(|o| {
                     let l = o.begin_el(DOC, b"lastErrorObject");
@@ -2161,11 +2218,14 @@ impl<'a> R<'a, '_> {
                         self.body(&r, &["query", "sort", "update", "arrayFilters", "collation", "hint"], |o| {
                             o.doc("query", &whole);
                             o.doc("update", &new);
+                            if r.rule().is_some() {
+                                o.doc("collation", &collation::spelled(None));
+                            }
                         }),
                         false,
                     );
                 };
-                let body = self.body(&r, &["query", "sort", "upsert"], |o| o.doc("query", &and_this(q, &t.key, &d)));
+                let body = self.body(&r, if keep_sort() { &["query", "upsert"] } else { &["query", "upsert", "sort"] }, |o| o.doc("query", &and_this(q, &t.key, &d)));
                 let a = self.one(&at, body, false)?;
                 if opt_int(opt_doc(&a, "lastErrorObject"), "n", 0) > 0 {
                     return Ok(a);
@@ -2629,15 +2689,17 @@ impl<'a> R<'a, '_> {
         let inner = if self.cx.name == "aggregate" { b.to_vec() } else { opt_doc(b, "explain").to_vec() };
         let Some(first) = iter(&inner).next() else { return bad("explain needs a command") };
         let ns = format!("{}.{}", self.cx.db, first.as_str().unwrap_or(""));
+        let how = ["updates", "deletes"].iter().find_map(|k| get(&inner, k.as_bytes())).and_then(|a| a.items().next()).map_or(inner.clone(), |s| s.v.to_vec());
         let q = ["filter", "query"].iter().find_map(|k| get(&inner, k.as_bytes())).filter(|e| e.t == DOC).map(|e| e.v.to_vec());
         let q = q.or_else(|| ["updates", "deletes"].iter().find_map(|k| get(&inner, k.as_bytes())).and_then(|a| a.items().next()).map(|s| opt_doc(s.v, "q").to_vec()));
         let q = q.or_else(|| get(&inner, b"pipeline").and_then(|a| a.items().next()).and_then(|s| get(s.v, b"$match")).filter(|e| e.t == DOC).map(|e| e.v.to_vec()));
-        let m = crate::query::parse_filter(q.as_deref().unwrap_or(EMPTY))?;
         let (names, all) = repeat(self.m, &[&ns], true, || {
             let r = self.route(&ns)?;
             if r.home.is_none() {
                 return err(NS_NOT_FOUND, format!("Database {} does not exist", self.cx.db));
             }
+            self.collate(&how, &r)?;
+            let m = crate::query::parse_filter(q.as_deref().unwrap_or(EMPTY))?;
             let to: Vec<String> = r.sharded().map_or_else(|| vec![r.seat().to_string()], |t| t.aim(&m).iter().map(|s| s.to_string()).collect());
             let body = self.body(&r, &[], |_| ());
             let all = self.all_good(&to.iter().map(|s| (&s[..], body.clone())).collect::<Vec<_>>(), true)?;

@@ -2,6 +2,7 @@
 import collections, os, random, re, shutil, subprocess, sys, threading, time
 from bson import Int64
 from pymongo.errors import OperationFailure, PyMongoError
+import load
 from cluster import Far, Lost, Server, key_file
 from load import TROUBLE
 from tests import admin, test
@@ -418,6 +419,72 @@ def source_goes(cx, back):
     if rs.client().many.lost.count_documents({}):
         b.bad.append("what was to be undone is still there")
     return b.judge()
+
+
+@test("Replication")
+def a_copy_of_what_is_undone(cx):
+    """A new member copies from a primary that is cut off, and finishes. When that one's writes are undone, the member must not keep
+    them, nor lose anything else of its copy."""
+    return undone(cx, True)
+
+
+@test("Replication")
+def a_copy_begun_behind_what_is_undone(cx):
+    """The same, and the copy begins behind the first of these writes: the member has no place in common with the others."""
+    return undone(cx, False)
+
+
+def undone(cx, early):
+    if os.path.isdir(cx.binary):
+        cx.note.append("MongoDB's member stays in ROLLBACK for good, and somebody has to empty it")
+        return []
+    bad = []
+    rs = cx.set(3)
+    c = rs.client(w="majority")
+    c.app.a.insert_many([{"_id": i, "p": "x" * 1000} for i in range(40000)])
+    c.app.b.insert_many([{"_id": i, "p": "x" * 1000} for i in range(20000)])
+    p = rs.wait_healthy()
+    s = Server(rs.binary, rs.args, name=f"new{early}-{cx.seed}").start()
+    rs.net.join([*rs.servers, s])
+    others = [x for x in rs.servers if x is not p]
+
+    def said(what, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            with open(s.log, "rb") as f:
+                if what in f.read():
+                    return True
+            time.sleep(0.001)
+        return False
+    rs.net.split([s], others)  # so that it copies from the primary
+    if not early:
+        s.pause()
+    reconfig(rs, lambda cfg: cfg["members"].append({"_id": 3, "host": s.address, "priority": 0, "votes": 0}))
+    rs.servers.append(s)
+    if early:
+        if not said(b"copying everything from", 20):
+            bad.append(f"no copy began: {s.tail(400)}")
+        s.pause()
+    rs.net.split([p], others)
+    lone = p.client(w=1, socketTimeoutMS=3000)
+    lone.app.a.update_many({"_id": {"$lt": 3000}}, {"$set": {"undone": 1}})
+    lone.app.b.delete_many({"_id": {"$lt": 3000}})
+    lone.app.undone.insert_many([{"_id": i} for i in range(3000)])
+    s.resume()
+    if not said(b"starting over: copied", 30):
+        bad.append(f"the copy did not end: {s.tail(400)}")
+    q = rs.primary(among=others)
+    q.client(w="majority").app.kept.insert_one({"_id": 1})
+    time.sleep(1)
+    rs.net.heal()
+    rs.wait_healthy()
+    n = {x: s.raw({"count": x, **SECONDARY}, "app")["n"] for x in ("a", "b", "undone", "kept")}
+    if n != {"a": 40000, "b": 20000, "undone": 0, "kept": 1}:
+        bad.append(f"the new member has {n}")
+    bad += load.same_everywhere(rs)
+    if not said(b"making way for another copy", 0.1):
+        bad.append("nothing had to be copied again, so this tested nothing")
+    return bad
 
 
 @test("Replication")
