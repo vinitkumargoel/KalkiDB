@@ -74,6 +74,11 @@ pub struct Kept {
     pub cut: Option<u64>,
     /// The first copy has yet to begin (1), or is not finished (2): the data here is to go.
     pub copying: i64,
+    /// Where the first copy ended, until a majority has everything up to there. The documents were copied as they were at
+    /// some time before that, so this member can't go back to an earlier place.
+    pub copied: Option<u64>,
+    /// It has been primary since then, so what it has may be nowhere else.
+    pub led: bool,
     /// What replSetResizeOplog has set: megabytes and hours.
     size: Option<i64>,
     hours: Option<f64>,
@@ -92,7 +97,7 @@ impl Kept {
             Some(c) => Some(Config::parse(c.v).map_err(|e| io::Error::other(format!("replset: {}", e.msg)))?),
             None => None,
         };
-        Ok(Kept { config, term: opt_int(d, "term", 0), vote: get(d, b"vote").and_then(|v| v.as_i64()), rollbacks: opt_int(d, "rollbacks", 1), cut: get(d, b"cut").and_then(|v| v.as_i64()).map(|c| c as u64), size: get(d, b"size").and_then(|v| v.as_i64()), hours: get(d, b"hours").map(|v| v.as_f64()), copying: opt_int(d, "copying", 0) })
+        Ok(Kept { config, term: opt_int(d, "term", 0), vote: get(d, b"vote").and_then(|v| v.as_i64()), rollbacks: opt_int(d, "rollbacks", 1), cut: get(d, b"cut").and_then(|v| v.as_i64()).map(|c| c as u64), size: get(d, b"size").and_then(|v| v.as_i64()), hours: get(d, b"hours").map(|v| v.as_f64()), copying: opt_int(d, "copying", 0), copied: get(d, b"copied").and_then(|v| v.as_i64()).map(|c| c as u64), led: opt_bool(d, "led", false) })
     }
     /// Sets how much of the oplog the database keeps.
     fn limit(&self, db: &Db) {
@@ -114,6 +119,10 @@ impl Kept {
             }
             if self.copying != 0 {
                 o.i64("copying", self.copying);
+            }
+            if let Some(c) = self.copied {
+                o.i64("copied", c as i64);
+                o.bool("led", self.led);
             }
             self.size.iter().for_each(|&n| o.i64("size", n));
             self.hours.iter().for_each(|&h| o.f64("hours", h));
@@ -318,7 +327,7 @@ impl Repl {
     /// earlier one. It knows no other members, so replSetInitiate can make it the first member of a new set.
     pub fn alone_from_here(from: &Path, to: &Path, term: u32) -> io::Result<()> {
         let k = Kept::read(&from.join("replset"))?;
-        Kept { config: None, term: k.term.max(term as i64), vote: None, cut: None, copying: 0, ..k }.write(&to.join("replset"))
+        Kept { config: None, term: k.term.max(term as i64), vote: None, cut: None, copying: 0, copied: None, led: false, ..k }.write(&to.join("replset"))
     }
     /// The optime behind which everything has to go when the data in a directory is opened.
     pub fn to_cut(dir: &Path) -> io::Result<Option<u64>> {
@@ -556,6 +565,7 @@ impl Repl {
         st.catching = None;
         let term = st.kept.term;
         let mut next = st.kept.clone();
+        next.led = true;
         let c = next.config.as_mut().unwrap();
         if c.term != -1 || term == 1 {
             c.term = term;

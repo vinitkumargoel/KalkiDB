@@ -334,17 +334,22 @@ impl Flow {
     }
     /// Adds the document as it is now.
     fn look_up(&self, d: &[u8], out: &mut Vec<u8>) -> Res<()> {
-        let ns = opt_doc(d, "ns");
-        let r = router::command(opt_str(ns, "db").unwrap_or(""), |o| {
-            o.str("find", opt_str(ns, "coll").unwrap_or(""));
-            o.doc("filter", opt_doc(d, "documentKey"));
-            o.i32("limit", 1);
+        let (ns, key) = (opt_doc(d, "ns"), opt_doc(d, "documentKey"));
+        let (db, coll) = (opt_str(ns, "db").unwrap_or(""), opt_str(ns, "coll").unwrap_or(""));
+        // each shard may have a document that the collection's collation takes for this one
+        let alike = router::rule_of(&format!("{db}.{coll}"))?.flatten().is_some();
+        let r = router::command(db, |o| {
+            o.str("find", coll);
+            o.doc("filter", key);
+            if !alike {
+                o.i32("limit", 1);
+            }
             o.bool("singleBatch", true);
             o.doc("readConcern", &doc(|o| o.str("level", "majority")));
         })?;
         let x = out.begin();
         iter(d).for_each(|e| out.el(&e));
-        match get(opt_doc(&r, "cursor"), b"firstBatch").and_then(|a| a.items().next()) {
+        match get(opt_doc(&r, "cursor"), b"firstBatch").and_then(|a| a.items().find(|f| !alike || iter(key).all(|k| get_path(f.v, k.key).is_some_and(|e| (e.t, e.v) == (k.t, k.v))))) {
             Some(f) => out.doc("fullDocument", f.v),
             None => out.raw(NULL, b"fullDocument", &[]),
         }
