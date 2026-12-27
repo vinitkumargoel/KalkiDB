@@ -31,8 +31,17 @@ const MAGIC: &[u8; 8] = b"SPDBIDX1";
 /// All the source this program is made of: another one may make other keys. See build.rs.
 const SOURCE: &str = env!("SANDPIPERDB_SOURCE");
 const TINY: bool = cfg!(feature = "tiny-segments");
-/// The indexes of smaller collections are built in no time.
+/// The indexes of smaller collections are built in no time, as a rule.
 const LEAST: usize = if TINY { 20 } else { 10_000 };
+/// Unless their documents take more than this, as images do: to build an index, all of them are read from the disk once more.
+const LARGE: u64 = if TINY { 64 << 10 } else { 64 << 20 };
+/// And when the data doesn't fit in memory, those of all but the smallest are saved. What a small collection has may lie scattered
+/// among everything else, and then as much is read for it as for a large one.
+const FEW: usize = if TINY { 5 } else { 100 };
+/// Are the indexes of a collection with so many documents and bytes built in no time?
+fn quick(n: usize, bytes: u64, log: &Log) -> bool {
+    n < LEAST && bytes < LARGE && (n < FEW || !log.is_wide())
+}
 /// Bytes copied while a collection is locked.
 const PIECE: usize = 256 << 10;
 /// While the server runs, the file of a collection is replaced this often at most.
@@ -41,6 +50,8 @@ const OFTEN: Duration = if TINY { Duration::ZERO } else { Duration::from_secs(60
 const FLUSH: u64 = 16 << 20;
 /// Documents that are looked up in what was loaded, as a test.
 const TESTED: usize = if TINY { 5 } else { 1000 };
+/// Fewer when they are large, as with images: about so many bytes in all, but never less than 5.
+const TESTED_BYTES: usize = 16 << 20;
 
 /// What is known of a collection's file.
 #[derive(Default)]
@@ -303,7 +314,7 @@ impl Found {
             }
         }
         // building anew is about as fast
-        if good.n < LEAST / 2 || changed.len() > good.n {
+        if quick(2 * good.n, d.bytes, log) || changed.len() > good.n {
             return None;
         }
         if self.key == *hash_key(None) {
@@ -421,7 +432,7 @@ fn finish(d: &Data, log: &Log, def: &Def, l: Loader, bad: Vec<Vec<u8>>, docs: us
 /// Looks up some documents, spread over the collection. The file is what a program wrote that is the same as this one; this is for
 /// what nobody has thought of.
 fn tested(d: &Data, log: &Log, all: &HashMap<usize, Index>) -> bool {
-    let step = (d.ids.len() / TESTED).max(1);
+    let step = (d.ids.len() / TESTED.min(TESTED_BYTES / d.usual()).max(5)).max(1);
     let mut b = vec![];
     let some: Vec<u32> = (0..d.ids.len()).step_by(step).map(|p| d.ids.at(p as i64)).collect();
     // from the disk in one go, which takes far less time than one after the other
@@ -457,14 +468,14 @@ impl Db {
         let full = self.log.tight();
         for c in all {
             let d = c.read();
-            let n = d.ids.count;
+            let (n, little) = (d.ids.count, quick(d.ids.count, d.bytes, &self.log));
             let k = d.kept.lock().unwrap();
             let there = k.mark.is_some();
             let lag = k.mark.filter(|_| self.log.holds(k.seq)).map_or(u64::MAX, |m| d.changes().wrapping_sub(m));
             let other = there && k.defs != shapes(c.read_defs().iter().map(|x| &x[..]));
             let soon = !closing && k.at.is_some_and(|t| t.elapsed() < OFTEN);
             drop(k);
-            if n < LEAST || full {
+            if little || full {
                 // nothing there is needed as little as these files
                 drop(d);
                 if there {

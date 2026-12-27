@@ -2,7 +2,7 @@
 use crate::bson::*;
 use crate::collation;
 use crate::err::*;
-use crate::exec::Run;
+use crate::exec::{MANY, Run, TRIES};
 use crate::index::{Index, NO_RID};
 use crate::plan::{Range, after, implies};
 use crate::query::{Cmp, M, P};
@@ -153,6 +153,12 @@ pub struct Hits {
     read: bool,
     /// The records given, a bit for each, while the index is still being read.
     given: Vec<u64>,
+    /// Those that score too low to be among the best that are wanted, and need not be read.
+    poor: Vec<(u32, f64)>,
+    /// Some of the list were given before.
+    again: bool,
+    /// So often the next document was asked for, see Scan::lacks().
+    tries: u8,
     pub done: bool,
 }
 /// Keys read under one lock, and documents.
@@ -160,16 +166,24 @@ const KEYS: usize = 8192;
 const DOCS: usize = 512;
 
 impl Hits {
-    /// Goes on under one lock. False: `f` has enough.
-    pub fn step(&mut self, s: &Search, d: &Data, log: &Log, by_rid: bool, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
+    /// Goes on under one lock. False: `f` has enough. `best`: only so many with the highest scores are wanted, if not 0.
+    pub fn step(&mut self, s: &Search, d: &Data, log: &Log, by_rid: bool, best: usize, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
         let ver = *self.ver.get_or_insert(d.ver);
         let ahead = !by_rid && !(s.scored && s.ranges.len() > 1);
         if !ahead && !self.read {
             self.gather(s, d, run)?;
+            // the scores in the index are those of the documents, as long as nothing has changed
+            let known = ver == d.ver && matches!(s.rest, M::True) && s.scored && s.find.query().is_some_and(|q| q.index_only());
+            if self.read && known && best > 0 && log.is_cold() {
+                self.keep_best(best)?;
+            }
             return Ok(true);
         }
         let Some((_, q)) = &s.find.on else { return Ok(true) };
         let (same, exact, sure) = (ver == d.ver, s.rest.has_expr(), q.index_only());
+        if !same && !self.poor.is_empty() {
+            self.take_back()?;
+        }
         let from = work::done();
         for _ in 0..DOCS {
             if ahead && self.at == self.list.len() {
@@ -179,6 +193,11 @@ impl Hits {
                 self.done = true;
                 break;
             };
+            if self.tries < TRIES && d.lacks(log, self.list[self.at..].iter().take(MANY).map(|x| x.0), &mut run.cold) {
+                self.tries += 1;
+                break; // they are read from the disk with nothing locked
+            }
+            self.tries = 0;
             self.at += 1;
             if let Some(off) = self.list.get(self.at + 8).and_then(|x| d.ids.off(x.0)) {
                 log.soon(off);
@@ -188,6 +207,9 @@ impl Hits {
                 if !self.first(rid) {
                     continue;
                 }
+            }
+            if self.again && !self.first(rid) {
+                continue;
             }
             let Some(doc) = d.doc(log, rid) else { continue };
             run.docs += 1;
@@ -212,6 +234,27 @@ impl Hits {
         }
         Ok(true)
     }
+    /// Leaves only documents in the list that may be among the `n` best. All that score like the last of those stay, as the rest of
+    /// the order decides between them.
+    fn keep_best(&mut self, n: usize) -> Res<()> {
+        if self.list.len() <= n {
+            return Ok(());
+        }
+        let mut scores: Vec<f64> = self.list.iter().map(|x| x.1).collect();
+        let low = *scores.select_nth_unstable_by(n - 1, |a, b| b.total_cmp(a)).1;
+        (self.list, self.poor) = self.list.drain(..).partition(|x| x.1 >= low);
+        self.hold()
+    }
+    /// Documents have changed: any of them may be among the best now. Those given already are not given again.
+    fn take_back(&mut self) -> Res<()> {
+        for i in 0..self.at {
+            self.first(self.list[i].0);
+        }
+        self.list.append(&mut self.poor);
+        self.list.sort_unstable_by_key(|x| x.0);
+        (self.at, self.again) = (0, true);
+        self.hold()
+    }
     /// Has the record not been given before?
     fn first(&mut self, rid: u32) -> bool {
         let (at, bit) = (rid as usize / 64, 1 << (rid % 64));
@@ -223,7 +266,7 @@ impl Hits {
         new
     }
     fn hold(&mut self) -> Res<()> {
-        self.held.set(self.list.capacity() * size_of::<(u32, f64)>() + self.given.capacity() * 8)
+        self.held.set((self.list.capacity() + self.poor.capacity()) * size_of::<(u32, f64)>() + self.given.capacity() * 8)
     }
     /// Reads the next records of the index, more each time: a term's best first, and among equals the last.
     fn ahead(&mut self, s: &Search, d: &Data) -> Res<()> {
