@@ -69,6 +69,8 @@ pub struct Coll {
     data: Lock<Data>,
     /// The finished indexes as the catalog stores them.
     defs: Mutex<Vec<Vec<u8>>>,
+    /// The hash of the entry that the catalog's file on disk has. 0: not known.
+    filed: AtomicU64,
     pub drop: AtomicBool,
     /// What each thread did here, by the thread's number.
     uses: Mutex<Vec<(u64, Arc<Uses>)>>,
@@ -235,6 +237,7 @@ impl Coll {
             choosy,
             data: Lock::new(Why::Collection, data),
             defs: Mutex::default(),
+            filed: AtomicU64::new(0),
             drop: AtomicBool::new(false),
             users: AtomicU32::new(0),
             born: AtomicU64::new(0),
@@ -1172,7 +1175,13 @@ impl Db {
             entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
             o.end(a);
         };
-        list("colls", &mut cat.colls.values().map(|c| c.entry()));
+        let mut filed = Vec::with_capacity(cat.colls.len());
+        let entries = cat.colls.values().map(|c| {
+            let e = c.entry();
+            filed.push(hash_bytes(1, &e) | 1);
+            e
+        });
+        list("colls", &mut { entries });
         list("users", &mut cat.users.iter().map(User::entry));
         list("roles", &mut cat.roles.iter().map(Role::entry));
         o.end(d);
@@ -1196,10 +1205,20 @@ impl Db {
             }
         }
         write_whole(&file, &[&o])?;
+        cat.colls.values().zip(filed).for_each(|(c, h)| c.filed.store(h, Release));
         self.filed.store(ts, Release);
         self.behind.store(false, Release);
         self.version.fetch_add(1, Release);
         Ok(())
+    }
+    /// Did the last change to the catalog reach its file, and does the disk still work?
+    pub fn up_to_date(&self) -> bool {
+        !self.behind.load(Acquire) && fail::check().is_ok()
+    }
+    /// Does the catalog's file have all there is to say about a collection? Then a command that changed nothing there need not write
+    /// it. An index that another command has just built is in memory before it is on disk, so its being there is not enough.
+    pub fn has_filed(&self, c: &Coll) -> bool {
+        self.up_to_date() && c.filed.load(Acquire) == hash_bytes(1, &c.entry()) | 1
     }
 
     /// The catalog, for commands.
@@ -1394,6 +1413,10 @@ impl Db {
         let old = c.options();
         let mut new = (*old).clone();
         change(&mut new)?;
+        // (members of a set write down every collMod, for change streams)
+        if !self.log.replicated() && new.to_doc() == old.to_doc() && self.has_filed(c) {
+            return Ok(());
+        }
         c.choosy.store(new.check.is_some() || new.series.is_some() || new.images, Release);
         *c.options.write().unwrap() = Arc::new(new);
         self.save(&cat).inspect_err(|_| {
