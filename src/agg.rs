@@ -1689,6 +1689,17 @@ impl Agg {
             }
         }
         if let Some(cu) = cursor {
+            if !pipe.closed
+                && pipe.ops.first().is_some_and(|o| o.s.counts())
+                && let Some(n) = cu.tally(env.run)?
+            {
+                cu.done = true;
+                if n > 0 {
+                    // what the first stage would make of them goes to the next
+                    let doc = pipe.ops[0].s.count(n);
+                    pipe.closed = !feed(&mut pipe.ops[1..], &doc, &mut pipe.out, &mut Some(env.again()))?;
+                }
+            }
             let _place = if cu.done || pipe.closed { None } else { together(cu, pipe, env)? };
             if !*aside {
                 cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out) && !pipe.out.full))?;
