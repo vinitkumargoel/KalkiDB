@@ -390,6 +390,12 @@ pub fn free() -> u64 {
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
 /// The process has nearly all of the memory it may have.
 static SCARCE: AtomicBool = AtomicBool::new(false);
+/// After a fork: what was open and under way in the other process does not count in the new one.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    [&ROUND, &OPEN, &HELD, &SHARERS, &SHARED, &TAKEN, &INDEXED].iter().for_each(|n| n.store(0, SeqCst));
+    SCARCE.store(false, Relaxed);
+}
 /// Notes that n bytes more were taken. Is memory about to run out?
 fn took(n: usize) -> bool {
     let step = (machine() / 64) as usize;

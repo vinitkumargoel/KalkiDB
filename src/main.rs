@@ -433,8 +433,15 @@ fn main() {
         Some((r, cut)) => (Some(Arc::new(r)), cut),
         None => (None, None),
     };
-    if std::fs::read_dir(&dir).is_err() {
-        server::say('W', "STORAGE", &format!("{dir} does not exist: starting without any data. If there should be some, look for the folder or the disk it is on"));
+    let there = std::fs::read_dir(&dir).map(|d| d.flatten().any(|f| f.file_name() == "catalog" || f.path().extension().is_some_and(|x| x == "seg")));
+    let what = match there {
+        Ok(true) => None,
+        Ok(false) => Some("holds no data"),
+        Err(_) => Some("does not exist"),
+    };
+    // (a router has none)
+    if let Some(what) = what.filter(|_| role != mesh::Part::Router) {
+        server::say('W', "STORAGE", &format!("{dir} {what}: starting without any. If there should be some, look for the folder or the disk it is on"));
     }
     let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
     if cut.is_some() {

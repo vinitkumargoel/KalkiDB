@@ -924,6 +924,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     expr::set_cluster_time(if replicated { srv.db.log.ts.load(Acquire) } else { 0 });
     let several = replicated && srv.repl.as_ref().is_some_and(|r| r.several());
     let wrote = if replicated { srv.db.log.written() } else { 0 };
+    let gone = srv.db.log.gone();
     let right = |cx: &mut Cx| if matches!(name, "find" | "aggregate" | "createIndexes" | "dropIndexes" | "collMod" | "drop") && arg.t == STR { cx.ns().and_then(|ns| cx.meant("collectionUUID", &ns)) } else { Ok(()) };
     let r = cx.versioned().and_then(|_| cx.allowed(sp.1)).and_then(|_| if test && until.is_none() { failpoint::command(&mut cx) } else { Ok(()) }).and_then(|_| cx.common()).and_then(|_| if part == Part::Shard { shard::enter(&mut cx) } else { Ok(()) }).and_then(|_| if replicated { cx.member().map_err(|e| cx.unsigned(e)) } else { Ok(()) }).and_then(|_| state::start(&mut cx)).and_then(|_| right(&mut cx)).and_then(|_| {
         if test {
@@ -1218,6 +1219,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     }
     if part == Part::Router {
         mesh::put_times(o);
+    }
+    if gone {
+        cx.lsn = 0; // it cannot have written anything, and the reply says so
     }
     if (cx.lsn > 0 || owes.is_some()) && crate::recent::watched() {
         // the reply is held back until the write is safe, by a thread that no longer has the command

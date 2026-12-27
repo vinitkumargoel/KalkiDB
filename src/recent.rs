@@ -68,6 +68,12 @@ struct Past {
     kept: [VecDeque<[f32; N]>; 2],
 }
 static PAST: Mutex<Option<Past>> = Mutex::new(None);
+/// See embed::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::embed::renew(&PAST, None);
+    crate::embed::renew(&SLOW, VecDeque::new());
+}
 /// Starts keeping both. The rings have their full size at once, but the system gives them memory only as they fill.
 pub fn start(srv: &Server) {
     let kept = STEPS.map(|s| VecDeque::with_capacity(s.1));

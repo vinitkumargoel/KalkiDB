@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that what eleven tests made to break the server have found stays fixed: wrong answers, queries that never end, neighbours
 that wait, memory and disk that grow without need, and damaged files.
-usage: limits.py <server binary> <free port> [section]...      sections: answers heavy neighbours cleaner grow files users
+usage: limits.py <server binary> <free port> [section]...      sections: answers heavy neighbours cleaner grow files rescue users
 Uses up to 3 ports from the given one on, 8 GB of disk and up to 3 GB of memory. `tests/chaos/` has those for clusters."""
 import os, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 import bson, pymongo
@@ -185,9 +185,39 @@ def files():
     # damage to a server that runs
     s.start(); d = s.client().t; os.truncate(f"{base}/{segs[0]}", 1 << 20); timed(lambda: list(d.c.find())); time.sleep(1)
     check(not s.alive() and "cut short" in s.text(), f"a file cut while running: {s.text()[-300:]}"); s.alive() and s.stop(9); s.clear()
-    s = Server(); d = s.client().t; d.c.insert_one({}); shutil.rmtree(s.dir); got = 0
-    while got < 20 and s.alive(): got += 1; timed(lambda: d.get_collection("c", write_concern=WriteConcern(1, j=True)).insert_one({}).inserted_id); time.sleep(.1)
-    check(not s.alive(), f"the folder is gone and {got} writes went on"); s.alive() and s.stop(9); s.clear()
+    # two files gone at once: without the list nothing else would tell of the other one
+    s = Server(); d = s.client().t
+    for i in range(0, n, 10000): d.c.insert_many([{"_id": j, "p": os.urandom(1000).hex()} for j in range(i, i + 10000)])
+    s.stop(9); segs = sorted(f for f in os.listdir(s.dir) if f.endswith(".seg")); [os.remove(f"{s.dir}/{f}") for f in ("list", segs[-1])]; s.start()
+    check(not s.alive() and "--repairTo" in s.text(), f"the list and the newest file are gone, and it starts: {s.text()[-300:]}"); s.alive() and s.stop(9); s.clear()
+    # what a restore or a repair has not finished is no database
+    for name in "restoring", "repairing":
+        at = tempfile.mkdtemp(prefix="limits"); os.mkdir(f"{at}/{name}"); s = Server(dir=at); check(not s.alive() and "cut short" in s.text(), f"starts on what is half made: {name}"); s.alive() and s.stop(9); s.clear()
+
+def rescue():
+    # the folder is deleted under a running server that is the only one with the data: no write is confirmed any more, and all can be read
+    for flags in (), ("--replSet", "rs"):
+        s = Server(*flags); c = s.set_() if flags else s.client(); d = c.t; d.c.insert_many([{"_id": i, "p": "x" * 500} for i in range(20000)]); d.c.create_index("p"); time.sleep(.5); shutil.rmtree(s.dir)
+        last = []; stop = [False]
+        def write(k, w):
+            x = s.client(retryWrites=False).t.get_collection("c", write_concern=w)
+            while not stop[0]: last.append((k, timed(lambda: x.insert_one({"k": k}).inserted_id is not None), time.time())); time.sleep(.02)
+        ws = [WriteConcern(1, j=True), WriteConcern(1), *([WriteConcern("majority")] if flags else [])]; t = [threading.Thread(target=write, args=x, daemon=True) for x in enumerate(ws)]; [x.start() for x in t]; time.sleep(3); stop[0] = True; end = time.time(); [x.join(5) for x in t]
+        check(not any(x.is_alive() for x in t), f"{flags}: a write waits forever"); check(all(got == 39 for _, (got, _), at in last if at > end - 1.5), f"{flags}: writes after the files were gone: {[x[:2] for x in last[-3:]]}")
+        check(not [x for x in last if x[0] != 1 and x[1][0] is True], f"{flags}: confirmed what is on no disk")
+        check(s.alive() and d.c.count_documents({"p": "x" * 500}) == 20000 == len(list(d.c.find({"_id": {"$lt": 20000}}, {"_id": 1}))) and "mongodump" in s.text(), f"{flags}: the data can't be read any more: {s.text()[-300:]}"); s.alive() and s.stop(9); os.unlink(s.dir + ".log")
+    # a damaged document that has been replaced or deleted does not keep the server from starting again, whichever file it was in
+    for at, how in ("first", "replace"), ("newest", "delete"), ("newest", "replace"):
+        s = Server(); d = s.client().t
+        for i in range(0, 60000, 10000): d.c.insert_many([{"_id": j, "p": f"mark{j:06}" + "x" * 1500} for j in range(i, i + 10000)])
+        time.sleep(.5); bad = 1000 if at == "first" else 59000; hit = 0
+        for f in os.listdir(s.dir):
+            if f.endswith(".seg") and (o := open(f"{s.dir}/{f}", "rb").read().find(f"mark{bad:06}".encode())) > 0:
+                with open(f"{s.dir}/{f}", "r+b") as h: h.seek(o); h.write(b"MARK"); hit += 1
+        v = d.command("validate", "c"); check(hit == 1 and not v["valid"] and v["warnings"], f"{at}, {how}: damage goes unseen: {hit} {v['valid']} {v['warnings']}")
+        d.c.replace_one({"_id": bad}, {"p": "new"}) if how == "replace" else d.c.delete_one({"_id": bad}); s.stop(); s.start(); check(s.alive(), f"{at}, {how}: does not start again: {s.text()[-300:]}")
+        if s.alive(): d = s.client().t; v = d.command("validate", "c"); check(v["valid"] and not v["warnings"] and d.c.count_documents({}) == 60000 - (how == "delete"), f"{at}, {how}: {v['valid']} {v['warnings']}"); s.end()
+        else: s.clear()
 
 def users():
     # who restores users with mongorestore stays signed in
@@ -196,7 +226,7 @@ def users():
     c.admin.command({"_mergeAuthzCollections": 1, "tempUsersCollection": "admin.tempusers", "drop": False, "db": ""})
     got = timed(lambda: c.t.x.insert_one({}).acknowledged)[0]; check(got is True, f"signed out after a restore of users: {got}"); s.end()
 
-for name, f in {"answers": answers, "heavy": heavy, "neighbours": neighbours, "cleaner": cleaner, "grow": grow, "files": files, "users": users}.items():
+for name, f in {"answers": answers, "heavy": heavy, "neighbours": neighbours, "cleaner": cleaner, "grow": grow, "files": files, "rescue": rescue, "users": users}.items():
     if wanted and name not in wanted: continue
     before, t = (bad, done), time.time(); servers.clear()
     try: f()

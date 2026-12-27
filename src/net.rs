@@ -599,6 +599,7 @@ impl Loop {
             let late = w.until.is_some_and(|t| t <= now);
             let r = if all || late { self.srv.repl.as_ref().unwrap().settled(&self.srv, &w) } else { None };
             match r {
+                None if self.srv.db.log.gone() => w.fail(&self.srv.db.log.lost(), &mut c.out),
                 None if !late => {
                     c.owes = Some(w);
                     self.owed.push(fd);
@@ -1057,6 +1058,11 @@ impl Loop {
             return;
         }
         let safe = self.srv.db.log.synced();
+        if self.srv.db.log.gone() {
+            // these writes will not get on disk, and their replies say that they are
+            let lost: Vec<usize> = self.parked.iter().copied().filter(|&fd| self.conns[fd].as_ref().is_some_and(|c| c.wait > safe)).collect();
+            lost.into_iter().for_each(|fd| self.close(fd));
+        }
         let mut go = vec![];
         self.parked.retain(|&fd| match &self.conns[fd] {
             Some(c) if c.wait <= safe => {
@@ -1342,6 +1348,9 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
                 if let Some(r) = &srv.repl {
                     r.commit(&srv);
                 }
+                if srv.db.log.gone() {
+                    srv.ring();
+                }
             });
         })?;
     }
@@ -1367,6 +1376,9 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
     for h in hands {
         let x = h.join().unwrap_or_else(|_| Err(io::Error::other("an event loop failed")));
         r = r.and(x);
+    }
+    if let Err(e) = srv.db.mend() {
+        crate::server::say('E', "STORAGE", &format!("cleaning up: {}", e.msg));
     }
     srv.db.log.close();
     srv.db.save_indexes(true);

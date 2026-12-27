@@ -504,6 +504,7 @@ impl Repl {
         let old = std::mem::take(&mut st.others);
         st.others = c.members.iter().map(|m| old.iter().find(|x| x.id == m.id && x.host == m.host).cloned().unwrap_or_else(|| Other::new(m.id, &m.host))).collect();
         self.several.store(c.members.len() > 1, Release);
+        srv.db.log.alone.store(c.members.len() < 2, Relaxed);
         match me {
             Some(_) if was.is_some() => st.me = me,
             Some(_) => self.join(srv, st, me),
@@ -543,6 +544,7 @@ impl Repl {
             st.others = c.members.iter().map(|m| Other::new(m.id, &m.host)).collect();
         }
         self.several.store(c.members.len() > 1, Release);
+        srv.db.log.alone.store(c.members.len() < 2, Relaxed);
         if self.several() {
             self.base.lock().unwrap().get_or_insert_with(|| srv.db.log.snapshot(None).unwrap());
         }

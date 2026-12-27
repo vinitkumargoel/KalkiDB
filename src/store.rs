@@ -15,7 +15,7 @@ use crate::ids::Ids;
 use crate::index::*;
 use crate::spec::Kind;
 use crate::lock::{Lock, Reading, Writing};
-use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place, rec_size};
+use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place, RESTORE, rec_size};
 use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::oplog;
 use crate::rebuild;
@@ -563,7 +563,7 @@ impl Stored {
     fn read(path: &Path) -> io::Result<Stored> {
         let b = std::fs::read(path)?;
         if b.len() < 13 || hash_bytes(7, &b[8..]) != rd64(&b) || validate(&b[8..]).is_err() {
-            return Err(io::Error::other("catalog: the catalog file is damaged"));
+            return Err(io::Error::other(format!("catalog: the catalog file is damaged. {RESTORE}")));
         }
         let mut s = Stored { next: 1, next_local: LOCAL | 1, ..Default::default() };
         s.ts = opt_int(&b[8..], "ts", 0) as u64;
@@ -797,6 +797,11 @@ impl Db {
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
         let lock = lock_dir(dir)?;
         crate::log::readable(Path::new(dir))?;
+        // both put the catalog there last of all
+        let half = [(RESTORING, "restore"), (repair::STAGE, "repair")];
+        if let Some((_, what)) = half.iter().find(|h| Path::new(dir).join(h.0).exists() && !Path::new(dir).join("catalog").exists()) {
+            return Err(io::Error::other(format!("a {what} into this directory was cut short, and its data is not complete. Delete the directory and run the {what} again")));
+        }
         if fail::again() {
             crate::log::settle(Path::new(dir))?;
         }
@@ -813,7 +818,7 @@ impl Db {
         let mut stored = match Stored::read(&from) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if std::fs::read_dir(dir)?.flatten().any(|f| f.path().extension().is_some_and(|x| x == "seg")) {
-                    return Err(bad("the catalog file is missing but data files exist"));
+                    return Err(bad(&format!("the catalog file is missing but data files exist. {RESTORE}")));
                 }
                 Stored { next: 1, next_local: LOCAL | 1, ..Default::default() }
             }
@@ -1521,7 +1526,15 @@ impl Db {
         fail::check()?;
         if gate::shut() { Ok(()) } else { gate::free(|| self.tidy_up()) }
     }
+    /// The same for a server that stops, if it has damage: once nothing uses that any more it can go, and else would keep the server
+    /// from starting again.
+    pub fn mend(&self) -> Res<()> {
+        if self.hurt.lock().unwrap().is_empty() { Ok(()) } else { self.tidy() }
+    }
     fn tidy_up(&self) -> Res<()> {
+        if self.log.gone() {
+            return Ok(());
+        }
         let gone: Vec<Arc<Coll>> = {
             let oldest = self.log.oldest();
             self.moved.lock().unwrap().retain(|m| m.1 > oldest);
@@ -1566,6 +1579,9 @@ impl Db {
         let mut stuck = self.stuck.lock().unwrap();
         if accounted || self.dropped.lock().unwrap().is_empty() {
             stuck.clear();
+        }
+        if !self.log.replicated() && self.healed(self.log.active_slot()) == Some(true) {
+            self.log.turn()?;
         }
         while let Some(slot) = self.victim(&stuck) {
             if !self.clean(slot)? {
@@ -1754,6 +1770,24 @@ impl Db {
         let (seq, live) = (s.seq.load(Relaxed), s.live.load(Relaxed));
         self.hurt.lock().unwrap().iter().find(|h| h.seq == seq).map(|h| h.live != live || h.oldest != self.is_oldest(seq))
     }
+    /// Someone has come upon a damaged record.
+    pub fn found_hurt(&self, off: u64) {
+        let s = self.log.info(off);
+        let seq = s.seq.load(Relaxed);
+        if !self.hurt.lock().unwrap().iter().any(|h| h.seq == seq) {
+            self.keep_hurt(off, Hurt { seq, live: s.live.load(Acquire), oldest: self.is_oldest(seq) });
+        }
+    }
+    /// What is to be said of damage that nothing may use any more, but that is still in the files.
+    pub fn still_hurt(&self) -> Option<String> {
+        let n = self.hurt.lock().unwrap().len();
+        let then = if self.log.replicated() {
+            "In a replica set, stop this member, empty its folder and start it again, or else save the data with --repairTo <new directory>"
+        } else {
+            "Once the documents concerned are replaced or deleted, the server removes them within seconds, and this warning goes away"
+        };
+        (n > 0).then(|| format!("{n} data files have damaged records, and the server does not start again before those are gone. {then}. The log says which they are"))
+    }
     /// Remembers that a segment has a damaged record at `off`, and tells the operator the first time.
     fn keep_hurt(&self, off: u64, h: Hurt) {
         let mut all = self.hurt.lock().unwrap();
@@ -1763,8 +1797,12 @@ impl Db {
         all.push(h);
         drop(all);
         if !known {
-            let way = if live { "the document is replaced or deleted, or " } else { "" };
-            let msg = format!("{} The cleaner leaves the file as it is. The server will not start again from these files until {way}the data is repaired with --repairTo <new directory>", self.told(off));
+            let way = match live {
+                _ if self.log.replicated() => "as long as it is there. Empty this member's folder and let it copy the data from the others, or save what can be read with --repairTo <new directory>",
+                true => "until the document is replaced or deleted, after which the file is removed within seconds, or the data is repaired with --repairTo <new directory>",
+                false => "until the data is repaired with --repairTo <new directory>",
+            };
+            let msg = format!("{} The cleaner leaves the file as it is. The server will not start again from these files {way}", self.told(off));
             crate::server::say('E', "STORAGE", &msg);
         }
     }
@@ -1786,6 +1824,8 @@ fn readable_id(doc: &[u8]) -> Option<String> {
     validate(doc).ok()?;
     get(doc, b"_id").map(|e| crate::expr::json(&e))
 }
+/// Where `sandpiperdb restore` puts a new directory together, inside itself.
+pub const RESTORING: &str = "restoring";
 /// Catalogs from before the newest one, by optime.
 pub fn older_catalogs(dir: impl AsRef<Path>) -> io::Result<Vec<(u64, PathBuf)>> {
     let of = |p: PathBuf| Some((u64::from_str_radix(p.file_name()?.to_str()?.strip_prefix("catalog-")?, 16).ok()?, p));

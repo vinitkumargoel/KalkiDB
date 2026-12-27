@@ -6,6 +6,8 @@ use crate::log::{Bad, Found, Salvage};
 
 /// The report's file in the new directory.
 pub const REPORT: &str = "repair.txt";
+/// Is in the new directory until everything else is.
+pub const STAGE: &str = "repairing";
 
 /// What a repair came to.
 pub struct Outcome {
@@ -152,9 +154,13 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     // first of all, since the catalog may be newer too
     crate::log::readable(from)?;
     std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(to)?;
+    if to.join(STAGE).exists() {
+        return no(format!("{} is left over from a repair that was cut short: delete it first", to.display()));
+    }
     if std::fs::read_dir(to)?.next().is_some() {
         return no(format!("{}: the new directory must be empty", to.display()));
     }
+    write_whole(&to.join(STAGE), &[b"This repair has not finished\n"])?;
     let own = lock_dir(to.to_str().unwrap_or_default())?;
     let (mut lost, mut notes) = (vec![], vec![]);
     let (mut stored, named) = names(from, &mut notes, &mut lost)?;
@@ -339,6 +345,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     let sum = hash_bytes(7, &o[8..]);
     o[..8].copy_from_slice(&sum.to_le_bytes());
     write_whole(&to.join("catalog"), &[&o])?;
+    std::fs::remove_file(to.join(STAGE))?;
 
     tell("opening the copy to check it");
     drop(own);
