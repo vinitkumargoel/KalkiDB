@@ -1,0 +1,30 @@
+# SandpiperDB in production on one machine. docs/docker.md explains it.
+services:
+  sandpiperdb:
+    image: ghcr.io/vinitkumargoel/sandpiperdb:0.1.0
+    container_name: sandpiperdb
+    restart: unless-stopped
+    command: ["--dashboard", "0.0.0.0:28017"]
+    environment:
+      SANDPIPERDB_ROOT_USERNAME: admin
+      SANDPIPERDB_ROOT_PASSWORD_FILE: /run/secrets/sandpiperdb-password
+    secrets: [sandpiperdb-password]
+    ports: # this machine only: other containers use sandpiperdb:27017
+      - 127.0.0.1:27017:27017
+      - 127.0.0.1:28017:28017
+    volumes:
+      - data:/data
+    mem_limit: 1g # indexes have to fit in three quarters of it
+    stop_grace_period: 1m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: # the server does not rotate its log
+      driver: local
+      options: { max-size: 20m, max-file: "5" }
+volumes:
+  data:
+    name: sandpiperdb-data
+secrets:
+  sandpiperdb-password:
+    file: ./sandpiperdb-password

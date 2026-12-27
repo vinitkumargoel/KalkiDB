@@ -11,7 +11,8 @@
 #include <time.h>
 #include "sandpiperdb.h"
 
-#define MOST_THREADS 128
+#define MOST_THREADS 128 // that work at the same time
+#define MOST_WAITS 512   // threads that wait for the next change of a stream or a capped collection
 #define LARGE (256 << 10) // more bytes than this are not written by the thread of the program
 enum { OPEN, CALL, FLUSH, CLOSE };
 
@@ -39,8 +40,16 @@ static void done(Job *j) { leave(j->h); drop(j->env); sandpiperdb_reply_free(&j-
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t more = PTHREAD_COND_INITIALIZER;
-static Job *first, **last = &first;
+// The jobs in [1] may wait for hours, so they never have the threads that the others need.
+typedef struct { Job *first, **last; int running, most; } Line;
+static Line lines[2] = {{NULL, &lines[0].first, 0, MOST_THREADS}, {NULL, &lines[1].first, 0, MOST_WAITS}};
 static int threads, idle, waiting;
+// Does this command wait for something to come?
+static int waits(Job *j) { return j->kind == CALL && j->length > 13 && !memcmp(j->data + 4, "\x12getMore", 9); }
+static Line *next(void) {
+  for (Line *l = lines; l < lines + 2; l++) if (l->first && l->running < l->most) return l;
+  return NULL;
+}
 
 static const uint8_t ping[] = "\x1e\0\0\0\x10ping\0\1\0\0\0\x02$db\0\6\0\0\0admin\0"; // the last zero is that of the string
 
@@ -68,12 +77,14 @@ static void *worker(void *_) {
     struct timespec t; clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += 10;
     int late = 0;
     idle++;
-    while (!first && !late) late = pthread_cond_timedwait(&more, &lock, &t);
+    Line *l;
+    while (!(l = next()) && !late) late = pthread_cond_timedwait(&more, &lock, &t);
     idle--;
-    if (!first) break;
-    Job *j = first; if (!(first = j->next)) last = &first;
-    waiting--;
+    if (!l) break;
+    Job *j = l->first; if (!(l->first = j->next)) l->last = &l->first;
+    waiting--; l->running++;
     pthread_mutex_unlock(&lock); work(j); pthread_mutex_lock(&lock);
+    l->running--;
   }
   threads--;
   pthread_mutex_unlock(&lock);
@@ -81,8 +92,9 @@ static void *worker(void *_) {
 }
 static void give(Job *j) {
   pthread_mutex_lock(&lock);
-  j->next = NULL; *last = j; last = &j->next; waiting++;
-  if (waiting > idle && threads < MOST_THREADS) {
+  Line *l = &lines[waits(j)];
+  j->next = NULL; *l->last = j; l->last = &j->next; waiting++;
+  if (waiting > idle && l->running < l->most && threads < MOST_THREADS + MOST_WAITS) {
     sigset_t all, was; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &was);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 512 << 10);
     pthread_t t; if (!pthread_create(&t, &a, worker, NULL)) threads++;

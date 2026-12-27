@@ -29,7 +29,7 @@ one branch per command for all of this and no memory.
 - A filter on the shard key goes to the shards that can have matches, everything else to all of them. Sorted answers are merged as they
   come in; `skip` and `limit` are done at the router, which asks each shard for no more than it needs.
 - **Pipelines** are cut in two: stages that look at one document at a time, `$sort`, `$limit`, `$geoNear` and the first half of `$group` run on the
-  shards, the rest at the router. If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`,
+  shards, the rest at the router. A `$limit` behind `$project`, `$set`, `$unset`, `$replaceRoot` or `$lookup` reaches the shards too. If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`,
   `$graphLookup` and `$unionWith` reach any collection, sharded or not.
   A `$lookup` at the router asks the shards for each document, but only once in a batch for documents with the same key and the same `let` variables.
   It keeps up to 1 MB of answers for this; when they are more, it starts over. So what others write while a batch is made may be missed for a key that came

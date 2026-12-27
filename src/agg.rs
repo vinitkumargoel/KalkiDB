@@ -1464,6 +1464,10 @@ fn scripts(m: &M) -> bool {
 
 /// How many documents to get ready: every one.
 const ALL: usize = usize::MAX;
+/// How much a change stream reads ahead at once.
+const STEP: usize = 1 << 20;
+/// What a waiting cursor may keep of the memory for its results without a look at how much of it is in use.
+const KEPT: usize = 64 << 10;
 impl Agg {
     /// Runs stages over what comes out of the log.
     pub fn follow(tap: Tap, mut stages: Vec<Stage>) -> Res<Agg> {
@@ -1657,8 +1661,10 @@ impl Agg {
             pipe.may_spill();
         }
         let target = pipe.out.n.saturating_add(want);
-        // a batch is 16 MB at most, so there is no point in holding much more
-        let more = move |o: &Out| o.n < target && (want == ALL || o.buf.len() < MAX_DOC);
+        // a batch is 16 MB at most, so there is no point in holding much more. What a batch leaves stays with the cursor, and
+        // streams wait for long, so theirs is filled in small steps.
+        let most = if tap.is_some() { STEP } else { MAX_DOC };
+        let more = move |o: &Out| o.n < target && (want == ALL || o.buf.len() < most);
         let mut end = true;
         if !input.is_empty() {
             let docs = std::mem::take(input);
@@ -1745,6 +1751,16 @@ impl Agg {
         }
         Ok(())
     }
+    /// Gives back what the results so far took, before the cursor waits for its client.
+    pub fn rest(&mut self) {
+        self.pipe.ops.iter().for_each(|o| o.s.rest());
+        let out = &mut self.pipe.out;
+        if out.buf.capacity() > KEPT && self.pos > out.buf.len() / 2 {
+            out.buf = out.buf.split_off(self.pos);
+            self.pos = 0;
+            let _ = out.mem.set(out.buf.len()); // it only gets less
+        }
+    }
     /// The next result, or None at the end.
     pub fn next(&mut self, env: &mut Env, ahead: usize) -> Res<Option<&[u8]>> {
         self.dry = false;
@@ -1758,7 +1774,7 @@ impl Agg {
             self.pipe.out.buf.clear();
             self.pipe.out.mem.set(0)?;
             self.pos = 0;
-            self.fill(env, ahead.max(1))?;
+            self.fill(env, ahead.clamp(1, ALL - 1))?; // ALL would read on for as long as there is something
         }
         let d = &self.pipe.out.buf[self.pos..];
         let d = &d[..rd32(d) as usize];
@@ -1823,10 +1839,6 @@ impl Agg {
                 return Ok(());
             }
         }
-    }
-    /// The client has its batch and may not ask for the next one for long.
-    pub fn rest(&self) {
-        self.pipe.ops.iter().for_each(|o| o.s.rest());
     }
     /// True when nothing is left to give.
     pub fn finished(&self) -> bool {
