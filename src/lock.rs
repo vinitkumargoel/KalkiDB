@@ -119,6 +119,10 @@ impl<T> Lock<T> {
     pub fn read(&self, limit: Option<Duration>) -> Option<Reading<'_, T>> {
         (self.enter() || self.wait(Self::enter, &self.readers, &self.read_call, limit)).then(|| Reading(self))
     }
+    /// Reads if that is possible at once.
+    pub fn glance(&self) -> Option<Reading<'_, T>> {
+        self.enter().then(|| Reading(self))
+    }
     #[inline]
     pub fn write(&self, limit: Option<Duration>) -> Option<Writing<'_, T>> {
         (self.seize() || self.wait(Self::seize, &self.writers, &self.write_call, limit)).then(|| {

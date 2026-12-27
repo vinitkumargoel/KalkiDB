@@ -445,6 +445,7 @@ impl Repl {
             }
             // up to its own end this member now has the same records as the other
             self.committed(srv, (opt_int(&d, "safe", 0) as u64).min(db.log.last().ts));
+            srv.wrote();
         }
         Ok(())
     }
@@ -472,7 +473,7 @@ impl Repl {
             self.news.notify_all();
         }
         drop(st);
-        srv.ring();
+        srv.wrote();
     }
 
     // ---- going back ----

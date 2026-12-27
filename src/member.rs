@@ -407,15 +407,14 @@ impl Repl {
             self.committed(srv, ts);
         }
     }
-    /// Everything up to ts is on a majority.
+    /// Everything up to ts is on a majority. Call `wrote` once no lock is held.
     pub fn committed(&self, srv: &Server, ts: u64) {
-        if srv.db.committed.fetch_max(ts, AcqRel) < ts {
+        if srv.db.committed.fetch_max(ts, SeqCst) < ts {
             // what a majority has stays readable while newer writes come in
             let mut base = self.base.lock().unwrap();
             if let Some(s) = srv.db.log.snapshot(Some(srv.db.committed.load(Acquire))) {
                 *base = Some(s);
             }
-            srv.ring();
         }
     }
     /// Has a write got as far as its concern asks? None: not yet.
@@ -553,6 +552,8 @@ pub fn heartbeat(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     r.describe(cx.srv, &st, theirs.filter(|t| t.0 != -2), o);
     if theirs.is_some() {
         r.advance(cx.srv, &st);
+        drop(st);
+        cx.srv.wrote();
     }
     Ok(())
 }
@@ -629,6 +630,6 @@ pub fn update_position(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     r.advance(cx.srv, &st);
     r.tell(&mut st);
     drop(st);
-    cx.srv.ring();
+    cx.srv.wrote();
     Ok(())
 }

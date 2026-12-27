@@ -30,6 +30,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
 | `tests/spill.py` | sorts too large for memory must answer what Python's sort does, and leave nothing on disk |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
+| `tests/streams.py` | many change streams that wait must be told of exactly what concerns them, and soon, while writers drop, rename and commit; also with three members, or `--on cluster` while chunks move |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |
 | `tests/drivers/run.py` | the same program with eight of MongoDB's drivers and mongoose, and with old versions of three of them ([more](../tests/drivers/README.md)) |

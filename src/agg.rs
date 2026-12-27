@@ -1085,6 +1085,10 @@ impl Agg {
             _ => false,
         }
     }
+    /// The place where something has to happen before there is more, if it is a change stream.
+    pub fn watches(&self) -> Option<(&str, u64)> {
+        if let Some(Tap::Stream(s)) = &self.tap { s.watches() } else { None }
+    }
     /// Is an empty batch news for the router that waits for it?
     pub fn tells(&mut self, sent: bool) -> bool {
         if let Some(Tap::Stream(s)) = &mut self.tap { s.tells(sent) } else { false }

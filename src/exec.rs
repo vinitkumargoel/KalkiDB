@@ -1228,6 +1228,10 @@ impl Cursor {
     pub fn follows(&self) -> bool {
         self.scan.tail
     }
+    /// The collection and the version of its data that a cursor which waits for more has come to.
+    pub fn stands(&self) -> Option<(Arc<Coll>, u64)> {
+        self.scan.tail.then(|| Some((self.c.clone(), self.c.version()?))).flatten()
+    }
     /// An index gives a snapshot in order only as long as no record differs from its newest version.
     fn order_seen(&mut self, db: &Db, v: &View, run: &mut Run) -> Res<()> {
         let c = self.c.clone();

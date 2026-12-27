@@ -39,7 +39,10 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - A change stream walks the same log up to the commit point. A resume token holds the optime and the place within its transaction, so it stays
   good across restarts and on other members, for as long as the log goes back.
 - An update records which paths its operators wrote to, so that `updateDescription` names them as MongoDB does.
-- A reader that waits costs nothing until a write arrives: its connection sleeps, and the write that makes something safe rings it.
+- A reader that waits costs nothing until a write arrives: its connection sleeps, and the write that makes something safe rings it. New records are read
+  once for all change streams (`src/news.rs`), and only those look that a record may concern: by its collection or database, or all of them after a change of the
+  catalog. The place and the resume token of the others move on when their wait ends. Tailable cursors look when their collection has changed.
+- Whoever waits for something else looks after every write: tailable readers of the oplog, and on the servers of a sharded cluster the change streams of routers.
 - Record numbers in capped collections only go up (and begin again at 0 after 4 billion), so a tailable cursor's place is the last number it saw.
 
 ## Replication

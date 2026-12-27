@@ -259,6 +259,8 @@ pub struct Log {
     base: *mut u8,
     tail: Apart<Mutex<Tail>>,
     pub segs: Box<[SegInfo]>,
+    /// The sequence number of the newest segment, times SLOTS, and its slot.
+    newest: AtomicU64,
     /// Half of the machine's memory: up to here the documents are taken to fit in the file cache.
     roomy: u64,
     /// Total bytes ever appended, how many of them the files have, and how many are on disk.
@@ -379,6 +381,7 @@ impl Log {
             base: base.cast(),
             tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0 })),
             segs,
+            newest: AtomicU64::new(0),
             written: Apart(AtomicU64::new(0)),
             pushed: Apart(AtomicU64::new(0)),
             push_lock: Mutex::new(()),
@@ -558,6 +561,7 @@ impl Log {
         t.free = (0..t.next_slot).filter(|&i| !taken[i]).map(|i| i as u32).collect();
         if let Some((slot, seq, pos, file)) = last {
             (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, pos, Arc::new(file));
+            log.newest.store(seq * SLOTS as u64 + slot as u64, Relaxed);
             t.file.sync_all()?;
             // the window starts at the chunk the next record goes to, with what the file has of it
             let from = pos / CHUNK * CHUNK;
@@ -1002,6 +1006,7 @@ impl Log {
         i.live.store(0, Relaxed);
         i.tomb.store(0, Relaxed);
         i.seq.store(t.seq + 1, Release);
+        self.newest.store((t.seq + 1) * SLOTS as u64 + slot as u64, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, SHDR, file, true);
         (t.window, t.pushed) = (CHUNK, SHDR);
         Ok(())
@@ -1186,7 +1191,15 @@ impl Log {
     /// Copies the records from `at` on into `f`, in the order they were written, until it says stop or the log ends. `at` is a
     /// segment's sequence number and a position in it, and is moved on. Hold `reading` meanwhile. False: the place is gone.
     pub fn walk(&self, at: &mut (u64, u64), f: &mut dyn FnMut(u64, &Rec) -> bool) -> bool {
-        let find = |seq: u64| self.segs.iter().position(|s| s.seq.load(Acquire) == seq);
+        // most readers are at the end: only others look through all slots
+        let find = |seq: u64| {
+            let new = self.newest.load(Acquire);
+            match new / SLOTS as u64 {
+                n if n == seq && n > 0 => Some((new % SLOTS as u64) as usize),
+                n if n < seq => None,
+                _ => self.segs.iter().position(|s| s.seq.load(Acquire) == seq),
+            }
+        };
         let Some(mut slot) = find(at.0) else { return false };
         loop {
             // the segment after this one is looked for first: once it is there, this one no longer grows
@@ -1215,7 +1228,7 @@ impl Log {
         }
     }
     fn newest_seq(&self) -> u64 {
-        self.segs.iter().map(|s| s.seq.load(Acquire)).max().unwrap_or(0)
+        self.newest.load(Acquire) / SLOTS as u64
     }
     /// Where to start walking to meet every record newer than `ts`: a place at or before the first of them.
     pub fn seek(&self, ts: u64) -> (u64, u64) {
@@ -1333,6 +1346,13 @@ mod tests {
         drop(log);
         let (log, after) = open();
         assert_eq!((before, after), (2, 3));
+        // who reads on finds the second segment from the first, and nothing at the end
+        let walk = |mut at| {
+            let mut n = 0;
+            assert!(log.walk(&mut at, &mut |_, _| (n += 1, true).1));
+            (n, at)
+        };
+        assert_eq!((walk(log.first_of(1)), walk(log.here())), ((3, log.here()), (0, log.here())));
         drop(log);
         std::fs::remove_dir_all(&dir).unwrap();
     }
