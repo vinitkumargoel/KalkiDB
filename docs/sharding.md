@@ -48,10 +48,15 @@ one branch per command for all of this and no memory.
 3. When little is left, writes to the chunk are held back at the old shard, the last changes and the records of retryable writes come over, and then reads
    are held back as well.
 4. The config servers commit, and everyone goes on with the new version.
-5. The old shard deletes its copy after `orphanCleanupDelaySecs`, and not before the queries that began earlier have ended.
+5. The old shard deletes its copy after `orphanCleanupDelaySecs`, and not before the queries that began earlier have ended. What waits to be
+   deleted is noted with the collection's id, so a new name changes nothing about it.
 
 If anyone in this fails, the change is undone simply because it was not committed: who takes over asks, and clears away what was copied. A shard key is
 changed in the same way (`reshardCollection`), with the copies going to a new collection that then takes the name.
+
+What was decided about whole collections (a new shard key, a new name, a drop) is noted by the config servers in the same commit, and then carried out on every
+shard. If a shard can't be reached for that, whoever is primary goes on trying. Nothing else changes the collection before it is done, as that shard still
+has the old one under the name.
 
 The **balancer** is a thread at the primary of the config servers. It empties shards that are to be removed, brings chunks to the shards of their zones,
 and evens out sizes. `balancerStart`, `balancerStop`, the active window and the chunk size work as in MongoDB.

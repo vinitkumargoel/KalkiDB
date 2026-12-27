@@ -672,6 +672,45 @@ def another_change_before_the_last_is_carried_out(cx):
     return bad
 
 
+@test("Sharding")
+def a_new_name_after_a_move(cx):
+    """A collection is renamed while a shard still has documents that have moved away. They are not seen under the new name, nor after
+    another rename, and are cleaned up in the end. A new collection of the old name is left alone."""
+    rs, bad, n = cx.sharded(), [], 100
+    c = rs.client(w="majority")
+    for wait in (0, 0.3, 0.9):
+        a, b, d = (f"{x}{int(wait * 10)}" for x in "abd")
+        rs.admin({"shardCollection": f"app.{a}", "key": {"k": 1}})
+        rs.admin({"split": f"app.{a}", "middle": {"k": n // 2}})
+        c.app[a].insert_many([{"_id": i, "k": i} for i in range(n)])
+        chunk = c.config.chunks.find_one({"uuid": c.config.collections.find_one({"_id": f"app.{a}"})["uuid"]})
+        rs.admin({"moveChunk": f"app.{a}", "find": {"k": n}, "to": "shard1" if chunk["shard"] == "shard0" else "shard0"})
+        opened = c.app[a].find({}, batch_size=2)
+        next(opened)
+        time.sleep(wait)
+        for old, new in ((a, b), (b, d)):
+            c.app[old].rename(new)
+            c.app[old].insert_many([{"_id": i, "k": i} for i in range(n)])
+            end = time.time() + (0.5 if new == b else 4)
+            while time.time() < end and not bad:
+                for x in (new, old):
+                    got = [len(list(c.app[x].find())), c.app[x].count_documents({}), c.app[x].count_documents({"k": {"$gte": n // 2}}) * 2]
+                    if got != [n] * 3:
+                        bad.append(f"renamed {wait} s after the move, {x} shows {got} documents, not {n}")
+                time.sleep(0.05)
+        try:
+            opened.close()
+        except PyMongoError:
+            pass
+        end, there = time.time() + 15, None
+        while time.time() < end and there != n:
+            there = sum(len(list(r.primary().client().app[d].find())) for r in rs.sets[:2])
+            time.sleep(0.2)
+        if there != n:
+            bad.append(f"the shards still have {there} documents of {d}, not {n}")
+    return bad
+
+
 @test("$out", "Aggregation stages")
 def results_cut_short_by_a_failover(cx):
     """$out and $merge, asked at a primary or a secondary, while the primary dies or steps down. $out leaves the old collection or the new one."""
