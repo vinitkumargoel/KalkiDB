@@ -29,12 +29,14 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
 | `tests/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |
+| `tests/upgrade.py` | another version opens the same data, and then the first one again: documents, indexes, users, the oplog, resume tokens and repeated writes, also after kills, with old backups, and with three members that change one by one. `--kept` does it with the data in `tests/versions/`, which each version has left |
 | `tests/faults.py` | faults that once hid damage, lost confirmed writes or kept a server from starting: damaged records, a catalog or a segment that was not flushed, unreadable pages, memory running out, a first copy that never ended |
 | `tests/expire.py` | expired documents (TTL) must go, and only they, while other work, transactions and a shutdown go on |
 | `tests/sweep.py` | makes every system call on the database directory fail in turn (`sweep.c`), once and for good, and checks after a restart that what was confirmed is there and what was refused is not |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
+| `tests/snapscan.py` | random reads in transactions, of snapshots and with open cursors, while others write: they must find what a simple model holds |
 | `tests/planscan.py` | matches that are few or many, spread out or all at one end of the order asked for: which index is used may change how much is read, never the answer, and `explain` must show that little is read |
 | `tests/skipscan.py` | filters on later fields of an index only: hopping from one value of the first field to the next must find what a scan finds, in the right order, also while others write |
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
@@ -58,7 +60,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 ## Checks on every change
 
 GitHub runs [these](../.github/workflows/checks.yml) for each pull request and each change to `main`: `cargo test --workspace`, `tests/sweep.py`, `tests/disk.py`
-with `fail` and `damage`, and a minute of `tests/crash.py`. Changes to the Docker image are also [built and tested](../.github/workflows/image.yml) with `tests/image.py`. The other tests need MongoDB, hours or root, so run those that fit your change yourself.
+with `fail` and `damage`, a minute of `tests/crash.py`, and `tests/upgrade.py --kept`. Changes to the Docker image are also [built and tested](../.github/workflows/image.yml) with `tests/image.py`. The other tests need MongoDB, hours or root, so run those that fit your change yourself.
 
 To run the sweep, which takes about five minutes on four cores:
 
@@ -67,6 +69,8 @@ cargo build --features tiny-segments
 cc -shared -fPIC -O2 -o target/sweep.so tests/sweep.c -ldl
 python3 tests/sweep.py target/debug/sandpiperdb target/sweep.so 21000
 ```
+
+A build with `tiny-segments` also says of one document in 16 that it is not in memory, so that all tests try what happens while the disk is read.
 
 It prints each failure that broke a promise in a form that repeats it alone. `new` is the situation it happened in:
 

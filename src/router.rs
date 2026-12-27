@@ -301,6 +301,8 @@ struct Arm {
     host: String,
     id: i64,
     buf: Vec<u8>,
+    /// How many documents came in the last batch.
+    n: usize,
     pos: usize,
     key: Vec<u8>,
 }
@@ -362,8 +364,13 @@ impl Arm {
         }
         self.id = opt_int(c, "id", 0);
         self.buf.clear();
-        self.pos = 0;
-        get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()).for_each(|e| self.buf.extend_from_slice(e.v));
+        (self.n, self.pos) = (0, 0);
+        for e in get(c, b"nextBatch").or_else(|| get(c, b"firstBatch")).iter().flat_map(|a| a.items()) {
+            self.buf.extend_from_slice(e.v);
+            self.n += 1;
+        }
+        // not the room that larger batches before it took
+        self.buf.shrink_to(2 * self.buf.len());
         self.rekey(sort)
     }
     fn rekey(&mut self, sort: &By) -> Res<()> {
@@ -425,9 +432,13 @@ impl Merge {
     }
     /// Asks those that have nothing left here for their next batches, all at once.
     fn fetch(&mut self, n: usize, wait: Option<i64>) -> Res<()> {
-        let body = |id: i64| {
+        // what is skipped comes in larger batches, as far as they stay small
+        const ROOM: usize = 256 << 10;
+        let share = self.skip as usize / self.arms.iter().filter(|a| a.id != 0).count().max(1);
+        let body = |a: &Arm| {
+            let n = n.max(n.saturating_add(share).min(ROOM * a.n / a.buf.len().max(1)));
             doc(|o| {
-                o.i64("getMore", id);
+                o.i64("getMore", a.id);
                 o.str("collection", &self.coll);
                 if n < 100_000 {
                     o.i64("batchSize", n as i64);
@@ -443,7 +454,7 @@ impl Merge {
                 put_common(o, &self.db);
             })
         };
-        let sent: Vec<(usize, Res<mesh::Sent>)> = self.arms.iter().enumerate().filter(|(_, a)| a.id != 0 && a.head().is_none()).map(|(i, a)| (i, a.set.send(&a.host, &body(a.id), &[]))).collect();
+        let sent: Vec<(usize, Res<mesh::Sent>)> = self.arms.iter().enumerate().filter(|(_, a)| a.id != 0 && a.head().is_none()).map(|(i, a)| (i, a.set.send(&a.host, &body(a), &[]))).collect();
         for (i, s) in sent {
             let d = match s.and_then(|s| s.answer(LONG)).and_then(mesh::good) {
                 Ok(d) => d,
@@ -681,7 +692,7 @@ fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: impl Into<By>, skip: i64, limit:
                 if let Some((db, coll)) = opt_str(c, "ns").and_then(|n| n.split_once('.')) {
                     (g.db, g.coll) = (db.into(), coll.into());
                 }
-                let mut a = Arm { set, host, id: 0, buf: vec![], pos: 0, key: vec![] };
+                let mut a = Arm { set, host, id: 0, buf: vec![], n: 0, pos: 0, key: vec![] };
                 a.load(&d, &g.sort)?;
                 g.arms.push(a);
             }
@@ -1066,6 +1077,20 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
         _ => Ok((there, vec![], parsed(db, coll, &p[i..])?)),
     }
 }
+/// A $project of the fields that a $group here reads, where the shards would send whole documents. Of any other stage the order
+/// of the fields could show.
+fn needed(there: &[Vec<u8>], sort: &SortSpec, here: &[Stage]) -> Option<Vec<u8>> {
+    if !matches!(here.first(), Some(Stage::Group(..))) || there.last().is_some_and(|s| matches!(stage_of(s).0, "$group" | "$count")) {
+        return None;
+    }
+    let mut v = crate::optimize::wanted(here)?;
+    v.extend(sort.iter().map(|s| s.0.s.split('.').next().unwrap_or_default().to_string()));
+    v.push("_id".into()); // without any field it would be an exclusion
+    v.sort();
+    v.dedup();
+    // what a sort by $meta is called
+    (!v.iter().any(|n| n.starts_with(['\0', '$']))).then(|| doc(|o| o.doc("$project", &doc(|o| v.iter().for_each(|n| o.i32(n, 1))))))
+}
 /// A $group as one that each shard does and one that puts their groups together.
 fn halves(name: &str, arg: &El) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
     let one = |o: &mut Vec<u8>, f: &str, op: &str, e: &El| {
@@ -1270,6 +1295,10 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
         return Ok(Agg::over(vec![], here).leading(true));
     }
     there.extend(most(&here).map(|n| doc(|o| o.i64("$limit", n))));
+    // an index alone, which has null for missing fields, answers for no sharded collection
+    if r.sharded().is_some() {
+        there.extend(needed(&there, &sort, &here));
+    }
     let b = body(&there);
     let g = open(m, &to.iter().map(|s| (&s[..], b.clone())).collect::<Vec<_>>(), By { sort, near: None, asks }, 0, 0, false)?;
     // MongoDB has a shard do the last half of these, which orders the fields of the answer in another way
@@ -1379,7 +1408,7 @@ impl<'a> R<'a, '_> {
             }
             all.push(d);
         }
-        let mut r = write(self.cx, &ns, act, &all, 0)?;
+        let mut r = write(self.cx, &ns, act, &all, 0, false)?;
         // a shard that went away has ended the transaction, not only this statement: drivers begin again when the command says so
         if self.in_txn() {
             if let Some(i) = r.errors.iter().position(|e| crate::across::transient(e.1.code)) {
@@ -1461,9 +1490,11 @@ fn have_db(m: &Mesh, ns: &str) -> Res<()> {
         )
         .map(|_| ())
 }
-/// Carries out statements, of which the first is number `from` in its command.
-pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res<Outcome> {
+/// Carries out statements, of which the first is number `from` in its command. `each`: none of them is for many documents, and
+/// what fails as a whole fails for each of them, so that what else was done still counts.
+pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: bool) -> Res<Outcome> {
     let m = cx.srv.mesh.as_ref().unwrap();
+    let each = each && !across::on(); // a transaction ends with it instead
     let ordered = cx.ordered();
     let mut out = Outcome::default();
     let mut todo: std::collections::VecDeque<(usize, std::borrow::Cow<[u8]>)> = Default::default();
@@ -1487,7 +1518,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
         }
     }
     let makes = act == Act::Insert || all.iter().any(|s| opt_bool(s, "upsert", false));
-    if makes {
+    if makes && !each {
         have_db(m, ns)?;
     }
     let retry = get(cx.body, b"txnNumber").is_some() && get(cx.body, b"autocommit").is_none();
@@ -1505,15 +1536,22 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
     let mut done: std::collections::HashMap<usize, Vec<String>> = Default::default();
     while !todo.is_empty() {
         work::look()?;
-        let r = route(m, ns)?;
+        let r = route(m, ns).and_then(|r| match r.home {
+            None if makes && Instant::now() > end => err(26, format!("the database of {ns} is dropped again and again")),
+            None if makes => have_db(m, ns).map(|_| r), // it was dropped since this command began
+            _ => Ok(r),
+        });
+        let r = match r {
+            Err(e) if each && !cmd::ends_all(&e) => {
+                out.errors.extend(todo.iter().take(if ordered { 1 } else { usize::MAX }).map(|t| (from + t.0, e.clone())));
+                break;
+            }
+            r => r?,
+        };
         if r.home.is_none() {
             if !makes {
                 break; // there is nothing to change
             }
-            if Instant::now() > end {
-                return err(26, format!("the database of {ns} is dropped again and again"));
-            }
-            have_db(m, ns)?; // it was dropped since this command began
             continue;
         }
         let aim = |s: &[u8]| match r.sharded() {
@@ -1593,8 +1631,8 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                     continue;
                 }
                 // a transaction is over when a shard is gone, whichever statement met it: the client has to be told so
-                Err(e) if mesh::lost(e.code) && (across::on() || sent_nothing(&lots, &out)) => return Err(labelled(e, retry)),
-                Err(e) if mesh::lost(e.code) => {
+                Err(e) if mesh::lost(e.code) && (across::on() || !each && sent_nothing(&lots, &out)) => return Err(labelled(e, retry)),
+                Err(e) if mesh::lost(e.code) || each && !cmd::ends_all(&e) => {
                     for &k in ks {
                         out.errors.push((from + todo[k].0, e.clone()));
                         gone.push(k);
@@ -1639,7 +1677,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                 Ok(()) => gone.push(k),
                 Err(e) if again(e.code) && Instant::now() < end => stale = true,
                 Err(e) if retry && (mesh::lost(e.code) || mesh::deposed(e.code)) && Instant::now() < end => stale = true,
-                Err(e) if cmd::ends_all(&e) || mesh::lost(e.code) || across::on() && across::transient(e.code) => return Err(labelled(e, retry)),
+                Err(e) if cmd::ends_all(&e) || !each && (mesh::lost(e.code) || across::on() && across::transient(e.code)) => return Err(labelled(e, retry)),
                 Err(e) => {
                     out.errors.push((from + i, e));
                     gone.push(k);
@@ -1652,7 +1690,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                 out.errors.push((at, Err { code: 72, msg: e.msg, extra: vec![] }));
                 continue;
             }
-            match re_home(cx, m, ns, retry, act.names().0, all[0], &e) {
+            match re_home(cx, m, ns, retry.then(|| cx.stmt(at)), act.names().0, all[0], &e) {
                 Ok(_) => (out.n, out.modified) = (1, 1),
                 Err(e) if again(e.code) && !across::on() && Instant::now() < end => {
                     stale = true;
@@ -1683,7 +1721,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
             continue;
         }
         // a statement for many documents stays until every shard it is for has done it
-        let r = route(m, ns)?;
+        let r = if each { r } else { route(m, ns)? };
         let open: Vec<bool> = (0..todo.len())
             .map(|k| {
                 if gone.binary_search(&k).is_err() {
@@ -1739,8 +1777,8 @@ fn together(all: Vec<(usize, Err)>) -> (usize, Err) {
     (all[0].0, Err { code: 65, msg, extra })
 }
 /// Gives a document that an update moves out of its shard its new place. In a transaction, that removes it on one shard and
-/// adds it on the other. A retryable write gets a transaction of its own. Gives that one's answer.
-fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, retry: bool, name: &str, s: &[u8], e: &Err) -> Res<Vec<u8>> {
+/// adds it on the other. A retryable write, whose statement has the number `stmt`, gets a transaction of its own. Gives that one's answer.
+fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: &str, s: &[u8], e: &Err) -> Res<Vec<u8>> {
     let e = doc(|o| o.extend_from_slice(&e.extra));
     let (pre, post) = (opt_doc(&e, "preImage"), opt_doc(&e, "postImage"));
     let (db, coll) = ns.split_once('.').unwrap();
@@ -1778,14 +1816,12 @@ fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, retry: bool, name: &str, s: &[u8], e
         HOMED.set(true);
         return Ok(vec![]);
     }
-    if !retry {
-        return err(20, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.");
-    }
+    let Some(stmt) = stmt else { return err(20, "Must run update to shard key field in a multi-statement transaction or with retryWrites: true.") };
     let kept = options();
     let (mut turn, end) = (0, Instant::now() + mesh::PATIENCE);
     let r = loop {
         turn += 1;
-        match own_txn(cx, db, name, coll, s) {
+        match own_txn(cx, db, name, coll, s, stmt) {
             // whoever sent the write knows of no transaction, so it is begun again here
             Err(e) if Instant::now() < end && across::transient(e.code) && !mesh::lost(e.code) => {
                 work::look()?;
@@ -1802,7 +1838,7 @@ thread_local! {
     static HOMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 /// Runs a statement of a retryable write in a transaction of the router's own.
-fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8]) -> Res<Vec<u8>> {
+fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8], stmt: i32) -> Res<Vec<u8>> {
     let mut id = random_bytes::<16>();
     (id[6], id[8]) = (id[6] & 15 | 64, id[8] & 63 | 128);
     let put_session = |o: &mut Vec<u8>| {
@@ -1812,7 +1848,6 @@ fn own_txn(cx: &mut Cx, db: &str, name: &str, coll: &str, s: &[u8]) -> Res<Vec<u
         o.i64("txnNumber", 1);
         o.bool("autocommit", false);
     };
-    let stmt = cx.stmt(0);
     let b = doc(|o| {
         o.str(name, coll);
         if name == "update" {
@@ -2011,14 +2046,16 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
         take(&send(&at, name, list, s)?);
         return Ok(());
     }
+    let up = act == Act::Update && opt_bool(s, "upsert", false);
+    let new = if up { cmd::supplied(cx, s)? } else { None };
     loop {
         work::look()?;
         let Some((at, d)) = found(shards, s, early.take().unwrap_or_else(search))? else {
-            if !(act == Act::Update && opt_bool(s, "upsert", false)) {
+            if !up {
                 return Ok(());
             }
             // the document that comes of it says where it goes
-            let new = made_of(cx, s)?;
+            let new = made_of(cx, s, new.as_ref())?;
             let at = t.at(&t.key.of(&new)?).shard.to_string();
             let d = send(&at, "insert", "documents", &new)?;
             if opt_int(&d, "n", 0) == 1 {
@@ -2033,7 +2070,7 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
         };
         let this = doc(|o| {
             o.doc("q", &and_this(q, &t.key, &d));
-            iter(s).filter(|e| !matches!(e.key, b"q" | b"upsert" | b"sort")).for_each(|e| o.el(&e));
+            iter(s).filter(|e| !matches!(e.key, b"q" | b"upsert" | b"sort") && !(up && e.key == b"upsertSupplied")).for_each(|e| o.el(&e));
         });
         let d = send(&at, name, list, &this)?;
         if opt_int(&d, "n", 0) > 0 {
@@ -2043,9 +2080,10 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
         // someone else changed it first
     }
 }
-/// The document that an upsert makes.
-fn made_of(cx: &Cx, s: &[u8]) -> Res<Vec<u8>> {
-    let mut u = Update::parse(&get(s, b"u").or_else(|| get(s, b"update")).unwrap_or(El::MISSING), get(s, b"arrayFilters"))?;
+/// The document that an upsert makes, of the one that came along if there is one.
+fn made_of(cx: &Cx, s: &[u8], new: Option<&Update>) -> Res<Vec<u8>> {
+    let own: Vec<_> = get(s, b"c").iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
+    let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&get(s, b"u").or_else(|| get(s, b"update")).unwrap_or(El::MISSING), get(s, b"arrayFilters")))?;
     let mut vars = cx.vars(cx.body)?;
     for e in get(s, b"c").iter().flat_map(|c| c.items()) {
         vars.push((crate::query::key_str(e.key)?.to_string(), V::new(e.t, e.v)));
@@ -2053,7 +2091,7 @@ fn made_of(cx: &Cx, s: &[u8]) -> Res<Vec<u8>> {
     u.bind(&vars);
     let mut f = cx.filter(get(s, b"q").or_else(|| get(s, b"query")))?;
     f.bind(&vars);
-    u.upsert(&f)
+    new.unwrap_or(&u).upsert(&f)
 }
 impl<'a> R<'a, '_> {
     fn modify(&mut self, o: &mut Vec<u8>) -> Res<()> {
@@ -2113,7 +2151,7 @@ impl<'a> R<'a, '_> {
                             }
                         }));
                     }
-                    let new = made_of(self.cx, b)?;
+                    let new = made_of(self.cx, b, None)?;
                     let at = t.at(&t.key.of(&new)?).shard.to_string();
                     let id = get(&new, b"_id").unwrap();
                     // by its _id, so that it is this document that the shard makes
@@ -2138,7 +2176,7 @@ impl<'a> R<'a, '_> {
             if e.code != MOVES {
                 return Err(e);
             }
-            let d = re_home(self.cx, self.m, &ns, retry, "findAndModify", EMPTY, &e)?;
+            let d = re_home(self.cx, self.m, &ns, retry.then(|| self.cx.stmt(0)), "findAndModify", EMPTY, &e)?;
             if !across::on() {
                 return Ok(d);
             }

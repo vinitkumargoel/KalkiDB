@@ -84,7 +84,11 @@ impl Job {
                 self.found.insert(f?)
             }
         };
+        let (mut ready, mut at) = (0, self.at);
         while self.at < found.len() {
+            ready -= (self.at - at).min(ready);
+            at = self.at;
+            exec::warm(db, c, &found[at..], &mut ready, &mut run)?;
             let mut d = c.change()?;
             check_live(c)?;
             let (done, mut step, mut size) = (work::done(), Step::new(), 0);

@@ -497,6 +497,23 @@ impl Ids {
         }
         None
     }
+    /// Where the documents are that find() will look at for this hash.
+    pub fn among(&self, hash: u64, mut f: impl FnMut(u64)) {
+        if self.dir.is_empty() {
+            return;
+        }
+        let h = kept(hash);
+        let p = &self.pages[self.page(h)];
+        let (t, r) = p.bits();
+        let tag = h & ((1 << t) - 1);
+        for i in p.seek(&self.pool, tag << r)..p.n as usize {
+            let x = p.entry(&self.pool, i);
+            if x >> r != tag {
+                break;
+            }
+            self.off((x & ((1 << r) - 1)) as u32).into_iter().for_each(&mut f);
+        }
+    }
     /// The record id the next new document will get. Freed ids are reused only once they are plentiful, so that small
     /// collections list in insertion order. None: there are none left.
     /// `at`: a transaction over several shards commits at this time, which may be before the newest changes here. An id given up
@@ -672,12 +689,16 @@ impl Ids {
     /// Recovery: the lookup table of _ids, for join().
     pub fn table(&self, log: &Log) -> Ids {
         let mut t = Ids::default();
+        let mut asked = crate::log::Asked::default();
         for rid in self.all() {
             if let Some(o) = self.off(rid.saturating_add(8)) {
                 log.soon(o);
             }
             match self.off(rid) {
-                Some(off) => t.relink(log, rid, off),
+                Some(off) => {
+                    asked.ask(log, off);
+                    t.relink(log, rid, off)
+                }
                 None if self.up => {}
                 None => t.free.push_back((rid, 0)),
             }
@@ -722,8 +743,10 @@ impl Ids {
         if !self.up {
             self.free = (0..self.len()).filter(|&p| self.loc.get(p).is_none()).map(|p| (p as u32, 0)).collect();
         }
+        let mut asked = crate::log::Asked::default();
         for &rid in missing {
             if let Some(off) = self.off(rid) {
+                asked.ask(log, off);
                 self.relink(log, rid, off);
             }
         }
