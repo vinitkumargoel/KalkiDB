@@ -634,6 +634,44 @@ def another_shard_key_while_servers_die(cx):
     return resharding(cx, trouble)
 
 
+@test("Sharding")
+def another_change_before_the_last_is_carried_out(cx):
+    """A collection has got a new shard key, but one shard could not give the copy its name yet. Whatever changes the collection next
+    must finish that first: what that shard has under the name is still the old collection."""
+    rs, bad, n = cx.sharded(args=["--setParameter", "enableTestCommands=1"]), [], 1000
+    c = rs.client(w="majority")
+    halt = lambda mode: rs.sets[1].primary().client().admin.command({"configureFailPoint": "failCommand", "mode": mode, "data": {"failCommands": ["renameCollection"], "errorCode": 8000, "failInternalCommands": True}})
+    nexts = {
+        "reshardCollection": lambda ns: {"reshardCollection": ns, "key": {"k": 1}, "numInitialChunks": 2},
+        "moveChunk": lambda ns: {"moveChunk": ns, "find": {"k": 1, "j": 0}, "to": "shard1"},
+        "renameCollection": lambda ns: {"renameCollection": ns, "to": ns + "2"},
+    }
+    for name, cmd in nexts.items():
+        ns = f"app.{name}"
+        rs.admin({"shardCollection": ns, "key": {"k": 1}})
+        # few on shard1, so that with the next key many go there and none leaves it
+        rs.admin({"split": ns, "middle": {"k": n - 100}})
+        rs.admin({"moveChunk": ns, "find": {"k": n}, "to": "shard1"})
+        c.app[name].insert_many([{"_id": i, "k": i, "j": 0} for i in range(n)])
+        time.sleep(2.5)  # what the move left behind is cleaned up
+        halt("alwaysOn")
+        for change in ({"reshardCollection": ns, "key": {"k": 1, "j": 1}, "numInitialChunks": 2}, cmd(ns)):
+            try:
+                rs.admin(change)
+                bad.append(f"{next(iter(change))} says that it is done, but shard1 could not do its part")
+            except PyMongoError as e:
+                if e.code != 8000:
+                    bad.append(f"{name}: {e!r}"[:300])
+        halt("off")
+        rs.admin(cmd(ns))
+        got = [d["_id"] for x in (name, name + "2") for d in c.app[x].find()]
+        if sorted(got) != list(range(n)):
+            bad.append(f"after {name} {len(got)} documents, {len(set(got))} different ones, of {n}")
+        if c.config.ddl.count_documents({}):
+            bad.append(f"something is still to be carried out after {name}")
+    return bad
+
+
 @test("$out", "Aggregation stages")
 def results_cut_short_by_a_failover(cx):
     """$out and $merge, asked at a primary or a secondary, while the primary dies or steps down. $out leaves the old collection or the new one."""
