@@ -5,6 +5,7 @@
 //!
 //! The time is one that none of them has shown to anybody yet. Who wants to read at a time for which there is a promise waits
 //! until it is known what became of it. So a transaction is there on all shards from one and the same moment on.
+use crate::lock::Mutex;
 use crate::bson::*;
 use crate::cmd::{Cx, Server};
 use crate::err::*;
@@ -19,7 +20,7 @@ use crate::txn::{self, Key, Kind, NO_TXN, Open, hex};
 use crate::work;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
 
 /// What a shard has promised, and what it has decided about transactions it is in charge of.

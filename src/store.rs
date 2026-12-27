@@ -3,6 +3,8 @@
 //! Lock order: one collection's data, then the catalog, then the log's tail. No thread holds two collections at once, except
 //! to commit a transaction: that locks them in the order of their ids. A collection can be in use for long, so nobody waits
 //! for one with the catalog locked.
+use crate::fail;
+use crate::lock::Mutex;
 use crate::auth::{self, Cred, Mech};
 use crate::bson::*;
 use crate::btree::Tree;
@@ -16,16 +18,20 @@ use crate::lock::{Lock, Reading, Writing};
 use crate::log::{DEL, LOCAL, Log, NOTE, PUT, Place, rec_size};
 use crate::mvcc::{Extra, HISTORY_READ, WAIT, id_key_of, kept_before, only_id, unique_key};
 use crate::oplog;
+use crate::rebuild;
 use crate::options::Options;
 use crate::status::{Event, note};
+use crate::waits::{self, Why};
 use crate::work;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, RwLock};
 use std::time::{Duration, Instant};
+
+pub mod repair;
 
 /// How long a network thread waits for a lock before the command moves to the pool.
 const PATIENCE: Duration = Duration::from_millis(2);
@@ -33,6 +39,10 @@ const PATIENCE: Duration = Duration::from_millis(2);
 const TURN: Duration = Duration::from_millis(100);
 /// How long one such step may keep a collection locked, about.
 const STEP: Duration = Duration::from_millis(2);
+/// How much more of the log than the oplog is kept for members that make their first copy.
+const FOR_COPIES: u64 = if cfg!(feature = "tiny-segments") { 64 } else { 128 };
+/// How long such a member may be silent before it is given up. It reads all its data when it has the copy, and then goes on.
+const SILENT: Duration = Duration::from_secs(600);
 /// Collections up to this size are indexed in one step.
 const SMALL: (usize, u64) = (2000, 16 << 20);
 pub const MAX_DOC: usize = 16_777_216;
@@ -138,6 +148,10 @@ pub struct Data {
     pub clustered: Option<String>,
     /// Counts changes, so work done under a read lock can tell whether it is stale.
     pub ver: u64,
+    /// Counts documents that the cleaner has moved.
+    moved: u64,
+    /// What is saved on disk of the indexes.
+    pub kept: Mutex<crate::saved::Kept>,
     /// What open snapshots and transactions need to know. None on a server that has none.
     pub extra: Option<Box<Extra>>,
     /// Set while records and indexes disagree.
@@ -163,8 +177,7 @@ impl Drop for Changing<'_> {
     fn drop(&mut self) {
         // The log on disk is sound, so a restart puts right what is in memory.
         if self.0.busy && std::thread::panicking() {
-            eprintln!("fatal: a change to a collection failed halfway; stopping, a restart recovers");
-            std::process::abort()
+            fail::mark(format_args!("a change to a collection failed halfway; stopping, a restart recovers"));
         }
     }
 }
@@ -209,7 +222,7 @@ impl Coll {
             view: options.view.is_some(),
             options: RwLock::new(options),
             choosy,
-            data: Lock::new(data),
+            data: Lock::new(Why::Collection, data),
             defs: Mutex::default(),
             drop: AtomicBool::new(false),
             users: AtomicU32::new(0),
@@ -271,6 +284,11 @@ impl Coll {
             drop(d);
             let _ = gate::wait(false);
         }
+    }
+    /// Refuses a document, or keys, for which there is no memory. A capped collection makes room by itself, and what the server
+    /// notes for its own work is little.
+    fn room(&self) -> Res<()> {
+        if !work::crowded() || self.capped.is_some() || matches!(self.db_name(), "admin" | "config" | "local") { Ok(()) } else { work::grow() }
     }
     /// Between two steps of a long job, with the collection unlocked: lets those who wait for it go first.
     pub fn give_way(&self) {
@@ -656,6 +674,8 @@ pub struct Db {
     pub dir: PathBuf,
     /// Held while tidy() is at work.
     tidying: Mutex<()>,
+    /// Held while indexes are saved.
+    pub saving: Mutex<()>,
     pub log: Arc<Log>,
     /// The catalog's entries as last saved, by hash: collections by id, then users and roles.
     saved: Mutex<Saved>,
@@ -682,6 +702,14 @@ pub struct Db {
     pub profiling: AtomicBool,
     pub started: std::time::Instant,
     pub cleaned: AtomicU64,
+    /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.
+    filed: AtomicU64,
+    behind: AtomicBool,
+    /// Segments with damaged records, which the cleaner leaves where they are.
+    hurt: Mutex<Vec<Hurt>>,
+    /// Members that are making their first copy from this one, by their ids: the segment that each will read on from, and when
+    /// it last asked.
+    copying: Mutex<HashMap<i64, (u64, Instant)>>,
     /// Databases whose last collection was dropped, on members of a replica set.
     pub emptied: Mutex<HashSet<String>>,
     /// Keeps others out of the directory. The last field: it goes when everything else has.
@@ -701,7 +729,9 @@ thread_local! {
     /// The UUID that the next collection this thread makes has to get, for applyOps.
     pub static NEXT_UUID: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
 }
-/// Replaces a file in one step: after a crash it holds either what it did or all of this.
+/// Replaces a file in one step: after a crash it holds either what it did or all of this. After an error it is unchanged.
+/// When nobody can say which of the two the disk has, the database has failed, as when the log can't be flushed: going on with
+/// the old one in memory would lose what is written from then on, if the disk has the new one.
 pub fn write_whole(file: &Path, parts: &[&[u8]]) -> io::Result<()> {
     let tmp = file.with_extension("new");
     let mut f = std::os::unix::fs::OpenOptionsExt::mode(std::fs::File::options().write(true).create(true).truncate(true), 0o600).open(&tmp)?;
@@ -709,8 +739,14 @@ pub fn write_whole(file: &Path, parts: &[&[u8]]) -> io::Result<()> {
         io::Write::write_all(&mut f, p)?;
     }
     f.sync_all()?;
+    let dir = std::fs::File::open(file.parent().unwrap())?;
+    fail::check()?;
     std::fs::rename(&tmp, file)?;
-    std::fs::File::open(file.parent().unwrap())?.sync_all()
+    if let Err(e) = dir.sync_all() {
+        fail::leave(format_args!("flushing {} to disk failed after it was replaced: {e}", file.display()));
+        return Err(fail::error().into());
+    }
+    Ok(())
 }
 pub fn valid_db(db: &str) -> bool {
     !db.is_empty() && db.len() <= 63 && !db.contains(['/', '\\', '.', ' ', '"', '\0'])
@@ -754,6 +790,10 @@ impl Db {
     pub fn open(dir: &str, repl: bool, cut: Option<u64>) -> io::Result<Arc<Db>> {
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)?;
         let lock = lock_dir(dir)?;
+        crate::log::readable(Path::new(dir))?;
+        if fail::again() {
+            crate::log::settle(Path::new(dir))?;
+        }
         let bad = |m: &str| io::Error::other(format!("catalog: {m}"));
         let file = Path::new(dir).join("catalog");
         // after a cut, the newest catalog from before it
@@ -774,7 +814,8 @@ impl Db {
             r => r?,
         };
         let base = stored.ts;
-        let mut seen: HashMap<u32, Ids> = HashMap::new();
+        // with the size of the documents
+        let mut seen: HashMap<u32, (Ids, u64)> = HashMap::new();
         let mut lost = Lost::new(dir);
         let sessions = crate::txn::Sessions::default();
         let mut past = Past::new();
@@ -783,10 +824,11 @@ impl Db {
             kept.clear();
         }
         let mut history = History { from: kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX), ..Default::default() };
-        let mut replay = |seen: &mut HashMap<u32, Ids>, log: &Log, off: u64, r: &crate::log::Rec| {
-            let ids = seen.entry(r.coll).or_default();
+        let mut replay = |seen: &mut HashMap<u32, (Ids, u64)>, log: &Log, off: u64, r: &crate::log::Rec| {
+            let (ids, bytes) = seen.entry(r.coll).or_default();
             let at = match r.kind {
                 PUT => {
+                    *bytes += r.data.len() as u64;
                     log.info(off).live.fetch_add(r.size as u32, Relaxed);
                     Some(off)
                 }
@@ -798,17 +840,20 @@ impl Db {
             };
             let old = ids.recover(r.rid, at);
             if let Some(old) = old {
+                *bytes -= log.rec(old).data.len() as u64;
                 log.dead(old);
             }
             if let Some(s) = r.stamp().filter(|_| history.from != u64::MAX) {
                 history.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old: old.unwrap_or(0), new: at.unwrap_or(0) }, r.part);
             }
         };
+        let (saved, mut points) = crate::saved::find(Path::new(dir))?;
         // the newest end of a collection or its name
         let mut gone = 0;
         let log = Log::open(
             dir,
             cut,
+            &mut points,
             |log, off, r| match r.stamp().inspect(|s| sessions.saw(s, r.extras())) {
                 Some(s) if r.kind == NOTE => {
                     if ended(&mut past, r.data, s.ts) {
@@ -834,60 +879,39 @@ impl Db {
             log.replicate();
         }
         let mut cat = Catalog { next: stored.next, next_local: stored.next_local, ..Default::default() };
-        let mut by_id: HashMap<u32, Arc<Coll>> = HashMap::new();
-        let mut defs: Vec<(u32, Vec<Def>)> = vec![];
+        let mut defs: Vec<(Arc<Coll>, Vec<Def>)> = vec![];
         for e in stored.colls.values() {
             let (c, v) = Coll::from_entry(e).map_err(|e| bad(&e.msg))?;
-            if c.name().starts_with(crate::out::TEMP) {
-                continue; // the server stopped while an $out was filling it
+            if !repl && c.name().starts_with(crate::out::TEMP) {
+                continue; // the server stopped while an $out was filling it (in a set, the primary may still be at it, or drops it)
             }
             let (id, ns, c) = (c.id, c.ns.clone(), Arc::new(c));
-            c.write().ids = seen.remove(&id).unwrap_or_default();
-            defs.push((id, v));
-            by_id.insert(id, c.clone());
+            let mut d = c.write();
+            (d.ids, d.bytes) = seen.remove(&id).unwrap_or_default();
+            drop(d);
+            defs.push((c.clone(), v));
             cat.colls.insert(ns, c);
         }
         cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| bad(&e.msg))?;
         // what is left belongs to dropped collections
-        for d in seen.into_values() {
+        for (d, _) in seen.into_values() {
             d.all().filter_map(|r| d.off(r)).for_each(|off| log.dead(off));
         }
         // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.
         history.from = history.from.max(gone);
         kept.retain(|k| k.1 >= history.from && k.1 <= log.last().ts);
         let history = Mutex::new(if kept.is_empty() { HashMap::new() } else { history.finish() });
-        // Rebuild lookup tables and indexes, one collection per core at a time.
-        let work = Mutex::new(defs);
-        let fail = Mutex::new(None);
-        std::thread::scope(|s| {
-            for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
-                s.spawn(|| {
-                    loop {
-                        let Some((id, defs)) = work.lock().unwrap().pop() else { return };
-                        let mut d = by_id[&id].write();
-                        let rule = d.rule;
-                        collation::under(rule, || d.ids.recovered(&log, by_id[&id].capped.is_some()));
-                        d.bytes = d.ids.all().filter_map(|r| d.ids.off(r)).map(|o| log.rec(o).data.len() as u64).sum();
-                        for def in defs {
-                            match d.build(&log, def, &by_id[&id].ns, &mut || Ok(())) {
-                                Ok(i) => d.idx.push(i),
-                                Err(e) => *fail.lock().unwrap() = Some(e.msg),
-                            }
-                        }
-                        by_id[&id].note(&d);
-                        let was = history.lock().unwrap().remove(&id);
-                        d.recall(&log, was.unwrap_or_default());
-                    }
-                });
-            }
-        });
-        if let Some(m) = fail.into_inner().unwrap() {
-            return Err(io::Error::other(format!("rebuilding indexes: {m}")));
-        }
+        let saved = saved.into_iter().zip(points).map(|(f, p)| (f.id(), (f, p))).collect();
+        rebuild::all(&log, defs, saved, |c, d| {
+            let was = history.lock().unwrap().remove(&c.id);
+            d.recall(&log, was.unwrap_or_default());
+        })
+        .map_err(|e| io::Error::other(format!("rebuilding indexes: {}", e.msg)))?;
         let db = Db {
             dir: dir.into(),
             tidying: Mutex::default(),
+            saving: Mutex::default(),
             log: Arc::new(log),
             saved: Mutex::default(),
             past: Mutex::new(past),
@@ -897,7 +921,7 @@ impl Db {
             committed: AtomicU64::new(0),
             oplog: AtomicU64::new(1 << 30),
             hours: AtomicU64::new(0),
-            cat: Lock::new(cat),
+            cat: Lock::new(Why::Catalog, cat),
             version: AtomicU64::new((new_counter() << 32) + 1), // different for each database, because threads remember it
             window: Default::default(),
             dropped: Mutex::default(),
@@ -906,6 +930,10 @@ impl Db {
             profiling: AtomicBool::new(false),
             started: std::time::Instant::now(),
             cleaned: AtomicU64::new(0),
+            filed: AtomicU64::new(stored.ts),
+            behind: AtomicBool::new(false),
+            hurt: Mutex::default(),
+            copying: Mutex::default(),
             emptied: Mutex::default(),
             lock,
         };
@@ -989,7 +1017,9 @@ impl Db {
         let mut said = oplog::commands();
         // each command is an entry of its own; the last one brings what changed
         let last = said.split_off(said.len().saturating_sub(1));
-        if let Some(note) = self.note_of(cat, last) {
+        let note = self.note_of(cat, last);
+        let said_so = note.is_some();
+        if let Some(note) = note {
             if validate(&note).is_err() {
                 return err(15, "these settings are nested too deeply to be stored");
             }
@@ -1005,8 +1035,9 @@ impl Db {
             self.noted(cat, &notes[notes.len() - 1], ts);
         }
         match self.store(cat, ts) {
-            Err(e) if self.log.replicated() => {
-                // it is in the log, from where a restart takes it
+            Err(e) if said_so => {
+                // it is in the log, from where a restart takes it: until the file is written the cleaner leaves it there
+                self.behind.store(true, Release);
                 eprintln!("the catalog's file is out of date: {}", e.msg);
                 self.version.fetch_add(1, Release);
                 Ok(())
@@ -1081,13 +1112,15 @@ impl Db {
     pub fn checkpoint(&self, cat: &Catalog, note: &[u8], ts: u64) {
         self.noted(cat, note, ts);
         if let Err(e) = self.store(cat, ts) {
-            // a restart takes it from the log
+            // a restart takes it from the log, where the cleaner leaves it until the file is written
+            self.behind.store(true, Release);
             eprintln!("the catalog's file is out of date: {}", e.msg);
             self.version.fetch_add(1, Release);
         }
     }
     /// Writes the catalog's file, replacing the old one in one step. It holds every change up to `ts`.
     pub fn store(&self, cat: &Catalog, ts: u64) -> Res<()> {
+        let _work = waits::work(waits::Work::Catalog);
         let mut o = vec![0; 8];
         let d = o.begin();
         o.i64("next", cat.next as i64);
@@ -1112,6 +1145,7 @@ impl Db {
         o[..8].copy_from_slice(&sum.to_le_bytes());
         // The writes before this change first: a renamed collection must not come back from a power cut without its documents.
         self.log.sync();
+        fail::check()?;
         let file = self.dir.join("catalog");
         if self.log.replicated()
             && let Ok(old) = Stored::read(&file)
@@ -1123,6 +1157,8 @@ impl Db {
             }
         }
         write_whole(&file, &[&o])?;
+        self.filed.store(ts, Release);
+        self.behind.store(false, Release);
         self.version.fetch_add(1, Release);
         Ok(())
     }
@@ -1306,9 +1342,8 @@ impl Db {
         }
         let n = self.settled.lock().unwrap();
         let was = *n;
-        work::waiting(true);
+        let _wait = waits::wait(Why::Transaction, 0, false);
         drop(self.ended.wait_timeout_while(n, Duration::from_millis(20), |n| *n == was).unwrap());
-        work::waiting(false);
         work::look()
     }
     /// Gives a collection or view other options.
@@ -1476,6 +1511,7 @@ impl Db {
     /// Accounts for dropped collections, then rewrites the emptiest segments while a third of the space is dead.
     pub fn tidy(&self) -> Res<()> {
         let _busy = self.tidying.lock().unwrap();
+        fail::check()?;
         if gate::shut() { Ok(()) } else { gate::free(|| self.tidy_up()) }
     }
     fn tidy_up(&self) -> Res<()> {
@@ -1490,8 +1526,13 @@ impl Db {
         for c in gone {
             let d = std::mem::take(&mut *c.write());
             d.ids.all().filter_map(|r| d.ids.off(r)).for_each(|off| self.log.dead(off));
+            self.unsave(&c);
         }
-        self.log.drop_retired(self.committed.load(Acquire))?;
+        if self.behind.load(Acquire) {
+            let cat = self.cat.read(None).unwrap();
+            _ = self.store(&cat, self.log.last().ts); // else the next round tries again
+        }
+        self.log.drop_retired(self.settled_to())?;
         if self.log.replicated() {
             let floor = self.log.floor().1;
             self.past.lock().unwrap().retain(|_, v| {
@@ -1521,6 +1562,10 @@ impl Db {
         }
         Ok(())
     }
+    /// The optime up to which nobody needs what the log has: no rollback goes there, and the catalog's file has it.
+    fn settled_to(&self) -> u64 {
+        self.committed.load(Acquire).min(if self.behind.load(Acquire) { self.filed.load(Acquire) } else { u64::MAX })
+    }
     /// The segment with the oldest changes that are kept for their age.
     fn recent(&self) -> u64 {
         match self.hours.load(Relaxed) {
@@ -1528,10 +1573,39 @@ impl Db {
             h => self.log.seek(((crate::exec::now_ms() / 1000).max(0) as u64).saturating_sub(h) << 32).0.saturating_sub(1),
         }
     }
+    /// A member begins its first copy, or goes on with it, and will need the log from this segment on.
+    pub fn copying(&self, member: i64, seq: u64) {
+        self.copying.lock().unwrap().insert(member, (seq, Instant::now()));
+    }
+    /// The same for one that asks for records, if it is known to copy. `there`: it has all there are, and needs no more help.
+    pub fn copies_on(&self, member: i64, seq: u64, there: bool) {
+        let mut all = self.copying.lock().unwrap();
+        if there {
+            all.remove(&member);
+        } else if let Some(c) = all.get_mut(&member) {
+            *c = (seq, Instant::now());
+        }
+    }
+    /// The newest segment that no member needs for its first copy, given the oldest one of the oplog. Nobody may hold on to too
+    /// much, or to anything when the disk fills up: it has to start over then.
+    fn uncopied(&self, oplog: u64) -> u64 {
+        let mut all = self.copying.lock().unwrap();
+        all.retain(|_, c| c.1.elapsed() < SILENT);
+        match all.values().map(|c| c.0).min() {
+            Some(q) if !self.log.tight_for(4 * crate::log::SEG) => q.saturating_sub(1).max(oplog.saturating_sub(FOR_COPIES)),
+            _ => u64::MAX,
+        }
+    }
     fn victim(&self) -> Option<usize> {
         let active = self.log.active_slot();
         // the newest segments are the oplog
-        let kept = if self.log.replicated() { self.log.segs[active].seq.load(Relaxed).saturating_sub(self.oplog.load(Relaxed) / crate::log::SEG).min(self.recent()) } else { u64::MAX };
+        let kept = if self.log.replicated() {
+            let oplog = self.log.segs[active].seq.load(Relaxed).saturating_sub(self.oplog.load(Relaxed) / crate::log::SEG);
+            let noted = if self.behind.load(Acquire) { self.log.seek(self.filed.load(Acquire)).0.saturating_sub(1) } else { u64::MAX };
+            oplog.min(self.recent()).min(self.uncopied(oplog)).min(noted)
+        } else {
+            u64::MAX
+        };
         let (used, live) = self.log.usage();
         let mut best: Option<(f64, usize)> = None;
         let mut oldest = (u64::MAX, 0);
@@ -1545,6 +1619,11 @@ impl Db {
             if i == active || s.seq.load(Acquire) == 0 || s.seq.load(Relaxed) > kept || self.log.replicated() && self.log.retired(i) {
                 continue;
             }
+            match self.healed(i) {
+                Some(true) => return Some(i),
+                Some(false) => continue,
+                None => {}
+            }
             let u = s.used.load(Relaxed) as f64;
             let keep = s.live.load(Relaxed) as f64 + if i == oldest.1 { 0.0 } else { s.tomb.load(Relaxed) as f64 };
             let f = keep / u;
@@ -1556,17 +1635,27 @@ impl Db {
         // entirely dead segments go at once; the rest only when it is worth the copying, or the disk is filling up
         best.filter(|b| b.0 < 0.001 || b.0 < 0.9 && dead > crate::log::SEG / 2 && (dead * 3 > used || self.log.tight())).map(|b| b.1)
     }
-    /// Copies what is still in use to the end of the log and deletes the segment.
+    /// Copies what is still in use to the end of the log and deletes the segment. A damaged record is not copied, as its copy
+    /// would pass for intact: the segment stays then.
     fn clean(&self, slot: usize) -> Res<bool> {
+        let _work = waits::work(waits::Work::Clean);
         let by_id: HashMap<u32, Arc<Coll>> = self.cat.read(None).unwrap().colls.values().map(|c| (c.id, c.clone())).collect();
         let my_seq = self.log.segs[slot].seq.load(Relaxed);
-        let oldest = self.log.segs.iter().all(|s| s.seq.load(Relaxed) == 0 || s.seq.load(Relaxed) >= my_seq);
+        let oldest = self.is_oldest(my_seq);
         let end = self.log.end(slot);
         let mut off = Log::first(slot);
-        while off < end {
-            let r = self.log.rec(off);
+        let mut bad = None;
+        'all: while off < end {
+            let Some(r) = self.log.step(off) else {
+                bad.get_or_insert(off);
+                break;
+            };
             let coll = r.coll;
             let Some(c) = by_id.get(&coll) else {
+                // of a dropped collection, unless that number is what is damaged
+                if !self.log.intact(off) {
+                    bad.get_or_insert(off);
+                }
                 off += r.size;
                 continue;
             };
@@ -1576,43 +1665,111 @@ impl Db {
                 if off >= end {
                     break;
                 }
-                let r = self.log.rec(off);
+                let Some(r) = self.log.step(off) else {
+                    bad.get_or_insert(off);
+                    break 'all;
+                };
                 if r.coll != coll {
                     break;
                 }
-                if r.kind == PUT && d.ids.off(r.rid) == Some(off) {
+                let live = r.kind == PUT && d.ids.off(r.rid) == Some(off);
+                // a document that has been replaced may be damaged; what looks like one must not be a deletion, which has none
+                if (live || r.kind != PUT || r.data.len() < 5) && !self.log.intact(off) {
+                    bad.get_or_insert(off);
+                } else if live {
                     let to = self.log.keep(PUT, coll, r.rid, r.data)?;
                     d.ids.moved(r.rid, to);
+                    d.moved += 1;
                     self.log.dead(off);
-                }
-                if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.drop.load(Acquire) {
+                } else if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.drop.load(Acquire) {
                     self.log.keep(DEL, coll, r.rid, &[])?;
                 }
                 off += r.size;
             }
+            drop(d);
+            c.give_way();
+        }
+        let live = self.log.segs[slot].live.load(Acquire);
+        // a damaged number makes a document look unused
+        if bad.is_none() && live != 0 {
+            bad = self.log.damage(slot);
+        }
+        // in the oldest segment nothing but documents counts
+        if let Some(off) = bad.filter(|_| live != 0 || !oldest) {
+            self.keep_hurt(off, Hurt { seq: my_seq, live, oldest });
+            return Ok(true);
         }
         // Collections created or renamed since the list was made cannot have records here: their ids are newer, or
         // the same id under a new name.
-        if self.log.segs[slot].live.load(Acquire) != 0 {
+        if live != 0 {
             return Ok(false); // something was renamed or dropped meanwhile; the next round takes it
         }
         self.log.sync();
+        fail::check()?;
         if self.log.replicated() {
             self.log.retire(slot);
-            self.log.drop_retired(self.committed.load(Acquire))?;
+            self.log.drop_retired(self.settled_to())?;
         } else {
             self.log.release(slot)?;
         }
+        self.hurt.lock().unwrap().retain(|h| h.seq != my_seq);
         self.cleaned.fetch_add(1, Relaxed);
         Ok(true)
     }
+    fn is_oldest(&self, seq: u64) -> bool {
+        self.log.segs.iter().all(|s| s.seq.load(Relaxed) == 0 || s.seq.load(Relaxed) >= seq)
+    }
+    /// None: the cleaner knows of no damage in this segment. Else whether something has changed since that may let it go.
+    fn healed(&self, slot: usize) -> Option<bool> {
+        let s = &self.log.segs[slot];
+        let (seq, live) = (s.seq.load(Relaxed), s.live.load(Relaxed));
+        self.hurt.lock().unwrap().iter().find(|h| h.seq == seq).map(|h| h.live != live || h.oldest != self.is_oldest(seq))
+    }
+    /// Remembers that a segment has a damaged record at `off`, and tells the operator the first time.
+    fn keep_hurt(&self, off: u64, h: Hurt) {
+        let mut all = self.hurt.lock().unwrap();
+        let live = h.live != 0;
+        let known = all.iter().any(|x| x.seq == h.seq);
+        all.retain(|x| x.seq != h.seq);
+        all.push(h);
+        drop(all);
+        if !known {
+            let way = if live { "the document is replaced or deleted, or " } else { "" };
+            let msg = format!("{} The cleaner leaves the file as it is. The server will not start again from these files until {way}the data is repaired with --repairTo <new directory>", self.told(off));
+            crate::server::say('E', "STORAGE", &msg);
+        }
+    }
+    /// Says which record is damaged, as far as that can be read.
+    pub fn told(&self, off: u64) -> String {
+        let at = format!("data file {:05}.seg is damaged at byte {}", off / crate::log::SEG, off % crate::log::SEG);
+        let Some(r) = self.log.step(off) else { return at + "." };
+        let ns = self.cat.read(None).unwrap().colls.values().find(|c| c.id == r.coll).map(|c| c.ns.clone());
+        let id = readable_id(r.data);
+        match (ns, id) {
+            (Some(ns), Some(id)) => format!("{at}: a document of {ns}, probably the one with _id {id}."),
+            (Some(ns), None) => format!("{at}: a record of {ns}."),
+            _ => format!("{at}."),
+        }
+    }
+}
+/// The _id of a document that may be damaged.
+fn readable_id(doc: &[u8]) -> Option<String> {
+    validate(doc).ok()?;
+    get(doc, b"_id").map(|e| crate::expr::json(&e))
 }
 /// Catalogs from before the newest one, by optime.
-fn older_catalogs(dir: impl AsRef<Path>) -> io::Result<Vec<(u64, PathBuf)>> {
+pub fn older_catalogs(dir: impl AsRef<Path>) -> io::Result<Vec<(u64, PathBuf)>> {
     let of = |p: PathBuf| Some((u64::from_str_radix(p.file_name()?.to_str()?.strip_prefix("catalog-")?, 16).ok()?, p));
     let mut v: Vec<_> = std::fs::read_dir(dir)?.flatten().filter_map(|f| of(f.path())).collect();
     v.sort();
     Ok(v)
+}
+/// A segment that could not be cleaned because of a damaged record.
+struct Hurt {
+    seq: u64,
+    /// What was in use of it, and whether it was the oldest. It is looked at again when one of them has changed.
+    live: u32,
+    oldest: bool,
 }
 /// Records taken out of the log by a rollback. Those of collections that are not replicated go back in; the documents of the
 /// others are saved for the operator.
@@ -1725,6 +1882,10 @@ pub struct Made<'a> {
     pub extras: Vec<u8>,
 }
 impl Data {
+    /// How many documents have been written, removed or moved.
+    pub fn changes(&self) -> u64 {
+        self.ver.wrapping_add(self.moved)
+    }
     /// The indexes that hold (or should hold) this record.
     fn trees(&mut self, rid: u32) -> impl Iterator<Item = &mut Index> {
         self.idx.iter_mut().chain(self.by_id.iter_mut().map(|b| &mut **b)).filter(move |i| rid < i.upto)
@@ -1898,6 +2059,10 @@ impl Data {
         if there.is_some() {
             return Err(self.taken(&c.ns, doc));
         }
+        // what another member has, or a transaction has been promised, gets in all the same
+        if at.is_none() && me == 0 {
+            c.room()?;
+        }
         self.ids.up = c.capped.is_some();
         let Some(rid) = at.or_else(|| self.ids.next_rid()) else { return err(1, "the collection has reached 4 billion documents") };
         let mut keys = Vec::with_capacity(self.idx.len() + 1);
@@ -2019,6 +2184,12 @@ impl Data {
         });
         self.extra = extra;
         r?;
+        if me == 0 && work::crowded() && chooses(log) {
+            let size = |k: &Keys| k.v.iter().map(|k| k.len() + 6).sum::<usize>();
+            if change.iter().map(|(_, a, _)| size(a)).sum::<usize>() < change.iter().map(|(_, _, b)| size(b)).sum::<usize>() {
+                c.room()?;
+            }
+        }
         Self::storable(doc)?;
         work::change()?;
         let p = put(PUT, rid, doc)?;
@@ -2146,10 +2317,18 @@ impl Data {
         let mut ix = Index::new(def);
         // keys back to back in one buffer, then an order over them
         let mut buf: Vec<u8> = Vec::new();
-        let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count); // first 8 bytes, start / 4, length
+        // with little memory left they go into the tree in several parts, which takes longer
+        let most = (work::spare() / 4).max(4 << 20);
+        let mut at: Vec<(u64, u32, u32)> = Vec::with_capacity(self.ids.count.min(most / 32)); // first 8 bytes, start / 4, length
+        let mut parts = false;
         for rid in self.ids.all() {
             if rid % 4096 == 0 {
                 tick()?;
+            }
+            if buf.len() + at.len() * 16 > most {
+                self.put_part(log, &mut ix, ns, &buf, &mut at)?;
+                buf.clear();
+                parts = true;
             }
             let Some(doc) = self.doc(log, rid) else { continue };
             let k = ix.keys(doc)?;
@@ -2166,6 +2345,10 @@ impl Data {
                 at.push((u64::from_be_bytes(h), s, (buf.len() - start) as u32));
             }
         }
+        if parts {
+            self.put_part(log, &mut ix, ns, &buf, &mut at)?;
+            return Ok(ix);
+        }
         let key = |x: &(u64, u32, u32)| &buf[x.1 as usize * 4..x.1 as usize * 4 + x.2 as usize];
         at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a).cmp(key(b))));
         tick()?;
@@ -2181,6 +2364,25 @@ impl Data {
         ix.tree = Tree::build(&mut at.iter().map(key));
         Ok(ix)
     }
+    /// Adds some of the keys that build() has collected, in order, and forgets them.
+    fn put_part(&self, log: &Log, ix: &mut Index, ns: &str, buf: &[u8], at: &mut Vec<(u64, u32, u32)>) -> Res<()> {
+        let key = |x: &(u64, u32, u32)| &buf[x.1 as usize * 4..x.1 as usize * 4 + x.2 as usize];
+        at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a).cmp(key(b))));
+        for x in at.drain(..) {
+            let k = key(&x);
+            let (k0, rid) = k.split_at(k.len() - 4);
+            if ix.def.unique && !ix.holders(k0).is_empty() {
+                let rid = u32::from_be_bytes(rid.try_into().unwrap());
+                return Err(dup(ns, &ix.def, self.doc(log, rid).unwrap(), k0));
+            }
+            ix.tree.insert(k);
+        }
+        Ok(())
+    }
+}
+/// May this server refuse a change? Not one that another member has made.
+fn chooses(log: &Log) -> bool {
+    !log.replicated() || log.can_write()
 }
 /// Finds the index being built again after the lock was let go.
 type Pick = for<'a> fn(&'a mut Data, &str) -> Option<&'a mut Index>;
@@ -2256,10 +2458,18 @@ impl Coll {
     /// Adds an index, unless it is there already (false). `compare` says whether an existing one is the same (true) or clashes (an error).
     pub fn build_index(&self, log: &Log, def: Def, compare: fn(&Def, &Def) -> Res<bool>, tick: &mut dyn FnMut() -> Res<()>) -> Res<bool> {
         let name = def.name.clone();
+        let mut tick = || {
+            if chooses(log) {
+                self.room()?;
+            }
+            tick()
+        };
+        let tick: &mut dyn FnMut() -> Res<()> = &mut tick;
         let failed = |e: Err| {
             note(Event::BuildFailed, (e.code == DUP) as u64);
             e
         };
+        let _work;
         loop {
             let mut d = self.write();
             if self.drop.load(Acquire) {
@@ -2276,6 +2486,7 @@ impl Coll {
             }
             if !wait {
                 note(Event::Build, 1);
+                _work = waits::work(waits::Work::Index);
                 if d.ids.count <= SMALL.0 && d.bytes <= SMALL.1 {
                     let i = d.build(log, def, &self.ns, tick).map_err(failed)?;
                     note(Event::KeysSorted, i.tree.len as u64);

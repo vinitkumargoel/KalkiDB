@@ -2,12 +2,13 @@
 //! once for all of them. In doubt they look: an event that nobody is told of is worse than a look in vain.
 use crate::cmd::Server;
 use crate::follow::Reader;
+use crate::lock::Mutex;
 use crate::log::{NOTE, SEG};
 use crate::oplog::HIDDEN;
 use crate::store::{Coll, Db};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Records read at a time. Whoever is further behind, because nobody has waited for a while, starts again at the end.

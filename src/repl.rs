@@ -1,4 +1,5 @@
 //! Replica sets: who the members are, which state this one is in, and the commands about it.
+use crate::lock::Mutex;
 use crate::bson::*;
 use crate::cmd::{Cx, Server};
 use crate::config::{Config, INCOMPATIBLE, INVALID};
@@ -15,7 +16,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Was this database opened as one of a member of a replica set?
@@ -209,6 +210,7 @@ impl Repl {
     /// Reads what this member knew when it stopped. The second part is what Db::open has to undo.
     pub fn load(dir: &str, name: &str) -> io::Result<(Repl, Option<u64>)> {
         own().in_a_set.store(true, Relaxed);
+        crate::log::readable(Path::new(dir))?; // before make_way()
         let path = Path::new(dir).join("replset");
         let kept = Kept::read(&path)?;
         if let Some(c) = kept.config.as_ref().filter(|c| c.name != name) {
@@ -308,8 +310,23 @@ impl Repl {
         let (a, b): (Vec<usize>, Vec<usize>) = (0..c.members.len()).partition(|&i| c.members[i].host.ends_with(&port));
         a.into_iter().chain(b).find(|&i| mine(&c.members[i].host).is_some())
     }
+    /// Is what is in a directory half of a first copy from another member?
+    pub fn half(dir: &Path) -> io::Result<bool> {
+        Ok(Kept::read(&dir.join("replset"))?.copying != 0)
+    }
+    /// Writes what data that leaves its set takes along: the size of its oplog, and the term, as later records must not have an
+    /// earlier one. It knows no other members, so replSetInitiate can make it the first member of a new set.
+    pub fn alone_from_here(from: &Path, to: &Path, term: u32) -> io::Result<()> {
+        let k = Kept::read(&from.join("replset"))?;
+        Kept { config: None, term: k.term.max(term as i64), vote: None, cut: None, copying: 0, ..k }.write(&to.join("replset"))
+    }
+    /// The optime behind which everything has to go when the data in a directory is opened.
+    pub fn to_cut(dir: &Path) -> io::Result<Option<u64>> {
+        Ok(Kept::read(&dir.join("replset"))?.cut)
+    }
     /// The name of the replica set that the data in a directory belongs to.
     pub fn known(dir: &str) -> io::Result<Option<String>> {
+        crate::log::readable(Path::new(dir))?;
         Ok(Kept::read(&Path::new(dir).join("replset"))?.config.map(|c| c.name))
     }
     /// For a database inside an application: makes it the primary of a set in which it is alone, which needs no thread that
@@ -343,10 +360,11 @@ impl Repl {
     /// Begins a set that has never been one.
     fn found(&self, srv: &Server, st: &mut State, c: Config, me: usize) -> Res<()> {
         let log = &srv.db.log;
-        log.allow(Some(0));
+        log.allow(Some(st.kept.term as u32)); // 0, unless the data was restored from an older set
         let p = log.put(NOTE, 0, 0, &oplog::notice("initiating set"));
         log.allow(None);
         p?;
+        log.sync(); // a member with a configuration but without a log would wait for a copy of the others' data
         st.starter = true;
         self.adopt(srv, st, c, Some(me))
     }

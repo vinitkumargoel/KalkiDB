@@ -1,9 +1,12 @@
 //! A readers-writer lock whose waiting can have a limit. Network threads serve many clients, so they must not sleep behind
 //! one slow command: they give up after a moment and hand their command to a pool thread, which may wait.
+use crate::fail;
+use crate::waits::{self, Why};
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::{self, LockResult, MutexGuard, TryLockError, TryLockResult};
 use std::time::{Duration, Instant};
 
 /// Tries at a busy lock before sleeping on it, a few microseconds in all.
@@ -27,6 +30,9 @@ pub struct Lock<T> {
     giving: AtomicU32,
     /// Someone waited here for longer than a network thread may. Others need not try that again until the lock is free.
     jammed: AtomicBool,
+    /// What it is to those who wait for it. What its last writer does, in the lower half, and how many there were in the upper.
+    kind: Why,
+    by: AtomicU32,
     data: UnsafeCell<T>,
 }
 // SAFETY: the state lets in one writer or any number of readers.
@@ -60,9 +66,9 @@ fn rouse(word: &AtomicU32, n: i32) {
 }
 
 impl<T> Lock<T> {
-    pub fn new(data: T) -> Lock<T> {
+    pub fn new(kind: Why, data: T) -> Lock<T> {
         let n = || AtomicU32::new(0);
-        Lock { state: n(), writers: n(), readers: n(), write_call: n(), read_call: n(), turns: n(), giving: n(), jammed: AtomicBool::new(false), data: UnsafeCell::new(data) }
+        Lock { kind, by: n(), state: n(), writers: n(), readers: n(), write_call: n(), read_call: n(), turns: n(), giving: n(), jammed: AtomicBool::new(false), data: UnsafeCell::new(data) }
     }
     #[inline]
     fn enter(&self) -> bool {
@@ -91,6 +97,9 @@ impl<T> Lock<T> {
         if limit.is_some_and(|l| l < LONG) && self.jammed.load(Relaxed) {
             return false;
         }
+        let (by, held) = (self.by.load(Relaxed), self.state.load(Relaxed));
+        let reads = held != 0 && held != WRITER;
+        let mut wait = waits::wait(self.kind, by & 0xffff, reads);
         let until = limit.map(|l| Instant::now() + l);
         count.fetch_add(1, SeqCst);
         let got = loop {
@@ -108,6 +117,14 @@ impl<T> Lock<T> {
         if self.giving.load(SeqCst) > 0 {
             rouse(&self.turns, i32::MAX);
         }
+        // Whoever changes something as the wait begins is most likely the one who does so for long. But between two steps of a
+        // long change others may read for a moment, and that is not what the wait was about.
+        let now = self.by.load(Relaxed);
+        let writers = (now >> 16).wrapping_sub(by >> 16) & 0xffff;
+        if held != WRITER && writers > reads as u32 {
+            wait.blame(now & 0xffff);
+        }
+        drop(wait);
         if !got {
             // (set for longer waits too, which come here again and again)
             self.jammed.store(true, Relaxed);
@@ -138,6 +155,7 @@ impl<T> Lock<T> {
     pub fn write(&self, limit: Option<Duration>) -> Option<Writing<'_, T>> {
         (self.seize() || self.wait(Self::seize, &self.writers, &self.write_call, limit)).then(|| {
             HOLDING.set(HOLDING.get() + 1);
+            self.by.store((self.by.load(Relaxed) & !0xffff).wrapping_add(1 << 16) | waits::doing(), Relaxed);
             Writing(self)
         })
     }
@@ -215,12 +233,44 @@ impl<T> Drop for Writing<'_, T> {
     }
 }
 
+/// The standard mutex, for what belongs to one database. When that has failed, threads left while they had it, and it is no news
+/// that what it holds may be half changed: those who come after must find their way out, and destructors must not panic.
+#[derive(Default)]
+pub struct Mutex<T>(sync::Mutex<T>);
+impl<T> Mutex<T> {
+    pub const fn new(data: T) -> Mutex<T> {
+        Mutex(sync::Mutex::new(data))
+    }
+    #[inline]
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+        match self.0.lock() {
+            Err(e) if fail::failed() => Ok(e.into_inner()),
+            r => r,
+        }
+    }
+    pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
+        match self.0.try_lock() {
+            Err(TryLockError::Poisoned(e)) if fail::failed() => Ok(e.into_inner()),
+            r => r,
+        }
+    }
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        self.0.get_mut()
+    }
+    pub fn into_inner(self) -> LockResult<T> {
+        self.0.into_inner()
+    }
+    pub fn is_poisoned(&self) -> bool {
+        self.0.is_poisoned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn keeps_writers_apart_and_loses_no_wake_up() {
-        let l = Lock::new([0u64; 2]);
+        let l = Lock::new(Why::Collection, [0u64; 2]);
         let gave_up = AtomicU32::new(0);
         std::thread::scope(|s| {
             for t in 0..12u64 {
@@ -268,7 +318,7 @@ mod tests {
     #[test]
     fn a_long_job_lets_those_who_wait_go_first() {
         for round in 0..200 {
-            let l = Lock::new(vec![]);
+            let l = Lock::new(Why::Collection, vec![]);
             std::thread::scope(|s| {
                 let d = l.write(None).unwrap();
                 (0..4).for_each(|i| waiter(s, &l, i, (i + round) % 3 == 0));
@@ -283,7 +333,7 @@ mod tests {
     }
     #[test]
     fn giving_way_ends_though_others_keep_coming() {
-        let (l, stop) = (Lock::new(0u64), AtomicBool::new(false));
+        let (l, stop) = (Lock::new(Why::Collection, 0u64), AtomicBool::new(false));
         std::thread::scope(|s| {
             for t in 0..4 {
                 let (l, stop) = (&l, &stop);
@@ -306,7 +356,7 @@ mod tests {
     }
     #[test]
     fn nobody_gives_way_with_another_lock_in_hand() {
-        let (l, other) = (Lock::new(vec![]), Lock::new(0));
+        let (l, other) = (Lock::new(Why::Collection, vec![]), Lock::new(Why::Collection, 0));
         std::thread::scope(|s| {
             let (d, o) = (l.write(None).unwrap(), other.write(None).unwrap());
             waiter(s, &l, 1, false);

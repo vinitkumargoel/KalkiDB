@@ -4,14 +4,14 @@ use crate::bson::*;
 use crate::check;
 use crate::cmd::{Cx, Kind, Need, OpInfo, Spec, Who, op_kind, open_cursor, shown};
 use crate::err::*;
-use crate::exec::{self, find_any, Query, Run, check_live, now_ms};
+use crate::exec::{find_any, check_live, now_ms};
 use crate::gate;
 use crate::{collation, compress};
 use crate::expr::json;
 use crate::index::Def;
 use crate::oplog;
 use crate::options::{self, Check, Options, View, invalid};
-use crate::query::{self, M};
+use crate::query;
 use crate::rights::{self, On};
 use crate::seen;
 use crate::server::say;
@@ -19,6 +19,7 @@ use crate::state;
 use crate::status::{self, Event};
 use crate::store::{Coll, Data, Db, Profile, id_key, is_id_key, put_roles};
 use crate::users;
+use crate::waits;
 use crate::{member, pull, repl, session, txn};
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicI64, Ordering::*};
@@ -79,6 +80,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "setIndexCommitQuorum" => Spec(set_quorum, Ns("createIndex"), true),
         "compact" => Spec(compact, Ns("compact"), true),
         "fsync" => Spec(fsync, Cluster("fsync"), true),
+        "createBackup" => Spec(crate::backup::create, Cluster("fsync"), true),
         "fsyncUnlock" => Spec(fsync_unlock, Cluster("unlock"), false),
         "profile" => Spec(set_profile, Signed, true),
         "currentOp" => Spec(current_op, Signed, true),
@@ -934,7 +936,8 @@ fn op_doc(i: &OpInfo, me: &str, o: &mut Vec<u8>) {
         o.str("queryShapeHash", &s);
     }
     o.doc("locks", EMPTY);
-    o.bool("waitingForLock", i.waits.load(Relaxed));
+    let locked = waits::put_now(&i.waits, o);
+    o.bool("waitingForLock", locked);
     o.doc("lockStats", EMPTY);
     o.bool("waitingForFlowControl", false);
     o.doc("flowControlStats", EMPTY);
@@ -1693,15 +1696,15 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (was, before) = ({ let d = c.read(); d.ready().count() + (d.clustered.is_none() && !d.loose) as usize }, c.read_defs());
     // in a list, "*" means all of them when it comes first, and nothing elsewhere
     let all = which.as_str() == Some("*") || which.t == ARRAY && iter(which.v).next().is_some_and(|e| e.as_str() == Some("*"));
+    let mut d = cx.srv.db.take(&c)?;
+    let mut gone = vec![];
     {
-        let mut d = c.write();
         check_live(&c)?;
         let one = [which];
         let list: Vec<El> = if which.t == ARRAY { iter(which.v).collect() } else { one.to_vec() };
         if all && !list.iter().any(|e| e.as_str() == Some("_id_")) {
-            d.idx.retain(|i| !i.done());
+            gone.extend(d.ready().map(|i| i.def.name.clone()));
         } else {
-            let mut gone = vec![];
             for e in list {
                 if let Some(name) = &d.clustered
                     && (e.as_str() == Some(name) || e.t == DOC && is_id_key(e.v))
@@ -1718,10 +1721,18 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 }
                 gone.extend(same.iter().map(|i| i.name.clone()));
             }
-            d.idx.retain(|i| !gone.contains(&i.def.name));
         }
-        c.note(&d);
     }
+    // with their places, as they come back when the catalog can't be written
+    let (mut out, mut i) = (vec![], 0);
+    while i < d.idx.len() {
+        if d.idx[i].done() && gone.contains(&d.idx[i].def.name) {
+            out.push((i, d.idx.remove(i)));
+        } else {
+            i += 1;
+        }
+    }
+    c.note(&d);
     let after = c.read_defs();
     before.iter().filter(|d| !after.contains(d)).for_each(|d| oplog::unindexed(&c, d));
     if before.len() == after.len() {
@@ -1732,7 +1743,12 @@ fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return Ok(());
     }
     let cat = cx.srv.db.change_catalog();
-    cx.srv.db.save(&cat)?;
+    if let Err(e) = cx.srv.db.save(&cat) {
+        out.into_iter().rev().for_each(|(i, x)| d.idx.insert(i, x));
+        c.note(&d);
+        return Err(e);
+    }
+    drop(d);
     c.altered.store(cx.srv.db.log.last().ts, Release);
     o.int("nIndexesWas", was as i64);
     if all {
@@ -2041,10 +2057,12 @@ fn index_change(cx: &mut Cx, c: &Coll, i: &El) -> Res<Option<(String, Vec<u8>)>>
     Ok((!is_empty(&did)).then_some((n, did)))
 }
 fn change_index(cx: &Cx, c: &Coll, name: &str, did: &[u8]) -> Res<()> {
+    let mut d = cx.srv.db.take(c)?;
+    let was;
     {
-        let mut d = cx.srv.db.take(c)?;
         check_live(c)?;
         let Some(ix) = d.idx.iter_mut().find(|i| i.def.name == name) else { return err(27, format!("cannot find index {name} for ns {}", c.ns)) };
+        was = (ix.def.ttl, ix.def.hidden, ix.def.prepare, ix.def.unique);
         for e in iter(did) {
             match e.key {
                 b"expireAfterSeconds_new" => ix.def.ttl = Some(e.whole()),
@@ -2063,7 +2081,12 @@ fn change_index(cx: &Cx, c: &Coll, name: &str, did: &[u8]) -> Res<()> {
         c.note(&d);
     }
     let cat = cx.srv.db.change_catalog();
-    cx.srv.db.save(&cat)?;
+    if let Err(e) = cx.srv.db.save(&cat) {
+        d.idx.iter_mut().filter(|i| i.def.name == name).for_each(|i| (i.def.ttl, i.def.hidden, i.def.prepare, i.def.unique) = was);
+        c.note(&d);
+        return Err(e);
+    }
+    drop(d);
     c.altered.store(cx.srv.db.log.last().ts, Release);
     Ok(())
 }
@@ -2074,7 +2097,8 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("profile", "n!"), ("slowms", "n"), ("sampleRate", "n")])?;
     let level = cx.arg.whole();
     let asked = |k: &str| cx.has(k);
-    let steers = asked("slowms") || asked("sampleRate");
+    let slow = asked("slowms");
+    let steers = slow || asked("sampleRate");
     let fresh = Profile { level: 0, slow_ms: 100, sample: 1.0, filter: None };
     let was;
     if steers || asked("filter") || (0..=2).contains(&level) {
@@ -2102,6 +2126,9 @@ fn set_profile(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         was = p.clone();
         p.filter = filter.unwrap_or(p.filter.take());
         p.slow_ms = opt_int(cx.body, "slowms", p.slow_ms);
+        if slow {
+            crate::recent::limit(p.slow_ms.clamp(0, 3_600_000)); // as in MongoDB, this one is for all databases
+        }
         p.sample = sample.unwrap_or(p.sample);
         if (0..=2).contains(&level) {
             p.level = level as i32;
@@ -2225,7 +2252,7 @@ fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<
     if p.level == 0 || cx.arg.as_str() == Some("system.profile") || p.level == 1 && p.filter.is_none() && (ms < p.slow_ms || p.sample < 1.0 && crate::expr::random() >= p.sample) {
         return;
     }
-    let o = entry(cx, op, took, len, failed);
+    let o = entry(cx, op, took, len, failed, true);
     if p.filter.as_ref().is_some_and(|(_, m)| !m.matches(&o)) {
         return;
     }
@@ -2238,9 +2265,10 @@ fn note_entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<
 }
 /// What the profiler says of a finished command.
 pub fn record(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) -> Vec<u8> {
-    entry(cx, op_kind(cx.name), took, len, failed)
+    entry(cx, op_kind(cx.name), took, len, failed, false)
 }
-fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>) -> Vec<u8> {
+/// `part`: it may be one statement of several, which tells of its own waits only.
+fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>, part: bool) -> Vec<u8> {
     let keyed = crate::work::keys();
     let was = cx.told.unwrap_or_default();
     let (keys, docs, nmod) = (cx.run.keys as i64 - was[0], cx.run.docs as i64 - was[1], cx.nmod - was[5]);
@@ -2361,6 +2389,7 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     }
     o.int("millis", ms);
     o.int("micros", took.as_micros() as i64);
+    waits::put(&mut o, part);
     let plan = summary(cx);
     if !plan.is_empty() {
         o.str("planSummary", &plan);
@@ -2380,45 +2409,4 @@ fn entry(cx: &mut Cx, op: &str, took: Duration, len: usize, failed: Option<&Err>
     o.str("user", &cx.sess.users.first().map_or(String::new(), |u| format!("{}@{}", u.0, u.1)));
     o.end(d);
     o
-}
-
-// ---- in the background ----
-
-/// Deletes documents whose TTL index says they are over.
-pub fn expire(db: &Db) {
-    status::note(Event::TtlPass, 1);
-    let start = std::time::Instant::now();
-    crate::expr::set_now(now_ms());
-    let Ok(cat) = db.catalog() else { return };
-    let all: Vec<Arc<Coll>> = cat.colls.values().cloned().collect();
-    drop(cat);
-    for c in all.into_iter().filter(|c| !state::blocked(&c.ns)) {
-        crate::work::begin(false, None, vec![]);
-        let due: Vec<(String, i64, Vec<M>)> = c.read().ready().filter_map(|i| Some((i.def.key[0].0.s.clone(), i.def.ttl?, i.def.partial.iter().map(|p| p.1.clone()).collect()))).collect();
-        let kept = c.options();
-        let own = kept.expire.map(|t| (kept.series.as_ref().map_or("_id".to_string(), |s| s.time.clone()), t, vec![]));
-        for (field, secs, mut f) in due.into_iter().chain(own) {
-            let mut run = Run::default();
-            let due = match &kept.series {
-                Some(s) if s.time == field => s.due(secs),
-                _ => now_ms() - secs * 1000,
-            };
-            f.push(M::Path(query::Path::new(&field), query::P::Cmp(query::Cmp::Lte, V::date(due))));
-            let q = Query { filter: M::And(f), ..Default::default() };
-            let gone = exec::change_many(db, &c, q, &mut run, &mut |d, rid, old| {
-                let keys = |d: &exec::Target| d.d.ready().map(|i| i.tree.len).sum::<usize>();
-                let was = keys(d);
-                d.remove(rid, old)?;
-                status::note(Event::TtlDeleted, 1);
-                status::note(Event::TtlKeysDeleted, (was - keys(d)) as u64 + 1); // and the _id
-                Ok(())
-            });
-            status::note(Event::TtlKeysSeen, run.keys);
-            status::note(Event::TtlDocsSeen, run.docs);
-            if let Err(e) = gone.or_else(|e| if e.code == exec::MOVED { Ok(()) } else { Err(e) }) {
-                say('W', "INDEX", &format!("ttl: {}: {}", c.ns, e.msg));
-            }
-        }
-    }
-    status::note(Event::TtlTime, start.elapsed().as_micros() as u64);
 }

@@ -35,6 +35,21 @@ static ssize_t part(const char *name, int fd, const void *b, size_t n, off_t at)
 }
 ssize_t pwrite(int fd, const void *b, size_t n, off_t at) { return part("pwrite", fd, b, n, at); }
 ssize_t pwrite64(int fd, const void *b, size_t n, off_t at) { return part("pwrite64", fd, b, n, at); }
+// BADPAGE=<file with its path>:<offset>: a block of 4096 bytes there that the disk cannot read, for repair.py.
+ssize_t pread64(int fd, void *b, size_t n, off_t at) {
+    const char *f = getenv("BADPAGE"), *colon = f ? strrchr(f, ':') : 0;
+    char link[64], path[4096] = "";
+    if (colon) {
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        ssize_t len = readlink(link, path, sizeof path - 1);
+        off_t bad = atoll(colon + 1);
+        if (len == colon - f && !strncmp(path, f, len) && at < bad + 4096 && at + (off_t)n > bad) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return REAL(ssize_t (*)(int, void *, size_t, off_t), "pread64")(fd, b, n, at);
+}
 int fsync(int fd) { return fails("fsync") ? -1 : REAL(int (*)(int), "fsync")(fd); }
 int fdatasync(int fd) { return fails("fdatasync") ? -1 : REAL(int (*)(int), "fdatasync")(fd); }
 int rename(const char *a, const char *b) { return fails("rename") ? -1 : REAL(int (*)(const char *, const char *), "rename")(a, b); }

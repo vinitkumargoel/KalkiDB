@@ -25,6 +25,9 @@ pub enum Access {
     Index {
         name: String,
         ranges: Vec<Range>,
+        /// So many of the first fields have no condition: the ranges are those of what follows them in a key, and are read for
+        /// each of their values.
+        skip: usize,
         back: bool,
         /// Give each document once although several of its keys may match.
         dedup: bool,
@@ -58,6 +61,14 @@ pub type Other = (Access, usize, Option<(usize, bool)>);
 impl Plan {
     fn new(access: Access, sorted: bool) -> Plan {
         Plan { access, sorted, near: None, rivals: false, lead: None, other: None }
+    }
+    /// Does it go through the whole collection, at most in the order of a sort?
+    pub fn whole(&self, q: &crate::exec::Query) -> bool {
+        match &self.access {
+            Access::Scan { .. } => true,
+            Access::Index { ranges, skip: 0, .. } => !q.sort.is_empty() && matches!(&ranges[..], [(lo, _)] if lo.is_empty()),
+            _ => false,
+        }
     }
 }
 pub enum Choice {
@@ -444,6 +455,8 @@ struct Cand<'a> {
     near: Option<Vec<Vec<u8>>>,
     /// Nothing but a loose condition on its first field speaks for it.
     loose: bool,
+    /// As in Access.
+    skip: usize,
 }
 const MAX_RANGES: usize = 5000;
 /// How many keys to count at most before a sort is chosen or avoided.
@@ -458,7 +471,7 @@ pub const FIRST: i64 = 101;
 /// The ways an index can serve a query.
 fn candidates<'a>(i: &'a Index, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Vec<Cand<'a>> {
     match &i.def.kind {
-        Kind::Plain | Kind::Hashed => candidate(i, &i.def.key, None, all, ps, sort).into_iter().collect(),
+        Kind::Plain | Kind::Hashed => candidate(i, &i.def.key, None, 0, all, ps, sort).into_iter().collect(),
         Kind::Wild(w) => wild_candidates(i, w, all, ps, sort),
         Kind::Text(_) => vec![],
         Kind::Geo(g) => geo_candidate(i, g, all, ps, sort).into_iter().collect(),
@@ -471,7 +484,7 @@ fn geo_candidate<'a>(i: &'a Index, g: &Geo, all: &[M], ps: &[Pred], sort: &[(Pat
         return None;
     }
     // nor does the order of the cells mean anything
-    let mut c = candidate(i, &i.def.key, None, all, ps, if sort.iter().any(|(p, _)| place(&p.s)) { &[] } else { sort })?;
+    let mut c = candidate(i, &i.def.key, None, 0, all, ps, if sort.iter().any(|(p, _)| place(&p.s)) { &[] } else { sort })?;
     if sort.iter().any(|(p, _)| place(&p.s)) || g.flat() {
         c.sorted = sort.is_empty().then_some(false);
     }
@@ -535,7 +548,7 @@ fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(
         key.extend_from_slice(after);
         let arrays = has_array(&p.path);
         let ps: Vec<Pred> = ps.iter().filter(|x| x.path != p.path || !whole(x.p)).cloned().collect();
-        if let Some(mut c) = candidate(i, &key, Some((paths, arrays)), all, &ps, sort) {
+        if let Some(mut c) = candidate(i, &key, Some((paths, arrays)), 0, all, &ps, sort) {
             if c.bound <= w.at && !c.ranges.is_empty() {
                 continue; // a field before the path is free, so the path narrows nothing
             }
@@ -546,7 +559,7 @@ fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(
     }
     // the fields before the wildcard alone, when the condition on one rules out documents that have no keys
     if ps.iter().any(|p| before.iter().any(|(q, _)| q.s == p.path) && !p.p.test(&El::MISSING))
-        && let Some(mut c) = candidate(i, before, None, all, ps, &[])
+        && let Some(mut c) = candidate(i, before, None, 0, all, ps, &[])
         && c.bound > 0
     {
         c.dedup = true;
@@ -587,7 +600,7 @@ fn numbered<'a>(i: &'a Index, w: &Wild, ps: &[Pred]) -> Option<Cand<'a>> {
     }
     ranges.sort();
     let key = [(Path::new("$_path"), false), (Path::new(&p.path), i.def.key[w.at].1)];
-    Some(Cand { i, key_doc: Some(pattern(&key)), dedup: true, ranges, bound: 1, sorted: None, lead: None, fields: vec![], near: None, loose: false })
+    Some(Cand { i, key_doc: Some(pattern(&key)), dedup: true, ranges, bound: 1, sorted: None, lead: None, fields: vec![], near: None, loose: false, skip: 0 })
 }
 fn pattern(key: &[(Path, bool)]) -> Vec<u8> {
     let mut o = vec![];
@@ -597,8 +610,8 @@ fn pattern(key: &[(Path, bool)]) -> Vec<u8> {
     o
 }
 /// `wild`: the paths to look under in a wildcard index, and whether arrays are on them. They stand in for the first field
-/// of `key` named $_path.
-fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool)>, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Option<Cand<'a>> {
+/// of `key` named $_path. `skip`: as in Access.
+fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool)>, skip: usize, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Option<Cand<'a>> {
     let on_path = wild.as_ref().and_then(|_| key.iter().position(|(p, _)| p.s == "$_path"));
     let multikey = wild.as_ref().map_or(i.multikey, |w| w.1);
     let same = collation::same(i.def.rule, collation::current());
@@ -696,7 +709,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         }
     }
     let mut pre: Vec<Vec<u8>> = vec![vec![]];
-    let mut single = vec![]; // fields fixed to one value
+    let mut single = vec![false; skip]; // fields fixed to one value
     let mut cut = false;
     // no key is longer than this, so longer bounds only cost memory
     let clip = |(mut lo, mut hi): Range| {
@@ -707,11 +720,11 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         }
         (lo, hi)
     };
-    let mut bound = 0;
+    let mut bound = skip;
     let mut ranges: Option<Vec<Range>> = None;
     let mut near = None;
     let around = if matches!(i.def.kind, Kind::Geo(_)) { all.iter().find_map(M::near).map(|n| &n.path) } else { None };
-    for ((path, desc), iv) in key.iter().zip(&fields) {
+    for ((path, desc), iv) in key.iter().zip(&fields).skip(skip) {
         if around == Some(path) && !cut && near.is_none() {
             near = Some(pre.clone());
         }
@@ -721,7 +734,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
         }
         bound += 1;
         if iv.is_empty() {
-            return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), lead: None, fields, near: None, loose: false });
+            return Some(Cand { i, key_doc: None, dedup: false, ranges: vec![], bound: 99, sorted: Some(false), lead: None, fields, near: None, loose: false, skip: 0 });
         }
         if iv.iter().all(Iv::is_point) && pre.len() * iv.len() <= MAX_RANGES {
             single.push(iv.len() == 1);
@@ -831,7 +844,7 @@ fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool
             Some(n) => lead = back.filter(|_| n > 0 && !multikey && matches!(i.def.kind, Kind::Plain)).map(|b| (n, b)),
         }
     }
-    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, lead, fields, near, loose: weak })
+    Some(Cand { i, key_doc: None, dedup: i.multikey, ranges: merged, bound, sorted, lead, fields, near, loose: weak, skip })
 }
 fn points(v: &[Iv]) -> usize {
     v.iter()
@@ -886,6 +899,83 @@ fn walk(keys: usize, hits: usize, limit: i64) -> usize {
     }
     ((limit as f64 * (keys as f64 / hits.max(1) as f64).max(4.0)) as usize).clamp(8, keys)
 }
+/// Looks for an index whose first fields have no condition but a later one has. Between the keys of one value of the first fields
+/// and those of the next it can hop, which pays off when these fields have few values. They are counted here, as nothing
+/// else tells how many there are. `best` is what would be read otherwise: all of an index, or None for all documents.
+fn skipping<'a>(d: &'a Data, w: &Want, all: &[M], ps: &[Pred], best: Option<&Cand>, may: &dyn Fn(&Index) -> bool) -> Option<Cand<'a>> {
+    // What things take, where reading the next document of a scan takes 1: to find the keys of another value, and to get a
+    // document by a key. Measured with 200,000 documents of 200 bytes.
+    const HOP: usize = 64;
+    const GET: usize = 4;
+    // It has to be so many times better, as all of this is only an estimate, and counting may take so small a part of what it
+    // could save, because it is in vain when there are many values.
+    const BETTER: usize = 2;
+    const PART: usize = 16;
+    let rows = best.map_or(d.ids.count as usize, |b| b.i.tree.len);
+    // in a small collection there is little to win, and with this setting a query without a proper index is to fail
+    if rows < 1000 || best.is_none() && crate::params::NO_SCAN.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let sorts = !w.sort.is_empty();
+    // these are read in their own order, on which some rely, and capped ones may be followed at their end
+    if best.is_none() && !sorts && (d.ids.up || d.clustered.is_some()) {
+        return None;
+    }
+    let limit = w.limit.max(0) as usize;
+    let stops = |sorted: bool| limit > 0 && (!sorts || sorted);
+    // of all the work, what is done until there are enough of so many matches
+    let part = |cost: usize, keys: usize, stops: bool| if stops && keys > limit { (cost as u128 * limit as u128 / keys as u128) as usize } else { cost };
+    let scan_stops = stops(best.is_some_and(|b| b.sorted.is_some()));
+    let mut hops = (rows / (PART * HOP)).min(1000);
+    let mut found: Option<(usize, Cand)> = None;
+    for i in d.ready().filter(|i| matches!(i.def.kind, Kind::Plain) && !i.cut && may(i)) {
+        if !i.def.key.iter().skip(1).any(|(q, _)| mentioned(all, ps, &q.s)) {
+            continue;
+        }
+        let Some(skip) = candidate(i, &i.def.key, None, 0, all, ps, w.sort).and_then(|c| c.fields.iter().position(Option::is_some)).filter(|n| *n > 0) else { continue };
+        let Some(c) = candidate(i, &i.def.key, None, skip, all, ps, w.sort).filter(|c| !c.ranges.is_empty()) else { continue };
+        let own_stops = stops(c.sorted.is_some());
+        let get = if covers(i, w) { 1 } else { GET };
+        // with more keys than this it isn't better, unless it alone can stop early
+        let mut most = rows / (get * BETTER);
+        if scan_stops {
+            most = most.min(rows.saturating_mul(limit) / (HOP * BETTER) + limit);
+        }
+        let (mut keys, mut n, mut firsts) = (0, 0, 0);
+        let (mut key, mut from) = (vec![], vec![]);
+        let fits = loop {
+            if !i.tree.read(i.tree.seek(&from), &mut key) {
+                break true;
+            }
+            let Some(len) = i.first_fields(&key, skip).filter(|_| hops >= c.ranges.len()) else { break false };
+            (hops, n, firsts) = (hops - c.ranges.len(), n + c.ranges.len(), firsts + 1);
+            key.truncate(len);
+            for (lo, hi) in &c.ranges {
+                keys += i.tree.count(&[&key[..], lo].concat(), &[&key[..], hi].concat(), most - keys);
+            }
+            if keys >= most && (scan_stops || !own_stops) || scan_stops && n * HOP * PART / 2 > part(rows, keys, true) {
+                break false;
+            }
+            from = after(&key);
+            // when the first values have hardly any keys, there are too many of them
+            const FIRST: usize = 16;
+            let few = FIRST * PART * HOP / 4;
+            if firsts == FIRST && rows > few && i.tree.count(&[], &from, few) < few {
+                break false;
+            }
+        };
+        let cost = part(n * HOP + keys * get, keys, own_stops);
+        if fits && cost * BETTER <= part(rows, keys, scan_stops) && found.as_ref().is_none_or(|f| cost < f.0) {
+            found = Some((cost, c));
+        }
+    }
+    found.map(|f| f.1)
+}
+/// Is there any condition that might narrow this field of an index?
+fn mentioned(all: &[M], ps: &[Pred], path: &str) -> bool {
+    ps.iter().any(|p| p.path == path) || all.iter().any(|m| mentions(m, path))
+}
+
 pub struct Want<'a> {
     pub filter: &'a M,
     pub sort: &'a [(Path, bool)],
@@ -901,6 +991,8 @@ pub struct Want<'a> {
     pub bounds: Option<&'a [Vec<u8>; 2]>,
     /// The caller wants to know the scores of a `$text`.
     pub scored: bool,
+    /// An index may be used although its first fields have no condition.
+    pub skips: bool,
 }
 
 /// The field a $geoNear without a key means, that of the only 2d index, or else of the only 2dsphere one.
@@ -939,7 +1031,7 @@ pub fn choose(d: &Data, w: &Want) -> Res<Choice> {
         if !d.by_id.as_ref().is_some_and(|i| i.done()) {
             return Ok(Choice::NeedById);
         }
-        let access = Access::Index { name: "_id_".into(), ranges: vec![(vec![], vec![255; 8])], back, dedup: false, covered: false, on_key: None, key_doc: id_key() };
+        let access = Access::Index { name: "_id_".into(), ranges: vec![(vec![], vec![255; 8])], skip: 0, back, dedup: false, covered: false, on_key: None, key_doc: id_key() };
         return Ok(Choice::Ready(Plan::new(access, sorted)));
     }
     Ok(c)
@@ -1040,7 +1132,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     // _id order or ranges use an index built on first need
     let wants_id = hinted.as_deref() == Some("_id_") || ps.iter().any(|p| p.path == "_id" && bounds(p.p, d.rule).is_some()) || w.sort.first().is_some_and(|s| s.0.s == "_id");
-    if wants_id && (w.only.is_none() || may("_id_", &crate::store::id_key())) && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
+    if wants_id && (w.only.is_none() || may("_id_", &crate::store::id_key())) && !crate::work::crowded() && !d.by_id.as_ref().is_some_and(|i| i.done()) && (d.ids.count > 200 || hinted.is_some()) {
         return Ok(Choice::NeedById);
     }
     let wild = d.ready().find_map(|i| match &i.def.kind {
@@ -1067,12 +1159,12 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             _ => None,
         }));
         if let (true, Some((i, _))) = (all.iter().any(|m| matches!(m, M::False)), wild) {
-            return ready(Access::Index { name: i.def.name.clone(), ranges: vec![], back: false, dedup: false, covered: false, on_key: None, key_doc: i.def.key_doc.clone() }, true);
+            return ready(Access::Index { name: i.def.name.clone(), ranges: vec![], skip: 0, back: false, dedup: false, covered: false, on_key: None, key_doc: i.def.key_doc.clone() }, true);
         }
     }
     let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)).flat_map(|i| candidates(i, all, &ps, w.sort)).collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {
-        return ready(Access::Index { name: x.i.def.name.clone(), ranges: vec![], back: false, dedup: false, covered: false, on_key: None, key_doc: x.key_doc.clone().unwrap_or_else(|| x.i.def.key_doc.clone()) }, true);
+        return ready(Access::Index { name: x.i.def.name.clone(), ranges: vec![], skip: 0, back: false, dedup: false, covered: false, on_key: None, key_doc: x.key_doc.clone().unwrap_or_else(|| x.i.def.key_doc.clone()) }, true);
     }
     let sorts = !w.sort.is_empty();
     if hinted.is_none() && c.iter().any(|c| c.loose) {
@@ -1097,7 +1189,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     } else if c.is_empty() {
         // the hinted index exists but may leave rows out: read all of it, as MongoDB does
         if let Some(i) = d.ready().find(|i| Some(&i.def.name) == hinted.as_ref()) {
-            c.push(Cand { i, key_doc: None, dedup: true, ranges: vec![(vec![], vec![255; 8])], bound: 0, sorted: None, lead: None, fields: vec![], near: None, loose: false });
+            c.push(Cand { i, key_doc: None, dedup: true, ranges: vec![(vec![], vec![255; 8])], bound: 0, sorted: None, lead: None, fields: vec![], near: None, loose: false, skip: 0 });
         }
     }
     let near = w.filter.near().is_some();
@@ -1124,7 +1216,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
             .filter_map(|c| {
                 let sort_on = |p: &Pred| w.sort.iter().any(|(q, _)| q.s == p.path);
                 let less: Vec<Pred> = ps.iter().filter(|p| !sort_on(p)).cloned().collect();
-                let wide = candidate(c.i, &c.i.def.key, None, all, &less, w.sort).filter(|x| x.sorted.is_some())?;
+                let wide = candidate(c.i, &c.i.def.key, None, 0, all, &less, w.sort).filter(|x| x.sorted.is_some())?;
                 let keys = if wide.bound == 0 { c.i.tree.len } else { count(c.i, &wide.ranges, LOOK) };
                 (keys as f64 * w.limit as f64 / hits < hits / 2.0).then_some(wide)
             })
@@ -1220,7 +1312,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                 // the other conditions narrow each branch too
                 let mut f: Vec<M> = b.conjuncts().to_vec();
                 f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).cloned());
-                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None, scored: w.scored })? {
+                match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None, scored: w.scored, skips: false })? {
                     Choice::NeedById => return Ok(Choice::NeedById),
                     Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) => break,
                     Choice::Ready(Plan { access: Access::Or(v), .. }) => {
@@ -1261,7 +1353,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if text {
         return err(291, "error processing query: planner returned error :: caused by :: Failed to produce a solution for TEXT under OR - other non-TEXT clauses under OR have to be indexed as well.");
     }
-    let Some(b) = best else { return ready(Access::Scan { back: false }, !sorts) };
+    let free = best.as_ref().is_none_or(|b| b.bound == 0) && other.is_none();
+    let hopping = if w.skips && !near && free { skipping(d, w, all, &ps, best.as_ref(), &|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)) } else { None };
+    let Some(b) = hopping.or(best) else { return ready(Access::Scan { back: false }, !sorts) };
     let sorted = !sorts || b.sorted.is_some();
     let near = b.near.clone().filter(|_| near && !sorts);
     let lead = b.lead;
@@ -1282,9 +1376,13 @@ fn reach(b: Cand, w: &Want, all: &[M]) -> Access {
             })
             .cloned()
             .collect();
-        (!v.is_empty() && (0..b.i.def.key.len()).all(|n| b.i.readable(n, w.nulls).is_some())).then(|| Box::new(M::And(v)))
+        (!v.is_empty() && (0..b.i.def.key.len()).all(|n| b.i.readable(n, w.nulls).is_some())).then(|| {
+            let mut m = Box::new(M::And(v));
+            m.quick_first();
+            m
+        })
     };
-    Access::Index { name: b.i.def.name.clone(), dedup: b.dedup, ranges: b.ranges, back: !w.sort.is_empty() && b.sorted == Some(true), covered, on_key, key_doc: b.key_doc.unwrap_or_else(|| b.i.def.key_doc.clone()) }
+    Access::Index { name: b.i.def.name.clone(), dedup: b.dedup, ranges: b.ranges, skip: b.skip, back: !w.sort.is_empty() && b.sorted == Some(true), covered, on_key, key_doc: b.key_doc.unwrap_or_else(|| b.i.def.key_doc.clone()) }
 }
 /// The part of an index between find's min and max.
 fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choice> {
@@ -1310,8 +1408,8 @@ fn between(d: &Data, w: &Want, hint: Option<&str>, b: &[Vec<u8>; 2]) -> Res<Choi
         return err(51175, format!("{why}The value provided for min() does not come before the value provided for max() in the hinted index"));
     }
     // between two of an array's keys the first one met need not be its lowest
-    let sorted = candidate(i, &i.def.key, None, &[], &[], w.sort).and_then(|c| c.sorted).filter(|_| !i.multikey);
-    let access = Access::Index { name: name.into(), ranges: vec![(lo, hi)], back: sorted == Some(true) && !w.sort.is_empty(), dedup: i.multikey, covered: covers(i, w), on_key: None, key_doc: i.def.key_doc.clone() };
+    let sorted = candidate(i, &i.def.key, None, 0, &[], &[], w.sort).and_then(|c| c.sorted).filter(|_| !i.multikey);
+    let access = Access::Index { name: name.into(), ranges: vec![(lo, hi)], skip: 0, back: sorted == Some(true) && !w.sort.is_empty(), dedup: i.multikey, covered: covers(i, w), on_key: None, key_doc: i.def.key_doc.clone() };
     Ok(Choice::Ready(Plan::new(access, w.sort.is_empty() || sorted.is_some())))
 }
 fn mentions(m: &M, path: &str) -> bool {
@@ -1363,8 +1461,8 @@ pub struct Shown {
     cells: Option<(Vec<String>, Option<u32>)>,
     pub ranges: Vec<Range>,
 }
-/// Works out again how `filter` narrows the keys that `key_doc` describes.
-pub fn shown(i: &Index, filter: &M, key_doc: &[u8]) -> Shown {
+/// Works out again how `filter` narrows the keys that `key_doc` describes. `skip`: as in Access.
+pub fn shown(i: &Index, filter: &M, key_doc: &[u8], skip: usize) -> Shown {
     fn values(m: &M, rule: Rule, out: &mut HashMap<Vec<u8>, V<'static>>) {
         let mut add = |v: &V| {
             let mut one = |e: &El| collation::under(rule, || out.insert(Iv::point(e).lo.0, V::new(e.t, e.v)));
@@ -1404,9 +1502,9 @@ pub fn shown(i: &Index, filter: &M, key_doc: &[u8]) -> Shown {
     let mut ps = vec![];
     preds(filter.conjuncts(), &mut ps);
     let mut c = candidates(i, filter.conjuncts(), &ps, &[]).into_iter().find(|c| c.key_doc.as_deref().unwrap_or(&i.def.key_doc) == key_doc);
-    // without a condition on the first field the whole index is read
+    // without a condition on the first field the whole index is read, unless it is skipped
     let mut fields = c.as_mut().map_or(vec![], |c| std::mem::take(&mut c.fields));
-    fields = if fields.first().is_some_and(Option::is_some) { fields } else { vec![] };
+    fields = if fields.get(skip).is_some_and(Option::is_some) { fields } else { vec![] };
     let mut fields = fields.into_iter();
     out.ranges = c.map_or(vec![], |c| c.ranges);
     out.fields = iter(key_doc).map(|e| (String::from_utf8_lossy(e.key).into_owned(), e.is_num() && e.as_f64() < 0.0, fields.next().flatten())).collect();
