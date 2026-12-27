@@ -329,8 +329,8 @@ pub struct Session {
 }
 
 pub enum Kind {
-    /// Cursors of other servers, and a projection still to be done.
-    Far(Box<router::Merge>, Option<Proj>),
+    /// Cursors of other servers, and a projection still to be done, with the filter if it needs that.
+    Far(Box<router::Merge>, Option<Proj>, M),
     Find(Box<Cursor>, Option<Proj>),
     Agg(Box<Agg>),
     List(Vec<Vec<u8>>, usize),
@@ -1698,13 +1698,13 @@ impl<'a> Cx<'a> {
         Ok(d)
     }
     /// The answer to a findAndModify that changed `d.pre` into `d.post`.
-    pub fn put_modified(&self, d: &[u8], new: bool, proj: &Option<Proj>, o: &mut Vec<u8>) -> Res<()> {
+    pub fn put_modified(&self, d: &[u8], new: bool, proj: &Option<Proj>, m: &M, o: &mut Vec<u8>) -> Res<()> {
         let l = o.begin_el(DOC, b"lastErrorObject");
         o.i32("n", 1);
         o.bool("updatedExisting", true);
         o.end(l);
         o.raw(DOC, b"value", &[]);
-        exec::emit(opt_doc(d, if new { "post" } else { "pre" }), proj, &M::True, o)
+        exec::emit(opt_doc(d, if new { "post" } else { "pre" }), proj, m, o)
     }
     fn did(&mut self, i: usize) {
         if self.held.is_some() {
@@ -2402,7 +2402,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     let tails = match &kind {
         Kind::Agg(a) => a.tails(),
         Kind::Find(c, _) => c.follows(),
-        Kind::Far(m, _) => m.tails(),
+        Kind::Far(m, ..) => m.tails(),
         _ => false,
     };
     let mut cur = Box::new(Cur {
@@ -2595,7 +2595,7 @@ impl Cur {
                 a.rest();
                 more
             }
-            Kind::Far(m, p) => {
+            Kind::Far(m, p, met) => {
                 let mut left = std::mem::take(&mut self.held);
                 if !left.is_empty() {
                     o.raw(DOC, &idx(i), &left);
@@ -2607,7 +2607,7 @@ impl Cur {
                         let before = o.len();
                         o.raw(DOC, &idx(i), &[]);
                         let at = o.len();
-                        exec::emit(d, p, &M::True, o)?;
+                        exec::emit(d, p, met, o)?;
                         if i > 0 && full(&o[..before], o.len() - at) {
                             left = o.split_off(at);
                             o.truncate(before);
@@ -4059,7 +4059,7 @@ fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return modified_before(cx, was, up, new, o);
         }
         if let Some(d) = cx.moved_on(0)? {
-            return cx.put_modified(&d, new, &proj, o);
+            return cx.put_modified(&d, new, &proj, &q.filter, o);
         }
         // the answer to a retry may need the document as it was
         oplog::marks(if new { oplog::MODIFY | oplog::AFTER } else { oplog::MODIFY });

@@ -742,7 +742,7 @@ impl<'a> R<'a, '_> {
         let batch = opt_int(b, "batchSize", 101).max(0) as usize;
         let single = opt_bool(b, "singleBatch", false);
         let safe = !self.in_txn();
-        let (g, proj) = repeat(self.m, &[&ns], safe, || {
+        let (g, proj, met) = repeat(self.m, &[&ns], safe, || {
             let r = self.route(&ns)?;
             self.collate(b, &r)?;
             let (q, proj) = cmd::find_query(self.cx, b)?;
@@ -753,7 +753,7 @@ impl<'a> R<'a, '_> {
             };
             if let [one] = &to[..] {
                 let g = open(self.m, &[(one, self.body(&r, &[], |_| ()))], vec![], 0, 0, opt_bool(b, "tailable", false))?;
-                return Ok((g, None));
+                return Ok((g, None, M::True));
             }
             // sorting may need fields that the client does not want to see
             let near = q.filter.near().filter(|_| q.sort.is_empty()).cloned();
@@ -780,10 +780,12 @@ impl<'a> R<'a, '_> {
                 }
             });
             let to: Vec<(&str, Vec<u8>)> = to.iter().map(|s| (&s[..], body.clone())).collect();
+            // a positional projection goes by what the filter met, also here
+            let met = if late && proj.as_ref().is_some_and(|p| p.positional()) { q.filter.clone() } else { M::True };
             let g = open(self.m, &to, By { sort: q.sort.clone(), near, asks }, q.skip, q.limit, false)?;
-            Ok((g, if late { proj.clone() } else { None }))
+            Ok((g, if late { proj.clone() } else { None }, met))
         })
-        .map_or_else(|e| if e.code == ELSEWHERE { Ok((None, None)) } else { Err(e) }, |(g, p)| Ok((Some(g), p)))?;
+        .map_or_else(|e| if e.code == ELSEWHERE { Ok((None, None, M::True)) } else { Err(e) }, |(g, p, m)| Ok((Some(g), p, m)))?;
         let Some(g) = g else {
             // a view whose documents are on several shards
             let p = crate::users::stages(b)?;
@@ -800,7 +802,7 @@ impl<'a> R<'a, '_> {
             let a = far(self.cx.srv, self.cx.db, &c, stages, &rest, &[], 0)?;
             return cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), ns, batch, single, false, o);
         };
-        cmd::open_cursor(self.cx, Kind::Far(Box::new(g), proj), ns, batch, single, false, o)
+        cmd::open_cursor(self.cx, Kind::Far(Box::new(g), proj, met), ns, batch, single, false, o)
     }
     /// From here on this compares as the command, or else the collection, says.
     fn collate(&self, b: &[u8], r: &Route) -> Res<()> {
@@ -2285,13 +2287,14 @@ impl<'a> R<'a, '_> {
                 Some(p) if p.t == DOC && !is_empty(p.v) => Some(crate::project::Proj::parse(p.v, true)?),
                 _ => None,
             };
+            let m = self.filter(b, &*self.route(&ns)?)?;
             let mut a = begun();
             let images = doc(|o| {
                 let x = doc(|o| o.extend_from_slice(&e.extra));
                 o.doc("pre", opt_doc(&x, "preImage"));
                 o.doc("post", opt_doc(&x, "postImage"));
             });
-            self.cx.put_modified(&images, opt_bool(b, "new", false), &proj, &mut a)?;
+            self.cx.put_modified(&images, opt_bool(b, "new", false), &proj, &m, &mut a)?;
             a.push(0);
             let n = a.len() as u32;
             a[..4].copy_from_slice(&n.to_le_bytes());
@@ -2554,7 +2557,7 @@ impl<'a> R<'a, '_> {
             })?;
             Kind::List(v, 0)
         } else {
-            Kind::Far(Box::new(g), None)
+            Kind::Far(Box::new(g), None, M::True)
         };
         cmd::open_cursor(self.cx, kind, format!("{db}.$cmd.listCollections"), n, false, false, o)
     }

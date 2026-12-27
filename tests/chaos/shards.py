@@ -1421,6 +1421,82 @@ def shards_send_only_the_fields_that_a_sorted_page_needs(cx):
     return bad
 
 
+@test("Sharding")
+def a_positional_projection_over_several_shards(cx):
+    """The router, which projects what it has merged, finds the item that the filter met, as an unsharded collection does."""
+    import bson.int64
+
+    rs, bad = cx.sharded(), []
+    c = rs.client()
+    ci = {"locale": "en", "strength": 2}
+    for name in "p", "cp":
+        o = {"collation": ci} if name == "cp" else {}
+        c.app.create_collection(name, **o)
+        c.app[name].create_index("k", collation={"locale": "simple"})
+        rs.admin({"shardCollection": f"app.{name}", "key": {"k": 1}, **({"collation": {"locale": "simple"}} if o else {})})
+        rs.admin({"split": f"app.{name}", "middle": {"k": 0}})
+        on = c.config.chunks.find_one({"min": {"k": 0}, "uuid": c.config.collections.find_one({"_id": f"app.{name}"})["uuid"]})["shard"]
+        rs.admin({"moveChunk": f"app.{name}", "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0", "_waitForDelete": True})
+    c.app.create_collection("cn", collation=ci)
+    doc = lambda i: {"_id": i, "k": i if i % 2 else -i - 1, "u": i * 37 % 60, "arr": [i % 4, 9, i % 3], "e": [{"x": i % 3, "y": 0}, {"x": 2, "y": i % 5}, {"x": i % 4, "y": 7}],
+                     "d": {"l": [1, i % 5, 3]}, "w": ["a", "BC"[i % 2], "c"], "t": "word " * (i % 3 + 1), "at": [i, 0]}
+    for name in "p", "n", "cp", "cn":
+        c.app[name].insert_many([doc(i) for i in range(60)])
+        c.app[name].create_index([("t", "text")], collation={"locale": "simple"})
+        c.app[name].create_index([("at", "2d")], collation={"locale": "simple"})
+
+    def got(ask):
+        try:
+            return ask()
+        except PyMongoError as e:
+            return f"error {getattr(e, 'code', e)}"
+
+    def same(what, ask, names=("p", "n"), fails=False):
+        a, b = (got(lambda: ask(c.app[n])) for n in names)
+        if a != b or isinstance(a, str) != fails or not a:
+            bad.append(f"{what}: {str(a)[:200]}, unsharded {str(b)[:200]}")
+
+    by = [("u", 1), ("_id", 1)]
+    find = lambda f, p, sort=by, **o: lambda at: list(at.find(f, p, sort=sort, **o))
+    arr = {"arr.$": 1}
+    for what, f, p in (("an item", {"arr": 2}, arr), ("$in", {"arr": {"$in": [1, 2]}}, arr), ("$or", {"$or": [{"arr": 1}, {"arr": 2}]}, arr), ("$and", {"arr": {"$gt": 1}, "u": {"$gte": 0}}, arr),
+                       ("$elemMatch", {"e": {"$elemMatch": {"x": 2, "y": {"$gt": 1}}}}, {"e.$": 1}), ("a dotted path", {"e.y": {"$gt": 2}}, {"e.$": 1, "u": 1}), ("an array below", {"d.l": {"$gt": 1}}, {"d.l.$": 1})):
+        same(what, find(f, p))
+        same(f"{what}, in batches", find(f, p, skip=2, limit=30, batch_size=4))
+    same("an array as the sort", find({"arr": 2}, arr, [("arr", -1), ("_id", 1)]))
+    same("$text", find({"$text": {"$search": "word"}, "arr": 2}, arr))
+    same("by the text score", lambda at: list(at.find({"$text": {"$search": "word"}, "arr": 2}, {"arr.$": 1, "s": {"$meta": "textScore"}}, sort=[("s", {"$meta": "textScore"}), ("_id", 1)])))
+    same("by distance", lambda at: list(at.find({"at": {"$near": [0, 0]}, "arr": 2}, arr)))
+    same("the command's collation", find({"w": "b"}, {"w.$": 1}, batch_size=4, collation=ci))
+    same("the collection's collation", find({"w": "b"}, {"w.$": 1}, batch_size=4), ("cp", "cn"))
+    same("a simple collation", find({"w": "B"}, {"w.$": 1}, collation={"locale": "simple"}), ("cp", "cn"))
+    for what, f, p, o in (("no array in the filter", {"u": {"$gte": 0}}, arr, {}), ("$expr", {"arr": 2, "$expr": {"$eq": ["$_id", "$_id"]}}, arr, {}),
+                          ("let", {"arr": 2, "$expr": {"$gte": ["$u", "$$v"]}}, arr, {"let": {"v": 0}}), ("two of them", {"arr": 2}, {"arr.$": 1, "w.$": 1}, {})):
+        same(what, find(f, p, **o), fails=True)
+
+    one = lambda f, **o: lambda at: at.find_one_and_update(f, {"$inc": {"n": 1}}, projection=arr, sort=by, **o)
+    same("findAndModify", one({"arr": 2}))
+    same("findAndModify with a collation", one({"w": "b", "arr": 1}, collation=ci))
+    same("findAndModify by the collection's collation", one({"w": "b", "arr": 2}), ("cp", "cn"))
+    same("findAndModify that removes", lambda at: at.find_one_and_delete({"arr": 0}, projection=arr, sort=by))
+    # the document moves to the other shard
+    move = lambda i, **o: lambda at: at.find_one_and_update({"_id": i, "k": doc(i)["k"], "arr": 9}, {"$set": {"k": -doc(i)["k"]}}, projection=arr, **o)
+    same("findAndModify that changes the shard key", move(5))
+
+    def within(at):
+        with c.start_session() as s, s.start_transaction():
+            return move(7, session=s)(at)
+
+    same("the same in a transaction", within)
+    # and a repeat of one that did so is answered from the document it moved
+    with c.start_session() as s:
+        cmd = {"findAndModify": "p", "query": {"_id": 9, "k": 9, "arr": 9}, "update": {"$set": {"k": -9}}, "fields": arr, "txnNumber": bson.int64.Int64(1000)}
+        for turn in "first", "repeated":
+            if (value := got(lambda: c.app.command(dict(cmd), session=s)["value"])) != {"_id": 9, "arr": [9]}:
+                bad.append(f"findAndModify with a new shard key, {turn}: {str(value)[:200]}")
+    return bad
+
+
 def two_shards(rs, c, name):
     """A collection with key k: what is below 0 on one shard, the rest on the other."""
     rs.admin({"shardCollection": name, "key": {"k": 1}})
