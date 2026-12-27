@@ -12,7 +12,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/compare.py` | sends the same random commands to SandpiperDB and MongoDB and compares the answers |
 | `cargo test` | index tree, regular expressions, password hashes, roles, JavaScript |
 | `tests/cases/js.py` | 887 cases of server-side JavaScript that are run on SandpiperDB and MongoDB and compared |
-| `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write |
+| `tests/crash.py` | kills the server or cuts its power (`powercut.c`) and checks every confirmed write, and every index that a client was told of |
 | `tests/saved.py` | indexes saved on disk, also damaged, old and swapped files, must say what indexes built from the documents say |
 | `tests/embedded/library.c` | the library: opening and closing at any time, forks, two processes on one directory, threads with little room |
 | `tests/embedded/failing.c` | the library on a disk that fails: every command gets an answer, other databases go on, and what was confirmed is there after opening again |
@@ -22,7 +22,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/stress.py` | many clients changing the same data, then checks the totals |
 | `tests/attack.py` | rights, sign-in, damaged messages, commands that never end, crowds of clients, clients that don't read their replies |
 | `tests/audit.py` | the serious bugs that an audit of the source found: memory and time that nothing counted, depth, rights, and what sets and clusters lost |
-| `tests/limits.py` | what the attempts to break the server found: null for missing fields, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair |
+| `tests/limits.py` | what the attempts to break the server found: null for missing fields, documents given twice, commands that never end, neighbours that wait, disk and memory that grow, damaged files and their repair, commands that change nothing but write to the disk |
 | `tests/dashboard.mjs` | uses the dashboard in a browser: every screen, both themes, desktop to phone, values that try to become part of the page |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
 | `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |

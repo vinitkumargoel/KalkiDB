@@ -1,6 +1,7 @@
 """Kills the server at random moments and checks what a restart finds. Two kinds of death: the process is killed (all
 answered writes must survive), or the power goes (powercut.c: everything flushed for a j:true answer must survive, and
-what survives must be a prefix of what each client did). Saved indexes (*.idx) come through a power cut whole, torn, old or not at all.
+what survives must be a prefix of what each client did). An index that two clients ask for at once must survive as soon as one of
+them has its answer. Saved indexes (*.idx) come through a power cut whole, torn, old or not at all.
 Now and then it is stopped in the ordinary way.
 usage: crash.py <server binary> <powercut.so> <port> [seconds] [seed]
 Build the server with --features tiny-segments, so segments fill up, get cleaned and are reused within seconds."""
@@ -71,6 +72,14 @@ def writer(t, c, state, hist, rnd, stop):
         if not stop.is_set(): print("operation failed:", e); server.kill(); os._exit(1)
     except pymongo.errors.PyMongoError: pass
 
+def ensurer(c, sure, stop):
+    """Asks for one index after the other, as another client does at the same time."""
+    n = 0
+    try:
+        while not stop.is_set():
+            c.e[f"e{n // 50}"].create_index(f"x{n}"); sure.append(n); n += 1
+    except pymongo.errors.PyMongoError: pass
+
 def found(c, t):
     out = {}
     for name in (f"c{t}", f"mc{t}"):
@@ -78,6 +87,7 @@ def found(c, t):
     return out
 
 states = [{} for _ in range(THREADS)]
+sure = []
 begin = time.time()
 while time.time() - begin < secs:
     p, c = start(); server = p
@@ -96,6 +106,11 @@ while time.time() - begin < secs:
             diff = [a for a in set(want) | set(have) if want.get(a) != have.get(a)]
             sys.exit(f"seed {seed}: WRONG after {'power cut' if power else 'kill'}: thread {t}, {len(hist)} changes, at least {least} must be there; differs from the full state at {diff[:5]}; files in {root}")
         states[t] = have
+    have = {n: c.e[n].index_information() for n in c.e.list_collection_names()}
+    lost = [n for n in sorted(set(sure)) if f"x{n}_1" not in have.get(f"e{n // 50}", {})]
+    if lost: sys.exit(f"seed {seed}: WRONG after {'power cut' if power else 'kill'}: indexes {lost[:5]} are gone, of {len(set(sure))} that clients were told of; files in {root}")
+    stats["ensured"] = stats.get("ensured", 0) + len(set(sure))
+    c.drop_database("e"); sure = []
     for name in c.t.list_collection_names():
         v = c.t.command("validate", name, full=True)
         if not v["valid"]: sys.exit(f"seed {seed}: INVALID {name}: {v} {root}")
@@ -103,6 +118,7 @@ while time.time() - begin < secs:
     hists = [[] for _ in range(THREADS)]
     stop = threading.Event()
     ts = [threading.Thread(target=writer, args=(t, c, states[t], hists[t], random.Random(R.random()), stop)) for t in range(THREADS)]
+    ts += [threading.Thread(target=ensurer, args=(c, sure, stop)) for _ in range(2)]
     for t in ts: t.start()
     time.sleep(R.choice([.05, .3, 1, 2]) * R.random() + .02)
     power = R.random() < .6
