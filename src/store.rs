@@ -306,6 +306,10 @@ impl Coll {
     pub fn look(&self) -> Res<Reading<'_, Data>> {
         or_move(self.id, |t| self.data.read(t))
     }
+    /// The version of its data, or None when somebody is changing it.
+    pub fn version(&self) -> Option<u64> {
+        self.data.glance().map(|d| d.ver)
+    }
     pub fn change(&self) -> Res<Changing<'_>> {
         loop {
             let d = or_move(self.id, |t| self.data.write(t))?;

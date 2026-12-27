@@ -25,6 +25,7 @@ use crate::hash::crc32c;
 use crate::log::PUT;
 use crate::member::Owed;
 use crate::meta;
+use crate::news::{Book, News, Place, Watch};
 use crate::mvcc::{CONFLICT, View, WAIT};
 use crate::oplog;
 use crate::options::{Options, invalid};
@@ -98,9 +99,11 @@ pub struct Server {
     pub db: Arc<Db>,
     /// The replica set this server is a member of.
     pub repl: Option<Arc<Repl>>,
-    /// Commands that wait for news, and what wakes the threads that have them.
+    /// Commands that wait for any news, and what wakes the threads that have them.
     pub asleep: AtomicUsize,
     pub bell: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
+    /// What those wait for that need not hear of everything.
+    pub news: Arc<Book>,
     /// How often there was news of the replica set.
     pub turn: AtomicU64,
     pub auth: bool,
@@ -142,6 +145,7 @@ impl Server {
             repl,
             asleep: AtomicUsize::new(0),
             bell: OnceLock::new(),
+            news: Arc::default(),
             turn: AtomicU64::new(0),
             auth,
             port,
@@ -166,15 +170,30 @@ impl Server {
     /// Has the commands that wait for news look again.
     #[inline]
     pub fn ring(&self) {
-        if self.asleep.load(SeqCst) > 0
+        self.news.turn.fetch_add(1, SeqCst);
+        if self.awaited()
             && let Some(b) = self.bell.get()
         {
             b(false);
         }
     }
+    /// The same after changes to documents, for those that they may concern. No lock on data may be held.
+    #[inline]
+    pub fn wrote(&self) {
+        if (self.asleep.load(SeqCst) > 0 || self.news.waiting.load(SeqCst) > 0 && self.news.due(&self.db))
+            && let Some(b) = self.bell.get()
+        {
+            b(false);
+        }
+    }
+    /// Does any command wait for news?
+    pub fn awaited(&self) -> bool {
+        self.asleep.load(SeqCst) > 0 || self.news.waiting.load(SeqCst) > 0
+    }
     /// The same when the replica set itself has changed.
     pub fn turned(&self) {
         self.turn.fetch_add(1, SeqCst);
+        self.news.turn.fetch_add(1, SeqCst);
         if let Some(b) = self.bell.get() {
             b(true);
         }
@@ -399,6 +418,8 @@ pub struct Cx<'a> {
     pub fault: Failure,
     /// A getMore of a change stream.
     streaming: bool,
+    /// What it waits for, when that is known.
+    news: Option<Watch>,
 }
 #[derive(Default)]
 struct Asks {
@@ -417,9 +438,8 @@ pub enum Outcome {
     Offload,
     /// The reply is written, but waits until other members have the write.
     Owes(u64, Box<Owed>),
-    /// Has nothing to say yet: run it again when there is news, or at this time at the latest.
-    /// The command waits for news until then. `bool`: only for news of the replica set itself.
-    Later(Instant, bool),
+    /// Has nothing to say yet: run it again when there is such news, or at this time at the latest.
+    Later(Instant, News),
     Close,
 }
 
@@ -591,9 +611,9 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
             o.truncate(start);
             return Outcome::Offload;
         }
-        Ran::Waits(t, calm) => {
+        Ran::Waits(t, news) => {
             o.truncate(start);
-            return Outcome::Later(t, calm);
+            return Outcome::Later(t, news);
         }
         Ran::Closes => {
             o.truncate(start);
@@ -666,7 +686,7 @@ pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list
         Ran::Done(lsn) => Outcome::Done(lsn),
         Ran::Owes(lsn, w) => Outcome::Owes(lsn, w),
         Ran::Moves => Outcome::Offload,
-        Ran::Waits(t, calm) => Outcome::Later(t, calm),
+        Ran::Waits(t, news) => Outcome::Later(t, news),
         Ran::Closes => Outcome::Close,
     };
     if matches!(r, Outcome::Offload | Outcome::Later(..) | Outcome::Close) {
@@ -793,7 +813,7 @@ enum Ran {
     Done(u64),
     Owes(u64, Box<Owed>),
     Moves,
-    Waits(Instant, bool),
+    Waits(Instant, News),
     /// The connection ends without an answer.
     Closes,
 }
@@ -892,7 +912,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         }
         return fail(&Err { code: UNAUTHORIZED, msg: format!("{name} may only be run against the admin database."), extra: vec![] }, o);
     }
-    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
+    let mut cx = Cx { srv, sess, body, seqs, db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None };
     let profiling = srv.db.profiling.load(Relaxed);
     cx.run.unchecked = matches!(name, "aggregate" | "mapReduce" | "mapreduce") && opt_bool(body, "bypassDocumentValidation", false);
     // one of 16 short commands is timed for all of them
@@ -974,7 +994,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => {
             waits::over();
-            return Ran::Waits(cx.until.unwrap(), matches!(name, "hello" | "isMaster" | "ismaster"));
+            return Ran::Waits(cx.until.unwrap(), if matches!(name, "hello" | "isMaster" | "ismaster") { News::Set } else { cx.news.take().map_or(News::Any, News::Of) });
         }
         Err(e) => {
             // a command that got as far as running waits for its concern even so
@@ -1165,7 +1185,9 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if !several && (exact || cx.concern.as_ref().is_some_and(|c| c.j || c.majority())) {
         cx.lsn = srv.db.log.written();
     }
-    if op_writes(name) {
+    if matches!(name, "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "commitTransaction" | "abortTransaction") {
+        srv.wrote();
+    } else if op_writes(name) {
         srv.ring();
     }
     if cx.fault.close || matches!(halt, Halt::After(_)) {
@@ -1199,7 +1221,7 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     if replicated {
         // a replica set's own default is to wait for a majority
         let now = srv.db.log.written();
-        if !several && now != wrote && srv.asleep.load(SeqCst) > 0 {
+        if !several && now != wrote && srv.awaited() {
             // change streams tell of a write once it is safe
             srv.db.log.ask_sync(now);
             srv.repl.iter().for_each(|r| r.commit(srv));
@@ -1297,7 +1319,7 @@ impl<'a> Cx<'a> {
     /// Runs a command that this one consists of, for the same user and with the same limits.
     pub fn within<T>(&mut self, db: &str, name: &str, arg: El, body: &[u8], f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let run = std::mem::take(&mut self.run);
-        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false };
+        let mut x = Cx { srv: self.srv, sess: self.sess, body, seqs: &[], db, name, arg, run, nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats: self.stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None };
         let r = f(&mut x);
         self.run = x.run;
         r
@@ -1306,7 +1328,7 @@ impl<'a> Cx<'a> {
     pub fn own<T>(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], db: &'a str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
         let arg = iter(body).next().unwrap_or(El::MISSING);
         let name = std::str::from_utf8(arg.key).unwrap_or("");
-        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false })
+        f(&mut Cx { srv, sess, body, seqs: &[], db, name, arg, run: Run::default(), nret: 0, did: [0; 3], nmod: 0, open: false, cursor: (0, None), told: None, afar: false, parts: 0, ns: None, command: None, lsn: 0, ok: false, stats, held: None, concern: None, failed: false, retried: vec![], stmts: Default::default(), until: None, needs: vec![], asks: Asks::default(), fault: Failure::default(), streaming: false, news: None })
     }
     /// The API parameters as errors show them. Shards don't hear of them.
     pub fn api(&self) -> String {
@@ -2632,6 +2654,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         n if n < 0 => return bad("Batch size for getMore must be nonnegative"),
         n => n as usize,
     };
+    let turn = cx.srv.news.turn.load(SeqCst);
     let mut cur = {
         let mut all = cx.srv.cursors.lock().unwrap();
         let Some(c) = all.get(&id) else { return err(CURSOR_NOT_FOUND, format!("cursor id {id} not found")) };
@@ -2681,6 +2704,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if cur.waits {
         cx.srv.repl.iter().for_each(|r| r.commit(cx.srv));
         cx.run.deadline = None;
+        work::until(None); // or a moment's delay ends the cursor
     } else if let Some(left) = cur.left {
         cx.run.deadline = Some(Instant::now() + left);
         work::until(cx.run.deadline);
@@ -2706,6 +2730,11 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.run.view = cur.view.clone();
     }
     collation::set(cur.rule);
+    // before it looks, so that nothing is missed that comes meanwhile
+    let stands = match &cur.kind {
+        Kind::Find(c, _) if cur.waits && cur.view.is_none() => c.stands(),
+        _ => None,
+    };
     if router::on() {
         router::resume(&cur.options, cx.body);
     }
@@ -2733,6 +2762,11 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
         let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
         let waits = cx.nret == 0 && cur.waits && !tells;
+        let place = match &cur.kind {
+            Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
+            _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
+        };
+        cx.news = place.filter(|_| waits).map(|p| cx.srv.news.watch(p, turn));
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.open = true;
         if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
@@ -2779,6 +2813,9 @@ fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         } else {
             none.push(V::i64(id));
         }
+    }
+    if !gone.is_empty() {
+        cx.srv.ring(); // a getMore may wait with one of them
     }
     for (k, v) in [("cursorsKilled", gone), ("cursorsNotFound", none), ("cursorsAlive", vec![]), ("cursorsUnknown", vec![])] {
         o.raw(ARRAY, k.as_bytes(), &V::array(v).b);

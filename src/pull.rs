@@ -469,6 +469,7 @@ impl Repl {
             }
             // up to its own end this member now has the same records as the other
             self.committed(srv, (opt_int(&d, "safe", 0) as u64).min(db.log.last().ts));
+            srv.wrote();
             let mut st = self.lock();
             if st.kept.copied.is_some_and(|c| c <= db.committed.load(Acquire)) {
                 let mut next = st.kept.clone();
@@ -503,7 +504,7 @@ impl Repl {
             self.news.notify_all();
         }
         drop(st);
-        srv.ring();
+        srv.wrote();
     }
 
     // ---- going back ----
