@@ -966,6 +966,19 @@ fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
 fn alone(name: &str) -> bool {
     matches!(name, "$match" | "$project" | "$addFields" | "$set" | "$unset" | "$replaceRoot" | "$replaceWith" | "$unwind" | "$redact")
 }
+/// How many documents these stages need at most, in the order that they run in: there a limit already stands before the stages
+/// that give one document for each.
+fn most(v: &[Stage]) -> Option<i64> {
+    let mut skip = 0i64;
+    for s in v {
+        match s {
+            Stage::Skip(n) => skip = skip.saturating_add(*n),
+            Stage::Limit(n) => return Some(n.saturating_add(skip)),
+            _ => return None,
+        }
+    }
+    None
+}
 /// How a pipeline is divided: what the shards do, how their results are ordered, and what is left to do here.
 type Split = (Vec<Vec<u8>>, SortSpec, Vec<Stage>);
 fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
@@ -976,23 +989,9 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
     let mut there = p[..i].to_vec();
     let Some(s) = p.get(i) else { return Ok((there, vec![], vec![])) };
     let (name, arg) = stage_of(s);
-    // the documents that a $skip and a $limit after this one leave need no more than so many from each shard
-    let most = |from: usize| {
-        let mut skip = 0;
-        for s in &p[from..] {
-            match stage_of(s) {
-                ("$skip", n) => skip += n.as_i64()?,
-                ("$limit", n) => return Some(n.as_i64()?.saturating_add(skip)),
-                _ => return None,
-            }
-        }
-        None
-    };
-    let limit = |n: i64| doc(|o| o.i64("$limit", n));
     match name {
         "$sort" => {
             there.push(s.clone());
-            there.extend(most(i + 1).map(limit));
             let Some(Stage::Sort(sort)) = parsed(db, coll, &p[i..=i])?.pop() else { return Ok((there, vec![], vec![])) };
             if sort.iter().any(|s| s.0.s.starts_with('$')) {
                 there.truncate(i);
@@ -1001,12 +1000,10 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
             Ok((there, sort, parsed(db, coll, &p[i + 1..])?))
         }
         "$geoNear" => {
-            let limit = most(i + 1).map(limit);
             let by = |f: &str| vec![(Path::new(f), false)];
             match opt_str(arg.v, "distanceField") {
                 Some(f) => {
                     there.push(s.clone());
-                    there.extend(limit);
                     Ok((there, by(f), parsed(db, coll, &p[i + 1..])?))
                 }
                 None => {
@@ -1018,7 +1015,6 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
                         o.str("distanceField", f);
                         o.end(g);
                     }));
-                    there.extend(limit);
                     let mut here = vec![doc(|o| o.str("$unset", f))];
                     here.extend_from_slice(&p[i + 1..]);
                     Ok((there, by(f), parsed(db, coll, &here)?))
@@ -1028,8 +1024,6 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
         "$limit" | "$skip" | "$sample" => {
             if name == "$sample" {
                 there.push(s.clone());
-            } else {
-                there.extend(most(i).map(limit));
             }
             Ok((there, vec![], parsed(db, coll, &p[i..])?))
         }
@@ -1252,7 +1246,7 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
             return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![])?.leading(true));
         }
     }
-    let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
+    let (mut there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
     agg::bind(&mut here, vars);
     if let Some(Stage::Step(s)) = here.first_mut()
         && there.is_empty()
@@ -1262,6 +1256,7 @@ fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &[String], p
         s.place(ns);
         return Ok(Agg::over(vec![], here).leading(true));
     }
+    there.extend(most(&here).map(|n| doc(|o| o.i64("$limit", n))));
     let b = body(&there);
     let g = open(m, &to.iter().map(|s| (&s[..], b.clone())).collect::<Vec<_>>(), By { sort, near: None, asks }, 0, 0, false)?;
     // MongoDB has a shard do the last half of these, which orders the fields of the answer in another way
@@ -1371,7 +1366,13 @@ impl<'a> R<'a, '_> {
             }
             all.push(d);
         }
-        let r = write(self.cx, &ns, act, &all, 0)?;
+        let mut r = write(self.cx, &ns, act, &all, 0)?;
+        // a shard that went away has ended the transaction, not only this statement: drivers begin again when the command says so
+        if self.in_txn() {
+            if let Some(i) = r.errors.iter().position(|e| crate::across::transient(e.1.code)) {
+                return Err(r.errors.swap_remove(i).1);
+            }
+        }
         self.cx.parts = n as u64;
         self.cx.did = match act {
             Act::Insert => [r.n, 0, 0],
@@ -1451,7 +1452,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
     let m = cx.srv.mesh.as_ref().unwrap();
     let ordered = cx.ordered();
     let mut out = Outcome::default();
-    let mut todo: Vec<(usize, std::borrow::Cow<[u8]>)> = vec![];
+    let mut todo: std::collections::VecDeque<(usize, std::borrow::Cow<[u8]>)> = Default::default();
     for (i, d) in all.iter().enumerate() {
         let mut buf = vec![];
         if act == Act::Insert && get(d, b"_id").is_none() {
@@ -1466,9 +1467,9 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                     continue;
                 }
             }
-            todo.push((i, buf.into()));
+            todo.push_back((i, buf.into()));
         } else {
-            todo.push((i, (*d).into()));
+            todo.push_back((i, (*d).into()));
         }
     }
     let makes = act == Act::Insert || all.iter().any(|s| opt_bool(s, "upsert", false));
@@ -1577,7 +1578,8 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                     stale = true;
                     continue;
                 }
-                Err(e) if mesh::lost(e.code) && sent_nothing(&lots, &out) => return Err(labelled(e, retry)),
+                // a transaction is over when a shard is gone, whichever statement met it: the client has to be told so
+                Err(e) if mesh::lost(e.code) && (across::on() || sent_nothing(&lots, &out)) => return Err(labelled(e, retry)),
                 Err(e) if mesh::lost(e.code) => {
                     for &k in ks {
                         out.errors.push((from + todo[k].0, e.clone()));
@@ -1647,21 +1649,35 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                 Err(e) => out.errors.push((at, e)),
             }
         }
+        let many = |d: &[u8]| act != Act::Insert && if act == Act::Update { opt_bool(d, "multi", false) } else { opt_int(d, "limit", 0) != 1 };
         if stale {
             m.forget(ns);
+            if across::on() && todo.iter().any(|(i, d)| many(d) && done.contains_key(i)) {
+                // what has moved to a shard that is done would be skipped, and that shard cannot tell it from what it has changed
+                return err(crate::mvcc::CONFLICT, format!("{ns} moved between shards during the statement. Please retry the transaction."));
+            }
             std::thread::sleep(Duration::from_millis(2));
+        }
+        gone.sort_unstable();
+        gone.dedup();
+        // unless something has to be sent again, those that are done are the first ones
+        if !stale && gone.last().is_none_or(|k| k + 1 == gone.len()) {
+            todo.drain(..gone.len());
+            if ordered && !out.errors.is_empty() {
+                break;
+            }
+            continue;
         }
         // a statement for many documents stays until every shard it is for has done it
         let r = route(m, ns)?;
         let open: Vec<bool> = (0..todo.len())
             .map(|k| {
-                if !gone.contains(&k) {
+                if gone.binary_search(&k).is_err() {
                     return true;
                 }
                 let (i, d) = &todo[k];
-                let many = act != Act::Insert && if act == Act::Update { opt_bool(d, "multi", false) } else { opt_int(d, "limit", 0) != 1 };
                 stale
-                    && many
+                    && many(d)
                     && r.sharded().is_some_and(|t| if let Goal::Each(v) = goal(t, act, d, |s| filter(cx, s)) { v.iter().any(|s| !done.get(i).is_some_and(|h| h.contains(s))) } else { false })
                     && !out.errors.iter().any(|e| e.0 == from + i)
             })

@@ -276,7 +276,8 @@ impl Scan {
                     if let Some(h) = &mut self.hits {
                         h.note(rid, run.score);
                     }
-                    if !f(rid, doc, run)? {
+                    let doc = like_key(d, &self.access, self.nulls, doc);
+                    if !f(rid, &doc, run)? {
                         return Ok(false);
                     }
                 }
@@ -493,7 +494,9 @@ impl Scan {
                             (at.begun, at.rid) = (true, rid);
                         }
                         let Some(off) = off else {
-                            left -= (rid % 16 == 0) as i64;
+                            // In a capped collection the position is always a document's. A pause amid what was removed would
+                            // begin there again, for ever if this took long enough.
+                            left -= (!ids.up && rid % 16 == 0) as i64;
                             continue;
                         };
                         let units = (work::done() - from) / 4000;
@@ -529,6 +532,12 @@ impl Scan {
                         continue;
                     };
                     let t = &ix.tree;
+                    if at.begun && !d.loose && d.by_id.as_deref().is_some_and(|i| std::ptr::eq(i, ix)) {
+                        // The document may have been deleted and stored again since the last batch, under another record id.
+                        // Nobody wants to see it twice.
+                        let n = at.key.len() - 4;
+                        at.key[n..].fill(if *back { 0 } else { 255 });
+                    }
                     let mut p = match (at.begun, *back) {
                         (false, false) => t.seek(lo),
                         (false, true) => t.seek_back(hi),
@@ -641,10 +650,8 @@ impl Scan {
                         } else if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
                             fake.clear();
                             // MongoDB can take all of it from the key, so this does not count as looking at the document
-                            if !from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake) {
-                                return err(KILLED, "query plan killed :: the index no longer covers the query");
-                            }
-                            go = give(rid, &fake, run, &mut self.seen, None)?;
+                            let made = from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake);
+                            go = give(rid, if made { &fake } else { d.doc(log, rid).unwrap() }, run, &mut self.seen, None)?;
                         } else if *covered || on_key.is_some() {
                             fake.clear();
                             let s = fake.begin();
@@ -652,12 +659,9 @@ impl Scan {
                             for (n, (path, desc)) in ix.def.key.iter().enumerate() {
                                 let from = fake.len();
                                 let Some((used, missing)) = ix.readable(n, nulls).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
-                                    // a value keys cannot give back arrived after planning
-                                    if !*covered {
-                                        told = false;
-                                        break;
-                                    }
-                                    return err(KILLED, "query plan killed :: the index no longer covers the query");
+                                    // a value keys cannot give back arrived after planning: the document has it
+                                    told = false;
+                                    break;
                                 };
                                 o += used;
                                 if missing && !nulls && fake[from] == NULL {
@@ -666,6 +670,10 @@ impl Scan {
                             }
                             fake.end(s);
                             untold = !told;
+                            if *covered && untold {
+                                fake.clear();
+                                fake.extend_from_slice(d.doc(log, rid).unwrap());
+                            }
                             if *covered {
                                 go = give(rid, &fake, run, &mut self.seen, None)?;
                             }
@@ -773,6 +781,23 @@ fn nest(s: usize, o: &mut Vec<u8>) {
     let flat = o.split_off(s);
     let paths: Vec<(Vec<&[u8]>, El)> = iter(&flat).map(|e| (e.key.split(|b| *b == b'.').collect(), e)).collect();
     gather(&paths, 0, o);
+}
+/// What a covered query shows of a document that it had to read in an older version: the same as of the others.
+fn like_key<'a>(d: &Data, access: &[Access], nulls: bool, doc: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    let ix = access.iter().find_map(|a| match a {
+        Access::Index { name, covered: true, .. } if nulls => d.idx.iter().find(|i| i.def.name == *name && matches!(i.def.kind, crate::spec::Kind::Plain)),
+        _ => None,
+    });
+    let mut o = vec![];
+    if let Some(ix) = ix
+        && let Ok(k) = ix.keys(doc)
+        && let [key] = &k.v[..]
+        && !k.multikey
+        && from_key(ix, key, &mut || doc, &mut o)
+    {
+        return o.into();
+    }
+    doc.into()
 }
 /// The document that a key makes up, where missing fields are null and paths are put back into documents. Its fields are in
 /// the order of the index, as in MongoDB.
@@ -1588,7 +1613,8 @@ impl Cursor {
                         work::spend(1)?;
                         let met = if q.keys { key_met(&d, q, &scan.access, doc) } else { vec![] };
                         run.score = scan.hits.as_ref().and_then(|h| h.score(rid));
-                        if (same || matches(scan.again(&d, run, m), doc)?) && !take(rid, doc, if q.keys { &met } else { doc }, run)? {
+                        let shown = if q.keys { met.into() } else { like_key(&d, &scan.access, q.nulls, doc) };
+                        if (same || matches(scan.again(&d, run, m), doc)?) && !take(rid, doc, &shown, run)? {
                             go = false;
                             break;
                         }
@@ -2023,7 +2049,7 @@ pub fn begin(run: &mut Run, body: &[u8]) {
 /// Gives the command this long from now on, if ms is not 0.
 pub fn limit(run: &mut Run, ms: i64) {
     if ms > 0 {
-        run.deadline = Some(Instant::now() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
+        run.deadline = Some(work::came() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
     }
     work::begin(!run.pooled(), run.deadline, run.killed.iter().chain(&run.gone).cloned().collect());
 }

@@ -351,6 +351,28 @@ const tests = {
     }
   },
 
+  async "requests share connections, and none is lost or sent twice"() {
+    const server = await serve(), p = await open(server), made = [];
+    await p.waitForSelector(".tiles");
+    p.on("requestfinished", r => made.push(r.timing().connectStart >= 0));
+    await wait(4000);
+    if (made.length < 4 || made.filter(x => x).length > 1) throw Error(`${made.filter(x => x).length} connections for ${made.length} requests`);
+    // the server hangs up after 5 seconds: requests just then
+    await p.screen("users");   // it asks for nothing by itself
+    const waits = [4900, 4980, 4995, 5000, 5005, 5020, 5100];
+    const found = await p.evaluate(async waits => {
+      let n = 0;
+      for (const ms of waits) {
+        await Promise.all([1, 2, 3, 4].map(() => look("shop", { ping: 1 })));
+        await new Promise(r => setTimeout(r, ms));
+        await Promise.all([1, 2, 3, 4].map(() => cmd("shop", { insert: "once", documents: [{ n: n++ }] })));
+      }
+      return Number((await look("shop", { count: "once" })).n);
+    }, waits);
+    same(found, waits.length * 4);
+    await ended(p);
+  },
+
   async "it only asks while someone looks"() {
     const server = await serve(), p = await open(server), asked = [];
     await p.waitForSelector(".tiles");

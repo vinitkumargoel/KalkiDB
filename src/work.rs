@@ -12,6 +12,12 @@ use std::time::Instant;
 const SLICE: i64 = 200_000;
 /// Units a network thread may spend on one command before it moves to the pool.
 const QUICK: i64 = 1_000_000;
+/// What it may always spend, and what it can save up. While many commands come that take longer, each gets less, so that
+/// those behind them need not wait for one long try after the other.
+const FLOOR: i64 = 20_000;
+const SAVED: i64 = 3 * QUICK;
+/// Units that a microsecond gives back: about half of what one can do in it.
+const REFILL: i64 = 100;
 /// The same for a command that keeps other threads of an application from running.
 const BRIEF: i64 = 2_000;
 
@@ -27,6 +33,10 @@ thread_local! {
     static MOVABLE: Cell<bool> = const { Cell::new(false) };
     /// What commands may spend here while they can move.
     static MOST: Cell<i64> = const { Cell::new(QUICK) };
+    /// The number of the collection whose lock the command could not wait for.
+    static HELD_UP: Cell<u32> = const { Cell::new(0) };
+    /// What this network thread has saved up, and when that was last worked out.
+    static SAVINGS: Cell<(i64, Option<Instant>)> = const { Cell::new((SAVED, None)) };
     static ENDS: RefCell<Ends> = const { RefCell::new((None, vec![])) };
     /// The command makes one change at most.
     static LONE: Cell<bool> = const { Cell::new(false) };
@@ -36,6 +46,35 @@ thread_local! {
     static ROUNDS: Cell<bool> = const { Cell::new(false) };
     /// Counts the commands this thread has started, from a number of the thread's own.
     static SERIAL: Cell<u64> = Cell::new(THREADS.fetch_add(1 << 40, Relaxed));
+}
+thread_local! {
+    /// When the running command came, if it has waited for a thread.
+    static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// This thread has written to the log since the last question.
+    static WROTE: Cell<bool> = const { Cell::new(false) };
+    /// The command that is to move to the pool shows or ends others.
+    static URGENT: Cell<bool> = const { Cell::new(false) };
+}
+#[inline]
+pub fn wrote() {
+    WROTE.set(true);
+}
+pub fn has_written() -> bool {
+    WROTE.replace(false)
+}
+/// Time limits of the commands that follow count from then.
+pub fn since(t: Option<Instant>) {
+    SINCE.set(t);
+}
+pub fn came() -> Instant {
+    SINCE.get().unwrap_or_else(Instant::now)
+}
+/// Says whether the command has to get a thread even when others have taken all.
+pub fn urgent(yes: bool) {
+    URGENT.set(yes);
+}
+pub fn is_urgent() -> bool {
+    URGENT.get()
 }
 static THREADS: AtomicU64 = AtomicU64::new(0);
 /// Commands on network threads that are in the middle of several changes. They cannot move any more, and must not come upon
@@ -97,6 +136,36 @@ pub fn briefly<T>(f: impl FnOnce() -> T) -> T {
     let r = f();
     MOST.set(QUICK);
     r
+}
+/// Settles what the next command may spend on this network thread. `alone`: it has only one client, whom nobody waits for.
+#[inline]
+pub fn allow(alone: bool) {
+    HELD_UP.set(0);
+    let (mut have, at) = SAVINGS.get();
+    if alone || have >= SAVED {
+        return MOST.set(QUICK);
+    }
+    let now = Instant::now();
+    have = (have + at.map_or(0, |t| (now - t).as_micros().min(1 << 30) as i64 * REFILL)).min(SAVED);
+    SAVINGS.set((have, Some(now)));
+    MOST.set(have.clamp(FLOOR, QUICK));
+}
+/// Counts what the command has spent. Work that a pool thread does once more was in vain and counts more.
+#[inline]
+pub fn paid(moved: bool) {
+    let n = done();
+    if n > FLOOR || moved {
+        let (have, at) = SAVINGS.get();
+        let cost = n.saturating_mul(if moved { 4 } else { 1 });
+        SAVINGS.set((have.saturating_sub(cost).max(-SAVED), Some(at.unwrap_or_else(Instant::now))));
+    }
+}
+/// The command moves because too many others are at that collection.
+pub fn held_up(at: u32) {
+    HELD_UP.set(at);
+}
+pub fn held_up_at() -> u32 {
+    HELD_UP.get()
 }
 /// Is the command one of those, and may it still move?
 pub fn brief() -> bool {
@@ -268,7 +337,8 @@ impl Drop for Bulky {
         BULKY.1.notify_one();
     }
 }
-/// Waits for the turn to put a long reply together, which lasts until handed() and what it gives is dropped. Not to be called with a lock held.
+/// Waits for the turn to put a long reply together, which lasts until handed() and what it gives is dropped. Not to be called
+/// with a lock held.
 pub fn bulky() -> Res<()> {
     static MOST: OnceLock<usize> = OnceLock::new();
     let most = *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| 2 * n.get()));
@@ -330,22 +400,48 @@ pub fn machine() -> u64 {
             most.min(libc::sysconf(libc::_SC_PHYS_PAGES) as u64 * libc::sysconf(libc::_SC_PAGESIZE) as u64)
         };
         let group = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
-        group.iter().filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok()).fold(all, u64::min)
+        group.iter().filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok()).fold(all.min(limit()), u64::min)
     })
 }
-/// Memory that is left for this process now: what the system can hand out, and what machine() has beside what is in use here.
-pub fn free() -> u64 {
-    // without the pages of files, which the system takes back when it needs them
-    let own = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| {
+/// Memory of its own that this process has, in bytes: without the pages of files, which the system takes back when it needs them.
+fn own() -> u64 {
+    let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| {
         let mut v = s.split(' ').skip(1).map_while(|x| x.parse::<u64>().ok());
         Some(v.next()?.saturating_sub(v.next()?))
     });
     // SAFETY: a plain query.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 };
-    let all = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()));
-    machine().min(limit()).saturating_sub(own.unwrap_or(0) * page).min(all.map_or(u64::MAX, |k| k << 10))
+    pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
-/// The least that this process's control group or one above it allows, such as a systemd service's. machine() sees only a container's.
+/// Memory that is left for this process now: what the system can hand out, and what machine() has beside what is in use here.
+pub fn free() -> u64 {
+    let all = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()));
+    machine().saturating_sub(own()).min(all.map_or(u64::MAX, |k| k << 10))
+}
+/// What was counted falls short of what is used: the allocator keeps some of what others have given back, and small pieces cost more than
+/// their size. So whenever this much more has been taken, a 64th of the machine, look at what the process really has.
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+/// The process has nearly all of the memory it may have.
+static SCARCE: AtomicBool = AtomicBool::new(false);
+/// Notes that n bytes more were taken. Is memory about to run out?
+fn took(n: usize) -> bool {
+    let step = (machine() / 64) as usize;
+    if TAKEN.fetch_add(n, Relaxed) + n >= step {
+        TAKEN.store(0, Relaxed);
+        measure();
+    }
+    SCARCE.load(Relaxed)
+}
+#[cold]
+fn measure() {
+    // (the indexes alone may take three quarters)
+    let least = machine() / 8;
+    let scarce = || own() + least > machine();
+    if scarce() {
+        crate::net::trim();
+    }
+    SCARCE.store(scarce(), Relaxed);
+}
+/// The least that this process's control group or one above it allows, such as a systemd service's.
 fn limit() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
@@ -514,7 +610,18 @@ impl Mem {
     pub fn add(&mut self, n: usize) -> Res<()> {
         self.set(self.0 + n)
     }
+    /// Counts what a client has sent. Is there room for more than this?
+    pub fn input(&mut self, n: usize) -> bool {
+        if n == self.0 {
+            return true;
+        }
+        let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };
+        let grew = n > self.0;
+        self.0 = n;
+        !(grew && n > 1 << 20 && all as u64 > machine() / 2)
+    }
     pub fn set(&mut self, n: usize) -> Res<()> {
+        let more = n.saturating_sub(self.0);
         let all = if n > self.0 { HELD.fetch_add(n - self.0, Relaxed) + n - self.0 } else { HELD.fetch_sub(self.0 - n, Relaxed) };
         let grew = n > self.0;
         if self.2 == Way::Shares {
@@ -527,8 +634,9 @@ impl Mem {
         if grew {
             holds(n)?;
         }
+        let scarce = more > 0 && took(more);
         // what can go to disk does that instead of failing
-        if grew && n > 1 << 20 && all > most() && self.2 == Way::No {
+        if grew && n > 1 << 20 && (scarce || all > most()) && self.2 == Way::No {
             return err(292, "The server has too little memory left for this operation; try again when fewer large ones are running.");
         }
         Ok(())

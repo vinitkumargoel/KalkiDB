@@ -35,6 +35,8 @@ pub mod repair;
 
 /// How long a network thread waits for a lock before the command moves to the pool.
 const PATIENCE: Duration = Duration::from_millis(2);
+/// Bytes of markers for deleted documents that are not worth a look at how many of them are needed.
+const MARKERS: u64 = 4 << 20;
 /// How long a job of many steps waits for others to have their turn before it goes on.
 const TURN: Duration = Duration::from_millis(100);
 /// How long one such step may keep a collection locked, about.
@@ -183,9 +185,15 @@ impl Drop for Changing<'_> {
 }
 /// Takes a lock for a command. A network thread may not wait long: there the command starts over in the pool. A pool thread
 /// waits until the command is given up.
-fn or_move<T>(got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
+fn or_move<T>(at: u32, got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
     if work::movable() {
-        return got(Some(if work::brief() { PATIENCE / 40 } else { PATIENCE })).map_or_else(|| err(OFFLOAD, ""), Ok);
+        return got(Some(if work::brief() { PATIENCE / 40 } else { PATIENCE })).map_or_else(
+            || {
+                work::held_up(at);
+                err(OFFLOAD, "")
+            },
+            Ok,
+        );
     }
     loop {
         if let Some(g) = got(Some(Duration::from_millis(100))) {
@@ -296,11 +304,11 @@ impl Coll {
     }
     /// For commands, wherever they run.
     pub fn look(&self) -> Res<Reading<'_, Data>> {
-        or_move(|t| self.data.read(t))
+        or_move(self.id, |t| self.data.read(t))
     }
     pub fn change(&self) -> Res<Changing<'_>> {
         loop {
-            let d = or_move(|t| self.data.write(t))?;
+            let d = or_move(self.id, |t| self.data.write(t))?;
             if gate::pass(true) {
                 return Ok(Changing(d));
             }
@@ -692,6 +700,8 @@ pub struct Db {
     pub version: AtomicU64,
     pub window: crate::mvcc::Window,
     dropped: Mutex<Vec<Arc<Coll>>>,
+    /// Segments with documents of those, which cannot be emptied before they are accounted for.
+    stuck: Mutex<Vec<usize>>,
     /// Names that collections had, and until when, as long as a snapshot may ask for them.
     pub moved: Mutex<Vec<(String, u64)>>,
     pub profiles: RwLock<HashMap<String, Profile>>,
@@ -921,6 +931,7 @@ impl Db {
             version: AtomicU64::new((new_counter() << 32) + 1), // different for each database, because threads remember it
             window: Default::default(),
             dropped: Mutex::default(),
+            stuck: Mutex::default(),
             moved: Mutex::default(),
             profiles: RwLock::default(),
             profiling: AtomicBool::new(false),
@@ -1161,7 +1172,7 @@ impl Db {
 
     /// The catalog, for commands.
     pub fn catalog(&self) -> Res<Reading<'_, Catalog>> {
-        or_move(|t| self.cat.read(t))
+        or_move(u32::MAX, |t| self.cat.read(t))
     }
     pub fn change_catalog(&self) -> Writing<'_, Catalog> {
         loop {
@@ -1519,6 +1530,7 @@ impl Db {
             *d = keep;
             gone
         };
+        let accounted = !gone.is_empty();
         for c in gone {
             let d = std::mem::take(&mut *c.write());
             d.ids.all().filter_map(|r| d.ids.off(r)).for_each(|off| self.log.dead(off));
@@ -1551,9 +1563,13 @@ impl Db {
             let n = old.partition_point(|x| x.0 <= self.committed.load(Acquire));
             old[..n.saturating_sub(1)].iter().try_for_each(|x| std::fs::remove_file(&x.1))?;
         }
-        while let Some(slot) = self.victim() {
+        let mut stuck = self.stuck.lock().unwrap();
+        if accounted || self.dropped.lock().unwrap().is_empty() {
+            stuck.clear();
+        }
+        while let Some(slot) = self.victim(&stuck) {
             if !self.clean(slot)? {
-                break;
+                stuck.push(slot);
             }
         }
         Ok(())
@@ -1592,7 +1608,8 @@ impl Db {
             _ => u64::MAX,
         }
     }
-    fn victim(&self) -> Option<usize> {
+    /// `stuck`: segments that cannot be emptied for now.
+    fn victim(&self, stuck: &[usize]) -> Option<usize> {
         let active = self.log.active_slot();
         // the newest segments are the oplog
         let kept = if self.log.replicated() {
@@ -1602,7 +1619,14 @@ impl Db {
         } else {
             u64::MAX
         };
-        let (used, live) = self.log.usage();
+        // Emptied segments that a snapshot or a dropped collection still needs go when it closes. Counting them as waste would only
+        // make copies of the rest.
+        let mut held = if self.log.replicated() { self.log.all_retired() } else { vec![] };
+        held.extend(stuck);
+        let (used, live) = self.log.usage(&held);
+        // one marker for each unused record id is enough
+        let markers: u64 = self.log.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).map(|s| s.tomb.load(Relaxed) as u64).sum();
+        let needed = if markers > MARKERS { self.cat.read(None).unwrap().colls.values().map(|c| c.read().ids.spare() as u64 * crate::log::MARKER).sum() } else { u64::MAX };
         let mut best: Option<(f64, usize)> = None;
         let mut oldest = (u64::MAX, 0);
         for (i, s) in self.log.segs.iter().enumerate() {
@@ -1612,7 +1636,7 @@ impl Db {
             }
         }
         for (i, s) in self.log.segs.iter().enumerate() {
-            if i == active || s.seq.load(Acquire) == 0 || s.seq.load(Relaxed) > kept || self.log.replicated() && self.log.retired(i) {
+            if i == active || s.seq.load(Acquire) == 0 || s.seq.load(Relaxed) > kept || held.contains(&i) {
                 continue;
             }
             match self.healed(i) {
@@ -1621,7 +1645,7 @@ impl Db {
                 None => {}
             }
             let u = s.used.load(Relaxed) as f64;
-            let keep = s.live.load(Relaxed) as f64 + if i == oldest.1 { 0.0 } else { s.tomb.load(Relaxed) as f64 };
+            let keep = s.live.load(Relaxed) as f64 + if i == oldest.1 { 0.0 } else { (s.tomb.load(Relaxed) as u64).min(needed) as f64 };
             let f = keep / u;
             if best.is_none_or(|b| f < b.0) {
                 best = Some((f, i));
@@ -1641,6 +1665,7 @@ impl Db {
         let end = self.log.end(slot);
         let mut off = Log::first(slot);
         let mut bad = None;
+        let mut marked = HashSet::new();
         'all: while off < end {
             let Some(r) = self.log.step(off) else {
                 bad.get_or_insert(off);
@@ -1677,7 +1702,7 @@ impl Db {
                     d.ids.moved(r.rid, to);
                     d.moved += 1;
                     self.log.dead(off);
-                } else if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.drop.load(Acquire) {
+                } else if r.kind == DEL && !oldest && d.ids.off(r.rid).is_none() && !c.drop.load(Acquire) && marked.insert((coll, r.rid)) {
                     self.log.keep(DEL, coll, r.rid, &[])?;
                 }
                 off += r.size;
@@ -1697,12 +1722,14 @@ impl Db {
         }
         // Collections created or renamed since the list was made cannot have records here: their ids are newer, or
         // the same id under a new name.
-        if live != 0 {
+        if live != 0 && !self.log.replicated() {
             return Ok(false); // something was renamed or dropped meanwhile; the next round takes it
         }
         self.log.sync();
         fail::check()?;
         if self.log.replicated() {
+            // what is left belongs to dropped collections, which a snapshot from before may still read. It goes with that snapshot,
+            // not with those that begin until then.
             self.log.retire(slot);
             self.log.drop_retired(self.settled_to())?;
         } else {
@@ -2060,7 +2087,7 @@ impl Data {
             c.room()?;
         }
         self.ids.up = c.capped.is_some();
-        let Some(rid) = at.or_else(|| self.ids.next_rid()) else { return err(1, "the collection has reached 4 billion documents") };
+        let Some(rid) = at.or_else(|| self.ids.next_rid(None)) else { return err(1, "the collection has reached 4 billion documents") };
         let mut keys = Vec::with_capacity(self.idx.len() + 1);
         let extra = std::mem::take(&mut self.extra);
         let r: Res<()> = self.trees(rid).try_for_each(|i| {
@@ -2122,7 +2149,7 @@ impl Data {
         }
         let mut g = log.group(size, 1).ok()?;
         for (n, (m, (hash, keys))) in docs.iter().zip(found).enumerate() {
-            let rid = self.ids.next_rid().unwrap(); // there is room, see above
+            let rid = self.ids.next_rid(None).unwrap(); // there is room, see above
             let p = g.put(PUT, c.id, rid, &m.doc, 0, m.flags, &m.extras, n + 1 == docs.len());
             self.enter(log, rid, hash, keys, &m.doc, p);
         }
@@ -2287,7 +2314,7 @@ impl Data {
         self.bytes -= old.len() as u64;
         let id = get(old, b"_id").unwrap_or(El::MISSING);
         let hash = self.by_rule(|| id.hash());
-        self.ids.remove(rid, hash);
+        self.ids.remove(rid, hash, p.ts);
         let id_key = if p.keep { self.by_rule(|| id_key_of(&id)) } else { vec![] };
         self.busy = false;
         if self.ids.count == 0 {

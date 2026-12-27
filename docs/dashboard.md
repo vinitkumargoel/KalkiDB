@@ -53,6 +53,9 @@ It adds 1% to the program and at most 400 KB of memory while in use. No library 
   someone looked for; only users who may see running operations see them. Commands that carry passwords are left out.
 - What the page asks for by itself is not counted in the numbers it shows.
 - A page that is open asks once a second at most, and a hidden one not at all.
+- A connection stays open for up to 5 seconds after an answer, so that the next request need not set one up again: over a network that
+  is what takes longest, above all with `https`. At most four wait like this, in all, at 20 to 45 KB each, and none of them takes a place from
+  a new one. It ends at once after an error, after an answer over 256 KB, and if another web server has passed the request on.
 
 ## Changing it
 

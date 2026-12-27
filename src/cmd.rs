@@ -250,7 +250,9 @@ impl Server {
             if idle > 0 {
                 let mut all = self.cursors.lock().unwrap();
                 let n = all.len();
-                all.retain(|_, c| c.keep || (c.used.elapsed().as_millis() as i64) < idle);
+                // one without a time limit ends with its session
+                let kept = |c: &Cur| c.keep && c.session.as_ref().is_none_or(|s| c.used.elapsed().as_millis() < crate::seen::KEPT as u128 || crate::seen::alive(s));
+                all.retain(|_, c| kept(c) || !c.keep && (c.used.elapsed().as_millis() as i64) < idle);
                 status::note(Event::CursorTimeout, (n - all.len()) as u64);
             }
         }
@@ -503,10 +505,14 @@ pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled:
 }
 /// Compressed messages that hold more than this are left to the pool, and so is compressing such replies.
 const LARGE: usize = 256 << 10;
-/// The same for messages that are not compressed. With smaller ones a client that loads much alone would lose more on the way
-/// to the pool and back than others gain.
-pub const WIDE: usize = 2 << 20;
-/// The same for batches of documents that are only copied. Less than this takes no longer than the way to the pool and back.
+/// The same for documents to insert, which take less work for their size.
+const LARGE_INSERT: usize = 4 << 20;
+/// Is it so large that reading it alone takes long?
+fn large(m: &[u8]) -> bool {
+    m.len() > LARGE && (m.len() > LARGE_INSERT || !m.get(20..32).is_some_and(|h| h[0] == 0 && &h[6..] == b"insert"))
+}
+/// Batches of documents that are only copied are left to the pool from here on. Less than this takes no longer than the way there
+/// and back.
 const LONG: usize = 1 << 20;
 /// The same for a compressed message, which gets a compressed reply.
 fn packed(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
@@ -553,8 +559,8 @@ pub fn pack(kind: u8, start: usize, o: &mut Vec<u8>) {
     o[start + 12..start + 16].copy_from_slice(&compress::OP.to_le_bytes());
 }
 fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
-    if m.len() > WIDE && !pooled {
-        return Outcome::Offload; // even checking it takes long
+    if !pooled && large(m) {
+        return Outcome::Offload;
     }
     let op = rd32(&m[12..]);
     let start = o.len();
@@ -667,7 +673,6 @@ pub fn sent<'a>(body: &'a [u8], list: Option<(&str, &[u8])>) -> Res<&'a str> {
 pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list: Option<(&str, &[u8])>, pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     let at = o.begin();
     let r = guarded(srv, o, |o| command(srv, sess, stats, body, list.as_slice(), pooled, true, until, o));
-    drop(work::handed());
     let r = match r {
         Ran::Done(lsn) => Outcome::Done(lsn),
         Ran::Owes(lsn, w) => Outcome::Owes(lsn, w),
@@ -879,6 +884,12 @@ fn command(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], seqs: &
     };
     // a command that a fail point meets may have to sleep, and batches that follow each other would hold up other clients
     let test = failpoint::any();
+    work::urgent(match name {
+        "currentOp" | "killOp" | "serverStatus" | "replSetGetStatus" | "killSessions" | "killAllSessions" | "killAllSessionsByPattern" | "shutdown" => true,
+        "aggregate" => db == "admin" && get(body, b"pipeline").and_then(|p| iter(p.v).next()).is_some_and(|s| s.t == DOC && get(s.v, b"$currentOp").is_some()),
+        "getMore" => db == "admin" && opt_str(body, "collection") == Some("$cmd.aggregate"), // the rest of its list
+        _ => false,
+    });
     if (sp.2 || test || sess.exhaust && name == "getMore") && !pooled {
         return Ran::Moves;
     }
@@ -1494,7 +1505,7 @@ impl<'a> Cx<'a> {
                 if t > log.ts.load(Acquire) {
                     if !log.can_write() {
                         waits::sleeps(waits::Why::Members);
-                        return Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
+                        return self.await_others();
                     }
                     txn::reach(self.srv, t, "afterClusterTime")?;
                 }
@@ -1507,6 +1518,9 @@ impl<'a> Cx<'a> {
                 let (at, _) = txn::snapshot_of(self)?;
                 if shared && at.is_none() {
                     return self.common_view(after, true);
+                }
+                if let Some(t) = at.filter(|_| shared) {
+                    self.is_common(t)?;
                 }
                 let snap = txn::snapshot(self, at)?;
                 self.keep(&snap);
@@ -1522,6 +1536,23 @@ impl<'a> Cx<'a> {
         {
             r.beat_now(&mut r.lock());
         }
+    }
+    /// Waits until a majority of the members has everything up to `t`. A primary that has been cut off may hold older writes that
+    /// are undone later.
+    fn is_common(&mut self, t: u64) -> Res<()> {
+        let db = &self.srv.db;
+        if let Some(r) = self.srv.repl.as_ref().filter(|r| !r.several()) {
+            r.commit(self.srv);
+        }
+        if db.committed.load(Acquire) >= t {
+            return Ok(());
+        }
+        db.log.ask_sync(db.log.written());
+        self.await_others()
+    }
+    /// The command starts over when there is news from the other members, until its time is up.
+    fn await_others(&mut self) -> Res<()> {
+        Err(self.later(Duration::from_secs(3600)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }))
     }
     /// Reads what a majority of the members has, once that includes `after`.
     fn common_view(&mut self, mut after: u64, told: bool) -> Res<()> {
@@ -2653,7 +2684,8 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let bulky = long && c.light;
         (all.remove(&id).unwrap(), bulky)
     };
-    if bulky {
+    // an application's own threads are as many as it wants
+    if bulky && !cfg!(feature = "embed") {
         work::bulky()?;
     }
     if cx.srv.db.profiling.load(Relaxed) {
@@ -2712,6 +2744,9 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
         let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
         let waits = cx.nret == 0 && cur.waits && !tells;
+        if let Kind::Agg(a) = &mut cur.kind {
+            a.rest();
+        }
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.open = true;
         if waits && let Some(wait) = cx.later(wait.unwrap_or(Duration::from_secs(1))) {
