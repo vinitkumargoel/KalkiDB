@@ -199,7 +199,7 @@ impl Take {
             // when they were here before, somebody may still be reading them
             let me = shard.name(mesh::srv().unwrap())?;
             let end = Instant::now() + Duration::from_secs(10);
-            while shard.in_use(&self.ns, &me, &lo, &hi) {
+            while shard.in_use(&self.ns, &self.uuid, &me, &lo, &hi) {
                 if Instant::now() > end {
                     // a cursor that a dead router left can stay for minutes
                     return err(262, format!("documents of {} that were here before are still being read", self.ns));
@@ -211,7 +211,8 @@ impl Take {
             // older marks go; this one stays, so queries go on looking at whose a document is
             for d in state::rows(mesh::srv().unwrap(), RANGES, vec![])? {
                 let within = key.bound(opt_doc(&d, "min")) >= lo && key.bound(opt_doc(&d, "max")) <= hi;
-                if opt_str(&d, "nss") == Some(&self.ns) && within && opt_str(&d, "_id") != Some(&self.id) {
+                let same = get(&d, b"uuid").is_some_and(|u| u.v == self.uuid);
+                if same && within && opt_str(&d, "_id") != Some(&self.id) {
                     remove(own, opt_str(&d, "_id").unwrap_or(""))?;
                 }
             }
