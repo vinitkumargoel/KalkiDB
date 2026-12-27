@@ -9,7 +9,7 @@ Run one with `python3 tests/security/<name>.py --show`; add `--binary <program>`
 | `first_user.py` | What a server without any user allows, and whether that door closes behind the first one | 3 s |
 | `tls.py` | Encrypted connections, good and bad certificates, start-up options, changing certificates while it runs, certificate sign-in | 20 s |
 | `hostile.py` | Broken lengths, documents, sections and checksums, deep nesting, old and compressed messages, half connections, floods, random changes (`--seconds`, `--seed`) | 35 s |
-| `dashboard.py` | The dashboard's web server, which MongoDB has no match for: sign-in, guessing, other websites, rights, broken requests, floods, memory | 80 s |
+| `dashboard.py` | The dashboard's web server, which MongoDB has no match for: sign-in, guessing, other websites, rights, broken requests, connections that stay open, floods, memory | 80 s |
 
 They print one JSON object per check, for `tests/harness/run.py --include`. `tls.py` and `dashboard.py` need the Python package `cryptography`.
 

@@ -58,7 +58,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **Places** in the log are ordered by term, then optime, as after a failover the clocks need not agree. Each message between members carries the
   sender's term; a primary that hears of a later one steps down before it does anything else.
 - A copying member asks for records and the answer waits until there are some (`_pullRecords`), so a write is on its way at once. How far
-  each member has got travels back the same way, through a chain when members copy from each other.
+  each member has got travels back the same way, through a chain when members copy from each other. Two such reports may be on their way at a
+  time: the one that a write is on disk does not wait for the answer to the one that it has arrived.
 - **After a rollback or a first copy** the server starts itself again, in the same process: reading the log from the start is a path that is
   tested by every crash, and nothing in memory can be left over from what was undone.
 - A write concern does not hold a thread: the answer is put aside and sent when enough members have the write.

@@ -39,7 +39,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, MutexGuard, RwLock, RwLockReadGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod salvage;
 pub use salvage::{Bad, Found, Salvage};
@@ -65,6 +65,8 @@ const FEATURES: u32 = 0;
 const CHUNK: u64 = SEG / 128;
 /// Disk space new documents do not get, so that deleting and cleaning up still work on a full disk.
 const SPARE: u64 = 2 * SEG;
+/// A network thread waits so long at most for another one that hands writes to the files.
+const STANDS: Duration = Duration::from_millis(20);
 pub const PUT: u32 = 1;
 pub const DEL: u32 = 2;
 /// Not about one document: a change to the catalog or a notice to other members.
@@ -76,6 +78,8 @@ const PART: u32 = 8;
 pub const LOCAL: u32 = 1 << 31;
 /// End of a trailer: optime, wall clock, term, flags. Filled in with the end of the log locked.
 const STAMP: usize = 24;
+/// Size of a record that says a document is gone, once it is out of the oplog.
+pub const MARKER: u64 = RHDR as u64;
 /// Distance between the places in the log that can be found by optime.
 const MARK: u64 = 256 << 10;
 
@@ -323,10 +327,14 @@ pub struct Log {
     written: Apart<AtomicU64>,
     pushed: Apart<AtomicU64>,
     push_lock: Mutex<()>,
+    /// Handing writes to the files takes far longer than it should.
+    standing: AtomicBool,
     synced: AtomicU64,
     sync_lock: Mutex<()>,
     /// How far the file "list" says the log had got: sequence number, position.
     listed: Mutex<(u64, u64)>,
+    /// A file handle that is given up when a program has used up all of its own.
+    spare: Mutex<Option<File>>,
     want: Mutex<u64>,
     wake: Condvar,
     pub stop: AtomicBool,
@@ -573,9 +581,11 @@ impl Log {
             written: Apart(AtomicU64::new(0)),
             pushed: Apart(AtomicU64::new(0)),
             push_lock: Mutex::new(()),
+            standing: AtomicBool::new(false),
             synced: AtomicU64::new(0),
             sync_lock: Mutex::new(()),
             listed: Mutex::new((0, 0)),
+            spare: Mutex::new(File::open("/dev/null").ok()),
             want: Mutex::new(0),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -1136,6 +1146,7 @@ impl Log {
             _ => {}
         }
         self.written.fetch_add(size, Release);
+        crate::work::wrote();
         let Some(s) = stamp else { return Ok(Place { off, ts: 0, keep: false }) };
         t.unmarked += size;
         if t.unmarked >= MARK && !t.group {
@@ -1245,13 +1256,18 @@ impl Log {
         let ts = self.tail.lock().unwrap().last.ts;
         self.emptied.lock().unwrap().push((slot, ts));
     }
-    pub fn retired(&self, slot: usize) -> bool {
-        self.emptied.lock().unwrap().iter().any(|e| e.0 == slot)
+    /// The retired segments.
+    pub fn all_retired(&self) -> Vec<usize> {
+        self.emptied.lock().unwrap().iter().map(|e| e.0).collect()
     }
     /// Deletes retired segments that neither a snapshot nor a rollback to `safe` can need. Returns how many.
     pub fn drop_retired(&self, safe: u64) -> io::Result<usize> {
         let upto = self.oldest.load(Acquire).min(safe);
-        let go: Vec<usize> = self.emptied.lock().unwrap().iter().filter(|x| x.1 <= upto).map(|x| x.0).collect();
+        let go: Vec<usize> = {
+            // what is still live there belongs to dropped collections that are not cleared away yet
+            let e = self.emptied.lock().unwrap();
+            e.iter().filter(|x| x.1 <= upto && self.segs[x.0].live.load(Acquire) == 0).map(|x| x.0).collect()
+        };
         for &slot in &go {
             self.release(slot)?;
             self.emptied.lock().unwrap().retain(|x| x.0 != slot);
@@ -1357,7 +1373,40 @@ impl Log {
         if self.pushed.load(Acquire) >= upto {
             return;
         }
-        let _one = self.push_lock.lock().unwrap();
+        self.push_with(self.push_lock.lock().unwrap(), upto);
+    }
+    pub fn all_pushed(&self) -> bool {
+        self.pushed.load(Acquire) >= self.written()
+    }
+    /// Does the disk stand still?
+    pub fn stands(&self) -> bool {
+        self.standing.load(Relaxed)
+    }
+    /// The same for a network thread, whose other clients wait meanwhile. False: another thread is at it and gets nowhere,
+    /// because the disk stands still.
+    pub fn push_soon(&self) -> bool {
+        let upto = self.written();
+        if self.pushed.load(Acquire) >= upto {
+            return true;
+        }
+        let mut start = None;
+        loop {
+            if let Ok(one) = self.push_lock.try_lock() {
+                self.push_with(one, upto);
+                return true;
+            }
+            // Which takes some microseconds as a rule. Once it has not, nobody waits until it is over.
+            if self.standing.load(Relaxed) {
+                return false;
+            }
+            if start.get_or_insert_with(Instant::now).elapsed() > STANDS {
+                self.standing.store(true, Relaxed);
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+    fn push_with(&self, _one: MutexGuard<()>, upto: u64) {
         if self.pushed.load(Acquire) >= upto {
             return; // the one before took ours along
         }
@@ -1389,6 +1438,9 @@ impl Log {
             return fail::leave(format_args!("writing the data files failed: {e}"));
         }
         self.pushed.store(upto, Release);
+        if self.standing.load(Relaxed) {
+            self.standing.store(false, Relaxed);
+        }
     }
     pub fn synced(&self) -> u64 {
         self.synced.load(Acquire)
@@ -1397,9 +1449,25 @@ impl Log {
     pub fn sync(&self) {
         self.sync_to();
     }
-    /// The same. Returns how far the log is on disk for certain: sequence number, position.
+    /// The same for a network thread, unless others are at it for longer than `most`.
+    pub fn sync_soon(&self, most: Duration) {
+        let start = Instant::now();
+        while !self.standing.load(Relaxed) {
+            if let Ok(one) = self.sync_lock.try_lock() {
+                self.sync_with(one);
+                return;
+            }
+            if start.elapsed() > most {
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+    /// The same as sync(). Returns how far the log is on disk for certain: sequence number, position.
     fn sync_to(&self) -> (u64, u64) {
-        let _one = self.sync_lock.lock().unwrap();
+        self.sync_with(self.sync_lock.lock().unwrap())
+    }
+    fn sync_with(&self, _one: MutexGuard<()>) -> (u64, u64) {
         let (sealed, active, dir, upto, ts, at) = loop {
             self.push();
             let _still = self.push_lock.lock().unwrap();
@@ -1426,17 +1494,26 @@ impl Log {
                 std::os::unix::fs::FileExt::write_all_at(&*next, &[1], 40)?;
             }
             if dir {
-                File::open(&self.dir)?.sync_all()?;
+                self.with_handle(|| File::open(&self.dir)?.sync_all())?;
             }
             active.sync_data()?;
             if mark {
-                self.write_list(Some(at))?;
+                match self.write_list(Some(at)) {
+                    // the data has its room; the older list is still right, it only knows less
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => eprintln!("the disk is full: the list of data files is not up to date"),
+                    r => r?,
+                }
             }
             Ok(())
         };
         if let Err(e) = run() {
             fail::leave(format_args!("flushing to disk failed: {e}"));
             return at;
+        }
+        // a folder that is deleted under a running server takes writes until the next start, which finds nothing
+        if active.metadata().is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) == 0) {
+            eprintln!("fatal: the data files in {} have been deleted. Nothing written from now on would last", self.dir.display());
+            std::process::abort();
         }
         self.fsyncs.fetch_add(1, Relaxed);
         self.safe_ts.fetch_max(ts, Release);
@@ -1486,6 +1563,24 @@ impl Log {
     }
     /// Replaces the list on disk. Everything before `end` (sequence number, position) must be on disk already.
     fn write_list(&self, end: Option<(u64, u64)>) -> io::Result<()> {
+        self.with_handle(|| self.write_new_list(end))
+    }
+    /// Does something that opens one file at a time. When the process has no file handles left, that is no failure of the
+    /// disk: one is kept for this, and otherwise some may come free.
+    fn with_handle(&self, f: impl Fn() -> io::Result<()>) -> io::Result<()> {
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut r = f();
+        while r.as_ref().is_err_and(|e| matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))) && Instant::now() < end {
+            let mut spare = self.spare.lock().unwrap();
+            if spare.take().is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r = f();
+            *spare = File::open("/dev/null").ok();
+        }
+        r
+    }
+    fn write_new_list(&self, end: Option<(u64, u64)>) -> io::Result<()> {
         let mut listed = self.listed.lock().unwrap();
         let end = end.map_or(*listed, |e| e.max(*listed));
         let seqs = self.segs.iter().map(|s| s.seq.load(Acquire)).filter(|&s| s != 0 && s <= end.0);
@@ -1649,8 +1744,8 @@ impl Log {
         self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).map(|s| s.entries.load(Relaxed) as i64).sum()
     }
     /// (bytes in files, bytes of live documents)
-    pub fn usage(&self) -> (u64, u64) {
-        self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).fold((0, 0), |(u, l), s| (u + s.used.load(Relaxed) as u64, l + s.live.load(Relaxed) as u64))
+    pub fn usage(&self, but: &[usize]) -> (u64, u64) {
+        self.segs.iter().enumerate().filter(|(i, s)| s.seq.load(Relaxed) != 0 && !but.contains(i)).fold((0, 0), |(u, l), (_, s)| (u + s.used.load(Relaxed) as u64, l + s.live.load(Relaxed) as u64))
     }
 }
 

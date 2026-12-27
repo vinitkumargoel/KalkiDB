@@ -1377,7 +1377,13 @@ impl<'a> R<'a, '_> {
             }
             all.push(d);
         }
-        let r = write(self.cx, &ns, act, &all, 0)?;
+        let mut r = write(self.cx, &ns, act, &all, 0)?;
+        // a shard that went away has ended the transaction, not only this statement: drivers begin again when the command says so
+        if self.in_txn() {
+            if let Some(i) = r.errors.iter().position(|e| crate::across::transient(e.1.code)) {
+                return Err(r.errors.swap_remove(i).1);
+            }
+        }
         self.cx.parts = n as u64;
         self.cx.did = match act {
             Act::Insert => [r.n, 0, 0],
@@ -1583,7 +1589,8 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                     stale = true;
                     continue;
                 }
-                Err(e) if mesh::lost(e.code) && sent_nothing(&lots, &out) => return Err(labelled(e, retry)),
+                // a transaction is over when a shard is gone, whichever statement met it: the client has to be told so
+                Err(e) if mesh::lost(e.code) && (across::on() || sent_nothing(&lots, &out)) => return Err(labelled(e, retry)),
                 Err(e) if mesh::lost(e.code) => {
                     for &k in ks {
                         out.errors.push((from + todo[k].0, e.clone()));
@@ -1653,8 +1660,13 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                 Err(e) => out.errors.push((at, e)),
             }
         }
+        let many = |d: &[u8]| act != Act::Insert && if act == Act::Update { opt_bool(d, "multi", false) } else { opt_int(d, "limit", 0) != 1 };
         if stale {
             m.forget(ns);
+            if across::on() && todo.iter().any(|(i, d)| many(d) && done.contains_key(i)) {
+                // what has moved to a shard that is done would be skipped, and that shard cannot tell it from what it has changed
+                return err(crate::mvcc::CONFLICT, format!("{ns} moved between shards during the statement. Please retry the transaction."));
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         gone.sort_unstable();
@@ -1675,9 +1687,8 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                     return true;
                 }
                 let (i, d) = &todo[k];
-                let many = act != Act::Insert && if act == Act::Update { opt_bool(d, "multi", false) } else { opt_int(d, "limit", 0) != 1 };
                 stale
-                    && many
+                    && many(d)
                     && r.sharded().is_some_and(|t| if let Goal::Each(v) = goal(t, act, d, |s| filter(cx, s)) { v.iter().any(|s| !done.get(i).is_some_and(|h| h.contains(s))) } else { false })
                     && !out.errors.iter().any(|e| e.0 == from + i)
             })

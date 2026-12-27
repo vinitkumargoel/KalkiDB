@@ -211,7 +211,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
                     let gone = if old.age(off) < old.age(d.ids.off(other).unwrap()) { rid } else { other };
                     let hash = d.by_rule(|| id.hash());
                     doubles.push(d.ids.off(gone).unwrap());
-                    d.ids.remove(gone, hash);
+                    d.ids.remove(gone, hash, 0);
                 }
             }
         }
