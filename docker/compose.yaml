@@ -1,7 +1,7 @@
 # SandpiperDB in production on one machine. docs/docker.md explains it.
 services:
   sandpiperdb:
-    image: ghcr.io/vinitkumargoel/sandpiperdb:0.1.0
+    image: ghcr.io/vinitkumargoel/sandpiperdb:0.1.1
     container_name: sandpiperdb
     restart: unless-stopped
     command: ["--dashboard", "0.0.0.0:28017"]
