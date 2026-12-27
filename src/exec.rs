@@ -96,6 +96,7 @@ impl Run {
     fn fetch(&mut self) -> Res<()> {
         if self.changes == 0 && work::movable() {
             log::ask(&mut self.cold);
+            log::miss(&self.cold);
             self.cold.clear();
             return err(OFFLOAD, "");
         }

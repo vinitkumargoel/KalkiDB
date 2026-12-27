@@ -897,6 +897,7 @@ impl Db {
             let at = match r.kind {
                 PUT => {
                     *bytes += r.data.len() as u64;
+                    ids.note(r.rid, &get(r.data, b"_id").unwrap_or(El::MISSING));
                     log.info(off).live.fetch_add(r.size as u32, Relaxed);
                     Some(off)
                 }
@@ -2189,7 +2190,7 @@ impl Data {
             return false;
         }
         let mut lacks = false;
-        self.by_rule(|| self.ids.among(id.hash(), |off| lacks |= log.lacks(off, self.usual(), want)));
+        self.by_rule(|| self.ids.among(id, id.hash(), |off| lacks |= log.lacks(off, self.usual(), want)));
         lacks
     }
     /// Compares _ids the way this collection does.
@@ -2389,6 +2390,7 @@ impl Data {
     /// Makes a document in the log part of the collection.
     fn enter(&mut self, log: &Log, rid: u32, hash: u64, keys: Vec<Keys>, doc: &[u8], p: Place) {
         self.busy = true;
+        self.ids.note(rid, &get(doc, b"_id").unwrap());
         self.ids.add(rid, hash, p.off);
         work::keyed(1, 0); // of _id
         for (i, k) in self.trees(rid).zip(keys) {

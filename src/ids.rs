@@ -4,6 +4,7 @@
 //! while its data lies together, 10 when it is spread out.
 use crate::work::Share;
 use crate::bson::*;
+use crate::collation;
 use crate::log::{Log, prefetch};
 use std::collections::VecDeque;
 
@@ -386,6 +387,57 @@ impl Page {
     }
 }
 
+/// Between which _ids those of neighbouring record ids lie. A hash is short, so new _ids meet others by chance, whose documents
+/// would have to be read to tell. But most _ids grow with time, and are out of reach of all the older ones.
+#[derive(Default)]
+struct Spans {
+    /// Lowest and highest rough() of all documents that ever had one of these record ids.
+    of: Vec<(u64, u64)>,
+    /// There are record ids that this knows nothing of.
+    blind: bool,
+}
+/// Record ids that share a span, and the most spans.
+const SPAN: usize = 1024;
+const SPANS: usize = 1 << 18;
+impl Spans {
+    fn note(&mut self, rid: u32, id: &El) {
+        let i = rid as usize / SPAN;
+        if self.blind || i >= SPANS {
+            (self.of, self.blind) = (vec![], true);
+            return;
+        }
+        if i >= self.of.len() {
+            self.of.resize(i + 1, (u64::MAX, 0));
+        }
+        let (lo, hi) = rough(id).map_or((0, u64::MAX), |x| (x, x));
+        let s = &mut self.of[i];
+        *s = (s.0.min(lo), s.1.max(hi));
+    }
+    /// Can this record have an _id with that rough()?
+    #[inline]
+    fn may(&self, rid: u32, id: Option<u64>) -> bool {
+        id.is_none_or(|x| self.blind || self.of.get(rid as usize / SPAN).is_none_or(|s| s.0 <= x && x <= s.1))
+    }
+}
+/// A number for an _id that is the same for equal ones, and grows with those that are made one after the other. None: there is
+/// no telling.
+fn rough(id: &El) -> Option<u64> {
+    let first = |v: &[u8]| {
+        let mut b = [0; 8];
+        let n = v.len().min(8);
+        b[..n].copy_from_slice(&v[..n]);
+        u64::from_be_bytes(b)
+    };
+    let (kind, x) = match id.t {
+        OID => (1, first(id.v)),
+        STR if collation::current().is_none() => (2, first(&id.v[4..id.v.len() - 1])),
+        BIN if id.v.len() == 21 => (3, first(&id.v[5..])),
+        DATE => (4, rd64(id.v) ^ 1 << 63),
+        _ => (5, id.as_i64()? as u64 ^ 1 << 63),
+    };
+    Some(kind << 61 | x >> 3)
+}
+
 #[derive(Default)]
 pub struct Ids {
     /// Offsets by place: the record ids from `base` on. Ids go up; in a capped collection they are never used twice, and go on
@@ -416,6 +468,7 @@ pub struct Ids {
     /// Documents added and removed since `share` was brought up to date.
     steps: usize,
     share: Share,
+    spans: Spans,
 }
 /// The part of a hash that is kept.
 #[inline(always)]
@@ -486,34 +539,40 @@ impl Ids {
         let h = kept(hash);
         let p = &self.pages[self.page(h)];
         let (t, r) = p.bits();
-        let tag = h & ((1 << t) - 1);
+        let (tag, about) = (h & ((1 << t) - 1), rough(id));
         for i in p.seek(&self.pool, tag << r)..p.n as usize {
             let x = p.entry(&self.pool, i);
             if x >> r != tag {
                 break;
             }
             let rid = (x & ((1 << r) - 1)) as u32;
+            if !self.spans.may(rid, about) {
+                // (the tests look all the same)
+                assert!(!cfg!(feature = "tiny-segments") || !self.off(rid).is_some_and(|off| get(log.rec(off).data, b"_id").is_some_and(|e| e.same(id))), "an _id outside of its span");
+                continue;
+            }
             if self.off(rid).is_some_and(|off| get(log.rec(off).data, b"_id").is_some_and(|e| e.same(id))) {
                 return Some(rid);
             }
         }
         None
     }
-    /// Where the documents are that find() will look at for this hash.
-    pub fn among(&self, hash: u64, mut f: impl FnMut(u64)) {
+    /// Where the documents are that find() will look at.
+    pub fn among(&self, id: &El, hash: u64, mut f: impl FnMut(u64)) {
         if self.dir.is_empty() {
             return;
         }
         let h = kept(hash);
         let p = &self.pages[self.page(h)];
         let (t, r) = p.bits();
-        let tag = h & ((1 << t) - 1);
+        let (tag, about) = (h & ((1 << t) - 1), rough(id));
         for i in p.seek(&self.pool, tag << r)..p.n as usize {
             let x = p.entry(&self.pool, i);
             if x >> r != tag {
                 break;
             }
-            self.off((x & ((1 << r) - 1)) as u32).into_iter().for_each(&mut f);
+            let rid = (x & ((1 << r) - 1)) as u32;
+            self.off(rid).filter(|_| self.spans.may(rid, about)).into_iter().for_each(&mut f);
         }
     }
     /// The record id the next new document will get. Freed ids are reused only once they are plentiful, so that small
@@ -663,6 +722,10 @@ impl Ids {
             self.free.push_back((rid, self.last));
         }
     }
+    /// A document with this _id is about to come, by add(), or by recover() with any of its versions.
+    pub fn note(&mut self, rid: u32, id: &El) {
+        self.spans.note(rid, id);
+    }
     /// Recovery: remembers where rid's newest version is, before any lookup table exists.
     pub fn recover(&mut self, rid: u32, at: Option<u64>) -> Option<u64> {
         let old = self.off(rid);
@@ -798,7 +861,7 @@ impl Ids {
     }
     pub fn mem(&self) -> usize {
         let pages = self.pages.capacity() * size_of::<Page>() + self.pages.iter().map(|p| p.rest.as_ref().map_or(0, |r| size_of::<Vec<u32>>() + r.capacity() * 4)).sum::<usize>() + self.pool.mem();
-        self.loc.mem() + self.free.capacity() * 8 + self.dir.capacity() * 4 + pages
+        self.loc.mem() + self.free.capacity() * 8 + self.dir.capacity() * 4 + self.spans.of.capacity() * 16 + pages
     }
 }
 
@@ -816,6 +879,34 @@ mod tests {
         let (t, r) = p.bits();
         assert_eq!(h >> t, d.dir.iter().position(|&x| x as usize == d.page(h)).unwrap() as u64 >> (d.depth - p.depth as u32));
         (0..p.n as usize).map(|i| p.entry(&d.pool, i)).filter(|x| x >> r == h & ((1 << t) - 1)).map(|x| (x & ((1 << r) - 1)) as u32).collect()
+    }
+    /// Equal _ids have the same rough(), whatever kind of number they are, and a document is never outside of its span.
+    #[test]
+    fn spans_hold_their_ids() {
+        let of = |v: &V| rough(&v.el());
+        let mut all: Vec<V> = vec![V::null(), V::f64(0.5), V::f64(1e300), V::str(""), V::str("a"), V::str("abcdefghi"), V::str("abcdefghij")];
+        for i in [0, 1, -1, 7, 1 << 20, -(1 << 40), i64::MAX, i64::MIN] {
+            all.extend([V::i64(i), V::f64(i as f64)]);
+            all.extend(i32::try_from(i).ok().map(V::i32));
+        }
+        for a in &all {
+            for b in &all {
+                assert!(!a.el().same(&b.el()) || of(a) == of(b), "{:?} {:?}", a.el().t, b.el().t);
+            }
+        }
+        assert!(of(&V::i64(-9)) < of(&V::i64(0)) && of(&V::i64(0)) < of(&V::i64(900)) && of(&V::str("a")) < of(&V::str("b")));
+        let mut s = Spans::default();
+        for (i, v) in all.iter().enumerate() {
+            s.note(i as u32 * 400, &v.el());
+        }
+        assert!(all.iter().enumerate().all(|(i, v)| s.may(i as u32 * 400, of(v))));
+        // old ones are ruled out for new ones that grow
+        let mut s = Spans::default();
+        (0..100_000).for_each(|i| s.note(i, &V::i64(i as i64 * 10).el()));
+        let new = of(&V::i64(1_000_000));
+        assert_eq!((0..100_000).filter(|&i| s.may(i, new)).count(), 0);
+        s.note(u32::MAX, &V::null().el());
+        assert!(s.may(5, new));
     }
     /// A capped collection's ids stay in order while its oldest go, also when they begin again at 0.
     #[test]
