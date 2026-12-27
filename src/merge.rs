@@ -159,17 +159,23 @@ impl Merge {
             let (mut all, mut size) = (vec![], 0);
             let pipe = matches!(r.matched, Matched::Pipe(_));
             let mut one: &[u8] = EMPTY;
-            while all.len() < if pipe { 1 } else { 500 } && size < 8 << 20 {
+            let mut lone = false;
+            while all.len() < 500 && size < 8 << 20 && !lone {
+                lone = docs.peek().is_some_and(|d| pipe || up && r.unlike(d));
+                if lone && !all.is_empty() {
+                    lone = false;
+                    break;
+                }
                 let Some(d) = docs.next() else { break };
                 let vars = if r.lets.is_empty() { None } else { docs.next() };
                 one = d;
-                let v = if matches!(r.matched, Matched::Fail) { V::new(DOC, d) } else { V::own(DOC, r.statement(d, vars, up && !pipe)) };
+                let v = if matches!(r.matched, Matched::Fail) { V::new(DOC, d) } else { V::own(DOC, r.statement(d, vars, up && !lone)) };
                 size += v.b.len();
                 all.push(v);
             }
             let n = all.len() as i64;
             let fails = matches!(r.matched, Matched::Fail);
-            let again = pipe.then(|| all[0].clone());
+            let again = lone.then(|| all[0].clone());
             let (mut did, mut e) = crate::afar::write(&r.db, &r.coll, fails, all)?;
             while let Some(s) = again.as_ref().filter(|_| up && did == 0 && e.is_none()) {
                 // it is added as it is, and not as the pipeline would make it
@@ -260,6 +266,11 @@ impl Rules {
             }
             o.bool("upsert", up);
         })
+    }
+    /// Would the update that looks for this document make another one than this? A part of _id can't be given in this way, and of
+    /// a missing field it would make null.
+    fn unlike(&self, d: &[u8]) -> bool {
+        !matches!(self.matched, Matched::Fail) && self.on.iter().any(|p| p.s.starts_with("_id.") || crate::bson::get_path(d, p.s.as_bytes()).is_none())
     }
     fn ns(&self) -> String {
         format!("{}.{}", self.db, self.coll)

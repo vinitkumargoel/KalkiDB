@@ -711,6 +711,43 @@ def a_new_name_after_a_move(cx):
     return bad
 
 
+@test("$merge", "Aggregation stages")
+def merged_by_part_of_the_id(cx):
+    """$merge through a router, into sharded and other collections, by a part of _id or by a field that some documents lack: what is
+    new is added as it is, and what is there is changed. Many at once, a few of them special."""
+    rs, bad = cx.sharded(), []
+    c = rs.client(w="majority")
+    c.app.parts.insert_many([{"_id": {"k": i, "from": "new"}, "v": i} for i in range(40)])
+    c.app.lacks.insert_many([{"_id": i, **({"k": i} if i != 25 else {}), "v": i} for i in range(40)])
+    changed = {"merge": {"own": 1}, "replace": {}, "keepExisting": {"own": 1, "v": "old"}, "pipeline": {"own": 1, "v": "old", "p": 1}}
+    for source, on in (("parts", "_id.k"), ("lacks", "k")):
+        for sharded in (False, True):
+            for mode, had in changed.items():
+                if on == "_id.k" and mode == "pipeline":
+                    continue  # MongoDB refuses this
+                name = f"{source}_{mode}_{sharded}"
+                if sharded:
+                    c.app[name].create_index(on, unique=True)
+                    rs.admin({"shardCollection": f"app.{name}", "key": {on: 1}})
+                    rs.admin({"split": f"app.{name}", "middle": {on: 20}})
+                    rs.admin({"moveChunk": f"app.{name}", "find": {on: 30}, "to": "shard1" if c.config.databases.find_one({"_id": "app"})["primary"] == "shard0" else "shard0"})
+                else:
+                    c.app[name].create_index(on, unique=True)
+                there = [{**d, "own": 1, "v": "old"} for d in c.app[source].find({"v": {"$lt": 10}})]
+                c.app[name].insert_many(there)
+                want = {d["v"]: {**d, **({"v": d["v"], **had} if d["v"] < 10 else {})} for d in c.app[source].find()}
+                try:
+                    c.app[source].aggregate([{"$merge": {"into": name, "on": on, "whenMatched": [{"$set": {"p": 1}}] if mode == "pipeline" else mode, "whenNotMatched": "insert"}}])
+                except PyMongoError as e:
+                    bad.append(f"{name}: {e!r}"[:250])
+                    continue
+                key = lambda d: repr(sorted(d.items(), key=lambda x: x[0]))
+                got = sorted(map(key, c.app[name].find()))
+                if got != sorted(map(key, want.values())):
+                    bad.append(f"{name}: wrong are {[x for x in got if x not in set(map(key, want.values()))][:2]}, there are {len(got)}")
+    return bad
+
+
 @test("$out", "Aggregation stages")
 def results_cut_short_by_a_failover(cx):
     """$out and $merge, asked at a primary or a secondary, while the primary dies or steps down. $out leaves the old collection or the new one."""
