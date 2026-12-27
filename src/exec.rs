@@ -1440,6 +1440,40 @@ impl Cursor {
         let plan = Plan::new(access.clone(), true);
         Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) }
     }
+    /// Gives a little more than k random documents, each as likely as any other. None: all have to be read for that, or as good
+    /// as all. Not in a snapshot, whose documents need not be those of now.
+    pub fn some(c: &Arc<Coll>, k: usize, run: &mut Run) -> Res<Option<Cursor>> {
+        /// Places to look at under one lock.
+        const MOST: usize = 20_000;
+        if run.view.is_some() {
+            return Ok(None);
+        }
+        // some may be removed before they are read
+        let want = k.saturating_add(k / 64 + 2);
+        let d = c.look()?;
+        let (n, places) = (d.ids.count, d.ids.len());
+        if n < 100 || k.saturating_mul(20) >= n || want.saturating_mul(places) / n > MOST {
+            return Ok(None);
+        }
+        let mut picked = std::collections::BTreeSet::new();
+        // Unused places are drawn again. It takes about places / n draws for each document, wherever those places are.
+        let mut left = 2 * want * places / n + 100;
+        while picked.len() < want {
+            if left == 0 {
+                return Ok(None);
+            }
+            left -= 1;
+            let rid = d.ids.at((crate::expr::random_u64() % places as u64) as i64);
+            if d.ids.off(rid).is_some() {
+                picked.insert(rid);
+            }
+        }
+        drop(d);
+        let mut cu = Cursor::whole(c.clone());
+        cu.scan = Scan::new(Access::Records(picked.into_iter().collect()), &cu.q);
+        run.saw(&cu.plan);
+        Ok(Some(cu))
+    }
     /// The query of a $lookup, which may know already where to look in place of a scan.
     pub fn joined(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run, join: Option<&mut Join>) -> Res<Cursor> {
         aim(&c, &mut q.filter)?;

@@ -1619,6 +1619,15 @@ impl Agg {
         }
         a.aside |= sorts(&stages);
         a.pipe = Pipe::new(stages);
+        // a few of many: the stage gets a random part of the collection in place of all of it
+        if let Some(Op { s: Stage::Sample(k), .. }) = a.pipe.ops.first()
+            && q.any_order()
+            && (q.skip, q.limit, q.asks) == (0, 0, 0)
+            && let Some(cu) = Cursor::some(&c, *k, env.run)?
+        {
+            a.cursor = Some(cu);
+            return Ok(a);
+        }
         let mut cu = Cursor::joined(env.db, c, q, env.run, known)?;
         if let Some(Op { s: Stage::Group(key, accs), .. }) = a.pipe.ops.first()
             && let Some((path, last)) = ends_only(key, accs)
