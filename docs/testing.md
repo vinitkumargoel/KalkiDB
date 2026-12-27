@@ -67,6 +67,8 @@ cc -shared -fPIC -O2 -o target/sweep.so tests/sweep.c -ldl
 python3 tests/sweep.py target/debug/sandpiperdb target/sweep.so 21000
 ```
 
+A build with `tiny-segments` also says of one document in 16 that it is not in memory, so that all tests try what happens while the disk is read.
+
 It prints each failure that broke a promise in a form that repeats it alone. `new` is the situation it happened in:
 
 ```bash

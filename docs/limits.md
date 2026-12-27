@@ -20,6 +20,10 @@ What to know before you move an application over. [compatibility.md](compatibili
   with three extra indexes. It takes 4.5 seconds when it has to build them. That is so on the first start of another version of SandpiperDB, after
   most documents of a collection changed shortly before a crash, after a power cut or a rollback took the newest changes, and when a file is missing
   or damaged. Geo indexes are always built.
+- **On a hard disk** a start takes as long as reading all data does, about 10 seconds for each GB. When the indexes have to be built and the data is
+  larger than memory, it reads the data more than once and takes about three times as long.
+- **Documents that are not in memory** cost a hard disk about 10 ms each, so it finds a hundred or a few hundred of them in a second. Others need not wait
+  meanwhile: reads of what is in memory and inserts go on. The first range query or sort on `_id` after a start reads the whole collection once.
 - The `.idx` files take about 40 bytes for each of those documents. They hold nothing that the data files don't, so you can delete them while the
   server is stopped and leave them out of backups. They hold values of your documents, so keep them as private as the data.
 - All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million
@@ -54,7 +58,8 @@ What to know before you move an application over. [compatibility.md](compatibili
   need, and a version that doesn't know them refuses to start, says so, and leaves the data as it is.
   Versions from before December 27, 2026 open older data only until a newer version has written to it. They then say that a file "is not a SandpiperDB segment".
 - Without `j: true`, a power cut can lose up to the last 100 ms of writes, the same as MongoDB's own setting. A crash of the
-  database alone loses nothing that was answered.
+  database alone loses nothing that was answered. When the disk can't keep up and a flush takes longer than 250 ms, all writes wait for the disk,
+  so that a power cut takes a second or two at most and not all that has piled up. A program that uses the library has to use `j: true` for that.
 
 - **When memory is nearly full**, big queries that cannot go to disk are refused: once the whole server has taken seven eighths of what the machine or the container has.
 - **A damaged file** is noticed at a start, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
