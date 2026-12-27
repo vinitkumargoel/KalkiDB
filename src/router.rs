@@ -1109,13 +1109,40 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
         _ => Ok((there, vec![], parsed(db, coll, &p[i..])?)),
     }
 }
-/// A $project of the fields that a $group here reads, where the shards would send whole documents. Of any other stage the order
-/// of the fields could show.
+/// A $project of the fields that a $group, $bucketAuto or $facet of such here reads, where the shards would send whole documents.
+/// Of any other stage the order of the fields could show.
 fn needed(there: &[Vec<u8>], sort: &SortSpec, here: &[Stage]) -> Option<Vec<u8>> {
-    if !matches!(here.first(), Some(Stage::Group(..))) || there.last().is_some_and(|s| matches!(stage_of(s).0, "$group" | "$count")) {
+    if there.last().is_some_and(|s| matches!(stage_of(s).0, "$group" | "$count")) {
         return None;
     }
-    let mut v = crate::optimize::wanted(here)?;
+    let mut v = match here.first()? {
+        Stage::Group(..) => crate::optimize::wanted(here)?,
+        Stage::Facet(f) => {
+            // a branch that ends in documents shows the order of their fields, which stays only where nothing has computed any
+            let stored = there.iter().all(|s| matches!(stage_of(s).0, "$match" | "$sort" | "$limit"));
+            let shows = |v: &[Stage]| match v.iter().find(|s| !matches!(s, Stage::Match(_) | Stage::Sort(_) | Stage::Limit(_) | Stage::Skip(_))) {
+                Some(Stage::Project(p)) if p.includes() => !stored,
+                _ => v
+                    .iter()
+                    .find_map(|s| match s {
+                        Stage::Group(..) | Stage::Count(_) => Some(false),
+                        Stage::Project(p) if p.includes() => Some(true),
+                        _ => None,
+                    })
+                    .unwrap_or(true),
+            };
+            if f.iter().any(|x| shows(&x.1)) {
+                return None;
+            }
+            f.iter().map(|x| crate::optimize::wanted(&x.1)).collect::<Option<Vec<_>>>()?.concat()
+        }
+        Stage::Step(s) => {
+            let mut v = vec![];
+            s.deps(&mut v).then_some(())?;
+            v.iter().map(|p| p.split('.').next().unwrap_or_default().to_string()).collect()
+        }
+        _ => return None,
+    };
     v.extend(sort.iter().map(|s| s.0.s.split('.').next().unwrap_or_default().to_string()));
     v.push("_id".into()); // without any field it would be an exclusion
     v.sort();
