@@ -27,7 +27,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
 | `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |
 | `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
-| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory |
+| `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory |
 | `tests/repair.py` | damages databases in many ways: each repair must open, hold nothing that was never written, and tell what is missing or old |
 | `tests/upgrade.py` | another version opens the same data, and then the first one again: documents, indexes, users, the oplog, resume tokens and repeated writes, also after kills, with old backups, and with three members that change one by one. `--kept` does it with the data in `tests/versions/`, which each version has left |
 | `tests/faults.py` | faults that once hid damage, lost confirmed writes or kept a server from starting: damaged records, a catalog or a segment that was not flushed, unreadable pages, memory running out, a first copy that never ended |

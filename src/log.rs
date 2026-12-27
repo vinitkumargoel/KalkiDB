@@ -1084,6 +1084,10 @@ impl Log {
             all().for_each(|slot| self.advise(slot, libc::MADV_RANDOM));
         }
     }
+    /// Is there more data than fits in memory?
+    pub fn is_wide(&self) -> bool {
+        self.wide.load(Relaxed)
+    }
     /// Lets go of a part of a file in memory.
     fn forget(&self, slot: usize, file: &File, from: u64, len: u64) {
         // SAFETY: the map is of a file that nobody writes to through it, so its pages come back when they are read again.
