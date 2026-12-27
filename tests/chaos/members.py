@@ -749,6 +749,7 @@ def two_who_stand_at_the_same_moment(cx):
         except RuntimeError as e:
             bad.append(f"turn {turn}: {e}")
         rs.net.heal()
+    return bad
 
 
 OPEN = 1 << 16  # the flag of a message that may get several answers
