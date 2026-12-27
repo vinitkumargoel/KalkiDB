@@ -38,6 +38,8 @@ one branch per command for all of this and no memory.
   run at the router.
 - A **write** without the shard key that is for one document looks for it first and then changes it where it was found. When a change of its shard key gives
   a document to another shard, it is deleted here and inserted there in one transaction.
+- A **`bulkWrite`** for which only errors are listed (`errorsOnly`, as drivers ask unless told otherwise, or `w: 0`) sends neighbouring updates or deletes of one
+  collection together. Those for many documents, by a pipeline or with a collation go one at a time, and so do all others.
 - **Rights** are checked at the router, with the users and roles that the config servers keep. Shards trust the router, which signs in with the key file.
 
 ## Moving a chunk

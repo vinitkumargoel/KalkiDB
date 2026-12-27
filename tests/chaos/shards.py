@@ -5,6 +5,7 @@ import random
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from bson import Binary, Code, Decimal128, Int64
 from pymongo import ReturnDocument, UpdateOne
@@ -674,7 +675,7 @@ def two_shards(rs, c, name):
     rs.admin({"shardCollection": name, "key": {"k": 1}})
     rs.admin({"split": name, "middle": {"k": 0}})
     on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
-    rs.admin({"moveChunk": name, "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
+    rs.admin({"moveChunk": name, "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0", "_waitForDelete": True})
 
 
 @test("Sharding")
@@ -705,6 +706,12 @@ def statements_of_one_command_over_both_shards(cx):
     got = {d["_id"]: d["v"] for d in at.find()}
     if (r["n"], r["nModified"]) != (7, 7) or got != {-2: 1, -1: 13, 1: 6, 2: 1}:
         bad.append(f"one update for both shards between others: n {r['n']}, {r['nModified']} modified, {got}")
+
+    # it speaks of a stage of a pipeline, but fails alone
+    at.insert_one({"_id": "$merge", "k": 4, "v": "x"})
+    r = c.app.command({"update": "b", "updates": [one(k, {"$inc": {"v": 1}}) for k in (1, 4)]}, check=False)
+    if r["ok"] != 1 or r["n"] != 1 or [e["code"] for e in r["writeErrors"]] != [14]:
+        bad.append(f"an update that fails after another one: {r}")
 
     keys = [-1, 1, -2, -3, 2, 3, -4, 4]
     ids = [6, 2, 7, 0, 5, 1, 4, 3]
@@ -786,3 +793,120 @@ def batches_while_pieces_move(cx):
     if writer.is_alive():
         bad.append("a client still waits after a minute")
     return bad + ([] if batches and moves else [f"too little happened: {len(batches)} batches, {moves} moves"])
+
+
+def bulk(ops, names=("app.b",), **more):
+    """A bulkWrite as a driver sends it: it may be repeated, and only errors are listed."""
+    return {"bulkWrite": 1, "ops": ops, "nsInfo": [{"ns": n} for n in names], "errorsOnly": True, "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1), **more}
+
+
+def told(r):
+    """What a bulkWrite answered: matched, modified, upserted and deleted, and the errors."""
+    return [r.get(f"n{k}") for k in ("Matched", "Modified", "Upserted", "Deleted")], [(e["idx"], e["code"]) for e in r.get("cursor", {}).get("firstBatch", []) if not e["ok"]] if r["ok"] else r
+
+
+@test("Sharding")
+def shard_keys_changed_by_one_bulk_write(cx):
+    """Several operations of one bulkWrite each give a document to the other shard. Repeated through another router, none is done again."""
+    rs, bad = cx.sharded(), []
+    c = rs.client(w="majority")
+    two_shards(rs, c, "app.b")
+    to = lambda i, k: {"update": 0, "filter": {"_id": i, "k": i}, "updateMods": {"$set": {"k": k}, "$inc": {"v": 1}}}
+    for ordered in (True, False):
+        for more in ({}, {"stmtIds": [7, 0, 5, 1]}):
+            c.app.b.delete_many({})
+            c.app.b.insert_many([{"_id": i, "k": i, "v": 0} for i in range(1, 5)])
+            cmd = bulk([to(1, 10), to(2, -2), to(3, -3), to(4, -4)], ordered=ordered, **more)
+            for i in (0, 1):
+                r = told(rs.routers[i].raw(cmd))
+                got = {d["_id"]: (d["k"], d["v"]) for d in c.app.b.find()}
+                if r != ([4, 4, 0, 0], []) or got != {1: (10, 1), 2: (-2, 1), 3: (-3, 1), 4: (-4, 1)}:
+                    bad.append(f"ordered {ordered}, {more}, time {i + 1}: {r}, {got}"[:400])
+    return bad
+
+
+@test("Sharding")
+def operations_of_one_bulk_write_go_together(cx):
+    """Neighbouring updates or deletes of a bulkWrite go to a shard in one command when only errors are listed. All ends as it does one at a time, also repeated, in a transaction, and with a shard dead."""
+    rs, bad = cx.sharded(), []
+    c, router = rs.client(w="majority"), rs.routers[0]
+    two_shards(rs, c, "app.b")
+    names, on = ("app.b", "app.u"), [s.primary().client() for s in rs.sets[:2]]
+    received = lambda: sum(s.admin.command("serverStatus")["metrics"]["commands"][k]["total"] for s in on for k in ("update", "delete"))
+    see = lambda: {(n, d["k"], d["_id"], d["v"]) for n in names for d in c.app[n[4:]].find()}
+    up = lambda k, u={"$inc": {"v": 1}}, at=0, **more: {"update": at, "filter": {"k": k}, "updateMods": u, **more}
+    gone = lambda k, **more: {"delete": 0, "filter": {"k": k}, **more}
+    ten, text = {"$inc": {"v": 10}}, {"$inc": {"s": 1}}
+    amid = lambda x: [up(1), up(2), x, up(3), up(4)]
+    move = lambda i: [up(k) for k in range(1, i + 1)] + [up(5, {"$set": {"k": -50}})] + [up(k) for k in range(i + 1, 5)]
+    # the operations, how many commands they take when ordered and when not, and what fails
+    cases = {
+        "one shard": ([up(k) for k in range(1, 9)], (1, 1), []),
+        "both shards": ([up(k) for k in (1, 2, -1, -2, 3)], (3, 2), []),
+        "unsharded": ([up(k, at=1) for k in (1, 2, -1, -2, 3)], (1, 1), []),
+        "deletes": ([gone(k) for k in (1, 2, 99, 3)], (1, 1), []),
+        "upserts": ([up(1), *[up(k, {**ten, "$setOnInsert": {"_id": k}}, upsert=True) for k in (20, 2)], up(99), up(21, {"$set": {"_id": 21}, **ten}, upsert=True)], (1, 1), []),
+        "an update of many": (amid(up({"$gt": 6}, ten, multi=True)), (3, 3), []),
+        "a pipeline": (amid(up(5, [{"$set": {"v": {"$add": ["$v", 10]}}}])), (3, 3), []),
+        "a collation": (amid(up(5, ten, collation={"locale": "en", "strength": 2})), (3, 3), []),
+        "no update": (amid(up(5, {"$inc": {"v": "x"}})), (2, 3), [(2, 14)]),
+        "a delete of many": ([gone(1), gone(2), gone({"$gt": 6}, multi=True), gone(3), gone(4)], (3, 3), []),
+        "a delete between": (amid(gone(8)), (3, 3), []),
+        "another collection": (amid(up(5, at=1)), (3, 3), []),
+        "an error": (amid(up(5, text)), (1, 1), [(2, 14)]),
+        "two errors": ([up(1), up(5, text), up(2), up(7, text)], (1, 1), [(1, 14), (3, 14)]),
+        "an error that quotes a stage": (amid(up(6, text)), (1, 1), [(2, 14)]),
+        **{f"a move behind {i}": (move(i), None, []) for i in (0, 2, 4)},
+        "two moves": (move(1) + [up(6, {"$set": {"k": -60}}), up(7)], None, []),
+    }
+    for name, (ops, commands, errors) in cases.items():
+        for ordered, how in ((o, h) for o in (True, False) for h in ("plain", "repeated", "transaction")):
+            if how == "repeated" and any(x.get("multi") for x in ops):
+                continue
+            ends, stops, what = [], ordered or how == "transaction", f"{name}, ordered {ordered}, {how}"
+            for only in (False, True):
+                for n in names:
+                    c.app[n[4:]].delete_many({})
+                    c.app[n[4:]].insert_many([{"_id": "$merge" if k == 6 else k, "k": k, "v": 0, "s": "x"} for k in range(-8, 9)])
+                cmd = bulk(ops, names, ordered=ordered, errorsOnly=only, **({"autocommit": False, "startTransaction": True} if how == "transaction" else {}))
+                if how == "plain":
+                    del cmd["txnNumber"]
+                before = received()
+                r = router.raw(cmd)
+                took, listed = received() - before, len(r["cursor"]["firstBatch"]) if r["ok"] else r
+                end = [told(r)]
+                if how == "transaction":
+                    end.append(router.raw({"commitTransaction": 1, "autocommit": False, **{k: cmd[k] for k in ("lsid", "txnNumber")}})["ok"])
+                ends.append([*end, see()])
+                if how == "repeated" and [told(rs.routers[1].raw(cmd)), see()] != ends[-1]:
+                    bad.append(f"{what}: repeated, it gives something else")
+                done = errors[0][0] + 1 if errors and stops else len(ops)
+                if listed != (len(end[0][1]) if only else done) and commands:
+                    bad.append(f"{what}, errorsOnly {only}: {listed} listed")
+                if only and commands and took != commands[not stops]:
+                    bad.append(f"{what}: {took} commands, not {commands}")
+            # a document moves in a transaction or by a write that may be repeated
+            want = errors if commands or how != "plain" else [(i, 20) for i, x in enumerate(ops) if "$set" in x["updateMods"]]
+            want = want[:1] if stops else want
+            if ends[0] != ends[1] or ends[1][0][1] != want:
+                (*a, x), (*b, y) = ends
+                bad.append(f"{what}: one at a time {a}, together {b}, expected {want}, only the first left {x - y}, only the second {y - x}"[:900])
+
+    before, v = received(), lambda: [d["v"] for d in c.app.u.find({"k": {"$in": [1, 2, 3]}})]
+    was = v()
+    router.raw(bulk([up(k, at=1) for k in (1, 2, 3)], names, errorsOnly=False, writeConcern={"w": 0}))
+    if received() - before != 1 or v() != [n + 1 for n in was]:
+        bad.append(f"w: 0 took {received() - before} commands, {was} became {v()}")
+    on_right = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
+    c.app.b.update_many({}, {"$set": {"v": 0}})
+    lost = next(s for s in rs.sets[:2] if s.name != on_right).primary()
+    lost.kill()
+    turns = ((1, -1, 2, -2), False, [1, 3]), ((1, 2, -1, -2, 3), True, [2])
+    with ThreadPoolExecutor() as pool:  # the router may look for a primary for 20 s
+        for (ops, ordered, errors), r in zip(turns, pool.map(lambda t: told(c.admin.command({k: x for k, x in bulk([up(k) for k in t[0]], ordered=t[1]).items() if k not in ("lsid", "txnNumber")})), turns)):
+            if r[0] != [2, 2, 0, 0] or [e[0] for e in r[1]] != errors:
+                bad.append(f"with a shard dead, ordered {ordered}: {r}")
+    if [d["v"] for d in c.app.b.find({"k": {"$in": [1, 2, 3]}}).sort("k")] != [2, 2, 0]:
+        bad.append("with a shard dead, the other one did something else")
+    lost.start()
+    return bad
