@@ -896,8 +896,11 @@ impl<'a> R<'a, '_> {
         }
         let (Some(coll), Some(p)) = (self.cx.arg.as_str(), get(b, b"pipeline").filter(|p| p.t == ARRAY)) else { return local(self.cx, o) };
         let ns = self.cx.ns()?;
-        // what is wrong with it is said here
-        let mut stages = stage::parse(&p, &At { db: self.cx.db, coll: Some(coll) })?;
+        // what is wrong with it is said here, of the names of the stages first
+        let vars = self.cx.vars(b);
+        let read = stage::parse(&p, &At { db: self.cx.db, coll: Some(coll) });
+        let vars = if matches!(&read, Err(e) if matches!(e.code, 40323 | 40324)) { vec![] } else { vars? };
+        let mut stages = read?;
         collation::set(self.rule(b)?);
         if matches!(stages.first(), Some(Stage::Source(n, _)) if !matches!(&n[..], "$changeStream" | "$collStats" | "$indexStats")) {
             return local(self.cx, o);
@@ -931,7 +934,7 @@ impl<'a> R<'a, '_> {
         {
             s.open(&mut Env::new(self.cx.srv, &mut self.cx.run, self.cx.db))?;
         }
-        let a = far(self.cx.srv, self.cx.db, coll, list, &rest, &[], 0)?;
+        let a = far(self.cx.srv, self.cx.db, coll, list, &rest, &vars, 0)?;
         cmd::open_cursor(self.cx, Kind::Agg(Box::new(a)), ns, batch, false, false, o)
     }
 }

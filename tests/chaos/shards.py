@@ -380,6 +380,31 @@ def statements_and_pipelines_keep_their_collation_and_variables(cx):
             got = [(d["_id"], d.get("n")) for d in c.app[name].find().sort("_id", 1)]
             if r["nErrors"] or up.get("writeErrors") or got != [(5, 7), (6, 7), (8, 7)]:
                 bad.append(f"variables of writes to {name}, ordered: {ordered}: {got}, {str(r['cursor']['firstBatch'])[:300]}, {up.get('writeErrors')}")
+
+    # the part of a pipeline that runs at the router, and what it asks the shards in turn
+    s.delete_many({})
+    s.insert_many([{"_id": i, "k": i if i % 2 else -i - 1} for i in range(300)])
+    two_shards(rs, c, "app.t")
+    c.app.t.insert_many([{"_id": i, "k": -i} for i in range(5)])
+    c.app.command({"create": "w", "viewOn": "s", "pipeline": [{"$sort": {"_id": 1}}]})
+    by, three = {"$sort": {"_id": 1}}, {"$match": {"$expr": {"$eq": ["$_id", "$$w"]}}}
+    for what, name, p, want in (
+        ("$set", "s", [{"$limit": 200}, {"$set": {"x": "$$v"}}], [1] * 200),
+        ("$set over a view", "w", [{"$limit": 200}, {"$set": {"x": "$$v"}}], [1] * 200),
+        ("$match", "s", [by, {"$limit": 9}, {"$match": {"$expr": {"$lt": ["$_id", "$$w"]}}}, {"$set": {"x": "$_id"}}], [0, 1, 2]),
+        ("$group", "s", [by, {"$group": {"_id": "$$w", "x": {"$push": {"$multiply": ["$$v", "$_id"]}}}}, {"$set": {"x": {"$size": "$x"}}}], [300]),
+        ("$facet", "s", [{"$limit": 1}, {"$facet": {"a": [{"$set": {"x": "$$w"}}]}}, {"$set": {"x": {"$first": "$a.x"}}}], [3]),
+        ("$lookup", "s", [by, {"$limit": 200}, {"$lookup": {"from": "t", "let": {"v": 5}, "pipeline": [three, {"$set": {"y": {"$add": ["$$v", "$$w"]}}}], "as": "a"}}, {"$set": {"x": {"$first": "$a.y"}}}], [8] * 200),
+        ("$graphLookup", "s", [by, {"$limit": 200}, {"$graphLookup": {"from": "t", "startWith": "$$w", "connectFromField": "none", "connectToField": "_id", "as": "a"}}, {"$set": {"x": {"$first": "$a._id"}}}], [3] * 200),
+        ("$unionWith", "s", [{"$limit": 1}, {"$set": {"x": 0}}, {"$unionWith": {"coll": "t", "pipeline": [three, {"$set": {"x": {"$add": ["$$v", "$_id"]}}}]}}], [0, 4]),
+        ("a variable without a value", "s", [{"$limit": 1}, {"$set": {"x": {"$ifNull": ["$$none", "none"]}}}], ["none"]),
+    ):
+        try:
+            got = [d.get("x") for d in c.app[name].aggregate(p, let={"v": 1, "w": {"$add": ["$$v", 2]}, "none": "$$REMOVE"}, batchSize=100)]
+        except PyMongoError as e:
+            got = str(e)[:200]
+        if got != want:
+            bad.append(f"variables in {what}: {str(got)[:300]}, not {str(want)[:100]}")
     return bad
 
 
