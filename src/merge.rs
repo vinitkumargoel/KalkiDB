@@ -13,7 +13,7 @@ use crate::query::{M, Path};
 use crate::stage::{At, choice, fields, named, path, variables};
 use crate::oplog;
 use crate::store::{Coll, Data, valid_db};
-use crate::update::Update;
+use crate::update::{Update, new_oid};
 use crate::work::{self, Mem};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Acquire;
@@ -158,11 +158,17 @@ impl Merge {
             work::look()?;
             let (mut all, mut size) = (vec![], 0);
             let pipe = matches!(r.matched, Matched::Pipe(_));
-            let mut one: &[u8] = EMPTY;
             while all.len() < if pipe { 1 } else { 500 } && size < 8 << 20 {
                 let Some(d) = docs.next() else { break };
                 let vars = if r.lets.is_empty() { None } else { docs.next() };
-                one = d;
+                // null would find another one, and be the _id of what is added
+                let made = (r.on.iter().any(|p| p.s == "_id") && get(d, b"_id").is_none()).then(|| {
+                    oplog::doc(|o| {
+                        o.raw(OID, b"_id", &new_oid());
+                        iter(d).for_each(|e| o.el(&e));
+                    })
+                });
+                let d = made.as_deref().unwrap_or(d);
                 let v = if matches!(r.matched, Matched::Fail) { V::new(DOC, d) } else { V::own(DOC, r.statement(d, vars, up && !pipe)) };
                 size += v.b.len();
                 all.push(v);
@@ -173,7 +179,7 @@ impl Merge {
             let (mut did, mut e) = crate::afar::write(&r.db, &r.coll, fails, all)?;
             while let Some(s) = again.as_ref().filter(|_| up && did == 0 && e.is_none()) {
                 // it is added as it is, and not as the pipeline would make it
-                (did, e) = crate::afar::write(&r.db, &r.coll, true, vec![V::new(DOC, one)])?;
+                (did, e) = crate::afar::write(&r.db, &r.coll, true, vec![V::new(DOC, opt_doc(opt_doc(&s.b, "c"), "new"))])?;
                 if e.as_ref().is_some_and(|e| e.code == DUP) {
                     let (n, x) = crate::afar::write(&r.db, &r.coll, false, vec![s.clone()])?;
                     if n > 0 || x.is_some() {
