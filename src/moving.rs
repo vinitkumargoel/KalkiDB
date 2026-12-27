@@ -132,8 +132,10 @@ pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         s.upto = upto;
     }
     while Instant::now() < end && !s.done && s.failed.is_none() && !(s.steady && s.upto == 0) {
-        s = t.cv.wait_timeout(s, Duration::from_millis(20)).unwrap().0;
+        // whoever looks may have to wait for a turn, and the copy needs the lock to go on
+        drop(t.cv.wait_timeout(s, Duration::from_millis(20)).unwrap());
         work::look()?;
+        s = t.st.lock().unwrap();
     }
     if let Some(e) = &s.failed {
         // it was somebody else who could not be reached: asking this server again would not help
@@ -703,4 +705,22 @@ pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -
         had = now;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn who_asks_how_far_a_copy_is_waits_for_a_turn_without_the_lock() {
+        let set = Arc::new(Set::new("a", "a/localhost:1").unwrap());
+        let text = String::new;
+        let t = Arc::new(Take { id: text(), op: text(), ns: text(), into: text(), from: set, donors: vec![], turn: Arc::default(), range: vec![], range_here: vec![], uuid: vec![], st: Mutex::default(), cv: Condvar::new() });
+        let body = doc(|o| {
+            o.str("_taken", "1");
+            o.i32("most", 100);
+        });
+        let before = |srv: &crate::cmd::Server| _ = srv.mesh.as_ref().unwrap().shard.takes.lock().unwrap().insert("1".into(), t.clone());
+        let (most, r) = shard::tests::worst("taken", &body, before, taken, |_| drop(t.st.lock().unwrap()));
+        assert!(r.is_ok() && most < Duration::from_millis(500), "{most:?}");
+    }
 }

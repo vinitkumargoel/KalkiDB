@@ -396,8 +396,9 @@ pub fn bulky() -> Res<()> {
     let most = *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| 2 * n.get()));
     let mut n = BULKY.0.lock().unwrap();
     while *n >= most {
-        n = BULKY.1.wait_timeout(n, std::time::Duration::from_millis(100)).unwrap().0;
+        drop(BULKY.1.wait_timeout(n, std::time::Duration::from_millis(100)).unwrap());
         look()?;
+        n = BULKY.0.lock().unwrap();
     }
     *n += 1;
     drop(n);
