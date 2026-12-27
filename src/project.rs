@@ -415,6 +415,7 @@ impl Proj {
         let computed = |x: &(Box<[u8]>, Child)| self.mode == Mode::Include && matches!(x.1, Child::Expr(_) | Child::Elem(_));
         let last = |k: &[u8]| !self.last.is_empty() && self.last.iter().any(|l| **l == *k) && std::ptr::eq(n, &self.n);
         let mut left = n.iter().filter(|x| !computed(x)).count();
+        let mut met = 0u64;
         let mut fields = iter(doc);
         while (left > 0 || self.mode != Mode::Include)
             && let Some(e) = fields.next()
@@ -422,13 +423,16 @@ impl Proj {
             if n.len() > 16 {
                 work::spend(n.len() / 8)?;
             }
-            let Some((_, ch)) = n.iter().find(|x| *x.0 == *e.key && !computed(x)) else {
+            let Some((i, (_, ch))) = n.iter().enumerate().find(|(_, x)| *x.0 == *e.key && !computed(x)) else {
                 if self.mode != Mode::Include {
                     o.el(&e);
                 }
                 continue;
             };
-            left = left.saturating_sub(1); // a name can be there twice
+            // a name can be there twice; with more rules than bits it reads to the end
+            let bit = 1u64.checked_shl(i as u32).unwrap_or(0);
+            left -= usize::from(met & bit < bit);
+            met |= bit;
             match ch {
                 Child::Keep => o.el(&e),
                 Child::Drop => {}
@@ -726,4 +730,25 @@ fn computes(n: &Node) -> bool {
         Child::Sub(s) => computes(s),
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_field_that_is_there_twice_hides_no_other() {
+        let of = |names: &[&str]| crate::oplog::doc(|o| names.iter().enumerate().for_each(|(i, n)| o.i32(n, i as i32)));
+        let kept = |rules: &[&str], names: &[&str]| {
+            let mut o = vec![];
+            Proj::parse(&crate::oplog::doc(|o| rules.iter().for_each(|n| o.i32(n, 1))), true).unwrap().apply(&of(names), &M::True, &mut o).unwrap();
+            iter(&o).map(|e| key_str(e.key).unwrap().to_string()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(kept(&["a", "g"], &["_id", "a", "a", "g", "x"]), "_id a a g");
+        assert_eq!(kept(&["a", "g"], &["a", "a", "a", "x", "g", "_id"]), "a a a g _id");
+        // more fields than there are bits
+        let many: Vec<String> = (0..70).map(|i| format!("f{i}")).collect();
+        let many: Vec<&str> = many.iter().map(|s| &s[..]).collect();
+        let twice = [&many[69..], &many[..]].concat();
+        assert_eq!(kept(&many, &twice), twice.join(" "));
+    }
 }
