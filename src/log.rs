@@ -38,7 +38,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -202,6 +202,30 @@ fn millis() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
+/// How many microseconds the disk takes lately to come up with a document. 0: not known yet.
+static PACE: AtomicU32 = AtomicU32::new(0);
+/// A disk that takes longer than this has to move an arm.
+const SLOW: u32 = 2000;
+/// What is read then around a document while memory has yet to fill: that takes hardly longer, and what is used together often lies together.
+const AROUND: u64 = 128 << 10;
+/// Notes how long the disk took for one document.
+pub fn paced(took: Duration) {
+    let (us, was) = (took.as_micros().clamp(1, 1 << 20) as u32, PACE.load(Relaxed));
+    PACE.store(if was == 0 { us } else { (was * 7 + us).div_ceil(8) }, Relaxed);
+}
+thread_local! {
+    static MISSED: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+/// Notes the part that a command on a network thread lacks, if it is only one and the disk so fast that another thread is not worth it.
+pub fn miss(want: &Want) {
+    if let [one] = want[..] && (1..SLOW).contains(&PACE.load(Relaxed)) && can_wait() {
+        MISSED.set(Some(one));
+    }
+}
+/// The part noted last. Only once.
+pub fn missed() -> Option<(usize, usize)> {
+    MISSED.take()
+}
 /// Has the disk begin with these parts. Hold no lock that says they stay: what is gone meanwhile is passed over.
 pub fn ask(want: &mut Want) {
     want.sort_unstable();
@@ -224,11 +248,15 @@ fn soon(at: usize, n: usize) {
 }
 /// Reads these parts from the disk, all at once, and waits for them. With no lock held: that is the point of it.
 pub fn fetch(want: &mut Want) {
+    let (from, one) = (Instant::now(), want.len() == 1 && want[0].1 as u64 <= AROUND);
     ask(want);
     for (at, n) in want.drain(..) {
         if can_wait() {
             // SAFETY: changes nothing that can be seen, and ends where nothing is mapped or the file does.
             unsafe { libc::madvise(at as *mut _, n, libc::MADV_POPULATE_READ) };
+            if one {
+                paced(from.elapsed());
+            }
             continue;
         }
         // Its first page, that is: the end may lie behind that of the file. Whoever finds more missing comes again.
@@ -245,7 +273,7 @@ fn can_wait() -> bool {
     *CAN.get_or_init(|| unsafe { libc::madvise(std::ptr::null_mut(), 0, libc::MADV_POPULATE_READ) } == 0)
 }
 /// Are these bytes of the map in memory? Also true when there is no telling.
-fn in_memory(at: usize, n: usize) -> bool {
+pub fn in_memory(at: usize, n: usize) -> bool {
     const PAGE: usize = 4096;
     let (mut a, end) = (at & !(PAGE - 1), at + n);
     let mut v = [0u8; 256];
@@ -478,6 +506,8 @@ pub struct Log {
     newest: AtomicU64,
     /// Half of the machine's memory: up to here the documents are taken to fit in the file cache.
     roomy: u64,
+    /// So many bytes may yet be read around what is asked for.
+    around: AtomicI64,
     /// They have outgrown it.
     wide: AtomicBool,
     /// Total bytes ever appended, how many of them the files have, and how many are on disk.
@@ -746,6 +776,7 @@ impl Log {
         Ok(Log {
             roomy: crate::work::machine() / 2,
             wide: AtomicBool::new(false),
+            around: AtomicI64::new(crate::work::machine() as i64 / 2),
             dir,
             base: base.cast(),
             tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
@@ -2077,6 +2108,13 @@ impl Log {
             let mut n = size.clamp(1, 1 << 20) + RHDR;
             if in_memory(at, RHDR) {
                 n = n.max(self.rec(off).size as usize); // its beginning is there
+            }
+            if n as u64 <= AROUND / 2 && PACE.load(Relaxed) > SLOW && self.around.load(Relaxed) > 0 {
+                self.around.fetch_sub(AROUND as i64, Relaxed);
+                let from = (off & !(AROUND - 1)).min(SEG - AROUND + off / SEG * SEG);
+                let n = (off - from) + (n as u64 + 4095 & !4095);
+                want.push((self.addr(from) as usize, n.max(AROUND).min(SEG - from % SEG) as usize));
+                return true;
             }
             want.push((at & !4095, n + at % 4096));
         }

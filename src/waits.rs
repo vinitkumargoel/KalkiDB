@@ -202,6 +202,13 @@ pub fn leave() -> Moving {
     Moving(a, Instant::now())
 }
 impl Moving {
+    /// It was no thread that the command has waited for until now, but this.
+    pub fn waited(&mut self, why: Why) {
+        let took = self.1.elapsed();
+        count(why, true, took, took);
+        self.0.add(why, 0, took);
+        self.1 = Instant::now();
+    }
     /// The command begins next on this thread.
     pub fn arrive(self) {
         let Moving(mut a, since) = self;

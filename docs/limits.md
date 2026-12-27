@@ -23,7 +23,8 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **On a hard disk** a start takes as long as reading all data does, about 10 seconds for each GB. When the indexes have to be built and the data is
   larger than memory, it reads the data more than once and takes about three times as long.
 - **Documents that are not in memory** cost a hard disk about 10 ms each, so it finds a hundred or a few hundred of them in a second. Others need not wait
-  meanwhile: reads of what is in memory and inserts go on. The first range query or sort on `_id` after a start reads the whole collection once.
+  meanwhile: reads of what is in memory and inserts go on. Inserts stay fast when `_id`s grow with time, as `ObjectId`s, counters and version 7
+  UUIDs do. With random ones about one insert in 100 has to look at an old document, once there are ten million. The first range query or sort on `_id` after a start reads the whole collection once.
 - The `.idx` files take about 40 bytes for each of those documents. They hold nothing that the data files don't, so you can delete them while the
   server is stopped and leave them out of backups. They hold values of your documents, so keep them as private as the data.
 - All cores build the indexes, also those of a single collection. That needs memory for a moment beside what the indexes keep: opening 3 million

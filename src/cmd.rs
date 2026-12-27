@@ -3452,19 +3452,15 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
         }
         while docs.next().is_some() {}
     }
+    // `left` was just filled for one entry of the oplog
+    let mut fresh = false;
     'all: while !left.is_empty() || docs.peek().is_some() {
-        let mut d = c.change()?;
-        if c.drop.load(Acquire) && view.is_none() {
-            drop(d);
-            c = cx.coll_or_new(ns)?;
-            continue;
-        }
-        let mut wait = false;
         // the oplog shows documents inserted together as one entry, so they go into the log together
         let group = db.log.replicated() && view.is_none() && c.capped.is_none() && !c.local();
-        if group && left.is_empty() {
-            let mut size = 0;
-            while left.len() < TOGETHER && size < TOGETHER_BYTES {
+        let cold = db.log.is_cold() && view.is_none();
+        if left.is_empty() && (group || cold) {
+            let (mut size, most) = (0, if group { (TOGETHER, TOGETHER_BYTES) } else { (64, UNWRITTEN as usize) });
+            while left.len() < most.0 && size < most.1 {
                 let Some((i, doc)) = docs.next() else { break };
                 if cx.held.is_some() && cx.done(i).is_some() {
                     report(i, Ok(()))?;
@@ -3473,6 +3469,31 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                 size += doc.len();
                 left.push_back((i, doc));
             }
+            fresh = group;
+        }
+        if cold {
+            // an _id may look like that of an old document, which is read before others would have to wait for that too
+            for _ in 0..exec::TRIES {
+                let d = c.look()?;
+                let mut lacks = false;
+                for id in left.iter().take(64).filter_map(|x| get(x.1, b"_id")) {
+                    lacks |= d.lacks_id(&db.log, &id, &mut cx.run.cold);
+                }
+                drop(d);
+                if !lacks {
+                    break;
+                }
+                cx.run.tick(0)?;
+            }
+        }
+        let mut d = c.change()?;
+        if c.drop.load(Acquire) && view.is_none() {
+            drop(d);
+            c = cx.coll_or_new(ns)?;
+            continue;
+        }
+        let mut wait = false;
+        if std::mem::take(&mut fresh) {
             if left.len() > 1 {
                 let mut all: Vec<Made> = Vec::with_capacity(left.len());
                 let fine = left.iter().try_for_each(|&(i, doc)| {
@@ -3556,6 +3577,9 @@ fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         work::lone();
     } else {
         work::several()?;
+        if cx.srv.db.log.is_cold() {
+            work::pool()?; // after the first change it could not move any more to wait for the disk
+        }
         if many > BUDGET as usize {
             cx.run.heavy()?; // after the first change it has to stay on its thread
         }
