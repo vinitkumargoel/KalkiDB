@@ -2,13 +2,13 @@
 
 What to expect from the smallest server one can rent, with 1 core, 1 GB of memory and a 50 GB SSD or NVMe drive, and how MongoDB 9.0.9 does there.
 
-**In short:** SandpiperDB does 1.6 to 19 times MongoDB's work on one core, and leaves most of the memory to your application. The lead is small when the
+**In short:** KalkiDB does 1.6 to 19 times MongoDB's work on one core, and leaves most of the memory to your application. The lead is small when the
 disk sets the pace, or when an application on the same server uses most of the core. MongoDB starts faster, compresses its data on any file system ([ours only on btrfs](compression.md)), takes any number of indexes,
-and has years of production use behind it, which SandpiperDB has not.
+and has years of production use behind it, which KalkiDB has not.
 
 ## Which to take
 
-- **SandpiperDB** for projects that you can restore from a [backup](backups.md), above all when the application runs on the same server.
+- **KalkiDB** for projects that you can restore from a [backup](backups.md), above all when the application runs on the same server.
 - **MongoDB** when a fault nobody has met yet would cost more than a slow page. Its [notes for production](https://www.mongodb.com/docs/manual/administration/production-notes/)
   ask for two cores, and for a processor with AVX, which not every cheap server has.
 
@@ -31,7 +31,7 @@ and has years of production use behind it, which SandpiperDB has not.
 
 500,000 documents of 291 bytes, which fit in memory. Work done in a second, the middle one of three rounds:
 
-| Work | SandpiperDB | MongoDB | |
+| Work | KalkiDB | MongoDB | |
 | --- | ---: | ---: | ---: |
 | Read by `_id`, 1 client | 32,100 | 16,100 | 2.0x |
 | Read by `_id`, 64 clients | 94,600 | 19,000 | 5.0x |
@@ -53,7 +53,7 @@ and has years of production use behind it, which SandpiperDB has not.
 
 The slowest 1% of reads by `_id` take at least this long:
 
-| Clients | SandpiperDB | MongoDB |
+| Clients | KalkiDB | MongoDB |
 | ---: | ---: | ---: |
 | 1 | 0.05 ms | 0.10 ms |
 | 4 | 0.23 ms | 0.27 ms |
@@ -67,7 +67,7 @@ Rounds of the same server differ by up to a third, those of the web application 
 
 8 million documents, 2.5 GB, one round on each kind of disk. The core is the limit here and not the disk, so an NVMe drive gains little with many clients.
 
-| Work in a second | SandpiperDB, SSD | MongoDB, SSD | SandpiperDB, NVMe | MongoDB, NVMe |
+| Work in a second | KalkiDB, SSD | MongoDB, SSD | KalkiDB, NVMe | MongoDB, NVMe |
 | --- | ---: | ---: | ---: | ---: |
 | Read by `_id`, 1 client | 6,630 | 1,340 | 7,430 | 2,030 |
 | Read by `_id`, 64 clients | 31,600 | 5,390 | 31,000 | 6,830 |
@@ -78,12 +78,12 @@ Rounds of the same server differ by up to a third, those of the web application 
 
 ## Memory, disk and bad days
 
-| | SandpiperDB | MongoDB |
+| | KalkiDB | MongoDB |
 | --- | ---: | ---: |
 | Own memory, idle | 2 MB | 80 MB |
 | Own memory, after the work on 500,000 documents | 26 MB | 394 MB |
 | Own memory, 8 million documents and one more index | 205 MB | 447 to 454 MB |
-| Disk, 8 million documents, SandpiperDB without `--compress` | 2.5 GB | 1.5 GB |
+| Disk, 8 million documents, KalkiDB without `--compress` | 2.5 GB | 1.5 GB |
 | Start with 8 million documents | 3.1 to 6.5 s | 0.8 to 1.4 s |
 | Start after a kill | 6.5 to 9.8 s | 0.9 to 1.4 s |
 | Confirmed inserts lost by the kill | 0 | 48 to 143 |

@@ -1,5 +1,5 @@
-"""SandpiperDB and MongoDB on the smallest server one can rent: 1 core and 1 GB, of which Linux gets 150 MB. docs/small-servers.md has the results.
-usage: small.py <results.jsonl> <round> <sandpiperdb|mongodb> <our binary> <data folder> [fits|larger]
+"""KalkiDB and MongoDB on the smallest server one can rent: 1 core and 1 GB, of which Linux gets 150 MB. docs/small-servers.md has the results.
+usage: small.py <results.jsonl> <round> <kalkidb|mongodb> <our binary> <data folder> [fits|larger]
   fits    500,000 documents: requests one by one, in batches and by many clients, beside a report, and through a web app in the same box
   larger  8 million documents, 2.5 GB: the same from the disk, restarts, a kill, large queries, and indexes until memory is full
 Both servers run in the image mongo:9, so that they have the same system around them. Needs Docker, 4 cores (the clients get 2 and 3), root, and
@@ -21,9 +21,9 @@ def start():
     """The server in its box with nothing in the system's cache, and the time until it answers."""
     sh("docker", "rm", "-f", BOX, ok=False); os.sync(); open("/proc/sys/vm/drop_caches", "w").write("3")
     more = ["-v", f"{NODE}:/node:ro", "-v", f"{MODULES}:/app:ro", "-v", f"{here}:/bench:ro"] if NODE and MODULES else []
-    cmd = ["mongod"] if name == "mongodb" else ["/sandpiperdb", *(["--threads", os.environ["THREADS"]] if "THREADS" in os.environ else [])]; t = time.time()
+    cmd = ["mongod"] if name == "mongodb" else ["/kalkidb", *(["--threads", os.environ["THREADS"]] if "THREADS" in os.environ else [])]; t = time.time()
     sh("docker", "run", "-d", "--name", BOX, "--network", "host", "--cpuset-cpus", "0", "--memory", "874m", "--memory-swap", "874m", "--user", "root", "-v", f"{data}:/data/db",
-       "-v", f"{exe}:/sandpiperdb:ro", *more, "--entrypoint", cmd[0], "mongo:9", *cmd[1:], "--dbpath", "/data/db", "--port", str(P), "--bind_ip", "127.0.0.1")
+       "-v", f"{exe}:/kalkidb:ro", *more, "--entrypoint", cmd[0], "mongo:9", *cmd[1:], "--dbpath", "/data/db", "--port", str(P), "--bind_ip", "127.0.0.1")
     while True:
         c = pymongo.MongoClient("127.0.0.1", P, directConnection=True, serverSelectionTimeoutMS=300, retryWrites=False, retryReads=False)
         try: c.admin.command("ping"); return c, time.time() - t
