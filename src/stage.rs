@@ -1,7 +1,7 @@
 //! Reads pipelines: what each stage takes, and where it may stand.
 use crate::acc::AccDef;
 use crate::acc_parse::accs;
-use crate::agg::{Key, Lookup, Need, Stage, far};
+use crate::agg::{Key, Lookup, Need, Stage, far, fickle};
 use crate::bson::*;
 use crate::err::*;
 use crate::expr::{self, Ex, SortSpec};
@@ -764,7 +764,9 @@ fn lookup(e: &El, at: &At) -> Res<Stage> {
         return err(40603, geonear::LATE); // the match on foreignField goes before it
     }
     meta::place(&mut pipe, asked);
-    Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to, far: far(given), table: Default::default() })))
+    let far = far(given);
+    let memo = far.as_ref().filter(|_| !given.is_some_and(|p| fickle(p.v))).map(|_| Default::default());
+    Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to, far, table: Default::default(), memo })))
 }
 /// A pipeline on another collection, which may only be left out when the pipeline brings its own documents.
 fn nested(stage: &str, p: &El, from: Option<&str>, at: &At, part: In) -> Res<Vec<Stage>> {
