@@ -322,6 +322,132 @@ def an_update_that_brings_what_to_add(cx):
 
 
 @test("Sharding")
+def merges_with_a_pipeline_go_in_batches(cx):
+    """$merge with a pipeline sends the shards many documents at once, and each finds what it would find alone: those before it with the same key too, and none where only what is there may change."""
+    rs, bad, real = cx.sharded(), [], os.path.isdir(cx.binary)
+    c = rs.client()
+    app = c.app
+    two_shards(rs, c, "app.k")
+    app.k.create_index({"k": 1, "_id": 1}, unique=True)
+    rs.admin({"shardCollection": "app.sub", "key": {"_id.k": 1}})
+    rs.spread("app.id")
+    app.create_collection("one")
+    add = [{"$set": {"n": {"$add": ["$n", "$$new.n"]}}}]
+    calls = lambda: sum(x[k]["total"] for s in rs.sets[:2] for x in [s.primary().client().admin.command("serverStatus")["metrics"]["commands"]] for k in ("insert", "update"))
+
+    def merge(what, into, docs, want, most=None, first=(), error=None, **o):
+        """Merges docs. Then there is want, by _id, after at most so many commands to the shards."""
+        app.s.drop()
+        app.s.insert_many(docs)
+        before, e = calls(), None
+        try:
+            app.s.aggregate([{"$sort": {"_id": 1}}, *first, {"$merge": {"into": into, "whenMatched": add, **o}}])
+        except PyMongoError as x:
+            e = x
+        asked = calls() - before
+        got = {str(d["_id"]): d["n"] for d in app[into].find()}
+        if got != {str(k): n for k, n in want.items()} or (e and e.code) != error:
+            bad.append(f"{what}, {into}: {e}, {got}"[:500])
+        if e and error != 13113 and not real and str(e.details["errmsg"]).count("Plan executor error") != 1:
+            bad.append(f"{what}, {into}: {e.details['errmsg']}")
+        if most and not real and asked > most:
+            bad.append(f"{what}, {into}: {asked} commands to the shards, not {most} at most")
+
+    for into, on in (("k", {}), ("k", {"on": ["k", "_id"]}), ("id", {}), ("id", {"on": "_id"}), ("one", {})):
+        docs = [{"_id": i, "k": i - 100, "n": i} for i in range(200)]
+        app[into].delete_many({})
+        merge("new", into, docs, {i: i for i in range(200)}, 2, **on)
+        merge("there", into, docs, {i: 2 * i for i in range(200)}, 2, **on)
+        merge("variables", into, docs, {i: i + 1 for i in range(200)}, 2, let={"q": {"$add": ["$n", 1]}}, **{**on, "whenMatched": [{"$set": {"n": "$$q"}}]})
+        some = {i: i + 1 for i in range(0, 200, 2)}
+        app[into].delete_many({"_id": {"$nin": list(some)}})
+        for missed, code in (("discard", None), ("fail", 13113), ("insert", None)):
+            some = {i: n + i for i, n in some.items()}
+            merge(missed, into, docs, some if missed != "insert" else {i: some.get(i, i) for i in range(200)}, 2, error=code, whenNotMatched=missed, **on)
+    # the same key again and again: the first is added as it is, the others are added to it
+    for into in ("k", "one"):
+        app[into].drop()
+        app[into].create_index("k", unique=True)
+        if into == "k":
+            two_shards(rs, c, "app.k")
+        docs = [{"_id": i, "k": i % 6 - 3, "n": 1} for i in range(120)]
+        merge("the same key", into, docs, {i: 20 for i in range(6)}, 2, on="k")
+        merge("without an _id", into, docs, {i: 40 for i in range(6)}, 2, first=[{"$unset": "_id"}], on="k")
+        app[into].delete_many({"_id": {"$ne": 0}})
+        merge("an _id that is taken", into, [{"_id": 0, "k": -2, "n": 1}, {"_id": 7, "k": 2, "n": 1}], {0: 40, 7: 1}, on="k", error=11000)
+        app.command("collMod", into, validator={"n": {"$lt": 41}})
+        merge("not valid", into, [{"_id": 7, "k": 2, "n": 1}, {"_id": 8, "k": -1, "n": 41}, {"_id": 9, "k": 1, "n": 1}], {0: 40, 7: 2, 9: 1}, on="k", error=121)
+    # what one update cannot find or add
+    two_shards(rs, c, "app.far")
+    docs = [{"_id": i, "k": i - 3, "n": 1} for i in range(6)]
+    for n in () if real else (1, 2):  # it refuses the one, and wants to change the _id in the other
+        merge("not by the shard key", "far", docs, {i: n for i in range(6)}, on="_id")
+        merge("by a part of _id", "sub", [{"_id": {"k": i, "j": i}, "n": 1} for i in range(6)], {str({"k": i, "j": i}): n for i in range(6)})
+    return bad
+
+
+@test("Sharding")
+def merges_that_add_while_pieces_move(cx):
+    """Several $merge add to the same documents, and others race to be the first to insert them, while pieces move. Each addition counts once."""
+    rs, bad, stop, count = cx.sharded(), [], threading.Event(), collections.Counter()
+    c = rs.client(w="majority")
+    c.app.sum.create_index("k", unique=True)
+    two_shards(rs, c, "app.sum")
+    c.app.s.insert_many([{"_id": i, "k": i - 150, "n": 1} for i in range(300)])
+    add = [{"$set": {"n": {"$add": ["$n", "$$new.n"]}}}]
+
+    def move():
+        while not stop.is_set():
+            on = c.config.chunks.find_one({"min": {"k": 0}})["shard"]
+            try:
+                rs.admin({"moveChunk": "app.sum", "find": {"k": 1}, "to": "shard1" if on == "shard0" else "shard0"})
+                count["moves"] += 1
+            except PyMongoError as e:
+                if getattr(e, "code", None) not in RACES:
+                    bad.append(f"a move: {e!r}"[:300])
+                    return
+            time.sleep(0.05)
+
+    def merge(i, into, end, **o):
+        k = rs.routers[i % 2].client(w="majority")
+        while not bad:
+            try:
+                k.app.s.aggregate([{"$unset": "_id"}, {"$merge": {"into": into, "on": "k", "whenMatched": add, **o}}])
+                done[i] += 1
+            except PyMongoError as e:
+                bad.append(f"{into}: {e!r}"[:400])
+            if time.time() > end:
+                break
+        k.close()
+
+    def together(into, end):
+        ts = [threading.Thread(target=merge, args=(i, into, end)) for i in range(4)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        got = collections.Counter(d["n"] for d in c.app[into].find())
+        if got != {sum(done): 300}:
+            bad.append(f"{into}: {sum(done)} merges of 300 documents, there are {dict(got.most_common(5))}")
+        count[into[:3]] += sum(done)
+
+    mover, done = threading.Thread(target=move), [0] * 4
+    mover.start()
+    try:
+        together("sum", time.time() + cx.seconds)
+    finally:
+        stop.set()
+        mover.join()
+    end, n = time.time() + cx.seconds / 3, 0
+    while time.time() < end and not bad:
+        n, done = n + 1, [0] * 4
+        c.app[f"new{n}"].create_index("k", unique=True)
+        if n % 2:
+            two_shards(rs, c, f"app.new{n}")
+        together(f"new{n}", 0)
+    cx.note.append(f"{dict(count)}, {n} races")
+    return bad + ([] if count["moves"] and n else ["too little happened"])
+
+
+@test("Sharding")
 def writes_repeated_after_their_piece_moved(cx):
     """A driver repeats a write whose answer was lost, through another router, after the document went to the other shard, there and back. It is done once."""
     rs, bad = cx.sharded(), []
