@@ -68,6 +68,8 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 - **Regular expressions:** the options `(*LIMIT_MATCH)`, `(*LIMIT_RECURSION)` and `(*BSR_ANYCRLF)` at the start of a pattern are refused.
 - **Scripts:** `ArrayBuffer` and typed arrays do not exist in server-side JavaScript.
 - **Documents over 16 MB:** the limits between two stages of a pipeline are a little different, as is the limit of `distinct` on a view.
+- **A field that a document has twice:** a projection such as `{a: 1, g: 1}` stops in MongoDB after two fields, so a second `a` hides `g`. Here `g`
+  is kept.
 - **Numbers:** a decimal `NaN` may come back without its minus sign.
 - **Not there:** `splitVector`, `$listCachedAndActiveUsers`, `local.startup_log`, tables of MongoDB's internals such as `$_internal...` stages, and
   the commands for Queryable Encryption's upkeep (`compactStructuredEncryptionData`).

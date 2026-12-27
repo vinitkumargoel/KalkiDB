@@ -173,6 +173,157 @@ impl Known {
     }
 }
 
+/// Parts of the map that are to be read from the disk: addresses and lengths.
+pub type Want = Vec<(usize, usize)>;
+/// For so many seconds after a document was not in memory, all are looked for before they are read.
+const COLD: u32 = 30;
+/// The pages last found in memory: their number, and in the lower half the second in which that was. To ask the kernel takes longer
+/// than to read a document, and most are read again and again.
+static FOUND: [AtomicU64; 1 << 15] = [const { AtomicU64::new(0) }; 1 << 15];
+/// What is read from the disk in one go where documents next to each other are needed.
+const PIECE: u64 = 1 << 20;
+/// So many of these a scan asks for ahead of its place.
+const AHEAD: u64 = 8;
+/// The disk is behind when a flush takes longer than this.
+const BEHIND: u64 = 250;
+/// How often this process had to wait for the disk where nobody had looked first.
+fn waited() -> i64 {
+    // SAFETY: fills in a plain structure.
+    unsafe {
+        let mut r: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut r);
+        r.ru_majflt as i64
+    }
+}
+/// Milliseconds since the first call, and one more.
+fn millis() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+/// Has the disk begin with these parts. Hold no lock that says they stay: what is gone meanwhile is passed over.
+pub fn ask(want: &mut Want) {
+    want.sort_unstable();
+    want.dedup_by(|b, a| {
+        // a short gap takes less time than another request; no part goes on in the next segment
+        let near = b.0 <= a.0 + a.1 + (64 << 10) && (b.0 - MAPPED.load(Relaxed)) / SEG as usize == (a.0 - MAPPED.load(Relaxed)) / SEG as usize;
+        if near {
+            a.1 = a.1.max(b.0 + b.1 - a.0);
+        }
+        near
+    });
+    want.iter().for_each(|&(at, n)| soon(at, n));
+}
+/// Asks the kernel to begin reading this part of the map.
+fn soon(at: usize, n: usize) {
+    // In small steps: of a longer part it reads only the beginning, as much as the disk takes in one request or its read_ahead_kb.
+    const STEP: usize = 512 << 10;
+    // SAFETY: advice only.
+    (0..n).step_by(STEP).for_each(|i| _ = unsafe { libc::madvise((at + i) as *mut _, STEP.min(n - i), libc::MADV_WILLNEED) });
+}
+/// Reads these parts from the disk, all at once, and waits for them. With no lock held: that is the point of it.
+pub fn fetch(want: &mut Want) {
+    ask(want);
+    for (at, n) in want.drain(..) {
+        if can_wait() {
+            // SAFETY: changes nothing that can be seen, and ends where nothing is mapped or the file does.
+            unsafe { libc::madvise(at as *mut _, n, libc::MADV_POPULATE_READ) };
+            continue;
+        }
+        // Its first page, that is: the end may lie behind that of the file. Whoever finds more missing comes again.
+        let end = Instant::now() + Duration::from_millis(500);
+        while !in_memory(at, 1) && Instant::now() < end {
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+}
+/// Can the kernel wait for what is read from the disk? Linux before 5.14 can't.
+fn can_wait() -> bool {
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: with no length it only says whether it knows this advice.
+    *CAN.get_or_init(|| unsafe { libc::madvise(std::ptr::null_mut(), 0, libc::MADV_POPULATE_READ) } == 0)
+}
+/// Are these bytes of the map in memory? Also true when there is no telling.
+fn in_memory(at: usize, n: usize) -> bool {
+    const PAGE: usize = 4096;
+    let (mut a, end) = (at & !(PAGE - 1), at + n);
+    let mut v = [0u8; 256];
+    while a < end {
+        let n = (end - a).div_ceil(PAGE).min(v.len());
+        // SAFETY: v has a byte for each page.
+        if unsafe { libc::mincore(a as *mut _, n * PAGE, v.as_mut_ptr().cast()) } != 0 {
+            return true;
+        }
+        if v[..n].iter().any(|p| p & 1 == 0) {
+            return false;
+        }
+        a += n * PAGE;
+    }
+    true
+}
+/// The megabytes of the log that a scan has had read ahead. After updates, documents next to each other lie far apart, and
+/// asking again at every jump would cost more than reading them.
+#[derive(Default)]
+pub struct Asked {
+    pieces: Vec<u64>,
+    /// How far it has asked ahead of a scan that goes from one to the next.
+    front: u64,
+}
+impl Asked {
+    fn has(&self, piece: u64) -> bool {
+        self.pieces.get((piece / 64) as usize).is_some_and(|w| w >> (piece % 64) & 1 != 0)
+    }
+    /// Asks for the megabyte with this place, once.
+    #[inline]
+    pub fn ask(&mut self, log: &Log, off: u64) {
+        if !self.has(off / PIECE) {
+            self.new(log, off);
+        }
+    }
+    fn new(&mut self, log: &Log, off: u64) {
+        let piece = off / PIECE;
+        let word = (piece / 64) as usize;
+        if word >= self.pieces.len() {
+            self.pieces.resize(word + 1, 0);
+        }
+        self.pieces[word] |= 1 << (piece % 64);
+        let all = |piece: u64| in_memory(log.addr(piece * PIECE) as usize, PIECE as usize);
+        if !all(piece) {
+            log.prefetch(piece * PIECE, PIECE as usize);
+        }
+        // Whoever goes from one to the next will need those after it, too. Several in one go, as others may need the disk in between,
+        // and it has to come back each time.
+        if piece == 0 || !self.has(piece - 1) {
+            return;
+        }
+        if self.front < piece + AHEAD / 2 && piece % (SEG / PIECE) + AHEAD / 2 < SEG / PIECE || self.front > piece + AHEAD {
+            let from = self.front.clamp(piece, piece + AHEAD);
+            self.front = (from + AHEAD).min((piece / (SEG / PIECE) + 1) * (SEG / PIECE));
+            if let Some(from) = (from..self.front).find(|p| !all(*p)) {
+                log.prefetch(from * PIECE, ((self.front - from) * PIECE) as usize);
+            }
+        }
+        if log.wide.load(Relaxed) {
+            // What has been read makes room first, not what others read again and again. And the kernel reads ahead only as far as
+            // room is found at once.
+            // SAFETY: advice only.
+            unsafe { libc::madvise(log.addr((piece - 1) * PIECE).cast(), PIECE as usize, libc::MADV_COLD) };
+        }
+    }
+    /// The same for a scan that can let go of its lock. True: the disk has yet to read it, and `want` says what to wait for.
+    #[inline]
+    pub fn lacks(&mut self, log: &Log, off: u64, want: &mut Want) -> bool {
+        if self.has(off / PIECE) {
+            return false;
+        }
+        let there = log.look_for(off);
+        self.new(log, off);
+        if !there {
+            want.push((log.addr(off / PIECE * PIECE) as usize, PIECE as usize));
+        }
+        !there
+    }
+}
+
 struct Tail {
     slot: usize,
     seq: u64,
@@ -323,6 +474,8 @@ pub struct Log {
     pub segs: Box<[SegInfo]>,
     /// Half of the machine's memory: up to here the documents are taken to fit in the file cache.
     roomy: u64,
+    /// They have outgrown it.
+    wide: AtomicBool,
     /// Total bytes ever appended, how many of them the files have, and how many are on disk.
     written: Apart<AtomicU64>,
     pushed: Apart<AtomicU64>,
@@ -339,6 +492,12 @@ pub struct Log {
     wake: Condvar,
     pub stop: AtomicBool,
     pub fsyncs: AtomicU64,
+    /// When the flush that is running began, by millis(). 0: none is.
+    flushing: AtomicU64,
+    /// Seconds for which documents may still be missing from memory.
+    cold: AtomicU32,
+    /// Counts them.
+    second: AtomicU32,
     /// Records get trailers: this server belongs to a replica set, or is about to.
     repl: AtomicBool,
     /// The newest optime given out, and the newest one that is on disk.
@@ -574,6 +733,7 @@ impl Log {
         let segs = (0..SLOTS).map(|_| SegInfo::default()).collect();
         Ok(Log {
             roomy: crate::work::machine() / 2,
+            wide: AtomicBool::new(false),
             dir,
             base: base.cast(),
             tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, file: Arc::new(File::open("/dev/null")?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false })),
@@ -590,6 +750,9 @@ impl Log {
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             fsyncs: AtomicU64::new(0),
+            flushing: AtomicU64::new(0),
+            cold: AtomicU32::new(0),
+            second: AtomicU32::new(1),
             repl: AtomicBool::new(false),
             ts: AtomicU64::new(0),
             safe_ts: AtomicU64::new(0),
@@ -650,6 +813,7 @@ impl Log {
             )))
         };
         let seqs: Vec<u64> = found.keys().copied().collect();
+        let mut surplus = found.values().map(|f| f.2 as i64).sum::<i64>() - log.roomy as i64;
         // The last segment read so far, and the records of a group whose end has not been met.
         let mut last = None;
         let mut before: Vec<(usize, u64)> = vec![];
@@ -664,6 +828,8 @@ impl Log {
         for (i, seq) in seqs.iter().enumerate() {
             let Some((slot, mut file, len, head)) = found.remove(seq) else { break };
             log.map(slot, &file, 0, SEG)?;
+            // read from one end to the other now, and the first to go when memory is full
+            log.advise(slot, libc::MADV_SEQUENTIAL);
             log.segs[slot].seq.store(*seq, Relaxed);
             if !head.inside {
                 // of a group that goes on in here the end may be missing, and then it never happened
@@ -676,7 +842,20 @@ impl Log {
             let mut pos = SHDR;
             let mut chain = 0;
             let mut ask = asked.remove(seq).unwrap_or_default().into_iter().peekable();
-            while let Some(r) = log.valid(slot, pos, len) {
+            let mut asked = 0;
+            loop {
+                // well ahead, so that a disk that has to seek reads one long piece after the other
+                if pos + 4 * PIECE > asked && asked < len {
+                    log.prefetch(slot as u64 * SEG + asked, (4 * PIECE).min(len - asked) as usize);
+                    asked += 4 * PIECE;
+                    // What will not stay in memory anyway makes room itself. Else the kernel looks for some with every page, and reads
+                    // less and less ahead.
+                    if surplus > 0 && asked >= 12 * PIECE {
+                        surplus -= 4 * PIECE as i64;
+                        log.forget(slot, &file, asked - 12 * PIECE, 4 * PIECE);
+                    }
+                }
+                let Some(r) = log.valid(slot, pos, len) else { break };
                 let off = slot as u64 * SEG + pos;
                 if let Some(s) = r.stamp() {
                     if cut.is_some_and(|c| s.ts > c) {
@@ -825,6 +1004,9 @@ impl Log {
             }
         }
         log.marks = Mutex::new(marks);
+        log.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Relaxed) != 0).for_each(|(slot, _)| log.advise(slot, libc::MADV_NORMAL));
+        log.measure();
+        log.cold.store(if log.wide.load(Relaxed) { COLD } else { 0 }, Relaxed);
         for a in [&log.ts, &log.safe_ts] {
             a.store(newest.ts, Relaxed);
         }
@@ -885,11 +1067,31 @@ impl Log {
             }
             // Data that fits in memory is read in larger pieces, so a file cache that was
             // emptied fills again quickly. Beyond that a miss should cost one page only.
-            if self.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).count() as u64 * SEG > self.roomy {
+            if self.wide.load(Relaxed) {
                 libc::madvise(at, n, libc::MADV_RANDOM);
             }
         }
         Ok(())
+    }
+    /// Notes whether the data still fits in memory. What was mapped while it did is to be read one page at a time, too, from then on.
+    fn measure(&self) {
+        let all = || self.segs.iter().enumerate().filter(|(_, s)| s.seq.load(Relaxed) != 0).map(|(i, _)| i);
+        if all().count() as u64 * SEG > self.roomy && !self.wide.swap(true, Relaxed) {
+            all().for_each(|slot| self.advise(slot, libc::MADV_RANDOM));
+        }
+    }
+    /// Lets go of a part of a file in memory.
+    fn forget(&self, slot: usize, file: &File, from: u64, len: u64) {
+        // SAFETY: the map is of a file that nobody writes to through it, so its pages come back when they are read again.
+        unsafe {
+            libc::madvise(self.addr(slot as u64 * SEG + from).cast(), len as usize, libc::MADV_DONTNEED);
+            libc::posix_fadvise(file.as_raw_fd(), from as i64, len as i64, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+    /// Tells the kernel how the file of a segment will be read.
+    fn advise(&self, slot: usize, how: i32) {
+        // SAFETY: advice only.
+        unsafe { libc::madvise(self.addr(slot as u64 * SEG).cast(), SEG as usize, how) };
     }
     /// Lays window memory over from..to of a slot that nobody reads yet.
     fn lay(&self, slot: usize, from: u64, to: u64) -> io::Result<()> {
@@ -1276,7 +1478,11 @@ impl Log {
     }
     /// Marks the record at off as superseded.
     pub fn dead(&self, off: u64) {
-        self.info(off).live.fetch_sub(self.rec(off).size as u32, Relaxed);
+        self.dead_by(off, self.rec(off).size);
+    }
+    /// The same for whoever knows its size.
+    pub fn dead_by(&self, off: u64, size: u64) {
+        self.info(off).live.fetch_sub(size as u32, Relaxed);
     }
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -1362,6 +1568,7 @@ impl Log {
         i.seq.store(t.seq + 1, Release);
         (t.slot, t.seq, t.pos, t.alloc, t.file, t.dir_dirty) = (slot, t.seq + 1, SHDR, SHDR, file, true);
         (t.window, t.pushed, t.old) = (CHUNK, SHDR, false);
+        self.measure();
         Ok(())
     }
     pub fn written(&self) -> u64 {
@@ -1487,6 +1694,7 @@ impl Log {
         }
         let _work = crate::waits::work(crate::waits::Work::Flush);
         let mark = !sealed.is_empty() || stopping;
+        self.flushing.store(millis(), Relaxed);
         let run = || -> io::Result<()> {
             for (f, next) in sealed {
                 f.sync_all()?;
@@ -1506,7 +1714,9 @@ impl Log {
             }
             Ok(())
         };
-        if let Err(e) = run() {
+        let r = run();
+        self.flushing.store(0, Relaxed);
+        if let Err(e) = r {
             fail::leave(format_args!("flushing to disk failed: {e}"));
             return at;
         }
@@ -1599,6 +1809,7 @@ impl Log {
     }
     /// Flushes when asked, and every 100 ms anyway. `done` runs after each flush, also after one that another thread made.
     pub fn sync_loop(&self, done: impl Fn()) {
+        let (mut second, mut had) = (Instant::now(), waited());
         let mut told = 0; // a flush before the loop began has to be told too
         while !self.stop.load(Relaxed) {
             if fail::failed() {
@@ -1608,6 +1819,16 @@ impl Log {
             drop(self.wake.wait_timeout_while(g, Duration::from_millis(100), |w| *w <= self.synced() && self.synced() == told).unwrap());
             if self.synced() < self.written() {
                 self.sync();
+            }
+            let now = waited();
+            if now != had {
+                had = now;
+                self.cold.store(COLD, Relaxed);
+            }
+            if second.elapsed().as_secs() > 0 {
+                second = Instant::now();
+                self.second.fetch_add(1, Relaxed);
+                _ = self.cold.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
             }
             // another thread's flush may have been the one that somebody waits for
             let now = self.synced();
@@ -1732,12 +1953,66 @@ impl Log {
         let t = self.tail.lock().unwrap();
         (t.seq, t.pos)
     }
+    /// Is the record at off in memory? As long as nothing was missing lately, the answer is yes without a look.
+    #[inline]
+    pub fn there(&self, off: u64) -> bool {
+        !self.is_cold() || self.look_for(off)
+    }
+    fn look_for(&self, off: u64) -> bool {
+        #[cfg(feature = "tiny-segments")]
+        {
+            // The tests' data is always in memory. So that they try what happens when it is not, some of it is said to be missing.
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Relaxed).wrapping_mul(2654435769) >> 28 == 0 {
+                return false;
+            }
+        }
+        let at = self.addr(off) as usize;
+        let last = (at + RHDR - 1) / 4096;
+        let (note, now) = (&FOUND[last % FOUND.len()], (last as u64) << 32 | self.second.load(Relaxed) as u64);
+        let there = (note.load(Relaxed) == now || in_memory(at, RHDR)) && {
+            note.store(now, Relaxed);
+            let (size, seen) = (self.rec(off).size as usize, (last + 1) * 4096 - at);
+            size <= seen || in_memory(at + seen, size - seen)
+        };
+        if !there && self.cold.load(Relaxed) != COLD {
+            self.cold.store(COLD, Relaxed);
+        }
+        there
+    }
+    /// The same, and if it is not there, `want` gets it. `size` is about that of a document.
+    #[inline]
+    pub fn lacks(&self, off: u64, size: usize, want: &mut Want) -> bool {
+        let there = self.there(off);
+        if !there {
+            let at = self.addr(off) as usize;
+            let mut n = size.clamp(1, 1 << 20) + RHDR;
+            if in_memory(at, RHDR) {
+                n = n.max(self.rec(off).size as usize); // its beginning is there
+            }
+            want.push((at & !4095, n + at % 4096));
+        }
+        !there
+    }
+    /// Have documents been missing from memory lately?
+    pub fn is_cold(&self) -> bool {
+        cfg!(feature = "tiny-segments") || self.cold.load(Relaxed) != 0
+    }
+    /// Is the disk so slow for what is written that a power cut would take more than the last moment? Then writes have to wait
+    /// until they are on disk, which keeps the clients from getting ever farther ahead of it.
+    pub fn lags(&self) -> bool {
+        let t = self.flushing.load(Relaxed);
+        t != 0 && millis().saturating_sub(t) >= BEHIND && self.synced() < self.written()
+    }
+    /// A part of the map that holds the records of a segment from `off` on, for fetch().
+    pub fn part(&self, off: u64, len: u64) -> (usize, usize) {
+        (self.addr(off) as usize & !4095, len.min(SEG - off % SEG) as usize + (off % 4096) as usize)
+    }
     /// Asks the kernel to read the pages from off on, for a scan about to reach them.
     pub fn prefetch(&self, off: u64, len: usize) {
         let a = off & !4095;
         let len = len.min((SEG - a % SEG) as usize);
-        // SAFETY: advice only, inside one slot of the reservation.
-        unsafe { libc::madvise(self.addr(a).cast(), len, libc::MADV_WILLNEED) };
+        soon(self.addr(a) as usize, len);
     }
     /// How many entries the oplog has.
     pub fn entries(&self) -> i64 {

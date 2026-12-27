@@ -120,8 +120,12 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "sandpiperdb:27017" }] })
   ```
 
 - **Repairing and going back to a moment** are commands of the same program: `docker run --rm --entrypoint sandpiperdb -v sandpiperdb-data:/data <image> restore ...`
-- **Update:** make a backup, change the version in `compose.yaml`, then `docker compose pull && docker compose up -d`. The database is away for as long as a start takes.
-  To go back, name the old version again; [limits.md](limits.md#data-and-memory) says when older versions can read the data.
+- **Update:** make a backup, change the version in `compose.yaml`, then `docker compose pull && docker compose up -d --wait`. The database was away for 2 seconds with
+  300,000 documents. With millions it takes longer than other starts, 10 seconds instead of 3 with 3 million small ones, because a new version builds all indexes again.
+  In a replica set of several members, change one at a time, the primary last, and wait until each is `SECONDARY` again.
+- **Go back** by naming the old version again. If it can't read what the newer one has written, it says so in `docker logs`, does not start and
+  leaves the data as it is. Then name the newer version again, or restore the backup, which lacks everything written since.
+  [More about this](limits.md#data-and-memory)
 
 ## Known faults of 0.1.0
 
@@ -144,8 +148,11 @@ There is no ARM image, because none of our tests have run on ARM.
 
 ## Make a new version
 
-1. Set `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, and merge that into `main`.
-2. Tag the commit: `git tag v0.1.1 && git push origin v0.1.1`.
+1. Try the way there and back with the version before, `python3 tests/upgrade.py <old binary> <new binary>`. The binary is in the image:
+   `docker cp $(docker create <image>):/usr/bin/sandpiperdb old`.
+2. Keep what the new version writes, for all later ones to be tested with: `python3 tests/upgrade.py --make <new binary> tests/versions/0.1.1.tar.xz`.
+3. Set `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, and merge all that into `main`.
+4. Tag the commit: `git tag v0.1.1 && git push origin v0.1.1`.
 
 GitHub then [builds, tests and publishes](../.github/workflows/image.yml) the image. It publishes nothing if a test fails. To build and test one yourself:
 
