@@ -31,8 +31,10 @@ one branch per command for all of this and no memory.
   more to skip, it asks for larger batches, of up to about 256 KB from each shard.
 - **Pipelines** are cut in two: stages that look at one document at a time, `$sort`, `$limit`, `$geoNear` and the first half of `$group` run on the
   shards, the rest at the router. A `$limit` behind `$project`, `$set`, `$unset`, `$replaceRoot` or `$lookup` reaches the shards too. For a `$group` that
-  only the router can do, such as one with `$push`, the shards of a sharded collection send no fields but those it reads. If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`,
-  `$graphLookup` and `$unionWith` reach any collection, sharded or not.
+  only the router can do, such as one with `$push`, and for a `$bucketAuto` or a `$facet`, the shards of a sharded collection send no fields but those it
+  reads. Output that may need whole documents (`$$ROOT`, `$meta`) gets them, as does a `$facet` with a branch that can give documents as they are, or one
+  that ends in a `$project` when a stage before it, in the branch or ahead of the `$facet`, may compute fields.
+  If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`, `$graphLookup` and `$unionWith` reach any collection, sharded or not.
   A `$lookup` at the router asks the shards for each document, but only once in a batch for documents with the same key and the same `let` variables.
   It keeps up to 1 MB of answers for this; when they are more, it starts over. So what others write while a batch is made may be missed for a key that came
   before, never for longer than that batch. A pipeline or view with `$rand`, `$sample`, scripts or statistics is asked for every document.
@@ -78,7 +80,8 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 - A read at a time for which there is a promise waits until it is known what came of it, so a transaction appears on all shards at once.
 - **Snapshot reads** of a chunk that has moved since go to the shard that had it at that time.
 - **Change streams** follow every shard and the list of shards, and give events in the order of their times. An event waits until no shard can have an earlier
-  one; a shard where nothing happens is asked to let its clock go on.
+  one; a shard where nothing happens is asked to let its clock go on, which takes an empty entry in its oplog, one in 10 ms at most. For
+  `fullDocument: "updateLookup"` the router asks for the documents of up to 256 updates at once.
 
 ## What must always hold
 
