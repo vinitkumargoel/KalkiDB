@@ -677,13 +677,20 @@ fn block(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(117, format!("the change {id} of {ns} has been given up"));
     }
     s.block = Some(Block { id: id.into(), reads, since: Instant::now() });
+    let mut over = false;
     while s.writers > 0 {
-        if Instant::now() >= end || work::look().is_err() {
-            s.block = None;
-            slot.cv.notify_all();
+        if over {
+            // another change may have begun meanwhile
+            if s.block.as_ref().is_some_and(|b| b.id == id) {
+                s.block = None;
+                slot.cv.notify_all();
+            }
             return err(46, format!("writes to {ns} did not end in time"));
         }
-        s = slot.cv.wait_timeout(s, Duration::from_millis(20)).unwrap().0;
+        // whoever looks may have to wait for a turn, and every command here needs the lock
+        drop(slot.cv.wait_timeout(s, Duration::from_millis(20)).unwrap());
+        over = work::look().is_err() || Instant::now() >= end;
+        s = slot.st.lock().unwrap();
     }
     Ok(())
 }
@@ -941,4 +948,58 @@ pub fn no_write_error(d: Vec<u8>) -> Res<()> {
 /// stream goes on giving the token of its last event, and nothing else that happened at that time is still to come.
 pub fn token_time(d: &[u8]) -> u64 {
     opt_str(opt_doc(opt_doc(d, "cursor"), "postBatchResumeToken"), "_data").and_then(Token::read).map_or(0, |t| t.past())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::{store::Db, turns};
+    /// While a shard's command waits, and all turns are taken, how long does somebody else wait for the lock at worst?
+    pub fn worst(name: &str, body: &[u8], before: impl FnOnce(&Server), run: fn(&mut Cx, &mut Vec<u8>) -> Res<()>, lock: impl Fn(&Server)) -> (Duration, Res<()>) {
+        let dir = std::env::temp_dir().join(format!("sandpiperdb-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let srv = Server::new(Db::open(dir.to_str().unwrap(), false, None).unwrap(), None, false, 0, None, 1, Some(mesh::Mesh::new(Part::Shard, None)));
+        srv.db.log.allow(Some(0));
+        before(&srv);
+        let r = turns::none_left(|| {
+            std::thread::scope(|s| {
+                let job = s.spawn(|| {
+                    turns::play();
+                    work::begin(false, None, vec![]);
+                    work::capped();
+                    let r = Cx::own(&srv, &mut crate::afar::session(), &srv.thread_stats(), body, "admin", |cx| run(cx, &mut vec![]));
+                    work::end();
+                    r
+                });
+                let mut most = Duration::ZERO;
+                while !job.is_finished() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    let t = Instant::now();
+                    lock(&srv);
+                    most = most.max(t.elapsed());
+                }
+                (most, job.join().unwrap())
+            })
+        });
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+    #[test]
+    fn who_holds_writes_back_waits_for_a_turn_without_the_lock() {
+        let body = doc(|o| {
+            o.str("_block", "a.b");
+            o.str("id", "1");
+            o.i32("most", 100);
+        });
+        let of = |srv: &Server| srv.mesh.as_ref().unwrap().shard.slot("a.b");
+        let before = |srv: &Server| {
+            let slot = of(srv);
+            let mut s = slot.st.lock().unwrap();
+            (s.told, s.writers) = (Some("1".into()), 1);
+        };
+        let (most, r) = worst("block", &body, before, block, |srv| drop(of(srv).st.lock().unwrap()));
+        assert_eq!(r.unwrap_err().code, 46);
+        assert!(most < Duration::from_millis(500), "{most:?}");
+    }
 }

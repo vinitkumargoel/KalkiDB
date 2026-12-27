@@ -7,7 +7,7 @@ use crate::err::*;
 use crate::exec::{self, sort_key};
 use crate::expr::{self, SortSpec};
 use crate::follow::{Step, Tap};
-use crate::mesh::{self, Choice, Mesh, Part, Prefer, Set};
+use crate::mesh::{self, Choice, Mesh, Part, Set, Want};
 use crate::mvcc::CONFLICT;
 use crate::oplog::doc;
 use crate::geo::Near;
@@ -652,7 +652,7 @@ fn start_all(m: &Mesh, to: &[(&str, Vec<u8>)], reads: bool) -> Asked {
     all.into_iter().zip(to).map(|(c, (s, b))| start_at(c?, s, b, &[])).collect()
 }
 fn choose(m: &Mesh, shard: &str, body: &[u8], reads: bool) -> Res<Choice> {
-    Ok(m.set(shard)?.choose(if reads && get(body, b"autocommit").is_none() { Prefer::of(body) } else { Prefer::Primary }))
+    Ok(m.set(shard)?.choose(if reads && get(body, b"autocommit").is_none() { Want::of(body) } else { Want::PRIMARY }))
 }
 fn start(m: &Mesh, shard: &str, body: &[u8], seqs: &[(&str, &[u8])], reads: bool) -> Res<mesh::Sent> {
     start_at(choose(m, shard, body, reads)?, shard, body, seqs)
@@ -771,6 +771,13 @@ impl<'a> R<'a, '_> {
                     o.i64("limit", q.limit + q.skip);
                 }
                 put_asks(o, asks);
+                if late
+                    && q.filter.near().is_none()
+                    && asks == 0
+                    && let Some(p) = proj.as_ref().and_then(|p| p.all_deps()).and_then(|v| only(v, &q.sort))
+                {
+                    o.doc("projection", &p);
+                }
             });
             let to: Vec<(&str, Vec<u8>)> = to.iter().map(|s| (&s[..], body.clone())).collect();
             let g = open(self.m, &to, By { sort: q.sort.clone(), near, asks }, q.skip, q.limit, false)?;
@@ -1109,19 +1116,53 @@ fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
         _ => Ok((there, vec![], parsed(db, coll, &p[i..])?)),
     }
 }
-/// A $project of the fields that a $group here reads, where the shards would send whole documents. Of any other stage the order
-/// of the fields could show.
-fn needed(there: &[Vec<u8>], sort: &SortSpec, here: &[Stage]) -> Option<Vec<u8>> {
-    if !matches!(here.first(), Some(Stage::Group(..))) || there.last().is_some_and(|s| matches!(stage_of(s).0, "$group" | "$count")) {
-        return None;
-    }
-    let mut v = crate::optimize::wanted(here)?;
-    v.extend(sort.iter().map(|s| s.0.s.split('.').next().unwrap_or_default().to_string()));
-    v.push("_id".into()); // without any field it would be an exclusion
+/// An inclusion of the whole fields in which these paths and those of a sort begin.
+fn only(v: Vec<String>, sort: &SortSpec) -> Option<Vec<u8>> {
+    let mut v: Vec<&str> = v.iter().chain(sort.iter().map(|s| &s.0.s)).map(|p| p.split('.').next().unwrap_or_default()).collect();
+    v.push("_id"); // without any field it would be an exclusion
     v.sort();
     v.dedup();
     // what a sort by $meta is called
-    (!v.iter().any(|n| n.starts_with(['\0', '$']))).then(|| doc(|o| o.doc("$project", &doc(|o| v.iter().for_each(|n| o.i32(n, 1))))))
+    (!v.iter().any(|n| n.starts_with(['\0', '$']))).then(|| doc(|o| v.iter().for_each(|n| o.i32(n, 1))))
+}
+/// A $project of the fields that a $group, $bucketAuto or $facet of such here reads, or a $project that nothing but $skip and
+/// $limit stand before, where the shards would send whole documents. Of any other stage the order of the fields could show.
+fn needed(there: &[Vec<u8>], sort: &SortSpec, here: &[Stage]) -> Option<Vec<u8>> {
+    if there.last().is_some_and(|s| matches!(stage_of(s).0, "$group" | "$count")) {
+        return None;
+    }
+    // documents show the order of their fields, which stays only where nothing has computed any
+    let stored = there.iter().all(|s| matches!(stage_of(s).0, "$match" | "$sort" | "$limit"));
+    let v = match here.iter().find(|s| !matches!(s, Stage::Skip(_) | Stage::Limit(_)))? {
+        Stage::Project(p) if stored => p.all_deps()?,
+        // whole documents were sent for the others behind a $skip or $limit
+        _ if matches!(here[0], Stage::Skip(_) | Stage::Limit(_)) => return None,
+        Stage::Group(..) => crate::optimize::wanted(here)?,
+        Stage::Facet(f) => {
+            let shows = |v: &[Stage]| match v.iter().find(|s| !matches!(s, Stage::Match(_) | Stage::Sort(_) | Stage::Limit(_) | Stage::Skip(_))) {
+                Some(Stage::Project(p)) if p.includes() => !stored,
+                _ => v
+                    .iter()
+                    .find_map(|s| match s {
+                        Stage::Group(..) | Stage::Count(_) => Some(false),
+                        Stage::Project(p) if p.includes() => Some(true),
+                        _ => None,
+                    })
+                    .unwrap_or(true),
+            };
+            if f.iter().any(|x| shows(&x.1)) {
+                return None;
+            }
+            f.iter().map(|x| crate::optimize::wanted(&x.1)).collect::<Option<Vec<_>>>()?.concat()
+        }
+        Stage::Step(s) => {
+            let mut v = vec![];
+            s.deps(&mut v).then_some(())?;
+            v.iter().map(|p| p.split('.').next().unwrap_or_default().to_string()).collect()
+        }
+        _ => return None,
+    };
+    only(v, sort).map(|p| doc(|o| o.doc("$project", &p)))
 }
 /// A $group as one that each shard does and one that puts their groups together.
 fn halves(name: &str, arg: &El) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {

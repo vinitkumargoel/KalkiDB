@@ -69,6 +69,8 @@ pub struct Coll {
     data: Lock<Data>,
     /// The finished indexes as the catalog stores them.
     defs: Mutex<Vec<Vec<u8>>>,
+    /// The hash of the entry that the catalog's file on disk has. 0: not known.
+    filed: AtomicU64,
     pub drop: AtomicBool,
     /// What each thread did here, by the thread's number.
     uses: Mutex<Vec<(u64, Arc<Uses>)>>,
@@ -190,6 +192,9 @@ impl Drop for Changing<'_> {
 /// waits until the command is given up.
 fn or_move<T>(at: u32, got: impl Fn(Option<Duration>) -> Option<T>) -> Res<T> {
     if work::movable() {
+        if work::hurries() {
+            return got(Some(Duration::ZERO)).map_or_else(|| err(OFFLOAD, ""), Ok);
+        }
         return got(Some(if work::brief() { PATIENCE / 40 } else { PATIENCE })).map_or_else(
             || {
                 work::held_up(at);
@@ -235,6 +240,7 @@ impl Coll {
             choosy,
             data: Lock::new(Why::Collection, data),
             defs: Mutex::default(),
+            filed: AtomicU64::new(0),
             drop: AtomicBool::new(false),
             users: AtomicU32::new(0),
             born: AtomicU64::new(0),
@@ -553,6 +559,38 @@ impl Catalog {
         Ok(())
     }
 }
+/// The collections as the last finished change to the catalog left them, for who looks one up while the next change waits for the
+/// disk with the catalog locked. They see what a thread sees that has looked it up before.
+#[derive(Default)]
+struct Shown {
+    /// Nobody may use it when the catalog's version is another one.
+    version: u64,
+    /// In the order of their names.
+    colls: Vec<Arc<Coll>>,
+    /// Hash of the users and roles, begun with a number that nobody knows.
+    people: u64,
+}
+/// The catalog, locked for a change. At the end the change is shown to everyone.
+pub struct Editing<'a> {
+    db: &'a Db,
+    cat: Writing<'a, Catalog>,
+}
+impl std::ops::Deref for Editing<'_> {
+    type Target = Catalog;
+    fn deref(&self) -> &Catalog {
+        &self.cat
+    }
+}
+impl std::ops::DerefMut for Editing<'_> {
+    fn deref_mut(&mut self) -> &mut Catalog {
+        &mut self.cat
+    }
+}
+impl Drop for Editing<'_> {
+    fn drop(&mut self) {
+        self.db.show(&self.cat); // and then the lock goes
+    }
+}
 /// Profiler settings of one database.
 #[derive(Clone)]
 pub struct Profile {
@@ -712,6 +750,9 @@ pub struct Db {
     cat: Lock<Catalog>,
     /// Changes whenever the catalog does; lets threads keep their own collection lookups.
     pub version: AtomicU64,
+    /// The version that brought the last change to users or roles: a connection knows its rights until then.
+    pub people: AtomicU64,
+    shown: Mutex<Shown>,
     pub window: crate::mvcc::Window,
     dropped: Mutex<Vec<Arc<Coll>>>,
     /// Segments with documents of those, which cannot be emptied before they are accounted for.
@@ -959,6 +1000,8 @@ impl Db {
             oplog: AtomicU64::new(1 << 30),
             hours: AtomicU64::new(0),
             cat: Lock::new(Why::Catalog, cat),
+            people: AtomicU64::new(0),
+            shown: Mutex::default(),
             version: AtomicU64::new((new_counter() << 32) + 1), // different for each database, because threads remember it
             window: Default::default(),
             dropped: Mutex::default(),
@@ -990,7 +1033,30 @@ impl Db {
                 old.iter().filter(|x| x.0 > c).try_for_each(|x| std::fs::remove_file(&x.1))?;
             }
         }
+        db.show(&db.cat.read(None).unwrap());
         Ok(Arc::new(db))
+    }
+    /// Lets everyone find what a finished change to the catalog has left. The caller has it locked.
+    fn show(&self, cat: &Catalog) {
+        static SEED: std::sync::OnceLock<[u8; 8]> = std::sync::OnceLock::new();
+        let version = self.version.load(Acquire);
+        let mut s = self.shown.lock().unwrap();
+        if s.version == version {
+            return; // nothing was changed
+        }
+        let seed = u64::from_le_bytes(*SEED.get_or_init(random_bytes));
+        let of = |h, list: &mut dyn Iterator<Item = Vec<u8>>| list.fold(h, |h, e| hash_bytes(h, &e));
+        let people = hash_bytes(of(of(seed, &mut cat.users.iter().map(User::entry)), &mut cat.roles.iter().map(Role::entry)), &cat.users.len().to_le_bytes());
+        if s.version == 0 || s.people != people {
+            self.people.store(version, Release);
+        }
+        *s = Shown { version, colls: cat.colls.values().cloned().collect(), people };
+    }
+    /// A collection as the last finished change to the catalog left it. None: ask the catalog.
+    fn shown(&self, ns: &str, version: u64) -> Option<Arc<Coll>> {
+        let s = self.shown.lock().unwrap();
+        let i = s.colls.binary_search_by(|c| c.ns.as_str().cmp(ns)).ok().filter(|_| s.version == version)?;
+        Some(s.colls[i].clone()).filter(|c| !c.drop.load(Acquire))
     }
     /// What differs between a catalog and the last one asked about, as Stored::apply takes it. None: nothing other members care for.
     fn changed(&self, cat: &Catalog, all: bool) -> Option<Vec<u8>> {
@@ -1172,7 +1238,13 @@ impl Db {
             entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
             o.end(a);
         };
-        list("colls", &mut cat.colls.values().map(|c| c.entry()));
+        let mut filed = Vec::with_capacity(cat.colls.len());
+        let entries = cat.colls.values().map(|c| {
+            let e = c.entry();
+            filed.push(hash_bytes(1, &e) | 1);
+            e
+        });
+        list("colls", &mut { entries });
         list("users", &mut cat.users.iter().map(User::entry));
         list("roles", &mut cat.roles.iter().map(Role::entry));
         o.end(d);
@@ -1196,23 +1268,33 @@ impl Db {
             }
         }
         write_whole(&file, &[&o])?;
+        cat.colls.values().zip(filed).for_each(|(c, h)| c.filed.store(h, Release));
         self.filed.store(ts, Release);
         self.behind.store(false, Release);
         self.version.fetch_add(1, Release);
         Ok(())
+    }
+    /// Did the last change to the catalog reach its file, and does the disk still work?
+    pub fn up_to_date(&self) -> bool {
+        !self.behind.load(Acquire) && fail::check().is_ok()
+    }
+    /// Does the catalog's file have all there is to say about a collection? Then a command that changed nothing there need not write
+    /// it. An index that another command has just built is in memory before it is on disk, so its being there is not enough.
+    pub fn has_filed(&self, c: &Coll) -> bool {
+        self.up_to_date() && c.filed.load(Acquire) == hash_bytes(1, &c.entry()) | 1
     }
 
     /// The catalog, for commands.
     pub fn catalog(&self) -> Res<Reading<'_, Catalog>> {
         or_move(u32::MAX, |t| self.cat.read(t))
     }
-    pub fn change_catalog(&self) -> Writing<'_, Catalog> {
+    pub fn change_catalog(&self) -> Editing<'_> {
         loop {
-            let c = self.cat.write(None).unwrap();
+            let cat = self.cat.write(None).unwrap();
             if gate::pass(false) {
-                return c;
+                return Editing { db: self, cat };
             }
-            drop(c);
+            drop(cat);
             let _ = gate::wait(false);
         }
     }
@@ -1266,7 +1348,10 @@ impl Db {
                 first(u);
                 return Ok(Some(c.clone()));
             }
-            let c = self.catalog()?.colls.get(ns).cloned();
+            let c = match self.shown(ns, now) {
+                None => self.catalog()?.colls.get(ns).cloned(),
+                c => c,
+            };
             if let Some(c) = &c {
                 let u = c.my_uses();
                 first(&u);
@@ -1394,6 +1479,10 @@ impl Db {
         let old = c.options();
         let mut new = (*old).clone();
         change(&mut new)?;
+        // (members of a set write down every collMod, for change streams)
+        if !self.log.replicated() && new.to_doc() == old.to_doc() && self.has_filed(c) {
+            return Ok(());
+        }
         c.choosy.store(new.check.is_some() || new.series.is_some() || new.images, Release);
         *c.options.write().unwrap() = Arc::new(new);
         self.save(&cat).inspect_err(|_| {
@@ -2381,6 +2470,7 @@ impl Data {
                     let f = |d| get(d, &p.segs[0]).map(|e| (e.t, e.v));
                     f(old) == f(doc)
                 })
+                || i.def.untouched(old, doc)
             {
                 return Ok(());
             }
@@ -2516,8 +2606,8 @@ impl Data {
             // an empty index can forget what it once held
             for i in self.trees(0) {
                 let def = std::mem::replace(&mut i.def, id_def());
-                let (uses, since, upto) = (i.uses.load(Relaxed), i.since, i.upto);
-                *i = Index { uses: AtomicU64::new(uses), since, upto, ..Index::new(def) };
+                let (uses, since, upto, born) = (i.uses.load(Relaxed), i.since, i.upto, i.born);
+                *i = Index { uses: AtomicU64::new(uses), since, upto, born, ..Index::new(def) };
             }
         }
         self.ver += 1;

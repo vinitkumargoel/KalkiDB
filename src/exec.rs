@@ -67,10 +67,12 @@ pub struct Run {
     pub reads: Option<Vec<crate::join::Read>>,
     /// Documents that were not in memory. tick() waits for them, or moves the command from a network thread to one that can.
     pub cold: log::Want,
+    /// The command may yet start over for what its search finds, and notes the index it used only when it will not.
+    pub trying: bool,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![] }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, reads: None, cold: vec![], trying: false }
     }
 }
 impl Run {
@@ -169,6 +171,7 @@ struct At {
     begun: bool,
     span: Option<plan::Range>, // the keys being read, where an index is read in hops
     again: bool,  // the key is one before the next one, which is still to be read
+    born: u64,    // the index read so far: another of the same name has other keys
 }
 impl At {
     /// The key is that of this record, which was not given yet: makes it the one before.
@@ -613,9 +616,11 @@ impl Scan {
                     }
                 }
                 Access::Index { name, ranges, skip, back, covered, on_key, .. } => {
-                    let Some(ix) = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name) else {
+                    let ix = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name && i.done() && (at.born == 0 || at.born == i.born));
+                    let Some(ix) = ix else {
                         return err(KILLED, format!("query plan killed :: index '{name}' dropped"));
                     };
+                    at.born = ix.born;
                     if *skip > 0 && !at.begun {
                         at.span = ix.hop(*skip, ranges, at.span.as_ref(), *back);
                         if at.span.as_ref().is_some_and(|(lo, hi)| lo >= hi) {
@@ -1101,7 +1106,7 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
     loop {
         let d = c.look()?;
         let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: q.bounds.as_deref(), scored: q.asks & meta::TEXT != 0, skips: true };
+        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: q.bounds.as_deref(), scored: q.asks & meta::TEXT != 0, skips: true, leads: run.view.is_none() && !q.keys && q.asks == 0 };
         match plan::choose(&d, &w)? {
             // settings that no plan can follow are passed over
             Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.1 && !o.0.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
@@ -1115,7 +1120,7 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
                 if p.rivals && run.new.is_none() {
                     run.new = crate::seen::is_new(c, q);
                 }
-                if p.other.is_none() {
+                if p.other.is_none() && !run.trying {
                     used(&d, &p.access);
                 }
                 return Ok(p);
@@ -1318,7 +1323,7 @@ impl Rings {
     fn widen(&mut self, d: &Data, q: &Query) -> Res<()> {
         let Access::Index { name, .. } = &self.access else { return Ok(()) };
         let gone = || err(KILLED, "query plan killed :: index dropped");
-        let Some(i) = d.idx.iter().find(|i| i.def.name == *name) else { return gone() };
+        let Some(i) = d.ready().find(|i| i.def.name == *name) else { return gone() };
         let Kind::Geo(g) = &i.def.kind else { return gone() };
         let far = if self.far < 0.0 {
             let want = if q.limit > 0 { q.limit.saturating_add(q.skip).clamp(8, 200) } else { 50 };
@@ -1439,6 +1444,40 @@ impl Cursor {
         let (q, access) = (Query::default(), Access::Scan { back: false });
         let plan = Plan::new(access.clone(), true);
         Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) }
+    }
+    /// Gives a little more than k random documents, each as likely as any other. None: all have to be read for that, or as good
+    /// as all. Not in a snapshot, whose documents need not be those of now.
+    pub fn some(c: &Arc<Coll>, k: usize, run: &mut Run) -> Res<Option<Cursor>> {
+        /// Places to look at under one lock.
+        const MOST: usize = 20_000;
+        if run.view.is_some() {
+            return Ok(None);
+        }
+        // some may be removed before they are read
+        let want = k.saturating_add(k / 64 + 2);
+        let d = c.look()?;
+        let (n, places) = (d.ids.count, d.ids.len());
+        if n < 100 || k.saturating_mul(20) >= n || want.saturating_mul(places) / n > MOST {
+            return Ok(None);
+        }
+        let mut picked = std::collections::BTreeSet::new();
+        // Unused places are drawn again. It takes about places / n draws for each document, wherever those places are.
+        let mut left = 2 * want * places / n + 100;
+        while picked.len() < want {
+            if left == 0 {
+                return Ok(None);
+            }
+            left -= 1;
+            let rid = d.ids.at((crate::expr::random_u64() % places as u64) as i64);
+            if d.ids.off(rid).is_some() {
+                picked.insert(rid);
+            }
+        }
+        drop(d);
+        let mut cu = Cursor::whole(c.clone());
+        cu.scan = Scan::new(Access::Records(picked.into_iter().collect()), &cu.q);
+        run.saw(&cu.plan);
+        Ok(Some(cu))
     }
     /// The query of a $lookup, which may know already where to look in place of a scan.
     pub fn joined(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run, join: Option<&mut Join>) -> Res<Cursor> {
@@ -1622,7 +1661,7 @@ impl Cursor {
         }
         let d = self.c.look()?;
         let numbered = |p: &Path| p.segs.iter().any(|s| crate::query::seg_index(s).is_some());
-        let Some(i) = d.idx.iter().find(|i| i.def.name == *name) else { return Ok(()) };
+        let Some(i) = d.ready().find(|i| i.def.name == *name) else { return Ok(()) };
         let Some(n) = i.def.key.iter().position(|(p, _)| p.s == path && !numbered(p)) else { return Ok(()) };
         if matches!(i.def.kind, Kind::Plain) && i.def.rule.is_none() && !i.multikey && !i.cut {
             scan.leap = Some(Leap { fields: n + 1, last, won: 0, lost: 0 });
@@ -1632,6 +1671,38 @@ impl Cursor {
     }
     pub fn leaps(&self) -> bool {
         self.scan.leap.is_some()
+    }
+    /// How many documents it will give, when an index can tell that by whole leaves: where every key in its ranges is that of a
+    /// match. None when it takes a look at each, and then nothing has been read yet.
+    pub fn tally(&self, run: &mut Run) -> Res<Option<i64>> {
+        const STEP: usize = 1 << 18; // about 0.1 ms, as writers wait meanwhile
+        let Cursor { scan, q, left, .. } = self;
+        let [Access::Index { name, ranges, skip: 0, dedup: false, .. }] = &scan.access[..] else { return Ok(None) };
+        if run.view.is_some() || self.done || self.list.is_some() || self.rings.is_some() || scan.leap.is_some() || scan.seen.is_some() || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
+            return Ok(None);
+        }
+        let skip = self.skip.max(0) as usize;
+        let want = if *left < 0 { usize::MAX } else { skip.saturating_add(*left as usize) };
+        let mut n = 0;
+        for (lo, hi) in ranges {
+            let mut from = Some(lo.clone());
+            while let Some(key) = from.take().filter(|_| n < want) {
+                let d = self.c.look()?;
+                // each time, as others may have written since: an array, say
+                let ix = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name);
+                let Some(ix) = ix.filter(|i| !self.gone(run) && i.tells(&q.filter, lo, hi)) else { return Ok(None) };
+                let (some, next) = ix.tree.count_on(&key, hi, STEP.min(want - n));
+                drop(d);
+                n += some;
+                if next.is_some() {
+                    run.tick(some as i64 / 64)?;
+                }
+                from = next;
+            }
+        }
+        let n = n.min(want);
+        run.keys += n as u64;
+        Ok(Some(n.saturating_sub(skip) as i64))
     }
     /// Does `$meta` have anything to give for the documents this finds?
     pub fn tells(&self) -> bool {
@@ -1929,6 +2000,9 @@ pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
     }
     let mut n = 0;
     let mut cu = Cursor::open(db, c.clone(), Query { fields: Some(vec![]), ..q }, run)?;
+    if let Some(n) = cu.tally(run)? {
+        return Ok(n);
+    }
     cu.each(db, run, &mut |_, _| {
         n += 1;
         Ok(true)
@@ -2106,12 +2180,82 @@ pub fn warm(db: &Db, c: &Coll, rids: &[u32], ready: &mut usize, run: &mut Run) -
     *ready += n;
     run.tick(0)
 }
-/// Changes every match, a group of records per lock.
-pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
+/// Collections with more documents than this are not searched on a network thread for all that match, unless `find_few` can do it.
+const LARGE: usize = 2000;
+/// How many documents, bytes of them, and keys of theirs a command may change there on a network thread, all with the collection
+/// locked once: what takes about as long as moving to the pool. It does not wait there for the lock either.
+pub const FEW: usize = 10;
+const FEW_BYTES: usize = 16 << 10;
+const FEW_KEYS: usize = 50;
+/// Documents and keys that it may look at for that.
+const FEW_LOOKED: i64 = 200;
+/// Before the first change: the records that match, and whether they are few enough for a network thread. If they may not be, the
+/// command moves to the pool, and has changed nothing yet.
+fn find_many(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize) -> Res<(Vec<u32>, bool)> {
+    // (when documents may have left memory, all but the first to change would be waited for right here, however small the collection)
+    let small = run.pooled() || single_id(&q.filter).is_some() && !c.series || !db.log.is_cold() && c.look()?.ids.count <= LARGE;
+    if !small {
+        if run.changes == 0 && run.view.is_none() && !work::claims() {
+            run.trying = true;
+            work::hurry();
+            let r = find_few(db, c, q, run, few);
+            run.trying = false;
+            if let Some(v) = r? {
+                return Ok((v, true));
+            }
+        }
+        run.heavy()?;
+    }
+    Ok((list(db, c, q, run)?, false))
+}
+/// The records that match, if an index or their _ids lead to them soon and they are few.
+fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize) -> Res<Option<Vec<u32>>> {
+    if q.filter.has_text() || q.filter.near().is_some() {
+        return Ok(None);
+    }
+    let few = {
+        let d = c.look()?;
+        // the keys of texts and shapes take long to make
+        if !d.idx.iter().all(|i| matches!(i.def.kind, Kind::Plain | Kind::Hashed)) {
+            return Ok(None);
+        }
+        few.min(FEW_KEYS / (d.idx.len() + 1)).max(1)
+    };
+    let q = Query { filter: q.filter.clone(), hint: q.hint.clone(), ..Default::default() };
+    let mut cu = Cursor::open(db, c.clone(), q, run)?;
+    let short = match &cu.plan.access {
+        Access::Ids(v) => v.len() <= FEW,
+        Access::Index { ranges, skip: 0, .. } => ranges.len() <= FEW,
+        _ => false,
+    };
+    if !short {
+        return Ok(None);
+    }
+    let (mut rids, mut size, mut fits) = (vec![], 0, true);
+    let budget = std::mem::replace(&mut run.budget, FEW_LOOKED);
+    cu.scan.most = FEW_LOOKED / 2;
+    let r = cu.each(db, run, &mut |rid, doc| {
+        rids.push(rid);
+        size += doc.len();
+        fits = rids.len() <= few && size <= FEW_BYTES;
+        Ok(fits)
+    });
+    run.budget = budget;
+    match r {
+        Err(e) if e.code == KILLED => return Ok(None), // the pool makes another plan
+        r => r?,
+    }
+    if fits && rids.is_empty() {
+        used(&*c.look()?, &cu.plan.access);
+    }
+    Ok(fits.then_some(rids))
+}
+/// Changes every match, a group of records per lock. `few`: how many of them a network thread may change in a large collection.
+pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usize, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
     // the full list first, so that documents an update moves in an index are not met again
-    let rids = list(db, c, &q, run)?;
+    let (rids, quick) = find_many(db, c, &q, run, few)?;
     let (mut left, mut ready) = (&rids[..], 0);
     let view = run.view.clone();
     while !left.is_empty() {
@@ -2120,8 +2264,12 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut 
         if view.is_none() {
             check_live(c)?;
         }
+        if quick {
+            used(&d, &run.plan_detail.as_ref().unwrap().access);
+        }
         let (mut n, start, mut wait, mut step, mut size) = (0, work::done(), false, Step::new(), 0);
-        while n < left.len().min(64) && work::done() - start < 100_000 && !step.over(size) {
+        // (a network thread shall not have to wait for the lock again)
+        while n < left.len().min(64) && (quick || work::done() - start < 100_000 && !step.over(size)) {
             let rid = left[n];
             n += 1;
             if let Some(v) = &view {
@@ -2193,13 +2341,16 @@ pub fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
 pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut i64) -> Res<()> {
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
-    let rids = list(db, c, &q, run)?;
+    let (rids, quick) = find_many(db, c, &q, run, FEW)?;
     let (mut left, mut ready) = (&rids[..], 0);
     while !left.is_empty() {
         warm(db, c, left, &mut ready, run)?;
         let had = left.len();
         let mut d = c.change()?;
         check_live(c)?;
+        if quick {
+            used(&d, &run.plan_detail.as_ref().unwrap().access);
+        }
         let (start, mut wait, mut step) = (work::done(), false, Step::new());
         for _ in 0..8 {
             let (mut at, mut some) = (0, vec![]);
@@ -2254,7 +2405,7 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     // through the same index: one with gaps would otherwise see less than this does, and the upsert would never end
     let hint = q.hint.as_ref().and_then(|h| get(h, b""));
     let only = state::allowed(c, q, run);
-    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None, scored: false, skips: true };
+    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None, scored: false, skips: true, leads: false };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
         Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None, rivals: false, lead: None, other: None },
@@ -2275,7 +2426,8 @@ pub fn now_ms() -> i64 {
 pub fn begin(run: &mut Run, body: &[u8]) {
     collation::set(None);
     expr::set_now(now_ms());
-    let ms = opt_int(body, "maxTimeMS", 0);
+    // a getMore says with it how long it may wait for news, which is no limit for its work
+    let ms = if iter(body).next().is_some_and(|e| e.key == b"getMore") { 0 } else { opt_int(body, "maxTimeMS", 0) };
     limit(run, ms);
 }
 /// Gives the command this long from now on, if ms is not 0.

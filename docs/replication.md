@@ -64,9 +64,13 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 
 - **Places** in the log are ordered by term, then optime, as after a failover the clocks need not agree. Each message between members carries the
   sender's term; a primary that hears of a later one steps down before it does anything else.
-- A copying member asks for records and the answer waits until there are some (`_pullRecords`), so a write is on its way at once. How far
+- A copying member asks for records and the answer waits until there are some (`_pullRecords`), so a write is on its way at once. An answer that only
+  tells of a newer commit point leaves the question open if the other member is a millisecond or more away by its heartbeats: the message says that more
+  come, as for an exhaust cursor, and the next write finds the question there instead of waiting until it is asked again. Records, an error or the end of
+  the wait end it. A member asks anew after each of these, and on a new connection when its source changes. How far
   each member has got travels back the same way, through a chain when members copy from each other. Two such reports may be on their way at a
-  time: the one that a write is on disk does not wait for the answer to the one that it has arrived.
+  time: the one that a write is on disk does not wait for the answer to the one that it has arrived. That answer never tells the commit point: a former
+  primary with writes to undo reports before it has heard that its records differ, and would take them for committed.
 - **After a rollback or a first copy** the server starts itself again, in the same process: reading the log from the start is a path that is
   tested by every crash, and nothing in memory can be left over from what was undone.
 - A write concern does not hold a thread: the answer is put aside and sent when enough members have the write.

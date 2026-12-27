@@ -4,12 +4,14 @@
 use crate::agg::{Agg, Stage};
 use crate::bson::*;
 use crate::cmd::Server;
+use crate::collation;
 use crate::err::*;
 use crate::follow::{self, Asked, Step, Tap, Token};
-use crate::mesh::{self, Prefer, Sent, Set};
+use crate::mesh::{self, Sent, Set, Want};
 use crate::oplog::doc;
 use crate::router;
 use crate::work;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,7 @@ const CONFIG: &str = "config";
 const HOLD: i64 = 10_000;
 /// How much is taken from the shards' batches at once.
 const AHEAD: usize = 256;
+const BYTES: usize = 1 << 20;
 
 /// The stream of one shard.
 struct Arm {
@@ -45,6 +48,9 @@ pub struct Flow {
     options: Vec<u8>,
     /// Updates get their documents here, because the document may be at another shard by now.
     looks: bool,
+    /// Events whose turn has come, and how many updates among them get their documents together.
+    held: Vec<Vec<u8>>,
+    wide: usize,
     arms: Vec<Arm>,
     token: Token,
     pub ended: bool,
@@ -126,7 +132,8 @@ impl Flow {
                 Token::before(mesh::clock() + 1)
             }
         };
-        let mut f = Flow { db: db.into(), coll: coll.map(Into::into), spec, rest: if looks { vec![] } else { list.to_vec() }, options: options.to_vec(), looks, arms: vec![], token: from, ended: false };
+        let mut f =
+            Flow { db: db.into(), coll: coll.map(Into::into), spec, rest: if looks { vec![] } else { list.to_vec() }, options: options.to_vec(), looks, held: vec![], wide: 16, arms: vec![], token: from, ended: false };
         let mut to = vec![(CONFIG.to_string(), from)];
         for d in f.list(srv)? {
             // what a set did before it became a shard does not count
@@ -176,10 +183,10 @@ impl Flow {
     fn open_arms(&self, srv: &Server, to: &[(String, Token)]) -> Res<Vec<Arm>> {
         let m = srv.mesh.as_ref().unwrap();
         let end = Instant::now() + mesh::PATIENCE;
-        let how = Prefer::of(&self.options);
+        let how = Want::of(&self.options);
         let start = |shard: &str, from: Token| -> Res<(Arc<Set>, Sent)> {
             let set = m.set(shard)?;
-            let host = set.choose(if shard == CONFIG { Prefer::Primary } else { how }).member(end)?;
+            let host = set.choose(if shard == CONFIG { Want::PRIMARY } else { how.clone() }).member(end)?;
             let s = set.send(&host, &self.body(shard, from), &[])?;
             Ok((set, s))
         };
@@ -258,33 +265,27 @@ impl Flow {
             return Ok(Step::End);
         }
         self.receive(srv)?;
-        let (mut n, start) = (0, out.len());
-        while let Some(i) = self.first() {
+        let (mut size, mut updates, mut last) = (0, 0, !self.held.is_empty());
+        while let Some(i) = self.first().filter(|_| !last) {
             let a = &mut self.arms[i];
             let d = a.head().unwrap().to_vec();
-            a.pos += d.len();
-            self.token = Token::of(&d).unwrap();
             if a.shard == CONFIG {
+                if !self.held.is_empty() {
+                    break; // first what happened before
+                }
+                a.pos += d.len();
+                self.token = Token::of(&d).unwrap();
                 self.shards_changed(srv, &d)?;
                 continue;
             }
-            n += 1;
-            self.ended = opt_str(&d, "operationType") == Some("invalidate");
-            if self.looks && opt_str(&d, "operationType") == Some("update") {
-                self.look_up(&d, out)?;
-            } else {
-                out.extend_from_slice(&d);
-            }
-            if self.ended {
-                self.arms.clear();
-                return Ok(Step::End);
-            }
-            if n >= AHEAD || out.len() - start > 1 << 20 {
-                return Ok(Step::More);
-            }
+            a.pos += d.len();
+            size += d.len();
+            updates += self.lacks(&d) as usize;
+            last = opt_str(&d, "operationType") == Some("invalidate") || updates >= self.wide || size > BYTES || self.held.len() + 1 >= AHEAD;
+            self.held.push(d);
         }
-        if n > 0 {
-            return Ok(Step::More);
+        if !self.held.is_empty() {
+            return self.give(out);
         }
         if let Some(t) = self.arms.iter().map(Arm::next).min() {
             self.token = self.token.max(t);
@@ -296,18 +297,21 @@ impl Flow {
     fn pace(&mut self) -> Res<()> {
         let Some(ts) = self.arms.iter().filter(|a| a.head().is_some()).map(Arm::next).min().map(|t| t.ts) else { return Ok(()) };
         for a in self.arms.iter_mut().filter(|a| a.head().is_none() && a.upto.ts <= ts && a.paced.is_none()) {
-            let d = doc(|o| {
-                o.raw(TS, b"_pace", &ts.to_le_bytes());
-                router::put_common(o, "admin");
-            });
+            let ask = |wait| {
+                doc(|o| {
+                    o.raw(TS, b"_pace", &ts.to_le_bytes());
+                    o.i32("wait", wait);
+                    router::put_common(o, "admin");
+                })
+            };
             // a member that only copies has to hear from the primary
             if let Ok(p) = a.set.primary(Instant::now())
                 && p != a.host
-                && let Ok(s) = a.set.send(&p, &d, &[])
+                && let Ok(s) = a.set.send(&p, &ask(0), &[])
             {
                 let _ = s.answer(Duration::from_secs(2));
             }
-            if let Ok(s) = a.set.send(&a.host, &d, &[]) {
+            if let Ok(s) = a.set.send(&a.host, &ask(100), &[]) {
                 s.watch();
                 a.paced = Some(s);
             }
@@ -332,31 +336,131 @@ impl Flow {
         }
         Ok(())
     }
-    /// Adds the document as it is now.
-    fn look_up(&self, d: &[u8], out: &mut Vec<u8>) -> Res<()> {
-        let (ns, key) = (opt_doc(d, "ns"), opt_doc(d, "documentKey"));
-        let (db, coll) = (opt_str(ns, "db").unwrap_or(""), opt_str(ns, "coll").unwrap_or(""));
-        // each shard may have a document that the collection's collation takes for this one
-        let alike = router::rule_of(&format!("{db}.{coll}"))?.flatten().is_some();
-        let r = router::command(db, |o| {
-            o.str("find", coll);
-            o.doc("filter", key);
-            if !alike {
-                o.i32("limit", 1);
+    /// Is it an update that has to get its document here?
+    fn lacks(&self, d: &[u8]) -> bool {
+        self.looks && opt_str(d, "operationType") == Some("update")
+    }
+    /// Gives out what is held, or about 1 MB of it, and the updates with their documents as they are now.
+    fn give(&mut self, out: &mut Vec<u8>) -> Res<Step> {
+        let mut held = std::mem::take(&mut self.held);
+        // updates of the same collection, with the same fields in their keys, find theirs by one question
+        let mut groups: Vec<Vec<usize>> = vec![];
+        for i in (0..held.len()).filter(|&i| self.lacks(&held[i])).take(self.wide) {
+            match groups.iter_mut().find(|g| opt_doc(&held[g[0]], "ns") == opt_doc(&held[i], "ns") && names(&held[g[0]]).eq(names(&held[i]))) {
+                Some(g) => g.push(i),
+                None => groups.push(vec![i]),
             }
-            o.bool("singleBatch", true);
-            o.doc("readConcern", &doc(|o| o.str("level", "majority")));
-        })?;
-        let x = out.begin();
-        iter(d).for_each(|e| out.el(&e));
-        match get(opt_doc(&r, "cursor"), b"firstBatch").and_then(|a| a.items().find(|f| !alike || iter(key).all(|k| get_path(f.v, k.key).is_some_and(|e| (e.t, e.v) == (k.t, k.v))))) {
-            Some(f) => out.doc("fullDocument", f.v),
-            None => out.raw(NULL, b"fullDocument", &[]),
         }
-        out.end(x);
-        Ok(())
+        groups.retain(|g| g.len() > 1);
+        let answers = groups.iter().map(|g| find_all(&g.iter().map(|&i| &held[i][..]).collect::<Vec<_>>())).collect::<Res<Vec<_>>>()?;
+        // None: it is not known whether there is one
+        let mut full: Vec<Option<Option<&[u8]>>> = vec![None; held.len()];
+        for (g, (mut all, r)) in groups.iter().zip(answers.iter().map(|(all, r)| (*all, r))) {
+            // the document itself, not one that the collection's collation takes for it
+            collation::under(None, || {
+                let id = |d: &[u8]| get(d, b"_id").map_or(0, |e| e.hash());
+                let mut by: HashMap<u64, Vec<usize>> = HashMap::new();
+                g.iter().for_each(|&i| by.entry(id(opt_doc(&held[i], "documentKey"))).or_default().push(i));
+                for d in batch(r) {
+                    let mut asked = false;
+                    for &i in by.get(&id(d)).into_iter().flatten().filter(|&&i| iter(opt_doc(&held[i], "documentKey")).all(|k| get_path(d, k.key).unwrap_or(El { t: NULL, key: b"", v: b"" }).same(&k))) {
+                        (full[i], asked) = (Some(Some(d)), true);
+                    }
+                    all &= asked; // otherwise alone, an event may get such a one
+                }
+            });
+            if all {
+                g.iter().for_each(|&i| _ = full[i].get_or_insert(None));
+            }
+        }
+        let (start, mut n, mut given) = (out.len(), 0, 0);
+        for (d, full) in held.iter().zip(full) {
+            if out.len() - start > BYTES || n >= self.wide {
+                break; // the rest is looked for again, as it takes a while until it is given out
+            }
+            if self.lacks(d) {
+                n += 1;
+                match full {
+                    Some(x) => put(d, x, out),
+                    None => look_up(d, out)?,
+                }
+            } else {
+                out.extend_from_slice(d);
+            }
+            given += 1;
+            self.token = Token::of(d).unwrap();
+            self.ended = opt_str(d, "operationType") == Some("invalidate");
+        }
+        if n > 0 {
+            self.wide = (n * BYTES / (out.len() - start)).clamp(1, AHEAD.min(2 * self.wide));
+        }
+        if self.ended {
+            self.arms.clear();
+            return Ok(Step::End);
+        }
+        held.drain(..given);
+        self.held = held;
+        Ok(Step::More)
     }
     pub fn token(&self) -> Token {
         self.token
     }
+}
+/// The fields of an event's documentKey.
+fn names(d: &[u8]) -> impl Iterator<Item = &[u8]> {
+    iter(opt_doc(d, "documentKey")).map(|e| e.key)
+}
+fn batch(answer: &[u8]) -> impl Iterator<Item = &[u8]> {
+    get(opt_doc(answer, "cursor"), b"firstBatch").into_iter().flat_map(|a| a.items()).map(|e| e.v)
+}
+/// The event with its document.
+fn put(d: &[u8], full: Option<&[u8]>, out: &mut Vec<u8>) {
+    let x = out.begin();
+    iter(d).for_each(|e| out.el(&e));
+    match full {
+        Some(f) => out.doc("fullDocument", f),
+        None => out.raw(NULL, b"fullDocument", &[]),
+    }
+    out.end(x);
+}
+/// Asks for the documents of these events as they are now. False: there are more than one answer holds.
+fn find_all(events: &[&[u8]]) -> Res<(bool, Vec<u8>)> {
+    let ns = opt_doc(events[0], "ns");
+    let filter = doc(|o| {
+        for k in names(events[0]) {
+            let mut had = HashSet::new();
+            let values = events.iter().filter_map(|d| get(opt_doc(d, "documentKey"), k)).filter(|e| had.insert((e.t, e.v)));
+            let list = V::array(values.map(|e| V::new(e.t, e.v)));
+            o.raw(DOC, k, &doc(|o| o.raw(ARRAY, b"$in", &list.b)));
+        }
+    });
+    let r = router::command(opt_str(ns, "db").unwrap_or(""), |o| {
+        o.str("find", opt_str(ns, "coll").unwrap_or(""));
+        o.doc("filter", &filter);
+        o.i32("batchSize", i32::MAX);
+        o.doc("readConcern", &doc(|o| o.str("level", "majority")));
+    })?;
+    let id = opt_int(opt_doc(&r, "cursor"), "id", 0);
+    let left = mesh::srv().unwrap().cursors.lock().unwrap().remove(&id);
+    drop(left); // which tells the shards, so not under the lock
+    Ok((id == 0, r))
+}
+/// Adds the event with its document as it is now.
+fn look_up(d: &[u8], out: &mut Vec<u8>) -> Res<()> {
+    let (ns, key) = (opt_doc(d, "ns"), opt_doc(d, "documentKey"));
+    let (db, coll) = (opt_str(ns, "db").unwrap_or(""), opt_str(ns, "coll").unwrap_or(""));
+    // each shard may have a document that the collection's collation takes for this one
+    let alike = router::rule_of(&format!("{db}.{coll}"))?.flatten().is_some();
+    let r = router::command(db, |o| {
+        o.str("find", coll);
+        o.doc("filter", key);
+        if !alike {
+            o.i32("limit", 1);
+        }
+        o.bool("singleBatch", true);
+        o.doc("readConcern", &doc(|o| o.str("level", "majority")));
+    })?;
+    let full = batch(&r).find(|f| !alike || iter(key).all(|k| get_path(f, k.key).is_some_and(|e| (e.t, e.v) == (k.t, k.v))));
+    put(d, full, out);
+    Ok(())
 }

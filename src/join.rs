@@ -108,6 +108,8 @@ pub struct Join {
     /// Something in the pipeline gives another value each time, or there is no room for the result.
     varies: bool,
     mem: Mem,
+    /// Those of the $lookups in its pipeline, which is opened anew for each document.
+    inner: Vec<Box<Join>>,
 }
 /// The fields of which a filter asks for certain values. Whatever it finds has one of them.
 fn wanted(m: &M) -> impl Iterator<Item = (&Path, &[V<'static>])> {
@@ -204,6 +206,16 @@ impl Join {
     }
     pub fn give_back(&mut self, all: Option<Vec<u8>>) {
         self.kept = all;
+    }
+    /// Has the tables of the $lookups inside wait for the next document. Their results don't: variables may be others then.
+    pub fn rest(&mut self, inner: Vec<Box<Join>>) {
+        self.inner = inner;
+        for j in &mut self.inner {
+            (j.kept, j.reads, j.mem) = (None, vec![], Mem::default());
+        }
+    }
+    pub fn wake(&mut self) -> std::vec::IntoIter<Box<Join>> {
+        std::mem::take(&mut self.inner).into_iter()
     }
 
     /// The records among which a query finds all it is to find, if a table knows them. They are in the order of its plan.

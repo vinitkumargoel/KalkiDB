@@ -350,6 +350,14 @@ pub fn made(doc: &[u8]) -> Res<()> {
 }
 
 impl Pipe {
+    /// What the $lookups in it have kept.
+    fn joins(&mut self, f: &mut dyn FnMut(&mut Box<Join>)) {
+        for o in &mut self.ops {
+            if let Work::Join(j) = &mut o.w {
+                f(j);
+            }
+        }
+    }
     fn new(stages: Vec<Stage>) -> Pipe {
         let mut ops: Vec<Op> = vec![];
         let mut it = stages.into_iter();
@@ -400,7 +408,10 @@ impl Pipe {
     fn finish(&mut self, env: &mut Option<Env>) -> Res<()> {
         for i in 0..self.ops.len() {
             let (a, rest) = self.ops.split_at_mut(i + 1);
-            a[i].flush(&mut |d, env| feed(rest, d, &mut self.out, env), env)?;
+            // what a $lookup keeps may be of use when the pipeline runs again
+            if !matches!(a[i].w, Work::Join(_)) {
+                a[i].flush(&mut |d, env| feed(rest, d, &mut self.out, env), env)?;
+            }
             a[i].mem.set(0)?;
         }
         self.closed = true;
@@ -629,6 +640,7 @@ fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res
                     }
                     a.took();
                 }
+                j.rest(a.joins());
                 if let Some((mut v, _)) = all {
                     v.end(0);
                     j.keep(v);
@@ -1010,7 +1022,9 @@ impl Lookup {
             let at = pipe.first().is_some_and(Stage::source) as usize;
             pipe.insert(at, Stage::Match(M::Path(f.clone(), p)));
         }
-        let a = j.watch(env, |j, e| Agg::open(&mut Env { join: Some(j), ..e.again() }, Some(&self.from), pipe, None, &mut nothing))?;
+        let mut a = j.watch(env, |j, e| Agg::open(&mut Env { join: Some(j), ..e.again() }, Some(&self.from), pipe, None, &mut nothing))?;
+        let mut known = j.wake();
+        a.pipe.joins(&mut |j| known.next().into_iter().for_each(|k| *j = k));
         Ok((a, None))
     }
     /// The same at a router, which has the shards look.
@@ -1066,6 +1080,7 @@ impl Lookup {
         let (mut a, key) = self.open(j, doc, env)?;
         let mut o = vec![];
         j.watch(env, |_, e| a.all(e, &mut o))?;
+        j.rest(a.joins());
         if let Some(k) = key {
             self.keep(k, &o);
         }
@@ -1619,6 +1634,15 @@ impl Agg {
         }
         a.aside |= sorts(&stages);
         a.pipe = Pipe::new(stages);
+        // a few of many: the stage gets a random part of the collection in place of all of it
+        if let Some(Op { s: Stage::Sample(k), .. }) = a.pipe.ops.first()
+            && q.any_order()
+            && (q.skip, q.limit, q.asks) == (0, 0, 0)
+            && let Some(cu) = Cursor::some(&c, *k, env.run)?
+        {
+            a.cursor = Some(cu);
+            return Ok(a);
+        }
         let mut cu = Cursor::joined(env.db, c, q, env.run, known)?;
         if let Some(Op { s: Stage::Group(key, accs), .. }) = a.pipe.ops.first()
             && let Some((path, last)) = ends_only(key, accs)
@@ -1689,6 +1713,17 @@ impl Agg {
             }
         }
         if let Some(cu) = cursor {
+            if !pipe.closed
+                && pipe.ops.first().is_some_and(|o| o.s.counts())
+                && let Some(n) = cu.tally(env.run)?
+            {
+                cu.done = true;
+                if n > 0 {
+                    // what the first stage would make of them goes to the next
+                    let doc = pipe.ops[0].s.count(n);
+                    pipe.closed = !feed(&mut pipe.ops[1..], &doc, &mut pipe.out, &mut Some(env.again()))?;
+                }
+            }
             let _place = if cu.done || pipe.closed { None } else { together(cu, pipe, env)? };
             if !*aside {
                 cu.each(env.db, env.run, &mut |_, d| Ok(pipe.feed(d, &mut None)? && more(&pipe.out) && !pipe.out.full))?;
@@ -1733,9 +1768,17 @@ impl Agg {
         }
         Ok(())
     }
+    fn joins(&mut self) -> Vec<Box<Join>> {
+        let mut all = vec![];
+        self.pipe.joins(&mut |j| all.push(std::mem::take(j)));
+        all
+    }
     /// Gives back what the results so far took, before the cursor waits for its client.
     pub fn rest(&mut self) {
         self.pipe.ops.iter().for_each(|o| o.s.rest());
+        if self.done {
+            self.joins();
+        }
         let out = &mut self.pipe.out;
         if out.buf.capacity() > KEPT && self.pos > out.buf.len() / 2 {
             out.buf = out.buf.split_off(self.pos);

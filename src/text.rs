@@ -122,7 +122,7 @@ pub struct Spec {
     pub version: u8,
     language: Lang,
     /// All fields are indexed. Those without a weight of their own count 1, whatever weight `$**` has.
-    wildcard: bool,
+    pub wildcard: bool,
 }
 fn refuse<T>(msg: impl Into<String>) -> Res<T> {
     err(67, msg)

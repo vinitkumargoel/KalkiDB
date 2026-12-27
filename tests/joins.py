@@ -39,6 +39,9 @@ def inner(o):
         lambda: [], lambda: [{"$match": {"n": {"$lt": 3}}}], lambda: [{"$sort": {"n": -1, "_id": 1}}, {"$limit": 3}], lambda: [{"$sort": {"_id": -1}}], lambda: [{"$skip": 1}, {"$limit": 2}], lambda: [{"$group": {"_id": "$n", "c": {"$sum": 1}}}],
         lambda: [{"$project": {"b": 1, "t": "$$NOW"}}, {"$unset": "t"}], lambda: [{"$match": {"n": 1}}, {"$count": "c"}], lambda: [{"$lookup": {"from": o, "pipeline": [{"$match": {"n": 2}}, {"$project": {"n": 1}}], "as": "deep"}}],
         lambda: [{"$lookup": {"from": o, "localField": R.choice(PATHS), "foreignField": R.choice(PATHS), "pipeline": [{"$project": {"n": 1}}], "as": "deep"}}], lambda: [{"$unionWith": {"coll": o, "pipeline": [{"$match": {"n": 4}}]}}],
+        # tables inside of it wait for the next document, which has other variables
+        lambda: [{"$lookup": {"from": o, "let": {"w": "$" + R.choice(PATHS)}, "pipeline": [{"$match": {"$expr": {"$eq": ["$" + R.choice(PATHS), "$$w"]}}}, {"$project": {"n": 1, "w": "$$w"}}], "as": "deep"}}, {"$unwind": "$deep"}],
+        lambda: [{"$lookup": {"from": o, "localField": "n", "foreignField": "n", "pipeline": [{"$lookup": {"from": o, "localField": R.choice(PATHS), "foreignField": R.choice(PATHS), "pipeline": [{"$project": {"n": 1}}], "as": "x"}}, {"$project": {"n": {"$size": "$x"}, "s": {"$sum": "$x._id"}}}], "as": "deep"}}],
         lambda: [{"$facet": {"p": [{"$match": {"n": 1}}], "q": [{"$count": "c"}]}}], lambda: [{"$group": {"_id": None, "c": {"$sum": 1}}}], lambda: [{"$match": {"$expr": {"$gt": [{"$add": ["$n", 1]}, 2]}}}], lambda: [{"$unwind": "$a"}]])()
 
 
@@ -160,6 +163,11 @@ while time.time() < end:
                 b = a if isinstance(a, int) else alone(d.t, p, n, {**o, "session": ses})
                 if not equal(a, b): differs("in a transaction", p, o, a, b)
                 ses.abort_transaction()
+    # of a $lookup in a $lookup, too, the table lasts
+    d.k.insert_many([{"_id": i, "c": i} for i in range(1000)])
+    deep = [{"$lookup": {"from": "t", "localField": "_id", "foreignField": "_id", "pipeline": [{"$lookup": {"from": "k", "localField": "_id", "foreignField": "c", "as": "k"}}], "as": "o"}}]
+    read = int(re.search(r"'totalDocsExamined': (\d+)", str(us.get_database(name, codec_options=CodecOptions()).command("explain", {"aggregate": "t", "pipeline": deep, "cursor": {}}, verbosity="executionStats")))[1])
+    if read > 7000: differs("documents read by a $lookup in a $lookup", deep, {}, read, 7000)
     # Others write between the batches. What is compared keeps nothing: it has an index, or something that varies.
     p = shape()
     l = p("f")[0]["$lookup"]

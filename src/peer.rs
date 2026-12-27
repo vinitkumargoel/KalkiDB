@@ -1,5 +1,6 @@
 //! Talks to other members: one connection, one command at a time, always with a limit on how long that may take.
 use crate::bson::*;
+use crate::cmd::{EXHAUST, MORE_TO_COME};
 use crate::config::host_port;
 use crate::err::*;
 use std::io::{Read, Write};
@@ -15,6 +16,8 @@ const MOST: usize = 128 << 20;
 
 pub struct Peer {
     line: Line,
+    /// The other side sends another answer without being asked, once it has one.
+    pub more: bool,
 }
 enum Line {
     Plain(TcpStream),
@@ -55,7 +58,7 @@ impl Peer {
                         Ok(t) => Line::Tls(Box::new(t)),
                         Err(sock) => Line::Plain(sock),
                     };
-                    let mut p = Peer { line };
+                    let mut p = Peer { line, more: false };
                     crate::auth::join(&mut |b| p.call(b, most))?;
                     return Ok(p);
                 }
@@ -70,8 +73,19 @@ impl Peer {
     }
     /// The same, for as long as `go` says so.
     pub fn call_while(&mut self, body: &[u8], most: Duration, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
+        self.call_on(body, 0, most, go)
+    }
+    /// The same for a command that may get several answers: after one that said that more come, this only waits for the next.
+    pub fn call_more(&mut self, body: &[u8], most: Duration, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
+        self.call_on(body, EXHAUST, most, go)
+    }
+    fn call_on(&mut self, body: &[u8], flags: u32, most: Duration, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
         let end = Instant::now() + most;
-        self.send(body, &[], most)?;
+        if !self.more {
+            self.send_as(body, &[], flags, most)?;
+        } else if flags & EXHAUST == 0 {
+            return err(UNREACHABLE, "an answer to an earlier command is still on its way");
+        }
         let d = self.recv(end, go)?;
         if get(&d, b"ok").is_some_and(|k| k.truthy()) {
             return Ok(d);
@@ -80,13 +94,17 @@ impl Peer {
     }
     /// Sends a command, with lists of documents beside it.
     pub fn send(&mut self, body: &[u8], seqs: &[(&str, &[u8])], most: Duration) -> Res<()> {
+        self.send_as(body, seqs, 0, most)
+    }
+    fn send_as(&mut self, body: &[u8], seqs: &[(&str, &[u8])], flags: u32, most: Duration) -> Res<()> {
         let more: usize = seqs.iter().map(|(k, d)| k.len() + d.len() + 6).sum();
         let mut m = Vec::with_capacity(body.len() + 21 + more);
         m.extend_from_slice(&((body.len() + 21 + more) as u32).to_le_bytes());
         m.extend_from_slice(&1u32.to_le_bytes());
         m.extend_from_slice(&0u32.to_le_bytes());
         m.extend_from_slice(&2013u32.to_le_bytes());
-        m.extend_from_slice(&[0; 5]);
+        m.extend_from_slice(&flags.to_le_bytes());
+        m.push(0);
         m.extend_from_slice(body);
         for (k, d) in seqs {
             m.push(1);
@@ -107,6 +125,7 @@ impl Peer {
         if !(26..=MOST).contains(&len) || rd32(&head[12..]) != 2013 {
             return err(UNREACHABLE, "the other side answered something else than a message");
         }
+        self.more = rd32(&head[16..]) & MORE_TO_COME != 0;
         let mut d = vec![0; len - 21];
         self.fill(&mut d, end, go)?;
         if validate(&d).map_or(0, <[u8]>::len) != d.len() {

@@ -97,6 +97,9 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
   the whole collection. SandpiperDB looks up the day under each status when there are few of them: at most one for every 1,024 documents, and never more
   than 1,000. `explain` then shows an `IXSCAN` with `[MinKey, MaxKey]` for `status` and the bounds of `day`, and without a sort the documents come in the
   order of that index. Collections of fewer than 1,000 documents and capped ones are read as in MongoDB. A hint of `{$natural: 1}` asks for the scan.
+- **An index can serve a sort by more fields than it has.** For the first documents by `{ts: 1, _id: 1}`, an index on `ts` is read until enough are found and
+  `ts` changes, and `explain` shows an `IXSCAN` below the `SORT`, where MongoDB sorts the whole collection. That needs a limit of at most 1,000, a
+  collection of at least 1,000 documents, and few that share the last `ts`; in transactions and snapshots it is not done.
 - **There is no cache of plans**: each query is planned anew. A sort for which one index has the order and another the matches
   tries the first for about as long as the second would take, and then changes over; `explain` tries it too. `$planCacheStats` lists the queries that several indexes could
   serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.

@@ -31,6 +31,8 @@ thread_local! {
     static STOP: Cell<i32> = const { Cell::new(0) };
     /// The command is on a network thread and has changed nothing yet.
     static MOVABLE: Cell<bool> = const { Cell::new(false) };
+    /// While it can move, it does not wait for locks.
+    static HASTY: Cell<bool> = const { Cell::new(false) };
     /// What commands may spend here while they can move.
     static MOST: Cell<i64> = const { Cell::new(QUICK) };
     /// The number of the collection whose lock the command could not wait for.
@@ -118,6 +120,7 @@ pub fn begin(movable: bool, deadline: Option<Instant>, flags: Vec<Arc<AtomicBool
     GIVEN.set(n);
     STOP.set(0);
     MOVABLE.set(movable);
+    HASTY.set(false);
     LONE.set(false);
     STRICT.set(false);
     CAPPED.set(false);
@@ -184,6 +187,13 @@ pub fn paid(moved: bool) {
         let cost = n.saturating_mul(if moved { 4 } else { 1 });
         SAVINGS.set((have.saturating_sub(cost).max(-SAVED), Some(at.unwrap_or_else(Instant::now))));
     }
+}
+/// The command would rather move than wait for a lock, from here on.
+pub fn hurry() {
+    HASTY.set(true);
+}
+pub fn hurries() -> bool {
+    HASTY.get()
 }
 /// The command moves because too many others are at that collection.
 pub fn held_up(at: u32) {
@@ -386,8 +396,9 @@ pub fn bulky() -> Res<()> {
     let most = *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| 2 * n.get()));
     let mut n = BULKY.0.lock().unwrap();
     while *n >= most {
-        n = BULKY.1.wait_timeout(n, std::time::Duration::from_millis(100)).unwrap().0;
+        drop(BULKY.1.wait_timeout(n, std::time::Duration::from_millis(100)).unwrap());
         look()?;
+        n = BULKY.0.lock().unwrap();
     }
     *n += 1;
     drop(n);

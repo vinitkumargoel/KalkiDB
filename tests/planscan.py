@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Where the documents lie that a filter finds must change how much is read, never the answer. Matches that are few or many,
 spread out or all at one end of the order asked for; each query is answered with and without its indexes, and explain has to
-say that no plan reads far more than the best one.
+say that no plan reads far more than the best one. Then sorts by more fields than an index has, over values of all types.
 
 Usage: planscan.py <port> [seconds] [seed]; with transactions too when the server is in a replica set
 """
+import datetime
 import random
+import re
 import sys
 import threading
 import time
 
+from bson import Decimal128, Int64, MaxKey, MinKey, ObjectId
 from pymongo import MongoClient
 
 port = int(sys.argv[1])
@@ -123,5 +126,76 @@ th = [threading.Thread(target=work) for _ in range(8)]
 [x.start() for x in th]
 [x.join() for x in th]
 assert sorted(got) == list(range(20_000, 22_000)), f"{len(got)} jobs, {len(set(got))} different"
+
+# An index on the first field of a sort is read until that field changes, with no filter too, and one list of very many values is
+# looked up one by one. Values of all types, missing ones, ties, arrays, and indexes that leave documents out or go by a collation.
+ODD = [None, 0, 1, 1.0, -1, 2.5, Int64(7), 2**60, float("nan"), "", "a", "ab", "Ab", "a\0b", "é", "E", True, False, ObjectId("0" * 24), "x" * 300, Decimal128("0.1"), {"x": 1}, b"bin", MinKey(), MaxKey(), datetime.datetime(2026, 1, 1)]
+ENGLISH = {"locale": "en", "strength": 2}
+
+
+def compare(c, bare, size):
+    count = wide = 0
+    for _ in range(25):
+        by = R.choice([["ts", "_id"], ["ts", "_id"], ["ts", "x", "_id"], ["o.t", "_id"]])
+        sort = [(k, R.choice([1, -1])) for k in by]
+        o = {"sort": sort, "skip": R.choice([0, 0, 0, 5, 700]), "limit": R.choice([1, 10, 10, 100, 1000, 1001]), "collation": R.choice([None, None, ENGLISH]), "projection": R.choice([None, None, {"ts": 1, "_id": 0}, {"o": 1}])}
+        f = R.choice([{}, {}, {}, {"ts": {"$gte": 0}}, {"x": 3}])
+        way = R.randrange(4)
+        if way == 0:
+            stages = [*([{"$match": f}] if f else []), {"$sort": dict(sort)}, {"$skip": o["skip"]}, {"$limit": o["limit"]}]
+            a, b = [list(x.aggregate(stages, collation=o["collation"])) for x in (c, bare)]
+        elif way == 1 and member:
+            with client.start_session() as s, s.start_transaction():
+                a = list(c.find(f, session=s, **o))
+                s.abort_transaction()
+            b = list(bare.find(f, **o))
+        elif way == 2:
+            a, b = [x.find_one_and_update(f, {"$inc": {"turn": 1}}, sort=sort, collation=o["collation"]) for x in (c, bare)]
+        else:
+            a, b = [list(x.find(f, **o)) for x in (c, bare)]
+        assert repr(a) == repr(b), f"seed {seed}: {f} {o} way {way}, indexes {c.index_information()}: {repr(a)[:300]} and {repr(b)[:300]}"
+        if not f and way == 3 and o["collation"] is None:
+            wide += stats(c, f, sort, o["limit"])[0] < size / 2
+        count += 1
+    return count, wide
+
+
+both = few = 0
+end = time.time() + seconds
+while time.time() < end:
+    size, kind = R.choice([500, 1000, 3000, 6000]), R.randrange(6)
+    pool = R.choice([ODD, [None, 1, "a"], range(size), range(size // 20), [*ODD, *range(size // 3)]])
+    value = lambda: [R.choice(pool) for _ in range(R.randrange(3))] if kind == 0 and R.random() < .01 else R.choice(pool)
+    lot = []
+    for i in R.sample(range(size * 2), size):
+        d = {"_id": i, "x": R.randrange(5), "o": {}}
+        if R.random() < .95: d["ts"] = value()
+        if R.random() < .95: d["o"]["t"] = value()
+        lot.append(d)
+    db.a.drop(), db.b.drop()
+    for c in (db.a, db.b): c.insert_many(lot)
+    o = [{}, {}, {}, {"sparse": True}, {"partialFilterExpression": {"ts": {"$gte": 0}}}, {"collation": ENGLISH}][kind]
+    for keys in ([("ts", R.choice([1, -1]))], [("ts", 1), ("x", R.choice([1, -1]))], [("o.t", R.choice([1, -1]))]):
+        if R.random() < .7: db.a.create_index(keys, **o)
+    for c in (db.a, db.b): c.delete_many({"_id": {"$mod": [9, 4]}})
+    x, y = compare(db.a, db.b, size)
+    both, few = both + x, few + y
+assert few or seconds < 10, "no index was read in part"
+db.a.drop(), db.b.drop()
+lot = [{"_id": i, "u": R.choice([R.randrange(400_000), R.randrange(400_000), str(R.randrange(400_000)), None]), "w": [R.randrange(400_000), i % 7], "g": i % 3} for i in range(150_000)]
+for c in (db.a, db.b): c.insert_many(lot)
+for k in ("u", "w", [("g", 1), ("u", -1)]): db.a.create_index(k)
+for most in (5000, 5001, 9000, 12_000):
+    for f in range(8):
+        values = [R.choice([R.randrange(450_000), str(R.randrange(450_000)), float(R.randrange(450_000))]) for _ in range(most)] + R.choice([[], [None], ["1", re.compile("^12")]])
+        k = R.choice(["u", "u", "w"])
+        f = R.choice([{k: {"$in": values}}, {k: {"$in": values}, "g": 1}, {"$or": [{k: {"$in": values}}, {"u": 7}, {"u": 9}]}])
+        o = R.choice([{}, {"sort": [("u", 1), ("_id", 1)], "limit": 50}, {"sort": [("_id", -1)]}])
+        a, b = [list(x.find(f, **o)) for x in (db.a, db.b)]
+        if not o: a, b = [sorted(x, key=lambda d: d["_id"]) for x in (a, b)]
+        assert a == b, f"seed {seed}: {len(values)} values of {k}, {o}: {len(a)} and {len(b)}"
+        assert db.a.count_documents(f) == len(b) or "limit" in o, f"seed {seed}: count of {len(values)} values"
+read = db.command("explain", {"find": "a", "filter": {"u": {"$in": list(range(0, 400_000, 67))}}}, verbosity="executionStats")["executionStats"]
+assert read["totalDocsExamined"] == read["nReturned"], (read["totalDocsExamined"], read["nReturned"])
 client.drop_database(db)
-print(f"{n} queries and {len(got)} jobs right, seed {seed}")
+print(f"{n} queries, {len(got)} jobs, and {both} orders with ties right ({few} read in part), seed {seed}")

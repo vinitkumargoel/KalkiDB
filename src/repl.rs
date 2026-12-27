@@ -490,10 +490,20 @@ impl Repl {
             return (due - now).min(Duration::from_secs(1));
         }
         st.heard = now;
-        st.patience = Duration::from_millis(limit.as_millis() as u64 / 4).min(Duration::from_secs(1)) + random_ms(limit.as_millis().min(1500) as i64 / 3);
-        let again = if st.kept.term == 0 && st.starter { Duration::from_millis(50) } else { st.patience };
+        let hurry = st.kept.term == 0 && st.starter;
         drop(st);
-        if !self.stand(srv, true, "there is no primary") { if c.voters() == 1 { Duration::from_secs(1) } else { again.min(Duration::from_millis(200)) } } else { Duration::ZERO }
+        if self.stand(srv, true, "there is no primary") {
+            return Duration::ZERO;
+        }
+        st = self.lock();
+        if st.heard == now {
+            // Neither a primary nor a vote for somebody else came in between. If others are there, the random part begins when the
+            // round is over and is long beside it: else the next round of two candidates would end like this one.
+            let took = if st.others.iter().any(|x| x.heard > Some(now)) { now.elapsed() } else { Duration::ZERO };
+            let random = (limit.min(Duration::from_millis(1500)) / 3).max((took * 2).min(limit / 2));
+            st.patience = (limit / 4).min(Duration::from_secs(1)).max(took) + random_ms(random.as_millis() as i64);
+        }
+        if c.voters() == 1 { Duration::from_secs(1) } else { st.patience.min(Duration::from_millis(if hurry { 50 } else { 200 })) }
     }
     /// Takes over a configuration in which this member has the given place, or none.
     fn adopt(&self, srv: &Server, st: &mut State, c: Config, me: Option<usize>) -> Res<()> {

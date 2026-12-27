@@ -125,8 +125,9 @@ impl Hold {
                 None => _ = all.insert(ns.into(), share as usize),
                 Some(n) if share && *n > 0 => *n += 1,
                 Some(_) => {
-                    b = IDLE.wait_timeout(b, Duration::from_millis(50)).unwrap().0;
+                    drop(IDLE.wait_timeout(b, Duration::from_millis(50)).unwrap());
                     work::look()?;
+                    b = BUSY.lock().unwrap();
                     continue;
                 }
             }
