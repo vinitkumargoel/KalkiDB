@@ -17,8 +17,11 @@ const LONG: Duration = Duration::from_millis(50);
 const JAM: u64 = 20;
 /// So long a long job waits behind everyone else. Then it stands in line with them, or readers that keep coming could hold it up forever.
 const LAST: Duration = Duration::from_millis(100);
-/// So long a reader waits behind the writers. Then it goes before those that come after, or it would never get in where dozens of
-/// clients keep changing something.
+/// So long a reader waits behind the writers. If one of them has had the lock meanwhile, the reader then goes before those that come
+/// after, or it would hardly ever get in where many clients keep changing something. Those that a writer has gone before are never
+/// more than were waiting at the time, so readers that keep coming do not hold up the writers in turn.
+const POLITE: Duration = Duration::from_millis(1);
+/// The same for a reader that no writer has gone before: the first of them still waits for other readers to leave.
 const HUNGRY: Duration = Duration::from_millis(50);
 const WRITER: u32 = 1 << 31;
 
@@ -134,23 +137,6 @@ impl<T> Lock<T> {
     fn seize_last(&self) -> bool {
         self.writers.load(SeqCst) == 0 && self.seize()
     }
-    #[cold]
-    fn wait_to_read(&self, limit: Option<Duration>) -> bool {
-        let wait = |get, limit| self.wait(get, &self.readers, &self.read_call, limit);
-        if limit.is_some_and(|l| l <= HUNGRY) {
-            return wait(Self::enter, limit);
-        }
-        if wait(Self::enter, Some(HUNGRY)) {
-            return true;
-        }
-        self.hungry.fetch_add(1, SeqCst);
-        let got = wait(Self::enter_first, limit.map(|l| l - HUNGRY));
-        self.hungry.fetch_sub(1, SeqCst);
-        if !got && self.state.load(SeqCst) == 0 {
-            self.call(); // writers have stood back
-        }
-        got
-    }
     /// Lets a long job write.
     #[cold]
     fn wait_last(&self, limit: Option<Duration>) -> bool {
@@ -169,11 +155,11 @@ impl<T> Lock<T> {
         };
         self.jobs.fetch_sub(1, SeqCst);
         drop(wait);
-        got || self.wait(Self::seize, &self.writers, &self.write_call, limit)
+        got || self.wait(Self::seize, &self.writers, &self.write_call, limit, false)
     }
-    /// Tries, then sleeps, until `get` succeeds. False when `limit` was over first.
+    /// Tries, then sleeps, until `get` succeeds. False when `limit` was over first. `reads`: a reader, who may become hungry.
     #[cold]
-    fn wait(&self, get: fn(&Self) -> bool, count: &AtomicU32, call: &AtomicU32, limit: Option<Duration>) -> bool {
+    fn wait(&self, get: fn(&Self) -> bool, count: &AtomicU32, call: &AtomicU32, limit: Option<Duration>, reads: bool) -> bool {
         for _ in 0..SPINS {
             std::hint::spin_loop();
             if get(self) {
@@ -184,22 +170,35 @@ impl<T> Lock<T> {
             return false;
         }
         let (by, held) = (self.by.load(Relaxed), self.state.load(Relaxed));
-        let reads = held != 0 && held != WRITER;
-        let mut wait = waits::wait(self.kind, by & 0xffff, reads);
-        let until = limit.map(|l| Instant::now() + l);
+        let read = held != 0 && held != WRITER;
+        let mut wait = waits::wait(self.kind, by & 0xffff, read);
+        let start = Instant::now();
+        let until = limit.map(|l| start + l);
+        let (mut hungry, mut patient) = (false, start + POLITE);
         let job = JOB.get();
         self.long.fetch_add(job as u32, SeqCst); // before the other, so that nobody gives way to it
         count.fetch_add(1, SeqCst);
         let got = loop {
             let seen = call.load(SeqCst);
-            if get(self) {
+            if get(self) || hungry && self.enter_first() {
                 break true;
             }
-            if until.is_some_and(|u| Instant::now() >= u) {
+            let now = Instant::now();
+            if until.is_some_and(|u| now >= u) {
                 break false;
             }
-            sleep(call, seen, until);
+            if !reads || hungry {
+                sleep(call, seen, until);
+            } else if now < patient {
+                sleep(call, seen, Some(until.map_or(patient, |u| u.min(patient))));
+            } else if held == WRITER || self.by.load(Relaxed) >> 16 != by >> 16 || now - start >= HUNGRY {
+                hungry = true;
+                self.hungry.fetch_add(1, SeqCst);
+            } else {
+                patient = (now + (now - start)).min(start + HUNGRY); // looks again after twice the time
+            }
         };
+        self.hungry.fetch_sub(hungry as u32, SeqCst); // before the call below, which has to reach the writers that stood back
         count.fetch_sub(1, SeqCst);
         self.long.fetch_sub(job as u32, SeqCst);
         self.turns.fetch_add(!job as u32, SeqCst);
@@ -210,7 +209,7 @@ impl<T> Lock<T> {
         // long change others may read for a moment, and that is not what the wait was about.
         let last = self.by.load(Relaxed);
         let writers = (last >> 16).wrapping_sub(by >> 16) & 0xffff;
-        if held != WRITER && writers > reads as u32 {
+        if held != WRITER && writers > read as u32 {
             wait.blame(last & 0xffff);
         }
         drop(wait);
@@ -238,7 +237,7 @@ impl<T> Lock<T> {
     }
     #[inline]
     pub fn read(&self, limit: Option<Duration>) -> Option<Reading<'_, T>> {
-        (self.enter() || self.wait_to_read(limit)).then(|| {
+        (self.enter() || self.wait(Self::enter, &self.readers, &self.read_call, limit, true)).then(|| {
             READING.set(READING.get() + 1);
             Reading(self)
         })
@@ -249,7 +248,7 @@ impl<T> Lock<T> {
     }
     #[inline]
     pub fn write(&self, limit: Option<Duration>) -> Option<Writing<'_, T>> {
-        let got = if JOB.get() { self.seize_last() || self.wait_last(limit) } else { self.seize() || self.wait(Self::seize, &self.writers, &self.write_call, limit) };
+        let got = if JOB.get() { self.seize_last() || self.wait_last(limit) } else { self.seize() || self.wait(Self::seize, &self.writers, &self.write_call, limit, false) };
         got.then(|| {
             HOLDING.set(HOLDING.get() + 1);
             self.by.store((self.by.load(Relaxed) & !0xffff).wrapping_add(1 << 16) | waits::doing(), Relaxed);
@@ -473,6 +472,40 @@ mod tests {
             stop.store(true, SeqCst);
         });
         assert_eq!(l.hungry.load(SeqCst), 0);
+    }
+    #[test]
+    fn a_reader_that_was_passed_over_goes_next() {
+        let l = Lock::new(Why::Collection, vec![]);
+        std::thread::scope(|s| {
+            let d = l.write(None).unwrap();
+            waiter(s, &l, 0, false);
+            while l.hungry.load(SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            drop(d);
+            // it is not awake yet, or has been in already
+            l.write(None).unwrap().push(99);
+        });
+        // one that gives up leaves nothing behind that would keep a writer out
+        std::thread::scope(|s| {
+            let d = l.write(None).unwrap();
+            s.spawn(|| assert!(l.read(Some(POLITE * 20)).is_none())).join().unwrap();
+            waiter(s, &l, 1, true);
+            drop(d);
+        });
+        assert_eq!((l.hungry.load(SeqCst), l.waiting(), l.state.load(SeqCst)), (0, 0, 0));
+    }
+    #[test]
+    fn readers_that_come_later_do_not_go_before_a_writer() {
+        let l = Lock::new(Why::Collection, vec![]);
+        std::thread::scope(|s| {
+            let d = l.read(None).unwrap();
+            waiter(s, &l, 1, true);
+            s.spawn(|| assert!(l.read(Some(POLITE * 10)).is_none())).join().unwrap();
+            assert_eq!(l.hungry.load(SeqCst), 0);
+            drop(d);
+        });
+        assert_eq!(l.read(None).unwrap().len(), 1);
     }
     #[test]
     fn nobody_gives_way_with_another_lock_in_hand() {
