@@ -55,7 +55,7 @@ What to know before you move an application over. [compatibility.md](compatibili
   what the other commands leave, never less than 4 MB, and those that already run give some back when another one starts. With one or a few, nothing changes. When the
   indexes take more than a third of the memory, all commands together get half of what is left instead. A command that may not go to
   disk, and stages that can't, still fail when the memory is used up.
-- No compression of data files.
+- **Data files are compressed only on btrfs**, with `--compress`. [compression.md](compression.md) says how much it saves and how to set it up.
 - At most 512 GB of data files.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they
   need, and a version that doesn't know them refuses to start, says so, and leaves the data as it is.

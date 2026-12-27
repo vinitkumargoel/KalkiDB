@@ -48,8 +48,10 @@ pub enum Work {
     Catalog,
     /// Memory handed back to the system.
     Trim,
+    /// One data file compressed.
+    Compress,
 }
-const WORKS: [&str; 6] = ["cleaning", "expiry", "indexBuild", "diskFlush", "catalogSave", "memoryReturn"];
+const WORKS: [&str; 7] = ["cleaning", "expiry", "indexBuild", "diskFlush", "catalogSave", "memoryReturn", "compression"];
 
 // Who holds a lock is kept as a number: 0 for nobody known, READS, then the kinds of work, then the commands.
 const READS: u32 = 1;
@@ -401,6 +403,7 @@ mod tests {
     fn names_stand_where_their_reasons_do() {
         WHYS.iter().enumerate().for_each(|(i, w)| assert_eq!(w.0 as usize, i));
         assert_eq!(name_of(FIRST_WORK + Work::Trim as u32), Some("memoryReturn"));
+        assert_eq!(name_of(FIRST_WORK + Work::Compress as u32), Some("compression"));
         assert!(FIRST_WORK as usize + WORKS.len() <= FIRST_COMMAND as usize);
         begin("delete");
         assert_eq!(name_of(doing()), Some("delete"));

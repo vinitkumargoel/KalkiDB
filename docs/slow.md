@@ -43,7 +43,7 @@ collection only.
 ## The server's own work
 
 `internalWork` has the number of runs, their time, and the longest with its moment, so that it can be compared with when something was slow:
-`cleaning` (one data file copied and deleted), `expiry` (one round of TTL indexes), `indexBuild`, `diskFlush`, `catalogSave` and `memoryReturn`.
+`cleaning` (one data file copied and deleted), `expiry` (one round of TTL indexes), `indexBuild`, `diskFlush`, `catalogSave`, `memoryReturn` and `compression` (one data file compressed).
 Some of it happens in the middle of a command, such as an index build.
 
 ## What it does not tell
