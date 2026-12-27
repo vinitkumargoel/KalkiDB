@@ -2275,7 +2275,8 @@ pub fn now_ms() -> i64 {
 pub fn begin(run: &mut Run, body: &[u8]) {
     collation::set(None);
     expr::set_now(now_ms());
-    let ms = opt_int(body, "maxTimeMS", 0);
+    // a getMore says with it how long it may wait for news, which is no limit for its work
+    let ms = if iter(body).next().is_some_and(|e| e.key == b"getMore") { 0 } else { opt_int(body, "maxTimeMS", 0) };
     limit(run, ms);
 }
 /// Gives the command this long from now on, if ms is not 0.

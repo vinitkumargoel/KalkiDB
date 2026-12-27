@@ -37,6 +37,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/notscan.py` | the same for `$ne`, `$nin`, `$not` and `$exists` over values of every type and kinds of index |
 | `tests/snapscan.py` | random reads in transactions, of snapshots and with open cursors, while others write: they must find what a simple model holds |
+| `tests/builds.py` | builds and drops indexes, and changes and deletes documents in masses, while others read and write: indexes must find what scans find, and nobody may wait for long |
 | `tests/planscan.py` | matches that are few or many, spread out or all at one end of the order asked for: which index is used may change how much is read, never the answer, and `explain` must show that little is read |
 | `tests/skipscan.py` | filters on later fields of an index only: hopping from one value of the first field to the next must find what a scan finds, in the right order, also while others write |
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
@@ -48,7 +49,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/parallel.py` | random pipelines read by several threads must answer, to the byte, what one thread does, also beside writers |
 | `tests/shares.py` | many large sorts and groups at once with little memory must all get their answers, also when the indexes have taken what they may |
 | `tests/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
-| `tests/streams.py` | many change streams that wait must be told of exactly what concerns them, and soon, while writers drop, rename and commit; also with three members, or `--on cluster` while chunks move |
+| `tests/streams.py` | many change streams that wait must be told of exactly what concerns them, and soon, while writers drop, rename, merge and commit; also with three members, or `--on cluster` while chunks move |
 | `tests/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |
 | `tests/drivers/run.py` | the same program with eight of MongoDB's drivers and mongoose, and with old versions of three of them ([more](../tests/drivers/README.md)) |

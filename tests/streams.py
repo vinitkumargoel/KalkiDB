@@ -91,7 +91,7 @@ def write(port, k, stop, sent, moves):
         elif x < .78 and a.on != "cluster": w.run({"renameCollection": f"{db}.{c}", "to": f"{db}.c{rnd.randrange(4)}", "dropTarget": rnd.random() < .5, "$db": "admin"})
         elif x < .785: run({"dropDatabase": 1}, db)
         elif x < .8: run({"createIndexes": c, "indexes": [{"key": {"k": 1}, "name": "k"}]}, db); run({"dropIndexes": c, "index": "k"}, db)
-        elif x < .95:
+        elif x < .9:
             num += 1; t = {"lsid": lsid, "txnNumber": Int64(num), "autocommit": False}; did = []; fine = True
             for i in range(rnd.randint(1, 4)):
                 d, e = rnd.choice("ab") + "_s", f"c{rnd.randrange(4)}"; r = run({"insert": e, "documents": [doc(f"{id}-{i}")]}, d, **t, **({"startTransaction": True} if i == 0 else {}))
@@ -100,6 +100,16 @@ def write(port, k, stop, sent, moves):
                 if rnd.random() < .2: time.sleep(.02)
             if fine and rnd.random() < .7: sent += did if w.run({"commitTransaction": 1, **t, "$db": "admin"})["ok"] == 1 else []
             else: w.run({"abortTransaction": 1, **t, "$db": "admin"})
+        elif x < .96:   # the less common ways to change something
+            other = rnd.choice("ab") + "_s"; e = f"c{rnd.randrange(4)}"; y = rnd.randrange(8)
+            if y == 0: run({"aggregate": c, "pipeline": [{"$limit": 20}, {"$set": {"at": time.time(), "_id": {"$concat": [id, {"$toString": "$_id"}]}}}, {"$merge": {"into": {"db": other, "coll": e}}}], "cursor": {}}, db)
+            elif y == 1: run({"aggregate": c, "pipeline": [{"$limit": 20}, {"$out": {"db": other, "coll": e}}], "cursor": {}}, db)
+            elif y == 2: w.run({"bulkWrite": 1, "ops": [{"insert": 0, "document": doc(id)}, {"update": 1, "filter": {}, "updateMods": {"$set": {"at": time.time()}}}, {"insert": 1, "document": doc(id + "b")}], "nsInfo": [{"ns": f"{db}.{c}"}, {"ns": f"{other}.{e}"}], "$db": "admin"})
+            elif y == 3: run({"findAndModify": c, "query": {"_id": id}, "update": {"$set": {"at": time.time()}}, "upsert": True}, db); run({"findAndModify": c, "query": {"_id": id}, "remove": True}, db)
+            elif y == 4 and a.on != "cluster": w.run({"renameCollection": f"{db}.{c}", "to": f"{other}.{e}", "dropTarget": True, "$db": "admin"})
+            elif y == 5 and a.on != "cluster": run({"convertToCapped": c, "size": 1 << 20}, db)
+            elif y == 6: num += 1; [run({"insert": c, "documents": [doc(id)], "lsid": lsid, "txnNumber": Int64(num)}, db) for _ in range(2)]   # a repeated write is no second event
+            else: run({"collMod": c, "validator": {}}, db); run({"create": e}, other)
         elif moves: moves(w, rnd)
         # pauses, so that all streams are asleep before the next write
         if rnd.random() < .3: time.sleep(rnd.choice([.001, .01, .1, .4]))
@@ -167,6 +177,18 @@ def singles(port):
         while not ask(port, {"hello": 1})["isWritablePrimary"] and time.time() < end: time.sleep(.1)
     w.close(); x.close()
 
+def tails(port):
+    """Tailable cursors, also where no log is followed."""
+    w, x = Wire(port), Wire(port); docs = lambda r: r.get("cursor", {}).get("nextBatch", []); add = lambda c, i: lambda: x.run({"insert": c, "documents": [{"_id": i}], "$db": "one"}); x.run({"drop": "cap", "$db": "one"})
+    # a cursor that a command waits with is not taken for forgotten, however soon others are
+    x.run({"create": "cap", "capped": True, "size": 1 << 16, "$db": "one"}); add("cap", 0)(); r = w.run({"find": "cap", "tailable": True, "awaitData": True, "$db": "one"})
+    x.run({"setParameter": 1, "cursorTimeoutMillis": 1000, "$db": "admin"})
+    wait_for(w, more(r, "one.cap"), lambda: (time.sleep(4), add("cap", 1)()), "a cursor that waits for longer than others live", lambda r: [d["_id"] for d in docs(r)] == [1])
+    x.run({"setParameter": 1, "cursorTimeoutMillis": 600_000, "$db": "admin"})
+    # an aggregation that writes is told like any other write, also where no log is followed
+    add("source", 2)(); wait_for(w, more(r, "one.cap"), lambda: x.run({"aggregate": "source", "pipeline": [{"$merge": "cap"}], "cursor": {}, "$db": "one"}), "$merge into a capped collection", lambda r: [d["_id"] for d in docs(r)] == [2])
+    w.close(); x.close()
+
 def majority(port, others):
     """With the other members stopped a write is not safe, and no stream may tell of it."""
     w, x = Wire(port), Wire(port); x.run({"insert": "m", "documents": [{"_id": 0}], "$db": "one"}); s = w.run({"aggregate": "m", "pipeline": [{"$changeStream": {}}], "cursor": {}, "$db": "one"}); out = []
@@ -226,7 +248,8 @@ def main():
             have = {(e[2]["db"], e[2]["coll"], e[4]["_id"]) for e in got if e[1] == "insert"}; lost = [x for x in sent if x not in have]
             if lost: wrong(f"cluster: {len(lost)} confirmed inserts were not told, such as {lost[:3]}")
     print(f"{len(sent)} confirmed inserts, {total} events to {len(streams)} streams, the latest after {max(s.late for s in streams):.2f} s", flush=True)
-    if a.on != "cluster": singles(P)
+    if a.on != "cluster": singles(P); tails(P)
+    if a.on == "set": start(P + 1); tails(P + 1)
     if a.on == "three": majority(P, procs[1:])
     for p in procs:
         if p.poll() is not None: wrong(f"a server ended: {p.args}")
