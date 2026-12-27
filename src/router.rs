@@ -1366,7 +1366,7 @@ impl<'a> R<'a, '_> {
             }
             all.push(d);
         }
-        let r = write(self.cx, &ns, act, &all, 0)?;
+        let r = write(self.cx, &ns, act, &all, 0, false)?;
         self.cx.parts = n as u64;
         self.cx.did = match act {
             Act::Insert => [r.n, 0, 0],
@@ -1441,8 +1441,9 @@ fn have_db(m: &Mesh, ns: &str) -> Res<()> {
         )
         .map(|_| ())
 }
-/// Carries out statements, of which the first is number `from` in its command.
-pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res<Outcome> {
+/// Carries out statements, of which the first is number `from` in its command. `each`: none of them is for many documents, and
+/// what fails as a whole fails for each of them, so that what else was done still counts.
+pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: bool) -> Res<Outcome> {
     let m = cx.srv.mesh.as_ref().unwrap();
     let ordered = cx.ordered();
     let mut out = Outcome::default();
@@ -1467,7 +1468,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
         }
     }
     let makes = act == Act::Insert || all.iter().any(|s| opt_bool(s, "upsert", false));
-    if makes {
+    if makes && !each {
         have_db(m, ns)?;
     }
     let retry = get(cx.body, b"txnNumber").is_some() && get(cx.body, b"autocommit").is_none();
@@ -1485,15 +1486,22 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
     let mut done: std::collections::HashMap<usize, Vec<String>> = Default::default();
     while !todo.is_empty() {
         work::look()?;
-        let r = route(m, ns)?;
+        let r = route(m, ns).and_then(|r| match r.home {
+            None if makes && Instant::now() > end => err(26, format!("the database of {ns} is dropped again and again")),
+            None if makes => have_db(m, ns).map(|_| r), // it was dropped since this command began
+            _ => Ok(r),
+        });
+        let r = match r {
+            Err(e) if each && !cmd::ends_all(&e) => {
+                out.errors.extend(todo.iter().take(if ordered { 1 } else { usize::MAX }).map(|t| (from + t.0, e.clone())));
+                break;
+            }
+            r => r?,
+        };
         if r.home.is_none() {
             if !makes {
                 break; // there is nothing to change
             }
-            if Instant::now() > end {
-                return err(26, format!("the database of {ns} is dropped again and again"));
-            }
-            have_db(m, ns)?; // it was dropped since this command began
             continue;
         }
         let aim = |s: &[u8]| match r.sharded() {
@@ -1572,8 +1580,8 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                     stale = true;
                     continue;
                 }
-                Err(e) if mesh::lost(e.code) && sent_nothing(&lots, &out) => return Err(labelled(e, retry)),
-                Err(e) if mesh::lost(e.code) => {
+                Err(e) if mesh::lost(e.code) && !each && sent_nothing(&lots, &out) => return Err(labelled(e, retry)),
+                Err(e) if mesh::lost(e.code) || each && !cmd::ends_all(&e) => {
                     for &k in ks {
                         out.errors.push((from + todo[k].0, e.clone()));
                         gone.push(k);
@@ -1618,7 +1626,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
                 Ok(()) => gone.push(k),
                 Err(e) if again(e.code) && Instant::now() < end => stale = true,
                 Err(e) if retry && (mesh::lost(e.code) || mesh::deposed(e.code)) && Instant::now() < end => stale = true,
-                Err(e) if cmd::ends_all(&e) || mesh::lost(e.code) || across::on() && across::transient(e.code) => return Err(labelled(e, retry)),
+                Err(e) if cmd::ends_all(&e) || !each && (mesh::lost(e.code) || across::on() && across::transient(e.code)) => return Err(labelled(e, retry)),
                 Err(e) => {
                     out.errors.push((from + i, e));
                     gone.push(k);
@@ -1657,7 +1665,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
             continue;
         }
         // a statement for many documents stays until every shard it is for has done it
-        let r = route(m, ns)?;
+        let r = if each { r } else { route(m, ns)? };
         let open: Vec<bool> = (0..todo.len())
             .map(|k| {
                 if gone.binary_search(&k).is_err() {

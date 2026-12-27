@@ -8,6 +8,7 @@ use crate::router;
 use crate::shape;
 use crate::status::{self, Event};
 use crate::store::{USED, valid_db};
+use crate::update::Update;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
@@ -74,6 +75,8 @@ struct Results {
     list: Vec<Vec<u8>>,
     errors_only: bool,
     silent: bool,
+    /// A document had to move to another shard, which only a statement by itself can do: the rest go one at a time.
+    alone: bool,
     failed: i32,
     inserted: i64,
     matched: i64,
@@ -149,7 +152,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.run.heavy()?;
     }
     let ordered = cx.ordered();
-    let mut all = Results { list: vec![], errors_only: opt_bool(cx.body, "errorsOnly", false), silent: cx.silent(), failed: 0, inserted: 0, matched: 0, modified: 0, upserted: 0, deleted: 0, concern: None };
+    let mut all = Results { list: vec![], errors_only: opt_bool(cx.body, "errorsOnly", false), silent: cx.silent(), alone: false, failed: 0, inserted: 0, matched: 0, modified: 0, upserted: 0, deleted: 0, concern: None };
     let mut i = 0;
     let profiled = cx.srv.db.profiling.load(Relaxed) && !router::on();
     while i < many && !(ordered && all.failed > 0) {
@@ -177,6 +180,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             continue;
         }
         match does {
+            Does::Update | Does::Delete if router::on() => i += route(cx, ns, &ops[i..], i, &mut all)?,
             Does::Insert => {
                 let was = all.inserted;
                 let run = ops[i..].iter().take_while(|x| x.0 == Does::Insert && x.1 == at).count();
@@ -193,7 +197,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 i += run;
             }
             Does::Update => {
-                let (w, r) = match if router::on() { route(cx, ns, does, s, i, &mut all.concern) } else { cmd::update_one(cx, ns, s, &AT, i) } {
+                let (w, r) = match cmd::update_one(cx, ns, s, &AT, i) {
                     Ok(w) => (w, Ok(())),
                     Err(e) => (Default::default(), Err(e)),
                 };
@@ -203,11 +207,7 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
             Does::Delete => {
                 let mut n = 0;
-                let r = if router::on() {
-                    route(cx, ns, does, s, i, &mut all.concern).map(|w| n = w.n)
-                } else {
-                    cmd::delete_one(cx, ns, s, (AT.name, AT.q), opt_bool(s, "multi", false), i, &mut n)
-                };
+                let r = cmd::delete_one(cx, ns, s, (AT.name, AT.q), opt_bool(s, "multi", false), i, &mut n);
                 note(cx, "delete", r.as_ref().err(), [0, 0, n], 0);
                 all.add(does, i, n, 0, None, r)?;
                 i += 1;
@@ -229,20 +229,56 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.end_write(all.failed > 0, o);
     Ok(())
 }
-/// Has the shards carry out an update or delete.
-fn route(cx: &mut Cx, ns: &str, does: Does, s: &[u8], i: usize, concern: &mut Option<Vec<u8>>) -> Res<cmd::Wrote> {
+/// Has the shards carry out an update or delete, number `from`, and with it the neighbours that may go along when nobody asks
+/// how each of them fared. Gives how many are dealt with.
+fn route(cx: &mut Cx, ns: &str, ops: &[Op], from: usize, all: &mut Results) -> Res<usize> {
+    let Op(does, at, first) = ops[0];
     let act = if does == Does::Update { router::Act::Update } else { router::Act::Delete };
-    let r = router::write(cx, ns, act, &[&statement(does, s)], i)?;
-    *concern = concern.take().or(r.concern);
-    if let Some((_, e)) = r.errors.into_iter().next() {
-        return Err(e);
+    let most = if (all.errors_only || all.silent) && !all.alone { ops.len() } else { 0 };
+    let mut run: Vec<_> = ops[..most].iter().take_while(|x| x.0 == does && x.1 == at).map_while(|x| joins(does, x.2)).collect();
+    if run.is_empty() {
+        run.push(statement(does, first));
     }
-    Ok(cmd::Wrote { n: r.n, modified: r.modified, made: r.made.into_iter().next().map(|m| m.1) })
+    let (mut done, each) = (run.len(), run.len() > 1);
+    let r = match router::write(cx, ns, act, &run.iter().map(|s| &s[..]).collect::<Vec<_>>(), from, each) {
+        Err(e) if !each => return all.add(does, from, 0, 0, None, Err(e)).map(|_| 1),
+        r => r?,
+    };
+    all.concern = all.concern.take().or(r.concern);
+    if each || r.made.is_empty() && r.errors.is_empty() {
+        all.add(does, from, r.n - r.made.len() as i64, r.modified, None, Ok(()))?;
+    }
+    for (i, id) in r.made {
+        all.add(does, i, 1, 0, Some(id), Ok(()))?;
+    }
+    for (i, e) in r.errors {
+        if cx.ordered() {
+            done = i + 1 - from;
+        }
+        if each && e.code == 72 {
+            all.alone = true;
+            route(cx, ns, &ops[i - from..][..1], i, all)?;
+        } else {
+            all.add(does, i, 0, 0, None, Err(e))?;
+        }
+    }
+    Ok(done)
+}
+/// An operation as a statement that may go to the shards with its neighbours. Not one that a shard could refuse together with
+/// them, that is for many documents, or that compares in its own way.
+fn joins(does: Does, s: &[u8]) -> Option<Vec<u8>> {
+    let x = statement(does, s);
+    let u = get(s, b"updateMods").filter(|_| does == Does::Update);
+    let fine = !opt_bool(s, "multi", false)
+        && get(s, b"collation").is_none()
+        && cmd::statement(if does == Does::Update { "update" } else { "delete" }, &x).is_ok()
+        && u.is_none_or(|u| u.t == DOC && Update::parse(&u, get(s, b"arrayFilters")).is_ok());
+    fine.then_some(x)
 }
 /// The same for neighbouring inserts into one collection.
 fn spread(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &mut Results) -> Res<()> {
     let docs: Vec<&[u8]> = ops.iter().map(|x| x.2).collect();
-    let r = router::write(cx, ns, router::Act::Insert, &docs, from)?;
+    let r = router::write(cx, ns, router::Act::Insert, &docs, from, false)?;
     all.concern = all.concern.take().or(r.concern);
     let mut errors = r.errors.into_iter().peekable();
     for i in from..from + ops.len() {
