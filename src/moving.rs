@@ -666,7 +666,7 @@ pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -
             }),
             LONG,
         )?;
-        let now: Vec<V> = get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).filter(|e| opt_str(e.v, "name") != Some("_id_")).map(|e| V::new(DOC, e.v)).collect();
+        let now: Vec<V> = get(opt_doc(&list, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).filter(|e| opt_str(e.v, "name") != Some("_id_")).map(|e| V::own(DOC, crate::index::to_copy(e.v))).collect();
         let only = |a: &[V], b: &[V]| -> Vec<V> { a.iter().filter(|x| !b.iter().any(|y| x.b == y.b)).map(|x| V::new(DOC, &x.b)).collect() };
         let (old, new_ones) = (only(&had, &now), only(&now, &had));
         if old.is_empty() && new_ones.is_empty() {
