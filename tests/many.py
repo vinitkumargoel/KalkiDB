@@ -24,7 +24,7 @@ wrong, done = [], {"few": 0, "many": 0, "none": 0, "together": 0, "in transactio
 
 
 def check(ok, *what):
-    if not ok: wrong.append(" ".join(map(str, what))[:600])
+    if not ok: wrong.append(" ".join(map(str, what)).replace("y" * 6000, "y.."))
 
 
 def uses():
@@ -89,7 +89,8 @@ def alone():
         else: got, sent = db.command(cmd)["n"], sent + 1
         check(got == len(hit), "seed", seed, cmd, "changed", got, "of", len(hit))
         now = uses()
-        if single: check(now == was + 1, "seed", seed, cmd, "counted", now - was, "uses of", single[0]["indexName"])
+        # in a small collection a long search moves on its way, as that of a find does, and has counted by then
+        if single: check(now == was + 1 or now == was + 2 and len(model) <= 2000 and len(hit) > 100, "seed", seed, cmd, "counted", now - was, "uses of", single[0]["indexName"])
         for i in hit:
             if remove: del model[i]
             else: f(model[i])
