@@ -7,6 +7,7 @@ use crate::js_lib::{self, Class, Spec};
 use crate::js_num;
 use crate::js_parse::{Bin, Text};
 use crate::js_run::Frame;
+use crate::js_text::Subject;
 use crate::work::{self, Mem};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -269,13 +270,21 @@ pub struct Obj {
     pub flags: u8,
     pub kind: Kind,
     pub props: Vec<Prop>,
-    find: Option<Box<HashMap<Key, u32>>>,
+    find: Option<Box<Index>>,
 }
+/// Where the properties of an object with many are.
+struct Index {
+    at: HashMap<Key, u32>,
+    /// How many places of deleted properties are still in the list.
+    gaps: usize,
+}
+/// What such a place has for a name. No property is called that.
+const GAP: Key = Key(INDEX - 1);
 impl Obj {
     #[inline]
     pub fn find(&self, k: Key) -> Option<usize> {
         match &self.find {
-            Some(f) => f.get(&k).map(|i| *i as usize),
+            Some(f) => f.at.get(&k).map(|i| *i as usize),
             None => self.props.iter().position(|p| p.key == k),
         }
     }
@@ -283,18 +292,36 @@ impl Obj {
         self.props.push(p);
         let n = self.props.len();
         if let Some(f) = &mut self.find {
-            f.insert(p.key, n as u32 - 1);
+            f.at.insert(p.key, n as u32 - 1);
         } else if n > 12 {
             self.index();
         }
     }
     fn index(&mut self) {
-        self.find = (self.props.len() > 12).then(|| Box::new(self.props.iter().enumerate().rev().map(|(i, p)| (p.key, i as u32)).collect()));
+        if self.find.as_ref().is_some_and(|f| f.gaps > 0) {
+            self.props.retain(|p| p.key != GAP);
+        }
+        self.find = (self.props.len() > 12).then(|| Box::new(Index { at: self.props.iter().enumerate().rev().map(|(i, p)| (p.key, i as u32)).collect(), gaps: 0 }));
     }
     fn remove(&mut self, i: usize) {
-        self.props.remove(i);
-        if self.find.is_some() {
-            self.index();
+        match &mut self.find {
+            // moving up the rest for each of many would take long, so that is done when half are gone. A stored document
+            // can have a name twice: then the second one shows now
+            Some(f) if f.at.len() + f.gaps == self.props.len() => {
+                f.at.remove(&self.props[i].key);
+                f.gaps += 1;
+                self.props[i] = Prop { key: GAP, flags: 0, val: Hole };
+                if f.at.len() <= 12 || f.gaps > f.at.len() {
+                    self.index();
+                }
+            }
+            f => {
+                let many = f.is_some();
+                self.props.remove(i);
+                if many {
+                    self.index();
+                }
+            }
         }
     }
 }
@@ -316,13 +343,71 @@ pub const TICKS: u32 = 4096;
 /// How long one call may take when the command has no limit of its own.
 const LONGEST: Duration = Duration::from_secs(60);
 
+/// Which places of a list are free, and which hold something that stays between calls.
+#[derive(Default)]
+struct Slots {
+    free: Vec<Id>,
+    /// The first so many of `free` are, the rest were handed out since the last sweep.
+    left: usize,
+    kept: Vec<Id>,
+    /// How long the list was after the last sweep, if every place in it was free or in `kept` then, or 0.
+    known: usize,
+}
+impl Slots {
+    #[inline]
+    fn take(&mut self) -> Option<Id> {
+        self.left = self.left.checked_sub(1)?;
+        Some(self.free[self.left])
+    }
+    /// Empties what need not stay, and leaves the rest in `kept`. After a call this looks only at what the call was given:
+    /// one large document can leave many free places in front of something that is kept.
+    fn sweep<T>(&mut self, list: &mut Vec<T>, marked: bool, stays: impl Fn(&T) -> bool, empty: impl Fn(&mut T)) {
+        if marked || self.known == 0 {
+            *self = Slots { free: std::mem::take(&mut self.free), ..Default::default() };
+            self.free.clear();
+        }
+        while list.len() > self.known && !stays(&list[list.len() - 1]) {
+            list.pop();
+        }
+        let (from, mut n) = (self.left, self.left);
+        for at in from..self.free.len() {
+            let i = self.free[at];
+            if stays(&list[i as usize]) {
+                self.kept.push(i);
+            } else {
+                empty(&mut list[i as usize]);
+                self.free[n] = i;
+                n += 1;
+            }
+        }
+        self.free.truncate(n);
+        for (i, x) in list.iter_mut().enumerate().skip(self.known) {
+            if stays(x) {
+                self.kept.push(i as u32);
+            } else {
+                empty(x);
+                self.free.push(i as u32);
+            }
+        }
+        self.left = self.free.len();
+        // what a collection in the middle of a call leaves need not stay when the call ends
+        self.known = if marked { 0 } else { list.len() };
+        debug_assert!({
+            let mut seen = vec![0; list.len()];
+            self.free.iter().for_each(|i| seen[*i as usize] += 1);
+            self.kept.iter().for_each(|i| seen[*i as usize] += 2);
+            list.iter().zip(seen).all(|(x, n)| n == 1 + stays(x) as u8)
+        });
+    }
+}
+
 /// The state scripts of one query run in. Kept between documents, because global variables are.
 #[derive(Default)]
 pub struct Vm {
     pub objs: Vec<Obj>,
-    free_objs: Vec<Id>,
+    free_objs: Slots,
     strs: Vec<StrSlot>,
-    free_strs: Vec<Id>,
+    free_strs: Slots,
     pub cells: Vec<Val>,
     cell_marks: Vec<bool>,
     free_cells: Vec<Id>,
@@ -368,6 +453,8 @@ pub struct Vm {
     /// The document of a $where.
     pub doc: Val,
     pub regexes: HashMap<(Box<str>, Box<str>), Arc<crate::regex::Regex>>,
+    /// The text a pattern was last used on. Goes when strings are freed, as their numbers are used again.
+    pub subject: Option<(Id, Subject)>,
     /// Arrays that are being joined, and where Math.random stands.
     pub joining: Vec<Id>,
     pub random: u64,
@@ -426,7 +513,7 @@ impl Vm {
     pub fn make(&mut self, kind: Kind, proto: Id) -> R<Id> {
         self.grow(size_of::<Obj>() + 16)?;
         let o = Obj { proto, flags: 0, kind, props: vec![], find: None };
-        let id = match self.free_objs.pop() {
+        let id = match self.free_objs.take() {
             Some(i) => {
                 self.objs[i as usize] = o;
                 i
@@ -447,7 +534,7 @@ impl Vm {
     }
     fn string_slot(&mut self, s: Chars) -> Id {
         let s = StrSlot { s, keep: false, mark: false };
-        let id = match self.free_strs.pop() {
+        let id = match self.free_strs.take() {
             Some(i) => {
                 self.strs[i as usize] = s;
                 i
@@ -566,46 +653,39 @@ impl Vm {
     pub fn sweep(&mut self, marked: bool) {
         let stay = if marked { KEEP | MARK } else { KEEP };
         self.bytes = self.held + self.jobs.len() * JOB;
-        self.free_objs.clear();
-        while self.objs.last().is_some_and(|o| o.flags & stay == 0) {
-            self.objs.pop();
-        }
-        for (i, o) in self.objs.iter_mut().enumerate() {
-            if o.flags & stay == 0 {
+        self.subject = None;
+        self.free_objs.sweep(
+            &mut self.objs,
+            marked,
+            |o| o.flags & stay != 0,
+            |o| {
                 if o.flags & FREE == 0 {
                     *o = Obj { proto: 0, flags: FREE, kind: Kind::Plain, props: vec![], find: None };
                 }
-                self.free_objs.push(i as u32);
-                continue;
-            }
+            },
+        );
+        let mut shared = HashSet::new();
+        for i in &self.free_objs.kept {
+            let o = &mut self.objs[*i as usize];
             o.flags &= !MARK;
             self.bytes += size_of::<Obj>() + 16 + o.props.capacity() * size_of::<Prop>();
             self.bytes += match &o.kind {
                 Kind::Array(a) => a.capacity() * size_of::<Val>(),
                 Kind::Map(t) | Kind::Set(t) => t.list.capacity() * 80 + t.bytes,
-                Kind::Bson(b) => {
-                    if let Src::Own(b) = &b.src {
-                        b.len()
-                    } else {
-                        0
-                    }
-                }
+                // all objects of a document can be in the same bytes, which count once
+                Kind::Bson(b) => match &b.src {
+                    Src::Own(b) if Arc::strong_count(b) == 1 || shared.insert(b.as_ptr()) => b.len(),
+                    _ => 0,
+                },
                 Kind::Mongo(_, b) => b.len(),
                 Kind::Gen(g) => g.stack.capacity() * size_of::<Val>(),
                 Kind::Func(_) => 96,
                 _ => 0,
             };
         }
-        self.free_strs.clear();
-        while self.strs.last().is_some_and(|s| !(s.keep || marked && s.mark)) {
-            self.strs.pop();
-        }
-        for (i, s) in self.strs.iter_mut().enumerate() {
-            if !(s.keep || marked && s.mark) {
-                s.s = Chars::Flat(Text::A(Box::new([])));
-                self.free_strs.push(i as u32);
-                continue;
-            }
+        self.free_strs.sweep(&mut self.strs, marked, |s| s.keep || marked && s.mark, |s| s.s = Chars::Flat(Text::A(Box::new([]))));
+        for i in &self.free_strs.kept {
+            let s = &mut self.strs[*i as usize];
             s.mark = false;
             self.bytes += 48
                 + match &s.s {
@@ -613,6 +693,9 @@ impl Vm {
                     Chars::Flat(Text::W(b)) => b.len() * 2,
                     _ => 0,
                 };
+        }
+        if marked {
+            (self.free_objs.kept, self.free_strs.kept) = (vec![], vec![]);
         }
         self.free_cells.clear();
         if marked {
