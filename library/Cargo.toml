@@ -5,6 +5,7 @@ description = "SandpiperDB inside an application, for languages that can call C"
 license = "Apache-2.0"
 repository = "https://github.com/vinitkumargoel/sandpiperdb"
 edition = "2024"
+build = "../build.rs"
 
 [lib]
 # libsandpiperdb.so and libsandpiperdb.a, from the source of the server

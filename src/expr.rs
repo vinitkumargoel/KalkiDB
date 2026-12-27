@@ -142,6 +142,10 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
 pub fn set_cluster_time(ts: u64) {
     CLUSTER.set(ts);
 }
+/// That time, for another thread that works for the command.
+pub fn cluster_time() -> u64 {
+    CLUSTER.get()
+}
 pub fn set_roles(v: Option<Arc<V<'static>>>) {
     ROLES.set(v);
 }
@@ -241,7 +245,7 @@ pub fn now() -> i64 {
     NOW.get()
 }
 pub fn random_u64() -> u64 {
-    work::vary();
+    work::chance();
     let mut x = RND.get();
     if x == 0 {
         // SAFETY: fills our own 8 bytes.
@@ -524,14 +528,29 @@ pub fn merge(a: &[u8], b: &[u8]) -> Vec<u8> {
     o
 }
 
+thread_local! {
+    /// The bytes of the constants that a command has worked out so far, and which command that is.
+    static SETTLED: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
 impl Ex {
     pub fn constant(&self) -> Option<El<'_>> {
         if let Ex::Const(v) = self { Some(v.el()) } else { None }
     }
     /// Works out an expression that needs no document. If that fails it stays as it is, to fail for each document.
     pub fn settled(self) -> Ex {
+        // values that take little to write down can be large: only so much is worked out before a command begins
+        const MANY: usize = 64 << 20;
+        let now = crate::work::serial();
+        let (cmd, sum) = SETTLED.get();
+        let sum = if cmd == now { sum } else { 0 };
+        if sum > MANY {
+            return self;
+        }
         match self.run(EMPTY) {
-            Ok(v) => Ex::Const(v),
+            Ok(v) => {
+                SETTLED.set((now, sum + v.b.len()));
+                Ex::Const(v)
+            }
             Err(e) => {
                 failed(e);
                 self
@@ -697,6 +716,10 @@ impl Ex {
             Ex::Call(f) => f.args.iter().collect(),
             Ex::Js(f) => f.args().into_iter().flatten().collect(),
         }
+    }
+    /// Is there JavaScript in it?
+    pub fn scripts(&self) -> bool {
+        matches!(self, Ex::Js(_)) || self.parts().into_iter().any(Ex::scripts)
     }
     /// Replaces variables with fixed values, before a sub-pipeline runs.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {

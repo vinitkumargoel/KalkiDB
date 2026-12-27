@@ -150,6 +150,7 @@ struct At {
     key: Vec<u8>, // last key read in it
     rid: u32,     // record of a scan: the next one in a snapshot, else the last one
     begun: bool,
+    span: Option<plan::Range>, // the keys being read, where an index is read in hops
 }
 /// Reading a snapshot: records given so far, and at the end those whose newest version is not the one to see.
 #[derive(Default)]
@@ -188,6 +189,8 @@ pub struct Scan {
     by_id: bool,
     /// Will the documents be put in another order?
     sorts: bool,
+    /// Where a scan of the whole collection ends, if not with the collection.
+    end: usize,
     /// What a $text has found.
     hits: Option<Box<Hits>>,
     asked: Asked,
@@ -221,7 +224,7 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), hits: None, asked: Asked::default(), most: CHUNK }
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK }
     }
     /// The filter for documents found before: a $text need not be evaluated again as long as nothing has changed.
     fn again<'a>(&'a self, d: &Data, run: &Run, m: &'a M) -> &'a M {
@@ -272,7 +275,8 @@ impl Scan {
                     if let Some(h) = &mut self.hits {
                         h.note(rid, run.score);
                     }
-                    if !f(rid, doc, run)? {
+                    let doc = like_key(d, &self.access, self.nulls, doc);
+                    if !f(rid, &doc, run)? {
                         return Ok(false);
                     }
                 }
@@ -427,7 +431,7 @@ impl Scan {
                 Access::Scan { back } if !d.ids.up && !self.tail => {
                     // at.rid is the record looked at last
                     const AHEAD: usize = 8;
-                    let (ids, end) = (&d.ids, d.ids.len() as i64);
+                    let (ids, end) = (&d.ids, d.ids.len().min(self.end) as i64);
                     let step = if *back { -1 } else { 1 };
                     let mut place = if at.begun { ids.place(at.rid) as i64 + step } else if *back { end - 1 } else { 0 };
                     let just = m.just();
@@ -500,7 +504,9 @@ impl Scan {
                             (at.begun, at.rid) = (true, rid);
                         }
                         let Some(off) = off else {
-                            left -= (rid % 16 == 0) as i64;
+                            // In a capped collection the position is always a document's. A pause amid what was removed would
+                            // begin there again, for ever if this took long enough.
+                            left -= (!ids.up && rid % 16 == 0) as i64;
                             continue;
                         };
                         let units = (work::done() - from) / 4000;
@@ -516,16 +522,32 @@ impl Scan {
                         }
                     }
                 }
-                Access::Index { name, ranges, back, covered, on_key, .. } => {
+                Access::Index { name, ranges, skip, back, covered, on_key, .. } => {
                     let Some(ix) = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name) else {
                         return err(KILLED, format!("query plan killed :: index '{name}' dropped"));
                     };
-                    let Some((lo, hi)) = (if *back { ranges.len().checked_sub(at.n + 1).map(|i| &ranges[i]) } else { ranges.get(at.n) }) else {
+                    if *skip > 0 && !at.begun {
+                        at.span = ix.hop(*skip, ranges, at.span.as_ref(), *back);
+                        if at.span.as_ref().is_some_and(|(lo, hi)| lo >= hi) {
+                            run.keys += 1;
+                            left -= 1;
+                            continue;
+                        }
+                    }
+                    let Some((lo, hi)) = (if *skip > 0 {
+                        at.span.as_ref()
+                    } else if *back { ranges.len().checked_sub(at.n + 1).map(|i| &ranges[i]) } else { ranges.get(at.n) }) else {
                         self.branch += 1;
                         *at = At::default();
                         continue;
                     };
                     let t = &ix.tree;
+                    if at.begun && !d.loose && d.by_id.as_deref().is_some_and(|i| std::ptr::eq(i, ix)) {
+                        // The document may have been deleted and stored again since the last batch, under another record id.
+                        // Nobody wants to see it twice.
+                        let n = at.key.len() - 4;
+                        at.key[n..].fill(if *back { 0 } else { 255 });
+                    }
                     let mut p = match (at.begun, *back) {
                         (false, false) => t.seek(lo),
                         (false, true) => t.seek_back(hi),
@@ -627,7 +649,7 @@ impl Scan {
                         let units = (work::done() - from) / 4000;
                         left -= per + units - paid;
                         paid = units;
-                        let mut go = true;
+                        let (mut go, mut untold) = (true, false);
                         let read = parts.as_ref().map_or(Entry::Unknown, |p| p.read(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake));
                         if read == Entry::Out {
                             work::check()?;
@@ -638,19 +660,18 @@ impl Scan {
                         } else if *covered && nulls && matches!(ix.def.kind, crate::spec::Kind::Plain) {
                             fake.clear();
                             // MongoDB can take all of it from the key, so this does not count as looking at the document
-                            if !from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake) {
-                                return err(KILLED, "query plan killed :: the index no longer covers the query");
-                            }
-                            go = give(rid, &fake, run, &mut self.seen, None)?;
+                            let made = from_key(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake);
+                            go = give(rid, if made { &fake } else { d.doc(log, rid).unwrap() }, run, &mut self.seen, None)?;
                         } else if *covered || on_key.is_some() {
                             fake.clear();
                             let s = fake.begin();
-                            let mut o = 0;
+                            let (mut o, mut told) = (0, true);
                             for (n, (path, desc)) in ix.def.key.iter().enumerate() {
                                 let from = fake.len();
                                 let Some((used, missing)) = ix.readable(n, nulls).and_then(|(num, missing)| Some((decode(&buf[o..], *desc, num, path.s.as_bytes(), &mut fake)?, missing))) else {
-                                    // a value keys cannot give back arrived after planning
-                                    return err(KILLED, "query plan killed :: the index no longer covers the query");
+                                    // a value keys cannot give back arrived after planning: the document has it
+                                    told = false;
+                                    break;
                                 };
                                 o += used;
                                 if missing && !nulls && fake[from] == NULL {
@@ -658,11 +679,16 @@ impl Scan {
                                 }
                             }
                             fake.end(s);
+                            untold = !told;
+                            if *covered && untold {
+                                fake.clear();
+                                fake.extend_from_slice(d.doc(log, rid).unwrap());
+                            }
                             if *covered {
                                 go = give(rid, &fake, run, &mut self.seen, None)?;
                             }
                         }
-                        if !*covered && on_key.as_ref().is_none_or(|m| m.matches(&fake)) {
+                        if !*covered && on_key.as_ref().is_none_or(|m| untold || m.matches(&fake)) {
                             run.docs += 1;
                             go = give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen, Some((ix, &buf[..buf.len() - 4])))?;
                         }
@@ -766,6 +792,23 @@ fn nest(s: usize, o: &mut Vec<u8>) {
     let paths: Vec<(Vec<&[u8]>, El)> = iter(&flat).map(|e| (e.key.split(|b| *b == b'.').collect(), e)).collect();
     gather(&paths, 0, o);
 }
+/// What a covered query shows of a document that it had to read in an older version: the same as of the others.
+fn like_key<'a>(d: &Data, access: &[Access], nulls: bool, doc: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    let ix = access.iter().find_map(|a| match a {
+        Access::Index { name, covered: true, .. } if nulls => d.idx.iter().find(|i| i.def.name == *name && matches!(i.def.kind, crate::spec::Kind::Plain)),
+        _ => None,
+    });
+    let mut o = vec![];
+    if let Some(ix) = ix
+        && let Ok(k) = ix.keys(doc)
+        && let [key] = &k.v[..]
+        && !k.multikey
+        && from_key(ix, key, &mut || doc, &mut o)
+    {
+        return o.into();
+    }
+    doc.into()
+}
 /// The document that a key makes up, where missing fields are null and paths are put back into documents. Its fields are in
 /// the order of the index, as in MongoDB.
 fn from_key<'a>(ix: &Index, key: &[u8], doc: &mut dyn FnMut() -> &'a [u8], o: &mut Vec<u8>) -> bool {
@@ -864,9 +907,13 @@ fn key_met(d: &Data, q: &Query, a: &[Access], doc: &[u8]) -> Vec<u8> {
     a.iter()
         .find_map(|a| match a {
             Access::Ids(_) => Some(only_id(doc)),
-            Access::Index { name, ranges, .. } => {
+            Access::Index { name, ranges, skip, .. } => {
                 let i = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name)?;
-                let k = i.keys(doc).ok()?.v.into_iter().find(|k| ranges.iter().any(|(lo, hi)| k >= lo && k < hi))?;
+                let k = i.keys(doc).ok()?.v.into_iter().find(|k| {
+                    // here without a record id at its end
+                    let from = if *skip > 0 { i.first_fields(&[&k[..], &[0; 4]].concat(), *skip).unwrap_or(0) } else { 0 };
+                    ranges.iter().any(|(lo, hi)| k[from..] >= lo[..] && k[from..] < hi[..])
+                })?;
                 i.def.values_of(doc, &k)
             }
             _ => None,
@@ -908,7 +955,7 @@ fn make_plan(db: &Db, c: &Coll, q: &Query, run: &mut Run) -> Res<Plan> {
     loop {
         let d = c.look()?;
         let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: q.bounds.as_deref(), scored: q.asks & meta::TEXT != 0 };
+        let w = Want { filter: &q.filter, sort: &q.sort, limit: if q.limit > 0 { q.limit.saturating_add(q.skip) } else { 0 }, hint: hint.as_ref(), fields: q.fields.as_deref(), only: only.as_ref().map(|o| &o.0[..]), nulls: q.nulls, bounds: q.bounds.as_deref(), scored: q.asks & meta::TEXT != 0, skips: true };
         match plan::choose(&d, &w)? {
             // settings that no plan can follow are passed over
             Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) && only.as_ref().is_some_and(|o| o.1 && !o.0.iter().any(|v| get(&v.b, b"$natural").is_some())) => only = None,
@@ -1095,7 +1142,9 @@ struct Rings {
 impl Rings {
     fn new(q: &Query, before: Vec<Vec<u8>>, access: Access) -> Option<Box<Rings>> {
         let near = q.filter.near()?.clone();
-        Some(Box::new(Rings { near, rest: q.filter.without_near(), before, access, scan: None, seen: None, read: vec![], far: -1.0, gave: 0, wait: vec![], ver: None }))
+        let mut rest = q.filter.without_near();
+        rest.quick_first();
+        Some(Box::new(Rings { near, rest, before, access, scan: None, seen: None, read: vec![], far: -1.0, gave: 0, wait: vec![], ver: None }))
     }
     /// The first circle: about as wide as the smallest cell around the centre with enough keys.
     fn first(&self, i: &Index, g: &Geo, want: i64) -> Option<f64> {
@@ -1215,6 +1264,8 @@ pub struct Cursor {
     pub c: Arc<Coll>,
     pub q: Query,
     pub plan: Plan,
+    /// The query's filter with quick tests first, where that is another order.
+    quick: Option<M>,
     scan: Scan,
     /// A $near that has not looked at all of its index yet.
     rings: Option<Box<Rings>>,
@@ -1239,21 +1290,32 @@ impl Cursor {
     pub fn whole(c: Arc<Coll>) -> Cursor {
         let (q, access) = (Query::default(), Access::Scan { back: false });
         let plan = Plan::new(access.clone(), true);
-        Cursor { scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false }
+        Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false }
     }
     /// The query of a $lookup, which may know already where to look in place of a scan.
     pub fn joined(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run, join: Option<&mut Join>) -> Res<Cursor> {
         aim(&c, &mut q.filter)?;
-        let plan = make_plan(db, &c, &q, run)?;
-        let mut cu = Cursor { scan: Scan::new(plan.access.clone(), &q), rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false };
+        let mut plan = make_plan(db, &c, &q, run)?;
+        let only = join.map(|j| j.pick(db, &c, &q, &plan, run)).transpose()?.flatten();
+        let mut scan = Scan::new(plan.access.clone(), &q);
+        if let Some(v) = only {
+            if !matches!(plan.access, Access::Scan { .. }) {
+                plan = Plan { access: Access::Scan { back: false }, sorted: false, lead: None, ..plan };
+            }
+            (plan.other, scan) = (None, Scan::new(Access::Records(v), &q));
+        }
+        // not for documents by _id, which are few
+        let quick = (!matches!(plan.access, Access::Ids(_)) && q.filter.waits()).then(|| {
+            let mut m = q.filter.clone();
+            m.quick_first();
+            m
+        });
+        let mut cu = Cursor { quick, scan, rids: false, skip: q.skip, left: if q.limit > 0 { q.limit } else { -1 }, c, q, plan, rings: None, list: None, more: false, ver: None, done: false };
         if let Some(other) = cu.plan.other.take() {
             cu.attempt(db, run, *other)?;
             if cu.list.is_some() {
                 return Ok(cu);
             }
-        }
-        if let Some(v) = join.map(|j| j.pick(db, &cu.c, &cu.q, &cu.plan, run)).transpose()?.flatten() {
-            cu.scan.access = vec![Access::Records(v)];
         }
         if cu.q.sort.is_empty() && run.view.is_some() && cu.q.filter.near().is_some() {
             cu.sort(db, run, None)?;
@@ -1289,7 +1351,7 @@ impl Cursor {
             same &= self.ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
             self.scan.most = CHUNK.min((most as u64 + keys - run.keys) as i64);
-            go = self.scan.step(&c, &d, &db.log, &self.q.filter, run, &mut |rid, _, _| {
+            go = self.scan.step(&c, &d, &db.log, self.quick.as_ref().unwrap_or(&self.q.filter), run, &mut |rid, _, _| {
                 list.push(rid);
                 Ok(list.len() < top)
             })?;
@@ -1319,6 +1381,29 @@ impl Cursor {
         used(&*c.look()?, &self.plan.access);
         Ok(())
     }
+    /// How many places there are to look at, if it is going to read a whole collection in the order of the records and nothing
+    /// else: then parts of it can be read at the same time, see `only`.
+    pub fn places(&self, run: &Run) -> Res<Option<usize>> {
+        let Cursor { scan, list, rings, skip, left, rids, .. } = self;
+        let plain = matches!(scan.access[..], [Access::Scan { back: false }]) && list.is_none() && rings.is_none() && !scan.tail && !scan.keys && !scan.sorts;
+        let fresh = !scan.at.begun && !matches!(scan.access[..], [Access::Records(_)]) && scan.branch == 0 && !scan.done && !self.done;
+        let all = *skip == 0 && *left == -1 && !rids && !self.tells();
+        if plain && fresh && all && run.view.is_none() && self.c.capped.is_none() { Ok(Some(self.c.look()?.ids.len())) } else { Ok(None) }
+    }
+    /// Another one that finds the same, for another thread.
+    pub fn again(&self) -> Cursor {
+        let q = Query { filter: self.q.filter.clone(), ..Query::default() };
+        Cursor { quick: self.quick.clone(), scan: Scan::new(Access::Scan { back: false }, &q), rids: false, skip: 0, left: -1, c: self.c.clone(), q, plan: self.plan.clone(), rings: None, list: None, more: false, ver: None, done: false }
+    }
+    /// Has it read these places next, and then end. False: the collection ends before them.
+    pub fn only(&mut self, from: usize, to: usize) -> Res<bool> {
+        if from >= self.c.look()?.ids.len() {
+            return Ok(false);
+        }
+        let at = if from == 0 { At::default() } else { At { begun: true, rid: from as u32 - 1, ..At::default() } };
+        (self.scan.at, self.scan.end, self.scan.branch, self.scan.done, self.done) = (at, to, 0, false, false);
+        Ok(true)
+    }
     /// Stays open at the end, for the documents that come later. An empty collection has no end to wait at.
     pub fn follow(&mut self) -> Res<()> {
         let ids = &self.c.look()?.ids;
@@ -1347,10 +1432,11 @@ impl Cursor {
         if self.plan.sorted && clean && top <= 1000 {
             // the few that are asked for, all under this one lock
             let mut list = vec![];
-            let Cursor { scan, q, .. } = self;
+            let Cursor { scan, q, quick, .. } = self;
+            let m = quick.as_ref().unwrap_or(&q.filter);
             let mut go = true;
             while go && !scan.done {
-                go = scan.walk(&d, &db.log, &q.filter, run, &mut |rid, _, _| {
+                go = scan.walk(&d, &db.log, m, run, &mut |rid, _, _| {
                     list.push(rid);
                     Ok((list.len() as i64) < top)
                 })?;
@@ -1391,11 +1477,15 @@ impl Cursor {
         let spill = |runs: &mut Option<Runs>, v: &mut Vec<(Box<[u8]>, u32)>, size: usize| {
             v.sort_unstable();
             Runs::add(runs, &db.log, size, v.iter().map(|(k, rid)| (&k[..], *rid as u64, &[][..])))?;
-            v.clear();
+            *v = vec![];
             Ok::<_, Err>(())
         };
-        let Cursor { scan, q, c, ver, .. } = self;
+        let Cursor { scan, q, quick, c, ver, .. } = self;
+        let m = quick.as_ref().unwrap_or(&q.filter);
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
+        if run.on_disk {
+            held.share();
+        }
         let mut same = true;
         let keys = std::mem::take(&mut scan.keys); // the order is that of the documents
         let (mut met, mut edge, mut go) = (0, None, true);
@@ -1403,7 +1493,7 @@ impl Cursor {
             let d = c.look()?;
             same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
             let looked = run.docs + run.keys;
-            go = scan.step(c, &d, &db.log, &q.filter, run, &mut |rid, doc, run| {
+            go = scan.step(c, &d, &db.log, m, run, &mut |rid, doc, run| {
                 k.clear();
                 met += 1;
                 if let Some(n) = lead.filter(|_| met >= top) {
@@ -1439,11 +1529,14 @@ impl Cursor {
                 Ok(true)
             })?;
             drop(d);
-            if mem > most && run.on_disk {
-                run.heavy()?;
-                spill(&mut runs, &mut v, mem)?;
-                mem = 0;
-                held.set(room(&v))?;
+            if run.on_disk {
+                held.set(mem.max(room(&v)))?;
+                if held.full(most) {
+                    run.heavy()?;
+                    spill(&mut runs, &mut v, mem)?;
+                    mem = 0;
+                    held.set(0)?;
+                }
             }
             run.tick((run.docs + run.keys - looked) as i64)?;
         }
@@ -1457,6 +1550,9 @@ impl Cursor {
             drop(v);
             let (runs, mut list) = (runs.unwrap(), vec![]);
             run.spills += runs.count();
+            // the list takes far less than the indexes do, so it must not fail either
+            held = crate::work::Mem::default();
+            held.share();
             runs.merge(&mut |rid, _| {
                 list.push(rid as u32);
                 if list.len() % 65536 == 0 {
@@ -1466,6 +1562,7 @@ impl Cursor {
             })?;
             list
         } else {
+            held.settle();
             v.sort_unstable();
             v.truncate(top);
             v.into_iter().map(|x| x.1).collect()
@@ -1487,7 +1584,8 @@ impl Cursor {
             let looked = run.docs + run.keys;
             let c = self.c.clone();
             let d = c.look()?;
-            let Cursor { skip, left, q, scan, list, ver, .. } = self;
+            let Cursor { skip, left, q, quick, scan, list, ver, .. } = self;
+            let m = quick.as_ref().unwrap_or(&q.filter);
             let same = *ver == Some(d.ver);
             let index = (q.asks & crate::meta::INDEX != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
             let (q, met) = (&*q, index.as_ref().map(|a| (&*d, &a[..])));
@@ -1534,7 +1632,8 @@ impl Cursor {
                         work::spend(1)?;
                         let met = if q.keys { key_met(&d, q, &scan.access, doc) } else { vec![] };
                         run.score = scan.hits.as_ref().and_then(|h| h.score(rid));
-                        if (same || matches(scan.again(&d, run, &q.filter), doc)?) && !take(rid, doc, if q.keys { &met } else { doc }, run)? {
+                        let shown = if q.keys { met.into() } else { like_key(&d, &scan.access, q.nulls, doc) };
+                        if (same || matches(scan.again(&d, run, m), doc)?) && !take(rid, doc, &shown, run)? {
                             go = false;
                             break;
                         }
@@ -1546,7 +1645,7 @@ impl Cursor {
                 }
             } else {
                 scan.dry = false;
-                go = scan.step(&c, &d, &db.log, &q.filter, run, &mut |rid, doc, run| take(rid, doc, doc, run))? && !scan.dry;
+                go = scan.step(&c, &d, &db.log, m, run, &mut |rid, doc, run| take(rid, doc, doc, run))? && !scan.dry;
                 if go && scan.done {
                     self.done = true;
                 }
@@ -1620,6 +1719,9 @@ impl<'a> Target<'a> {
     }
     pub fn insert(&mut self, doc: &[u8]) -> Res<u32> {
         self.open()?;
+        if self.view.is_some() {
+            work::grow()?; // nothing can be refused any more when it commits
+        }
         match self.view {
             None => self.d.insert(&self.db.log, self.c, doc),
             Some(v) => v.txn.as_ref().unwrap().insert(self.d, &self.db.log, self.c, v.snap.ts, doc),
@@ -1761,7 +1863,7 @@ fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f:
     run.changes += 1;
     Ok(Some(r))
 }
-fn matches(m: &M, doc: &[u8]) -> Res<bool> {
+pub fn matches(m: &M, doc: &[u8]) -> Res<bool> {
     if m.has_expr() {
         return m.check(doc);
     }
@@ -1849,7 +1951,7 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut 
     Ok(())
 }
 /// The records that match, in no order.
-fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
+pub fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
     let mut rids = vec![];
     loop {
         let q2 = Query { filter: q.filter.clone(), sort: vec![], hint: q.hint.clone(), ..Default::default() };
@@ -1939,7 +2041,7 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     // through the same index: one with gaps would otherwise see less than this does, and the upsert would never end
     let hint = q.hint.as_ref().and_then(|h| get(h, b""));
     let only = state::allowed(c, q, run);
-    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None, scored: false };
+    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None, scored: false, skips: true };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
         Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None, rivals: false, lead: None, other: None },
@@ -1966,7 +2068,7 @@ pub fn begin(run: &mut Run, body: &[u8]) {
 /// Gives the command this long from now on, if ms is not 0.
 pub fn limit(run: &mut Run, ms: i64) {
     if ms > 0 {
-        run.deadline = Some(Instant::now() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
+        run.deadline = Some(work::came() + std::time::Duration::from_millis(ms.min(i32::MAX as i64) as u64));
     }
     work::begin(!run.pooled(), run.deadline, run.killed.iter().chain(&run.gone).cloned().collect());
 }

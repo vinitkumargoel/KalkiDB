@@ -3,6 +3,8 @@
 //!
 //! The digest has the sizes and the arithmetic of MongoDB's, so that the estimates are the same.
 
+use crate::pack::{self, Unpack};
+
 /// The middle of the scale: about twice as many groups are kept at most.
 const HALF: f64 = 1000.0;
 /// Values that wait before they are merged into the groups.
@@ -57,6 +59,22 @@ impl Default for Digest {
     }
 }
 impl Digest {
+    /// Memory for its values, as `add` counts it.
+    pub fn held(&self) -> usize {
+        self.groups.len() * 16 + self.waiting.len() * 8
+    }
+    pub fn save(&self, o: &mut Vec<u8>) {
+        [self.n, self.low, self.high, self.groups.len(), self.waiting.len()].iter().for_each(|n| pack::num(o, *n as u64));
+        [self.min, self.max].iter().for_each(|x| pack::float(o, *x));
+        self.groups.iter().for_each(|g| [g.n, g.mean].iter().for_each(|x| pack::float(o, *x)));
+        self.waiting.iter().for_each(|x| pack::float(o, *x));
+    }
+    pub fn load(r: &mut Unpack) -> Digest {
+        let [n, low, high, groups, waiting] = std::array::from_fn(|_| r.num() as usize);
+        let (min, max) = (r.float(), r.float());
+        let groups = (0..groups).map(|_| Near { n: r.float(), mean: r.float() }).collect();
+        Digest { groups, waiting: (0..waiting).map(|_| r.float()).collect(), n, low, high, min, max }
+    }
     /// Takes in a value. Gives how much more memory that holds.
     pub fn add(&mut self, x: f64) -> isize {
         match x {

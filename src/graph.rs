@@ -315,7 +315,7 @@ impl Step for Graph {
     }
     fn each(&mut self, doc: &[u8], _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
         let Some(e) = env else { return Ok(true) };
-        crate::work::vary(); // nobody notes which collections it reads
+        crate::work::chance(); // nobody notes which collections it reads
         let found = self.walk(doc, e)?;
         let mut o = Vec::with_capacity(doc.len() + found.len() + 32);
         set_path(doc, &self.into.segs, Some(&El { t: ARRAY, key: b"", v: &found }), &mut o);

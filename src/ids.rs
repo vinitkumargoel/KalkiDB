@@ -2,8 +2,10 @@
 //!
 //! Every document has an entry in both, so their size decides what a collection costs in memory: about 9 bytes a document
 //! while its data lies together, 10 when it is spread out.
+use crate::work::Share;
 use crate::bson::*;
 use crate::log::{Log, prefetch};
+use std::collections::VecDeque;
 
 /// Record ids are below this.
 const LIMIT: u32 = crate::mvcc::FIRST_NEW;
@@ -395,7 +397,12 @@ pub struct Ids {
     skip: usize,
     /// The collection is capped.
     pub up: bool,
-    free: Vec<u32>,
+    /// Places given up and the second that happened, the oldest first.
+    free: VecDeque<(u32, u32)>,
+    /// The second of the newest removal.
+    last: u32,
+    /// How many places there were when the collection was last empty.
+    low: usize,
     /// Another member chose the record ids, so `free` has yet to be worked out.
     loose: bool,
     /// The page for each beginning of a hash, `depth` bits long. Pages that go by fewer bits are listed several times.
@@ -404,6 +411,9 @@ pub struct Ids {
     pages: Vec<Page>,
     pool: Pool,
     pub count: usize,
+    /// Documents added and removed since `share` was brought up to date.
+    steps: usize,
+    share: Share,
 }
 /// The part of a hash that is kept.
 #[inline(always)]
@@ -415,6 +425,10 @@ impl Ids {
     #[inline]
     pub fn len(&self) -> usize {
         self.loc.len
+    }
+    /// At most so many record ids have been used and are not now.
+    pub fn spare(&self) -> usize {
+        self.base as usize + self.len() - self.count
     }
     /// A record's place. Beyond len() when it has none.
     #[inline]
@@ -485,15 +499,20 @@ impl Ids {
     }
     /// The record id the next new document will get. Freed ids are reused only once they are plentiful, so that small
     /// collections list in insertion order. None: there are none left.
-    pub fn next_rid(&mut self) -> Option<u32> {
+    /// `at`: a transaction over several shards commits at this time, which may be before the newest changes here. An id given up
+    /// since then would stand for two documents at the times between, so it doesn't get one of those.
+    pub fn next_rid(&mut self, at: Option<u64>) -> Option<u32> {
         if self.loose && !self.up {
             self.loose = false;
-            self.free = (0..self.len()).rev().filter(|&p| self.loc.get(p).is_none()).map(|p| p as u32).collect();
+            self.free = (0..self.len()).filter(|&p| self.loc.get(p).is_none()).map(|p| (p as u32, self.last)).collect();
         }
-        match self.free.last() {
-            Some(&r) if self.free.len() > 1024 + self.count / 4 => Some(r),
-            _ => (self.len() < LIMIT as usize - 1).then(|| self.at(self.len() as i64)),
+        let second = at.map_or(u32::MAX, |t| (t >> 32) as u32);
+        match self.free.front() {
+            Some(&(r, gone)) if self.free.len() > 1024 + self.count / 4 && gone < second => return Some(r),
+            _ => {}
         }
+        let next = if self.last < second { self.len() } else { self.len().max(self.low) };
+        (next < LIMIT as usize - 1).then(|| self.at(next as i64))
     }
     /// How many more documents there is certainly room for.
     pub fn room(&self) -> usize {
@@ -547,12 +566,12 @@ impl Ids {
         let p = if p == self.len() {
             self.loc.resize(p + 1);
             p
-        } else if self.free.last() == Some(&rid) {
-            self.free.pop();
+        } else if self.free.front().is_some_and(|f| f.0 == rid) {
+            self.free.pop_front();
             p
         } else {
             self.loose = true;
-            self.free = vec![];
+            self.free = VecDeque::new();
             self.widen(rid)
         };
         self.loc.set(p, Some(off >> 3));
@@ -571,6 +590,16 @@ impl Ids {
         }
         let p = &mut self.pages[at];
         p.add(&mut self.pool, h & ((1 << p.bits().0) - 1), rid);
+        self.tally();
+    }
+    /// Adding up what the table holds takes a while, so that is done once it can have changed by a few percent.
+    #[inline]
+    fn tally(&mut self) {
+        self.steps += 1;
+        if self.steps > 1024.max(self.count / 64) {
+            self.steps = 0;
+            self.share.now(self.mem());
+        }
     }
     /// Splits the page for h. False: it has to grow instead.
     fn split(&mut self, at: usize, h: u64) -> bool {
@@ -595,19 +624,22 @@ impl Ids {
     pub fn moved(&mut self, rid: u32, off: u64) {
         self.loc.set(self.place(rid), Some(off >> 3));
     }
-    pub fn remove(&mut self, rid: u32, hash: u64) {
+    /// `ts`: when that happened, 0 if there are no such times here.
+    pub fn remove(&mut self, rid: u32, hash: u64, ts: u64) {
+        self.last = self.last.max((ts >> 32) as u32);
         let h = kept(hash);
         let at = self.page(h);
         let p = &mut self.pages[at];
         p.remove(&mut self.pool, h & ((1 << p.bits().0) - 1), rid);
         self.loc.set(self.place(rid), None);
         self.count -= 1;
+        self.tally();
         if self.count == 0 {
-            *self = if self.up { Ids { base: self.at(self.len() as i64), up: true, ..Ids::default() } } else { Ids::default() };
+            *self = if self.up { Ids { base: self.at(self.len() as i64), up: true, ..Ids::default() } } else { Ids { last: self.last, low: self.low.max(self.len()), ..Ids::default() } };
         } else if self.up {
             self.trim(1024);
         } else if !self.loose {
-            self.free.push(rid);
+            self.free.push_back((rid, self.last));
         }
     }
     /// Recovery: remembers where rid's newest version is, before any lookup table exists.
@@ -619,8 +651,8 @@ impl Ids {
         }
         old
     }
-    /// Recovery: builds the lookup tables once every record has been read.
-    pub fn recovered(&mut self, log: &Log, capped: bool) {
+    /// Recovery: every record has been read. Cuts off the places that nothing is at.
+    pub fn settle(&mut self, capped: bool) {
         self.up = capped;
         let mut n = self.len();
         while n > 0 && self.loc.get(n - 1).is_none() {
@@ -632,20 +664,103 @@ impl Ids {
         } else {
             self.loc.shift(std::mem::take(&mut self.base) as usize);
         }
+        self.count = self.there();
+    }
+    fn there(&self) -> usize {
+        (0..self.len()).filter(|&p| self.loc.get(p).is_some()).count()
+    }
+    /// Recovery: the lookup table of _ids, for join().
+    pub fn table(&self, log: &Log) -> Ids {
+        let mut t = Ids::default();
         for rid in self.all() {
             if let Some(o) = self.off(rid.saturating_add(8)) {
                 log.soon(o);
             }
             match self.off(rid) {
-                Some(off) => self.link(rid, get(log.rec(off).data, b"_id").map_or(0, |e| e.hash())),
-                None if capped => {}
-                None => self.free.push(rid),
+                Some(off) => t.relink(log, rid, off),
+                None if self.up => {}
+                None => t.free.push_back((rid, 0)),
             }
         }
+        t
+    }
+    /// Recovery: takes over what table() made.
+    pub fn join(&mut self, t: Ids) {
+        debug_assert_eq!(self.count, t.count);
+        (self.free, self.dir, self.depth, self.pages, self.pool, self.count) = (t.free, t.dir, t.depth, t.pages, t.pool, t.count);
+        self.steps = 0;
+        self.share.now(self.mem());
+    }
+    fn relink(&mut self, log: &Log, rid: u32, off: u64) {
+        self.link(rid, get(log.rec(off).data, b"_id").map_or(0, |e| e.hash()));
+    }
+    /// Recovery, after settle(): begins with empty tables of the right size for `n` documents. Then come entry() for those whose
+    /// hashes were saved, in the order of listing(), and end().
+    pub fn begin(&mut self, n: usize) {
+        let mut depth = 0;
+        while n >> depth > FULL * 2 / 3 && depth < DEEPEST {
+            depth += 1;
+        }
+        let most = if self.base as usize + self.len() > LIMIT as usize { LIMIT } else { self.base + self.len() as u32 };
+        let mut width = 5;
+        while (most as u64) >> Page::new(depth as u8, width).bits().1 != 0 {
+            width += 1;
+        }
+        (self.depth, self.count) = (depth, 0);
+        self.dir = (0..1 << depth).collect();
+        self.pages = self.dir.iter().map(|_| Page::new(depth as u8, width)).collect();
+    }
+    #[inline]
+    pub fn entry(&mut self, h: u32, rid: u32) {
+        let p = &mut self.pages[(h >> (BITS - self.depth)) as usize];
+        let (t, r) = p.bits();
+        p.push(&mut self.pool, (h as u64 & ((1 << t) - 1)) << r | rid as u64);
+        self.count += 1;
+    }
+    /// `missing`: the documents that entry() was not called for.
+    pub fn end(&mut self, log: &Log, missing: &[u32]) {
+        if !self.up {
+            self.free = (0..self.len()).filter(|&p| self.loc.get(p).is_none()).map(|p| (p as u32, 0)).collect();
+        }
+        for &rid in missing {
+            if let Some(off) = self.off(rid) {
+                self.relink(log, rid, off);
+            }
+        }
+        self.steps = 0;
+        self.share.now(self.mem());
+    }
+    /// Forgets the lookup tables again.
+    pub fn unlink(&mut self) {
+        self.count = self.there();
+        self.join(Ids { count: self.count, ..Ids::default() });
+    }
+    /// Lists documents in the order of their hashes, from this one on: the hash as far as it is kept, and the record id. Whole
+    /// pages until `most` bytes are there. Returns the hash to go on from, or None at the end.
+    pub fn listing(&self, mut from: u32, most: usize, out: &mut Vec<u8>) -> Option<u32> {
+        while !self.dir.is_empty() {
+            let p = &self.pages[self.page(from as u64)];
+            let (t, r) = p.bits();
+            let first = from >> t << t;
+            // (the page may have been part of a larger one when that was listed up to here)
+            for i in p.seek(&self.pool, ((from - first) as u64) << r)..p.n as usize {
+                let x = p.entry(&self.pool, i);
+                out.extend_from_slice(&(first | (x >> r) as u32).to_le_bytes());
+                out.extend_from_slice(&((x & ((1 << r) - 1)) as u32).to_le_bytes());
+            }
+            from = first + (1 << t);
+            if from == 1 << BITS {
+                break;
+            }
+            if out.len() >= most {
+                return Some(from);
+            }
+        }
+        None
     }
     pub fn mem(&self) -> usize {
         let pages = self.pages.capacity() * size_of::<Page>() + self.pages.iter().map(|p| p.rest.as_ref().map_or(0, |r| size_of::<Vec<u32>>() + r.capacity() * 4)).sum::<usize>() + self.pool.mem();
-        self.loc.mem() + self.free.capacity() * 4 + self.dir.capacity() * 4 + pages
+        self.loc.mem() + self.free.capacity() * 8 + self.dir.capacity() * 4 + pages
     }
 }
 
@@ -671,14 +786,14 @@ mod tests {
             let mut d = Ids { base: start, up: true, ..Ids::default() };
             let mut want = std::collections::VecDeque::new();
             for n in 0..20_000u64 {
-                let rid = d.next_rid().unwrap();
+                let rid = d.next_rid(None).unwrap();
                 assert_eq!(rid, ((start as u64 + n) % LIMIT as u64) as u32);
                 d.add(rid, mix(n), (n + 1) * 8);
                 want.push_back((rid, n));
                 if want.len() > 700 {
                     let (rid, n) = want.pop_front().unwrap();
                     assert_eq!(d.oldest(), Some(rid));
-                    d.remove(rid, mix(n));
+                    d.remove(rid, mix(n), 0);
                     assert_eq!(d.off(rid), None);
                     assert!(d.from_start(rid) <= 1024);
                 }
@@ -697,6 +812,78 @@ mod tests {
             assert!(e.len() < 1 << 21 && want.iter().all(|(rid, n)| e.off(*rid) == Some((n + 1) * 8)));
         }
     }
+    /// A transaction that commits at an earlier time than a removal must not get the place that was given up.
+    #[test]
+    fn no_place_twice_at_one_time() {
+        let sec = |s: u64| s << 32 | 1;
+        let mut d = Ids::default();
+        for n in 0..6000 {
+            let rid = d.next_rid(None).unwrap();
+            d.add(rid, mix(n), (n + 1) * 8);
+        }
+        for n in 0..4000 {
+            d.remove(n as u32, mix(n), sec(if n < 2000 { 10 } else { 20 }));
+        }
+        assert_eq!(d.next_rid(None), Some(0));
+        assert_eq!(d.next_rid(Some(sec(11))), Some(0));
+        assert_eq!(d.next_rid(Some(sec(10))), Some(6000));
+        for n in 0..2000 {
+            d.add(d.len() as u32, mix(9000 + n), 8);
+            assert!(d.free.pop_front().is_some_and(|f| f.1 == 10));
+        }
+        assert_eq!(d.next_rid(Some(sec(15))), Some(8000));
+        // nor when the collection was empty in between, or another member had chosen the ids
+        d.loose = true;
+        assert_eq!(d.next_rid(Some(sec(20))), Some(8000));
+        let all: Vec<(u32, u64)> = (4000..6000).map(|n| (n as u32, mix(n))).chain((0..2000).map(|n| (6000 + n as u32, mix(9000 + n)))).collect();
+        all.into_iter().for_each(|(rid, hash)| d.remove(rid, hash, sec(30)));
+        assert_eq!((d.count, d.next_rid(None), d.next_rid(Some(sec(31)))), (0, Some(0), Some(0)));
+        assert_eq!(d.next_rid(Some(sec(29))), Some(8000));
+        d.add(0, mix(1), 8);
+        d.add(8000, mix(2), 16);
+        assert_eq!((d.off(0), d.off(8000), d.count), (Some(8), Some(16), 2));
+        assert_eq!(d.next_rid(None), Some(1));
+    }
+    /// The list that is saved, copied in pieces while others write, holds every document that stays, once and in order.
+    #[test]
+    fn listed_while_it_changes() {
+        for (n, up) in [(1, false), (300, false), (100_000, false), (100_000, true)] {
+            let mut d = Ids { up, base: if up { LIMIT - 5000 } else { 0 }, ..Ids::default() };
+            let mut hashes = std::collections::HashMap::new();
+            for i in 0..n {
+                let rid = d.next_rid(None).unwrap();
+                d.add(rid, mix(i), i * 8);
+                hashes.insert(rid, mix(i));
+            }
+            let stay: std::collections::HashMap<u32, u64> = hashes.iter().filter(|(r, _)| *r % 3 != 0).map(|(r, h)| (*r, *h)).collect();
+            let (mut out, mut from, mut more) = (vec![], Some(0), n);
+            while let Some(at) = from {
+                from = d.listing(at, out.len() + 500, &mut out);
+                // many new ones split pages that were listed, and some go
+                for _ in 0..(n / 100).min(400) {
+                    let rid = d.next_rid(None).unwrap();
+                    d.add(rid, mix(more), more * 8);
+                    hashes.insert(rid, mix(more));
+                    more += 1;
+                    let old = more as u32 * 3 % n as u32 / 3 * 3;
+                    if let Some(h) = hashes.get(&old).filter(|_| !up && !stay.contains_key(&old) && d.off(old).is_some()) {
+                        d.remove(old, *h, 0);
+                    }
+                }
+            }
+            let list: Vec<(u32, u32)> = out.chunks_exact(8).map(|e| (rd32(e), rd32(&e[4..]))).collect();
+            assert!(list.is_sorted_by_key(|e| e.0));
+            let mut e = Ids { loc: std::mem::take(&mut d.loc), base: d.base, skip: d.skip, up, ..Ids::default() };
+            e.begin(stay.len());
+            list.iter().filter(|x| stay.contains_key(&x.1)).for_each(|x| e.entry(x.0, x.1));
+            assert_eq!(e.count, stay.len());
+            for (rid, h) in &stay {
+                assert!(listed(&e, *h).contains(rid));
+                e.link(rid.wrapping_add(1 << 30) % LIMIT, h.rotate_left(20)); // it goes on growing
+            }
+            assert!(stay.iter().all(|(rid, h)| listed(&e, *h).contains(rid)));
+        }
+    }
     /// Inserts, moves and removals in random order, against a plain map.
     #[test]
     fn like_a_map() {
@@ -706,7 +893,7 @@ mod tests {
             let off = (r >> 20) % if step % 1000 < 990 { 1 << 24 } else { 1 << 36 };
             let grow = if step < 250_000 { 7 } else { 2 };
             if r % 10 < grow || m.is_empty() {
-                let rid = d.next_rid().unwrap();
+                let rid = d.next_rid(None).unwrap();
                 d.add(rid, mix(step), off * 8);
                 assert!(m.insert(rid, (mix(step), off * 8)).is_none());
             } else {
@@ -715,7 +902,7 @@ mod tests {
                     d.moved(rid, off * 8);
                     m.get_mut(&rid).unwrap().1 = off * 8;
                 } else {
-                    d.remove(rid, hash);
+                    d.remove(rid, hash, 0);
                     m.remove(&rid);
                 }
             }
@@ -745,16 +932,16 @@ mod tests {
     fn hard_cases() {
         let mut d = Ids::default();
         for n in 0..50_000 {
-            let rid = d.next_rid().unwrap();
+            let rid = d.next_rid(None).unwrap();
             d.add(rid, if n % 10 == 0 { mix(n) } else { 5 }, n * 8 + 8);
         }
         assert_eq!(listed(&d, 5).len(), 45_000);
         assert!(d.dir.len() <= 4096);
-        (0..50_000).for_each(|n| d.remove(n as u32, if n % 10 == 0 { mix(n) } else { 5 }));
+        (0..50_000).for_each(|n| d.remove(n as u32, if n % 10 == 0 { mix(n) } else { 5 }, 0));
         assert_eq!(d.count, 0);
         let mut d = Ids { base: LIMIT - 5000, up: true, ..Ids::default() };
         for n in 0..4000 {
-            let rid = d.next_rid().unwrap();
+            let rid = d.next_rid(None).unwrap();
             d.add(rid, mix(n), n * 8 + 8);
             assert_eq!(listed(&d, mix(n)), [rid]);
         }
@@ -764,7 +951,7 @@ mod tests {
     fn small() {
         let mut d = Ids::default();
         for n in 0..1_000_000 {
-            let rid = d.next_rid().unwrap();
+            let rid = d.next_rid(None).unwrap();
             d.add(rid, mix(n), n * 320);
         }
         assert!(d.mem() < 9_000_000, "{}", d.mem());

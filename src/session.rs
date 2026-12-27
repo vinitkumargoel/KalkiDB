@@ -32,7 +32,8 @@ fn provenance(of: &str, e: &El) -> Res<()> {
 /// Commands that write, and so take a write concern.
 pub fn writes(name: &str) -> bool {
     if crate::mesh::part() != crate::mesh::Part::None && (name.starts_with('_') || crate::cluster::theirs(name)) {
-        return true;
+        // the other members get their records with these: if one waited until they had them, none would come
+        return !matches!(name, "_pullRecords" | "_commonRecord" | "_copyData" | "_isSelf");
     }
     matches!(
         name,

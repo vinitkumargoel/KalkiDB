@@ -1,5 +1,5 @@
-//! Sorts that outgrow their share of memory: sorted runs go to a file without a name in the data folder and are merged in the
-//! end. The system removes the file when the command ends, however it ends.
+//! Sorts and groups that outgrow their share of memory: sorted runs go to a file without a name in the data folder and are
+//! merged in the end. The system removes the file when the command ends, however it ends.
 use crate::err::*;
 use crate::log::Log;
 use crate::work;
@@ -12,16 +12,22 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// What a sort may hold in memory. In crash tests little, so that they sort on disk as well.
 pub const SORT_MEM: usize = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 100 << 20 };
-/// The same on a machine with little memory.
+/// The same on a machine with little memory. While other large commands run it may be less: see `Mem::full`.
 pub fn share() -> usize {
     SORT_MEM.min(work::machine() as usize / 8)
+}
+/// What the groups of a $group may hold in memory, which is more: they lose more time on disk than a sort does.
+pub fn group_share() -> usize {
+    const MOST: usize = if cfg!(feature = "tiny-segments") { 1 << 20 } else { 400 << 20 };
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| MOST.min(work::machine() as usize / 8))
 }
 /// Memory for reading all runs back.
 const READ: usize = 16 << 20;
 /// In front of each item: the length of its key, the length of its document, its number.
 const HEAD: usize = 16;
 
-/// What a $sort holds in memory. Keys and documents share a few large blocks: millions of small ones take more room, and
+/// What a $sort holds in memory, or a $group before it goes to disk. Keys and documents share a few large blocks: millions of small ones take more room, and
 /// the allocator puts them together again in one go some time after they are freed, which may be while a lock is held.
 #[derive(Default)]
 pub struct Items {
@@ -133,7 +139,7 @@ impl Runs {
     /// Writes a run of `size` bytes: key, number and document of each item, in order. The first run makes the file.
     pub fn add<'a>(runs: &mut Option<Runs>, log: &Log, size: usize, items: impl Iterator<Item = (&'a [u8], u64, &'a [u8])>) -> Res<()> {
         if log.tight_for(size as u64) {
-            return err(14031, "The disk is too full to sort on it");
+            return err(14031, "The disk is too full to go on there with what does not fit in memory");
         }
         let r = match runs {
             Some(r) => r,
@@ -156,7 +162,9 @@ impl Runs {
     }
     /// Gives number and document of all items in the order of their keys, then of their numbers, until f says stop.
     pub fn merge(self, f: &mut dyn FnMut(u64, &[u8]) -> Res<bool>) -> Res<()> {
-        let room = (READ / self.ends.len()).clamp(4 << 10, 1 << 20);
+        let mut mem = work::Mem::default();
+        let room = (READ.min(mem.part()) / self.ends.len()).clamp(4 << 10, 1 << 20);
+        mem.set(room * self.ends.len())?;
         let mut from = 0;
         let mut all = vec![];
         for end in &self.ends {
@@ -215,6 +223,7 @@ impl Reader<'_> {
         self.buf.drain(..self.pos);
         self.pos = 0;
         let more = ((self.end - self.at) as usize).min(self.room.max(n - have));
+        self.buf.reserve_exact(more);
         self.buf.resize(have + more, 0);
         self.file.read_exact_at(&mut self.buf[have..], self.at)?;
         self.at += more as u64;

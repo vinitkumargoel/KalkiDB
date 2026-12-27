@@ -4,6 +4,7 @@ use crate::bson::*;
 use crate::cmd::{Cx, Server};
 use crate::err::*;
 use crate::server::proc_kb;
+use crate::waits;
 use crate::status::{self, BYTES_IN, OPS, TIME};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -71,10 +72,6 @@ static PAST: Mutex<Option<Past>> = Mutex::new(None);
 pub fn start(srv: &Server) {
     let kept = STEPS.map(|s| VecDeque::with_capacity(s.1));
     *PAST.lock().unwrap() = Some(Past { last: (Instant::now(), values(srv)), kept });
-    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut t) };
-    STEP.store(t.tv_nsec as i64 / 1000, Relaxed);
-    LIMIT.store(100_000, Relaxed);
 }
 /// Called every second or so: notes the counters when it is time.
 pub fn tick(srv: &Server) {
@@ -121,6 +118,26 @@ static LIMIT: AtomicI64 = AtomicI64::new(-1);
 const KEPT: usize = 200;
 static SLOW: Mutex<VecDeque<Box<[u8]>>> = Mutex::new(VecDeque::new());
 
+/// Lists slow operations from now on.
+pub fn watch() {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut t) };
+    STEP.store(t.tv_nsec as i64 / 1000, Relaxed);
+    limit(100);
+}
+/// From how many milliseconds on an operation is slow.
+pub fn limit(ms: i64) {
+    LIMIT.store(ms * 1000, Relaxed);
+}
+/// Is there a list of slow operations?
+pub fn watched() -> bool {
+    LIMIT.load(Relaxed) >= 0
+}
+/// Does this belong on it?
+pub fn is_slow(took: Duration) -> bool {
+    let limit = LIMIT.load(Relaxed);
+    limit >= 0 && took.as_micros() as i64 >= limit
+}
 /// Microseconds of a clock that costs next to nothing to read and moves every few milliseconds only.
 #[inline]
 pub fn clock() -> i64 {
@@ -131,15 +148,16 @@ pub fn clock() -> i64 {
 /// How far that clock moves at a time.
 static STEP: AtomicI64 = AtomicI64::new(0);
 /// How long an operation took that has just ended, if it was slow. Most short ones have no exact start, as that would cost them too much:
-/// they count when they were slow for certain.
+/// they count when they were slow for certain. `before`: how long it had waited for its thread.
 #[inline]
-pub fn slow_since(about: i64, start: Option<Instant>) -> Option<Duration> {
-    let (limit, took) = (LIMIT.load(Relaxed), clock() - about);
+pub fn slow_since(about: i64, start: Option<Instant>, before: Duration) -> Option<Duration> {
+    let before = before.as_micros() as i64;
+    let (limit, took) = (LIMIT.load(Relaxed), clock() - about + before);
     // (the clock may be a step ahead or behind)
     if limit < 0 || took + STEP.load(Relaxed) < limit {
         return None;
     }
-    let took = start.map_or(took - STEP.load(Relaxed), |t| t.elapsed().as_micros() as i64);
+    let took = start.map_or(took - STEP.load(Relaxed), |t| t.elapsed().as_micros() as i64 + before);
     (took >= limit).then(|| Duration::from_micros(took as u64))
 }
 /// Keeps a slow operation that has just ended.
@@ -155,7 +173,9 @@ pub fn keep(cx: &mut Cx, took: Duration, len: usize, failed: Option<&Err>) {
         _ => None,
     };
     let first = first.and_then(|mut d| Some(opt_doc(d.0.next()?, "q").to_vec()));
-    let d = brief(&admin::record(cx, took, len, failed), first.as_deref());
+    add(brief(&admin::record(cx, took, len, failed), first.as_deref()));
+}
+pub fn add(d: Box<[u8]>) {
     let mut all = SLOW.lock().unwrap();
     if all.len() == KEPT {
         all.pop_front();
@@ -194,13 +214,22 @@ fn brief(d: &[u8], first: Option<&[u8]>) -> Box<[u8]> {
     o.into()
 }
 /// The slow operations, the newest first, and from how many milliseconds on they are.
-pub fn slow(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+pub fn put_slow(o: &mut Vec<u8>) {
     o.i64("ms", LIMIT.load(Relaxed) / 1000);
     let a = o.begin_el(ARRAY, b"list");
     for (i, d) in SLOW.lock().unwrap().iter().rev().enumerate() {
         o.raw(DOC, &idx(i), d);
     }
     o.end(a);
+}
+/// The same for the dashboard, with what there was to wait for and what the server did by itself.
+pub fn slow(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    put_slow(o);
+    for (k, put) in [("waits", waits::put_totals as fn(&mut Vec<u8>)), ("work", waits::put_work)] {
+        let d = o.begin_el(DOC, k.as_bytes());
+        put(o);
+        o.end(d);
+    }
     Ok(())
 }
 pub fn set_limit(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -208,7 +237,7 @@ pub fn set_limit(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if !(1..=3_600_000).contains(&ms) {
         return bad("The limit has to be from 1 to 3600000 milliseconds");
     }
-    LIMIT.store(ms * 1000, Relaxed);
+    limit(ms);
     Ok(())
 }
 

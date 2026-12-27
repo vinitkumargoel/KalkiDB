@@ -78,7 +78,8 @@ With 64 connections it is 224,500 reads and 196,600 inserts, and 77,000 inserts 
 | From opening to the first answer, 1M documents | 2 ms | 2 ms | 389 ms |
 | Library | 1.1 MB | | 13 MB |
 
-SandpiperDB keeps its indexes in memory and rebuilds them whenever it opens, so its memory and its time to open grow with the data.
+SandpiperDB keeps its indexes in memory and reads all data whenever it opens, so its memory and its time to open grow with the data. (It rebuilt the
+indexes at each opening when this was measured. Now it saves them, so opening again is faster than this.)
 By the end of a round it held several times as many documents, because it inserted more in the same time.
 
 ## Features

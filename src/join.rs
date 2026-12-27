@@ -132,7 +132,7 @@ fn hashes(p: &Path, doc: &[u8], f: &mut dyn FnMut(u64)) {
 impl Join {
     /// Runs a part of the inner pipeline, and learns what it reads.
     pub fn watch<T>(&mut self, env: &mut Env, f: impl FnOnce(&mut Join, &mut Env) -> Res<T>) -> Res<T> {
-        let (had, docs, varied) = (self.reads.len(), env.run.docs, work::varied());
+        let (had, docs, varied) = (self.reads.len(), env.run.docs, work::chances());
         // without a result to keep, only a $lookup around this one may want to know
         let outer = self.notes.then(|| env.run.reads.replace(std::mem::take(&mut self.reads)));
         let r = f(self, env);
@@ -142,7 +142,7 @@ impl Join {
                 self.reads.get(had..).unwrap_or_default().iter().for_each(|x| note(o, x.clone()));
             }
         }
-        self.varies |= work::varied() != varied;
+        self.varies |= work::chances() != varied;
         if self.scans {
             self.looked += env.run.docs - docs;
         }
@@ -208,11 +208,12 @@ impl Join {
 
     /// The records among which a query finds all it is to find, if a table knows them. They are in the order of its plan.
     pub fn pick(&mut self, db: &Db, c: &Arc<Coll>, q: &Query, plan: &Plan, run: &mut Run) -> Res<Option<Vec<u32>>> {
-        let Access::Scan { back } = plan.access else {
-            self.scans = false;
+        // an index that gives all documents in the order asked for reads as much, and few are sorted at once
+        self.scans = plan.whole(q);
+        if !self.scans {
             return Ok(None);
-        };
-        self.scans = true;
+        }
+        let back = matches!(plan.access, Access::Scan { back: true });
         if self.full || q.asks != 0 || q.filter.has_text() || q.filter.near().is_some() || wanted(&q.filter).next().is_none() {
             return Ok(None);
         }
