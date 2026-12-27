@@ -169,7 +169,12 @@ class MongoClient extends EventEmitter {
   /** Waits until everything written so far is on disk. */
   async flush() {
     if (!this.#handle) await this.connect();
-    await addon.flush(this.#handle);
+    try {
+      await addon.flush(this.#handle);
+    } catch (e) {
+      await this.run("admin", { ping: 1 }); // its error says why
+      throw e;
+    }
   }
   async close() {
     if (this.#opening && !this.#closed) {

@@ -157,11 +157,13 @@ fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     if let Some(i) = d.idx.iter().find(|i| !i.done()) {
         return err(12586, format!("cannot perform operation: an index build is currently running: {}", i.def.name));
     }
-    let rids: Vec<u32> = d.ids.all().collect();
-    let new = d.idx.iter().map(|i| d.build(log, Def::parse(&i.def.to_doc())?, &c.ns, &rids, &mut || cx.run.tick(0))).collect::<Res<Vec<_>>>()?;
+    let new = d.idx.iter().map(|i| d.build(log, Def::parse(&i.def.to_doc())?, &c.ns, &mut || cx.run.tick(0))).collect::<Res<Vec<_>>>()?;
     d.idx = new;
     d.by_id = None;
     c.altered.store(log.last().ts, std::sync::atomic::Ordering::Release);
+    drop(d);
+    // what is saved may have the fault that made someone ask for this
+    cx.srv.db.unsave(c);
     Ok(())
 }
 /// The size of a capped collection to be.
@@ -483,7 +485,7 @@ pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
     for rid in d.ids.all() {
         let Some(doc) = d.doc(log, rid) else { continue };
         cx.run.tick(1)?;
-        let ok = validate(doc).is_ok_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
+        let ok = d.ids.off(rid).is_none_or(|o| log.intact(o)) && validate(doc).is_ok_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| d.find_id(log, &id) == Some(rid));
         if !ok {
             errors.push(format!("record {rid} is damaged or cannot be found by its _id"));
         }

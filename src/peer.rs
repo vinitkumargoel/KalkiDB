@@ -119,6 +119,12 @@ impl Peer {
     }
     /// Is an idle connection still open, with nothing in it?
     pub fn quiet(&mut self) -> bool {
+        // TLS may have read a second answer along with the first
+        if let Line::Tls(s) = &mut self.line
+            && s.conn.process_new_packets().is_ok_and(|n| n.plaintext_bytes_to_read() > 0)
+        {
+            return false;
+        }
         let s = self.line.sock();
         let _ = s.set_nonblocking(true);
         let r = s.peek(&mut [0]);

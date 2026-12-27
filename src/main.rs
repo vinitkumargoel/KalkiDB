@@ -14,6 +14,7 @@ mod apply;
 mod arith;
 mod arrays;
 mod auth;
+mod backup;
 mod balance;
 mod bson;
 mod btree;
@@ -37,6 +38,7 @@ mod date_slots;
 mod date_text;
 mod dec;
 mod dec_math;
+mod crew;
 mod densify;
 mod digest;
 mod distinct;
@@ -51,7 +53,9 @@ pub mod c;
 pub mod embed;
 mod err;
 mod exec;
+mod expire;
 mod explain;
+mod fail;
 mod failpoint;
 mod expr;
 mod flow;
@@ -62,6 +66,7 @@ mod geo;
 mod geokeys;
 mod geonear;
 mod graph;
+mod groups;
 mod guard;
 mod hash;
 mod heap;
@@ -101,7 +106,9 @@ mod optimize;
 mod options;
 mod out;
 mod own;
+mod pack;
 mod params;
+mod part;
 mod pattern;
 mod peer;
 mod percentile;
@@ -112,16 +119,19 @@ mod pull;
 mod quad;
 mod quad_fn;
 mod query;
+mod rebuild;
 mod recent;
 mod redact;
 mod regex;
 mod repl;
 mod replay;
+mod restore;
 mod rights;
 mod round;
 mod route;
 mod router;
 mod runs;
+mod saved;
 mod schema;
 mod seen;
 mod search;
@@ -146,10 +156,12 @@ mod text;
 mod tls;
 mod txn;
 mod unicode;
+mod unread;
 mod update;
 mod upkeep;
 mod users;
 mod vector;
+mod waits;
 mod web;
 mod whole;
 mod window;
@@ -167,11 +179,21 @@ const USAGE: &str = "sandpiperdb: a small, fast database that speaks MongoDB's p
   --bind_ip <addr>   addresses to listen on, separated by commas (default: 127.0.0.1; 0.0.0.0 for every one)
   --threads <n>      event loops (default: one per core)
   --maxConns <n>     most clients at a time (default: 80% of the open files allowed, up to 65536)
+  --memoryLimit <n>  megabytes that indexes may take before new documents are refused, 0 for any amount (default: three
+                     quarters of the machine's or container's memory, less if that is small)
   --auth             require users to sign in
   --dashboard <address:port>  where the web dashboard is (default: 127.0.0.1, 1000 above --port: http://localhost:28017), or off;
                      opening it to other machines needs --auth
+  --replyMemory <n>  megabytes of replies that may wait for clients that read slowly, at least 64 (default: a sixth of the memory);
+                     past that the slowest readers are disconnected
   --networkMessageCompressors <names>  how messages may be compressed for clients that ask for it (default: snappy,zstd,zlib), or disabled
+  --repairTo <dir>   save what can be read of a damaged database in --dbpath to this new directory, say what could not be saved,
+                     and end. The damaged one is not changed
   --setParameter <name>=<value>  set a parameter, such as cursorTimeoutMillis; getParameter lists them
+
+Undoing a mistake (docs/backups.md):
+  sandpiperdb restore --backup <dir> --changes <dir> --before <moment> --dbpath <new dir>
+                     makes a new data directory out of a backup and the changes that a later one holds, up to a moment
 
 Replica sets (transactions and change streams need one, if only of one member):
   --replSet <name>   be a member of the replica set with this name; replSetInitiate starts it
@@ -206,6 +228,25 @@ Environment:
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Relaxed);
+}
+/// A page of a mapped file could not be read. Says which, and lets the signal end the process, as nobody can go on without it.
+/// Only what a signal handler may do: no memory, no locks.
+extern "C" fn on_bad_page(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    use std::io::Write;
+    let mut buf = [0u8; 256];
+    let mut left = &mut buf[..];
+    // SAFETY: the kernel hands over a valid siginfo_t.
+    let addr = unsafe { (*info).si_addr() } as usize;
+    let _ = match log::place_of(addr) {
+        Some((slot, at)) => writeln!(left, "fatal: data file {slot:05}.seg can't be read at byte {at}: the disk failed there, or the file was cut short"),
+        None => writeln!(left, "fatal: memory at {addr:#x} can't be read"),
+    };
+    let n = 256 - left.len();
+    // SAFETY: plain system calls. The instruction runs again once this returns, and the signal then does what it does by default.
+    unsafe {
+        libc::write(2, buf.as_ptr().cast(), n);
+        libc::signal(libc::SIGBUS, libc::SIG_DFL);
+    }
 }
 /// Has the process been asked to stop?
 pub fn stopped() -> bool {
@@ -254,7 +295,28 @@ fn root_user() -> Option<(String, String)> {
         _ => fail("SANDPIPERDB_ROOT_USERNAME and SANDPIPERDB_ROOT_PASSWORD have to be set together"),
     }
 }
+/// Saves what can be read of a damaged database, and ends: with 0 when nothing was lost, with 2 when something was.
+fn repair(from: &str, to: &str) -> ! {
+    /// So many lines of a list are shown; all of them are in the file.
+    const SHOWN: usize = 50;
+    let done = store::repair::repair(from, to, |step| println!("{step}")).unwrap_or_else(|e| fail(format!("the repair failed: {}", e.msg)));
+    println!("saved {} documents in {} collections to {to}", done.docs, done.colls);
+    for (head, list) in [("Lost, or to be checked:", &done.lost), ("Good to know:", &done.notes)] {
+        if !list.is_empty() {
+            println!("\n{head}");
+            list.iter().take(SHOWN).for_each(|l| println!("- {l}"));
+            if list.len() > SHOWN {
+                println!("- and {} more", list.len() - SHOWN);
+            }
+        }
+    }
+    println!("\nThe whole report is in {}", std::path::Path::new(to).join(store::repair::REPORT).display());
+    std::process::exit(if done.lost.is_empty() { 0 } else { 2 })
+}
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("restore") {
+        return restore::command(std::env::args().skip(2));
+    }
     let (mut dir, mut port, mut bind, mut auth) = ("data".to_string(), 27017u16, "127.0.0.1".to_string(), false);
     let root = root_user();
     auth |= root.is_some();
@@ -263,6 +325,7 @@ fn main() {
     let mut max = None;
     let mut tls = tls::Options::default();
     let (mut set, mut oplog) = (None, 990u64);
+    let mut fixed = None;
     let (mut role, mut config) = (mesh::Part::None, None);
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut seen = std::collections::HashSet::new();
@@ -280,16 +343,22 @@ fn main() {
         let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| fail(format!("{k} needs a value")));
         match &k[..] {
             "--dbpath" => dir = val(),
+            "--repairTo" => fixed = Some(val()),
             "--port" => port = val().parse().unwrap_or_else(|_| fail("--port needs a number")),
             "--bind_ip" => bind = val(),
             "--threads" => threads = val().parse().ok().filter(|n| (1..=1024).contains(n)).unwrap_or_else(|| fail("--threads needs a number from 1")),
             "--maxConns" => max = Some(val().parse::<i64>().ok().filter(|n| *n > 0).unwrap_or_else(|| fail("--maxConns needs a number from 1"))),
+            "--memoryLimit" => work::limit_indexes(val().parse::<u64>().ok().filter(|n| *n < 1 << 40).unwrap_or_else(|| fail("--memoryLimit needs a number of megabytes")) << 20),
             "--networkMessageCompressors" => {
                 if !compress::choose(&val()) {
                     fail("--networkMessageCompressors takes snappy, zstd and zlib, separated by commas, or disabled");
                 }
             }
             "--auth" => auth = true,
+            "--replyMemory" => {
+                let least = unread::LEAST_MB;
+                unread::allow(val().parse::<usize>().ok().filter(|n| (least..1 << 30).contains(n)).unwrap_or_else(|| fail(format!("--replyMemory needs a number of megabytes from {least}"))) << 20)
+            }
             "--dashboard" => dash = Some(val()),
             "--shardsvr" => part(mesh::Part::Shard),
             "--configsvr" => part(mesh::Part::Config),
@@ -309,6 +378,12 @@ fn main() {
             _ => tls.set(&k, &mut val).unwrap_or_else(|| Err(format!("unknown option {k}\n\n{USAGE}"))).unwrap_or_else(|e| fail(e)),
         }
     }
+    if let Some(to) = fixed {
+        if let Some(k) = seen.iter().find(|k| !["--dbpath", "--repairTo"].contains(&&k[..])) {
+            fail(format!("--repairTo goes with --dbpath only, not with {k}"));
+        }
+        repair(&dir, &to)
+    }
     if auth && set.is_some() && !key {
         fail("--keyFile is required when --auth is used with --replSet: with it, the members of the set sign in to each other");
     }
@@ -326,14 +401,20 @@ fn main() {
         let _ = std::fs::remove_dir_all(&dir);
     }
     let mut files = 1024;
-    // SAFETY: simple process settings; the handler only sets a flag.
+    // SAFETY: simple process settings; the handlers do only what they may.
     unsafe {
         for s in [libc::SIGTERM, libc::SIGINT] {
             libc::signal(s, on_signal as *const () as libc::sighandler_t);
         }
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut a: libc::sigaction = std::mem::zeroed();
+        a.sa_sigaction = on_bad_page as *const () as libc::sighandler_t;
+        a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
         // few arenas: idle memory in each would add up
         libc::mallopt(libc::M_ARENA_MAX, 4);
+        // each time one grows, every thread that needs a new page waits
+        libc::mallopt(libc::M_TOP_PAD, 1 << 20);
         let mut r: libc::rlimit = std::mem::zeroed();
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
             r.rlim_cur = r.rlim_max;
@@ -352,6 +433,9 @@ fn main() {
         Some((r, cut)) => (Some(Arc::new(r)), cut),
         None => (None, None),
     };
+    if std::fs::read_dir(&dir).is_err() {
+        server::say('W', "STORAGE", &format!("{dir} does not exist: starting without any data. If there should be some, look for the folder or the disk it is on"));
+    }
     let db = store::Db::open(&dir, repl.is_some(), cut).unwrap_or_else(|e| bad(e));
     if cut.is_some() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(e));
@@ -384,6 +468,7 @@ fn main() {
         if auth { "" } else { ", no sign-in required" }
     );
     server::say('I', "CONTROL", &msg);
+    recent::watch();
     let given = dash.is_some();
     // (a server in a sharded cluster has none unless it is asked for)
     let at = dash.or_else(|| port.checked_add(1000).filter(|_| role == mesh::Part::None).map(|p| format!("127.0.0.1:{p}"))).filter(|a| a != "off");

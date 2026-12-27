@@ -10,6 +10,7 @@ use crate::oplog;
 use crate::peer::Peer;
 use crate::repl::{Repl, Role, State};
 use crate::session::{Concern, W};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -446,49 +447,73 @@ impl Repl {
         };
         done.then_some(Ok(()))
     }
-    /// Tells the member this one copies from how far it, and those that copy from it, have got.
+    /// Tells the member this one copies from how far it, and those that copy from it, have got. A second report may follow while
+    /// the first is unanswered: what is applied goes out at once, and what is on disk needs not wait for the answer to that.
     pub fn report(&self, srv: &Server) {
-        let mut conn: Option<(String, Peer)> = None;
+        // the connection, and until when each report on its way has time to be answered
+        let mut conn: Option<(String, Peer, VecDeque<Instant>)> = None;
         let mut st = self.lock();
         let mut told = 0;
         while !srv.quit.load(Acquire) {
             let to = st.source.clone().filter(|_| st.whole() && st.me.is_some() && st.tell != told);
-            let Some(to) = to else {
-                st = self.told.wait_timeout(st, Duration::from_secs(1)).unwrap().0;
-                continue;
-            };
-            told = st.tell;
-            let body = oplog::doc(|o| {
-                o.i32("replSetUpdatePosition", 1);
-                o.i64("term", st.kept.term);
-                let a = o.begin_el(ARRAY, b"at");
-                for (n, (i, x)) in st.others.iter().enumerate().filter(|(i, x)| Some(*i) == st.me || x.host != to && x.applied.ts > 0).enumerate() {
-                    let own = Some(i) == st.me;
-                    let d = o.begin_el(DOC, &idx(n));
-                    o.i64("id", x.id);
-                    put_stamp(o, "applied", &if own { srv.db.log.last() } else { x.applied });
-                    put_stamp(o, "durable", &if own { srv.db.log.durable() } else { x.durable });
-                    o.end(d);
+            if to.is_some() {
+                conn.take_if(|c| to.as_ref() != Some(&c.0));
+            }
+            let out = conn.as_ref().map_or(0, |c| c.2.len());
+            if to.is_none() {
+                // nobody waits for an answer, so it is only looked for when there is nothing else to do
+                let (g, t) = self.told.wait_timeout(st, Duration::from_millis(if out > 0 { 10 } else { 1000 })).unwrap();
+                st = g;
+                if out == 0 || !t.timed_out() {
+                    continue;
                 }
-                o.end(a);
-                o.str("$db", "admin");
-            });
+            }
             let most = st.timeout();
+            let body = to.as_ref().filter(|_| out < 2).map(|to| {
+                told = st.tell;
+                oplog::doc(|o| {
+                    o.i32("replSetUpdatePosition", 1);
+                    o.i64("term", st.kept.term);
+                    let a = o.begin_el(ARRAY, b"at");
+                    for (n, (i, x)) in st.others.iter().enumerate().filter(|(i, x)| Some(*i) == st.me || x.host != *to && x.applied.ts > 0).enumerate() {
+                        let own = Some(i) == st.me;
+                        let d = o.begin_el(DOC, &idx(n));
+                        o.i64("id", x.id);
+                        put_stamp(o, "applied", &if own { srv.db.log.last() } else { x.applied });
+                        put_stamp(o, "durable", &if own { srv.db.log.durable() } else { x.durable });
+                        o.end(d);
+                    }
+                    o.end(a);
+                    o.str("$db", "admin");
+                })
+            });
             drop(st);
             let mut go = || {
-                if conn.as_ref().is_none_or(|c| c.0 != to) {
-                    conn = Some((to.clone(), Peer::dial(&to, most)?));
+                if let (Some(to), None) = (&to, &conn) {
+                    conn = Some((to.clone(), Peer::dial(to, most)?, VecDeque::new()));
                 }
-                conn.as_mut().unwrap().1.call(&body, most)
+                let (_, peer, ends) = conn.as_mut().unwrap();
+                if let Some(b) = &body {
+                    ends.push_back(Instant::now() + most);
+                    return peer.send(b, &[], most).map(|_| None);
+                }
+                let now = Instant::now();
+                if to.is_none() && ends[0] > now && peer.quiet() {
+                    return Ok(None);
+                }
+                // it may have been here for long
+                let d = peer.recv(ends[0].max(now + Duration::from_millis(50)), &|| true).and_then(crate::mesh::good)?;
+                ends.pop_front();
+                Ok(Some(opt_int(&d, "term", -1)))
             };
-            let r = go();
+            let r: Res<Option<i64>> = go();
             if r.is_err() {
                 conn = None;
                 std::thread::sleep(Duration::from_millis(20));
             }
             st = self.lock();
             match r {
-                Ok(d) => st.see_term(self, srv, opt_int(&d, "term", -1)),
+                Ok(t) => t.iter().for_each(|&t| st.see_term(self, srv, t)),
                 Err(_) => told = told.wrapping_sub(1), // once more
             }
         }
@@ -513,6 +538,9 @@ pub struct Owed {
     pub whole: bool,
     /// The driver may send the command again.
     pub retry: bool,
+    /// Since when, and for which command.
+    pub since: Instant,
+    pub tail: Option<crate::waits::Tail>,
 }
 impl Owed {
     /// Changes the reply, the last one in `out`, to say that the wait has failed.

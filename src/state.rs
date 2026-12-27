@@ -1,6 +1,7 @@
 //! What an administrator sets for the whole server: index filters, query settings, cluster parameters, the usual read and
 //! write concern and the block on writes.
 //! All but the index filters are kept in the config database.
+use crate::lock::Mutex;
 use crate::bson::*;
 use crate::cmd::{Cx, Need, Spec, sort};
 use crate::collation;
@@ -10,12 +11,13 @@ use crate::expr::{Ex, json};
 use crate::query::{M, P};
 use crate::own::own;
 use crate::rights::On;
+use crate::waits;
 use crate::session::{self, CUSTOM, Concern, IMPLICIT, W};
 use crate::store::{Coll, Db};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, Ordering::*};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 pub fn spec(name: &str) -> Option<Spec> {
@@ -58,6 +60,8 @@ pub struct Own {
     settings: RwLock<Settings>,
     cluster: RwLock<BTreeMap<&'static str, Vec<u8>>>,
     blocked: RwLock<String>,
+    /// Held while one of the documents in the config database and its copy here change.
+    change: Mutex<()>,
 }
 const FILTERS: u8 = 1;
 const SETTINGS: u8 = 2;
@@ -91,6 +95,7 @@ pub fn start(cx: &mut Cx) -> Res<()> {
     }
     if in_use(HELD | WRITE) && session::writes(cx.name) && (cx.name != "aggregate" || puts_out(cx.body)) {
         if in_use(HELD) {
+            waits::sleeps(waits::Why::Fsync);
             return Err(cx.later(Duration::from_secs(1 << 30)).unwrap_or(Err { code: TIMEOUT, msg: "operation exceeded time limit".into(), extra: vec![] }));
         }
         let inside = get(cx.body, b"autocommit").is_some() && !matches!(cx.name, "commitTransaction" | "abortTransaction");
@@ -380,8 +385,6 @@ fn clear_filters(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 
 // Kept in the config database
 
-/// Held while one of these documents and its copy in memory change.
-static CHANGE: Mutex<()> = Mutex::new(());
 const PARAMETERS: &str = "config.clusterParameters";
 const SECTIONS: &str = "config.user_writes_critical_sections";
 
@@ -534,7 +537,7 @@ fn set_concerns(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if read.is_none() && write.is_none() {
         return bad("At least one of the \"defaultReadConcern\" or \"defaultWriteConcern\" fields must be present");
     }
-    let _one = CHANGE.lock().unwrap();
+    let _one = own().state.change.lock().unwrap();
     let mut c = own().state.concerns.read().unwrap().clone();
     if let Some(e) = write {
         if is_empty(e.v) {
@@ -816,7 +819,7 @@ fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if new.is_empty() {
         return err(8727502, "settings field in setQuerySettings command cannot be empty");
     }
-    let _one = CHANGE.lock().unwrap();
+    let _one = own().state.change.lock().unwrap();
     let mut all = own().state.settings.read().unwrap().clone();
     let old = all.get(&hash).cloned();
     let mut fields = vec![];
@@ -843,7 +846,7 @@ fn set_settings(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 fn remove_settings(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (hash, _) = named(cx)?;
     of_a_set(cx, "can only run on replica sets or sharded clusters")?;
-    let _one = CHANGE.lock().unwrap();
+    let _one = own().state.change.lock().unwrap();
     let mut all = own().state.settings.read().unwrap().clone();
     if all.remove(&hash).is_some() {
         save_settings(cx, all)?;
@@ -1020,7 +1023,7 @@ fn set_parameter(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     o.raw(TS, b"clusterParameterTime", &crate::expr::stamp());
     iter(&v).for_each(|e| o.el(&e));
     o.end(d);
-    let _one = CHANGE.lock().unwrap();
+    let _one = own().state.change.lock().unwrap();
     keep(&cx.srv.db, PARAMETERS, name, Some(&o))?;
     put_parameter(name, o);
     Ok(())
@@ -1068,7 +1071,7 @@ fn block_writes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return bad(format!("Enumeration value '{reason}' for field 'setUserWriteBlockMode.reason' is not a valid value."));
     }
     of_a_set(cx, "cannot be run on standalones")?;
-    let _one = CHANGE.lock().unwrap();
+    let _one = own().state.change.lock().unwrap();
     let now = in_use(BLOCK).then(|| own().state.blocked.read().unwrap().clone());
     if let Some(now) = now.as_ref().filter(|n| *n != reason) {
         let what = if on { "acquire user writes critical section with different options than" } else { "release user writes critical section with different reason than" };

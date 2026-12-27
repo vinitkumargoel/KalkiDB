@@ -47,8 +47,8 @@ const explained = e => e.code === 13 ? "Your user may not see this. A user with 
 // ---- what the page remembers ----
 /** Who is signed in, and what the server says of itself. */
 let ME = {};
-/** What the screens show. */
-const S = { db: "", coll: "", tab: "documents", filter: "", sort: "", page: 0, range: "live", paused: false, pipe: '[\n  { $match: {  } },\n  { $limit: 20 }\n]', log: "" };
+/** What the screens show. `from` holds how many documents to skip for each page after the first, up to the one shown. */
+const S = { db: "", coll: "", tab: "documents", filter: "", sort: "", from: [], range: "live", paused: false, pipe: '[\n  { $match: {  } },\n  { $limit: 20 }\n]', log: "" };
 /** What came from the server. */
 const D = { dbs: [], colls: {}, open: new Set(), live: [], past: {}, ops: [], conns: [], hot: null, slow: [], building: new Set() };
 const ns = () => `${S.db}.${S.coll}`;
@@ -183,13 +183,21 @@ function indexFor(d) {
   // finding half of a collection is no faster through an index
   return !groups && !Object.keys(sort).length && back * 5 > d.docsExamined ? null : key;
 }
+const WAITS = { collectionLock: "Another change to the collection", catalogLock: "A change to the list of collections", transaction: "An open transaction", fsyncLock: "The lock of fsync", freeThread: "A free thread", chunkMigration: "Documents moving to another shard", diskFlush: "The disk", otherMembers: "Other members of the replica set" };
+const WORK = { cleaning: "Cleaning up data files", expiry: "Deleting expired documents", indexBuild: "Building an index", diskFlush: "Flushing to disk", catalogSave: "Saving the list of collections", memoryReturn: "Returning memory to the system" };
+const took = us => (us = Number(us), us < 1e6 ? `${num(us / 1000, us < 1e4 ? 2 : 0)} ms` : `${num(us / 1e6, 1)} s`);
+/** Who was in the way: a command, the server's own work, or reads. */
+const blamed = by => !by ? "" : by === "reads" ? ", behind reads" : `, held up by ${WORK[by] ? WORK[by][0].toLowerCase() + WORK[by].slice(1) : by}`;
+const waitTables = () => `<section><h2>What operations waited for</h2>${table(["Reason", ">Times", ">In all", ">Longest"], Object.entries(D.waits || {}).filter(([, w]) => Number(w.count)).map(([k, w]) => `<tr><td>${esc(WAITS[k] || k)}</td><td class="n">${num(w.count)}</td><td class="n">${took(w.totalMicros)}</td><td class="n">${took(w.longestMicros)}</td></tr>`), "Nothing has waited since the server started.")}</section>
+<section><h2>The server's own work</h2>${table(["Work", ">Times", ">In all", ">Longest", "When that was"], Object.entries(D.work || {}).filter(([, w]) => Number(w.runs)).map(([k, w]) => `<tr><td>${esc(WORK[k] || k)}</td><td class="n">${num(w.runs)}</td><td class="n">${took(w.totalMicros)}</td><td class="n">${took(w.longestMicros)}</td><td>${since(w.longestAt)}</td></tr>`), "None since the server started.")}</section>`;
 async function loadSlow() {
   const r = await own("slow"), all = new Map();
-  D.limit = r.ms;
+  D.limit = r.ms; D.waits = r.waits; D.work = r.work;
   for (const d of r.list) {
     const w = wants(d), text = w.stages.length ? `[${w.stages.map(s => s === "$match" ? `$match ${shapeText(w.filter)}` : s).join(", ")}]` : Object.keys(w.filter).length ? shapeText(w.filter) : "";
     const what = d.op === "command" || d.op === "getmore" ? Object.keys(d.command || {})[0] || d.op : KIND[d.op] || d.op, sort = w.stages.length || !Object.keys(w.sort).length ? "" : ` sort ${show(w.sort)}`;
-    const id = [d.ns, what, text, sort].join("\n"), g = all.get(id) || { ns: d.ns, what, text: text + sort, first: d, runs: 0, sum: 0, max: 0, read: 0, back: 0, key: indexFor(d) };
+    const id = [d.ns, what, text, sort].join("\n"), g = all.get(id) || { ns: d.ns, what, text: text + sort, first: d, runs: 0, sum: 0, max: 0, read: 0, back: 0, wait: 0, why: {}, key: indexFor(d) };
+    for (const [k, w] of Object.entries(d.waits || {})) { const us = Number(w.micros), y = g.why[k] ??= { sum: 0, most: 0 }; g.wait += us; y.sum += us; if (us >= y.most) { y.most = us; y.by = w.by } }
     g.runs++; g.sum += Number(d.millis); g.max = Math.max(g.max, Number(d.millis)); g.read += Number(d.docsExamined || 0); g.back += Number(d.nreturned ?? d.nMatched ?? d.ndeleted ?? 0);
     all.set(id, g);
   }
@@ -233,16 +241,23 @@ async function loadColls(db) {
 }
 const kindOf = () => D.colls[S.db]?.find(c => c.name === S.coll)?.type || "collection";
 const planOf = (p, o = []) => { if (p && typeof p === "object") { if (p.stage) o.push(p); Object.values(p).forEach(x => planOf(x, o)) } return o };
+let asking = 0; // counts the loads of a collection, so that a late answer to an earlier one changes nothing
 const LOAD = {
-  documents: async () => {
-    D.rows = null; D.wrong = ""; D.plan = null;
+  documents: async (mine, sizes) => {
+    D.rows = null; D.wrong = ""; D.plan = null; D.next = 0;
     let filter, sort;
     try { filter = parseDoc(S.filter, "A filter"); sort = parseDoc(S.sort, "A sort order") } catch (e) { D.wrong = `Can't read the filter or sort. ${e.message}`; return }
-    const find = { find: S.coll, filter, sort, skip: S.page * 20, limit: 21, singleBatch: true, maxTimeMS: READ_TIME }, asked = filter.size + sort.size;
+    const find = { find: S.coll, filter, sort, skip: S.from.at(-1) || 0, limit: 21, maxTimeMS: READ_TIME }, asked = filter.size + sort.size, db = S.db;
+    // large documents fill a reply before it has 21 of them: the cursor then stays open, which tells that there are more
+    const found = cmd(db, find).then(r => { if (Number(r.cursor.id)) may(cmd(db, { killCursors: find.find, cursors: [r.cursor.id] })); return r });
     try {
-      const [r, plan] = await Promise.all([cmd(S.db, find), asked ? may(look(S.db, { explain: find, verbosity: "queryPlanner" })) : null]);
-      D.rows = r.cursor.firstBatch; D.plan = planOf(plan?.queryPlanner?.winningPlan);
-    } catch (e) { if (e.code === "gone") throw e; D.wrong = e.code === 50 ? `This took longer than ${READ_TIME / 1000} seconds and was stopped. An index on the fields of the filter makes it faster.` : e.message }
+      // the rows wait for the sizes, so that they are drawn as soon as they can be clicked
+      const [r, plan] = await Promise.all([found, asked ? may(look(db, { explain: find, verbosity: "queryPlanner" })) : null, sizes]);
+      if (mine !== asking) return;
+      D.rows = r.cursor.firstBatch;
+      D.next = D.rows.length > 20 || Number(r.cursor.id) ? find.skip + Math.min(20, D.rows.length) : 0; // where the next page starts
+      D.plan = planOf(plan?.queryPlanner?.winningPlan);
+    } catch (e) { if (e.code === "gone") throw e; if (mine !== asking) return; D.wrong = e.code === 50 ? `This took longer than ${READ_TIME / 1000} seconds and was stopped. An index on the fields of the filter makes it faster.` : e.message }
   },
   pipeline: async () => {},
   indexes: async () => {
@@ -252,14 +267,17 @@ const LOAD = {
   details: async () => D.info = (await list(S.db, { listCollections: 1, filter: { name: S.coll }, cursor: {} }))[0],
 };
 async function loadColl() {
+  const mine = ++asking;
   if (!S.coll) return;
-  const at = ns(), stats = kindOf() === "view" ? null : await may(look(S.db, { collStats: S.coll }));
-  if (at !== ns()) return;
+  if (kindOf() === "view" && S.tab === "indexes") S.tab = "documents";
+  // the documents are asked for along with the sizes; the other tabs come after them, as Indexes shows them
+  const at = ns(), sizes = kindOf() === "view" ? null : may(look(S.db, { collStats: S.coll })), docs = S.tab === "documents" ? LOAD.documents(mine, sizes) : null;
+  const [stats] = await Promise.all([sizes, docs]);
+  if (mine !== asking || at !== ns()) return;
   D.stats = stats;
   const c = D.colls[S.db]?.find(c => c.name === S.coll);
   if (c && stats && c.type === "collection") c.count = stats.count;
-  if (kindOf() === "view" && S.tab === "indexes") S.tab = "documents";
-  await LOAD[S.tab]();
+  if (!docs) await LOAD[S.tab]();
 }
 
 // ---- screens: what each needs, and what it shows ----
@@ -290,7 +308,7 @@ const V = {
   "slow-queries": {
     load: loadSlow,
     html: () => head("Slow queries", `Operations that took ${num(D.limit || 100)} ms or longer, alike ones together. The server keeps the last 200 in memory.`, btn("reload", "Refresh") + btn("threshold", "Change limit"))
-      + table(["Query", "Collection", ">Runs", ">Average", ">Slowest", ">Read per result", "Suggestion"], D.slow.map((s, i) => `<tr data-act="slow" data-arg="${i}" tabindex="0"><td class="mono cut" title="${esc(s.what)} ${esc(s.text)}">${esc(s.what)} ${esc(s.text)}</td><td>${esc(s.ns)}</td><td class="n">${num(s.runs)}</td><td class="n">${num(s.sum / s.runs)} ms</td><td class="n">${num(s.max)} ms</td><td class="n">${s.read ? num(s.read / Math.max(1, s.back)) : ""}</td><td>${!s.key ? '<span class="help">None</span>' : s.made ? state("ok", "Index is there") : building(s.ns, s.key) ? state("info", "Index building") : state("warn", "Add an index")}</td></tr>`), `Nothing has taken ${num(D.limit || 100)} ms since the server started.`),
+      + table(["Query", "Collection", ">Runs", ">Average", ">Slowest", ">Waited", ">Read per result", "Suggestion"], D.slow.map((s, i) => `<tr data-act="slow" data-arg="${i}" tabindex="0"><td class="mono cut" title="${esc(s.what)} ${esc(s.text)}">${esc(s.what)} ${esc(s.text)}</td><td>${esc(s.ns)}</td><td class="n">${num(s.runs)}</td><td class="n">${num(s.sum / s.runs)} ms</td><td class="n">${num(s.max)} ms</td><td class="n">${s.wait >= 1000 ? `${num(s.wait / 1000 / s.runs)} ms` : ""}</td><td class="n">${s.read ? num(s.read / Math.max(1, s.back)) : ""}</td><td>${!s.key ? '<span class="help">None</span>' : s.made ? state("ok", "Index is there") : building(s.ns, s.key) ? state("info", "Index building") : state("warn", "Add an index")}</td></tr>`), `Nothing has taken ${num(D.limit || 100)} ms since the server started.`) + waitTables(),
   },
   connections: {
     load: async () => { D.shy = null; try { await Promise.all([pollNow(), pollConns(), pollOps()]) } catch (e) { if (e.code !== 13) throw e; D.shy = e } },
@@ -366,8 +384,8 @@ const T = {
     const how = !plan.length ? "" : ix.length ? state("ok", `Used index ${esc(ix[0].indexName)}`) : plan.some(p => /^(IDHACK|CLUSTERED|EXPRESS)/.test(p.stage)) ? state("ok", "Found by _id") : plan.some(p => p.stage === "COLLSCAN") ? `${state("warn", c ? `Reads all ${many(c.count, "document")}` : "Reads the whole collection")} ${key ? btn("newindex", `Create an index on ${esc(Object.keys(key).join(", "))}`, "link", show(key)) : ""}` : "";
     return `<form class="find" data-form="find"><label>Filter<input class="mono" name="filter" spellcheck="false" autocomplete="off" placeholder='{ status: "paid", total: { $gt: 100 } }' value="${esc(S.filter)}"></label><label>Sort<input class="mono" name="sort" spellcheck="false" autocomplete="off" placeholder="{ at: -1 }" value="${esc(S.sort)}"></label><div class="row"><button class="main">Find</button>${S.filter || S.sort ? btn("clear", "Clear") : ""}</div></form>
 ${D.wrong ? alert(esc(D.wrong)) : !D.rows ? '<p class="help">Loading.</p>' : `<div class="head"><div class="row">${how || '<span class="help">Select a row to see the whole document.</span>'}</div>${kindOf() === "view" ? "" : btn("insert", "Add document")}</div>
-${table(cols.length ? cols.map(k => (number(k) ? ">" : "") + esc(k)) : ["Documents"], rows.map((d, i) => `<tr data-act="doc" data-arg="${i}" tabindex="0">${cols.map(k => `<td class="cut ${number(k) ? "n" : ""}">${cell(d.get(k))}</td>`).join("")}</tr>`), S.page ? "There are no more documents." : S.filter ? "No document matches this filter." : "There are no documents yet.")}
-<div class="head"><span class="help">${rows.length ? `Documents ${num(S.page * 20 + 1)} to ${num(S.page * 20 + rows.length)}` : ""}</span><div class="row"><button type="button" data-act="page" data-arg="-1" ${S.page ? "" : "disabled"}>Previous</button><button type="button" data-act="page" data-arg="1" ${D.rows.length > 20 ? "" : "disabled"}>Next</button></div></div>`}`;
+${table(cols.length ? cols.map(k => (number(k) ? ">" : "") + esc(k)) : ["Documents"], rows.map((d, i) => `<tr data-act="doc" data-arg="${i}" tabindex="0">${cols.map(k => `<td class="cut ${number(k) ? "n" : ""}">${cell(d.get(k))}</td>`).join("")}</tr>`), S.from.length ? "There are no more documents." : S.filter ? "No document matches this filter." : "There are no documents yet.")}
+<div class="head"><span class="help">${rows.length ? `Documents ${num((S.from.at(-1) || 0) + 1)} to ${num((S.from.at(-1) || 0) + rows.length)}` : ""}</span><div class="row"><button type="button" data-act="page" data-arg="-1" ${S.from.length ? "" : "disabled"}>Previous</button><button type="button" data-act="page" data-arg="1" ${D.next ? "" : "disabled"}>Next</button></div></div>`}`;
   },
   pipeline: () => `<form class="fields" data-form="pipe"><label>Stages<textarea name="pipe" rows="7" spellcheck="false">${esc(S.pipe)}</textarea></label><div class="row"><button class="main">Run</button><span class="help">Stops after ${READ_TIME / 1000} seconds. Shows the first 20 results.</span></div></form><div id="piped">${piped()}</div>`,
   indexes: c => `<div class="head"><p class="help">Indexes are kept in memory${c ? `, ${size(c.totalIndexSize)} here` : ""}. One that is never used can go.</p>${btn("newindex", "New index")}</div>` + table(["Name", "Fields", "Options", ">Size", ">Times used", ""], (D.ix || []).map((i, n) => `<tr><td><b>${esc(i.name)}</b></td><td class="mono">${esc(show(i.key))}</td><td>${esc(options(i))}</td><td class="n">${i.size != null ? size(i.size) : ""}</td><td class="n">${i.uses == null ? "" : Number(i.uses) ? num(i.uses) : i.name === "_id_" ? "0" : state("warn", "Never")}</td><td class="n">${i.name === "_id_" ? "" : btn("dropindex", "Delete", "small danger", n)}</td></tr>`).concat([...D.building].filter(b => b.startsWith(ns() + " ")).map(b => `<tr><td><b>${esc(b.slice(ns().length + 1))}</b></td><td colspan="5">${state("info", "Building")}</td></tr>`))),
@@ -461,10 +479,10 @@ const ACT = {
   range: a => { S.range = a; S.paused = false; draw(); if (a !== "live") load(true, pollPast) },
   pause: () => { S.paused = !S.paused; draw() },
   db: async a => { if (!D.open.delete(a)) { D.open.add(a); if (!D.colls[a]) await loadColls(a) } draw() },
-  open: a => { [S.db, S.coll] = refs(a); Object.assign(S, { tab: "documents", filter: "", sort: "", page: 0 }); D.piped = D.stats = D.rows = null; D.open.add(S.db); if (where() === "collections") part(); else location.hash = "collections" },
+  open: a => { [S.db, S.coll] = refs(a); Object.assign(S, { tab: "documents", filter: "", sort: "", from: [] }); D.piped = D.stats = D.rows = null; D.open.add(S.db); if (where() === "collections") part(); else location.hash = "collections" },
   tab: async a => { S.tab = a; await part(); $("[role=tab][aria-selected=true]")?.focus() },
-  page: a => { S.page += +a; part() },
-  clear: () => { S.filter = S.sort = ""; S.page = 0; part() },
+  page: a => { if (+a < 0) S.from.pop(); else if (D.next) S.from.push(D.next); else return; D.next = 0; part() }, // a second click before the answer does nothing
+  clear: () => { S.filter = S.sort = ""; S.from = []; part() },
   copy: a => navigator.clipboard?.writeText(a).then(() => say("Copied."), () => say("Your browser didn't allow copying. Select the text instead.")) ?? say("Browsers only copy over an encrypted connection. Select the text instead."),
   cancel: () => dlg.close(),
   close: closeSide,
@@ -496,7 +514,7 @@ const ACT = {
     const db = f.get("db").trim(), coll = f.get("coll").trim();
     if (!db || /[\s./\\$"]/.test(db)) throw Error('A database name can\'t be empty or have spaces or . / \\ $ " in it.');
     if (!coll || /[$\0]/.test(coll) || coll.startsWith("system.")) throw Error("A collection name can't be empty, have $ in it or start with system.");
-    await cmd(db, { create: coll }); [S.db, S.coll] = [db, coll]; Object.assign(S, { tab: "documents", filter: "", sort: "", page: 0 }); await again(); say("Collection created.");
+    await cmd(db, { create: coll }); [S.db, S.coll] = [db, coll]; Object.assign(S, { tab: "documents", filter: "", sort: "", from: [] }); await again(); say("Collection created.");
   }),
   dropcoll: () => sure(`Delete ${esc(ns())}?`, kindOf() === "view" ? "The documents that it shows stay where they are." : "All its documents are deleted. This can't be undone.", S.coll, "Delete", async () => { await cmd(S.db, { drop: S.coll }); S.coll = ""; S.tab = "documents"; delete D.colls[S.db]; await again(); say("Deleted.") }),
   newindex: a => ask("New index", `<label>Fields<input class="mono" name="key" value="${esc(a || "{ field: 1 }")}" spellcheck="false" autocomplete="off"></label><p class="help">1 sorts upwards, -1 downwards. Also "text", "2dsphere" and "hashed".${D.stats?.count ? ` It will take about ${size(Number(D.stats.count) * 17)} of memory or more.` : ""}</p><label class="check"><input type="checkbox" name="unique">Unique: refuse two documents with the same value</label><label>Delete documents after, in seconds<input name="ttl" inputmode="numeric" placeholder="Never" autocomplete="off"></label>`, "Create index", async f => {
@@ -513,7 +531,7 @@ const ACT = {
   slow: (a, tr) => {
     const s = D.slow[a], d = s.first, plan = d.planSummary || "";
     const how = [/^COLLSCAN/.test(plan) ? "Reads the whole collection" : /^IXSCAN/.test(plan) ? `Uses the index ${plan.slice(7)}` : plan, d.hasSortStage && "sorts in memory"].filter(Boolean).join(", ");
-    openSide("Slow query", `<pre>${esc(show(d.command || {}, true))}</pre>${facts([["Collection", esc(s.ns)], ["Program", esc([d.appName, d.user, d.client].filter(Boolean).join(", "))], ["Runs", `${num(s.runs)}, the last ${since(d.ts)}`], ["Time", `${num(s.sum / s.runs)} ms on average, ${num(s.max)} ms at most`], how && ["How it ran", esc(how)], s.read && ["Documents", `${num(s.read / s.runs)} read, ${num(s.back / s.runs)} found, on average`], d.errMsg && ["Error", esc(d.errMsg)]])}
+    openSide("Slow query", `<pre>${esc(show(d.command || {}, true))}</pre>${facts([["Collection", esc(s.ns)], ["Program", esc([d.appName, d.user, d.client].filter(Boolean).join(", "))], ["Runs", `${num(s.runs)}, the last ${since(d.ts)}`], ["Time", `${num(s.sum / s.runs)} ms on average, ${num(s.max)} ms at most`], ...Object.entries(s.why).map(([k, y]) => ["Waited for", `${esc(WAITS[k] || k)}: ${took(y.sum / s.runs)} on average${esc(blamed(y.by))}`]), how && ["How it ran", esc(how)], s.read && ["Documents", `${num(s.read / s.runs)} read, ${num(s.back / s.runs)} found, on average`], d.errMsg && ["Error", esc(d.errMsg)]])}
 ${!s.key ? /^COLLSCAN/.test(plan) ? '<p class="help">There is no index that would surely make this faster.</p>' : "" : s.made ? state("ok", "An index for this is there now.") : building(s.ns, s.key) ? state("info", "The index is being built") : `<section><h3>This index would help</h3><pre>${esc(show(s.key))}</pre><p class="help">Then it finds its documents directly instead of reading all of ${esc(s.ns)}. The index costs memory and a little time on every write.</p><div>${btn("suggest", "Create index", "main", a)}</div></section>`}`, tr);
   },
   suggest: a => { const s = D.slow[a]; addIndex(s.ns, s.key); draw() },
@@ -533,7 +551,7 @@ ${!s.key ? /^COLLSCAN/.test(plan) ? '<p class="help">There is no index that woul
 };
 const newId = () => { const b = crypto.getRandomValues(new Uint8Array(12)); new DataView(b.buffer).setUint32(0, Date.now() / 1000); return new Id(hex(b)) };
 const FORMS = {
-  find: f => { Object.assign(S, { filter: f.get("filter"), sort: f.get("sort"), page: 0 }); return part().then(() => $("[name=filter]")?.focus({ preventScroll: true })) },
+  find: f => { Object.assign(S, { filter: f.get("filter"), sort: f.get("sort"), from: [] }); return part().then(() => $("[name=filter]")?.focus({ preventScroll: true })) },
   pipe: async f => {
     S.pipe = f.get("pipe");
     try {

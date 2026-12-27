@@ -450,6 +450,7 @@ impl Shard {
                 }
                 continue;
             }
+            let _wait = crate::waits::wait(crate::waits::Why::Migration, 0, false);
             drop(slot.cv.wait_timeout(s, Duration::from_millis(50)).unwrap());
             work::look()?;
         }

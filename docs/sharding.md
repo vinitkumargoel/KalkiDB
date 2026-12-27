@@ -29,8 +29,11 @@ one branch per command for all of this and no memory.
 - A filter on the shard key goes to the shards that can have matches, everything else to all of them. Sorted answers are merged as they
   come in; `skip` and `limit` are done at the router, which asks each shard for no more than it needs.
 - **Pipelines** are cut in two: stages that look at one document at a time, `$sort`, `$limit`, `$geoNear` and the first half of `$group` run on the
-  shards, the rest at the router. If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`,
+  shards, the rest at the router. A `$limit` behind `$project`, `$set`, `$unset`, `$replaceRoot` or `$lookup` reaches the shards too. If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`,
   `$graphLookup` and `$unionWith` reach any collection, sharded or not.
+  A `$lookup` at the router asks the shards for each document, but only once in a batch for documents with the same key and the same `let` variables.
+  It keeps up to 1 MB of answers for this; when they are more, it starts over. So what others write while a batch is made may be missed for a key that came
+  before, never for longer than that batch. A pipeline or view with `$rand`, `$sample`, scripts or statistics is asked for every document.
   What `$meta` knows of a document (its text score, its distance) comes along from the shard when a stage at the router asks for it. The scripts of a `mapReduce`
   run at the router.
 - A **write** without the shard key that is for one document looks for it first and then changes it where it was found. When a change of its shard key gives
@@ -75,7 +78,7 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 4. A transaction over several shards is committed on all of them or on none, through crashes and changes of primary.
 5. A repeated retryable write is done once, also when its document has moved in between.
 
-`tests/chaos/run.py --only pieces,shards,after-their-piece` checks these while shards, config servers and routers are killed and lose power.
+`tests/chaos/run.py --only pieces,shards,after-their-piece,repeats-whose` checks these while shards, config servers and routers are killed and lose power.
 
 ## Not the same as MongoDB
 
@@ -84,7 +87,7 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
   nothing about reads and writes.
 - `defragmentCollection` in `configureCollectionBalancing` is refused: chunks cost nothing here, so there is nothing to gain.
 - Unknown options of sharding commands are refused. MongoDB ignores some of them.
-- Commands about one replica set (`replSetGetStatus`, `fsync`, `compact`, `profile`) are refused at a router: send them to the shard.
+- Commands about one replica set (`replSetGetStatus`, `fsync`, `createBackup`, `compact`, `profile`) are refused at a router: send them to the shard.
 - The events of sharding commands that `showExpandedEvents` adds (`shardCollection`, `refineCollectionShardKey`, `reshardCollection`) are not in change streams.
 - A cursor that a killed router left behind stays open for ten minutes, as in MongoDB. Until then a move back of the same chunk gives up after
   10 seconds (error 262) and has to be tried again.
