@@ -1417,7 +1417,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if sorts
         && !near
         && !w.filter.has_expr()
-        && w.filter.weight() <= 5000
+        && w.filter.weight() <= 1000
         && (b.sorted.is_some() || b.lead.is_some())
         && let Some((_, _, ranges)) = trim(&b, all)
     {
@@ -1449,19 +1449,32 @@ fn trim(c: &Cand, all: &[M]) -> Option<(usize, Vec<Iv>, Vec<Range>)> {
     if c.bound > n + 1 || before.len() > MAX_KEY / 2 || i.arrays.get(n).is_some_and(|a| *a != 0) || path.segs.iter().any(|s| crate::query::seg_index(s).is_some()) {
         return None;
     }
+    let few = |p: &Pred| !matches!(p.p, P::In(v, _) if v.len() > 100);
     let branch = |m: &M| {
         let mut ps = vec![];
         preds(m.conjuncts(), &mut ps);
-        ps.iter().filter(|p| p.path == path.s && p.elem.is_none()).filter_map(|p| bounds(p.p, i.def.rule)).reduce(|a, b| both(a, &b))
+        ps.iter().filter(|p| p.path == path.s && p.elem.is_none() && few(p)).filter_map(|p| bounds(p.p, i.def.rule)).reduce(|a, b| both(a, &b))
     };
-    // a page is asked for with a few branches, and to look at very many would take longer than it may save
+    // A page is asked for with a few branches, and to look at very many would take longer than it may save. One $or will do: what
+    // several allow together can be as many ranges as there are ways to take one branch of each.
     let ors = all.iter().filter_map(|m| if let M::Or(v) = m { Some(v) } else { None }).filter(|v| v.len() <= 100);
-    let allowed = ors.filter_map(|v| Some(v.iter().map(branch).collect::<Option<Vec<_>>>()?.concat())).reduce(|a, b| both(a, &b))?;
+    let mut allowed = ors.filter_map(|v| {
+        let mut iv = vec![];
+        for b in v {
+            iv.extend(branch(b)?);
+            if iv.len() > 1000 {
+                return None;
+            }
+        }
+        Some(iv)
+    });
+    let allowed = allowed.next()?;
     let iv = match &c.fields[n] {
+        Some(own) if own.len() * allowed.len() > 1000 => return None,
         Some(own) => both(own.clone(), &allowed),
         None => allowed,
     };
-    if iv.is_empty() || iv.len() > 1000 {
+    if iv.is_empty() {
         return None;
     }
     let mut ranges: Vec<Range> = vec![];

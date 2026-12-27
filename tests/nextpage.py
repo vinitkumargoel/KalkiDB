@@ -40,6 +40,9 @@ for f, sort in [({"$or": [{"u": {"$gt": 3000}}, {"u": 3000, "_id": {"$gt": 9001}
     assert keys_read(e) <= 60, (f, sort, keys_read(e), e["queryPlanner"]["winningPlan"])
     assert "9000" in str(bounds(e)) or "3000" in str(bounds(e)), (f, bounds(e))
     assert bytes_of(db.big.find(f, sort=sort, limit=10)) == bytes_of(db.big.find(f, sort=sort, limit=10, hint=[("$natural", 1)])), f
+# several $or allow as many ranges as there are ways to take a branch of each, which must not all be made
+f = {"$and": [{"$or": [{"u": {"$gt": 3000 + i + 30 * n}} for i in range(100)]} for n in range(4)]}
+assert [d["_id"] for d in db.big.find(f, sort=[("u", 1), ("_id", 1)], limit=3, max_time_ms=1000)] == [9273, 9274, 9275]
 
 
 def build(lists):
