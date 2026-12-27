@@ -278,10 +278,12 @@ class Server:
 
 
 class Far:
-    """An address from which a server is far away: what comes in there goes on after half of `trip`, and so do the answers."""
+    """An address from which a server is far away: what comes in there goes on after half of `trip`, and so do the answers.
+    Net can cut it off like a server."""
 
     def __init__(self, server, trip):
         self.trip, self.server, self.port, self.asked = trip, server, free_port(), 0
+        self.group, self.group_name = next(_groups), server.group_name
         self.address = f"127.0.0.1:{self.port}"
         self.loop = asyncio.new_event_loop()
         self.loop.run_until_complete(asyncio.start_server(self.come, "127.0.0.1", self.port))

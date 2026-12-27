@@ -167,6 +167,18 @@ def failovers_while_members_copy(cx):
     return cx.storm(rs, trouble, watch=3, every=(1, 4), pause=0.005)
 
 
+def apart(rs, trip):
+    """Moves the members of a set away from each other. Returns the address of each."""
+    far = {s: Far(s, trip) for s in rs.servers}
+    for s in rs.servers:
+        for x in rs.servers:
+            if x is not s:
+                rs.net.link(s, far[x])
+    reconfig(rs, lambda c: [m.update(host=next(f.address for s, f in far.items() if s.address == m["host"])) for m in c["members"]] and None)
+    rs.wait_healthy()
+    return far
+
+
 COPIED = 150  # small collections, each of which takes a new member a round trip
 
 
@@ -182,11 +194,8 @@ class Busy:
         c.many.c0.create_index("n")
         c.many.big.insert_many([{"_id": i, "n": 0, "p": "x" * 1000} for i in range(ballast)])
         self.ballast = ballast
-        for s in self.rs.servers if trip else []:
-            self.far[s] = Far(s, trip)
         if trip:
-            reconfig(self.rs, lambda c: [m.update(host=next(f.address for s, f in self.far.items() if s.address == m["host"])) for m in c["members"]] and None)
-            self.rs.wait_healthy()
+            self.far = apart(self.rs, trip)
         self.threads = [threading.Thread(target=self.write, args=(k,), daemon=True) for k in range(writers)]
         [t.start() for t in self.threads]
 
@@ -714,3 +723,30 @@ def a_moment_shows_nothing_undone(cx):
         rs.net.heal()
     cx.note.append(f"{n} rounds: {dict(seen)}")
     return bad
+
+
+@test("Replication")
+def two_who_stand_at_the_same_moment(cx):
+    """The primary is cut off, and the other two, far from each other, stand at once and vote for themselves. They must not go on like that."""
+    rs, bad = cx.set(3), []
+    far = apart(rs, 0.1)
+    for turn in range(3):
+        old = rs.wait_healthy()
+        rest = [s for s in rs.servers if s is not old]
+        time.sleep(1)  # until both know the new primary's configuration: nobody votes for one with an older one
+        for s in rest:
+            s.raw({"replSetFreeze": 60})
+        rs.net.split([old], [far[s] for s in rest])
+        rs.net.split(rest, [far[old]])
+        time.sleep(2.5)  # until both have done without a primary for longer than they are patient
+        term, start = max(s.raw({"replSetGetStatus": 1})["term"] for s in rest), time.time()
+        ts = [threading.Thread(target=s.raw, args=({"replSetFreeze": 0},)) for s in rest]
+        [t.start() for t in ts]
+        try:
+            new = rs.primary(15, among=rest)
+            cx.note.append(f"{time.time() - start:.1f} s, {new.raw({'replSetGetStatus': 1})['term'] - term} terms")
+        except RuntimeError as e:
+            bad.append(f"turn {turn}: {e}")
+        rs.net.heal()
+    rs.wait_healthy()
+    return bad + load.same_everywhere(rs)

@@ -292,7 +292,8 @@ impl Repl {
 
     /// Asks everyone who may vote. Returns the votes for this member, its own included, and the furthest log seen.
     fn ask(&self, srv: &Server, term: i64, dry: bool) -> (usize, Option<(usize, Stamp)>) {
-        let (ask, rx, need, mut votes, most) = {
+        let start = Instant::now();
+        let (mut open, rx, need, mut votes, most) = {
             let st = self.lock();
             let (Some(c), Some(me)) = (&st.kept.config, st.me) else { return (0, None) };
             let body = oplog::doc(|o| {
@@ -309,7 +310,7 @@ impl Repl {
             });
             let most = st.timeout().min(VOTING);
             let (tx, rx) = mpsc::channel();
-            let mut n = 0;
+            let mut open = vec![];
             // those without a vote are asked too: one of them may have writes the others lack
             for (i, m) in c.members.iter().enumerate().filter(|(i, _)| *i != me) {
                 let (tx, host, body, counts) = (tx.clone(), m.host.clone(), body.clone(), m.votes > 0);
@@ -317,17 +318,29 @@ impl Repl {
                     let r = Peer::dial(&host, most).and_then(|mut p| p.call(&body, most));
                     _ = tx.send((i, counts, r));
                 });
-                n += t.is_ok() as usize;
+                if t.is_ok() {
+                    open.push(i);
+                }
             }
-            (n, rx, c.majority(), (c.members[me].votes > 0) as usize, most)
+            (open, rx, c.majority(), (c.members[me].votes > 0) as usize, most)
         };
-        let mut end = Instant::now() + most;
-        let mut best: Option<(usize, Stamp)> = None;
-        for _ in 0..ask {
-            if votes >= need {
-                end = end.min(Instant::now() + if dry { Duration::ZERO } else { MORE });
-            }
-            let Ok((i, counts, r)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) else { break };
+        let last = Instant::now() + most;
+        let (mut enough, mut best) = (None, None::<(usize, Stamp)>);
+        while !open.is_empty() {
+            let now = Instant::now();
+            let end = if votes >= need {
+                *enough.get_or_insert(now + if dry { Duration::ZERO } else { MORE })
+            } else if best.is_some() {
+                // Those silent for so long that they count as gone get as much time again as the others took. Waiting for them to
+                // the last would have two candidates that voted for themselves try again at the same moment, for ever.
+                let st = self.lock();
+                let gone = open.iter().filter_map(|&i| st.others.get(i)?.heard).max().map_or(now, |t| t + st.timeout());
+                gone.max(now + (now - start).max(MORE))
+            } else {
+                last
+            };
+            let Ok((i, counts, r)) = rx.recv_timeout(end.min(last).saturating_duration_since(Instant::now())) else { break };
+            open.retain(|x| *x != i);
             let Ok(d) = r else { continue };
             votes += (counts && opt_bool(&d, "voteGranted", false)) as usize;
             let far = get_stamp(&d, "applied");
