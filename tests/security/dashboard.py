@@ -433,6 +433,217 @@ def broken_requests(b):
     same(w.run({"ping": 1}), "ok")
 
 
+# ---- connections that stay open ----
+
+class Link:
+    """One connection, for request after request."""
+    def __init__(self, port, tls=None, at="127.0.0.1"):
+        self.port, self.sock = port, socket.create_connection((at, port), 5)
+        if tls:
+            self.sock = tls.wrap_socket(self.sock, server_hostname="localhost")
+        self.sock.settimeout(15)
+
+    def head(self, path="/icon.svg", body=None, **more):
+        all = {"Host": f"localhost:{self.port}"} | ({} if body is None else {"Content-Type": "application/bson", "Content-Length": len(body)}) | {k.replace("_", "-"): v for k, v in more.items()}
+        return (f"{'GET' if body is None else 'POST'} {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in all.items()) + "\r\n").encode() + (body or b"")
+
+    def get(self):
+        """The status of the next answer and whether the connection stays, or None if it has ended."""
+        got = b""
+        try:
+            while b"\r\n\r\n" not in got:
+                if not (d := self.sock.recv(1)):
+                    return None
+                got += d
+            left = int(re.search(rb"Content-Length: (\d+)", got)[1])
+            while left:
+                left -= len(self.sock.recv(min(left, 65536))) or left
+        except ConnectionError:
+            return None
+        return int(got[9:12]), b"\r\nConnection: keep-alive\r\n" in got
+
+    def ask(self, *a, **more):
+        self.sock.sendall(self.head(*a, **more))
+        return self.get()
+
+    def ended(self):
+        """Nothing more comes, and the other side has hung up."""
+        return self.get() is None
+
+
+PING = bson.encode({"ping": 1, "$db": "admin"})
+
+
+@test
+def few_connections_wait_and_not_for_long(b):
+    s, port = b.start()
+    all = [Link(port) for _ in range(12)]
+    same([c.ask() for c in all], [(200, True)] * 4 + [(200, False)] * 8)
+    start = time.time()
+    same([c.ended() for c in all[4:]], [True] * 8)
+    assert time.time() - start < 1
+    time.sleep(3)
+    same(all[0].ask(), (200, True))   # which starts its time anew
+    same([c.ended() for c in all[1:4]], [True] * 3)
+    assert 4.5 < time.time() - start < 6.5, time.time() - start
+    same(all[0].ended(), True)
+    assert 7.5 < time.time() - start < 9.5, time.time() - start
+    same([Link(port).ask() for _ in range(3)], [(200, True)] * 3)   # their places are free again
+
+
+@test
+def waiting_connections_take_no_place_from_others(b):
+    port = servers.free_port()
+    b.start("--auth", "--dashboard", f"0.0.0.0:{port}")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:   # this machine's address in a network counts as another machine
+        try:
+            u.connect(("192.0.2.1", 9))
+            far = u.getsockname()[0]
+        except OSError:
+            far = None
+    for at, most in (("127.0.0.1", 32), (far, 24)):
+        if not at:
+            continue
+        idle = [Link(port, at=at) for _ in range(4)]
+        same([c.ask() for c in idle], [(200, True)] * 4)
+        busy = [Link(port, at=at) for _ in range(most)]
+        for c in busy:
+            c.sock.sendall(c.head()[:20])
+        time.sleep(.3)
+        same((at, idle[0].ask()), (at, None))   # all places are taken: one that waited gets none, as a new one wouldn't
+        same((at, Link(port, at=at).ended()), (at, True))
+        for c in busy:
+            c.sock.sendall(c.head()[20:])
+        same((at, [c.get()[0] for c in busy]), (at, [200] * most))
+        [c.sock.close() for c in idle + busy]
+        time.sleep(.3)
+
+
+@test
+def one_request_never_passes_for_two(b):
+    s, port = b.start()
+    c = Link(port)
+    get, post = c.head("/logo.svg"), c.head("/api/command", PING)
+    long = c.head("/api/command", PING, X="")
+    fits = c.head("/api/command", PING, X="x" * 9000, Y="y" * (16384 - len(long) - 9000 - 5))   # as much as is read at once
+    same(len(fits), 16384)
+    tail = b"GET /nothing HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    for name, data in [("two pages", get + tail), ("two commands", post + post), ("a page after a command", post + tail), ("one byte more", post + b"\n"), ("a line more", get + b"\r\n"), ("two reads", fits + tail),
+                       ("a page with content", c.head("/logo.svg", Content_Length=len(tail)) + tail), ("a page whose content is late", c.head("/logo.svg", Content_Length=len(tail)))]:
+        for before in (0, 1):   # as the first request of a connection, and as a later one
+            c = Link(port)
+            for _ in range(before):
+                same(c.ask(), (200, True))
+            c.sock.sendall(data)
+            got = c.get()
+            assert got == (200, False) or name == "two reads" and got is None, (name, before, got)
+            same((name, before, c.ended()), (name, before, True))
+    for name, more in [("two lengths", f"Content-Length: {len(PING)}\r\nContent-Length: {len(PING)}\r\n"), ("two that differ", f"Content-Length: {len(PING)}\r\nContent-Length: 0\r\n"), ("a list", f"Content-Length: {len(PING)}, {len(PING)}\r\n"),
+                       ("a sign", f"Content-Length: +{len(PING)}\r\n"), ("another base", "Content-Length: 0x1f\r\n"), ("a strange space", f"Content-Length: \x0b{len(PING)}\r\n"), ("none", "Content-Length:\r\n"),
+                       ("chunks", "Transfer-Encoding: chunked\r\n"), ("chunks and a length", f"Content-Length: {len(PING)}\r\nTransfer-Encoding: chunked\r\n"), ("no chunks", "Transfer-Encoding: identity\r\n"), ("hidden chunks", "Transfer-Encoding : chunked\r\n")]:
+        c = Link(port)
+        same(c.ask(), (200, True))
+        c.sock.sendall(f"POST /api/command HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/bson\r\n{more}\r\n".encode() + PING + tail)
+        same((name, c.get(), c.ended()), (name, (400, False), True))
+    for more in ({"Connection": "close"}, {"Via": "1.1 x"}):   # who asks for it, and other web servers, which mix the requests of many
+        c = Link(port)
+        same((more, c.ask(**more)[1], c.ended()), (more, False, True))
+    same(raw(port, b"GET /icon.svg HTTP/1.0\r\nHost: localhost\r\n\r\n").count(b"Connection: close"), 1)
+
+
+@test
+def every_request_is_checked(b):
+    s, port = b.start("--auth")
+    w = Web(port)
+    same(w.sign_in(), "ok")
+    ask = lambda c, **more: c.ask("/api/command", PING, **more)
+    for name, bad, want in [("no cookie", {}, 401), ("a wrong cookie", {"Cookie": w.cookie[:-4] + "beef"}, 401), ("another website", {"Cookie": w.cookie, "Origin": "https://evil.example"}, 403),
+                            ("another site", {"Cookie": w.cookie, "Sec_Fetch_Site": "cross-site"}, 403), ("another type", {"Cookie": w.cookie, "Content_Type": "text/plain"}, 403)]:
+        c = Link(port)
+        same([ask(c, Cookie=w.cookie) for _ in range(3)], [(200, True)] * 3)
+        same((name, ask(c, **bad), c.ended()), (name, (want, False), True))
+    c, token = Link(port), w.cookie
+    same(ask(c, Cookie=token), (200, True))
+    w.ask("signout")
+    same((ask(c, Cookie=token), c.ended()), ((401, False), True))
+    s, port = b.start()
+    for bad in ({"Host": "evil.example"}, {"X_Forwarded_For": "1.2.3.4"}):
+        c = Link(port)
+        same(ask(c), (200, True))
+        same((bad, ask(c, **bad), c.ended()), (bad, (403, False), True))
+
+
+@test
+def connections_end_after_errors_and_large_answers(b):
+    s, port = b.start("--auth")
+    w = Web(port)
+    w.sign_in()
+    w.ask("command", {"insert": "c", "documents": [{"_id": i, "s": "x" * 100_000} for i in range(4)], "$db": "shop"})
+    find = lambda n: bson.encode({"find": "c", "limit": n, "$db": "shop"})
+    for name, want, ask in [("not found", (404, False), lambda c: c.ask("/nothing")), ("too large", (413, False), lambda c: c.ask("/api/command", b"", Content_Length=70000)), ("no BSON", (400, False), lambda c: c.ask("/api/state", b"hello")),
+                            ("a wrong password", (403, False), lambda c: c.ask("/api/signin", bson.encode({"user": "boss", "pwd": "x"}))), ("a large answer", (200, False), lambda c: c.ask("/api/command", find(4), Cookie=w.cookie)), ("a smaller one", (200, True), lambda c: c.ask("/api/command", find(1), Cookie=w.cookie)),
+                            ("a refused command", (200, True), lambda c: c.ask("/api/command", bson.encode({"nonsense": 1, "$db": "admin"}), Cookie=w.cookie))]:
+        c = Link(port)
+        same(c.ask(), (200, True))
+        same((name, ask(c)), (name, want))
+        if not want[1]:
+            same((name, c.ended()), (name, True))
+        c.sock.close()
+
+
+@test
+def stopping_does_not_wait(b):
+    for how in ("a signal", "a command"):
+        s, port = b.start()
+        idle = [Link(port) for _ in range(4)]
+        same([c.ask() for c in idle], [(200, True)] * 4)
+        start = time.time()
+        if how == "a signal":
+            s.proc.terminate()
+        else:   # the answer to it may still come
+            assert idle[0].ask("/api/command", bson.encode({"shutdown": 1, "$db": "admin"})) in ((200, False), None)
+        same((how, s.proc.wait(10)), (how, 0))
+        assert time.time() - start < 1.5, (how, time.time() - start)
+
+
+@test
+def later_requests_have_no_more_time(b):
+    s, port = b.start()
+    post = Link(port).head("/api/command", PING)
+    def slowly(data, step):
+        """Seconds until the server hangs up on a second request that comes a byte at a time."""
+        c = Link(port)
+        same(c.ask(), (200, True))
+        c.sock.settimeout(step)
+        start = time.time()
+        for i in range(len(data)):
+            try:
+                c.sock.sendall(data[i:i + 1])
+                if not c.sock.recv(1):
+                    break
+            except TimeoutError:
+                continue
+            except ConnectionError:
+                break
+        return time.time() - start
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        head, body = pool.submit(slowly, post, .5), pool.submit(lambda: slow_body(port, post))
+        assert 9 < head.result() < 12, head.result()
+        assert 59 < body.result() < 63, body.result()
+
+
+def slow_body(port, post):
+    c = Link(port)
+    same(c.ask(), (200, True))
+    c.sock.settimeout(70)
+    start = time.time()
+    c.sock.sendall(post[:-5])
+    same(c.ended(), True)
+    return time.time() - start
+
+
+# ---- floods and the rest ----
+
 @test
 def random_requests(b):
     s, port = b.start("--auth")
@@ -509,6 +720,15 @@ def encrypted(b):
     big = w.ask("command", {"insert": "c", "documents": [{"_id": i, "s": "x" * 1_000_000} for i in range(10)], "$db": "shop"})
     same(big["n"], 10)
     same(len(w.ask("command", {"find": "c", "$db": "shop"})["cursor"]["firstBatch"]), 10)
+    c, ping = Link(port, trust), [("/api/command", PING)] * 3
+    same([c.ask(*p, Cookie=w.cookie) for p in ping], [(200, True)] * 3)
+    c.sock.sendall(c.head() * 2)
+    same((c.get(), c.ended()), ((200, False), True))
+    c = Link(port, trust)
+    same(c.ask(), (200, True))
+    start = time.time()
+    same(c.ended(), True)
+    assert 4.5 < time.time() - start < 6.5, time.time() - start
     plain = Web(port)
     status, h, _ = plain.send("/app.js")
     same((status, h["Location"]), (308, f"https://localhost:{port}/app.js"))
@@ -561,6 +781,8 @@ def memory(b):
             list(pool.map(w.send, FILES))
             list(pool.map(w.ask, ["now", "past", "slow", "state"]))
     use(on), use(off)
+    idle = [Link(port) for _ in range(4)]   # and as many as may wait
+    same([c.ask("/app.js") for c in idle], [(200, True)] * 4)
     time.sleep(1)
     extra = own(on) - own(off)
     assert extra < 400, f"{extra} KB"
