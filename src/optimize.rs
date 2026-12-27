@@ -89,6 +89,22 @@ fn swaps(first: &Stage, s: &Stage) -> bool {
         _ => false,
     }
 }
+/// Lets the $sort and $limit behind the projections that a pipeline begins with go first. Not past fields whose computing can
+/// fail: MongoDB does that for all documents, so an error in one that is not among the first ones counts too.
+pub fn order_first(v: &mut [Stage]) -> bool {
+    let i = v.iter().take_while(|s| matches!(s, Stage::Project(_))).count();
+    let (by, n) = match &v[i..] {
+        [Stage::Sort(by), Stage::Limit(_), ..] => (by, 2),
+        [Stage::Sort(by), Stage::Skip(_), Stage::Limit(_), ..] => (by, 3),
+        _ => return false,
+    };
+    let free = |s: &Stage| matches!(s, Stage::Project(p) if p.safe() && by.iter().all(|(k, _)| !k.s.starts_with('\0') && p.keeps(&k.s)));
+    if i == 0 || !v[..i].iter().all(free) {
+        return false;
+    }
+    v[..i + n].rotate_left(i);
+    true
+}
 /// Swaps the filter at i, or a part of it, with the stage before it. False when all of it has to stay.
 fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
     if joins(v, i) {
