@@ -1,0 +1,155 @@
+# SandpiperDB in Docker
+
+The image is `ghcr.io/vinitkumargoel/sandpiperdb`, for Linux on x86-64. It is 14 MB to download, and an idle server takes about 3 MB of memory.
+
+| Tag | What you get |
+| --- | --- |
+| `0.1.0` | this version. Use this one in production, and change it when you decide to |
+| `0.1` | the newest `0.1.x` |
+| `latest` | the newest version |
+
+## Sign in to pull it
+
+The image is private, as the repository is. On each machine that pulls it, once:
+
+1. Make a [classic token](https://github.com/settings/tokens/new?scopes=read:packages&description=pull%20sandpiperdb) with the scope `read:packages` alone. GitHub's fine-grained tokens don't work for images.
+2. Sign in with it as the password:
+
+   ```bash
+   docker login ghcr.io -u vinitkumargoel
+   ```
+
+## Start it
+
+Copy [docker/compose.yaml](../docker/compose.yaml) to the server and run this beside it:
+
+```bash
+openssl rand -hex 24 > sandpiperdb-password
+sudo chown 65532 sandpiperdb-password && sudo chmod 400 sandpiperdb-password
+docker compose up -d --wait
+```
+
+The server runs as user 65532, so that user has to be able to read the password file. The file is used at the first start only, to make the user
+`admin`, who may do everything. Later changes to it do nothing: change the password in the dashboard or with `updateUser`.
+
+Connect from the same machine:
+
+```bash
+mongosh "mongodb://admin:$(sudo cat sandpiperdb-password)@localhost:27017"
+```
+
+An application in the same Compose project uses `mongodb://<user>:<password>@sandpiperdb:27017/<database>?authSource=admin`. Give it a user of its own:
+
+```js
+db.getSiblingDB("admin").createUser({ user: "app", pwd: passwordPrompt(), roles: [{ role: "readWrite", db: "shop" }] })
+```
+
+The dashboard is at <http://localhost:28017> on the server. From your own machine, use a tunnel: `ssh -L 28017:localhost:28017 <server>`.
+
+### Without Compose
+
+```bash
+docker run -d --name sandpiperdb --restart unless-stopped --stop-timeout 60 \
+  -p 127.0.0.1:27017:27017 -v sandpiperdb-data:/data --memory 1g \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -e SANDPIPERDB_ROOT_USERNAME=admin -e SANDPIPERDB_ROOT_PASSWORD_FILE=/run/secrets/password \
+  -v "$PWD/sandpiperdb-password:/run/secrets/password:ro" \
+  ghcr.io/vinitkumargoel/sandpiperdb:0.1.0
+```
+
+## Settings
+
+Put options of the server (`docker run --rm <image> --help` lists them) after the image's name, or in `command:`. The image always sets `--dbpath /data`, `--bind_ip 0.0.0.0`
+and `--auth`. Don't repeat these: the server refuses an option that comes twice.
+
+- **Data** is in `/data`. Always name a volume for it. A directory of the machine works too, after `chown 65532:65532`.
+- **Memory:** the server goes by the container's limit. Documents stay on disk, in the system's cache, but [indexes must fit in memory](limits.md#data-and-memory).
+  Give it 512 MB or more: with 128 MB, one very large insert after heavy queries could end the server in our tests.
+- **With a single core**, add `--threads 4`. Otherwise a disk that stands still for a moment silences the whole server.
+- **Ports:** Docker opens published ports past the machine's firewall (`ufw`). Keep `127.0.0.1:` in front of them unless other machines need the database, and then use TLS.
+- **Without a first user** nobody can sign in, because the image has no shell or `mongosh` to make one with. So set the two `SANDPIPERDB_ROOT_` variables.
+
+### TLS
+
+Mount the files, readable for user 65532, and add:
+
+```yaml
+command: ["--tlsMode", "requireTLS", "--tlsCertificateKeyFile", "/run/secrets/server.pem", "--tlsCAFile", "/run/secrets/ca.pem", "--tlsAllowConnectionsWithoutCertificates"]
+```
+
+### Transactions and change streams
+
+They need a replica set, if only of one member. Start the server once as above, so that it has its first user. Then make a key file:
+
+```bash
+openssl rand -base64 32 > sandpiperdb-key
+sudo chown 65532 sandpiperdb-key && sudo chmod 400 sandpiperdb-key
+```
+
+Mount it like the password, add `--replSet rs0 --keyFile /run/secrets/sandpiperdb-key` to `command:`, run `docker compose up -d`, and then once in `mongosh`:
+
+```js
+rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "sandpiperdb:27017" }] })
+```
+
+`host` is the name by which applications reach the server. From elsewhere, connect with `directConnection=true`.
+
+## Look after it
+
+- **Is it well?** `docker ps` says `healthy` when the server answers. A server that hangs becomes `unhealthy` after about 90 seconds.
+  A long start, with much data to check, shows as `starting`.
+- **Restart it when it hangs.** Docker restarts a server that crashes, but only reports one that hangs. This line in root's `crontab -e` does the rest:
+
+  ```
+  * * * * * docker ps -q -f name=^sandpiperdb$ -f health=unhealthy | xargs -r docker restart -t 10
+  ```
+- **Log:** `docker logs sandpiperdb`.
+- **Back up** while it runs. The name has to begin with `backup`:
+
+  ```bash
+  mongosh "<address>" --eval 'db.adminCommand({ createBackup: 1, backupDir: "/data/backup-monday" })'
+  docker cp sandpiperdb:/data/backup-monday ./
+  ```
+
+  Take the copy to another machine, and then delete the one in the volume, which keeps old data on the disk:
+  `docker run --rm -v sandpiperdb-data:/data busybox rm -r /data/backup-monday`. `mongodump` works too. [More about backups](backups.md)
+- **Restore** into a new volume, and name that one in `compose.yaml`:
+
+  ```bash
+  docker run --rm -v sandpiperdb-restored:/data -v "$PWD/backup-monday:/from:ro" busybox sh -c 'cp -r /from/. /data/ && chown -R 65532:65532 /data'
+  ```
+
+- **Repairing and going back to a moment** are commands of the same program: `docker run --rm --entrypoint sandpiperdb -v sandpiperdb-data:/data <image> restore ...`
+- **Update:** make a backup, change the version in `compose.yaml`, then `docker compose pull && docker compose up -d`. The database is away for as long as a start takes.
+  To go back, name the old version again; [limits.md](limits.md#data-and-memory) says when older versions can read the data.
+
+## Known faults of 0.1.0
+
+- **It can freeze for good** when a collection is renamed, replaced with `$out` or turned into a capped one after about 130,000 documents have been deleted. It did in 2 of 6 runs made to
+  provoke it. Only a kill ends it, and nothing that was confirmed is lost. Avoid these commands until 0.1.1, and set up the restart above. `docker stop` waits for its full time and then kills.
+- **A damaged document** can keep the server from starting again, even after it was replaced as the log says. Keep [backups](backups.md).
+
+## What is in it, and why
+
+- **Base:** [distroless](https://github.com/GoogleContainerTools/distroless) Debian 13 with glibc, time zones and certificate authorities. Without a shell or package manager there is little
+  to attack and to update. A static program in an empty image would be 8 MB smaller, but the server uses glibc's settings for its memory, and glibc can't look up host names well in static programs.
+- **User:** never root, and it needs no capability and no writable file system but `/data`.
+- **Health check:** a program of our own ([docker/health.rs](../docker/health.rs)), since there is no shell or client to do it. It sends the first step of a sign-in, for which the
+  server has to look into its data. With `--tlsMode requireTLS` it only sees whether the server still takes connections.
+- **Fixed base images:** the Dockerfile names them by digest, so that a build can be repeated. Dependabot proposes newer ones each month.
+- **Published images** carry a list of their parts (SBOM) and say which commit they were built from:
+  `docker buildx imagetools inspect ghcr.io/vinitkumargoel/sandpiperdb:0.1.0 --format '{{json .Provenance}}'`.
+
+There is no ARM image, because none of our tests have run on ARM.
+
+## Make a new version
+
+1. Set `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, and merge that into `main`.
+2. Tag the commit: `git tag v0.1.1 && git push origin v0.1.1`.
+
+GitHub then [builds, tests and publishes](../.github/workflows/image.yml) the image. It publishes nothing if a test fails. To build and test one yourself:
+
+```bash
+docker build -t sandpiperdb:test .
+python3 tests/image.py sandpiperdb:test      # needs pip install pymongo; as root, because it gives a file to user 65532
+```

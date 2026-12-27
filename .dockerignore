@@ -1,0 +1,11 @@
+# Only what the server is built from. Everything else would make the build slower and could end up where it doesn't belong.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!LICENSE
+!src
+!library
+!packages/rust
+!docker/health.rs
+**/target

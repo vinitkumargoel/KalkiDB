@@ -1,0 +1,66 @@
+# Builds the Docker image and tests it. A tag such as v0.1.0 also publishes it, as ghcr.io/vinitkumargoel/sandpiperdb:0.1.0.
+# docs/docker.md tells how to make a new version.
+name: image
+on:
+  push:
+    tags: ['v*.*.*']
+  pull_request:
+    paths: [Dockerfile, .dockerignore, docker/**, tests/image.py, .github/workflows/image.yml, Cargo.toml, Cargo.lock, build.rs]
+permissions:
+  contents: read
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write # pull requests don't use it
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag has to be the version of the program
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+      # not GitHub's own, so they are fixed to a commit, which nobody can change afterwards
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/vinitkumargoel/sandpiperdb
+          # 0.1.0, 0.1 and latest
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: sandpiperdb:test
+          labels: ${{ steps.meta.outputs.labels }}
+      - name: Test
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q pymongo
+          sudo "$RUNNER_TEMP/venv/bin/python" tests/image.py sandpiperdb:test
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.ref_type == 'tag'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # the same layers that were just tested, from the cache of the builder
+      - name: Publish
+        if: github.ref_type == 'tag'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
