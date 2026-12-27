@@ -401,13 +401,48 @@ impl Proj {
     }
     /// Projects doc into o as a complete document. `m` is the query, for positional projections.
     pub fn apply(&self, doc: &[u8], m: &M, o: &mut Vec<u8>) -> Res<()> {
+        if !self.changes(doc, m, o)? {
+            o.extend_from_slice(doc);
+        }
+        Ok(())
+    }
+    /// The same, but false, and nothing in o, for a document that stays as it is, where that is found on the way.
+    pub fn changes(&self, doc: &[u8], m: &M, o: &mut Vec<u8>) -> Res<bool> {
+        if self.mode == Mode::Include && self.n.len() <= 16 && self.n.iter().all(|x| matches!(x.1, Child::Keep)) {
+            work::check()?;
+            return Ok(self.keep(doc, o));
+        }
         let at = self.first.then(|| m.position(doc));
         let from = o.len();
         self.node(&self.n, doc, &Ctx::new(doc), at, o)?;
         if runs_deep(&o[from..]) {
             return err(15, "cannot convert document to BSON because it exceeds the limit of 200 levels of nesting");
         }
-        work::check()
+        work::check().map(|_| true)
+    }
+    /// An inclusion of a few whole fields: those that stand together are copied at once.
+    fn keep(&self, doc: &[u8], o: &mut Vec<u8>) -> bool {
+        let mut fields = iter(doc);
+        let (mut run, mut left, mut met, mut start) = (fields.rest, self.n.len(), 0u32, None);
+        while left > 0 {
+            let here = fields.rest;
+            let Some(e) = fields.next() else { break };
+            if let Some(i) = self.n.iter().position(|x| *x.0 == *e.key) {
+                left -= usize::from(met & 1 << i == 0); // a name can be there twice
+                met |= 1 << i;
+            } else {
+                start.get_or_insert_with(|| o.begin());
+                o.extend_from_slice(&run[..run.len() - here.len()]);
+                run = fields.rest;
+            }
+        }
+        if start.is_none() && fields.rest.is_empty() {
+            return false;
+        }
+        let start = start.unwrap_or_else(|| o.begin());
+        o.extend_from_slice(&run[..run.len() - fields.rest.len()]);
+        o.end(start);
+        true
     }
     fn node(&self, n: &Node, doc: &[u8], c: &Ctx, at: At, o: &mut Vec<u8>) -> Res<()> {
         let start = o.begin();
@@ -415,6 +450,7 @@ impl Proj {
         let computed = |x: &(Box<[u8]>, Child)| self.mode == Mode::Include && matches!(x.1, Child::Expr(_) | Child::Elem(_));
         let last = |k: &[u8]| !self.last.is_empty() && self.last.iter().any(|l| **l == *k) && std::ptr::eq(n, &self.n);
         let mut left = n.iter().filter(|x| !computed(x)).count();
+        let mut met = 0u64;
         let mut fields = iter(doc);
         while (left > 0 || self.mode != Mode::Include)
             && let Some(e) = fields.next()
@@ -422,13 +458,16 @@ impl Proj {
             if n.len() > 16 {
                 work::spend(n.len() / 8)?;
             }
-            let Some((_, ch)) = n.iter().find(|x| *x.0 == *e.key && !computed(x)) else {
+            let Some((i, (_, ch))) = n.iter().enumerate().find(|(_, x)| *x.0 == *e.key && !computed(x)) else {
                 if self.mode != Mode::Include {
                     o.el(&e);
                 }
                 continue;
             };
-            left = left.saturating_sub(1); // a name can be there twice
+            // a name can be there twice; with more rules than bits it reads to the end
+            let bit = 1u64.checked_shl(i as u32).unwrap_or(0);
+            left -= usize::from(met & bit < bit);
+            met |= bit;
             match ch {
                 Child::Keep => o.el(&e),
                 Child::Drop => {}
@@ -726,4 +765,28 @@ fn computes(n: &Node) -> bool {
         Child::Sub(s) => computes(s),
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_field_that_is_there_twice_hides_no_other() {
+        let of = |names: &[&str]| crate::oplog::doc(|o| names.iter().enumerate().for_each(|(i, n)| o.i32(n, i as i32)));
+        let kept = |rules: &[&str], names: &[&str]| {
+            let mut o = vec![];
+            Proj::parse(&crate::oplog::doc(|o| rules.iter().for_each(|n| o.i32(n, 1))), true).unwrap().apply(&of(names), &M::True, &mut o).unwrap();
+            iter(&o).map(|e| key_str(e.key).unwrap().to_string()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(kept(&["a", "g"], &["_id", "a", "a", "g", "x"]), "_id a a g");
+        assert_eq!(kept(&["a", "g"], &["a", "a", "a", "x", "g", "_id"]), "a a a g _id");
+        assert_eq!(kept(&["a", "g"], &["x", "a", "y", "y", "a", "g", "a"]), "a a g a");
+        // more fields than there are bits, and fewer
+        let many: Vec<String> = (0..70).map(|i| format!("f{i}")).collect();
+        let many: Vec<&str> = many.iter().map(|s| &s[..]).collect();
+        let twice = [&many[69..], &many[..]].concat();
+        assert_eq!(kept(&many, &twice), twice.join(" "));
+        assert_eq!(kept(&many[..20], &twice), many[..20].join(" "));
+        assert_eq!(kept(&many[..20], &[&many[3..4], &many[..]].concat()), [&many[3..4], &many[..20]].concat().join(" "));
+    }
 }

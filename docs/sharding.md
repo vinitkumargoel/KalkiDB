@@ -27,17 +27,22 @@ one branch per command for all of this and no memory.
 ## Commands at a router
 
 - A filter on the shard key goes to the shards that can have matches, everything else to all of them. Sorted answers are merged as they
-  come in; `skip` and `limit` are done at the router, which asks each shard for no more than it needs.
+  come in; `skip` and `limit` are done at the router, which asks each shard for no more than it needs. While there is
+  more to skip, it asks for larger batches, of up to about 256 KB from each shard.
 - **Pipelines** are cut in two: stages that look at one document at a time, `$sort`, `$limit`, `$geoNear` and the first half of `$group` run on the
-  shards, the rest at the router. A `$limit` behind `$project`, `$set`, `$unset`, `$replaceRoot` or `$lookup` reaches the shards too. If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`,
+  shards, the rest at the router. A `$limit` behind `$project`, `$set`, `$unset`, `$replaceRoot` or `$lookup` reaches the shards too. For a `$group` that
+  only the router can do, such as one with `$push`, the shards of a sharded collection send no fields but those it reads. If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`,
   `$graphLookup` and `$unionWith` reach any collection, sharded or not.
   A `$lookup` at the router asks the shards for each document, but only once in a batch for documents with the same key and the same `let` variables.
   It keeps up to 1 MB of answers for this; when they are more, it starts over. So what others write while a batch is made may be missed for a key that came
   before, never for longer than that batch. A pipeline or view with `$rand`, `$sample`, scripts or statistics is asked for every document.
+  A `$graphLookup` keeps answers in the same way, for each list of links that documents follow at one level.
   What `$meta` knows of a document (its text score, its distance) comes along from the shard when a stage at the router asks for it. The scripts of a `mapReduce`
   run at the router.
 - A **write** without the shard key that is for one document looks for it first and then changes it where it was found. When a change of its shard key gives
   a document to another shard, it is deleted here and inserted there in one transaction.
+- A **`bulkWrite`** for which only errors are listed (`errorsOnly`, as drivers ask unless told otherwise, or `w: 0`) sends neighbouring updates or deletes of one
+  collection together. Those for many documents, by a pipeline or with a collation go one at a time, and so do all others.
 - **Rights** are checked at the router, with the users and roles that the config servers keep. Shards trust the router, which signs in with the key file.
 
 ## Moving a chunk

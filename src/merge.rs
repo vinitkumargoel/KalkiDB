@@ -13,7 +13,7 @@ use crate::query::{M, Path};
 use crate::stage::{At, choice, fields, named, path, variables};
 use crate::oplog;
 use crate::store::{Coll, Data, valid_db};
-use crate::update::Update;
+use crate::update::{Update, new_oid};
 use crate::work::{self, Mem};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Acquire;
@@ -56,6 +56,8 @@ struct Rules {
     named: bool,
     /// At a router: has the collection been looked at?
     seen: bool,
+    /// At a router: must each document be looked for and then added, as one update can't do both?
+    lone: bool,
     /// Was the collection not there at first? Then its rule for comparing text doesn't matter, as on MongoDB.
     new: bool,
 }
@@ -69,7 +71,7 @@ pub struct Merge {
 
 impl Merge {
     pub fn parse(e: &El, at: &At) -> Res<Merge> {
-        let mut r = Rules { db: at.db.into(), coll: String::new(), on: vec![Path::new("_id")], matched: Matched::Merge, missed: Missed::Insert, lets: vec![], vars: vec![], nulls: None, named: false, seen: false, new: false };
+        let mut r = Rules { db: at.db.into(), coll: String::new(), on: vec![Path::new("_id")], matched: Matched::Merge, missed: Missed::Insert, lets: vec![], vars: vec![], nulls: None, named: false, seen: false, lone: false, new: false };
         match e.t {
             STR => {
                 r.coll = named(NAME, e.as_str().unwrap_or(""), at).map_err(|x| if e.as_str() == Some("") { Err { msg: format!("Invalid {NAME} target namespace: '{}'", at.db), ..x } } else { x })?.into();
@@ -158,17 +160,26 @@ impl Merge {
             work::look()?;
             let (mut all, mut size) = (vec![], 0);
             let pipe = matches!(r.matched, Matched::Pipe(_));
-            let mut one: &[u8] = EMPTY;
-            let mut lone = false;
+            let (mut lone, mut one) = (false, vec![]);
             while all.len() < 500 && size < 8 << 20 && !lone {
-                lone = docs.peek().is_some_and(|d| pipe || up && r.unlike(d));
-                if lone && !all.is_empty() {
-                    lone = false;
-                    break;
+                let next = docs.peek().is_some_and(|d| up && if pipe { r.lone } else { r.unlike(d) });
+                if next && !all.is_empty() {
+                    break; // after these
                 }
+                lone = next;
                 let Some(d) = docs.next() else { break };
                 let vars = if r.lets.is_empty() { None } else { docs.next() };
-                one = d;
+                // null would find another one, and be the _id of what is added
+                let made = (r.on.iter().any(|p| p.s == "_id") && get(d, b"_id").is_none()).then(|| {
+                    oplog::doc(|o| {
+                        o.raw(OID, b"_id", &new_oid());
+                        iter(d).for_each(|e| o.el(&e));
+                    })
+                });
+                let d = made.as_deref().unwrap_or(d);
+                if lone {
+                    one = d.to_vec();
+                }
                 let v = if matches!(r.matched, Matched::Fail) { V::new(DOC, d) } else { V::own(DOC, r.statement(d, vars, up && !lone)) };
                 size += v.b.len();
                 all.push(v);
@@ -177,9 +188,9 @@ impl Merge {
             let fails = matches!(r.matched, Matched::Fail);
             let again = lone.then(|| all[0].clone());
             let (mut did, mut e) = crate::afar::write(&r.db, &r.coll, fails, all)?;
-            while let Some(s) = again.as_ref().filter(|_| up && did == 0 && e.is_none()) {
+            while let Some(s) = again.as_ref().filter(|_| did == 0 && e.is_none()) {
                 // it is added as it is, and not as the pipeline would make it
-                (did, e) = crate::afar::write(&r.db, &r.coll, true, vec![V::new(DOC, one)])?;
+                (did, e) = crate::afar::write(&r.db, &r.coll, true, vec![V::new(DOC, &one)])?;
                 if e.as_ref().is_some_and(|e| e.code == DUP) {
                     let (n, x) = crate::afar::write(&r.db, &r.coll, false, vec![s.clone()])?;
                     if n > 0 || x.is_some() {
@@ -213,6 +224,8 @@ impl Rules {
         }
         self.seen = true;
         let key = crate::afar::shard_key(&self.ns())?;
+        let has = |k: &[u8]| self.on.iter().any(|p| p.s.as_bytes() == k);
+        self.lone = self.on.iter().any(|p| p.s.starts_with("_id.")) || key.as_ref().is_some_and(|k| iter(k).any(|e| e.key.starts_with(b"_id.") || self.named && !has(e.key)));
         if !self.named {
             if let Some(k) = &key {
                 self.on = iter(k).map(|e| path(std::str::from_utf8(e.key).unwrap_or(""))).collect::<Res<_>>()?;
@@ -262,6 +275,9 @@ impl Rules {
                     vars.iter().flat_map(|v| iter(v)).for_each(|e| o.el(&e));
                     self.vars.iter().for_each(|(n, v)| o.raw(v.t, n.as_bytes(), &v.b));
                     o.end(c);
+                    if up {
+                        o.bool("upsertSupplied", true); // it is added as it is, and not as the pipeline would make it
+                    }
                 }
             }
             o.bool("upsert", up);
@@ -270,7 +286,7 @@ impl Rules {
     /// Would the update that looks for this document make another one than this? A part of _id can't be given in this way, and of
     /// a missing field it would make null.
     fn unlike(&self, d: &[u8]) -> bool {
-        !matches!(self.matched, Matched::Fail) && self.on.iter().any(|p| p.s.starts_with("_id.") || crate::bson::get_path(d, p.s.as_bytes()).is_none())
+        !matches!(self.matched, Matched::Fail) && self.on.iter().any(|p| p.s.starts_with("_id.") || p.s != "_id" && crate::bson::get_path(d, p.s.as_bytes()).is_none())
     }
     fn ns(&self) -> String {
         format!("{}.{}", self.db, self.coll)
@@ -485,7 +501,7 @@ impl Rules {
             _ => "",
         };
         let whole = e.code == 121 && self.missed == Missed::Insert && matches!(self.matched, Matched::Replace | Matched::Merge | Matched::Keep);
-        let e = if fails || whole { e } else { e.writing("update") };
+        let e = if fails || whole || e.msg.starts_with("Plan executor error during update") { e } else { e.writing("update") };
         if what.is_empty() { e } else { e.inside(what) }
     }
 }

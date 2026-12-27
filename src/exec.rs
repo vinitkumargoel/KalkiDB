@@ -8,7 +8,7 @@ use crate::geo::Near;
 use crate::geokeys::Geo;
 use crate::index::{Index, NO_RID};
 use crate::meta;
-use crate::log::Log;
+use crate::log::{self, Asked, Log};
 use crate::plan::{self, Access, Choice, Plan, Want};
 use crate::project::Proj;
 use crate::query::{M, Path};
@@ -18,6 +18,7 @@ use crate::mvcc::{Overlay, Seen, View, WAIT};
 use crate::spec::Kind;
 use crate::state::{self, Setting};
 use crate::store::{Coll, Data, Db, Step};
+use crate::waits::{self, Why};
 use crate::work;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -61,14 +62,19 @@ pub struct Run {
     pub score: Option<f64>,
     /// Why the command may not write, if it may not.
     pub blocked: Option<Box<str>>,
+    /// Documents that were not in memory. tick() waits for them, or moves the command from a network thread to one that can.
+    pub cold: log::Want,
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None }
+        Run { deadline: None, budget: i64::MAX, unchecked: false, changes: 0, killed: None, gone: None, docs: 0, keys: 0, scans: 0, sorts: 0, stored: None, spills: 0, on_disk: true, plan: String::new(), plan_detail: None, view: None, settings: None, filtered: false, new: None, score: None, blocked: None, cold: vec![] }
     }
 }
 impl Run {
     pub fn tick(&mut self, looked: i64) -> Res<()> {
+        if !self.cold.is_empty() {
+            self.fetch()?;
+        }
         self.budget -= looked;
         if self.budget < 0 && self.changes == 0 {
             return err(OFFLOAD, "");
@@ -79,6 +85,17 @@ impl Run {
         if self.killed.iter().chain(&self.gone).any(|k| k.load(Relaxed)) {
             return err(INTERRUPTED, "operation was interrupted");
         }
+        Ok(())
+    }
+    #[cold]
+    fn fetch(&mut self) -> Res<()> {
+        if self.changes == 0 && work::movable() {
+            log::ask(&mut self.cold);
+            self.cold.clear();
+            return err(OFFLOAD, "");
+        }
+        let _wait = waits::wait(Why::Read, 0, false);
+        log::fetch(&mut self.cold);
         Ok(())
     }
     /// Is this already a pool thread? Its budget starts at the largest number and never gets near zero.
@@ -150,12 +167,23 @@ struct At {
     rid: u32,     // record of a scan: the next one in a snapshot, else the last one
     begun: bool,
     span: Option<plan::Range>, // the keys being read, where an index is read in hops
+    again: bool,  // the key is one before the next one, which is still to be read
+}
+impl At {
+    /// The key is that of this record, which was not given yet: makes it the one before.
+    fn before(&mut self, rid: u32, back: bool) {
+        let n = self.key.len() - 4;
+        self.key[n..].copy_from_slice(&if back { rid + 1 } else { rid - 1 }.to_be_bytes());
+        (self.begun, self.again) = (true, true);
+    }
 }
 /// Reading a snapshot: records given so far, and at the end those whose newest version is not the one to see.
 #[derive(Default)]
 struct Past {
     given: Vec<u64>,
     rest: Option<std::vec::IntoIter<u32>>,
+    /// Seen::span() when a scan began, as record ids: it looks at every changed record, and places move in a capped collection.
+    span: (u32, u32),
 }
 impl Past {
     fn give(&mut self, rid: u32) {
@@ -197,24 +225,15 @@ pub struct Scan {
     most: i64,
     /// The only records that a scan has to look at.
     among: Option<Vec<u32>>,
+    /// How many documents to ask for when one is not in memory. More each time, as it is not known how many will be wanted.
+    ahead: usize,
+    /// How often that has been done for the next one.
+    tries: u8,
 }
-/// The megabytes of the log that a scan has had read ahead. After updates, documents next to each other lie far apart, and
-/// asking again at every jump would cost more than reading them.
-#[derive(Default)]
-struct Asked(Vec<u64>);
-impl Asked {
-    #[inline]
-    fn ask(&mut self, log: &Log, off: u64) {
-        let (word, bit) = ((off >> 26) as usize, 1 << (off >> 20 & 63));
-        if self.0.get(word).is_none_or(|w| w & bit == 0) {
-            if word >= self.0.len() {
-                self.0.resize(word + 1, 0);
-            }
-            self.0[word] |= bit;
-            log.prefetch(off >> 20 << 20, 1 << 20);
-        }
-    }
-}
+/// So often a document is asked for before it is read from the disk with the collection locked, should it leave memory again at once.
+pub const TRIES: u8 = 3;
+/// The most documents to ask for at once.
+const MANY: usize = 64;
 const CHUNK: i64 = 512;
 
 impl Scan {
@@ -225,7 +244,17 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, among: None }
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, among: None, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0 }
+    }
+    /// Is the first of these records not in memory? Then the next ones are asked for with it, and the scan has to let go of its lock.
+    fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
+        if *tries >= TRIES || !d.lacks(log, rids.take(*ahead), &mut run.cold) {
+            *tries = 0;
+            return false;
+        }
+        *ahead = (*ahead * 2).min(MANY);
+        *tries += 1;
+        true
     }
     /// The filter for documents found before: a $text need not be evaluated again as long as nothing has changed.
     fn again<'a>(&'a self, d: &Data, run: &Run, m: &'a M) -> &'a M {
@@ -290,9 +319,15 @@ impl Scan {
     fn walk_seen(&mut self, seen: &Seen, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
         let at = &mut self.at;
         let ids = &seen.d.ids;
-        let (start, end) = seen.span();
+        if !at.begun && matches!(self.access[0], Access::Scan { .. }) {
+            let (start, end) = seen.span();
+            // what this view sees was all there or remembered by now, so later steps need not look again
+            self.past.span = (ids.at(start), ids.at(end));
+        }
+        let (start, end) = (ids.from_start(self.past.span.0), ids.from_start(self.past.span.1));
         // the transaction's own new documents come after all others
-        let own: Vec<u32> = seen.over.iter().flat_map(|o| o.docs.range(crate::mvcc::FIRST_NEW..)).map(|(r, _)| *r).collect();
+        const NEW: u32 = crate::mvcc::FIRST_NEW;
+        let own = |from: u32, to: u32| seen.over.into_iter().flat_map(move |o| o.docs.range(from.max(NEW)..to.max(NEW))).map(|(r, _)| *r);
         for _ in 0..CHUNK {
             let rid = match &self.access[0] {
                 Access::Ids(v) => {
@@ -300,32 +335,40 @@ impl Scan {
                         self.done = true;
                         return Ok(true);
                     };
+                    if self.tries < TRIES && seen.d.lacks_id(seen.log, &id.el(), &mut run.cold) {
+                        self.tries += 1;
+                        return Ok(true);
+                    }
+                    self.tries = 0;
                     at.n += 1;
                     run.keys += 1;
                     seen.find(&id.el())
                 }
                 Access::Scan { back } => {
                     if !at.begun {
-                        (at.begun, at.rid) = (true, if *back { u32::MAX } else { ids.at(start) });
+                        (at.begun, at.rid) = (true, if *back { u32::MAX } else { self.past.span.0 });
                     }
                     // rid is where to go on: the next one, or going back one past it
                     let place = ids.from_start(at.rid);
                     let next = if *back {
-                        own.iter().rev().find(|r| **r < at.rid).copied().or_else(|| (place > start).then(|| ids.at(place.min(end) - 1)))
+                        own(NEW, at.rid).next_back().or_else(|| (place.min(end) > start).then(|| ids.at(place.min(end) - 1)))
                     } else if place < end {
                         Some(ids.at(place.max(start)))
                     } else {
-                        own.iter().find(|r| **r >= at.rid).copied()
+                        own(at.rid, u32::MAX).next()
                     };
                     let Some(rid) = next else {
                         self.done = true;
                         return Ok(true);
                     };
+                    if ids.off(rid).is_some_and(|off| self.asked.lacks(seen.log, off, &mut run.cold)) {
+                        return Ok(true);
+                    }
                     at.rid = if *back {
                         rid
-                    } else if rid >= crate::mvcc::FIRST_NEW || ids.from_start(rid) + 1 == end {
+                    } else if rid >= NEW || ids.from_start(rid) + 1 == end {
                         // after the last of the others come its own
-                        (rid + 1).max(crate::mvcc::FIRST_NEW)
+                        (rid + 1).max(NEW)
                     } else {
                         ids.at(ids.from_start(rid) + 1)
                     };
@@ -387,9 +430,17 @@ impl Scan {
                         *at = At::default();
                         continue;
                     };
+                    let e = id.el();
+                    if self.tries < TRIES && d.lacks_id(log, &e, &mut run.cold) {
+                        for id in v[at.n + 1..].iter().take(self.ahead) {
+                            d.lacks_id(log, &id.el(), &mut run.cold);
+                        }
+                        (self.ahead, self.tries) = ((self.ahead * 2).min(MANY), self.tries + 1);
+                        return Ok(true);
+                    }
+                    self.tries = 0;
                     at.n += 1;
                     left -= per;
-                    let e = id.el();
                     run.keys += 1;
                     if let Some(rid) = d.find_id(log, &e) {
                         run.docs += 1;
@@ -409,6 +460,9 @@ impl Scan {
                         *at = At::default();
                         continue;
                     };
+                    if Scan::lacks(&mut self.ahead, &mut self.tries, d, log, v[at.n..].iter().copied(), run) {
+                        return Ok(true);
+                    }
                     at.n += 1;
                     left -= per;
                     if let Some(doc) = d.doc(log, rid) {
@@ -444,6 +498,9 @@ impl Scan {
                             if i + AHEAD < known && offs[i + AHEAD] != 0 {
                                 log.near(offs[i + AHEAD], 4);
                             }
+                            if off != 0 && self.asked.lacks(log, off, &mut run.cold) {
+                                return Ok(true);
+                            }
                             (at.begun, at.rid) = (true, rid);
                             rid = rid.wrapping_add_signed(step as i32);
                             if off == 0 {
@@ -451,7 +508,6 @@ impl Scan {
                                 continue;
                             }
                             left -= per;
-                            self.asked.ask(log, off);
                             run.docs += 1;
                             let doc = log.rec(off).data;
                             if just.is_some_and(|j| j.test(doc) == Some(false)) {
@@ -490,6 +546,9 @@ impl Scan {
                         }
                         let rid = ids.at(place);
                         let off = ids.off(rid);
+                        if off.is_some_and(|off| self.asked.lacks(log, off, &mut run.cold)) {
+                            return Ok(true);
+                        }
                         if !ids.up || off.is_some() {
                             (at.begun, at.rid) = (true, rid);
                         }
@@ -505,7 +564,6 @@ impl Scan {
                         if let Some(o) = ids.off(if *back { rid.wrapping_sub(8) } else { rid.saturating_add(8) }) {
                             log.soon(o);
                         }
-                        self.asked.ask(log, off);
                         run.docs += 1;
                         if !give(rid, log.rec(off).data, run, &mut self.seen, None)? {
                             return Ok(false);
@@ -532,7 +590,7 @@ impl Scan {
                         continue;
                     };
                     let t = &ix.tree;
-                    if at.begun && !d.loose && d.by_id.as_deref().is_some_and(|i| std::ptr::eq(i, ix)) {
+                    if !std::mem::take(&mut at.again) && at.begun && !d.loose && d.by_id.as_deref().is_some_and(|i| std::ptr::eq(i, ix)) {
                         // The document may have been deleted and stored again since the last batch, under another record id.
                         // Nobody wants to see it twice.
                         let n = at.key.len() - 4;
@@ -586,6 +644,15 @@ impl Scan {
                             }
                             let (here, rid, off) = ring[i % AHEAD];
                             let off = if off == 0 { d.ids.off(rid).unwrap() } else { off };
+                            if rid > 0 && self.tries < TRIES && !log.there(off) {
+                                let next = std::iter::successors(Some(here), |p| Some(step(*p)).filter(|p| *p != stop && *p != Pos::END));
+                                if Scan::lacks(&mut self.ahead, &mut self.tries, d, log, next.map(|p| t.rid_at(p)), run) {
+                                    t.read(here, &mut at.key);
+                                    at.before(rid, *back);
+                                    return Ok(true);
+                                }
+                            }
+                            self.tries = 0;
                             i += 1;
                             run.keys += 1;
                             run.docs += 1;
@@ -679,6 +746,17 @@ impl Scan {
                             }
                         }
                         if !*covered && on_key.as_ref().is_none_or(|m| untold || m.matches(&fake)) {
+                            if rid > 0 && self.tries < TRIES && !log.there(d.ids.off(rid).unwrap()) && {
+                                // of those that follow, the keys may rule out some
+                                let next = std::iter::successors(Some(p), |p| Some(step(*p)).filter(|p| *p != Pos::END && on_key.is_none())).skip(1).map_while(|p| t.rid(p));
+                                Scan::lacks(&mut self.ahead, &mut self.tries, d, log, [rid].into_iter().chain(next), run)
+                            } {
+                                run.keys -= 1;
+                                std::mem::swap(&mut at.key, &mut buf);
+                                at.before(rid, *back);
+                                return Ok(true);
+                            }
+                            self.tries = 0;
                             run.docs += 1;
                             go = give(rid, d.doc(log, rid).unwrap(), run, &mut self.seen, Some((ix, &buf[..buf.len() - 4])))?;
                         }
@@ -1567,6 +1645,7 @@ impl Cursor {
             let same = *ver == Some(d.ver);
             let index = (q.asks & crate::meta::INDEX != 0 && q.filter.near().is_none()).then(|| scan.access.clone());
             let (q, met) = (&*q, index.as_ref().map(|a| (&*d, &a[..])));
+            let most = if *left > 0 { left.saturating_add(*skip).min(MANY as i64) as usize } else { MANY };
             // `shown`: what the caller gets of the document
             let mut take = |rid: u32, doc: &[u8], shown: &[u8], run: &mut Run| -> Res<bool> {
                 if *skip > 0 {
@@ -1588,6 +1667,10 @@ impl Cursor {
                     Some(v) => Seen { d: &d, log: &db.log, ts: v.snap.ts, over: over.as_deref() }.doc(rid),
                 };
                 loop {
+                    scan.ahead = MANY;
+                    if view.is_none() && Scan::lacks(&mut scan.ahead, &mut scan.tries, &d, &db.log, l.as_slice().iter().copied().take(most), run) {
+                        break;
+                    }
                     let Some(rid) = l.next() else {
                         if std::mem::take(&mut self.more) {
                             *list = None;
@@ -1746,6 +1829,7 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
     if let Some(v) = run.view.clone() {
         return change_seen(db, c, q, run, &v, f);
     }
+    let mut tries = 0;
     // Straight to one document: the common case.
     while let Some(id) = single_id(&q.filter).filter(|_| q.hint.is_none() && q.asks == 0) {
         let mut d = c.change()?;
@@ -1756,6 +1840,13 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         run.plan.clear();
         run.plan.push_str("IDHACK");
         check_live(c)?;
+        if tries < TRIES && d.lacks_id(&db.log, &id, &mut run.cold) {
+            // others need not wait for the disk
+            tries += 1;
+            drop(d);
+            run.tick(0)?;
+            continue;
+        }
         let Some(rid) = d.find_id(&db.log, &id) else { return Ok(None) };
         run.keys += 1;
         run.docs += 1;
@@ -1768,6 +1859,7 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         if matches!(&r, Err(e) if e.code == WAIT) {
             drop(d);
             db.wait()?;
+            tries = TRIES; // it has just been read
             continue;
         }
         run.changes += 1;
@@ -1876,15 +1968,36 @@ pub fn single_id(m: &M) -> Option<El<'_>> {
         _ => None,
     })
 }
+/// Before a long change locks the collection for its next records: has them in memory, so that nobody has to wait for the disk
+/// too. The first `ready` are known to be.
+pub fn warm(db: &Db, c: &Coll, rids: &[u32], ready: &mut usize, run: &mut Run) -> Res<()> {
+    if *ready >= rids.len().min(80) {
+        return Ok(());
+    }
+    let d = c.look()?;
+    let mut size = 0;
+    let next = rids[*ready..].iter().take(1024).take_while(|_| {
+        size += d.usual();
+        size < 4 << 20 || size == d.usual()
+    });
+    let n = next.fold(0, |n, r| {
+        d.lacks(&db.log, [*r].into_iter(), &mut run.cold);
+        n + 1
+    });
+    drop(d);
+    *ready += n;
+    run.tick(0)
+}
 /// Changes every match, a group of records per lock.
 pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
     // the full list first, so that documents an update moves in an index are not met again
     let rids = list(db, c, &q, run)?;
-    let mut left = &rids[..];
+    let (mut left, mut ready) = (&rids[..], 0);
     let view = run.view.clone();
     while !left.is_empty() {
+        warm(db, c, left, &mut ready, run)?;
         let mut d = c.change()?;
         if view.is_none() {
             check_live(c)?;
@@ -1918,6 +2031,7 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, f: &mut 
         }
         drop(d);
         left = &left[n..];
+        ready = ready.saturating_sub(n);
         if wait {
             db.wait()?;
         }
@@ -1962,8 +2076,10 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
     let rids = list(db, c, &q, run)?;
-    let mut left = &rids[..];
+    let (mut left, mut ready) = (&rids[..], 0);
     while !left.is_empty() {
+        warm(db, c, left, &mut ready, run)?;
+        let had = left.len();
         let mut d = c.change()?;
         check_live(c)?;
         let (start, mut wait, mut step) = (work::done(), false, Step::new());
@@ -1997,6 +2113,7 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
             }
         }
         drop(d);
+        ready = ready.saturating_sub(had - left.len());
         if wait {
             db.wait()?;
         }

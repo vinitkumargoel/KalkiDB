@@ -33,7 +33,8 @@ operations, the list shows the values that others looked for, so with `--auth` i
 | `fsyncLock` | `fsyncUnlock`, for writes |
 | `freeThread` | a thread, when 128 long commands run already; counted from 1 ms on |
 | `chunkMigration` | documents on their way to another shard |
-| `diskFlush` | the disk, for writes with `j: true` |
+| `diskRead` | documents that are not in memory and have to come from the disk |
+| `diskFlush` | the disk, for writes with `j: true`; for all writes while a flush takes longer than 250 ms |
 | `otherMembers` | a majority of the replica set, or as many members as the write asked for; this includes their disks |
 
 The last two come after the command has run. A reply that they held back for long has an entry of its own, with the command's name and
