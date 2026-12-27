@@ -33,6 +33,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/faults.py` | faults that once hid damage, lost confirmed writes or kept a server from starting: damaged records, a catalog or a segment that was not flushed, unreadable pages, memory running out, a first copy that never ended |
 | `tests/expire.py` | expired documents (TTL) must go, and only they, while other work, transactions and a shutdown go on |
 | `tests/sweep.py` | makes every system call on the database directory fail in turn (`sweep.c`), once and for good, and checks after a restart that what was confirmed is there and what was refused is not |
+| `tests/sample.py` | `$sample` must give each document as often as any other (a chi-square test), none twice and as many as asked for: after deletes, in capped collections, time series, views and transactions, and beside writers |
 | `tests/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexscan.py` | random filters on arrays in arrays: an index must find what a scan finds |
 | `tests/sameindex.py` | an index is dropped and made again under the same name, by another field, while others read: they get every document or an error |
