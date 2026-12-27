@@ -1,5 +1,6 @@
 """Sharded collections without transactions: pieces move and split, and servers die, while clients write and read."""
 import collections
+import os
 import random
 import threading
 import time
@@ -241,6 +242,8 @@ def writes_repeated_after_their_piece_moved(cx):
             "delete": {"delete": "r", "deletes": [{"q": key(8), "limit": 1}]},
             "insert": {"insert": "r", "documents": [{"_id": 2000 + at + i, "k": 2000 + at + i, "n": 1} for i in (0, 1)]},
             "upsert": {"update": "r", "updates": [{"q": {"_id": 3000 + at, "k": 3000 + at}, "u": one, "upsert": True}]},
+            **{f"insert into both pieces, {name}": {"insert": "r", "documents": [{"_id": k, "k": k, "n": 1} for i in range(200) for k in (base + at * 10 + i, -base - at * 10 - i)], **more}
+               for name, base, more in (("in order", 10000, {}), ("numbered backwards", 20000, {"stmtIds": list(range(399, -1, -1))}))},
         }
         cmds = {k: {**v, "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1)} for k, v in cmds.items()}
         first = {k: {p: r.get(p) for p in parts} for k, r in ((k, rs.routers[0].raw(v, "app")) for k, v in cmds.items())}
@@ -256,4 +259,132 @@ def writes_repeated_after_their_piece_moved(cx):
         got = list(c.app.r.find({"k": {"$gte": at}}).sort("k"))
         if got != want:
             bad.append(f"after {turn + 1} moves the repeats changed {[b for b in got if b not in want][:4]}, gone {[a['_id'] for a in want if a['_id'] not in {b['_id'] for b in got}]}")
+    return bad
+
+
+@test("Sharding")
+def reads_go_around_members_that_do_not_answer(cx):
+    """Secondaries of a shard freeze or are killed: reads through routers go on elsewhere, and only the first may wait for them."""
+    rs, bad, real = cx.sharded(members=3, extra=[{}, *[{"votes": 0, "priority": 0}] * 2]), [], os.path.isdir(cx.binary)
+    rs.spread("app.near")
+    c = rs.client(w="majority")
+    c.app.near.insert_many([{"_id": i} for i in range(100)])
+    rs.wait_healthy()
+    first, others = rs.sets[0].primary(), rs.sets[0].secondaries()
+    modes = ["primaryPreferred", "secondaryPreferred", "nearest", "secondary"]
+
+    def reads(what, router, mode, seconds, limits):
+        """limits: for the slowest read, and for the slowest after the first of them that took long."""
+        took, end = [], time.time() + seconds
+        try:
+            with router.client(readPreference=mode, socketTimeoutMS=30000, retryReads=False) as k:
+                while time.time() < end:
+                    t = time.time()
+                    n = len(list(k.app.near.find({})))
+                    took.append(time.time() - t)
+                    if n != 100:
+                        bad.append(f"{what}, {mode}: {n} documents of 100")
+                        return
+                    time.sleep(0.01)
+        except PyMongoError as e:
+            bad.append(f"{what}, {mode}: after {len(took)} reads {str(e)[:200]}")
+            return
+        took = sorted(took + [0])  # there may be a single one
+        cx.note.append(f"{what}, {mode}: {len(took)} reads, median {took[len(took) // 2] * 1000:.1f} ms, slowest {took[-1] * 1000:.0f} and {took[-2] * 1000:.0f} ms")
+        if not real and (took[-1] > limits[0] or took[-2] > limits[1]):
+            bad.append(cx.note[-1])
+
+    def everybody(what, router, seconds, limits, modes=modes):
+        ts = [threading.Thread(target=reads, args=(f"{what}, {router.name}", router, m, seconds, limits)) for m in modes]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+
+    a, b = rs.routers
+    for how, down, up in (("frozen", lambda s: s.pause(), lambda s: s.resume()), ("killed", lambda s: s.kill(), lambda s: s.start())):
+        everybody("all well", a, 1, (1, 1))
+        down(others[0])
+        everybody(f"one {how}", a, 9, (0.6, 0.6))  # long enough for it to be asked again
+        b.kill()
+        b.start()  # it knows nobody yet, nor who is primary
+        everybody(f"one {how}", b, 2, (2.7, 0.6))
+        down(others[1])
+        everybody(f"both {how}", a, 9, (2.7, 0.6), modes[:3])
+        t = time.time()
+        try:
+            with a.client(readPreference="secondary", retryReads=False) as k:
+                list(k.app.near.find({}, max_time_ms=1000))
+            bad.append(f"both {how}: a secondary was read from")
+        except PyMongoError as e:
+            if time.time() - t > 5:
+                bad.append(f"both {how}: it took {time.time() - t:.1f} s to say {e}")
+        [up(s) for s in others]
+        rs.wait_healthy()
+        # they are read from again before long, each of them
+        count = lambda: [s.client().admin.command("serverStatus")["opcounters"]["query"] for s in others]
+        time.sleep(1)
+        before, end = count(), time.time() + 20
+        with a.client(readPreference="secondary") as k:
+            while min(n - m for m, n in zip(before, count())) < 5 and time.time() < end:
+                list(k.app.near.find({}))
+                time.sleep(0.02)
+        if time.time() >= end:
+            bad.append(f"after {how}: {before} reads, then {count()}")
+    if rs.sets[0].primary() is not first:
+        return bad + ["the shard got another primary"]
+    first.kill()  # nobody else may be elected
+    others[0].pause()
+    everybody("no primary, one frozen", a, 9, (2.7, 0.6))
+    rs.heal()
+    return bad
+
+
+@test("Sharding")
+def repeats_whose_search_goes_wrong(cx):
+    """A write for one document that does not name the shard key is repeated. Meanwhile the search for it would fail, or find another document. It is done once, and the answers that follow belong to their questions."""
+    rs, bad, real = cx.sharded(), [], os.path.isdir(cx.binary)
+    c = rs.client()
+    rs.admin({"shardCollection": "app.o", "key": {"k": 1}})
+    rs.admin({"split": "app.o", "middle": {"k": 0}})
+    rs.admin({"moveChunk": "app.o", "find": {"k": 1}, "to": "shard1" if c.config.chunks.find_one({"min": {"k": 0}})["shard"] == "shard0" else "shard0"})
+    done = {"$set": {"g": "done"}, "$inc": {"n": 1}}
+    cmds = {
+        "update": lambda q: {"update": "o", "updates": [{"q": q, "u": done}]},
+        "two updates": lambda q: {"update": "o", "updates": [{"q": q, "u": done}, {"q": q, "u": done}]},
+        "upsert": lambda q: {"update": "o", "updates": [{"q": {**q, "new": True}, "u": {"$set": {"z": 1}, "$inc": {"n": 1}}, "upsert": True}]},
+        "delete": lambda q: {"delete": "o", "deletes": [{"q": q, "limit": 1}]},
+        "modify, new": lambda q: {"findAndModify": "o", "query": q, "sort": {"k": 1}, "update": done, "new": True},
+        "modify, old": lambda q: {"findAndModify": "o", "query": q, "sort": {"k": -1}, "update": done},
+        "modify, remove": lambda q: {"findAndModify": "o", "query": q, "remove": True},
+    }
+    if real:  # it repeats an upsert as an update, and answers a repeat with the error of its search
+        del cmds["upsert"]
+    parts = ("ok", "code", "n", "nModified", "value", "writeErrors", "upserted")
+    see = lambda: list(c.app.o.find().sort("_id"))
+    for turn in range(int(cx.seconds)):
+        c.app.o.delete_many({})
+        c.app.o.insert_many([{"_id": f"{g} {k}", "g": g, "k": k, "n": 0, "z": 1} for g in cmds for k in (-3, -2, -1, 1, 2, 3)])
+        fresh = lambda k: {**cmds[k]({"g": k, **({} if real else {"$expr": {"$gt": [{"$divide": [1, "$z"]}, 0]}})}), "lsid": {"id": Binary(uuid.uuid4().bytes, 4)}, "txnNumber": Int64(1)}
+        all_ = {k: fresh(k) for k in cmds}
+        ask = lambda i, k: (lambda r: {p: r.get(p) for p in parts})(rs.routers[i].raw(all_[k], "app"))
+        first = {k: ask(0, k) for k in cmds}
+        bad += [f"{k}: {r}" for k, r in first.items() if r["ok"] != 1 or r["writeErrors"] or not (r["n"] or r["value"])]
+        fails = turn % 2 == 0 and not real
+        if fails:
+            c.app.o.update_many({}, {"$set": {"z": 0}})
+            r = rs.routers[0].raw(fresh("update"), "app")
+            if r["ok"] and not r.get("writeErrors"):
+                bad.append(f"the search was to fail: {r}"[:400])
+        want = see()
+        for i in (0, 1, 0):
+            for k in cx.R.sample(list(cmds), len(cmds)):
+                if (r := ask(i, k)) != first[k]:
+                    bad.append(f"{k}, repeated when the search {'fails' if fails else 'finds another'}: first {first[k]}, then {r}"[:400])
+                n, x = cx.R.randrange(10**9), cx.R.choice(want)
+                got = rs.routers[i].raw({"aggregate": "o", "pipeline": [{"$match": {"_id": x["_id"]}}, {"$set": {"x": n}}], "cursor": {}}, "app")
+                if got.get("cursor", {}).get("firstBatch") != [{**x, "x": n}]:
+                    bad.append(f"after '{k}' repeated, the answer to another question is {got}"[:400])
+        if (got := see()) != want:
+            bad.append(f"the repeats changed {[b for b in got if b not in want][:4]}, gone {[b for b in want if b not in got][:4]}"[:600])
+        if len(bad) > 4:
+            break
     return bad

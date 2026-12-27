@@ -33,7 +33,8 @@ What to know before you move an application over. [compatibility.md](compatibili
   `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.
 - **Names of collections:** a user who may list databases or collections, but not read them, can also use `$listCatalog` and `$listClusterCatalog`, for which MongoDB
   asks for more rights. They show names and options, never documents.
-- **There is no cache of plans**: each query is planned anew. `$planCacheStats` lists the queries that several indexes could
+- **There is no cache of plans**: each query is planned anew. A sort for which one index has the order and another the matches
+  tries the first for about as long as the second would take, and then changes over; `explain` tries it too. `$planCacheStats` lists the queries that several indexes could
   serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.
 - **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
   MongoDB's own storage engine and locks. The log goes to standard error, so there is no log rotation.

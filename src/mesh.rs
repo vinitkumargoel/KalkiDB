@@ -9,8 +9,10 @@ use crate::route::Route;
 use crate::work;
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::io::{PipeReader, PipeWriter, Read, Write as _};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// What this process is in its cluster.
@@ -109,6 +111,14 @@ pub fn put_times(o: &mut Vec<u8>) {
 /// How long one that asks nothing special waits for a set to have a primary.
 pub const PATIENCE: Duration = Duration::from_secs(20);
 const IDLE: Duration = Duration::from_secs(300);
+/// How long the members of a set have to say how they are, all of them together.
+const HELLO: Duration = Duration::from_secs(2);
+/// How long a read that has a member to go to waits for the others, among which it would choose by turns.
+const GRACE: Duration = Duration::from_millis(50);
+/// How long no read asks a member that failed.
+const AGAIN: Duration = Duration::from_secs(5);
+/// The most threads that wait for one member of a set.
+const ASKING: usize = 16;
 
 /// A replica set of the cluster.
 pub struct Set {
@@ -120,6 +130,17 @@ pub struct Set {
     first: Mutex<Option<String>>,
     idle: Mutex<HashMap<String, Vec<(Peer, Instant)>>>,
     turn: AtomicUsize,
+    ill: Mutex<HashMap<String, Ill>>,
+}
+/// What speaks against a member of a set. That one is well is not noted: it may have frozen since, and a read would hang there.
+#[derive(Default)]
+struct Ill {
+    /// Threads that wait for its answer.
+    asking: usize,
+    /// Reads went on without it, and one of these threads finds out whether it still answers in time.
+    slow: bool,
+    /// It did not. From this moment on it is asked again, by a thread that no read waits for.
+    failed: Option<Instant>,
 }
 /// Did the connection fail, so that nobody knows what became of the command?
 pub fn lost(code: i32) -> bool {
@@ -216,6 +237,7 @@ impl Sent {
 }
 
 /// Which member of a set a read may go to.
+#[derive(Clone, Copy, PartialEq)]
 pub enum Prefer {
     Primary,
     PrimaryFirst,
@@ -233,6 +255,10 @@ impl Prefer {
             _ => Prefer::Primary,
         }
     }
+    /// Is this what it asks for, rather than what it takes if there is nothing better?
+    fn likes(self, primary: bool) -> bool {
+        self == Prefer::Any || primary == matches!(self, Prefer::Primary | Prefer::PrimaryFirst)
+    }
 }
 
 /// The id of the set that a member uses to send itself commands. No shard can be called this.
@@ -243,7 +269,7 @@ impl Set {
     pub fn new(id: &str, at: &str) -> Res<Set> {
         let Some((name, hosts)) = at.split_once('/').filter(|(n, h)| !n.is_empty() && !h.is_empty()) else { return bad(format!("{at}: this has to be the name of a replica set, a slash and its members")) };
         let hosts = hosts.split(',').map(|h| crate::config::host_port(h).map(|_| h.to_string())).collect::<Res<Vec<_>>>()?;
-        Ok(Set { id: id.into(), name: name.into(), hosts: Mutex::new(hosts), first: Mutex::new(None), idle: Mutex::default(), turn: AtomicUsize::new(0) })
+        Ok(Set { id: id.into(), name: name.into(), hosts: Mutex::new(hosts), first: Mutex::new(None), idle: Mutex::default(), turn: AtomicUsize::new(0), ill: Mutex::default() })
     }
     pub fn at(&self) -> String {
         format!("{}/{}", self.name, self.hosts.lock().unwrap().join(","))
@@ -266,15 +292,14 @@ impl Set {
         }
     }
     fn take(&self, host: &str, most: Duration) -> Res<Peer> {
+        self.spare(host).map_or_else(|| Peer::dial(host, most), Ok)
+    }
+    /// A connection that is open already.
+    fn spare(&self, host: &str) -> Option<Peer> {
         loop {
-            let p = self.idle.lock().unwrap().get_mut(host).and_then(|v| v.pop());
-            match p {
-                Some((mut p, at)) => {
-                    if at.elapsed() < IDLE && p.quiet() {
-                        return Ok(p);
-                    }
-                }
-                None => return Peer::dial(host, most),
+            let (mut p, at) = self.idle.lock().unwrap().get_mut(host).and_then(|v| v.pop())?;
+            if at.elapsed() < IDLE && p.quiet() {
+                return Some(p);
             }
         }
     }
@@ -289,16 +314,70 @@ impl Set {
     }
     fn hello(&self, host: &str, most: Duration) -> Res<Vec<u8>> {
         let mut p = self.take(host, most)?;
-        let d = p.call(
-            &doc(|o| {
-                o.i32("hello", 1);
-                o.str("$db", "admin");
-            }),
-            most,
-        )?;
+        let d = p.call(&hello(), most)?;
         note(&d);
         self.give(host, p);
         Ok(d)
+    }
+    /// Takes note of whether a member answered.
+    fn answered(&self, host: &str, yes: bool) {
+        let mut ill = self.ill.lock().unwrap();
+        if yes {
+            ill.get_mut(host).into_iter().for_each(|x| x.failed = None);
+        } else {
+            ill.entry(host.into()).or_default().failed = Some(Instant::now() + AGAIN);
+            self.idle.lock().unwrap().remove(host);
+        }
+    }
+    /// 0: nothing speaks against this member, 1: it is slow, 2: it failed. That is found out anew when it is time.
+    fn ill(self: &Arc<Set>, host: &str) -> usize {
+        let (level, again) = self.ill.lock().unwrap().get(host).map_or((0, false), |x| match x.failed {
+            Some(t) => (2, x.asking == 0 && t <= Instant::now()),
+            None => ((x.slow && x.asking > 0) as usize, false),
+        });
+        if again {
+            self.apart(host, None, Instant::now() + HELLO, None);
+        }
+        level
+    }
+    /// A thread waits for a member's answer: to a question sent already, or to one on a new connection, since opening that blocks.
+    /// Says whether there was room for one more.
+    fn apart(self: &Arc<Set>, host: &str, p: Option<Peer>, end: Instant, tell: Option<News>) -> bool {
+        {
+            let mut ill = self.ill.lock().unwrap();
+            let x = ill.entry(host.into()).or_default();
+            if x.asking >= ASKING {
+                return false;
+            }
+            x.asking += 1;
+        }
+        let done = |s: &Set, h: &str| s.ill.lock().unwrap().get_mut(h).into_iter().for_each(|x| (x.asking, x.slow) = (x.asking - 1, false));
+        let (s, h) = (self.clone(), host.to_string());
+        let work = move || {
+            let r = match p {
+                Some(p) => s.hear(&h, p, end),
+                None => s.hello(&h, end.saturating_duration_since(Instant::now()).max(LEAST)),
+            };
+            s.answered(&h, r.is_ok());
+            done(&s, &h);
+            if let Some((tx, mut bell)) = tell {
+                let _ = tx.send((h, r));
+                let _ = bell.write(&[0]);
+            }
+        };
+        std::thread::Builder::new().name("hello".into()).stack_size(1 << 20).spawn(work).map_err(|_| done(self, host)).is_ok()
+    }
+    /// The answer to a question that was sent.
+    fn hear(&self, host: &str, mut p: Peer, end: Instant) -> Res<Vec<u8>> {
+        let d = p.recv(end.max(Instant::now() + LEAST), &|| true)?;
+        note(&d);
+        self.give(host, p);
+        Ok(d)
+    }
+    /// Takes note of a primary, which knows best who belongs to the set.
+    fn leads(&self, host: &str, d: &[u8]) {
+        *self.hosts.lock().unwrap() = members(d);
+        *self.first.lock().unwrap() = Some(host.into());
     }
     /// Asks the members which of them is primary, and which others there are.
     fn look(&self, most: Duration) -> Res<Vec<(String, Vec<u8>)>> {
@@ -317,14 +396,13 @@ impl Set {
                         last = Err { code: 133, msg: format!("{h} belongs to the replica set {}", opt_str(&d, "setName").unwrap()), extra: vec![] };
                         continue;
                     }
-                    let members: Vec<String> = ["hosts", "passives"].iter().flat_map(|k| get(&d, k.as_bytes())).flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).collect();
+                    let members = members(&d);
                     let first = opt_bool(&d, "isWritablePrimary", false) && opt_str(&d, "setName").is_some();
                     if let Some(p) = opt_str(&d, "primary").filter(|_| !first) {
                         todo.insert(0, p.into());
                     }
                     if first {
-                        *self.hosts.lock().unwrap() = members.clone();
-                        *self.first.lock().unwrap() = Some(h.clone());
+                        self.leads(&h, &d);
                     }
                     todo.extend(members);
                     seen.push((h, d));
@@ -358,37 +436,13 @@ impl Set {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    /// A member to read from.
-    pub fn member(&self, p: &Prefer, until: Instant) -> Res<String> {
-        if let Prefer::Primary = p {
-            return self.primary(until);
+    /// Begins to look for a member to read from. Every member is asked, so that nobody reads from one that is down or behind in copying.
+    pub fn choose(self: &Arc<Set>, how: Prefer) -> Choice {
+        let mut c = Choice { set: self.clone(), how, end: Instant::now(), open: vec![], asked: vec![], seen: vec![], news: None };
+        if how != Prefer::Primary && c.known().is_none() {
+            c.ask(self.hosts().into_iter().filter(|h| self.ill(h) == 0).collect());
         }
-        if let Prefer::PrimaryFirst = p
-            && let Ok(h) = self.primary(Instant::now())
-        {
-            return Ok(h);
-        }
-        loop {
-            // every member is asked, so that nobody reads from one that is down or behind in copying
-            let all: Vec<(String, bool)> = self
-                .hosts()
-                .into_iter()
-                .filter_map(|h| self.hello(&h, Duration::from_secs(2)).ok().map(|d| (h, d)))
-                .filter_map(|(h, d)| if opt_bool(&d, "secondary", false) { Some((h, false)) } else { opt_bool(&d, "isWritablePrimary", false).then_some((h, true)) })
-                .collect();
-            let some: Vec<&String> = all.iter().filter(|x| matches!(p, Prefer::Any) || !x.1).map(|x| &x.0).collect();
-            if !some.is_empty() {
-                return Ok(some[self.turn.fetch_add(1, Relaxed) % some.len()].clone());
-            }
-            if let (Prefer::SecondaryFirst | Prefer::PrimaryFirst, Some(h)) = (p, all.first()) {
-                return Ok(h.0.clone());
-            }
-            work::look()?;
-            if Instant::now() >= until || crate::stopped() {
-                return self.nobody(if let Prefer::Secondary = p { "secondary" } else { "nearest" });
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        c
     }
     pub fn send(self: &Arc<Set>, host: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> Res<Sent> {
         let fail = |e: Err| {
@@ -416,6 +470,178 @@ impl Set {
                 }
                 r => return r,
             }
+        }
+    }
+}
+
+/// The members of a set, as one of them names them.
+fn members(d: &[u8]) -> Vec<String> {
+    ["hosts", "passives"].iter().flat_map(|k| get(d, k.as_bytes())).flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).collect()
+}
+fn hello() -> Vec<u8> {
+    doc(|o| {
+        o.i32("hello", 1);
+        o.str("$db", "admin");
+    })
+}
+/// The time that is left at least, so that what has come in already is read.
+const LEAST: Duration = Duration::from_millis(10);
+/// Where threads put answers, and a pipe that wakes who waits for them.
+type News = (mpsc::Sender<(String, Res<Vec<u8>>)>, PipeWriter);
+/// A member that was asked how it is.
+struct Open {
+    host: String,
+    /// Where its answer comes in, unless a thread waits for that.
+    line: Option<Peer>,
+    /// False as long as there are too many of these threads.
+    sent: bool,
+}
+/// The search for a member to read from. All are asked at once.
+pub struct Choice {
+    pub set: Arc<Set>,
+    how: Prefer,
+    end: Instant,
+    open: Vec<Open>,
+    asked: Vec<String>,
+    /// Who may be read from, and whether it is primary.
+    seen: Vec<(String, bool)>,
+    news: Option<(mpsc::Receiver<(String, Res<Vec<u8>>)>, PipeReader, News)>,
+}
+impl Choice {
+    /// The primary, for those who want it before all others.
+    fn known(&self) -> Option<String> {
+        self.set.first.lock().unwrap().clone().filter(|_| self.how == Prefer::PrimaryFirst)
+    }
+    fn ask(&mut self, hosts: Vec<String>) {
+        self.end = Instant::now() + HELLO;
+        for host in hosts {
+            self.asked.push(host.clone());
+            let mut o = Open { host, line: None, sent: false };
+            self.put(&mut o);
+            self.open.push(o);
+        }
+    }
+    fn put(&mut self, o: &mut Open) {
+        o.line = self.set.spare(&o.host).and_then(|mut p| p.send(&hello(), &[], HELLO).is_ok().then_some(p));
+        o.sent = o.line.is_some() || self.news().is_some_and(|n| self.set.apart(&o.host, None, self.end, Some(n)));
+    }
+    fn news(&mut self) -> Option<News> {
+        if self.news.is_none() {
+            let ((tx, rx), (r, w)) = (mpsc::channel(), std::io::pipe().ok()?);
+            self.news = Some((rx, r, (tx, w)));
+        }
+        let (tx, w) = &self.news.as_ref()?.2;
+        Some((tx.clone(), w.try_clone().ok()?))
+    }
+    fn heard(&mut self, host: String, r: Res<Vec<u8>>) {
+        let Ok(d) = r else { return };
+        if opt_str(&d, "setName").is_some_and(|n| n != self.set.name) {
+            return;
+        }
+        let first = opt_bool(&d, "isWritablePrimary", false);
+        if self.how == Prefer::PrimaryFirst {
+            if first && opt_str(&d, "setName").is_some() {
+                self.set.leads(&host, &d);
+            } else if let Some(p) = opt_str(&d, "primary").filter(|p| !self.asked.iter().any(|h| h == p) && self.set.ill(p) == 0) {
+                self.ask(vec![p.into()]); // it may be one that this server was not told of
+            }
+        }
+        if first || opt_bool(&d, "secondary", false) {
+            self.seen.push((host, first));
+        }
+    }
+    /// Waits until everybody has answered, or for as long as it makes sense.
+    fn wait(&mut self, last: bool) -> Res<()> {
+        let mut since = None;
+        while !self.open.is_empty() {
+            let now = Instant::now();
+            let found = self.seen.iter().any(|x| self.how.likes(x.1));
+            if found && self.how == Prefer::PrimaryFirst {
+                self.open.clear();
+                break;
+            }
+            let until = if found { self.end.min(*since.get_or_insert(now) + GRACE) } else { self.end };
+            // what others found out meanwhile is as good
+            if !last {
+                let ill = self.set.ill.lock().unwrap();
+                self.open.retain(|o| !o.sent || ill.get(&o.host).is_none_or(|x| x.failed.is_none()));
+            }
+            let fds = self.open.iter().map(|o| o.line.as_ref().map_or(-1, |p| p.fd())).chain(self.news.as_ref().map(|n| n.1.as_raw_fd()));
+            let mut fds: Vec<libc::pollfd> = fds.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+            let most = if self.open.iter().any(|o| !o.sent) { 5 } else { 50 };
+            let left = until.saturating_duration_since(now).as_micros().div_ceil(1000).min(most) as i32;
+            // SAFETY: `fds` lives through the call, which is told its length. A negative descriptor is passed over.
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, left) };
+            let rung = fds.get(self.open.len()).is_some_and(|f| f.revents != 0);
+            for i in (0..self.open.len()).rev().filter(|i| fds[*i].revents != 0) {
+                let o = self.open.swap_remove(i);
+                let r = self.set.hear(&o.host, o.line.unwrap(), self.end);
+                self.set.answered(&o.host, r.is_ok());
+                self.heard(o.host, r);
+            }
+            if let Some((rx, bell, _)) = &mut self.news {
+                if rung {
+                    let _ = bell.read(&mut [0; 64]);
+                }
+                for (h, r) in rx.try_iter().collect::<Vec<_>>() {
+                    if let Some(i) = self.open.iter().position(|o| o.host == h) {
+                        self.open.swap_remove(i);
+                        self.heard(h, r);
+                    }
+                }
+            }
+            for mut o in std::mem::take(&mut self.open) {
+                if !o.sent {
+                    self.put(&mut o);
+                }
+                self.open.push(o);
+            }
+            if !going() {
+                work::look()?;
+                break;
+            }
+            if left == 0 {
+                for o in std::mem::take(&mut self.open).into_iter().filter(|o| o.sent) {
+                    if until == self.end {
+                        self.set.answered(&o.host, false);
+                    } else {
+                        if o.line.is_some() && self.set.ill(&o.host) == 0 {
+                            self.set.apart(&o.host, o.line, self.end, None);
+                        }
+                        self.set.ill.lock().unwrap().get_mut(&o.host).into_iter().for_each(|x| x.slow = x.asking > 0);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn member(mut self, until: Instant) -> Res<String> {
+        if self.how == Prefer::Primary {
+            return self.set.primary(until);
+        }
+        loop {
+            if let Some(h) = self.known() {
+                return Ok(h);
+            }
+            // who is slow is asked before a read takes what it likes less, who failed only before it would fail
+            for level in 0..3 {
+                if level > 0 {
+                    self.ask(self.set.hosts().into_iter().filter(|h| !self.asked.contains(h) && self.set.ill(h) <= level).collect());
+                }
+                self.wait(level == 2)?;
+                let good = self.seen.iter().any(|x| self.how.likes(x.1));
+                if good || level > 0 && self.how != Prefer::Secondary && !self.seen.is_empty() {
+                    self.seen.retain(|x| !good || self.how.likes(x.1));
+                    self.seen.sort();
+                    return Ok(self.seen.swap_remove(self.set.turn.fetch_add(1, Relaxed) % self.seen.len()).0);
+                }
+            }
+            work::look()?;
+            if Instant::now() >= until || crate::stopped() {
+                return self.set.nobody(if self.how == Prefer::Secondary { "secondary" } else { "nearest" });
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            self = self.set.choose(self.how);
         }
     }
 }

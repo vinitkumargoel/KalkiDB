@@ -7,7 +7,7 @@ use crate::err::*;
 use crate::exec::{self, sort_key};
 use crate::expr::{self, SortSpec};
 use crate::follow::{Step, Tap};
-use crate::mesh::{self, Mesh, Part, Prefer, Set};
+use crate::mesh::{self, Choice, Mesh, Part, Prefer, Set};
 use crate::mvcc::CONFLICT;
 use crate::oplog::doc;
 use crate::geo::Near;
@@ -600,13 +600,27 @@ impl<'a> R<'a, '_> {
     }
 }
 pub fn send_all(m: &Mesh, to: &[(&str, Vec<u8>)], reads: bool) -> Vec<Res<Vec<u8>>> {
-    let sent: Vec<Res<mesh::Sent>> = to.iter().map(|(s, b)| start(m, s, b, &[], reads)).collect();
+    answers(start_all(m, to, reads))
+}
+/// What was sent to several shards at once. One that is dropped unanswered loses its connection, which ends the work there.
+type Asked = Vec<Res<mesh::Sent>>;
+fn answers(sent: Asked) -> Vec<Res<Vec<u8>>> {
     sent.into_iter().map(|s| s.and_then(|s| s.answer(LONG))).collect()
 }
+/// The members of all these shards are asked at once which of them may be read from.
+fn start_all(m: &Mesh, to: &[(&str, Vec<u8>)], reads: bool) -> Asked {
+    let all: Vec<Res<Choice>> = to.iter().map(|(s, b)| choose(m, s, b, reads)).collect();
+    all.into_iter().zip(to).map(|(c, (s, b))| start_at(c?, s, b, &[])).collect()
+}
+fn choose(m: &Mesh, shard: &str, body: &[u8], reads: bool) -> Res<Choice> {
+    Ok(m.set(shard)?.choose(if reads && get(body, b"autocommit").is_none() { Prefer::of(body) } else { Prefer::Primary }))
+}
 fn start(m: &Mesh, shard: &str, body: &[u8], seqs: &[(&str, &[u8])], reads: bool) -> Res<mesh::Sent> {
-    let set = m.set(shard)?;
-    let end = Instant::now() + mesh::PATIENCE;
-    let host = if reads && get(body, b"autocommit").is_none() { set.member(&Prefer::of(body), end)? } else { set.primary(end)? };
+    start_at(choose(m, shard, body, reads)?, shard, body, seqs)
+}
+fn start_at(c: Choice, shard: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> Res<mesh::Sent> {
+    let set = c.set.clone();
+    let host = c.member(Instant::now() + mesh::PATIENCE)?;
     let (body, first) = across::dress(shard, body);
     let mut s = set.send(&host, &body, seqs)?;
     s.first = first;
@@ -650,7 +664,7 @@ pub fn know_shards(m: &Mesh) -> Res<()> {
 /// Opens a cursor at each of these shards.
 fn open(m: &Mesh, to: &[(&str, Vec<u8>)], sort: impl Into<By>, skip: i64, limit: i64, tail: bool) -> Res<Merge> {
     let mut g = Merge { arms: vec![], db: String::new(), coll: String::new(), sort: sort.into(), skip, left: if limit > 0 { limit } else { -1 }, turn: 0, tail, options: options() };
-    let sent: Vec<(Arc<Set>, Res<mesh::Sent>)> = to.iter().map(|(s, b)| Ok((m.set(s)?, start(m, s, b, &[], true)))).collect::<Res<_>>()?;
+    let sent: Vec<(Arc<Set>, Res<mesh::Sent>)> = to.iter().map(|(s, _)| m.set(s)).collect::<Res<Vec<_>>>()?.into_iter().zip(start_all(m, to, true)).collect();
     let mut bad = None;
     for (set, s) in sent {
         let host = s.as_ref().map_or(String::new(), |s| s.host.clone());
@@ -1861,8 +1875,8 @@ fn and_this(q: &[u8], key: &Key, d: &[u8]) -> Vec<u8> {
         o.end(a);
     })
 }
-/// Has a shard carried out this statement before? Then it is asked again.
-fn did_before(cx: &Cx, m: &Mesh, shards: &[&str], stmt: i32) -> Res<Option<String>> {
+/// Has a shard carried out this statement before? Then it is asked again. `meanwhile` runs while the shards think about it.
+fn did_before(cx: &Cx, m: &Mesh, shards: &[&str], stmt: i32, meanwhile: impl FnOnce()) -> Res<Option<String>> {
     if get(cx.body, b"txnNumber").is_none() || get(cx.body, b"autocommit").is_some() {
         return Ok(None);
     }
@@ -1875,16 +1889,20 @@ fn did_before(cx: &Cx, m: &Mesh, shards: &[&str], stmt: i32) -> Res<Option<Strin
         }
         put_common(o, "admin");
     });
-    let to: Vec<_> = shards.iter().map(|s| (*s, b.clone())).collect();
-    for (s, r) in shards.iter().zip(send_all(m, &to, false)) {
+    let sent: Asked = shards.iter().map(|s| start(m, s, &b, &[], false)).collect();
+    // a shard that cannot be reached is not waited for twice
+    if sent.iter().all(Res::is_ok) {
+        meanwhile();
+    }
+    for (s, r) in shards.iter().zip(answers(sent)) {
         if opt_bool(&r.and_then(mesh::good)?, "yes", false) {
             return Ok(Some(s.to_string()));
         }
     }
     Ok(None)
 }
-/// Finds the document that a statement for one of them is about. None: there is none.
-fn seek(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q: &[u8], how: &[u8]) -> Res<Option<(String, Vec<u8>)>> {
+/// Asks the shards for the document that a statement for one of them is about.
+fn seek(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q: &[u8], how: &[u8]) -> Asked {
     let (db, coll) = ns.split_once('.').unwrap();
     let b = doc(|o| {
         o.str("find", coll);
@@ -1899,10 +1917,13 @@ fn seek(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q: &[u8], how
         r.stamp(o);
         put_common(o, db);
     });
-    let to: Vec<_> = shards.iter().map(|s| (&s[..], b.clone())).collect();
+    shards.iter().map(|s| start(m, s, &b, &[], false)).collect()
+}
+/// The first of the documents they found, and its shard. None: there is none.
+fn found(shards: &[String], how: &[u8], sent: Asked) -> Res<Option<(String, Vec<u8>)>> {
     let sort = cmd::sort(how, "sort")?;
     let mut best: Option<(Vec<u8>, String, Vec<u8>)> = None;
-    for (s, d) in shards.iter().zip(send_all(m, &to, false)) {
+    for (s, d) in shards.iter().zip(answers(sent)) {
         let d = mesh::good(d?)?;
         if let Some(x) = get(opt_doc(&d, "cursor"), b"firstBatch").and_then(|a| a.items().next()) {
             let mut k = vec![];
@@ -1951,14 +1972,16 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
         out.retried.extend(get(d, b"retriedStmtIds").iter().flat_map(|a| a.items()).filter_map(|e| e.as_i64()).map(|n| n as i32));
     };
     let (name, list) = act.names();
-    if let Some(at) = did_before(cx, m, &t.owners(), cx.stmt(i))? {
+    let q = opt_doc(s, "q");
+    let (search, mut early) = (|| seek(cx, m, r, ns, shards, q, s), None);
+    if let Some(at) = did_before(cx, m, &t.owners(), cx.stmt(i), || early = Some(search()))? {
+        drop(early);
         take(&send(&at, name, list, s)?);
         return Ok(());
     }
-    let q = opt_doc(s, "q");
     loop {
         work::look()?;
-        let Some((at, d)) = seek(cx, m, r, ns, shards, q, s)? else {
+        let Some((at, d)) = found(shards, s, early.take().unwrap_or_else(search))? else {
             if !(act == Act::Update && opt_bool(s, "upsert", false)) {
                 return Ok(());
             }
@@ -2030,12 +2053,14 @@ impl<'a> R<'a, '_> {
             if to.len() == 1 && (!up || t.pinned(&m)) {
                 return self.one(&to[0], self.body(&r, &[], |_| ()), false);
             }
-            if let Some(at) = did_before(self.cx, self.m, &t.owners(), self.cx.stmt(0))? {
+            let (search, mut early) = (|| seek(self.cx, self.m, &r, &ns, &to, q, b), None);
+            if let Some(at) = did_before(self.cx, self.m, &t.owners(), self.cx.stmt(0), || early = Some(search()))? {
+                drop(early);
                 return self.one(&at, self.body(&r, &[], |_| ()), false);
             }
             loop {
                 work::look()?;
-                let Some((at, d)) = seek(self.cx, self.m, &r, &ns, &to, q, b)? else {
+                let Some((at, d)) = found(&to, b, early.take().unwrap_or_else(search))? else {
                     if !up {
                         // it says so in the usual words, but where several were asked, a remove speaks of updates too
                         let a = self.one(&to[0], self.body(&r, &[], |_| ()), false)?;
