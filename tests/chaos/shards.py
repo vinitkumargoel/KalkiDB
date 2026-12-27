@@ -367,6 +367,19 @@ def statements_and_pipelines_keep_their_collation_and_variables(cx):
             c.app.command("update", "s", updates=[{**x, **({"collation": y} if y else {})} for x, y in ((mine, a), (other, b))], ordered=ordered)
             if (got := [d["_id"] for d in s.find({"hit": 1})]) != want:
                 bad.append(f"sorted by {a}, before a statement with {b}, ordered: {ordered}: changed {got}, not {want}")
+
+    # an insert has no variables, whether a client sends it or the router makes one of an upsert
+    ask, to = c.admin.command, [{"$set": {"n": "$$v"}}]
+    for name in "s", "u":
+        for ordered in False, True:
+            c.app[name].delete_many({})
+            ops = [{"insert": 0, "document": {"_id": 5, "k": 5}}, {"update": 0, "filter": {"_id": 5}, "updateMods": to}, {"update": 0, "filter": {"g": 6}, "updateMods": [{"$set": {"_id": 6, "k": -6, "n": "$$v"}}], "upsert": True},
+                   {"insert": 0, "document": {"_id": 7, "k": -7}}, {"delete": 0, "filter": {"$expr": {"$eq": ["$_id", "$$v"]}}, "multi": True}]
+            r = ask({"bulkWrite": 1, "ops": ops, "nsInfo": [{"ns": f"app.{name}"}], "let": {"v": 7}, "ordered": ordered})
+            up = c.app.command("update", name, updates=[{"q": {"g": 8}, "u": [{"$set": {"_id": 8, "k": 8, "n": "$$v"}}], "upsert": True}], let={"v": 7})
+            got = [(d["_id"], d.get("n")) for d in c.app[name].find().sort("_id", 1)]
+            if r["nErrors"] or up.get("writeErrors") or got != [(5, 7), (6, 7), (8, 7)]:
+                bad.append(f"variables of writes to {name}, ordered: {ordered}: {got}, {str(r['cursor']['firstBatch'])[:300]}, {up.get('writeErrors')}")
     return bad
 
 

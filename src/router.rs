@@ -1430,9 +1430,10 @@ impl<'a> R<'a, '_> {
     }
 }
 /// Fields of a write command that say how all of its statements are carried out.
-fn put_how(cx: &Cx, o: &mut Vec<u8>) {
+fn put_how(cx: &Cx, name: &str, o: &mut Vec<u8>) {
     for e in iter(cx.body) {
-        if matches!(e.key, b"let" | b"bypassDocumentValidation" | b"bypassEmptyTsReplacement" | b"writeConcern" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"readConcern") {
+        // an insert, which a bulkWrite or an upsert can lead to, has no variables
+        if e.key == b"let" && name != "insert" || matches!(e.key, b"bypassDocumentValidation" | b"bypassEmptyTsReplacement" | b"writeConcern" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"readConcern") {
             o.el(&e);
         }
     }
@@ -1568,7 +1569,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize) -> Res
             let body = doc(|o| {
                 o.str(act.names().0, ns.split_once('.').map_or("", |x| x.1));
                 o.bool("ordered", ordered);
-                put_how(cx, o);
+                put_how(cx, act.names().0, o);
                 if get(cx.body, b"txnNumber").is_some() {
                     o.raw(ARRAY, b"stmtIds", &V::array(ks.iter().map(|&k| V::i32(cx.stmt(from + todo[k].0)))).b);
                 }
@@ -1969,7 +1970,7 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
     let send = |to: &str, name: &str, list: &str, stmt: &[u8]| {
         let b = doc(|o| {
             o.str(name, coll);
-            put_how(cx, o);
+            put_how(cx, name, o);
             if get(cx.body, b"txnNumber").is_some() {
                 o.raw(ARRAY, b"stmtIds", &V::array([V::i32(cx.stmt(i))]).b);
             }
