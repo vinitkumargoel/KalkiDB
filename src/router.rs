@@ -2001,14 +2001,16 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
         take(&send(&at, name, list, s)?);
         return Ok(());
     }
+    let up = act == Act::Update && opt_bool(s, "upsert", false);
+    let new = if up { cmd::supplied(cx, s)? } else { None };
     loop {
         work::look()?;
         let Some((at, d)) = found(shards, s, early.take().unwrap_or_else(search))? else {
-            if !(act == Act::Update && opt_bool(s, "upsert", false)) {
+            if !up {
                 return Ok(());
             }
             // the document that comes of it says where it goes
-            let new = made_of(cx, s)?;
+            let new = made_of(cx, s, new.as_ref())?;
             let at = t.at(&t.key.of(&new)?).shard.to_string();
             let d = send(&at, "insert", "documents", &new)?;
             if opt_int(&d, "n", 0) == 1 {
@@ -2023,7 +2025,7 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
         };
         let this = doc(|o| {
             o.doc("q", &and_this(q, &t.key, &d));
-            iter(s).filter(|e| !matches!(e.key, b"q" | b"upsert" | b"sort")).for_each(|e| o.el(&e));
+            iter(s).filter(|e| !matches!(e.key, b"q" | b"upsert" | b"sort") && !(up && e.key == b"upsertSupplied")).for_each(|e| o.el(&e));
         });
         let d = send(&at, name, list, &this)?;
         if opt_int(&d, "n", 0) > 0 {
@@ -2033,9 +2035,10 @@ fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, r: &Route, 
         // someone else changed it first
     }
 }
-/// The document that an upsert makes.
-fn made_of(cx: &Cx, s: &[u8]) -> Res<Vec<u8>> {
-    let mut u = Update::parse(&get(s, b"u").or_else(|| get(s, b"update")).unwrap_or(El::MISSING), get(s, b"arrayFilters"))?;
+/// The document that an upsert makes, of the one that came along if there is one.
+fn made_of(cx: &Cx, s: &[u8], new: Option<&Update>) -> Res<Vec<u8>> {
+    let own: Vec<_> = get(s, b"c").iter().flat_map(|c| c.items()).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect();
+    let mut u = expr::giving(own.iter().map(|n| &n[..]), || Update::parse(&get(s, b"u").or_else(|| get(s, b"update")).unwrap_or(El::MISSING), get(s, b"arrayFilters")))?;
     let mut vars = cx.vars(cx.body)?;
     for e in get(s, b"c").iter().flat_map(|c| c.items()) {
         vars.push((crate::query::key_str(e.key)?.to_string(), V::new(e.t, e.v)));
@@ -2043,7 +2046,7 @@ fn made_of(cx: &Cx, s: &[u8]) -> Res<Vec<u8>> {
     u.bind(&vars);
     let mut f = cx.filter(get(s, b"q").or_else(|| get(s, b"query")))?;
     f.bind(&vars);
-    u.upsert(&f)
+    new.unwrap_or(&u).upsert(&f)
 }
 impl<'a> R<'a, '_> {
     fn modify(&mut self, o: &mut Vec<u8>) -> Res<()> {
@@ -2103,7 +2106,7 @@ impl<'a> R<'a, '_> {
                             }
                         }));
                     }
-                    let new = made_of(self.cx, b)?;
+                    let new = made_of(self.cx, b, None)?;
                     let at = t.at(&t.key.of(&new)?).shard.to_string();
                     let id = get(&new, b"_id").unwrap();
                     // by its _id, so that it is this document that the shard makes

@@ -253,6 +253,35 @@ def merged_documents_without_an_id(cx):
 
 
 @test("Sharding")
+def an_update_that_brings_what_to_add(cx):
+    """An update whose filter does not name the shard key brings the document to add when none is found (upsertSupplied). The router adds it as it is, and changes one that is there."""
+    rs, bad = cx.sharded(), []
+    c = rs.client()
+    two_shards(rs, c, "app.u")
+    add = [{"$set": {"n": {"$add": ["$n", "$$new.n"]}}}]
+    ask = lambda new, **o: rs.routers[0].raw({"update": "u", "updates": [{"q": {"g": 1}, "u": add, "c": new, "upsert": True, "upsertSupplied": True, **o}]}, "app")
+    for k in (-5, 5):
+        c.app.u.delete_many({})
+        new = {"_id": k, "k": k, "g": 1, "n": 1}
+        for n, up in ((1, True), (2, False)):
+            r = ask({"new": new})
+            if (r.get("n"), "upserted" in r) != (1, up) or list(c.app.u.find()) != [{**new, "n": n}]:
+                bad.append(f"k {k}, time {n}: {r}, there is {list(c.app.u.find())}"[:500])
+        for there in (True, False):
+            if not there:
+                c.app.u.delete_many({})
+            before = list(c.app.u.find())
+            for what, r in (("no document", ask({"x": 1})), *([("no upsert", ask({"new": new}, upsert=False))] if there else [])):
+                code = r["writeErrors"][0]["code"] if r.get("writeErrors") else r.get("code")
+                if code != 9 or list(c.app.u.find()) != before:
+                    bad.append(f"k {k}, {what}, {'one' if there else 'none'} there: {r}"[:500])
+        r = ask({"new": new}, u=[{"$set": {"k": "$$new.k", "n": 7}}], upsertSupplied=False)
+        if [(d["g"], d["k"], d["n"]) for d in c.app.u.find()] != [(1, k, 7)]:
+            bad.append(f"k {k}, made by the pipeline: {r}"[:500])
+    return bad
+
+
+@test("Sharding")
 def writes_repeated_after_their_piece_moved(cx):
     """A driver repeats a write whose answer was lost, through another router, after the document went to the other shard, there and back. It is done once."""
     rs, bad = cx.sharded(), []
