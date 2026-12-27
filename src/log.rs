@@ -994,6 +994,9 @@ impl Log {
         if last.is_none() {
             reached(0, 0)?;
         }
+        if let Some((slot, seq, ..)) = &last {
+            log.newest.store(seq * SLOTS as u64 + *slot as u64, Relaxed);
+        }
         // new records go behind its last one
         let last = last.filter(|_| !only).map(|(slot, seq, pos, file)| Ok::<_, io::Error>((slot, seq, pos, log.own_file(slot, file, pos)?))).transpose()?;
         // (what lies behind a cut is no longer there)
@@ -1019,7 +1022,6 @@ impl Log {
         t.free = (0..t.next_slot).filter(|&i| !taken[i]).map(|i| i as u32).collect();
         if let Some((slot, seq, pos, file)) = last {
             (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, pos, Arc::new(file));
-            log.newest.store(seq * SLOTS as u64 + slot as u64, Relaxed);
             t.file.sync_all()?;
             File::open(&log.dir)?.sync_all()?;
             // the window starts at the chunk the next record goes to, with what the file has of it
@@ -2121,6 +2123,12 @@ mod tests {
             (n, at)
         };
         assert_eq!((walk(log.first_of(1)), walk(log.here())), ((3, log.here()), (0, log.here())));
+        drop(log);
+        // the same for a log that is only looked at, as a restore does
+        let log = Log::look(dir.to_str().unwrap()).unwrap();
+        let mut n = 0;
+        assert!(log.walk(&mut log.first_of(1), &mut |_, _| (n += 1, true).1));
+        assert_eq!(n, 3);
         drop(log);
         std::fs::remove_dir_all(&dir).unwrap();
     }
