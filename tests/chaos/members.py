@@ -1,8 +1,9 @@
 """Tests in which the set itself changes, or in which it matters which member answers."""
-import collections, os, random, shutil, threading, time
+import collections, os, random, re, shutil, subprocess, sys, threading, time
 from bson import Int64
 from pymongo.errors import OperationFailure, PyMongoError
-from cluster import Lost, Server, key_file
+from cluster import Far, Lost, Server, key_file
+from load import TROUBLE
 from tests import admin, test
 
 SECONDARY = {"$readPreference": {"mode": "secondaryPreferred"}}
@@ -163,6 +164,260 @@ def failovers_while_members_copy(cx):
         for s in rs.servers[:3]:
             s.wait_up()
     return cx.storm(rs, trouble, watch=3, every=(1, 4), pause=0.005)
+
+
+COPIED = 150  # small collections, each of which takes a new member a round trip
+
+
+class Busy:
+    """A set of n members with many small collections and a larger one, writers that change all of them in every way, and new members that copy it from afar."""
+
+    def __init__(self, cx, n=1, trip=0.01, writers=4, args=(), pad=0, ballast=6000):
+        self.cx, self.rs, self.bad, self.done, self.stop = cx, cx.set(n, args=list(args)), [], collections.Counter(), threading.Event()
+        self.far, self.pad = {}, pad
+        c = self.rs.client(w="majority")
+        for i in range(COPIED):
+            c.many[f"c{i}"].insert_many([{"_id": k, "n": 0} for k in range(20)])
+        c.many.c0.create_index("n")
+        c.many.big.insert_many([{"_id": i, "n": 0, "p": "x" * 1000} for i in range(ballast)])
+        self.ballast = ballast
+        for s in self.rs.servers if trip else []:
+            self.far[s] = Far(s, trip)
+        if trip:
+            reconfig(self.rs, lambda c: [m.update(host=next(f.address for s, f in self.far.items() if s.address == m["host"])) for m in c["members"]] and None)
+            self.rs.wait_healthy()
+        self.threads = [threading.Thread(target=self.write, args=(k,), daemon=True) for k in range(writers)]
+        [t.start() for t in self.threads]
+
+    def write(self, k):
+        r, at, c = random.Random(self.cx.seed * 100 + k), None, None
+        while not self.stop.is_set():
+            try:
+                if not at or not at.up or r.random() < 0.002:
+                    at = self.rs.primary(5)
+                    c = at.client(serverSelectionTimeoutMS=2000, socketTimeoutMS=10000)
+                self.one(c, r)
+            except (PyMongoError, RuntimeError) as e:
+                self.done["refused"] += 1
+                d = getattr(e, "details", None) or {}
+                code = [*d.get("writeErrors", []), *d.get("writeConcernErrors", []), {"code": getattr(e, "code", None)}][0]["code"]
+                if code not in {None, 11000, 26, 48, *TROUBLE}:  # (a collection may be gone, or somebody else has made it)
+                    self.bad.append(f"a write: {e!r}"[:300])
+                    return
+                if code not in (112, 11000, 26, 48):
+                    at = None
+                    time.sleep(0.02)
+            time.sleep(0.001)
+
+    def one(self, c, r):
+        some = lambda: c.many[f"c{r.randrange(COPIED)}"] if r.random() < 0.8 else c.many.big
+        id_ = lambda x: r.randrange(self.ballast if x.name == "big" else 20)
+        x, new, z = some(), c.fresh[f"n{r.randrange(9)}"], r.random()
+        if z < 0.45:
+            kind = "updates"
+            x.update_one({"_id": id_(x)}, {"$inc": {"n": 1}, "$set": {"q": "z" * self.pad}}, upsert=True)
+        elif z < 0.6:
+            kind = "deletes"
+            x.delete_one({"_id": id_(x)})
+        elif z < 0.75:
+            kind = "inserts"
+            x.insert_one({"n": r.random(), "p": "y" * self.pad})
+        elif z < 0.9:
+            kind = "transactions"
+            with c.start_session() as s, s.start_transaction():
+                for _ in range(3):
+                    y = some()
+                    y.update_one({"_id": id_(y)}, {"$inc": {"n": 1}}, upsert=True, session=s)
+                y.delete_one({"_id": id_(y)}, session=s)
+        elif z < 0.96:
+            kind = "in new collections"
+            new.insert_many([{"n": i} for i in range(5)])
+        elif z < 0.98:
+            kind = "dropped"
+            new.drop()
+        elif z < 0.99:
+            kind = "dropped and made again"
+            x = c.many[f"c{r.randrange(1, 20)}"]
+            x.drop()
+            x.insert_many([{"_id": i, "n": -1} for i in range(20)])
+        else:
+            kind = "renamed"
+            new.rename(f"n{(int(new.name[1:]) + 1) % 9}", dropTarget=True)
+        self.done[kind] += 1
+
+    def join(self, crawls=False, again=None):
+        """Adds an empty member, or empties one again, and returns it once it copies. One that crawls stands still most of the time, until its `crawl` is killed."""
+        s, i = again or Server(self.rs.binary, self.rs.args, name=f"new{len(self.rs.servers)}-{self.cx.seed}"), len(self.rs.servers)
+        if again:
+            s.kill()
+            shutil.rmtree(s.dir)
+            os.mkdir(s.dir)
+            os.truncate(s.log, 0)
+        self.rs.net.join([*self.rs.servers, *([] if again else [s])])
+        s.start()
+        if crawls:  # by a process of its own, as threads here may leave it running for long
+            s.crawl = subprocess.Popen([sys.executable, "-c", f"import os, time\nwhile True: os.kill({s.process.pid}, 19); time.sleep(0.15); os.kill({s.process.pid}, 18); time.sleep(0.0003)"])
+        if not again:
+            reconfig(self.rs, lambda c: c["members"].append({"_id": i, "host": s.address, "priority": 0, "votes": 0}))
+            self.rs.servers.append(s)
+        end = time.time() + 30
+        while not re.search("copying everything from .*\n", s.tail(9000)) and time.time() < end and not os.path.isdir(self.rs.binary):
+            time.sleep(0.002)
+        return s
+
+    def said(self, s, what):
+        with open(s.log, "rb") as f:
+            return f.read().count(what.encode())
+
+    def copied(self, s, seconds=90):
+        end = time.time() + seconds
+        while not self.said(s, "starting over: copied"):
+            if time.time() > end:
+                self.bad.append(f"no copy after {seconds} s: {s.tail(400)}")
+                break
+            time.sleep(0.01)
+
+    def judge(self, least=("updates", "deletes", "inserts", "transactions", "in new collections", "dropped", "dropped and made again", "renamed")):
+        from load import same_everywhere
+        time.sleep(0.5)  # what comes after the copy arrives as well
+        self.stop.set()
+        [t.join(30) for t in self.threads]
+        self.rs.wait_healthy()
+        self.cx.note.append(str(dict(self.done)))
+        few = [k for k in least if self.threads and not self.done[k]]
+        return self.bad[:5] + ([f"too little happened: no {few}"] if few else []) + same_everywhere(self.rs)
+
+
+@test("Replication")
+def first_copy_of_many_collections(cx):
+    """New members copy many small collections from afar while everything changes. They must have all of it in the end, and ask for the log now and then, not after each collection."""
+    b, real = Busy(cx), os.path.isdir(cx.binary)
+    head = b.far[b.rs.servers[0]]
+    for n in range(2):
+        before, t = head.asked, time.time()
+        s = b.join()
+        if real:
+            continue
+        b.copied(s)
+        asked, took = head.asked - before, time.time() - t
+        cx.note.append(f"copied in {took:.1f} s with {asked} questions")
+        if not n and asked > COPIED * 1.3 + took * 20:  # (the second may copy from the first; heartbeats count too)
+            b.bad.append(f"{asked} questions for {COPIED} collections")
+        b.rs.wait_healthy(lag=5)
+    return b.judge()
+
+
+@test("Replication")
+def first_copy_whose_source_is_killed(cx):
+    """The only member that has the data is killed again and again while a new one copies from it. What that has got by then must not stay."""
+    b, real = Busy(cx), os.path.isdir(cx.binary)
+    head = b.rs.servers[0]
+    s, hit = b.join(), 0
+    for i in range(3):
+        time.sleep(cx.R.uniform(0, 1.2))
+        hit += not real and not b.said(s, "starting over: copied")
+        began, end = b.said(s, "copying everything from"), time.time() + 10
+        head.kill()
+        time.sleep(cx.R.choice([0, 0.3]))
+        head.start()
+        while not real and b.said(s, "copying everything from") == began and not b.said(s, "starting over: copied") and time.time() < end:
+            time.sleep(0.01)
+    if not real:
+        b.copied(s)
+        cx.note.append(f"{hit} kills during the copy, begun {b.said(s, 'copying everything from')} times")
+        if not hit:
+            b.bad.append("no kill came during the copy")
+    return b.judge()
+
+
+@test("Replication")
+def first_copy_while_the_log_rolls_over(cx):
+    """The log is so small that it moves on past the place where a new member's copy began. (Only a build with --features tiny-segments has a log that small.)"""
+    real = os.path.isdir(cx.binary)
+    b = Busy(cx, args=["--oplogSize", "990" if real else "1"], trip=0.03, pad=20000)
+    head = b.rs.servers[0]
+    log = head.client().local["oplog.rs"]
+    end = lambda way: log.find_one(sort=[("$natural", way)])["ts"]
+    mark, passed, s = end(-1), 0, b.join()
+    while not real and not b.said(s, "starting over: copied") and len(b.bad) < 4:
+        if end(1) > mark and not b.said(s, "starting over: copied"):
+            mark, passed = end(-1), passed + 1
+        time.sleep(0.01)
+    cx.note.append(f"{passed} times the log had nothing left from before, and the copy began {b.said(s, 'copying everything from')} times")
+    small = any(f.endswith(".seg") and os.path.getsize(f"{head.dir}/{f}") <= 1 << 20 for f in os.listdir(head.dir))
+    if small and not passed:
+        b.bad.append("the log did not roll over during the copy")
+    return b.judge()
+
+
+@test("Replication")
+def first_copy_whose_source_steps_down(cx):
+    """The primary that a new member copies from gives its place away."""
+    return source_goes(cx, False)
+
+
+@test("Replication")
+def first_copy_whose_source_rolls_back(cx):
+    """The primary that a new member copies from is cut off from the others, and undoes what it has written since. The copy must not keep any of that."""
+    return source_goes(cx, True)
+
+
+def source_goes(cx, back):
+    if os.path.isdir(cx.binary):
+        cx.note.append("only our log tells how far a copy is")
+        return []
+    b, s = Busy(cx, n=3, trip=0, writers=3), None
+    rs = b.rs
+    for turn in range(10):
+        s = b.join(crawls=True, again=s)
+        p = next(x for x in rs.servers if b.said(s, f"copying everything from {x.address}"))
+        during = lambda: b.said(s, "copying everything from") == 1 and not b.said(s, "starting over: ")
+        try:
+            if rs.primary() is not p:
+                admin(p, "replSetStepUp")
+            time.sleep(cx.R.uniform(0, 0.3))
+            if rs.primary() is not p or not during():
+                continue
+            if not back:
+                admin(p, "replSetStepDown", 3, force=True)
+                hit = during()
+            else:
+                gone = b.said(p, "undoing changes after")
+                rs.net.split([p, s], [x for x in rs.servers[:3] if x is not p])
+                c, n, end = p.client(w=1), 0, time.time() + cx.R.uniform(0.1, 0.6)
+                while time.time() < end:
+                    c.many[f"c{n % COPIED}"].update_one({"_id": n % 20}, {"$set": {"lost": True}}, upsert=True)
+                    c.many.lost.insert_one({"turn": turn, "n": n})
+                    n += 1
+                s.crawl.kill()
+                s.crawl.wait()
+                s.pause()  # in the middle of its copy, with some of what is to go (one that is done by then loses documents when it goes back: not solved yet)
+                time.sleep(0.1)
+                hit = during()
+                rs.primary(among=[x for x in rs.servers[:3] if x is not p])
+                rs.net.heal()
+                end = time.time() + 20
+                while b.said(p, "undoing changes after") == gone and time.time() < end:
+                    time.sleep(0.02)
+                hit = hit and b.said(p, "undoing changes after") > gone
+        except PyMongoError as e:
+            cx.note.append(f"again: {str(e)[:100]}")
+            continue
+        finally:
+            rs.net.heal()
+            s.crawl.kill()
+            s.crawl.wait()
+            s.resume()
+        if hit:
+            break
+    else:
+        b.bad.append("it never happened during the copy")
+    cx.note.append(f"turn {turn + 1}")
+    rs.wait_healthy(lag=5)
+    cx.note.append(f"the copy began {b.said(s, 'copying everything from')} times")
+    if rs.client().many.lost.count_documents({}):
+        b.bad.append("what was to be undone is still there")
+    return b.judge()
 
 
 @test("Replication")
