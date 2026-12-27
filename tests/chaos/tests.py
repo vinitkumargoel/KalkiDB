@@ -1050,6 +1050,36 @@ def a_short_wait_does_not_end_work(cx):
     return bad
 
 
+@test("Change streams")
+def the_last_event_of_two_shards(cx):
+    """Both shards of an idle cluster have their last event at the same cluster time. A stream over them must give both at once, and not ask the shards without end."""
+    from shards import two_shards
+    theirs = os.path.isdir(cx.binary)
+    rs, bad = cx.sharded(args=["--setParameter", "periodicNoopIntervalSecs=1"] if theirs else []), []
+    c = rs.client()
+    two_shards(rs, c, "app.s")
+    c.app.s.insert_many([{"_id": i, "k": i} for i in range(-50, 50)])
+    on = [s.primary().client() for s in rs.sets]
+    asked = lambda: sum(x.admin.command("serverStatus")["opcounters"]["command"] for x in on)
+    written = lambda: sum(x.local["oplog.rs"].count_documents({"op": "n"}) for x in on)
+    a, w, slowest = asked(), written(), 0
+    for n in range(10):
+        with c.app.s.watch(max_await_time_ms=200) as s:
+            s.try_next()
+            time.sleep(1.02 - time.time() % 1)  # the times of a new second begin with 1 on both
+            c.app.s.update_many({}, {"$inc": {"v": 1}})
+            got, t0 = 0, time.time()
+            while got < 100 and time.time() - t0 < 3:
+                got += s.try_next() is not None
+            took = time.time() - t0
+        slowest = max(slowest, took)
+        if got < 100 or took > 1 and not theirs:
+            bad.append(f"update {n}: {got} of 100 events after {took:.1f} s")
+    a, w = asked() - a, written() - w
+    cx.note.append(f"{a} commands and {w} empty writes at the shards, {slowest * 1000:.0f} ms at most")
+    return bad + ([cx.note[-1]] if (a > 400 or w > 100) and not theirs else [])
+
+
 # ---- waiting for transactions
 @test("Transactions")
 def writes_wait_for_transactions(cx):

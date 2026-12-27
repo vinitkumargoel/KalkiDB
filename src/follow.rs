@@ -413,26 +413,45 @@ pub fn number(shard: &str) -> u32 {
 }
 /// A time that some router wants this shard to be past, because the events of others wait for it.
 static WANTED: AtomicU64 = AtomicU64::new(0);
-/// Makes the log pass a time, for the change streams of routers.
+/// Makes the log pass a time, for the change streams of routers. With `wait`, the answer comes when a majority is past it, or after so
+/// many milliseconds: a router asks again at once when that was not enough.
 pub fn pace(cx: &mut crate::cmd::Cx, _: &mut Vec<u8>) -> Res<()> {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    const EACH: Duration = Duration::from_millis(10);
     if cx.arg.t != TS {
         return bad("_pace needs a time");
     }
     let (ts, log) = (rd64(cx.arg.v), &cx.srv.db.log);
-    if ts > log.last().ts && log.can_write() {
-        // one record is enough for all that is wanted in a short while
-        let mut l = LAST.lock().unwrap();
-        if let Some(t) = l.map(|l| EACH.saturating_sub(l.elapsed())).filter(|t| !t.is_zero()) {
-            std::thread::sleep(t);
-        }
-        crate::txn::reach(cx.srv, ts, "_pace")?;
-        *l = Some(Instant::now());
-    }
-    WANTED.fetch_max(ts, SeqCst);
+    let r = if ts >= log.last().ts && log.can_write() { pass(cx.srv, ts) } else { Ok(()) };
     log.ask_sync(log.written());
-    cx.srv.ring();
+    if WANTED.fetch_max(ts, SeqCst) < ts {
+        cx.srv.ring(); // not each time that this command looks again
+    }
+    let wait = opt_int(cx.body, "wait", 0);
+    if wait > 0
+        && cx.srv.db.committed.load(Acquire) <= ts
+        && let Some(e) = cx.later(Duration::from_millis(wait as u64))
+    {
+        return Err(e);
+    }
+    r
+}
+/// Writes something behind that time, if nobody else has. An event of this shard may have the very same time, and only a
+/// later record tells that no other follows.
+fn pass(srv: &crate::cmd::Server, ts: u64) -> Res<()> {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    const EACH: Duration = Duration::from_millis(10);
+    // one record is enough for all that is wanted in a short while
+    let mut l = LAST.lock().unwrap();
+    if ts < srv.db.log.last().ts {
+        return Ok(());
+    }
+    if let Some(t) = l.map(|l| EACH.saturating_sub(l.elapsed())).filter(|t| !t.is_zero()) {
+        std::thread::sleep(t);
+    }
+    crate::txn::reach(srv, ts, "_pace")?;
+    if ts == srv.db.log.last().ts {
+        srv.db.log.put(NOTE, 0, 0, &oplog::notice("noop write for change streams over several shards"))?;
+    }
+    *l = Some(Instant::now());
     Ok(())
 }
 /// Marks a point between two events. The bytes, and so their hexadecimal form, sort in the order of the events.
