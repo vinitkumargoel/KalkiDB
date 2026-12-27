@@ -223,6 +223,9 @@ pub struct Scan {
     sorts: bool,
     /// Where a scan of the whole collection ends, if not with the collection.
     end: usize,
+    /// The index was asked for by name, maybe with min and max: documents that it leaves out are not to be found.
+    named: bool,
+    bounded: bool,
     /// What a $text has found.
     hits: Option<Box<Hits>>,
     asked: Asked,
@@ -276,7 +279,7 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None, best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, named: q.hint.is_some(), bounded: q.bounds.is_some(), hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None, best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
     }
     /// Is the first of these records not in memory? Then the next ones are asked for with it, and the scan has to let go of its lock.
     fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
@@ -332,7 +335,7 @@ impl Scan {
             }
             if let Some(doc) = seen.doc(rid) {
                 run.docs += 1;
-                if m.check(doc)? {
+                if m.check(doc)? && (!self.named || self.leads(d, rid, doc)) {
                     run.score = self.access.iter().find_map(|a| if let Access::Text(s) = a { s.find.score(doc) } else { None });
                     if let Some(h) = &mut self.hits {
                         h.note(rid, run.score);
@@ -346,6 +349,20 @@ impl Scan {
             }
         }
         Ok(true)
+    }
+    /// Would the index lead to this version of a document? Not if a sparse or partial one leaves it out, or its keys are not between
+    /// min and max.
+    fn leads(&self, d: &Data, rid: u32, doc: &[u8]) -> bool {
+        self.access.iter().any(|a| {
+            let Access::Index { name, ranges, .. } = a else { return true };
+            let Some(i) = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name) else { return true };
+            let Ok(mut k) = i.keys(doc) else { return true };
+            // what the filter says of the keys has been checked, and an array may meet it with several of them
+            !k.v.is_empty() && !self.bounded || k.v.iter_mut().any(|k| {
+                k.extend_from_slice(&rid.to_be_bytes());
+                ranges.iter().any(|(lo, hi)| lo <= k && *k < *hi)
+            })
+        })
     }
     /// step() for documents by _id and whole collections, where each record's version can be picked on the way.
     fn walk_seen(&mut self, seen: &Seen, m: &M, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
@@ -2414,7 +2431,7 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
         Choice::Ready(p) => p,
         Choice::NeedById => Plan { access: Access::Scan { back: false }, sorted: true, near: None, rivals: false, lead: None, other: None },
     };
-    let mut s = Scan::new(p.access, &Query::default());
+    let mut s = Scan::new(p.access, &Query { hint: q.hint.clone(), ..Query::default() });
     let mut hit = false;
     while !s.done && !hit {
         s.step(c, d, &db.log, m, run, &mut |_, _, _| {
