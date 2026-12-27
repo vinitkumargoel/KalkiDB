@@ -134,7 +134,7 @@ impl Temp {
             }
         })?;
         let t = Temp { db: db.into(), name, n: 0 };
-        let specs: Vec<V> = indexes(db, coll)?.unwrap_or_default().iter().filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::new(DOC, d)).collect();
+        let specs: Vec<V> = indexes(db, coll)?.unwrap_or_default().iter().filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::own(DOC, crate::index::to_copy(d))).collect();
         if old.is_some() && !specs.is_empty() {
             command(db, |o| {
                 o.str("createIndexes", &t.name);
