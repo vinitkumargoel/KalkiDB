@@ -22,6 +22,8 @@ pub enum Access {
     Scan {
         back: bool,
     },
+    /// In place of a scan: the only records that can match, in its order. No plan has this, see `Join`.
+    Records(Vec<u32>),
     Index {
         name: String,
         ranges: Vec<Range>,
@@ -59,7 +61,7 @@ pub struct Plan {
 /// Another way to the documents, how many keys to look at before taking it, which is no more than takes about as long, and its `lead`.
 pub type Other = (Access, usize, Option<(usize, bool)>);
 impl Plan {
-    fn new(access: Access, sorted: bool) -> Plan {
+    pub fn new(access: Access, sorted: bool) -> Plan {
         Plan { access, sorted, near: None, rivals: false, lead: None, other: None }
     }
     /// Does it go through the whole collection, at most in the order of a sort?
@@ -903,6 +905,7 @@ fn reads(d: &Data, a: &Access) -> usize {
         Access::Ids(v) => v.len(),
         Access::Index { name, ranges, .. } => d.ready().chain(d.by_id.as_deref()).find(|i| i.def.name == *name).map_or(0, |i| size(i, ranges)),
         Access::Or(v) => v.iter().map(|a| reads(d, a)).sum(),
+        Access::Records(v) => v.len(),
         Access::Scan { .. } | Access::Text(_) => d.ids.count as usize,
     }
 }
@@ -1702,7 +1705,7 @@ impl Access {
         match self {
             Access::Ids(v) if v.len() == 1 => "IDHACK".into(),
             Access::Ids(_) => "IXSCAN { _id: 1 }".into(),
-            Access::Scan { .. } => "COLLSCAN".into(),
+            Access::Scan { .. } | Access::Records(_) => "COLLSCAN".into(),
             Access::Index { key_doc, .. } => format!("IXSCAN {}", key_text(key_doc)),
             Access::Text(s) => format!("IXSCAN {}", key_text(&s.key_doc)),
             Access::Or(v) => v.iter().map(Access::summary).collect::<Vec<_>>().join(", "),

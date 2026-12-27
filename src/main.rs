@@ -75,6 +75,7 @@ mod hyperbolic;
 mod ids;
 mod index;
 mod info;
+mod join;
 mod js;
 mod js_comp;
 mod js_lib;

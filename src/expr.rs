@@ -245,6 +245,7 @@ pub fn now() -> i64 {
     NOW.get()
 }
 pub fn random_u64() -> u64 {
+    work::chance();
     let mut x = RND.get();
     if x == 0 {
         // SAFETY: fills our own 8 bytes.
