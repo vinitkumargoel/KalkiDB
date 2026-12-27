@@ -1080,6 +1080,56 @@ def the_last_event_of_two_shards(cx):
     return bad + ([cx.note[-1]] if (a > 400 or w > 100) and not theirs else [])
 
 
+@test("Change streams")
+def who_waits_does_no_work(cx):
+    """Streams and tailable cursors wait at every member of a set and at a router, also for a shard that has lost its majority. None of the servers may be busy meanwhile."""
+    from shards import two_shards
+
+    def used(p):
+        with open(f"/proc/{p.process.pid}/stat") as f:
+            return sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+
+    def busy(what, servers, waits):
+        ts = [threading.Thread(target=w) for w in waits]
+        [t.start() for t in ts]
+        time.sleep(0.5)
+        a = [used(p) for p in servers]
+        time.sleep(2)
+        a = [(used(p) - x) / 2 for p, x in zip(servers, a)]
+        [t.join() for t in ts]
+        cx.note.append(f"{what}: {max(a):.2f} processors")
+        if max(a) > 0.25:
+            bad.append(f"{what}: {[round(x, 2) for x in a]} processors")
+    one, rs, bad = cx.set(3), cx.sharded(members=3), []
+    c, m = rs.client(w="majority"), one.client(w=3)
+    m.app.create_collection("cap", capped=True, size=1 << 20)
+    m.app.cap.insert_one({})
+    two_shards(rs, c, "app.cap")
+    c.app.cap.insert_many([{"_id": k, "k": k} for k in (-1, 1)])
+
+    def stream(at):
+        s = at.app.cap.watch(max_await_time_ms=3000)
+        s.try_next()
+        return s.try_next
+    ends = [p.client() for p in one.servers]
+    tail = lambda at: lambda: list(at.app.cap.find({}, cursor_type=pymongo.CursorType.TAILABLE_AWAIT).max_await_time_ms(3000))
+    busy("streams", one.servers, [stream(x) for x in ends])
+    busy("tailable cursors", one.servers, [tail(x) for x in ends])
+    for how in "primary", "secondary":
+        busy(f"a router with {how} reads", rs.servers, [stream(rs.routers[0].client(readPreference=how))])
+    # what happens on one shard has to wait for the other, which can't confirm anything
+    on = int(c.config.chunks.find_one({"min": {"k": 0}})["shard"][-1])
+    s, off = stream(rs.routers[0].client()), rs.sets[1 - on].secondaries()
+    [p.pause() for p in off]
+    c.app.cap.with_options(write_concern=WriteConcern(1)).update_one({"_id": 1, "k": 1}, {"$set": {"v": 1}})
+    busy("a shard without a majority", [p for p in rs.servers if p not in off], [s])
+    [p.resume() for p in off]
+    end = time.time() + 20
+    while not (e := s()) and time.time() < end:
+        pass
+    return bad + ([] if e else ["the event that had to wait never came"])
+
+
 # ---- waiting for transactions
 @test("Transactions")
 def writes_wait_for_transactions(cx):
