@@ -68,7 +68,7 @@ struct Conn {
     taken: Mem,
     /// It waits in `ready`.
     turned: bool,
-    /// A command that waits for news, and until when.
+    /// A command that waits for news, and until when. Without `sess`: a pool thread looks again for it, and this keeps its place.
     sleeps: Option<Box<Sleep>>,
     /// The last reply in `out` waits until other members have its write.
     owes: Option<Box<Owed>>,
@@ -86,11 +86,13 @@ struct Sleep {
     _waits: Option<Waits>,
     /// Why it can't go on and since when, if that is no more than having nothing to tell.
     held: waits::Held,
+    /// The loop's count of its news when a pool thread took it to look again.
+    seen: u64,
 }
 impl Sleep {
     fn new(srv: &Arc<Server>, msg: Vec<u8>, until: Instant, news: News) -> Box<Sleep> {
         let _waits = matches!(news, News::Any).then(|| Waits::new(srv));
-        Box::new(Sleep { msg, until, look: look(until), news, _waits, held: waits::held() })
+        Box::new(Sleep { msg, until, look: look(until), news, _waits, held: waits::held(), seen: 0 })
     }
     /// Only news of the replica set counts.
     fn calm(&self) -> bool {
@@ -640,6 +642,9 @@ struct Loop {
     /// Connections whose command waits for news. None of them looks again by itself before `next`.
     asleep: Vec<usize>,
     next: Instant,
+    /// How many more look again on pool threads, and how often there has been news.
+    away: usize,
+    news: u64,
     /// Those for which only news of the replica set counts, as a rule one for each client. They are left alone until the
     /// server's `turn` is another, or the first one's time is up.
     calm: Vec<usize>,
@@ -702,12 +707,14 @@ impl Loop {
             self.close(fd);
         }
     }
-    /// Lets a command wait for news.
-    fn sleep(&mut self, fd: usize, s: Box<Sleep>) {
+    /// Lets a command wait for news. `seen`: the count of news before it looked, if it was to be told of any since.
+    fn sleep(&mut self, fd: usize, mut s: Box<Sleep>, seen: Option<u64>) {
+        if seen != Some(if s.calm() { self.turn } else { self.news }) {
+            s.look = Instant::now(); // there may have been some since. (ringing would send others to look too, and theirs this one again)
+        }
         self.rest(fd, s.look, s.calm());
         if !s.calm() {
             self.me.asleep.store(true, SeqCst);
-            self.me.rung.store(true, SeqCst); // there may have been news just before
         }
         self.conns[fd].as_mut().unwrap().sleeps = Some(s);
     }
@@ -841,7 +848,8 @@ impl Loop {
             }
         }
         if let Some(s) = sleeps {
-            self.sleep(fd, s);
+            let seen = s.calm().then_some(self.turn); // if it is another by now, that shows this round
+            self.sleep(fd, s, seen);
         }
         (used, Next::Go)
     }
@@ -1067,12 +1075,17 @@ impl Loop {
         for b in back {
             let c = self.conns[b.fd].as_mut().unwrap();
             c.has(b.sess);
-            if b.close || c.dead {
-                self.close(b.fd);
+            let was = c.sleeps.take();
+            self.away -= was.is_some() as usize;
+            let held = was.as_ref().and_then(|w| w.held);
+            if let Some(mut s) = b.sleeps.filter(|_| !b.close && !c.dead) {
+                s.held = held.or(s.held);
+                self.sleep(b.fd, s, was.map(|w| w.seen));
                 continue;
             }
-            if let Some(s) = b.sleeps {
-                self.sleep(b.fd, s);
+            waits::released(&held);
+            if b.close || c.dead {
+                self.close(b.fd);
                 continue;
             }
             let by = c.out.len() as isize;
@@ -1116,15 +1129,15 @@ impl Loop {
         drop(heard);
         for fd in list {
             let Some(c) = &mut self.conns[fd] else { continue };
-            let Some(s) = c.sleeps.take() else { continue };
-            let Sleep { msg: m, until, news: _was, _waits, held, .. } = *s;
+            let Some(mut s) = c.sleeps.take() else { continue }; // it counts as waiting until the command sleeps again
+            let (m, until, held) = (std::mem::take(&mut s.msg), s.until, s.held);
             waits::resume(&held);
             let mut sess = c.sess.take().unwrap();
             let mut out = vec![];
             crate::work::allow(false);
             let r = handle(&self.srv, &mut sess, &self.stats, &m, false, Some(until), &mut out);
             crate::work::paid(matches!(r, Outcome::Offload));
-            if !matches!(r, Outcome::Later(..)) {
+            if !matches!(r, Outcome::Later(..) | Outcome::Offload) {
                 waits::released(&held);
             }
             match r {
@@ -1137,7 +1150,13 @@ impl Loop {
                     self.rest(fd, look, calm);
                     continue;
                 }
-                Outcome::Offload => self.pool.give(&self.srv, Job::new(&self.me, fd, sess, m, Some(until))),
+                Outcome::Offload => {
+                    s.seen = if s.calm() { self.turn } else { self.news };
+                    c.sleeps = Some(s);
+                    self.away += 1;
+                    self.pool.give(&self.srv, Job::new(&self.me, fd, sess, m, Some(until)));
+                    continue;
+                }
                 Outcome::Close => {
                     c.sess = Some(sess);
                     self.close(fd);
@@ -1336,11 +1355,12 @@ impl Loop {
             if !self.asleep.is_empty() || !self.owed.is_empty() {
                 self.flush(); // whoever wrote need not wait for those who hear of it
                 let all = me.rung.swap(false, SeqCst);
+                self.news += all as u64;
                 self.settle(all);
                 if all || self.next <= Instant::now() {
                     self.look_again(all, false);
                 }
-                if self.asleep.is_empty() && self.owed.is_empty() {
+                if self.asleep.is_empty() && self.owed.is_empty() && self.away == 0 {
                     me.asleep.store(false, SeqCst);
                 }
             }
@@ -1540,7 +1560,7 @@ pub fn serve(srv: Arc<Server>, bind: &str, threads: usize, parsed: Vec<u8>) -> i
     }
     let mut hands = vec![];
     for (i, me) in all.iter().enumerate() {
-        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], asleep: vec![], next: Instant::now(), calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None };
+        let mut l = Loop { me: me.clone(), srv: srv.clone(), pool: pool.clone(), stats: srv.thread_stats(), conns: vec![], rbuf: vec![0; RBUF], out: vec![], sends: vec![], parked: vec![], asleep: vec![], next: Instant::now(), away: 0, news: 0, calm: vec![], turn: 0, first: Instant::now(), owed: vec![], ready: vec![], all: all.clone(), rounds: 0, vain: 0, slow: None };
         let listeners = listeners.clone();
         hands.push(std::thread::Builder::new().name(format!("loop{i}")).stack_size(STACK).spawn(move || l.run(listeners))?);
     }

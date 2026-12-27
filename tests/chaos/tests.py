@@ -1112,11 +1112,17 @@ def who_waits_does_no_work(cx):
         s.try_next()
         return s.try_next
     ends = [p.client() for p in one.servers]
-    tail = lambda at: lambda: list(at.app.cap.find({}, cursor_type=pymongo.CursorType.TAILABLE_AWAIT).max_await_time_ms(3000))
+    tail = lambda at, name="cap": lambda: list(at.app[name].find({}, cursor_type=pymongo.CursorType.TAILABLE_AWAIT).max_await_time_ms(3000))
     busy("streams", one.servers, [stream(x) for x in ends])
     busy("tailable cursors", one.servers, [tail(x) for x in ends])
     for how in "primary", "secondary":
         busy(f"a router with {how} reads", rs.servers, [stream(rs.routers[0].client(readPreference=how))])
+    c.app.create_collection("log", capped=True, size=1 << 20)
+    c.app.log.insert_one({})
+    t0 = time.time()
+    busy("a router's tailable cursor", rs.servers, [tail(rs.routers[0].client(), "log")])
+    if time.time() - t0 > 5:
+        bad.append(f"a tailable cursor at a router waited {time.time() - t0:.1f} s instead of 3")
     # what happens on one shard has to wait for the other, which can't confirm anything
     on = int(c.config.chunks.find_one({"min": {"k": 0}})["shard"][-1])
     s, off = stream(rs.routers[0].client()), rs.sets[1 - on].secondaries()

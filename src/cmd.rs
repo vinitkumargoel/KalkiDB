@@ -2794,7 +2794,8 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cur.used = Instant::now();
         cur.left = cur.left.and(cx.run.deadline).map(|d| d.saturating_duration_since(cur.used));
         let tells = if let Kind::Agg(a) = &mut cur.kind { a.tells(cx.nret > 0) } else { false };
-        let waits = cx.nret == 0 && cur.waits && !tells;
+        // (the shard of a router's tailable cursor has waited this long already)
+        let waits = cx.nret == 0 && cur.waits && !tells && !matches!(cur.kind, Kind::Far(..));
         let place = match &cur.kind {
             Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
             _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
