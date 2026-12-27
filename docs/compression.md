@@ -41,7 +41,7 @@ newest 64 MB are not compressed yet, and after a large import it takes a moment 
 
 ## What it costs
 
-On a simulated hard disk, as a VPS with 2 cores and 1 GB of memory, with 6 million documents of 290 bytes, one run each on 27 December 2026:
+On a simulated hard disk, as a VPS with 2 cores and 1 GB of memory, with 6 million documents of 290 bytes, one run each on 27 December 2026 (both with commit `7716dd2`, before reads and imports of data larger than memory were made faster):
 
 | | ext4, not compressed | btrfs with `--compress` |
 | --- | ---: | ---: |
