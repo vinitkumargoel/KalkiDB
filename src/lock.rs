@@ -257,7 +257,10 @@ impl<T> Lock<T> {
     }
     /// Reads if that is possible at once.
     pub fn glance(&self) -> Option<Reading<'_, T>> {
-        self.enter().then(|| Reading(self))
+        self.enter().then(|| {
+            READING.set(READING.get() + 1);
+            Reading(self)
+        })
     }
     #[inline]
     pub fn write(&self, limit: Option<Duration>) -> Option<Writing<'_, T>> {
@@ -328,7 +331,7 @@ impl<T> DerefMut for Writing<'_, T> {
 impl<T> Drop for Reading<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        READING.set(READING.get().saturating_sub(1));
+        READING.set(READING.get() - 1);
         if self.0.state.fetch_sub(1, SeqCst) == 1 {
             self.0.freed();
         }
@@ -380,6 +383,15 @@ impl<T> Mutex<T> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+    #[test]
+    fn a_glance_counts_as_reading() {
+        let (a, b) = (Lock::new(Why::Collection, 0), Lock::new(Why::Collection, 0));
+        let read = a.read(None).unwrap();
+        drop(b.glance().unwrap());
+        assert!(holds(), "the thread still reads under the first lock");
+        drop(read);
+        assert!(!holds());
+    }
     #[test]
     fn keeps_writers_apart_and_loses_no_wake_up() {
         let l = Lock::new(Why::Collection, [0u64; 2]);
