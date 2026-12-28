@@ -459,7 +459,7 @@ impl Engine {
         let Seat { sess, stats, busy, stack, .. } = seat;
         // Like a server's network threads, most commands go without being listed for currentOp. Those that turn out to be long
         // begin again. One that takes turns has been found to be long already.
-        let (mut listed, mut until, mut waits, mut flushed) = (turns::plays_first(), None, None, None);
+        let (mut listed, mut until, mut waits, mut flushed) = (turns::is_query(), None, None, None);
         // a majority has what is on the disk, and the caller expects to find what it wrote a moment ago
         if srv.repl.is_some() && (settled(body) || tails(srv, body)) {
             let end = srv.db.log.written();

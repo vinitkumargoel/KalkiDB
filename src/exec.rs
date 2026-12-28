@@ -2670,5 +2670,5 @@ pub fn limit(run: &mut Run, ms: i64) {
     }
     work::begin(!run.pooled(), run.deadline, run.killed.iter().chain(&run.gone).cloned().collect());
     work::capped();
-    crate::turns::first();
+    crate::turns::begin();
 }

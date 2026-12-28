@@ -58,8 +58,8 @@ you need users, replicas or shards. You can change your mind: close the one, and
   that wait or only read, because going on could lose what was confirmed. Close it and open the directory again to see what is saved. A command that got
   the error may have been carried out or not; everything that was confirmed before is there, unless the disk lost it. A server ends in the same place.
   A full disk is no such failure: writes are refused until there is room.
-- **Many long queries at once** in Node.js take turns, one for each core at a time, so that a hundred of them leave time for your JavaScript. A short report beside
-  them waits its turn too; writes, transactions and change streams don't. From C, `KALKIDB_TURNS` does the same.
+- **Many long queries at once** in Node.js take turns, one for each core at a time, so that a hundred of them leave time for your JavaScript. One that
+  has just begun goes before those that have had a turn, so a short report hardly waits for long ones. Writes, transactions and change streams take no turns. From C, `KALKIDB_TURNS` does the same.
 - **Three things still end the program:** no memory left, more recursion than a command has room for, and a Rust program that is built with `panic = "abort"`, because
   the way out of a failure is to unwind. The library also handles the signal `SIGBUS`, with which the kernel says that a mapped file cannot be read. It passes on
   what is not about its own files to the handler that was there before. A program that sets another handler later has to do the same, or such a page ends it.
