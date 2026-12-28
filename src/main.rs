@@ -100,6 +100,7 @@ mod meta;
 mod moving;
 mod mvcc;
 mod net;
+mod newest;
 mod news;
 mod num;
 mod objects;

@@ -3,7 +3,7 @@ use crate::acc::AccDef;
 use crate::bson::*;
 use crate::cmd::Server;
 use crate::err::*;
-use crate::exec::{Cursor, Query, Run, sort_key, values};
+use crate::exec::{Cursor, Ends, Query, Run, sort_key, values};
 use crate::expr::{self, Ctx, Ex, SortSpec};
 use crate::follow::{Tap, Token};
 use crate::geonear::GeoNear;
@@ -13,6 +13,7 @@ use crate::join::{self, Join, State};
 use crate::crew::{self, Crew, Slice};
 use crate::meta;
 use crate::part::{Listed, Part};
+use crate::newest::Newest;
 use crate::project::Proj;
 use crate::query::{Cmp, M, P, Path, among};
 use crate::runs::{self, Items, Runs};
@@ -1263,16 +1264,51 @@ fn held_by_index(c: &crate::store::Coll, fields: Option<Vec<String>>) -> Res<boo
     let Some(f) = fields else { return Ok(false) };
     Ok(c.look()?.idx.iter().any(|i| f.iter().all(|f| i.def.key.iter().any(|(p, _)| p.s == *f))))
 }
-/// For a $group by a field that only looks at the first document of each group, or at the first and the last: that field, and
-/// whether the last one counts. What it reads of the others must not be an error, for they may be passed over.
-fn ends_only(key: &Key, accs: &[AccDef]) -> Option<(String, bool)> {
-    use crate::acc::Op::{First, Last};
+/// For a $group by a field that only looks at the first document of each group, or also at the last one and the lowest and highest
+/// value of another field. What it reads of the others must not be an error, for they may be passed over.
+fn ends_only(key: &Key, accs: &[AccDef]) -> Option<Ends> {
+    use crate::acc::Op::{First, Last, Max, Min};
     let (Key::Ex(Ex::Path(None, p)) | Key::Field(_, Ex::Path(None, p))) = key else { return None };
-    if p.is_empty() || !accs.iter().all(|a| a.op == First || a.op == Last && (a.arg.safe() || matches!(&a.arg, Ex::Path(None, p) if p.is_empty()))) {
-        return None;
+    let name = |p: &[Box<[u8]>]| p.iter().map(|s| std::str::from_utf8(s).ok()).collect::<Option<Vec<_>>>().map(|v| v.join(".")).filter(|s| !s.is_empty());
+    let mut ends = Ends { path: name(p)?, last: false, of: None };
+    for a in accs {
+        match (a.op, &a.arg) {
+            (First, _) => {}
+            (Last, Ex::Path(None, p)) if p.is_empty() => ends.last = true,
+            (Last, e) if e.safe() => ends.last = true,
+            (Min | Max, Ex::Path(None, p)) => {
+                let p = name(p)?;
+                let (of, low, high) = ends.of.get_or_insert((p.clone(), false, false));
+                if *of != p {
+                    return None;
+                }
+                *(if a.op == Min { low } else { high }) = true;
+            }
+            _ => return None,
+        }
     }
+    Some(ends)
+}
+/// For a $group that wants one document of each group: the order in which that is the first one, and whether they come from a scan
+/// now. `held`: an index may have all that is read, and then shows missing fields as null.
+fn first_only(q: &Query, stages: &[Stage], held: bool) -> Option<(SortSpec, bool)> {
+    use crate::acc::Op::{Bottom, First, Top};
+    let Stage::Group(key, accs) = stages.first()? else { return None };
+    let (Key::Ex(Ex::Path(None, p)) | Key::Field(_, Ex::Path(None, p))) = key else { return None };
     let path = p.iter().map(|s| std::str::from_utf8(s).ok()).collect::<Option<Vec<_>>>()?.join(".");
-    Some((path, accs.iter().any(|a| a.op == Last)))
+    let a = accs.first()?;
+    if q.sort.is_empty() {
+        // the groups come in another order then, so there has to be one that is asked for
+        let sorted = matches!(stages.get(1), Some(Stage::Sort(by)) if matches!(&by[..], [(p, _)] if p.s == "_id"));
+        let same = accs.iter().all(|b| b.op == a.op && b.arg.safe() && b.sort.len() == a.sort.len() && b.sort.iter().zip(&a.sort).all(|(x, y)| x.0.s == y.0.s && x.1 == y.1));
+        if !sorted || !same || !matches!(q.filter, M::True) || !matches!(a.op, Top | Bottom) {
+            return None;
+        }
+        let rest = a.sort.iter().map(|(p, desc)| (p.clone(), *desc != (a.op == Bottom)));
+        return Some(([(Path { segs: p.clone(), s: path }, false)].into_iter().chain(rest).collect(), true));
+    }
+    let same = accs.iter().all(|a| a.op == First && (!held || matches!(a.arg, Ex::Path(None, _))));
+    (same && q.sort[0].0.s == path).then(|| (q.sort.clone(), false))
 }
 /// Is the result the same whatever the order of the documents is?
 fn any_order(v: &[Stage]) -> bool {
@@ -1662,6 +1698,8 @@ impl Agg {
             // what an index alone answers has null for missing fields, as in MongoDB
             q.nulls = true;
         }
+        let one = if known.is_none() { first_only(&q, &stages, held_by_index(&c, q.fields.clone())?) } else { None };
+        let newest = one.map(|(by, alike)| Newest::of(&c, &q, &by, alike, env.run)).transpose()?.flatten().map(|n| (n, stages.clone()));
         a.aside |= sorts(&stages);
         // what `$meta` knows belongs to the document as it was read
         let few = if q.asks == 0 { crate::optimize::few(&stages) } else { None };
@@ -1679,11 +1717,33 @@ impl Agg {
             a.cursor = Some(cu);
             return Ok(a);
         }
+        if let Some((mut n, stages)) = newest {
+            if env.run.on_disk && !crate::router::on() {
+                a.pipe.may_spill();
+            }
+            let (keys, docs, mut part) = (env.run.keys, env.run.docs, vec![]);
+            while let Some(more) = n.more(env.db, &c, &q, env.run, &mut part)? {
+                let mut o = 0;
+                while o < part.len() {
+                    let len = rd32(&part[o..]) as usize;
+                    a.pipe.feed(&part[o..o + len], &mut Some(env.again()))?;
+                    o += len;
+                }
+                part.clear();
+                if !more {
+                    a.cursor = Some(n.done(c, q, env.run)?);
+                    return Ok(a);
+                }
+            }
+            // from the beginning, in the way that always works
+            a.pipe = Pipe { few: a.pipe.few.take(), ..Pipe::new(stages) };
+            (env.run.keys, env.run.docs) = (keys, docs);
+        }
         let mut cu = Cursor::joined(env.db, c, q, env.run, known)?;
         if let Some(Op { s: Stage::Group(key, accs), .. }) = a.pipe.ops.first()
-            && let Some((path, last)) = ends_only(key, accs)
+            && let Some(ends) = ends_only(key, accs)
         {
-            cu.leap(&path, last, env.run)?;
+            cu.leap(&ends, env.run)?;
         }
         a.covered = matches!(cu.plan.access, crate::plan::Access::Index { covered: true, .. });
         a.cursor = Some(cu);

@@ -249,19 +249,27 @@ pub const TRIES: u8 = 3;
 /// The most documents to ask for at once.
 pub const MANY: usize = 64;
 const CHUNK: i64 = 512;
+/// What a $group wants to know of each group: its first document, and maybe the last one.
+pub struct Ends {
+    /// The field that tells the groups apart.
+    pub path: String,
+    pub last: bool,
+    /// Another field, and whether its lowest and its highest value count.
+    pub of: Option<(String, bool, bool)>,
+}
 /// For whoever wants only the first document of each group in an index, or the first and the last: those between are passed
 /// over. Meeting some of them all the same does no harm.
 struct Leap {
     /// How many of the index's fields tell the groups apart.
     fields: usize,
     last: bool,
+    /// Of the field after those: is its lowest value wanted, and its highest?
+    ends: Option<(bool, bool)>,
     /// Groups that were long enough for it, and those that weren't.
     won: u32,
     lost: u32,
 }
 impl Leap {
-    /// So many keys of a group are gone through one by one, which is faster than looking for its end.
-    const FEW: usize = 8;
     /// The part of a key that all of its group have. None: it can't be told.
     fn group(&self, i: &Index, key: &[u8]) -> Option<usize> {
         let mut at = 0;
@@ -273,6 +281,44 @@ impl Leap {
     /// With few long groups it only costs time.
     fn pays(&self) -> bool {
         self.lost < 64 + self.won
+    }
+    /// So many keys of a group are gone through one by one, which is faster than looking for its end.
+    fn few(&self) -> usize {
+        if self.ends.is_some() { 32 } else { 8 }
+    }
+    /// The places of the lowest and highest value in the group of `here`, whose first n bytes tell it, as far as they come after it,
+    /// in the order they are read. Null counts for neither. None: a value there can't be told by its key.
+    fn stops(&self, i: &Index, (low, high): (bool, bool), here: &[u8], n: usize, back: bool, (lo, hi): (&[u8], &[u8])) -> Option<Vec<Pos>> {
+        let (t, desc) = (&i.tree, i.def.key[self.fields].1);
+        let (group, null) = (&here[..n], [&here[..n], &[if desc { !5 } else { 5 }][..]].concat());
+        // the last key read of those that begin so, the next one after them, and the last one before them
+        let below = |p: &[u8]| t.seek_back(p.max(lo));
+        let above = |p: &[u8]| t.seek(&plan::after(p).min(hi.to_vec()));
+        let last = |p: &[u8]| if back { t.seek(p.max(lo)) } else { t.seek_back(&plan::after(p).min(hi.to_vec())) };
+        let (next, before) = (|p: &[u8]| if back { below(p) } else { above(p) }, |p: &[u8]| if back { above(p) } else { below(p) });
+        let (mut key, mut stops) = (vec![], vec![]);
+        // is there a value of the group at this place, behind `here`?
+        let mut value = |p: Pos| -> Option<Option<Pos>> {
+            if !t.read(p, &mut key) || !key.starts_with(group) || key[..] < *lo || key[..] >= *hi || if back { key[..] >= *here } else { key[..] <= *here } {
+                return Some(None);
+            }
+            // undefined, which is no value either, is not looked past
+            (key[n] != if desc { !3 } else { 3 }).then_some(Some(p))
+        };
+        // is the lowest value read first?
+        let up = desc == back;
+        if (if up { low } else { high }) && here.starts_with(&null) {
+            stops.extend(value(next(&null))?);
+        }
+        if if up { high } else { low } {
+            let mut p = last(group);
+            let mut end = vec![];
+            if t.read(p, &mut end) && end.starts_with(&null) {
+                p = before(&null);
+            }
+            stops.extend(value(p)?.filter(|p| !stops.contains(p)));
+        }
+        Some(stops)
     }
 }
 
@@ -313,7 +359,7 @@ impl Scan {
         Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, named: q.hint.is_some(), bounded: q.bounds.is_some(), hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None, pass: Pass::default(), best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
     }
     /// Is the first of these records not in memory? Then the next ones are asked for with it, and the scan has to let go of its lock.
-    fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
+    pub fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
         if *tries >= TRIES || !d.lacks(log, rids.take(*ahead), &mut run.cold) {
             *tries = 0;
             return false;
@@ -720,8 +766,9 @@ impl Scan {
                     at.begun = true;
                     let step = |p| if *back { t.prev(p) } else { t.next(p) };
                     // the last of a group is known without looking only where the filter leaves none out
-                    let mut leap = self.leap.as_mut().filter(|l| l.pays() && !ix.multikey && !ix.cut && (!l.last || matches!(m, M::True) || ix.implies(m, lo, hi)));
-                    let mut then = None;
+                    let mut leap = self.leap.as_mut().filter(|l| l.pays() && !ix.multikey && !ix.cut && (!(l.last || l.ends.is_some()) || matches!(m, M::True) || ix.implies(m, lo, hi)) && (l.ends.is_none() || ix.readable(l.fields, true).is_some()));
+                    // places to go to next, the first one last, and how many keys to read before that
+                    let (mut then, mut plain) = (vec![], 0);
                     // not when arrays or cut keys have come since that the plan did not know of
                     let seek = seek.as_ref().filter(|s| leap.is_none() && !ix.cut && s.iter().flatten().all(|t| ix.single(t.0)));
                     let pass = &mut self.pass;
@@ -949,8 +996,8 @@ impl Scan {
                             return Ok(go);
                         }
                         let (here, met) = (p, given.replace(false));
-                        if let Some(next) = then.take() {
-                            p = next; // that was the last of a group
+                        if let Some(next) = then.pop() {
+                            p = next; // that was all of a group
                             continue;
                         }
                         if pass.on && passed >= Pass::FEW {
@@ -964,16 +1011,23 @@ impl Scan {
                             passed = 0;
                         }
                         p = step(p);
+                        if plain > 0 {
+                            plain -= 1;
+                            continue;
+                        }
                         let Some(l) = leap.as_mut().filter(|_| met) else { continue };
                         let Some(n) = l.group(ix, &buf[..buf.len() - 4]) else { continue };
+                        let (first, most) = (p, l.few());
                         let (mut end, mut few) = (here, 0);
-                        while few < Leap::FEW && t.read(p, &mut fake) && fake.starts_with(&buf[..n]) && if *back { fake >= *lo } else { fake < *hi } {
+                        while few < most && t.read(p, &mut fake) && fake.starts_with(&buf[..n]) && if *back { fake >= *lo } else { fake < *hi } {
                             (end, p, few) = (p, step(p), few + 1);
                         }
-                        run.keys += few as u64;
-                        left -= few as i64;
-                        if few < Leap::FEW {
+                        if few < most {
                             l.lost += 1;
+                            if l.ends.is_some() {
+                                (p, plain) = (first, few); // each may be the highest
+                                continue;
+                            }
                         } else {
                             l.won += 1;
                             if *back {
@@ -984,8 +1038,22 @@ impl Scan {
                                 (end, p) = (t.seek_back(&edge), t.seek(&edge));
                             }
                         }
-                        if l.last && end != here {
-                            then = Some(std::mem::replace(&mut p, end));
+                        run.keys += few as u64;
+                        left -= few as i64;
+                        if let Some(ends) = l.ends {
+                            let Some(mut stops) = l.stops(ix, ends, &buf, n, *back, (lo, hi)) else {
+                                (l.won, l.lost) = (0, u32::MAX);
+                                std::mem::swap(&mut at.key, &mut buf);
+                                break;
+                            };
+                            if l.last && !stops.contains(&end) {
+                                stops.push(end);
+                            }
+                            then.push(p);
+                            then.extend(stops.into_iter().rev());
+                            p = then.pop().unwrap();
+                        } else if l.last && end != here {
+                            then.push(std::mem::replace(&mut p, end));
                         } else if !l.pays() {
                             // on from here in the way that is faster for all
                             t.read(end, &mut at.key);
@@ -1598,6 +1666,12 @@ impl Cursor {
         let plan = Plan::new(access.clone(), true);
         Cursor { quick: None, scan: Scan::new(access, &q), rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: false, size: (usize::MAX, usize::MAX) }
     }
+    /// One of which nothing is left.
+    pub fn spent(c: Arc<Coll>, q: Query, plan: Plan) -> Cursor {
+        let leap = Some(Leap { fields: 0, last: false, ends: None, won: 0, lost: 0 });
+        let scan = Scan { done: true, leap, ..Scan::new(plan.access.clone(), &q) };
+        Cursor { quick: None, scan, rids: false, skip: 0, left: -1, c, q, plan, rings: None, list: None, more: false, ver: None, done: true, size: (usize::MAX, usize::MAX) }
+    }
     /// Gives a little more than k random documents, each as likely as any other. None: all have to be read for that, or as good
     /// as all. Not in a snapshot, whose documents need not be those of now.
     pub fn some(c: &Arc<Coll>, k: usize, run: &mut Run) -> Res<Option<Cursor>> {
@@ -1804,9 +1878,10 @@ impl Cursor {
         // a snapshot from before the drop goes on
         self.c.drop.load(Acquire) && run.view.as_ref().is_none_or(|v| v.snap.ts >= self.c.gone.load(Acquire))
     }
-    /// Asks for nothing but the first document for each value of a field, or the first and the last, of those that follow one
-    /// another in the index. It may give more. Only where it leaves out no error, and no document in place of another.
-    pub fn leap(&mut self, path: &str, last: bool, run: &mut Run) -> Res<()> {
+    /// Asks for nothing but the first document for each value of a field, or also the last one and those with the lowest and highest
+    /// value of the next field, of those that follow one another in the index. It may give more. Only where it leaves out no error,
+    /// and no document in place of another.
+    pub fn leap(&mut self, Ends { path, last, of }: &Ends, run: &mut Run) -> Res<()> {
         let Cursor { q, scan, .. } = self;
         let [Access::Index { name, dedup: false, .. }] = &scan.access[..] else { return Ok(()) };
         if run.view.is_some() || self.list.is_some() || self.skip > 0 || self.left >= 0 || scan.keys || q.asks != 0 || q.filter.has_expr() || !plan::filter_fields(&q.filter, &mut vec![]) {
@@ -1815,9 +1890,13 @@ impl Cursor {
         let d = self.c.look()?;
         let numbered = |p: &Path| p.segs.iter().any(|s| crate::query::seg_index(s).is_some());
         let Some(i) = d.ready().find(|i| i.def.name == *name) else { return Ok(()) };
-        let Some(n) = i.def.key.iter().position(|(p, _)| p.s == path && !numbered(p)) else { return Ok(()) };
+        let Some(n) = i.def.key.iter().position(|(p, _)| p.s == *path && !numbered(p)) else { return Ok(()) };
+        // the keys of a group are in the order of the next field; not in that of a collation, which this index does not have
+        if of.as_ref().is_some_and(|o| i.def.key.get(n + 1).is_none_or(|(p, _)| p.s != o.0 || numbered(p)) || collation::current().is_some()) {
+            return Ok(());
+        }
         if matches!(i.def.kind, Kind::Plain) && i.def.rule.is_none() && !i.multikey && !i.cut {
-            scan.leap = Some(Leap { fields: n + 1, last, won: 0, lost: 0 });
+            scan.leap = Some(Leap { fields: n + 1, last: *last, ends: of.as_ref().map(|o| (o.1, o.2)), won: 0, lost: 0 });
             run.plan = run.plan.replacen("IXSCAN", "DISTINCT_SCAN", 1);
         }
         Ok(())
