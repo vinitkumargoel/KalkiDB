@@ -14,6 +14,7 @@ mod array;
 pub use array::*;
 #[path = "js_prim.rs"]
 mod prim;
+pub(crate) use prim::text_of;
 pub use prim::*;
 
 pub enum What {
@@ -990,8 +991,8 @@ fn table_delete(js: &mut Js, this: Val, a: &Args) -> R<Val> {
     let Some(i) = t.find.remove(&k) else { return Ok(Bool(false)) };
     t.bytes -= k.bytes();
     t.list[i as usize] = (Hole, Hole);
-    // gaps at the end can go without disturbing anybody walking the table
-    while t.list.last().is_some_and(|e| e.0 == Hole) {
+    // gaps at the end can go, down to where walks have been
+    while t.list.len() > t.walked as usize && t.list.last().is_some_and(|e| e.0 == Hole) {
         t.list.pop();
     }
     Ok(Bool(true))
@@ -1003,6 +1004,8 @@ fn table_each(js: &mut Js, this: Val, a: &Args, name: &str) -> R<Val> {
     let mark = js.vm.temp.len();
     while let Some(&(k, v)) = table(js, this, "forEach")?.list.get(i) {
         i += 1;
+        let t = table(js, this, "forEach")?;
+        t.walked = t.walked.max(i as u32);
         if k != Hole {
             js.call(f, a.at(js, 1), &[v, k, this])?;
             js.vm.temp.truncate(mark);

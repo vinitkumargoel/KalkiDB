@@ -399,14 +399,14 @@ pub fn code_value(js: &mut Js, src: &str) -> R<Val> {
 /// expression.
 pub fn eval(js: &mut Js, this: Val, src: &str) -> R<Val> {
     let text = src.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
-    let parsed = Parser::new(text).and_then(|mut p| p.program());
-    let body = match parsed {
-        Ok(f) => f.body,
+    let parsed = Parser::new(text).and_then(|mut p| p.program().map(|f| (f, p.solid)));
+    let (body, solid) = match parsed {
+        Ok((f, solid)) => (f.body, solid),
         Err(b) => return mistake(js, b),
     };
     let Some(last) = body.last() else { return Ok(Undef) };
     let at = last.pos as usize;
-    let text = if matches!(last.s, S::Expr(_)) { format!("(function() {{ {}\nreturn (\n{}\n) }})", &text[..at], &text[at..]) } else { format!("(function() {{ {text}\n }})") };
+    let text = if matches!(last.s, S::Expr(_)) { format!("(function() {{ {}\nreturn (\n{}\n) }})", &text[..at], &text[at..solid]) } else { format!("(function() {{ {text}\n }})") };
     let f = value_of(js, &text)?;
     js.call(f, this, &[])
 }
@@ -493,6 +493,9 @@ fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &m
             o.raw(DATE, name, &ms.to_le_bytes());
         }
         Kind::Regex(r) => {
+            if r.src.contains('\0') {
+                return cannot(16985, "JavaScript regular expression contains a null char which is not allowed in BSON. ".into());
+            }
             let flags: String = r.flags.chars().filter(|c| "imsu".contains(*c)).collect();
             let b = format!("{}\0{flags}\0", r.src);
             o.raw(REGEX, name, b.as_bytes());
@@ -526,6 +529,9 @@ fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &m
                 o.raw(CODE, name, &c);
             } else {
                 let s = to_bson_at(js, s, depth + 1)?;
+                if !matches!(s.t, DOC | ARRAY) {
+                    return cannot(2, "JavaScript Code scope must be an object".into());
+                }
                 let mut b = ((4 + c.len() + s.b.len()) as u32).to_le_bytes().to_vec();
                 b.extend_from_slice(&c);
                 b.extend_from_slice(&s.b);
