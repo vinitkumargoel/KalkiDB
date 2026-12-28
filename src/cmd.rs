@@ -2475,6 +2475,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         cx.cursor.0 = id;
         cur.batches = 1;
         cur.left = cx.run.deadline.filter(|_| !cur.waits).map(|d| d.saturating_duration_since(Instant::now()));
+        cur.rest();
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         cx.stats.add(status::CURSORS, 1);
         cx.open = true;
@@ -2516,6 +2517,14 @@ impl Drop for Cur {
     }
 }
 impl Cur {
+    /// Will be left alone until the client asks for more.
+    fn rest(&mut self) {
+        match &mut self.kind {
+            Kind::Find(c, _) => c.rest(),
+            Kind::Agg(a) => a.cursor.iter_mut().for_each(Cursor::rest),
+            _ => {}
+        }
+    }
     pub fn owned_by(&self, users: &[(String, String)]) -> bool {
         self.owner == users
     }
@@ -2860,6 +2869,7 @@ fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if cx.run.killed.as_ref().is_some_and(|k| k.load(SeqCst)) {
                 return err(INTERRUPTED, "operation was interrupted");
             }
+            cur.rest();
             all.insert(id, cur);
         }
         cx.open = true;

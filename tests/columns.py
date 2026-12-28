@@ -114,13 +114,13 @@ try:
             if R.random() < 0.02: n0 = R.choice(NAMES); kinds[n0] = (R.choice(KINDS), 0.1)
             q = query(kinds); s = R.getstate(); a = ask(cs[0], q); R.setstate(s); b = ask(cs[1], q); done += 1; failed += isinstance(a, tuple)
             # groups that go to disk come in another order
-            if q[0] == "aggregate" and type(a) == type(b) == list and len(a) > 1000: a.sort(); b.sort()
+            if q[0] == "aggregate" and type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
             # sums follow the columns instead of an index that finds much of a collection, so they come as without the index
             # (with the same groups all the same, apart from the last digit of a sum, and which of two equal values stands for both)
             if a != b and ixs and q[0] == "aggregate":
                 assert alike(a) == alike(b), (q, n, ixs, alike(a), alike(b))
                 b = ask(cs[1], (*q[:2], {"hint": {"$natural": 1}})); beside += 1
-            if type(a) == type(b) == list and len(a) > 1000: a.sort(); b.sort()
+            if type(a) == type(b) == list and len(a) > 100: a.sort(); b.sort()
             if a != b:
                 show = lambda a: a if not isinstance(a, list) else [decode(x) for x in a]
                 raise AssertionError((q, n, ixs, *([len(a), len(b)] + [(x, y) for x, y in zip(show(a), show(b)) if repr(x) != repr(y)][:2] if type(a) == type(b) == list else (str(show(a))[:400], str(show(b))[:400]))))

@@ -14,7 +14,7 @@ use crate::store::{Coll, Data};
 use crate::work;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 /// Rows whose answers fit in one word.
@@ -159,6 +159,8 @@ const ODD: u16 = 1;
 const FIRST: usize = 2;
 #[derive(Default)]
 struct Dict {
+    /// Another one whenever a number may stand for another value than before, which new values do not do.
+    id: u64,
     codes: Vec<u16>,
     vals: Vec<(u8, Box<[u8]>)>,
     find: HashMap<u64, u16, std::hash::BuildHasherDefault<crate::agg::Hash64>>,
@@ -166,7 +168,8 @@ struct Dict {
 }
 impl Dict {
     fn new() -> Dict {
-        Dict { vals: vec![(MISSING, Box::default()); FIRST], ..Dict::default() }
+        static IDS: AtomicU64 = AtomicU64::new(1);
+        Dict { id: IDS.fetch_add(1, Relaxed), vals: vec![(MISSING, Box::default()); FIRST], ..Dict::default() }
     }
     fn el(&self, c: u16) -> El<'_> {
         let (t, v) = &self.vals[c as usize];
@@ -861,7 +864,7 @@ enum Test<'a> {
     Or(Vec<Test<'a>>),
     Not(Box<Test<'a>>),
     /// Which numbers of values match, and the only ones that do when these are few.
-    Codes(&'a [u16], Vec<u8>, Vec<u16>),
+    Codes(&'a [u16], Arc<Known>),
     /// The same, one bit for each number, when there are at most 256.
     Bits(&'a [u16], [u8; 32]),
     /// From the first to the second, both included; and which rows without a number match, by their tag.
@@ -870,57 +873,79 @@ enum Test<'a> {
     Each(&'a Num, &'a P),
     Hashes(&'a [u32], Vec<u32>),
 }
+/// What a condition says of each of the values in a column, by their numbers.
+#[derive(Default, Clone)]
+struct Known {
+    dict: u64,
+    ok: Vec<u8>,
+    /// The first four that match.
+    few: Vec<u16>,
+    /// It can't be told for all of them.
+    unsure: bool,
+}
+/// The same for all conditions of one filter, by where these are in memory: for whoever looks at the columns part after part, with
+/// the filter staying where it is. There may be thousands of values, so not to ask again for each part matters.
+#[derive(Default)]
+pub struct Told(HashMap<usize, Arc<Known>>);
 /// Rows that match for certain, and rows that may match.
 type Two = (u64, u64);
-fn compile<'a>(s: &'a Store, m: &'a M) -> Res<Test<'a>> {
-    let all = |v: &'a [M]| v.iter().map(|m| compile(s, m)).collect::<Res<Vec<_>>>();
+fn compile<'a>(s: &'a Store, m: &'a M, told: &mut Told) -> Res<Test<'a>> {
+    let mut all = |v: &'a [M]| v.iter().map(|m| compile(s, m, told)).collect::<Res<Vec<_>>>();
     Ok(match m {
         M::True => Test::All,
         M::Part(p) if p.all() => Test::All,
         M::False => Test::Not(Box::new(Test::All)),
         // Those with an expression come last, and may fail: a row must not be passed over for what comes after them.
         M::And(v) if m.has_expr() => {
-            let mut t = v.iter().filter(|m| !m.has_expr()).map(|m| compile(s, m)).collect::<Res<Vec<_>>>()?;
+            let mut t = v.iter().filter(|m| !m.has_expr()).map(|m| compile(s, m, told)).collect::<Res<Vec<_>>>()?;
             t.push(Test::Any);
             Test::And(t)
         }
         _ if m.has_expr() => Test::Any,
         M::And(v) => Test::And(all(v)?),
         M::Or(v) => Test::Or(all(v)?),
-        M::Not(m) => Test::Not(Box::new(compile(s, m)?)),
+        M::Not(m) => Test::Not(Box::new(compile(s, m, told)?)),
         M::Path(p, x) => match s.ready(&p.s) {
-            Some(i) if plain(&p.s) => leaf(&s.cols[i], x)?,
+            Some(i) if plain(&p.s) => leaf(&s.cols[i], x, told)?,
             _ => Test::Any,
         },
         _ => Test::Any,
     })
 }
-fn leaf<'a>(c: &'a Column, p: &'a P) -> Res<Test<'a>> {
+fn leaf<'a>(c: &'a Column, p: &'a P, told: &mut Told) -> Res<Test<'a>> {
     Ok(match &c.body {
         Body::Dict(d) => {
-            let mut ok = vec![0; d.vals.len()];
-            let mut few = vec![];
-            for (i, ok) in ok.iter_mut().enumerate().skip(FIRST) {
-                work::spend(4)?;
-                let is = p.test(&d.el(i as u16));
-                // no document that it is asked for need have this value
-                if work::forgive_regex() {
-                    return Ok(Test::Any);
-                }
-                if is {
-                    *ok = 1;
-                    if few.len() < 4 {
-                        few.push(i as u16);
+            let known = told.0.entry(p as *const P as usize).or_default();
+            if known.dict != d.id {
+                *known = Arc::new(Known { dict: d.id, ok: vec![0; FIRST], ..Known::default() });
+            }
+            if !known.unsure && known.ok.len() < d.vals.len() {
+                let k = Arc::make_mut(known);
+                for i in k.ok.len()..d.vals.len() {
+                    work::spend(4)?;
+                    let is = p.test(&d.el(i as u16));
+                    // no document that it is asked for need have this value
+                    if work::forgive_regex() {
+                        k.unsure = true;
+                        break;
+                    }
+                    k.ok.push(is as u8);
+                    if is && k.few.len() < 4 {
+                        k.few.push(i as u16);
                     }
                 }
             }
+            if known.unsure {
+                return Ok(Test::Any);
+            }
+            let Known { ok, few, .. } = &**known;
             work::check()?;
             if few.len() == 4 && ok.len() <= 256 {
                 let mut bits = [0; 32];
                 ok.iter().enumerate().for_each(|(i, x)| bits[i / 8] |= x << (i % 8));
                 return Ok(Test::Bits(&d.codes, bits));
             }
-            Test::Codes(&d.codes, ok, few)
+            Test::Codes(&d.codes, known.clone())
         }
         Body::Num(n) => {
             let tags = [false, p.test(&El::MISSING), p.test(&V::null().el()), false, false];
@@ -1039,7 +1064,8 @@ impl Test<'_> {
                 let x = t.word(w);
                 (!x.1, !x.0)
             }
-            Test::Codes(codes, ok, few) => {
+            Test::Codes(codes, known) => {
+                let Known { ok, few, .. } = &**known;
                 let c: &[u16; WORD] = codes[at..at + WORD].try_into().unwrap();
                 let mut sure = 0;
                 if few.len() < 4 {
@@ -1251,8 +1277,8 @@ pub struct Pick<'a> {
 }
 impl<'a> Pick<'a> {
     /// None: the columns say nothing about the filter.
-    pub fn new(s: &'a Store, d: &'a Data, log: &'a Log, m: &'a M) -> Res<Option<Pick<'a>>> {
-        let test = compile(s, m)?;
+    pub fn new(s: &'a Store, d: &'a Data, log: &'a Log, m: &'a M, told: &mut Told) -> Res<Option<Pick<'a>>> {
+        let test = compile(s, m, told)?;
         Ok((!test.blind()).then(|| Pick { s, test, m, exact: m.has_expr(), d, log }))
     }
     pub fn rows(&self) -> usize {
@@ -1321,13 +1347,18 @@ impl<'a> Pick<'a> {
     pub fn all(&self, from: usize, to: usize) -> bool {
         matches!(self.test, Test::All) && (from / WORD..to.div_ceil(WORD)).all(|w| self.s.live[w] & within(w, from, to) == within(w, from, to))
     }
-    /// The records that may match: the rest is for whoever reads their documents. Gives the number of documents there.
-    pub fn maybe(&self, from: usize, to: usize, out: &mut Vec<u32>) -> Res<u64> {
+    /// The records that may match, for whoever reads their documents, each with the number of documents up to it. Gives that of all.
+    pub fn maybe(&self, from: usize, to: usize, out: &mut Vec<(u32, u32)>) -> Res<u32> {
         let mut docs = 0;
         for w in from / WORD..to.div_ceil(WORD) {
             let live = self.s.live[w] & within(w, from, to);
-            docs += live.count_ones() as u64;
-            push(w, live & self.test.word(w).1, out);
+            let mut bits = live & self.test.word(w).1;
+            while bits != 0 {
+                let i = bits.trailing_zeros();
+                out.push(((w * WORD) as u32 + i, docs + (live << (63 - i)).count_ones()));
+                bits &= bits - 1;
+            }
+            docs += live.count_ones();
         }
         work::spend((to - from) / 16 + 1)?;
         Ok(docs)

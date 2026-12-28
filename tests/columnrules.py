@@ -106,6 +106,24 @@ def one_odd_value(c, t):
         reads(c, lambda: t.count_documents(q)); assert t.count_documents(q) == n
 
 @rule()
+def never_slower_than_documents(c, t):
+    """What reads on after its filter does not ask the columns the same again."""
+    fill(t, 400000, lambda i: {"_id": i, "b": i % 6, "s": f"name {i % 50000}", "g": [1, 2]}); t.database.o.insert_one({"_id": 1})
+    def best(p, n): l = []; [(lambda a: (list(t.aggregate(p)), l.append(time.time() - a)))(time.time()) for _ in range(n)]; return l
+    for p in [[{"$match": {"b": {"$mod": [6, 1]}}}, {"$lookup": {"from": "o", "localField": "b", "foreignField": "_id", "as": "o"}}, {"$group": {"_id": "$o.x"}}],
+              [{"$match": {"s": {"$regex": "e .*(1|2).*(3|4).*5"}}}, {"$project": {"s": 1, "g": 1}}, {"$unwind": "$g"}, {"$group": {"_id": "$g", "n": {"$sum": 1}}}],
+              [{"$match": {"s": {"$in": ["name 1", "name 7"]}}}, {"$project": {"g": 1}}, {"$unwind": "$g"}, {"$group": {"_id": "$g", "n": {"$sum": 1}}}]]:
+        first, later = best(p, 1)[0], min(best(p, 6)[3:])
+        print(f"  {first * 1000:.0f} ms by documents, {later * 1000:.0f} ms later"); assert later < first * 1.3 + 0.01
+
+@rule()
+def explain_counts_the_same(c, t):
+    fill(t, 100000, lambda i: {"_id": i, "g": i % 9, "h": i % 1000})
+    looked = lambda q: t.database.command("explain", {"find": "c", **q}, verbosity="executionStats")["executionStats"]["totalDocsExamined"]
+    for q in [{"filter": {"g": 3}, "limit": 2000}, {"filter": {"g": 3}, "limit": 2000, "sort": {"$natural": -1}}, {"filter": {"h": 5}, "limit": 90}, {"filter": {"h": 5}}]:
+        first = looked(q); later = [looked(q) for _ in range(5)]; assert set(later) == {first}, (q, first, later)
+
+@rule()
 def fields_inside_arrays_get_none(c, t):
     fill(t, 50000, lambda i: {"_id": i, "o": [{"p": i % 9}]})
     for _ in range(4): t.count_documents({"o.p": 3})
