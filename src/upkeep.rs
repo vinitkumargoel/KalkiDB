@@ -157,7 +157,7 @@ fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     if let Some(i) = d.idx.iter().find(|i| !i.done()) {
         return err(12586, format!("cannot perform operation: an index build is currently running: {}", i.def.name));
     }
-    let new = d.idx.iter().map(|i| d.build(log, Def::parse(&i.def.to_doc())?, &c.ns, &mut || cx.run.tick(0))).collect::<Res<Vec<_>>>()?;
+    let new = d.idx.iter().map(|i| d.build(log, Def::stored(&i.def.to_doc())?, &c.ns, &mut || cx.run.tick(0))).collect::<Res<Vec<_>>>()?;
     d.idx = new;
     d.by_id = None;
     c.altered.store(log.last().ts, std::sync::atomic::Ordering::Release);

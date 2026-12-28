@@ -2059,7 +2059,8 @@ fn index_change(cx: &mut Cx, c: &Coll, i: &El) -> Res<Option<(String, Vec<u8>)>>
             clashes(&cx.srv.db.log, &d, &n)?;
         }
     }
-    if ttl.is_some() && ix.def.key.len() > 1 {
+    // the one text field of an index is two in its key
+    if ttl.is_some() && ix.def.key.len() > 1 + matches!(ix.def.kind, crate::spec::Kind::Text(_)) as usize {
         return err(72, "TTL indexes are single-field indexes, compound indexes do not support TTL");
     }
     let did = oplog::doc(|o| {

@@ -10,6 +10,7 @@ import random
 import sys
 import time
 
+from bson import Int64
 from pymongo import MongoClient
 from pymongo.errors import OperationFailure
 
@@ -349,8 +350,27 @@ def reads_little():
             sys.exit(f"20 finds by an index in a transaction looked at {n} documents")
 
 
+def keeps_types():
+    """What an index has the values for must come as the documents of the snapshot have it, also if the index never held a number of that type."""
+    c, shows = db.types, {"a": 1, "_id": 0}
+    c.drop()
+    c.insert_many([{"_id": 1, "a": 11.0}, {"_id": 2, "a": 3}])
+    said = lambda docs: [repr(d) for d in docs]
+    with client.start_session(snapshot=True) as s:
+        c.find_one({}, session=s)
+        c.update_one({"_id": 1}, {"$set": {"a": 11}})
+        c.create_index("a")
+        for way in c.find({"a": {"$gt": 0}}, shows, session=s), c.aggregate([{"$match": {"a": {"$gt": 0}}}, {"$sort": {"a": 1}}, {"$project": shows}], session=s):
+            same("an older number by an index made later", said(way), said([{"a": 3}, {"a": 11.0}]))
+    with client.start_session() as s, s.start_transaction():
+        c.insert_many([{"_id": 3, "a": 12.0}, {"_id": 4, "a": Int64(13)}], session=s)
+        same("the transaction's own numbers", said(c.find({"a": {"$gt": 0}}, shows, session=s)), said([{"a": 3}, {"a": 11}, {"a": 12.0}, {"a": Int64(13)}]))
+    same("numbers of three types", said(c.find({"a": {"$gt": 0}}, shows)), said([{"a": 3}, {"a": 11}, {"a": 12.0}, {"a": Int64(13)}]))
+
+
 end, rounds = time.time() + seconds, 0
 try:
+    keeps_types()
     index_made_later()
     reads_little()
     while time.time() < end:

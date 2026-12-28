@@ -741,7 +741,7 @@ pub fn filter(d: &[u8], rule: collation::Rule) -> Res<Option<(Vec<u8>, M)>> {
         None => Ok(None),
         Some(p) if p.t == DOC => {
             let m = collation::under(rule, || query::parse(p.v))?;
-            if depth(p.v) > 4 { bad("partialFilterExpression depth may not exceed 4").map_err(|e| Err { code: 67, ..e }) } else { Ok(Some((p.v.to_vec(), m))) }
+            if depth(p.v) > 4 && !crate::expr::stored() { bad("partialFilterExpression depth may not exceed 4").map_err(|e| Err { code: 67, ..e }) } else { Ok(Some((p.v.to_vec(), m))) }
         }
         Some(p) => err(TYPE, format!("The field 'partialFilterExpression' must be an object, but got {}", type_name(p.t))),
     }
@@ -764,7 +764,7 @@ fn ttl_of(d: &[u8], fields: usize) -> Res<Option<i64>> {
     if n > i32::MAX as f64 {
         return refuse("TTL index 'expireAfterSeconds' must be within the range of a 32-bit integer");
     }
-    if fields > 1 {
+    if fields > 1 && !crate::expr::stored() {
         return refuse(format!("TTL indexes are single-field indexes, compound indexes do not support TTL. Index spec: {}", shown(d)));
     }
     Ok(Some(n as i64))

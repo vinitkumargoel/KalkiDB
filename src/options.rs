@@ -696,14 +696,16 @@ impl Options {
                 _ => {}
             }
         }
+        // convertToCapped makes some that create refuses
+        let new = !crate::expr::stored();
         // refused for the word alone, whatever it says
-        if get(b, b"clusteredIndex").is_some() && max.is_some() {
+        if new && get(b, b"clusteredIndex").is_some() && max.is_some() {
             return err(6049204, "'max' field for capped collections is not allowed on clustered collections. Did you mean 'capped: true' with 'expireAfterSeconds'?");
         }
-        if get(b, b"clusteredIndex").is_some() && size.is_some() {
+        if new && get(b, b"clusteredIndex").is_some() && size.is_some() {
             return err(6049200, "'size' field for capped collections is not allowed on clustered collections. Did you mean 'capped: true' with 'expireAfterSeconds'?");
         }
-        if capped && o.clustered.is_some() {
+        if new && capped && o.clustered.is_some() {
             return err(6127800, "Clustered capped collection only available with 'enableTestCommands' server parameter");
         }
         match (capped, size) {
@@ -738,12 +740,14 @@ impl Options {
                 ("clusteredIndex", o.clustered.is_some()),
                 ("changeStreamPreAndPostImages", o.images),
             ];
-            if let Some((k, _)) = clash.iter().find(|x| x.1) {
+            if let Some((k, _)) = clash.iter().find(|x| x.1 && new) {
                 return invalid(format!("{ns}: 'timeseries' is not allowed with '{k}'"));
             }
         }
-        o.veiled()?;
-        if o.expire.is_some() && o.series.is_none() && o.clustered.is_none() {
+        if new {
+            o.veiled()?;
+        }
+        if new && o.expire.is_some() && o.series.is_none() && o.clustered.is_none() {
             return invalid("'expireAfterSeconds' is only supported on time-series collections or when the 'clusteredIndex' option is specified");
         }
         Ok(o)

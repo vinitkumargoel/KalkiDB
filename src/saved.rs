@@ -394,7 +394,7 @@ impl Found {
                 }
                 b'F' => {
                     if let Some((i, l, bad)) = now.take()
-                        && let Some(x) = finish(d, log, defs.get(i).map_or_else(|| Ok(d.id_def()), |x| Def::parse(&x.to_doc())), l, bad, good.n + changed.len(), validate(&f.b[1..]).map_err(|_| DAMAGED)?, changed)?
+                        && let Some(x) = finish(d, log, defs.get(i).map_or_else(|| Ok(d.id_def()), |x| Def::stored(&x.to_doc())), l, bad, good.n + changed.len(), validate(&f.b[1..]).map_err(|_| DAMAGED)?, changed)?
                     {
                         all.insert(i, x);
                     }

@@ -75,7 +75,7 @@ fn set_defs(c: &Coll, d: &mut Data, defs: &[Vec<u8>]) -> Res<()> {
     for i in &mut d.idx {
         let new = defs.iter().find(|x| name_of(x) == i.def.name).unwrap();
         if i.def.to_doc() != **new {
-            i.def = crate::index::Def::parse(new)?; // collMod changes only what does not touch the keys
+            i.def = crate::index::Def::stored(new)?; // collMod changes only what does not touch the keys
         }
     }
     c.note(d);
@@ -141,7 +141,7 @@ impl Applier {
                 let Some(c) = self.coll(db, *id) else { continue };
                 let has: Vec<String> = c.read().ready().map(|i| i.def.name.clone()).collect();
                 for x in defs.iter().filter(|x| !has.iter().any(|h| h == name_of(x))) {
-                    c.build_index(&db.log, crate::index::Def::parse(x)?, |a, b| Ok(a.name == b.name), &mut || Ok(()))?;
+                    c.build_index(&db.log, crate::index::Def::stored(x)?, |a, b| Ok(a.name == b.name), &mut || Ok(()))?;
                 }
             }
         }
@@ -200,7 +200,7 @@ impl Applier {
             let Some(c) = now.get(&id).cloned() else {
                 let mut d = new.write();
                 for x in &defs {
-                    d.idx.push(crate::index::Index::new(crate::index::Def::parse(x)?));
+                    d.idx.push(crate::index::Index::new(crate::index::Def::stored(x)?));
                 }
                 new.note(&d);
                 drop(d);
