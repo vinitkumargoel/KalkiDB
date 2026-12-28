@@ -107,6 +107,11 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
 - **An index can serve a sort by more fields than it has.** For the first documents by `{ts: 1, _id: 1}`, an index on `ts` is read until enough are found and
   `ts` changes, and `explain` shows an `IXSCAN` below the `SORT`, where MongoDB sorts the whole collection. That needs a limit of at most 1,000, a
   collection of at least 1,000 documents, and few that share the last `ts`; in transactions and snapshots it is not done.
+- **Odd values slow an index down only while they are there.** Arrays, decimals and documents in an indexed field, and texts of more than about 1,000
+  bytes, keep an index from some short cuts. It uses them again once the last such value is gone and no snapshot can see it any more, and `explain` then
+  says `isMultiKey: false`, where MongoDB stays with `true`. With more than 10,000 documents of a kind it stops keeping track: then make the index
+  anew after they are gone. Long texts that differ in their first 1,000 bytes cost nothing; once two begin alike, sorts by that index read
+  all matches until the long texts are gone.
 - **There is no cache of plans**: each query is planned anew. A sort for which one index has the order and another the matches
   tries the first for about as long as the second would take, and then changes over; `explain` tries it too. `$planCacheStats` lists the queries that several indexes could
   serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.
