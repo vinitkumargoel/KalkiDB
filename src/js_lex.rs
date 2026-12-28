@@ -31,6 +31,9 @@ impl Parser<'_> {
     /// Reads the next token. A slash is taken for a division; who wants a value there reads it again.
     pub(super) fn next(&mut self) -> R<T> {
         self.end = self.i as u32;
+        if !matches!(self.t, T::P(";")) {
+            self.solid = self.i;
+        }
         self.nl = false;
         self.blank()?;
         self.at = self.i as u32;

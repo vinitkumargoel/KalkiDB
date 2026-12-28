@@ -58,6 +58,8 @@ pub struct Parser<'a> {
     hidden: bool,
     /// The names used by the functions read so far, for an arrow whose parameters held one.
     captured: Vec<Name>,
+    /// Where the last token that is not a semicolon ended.
+    pub solid: usize,
 }
 #[derive(Default)]
 struct Ctx {
@@ -132,7 +134,7 @@ impl<'a> Parser<'a> {
         Parser::of(src, false)
     }
     pub fn of(src: &'a str, hidden: bool) -> R<Parser<'a>> {
-        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: T::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], captured: vec![], depth: 0, low: 0, hidden };
+        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: T::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], captured: vec![], solid: 0, depth: 0, low: 0, hidden };
         for n in NAMES {
             p.name(n);
         }

@@ -399,14 +399,14 @@ pub fn code_value(js: &mut Js, src: &str) -> R<Val> {
 /// expression.
 pub fn eval(js: &mut Js, this: Val, src: &str) -> R<Val> {
     let text = src.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
-    let parsed = Parser::new(text).and_then(|mut p| p.program());
-    let body = match parsed {
-        Ok(f) => f.body,
+    let parsed = Parser::new(text).and_then(|mut p| p.program().map(|f| (f, p.solid)));
+    let (body, solid) = match parsed {
+        Ok((f, solid)) => (f.body, solid),
         Err(b) => return mistake(js, b),
     };
     let Some(last) = body.last() else { return Ok(Undef) };
     let at = last.pos as usize;
-    let text = if matches!(last.s, S::Expr(_)) { format!("(function() {{ {}\nreturn (\n{}\n) }})", &text[..at], &text[at..]) } else { format!("(function() {{ {text}\n }})") };
+    let text = if matches!(last.s, S::Expr(_)) { format!("(function() {{ {}\nreturn (\n{}\n) }})", &text[..at], &text[at..solid]) } else { format!("(function() {{ {text}\n }})") };
     let f = value_of(js, &text)?;
     js.call(f, this, &[])
 }
