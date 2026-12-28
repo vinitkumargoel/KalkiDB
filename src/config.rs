@@ -171,9 +171,6 @@ impl Config {
     /// Reads and checks a configuration.
     pub fn parse(d: &[u8]) -> Res<Config> {
         let c = Config::read(d)?;
-        if part() == Part::Config && !c.keeps {
-            return no("Nodes started with the --configsvr flag must have configsvr:true in their config");
-        }
         c.check()?;
         Ok(c)
     }
@@ -290,6 +287,10 @@ impl Config {
     }
     /// Do the members make sense together?
     pub fn check(&self) -> Res<()> {
+        // here, so that replSetReconfig cannot store what would not be read at the next start
+        if part() == Part::Config && !self.keeps {
+            return no("Nodes started with the --configsvr flag must have configsvr:true in their config");
+        }
         let n = self.members.len();
         if n == 0 || n > MAX_MEMBERS {
             return no(format!("Replica set configuration contains {n} members, but must have at least 1 and no more than  {MAX_MEMBERS}"));
