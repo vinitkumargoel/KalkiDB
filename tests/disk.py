@@ -12,7 +12,7 @@ import bson, pymongo
 from pymongo.errors import AutoReconnect, OperationFailure, PyMongoError
 exe, port, sections = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 N, SEED = int(os.environ.get("N", 40)), int(os.environ.get("SEED", 1)); R = random.Random(SEED)
-root = tempfile.mkdtemp(prefix="disk"); log = root + "/log"; here = os.path.dirname(os.path.abspath(__file__)); shown = 0
+root = tempfile.mkdtemp(prefix="disk"); log = root + "/log"; here = os.path.dirname(os.path.abspath(__file__))
 
 def start(data, wait=20, wrap=(), **env):
     """The server and a client, or the server's last words when it would not start."""
