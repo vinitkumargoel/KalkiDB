@@ -1521,7 +1521,7 @@ fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
 fn grouped_by_scan(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]), g: &mut Groups, way: &mut gather::Way, mem: &mut Mem, env: &mut Env) -> Res<bool> {
     cu.over_columns(env.db, env.run, names, &mut |p, part, run| {
         let mut rids = Vec::with_capacity(gather::BATCH + 64);
-        let grew = gather::group(p.s, key, accs, g, way, &mut |f| {
+        gather::group(p.s, key, accs, g, way, mem, &mut |f| {
             for at in part.clone().step_by(gather::BATCH) {
                 let end = part.end.min(at + gather::BATCH);
                 if p.all(at, end) {
@@ -1534,16 +1534,13 @@ fn grouped_by_scan(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef])
                 f(gather::Rows::List(&rids))?;
             }
             Ok(())
-        })?;
-        let Some(grew) = grew else { return Ok(false) };
-        mem.grow(grew)?;
-        Ok(!g.full(mem))
+        })
     })
 }
 /// The same for the documents that an index finds by its keys alone. False: it can't be done.
 fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]), g: &mut Groups, way: &mut gather::Way, mem: &mut Mem, env: &mut Env) -> Res<bool> {
     /// Keys to read under one lock.
-    const PART: usize = 1 << 14;
+    const PART: usize = 1 << 13;
     let (mut at, mut rids) = (Some((0, vec![])), vec![]);
     let can = cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut rids);
     let Some(n) = (if can { cu.tally(env.run)? } else { None }) else { return Ok(false) };
@@ -1559,12 +1556,10 @@ fn grouped_by_index(cu: &Cursor, names: &[String], (key, accs): (&Key, &[AccDef]
         if !cu.records(&d, env.run, &mut at, PART, &mut rids) || !rids.iter().all(|r| s.there(*r as usize)) {
             return Ok(false);
         }
-        let Some(grew) = gather::group(&s, key, accs, g, way, &mut |f| rids.chunks(gather::BATCH).try_for_each(|l| f(gather::Rows::List(l))))? else { return Ok(false) };
-        env.run.docs += rids.len() as u64;
-        mem.grow(grew)?;
-        if g.full(mem) {
+        if !gather::group(&s, key, accs, g, way, mem, &mut |f| rids.chunks(gather::BATCH).try_for_each(|l| f(gather::Rows::List(l))))? {
             return Ok(false);
         }
+        env.run.docs += rids.len() as u64;
         drop(s);
         drop(d);
         env.run.tick(rids.len() as i64 / 4)?;

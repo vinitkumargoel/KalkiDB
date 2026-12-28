@@ -158,6 +158,18 @@ def groups_count_their_memory(c, t):
     before = memory(); list(t.aggregate(p)); list(t.aggregate(p)); assert memory() - before < 60, (before, memory())
 
 @rule()
+def large_lists(c, t):
+    """What collects much stops at its memory limit, and lets writers in between."""
+    fill(t, 200000, lambda i: {"_id": i, "s": "x" * 900 + str(i % 5000)})
+    for _ in range(3): t.distinct("s")
+    pid = c.admin.command("serverStatus")["pid"]; peak = lambda: int(next(l for l in open(f"/proc/{pid}/status") if l.startswith("VmHWM")).split()[1]) >> 10
+    before = peak()
+    def ask():
+        try: list(t.aggregate([{"$group": {"_id": None, **{f"f{i}": {"$push": "$s"} for i in range(40)}}}], allowDiskUse=False)); assert False
+        except pymongo.errors.OperationFailure as e: assert "emory" in str(e), e
+    waits(t, ask, 2); assert peak() - before < 800, (before, peak())
+
+@rule()
 def fields_inside_arrays_get_none(c, t):
     fill(t, 50000, lambda i: {"_id": i, "o": [{"p": i % 9}]})
     for _ in range(4): t.count_documents({"o.p": 3})

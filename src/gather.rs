@@ -10,6 +10,7 @@ use crate::expr::{Ctx, Ex};
 use crate::groups::Groups;
 use crate::sum::{Few, Sum};
 use crate::work;
+use crate::work::Mem;
 use std::collections::HashMap;
 
 /// Records that are taken through at a time.
@@ -605,23 +606,23 @@ struct Count {
     n: u64,
     last: u32,
 }
-/// Takes rows into the groups. `feed` gives them, some at a time. None: it can't be done, at least not in this way, and what has
-/// happened so far is of no use, nor is it after an error. Gives the bytes that the groups and what is in `way` grew by.
-pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Way, feed: &mut dyn FnMut(&mut dyn FnMut(Rows) -> Res<()>) -> Res<()>) -> Res<Option<isize>> {
+/// Takes rows into the groups. `feed` gives them, some at a time. False: it can't be done, at least not in this way, and what has
+/// happened so far is of no use, nor is it after an error. `mem` counts the groups and what is in `way`.
+pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Way, mem: &mut Mem, feed: &mut dyn FnMut(&mut dyn FnMut(Rows) -> Res<()>) -> Res<()>) -> Res<bool> {
     let ex = match key {
         Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e,
     };
     let bare = matches!(key, Key::Ex(Ex::Path(None, _)));
-    let Some(mut kinds) = Kinds::new(ex, s, std::mem::take(&mut way.key)) else { return Ok(None) };
+    let Some(mut kinds) = Kinds::new(ex, s, std::mem::take(&mut way.key)) else { return Ok(false) };
     if kinds.many() {
-        return Ok(None);
+        return Ok(false);
     }
     let one = kinds.parts.is_empty();
     work::check()?;
     way.args.resize_with(accs.len(), Memo::default);
     let (mut from, mut held) = (vec![], kinds.size());
     for (a, m) in accs.iter().zip(&mut way.args) {
-        let Some(f) = From::new(a, s, m) else { return Ok(None) };
+        let Some(f) = From::new(a, s, m) else { return Ok(false) };
         // the numbers that a column's values stand for take up to this much
         held += match &f {
             From::Table(k) => k.size(),
@@ -630,7 +631,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
             From::Fixed(_) => 0,
         };
         if held > ROOM {
-            return Ok(None);
+            return Ok(false);
         }
         from.push(f);
     }
@@ -670,7 +671,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
         Some(v) => Ok(g.place(Some(if v.t == MISSING { V::null() } else { v }), accs)),
         None => key.of(&Ctx::new(&k.doc(row))).map(|v| g.place(Some(v), accs)),
     };
-    let mut over = false;
+    let (mut over, before) = (false, mem.held());
     feed(&mut |rows| {
         if rows.len() == 0 || over {
             return Ok(());
@@ -805,6 +806,12 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
                         }
                         From::Calc(_) => {}
                     }
+                    // what collects so much under one lock gains nothing here
+                    mem.grow(std::mem::take(&mut grew))?;
+                    over |= g.full(mem) || mem.held() > before + ROOM;
+                    if over {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -813,7 +820,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
         Ok(())
     })?;
     if over {
-        return Ok(None);
+        return Ok(false);
     }
     grew += held as isize - std::mem::replace(&mut way.held, held) as isize;
     for (k, ((a, f), b)) in accs.iter().zip(&from).zip(beside).enumerate() {
@@ -839,7 +846,7 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
                 for (i, [x, n]) in t.into_iter().enumerate().filter(|t| t.1[1] > 0) {
                     let St::Sum(s) = &mut l[i].st[k] else { continue };
                     if !s.exact() {
-                        return Ok(None);
+                        return Ok(false);
                     }
                     s.join(&Few::of(x, n as u64 & ((1 << LONGS) - 1), n >> LONGS > 0));
                 }
@@ -865,5 +872,6 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
         }
     }
     work::check()?;
-    Ok(Some(grew))
+    mem.grow(grew)?;
+    Ok(!g.full(mem))
 }

@@ -2047,7 +2047,7 @@ impl Cursor {
         }
         // a writer should not have to wait for more than a few ms
         const LONG: std::time::Duration = std::time::Duration::from_millis(4);
-        let (mut from, mut waits, mut part, mut told) = (0, 0, cols::PART, cols::Told::default());
+        let (mut from, mut waits, mut part, mut told) = (0, 0, cols::PART / 4, cols::Told::default());
         loop {
             let d = self.c.look()?;
             if self.gone(run) {
@@ -2079,7 +2079,8 @@ impl Cursor {
             }
             from = to;
             part = match began.elapsed() {
-                t if t > LONG => (part / 2).max(cols::PART),
+                // shorter parts only take longer in all, unless it is the rows that take so long
+                t if t > LONG => (part / 2).max(if t > LONG * 5 { cols::PART / 8 } else { cols::PART.min(part) }),
                 t if t < LONG / 4 => (part * 2).min(cols::REGION),
                 _ => part,
             };
