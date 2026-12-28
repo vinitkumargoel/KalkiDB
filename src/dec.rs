@@ -1,10 +1,12 @@
 //! Decimal128: exact arithmetic to 34 digits, rounding halves to even, as IEEE 754 asks.
 use std::cmp::Ordering;
+use std::io::Write as _;
 
-const DIGITS: u32 = 34;
+/// The digits of a coefficient, what is added to an exponent as it is stored, and the least and most of an exponent.
+pub(crate) const DIGITS: u32 = 34;
 const BIAS: i32 = 6176;
-const EMIN: i32 = -BIAS;
-const EMAX: i32 = 6111;
+pub(crate) const EMIN: i32 = -BIAS;
+pub(crate) const EMAX: i32 = 6111;
 
 /// coef * 10^exp, or something that is not a finite number.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -268,7 +270,17 @@ impl Dec {
             let up = 14 - (a as u64).ilog10();
             return Num { neg: d < 0.0, coef: (a as u64 * 10u64.pow(up)) as u128, exp: -(up as i32) };
         }
-        Dec::parse(&format!("{d:.14e}")).unwrap_or(Nan)
+        // d.dddddddddddddde-x, straight from the stack
+        let mut text = [0u8; 32];
+        let mut rest = &mut text[..];
+        if write!(rest, "{a:.14e}").is_err() {
+            return Nan;
+        }
+        let left = rest.len();
+        let text = &text[..32 - left];
+        let digits = |b: &[u8]| b.iter().filter(|c| c.is_ascii_digit()).fold(0, |n, c| n * 10 + (c - b'0') as u64);
+        let exp = digits(&text[17..]) as i32;
+        Num { neg: d < 0.0, coef: digits(&text[..16]) as u128, exp: if text[17] == b'-' { -exp } else { exp } - 14 }
     }
     /// A double to 34 digits, which is how sums take it in.
     pub fn from_f64_full(d: f64) -> Dec {
@@ -686,5 +698,21 @@ mod tests {
         assert_eq!(d("Infinity").cmp_f64(f64::INFINITY), Ordering::Equal);
         assert_eq!(d("NaN").cmp_f64(f64::NEG_INFINITY), Ordering::Less);
         assert_eq!(d("9007199254740993").cmp_f64(9007199254740992.0), Ordering::Greater);
+    }
+    #[test]
+    fn doubles_convert_as_by_reading_their_text() {
+        let mut x = 0x9e3779b97f4a7c15u64;
+        for i in 0..100_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // all kinds of bits, and numbers as people write them
+            for f in [f64::from_bits(x), (x % 1_000_000_000) as f64 / [1.0, 10.0, 1000.0, 1e9][i as usize % 4]] {
+                if f != 0.0 && f.is_finite() {
+                    assert_eq!(Dec::from_f64(f), Dec::parse(&format!("{f:.14e}")).unwrap(), "{f:e}");
+                    assert_eq!(Dec::from_f64(-f), Dec::parse(&format!("{:.14e}", -f)).unwrap(), "{f:e}");
+                }
+            }
+        }
     }
 }

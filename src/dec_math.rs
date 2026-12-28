@@ -5,17 +5,15 @@
 //! one. To give the same digits, each function here takes the same steps with the same roundings: `near` is where a step of
 //! that library ends. What the steps are made of is in `quad` and `quad_fn`.
 use crate::dec::Dec::{self, *};
-use crate::dec::Round;
+use crate::dec::{DIGITS, EMAX, EMIN, Round};
 use crate::quad::{self, HALF, HALF_PI, LN2, LN10, LOG10_E, ONE, Quad};
 use std::cmp::Ordering;
 use std::sync::{LazyLock, OnceLock};
 
-const EMIN: i32 = -6176;
-const EMAX: i32 = 6111;
 const fn num(coef: u128, exp: i32) -> Dec {
     Num { neg: false, coef, exp }
 }
-const TOP: u128 = 10u128.pow(34);
+const TOP: u128 = 10u128.pow(DIGITS);
 const PI: Dec = num(3141592653589793238462643383279503, -33);
 const PI_1_2: Dec = num(1570796326794896619231321691639751, -33);
 const PI_1_4: Dec = num(785398163397448309615660845819876, -33);
@@ -191,7 +189,7 @@ fn fma(x: Dec, y: Dec, z: Dec) -> Dec {
 }
 /// The nearest decimal; `more` says that a little is missing.
 fn fit(neg: bool, c: Big, exp: i32, more: bool) -> Dec {
-    let cut = (c.digits() as i32 - 34).max(EMIN - exp).max(0) as u32;
+    let cut = (c.digits() as i32 - DIGITS as i32).max(EMIN - exp).max(0) as u32;
     if cut > c.digits() {
         return Num { neg, coef: 0, exp: EMIN };
     }
