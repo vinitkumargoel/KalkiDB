@@ -273,36 +273,38 @@ if not (A.ours and A.mongodb):
     lab = Lab(A.binary)
     pair = lab.pair("auth")
     A.ours, A.mongodb, (A.user, A.password, _) = pair.ours.port, pair.real.port, BOSS
-people = users(admin(A.mongodb))
-missing = {port: prepare(port, people) for port in (A.mongodb, A.ours)}
-if missing[A.mongodb]:
-    sys.exit(f"MongoDB refused to make: {missing[A.mongodb]}")
-rows, bad, cells, holes = {}, 0, 0, 0
-with multiprocessing.get_context("fork").Pool(4) as pool:   # forkserver, the default from Python 3.14, would import this file again
-    for port, name, r in pool.imap_unordered(task, [(port, p) for port in {A.mongodb, A.ours} for p in people if p["name"] not in missing[port]], 4):
-        rows[port, name] = r
-for port in {A.mongodb, A.ours}:
-    last(port, [p for p in people if p["name"] not in missing[port]], rows)
-for p in people:
-    a, b = rows[A.mongodb, p["name"]], rows.get((A.ours, p["name"]))
-    per = {}
-    for i, (name, db, _) in enumerate(CELLS + LAST):
-        cells += 1
-        ours = b[i] if b else ("cannot be made: " + missing[A.ours][p["name"]], "", False)
-        if a[i][0] != ours[0]:
-            hole = a[i][0] == "refused" and ours[2]
-            holes += hole
-            per.setdefault(name, []).append(f"{db}: MongoDB {a[i][0]}, ours {ours[0]}{' AND DID IT' if hole else ''}")
-            if A.show:
-                print(p["name"], name, db, a[i], ours, file=sys.stderr)
-        else:
-            per.setdefault(name, [])
-    for name, wrong in per.items():
-        bad += len(wrong)
-        print(json.dumps({"id": f"grid {p['name'] or 'not signed in'}: {name}", "area": AREA, "feature": p["feature"], "status": "fail" if wrong else "pass", "detail": "; ".join(wrong)[:400]}))
-for port in (A.mongodb, A.ours):
-    cleanup(port, people)
-print(f"{cells} checks of who may do what, {bad} differ, {holes} of them done although MongoDB refuses", file=sys.stderr)
-if lab:
-    lab.close()
+try:
+    people = users(admin(A.mongodb))
+    missing = {port: prepare(port, people) for port in (A.mongodb, A.ours)}
+    if missing[A.mongodb]:
+        sys.exit(f"MongoDB refused to make: {missing[A.mongodb]}")
+    rows, bad, cells, holes = {}, 0, 0, 0
+    with multiprocessing.get_context("fork").Pool(4) as pool:   # forkserver, the default from Python 3.14, would import this file again
+        for port, name, r in pool.imap_unordered(task, [(port, p) for port in {A.mongodb, A.ours} for p in people if p["name"] not in missing[port]], 4):
+            rows[port, name] = r
+    for port in {A.mongodb, A.ours}:
+        last(port, [p for p in people if p["name"] not in missing[port]], rows)
+    for p in people:
+        a, b = rows[A.mongodb, p["name"]], rows.get((A.ours, p["name"]))
+        per = {}
+        for i, (name, db, _) in enumerate(CELLS + LAST):
+            cells += 1
+            ours = b[i] if b else ("cannot be made: " + missing[A.ours][p["name"]], "", False)
+            if a[i][0] != ours[0]:
+                hole = a[i][0] == "refused" and ours[2]
+                holes += hole
+                per.setdefault(name, []).append(f"{db}: MongoDB {a[i][0]}, ours {ours[0]}{' AND DID IT' if hole else ''}")
+                if A.show:
+                    print(p["name"], name, db, a[i], ours, file=sys.stderr)
+            else:
+                per.setdefault(name, [])
+        for name, wrong in per.items():
+            bad += len(wrong)
+            print(json.dumps({"id": f"grid {p['name'] or 'not signed in'}: {name}", "area": AREA, "feature": p["feature"], "status": "fail" if wrong else "pass", "detail": "; ".join(wrong)[:400]}))
+    for port in (A.mongodb, A.ours):
+        cleanup(port, people)
+    print(f"{cells} checks of who may do what, {bad} differ, {holes} of them done although MongoDB refuses", file=sys.stderr)
+finally:   # also when MongoDB refuses a role, or a worker fails: our servers and their data would stay
+    if lab:
+        lab.close()
 sys.exit(bad > 0)
