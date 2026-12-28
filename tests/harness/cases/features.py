@@ -516,7 +516,8 @@ def T(name, alias, num, *vals):
     def equal(s):
         t = s.new(); t.insert_many([v if isinstance(v, RawBSONDocument) else {"_id": i, "v": v} for i, v in enumerate(vals)])
         return [[sorted(d["_id"] for d in t.find({"v": {op: v}})) for op in ("$eq", "$gte", "$lt")] for v in vals if not isinstance(v, (RawBSONDocument, Regex))]
-    F(name, ("store", store), ("$type", typed), ("sort", order), ("compare", equal))
+    compared = [("compare", equal)] if any(not isinstance(v, (RawBSONDocument, Regex)) for v in vals) else []   # nothing to compare would pass on any server
+    F(name, ("store", store), ("$type", typed), ("sort", order), *compared)
 T("double", "double", 1, 1.5, -0.0, 1e300, float("nan"), float("-inf")); T("string", "string", 2, "", "héllo", "a\0b", "日本"); T("object", "object", 3, {}, {"a": 1}, {"a": 1, "b": 2}, {"b": 0}); T("array", "array", 4, [], [1, 2], [[1]], [None]); T("binData", "binData", 5, Binary(b""), Binary(b"ab"), Binary(b"ab", 128), Binary(bytes(16), 4), Binary(b"\x03\0\1\2", 9)); T("undefined", "undefined", 6, rawdoc(0, 6, b"")); T("objectId", "objectId", 7, O(1), O(2)); T("bool", "bool", 8, True, False)
 T("date", "date", 9, D(1960, 1, 1), D(2024, 1, 1, 1, 1, 1, 5000)); T("null", "null", 10, None); T("regex", "regex", 11, Regex("a"), Regex("a", "i")); T("dbPointer", "dbPointer", 12, rawdoc(0, 12, b"\x02\0\0\0c\0" + bytes(12))); T("javascript", "javascript", 13, Code("a"), Code("b")); T("symbol", "symbol", 14, rawdoc(0, 14, b"\x02\0\0\0c\0")); T("javascriptWithScope", "javascriptWithScope", 15, Code("a", {"x": 1})); T("int", "int", 16, 0, -5, 2**31 - 1); T("timestamp", "timestamp", 17, Timestamp(1, 1), Timestamp(1, 2), Timestamp(2**31 + 5, 0)); T("long", "long", 18, Int64(0), Int64(2**63 - 1), Int64(2**53 + 1)); T("minKey", "minKey", -1, MinKey()); T("maxKey", "maxKey", 127, MaxKey())
 dc = Decimal128; T("decimal", "decimal", 19, dc("1.10"), dc("-5"), dc("NaN"), dc("1E+3"), dc("0.1"))
