@@ -285,7 +285,9 @@ impl Log {
             let a = rd32(self.bytes(slot, pos, pos + 4));
             let to = pos + rec_size((a & 0xFFF_FFFF) as usize);
             if a >> 28 & 3 != 0 && to <= stop && (self.likely(slot, pos, stop) || to == stop || good(to)) {
-                return (to, Some(self.rec(off)), good(to));
+                // rec() takes the first four bytes of a record with a trailer for the document's length: there have to be four
+                let readable = a >> 28 & OP == 0 || a & 0xFFF_FFFF >= 4;
+                return (to, readable.then(|| self.rec(off)), good(to));
             }
         }
         let next = (pos + 8..stop).step_by(8).find(|&p| good(p));

@@ -4,6 +4,7 @@ use crate::agg::Env;
 use crate::bson::*;
 use crate::cmd::{Cx, Session};
 use crate::err::*;
+use crate::mesh;
 use crate::oplog::doc;
 use crate::options::Series;
 use crate::peer::Peer;
@@ -86,13 +87,14 @@ pub fn listed(db: &str, coll: &str) -> Res<Option<Vec<u8>>> {
         o.i32("listCollections", 1);
         o.doc("filter", &doc(|o| o.str("name", coll)));
     })?;
-    Ok(get(opt_doc(&d, "cursor"), b"firstBatch").and_then(|a| a.items().next()).map(|d| d.v.to_vec()))
+    let one = mesh::batch(&d).next().map(<[u8]>::to_vec);
+    Ok(one)
 }
 /// The indexes of a collection; None when there is no such collection.
 pub fn indexes(db: &str, coll: &str) -> Res<Option<Vec<Vec<u8>>>> {
     match command(db, |o| o.str("listIndexes", coll)) {
         Err(e) if e.code == NS_NOT_FOUND => Ok(None),
-        d => Ok(Some(get(opt_doc(&d?, "cursor"), b"firstBatch").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect())),
+        d => Ok(Some(mesh::batch(&d?).map(<[u8]>::to_vec).collect())),
     }
 }
 fn put_concern(o: &mut Vec<u8>) {
@@ -125,7 +127,7 @@ impl Temp {
             }
             (None, _) => None,
         };
-        let name = format!("{prefix}{}", crate::txn::hex(&random_bytes::<16>()));
+        let name = format!("{prefix}{}", crate::hash::hex(&random_bytes::<16>()));
         command(db, |o| {
             o.str("create", &name);
             iter(options).filter(|e| e.key != b"uuid").for_each(|e| o.el(&e));
@@ -177,9 +179,7 @@ pub fn write(db: &str, coll: &str, insert: bool, all: Vec<V>) -> Res<(i64, Optio
         put_concern(o);
     })?;
     if let Some(e) = get(&d, b"writeErrors").and_then(|a| a.items().next()) {
-        let mut extra = vec![];
-        iter(e.v).filter(|x| !matches!(x.key, b"index" | b"code" | b"errmsg")).for_each(|x| extra.el(&x));
-        return Ok((opt_int(&d, "n", 0), Some(Err { code: opt_int(e.v, "code", 8) as i32, msg: opt_str(e.v, "errmsg").unwrap_or("").into(), extra })));
+        return Ok((opt_int(&d, "n", 0), Some(crate::shard::stmt_error(&e))));
     }
     crate::shard::no_write_error(d.clone())?;
     Ok((opt_int(&d, "n", 0), None))
@@ -193,27 +193,6 @@ pub fn linked(env: &mut Env, coll: &str, field: &str, links: &[V<'static>]) -> R
 }
 /// A session for commands of the server's own.
 pub fn session() -> Session {
-    let here = std::net::IpAddr::from([127, 0, 0, 1]);
-    Session {
-        roles: None,
-        packs: vec![],
-        id: 0,
-        who: std::sync::Arc::new(crate::cmd::Who { addr: String::new(), about: Default::default() }),
-        client: here,
-        server: here,
-        local: true,
-        cert: None,
-        users: vec![],
-        ids: vec![],
-        privs: vec![],
-        ver: 0,
-        acts: false,
-        scram: None,
-        gone: Default::default(),
-        apis: 0,
-        met: true,
-        exhaust: false,
-        next: None,
-        last: Default::default(),
-    }
+    // it speaks for the server: from this machine, and has said hello
+    Session::new(std::sync::Arc::new(crate::cmd::Who { addr: String::new(), about: Default::default() }), true, true)
 }

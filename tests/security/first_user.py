@@ -63,7 +63,7 @@ def run(process, steps):
                 link = Wire(process.port)
             elif s == "other: first user":
                 out.append(Wire(process.port).run(ROOT).get("code", "ok"))
-            elif s[:1] == (IN,) if isinstance(s, tuple) else False:
+            elif isinstance(s, tuple) and s[0] == IN:
                 link.sign_in(*s[1:])
                 out.append("signed in")
             else:

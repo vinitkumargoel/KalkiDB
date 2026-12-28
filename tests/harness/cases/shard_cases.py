@@ -6,6 +6,8 @@ from bson import Code, Decimal128, Int64
 from bson.son import SON
 from pymongo.errors import PyMongoError
 
+from lib import sorted_fields   # also evens out upserts: MongoDB fills in the fields of one in any order
+
 CASES = []
 WORDS = ["cat", "dog", "bird", "fish", "red", "blue", "old", "new"]
 KEYS = [{"k": 1}, {"_id": "hashed"}, {"k": 1, "g": 1}, {"g": "hashed", "k": 1}]
@@ -103,13 +105,6 @@ def analysed(R):
     return {"analyzeShardKey": "@s", "key": key, "readWriteDistribution": False, **more}
 
 
-def even(v):
-    """Fields in the order of their names: MongoDB fills in the fields of an upsert in any order."""
-    if isinstance(v, dict):
-        return {k: even(v[k]) for k in sorted(v)}
-    return [even(w) for w in v] if isinstance(v, list) else v
-
-
 def sorted_by_text(v):
     return sorted(v, key=lambda d: str(d.get("_id")))
 
@@ -123,10 +118,10 @@ def ask(x, cmd):
             c = r.get("keyCharacteristics", {})
             return {"isUnique": c.get("isUnique")}  # all numbers count documents that wait for the cleanup
         if name in ("find", "aggregate"):
-            docs = [even(d) for d in x.db.cursor_command(cmd)]  # stays with one router
+            docs = [sorted_fields(d) for d in x.db.cursor_command(cmd)]  # stays with one router
             fixed = name == "find" or any(k in cmd["pipeline"][-1] for k in ("$sort", "$limit", "$skip", "$count", "$facet"))
             return docs if fixed else sorted(docs, key=str)
-        r = even(x.db.command(cmd))
+        r = sorted_fields(x.db.command(cmd))
         if name == "mapReduce":
             if "results" in r:
                 return sorted_by_text(r["results"])
@@ -178,7 +173,7 @@ def spread(x, seed):
         if next(iter(cmd)) == "distinct" and isinstance(got, dict):
             got["values"] = sorted(got["values"], key=str)
         out.append([str(cmd), got])
-    return out + [["in the end", [even(d) for d in x.db.s.find().sort("_id", 1)]]]
+    return out + [["in the end", [sorted_fields(d) for d in x.db.s.find().sort("_id", 1)]]]
 
 
 def case(name, seed):

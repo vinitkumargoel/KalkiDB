@@ -11,6 +11,10 @@ import random
 import sys
 import threading
 import time
+import os
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness"))
+import threads as thread_errors
+thread_errors.watch()
 
 from pymongo import MongoClient
 
@@ -138,6 +142,6 @@ def draw():
 threads = [threading.Thread(target=f) for f in [write] * 3 + [draw] * 3]
 [x.start() for x in threads]
 [x.join() for x in threads]
-assert not errors, errors
+assert not errors + thread_errors.failed(), errors + thread_errors.failed()
 client.drop_database(db.name)
 print(f"{draws[0]} draws beside writers right, seed {seed}")

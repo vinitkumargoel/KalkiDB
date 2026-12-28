@@ -2,6 +2,7 @@
 use crate::bson::*;
 use crate::date;
 use crate::expr;
+use crate::hash::{hex, md5};
 use crate::js::{to_bson, value_of};
 use crate::js_lib::*;
 use crate::js_num;
@@ -55,7 +56,7 @@ fn date(js: &mut Js, t: f64) -> R<Val> {
     Ok(Obj(js.make(Kind::Date(clip(t)), p)?))
 }
 fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
+    crate::exec::now_ms() as f64
 }
 fn year(y: f64) -> f64 {
     let y = y.trunc();
@@ -534,9 +535,6 @@ pub fn shell_text(js: &mut Js, v: Val) -> R<String> {
         _ => "[object Object]".into(),
     })
 }
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
 fn unhex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 > 0 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -552,6 +550,7 @@ fn tagged(js: &mut Js, list: &[(&str, &str)]) -> R<Val> {
     }
     Ok(Obj(o))
 }
+/// Call it only when `this` is of the type whose text is cut apart here.
 fn json_text(js: &mut Js, this: Val, tag: &str) -> R<Val> {
     let t = shell_text(js, this)?;
     let from = t.find('(').map_or(0, |i| i + 1);
@@ -640,10 +639,7 @@ pub fn new_oid(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     js.mongo(OID, b, Class::ObjectId)
 }
 fn bin(js: &mut Js, sub: u8, d: &[u8]) -> R<Val> {
-    let mut b = (d.len() as u32).to_le_bytes().to_vec();
-    b.push(sub);
-    b.extend_from_slice(d);
-    js.mongo(BIN, b.into(), Class::BinData)
+    js.mongo(BIN, binary(sub, d).into(), Class::BinData)
 }
 pub fn new_bin(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     if a.1 != 2 {
@@ -662,10 +658,7 @@ pub fn new_bin(js: &mut Js, _: Val, a: &Args) -> R<Val> {
 }
 pub fn uuid(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     if a.1 == 0 {
-        let mut b = random_bytes::<16>();
-        b[6] = b[6] & 15 | 0x40;
-        b[8] = b[8] & 63 | 0x80;
-        return bin(js, 4, &b);
+        return bin(js, 4, &new_uuid());
     }
     let s = js.display(a.at(js, 0))?;
     match unhex(&s.replace('-', "")).filter(|b| b.len() == 16) {
@@ -710,35 +703,6 @@ pub fn hex_md5(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     };
     js.work(s.len() / 4)?;
     js.str(&hex(&md5(s.as_bytes())))
-}
-pub fn md5(p: &[u8]) -> [u8; 16] {
-    const S: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
-    let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
-    let mut m = p.to_vec();
-    m.push(0x80);
-    m.resize((m.len() + 8).next_multiple_of(64) - 8, 0);
-    m.extend_from_slice(&(p.len() as u64 * 8).to_le_bytes());
-    for c in m.chunks(64) {
-        let [mut a, mut b, mut c2, mut d] = h;
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => (b & c2 | !b & d, i),
-                1 => (d & b | !d & c2, (5 * i + 1) % 16),
-                2 => (b ^ c2 ^ d, (3 * i + 5) % 16),
-                _ => (c2 ^ (b | !d), 7 * i % 16),
-            };
-            let k = (((i + 1) as f64).sin().abs() * 4294967296.0) as u32;
-            let x = a.wrapping_add(f).wrapping_add(k).wrapping_add(rd32(&c[g * 4..]));
-            (a, d, c2) = (d, c2, b);
-            b = b.wrapping_add(x.rotate_left(S[i / 16][i % 4]));
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c2, d]) {
-            *x = x.wrapping_add(y);
-        }
-    }
-    let mut o = [0; 16];
-    h.iter().enumerate().for_each(|(i, x)| o[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes()));
-    o
 }
 pub fn new_ts(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     let mut v = [0u32; 2];
@@ -825,7 +789,10 @@ pub static LONG_PROTO: &[Spec] = &[
     f("valueOf", 0, |js, this, _| int_of(js, this).map(|n| Num(n as f64))),
     f("toString", 0, shown),
     f("tojson", 0, shown),
-    f("toJSON", 0, |js, this, _| json_text(js, this, "$numberLong")),
+    f("toJSON", 0, |js, this, _| {
+        int_of(js, this)?;
+        json_text(js, this, "$numberLong")
+    }),
     f("compare", 1, |js, this, a| {
         let (x, y) = (int_of(js, this)?, int_of(js, a.at(js, 0))?);
         Ok(Num(x.cmp(&y) as i32 as f64))
@@ -845,7 +812,7 @@ pub static INT_PROTO: &[Spec] = &[
     f("tojson", 0, shown),
     f("toJSON", 0, |js, this, _| int_of(js, this).map(|n| Num(n as f64))),
 ];
-pub static DEC_PROTO: &[Spec] = &[f("toString", 0, shown), f("tojson", 0, shown), f("toJSON", 0, |js, this, _| json_text(js, this, "$numberDecimal")), js("equals", "function(o){return numberDecimalsEqual(this,o)}")];
+pub static DEC_PROTO: &[Spec] = &[f("toString", 0, shown), f("tojson", 0, shown), f("toJSON", 0, |js, this, _| inside(js, this, DEC, "NumberDecimal method").and_then(|_| json_text(js, this, "$numberDecimal"))), js("equals", "function(o){return numberDecimalsEqual(this,o)}")];
 fn oid_text(js: &mut Js, this: Val) -> R<Val> {
     let b = inside(js, this, OID, "ObjectId method")?;
     js.str(&hex(&b))
@@ -853,7 +820,7 @@ fn oid_text(js: &mut Js, this: Val) -> R<Val> {
 pub static OID_PROTO: &[Spec] = &[
     f("toString", 0, shown),
     f("tojson", 0, shown),
-    f("toJSON", 0, |js, this, _| json_text(js, this, "$oid")),
+    f("toJSON", 0, |js, this, _| inside(js, this, OID, "ObjectId method").and_then(|_| json_text(js, this, "$oid"))),
     f("valueOf", 0, |js, this, _| oid_text(js, this)),
     getter("str", |js, this, _| oid_text(js, this)),
     w("isObjectId", What::Bool(true)),
@@ -1193,6 +1160,9 @@ fn inner(js: &mut Js, id: Id, look: &Look, depth: usize, o: &mut Buf) -> R<()> {
     let gap: &[u8] = if one_line { b" " } else { b"\n" };
     let (open, close): (&[u8], &[u8]) = if list.is_some() { (b"[", b"]") } else { (b"{", b"}") };
     o.ascii(open);
+    // the methods that write one part may take this object, or the items after it, out of what holds them
+    js.vm.temp.push(v);
+    js.vm.temp.extend(list.iter().flatten());
     let mark = js.vm.temp.len();
     let mut any = false;
     let mut add = |js: &mut Js, k: Option<Text>, x: Val| {

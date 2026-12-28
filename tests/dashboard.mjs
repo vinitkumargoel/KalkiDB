@@ -626,6 +626,9 @@ function contrast() {
   return [...found];
 }
 
+/** A process that a signal killed has no exit code. */
+function gone(process) { return process.exitCode !== null || process.signalCode !== null }
+
 let failed = 0;
 try {
   for (const [name, f] of Object.entries(tests).filter(([n]) => n.includes(only))) {
@@ -634,9 +637,12 @@ try {
     for (const x of browser.contexts()) await x.close();
     console.log(JSON.stringify({ id: "dashboard / " + name, area: "Users and security", feature: "Dashboard", status: error ? "fail" : "pass", detail: error ? `line ${/dashboard\.mjs:(\d+)/.exec(error.stack)?.[1]}: ${error.message}`.replace(/\x1b\[\d+m/g, "").slice(0, 700) : "" }));
   }
-  for (const s of servers) if (/panicked/.test(s.log) || s.process.exitCode !== null) { failed++; console.error("a server stopped or failed inside: " + s.log) }
+  for (const s of servers) if (/panicked/.test(s.log) || gone(s.process)) { failed++; console.error("a server stopped or failed inside: " + s.log) }
 } finally {
   await browser.close();
-  for (const s of servers) { const gone = new Promise(r => s.process.on("exit", r)); s.process.kill(); await gone; rmSync(s.home, { recursive: true }) }
+  for (const s of servers) {
+    if (!gone(s.process)) { const exit = new Promise(r => s.process.on("exit", r)); s.process.kill(); await exit }   // one that has ended says so no more
+    rmSync(s.home, { recursive: true });
+  }
 }
 process.exit(failed ? 1 : 0);

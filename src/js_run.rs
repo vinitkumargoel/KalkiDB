@@ -361,6 +361,10 @@ impl<'a> Js<'a> {
         Ok(())
     }
     pub fn define_accessor(&mut self, o: Id, k: Key, f: Val, getter: bool, flags: u8) -> R<()> {
+        // the items of an array are plain values: the pair that holds the functions would be read back as the item
+        if matches!(self.o(o).kind, Kind::Array(_)) && k.as_index().is_some() {
+            return self.type_error("can't define an accessor on an array index");
+        }
         let old = self.own(o, k)?.filter(|p| p.flags & ACC != 0).and_then(|p| if let Obj(x) = p.val { Some(x) } else { None });
         let (mut g, mut s) = match old.map(|x| &self.o(x).kind) {
             Some(Kind::Pair(g, s)) => (*g, *s),
@@ -375,7 +379,7 @@ impl<'a> Js<'a> {
 
     pub fn new_iter(&mut self, of: Val, part: Part) -> R<Id> {
         let p = self.proto(Class::Iterator)?;
-        self.make(Kind::Iter(Box::new(Iter { of, at: 0, part })), p)
+        self.make(Kind::Iter(Box::new(Iter { of, at: 0, part, round: 0 })), p)
     }
     /// Starts walking a value. What the library made is walked without calling anything.
     pub fn iter_of(&mut self, v: Val) -> R<Id> {
@@ -451,10 +455,20 @@ impl<'a> Js<'a> {
             (Obj(o), _) => match &self.o(o).kind {
                 Kind::Array(a) => a.get(at).map(|v| (Num(at as f64), if *v == Hole { Undef } else { *v })),
                 Kind::Map(t) | Kind::Set(t) => {
+                    let round = t.round;
+                    let at = match &self.vm.objs[it as usize].kind {
+                        Kind::Iter(i) if i.round != round => 0,
+                        _ => at,
+                    };
                     let found = (at..t.list.len()).find(|i| t.list[*i].0 != Hole);
                     let pair = found.map(|j| t.list[j]);
-                    if let (Some(j), Kind::Iter(i)) = (found, &mut self.vm.objs[it as usize].kind) {
-                        i.at = j as u32 + 1;
+                    if let Some(j) = found {
+                        if let Kind::Map(t) | Kind::Set(t) = &mut self.vm.objs[o as usize].kind {
+                            t.walked = t.walked.max(j as u32 + 1);
+                        }
+                        if let Kind::Iter(i) = &mut self.vm.objs[it as usize].kind {
+                            (i.at, i.round) = (j as u32 + 1, round);
+                        }
                     }
                     pair
                 }

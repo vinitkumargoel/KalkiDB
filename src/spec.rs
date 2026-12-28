@@ -4,10 +4,11 @@ use crate::collation;
 use crate::err::*;
 use crate::expr::json;
 use crate::geokeys::{self, Geo};
-use crate::index::{Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
+use crate::index::{too_large, Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
 use crate::project::Proj;
 use crate::query::{self, M, P, Path, key_str};
 use crate::text;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -135,7 +136,7 @@ fn pattern(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
         Some("wildcard") => return err(7246202, "No wildcard index field is specified for the wildcard index"),
         Some("geoHaystack") => return refuse("GeoHaystack indexes cannot be created in version 5.0 and above"),
         Some(_) if !wilds.is_empty() => return refuse("Can't use more than one index plugin for a single index."),
-        Some(p) => Kind::Geo(Box::new(geokeys::parse(d, k, p)?)),
+        Some(p) => Kind::Geo(Box::new(geokeys::parse(d, p)?)),
         None if wilds.is_empty() => Kind::Plain,
         None => Kind::Wild(Box::new(wildcard(d, &key, &wilds)?)),
     };
@@ -521,9 +522,7 @@ impl Text {
             Ok(mut r) => r.each(&self.spec, doc, &mut add)?,
             Err(_) => text::Reader::new(&self.spec).each(&self.spec, doc, &mut add)?,
         }
-        if size > 100 << 20 {
-            return err(146, format!("the keys of index '{}' for one document take more than 100 MB", def.name));
-        }
+        too_large(size, &def.name)?;
         k.multikey = k.v.len() > 1;
         Ok(())
     }
@@ -588,7 +587,7 @@ impl Wild {
             any |= e.t != MISSING;
             encode_dir(&e, *desc, if i < self.at { &mut pre } else { &mut post });
         }
-        let mut w = Leaves { want: want.map(|w| (w, vec![])), def, k, pre: &pre, post: &post, path: vec![], desc: def.key[self.at].1, size: 0 };
+        let mut w = Leaves { want: want.map(|w| (w, vec![])), def, k, pre: &pre, post: &post, path: vec![], arrays: BTreeSet::new(), desc: def.key[self.at].1, size: 0 };
         let mut own = vec![];
         let mut e = El { t: DOC, key: b"", v: doc };
         if let Some((_, p)) = &self.proj {
@@ -596,6 +595,7 @@ impl Wild {
             e.v = &own;
         }
         w.down(e, &self.base)?;
+        w.k.paths = std::mem::take(&mut w.arrays).into_iter().collect();
         if w.k.v.is_empty() && any {
             let none = El { t: MINKEY, key: b"", v: b"" };
             w.add(None, &none)?;
@@ -612,6 +612,8 @@ struct Leaves<'a> {
     pre: &'a [u8],
     post: &'a [u8],
     path: Vec<u8>,
+    /// The paths that have an array. A set: a document may have very many.
+    arrays: BTreeSet<Box<str>>,
     desc: bool,
     size: usize,
 }
@@ -626,9 +628,7 @@ impl Leaves<'_> {
             self.k.cut = true;
         }
         self.size += key.len() + 24;
-        if self.size > 100 << 20 {
-            return err(146, format!("the keys of index '{}' for one document take more than 100 MB", self.def.name));
-        }
+        too_large(self.size, &self.def.name)?;
         if let Some((want, found)) = self.want.as_mut().filter(|w| w.0 == key && w.1.is_empty()) {
             let at = found.begin();
             let path = String::from_utf8_lossy(path.unwrap_or(b"")).into_owned();
@@ -676,8 +676,8 @@ impl Leaves<'_> {
     fn array(&mut self) {
         self.k.multikey = true;
         let p = String::from_utf8_lossy(&self.path);
-        if !self.k.paths.iter().any(|q| **q == *p) {
-            self.k.paths.push(p.into());
+        if !self.arrays.contains(&*p) {
+            self.arrays.insert(p.into());
         }
     }
     fn doc(&mut self, d: &[u8]) -> Res<()> {

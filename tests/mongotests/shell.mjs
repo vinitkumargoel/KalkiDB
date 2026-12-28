@@ -269,7 +269,7 @@ function start(quiet, tag, a) {
     const pid = ask({op: "start", cmd, args: rest, env: env2, tag: kind, quiet}).pid; if (ports.byPort) { ports.set(ports.byPort, pid); ports.byPort = 0; } return pid;
 }
 const ports = new Map(), pid = (n) => new B.NumberLong(n), wait = (p) => { const {code} = ask({op: "wait", pid: Number(p)}); return code; };
-function stop(p, signal = 15) { p = Number(p); ask({op: "kill", pid: p, signal: Number(signal) || 15}); const c = wait(p); return c < 0 && Number(signal) != 9 ? c : c; }
+function stop(p, signal = 15) { p = Number(p); ask({op: "kill", pid: p, signal: Number(signal) || 15}); return wait(p); }
 const Threads = {
     init(fn, ...args) { hidden(this, "_t", {fn, args}, true); },
     start() {
@@ -314,7 +314,7 @@ function resumeToken(t) {
     if (b[p] == 0x5a) { const len = b[p + 1]; o.uuid = B.HexData(b[p + 2], b.toString("hex", p + 3, p + 3 + len)); } return o;
 }
 
-Object.assign(G, B.default ?? {}, {NumberLong: B.NumberLong, NumberInt: B.NumberInt, NumberDecimal: B.NumberDecimal, ObjectId: B.ObjectId, Timestamp: B.Timestamp, BinData: B.BinData, HexData: B.HexData, MD5: B.MD5, UUID: B.UUID, Code: B.Code, DBPointer: B.DBPointer, DBRef: B.DBRef, MinKey: B.MinKey, MaxKey: B.MaxKey, BSON: Object});
+Object.assign(G, {NumberLong: B.NumberLong, NumberInt: B.NumberInt, NumberDecimal: B.NumberDecimal, ObjectId: B.ObjectId, Timestamp: B.Timestamp, BinData: B.BinData, HexData: B.HexData, MD5: B.MD5, UUID: B.UUID, Code: B.Code, DBPointer: B.DBPointer, DBRef: B.DBRef, MinKey: B.MinKey, MaxKey: B.MaxKey, BSON: Object});
 Object.assign(G, {
     print: (...a) => say(a.map((x) => typeof x == "string" ? x : String(x)).join(" ")), sleep: (ms) => { if (typeof ms != "number" && !(ms instanceof B.NumberLong)) throw fail(16259, "sleep takes a single numeric argument"); sleep(Number(ms)); }, gc() {}, version: () => VERSION, getJSHeapLimitMB: () => 1100,
     buildInfo: () => G.getBuildInfo(), getBuildInfo: () => ({version: VERSION, gitVersion: "", modules: [], allocator: "tcmalloc-google", javascriptEngine: "mozjs", sysInfo: "deprecated", versionArray: VERSION.split(".").map(Number).concat(0), bits: 64, debug: false, maxBsonObjectSize: 16777216, buildEnvironment: {target_arch: "x86_64", target_os: "linux", distarch: "x86_64"}, storageEngines: ["wiredTiger"], ok: 1}),

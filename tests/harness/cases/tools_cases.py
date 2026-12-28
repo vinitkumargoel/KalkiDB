@@ -17,7 +17,7 @@ def at(x):
     return ["--host=127.0.0.1", f"--port={x.port}"]
 
 
-TYPES = {"_id": ObjectId("65a1b2c3d4e5f60718293a4b"), "i": 1, "l": Int64(2**60), "f": 1.5, "nan": float("inf"), "d": Decimal128("1.10"), "s": "ü\n\"", "t": datetime(2024, 1, 2, 3, 4, 5, 678000), "old": datetime(1950, 1, 1), "b": Binary(b"\0\1", 0), "u": Binary(b"0123456789abcdef", 4), "r": Regex("a+", "i"), "c": Code("f()"), "ts": Timestamp(5, 6), "min": MinKey(), "max": MaxKey(), "n": None, "a": [1, [2, {"x": []}]], "o": {}, "ref": DBRef("c", 1), "": "empty name"}
+TYPES = {"_id": ObjectId("65a1b2c3d4e5f60718293a4b"), "i": 1, "l": Int64(2**60), "f": 1.5, "nan": float("nan"), "inf": float("inf"), "d": Decimal128("1.10"), "s": "ü\n\"", "t": datetime(2024, 1, 2, 3, 4, 5, 678000), "old": datetime(1950, 1, 1), "b": Binary(b"\0\1", 0), "u": Binary(b"0123456789abcdef", 4), "r": Regex("a+", "i"), "c": Code("f()"), "ts": Timestamp(5, 6), "min": MinKey(), "max": MaxKey(), "n": None, "a": [1, [2, {"x": []}]], "o": {}, "ref": DBRef("c", 1), "": "empty name"}
 
 
 def fill(d):
@@ -50,13 +50,8 @@ def look(d):
     return out
 
 
-class folder:
-    def __enter__(self):
-        self.path = tempfile.mkdtemp(prefix="tools")
-        return self.path
-
-    def __exit__(self, *_):
-        shutil.rmtree(self.path, ignore_errors=True)
+def folder():
+    return tempfile.TemporaryDirectory(prefix="tools", ignore_cleanup_errors=True)
 
 
 def tried(f):

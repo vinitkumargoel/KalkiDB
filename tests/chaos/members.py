@@ -1,7 +1,7 @@
 """Tests in which the set itself changes, or in which it matters which member answers."""
 import collections, os, random, re, shutil, subprocess, sys, threading, time
 from bson import Int64
-from pymongo.errors import OperationFailure, PyMongoError
+from pymongo.errors import PyMongoError
 from pymongo.write_concern import WriteConcern
 import load
 from cluster import Far, Lost, Server, Wire, key_file
@@ -289,20 +289,19 @@ class Busy:
             time.sleep(0.01)
 
     def judge(self, least=("updates", "deletes", "inserts", "transactions", "in new collections", "dropped", "dropped and made again", "renamed")):
-        from load import same_everywhere
         time.sleep(0.5)  # what comes after the copy arrives as well
         self.stop.set()
         [t.join(30) for t in self.threads]
         self.rs.wait_healthy()
         self.cx.note.append(str(dict(self.done)))
         few = [k for k in least if self.threads and not self.done[k]]
-        return self.bad[:5] + ([f"too little happened: no {few}"] if few else []) + same_everywhere(self.rs)
+        return self.bad[:5] + ([f"too little happened: no {few}"] if few else []) + load.same_everywhere(self.rs)
 
 
 @test("Replication")
 def first_copy_of_many_collections(cx):
     """New members copy many small collections from afar while everything changes. They must have all of it in the end, and ask for the log now and then, not after each collection."""
-    b, real = Busy(cx), os.path.isdir(cx.binary)
+    b, real = Busy(cx), cx.real
     head = b.far[b.rs.servers[0]]
     for n in range(2):
         before, t = head.asked, time.time()
@@ -321,7 +320,7 @@ def first_copy_of_many_collections(cx):
 @test("Replication")
 def first_copy_whose_source_is_killed(cx):
     """The only member that has the data is killed again and again while a new one copies from it. What that has got by then must not stay."""
-    b, real = Busy(cx), os.path.isdir(cx.binary)
+    b, real = Busy(cx), cx.real
     head = b.rs.servers[0]
     s, hit = b.join(), 0
     for i in range(3):
@@ -344,7 +343,7 @@ def first_copy_whose_source_is_killed(cx):
 @test("Replication")
 def first_copy_while_the_log_rolls_over(cx):
     """The log is so small that it moves on past the place where a new member's copy began. (Only a build with --features tiny-segments has a log that small.)"""
-    real = os.path.isdir(cx.binary)
+    real = cx.real
     b = Busy(cx, args=["--oplogSize", "990" if real else "1"], trip=0.03, pad=20000)
     head = b.rs.servers[0]
     log = head.client().local["oplog.rs"]
@@ -374,7 +373,7 @@ def first_copy_whose_source_rolls_back(cx):
 
 
 def source_goes(cx, back):
-    if os.path.isdir(cx.binary):
+    if cx.real:
         cx.note.append("only our log tells how far a copy is")
         return []
     b, s = Busy(cx, n=3, trip=0, writers=3), None
@@ -445,7 +444,7 @@ def a_copy_begun_behind_what_is_undone(cx):
 
 
 def undone(cx, early):
-    if os.path.isdir(cx.binary):
+    if cx.real:
         cx.note.append("MongoDB's member stays in ROLLBACK for good, and somebody has to empty it")
         return []
     bad = []
@@ -588,7 +587,6 @@ def write_concerns_along_a_chain(cx):
         if want and (a.get("writeConcernError") or a).get("code") != want:
             bad.append(f"w: {w} says {str(a)[:200]}, MongoDB {want}")
     rs.wait_healthy()
-    import load
     cx.note.append(str(dict(count)))
     if min(count[f"w: {w}"] for w in holds) < 5:
         bad.append(f"too little went through: {dict(count)}")
@@ -633,8 +631,8 @@ def reads_on_secondaries_after_a_given_time(cx):
                     a = order[0].raw({"find": "seen", "filter": {"_id": k}, "readConcern": {"level": level, "afterClusterTime": t}, "maxTimeMS": 400, **gossip, **SECONDARY}, "app")
                     with lock:
                         count["after: " + ("read" if a.get("ok") else str(a.get("code")))] += 1
-                        if a.get("ok") and a["cursor"]["firstBatch"][0]["n"] != n:
-                            bad.append(f"{level} after {t} on {order[0].name} saw {a['cursor']['firstBatch'][0]['n']}, not {n}")
+                        if a.get("ok") and [d["n"] for d in a["cursor"]["firstBatch"]] != [n]:
+                            bad.append(f"{level} after {t} on {order[0].name} saw {[d['n'] for d in a['cursor']['firstBatch']]}, not [{n}]")
                         elif not a.get("ok") and a["code"] not in (50, 13436, 13435, 189, 91, 11600, 11602, 10107, 134):
                             bad.append(f"after {t}: {str(a)[:200]}")
                 answers = []
@@ -650,6 +648,9 @@ def reads_on_secondaries_after_a_given_time(cx):
                     return
             except (Lost, OSError, PyMongoError, RuntimeError):
                 time.sleep(0.05)
+            except Exception as e:   # the thread would only print it, and the other readers would do enough without it
+                bad.append(f"a reader stopped: {type(e).__name__}: {e}"[:400])
+                return
     ts = [threading.Thread(target=mover, daemon=True)] + [threading.Thread(target=reader, args=(k,), daemon=True) for k in range(6)]
     [t.start() for t in ts]
     end = time.time() + cx.seconds
@@ -759,7 +760,7 @@ OPEN = 1 << 16  # the flag of a message that may get several answers
 @test("Replication")
 def a_question_for_records_stays_open(cx):
     """News of the commit point alone leaves a member's question open, if it asked for that. Records end it, the end of its time, and an old primary answers it too."""
-    if os.path.isdir(cx.binary):
+    if cx.real:
         cx.note.append("only our members ask in this way")
         return []
     rs, bad = cx.set(3), []
@@ -832,7 +833,7 @@ def the_next_write_finds_a_question(cx):
             took.append(time.time() - t)
         pulls, mid = (far[p].pulls - before) / n / 2, sorted(took)[n // 2]
         cx.note.append(f"{mid / trip:.2f} round trips, {pulls:.2f} questions of each member for a write")
-        if not os.path.isdir(cx.binary) and (pulls > 1.4 or mid > 1.6 * trip):
+        if not cx.real and (pulls > 1.4 or mid > 1.6 * trip):
             bad.append(f"turn {turn}: a write took {mid / trip:.2f} round trips and {pulls:.2f} questions of each member")
         admin(p, "replSetStepDown", 3, force=True)
         if rs.primary(among=[s for s in rs.servers if s is not p]).raw({"insert": "c", "documents": [{"after": turn}], "writeConcern": {"w": "majority", "wtimeout": 5000}}, "app").get("writeConcernError"):

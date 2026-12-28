@@ -8,6 +8,7 @@ import pymongo
 from pymongo.errors import PyMongoError
 exe, port = sys.argv[1], int(sys.argv[2]); ROUNDS = range(int(os.environ.get("FROM", 0)), int(os.environ.get("N", 200))); N, SEED, JOBS = (int(os.environ.get(k, d)) for k, d in (("N", 200), ("SEED", 1), ("JOBS", 4)))
 root = tempfile.mkdtemp(prefix="repair"); so = os.environ.get("FAILSO", os.path.dirname(os.path.abspath(__file__)) + "/fail.so"); running = []
+if not os.path.exists(so): print(f"no {so} (see fail.c): no page is made unreadable in these rounds", flush=True)
 atexit.register(lambda: [p.kill() for p in running])
 
 def start(data, at, *more):

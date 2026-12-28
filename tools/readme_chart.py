@@ -17,18 +17,19 @@ def bar(x, y, w, color):
     return f'<path fill="{color}" d="M{x} {y}h{w - r:.1f}a{r:.1f} {r:.1f} 0 0 1 {r:.1f} {r:.1f}v{BAR - 2 * r:.1f}a{r:.1f} {r:.1f} 0 0 1 -{r:.1f} {r:.1f}h-{w - r:.1f}z"/>'
 
 def draw(t):
+    bold = ' font-weight="600"'  # no backslash inside {...} of an f-string before Python 3.12
     said = "; ".join(f"{title}: " + ", ".join(f"{n} {form.format(v)}" for n, v in zip(NAMES, vs)) for title, _, vs, form in PANELS)
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {HEIGHT}" width="{WIDTH}" height="{HEIGHT}" role="img" aria-label="{said}" '
            'font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13">']
     for i, n in enumerate(NAMES):
-        out.append(f'<text x="{LEFT - 10}" y="{65 + i * STEP + 14}" text-anchor="end" fill="{t["ink"]}"{" font-weight=\"600\"" if i == 0 else ""}>{n}</text>')
+        out.append(f'<text x="{LEFT - 10}" y="{65 + i * STEP + 14}" text-anchor="end" fill="{t["ink"]}"{bold if i == 0 else ""}>{n}</text>')
     for p, (title, better, values, form) in enumerate(PANELS):
         x = LEFT + p * PANEL
         out.append(f'<text x="{x}" y="22" font-size="14" font-weight="600" fill="{t["ink"]}">{title}</text><text x="{x}" y="41" font-size="12" fill="{t["soft"]}">{better}</text>')
         for i, v in enumerate(values):
             y, w = 65 + i * STEP, max(2, v / max(values) * LONGEST)
             out.append(bar(x, y, w, t["ours" if i == 0 else "other"]))
-            out.append(f'<text x="{x + w + 7:.1f}" y="{y + 14}" fill="{t["ink"]}"{" font-weight=\"600\"" if i == 0 else ""}>{form.format(v)}</text>')
+            out.append(f'<text x="{x + w + 7:.1f}" y="{y + 14}" fill="{t["ink"]}"{bold if i == 0 else ""}>{form.format(v)}</text>')
         out.append(f'<path stroke="{t["line"]}" d="M{x - .5} 57V{65 + 2 * STEP + BAR + 8}"/>')
     return "\n".join(out) + "\n</svg>\n"
 

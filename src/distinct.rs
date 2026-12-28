@@ -53,7 +53,7 @@ pub fn leap(c: &Coll, plan: &Plan, filter: &M, key: &str, run: &mut Run) -> Res<
     let l = Leap { name: i.def.name.clone(), born: i.born, ranges: ranges.clone(), n, exact: whole || !i.cut && all.iter().all(first) };
     let access = Access::Index { name: l.name.clone(), ranges, skip: 0, back: false, dedup: false, covered: true, on_key: None, seek: None, key_doc: i.def.key_doc.clone() };
     run.plan = access.summary().replacen("IXSCAN", "DISTINCT_SCAN", 1);
-    let p = Plan { access, sorted: true, near: None, rivals: false, lead: None, other: None, trimmed: false };
+    let p = Plan::new(access, true);
     run.plan_detail = Some(p.clone());
     if matches!(plan.access, Access::Scan { .. }) {
         run.scans = run.scans.saturating_sub(1);

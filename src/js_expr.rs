@@ -28,16 +28,20 @@ impl<'f> Comp<'f> {
     pub(super) fn list(&mut self, v: &'f [Node]) -> R<()> {
         self.emit(Op::NewArr);
         for x in v {
-            if let E::Spread(y) = &x.e {
-                self.mark(x.pos);
-                let x = y;
-                self.expr(x)?;
-                self.describe(x);
-                self.emit(Op::ArrSpread);
-            } else {
-                self.part(x)?;
-                self.emit(Op::ArrPush);
-            }
+            self.element(x)?;
+        }
+        Ok(())
+    }
+    /// Adds one thing written in an array or a list of arguments to the array on the stack.
+    fn element(&mut self, x: &'f Node) -> R<()> {
+        if let E::Spread(y) = &x.e {
+            self.mark(x.pos);
+            self.expr(y)?;
+            self.describe(y);
+            self.emit(Op::ArrSpread);
+        } else {
+            self.part(x)?;
+            self.emit(Op::ArrPush);
         }
         Ok(())
     }
@@ -147,8 +151,7 @@ impl<'f> Comp<'f> {
             }
             E::Dot(o, p, ..) => {
                 if matches!(o.e, E::Super) {
-                    let l = self.lit(Lit::Str(Text::new(&self.names[*p as usize])));
-                    self.emit(Op::Str(l));
+                    self.push_name(*p);
                     if k != Set::Plain {
                         self.emit(Op::Dup);
                         self.emit(Op::GetSuper);
@@ -312,16 +315,7 @@ impl<'f> Comp<'f> {
                         None => {
                             self.emit(Op::ArrHole);
                         }
-                        Some(Node { e: E::Spread(x), pos }) => {
-                            self.mark(*pos);
-                            self.expr(x)?;
-                            self.describe(x);
-                            self.emit(Op::ArrSpread);
-                        }
-                        Some(x) => {
-                            self.part(x)?;
-                            self.emit(Op::ArrPush);
-                        }
+                        Some(x) => self.element(x)?,
                     }
                 }
             }
@@ -371,8 +365,7 @@ impl<'f> Comp<'f> {
                     E::Dot(o, k, opt, _) => {
                         self.expr(o)?;
                         self.optional(*opt);
-                        let l = self.lit(Lit::Str(Text::new(&self.names[*k as usize])));
-                        self.emit(Op::Str(l));
+                        self.push_name(*k);
                         self.describe(o);
                         self.emit(Op::DelElem);
                     }
@@ -505,8 +498,7 @@ impl<'f> Comp<'f> {
             }
             E::Dot(o, k, opt, _) => {
                 if matches!(o.e, E::Super) {
-                    let l = self.lit(Lit::Str(Text::new(&self.names[*k as usize])));
-                    self.emit(Op::Str(l));
+                    self.push_name(*k);
                     self.emit(Op::GetSuper);
                     return Ok(());
                 }

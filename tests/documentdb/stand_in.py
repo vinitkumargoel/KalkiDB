@@ -86,7 +86,7 @@ for f in files:
         if kind == "AGGREGATE":
             if "order by" in decl.lower(): continue
             print(f"DO $x$ BEGIN CREATE FUNCTION dt.step_{n}(text, {', '.join(types(params))}) RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF $1 IS NULL THEN PERFORM dt.tell('{short}', ARRAY[{', '.join(f'${i + 2}::text' for i in range(len(ins)))}]::text[]); END IF; RETURN ''; END $$; CREATE FUNCTION dt.end_{n}(text) RETURNS documentdb_core.bson LANGUAGE sql AS 'SELECT ''{{}}''::documentdb_core.bson'; CREATE AGGREGATE {name}({', '.join(types(params))}) (SFUNC=dt.step_{n}, STYPE=text, FINALFUNC=dt.end_{n}); EXCEPTION WHEN others THEN RAISE WARNING '{sig[:80]}: %', SQLERRM; END $x$;"); n += 1; continue
-        ret = re.match(r"\s*RETURNS\s+(SETOF\s+|TABLE\s*\([^)]*\)|)([\w.]+(?:\s*\[\])?|)", s[j + 1:], re.I); one = "bson"
+        ret = re.match(r"\s*RETURNS\s+(SETOF\s+|TABLE\s*\([^)]*\)|)([\w.]+(?:\s*\[\])?|)", s[j + 1:], re.I)
         rt = (ret[1] + ret[2]).strip() if ret else ""
         if rt.lower().startswith("table"): rt = re.match(r"\s*RETURNS\s+(TABLE\s*\([^)]*\))", s[j + 1:], re.I)[1]
         marked = f"(E'\\x01' || json_build_object('f', '{short}', 'a', {args})::text)::documentdb_core.bson"
@@ -101,7 +101,7 @@ for f in files:
             if setof: body += "RETURN NEXT;" if outs else (f"RETURN NEXT {marked};" if isbson(base) else ("RETURN;" ))
             elif kind == "FUNCTION" and base.lower() == "void": body += "RETURN;"
             elif kind == "FUNCTION" and not outs: body += f"RETURN {marked if isbson(base) else 'true' if base.lower() in ('bool', 'boolean') else 'NULL'};"
-        if base_bad := (kind == "FUNCTION" and rt.lower() in ("internal", "index_am_handler", "cstring", "trigger")): continue
+        if kind == "FUNCTION" and rt.lower() in ("internal", "index_am_handler", "cstring", "trigger"): continue
         names = [p["name"].lower() for p in ins if p["name"]]
         if any(p["mode"] == "OUT" and p["name"].lower() in names for p in outs):   # PL/pgSQL wants different names
             give = ", ".join(marked if isbson(p["type"]) else "true" if p["type"].lower() in ("bool", "boolean") else f"NULL::{p['type']}" for p in outs)
@@ -112,8 +112,7 @@ for f in files:
 OPS = {"@@": "", "@=": "$eq", "@!=": "$ne", "@>": "$gt", "@>=": "$gte", "@<": "$lt", "@<=": "$lte", "@*=": "$in", "@!*=": "$nin", "@&=": "$all", "@~": "$regex", "@?": "$exists", "@#": "$type", "@@#": "$size", "@#?": "$elemMatch", "@%": "$mod", "@!&": "$bitsAllClear", "@&": "$bitsAllSet", "@!|": "$bitsAnyClear", "@|": "$bitsAnySet", "@#%": "$text"}
 for i, (o, q) in enumerate(OPS.items()):
     print(f"CREATE FUNCTION dt.op_{i}(documentdb_core.bson, documentdb_core.bson) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN PERFORM dt.tell('op {q}', ARRAY[$1::text, $2::text]); RETURN true; END $$;")
-    for sch in ("documentdb_api_catalog",):
-        print(f"DO $x$ BEGIN CREATE OPERATOR {sch}.{o} (LEFTARG=documentdb_core.bson, RIGHTARG=documentdb_core.bson, FUNCTION=dt.op_{i}); EXCEPTION WHEN others THEN RAISE WARNING 'operator {o.replace("%", "%%")}: %', SQLERRM; END $x$;")
+    print(f"DO $x$ BEGIN CREATE OPERATOR documentdb_api_catalog.{o} (LEFTARG=documentdb_core.bson, RIGHTARG=documentdb_core.bson, FUNCTION=dt.op_{i}); EXCEPTION WHEN others THEN RAISE WARNING 'operator {o.replace("%", "%%")}: %', SQLERRM; END $x$;")
 print("""CREATE TABLE documentdb_api_catalog.collections(database_name text, collection_name text, collection_id bigint, shard_key documentdb_core.bson, collection_uuid uuid, view_definition documentdb_core.bson, validator documentdb_core.bson, validation_level text, validation_action text);
 CREATE TABLE documentdb_api_catalog.collection_indexes(collection_id bigint, index_id int, index_spec text, index_is_valid bool);
 CREATE FUNCTION dt.path(documentdb_core.bson, text) RETURNS documentdb_core.bson LANGUAGE sql IMMUTABLE AS 'SELECT NULL::documentdb_core.bson';

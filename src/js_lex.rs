@@ -28,9 +28,25 @@ impl Parser<'_> {
             }
         }
     }
+    /// The text after the current token, past blanks and comments: what a look-ahead has to see. With `one_line` it stops
+    /// at a line break, also one inside a comment.
+    pub(super) fn ahead(&self, one_line: bool) -> &str {
+        let mut s = &self.src[self.i..];
+        loop {
+            s = s.trim_start_matches(|c: char| space(c) && !(one_line && matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')));
+            let n = comment(s);
+            if n == 0 || one_line && s[..n].contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+                return s;
+            }
+            s = &s[n..];
+        }
+    }
     /// Reads the next token. A slash is taken for a division; who wants a value there reads it again.
     pub(super) fn next(&mut self) -> R<T> {
         self.end = self.i as u32;
+        if !matches!(self.t, T::P(";")) {
+            self.solid = self.i;
+        }
         self.nl = false;
         self.blank()?;
         self.at = self.i as u32;
@@ -316,5 +332,15 @@ impl Parser<'_> {
             self.i += self.ch().unwrap().len_utf8();
         }
         Ok(T::Regex(body.into(), self.src[f..self.i].into()))
+    }
+}
+/// How long the comment is that `s` starts with: 0 when it starts with none, or with one that never ends.
+pub(super) fn comment(s: &str) -> usize {
+    if s.starts_with("//") || s.starts_with("<!--") {
+        s.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(s.len())
+    } else if let Some(rest) = s.strip_prefix("/*") {
+        rest.find("*/").map_or(0, |n| n + 4)
+    } else {
+        0
     }
 }

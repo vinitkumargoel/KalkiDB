@@ -52,9 +52,9 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-/// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
 /// What stands where MongoDB has the commit it was built from.
 pub const BUILD: &str = concat!("kalkidb-", env!("CARGO_PKG_VERSION"));
+/// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
 const TABLE: &str = include_str!("commands.txt");
 
 /// The names of all commands of MongoDB, in order.
@@ -87,7 +87,7 @@ pub fn admin_only(name: &str) -> bool {
 fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.ns()?;
     let name = cx.name;
-    let missing = |f: &str| err(40414, format!("BSON field '{name}.{f}' is missing but a required field"));
+    let missing = |f: &str| crate::err::missing(&format!("{name}.{f}"));
     match name {
         "createSearchIndexes" => {
             let Some(l) = get(cx.body, b"indexes") else { return missing("indexes") };
@@ -215,7 +215,8 @@ pub fn say(severity: char, part: &str, msg: &str) {
     let ctx = std::thread::current().name().unwrap_or("main").to_string();
     let line = format!(r#"{{"t":{{"$date":"{at}"}},"s":"{severity}","c":"{part}","id":0,"ctx":"{ctx}","msg":"{text}"}}"#);
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    if severity == 'W' && PARSED.get().is_none() {
+    // an application never reads a command line, so PARSED stays unset there: hence the limit
+    if severity == 'W' && PARSED.get().is_none() && log.2.len() < 1024 {
         log.2.push(line.clone());
     }
     log.0 += 1;
@@ -437,13 +438,13 @@ fn set_version(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     cx.fields(&[("setFeatureCompatibilityVersion", "s!")])?;
     let v = cx.arg.as_str().unwrap_or("");
-    if !matches!(v, "9.0" | "8.3" | "8.0") {
+    if !matches!(v, crate::admin::FCV | "8.3" | "8.0") {
         return err(4926900, format!("Invalid feature compatibility version value '{v}'. Expected one of the following versions: ''9.0', '8.3', '8.0'."));
     }
     if !get(cx.body, b"confirm").is_some_and(|c| c.truthy()) {
         return err(7369100, "To proceed with the FCV downgrade, please re-run this command with 'confirm: true'.");
     }
-    if v != "9.0" {
+    if v != crate::admin::FCV {
         return err(20, "this server always works as version 9.0");
     }
     Ok(())
@@ -475,4 +476,18 @@ fn top(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.end(t);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An application never reads a command line, so what it warns about must not pile up for as long as it runs.
+    #[test]
+    fn startup_warnings_have_an_end() {
+        for i in 0..1100 {
+            say('W', "CONTROL", &format!("warning {i}"));
+        }
+        assert!(LOG.lock().unwrap().2.len() <= 1024);
+    }
 }

@@ -316,7 +316,7 @@ fn read_index_of(op: &'static Op, e: &El) -> Res<Ex> {
     if let Some(x) = c.constant(0).filter(|x| x.t != ARRAY && !x.is_nullish())
         && c.args.iter().any(|x| x.constant().is_none())
     {
-        failed(Err { code: 50809, msg: format!("First operand of $indexOfArray must be an array. First argument is of type: {}", type_name(x.t)), extra: vec![] });
+        failed(fault(50809, format!("First operand of $indexOfArray must be an array. First argument is of type: {}", type_name(x.t))));
     }
     Ok(c.fold())
 }

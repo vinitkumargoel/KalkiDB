@@ -15,6 +15,14 @@ pub const MAX_KEY: usize = 1024;
 /// How much of a key that was cut is that hash.
 pub const HASH: usize = 16;
 
+/// Refuses the keys of one index for one document once they are too many to hold.
+pub fn too_large(size: usize, name: &str) -> Res<()> {
+    if size > 100 << 20 {
+        return err(146, format!("the keys of index '{name}' for one document take more than 100 MB"));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Def {
     pub name: String,
@@ -77,7 +85,6 @@ impl Def {
         let flag = |k| opt_bool(d, k, false);
         Ok(Def { name, key, key_doc, unique: flag("unique"), prepare: flag("prepareUnique"), sparse, partial, ttl, hidden: flag("hidden"), rule, kind, v: opt_int(d, "v", 2) as i32, extra: spec::extras(d, text) })
     }
-    /// Equal for indexes with the same keys: the pattern, whatever type its numbers have, and what the kind adds to it.
     /// Is this its key pattern? 1 and 1.0 are the same.
     pub fn keyed(&self, key: &[u8]) -> bool {
         let flat = |k: &[u8]| {
@@ -87,6 +94,7 @@ impl Def {
         };
         self.key_doc == key || flat(&self.key_doc) == flat(key)
     }
+    /// Equal for indexes with the same keys: the pattern, whatever type its numbers have, and what the kind adds to it.
     pub fn shape(&self) -> Vec<u8> {
         let mut o = vec![];
         encode(&El { t: DOC, key: b"", v: &self.key_doc }, &mut o);
@@ -311,14 +319,13 @@ impl Index {
     }
     /// `most`: the same but for the documents that Odd::who() lists, which have to be looked at.
     pub fn tells_most(&self, m: &M, lo: &[u8], hi: &[u8], most: bool) -> bool {
-        let numbered = |p: &Path| p.segs.iter().any(|s| seg_index(s).is_some());
         self.done()
             && !(self.cut && lo.len().max(hi.len()) > MAX_KEY - HASH)
             && self.def.rule.is_none()
             && collation::current().is_none()
             && matches!(self.def.kind, Kind::Plain)
             && !matches!(m, M::True)
-            && !self.def.key.iter().any(|(p, _)| numbered(p))
+            && !self.def.key.iter().any(|(p, _)| p.numbered())
             && crate::plan::tests(self, m, lo, hi, most).is_some_and(|t| t.is_empty())
     }
     /// How much of a key its first `n` fields take. None where the key alone does not tell.
@@ -417,10 +424,18 @@ impl Index {
         }
         self.cut |= k.cut;
         self.tangled |= k.cut && !matches!(self.def.kind, Kind::Plain); // these are cut in other places too
-        for p in &k.paths {
-            if let Err(at) = self.paths.binary_search(p) {
-                self.paths.insert(at, p.clone());
+        // most often none of them is new, and nothing is allocated
+        let new: Vec<&Box<str>> = k.paths.iter().filter(|p| self.paths.binary_search(p).is_err()).collect();
+        if new.len() <= 64 {
+            for p in new {
+                if let Err(at) = self.paths.binary_search(p) {
+                    self.paths.insert(at, p.clone());
+                }
             }
+        } else {
+            // one by one, each moves all that come after it. Two sorted runs are merged in one pass by sort().
+            self.paths.extend(new.into_iter().cloned());
+            self.paths.sort();
         }
         for (a, b) in self.seen.iter_mut().zip(&k.seen) {
             *a.get_mut() |= b;
@@ -612,9 +627,7 @@ impl Def {
                 want.clear();
             }
             k.size += o.len() + 24;
-            if k.size > 100 << 20 {
-                return err(146, format!("the keys of index '{}' for one document take more than 100 MB", self.name));
-            }
+            too_large(k.size, &self.name)?;
             k.v.push(o);
             return Ok(());
         };
@@ -689,6 +702,18 @@ pub fn sort_keys(doc: &[u8], sort: &[(Path, bool)]) -> Res<Vec<Vec<u8>>> {
 mod tests {
     use super::*;
     use crate::oplog::doc;
+    /// The paths stay sorted and single, whether they come a few or many at a time: they are searched.
+    #[test]
+    fn noted_paths_stay_sorted() {
+        let mut i = Index::new(defs().remove(0));
+        let mut all = std::collections::BTreeSet::new();
+        for (from, n, step) in [(1, 100, 2), (0, 3, 2), (0, 150, 1), (0, 150, 1)] {
+            let paths: Vec<Box<str>> = (0..n).map(|x| format!("p{:04}", from + x * step).into()).collect();
+            all.extend(paths.iter().cloned());
+            i.note(&Keys { paths, ..Keys::default() }, 0);
+            assert!(i.paths.iter().eq(all.iter()));
+        }
+    }
     /// Indexes on texts and places; the last two are over all fields.
     fn defs() -> Vec<Def> {
         let def = |key: &[(&str, &str)], more: &dyn Fn(&mut Vec<u8>)| {

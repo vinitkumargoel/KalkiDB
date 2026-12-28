@@ -114,8 +114,10 @@ def key_files_that_are_no_good(cx):
             runs = True
             if s.stranger({"find": "x"}, "app").get("code") != 13:
                 bad.append(f"{what}: it runs, and strangers may read")
-        except RuntimeError:
+        except RuntimeError as e:
             runs = False
+            if s.process.poll() is None:   # hanging is not refusing
+                bad.append(f"a key file {what}: the server neither serves nor stops: {e}"[:400])
         if runs != starts:
             bad.append(f"a key file {what}: the server {'starts' if runs else 'refuses to start'}, MongoDB doesn't agree")
         s.kill()

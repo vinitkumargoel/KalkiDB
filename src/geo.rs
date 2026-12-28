@@ -4,6 +4,7 @@
 use crate::bson::*;
 use crate::err::*;
 use crate::expr::json;
+use crate::show::general;
 use crate::work;
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -1256,20 +1257,7 @@ fn flat_point(e: &El, more: bool) -> Res<P2> {
     Ok(p)
 }
 fn on_sphere(p: P2) -> Res<P3> {
-    sphere(p).map_or_else(|| bad(format!("Longitude/latitude is out of bounds, lng: {} lat: {}", short(p[0]), short(p[1]))), Ok)
-}
-/// A number with six digits, as C++ prints it.
-fn short(x: f64) -> String {
-    let e = if x == 0.0 { 0 } else { x.abs().log10().floor() as i32 };
-    if !(-4..6).contains(&e) {
-        let s = format!("{x:.5e}");
-        let (m, e) = s.split_once('e').unwrap();
-        let m = if m.contains('.') { m.trim_end_matches('0').trim_end_matches('.') } else { m };
-        let e: i32 = e.parse().unwrap_or(0);
-        return format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
-    }
-    let s = format!("{x:.*}", (5 - e) as usize);
-    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').into() } else { s }
+    sphere(p).map_or_else(|| bad(format!("Longitude/latitude is out of bounds, lng: {} lat: {}", general(p[0], 6), general(p[1], 6))), Ok)
 }
 fn coords(e: &El) -> Res<Vec<P3>> {
     if e.t != ARRAY {
@@ -1745,7 +1733,7 @@ fn centre(e: &El, more: bool) -> Res<(Pt, bool)> {
     match opt_str(e.v, "type") {
         Some("Point") => {}
         Some(t) => {
-            let t = if ["LineString", "Polygon", "MultiPoint", "MultiLineString", "MultiPolygon", "GeometryCollection"].contains(&t) { t } else { "unknown" };
+            let t = if TYPES.contains(&t) { t } else { "unknown" };
             return bad(format!("Expected geojson geometry with type Point, but got type {t}"));
         }
         None if get(e.v, b"type").is_some_and(|t| !t.is_num()) => return bad("Expected geojson geometry with type Point, but got type unknown"),
@@ -1948,14 +1936,16 @@ pub fn cover(s: &Shape, max: usize) -> Vec<(u64, u64)> {
             v.push((id, id));
         }
     }
-    join(v)
+    // numbers are odd or cells of their own level
+    join(v, 2)
 }
-fn join(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+/// Sorts ranges and makes one of those that start no more than `gap` after the one before ends.
+fn join(mut v: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
     v.sort_unstable();
     let mut o: Vec<(u64, u64)> = vec![];
     for (a, b) in v {
         match o.last_mut() {
-            Some(l) if a <= l.1.saturating_add(2) => l.1 = l.1.max(b), // numbers are odd or cells of their own level
+            Some(l) if a <= l.1.saturating_add(gap) => l.1 = l.1.max(b),
             _ => o.push((a, b)),
         }
     }
@@ -2054,15 +2044,7 @@ impl Grid {
                 }
             }
         }
-        out.sort_unstable();
-        let mut o: Vec<(u64, u64)> = vec![];
-        for (a, b) in out {
-            match o.last_mut() {
-                Some(l) if a <= l.1 + 1 => l.1 = l.1.max(b),
-                _ => o.push((a, b)),
-            }
-        }
-        o
+        join(out, 1)
     }
 }
 /// Rectangles of longitude and latitude around a circle on the sphere; two when it lies over 180 degrees.
@@ -2265,5 +2247,12 @@ mod tests {
         let docs = [doc(1.0, 2.1), doc(1.0, 1.8), doc(-3.0, 2.0), doc(179.0, -2.0)];
         assert!(docs.windows(2).all(|w| near.distance(&w[0]) < near.distance(&w[1]) && key(&w[0]) < key(&w[1])));
         assert!((near.distance(&docs[3]).unwrap() - PI * 178.0 / 180.0).abs() < 0.01);
+    }
+    #[test]
+    fn places_out_of_bounds_are_written_as_c_writes_them() {
+        let text = |x, y| on_sphere([x, y]).unwrap_err().msg.to_string();
+        assert_eq!(text(1234.567, 0.0), "Longitude/latitude is out of bounds, lng: 1234.57 lat: 0");
+        assert_eq!(text(999999.7, -100.5), "Longitude/latitude is out of bounds, lng: 1e+06 lat: -100.5");
+        assert_eq!(text(-0.00001, 91.0), "Longitude/latitude is out of bounds, lng: -1e-05 lat: 91");
     }
 }

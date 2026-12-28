@@ -8,7 +8,7 @@ use crate::exec::now_ms;
 use crate::log::Stamp;
 use crate::oplog;
 use crate::peer::Peer;
-use crate::repl::{Repl, Role, State};
+use crate::repl::{repl, Repl, Role, State};
 use crate::session::{Concern, W};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::*;
@@ -99,7 +99,11 @@ impl State {
     }
     /// Does this member have the whole of the set's data, up to some point?
     pub fn whole(&self) -> bool {
-        matches!(self.role, Role::Primary | Role::Secondary | Role::Recovering | Role::Rollback)
+        self.role.whole()
+    }
+    /// The state that others are told: a secondary in maintenance calls itself recovering.
+    pub fn shown_role(&self) -> Role {
+        if self.maintenance > 0 && self.role == Role::Secondary { Role::Recovering } else { self.role }
     }
 }
 
@@ -111,7 +115,7 @@ impl Repl {
         let c = st.kept.config.as_ref();
         o.str("set", &self.name);
         o.i64("term", st.kept.term);
-        o.i32("state", if st.maintenance > 0 && st.role == Role::Secondary { Role::Recovering } else { st.role } as i32);
+        o.i32("state", st.shown_role() as i32);
         o.i64("v", c.map_or(-2, |c| c.version));
         o.i64("configTerm", c.map_or(-1, |c| c.term));
         if let (Some(c), Some(me)) = (c, st.me) {
@@ -136,11 +140,10 @@ impl Repl {
         if srv.db.window.used() {
             o.bool("snapshots", true);
         }
-        if let (Some(c), Some((v, t))) = (c, theirs) {
-            let old = Config { version: v, term: t, ..c.clone() };
-            if v == -2 || c.newer(&old) {
-                o.doc("config", &c.to_doc());
-            }
+        if let (Some(c), Some((v, t))) = (c, theirs)
+            && (v == -2 || c.newer_than(v, t))
+        {
+            o.doc("config", &c.to_doc());
         }
     }
     /// Takes in what another member has said of itself.
@@ -239,7 +242,7 @@ impl Repl {
                         }
                         self.learn(srv, &mut st, &d);
                         // one that has an older config gets the newer one right away
-                        let old = st.kept.config.as_ref().is_some_and(|c| v == -2 || c.newer(&Config { version: v, term: t, ..c.clone() }));
+                        let old = st.kept.config.as_ref().is_some_and(|c| v == -2 || c.newer_than(v, t));
                         hurry = old && !hurry;
                         if hurry {
                             continue;
@@ -280,7 +283,7 @@ impl Repl {
         let mut st = self.lock();
         self.beat_now(&mut st);
         let (beat, end) = (st.beat, Instant::now() + Duration::from_millis(500));
-        let waits = |st: &State| st.others.iter().enumerate().any(|(i, x)| Some(i) != st.me && x.told < beat && matches!(x.role, Role::Primary | Role::Secondary | Role::Recovering | Role::Rollback));
+        let waits = |st: &State| st.others.iter().enumerate().any(|(i, x)| Some(i) != st.me && x.told < beat && x.role.whole());
         while waits(&st) && Instant::now() < end && !srv.quit.load(Acquire) {
             st = self.news.wait_timeout(st, Duration::from_millis(1)).unwrap().0;
         }
@@ -371,15 +374,16 @@ impl Repl {
             if !fit(&st) || st.kept.term != term {
                 return false;
             }
-            let mut next = st.kept.clone();
-            next.term += 1;
-            next.vote = Some(next.config.as_ref().unwrap().members[st.me.unwrap()].id);
+            let me = st.me.unwrap();
             // on disk before anyone hears of it: this member must not vote for somebody else in this term
-            if let Err(e) = self.keep(&next) {
+            let kept = self.update(&mut st, |k| {
+                k.term += 1;
+                k.vote = Some(k.config.as_ref().unwrap().members[me].id);
+            });
+            if let Err(e) = kept {
                 eprintln!("replication: cannot stand for election: {}", e.msg);
                 return false;
             }
-            st.kept = next;
         }
         eprintln!("replication: standing for election in term {}: {why}", term + 1);
         let (votes, best) = self.ask(srv, term + 1, false);
@@ -438,7 +442,7 @@ impl Repl {
         }
         let st = self.lock();
         if st.role != Role::Primary || st.kept.term != w.term {
-            return Some(err(189, "Primary stepped down while waiting for replication"));
+            return Some(err(STEPPED_DOWN, "Primary stepped down while waiting for replication"));
         }
         let c = st.kept.config.as_ref()?;
         let at = self.reached(srv, &st, w.concern.j);
@@ -563,7 +567,7 @@ impl Owed {
         } else {
             out.pop();
             self.concern.put_error(e, out);
-            if self.retry && crate::txn::again(e.code) {
+            if self.retry && crate::txn::retriable(e.code) {
                 out.raw(ARRAY, b"errorLabels", &V::array([V::str("RetryableWriteError")]).b);
             }
         }
@@ -575,9 +579,6 @@ impl Owed {
 
 // ---- what other members ask ----
 
-fn repl<'a>(cx: &Cx<'a>) -> Res<&'a Arc<Repl>> {
-    cx.srv.repl.as_ref().map_or_else(|| err(76, crate::repl::NONE), Ok)
-}
 pub fn heartbeat(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let name = cx.arg.as_str().unwrap_or("");
@@ -613,8 +614,7 @@ pub fn request_votes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if term < st.kept.term {
             break 'no format!("candidate's term ({term}) is lower than mine ({})", st.kept.term);
         }
-        let theirs = Config { version: opt_int(b, "configVersion", -1), term: opt_int(b, "configTerm", -1), ..c.clone() };
-        if c.newer(&theirs) {
+        if c.newer_than(opt_int(b, "configVersion", -1), opt_int(b, "configTerm", -1)) {
             break 'no "candidate's config is older than mine".into();
         }
         if !matches!(st.role, Role::Arbiter | Role::Primary | Role::Secondary | Role::Recovering) {
@@ -635,10 +635,7 @@ pub fn request_votes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if !dry {
         st.see_term(r, cx.srv, term);
         if no.is_empty() {
-            let mut next = st.kept.clone();
-            (next.term, next.vote) = (term, Some(who));
-            r.keep(&next)?; // on disk before the answer
-            st.kept = next;
+            r.update(&mut st, |k| (k.term, k.vote) = (term, Some(who)))?; // on disk before the answer
             st.hear_primary(); // gives the winner time to say so
         }
     }

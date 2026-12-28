@@ -1,11 +1,11 @@
 """Collation: the order of every language MongoDB knows, each option, the default of a collection, and random strings."""
 import itertools, random
-from bson import Code, Decimal128, Int64, Regex
+from bson import Regex
+from cases._make import no as bad, EN2
 
 A = "Collection types, validation and collation"
 CASES = []
 def case(feature, name, setup, steps, **k): CASES.append({"area": A, "feature": feature, "name": name, "setup": setup, "steps": steps, **k})
-def bad(run): return {"run": run, "fails": True}
 def docs(words): return [{"_id": i, "s": s} for i, s in enumerate(words)]
 def find(f, c, **k): return {"run": {"find": "c", "filter": f, **({"collation": c} if c else {}), **k}, "all": True, "unordered": "sort" not in k}
 def order(c, up=1): return find({}, c, sort={"s": up, "_id": 1})
@@ -44,7 +44,6 @@ for n, (o, feature) in enumerate([({"strength": 0}, "Collation: strength"), ({"s
 
 # ---------------------------------------------------------------- where a collation reaches
 F = "Default collation of a collection"
-EN2 = {"locale": "en", "strength": 2}
 PEOPLE = {"c": {"options": {"collation": EN2}, "docs": [{"_id": i, "s": s, "n": {"s": s}, "t": [s, "q"]} for i, s in enumerate(["bob", "BOB", "Al", "al", "Çem", "cem", "dan"])]}, "p": [{"_id": i, "s": s} for i, s in enumerate(["bob", "AL", "çem"])]}
 S1 = {"$sort": {"_id": 1}}
 case(F, "every command uses it", PEOPLE, [find({"s": "BOB"}, None), find({}, None, sort={"s": 1, "_id": 1}), {"count": "c", "query": {"s": "al"}}, {"distinct": "c", "key": "s"}, {"update": "c", "updates": [{"q": {"s": "Bob"}, "u": {"$set": {"u": 1}}, "multi": True}]}, {"findAndModify": "c", "query": {"s": "AL"}, "sort": {"_id": -1}, "update": {"$set": {"f": 1}}}, {"delete": "c", "deletes": [{"q": {"s": "DAN"}, "limit": 0}]}, find({"t": "BOB"}, None), find({"n": {"s": "BOB"}}, None), find({"s": Regex("^b")}, None)], sets=["values"])

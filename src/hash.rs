@@ -156,6 +156,17 @@ mod tests {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
     }
     #[test]
+    fn hexes() {
+        assert_eq!([hex(&[]), hex(&[0x00, 0x0F, 0xFF])], ["", "000fff"]);
+    }
+    /// Around the length at which the padding takes a second block.
+    #[test]
+    fn padding() {
+        for (n, sum) in [(0, "d41d8cd98f00b204e9800998ecf8427e"), (55, "04364420e25c512fd958a70738aa8f72"), (56, "668a72d5ba17f08e62dabcafad6db14b"), (64, "c1bb4f81d892b2d57947682aeb252456")] {
+            assert_eq!(hex(&md5(&vec![b'x'; n])), sum, "{n}");
+        }
+    }
+    #[test]
     fn known() {
         assert_eq!([xxh64(b""), xxh64(b"abc"), xxh64(&[b'x'; 31])], [0xEF46DB3751D8E999, 0x44BC2CF5AD770999, 0x60DD0D01083B99F0]);
         assert_eq!([xxh64(&[b'x'; 32]), xxh64(&[b'x'; 100])], [0xE2DF261FC2EC30EB, 0x92F0DE5A88A3C094]);
