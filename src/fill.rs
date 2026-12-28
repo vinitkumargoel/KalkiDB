@@ -59,6 +59,9 @@ impl Run {
         let mut at = std::mem::take(&mut self.at);
         at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| self.key(a).cmp(self.key(b))));
         self.at = at;
+        // nothing more comes, and each had room for up to twice as much
+        self.buf.shrink_to_fit();
+        self.at.shrink_to_fit();
     }
     fn size(&self) -> usize {
         self.buf.len() + self.at.len() * 16
@@ -184,8 +187,9 @@ impl Coll {
         }
         crate::log::fetch(want);
     }
-    /// Gives an index that has its place, but nothing in it, the keys of all documents there are now, or of as many as there is memory for.
-    /// `beside`: how many are built at once. The rest is for Coll::fill().
+    /// Gives an index that has its place, but nothing in it, the keys of all documents there are now. `beside`: how many are built at once.
+    /// If there is not enough memory for that, it stops soon: a tree that is laid close and then gets many more keys one by one ends up
+    /// larger than one that got all of them so. The rest is for Coll::fill().
     pub fn lay(&self, log: &Log, born: u64, beside: usize, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
         // the front of a capped collection may go meanwhile, and with it the places of all others
         if self.capped.is_some() {
@@ -202,7 +206,9 @@ impl Coll {
         };
         let (mut runs, mut run, mut held, mut share) = (vec![], Run::default(), 0, work::Share::default());
         let (mut asked, mut want, mut from) = (Asked::default(), vec![], 0);
-        while from < end && held + run.mem() < most {
+        // what all would take, going by the first ones
+        let all = |from: u32, now: usize| if from < 4 * SOME { 0 } else { (now as u64 * end as u64 / from as u64) as usize };
+        while from < end && held + run.mem() < most && all(from, held + run.size()) < most {
             self.read_ahead(log, from, &mut asked, &mut want);
             {
                 let d = self.read();
