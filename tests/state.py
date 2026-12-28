@@ -86,7 +86,7 @@ check("settings kept", (len(kept), h in [k["queryShapeHash"] for k in kept]), (2
 check("still rejected", code(rw.command, agg), 411)
 slow = [{"$match": {"$expr": {"$eq": [{"$reduce": {"input": {"$range": [0, 20000]}, "initialValue": "$_id", "in": {"$add": ["$$value", 1]}}}, 1]}}}]
 check("time limit", code(rw.t.aggregate, slow), 50)
-check("its own limit", code(rw.t.aggregate, slow[:0] + [{"$limit": 1}], maxTimeMS=9000), 0)
+check("its own limit", code(rw.t.aggregate, slow, maxTimeMS=9000), 0)
 check("not for root", code(db.t.aggregate, [{"$limit": 3}] + slow), 0)
 n = db.t.count_documents({})
 one = {"_id": 1}
