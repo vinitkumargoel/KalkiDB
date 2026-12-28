@@ -364,7 +364,7 @@ impl Visit {
         if validate_sent(body).map_or(true, |d| d.len() != body.len()) {
             return Ok(Some(refuse("400 Bad Request", "This is no BSON document.")));
         }
-        let ask = Ask { web: &web, from: self.from, server: self.sock.local_addr()?.ip().to_canonical(), addr: self.sock.peer_addr()?.to_string(), local, secret, user };
+        let ask = Ask { web: &web, from: self.from, server: self.sock.local_addr()?.ip().to_canonical(), addr: self.sock.peer_addr()?.to_string(), local, secret, user, sock: &self.sock };
         Ok(Some(ask.answer(&r, body)))
     }
     /// What follows the head of a request.
@@ -551,6 +551,15 @@ struct Ask<'a> {
     local: bool,
     secret: bool,
     user: Option<Known>,
+    /// The connection it came on.
+    sock: &'a TcpStream,
+}
+/// Has the other side closed? Looks without taking any input, and without waiting. Only the end of the stream counts: a browser that
+/// waits sends nothing, and may still be there. (Through TLS its goodbye comes first, which looks like input.)
+fn left(sock: &TcpStream) -> bool {
+    let left = sock.set_nonblocking(true).is_ok() && matches!(sock.peek(&mut [0]), Ok(0));
+    let _ = sock.set_nonblocking(false);
+    left
 }
 impl Ask<'_> {
     fn answer(&self, r: &Request, body: &[u8]) -> Answer {
@@ -613,7 +622,9 @@ impl Ask<'_> {
             "/api/command" | "/api/look" => {
                 // what the page asks for by itself is not counted: who watches the numbers wants to see those of others
                 let stats = if r.path == "/api/look" { Default::default() } else { srv.thread_stats() };
-                let o = run(srv, &mut self.session(), &stats, body);
+                // a command that waits is given up with its browser: it keeps a thread and a place, and a write would still be done
+                let wanted = || !left(self.sock) && !srv.quit.load(Acquire);
+                let o = run_while(srv, &mut self.session(), &stats, body, &wanted);
                 if r.path != "/api/look" {
                     srv.retire(&stats);
                 }
@@ -719,6 +730,10 @@ pub fn session(srv: &Server, name: &str, addr: &str, client: IpAddr, server: IpA
 }
 /// Runs a command to its end, as an event loop and the pool would together. None: it breaks the protocol.
 pub fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> Option<Vec<u8>> {
+    run_while(srv, sess, stats, body, &|| true)
+}
+/// The same, but a command that waits is given up, with None, once `wanted` says no.
+fn run_while(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8], wanted: &dyn Fn() -> bool) -> Option<Vec<u8>> {
     const HEAD: usize = 21;
     let mut m = vec![0; HEAD];
     m[..4].copy_from_slice(&((HEAD + body.len()) as u32).to_le_bytes());
@@ -739,6 +754,10 @@ pub fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8])
             Outcome::Later(t, _) => {
                 held = held.or(waits::held());
                 std::thread::sleep(Duration::from_millis(20).min(t.saturating_duration_since(Instant::now())));
+                if !wanted() {
+                    waits::released(&held);
+                    return None;
+                }
                 until = Some(t);
                 continue;
             }
