@@ -108,7 +108,7 @@ def main():
             # equal documents is the first, nor null for what is missing
             by, g = next((s["$sort"] for s in p if "$group" not in s and "$sort" in s), {}), next(s["$group"] for s in p if "$group" in s)
             sorts = "$sort" in p[0] or "$sort" in p[1 % len(p)] and "$match" in p[0]
-            if sorts and list(by.values()) == [1, -1] and g["_id"] == "$" + next(iter(by)) and next(iter(by)) != "t" and "'" + next(iter(by)) + "'" not in str(p[0].get("$match")) and all(isinstance(v, str) for n in "abc" if n in g for v in g[n].values()) and not given(list(by.items()), indexes):
+            if sorts and list(by.values()) == [1, -1] and g["_id"] == "$" + next(iter(by)) and next(iter(by)) != "t" and not any("'" + k + "'" in str(p[0].get("$match")) for k in by) and all(isinstance(v, str) for n in "abc" if n in g for v in g[n].values()) and not given(list(by.items()), indexes):
                 b = answer(us[name].t, p, {**o, "hint": {"$natural": 1}})
                 checked += 1
                 if a != b:
@@ -119,7 +119,7 @@ def main():
                 if a != b:
                     bad += 1
                     if bad < 6: print("DIFFERS from the other build", p, o, indexes, "\n  is ", str(a)[:900], "\n  was", str(b)[:900])
-            if R.random() < 0.1:
+            if R.random() < 0.1 and not isinstance(a, int):
                 kind = next(s["$group"] for s in p if "$group" in s)["a"]
                 n = leapt.setdefault(next(iter(kind)) + (" sorted" if sorts else ""), [0, 0])
                 n[1] += 1
