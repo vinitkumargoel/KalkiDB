@@ -278,7 +278,7 @@ missing = {port: prepare(port, people) for port in (A.mongodb, A.ours)}
 if missing[A.mongodb]:
     sys.exit(f"MongoDB refused to make: {missing[A.mongodb]}")
 rows, bad, cells, holes = {}, 0, 0, 0
-with multiprocessing.Pool(4) as pool:
+with multiprocessing.get_context("fork").Pool(4) as pool:   # forkserver, the default from Python 3.14, would import this file again
     for port, name, r in pool.imap_unordered(task, [(port, p) for port in {A.mongodb, A.ours} for p in people if p["name"] not in missing[port]], 4):
         rows[port, name] = r
 for port in {A.mongodb, A.ours}:
