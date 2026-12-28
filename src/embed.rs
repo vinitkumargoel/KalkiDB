@@ -146,6 +146,7 @@ extern "C" fn child() {
     crate::crew::forked();
     crate::fail::forked();
     crate::failpoint::forked();
+    crate::params::forked();
     crate::recent::forked();
     crate::server::forked();
     crate::status::forked();
@@ -618,4 +619,46 @@ impl Drop for Stack {
 /// The last lines of the log go to `f` from now on: warnings, and what was found when a database was opened after a crash.
 pub fn log_to(f: Option<Box<dyn Fn(&str) + Send>>) {
     server::hear(f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A fork while another thread reads the server's parameters must leave the new process able to change them.
+    #[test]
+    fn parameters_can_be_set_after_a_fork() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-fork-{}", std::process::id()));
+        // opening a database sets up what runs at a fork
+        let db = Database::open(&dir, Options::default()).unwrap();
+        crate::params::startup("ttlMonitorSleepSecs=60").unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let stuck = std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(Relaxed) {
+                        crate::params::given(); // holds the lock for reading
+                    }
+                });
+            }
+            let stuck = (0..500).any(|_| {
+                // SAFETY: the new process only writes one parameter, and ends without running anything else.
+                unsafe {
+                    let pid = libc::fork();
+                    if pid == 0 {
+                        libc::alarm(5);
+                        let ok = crate::params::startup("ttlMonitorSleepSecs=60").is_ok();
+                        libc::_exit(!ok as i32);
+                    }
+                    let mut status = 0;
+                    libc::waitpid(pid, &mut status, 0);
+                    !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0
+                }
+            });
+            stop.store(true, Relaxed);
+            stuck
+        });
+        db.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!stuck, "a new process could not set a parameter");
+    }
 }
