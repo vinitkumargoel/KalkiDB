@@ -515,8 +515,6 @@ pub struct Store {
     spent: usize,
     /// What is counted in USED.
     held: usize,
-    /// Another number each time that anything in the columns changes, and never 0.
-    turn: u64,
 }
 impl Drop for Store {
     fn drop(&mut self) {
@@ -558,8 +556,6 @@ impl Store {
     }
     /// Looks at up to `most` documents that have changed, or are new to the columns of these fields. False: there are more.
     fn follow(&mut self, d: &Data, log: &Log, paths: &[&str], mut most: usize) -> bool {
-        static TURNS: AtomicU64 = AtomicU64::new(1);
-        self.turn = TURNS.fetch_add(1, Relaxed);
         if self.lost(d) {
             self.clear();
         }
@@ -1552,6 +1548,14 @@ impl<'a> Field<'a> {
     pub fn value(&self, i: usize) -> V<'a> {
         self.0.value(i)
     }
+    /// Another one when the numbers of its values, or their bits, may stand for others than before.
+    pub fn id(&self) -> u64 {
+        match &self.0.body {
+            Body::Dict(d) => d.id,
+            Body::Num(n) => u64::MAX - n.t as u64,
+            Body::Hash(_) => 0,
+        }
+    }
     /// Its values are numbered, from 0 up to this.
     pub fn numbered(&self) -> Option<usize> {
         if let Body::Dict(d) = &self.0.body { Some(d.vals.len()) } else { None }
@@ -1606,9 +1610,6 @@ impl Store {
     }
     pub fn rows(&self) -> usize {
         self.rows
-    }
-    pub fn turn(&self) -> u64 {
-        self.turn
     }
     pub fn there(&self, i: usize) -> bool {
         i < self.rows && self.has(i)

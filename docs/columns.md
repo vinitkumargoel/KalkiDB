@@ -11,7 +11,7 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
 
 - `find` and `count` with a filter that no index serves, `updateMany` and `deleteMany` with one, and `$match` at the start of a pipeline
 - `$group`, `$count` and `$sortByCount` at the start of a pipeline or after such a `$match`, also when an index finds the documents and its keys alone decide which match.
-  Sums, averages, counts, minima and maxima read the columns instead of an index that finds more than about a thirtieth of the collection (an eighth, if its keys hold all that is asked for), unless there is a `hint`
+  Sums, averages, counts, minima and maxima read the columns instead of an index that finds more than about a thirtieth of the collection, unless there is a `hint`
 - a sort with a `limit`, by one field, or by one and then another
 - `distinct`
 

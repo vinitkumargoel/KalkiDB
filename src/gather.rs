@@ -198,6 +198,7 @@ struct Part<'a> {
 /// Numbers the combinations of the values of some fields.
 struct Kinds<'a> {
     parts: Vec<Part<'a>>,
+    like: Vec<Like>,
     /// Where what was worked out for each combination is.
     at: Vec<u32>,
     nums: Vec<u32>,
@@ -212,11 +213,15 @@ struct Kinds<'a> {
     /// A missing field is given as null.
     nulls: bool,
 }
+/// What a number of a field stands for, by: its column, the parts of time, how many numbers it has where others come before it, and
+/// whether it has one together with these.
+#[derive(PartialEq, Clone, Copy)]
+struct Like(u64, u64, usize, bool);
 /// What is known of combinations and does not refer to the columns: so that it need not be found out again for each part of the rows.
 #[derive(Default)]
 struct Memo {
-    /// Which state of the columns it is for.
-    turn: u64,
+    /// How the fields' values were numbered. As long as they still are, this holds, whatever was written meanwhile.
+    like: Vec<Like>,
     at: Vec<u32>,
     own: Vec<(Option<Numbers>, Option<Numbers>)>,
     vals: Vec<V<'static>>,
@@ -225,7 +230,7 @@ struct Memo {
     nulls: bool,
 }
 impl<'a> Kinds<'a> {
-    fn new(e: &Ex, s: &'a Store, old: Memo) -> Option<Kinds<'a>> {
+    fn new(e: &Ex, s: &'a Store, mut old: Memo) -> Option<Kinds<'a>> {
         let mut steps = HashMap::new();
         grains(e, &mut steps);
         let (mut parts, mut space) = (vec![], Some(1));
@@ -248,8 +253,14 @@ impl<'a> Kinds<'a> {
             parts.push(Part { pairs: (!parts.is_empty() && space.is_none()).then(Numbers::default), name, field, by, most });
         }
         let few = (s.rows() / 16 + BATCH).min(MANY);
-        if old.turn != s.turn() {
-            return Some(Kinds { at: vec![NEW; space.unwrap_or(0)], parts, nums: vec![], vals: vec![], bytes: 0, over: false, met: 0, few, nulls: old.nulls });
+        let like = |(i, p): (usize, &Part)| {
+            let time = if let By::Time(t) | By::Far(t, _) = &p.by { t.1 ^ t.2.rotate_left(32) } else { 0 };
+            Like(p.field.id(), time, p.most.filter(|_| i > 0).unwrap_or(0), p.pairs.is_some())
+        };
+        let like: Vec<Like> = parts.iter().enumerate().map(like).collect();
+        let at = space.unwrap_or(0);
+        if old.like != like {
+            return Some(Kinds { like, at: vec![NEW; at], parts, nums: vec![], vals: vec![], bytes: 0, over: false, met: 0, few, nulls: old.nulls });
         }
         for (p, (own, pairs)) in parts.iter_mut().zip(old.own) {
             match &mut p.by {
@@ -258,7 +269,9 @@ impl<'a> Kinds<'a> {
             }
             p.pairs = pairs;
         }
-        Some(Kinds { at: old.at, parts, nums: vec![], vals: old.vals, bytes: old.bytes, over: false, met: old.met, few, nulls: old.nulls })
+        // there may be new values
+        old.at.resize(old.at.len().max(at), NEW);
+        Some(Kinds { like, at: old.at, parts, nums: vec![], vals: old.vals, bytes: old.bytes, over: false, met: old.met, few, nulls: old.nulls })
     }
     /// Were so many met among these rows that there must be more than `few` in all?
     fn hopeless(&self, rows: usize) -> bool {
@@ -271,9 +284,9 @@ impl<'a> Kinds<'a> {
         let parts = self.parts.iter().map(|p| p.pairs.as_ref().map_or(0, own) + if let By::Own(n) | By::Far(_, n) = &p.by { own(n) } else { 0 });
         self.at.capacity() * 4 + self.vals.capacity() * std::mem::size_of::<V>() + self.bytes + parts.sum::<usize>()
     }
-    fn memo(self, s: &Store) -> Memo {
+    fn memo(self) -> Memo {
         let own = |by| if let By::Own(n) | By::Far(_, n) = by { Some(n) } else { None };
-        Memo { turn: s.turn(), at: self.at, own: self.parts.into_iter().map(|p| (own(p.by), p.pairs)).collect(), vals: self.vals, bytes: self.bytes, met: self.met, nulls: self.nulls }
+        Memo { like: self.like, at: self.at, own: self.parts.into_iter().map(|p| (own(p.by), p.pairs)).collect(), vals: self.vals, bytes: self.bytes, met: self.met, nulls: self.nulls }
     }
     /// Is it known from the start that there are too many for an expression?
     fn many(&self) -> bool {
@@ -626,6 +639,8 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
     };
     let bare = matches!(key, Key::Ex(Ex::Path(None, _)));
     let Some(mut kinds) = Kinds::new(ex, s, std::mem::take(&mut way.key)) else { return Ok(false) };
+    // (a column may have come to number its values in another way meanwhile)
+    kinds.met = kinds.met.max(g.list.len());
     if kinds.many() {
         return Ok(false);
     }
@@ -878,10 +893,10 @@ pub fn group(s: &Store, key: &Key, accs: &[AccDef], g: &mut Groups, way: &mut Wa
             Beside::Wholes(_, t) | Beside::Ranks(_, _, t) => t.into_iter().enumerate().try_for_each(|(i, r)| feed(i, r.1))?,
         }
     }
-    way.key = kinds.memo(s);
+    way.key = kinds.memo();
     for (m, f) in way.args.iter_mut().zip(from) {
         if let From::Table(k) = f {
-            *m = k.memo(s);
+            *m = k.memo();
         }
     }
     work::check()?;
