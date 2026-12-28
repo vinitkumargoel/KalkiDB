@@ -2022,7 +2022,7 @@ impl Cursor {
     }
     /// How many documents it will give, when columns can tell. None: nothing has been read yet.
     pub fn reckon(&self, db: &Db, run: &mut Run) -> Res<Option<i64>> {
-        if matches!(self.q.filter, M::True) || cols::parted(&self.q.filter) || self.places(run)?.is_none() || self.gone(run) {
+        if matches!(self.q.filter, M::True) || cols::parted(&self.q.filter) || cols::fickle(&self.q.filter) || self.places(run)?.is_none() || self.gone(run) {
             return Ok(None);
         }
         let mut names = vec![];
@@ -2106,7 +2106,7 @@ impl Cursor {
     pub fn different(&self, db: &Db, run: &mut Run, path: &str, f: &mut dyn FnMut(&El) -> Res<bool>) -> Res<bool> {
         let mut names = vec![path.to_string()];
         cols::fields(&self.q.filter, &mut names);
-        if cols::parted(&self.q.filter) || self.places(run)?.is_none() || !cols::prepare(&self.c, &db.log, &names, true, Reads::All, run)? {
+        if cols::parted(&self.q.filter) || cols::fickle(&self.q.filter) || self.places(run)?.is_none() || !cols::prepare(&self.c, &db.log, &names, true, Reads::All, run)? {
             return Ok(false);
         }
         let looked = run.docs;
@@ -2127,9 +2127,7 @@ impl Cursor {
         let n = self.c.look()?.ids.len();
         // with two arrays among the other fields there may be an error to report
         let unsure = rest.iter().filter(|(p, _)| p.s != "_id").count() > 1;
-        // what is by chance must be asked once
-        let chance = self.q.filter.any(&|m| matches!(m, M::Sample(_) | M::Where(_)) || matches!(m, M::Expr(e) if !crate::gather::steady(e)));
-        if !fresh || unsure || chance || cols::parted(&self.q.filter) || top > n / 8 || self.tells() || self.q.filter.near().is_some() {
+        if !fresh || unsure || cols::fickle(&self.q.filter) || cols::parted(&self.q.filter) || top > n / 8 || self.tells() || self.q.filter.near().is_some() {
             return Ok(None);
         }
         let mut names = vec![first.s.clone()];

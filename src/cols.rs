@@ -389,6 +389,8 @@ enum Body {
 struct Column {
     path: Path,
     rows: usize,
+    /// Has it ever had all rows? Then queries use it, and it is not one in the making.
+    made: bool,
     body: Body,
     /// Rows of which only the document can tell.
     odd: usize,
@@ -643,6 +645,7 @@ impl Store {
         }
         ids.marks.upto.store(self.rows as u32, Relaxed);
         self.tally();
+        self.cols.iter_mut().filter(|c| c.rows == n).for_each(|c| c.made = true);
         self.cols.iter().filter(|c| wanted(c)).all(|c| c.rows == n)
     }
     /// Drops columns that can't tell most of their rows, as when a field lies inside arrays: to ask them first only takes time.
@@ -747,6 +750,15 @@ pub fn parted(m: &M) -> bool {
         M::And(v) => v.iter().any(parted),
         _ => false,
     }
+}
+/// May it say something else when a document is asked again? Columns can turn out not to do after a part of the documents was
+/// asked, and then all are asked anew.
+pub fn fickle(m: &M) -> bool {
+    m.any(&|m| match m {
+        M::Sample(_) | M::Where(_) => true,
+        M::Expr(e) => !crate::gather::steady(e),
+        _ => false,
+    })
 }
 /// The fields that a filter asks something of.
 pub fn fields(m: &M, out: &mut Vec<String>) {
@@ -859,7 +871,7 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, reads: Reads, 
             for p in &names {
                 if s.col(p).is_none() {
                     s.heat.remove(*p);
-                    s.cols.push(Column { path: Path::new(p), rows: 0, body: Body::Dict(Dict::new()), odd: 0, used: AtomicU64::new(now) });
+                    s.cols.push(Column { path: Path::new(p), rows: 0, made: false, body: Body::Dict(Dict::new()), odd: 0, used: AtomicU64::new(now) });
                 }
             }
         }
@@ -919,10 +931,9 @@ pub fn prepare(c: &Coll, log: &Log, paths: &[String], must: bool, reads: Reads, 
             if held().0 > held().1 && !s.yield_some(&names, 0) {
                 FULL.store(seconds(), Relaxed);
                 // the ones that were still in the making
-                let new: Vec<String> = s.cols.iter().filter(|c| c.rows < s.rows).map(|c| c.path.s.clone()).collect();
+                let new: Vec<String> = s.cols.iter().filter(|c| !c.made).map(|c| c.path.s.clone()).collect();
                 new.iter().for_each(|p| s.heat.entry(p.clone()).or_default().1 = seconds() + 60);
-                let rows = s.rows;
-                s.cols.retain(|c| c.rows == rows);
+                s.cols.retain(|c| c.made);
                 s.tally();
                 return Ok(false);
             }
@@ -1760,7 +1771,7 @@ mod tests {
             |r| V::array(vec![V::f64(r)]),
         ];
         for round in 0..60 {
-            let mut c = Column { path: Path::new("a"), rows: 0, body: Body::Dict(Dict::new()), odd: 0, used: AtomicU64::new(0) };
+            let mut c = Column { path: Path::new("a"), rows: 0, made: false, body: Body::Dict(Dict::new()), odd: 0, used: AtomicU64::new(0) };
             let (n, own, other) = ((random() * 9000.0) as usize + 1, kinds[round % 8], kinds[(random() * 8.0) as usize]);
             let mut rows: Vec<Option<Vec<u8>>> = vec![];
             for i in 0..n + n / 2 {

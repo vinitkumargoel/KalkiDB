@@ -59,13 +59,15 @@ def the_second_query(c, t):
         before = status(c)["columnBytes"]; q(); once = status(c)["columnBytes"]; q(); twice = status(c)["columnBytes"]
         assert once == before < twice, (before, once, twice)
 
-@rule("--columnMemory", "1")
+@rule("--columnMemory", "2")
 def columns_in_use_stay(c, t):
     """One that doesn't fit takes no room from another that is in use."""
     fill(t, 260000, lambda i: {"_id": i, "a": i % 50, "b": i})
     for _ in range(3): t.count_documents({"a": 1})
     held = status(c)["columnBytes"]
-    for _ in range(4): t.count_documents({"b": 1}); assert status(c)["columnBytes"] >= held; reads(c, lambda: t.count_documents({"a": 1}))
+    for i in range(4):
+        t.count_documents({"b": 1}); assert status(c)["columnBytes"] >= held; reads(c, lambda: t.count_documents({"a": 1}))
+        t.insert_one({"_id": 260000 + i, "a": 1, "b": 1}) # so that it lacks a row
 
 @rule()
 def one_that_is_not_finished(c, t):
@@ -112,6 +114,10 @@ def chance_is_asked_once(c, t):
     fill(t, 50000, lambda i: {"_id": i, "a": i % 50, "b": i})
     for f in [{"a": 3, "$sampleRate": 0.5}, {"a": 3, "$expr": {"$lt": [{"$rand": {}}, 0.5]}}]:
         for _ in range(5): assert len(list(t.find(f).sort("b", 1).limit(300))) == 300
+    t.delete_many({}); fill(t, 100000, lambda i: {"_id": i, "a": 1 if i % 10 == 0 else [2], "b": i})
+    for _ in range(3): t.distinct("b", {"a": 1})
+    l = [n for _ in range(6) for n in t.distinct("b", {"a": 1, "$sampleRate": 0.5})]
+    for k in range(4): assert 0.45 < sum(k * 25000 <= n < (k + 1) * 25000 for n in l) / 15000 < 0.55, k
 
 @rule()
 def new_texts_meanwhile(c, t):

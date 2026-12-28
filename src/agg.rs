@@ -1475,7 +1475,7 @@ fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<Option<Crew>
 /// the end, nothing has happened.
 fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
     let Some(Op { s: Stage::Group(key, accs), w: Work::Groups(g), mem, .. }) = pipe.ops.first_mut() else { return Ok(()) };
-    let Some(mut names) = gather::fields(key, accs).filter(|_| g.list.is_empty() && env.run.view.is_none() && !crate::cols::parted(&cu.q.filter)) else { return Ok(()) };
+    let Some(mut names) = gather::fields(key, accs).filter(|_| g.list.is_empty() && env.run.view.is_none() && !crate::cols::parted(&cu.q.filter) && !crate::cols::fickle(&cu.q.filter)) else { return Ok(()) };
     if crate::cols::off() {
         return Ok(());
     }
