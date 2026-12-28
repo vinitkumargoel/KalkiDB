@@ -103,6 +103,10 @@ def ask(c, e, how, more, o):
         if how == "late": return sorted(ids(c.aggregate([{"$sort": {"n": 1}}, {"$addFields": {"q": 1}}, {"$match": f}], **o)))
         if how == "lookup": return [encode(d) for d in c.database.o.aggregate([{"$lookup": {"from": c.name, "let": {"v": "$a", "left_0": "$b"}, "pipeline": [{"$match": f}, {"$sort": {"_id": 1}}, {"$project": {"_id": 1}}], "as": "j"}}, {"$sort": {"_id": 1}}], **o)]
         if how == "change": return sorted(ids(c.find({"mark": mark}, {"_id": 1}, session=s))), c.update_many(f, {"$set": {"mark": mark}}, **o).matched_count, sorted(ids(c.find({"mark": mark}, {"_id": 1}, session=s)))
+        if how == "delete":
+            if s is None: return c.count_documents(f, **o)  # only in a transaction, which is taken back
+            had = ids(c.find({}, {"_id": 1}, session=s)); k = c.delete_many(f, **o).deleted_count
+            return k, sorted(set(had) - set(ids(c.find({}, {"_id": 1}, session=s))))
         if how == "place": return c.update_many({"$and": [f, {"c": {"$gte": 0}}]}, {"$set": {"c.$": 1}}, **o).matched_count
         if how == "modify": return ids([c.find_one_and_update(f, {"$inc": {"hits": 1}}, projection={"_id": 1}, sort=[("n", 1), ("_id", 1)], **o) or {}])
     except OperationFailure as x:
@@ -164,18 +168,18 @@ while time.time() < end:
             k = R.random()
             e = prisma() if k < 0.45 else odd() if k < 0.85 else {"$and": [cursor(order, lambda f: {"$literal": v[f]}), *([scalar()] if R.random() < 0.3 else [])]} if (v := {f: value() for f, _ in order}) else 0
             more = [R.choice([{"n": 1}, {"a": {"$ne": 1}}, {"b": {"$gte": 1}}, {"$or": [{"a": 1}, {"b": None}]}])] if R.random() < 0.2 else []
-            how = R.choice(["find", "whole", "sort", "sort", "page", "page", "count", "group", "distinct", "late", "lookup", "lookup", "change", "place", "modify"])
+            how = R.choice(["find", "whole", "sort", "sort", "page", "page", "count", "group", "distinct", "late", "lookup", "lookup", "change", "delete", "place", "modify"])
             if how == "lookup": e = with_var(e) if R.random() < 0.7 else {"$and": [{"$eq": ["$" + path(), "$$left_0"]}, *([{"$eq": ["$" + path(), "$$v"]}] if R.random() < 0.3 else [])]}
             o = {"collation": {"locale": "en", "strength": 2}} if R.random() < 0.15 else {}
             def both(c, **x): return ask(c, bare(e), how, more, {**o, **x}), ask(c, e, how, more, {**o, **x})
-            if busy or how in ("change", "place", "modify"):
+            if busy or how in ("change", "delete", "place", "modify"):
                 if not member: continue
                 with us.start_session() as s:
                     try:
                         s.start_transaction(read_concern=pymongo.read_concern.ReadConcern("snapshot"))
                         want = ask(c, bare(e), how, more, {**o, "session": s})
-                        if how in ("change", "place", "modify") or isinstance(want, str): s.abort_transaction(); s.start_transaction(read_concern=pymongo.read_concern.ReadConcern("snapshot"))
-                        if busy and how in ("change", "place", "modify"): s.abort_transaction(); continue
+                        if how in ("change", "delete", "place", "modify") or isinstance(want, str): s.abort_transaction(); s.start_transaction(read_concern=pymongo.read_concern.ReadConcern("snapshot"))
+                        if busy and how in ("change", "delete", "place", "modify"): s.abort_transaction(); continue
                         got = ask(c, e, how, more, {**o, "session": s})
                         if s.in_transaction: s.abort_transaction()
                     except OperationFailure: continue
