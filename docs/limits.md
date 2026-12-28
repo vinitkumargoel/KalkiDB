@@ -97,6 +97,7 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
 
 - **The dashboard** shows one server. It has no alerts, no restore button and no view across a cluster, and forgets its history when the server
   restarts. [dashboard.md](dashboard.md) says what it keeps.
+- **AI agents** need a key in a header (no OAuth yet), and can't use sharded clusters. [mcp.md](mcp.md) has the rest.
 - **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,
   `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.
 - **Names of collections:** a user who may list databases or collections, but not read them, can also use `$listCatalog` and `$listClusterCatalog`, for which MongoDB

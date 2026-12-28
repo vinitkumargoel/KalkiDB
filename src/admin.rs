@@ -1312,6 +1312,8 @@ pub fn may_rename(cx: &mut Cx) -> Res<()> {
     let split = |n: &str| n.split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
     let ((fd, fc), (td, tc)) = (split(cx.arg.as_str().unwrap_or("")), split(opt_str(cx.body, "to").unwrap_or("")));
     let replace = opt_bool(cx.body, "dropTarget", false);
+    cx.untouched(&format!("{fd}.{fc}"))?;
+    cx.untouched(&format!("{td}.{tc}"))?;
     if fd == td && cx.may(&On::Db(&fd), "renameCollectionSameDB") {
         // it must not turn a collection the user cannot read into one that they can
         if !cx.may(&On::Ns(&fd, &fc), "find") && cx.may(&On::Ns(&td, &tc), "find") {

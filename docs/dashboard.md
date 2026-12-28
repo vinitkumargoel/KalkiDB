@@ -10,6 +10,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster and [what they waited for](slow.md) |
 | Connections | which programs are connected, and what runs now, with a way to stop it |
 | Users | users, roles and passwords |
+| Agents | AI agents: what each may see and change, its key, its limits, what waits for your approval, and [what it did and changed](mcp.md) |
 | Replication | the members of a replica set and how far behind they are |
 | Server | settings, disk, certificate, the log, and the commands for a backup |
 
