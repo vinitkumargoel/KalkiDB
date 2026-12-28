@@ -30,8 +30,8 @@ async function api(path, doc = {}, asMaps) {
 }
 const answered = r => { if (r.ok) return r; throw new Refused(r.errmsg, r.code) };
 /** Runs a command that a person asked for. Documents in a cursor's batch come back as Maps. */
-const cmd = async (db, command) => {
-  const r = answered(await api("command", { ...command, $db: db }, ["firstBatch"]));
+const cmd = async (db, command, path = "command") => {
+  const r = answered(await api(path, { ...command, $db: db }, ["firstBatch"]));
   if (r.writeErrors?.length) throw new Refused(r.writeErrors[0].errmsg, r.writeErrors[0].code);
   if (r.writeConcernError) throw new Refused(r.writeConcernError.errmsg, r.writeConcernError.code);
   return r;
@@ -49,7 +49,7 @@ const explained = e => e.code === 13 ? "Your user may not see this. A user with 
 let ME = {};
 /** What the screens show. `from` holds how many documents to skip for each page after the first, up to the one shown. */
 const S = { db: "", coll: "", tab: "documents", filter: "", sort: "", from: [], range: "live", paused: false, pipe: '[\n  { $match: {  } },\n  { $limit: 20 }\n]', log: "" };
-/** What came from the server. */
+/** What came from the server. D.rows is for the table alone, as long values in it are cut; D.doc is the document that is open, whole. */
 const D = { dbs: [], colls: {}, open: new Set(), live: [], past: {}, ops: [], conns: [], hot: null, slow: [], building: new Set() };
 const ns = () => `${S.db}.${S.coll}`;
 const refs = a => { const i = a.indexOf("."); return [a.slice(0, i), a.slice(i + 1)] };
@@ -238,9 +238,23 @@ async function loadColls(db) {
   if (!plain.length) return;
   const counts = await may(list(db, { aggregate: plain[0].name, pipeline: [...count, ...plain.slice(1).map(c => ({ $unionWith: { coll: c.name, pipeline: count } }))], cursor: { batchSize: 100 } }));
   for (const n of counts || []) { const c = all.find(c => c.name === refs(n.ns)[1]); if (c) c.count = n.count }
+  D.colls[db] = [...all]; // another array, by which patch() sees that the counts have come
 }
 const kindOf = () => D.colls[S.db]?.find(c => c.name === S.coll)?.type || "collection";
 const planOf = (p, o = []) => { if (p && typeof p === "object") { if (p.stage) o.push(p); Object.values(p).forEach(x => planOf(x, o)) } return o };
+/** How many values a list has, which is all that a table shows of it. */
+class Items { constructor(n) { this.n = n } }
+/** A page of documents, of which the server sends no more than the table shows. Those that their _id wouldn't find again come whole. */
+async function glance(db, find, whole) {
+  const all = () => cmd(db, find).then(r => ({ ...r, whole: true }));
+  if (whole) return all();
+  const r = await cmd(db, find, "glance"), rows = r.cursor.firstBatch;
+  if (rows.some(d => d.twice || !d.has("_id"))) { hangUp(db, find, r); return all() }
+  for (const d of rows) for (const [k, v] of d) if (Array.isArray(v) && k !== "_id") d.set(k, new Items(v[0]));
+  return r;
+}
+/** Closes the cursor that a find has left open. */
+const hangUp = (db, find, r) => { if (Number(r.cursor.id)) may(cmd(db, { killCursors: find.find, cursors: [r.cursor.id] })) };
 let asking = 0; // counts the loads of a collection, so that a late answer to an earlier one changes nothing
 const LOAD = {
   documents: async (mine, sizes) => {
@@ -249,12 +263,12 @@ const LOAD = {
     try { filter = parseDoc(S.filter, "A filter"); sort = parseDoc(S.sort, "A sort order") } catch (e) { D.wrong = `Can't read the filter or sort. ${e.message}`; return }
     const find = { find: S.coll, filter, sort, skip: S.from.at(-1) || 0, limit: 21, maxTimeMS: READ_TIME }, asked = filter.size + sort.size, db = S.db;
     // large documents fill a reply before it has 21 of them: the cursor then stays open, which tells that there are more
-    const found = cmd(db, find).then(r => { if (Number(r.cursor.id)) may(cmd(db, { killCursors: find.find, cursors: [r.cursor.id] })); return r });
+    const found = glance(db, find, kindOf() !== "collection").then(r => { hangUp(db, find, r); return r });
     try {
       // the rows wait for the sizes, so that they are drawn as soon as they can be clicked
       const [r, plan] = await Promise.all([found, asked ? may(look(db, { explain: find, verbosity: "queryPlanner" })) : null, sizes]);
       if (mine !== asking) return;
-      D.rows = r.cursor.firstBatch;
+      D.rows = r.cursor.firstBatch; D.whole = !!r.whole;
       D.next = D.rows.length > 20 || Number(r.cursor.id) ? find.skip + Math.min(20, D.rows.length) : 0; // where the next page starts
       D.plan = planOf(plan?.queryPlanner?.winningPlan);
     } catch (e) { if (e.code === "gone") throw e; if (mine !== asking) return; D.wrong = e.code === 50 ? `This took longer than ${READ_TIME / 1000} seconds and was stopped. An index on the fields of the filter makes it faster.` : e.message }
@@ -370,12 +384,47 @@ function replication() {
 function collections() {
   const top = head("Collections", "", btn("newcoll", "New collection"));
   if (!S.db) return top + `<p>There are no collections yet. Programs create them by adding documents, or add one here.</p>`;
-  const pick = `<label class="pick">Collection<select data-pick>${D.dbs.map(d => `<optgroup label="${esc(d)}">${(D.colls[d] || []).map(c => `<option value="${esc(d + "." + c.name)}" ${d + "." + c.name === ns() ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</optgroup>`).join("")}</select></label>`;
-  const tree = `<nav class="tree" aria-label="Collections">${D.dbs.map(d => `<div><h3><button type="button" data-act="db" data-arg="${esc(d)}" aria-expanded="${D.open.has(d)}"><span>${esc(d)}</span></button></h3>${D.open.has(d) ? (D.colls[d] || []).map(c => `<button type="button" data-act="open" data-arg="${esc(d + "." + c.name)}" title="${esc(c.name)}" ${d + "." + c.name === ns() ? 'aria-current="true"' : ""}><span>${esc(c.name)}</span><span>${c.type === "view" ? "view" : c.count != null ? short(Number(c.count)) : ""}</span></button>`).join("") : ""}</div>`).join("")}</nav>`;
-  if (!S.coll) return `${top}${pick}<div class="browse">${tree}<p class="help">${esc(S.db)} has no collection that your user may see.</p></div>`;
+  return `${top}<label class="pick">Collection<select data-pick>${D.dbs.map(LIST.pick).join("")}</select></label><div class="browse"><nav class="tree" aria-label="Collections">${D.dbs.map(LIST.tree).join("")}</nav>${collection()}</div>`;
+}
+const sizeOf = c => c.type === "view" ? "view" : c.count != null ? short(Number(c.count)) : "";
+/** The collections of a database, for a narrow window and for a wide one. */
+const LIST = {
+  pick: d => `<optgroup label="${esc(d)}">${(D.colls[d] || []).map(c => `<option value="${esc(d + "." + c.name)}">${esc(c.name)}</option>`).join("")}</optgroup>`,
+  tree: d => `<div><h3><button type="button" data-act="db" data-arg="${esc(d)}" aria-expanded="${D.open.has(d)}"><span>${esc(d)}</span></button></h3>${D.open.has(d) ? (D.colls[d] || []).map(c => `<button type="button" data-act="open" data-arg="${esc(d + "." + c.name)}" title="${esc(c.name)}"><span>${esc(c.name)}</span><span>${sizeOf(c)}</span></button>`).join("") : ""}</div>`,
+};
+/** What the lists on the page were made from: loadColls() makes a new array each time. */
+let listed = [];
+/** Marks the collection that is open in both lists, and says how many documents it has by now. */
+function mark() {
+  const at = ns(), c = D.colls[S.db]?.find(c => c.name === S.coll), pick = $("[data-pick]"), b = $(`.tree [data-act=open][data-arg="${CSS.escape(at)}"]`);
+  listed = D.dbs.map(d => [d, D.colls[d], D.open.has(d)]);
+  if (!pick) return;
+  $(".tree [aria-current]")?.removeAttribute("aria-current");
+  b?.setAttribute("aria-current", "true");
+  if (b && c) b.lastElementChild.textContent = sizeOf(c);
+  pick.value = at;
+  if (pick.selectedIndex < 0) pick.selectedIndex = 0;
+}
+/** Draws the screen of collections again without making lists anew that are as they were: there can be thousands of names in them. False: it can't. */
+function patch() {
+  const pick = $("[data-pick]"), tree = $(".tree");
+  if (!pick || !S.db || D.dbs.length !== listed.length || D.dbs.some((d, i) => d !== listed[i][0])) return false;
+  D.dbs.forEach((d, i) => {
+    const [, colls, open] = listed[i], other = colls !== D.colls[d];
+    if (other) pick.children[i].outerHTML = LIST.pick(d);
+    if (open !== D.open.has(d) || other && open) tree.children[i].outerHTML = LIST.tree(d);
+  });
+  $(".browse").lastElementChild.outerHTML = collection();
+  finish($(".browse").lastElementChild);
+  mark();
+  return true;
+}
+/** The part of the screen that belongs to the open collection. */
+function collection() {
+  if (!S.coll) return `<p class="help">${esc(S.db)} has no collection that your user may see.</p>`;
   const c = D.stats, view = kindOf() === "view", tabs = { documents: "Documents", pipeline: "Pipeline", ...view ? {} : { indexes: c ? `Indexes (${c.nindexes})` : "Indexes" }, details: "Details" };
-  return `${top}${pick}<div class="browse">${tree}<div class="col"><div><h2>${esc(ns())}</h2><p class="help">${view ? "A view: a pipeline over another collection" : c ? `${many(c.count ?? 0, "document")} · ${size(c.size)} of data · ${size(c.totalIndexSize)} of indexes` : ""}</p></div>
-<div class="tabs" role="tablist">${Object.entries(tabs).map(([k, t]) => `<button type="button" role="tab" data-act="tab" data-arg="${k}" aria-selected="${S.tab === k}">${t}</button>`).join("")}</div>${T[S.tab](c)}</div></div>`;
+  return `<div class="col"><div><h2>${esc(ns())}</h2><p class="help">${view ? "A view: a pipeline over another collection" : c ? `${many(c.count ?? 0, "document")} · ${size(c.size)} of data · ${size(c.totalIndexSize)} of indexes` : ""}</p></div>
+<div class="tabs" role="tablist">${Object.entries(tabs).map(([k, t]) => `<button type="button" role="tab" data-act="tab" data-arg="${k}" aria-selected="${S.tab === k}">${t}</button>`).join("")}</div>${T[S.tab](c)}</div>`;
 }
 const T = {
   documents: c => {
@@ -405,7 +454,7 @@ const cell = v => {
   if (v === undefined) return "";
   if (v instanceof Id) return `<span class="mono" title="${v.hex}">…${v.hex.slice(-8)}</span>`;
   if (v instanceof Date) return `<span title="${v.toISOString()}">${v.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>`;
-  if (Array.isArray(v)) return `<span class="help">${many(v.length, "item")}</span>`;
+  if (Array.isArray(v) || v instanceof Items) return `<span class="help">${many(v.n ?? v.length, "item")}</span>`;
   if (typeof v === "string") return esc(v.slice(0, 200));
   if (v instanceof Double || v instanceof Decimal) return esc(v.text ?? show(v));
   return typeof v === "object" && v ? `<span class="mono">${esc(show(v).slice(0, 200))}</span>` : esc(String(v));
@@ -422,14 +471,24 @@ const NAV = { overview: "Overview", collections: "Collections", "slow-queries": 
 const inside = () => ME.auth === false || !!ME.user;
 const where = () => V[location.hash.slice(1)] ? location.hash.slice(1) : "overview";
 let turn = 0;
+/** The links beside the screen that is drawn. */
+let drawn = "";
 function draw(keep = true) {
   const app = $("#app"), y = scrollY, w = where();
   closeSide();
   if (!inside()) { document.title = "Sign in · KalkiDB"; app.innerHTML = ME.auth ? door() : `<main>${alert(esc(ME.failed || "Loading."), ME.failed ? "bad" : "info")}</main>`; return }
   document.title = `${NAV[w]} · KalkiDB`;
+  const links = Object.entries(NAV).map(([k, t]) => `<a href="#${k}" ${k === w ? 'aria-current="page"' : ""}>${t}${k === "slow-queries" && missing().length ? `<span>${missing().length}</span>` : ""}</a>`).join("");
+  if (w === "collections" && D.shown === w && !D.fail && drawn === links && patch()) {
+    const menu = $("#menu");
+    if (menu.ariaExpanded === "true") ACT.menu("", menu);
+    return scrollTo(0, keep ? y : 0);
+  }
+  drawn = links;
   const body = D.fail ? head(NAV[w]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : head(NAV[w], "Loading.");
-  app.innerHTML = `<div class="shell"><header class="nav"><div><img src="logo.svg" alt="KalkiDB"><button type="button" id="menu" data-act="menu" aria-expanded="false">Menu</button><nav class="links" aria-label="Main">${Object.entries(NAV).map(([k, t]) => `<a href="#${k}" ${k === w ? 'aria-current="page"' : ""}>${t}${k === "slow-queries" && missing().length ? `<span>${missing().length}</span>` : ""}</a>`).join("")}</nav><div class="who">${ME.auth ? `<span>Signed in as <b>${esc(ME.user)}</b></span>${btn("signout", "Sign out", "link")}` : "<span>No sign-in required</span>"}</div></div></header><main>${body}</main></div>`;
+  app.innerHTML = `<div class="shell"><header class="nav"><div><img src="logo.svg" alt="KalkiDB"><button type="button" id="menu" data-act="menu" aria-expanded="false">Menu</button><nav class="links" aria-label="Main">${links}</nav><div class="who">${ME.auth ? `<span>Signed in as <b>${esc(ME.user)}</b></span>${btn("signout", "Sign out", "link")}` : "<span>No sign-in required</span>"}</div></div></header><main>${body}</main></div>`;
   finish(app);
+  mark();
   scrollTo(0, keep ? y : 0);
 }
 /** Gets what the screen needs, then draws it, unless the person has gone on meanwhile. */
@@ -454,7 +513,7 @@ function ask(title, body, yes, done, cls = "main") {
 }
 const sure = (title, text, name, yes, done) => ask(title, `<p>${text}</p><label>Type <b>${esc(name)}</b> to confirm<input name="name" autocomplete="off"></label>`, yes, f => { if (f.get("name") !== name) throw Error(`That is not ${name}.`); return done() }, "danger");
 function openSide(title, body, from) { back = document.activeElement; $("tr.on")?.classList.remove("on"); from?.classList.add("on"); side.innerHTML = `<div class="head"><h2>${title}</h2>${btn("close", "Close", "small")}</div>${body}`; side.hidden = false; side.scrollTop = 0; $("button", side).focus() }
-function closeSide() { if (!side.hidden) { side.hidden = true; $("tr.on")?.classList.remove("on"); if (back?.isConnected) back.focus() } }
+function closeSide() { D.doc = null; if (!side.hidden) { side.hidden = true; $("tr.on")?.classList.remove("on"); if (back?.isConnected) back.focus() } }
 /** Waits for something a form started, and says below its fields what went wrong. */
 async function submit(form, work) {
   const button = $("button:not([type=button])", form), err = $(".err", form);
@@ -491,24 +550,33 @@ const ACT = {
     if (o) ask("Stop this operation?", `<pre>${esc(opText(o).slice(0, 2000))}</pre><p>${esc(o.appName || "The program")} gets an error for it. Nothing it has already written is undone.</p>`, "Stop operation", async () => { await cmd("admin", { killOp: 1, op: o.opid }); await pollOps(); draw(); say("Operation stopped.") });
   },
 
-  doc: (a, tr) => {
-    const d = D.rows[a], fixed = kindOf() !== "collection" || d.twice || !d.has("_id");
-    openSide("Document", `<label>${esc(ns())}<textarea id="doc" rows="18" spellcheck="false" ${fixed ? "readonly" : ""}>${esc(show(d, true))}</textarea></label><p class="err" role="alert" hidden></p><div class="row">${fixed ? "" : btn("save", "Save changes", "main", a)}${btn("copydoc", "Copy")}${fixed ? "" : btn("deldoc", "Delete document", "danger", a)}</div>${fixed ? `<p class="help">${d.twice ? "Two fields of this document have the same name, so it can't be changed here." : "Documents can't be changed here."}</p>` : ""}`, tr);
+  doc: async (a, tr) => {
+    const row = D.rows[a], whole = D.whole, find = { find: S.coll, filter: same(row), limit: 1, maxTimeMS: READ_TIME }, mine = D.doc = { db: S.db, coll: S.coll }; // until the document is here, there is nothing to save
+    let d = row;
+    if (!whole) {
+      openSide("Document", '<p class="help">Loading.</p>', tr);
+      try { d = (await cmd(S.db, find)).cursor.firstBatch[0] } catch (e) { if (mine === D.doc) $(".help", side).outerHTML = alert(esc(e.message)); return }
+      if (mine !== D.doc) return; // closed, or another one is open
+      if (!d) return void ($(".help", side).outerHTML = alert("Someone has deleted this document meanwhile."));
+    }
+    mine.whole = d;
+    const fixed = kindOf() !== "collection" || d.twice || !d.has("_id"), body = `<label>${esc(ns())}<textarea id="doc" rows="18" spellcheck="false" ${fixed ? "readonly" : ""}>${esc(show(d, true))}</textarea></label><p class="err" role="alert" hidden></p><div class="row">${fixed ? "" : btn("save", "Save changes", "main")}${btn("copydoc", "Copy")}${fixed ? "" : btn("deldoc", "Delete document", "danger")}</div>${fixed ? `<p class="help">${d.twice ? "Two fields of this document have the same name, so it can't be changed here." : "Documents can't be changed here."}</p>` : ""}`;
+    if (whole) openSide("Document", body, tr); else $(".help", side).outerHTML = body;
   },
   copydoc: () => ACT.copy($("#doc").value),
   save: async (a, b) => {
-    const old = D.rows[a], err = $(".err", side);
+    const { whole: old, db, coll } = D.doc, err = $(".err", side);
     b.disabled = true;
     try {
       const d = parseDoc($("#doc").value);
       if (!d.has("_id")) d.set("_id", old.get("_id")); else if (show(d.get("_id")) !== show(old.get("_id"))) throw Error("The _id of a document can't be changed.");
       // only if it is still what the person has seen
-      const r = await cmd(S.db, { update: S.coll, updates: [{ q: { ...same(old), $expr: { $eq: ["$$ROOT", { $literal: old }] } }, u: d }] });
+      const r = await cmd(db, { update: coll, updates: [{ q: { ...same(old), $expr: { $eq: ["$$ROOT", { $literal: old }] } }, u: d }] });
       if (!r.n) throw Error("Someone else has changed or deleted this document meanwhile. Copy your text, close this and look again.");
       await part(); say("Document saved.");
     } catch (e) { err.textContent = e.message; err.hidden = false } finally { b.disabled = false }
   },
-  deldoc: a => ask("Delete this document?", `<pre>${esc(show(D.rows[a].get("_id")))}</pre><p>This can't be undone.</p>`, "Delete document", async () => { const r = await cmd(S.db, { delete: S.coll, deletes: [{ q: same(D.rows[a]), limit: 1 }] }); await part(); say(r.n ? "Document deleted." : "It had been deleted already.") }, "danger"),
+  deldoc: (a, b, { whole: d, db, coll } = D.doc) => ask("Delete this document?", `<pre>${esc(show(d.get("_id")))}</pre><p>This can't be undone.</p>`, "Delete document", async () => { const r = await cmd(db, { delete: coll, deletes: [{ q: same(d), limit: 1 }] }); await part(); say(r.n ? "Document deleted." : "It had been deleted already.") }, "danger"),
   insert: () => ask(`Add a document to ${esc(S.coll)}`, `<label>Document<textarea name="doc" rows="8" spellcheck="false">{\n  \n}</textarea></label><p class="help">Leave out _id to get a new one.</p>`, "Add document", async f => { const d = parseDoc(f.get("doc")); if (!d.has("_id")) d.set("_id", newId()); await cmd(S.db, { insert: S.coll, documents: [new Map([["_id", d.get("_id")], ...d])] }); await part(); say("Document added.") }),
   newcoll: () => ask("New collection", `<label>Database<input name="db" list="dbs" value="${esc(S.db)}" autocomplete="off" required><datalist id="dbs">${D.dbs.map(d => `<option>${esc(d)}</option>`).join("")}</datalist></label><label>Collection<input name="coll" autocomplete="off" required></label><p class="help">A new database appears with its first collection.</p>`, "Create collection", async f => {
     const db = f.get("db").trim(), coll = f.get("coll").trim();

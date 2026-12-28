@@ -536,13 +536,14 @@ impl Ask<'_> {
             })
         };
         match &r.path[..] {
-            "/api/command" | "/api/look" => {
+            "/api/command" | "/api/glance" | "/api/look" => {
                 // what the page asks for by itself is not counted: who watches the numbers wants to see those of others
                 let stats = if r.path == "/api/look" { Default::default() } else { srv.thread_stats() };
                 let o = run(srv, &mut self.session(), &stats, body);
                 if r.path != "/api/look" {
                     srv.retire(&stats);
                 }
+                let o = if r.path == "/api/glance" { o.map(|o| glances(&o)) } else { o };
                 o.map_or_else(|| refuse("400 Bad Request", "The server can't read this command."), |o| answer(BSON, o))
             }
             "/api/now" => own("serverStatus", recent::now),
@@ -681,6 +682,87 @@ fn run(srv: &Server, sess: &mut Session, stats: &status::Stats, body: &[u8]) -> 
         return Some(o.split_off(HEAD));
     }
 }
+/// A table shows this much of a value.
+const SHOWN: usize = 200;
+/// So many bytes of a value are more than that as text: the page counts in UTF-16, of which a character of three bytes is one unit, and
+/// the ends of what is nested come after it. A number in a list takes nine bytes and makes at least three characters.
+const ENOUGH: usize = 2500;
+/// The reply to a find, with no more of each document than a table shows: long values are cut, and a list is only its length. The _id
+/// stays whole, as it finds the document again.
+fn glances(reply: &[u8]) -> Vec<u8> {
+    let each = |t, key: &[u8], v: &[u8], o: &mut Vec<u8>, f: fn(&El, &mut Vec<u8>)| {
+        let at = o.begin_el(t, key);
+        iter(v).for_each(|e| f(&e, o));
+        o.end(at);
+    };
+    let mut o = Vec::with_capacity(16 << 10);
+    let all = o.begin();
+    for e in iter(reply) {
+        if e.key != b"cursor" || e.t != DOC {
+            o.el(&e);
+            continue;
+        }
+        let cursor = o.begin_el(DOC, e.key);
+        for e in iter(e.v) {
+            if e.key != b"firstBatch" || e.t != ARRAY {
+                o.el(&e);
+                continue;
+            }
+            each(ARRAY, e.key, e.v, &mut o, |d, o| {
+                let doc = o.begin_el(DOC, d.key);
+                for e in iter(d.v) {
+                    if e.t == ARRAY && e.key != b"_id" {
+                        let list = o.begin_el(ARRAY, e.key);
+                        o.i32("0", iter(e.v).count() as i32);
+                        o.end(list);
+                    } else if e.key == b"_id" {
+                        o.el(&e);
+                    } else {
+                        cut(&e, o);
+                    }
+                }
+                o.end(doc);
+            });
+        }
+        o.end(cursor);
+    }
+    o.end(all);
+    o
+}
+/// Writes the beginning of a value, which as text is the same for the first SHOWN characters.
+fn cut(e: &El, o: &mut Vec<u8>) {
+    if e.v.len() <= ENOUGH {
+        return o.el(e);
+    }
+    match e.t {
+        STR => match std::str::from_utf8(&e.v[4..e.v.len() - 1]) {
+            Ok(s) => {
+                let s = &s[..s.floor_char_boundary(3 * SHOWN + 3)];
+                o.raw(STR, e.key, &(s.len() as i32 + 1).to_le_bytes());
+                o.extend_from_slice(s.as_bytes());
+                o.push(0);
+            }
+            Err(_) => o.el(e), // the page shows its bytes
+        },
+        BIN => {
+            // whole groups of base64
+            let n = 3 * SHOWN;
+            o.raw(BIN, e.key, &(n as i32).to_le_bytes());
+            o.extend_from_slice(&e.v[4..5 + n]);
+        }
+        DOC | ARRAY => {
+            let at = o.begin_el(e.t, e.key);
+            for e in iter(e.v) {
+                if o.len() - at > ENOUGH {
+                    break;
+                }
+                cut(&e, o);
+            }
+            o.end(at);
+        }
+        _ => o.el(e),
+    }
+}
 /// Makes the first user, who may do everything.
 pub fn make_root(srv: &Server, name: &str, pw: &str) -> Res<()> {
     let body = crate::oplog::doc(|o| {
@@ -713,6 +795,39 @@ mod tests {
             let mut o = vec![];
             assert!(crate::compress::expand(crate::compress::ZLIB, packed, plain.len(), &mut o) && o == plain, "{name} has changed: run tools/pack_web.py");
         }
+    }
+    #[test]
+    fn a_table_gets_the_beginning_of_values() {
+        let long = "\u{20ac}\u{1f600}".repeat(3000);
+        let deep = crate::oplog::doc(|o| o.doc("d", &crate::oplog::doc(|o| (0..2000).for_each(|i| o.str(&format!("k{i}"), &long)))));
+        let whole = crate::oplog::doc(|o| {
+            o.raw(ARRAY, b"list", &V::array((0..1000).map(|_| V::str("x"))).b);
+            o.str("_id", &long);
+            o.str("s", &long);
+            o.doc("o", &deep);
+            o.i32("n", 5);
+        });
+        let reply = crate::oplog::doc(|o| {
+            let c = o.begin_el(DOC, b"cursor");
+            let b = o.begin_el(ARRAY, b"firstBatch");
+            o.doc("0", &whole);
+            o.end(b);
+            o.i64("id", 7);
+            o.end(c);
+            o.f64("ok", 1.0);
+        });
+        let o = glances(&reply);
+        assert!(validate_sent(&o).is_ok_and(|d| d.len() == o.len()) && o.len() < long.len() + 3 * ENOUGH && get(&o, b"ok").is_some());
+        let cursor = opt_doc(&o, "cursor");
+        let d = iter(get(cursor, b"firstBatch").unwrap().v).next().unwrap().v;
+        assert_eq!((opt_int(cursor, "id", 0), opt_int(d, "n", 0), opt_str(d, "_id")), (7, 5, Some(&long[..])));
+        assert_eq!(iter(get(d, b"list").unwrap().v).map(|e| e.as_i64()).collect::<Vec<_>>(), [Some(1000)]);
+        let s = opt_str(d, "s").unwrap();
+        assert!(long.starts_with(s) && s.encode_utf16().count() >= SHOWN);
+        let inner = opt_str(opt_doc(opt_doc(d, "o"), "d"), "k0").unwrap();
+        assert!(long.starts_with(inner) && inner.encode_utf16().count() >= SHOWN);
+        // a refusal, or whatever else is no page of documents, stays as it is
+        assert_eq!(glances(&whole), whole);
     }
     #[test]
     fn names_of_this_machine() {

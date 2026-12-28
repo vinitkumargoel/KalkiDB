@@ -15,6 +15,8 @@ const binary = option("binary", here("../target/release/kalkidb")), shots = opti
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
+/** What asks for documents. */
+const FINDS = /\/api\/(command|glance)$/;
 const SCREENS = ["overview", "collections", "slow-queries", "connections", "users", "replication", "server"];
 
 const servers = [];
@@ -261,13 +263,176 @@ const tests = {
     await ended(p);
   },
 
+  async "a table gets no more of a value than it shows, and what is saved is whole"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    // values of every kind around the length at which they are cut; the table must show the same as with whole documents
+    const n = await p.evaluate(async () => {
+      let seed = 11;
+      const r = n => { seed = Math.imul(seed ^ seed >>> 15, 0x2c1b3c6d) + 0x9e3779b9 | 0; return ((seed ^ seed >>> 13) >>> 0) % n }, pick = l => l[r(l.length)];
+      const length = () => pick([0, 1, 199, 200, 201, 300, 603, 604, 700, 2490, 2500, 2510, 5000, 30000]), text = n => Array.from({ length: n }, (_, i) => i % 7 ? pick(["a", " ", "\"", "\n"]) : pick(["\u20ac", "\u{1f600}", "z", "\u00e9", "<"])).join("");
+      const bin = n => new Raw(5, joined(words32(n), [0], Uint8Array.from({ length: n }, () => r(256))));
+      const value = depth => pick([() => text(length()), () => text(length()), () => bin(length()), () => r(1000), () => new Double(r(9)), () => BigInt(r(1e6)), () => null, () => new Date(r(1e9)), () => new Id("0123456789abcdef01234567"),
+        ...depth > 5 ? [] : [() => list(depth), () => list(depth), () => nested(depth), () => nested(depth)]])();
+      const list = depth => { const few = r(3), one = r(5); return Array.from({ length: few ? r(5) : length() }, (_, i) => few ? value(depth + 1) : [i, null, 1.5, [], -1e-7][one]) };
+      const nested = depth => new Map(Array.from({ length: r(6) }, (_, i) => [pick(["", "a", "a b", "\u20ac".repeat(r(900))]) + i, value(depth + 1)]));
+      const deep = n => { let v = 1; while (n--) v = n % 2 ? [v] : new Map([["", v]]); return v };
+      const ids = [i => i, i => text(3000) + i, i => new Map([["a", [i, text(5000)]]]), i => bin(4000)];
+      let n = 0;
+      for (; n < 400; n++) await cmd("t", { insert: "c", documents: [new Map([["_id", ids[n % 4](n)], ...Array.from({ length: r(9) }, (_, k) => ["f" + k, value(0)]), ["deep", deep(r(90))]])] });
+      const all = r => r.cursor.firstBatch;
+      for (let skip = 0; skip < n; skip += 20) {
+        const find = { find: "c", sort: { _id: 1 }, skip, limit: 20 }, whole = all(await cmd("t", find)), cut = all(await glance("t", find));
+        if (whole.length !== cut.length) throw Error("other documents");
+        whole.forEach((w, i) => { const c = cut[i]; if ([...w.keys()].join() !== [...c.keys()].join() || show(w.get("_id")) !== show(c.get("_id"))) throw Error("other fields"); for (const k of w.keys()) if (cell(w.get(k)) !== cell(c.get(k)) || typeof w.get(k) !== typeof c.get(k)) throw Error(`${cell(c.get(k))}, not ${cell(w.get(k))}`) });
+      }
+      return n;
+    });
+    // each of them opened, changed and saved as a person does
+    const big = `{ insert: "c", documents: [{ _id: "first", s: "${"x".repeat(5e5)}", list: [${"1, ".repeat(5000)}2], o: { a: { b: "${"y".repeat(5e5)}", c: [1, 2] } }, n: 1 }] }`;
+    for (const [i, c] of [big, ...Array.from({ length: 19 }, (_, i) => big.replace('"first"', i).replaceAll("0x", "x"))].entries()) await p.run(c, i ? "t" : "s");
+    let bytes = 0;
+    p.on("response", async r => { if (/api/.test(r.url())) bytes += Number(r.headers()["content-length"]) });
+    await p.screen("collections");
+    await p.click(".tree [data-arg='s.c']");
+    await p.waitForSelector("text=Documents 1 to 1");
+    if (bytes > 1e5) throw Error(`${bytes} bytes for a page of two large documents`);
+    const read = (db, id) => p.evaluate(async ([db, id]) => show((await cmd(db, { find: "c", filter: { _id: { $eq: id } } })).cursor.firstBatch[0]), [db, id]), was = await read("s", "first");
+    await p.click("tr[data-act=doc]");
+    await p.waitForSelector("#doc");
+    await p.evaluate(() => { const e = $("#doc"); e.value = e.value.replace(/n: 1\n/, "n: 2\n") });
+    await p.click("text=Save changes");
+    await p.toast("saved");
+    same((await read("s", "first")) === was.replace(/n: 1 }$/, "n: 2 }") && was.length > 1e6, true);
+    await p.click(".tree [data-arg='t.c']");
+    for (let i = 0; i < 3 * 20; i++) {
+      if (i && i % 20 === 0) { await p.click("button:text('Next')"); await p.waitForSelector(`text=Documents ${i + 1} to`) }
+      await p.waitForFunction(() => D.rows && side.hidden);
+      const [id, before] = await p.evaluate(async i => { const id = D.rows[i].get("_id"), r = await cmd("t", { find: "c", filter: { _id: { $eq: id } } }); return [show(id), show(r.cursor.firstBatch[0], true)] }, i % 20);
+      await p.click(`tr[data-act=doc] >> nth=${i % 20}`);
+      await p.waitForSelector("#doc");
+      const after = before.replace(/\n}$/, `,\n  changed: ${i}\n}`);
+      same([id, await p.evaluate(before => $("#doc").value === before.replaceAll("\r", "\n"), before)], [id, true]);
+      await p.evaluate(after => { $("#doc").value = after; ACT.save("", $("#side [data-act=save]")) }, after);
+      await p.waitForFunction(() => side.hidden || !$(".err", side).hidden);
+      same([id, await p.evaluate(async ([id, after]) => show((await cmd("t", { find: "c", filter: { _id: { $eq: parse(id) } } })).cursor.firstBatch[0], true) === after, [id, after])], [id, true]);
+    }
+    // even a cut document that got into its place would not be saved: the server compares it with its own
+    await p.evaluate(() => { Object.assign(S, { from: [] }); return loadColl().then(() => draw()) });
+    for (const k of [0, 1, 2]) {
+      await p.click(`tr[data-act=doc] >> nth=${k}`);
+      await p.waitForSelector("#doc");
+      const left = await p.evaluate(async k => { const id = D.doc.whole.get("_id"), whole = async () => show((await cmd("t", { find: "c", filter: { _id: { $eq: id } } })).cursor.firstBatch[0]), was = await whole(); D.doc.whole = new Map(D.rows[k]).set("s", "cut"); await ACT.save("", $("#side [data-act=save]")); return [$(".err", side).textContent.slice(0, 26), was === await whole()] }, k);
+      same(left, ["Someone else has changed or", true].map(x => x === true ? x : x.slice(0, 26)));
+      await p.click("[data-act=close]");
+    }
+    await ended(p);
+  },
+
+  async "a document that opens slowly, or is gone"() {
+    const server = await serve(), p = await open(server), docs = `documents: [{ _id: 1, of: "one" }, { _id: 2, of: "two" }, { _id: 3, of: "three" }]`;
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "c", ${docs} }`, "shop");
+    await p.run(`{ create: "v", viewOn: "c", pipeline: [{ $project: { _id: 0, of: 1 } }] }`, "shop");
+    await p.run(`{ create: "ts", timeseries: { timeField: "at" } }`, "shop");
+    await p.run(`{ insert: "ts", documents: [{ at: ISODate("2026-01-02T03:04:05Z"), of: "time" }] }`, "shop");
+    await p.screen("collections");
+    const row = n => p.evaluate(n => $$("tr[data-act=doc]")[n].click(), n), text = () => p.inputValue("#doc").then(t => /of: "(\w+)"/.exec(t)[1]);
+    await p.click(".tree [data-arg='shop.c']");
+    await p.waitForSelector("text=Documents 1 to 3");
+    await p.route("**/api/command", async r => { const b = r.request().postDataBuffer(); if (b.includes("find") && b.includes(Buffer.from("$eq\0\x01\0\0\0", "latin1"))) await wait(800); await r.continue() });
+    await row(0);
+    await p.waitForSelector("#side >> text=Loading.");
+    await p.shot("document-loading");
+    same(await p.locator("[data-act=save], [data-act=deldoc]").count(), 0);
+    await row(1);   // the first one's answer comes after this one's
+    same(await text(), "two");
+    await wait(1200);
+    same(await text(), "two");
+    await row(0);
+    await p.click("[data-act=close]");
+    await wait(1200);
+    same(await p.isHidden("#side"), true);
+    await p.unroute("**/api/command");
+    await p.run(`{ delete: "c", deletes: [{ q: { _id: 3 }, limit: 1 }] }`, "shop");
+    await row(2);
+    await p.waitForSelector("#side >> text=Someone has deleted this document");
+    await p.shot("document-gone");
+    same(await p.locator("#doc, [data-act=save]").count(), 0);
+    // what has no _id that finds it again is there at once, and can't be changed
+    for (const [c, of] of [["v", "one"], ["ts", "time"]]) {
+      await p.click(`.tree [data-arg='shop.${c}']`);
+      await p.waitForSelector(`h2:text('shop.${c}')`);
+      await p.waitForSelector("tr[data-act=doc]");
+      await row(0);
+      same([await text(), await p.locator("[data-act=save]").count()], [of, 0]);
+    }
+    await ended(p);
+  },
+
+  async "a click changes only what it has to"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    for (const [db, c] of [["a", "one"], ["a", "two"], ["a", "x'\"<b>&]"], ["b", "one"], ["b", "three"]]) await p.run(`{ insert: ${JSON.stringify(c)}, documents: [{ _id: 1 }] }`, db);
+    await p.screen("collections");
+    /** What is on the page must be what drawing all of it anew gives. */
+    const check = async (what, kept) => {
+      const [is, anew, stayed] = await p.evaluate(() => {
+        const now = () => [$("#app").innerHTML.replace('class="nav"><div class="">', 'class="nav"><div>'), $("[data-pick]")?.value, $$(".tree [aria-current]").length], is = now(), stayed = !!window.first?.isConnected;
+        drawn = ""; draw();
+        const anew = now();
+        window.first = $(".tree button");
+        return [is, anew, stayed];
+      });
+      const at = [...is[0]].findIndex((c, i) => c !== anew[0][i]), near = x => [what, x[0].slice(Math.max(0, at - 80), at + 80), ...x.slice(1)];
+      same(near(is), near(anew));
+      same(is[0].length, anew[0].length);
+      if (kept !== undefined) same([what, stayed], [what, kept]);
+    };
+    const settled = () => p.waitForFunction(() => D.rows || S.tab !== "documents").then(() => wait(150));
+    await check("the first time");
+    for (const c of ["a.two", "b.three", "a.x'\"<b>&]", "a.one"]) {
+      await p.evaluate(c => $$(".tree [data-act=open]").find(b => b.dataset.arg === c).click(), c);
+      await p.waitForFunction(c => $(".col h2")?.textContent === c, c);
+      await settled();
+      await check(c, true);
+    }
+    for (const t of ["Indexes", "Details", "Pipeline", "Documents"]) { await p.click(`[role=tab]:text('${t}')`); await settled(); await check(t, true) }
+    await p.click("text=Add document");
+    await p.click("dialog button.main");
+    await p.toast("added");
+    same(await p.textContent(".tree [aria-current] span + span"), "2");
+    await check("a document more", true);
+    for (const times of [1, 2]) { await p.click(".tree [data-act=db][data-arg=b]"); await wait(100); await check("a database closed or opened", true) }
+    await p.click("text=New collection");
+    await p.fill("dialog [name=db]", "a");
+    await p.fill("dialog [name=coll]", "new");
+    await p.click("dialog button.main");
+    await p.toast("created");
+    await check("a new collection");
+    await p.click("[role=tab]:text('Details')");
+    await p.click("text=Delete collection");
+    await p.fill("dialog input", "new");
+    await p.click("dialog button.danger");
+    await p.toast("Deleted");
+    await check("a collection less");
+    // on a phone, the menu closes with what one chooses
+    await p.setViewportSize({ width: 390, height: 860 });
+    await p.click("#menu");
+    await p.selectOption(".pick select", "b.one");
+    await p.waitForFunction(() => $(".col h2")?.textContent === "b.one");
+    await check("chosen on a phone", true);
+    same(await p.getAttribute("#menu", "aria-expanded"), "false");
+    await ended(p);
+  },
+
   async "a double click on Next goes one page on"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
     await p.run(`{ insert: "c", documents: [${Array.from({ length: 50 }, (_, i) => `{ _id: ${i} }`)}] }`, "shop");
     await p.screen("collections");
     await p.waitForSelector("text=Documents 1 to 20");
-    await p.route("**/api/command", async r => { await wait(300); await r.continue() });   // both clicks come before the answer
+    await p.route(FINDS, async r => { await wait(300); await r.continue() });   // both clicks come before the answer
     await p.dblclick("button:text('Next')");
     await wait(1000);
     await p.waitForSelector("text=Documents 21 to 40");
@@ -288,7 +453,7 @@ const tests = {
     await p.screen("collections");
     await p.waitForSelector("td:has-text('a_first')");
     // the find of b_slow is answered after the person has gone on to c_last
-    await p.route("**/api/command", async r => { const body = r.request().postDataBuffer(); if (body.includes("find") && body.includes("b_slow")) await wait(1000); await r.continue() });
+    await p.route(FINDS, async r => { const body = r.request().postDataBuffer(); if (body.includes("find") && body.includes("b_slow")) await wait(1000); await r.continue() });
     const slow = r => { const body = r.postDataBuffer(); return !!body && body.includes("find") && body.includes("b_slow") };
     const asked = p.waitForRequest(slow), answered = p.waitForResponse(r => slow(r.request()));
     await p.click(".tree [title=b_slow]");
@@ -300,9 +465,9 @@ const tests = {
     await p.click("tr[data-act=doc]");
     same(/of: "(\w+)"/.exec(await p.inputValue("#doc"))[1], "c_last");
     // the same for an error: a filter that is wrong for one collection says nothing on the next
-    await p.unroute("**/api/command");
+    await p.unroute(FINDS);
     await p.click("[data-act=close]");
-    await p.route("**/api/command", async r => { if (!slow(r.request())) return r.continue(); await wait(1000); await r.fulfill({ status: 403, body: "late refusal" }) });
+    await p.route(FINDS, async r => { if (!slow(r.request())) return r.continue(); await wait(1000); await r.fulfill({ status: 403, body: "late refusal" }) });
     p.refused = true;
     const refused = p.waitForResponse(r => slow(r.request())), sent = p.waitForRequest(slow);
     await p.click(".tree [title=b_slow]");
