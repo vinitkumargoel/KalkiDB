@@ -126,7 +126,20 @@ def counted(x):
 
 
 case("serverStatus", "counters grow by what was done", counted, **ALONE)
-case("serverStatus", "connections are counted", lambda x: (lambda a, was: (lambda more: [a.command("serverStatus")["connections"]["current"] - was, [m.close() for m in more] and None])([(lambda c: (c.admin.command("ping"), c)[1])(x.client(maxPoolSize=1, serverMonitoringMode="poll", heartbeatFrequencyMS=60000)) for _ in range(5)]))(x.client().admin, x.client().admin.command("serverStatus")["connections"]["current"]) and True, **ALONE)
+def connections(x):
+    """Five more clients must show in the count."""
+    a = x.client().admin
+    was = a.command("serverStatus")["connections"]["current"]
+    more = [x.client(maxPoolSize=1, serverMonitoringMode="poll", heartbeatFrequencyMS=60000) for _ in range(5)]
+    for c in more:
+        c.admin.command("ping")
+    grown = a.command("serverStatus")["connections"]["current"] - was
+    for c in more:
+        c.close()
+    return grown >= 5   # not the exact number: a driver may open more than one each
+
+
+case("serverStatus", "connections are counted", connections, **ALONE)
 shape("top", "fields of the reply", adm("top"), 1)
 case("top", "fields and counts of one collection", lambda x: (x.db.c.insert_one({"_id": 1}), list(x.db.c.find()), list(x.db.c.find()), x.db.c.update_one({"_id": 1}, {"$set": {"a": 1}}), x.db.c.delete_one({"_id": 1}), {k: v["count"] for k, v in x.client().admin.command("top")["totals"][f"{x.db.name}.c"].items()})[-1])
 case("top", "a dropped collection is gone", lambda x: (x.db.c.insert_one({"_id": 1}), x.db.c.drop(), f"{x.db.name}.c" in x.client().admin.command("top")["totals"])[-1])
