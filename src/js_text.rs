@@ -1084,6 +1084,8 @@ impl Writer {
                 self.open.push(o);
                 let pad = self.pad.len();
                 self.pad.push_str(&self.gap);
+                // a getter or toJSON may take the object out of what holds it while its parts are read
+                js.vm.temp.push(v);
                 let mark = js.vm.temp.len();
                 let list = js.is_array(v);
                 self.o.ascii(if list { b"[" } else { b"{" });

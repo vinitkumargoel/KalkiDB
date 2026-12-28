@@ -193,6 +193,8 @@ pub struct Iter {
     pub of: Val,
     pub at: u32,
     pub part: Part,
+    /// The `round` of the Map or Set that `at` counts in.
+    pub round: u32,
 }
 #[derive(PartialEq, Eq, Hash, Clone)]
 pub enum MapKey {
@@ -216,6 +218,8 @@ pub struct Table {
     /// The furthest place in the list any walk has reached. The list is never cut shorter, so that a walk finds what is
     /// added after it.
     pub walked: u32,
+    /// How often the list was started over. A walk that saw another count starts at the front again.
+    pub round: u32,
 }
 pub struct Gen {
     pub frame: Option<Frame>,

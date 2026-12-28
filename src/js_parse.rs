@@ -803,7 +803,7 @@ impl<'a> Parser<'a> {
         if self.is_word("async") && !self.is_async_fn() {
             // no line break between async and what follows
             let after = self.ahead(true);
-            if after.starts_with(id_start) && past(after.trim_start_matches(id_part)).starts_with("=>") || after.starts_with('(') && arrow_after(after) {
+            if after.starts_with(id_start) && past(after.trim_start_matches(id_part)).starts_with("=>") || after.starts_with('(') && arrow_after(after, |n| self.hidden || crate::work::more(n)) {
                 self.next()?;
                 let mark = (self.funs.last().unwrap().refs.len(), self.captured.len());
                 if self.eat("(")? {
@@ -1424,14 +1424,28 @@ fn past(mut s: &str) -> &str {
     }
 }
 /// Does an arrow follow the parentheses this starts with? Parentheses in comments, strings and patterns don't count.
-fn arrow_after(s: &str) -> bool {
+/// `more` is asked for leave to go on, so that a long script stays within its time.
+fn arrow_after(s: &str, mut more: impl FnMut(usize) -> bool) -> bool {
     let b = s.as_bytes();
-    let (mut depth, mut i, mut before) = (0, 0, b' ');
+    let (mut depth, mut i, mut before, mut asked) = (0, 0, b' ', 0);
+    // Where each of " ' ` / and /* was last looked for in vain: up to there it is not looked for again, or many that
+    // open and never close would each be read to the end.
+    let mut open = [0; 5];
     while i < b.len() {
-        let n = comment(s.get(i..).unwrap_or(""));
+        if i >= asked {
+            if !more(512) {
+                return false;
+            }
+            asked = i + 4096;
+        }
+        let block = b[i..].starts_with(b"/*");
+        let n = if block && i < open[4] { 0 } else { comment(s.get(i..).unwrap_or("")) };
         if n > 0 {
             i += n;
             continue;
+        }
+        if block {
+            open[4] = b.len();
         }
         match b[i] {
             b'(' => depth += 1,
@@ -1441,9 +1455,21 @@ fn arrow_after(s: &str) -> bool {
                     return past(&s[i + 1..]).starts_with("=>");
                 }
             }
-            q @ (b'"' | b'\'' | b'`') => i = closing(b, i, q),
             // a slash where a value is wanted starts a pattern
-            b'/' if matches!(before, b'(' | b',' | b'=' | b':' | b'[' | b'?' | b'&' | b'|' | b'!') => i = closing(b, i, b'/'),
+            q @ (b'"' | b'\'' | b'`' | b'/') if q != b'/' || matches!(before, b'(' | b',' | b'=' | b':' | b'[' | b'?' | b'&' | b'|' | b'!') => {
+                let k = match q {
+                    b'"' => 0,
+                    b'\'' => 1,
+                    b'`' => 2,
+                    _ => 3,
+                };
+                if i >= open[k] {
+                    match closing(b, i, q) {
+                        Ok(end) => i = end,
+                        Err(end) => open[k] = end,
+                    }
+                }
+            }
             _ => {}
         }
         if let Some(c) = b.get(i).filter(|c| !c.is_ascii_whitespace()) {
@@ -1453,21 +1479,21 @@ fn arrow_after(s: &str) -> bool {
     }
     false
 }
-/// Where the string or pattern that opens at `i` closes, or `i` when it does not.
-fn closing(b: &[u8], i: usize, q: u8) -> usize {
+/// Where the string or pattern that opens at `i` closes, or else how far it was read in vain.
+fn closing(b: &[u8], i: usize, q: u8) -> Result<usize, usize> {
     let (mut j, mut class) = (i + 1, false);
     while j < b.len() {
         match b[j] {
             b'\\' => j += 1,
             b'[' if q == b'/' => class = true,
             b']' => class = false,
-            b'\n' | b'\r' if q != b'`' => break,
-            c if c == q && !class => return j,
+            b'\n' | b'\r' if q != b'`' => return Err(j),
+            c if c == q && !class => return Ok(j),
             _ => {}
         }
         j += 1;
     }
-    i
+    Err(b.len())
 }
 /// Names a pattern declares.
 pub fn bound(p: &Pat, out: &mut Vec<Name>) {

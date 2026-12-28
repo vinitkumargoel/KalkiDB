@@ -381,6 +381,8 @@ pub(super) static ARRAY_PROTO: &[Spec] = &[
     f("toLocaleString", 0, |js, this, _| {
         let o = js.to_object(this)?;
         let mut v = items(js, o)?;
+        // a method may take the items that wait for their turn out of the list
+        js.vm.temp.extend_from_slice(&v);
         for x in &mut v {
             if !matches!(x, Undef | Null) {
                 let k = js.key_from("toLocaleString");
