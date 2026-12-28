@@ -1866,7 +1866,7 @@ fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 /// Gives a collection another shard key, or another place, through a copy that takes its name at the end.
-fn redo(boss: &Boss, ns: &str, k: &[u8], unique: bool, whole: bool, places: &dyn Fn(&Key) -> Res<Vec<(Vec<u8>, Vec<u8>, String)>>) -> Res<()> {
+fn redo(boss: &Boss, ns: &str, k: &[u8], whole: bool, places: &dyn Fn(&Key) -> Res<Vec<(Vec<u8>, Vec<u8>, String)>>) -> Res<()> {
     let r = boss.route(ns)?;
     let donors: Vec<String> = r.table.as_ref().map_or_else(|| vec![r.seat().to_string()], |t| t.owners().iter().map(|s| s.to_string()).collect());
     let key = Key::parse(k);
@@ -1906,7 +1906,7 @@ fn redo(boss: &Boss, ns: &str, k: &[u8], unique: bool, whole: bool, places: &dyn
     }
     let home = r.home.as_ref().map_or("", |h| &h.primary);
     if !(whole && parts[0].2 == home) {
-        w.push(set("collections", &with_id(ns), &collection(boss.srv, ns, &uuid, k, unique, whole, opt_doc(opt_doc(&had, "options"), "collation"))));
+        w.push(set("collections", &with_id(ns), &collection(boss.srv, ns, &uuid, k, false, whole, opt_doc(opt_doc(&had, "options"), "collation"))));
         w.extend(parts.iter().enumerate().map(|(i, p)| put_chunk(&chunk(boss.srv, &uuid, &p.0, &p.1, &p.2, (1, i as u64)))));
     }
     w.push(unset("ddl", &with_id(&id)));
@@ -1921,6 +1921,10 @@ fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("key", "o!"), ("numInitialChunks", "n"), ("unique", "b")])?;
     let k = opt_doc(cx.body, "key");
     check_key(k)?;
+    // the index made for the new key is not unique, so neither may the key be
+    if opt_bool(cx.body, "unique", false) {
+        return bad("The unique field must be false");
+    }
     for o in ["zones", "presetReshardedChunks", "shardDistribution"] {
         if get(cx.body, o.as_bytes()).is_some() {
             return err(238, format!("reshardCollection does not support {o}"));
@@ -1969,7 +1973,7 @@ fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
     }
     let owners: Vec<String> = t.owners().iter().map(|s| s.to_string()).collect();
-    redo(&boss, ns, k, opt_bool(cx.body, "unique", false), false, &|key| {
+    redo(&boss, ns, k, false, &|key| {
         let n = chunks.unwrap_or(shards.len());
         let parts = if key.hashed() && key.fields[0].1 { hashed_parts(key, n) } else { sampled(&boss, ns, &owners, key, n)? };
         let c = parts.len();
@@ -2035,7 +2039,7 @@ fn whole(cx: &mut Cx, to: Option<&str>, sharded: bool) -> Res<()> {
     if !sharded && r.seat() == to {
         return Ok(());
     }
-    redo(&boss, ns, &doc(|o| o.i32("_id", 1)), false, true, &|key| Ok(vec![(key.end(false), key.end(true), to.clone())]))
+    redo(&boss, ns, &doc(|o| o.i32("_id", 1)), true, &|key| Ok(vec![(key.end(false), key.end(true), to.clone())]))
 }
 fn unshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let to = opt_str(cx.body, "toShard").map(str::to_string);
