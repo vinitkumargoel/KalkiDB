@@ -2,7 +2,7 @@
 
 A query without a fitting index has to look at every document: to count those of one city, to add up a month's sales, to find the ten
 highest prices. KalkiDB keeps the fields that such queries ask for side by side in memory, one column for each field. A query then reads a few megabytes
-of numbers instead of all documents. With a million documents that takes about 1 to 5 ms, where MongoDB needs 200 to 600 ms
+of numbers instead of all documents. With a million documents that takes about 1 to 18 ms, where MongoDB needs 280 to 830 ms
 ([benchmarks](benchmarks.md)).
 
 There is nothing to set up. Columns are made when they pay off, follow every write, and never change an answer.
@@ -21,7 +21,7 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
 
 - The collection has at least 4,096 documents and is not capped. Transactions and queries with a collation read the documents.
 - Queries have read about twice as many documents for the field as the collection has: the second full scan makes the column. That query takes longer
-  than the others, about as long as a scan without one. Queries that an index answers count for the few documents they read.
+  than the others, about as long as a scan without one. A further batch of a cursor never makes one. Queries that an index answers count for the few documents they read.
 - Where more than half of the documents have an array there, the column is dropped and not tried again for 15 minutes.
 - Names with numbers in them (`items.0.price`) get none, and a value inside an array (`items.price`) is looked up in the documents each time.
 
@@ -48,6 +48,7 @@ Threads can share the reading of the documents, so columns are left aside where 
 - `$group` with more groups than a sixteenth of the documents, or more than about 131,000, and with an expression that is not simple arithmetic on doubles and gets that many different
   values. Also when the results of its expressions take more than 16 MB, or it collects much with `$push`. KalkiDB may only notice on the way. It then
   begins again with the documents, and does so from the start the next time.
+- Groups, counts, sorts and `distinct` with `$sampleRate`, `$rand` or `$where` in the filter, as each document has to be asked exactly once.
 - Groups, sorts and `distinct` by a field that has an array, or a value of another type than most, in any document. Filters still use its column. (Whole numbers may be among others and doubles.)
 - Sharded collections, once a shard has received documents from another one.
 - More than about 2,000 documents in 260,000 of which a column can't tell whether they match, because the field lies inside arrays, say. Then other clients could
