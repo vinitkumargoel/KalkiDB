@@ -287,8 +287,8 @@ impl Leap {
         if self.ends.is_some() { 32 } else { 8 }
     }
     /// The places of the lowest and highest value in the group of `here`, whose first n bytes tell it, as far as they come after it,
-    /// in the order they are read. Null counts for neither. None: a value there can't be told by its key.
-    fn stops(&self, i: &Index, (low, high): (bool, bool), here: &[u8], n: usize, back: bool, (lo, hi): (&[u8], &[u8])) -> Option<Vec<Pos>> {
+    /// in the order they are read. Null counts for neither.
+    fn stops(&self, i: &Index, (low, high): (bool, bool), here: &[u8], n: usize, back: bool, (lo, hi): (&[u8], &[u8])) -> Vec<Pos> {
         let (t, desc) = (&i.tree, i.def.key[self.fields].1);
         let (group, null) = (&here[..n], [&here[..n], &[if desc { !5 } else { 5 }][..]].concat());
         // the last key read of those that begin so, the next one after them, and the last one before them
@@ -298,17 +298,11 @@ impl Leap {
         let (next, before) = (|p: &[u8]| if back { below(p) } else { above(p) }, |p: &[u8]| if back { above(p) } else { below(p) });
         let (mut key, mut stops) = (vec![], vec![]);
         // is there a value of the group at this place, behind `here`?
-        let mut value = |p: Pos| -> Option<Option<Pos>> {
-            if !t.read(p, &mut key) || !key.starts_with(group) || key[..] < *lo || key[..] >= *hi || if back { key[..] >= *here } else { key[..] <= *here } {
-                return Some(None);
-            }
-            // undefined, which is no value either, is not looked past
-            (key[n] != if desc { !3 } else { 3 }).then_some(Some(p))
-        };
+        let mut value = |p: Pos| (t.read(p, &mut key) && key.starts_with(group) && key[..] >= *lo && key[..] < *hi && if back { key[..] < *here } else { key[..] > *here }).then_some(p);
         // is the lowest value read first?
         let up = desc == back;
         if (if up { low } else { high }) && here.starts_with(&null) {
-            stops.extend(value(next(&null))?);
+            stops.extend(value(next(&null)));
         }
         if if up { high } else { low } {
             let mut p = last(group);
@@ -316,9 +310,9 @@ impl Leap {
             if t.read(p, &mut end) && end.starts_with(&null) {
                 p = before(&null);
             }
-            stops.extend(value(p)?.filter(|p| !stops.contains(p)));
+            stops.extend(value(p).filter(|p| !stops.contains(p)));
         }
-        Some(stops)
+        stops
     }
 }
 
@@ -1041,11 +1035,7 @@ impl Scan {
                         run.keys += few as u64;
                         left -= few as i64;
                         if let Some(ends) = l.ends {
-                            let Some(mut stops) = l.stops(ix, ends, &buf, n, *back, (lo, hi)) else {
-                                (l.won, l.lost) = (0, u32::MAX);
-                                std::mem::swap(&mut at.key, &mut buf);
-                                break;
-                            };
+                            let mut stops = l.stops(ix, ends, &buf, n, *back, (lo, hi));
                             if l.last && !stops.contains(&end) {
                                 stops.push(end);
                             }
