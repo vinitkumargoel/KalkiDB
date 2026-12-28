@@ -115,7 +115,7 @@ def generate(w, conns, threads, secs, j):
 
 def workloads(todo):
     for w, conns, threads, secs, j in todo:
-        if only and w not in only and w != "load": continue
+        if only and w not in only and w not in ("load", "index", "drop"): continue   # as in_process() does
         if w == "drop": client().bench.docs.drop_indexes(); continue
         if w == "index":
             t = time.time(); client().bench.docs.create_index([("group", 1), ("created", -1)]); rec(w, secs=round(time.time() - t, 2)); continue
