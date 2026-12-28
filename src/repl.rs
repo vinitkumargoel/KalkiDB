@@ -1273,7 +1273,8 @@ pub fn maintenance(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 pub fn sync_from(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let mut st = r.lock();
-    let Some(c) = &st.kept.config else { return none() };
+    // as status() does: a server that has not found itself has no list of the others
+    let (Some(c), Some(_)) = (&st.kept.config, st.me) else { return none() };
     let host = cx.arg.as_str().unwrap_or("");
     if host.is_empty() {
         return err(9, "Cannot parse HostAndPort from empty string");
