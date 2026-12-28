@@ -1072,6 +1072,26 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if route.table.is_some() {
         return err(20, format!("{ns} was moved away from its database's primary shard: use reshardCollection"));
     }
+    // zones may have been given before there was a key: they have to go with it, and are written down in full
+    let mut zones = vec![];
+    for d in boss.rows("tags", &doc(|o| o.str("ns", ns)))? {
+        let (min, max) = (opt_doc(&d, "min"), opt_doc(&d, "max"));
+        let full = (filled(&key, min), filled(&key, max));
+        if ![&full.0, &full.1].iter().all(|b| iter(b).map(|e| e.key).eq(iter(k).map(|e| e.key))) {
+            let j = |d: &[u8]| json(&El { t: DOC, key: b"", v: d });
+            return err(61, format!("the zone range {} -->> {} of {ns} does not go with the shard key {}: its fields have to be the first ones of the key", j(min), j(max), j(k)));
+        }
+        if full.0 != min || full.1 != max {
+            let id = get(&d, b"_id").unwrap();
+            let u = doc(|o| {
+                o.doc("$set", &doc(|o| {
+                    o.doc("min", &full.0);
+                    o.doc("max", &full.1);
+                }))
+            });
+            zones.push(alter("tags", &doc(|o| o.raw(id.t, b"_id", id.v)), &u));
+        }
+    }
     let home = opt_str(&db, "primary").unwrap_or("").to_string();
     let have = listed(&boss, &home, ns)?;
     if let Some(h) = &have {
@@ -1169,9 +1189,17 @@ fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let mut w = vec![set("collections", &with_id(ns), &collection(cx.srv, ns, &uuid, k, unique, false, opt_doc(opt_doc(&now, "options"), "collation")))];
     w.extend(parts.iter().enumerate().map(|(i, (min, max))| put_chunk(&chunk(cx.srv, &uuid, min, max, &at(i), (1, i as u64)))));
+    w.extend(zones);
     op.commit(&w, None)?;
     o.str("collectionsharded", ns);
     Ok(())
+}
+/// A bound of a range, which may leave out the last fields of the shard key.
+fn filled(key: &Key, d: &[u8]) -> Vec<u8> {
+    doc(|o| {
+        iter(d).for_each(|e| o.el(&e));
+        key.fields.iter().skip(iter(d).count()).for_each(|(p, _)| o.raw(MINKEY, p.s.as_bytes(), b""));
+    })
 }
 /// Does the index key begin with the fields of the shard key, in any order, so that it can be unique on each shard alone?
 pub fn prefixes(shard_key: &[u8], index: &[u8]) -> bool {
@@ -1223,7 +1251,7 @@ fn refine(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         let end = max && iter(d).all(|e| e.t == MAXKEY);
         doc(|o| {
             iter(d).for_each(|e| o.el(&e));
-            key.fields[iter(d).count()..].iter().for_each(|(p, _)| o.raw(if end { MAXKEY } else { MINKEY }, p.s.as_bytes(), b""));
+            key.fields.iter().skip(iter(d).count()).for_each(|(p, _)| o.raw(if end { MAXKEY } else { MINKEY }, p.s.as_bytes(), b""));
         })
     };
     let op = boss.begin(ns, owners)?;
@@ -2175,14 +2203,7 @@ fn zone_range(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (key, min, max) = match r.sharded() {
         None => (Key::parse(&doc(|o| iter(min).for_each(|e| o.i32(&String::from_utf8_lossy(e.key), 1)))), min.to_vec(), max.to_vec()),
         Some(t) => {
-            // a range may leave out the last fields
-            let full = |d: &[u8]| {
-                doc(|o| {
-                    iter(d).for_each(|e| o.el(&e));
-                    t.key.fields.iter().skip(iter(d).count()).for_each(|(p, _)| o.raw(MINKEY, p.s.as_bytes(), b""));
-                })
-            };
-            let (min, max) = (full(min), full(max));
+            let (min, max) = (filled(&t.key, min), filled(&t.key, max));
             fits(t, &min).and(fits(t, &max)).map_err(|e| Err { code: 61, ..e })?;
             (t.key.clone(), min, max)
         }

@@ -27,7 +27,7 @@ with Cluster(shards=2) as c:
         elif c.config.config.collections.find_one({"_id": ns})["key"] != had or sorted(d[ns[2:]].index_information()) != indexes:
             bad.append(what + " changed something")
     # a key that the unique index allows still works
-    r = attempt(adm.command, "reshardCollection", "d.a", key={"email": "hashed"})
+    r = attempt(adm.command, "reshardCollection", "d.a", key={"email": 1}, forceRedistribution=True)
     print("reshard to a prefix ->", r if isinstance(r, str) else r["ok"])
     if isinstance(r, str):
         bad.append("a good key refused")
