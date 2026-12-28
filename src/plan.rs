@@ -539,7 +539,8 @@ fn places(g: &Geo, path: &Path, all: &[M], ps: &[Pred]) -> Option<Vec<Iv>> {
 fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Vec<Cand<'a>> {
     let mut out: Vec<Cand> = vec![];
     let (before, after) = (&i.def.key[..w.at], &i.def.key[w.at + 1..]);
-    let has_array = |path: &str| i.paths.iter().any(|a| path == &**a || path.strip_prefix(&**a).is_some_and(|r| r.starts_with('.')));
+    let known = |a: &str| i.paths.binary_search_by(|p| (**p).cmp(a)).is_ok();
+    let has_array = |path: &str| !i.paths.is_empty() && (known(path) || path.match_indices('.').any(|(n, _)| known(&path[..n])));
     let mut tried: Vec<&str> = vec![];
     // documents have no key of their own, only what is in them has; an array would be looked for by its first item
     let inner = |v: &V| v.t == DOC || v.t == ARRAY && iter(&v.b).next().is_some_and(|x| x.t == DOC);
