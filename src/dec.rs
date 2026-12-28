@@ -235,7 +235,7 @@ impl Dec {
         }
         // the second form only spells coefficients that are too large, which count as zero
         if bits >> 125 & 3 == 3 {
-            return Num { neg, coef: 0, exp: (bits >> 111) as i32 & 0x3FFF };
+            return Num { neg, coef: 0, exp: ((bits >> 111) as i32 & 0x3FFF) - BIAS };
         }
         let coef = bits & ((1 << 113) - 1);
         Num { neg, coef: if coef < 10u128.pow(DIGITS) { coef } else { 0 }, exp: ((bits >> 113) as i32 & 0x3FFF) - BIAS }
@@ -557,6 +557,15 @@ mod tests {
     }
     fn text(x: Dec) -> String {
         crate::expr::dec_string(&x.bytes())
+    }
+    #[test]
+    fn the_second_form_keeps_its_exponent() {
+        // it only spells coefficients that are too large, so it is a zero, with the exponent that it says
+        for exp in [0, -4097, 6111, -6176] {
+            let bytes = (3u128 << 125 | ((exp + 6176) as u128) << 111).to_le_bytes();
+            assert_eq!(Dec::read(&bytes), Dec::Num { neg: false, coef: 0, exp }, "{exp}");
+            assert_eq!(Dec::read(&Dec::read(&bytes).bytes()), Dec::read(&bytes), "{exp}");
+        }
     }
     #[test]
     fn arithmetic() {
