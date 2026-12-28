@@ -14,6 +14,7 @@ mod array;
 pub use array::*;
 #[path = "js_prim.rs"]
 mod prim;
+pub(crate) use prim::text_of;
 pub use prim::*;
 
 pub enum What {

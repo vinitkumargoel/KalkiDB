@@ -393,7 +393,8 @@ pub(super) static ARRAY_PROTO: &[Spec] = &[
         join(js, v, Undef)
     }),
     f("reverse", 0, |js, this, _| {
-        let n = copy_of(js, this)?.len();
+        let o = js.to_object(this)?;
+        let n = len_of(js, o)?;
         js.work(n / 8)?;
         edit(js, this, |x| {
             x.reverse();
