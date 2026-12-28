@@ -601,6 +601,7 @@ class Runner:
         self.pairs = {"": self.lab.pair("single"), ", not signed in": self.lab.pair("auth")}
         self.pool = {side: concurrent.futures.ThreadPoolExecutor(6) for side in SIDES}
         self.failed = self.count = 0
+        self.gone = []   # how our server ended, each time a batch killed it
         for pair in self.pairs.values():
             for s in (pair.ours, pair.real):
                 self.ready(s)
@@ -626,6 +627,9 @@ class Runner:
         if s.proc.poll() is None and probe(s.port, GOOD) == "ok, goes on":
             # silence may be mere slowness of a busy machine: once more, with time
             return [o if "silent" not in o or time.time() - start > 60 else probe(s.port, d, wait=1.5) for o, d in zip(out, data)] if sum("silent" in o for o in out) < 12 else out
+        # the run one by one below replaces what was seen: a crash that needs company or earlier messages would leave no trace
+        if side == "ours" and s.proc.poll() is not None:
+            self.gone.append(f"exit code {s.proc.poll()} after a batch of {len(data)} messages: {s.log(3)[-300:]}")
         for i, d in enumerate(data):
             if s.proc.poll() is not None:
                 s.start()
@@ -641,7 +645,11 @@ class Runner:
 
     def both(self, pair, data, end=False):
         with concurrent.futures.ThreadPoolExecutor(2) as two:
-            return list(two.map(lambda x: self.outcomes(x, getattr(pair, x), data, end), SIDES))
+            out = list(two.map(lambda x: self.outcomes(x, getattr(pair, x), data, end), SIDES))
+        for how in self.gone:   # here, not in the threads, which would mix their lines
+            self.report("the server lives through a batch", False, how)
+        self.gone = []
+        return out
 
     def group(self, title, suffix, probes):
         names = [n for n in probes if self.args.only in f"{title}: {n}{suffix}"]
