@@ -80,11 +80,12 @@ fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
     let list = |users: &[User], roles: &[Role]| (users.iter().map(User::entry).collect::<Vec<_>>(), roles.iter().map(Role::entry).collect::<Vec<_>>());
     // a role granted to someone who has it already is nothing to write down
     let r = f(&mut cat).and_then(|_| if cx.srv.db.up_to_date() && list(&cat.users, &cat.roles) == list(&old.0, &old.1) { Ok(()) } else { cx.srv.db.save(&cat) });
-    if !cat.users.is_empty() {
-        cx.srv.settled.store(true, Relaxed);
-    }
     if r.is_err() {
         (cat.users, cat.roles) = old;
+    }
+    // looked at after the rollback: a first user that could not be stored must not end the localhost exception
+    if !cat.users.is_empty() {
+        cx.srv.settled.store(true, Relaxed);
     }
     r
 }
