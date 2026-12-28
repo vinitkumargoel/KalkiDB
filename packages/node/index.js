@@ -218,7 +218,7 @@ class Db {
   }
   stats(options) { return this.command(put({ dbStats: 1 }, options, ["scale"]), options); }
   async createCollection(name, options = {}) {
-    await this.client.run(this.databaseName, concerned({ create: name, ...without(options, NOT_FIELDS) }, options, this), options);
+    await this.client.run(this.databaseName, concerned({ create: name, ...without(options, [...NOT_FIELDS, "readConcern"]) }, options, this), options);
     // the collection gets what goes for its commands, not the session nor what only describes it
     return this.collection(name, pick(options, ["writeConcern", "w", "j", "journal", "readConcern", ...SERIALIZE, ...DESERIALIZE]));
   }

@@ -396,7 +396,7 @@ test("options of the command stay out of the index", async () => {
 test("createCollection keeps write and BSON options and its session to itself", async () => {
   const db = client.db("shore");
   const session = client.startSession();
-  const made = await db.createCollection("x", { session, j: true, w: 1, journal: true, ignoreUndefined: true, promoteLongs: false });
+  const made = await db.createCollection("x", { session, readConcern: "majority", j: true, w: 1, journal: true, ignoreUndefined: true, promoteLongs: false });
   await session.endSession();
   await made.insertOne({ _id: 1, n: Long.fromNumber(5), u: undefined });
   const d = await made.findOne();
