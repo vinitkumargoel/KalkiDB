@@ -2457,7 +2457,8 @@ impl Data {
     /// Stores several documents at the same moment and says when that was. None: something is in the way of one of them, or
     /// may be, and nothing was done.
     pub fn insert_together(&mut self, log: &Log, c: &Coll, docs: &[Made]) -> Option<u64> {
-        if self.idx.iter().any(|i| !i.done()) || docs.len() >= self.ids.room() {
+        // (an _id index that is being built takes its documents one by one, in the order of their places)
+        if self.idx.iter().chain(self.by_id.as_deref()).any(|i| !i.done()) || docs.len() >= self.ids.room() {
             return None;
         }
         let mut found = Vec::with_capacity(docs.len());
