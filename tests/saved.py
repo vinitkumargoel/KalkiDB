@@ -2,7 +2,7 @@
 changed, the server is stopped or killed, the saved files (*.idx) are left alone, damaged, cut, swapped or replaced by older ones,
 and now and then all data goes back to an earlier copy that keeps the newer files. After each start every index is read from end to
 end, and must list the same documents in the same order as in a copy of the data that has no saved files. That goes for the ordered
-index on _id, too, which is made when it is first needed and saved from then on.
+index on _id, too, which is made when it is first needed, and saved as long as somebody needs it between a start and a stop.
 usage: saved.py <server binary> <port> [seconds] [seed]
 Uses this port and the next. Build the server with --features tiny-segments: then small collections are saved too, and often."""
 import atexit, datetime, os, random, shutil, signal, subprocess, sys, tempfile, time
@@ -207,6 +207,14 @@ def by_id():
         for k in kinds:
             if now[k] != was[k] or now[k] != other[k]: fail(f"{k} has another order after a start")
         c2.close(); s2.kill(); s2.wait(); running.remove(s2)
+    # what nobody needed between a start and a stop is not saved again
+    for n in range(2):
+        c.close(); s.send_signal(signal.SIGTERM); s.wait(); running.remove(s)
+        s, c = start(data, port); running.append(s)
+        a = ordered(c)
+        for k in kinds:
+            if (a[k] > 1.5 * b[k]) != (n == 0 or k == "plain"): fail(f"the index on _id of {k} is there or not, against what was asked for: {a}, {b} without it")
+        c.t.plain.find_one({"_id": {"$gt": "e3"}}, sort=[("_id", 1)])
     c.close(); s.kill(); s.wait(); running.remove(s)
     for x in (data, plain): shutil.rmtree(x)
     os.mkdir(data)

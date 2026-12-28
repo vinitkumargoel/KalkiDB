@@ -132,6 +132,11 @@ fn put_place(b: &mut Vec<u8>, p: &Point) {
 fn place(b: &[u8]) -> Point {
     Point { seq: rd64(b), pos: rd32(&b[8..]), chain: rd64(&b[12..]) }
 }
+/// The ordered index on _id if it is to be saved. When the server stops that takes a use since the start: one sort long ago must not cost
+/// memory and time for good.
+fn by_id(d: &Data, closing: bool) -> Option<&Index> {
+    d.ordered().filter(|_| !closing || d.by_id_used.load(Relaxed))
+}
 /// Writes the file of a collection. None: that was dropped or got another name meanwhile.
 fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>> {
     let file = std::os::unix::fs::OpenOptionsExt::mode(File::options().write(true).create(true).truncate(true), 0o600).open(to)?;
@@ -153,7 +158,7 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
     points.iter().for_each(|p| put_place(b, p));
     o.end()?;
     let mut from = Some(0);
-    let mut by_id = false;
+    let mut has_id = false;
     while let Some(at) = from {
         let b = o.begin(b'P');
         let Some(d) = look() else { return Ok(None) };
@@ -167,7 +172,7 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
             let Some(d) = look() else { return Ok(None) };
             let i = match &name {
                 Some(n) => d.ready().find(|i| i.def.name == *n && steady(&i.def)),
-                None => d.ordered(),
+                None => by_id(&d, !busy),
             };
             let Some(i) = i else {
                 drop(d);
@@ -194,7 +199,7 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
             if let Some(f) = end {
                 o.begin(b'F').extend_from_slice(&f);
                 o.end()?;
-                by_id = name.is_none();
+                has_id = name.is_none();
             }
         }
     }
@@ -204,7 +209,7 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
     if busy {
         o.file.sync_data()?;
     }
-    Ok(Some(Kept { mark: Some(mark), seq: end.seq, defs, by_id, at: Some(Instant::now()) }))
+    Ok(Some(Kept { mark: Some(mark), seq: end.seq, defs, by_id: has_id, at: Some(Instant::now()) }))
 }
 /// What an index knows about its keys besides them. It only ever learns more, so this is true of all keys copied before.
 fn flags(i: &Index) -> Vec<u8> {
@@ -492,7 +497,7 @@ impl Db {
             let k = d.kept.lock().unwrap();
             let there = k.mark.is_some();
             let lag = k.mark.filter(|_| self.log.holds(k.seq)).map_or(u64::MAX, |m| d.changes().wrapping_sub(m));
-            let other = there && (k.defs != shapes(c.read_defs().iter().map(|x| &x[..])) || k.by_id != d.ordered().is_some());
+            let other = there && (k.defs != shapes(c.read_defs().iter().map(|x| &x[..])) || k.by_id != by_id(&d, closing).is_some());
             let soon = !closing && k.at.is_some_and(|t| t.elapsed() < OFTEN);
             drop(k);
             if little || full {
@@ -506,7 +511,7 @@ impl Db {
             if soon || !other && lag <= n as u64 / if closing { 256 } else { 2 } {
                 continue;
             }
-            let size = d.ids.mem() + d.ready().chain(d.ordered()).map(|i| i.tree.mem()).sum::<usize>();
+            let size = d.ids.mem() + d.ready().chain(by_id(&d, closing)).map(|i| i.tree.mem()).sum::<usize>();
             drop(d);
             if self.log.tight_for(size as u64) {
                 continue;

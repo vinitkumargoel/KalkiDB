@@ -145,8 +145,10 @@ pub struct Data {
     pub idx: Vec<Index>,
     /// Size of all documents.
     pub bytes: u64,
-    /// Ordered _id index, built the first time a query wants _id order or a range of _ids. From then on it is saved like the others.
+    /// Ordered _id index, built the first time a query wants _id order or a range of _ids. It is saved with the others.
     pub by_id: Option<Box<Index>>,
+    /// Somebody needed it since the start. If not, it is not saved once more when the server stops.
+    pub by_id_used: AtomicBool,
     /// How _ids compare.
     pub rule: Rule,
     /// Several documents may have the same _id: those of a time series.
@@ -2864,6 +2866,7 @@ impl Coll {
     pub fn need_by_id(&self, log: &Log, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
         loop {
             let mut d = self.write();
+            *d.by_id_used.get_mut() = true;
             match &d.by_id {
                 Some(i) if i.done() => return Ok(()),
                 Some(_) => {}

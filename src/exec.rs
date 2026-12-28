@@ -1234,6 +1234,8 @@ fn used(d: &Data, a: &Access) {
         Access::Index { name, .. } => {
             if let Some(i) = d.idx.iter().find(|i| i.def.name == *name) {
                 i.uses.fetch_add(1, Relaxed);
+            } else if name == "_id_" && !d.by_id_used.load(Relaxed) {
+                d.by_id_used.store(true, Relaxed);
             }
         }
         Access::Text(s) => {
