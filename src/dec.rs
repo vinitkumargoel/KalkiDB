@@ -1,4 +1,5 @@
 //! Decimal128: exact arithmetic to 34 digits, rounding halves to even, as IEEE 754 asks.
+use crate::quad;
 use std::cmp::Ordering;
 use std::io::Write as _;
 
@@ -31,44 +32,25 @@ impl Wide {
     fn is_zero(&self) -> bool {
         self.0 == [0; 4]
     }
-    fn times(self, k: u64) -> Wide {
-        let mut c = 0u128;
-        let r = Wide(self.0.map(|w| {
-            c += w as u128 * k as u128;
-            let r = c as u64;
-            c >>= 64;
-            r
-        }));
+    #[inline]
+    fn times(mut self, k: u64) -> Wide {
+        let c = quad::times(&mut self.0, k);
         debug_assert!(c == 0, "too large for 256 bits");
-        r
+        self
     }
     /// Divides by k; the remainder comes second.
-    fn over(self, k: u64) -> (Wide, u64) {
-        let (mut q, mut r) = ([0; 4], 0u128);
-        for i in (0..4).rev() {
-            let x = r << 64 | self.0[i] as u128;
-            q[i] = (x / k as u128) as u64;
-            r = x % k as u128;
-        }
-        (Wide(q), r as u64)
+    #[inline]
+    fn over(mut self, k: u64) -> (Wide, u64) {
+        let r = quad::over(&mut self.0, k);
+        (self, r)
     }
+    #[inline]
     fn add(self, o: Wide) -> Wide {
-        let mut c = 0u128;
-        Wide(std::array::from_fn(|i| {
-            c += self.0[i] as u128 + o.0[i] as u128;
-            let r = c as u64;
-            c >>= 64;
-            r
-        }))
+        Wide(quad::plus(self.0, o.0).0)
     }
+    #[inline]
     fn sub(self, o: Wide) -> Wide {
-        let mut borrow = false;
-        Wide(std::array::from_fn(|i| {
-            let (a, x) = self.0[i].overflowing_sub(o.0[i]);
-            let (b, y) = a.overflowing_sub(borrow as u64);
-            borrow = x || y;
-            b
-        }))
+        Wide(quad::minus(self.0, o.0))
     }
     fn mul(a: u128, b: u128) -> Wide {
         let high = Wide::of(a).times((b >> 64) as u64).0;
