@@ -1251,7 +1251,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         const PART: usize = 3;
         // (but what is asked of later fields may leave few documents to look at)
         let broad = |c: &Cand| c.bound == 1 && c.fields.iter().skip(1).all(Option::is_none) && matches!(c.fields.first(), Some(Some(v)) if v.iter().all(Iv::is_point) && !matches!(&v[..], [x] if x.lo.0 != [5]));
-        c.retain(|c| !broad(c) || sorts && c.sorted.is_some() || size(c.i, &c.ranges) < d.ids.count as usize / PART);
+        c.retain(|c| !broad(c) || sorts && (c.sorted.is_some() || w.limit > 0 && c.lead.is_some()) || size(c.i, &c.ranges) < d.ids.count as usize / PART);
     }
     if let (Some((i, x)), true) = (wild, c.is_empty()) {
         c.extend(numbered(i, x, &ps));
