@@ -358,10 +358,10 @@ fn unneeded(v: &mut Vec<Stage>) {
 }
 /// Fields of the documents given to these stages that they read, as far as MongoDB finds that out: None for all of them.
 pub fn wanted(v: &[Stage]) -> Option<Vec<String>> {
-    fields_read(v, false)
+    fields_read(v, false, usize::MAX)
 }
-/// `joins`: it looks past a $lookup too, which an index can't stand in for.
-fn fields_read(v: &[Stage], joins: bool) -> Option<Vec<String>> {
+/// `joins`: it looks past a $lookup too, which an index can't stand in for. More than `most` fields are as good as all.
+fn fields_read(v: &[Stage], joins: bool, most: usize) -> Option<Vec<String>> {
     let (mut o, mut made): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let top = |p: &str| p.split('.').next().unwrap_or_default().to_string();
     for s in v {
@@ -412,6 +412,10 @@ fn fields_read(v: &[Stage], joins: bool) -> Option<Vec<String>> {
             if !made.contains(&p) && !o.contains(&p) {
                 o.push(p);
             }
+            // each name is compared with those before it, and a pipeline can have very many
+            if o.len() + made.len() > most {
+                return None;
+            }
         }
         if last {
             return Some(o);
@@ -424,12 +428,13 @@ fn fields_read(v: &[Stage], joins: bool) -> Option<Vec<String>> {
 /// the same without them, as documents that are shown also show the order of their fields.
 pub fn few(v: &[Stage]) -> Option<Proj> {
     let end = v.iter().position(|s| matches!(s, Stage::Group(..) | Stage::Count(_)))?;
-    let copies = |s: &Stage| matches!(s, Stage::Project(_) | Stage::Lookup(_) | Stage::Unwind { .. });
+    // an $unwind alone is as fast with all of them
+    let copies = |s: &Stage| matches!(s, Stage::Project(_) | Stage::Lookup(_));
     let includes = |s: &Stage| matches!(s, Stage::Project(p) if p.includes());
     if !v[..end].iter().any(copies) || v[..end].iter().any(includes) {
         return None;
     }
-    let mut want = fields_read(v, true)?;
+    let mut want = fields_read(v, true, 100)?;
     for s in &v[..end] {
         let Stage::Project(p) = s else { continue };
         let mut new = vec![];
