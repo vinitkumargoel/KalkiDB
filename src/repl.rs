@@ -1325,8 +1325,13 @@ pub fn resize_oplog(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             return err(TYPE, format!("BSON field 'replSetResizeOplog.{k}' is the wrong type '{}', expected types '[long, int, decimal, double]'", type_name(e.t)));
         }
     }
-    if let Some(s) = size.filter(|s| s.as_f64() < 990.0) {
+    if let Some(s) = size.filter(|s| s.as_f64().is_nan() || s.as_f64() < 990.0) {
         return bad(format!("BSON field 'size' value must be >= 990, actual value '{}'", crate::expr::json(&s)));
+    }
+    // megabytes, so 1 PB as in MongoDB; far more would be no bytes at all once shifted into them
+    const MOST: i64 = 1 << 30;
+    if let Some(s) = size.filter(|s| s.as_f64() > MOST as f64) {
+        return bad(format!("BSON field 'size' value must be <= {MOST}, actual value '{}'", crate::expr::json(&s)));
     }
     if let Some(h) = hours.filter(|h| h.as_f64() < 0.0) {
         return bad(format!("BSON field 'minRetentionHours' value must be >= 0, actual value '{}'", crate::expr::json(&h)));
