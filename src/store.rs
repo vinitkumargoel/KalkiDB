@@ -226,7 +226,7 @@ impl Step {
 }
 impl Coll {
     pub fn new(id: u32, ns: &str, uuid: [u8; 16], options: Arc<Options>, data: Data) -> Coll {
-        let choosy = AtomicBool::new(options.check.is_some() || options.series.is_some() || options.images);
+        let choosy = AtomicBool::new(options.choosy());
         let data = Data { rule: options.rule, loose: options.series.is_some(), clustered: options.clustered.clone(), ..data };
         let c = Coll {
             id,
@@ -305,11 +305,11 @@ impl Coll {
     /// Refuses a document, or keys, for which there is no memory. A capped collection makes room by itself, and what the server
     /// notes for its own work is little.
     fn room(&self) -> Res<()> {
-        if !work::crowded() || self.capped.is_some() || matches!(self.db_name(), "admin" | "config" | "local") { Ok(()) } else { work::grow() }
+        if !work::crowded() || self.capped.is_some() || internal_db(self.db_name()) { Ok(()) } else { work::grow() }
     }
     /// The same for the keys of one document, which may be a million of an array.
     fn room_for<'a>(&self, keys: impl Iterator<Item = &'a Keys> + Clone) -> Res<()> {
-        if keys.clone().map(|k| k.v.len()).sum::<usize>() < 10_000 || self.capped.is_some() || matches!(self.db_name(), "admin" | "config" | "local") {
+        if keys.clone().map(|k| k.v.len()).sum::<usize>() < 10_000 || self.capped.is_some() || internal_db(self.db_name()) {
             return Ok(());
         }
         work::grow_much(keys.flat_map(|k| &k.v).map(|k| k.len() + 16).sum())
@@ -343,7 +343,7 @@ impl Coll {
         let d = o.begin();
         o.i64("id", self.id as i64);
         o.str("ns", &self.ns);
-        o.raw(BIN, b"uuid", &[&[16, 0, 0, 0, 4][..], &self.uuid].concat());
+        o.bin("uuid", 4, &self.uuid);
         o.doc("options", &self.options().to_doc());
         let a = o.begin_el(ARRAY, b"idx");
         self.defs.lock().unwrap().iter().enumerate().for_each(|(i, d)| o.raw(DOC, &idx(i), d));
@@ -354,7 +354,7 @@ impl Coll {
     /// The collection an entry describes, still empty, and the indexes it is to have.
     pub fn from_entry(e: &[u8]) -> Res<(Coll, Vec<Def>)> {
         let Some(ns) = opt_str(e, "ns") else { return bad("a collection has no name") };
-        let uuid = get(e, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
+        let uuid = get(e, b"uuid").and_then(|u| uuid_in(&u)).unwrap_or([0; 16]);
         let mut options = crate::expr::from_store(|| Options::parse(opt_doc(e, "options"), ns))?;
         if let Some(s) = get(e, b"size") {
             options.capped = Some((s.as_i64().unwrap_or(0), opt_int(e, "max", 0))); // as catalogs had it at first
@@ -413,7 +413,7 @@ impl User {
     }
     pub fn put_name(&self, o: &mut Vec<u8>) {
         o.str("_id", &format!("{}.{}", self.db, self.name));
-        o.raw(BIN, b"userId", &uuid(&self.id));
+        o.bin("userId", 4, &self.id);
         o.str("user", &self.name);
         o.str("db", &self.db);
     }
@@ -452,7 +452,7 @@ impl User {
         let c = opt_doc(d, "credentials");
         let cred = |m: Mech| get(c, m.name().as_bytes()).map_or(Some(None), |x| Cred::parse(x.v, m).map(Some));
         let (db, name) = (opt_str(d, "db")?.to_string(), opt_str(d, "user").filter(|n| !n.is_empty())?.to_string());
-        let id = get(d, b"userId").filter(|u| u.t == BIN).and_then(|u| u.v.get(5..21)?.try_into().ok());
+        let id = get(d, b"userId").filter(|u| u.t == BIN).and_then(|u| uuid_in(&u));
         let limits = get(d, b"authenticationRestrictions").map_or(Some(vec![]), |l| auth::limits("createUser", &l).ok())?;
         let late = iter(d).position(|e| e.key == b"authenticationRestrictions") > iter(d).position(|e| e.key == b"roles");
         let u = User {
@@ -504,7 +504,7 @@ impl Role {
 }
 /// A UUID as the value of a binary field.
 pub fn uuid(id: &[u8; 16]) -> Vec<u8> {
-    [&[16, 0, 0, 0, 4][..], id].concat()
+    binary(4, id)
 }
 /// A user as catalogs kept them before there were several ways to sign in.
 fn old_user(d: &[u8]) -> Option<User> {
@@ -661,7 +661,7 @@ type Past = HashMap<u32, Vec<(u64, Arc<Named>)>>;
 fn ended(past: &mut Past, note: &[u8], ts: u64) -> bool {
     let mut any = false;
     for e in get(note, b"was").iter().flat_map(|e| e.items()) {
-        let uuid = get(e.v, b"uuid").and_then(|u| u.v.get(5..21)).and_then(|u| u.try_into().ok()).unwrap_or([0; 16]);
+        let uuid = get(e.v, b"uuid").and_then(|u| uuid_in(&u)).unwrap_or([0; 16]);
         let n = Named { ns: opt_str(e.v, "ns").unwrap_or("").into(), uuid, series: opt_bool(e.v, "series", false) };
         past.entry(opt_int(e.v, "id", 0) as u32).or_default().push((ts, Arc::new(n)));
         any = true;
@@ -1434,12 +1434,7 @@ impl Db {
     }
     /// A new collection that is not in the catalog yet.
     fn alloc(&self, cat: &mut Catalog, ns: &str, options: Options) -> Arc<Coll> {
-        let uuid = NEXT_UUID.take().unwrap_or_else(|| {
-            let mut uuid: [u8; 16] = random_bytes();
-            uuid[6] = uuid[6] & 0x0F | 0x40;
-            uuid[8] = uuid[8] & 0x3F | 0x80;
-            uuid
-        });
+        let uuid = NEXT_UUID.take().unwrap_or_else(new_uuid);
         let own = ns.starts_with("local.") || ns.ends_with(".system.profile");
         let next = if own && self.log.replicated() { &mut cat.next_local } else { &mut cat.next };
         let c = Arc::new(Coll::new(*next, ns, uuid, Arc::new(options), Data::default()));
@@ -1503,10 +1498,10 @@ impl Db {
         if !self.log.replicated() && new.to_doc() == old.to_doc() && self.has_filed(c) {
             return Ok(());
         }
-        c.choosy.store(new.check.is_some() || new.series.is_some() || new.images, Release);
+        c.choosy.store(new.choosy(), Release);
         *c.options.write().unwrap() = Arc::new(new);
         self.save(&cat).inspect_err(|_| {
-            c.choosy.store(old.check.is_some() || old.series.is_some() || old.images, Release);
+            c.choosy.store(old.choosy(), Release);
             *c.options.write().unwrap() = old;
         })
     }
@@ -1582,9 +1577,6 @@ impl Db {
             let Some(c) = self.catalog()?.colls.get(from).cloned() else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
             if c.is_view() {
                 return err(166, format!("cannot rename view: {from}"));
-            }
-            if self.catalog()?.colls.get(to).is_some_and(|c| c.is_view()) {
-                return err(48, format!("a view already exists with that name: {to}"));
             }
             if self.catalog()?.colls.get(to).is_some_and(|c| c.is_view()) {
                 return err(48, format!("a view already exists with that name: {to}"));
@@ -2054,7 +2046,7 @@ impl Lost {
     }
     fn finish(self, s: &Stored) -> io::Result<Vec<(u32, u32, u32, Vec<u8>)>> {
         for (id, docs) in self.files {
-            let uuid = s.colls.get(&id).and_then(|e| Some(get(e, b"uuid")?.v.get(5..21)?.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+            let uuid = s.colls.get(&id).and_then(|e| Some(crate::hash::hex(get(e, b"uuid")?.v.get(5..21)?)));
             let dir = self.dir.join(uuid.unwrap_or(format!("collection-{id}")));
             std::fs::create_dir_all(&dir)?;
             std::fs::write(dir.join(format!("removed.{}.bson", crate::exec::now_ms())), docs)?;
@@ -2062,7 +2054,6 @@ impl Lost {
         Ok(self.own)
     }
 }
-/// Nobody else can open the directory for as long as the file is.
 /// While the log is read: how large each document and its record are. The record would have to be read once more when a newer one
 /// replaces it, and with data larger than memory each of those is another place on the disk.
 #[derive(Default)]
@@ -2101,6 +2092,7 @@ impl Sizes {
         })
     }
 }
+/// Nobody else can open the directory for as long as the file is.
 fn lock_dir(dir: &str) -> io::Result<std::fs::File> {
     let f = std::fs::File::options().write(true).create(true).truncate(false).open(Path::new(dir).join("lock"))?;
     f.try_lock().map_err(|_| io::Error::other("another server or application is using this directory"))?;
@@ -2137,7 +2129,7 @@ fn dup(ns: &str, i: &Def, doc: &[u8], key: &[u8]) -> Err {
         let hex = e.as_str().map(|s| {
             let mut k = vec![];
             rule.key(s, &mut k);
-            k.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            crate::hash::hex(&k)
         });
         which.bool(&n.to_string(), hex.is_some());
         match hex {
@@ -2828,11 +2820,8 @@ impl Coll {
             }
             i.upto = to;
             if let Some((rid, k)) = clash {
-                let i = &*i as *const Index;
-                // SAFETY: i points into d, which stays locked and is only read here.
-                let i = unsafe { &*i };
                 let doc = d.doc(log, rid).unwrap();
-                r = Data::check_unique(i, &k, rid, &self.ns, doc);
+                r = Data::check_unique(pick(&mut d, name).unwrap(), &k, rid, &self.ns, doc);
             }
             if r.is_ok() && to == end {
                 pick(&mut d, name).unwrap().upto = NO_RID;

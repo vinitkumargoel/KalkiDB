@@ -4,7 +4,7 @@ use crate::collation;
 use crate::err::*;
 use crate::expr::json;
 use crate::geokeys::{self, Geo};
-use crate::index::{Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
+use crate::index::{too_large, Def, Keys, MAX_KEY, SEEN_OTHER, cut_key};
 use crate::project::Proj;
 use crate::query::{self, M, P, Path, key_str};
 use crate::text;
@@ -136,7 +136,7 @@ fn pattern(d: &[u8], k: &[u8]) -> Res<(Vec<(Path, bool)>, Kind)> {
         Some("wildcard") => return err(7246202, "No wildcard index field is specified for the wildcard index"),
         Some("geoHaystack") => return refuse("GeoHaystack indexes cannot be created in version 5.0 and above"),
         Some(_) if !wilds.is_empty() => return refuse("Can't use more than one index plugin for a single index."),
-        Some(p) => Kind::Geo(Box::new(geokeys::parse(d, k, p)?)),
+        Some(p) => Kind::Geo(Box::new(geokeys::parse(d, p)?)),
         None if wilds.is_empty() => Kind::Plain,
         None => Kind::Wild(Box::new(wildcard(d, &key, &wilds)?)),
     };
@@ -522,9 +522,7 @@ impl Text {
             Ok(mut r) => r.each(&self.spec, doc, &mut add)?,
             Err(_) => text::Reader::new(&self.spec).each(&self.spec, doc, &mut add)?,
         }
-        if size > 100 << 20 {
-            return err(146, format!("the keys of index '{}' for one document take more than 100 MB", def.name));
-        }
+        too_large(size, &def.name)?;
         k.multikey = k.v.len() > 1;
         Ok(())
     }
@@ -630,9 +628,7 @@ impl Leaves<'_> {
             self.k.cut = true;
         }
         self.size += key.len() + 24;
-        if self.size > 100 << 20 {
-            return err(146, format!("the keys of index '{}' for one document take more than 100 MB", self.def.name));
-        }
+        too_large(self.size, &self.def.name)?;
         if let Some((want, found)) = self.want.as_mut().filter(|w| w.0 == key && w.1.is_empty()) {
             let at = found.begin();
             let path = String::from_utf8_lossy(path.unwrap_or(b"")).into_owned();

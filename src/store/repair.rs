@@ -87,11 +87,6 @@ fn names(dir: &Path, notes: &mut Vec<String>, lost: &mut Vec<String>) -> io::Res
     }
     Ok((s, false))
 }
-fn new_uuid() -> [u8; 16] {
-    let mut u: [u8; 16] = random_bytes();
-    (u[6], u[8]) = (u[6] & 0x0F | 0x40, u[8] & 0x3F | 0x80);
-    u
-}
 /// The collections as they are to be, by their old ids.
 fn collections(s: &Stored, seen: &HashMap<u32, Ids>, lost: &mut Vec<String>) -> BTreeMap<u32, (Coll, Vec<Def>)> {
     let mut all = BTreeMap::new();
@@ -155,7 +150,7 @@ fn resolved(p: &Path) -> std::io::Result<PathBuf> {
 /// Saves what can be read in `from` to the new directory `to`.
 pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> {
     let (from, to) = (Path::new(from), Path::new(to));
-    let no = |m: String| Err(Err { code: 1, msg: m, extra: vec![] });
+    let no = |m: String| Err(fault(1, m));
     if !from.is_dir() {
         return no(format!("{}: there is no such directory", from.display()));
     }

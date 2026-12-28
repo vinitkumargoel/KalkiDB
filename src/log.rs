@@ -192,12 +192,7 @@ const AHEAD: u64 = 8;
 const BEHIND: u64 = 250;
 /// How often this process had to wait for the disk where nobody had looked first.
 fn waited() -> i64 {
-    // SAFETY: fills in a plain structure.
-    unsafe {
-        let mut r: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut r);
-        r.ru_majflt as i64
-    }
+    crate::work::rusage().ru_majflt as i64
 }
 /// Milliseconds since the first call, and one more.
 fn millis() -> u64 {
@@ -594,7 +589,7 @@ fn fold_1(h: u64) -> u32 {
 }
 /// The chain of a segment with one more record.
 fn chained(chain: u64, sum: u32) -> u64 {
-    let h = (chain ^ sum as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let h = (chain ^ sum as u64).wrapping_add(1).wrapping_mul(K);
     h ^ h >> 32
 }
 fn sum_extras(fold: Fold, e: &[u8]) -> u32 {
@@ -1864,7 +1859,7 @@ impl Log {
     }
     pub fn lost(&self) -> crate::err::Err {
         let msg = format!("the data files in {} have been deleted, so nothing can be written any more. The data can still be read: save it with mongodump before the server is stopped", self.dir.display());
-        crate::err::Err { code: fail::FAILED, msg, extra: vec![] }
+        crate::err::fault(fail::FAILED, msg)
     }
     /// Puts the log as it is now into another directory of the same file system, without holding up writes: links to the full
     /// segments, which no longer change, and a copy of the newest one up to the last record on disk. `catalog` adds the catalog

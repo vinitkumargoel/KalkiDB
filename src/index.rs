@@ -12,6 +12,14 @@ pub const NO_RID: u32 = u32::MAX;
 /// Longest key stored whole; longer ones end in a hash of the rest, which keeps equality but not order.
 pub const MAX_KEY: usize = 1024;
 
+/// Refuses the keys of one index for one document once they are too many to hold.
+pub fn too_large(size: usize, name: &str) -> Res<()> {
+    if size > 100 << 20 {
+        return err(146, format!("the keys of index '{name}' for one document take more than 100 MB"));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Def {
     pub name: String,
@@ -74,7 +82,6 @@ impl Def {
         let flag = |k| opt_bool(d, k, false);
         Ok(Def { name, key, key_doc, unique: flag("unique"), prepare: flag("prepareUnique"), sparse, partial, ttl, hidden: flag("hidden"), rule, kind, v: opt_int(d, "v", 2) as i32, extra: spec::extras(d, text) })
     }
-    /// Equal for indexes with the same keys: the pattern, whatever type its numbers have, and what the kind adds to it.
     /// Is this its key pattern? 1 and 1.0 are the same.
     pub fn keyed(&self, key: &[u8]) -> bool {
         let flat = |k: &[u8]| {
@@ -84,6 +91,7 @@ impl Def {
         };
         self.key_doc == key || flat(&self.key_doc) == flat(key)
     }
+    /// Equal for indexes with the same keys: the pattern, whatever type its numbers have, and what the kind adds to it.
     pub fn shape(&self) -> Vec<u8> {
         let mut o = vec![];
         encode(&El { t: DOC, key: b"", v: &self.key_doc }, &mut o);
@@ -272,7 +280,6 @@ impl Index {
     /// Does each key from lo up to hi stand for one document that matches the filter, so that counting the keys counts those?
     /// Anything that is not certain is a no.
     pub fn tells(&self, m: &M, lo: &[u8], hi: &[u8]) -> bool {
-        let numbered = |p: &Path| p.segs.iter().any(|s| seg_index(s).is_some());
         self.done()
             && !self.multikey
             && !self.cut
@@ -280,7 +287,7 @@ impl Index {
             && collation::current().is_none()
             && matches!(self.def.kind, Kind::Plain)
             && !matches!(m, M::True)
-            && !self.def.key.iter().any(|(p, _)| numbered(p))
+            && !self.def.key.iter().any(|(p, _)| p.numbered())
             && crate::plan::tests(self, m, lo, hi).is_some_and(|t| t.is_empty())
     }
     /// How much of a key its first `n` fields take. None where the key alone does not tell.
@@ -556,9 +563,7 @@ impl Def {
                 want.clear();
             }
             k.size += o.len() + 24;
-            if k.size > 100 << 20 {
-                return err(146, format!("the keys of index '{}' for one document take more than 100 MB", self.name));
-            }
+            too_large(k.size, &self.name)?;
             k.v.push(o);
             return Ok(());
         };

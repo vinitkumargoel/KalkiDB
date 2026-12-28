@@ -214,7 +214,7 @@ impl Applier {
             set_defs(&c, d, &defs)?;
             let options: Arc<Options> = new.options();
             if new.ns == c.ns && new.capped == c.capped {
-                c.choosy.store(options.check.is_some() || options.series.is_some() || options.images, Release);
+                c.choosy.store(options.choosy(), Release);
                 c.set_options(options);
                 continue;
             }
