@@ -61,3 +61,43 @@ jobs:
       - name: Kills and power cuts
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 tests/crash.py "$RUNNER_TEMP/t/kalkidb" "$RUNNER_TEMP/t/powercut.so" 24500 60
+  # the packages for Node.js and Python, in a job of their own so that the checks above don't get slower. A debug build of the
+  # library does: their tests look at what goes in and comes out, not at speed.
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - id: rust
+        run: echo "version=$(rustc --version | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-packages-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build the library
+        id: build
+        run: cargo build --locked -p kalkidb-library
+      - uses: actions/cache/save@v6
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Node.js package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: packages/node
+        run: |
+          node --version
+          npm install --no-audit --no-fund --no-package-lock
+          KALKIDB_LIBRARY="$GITHUB_WORKSPACE/target/debug/libkalkidb.a" npm run build
+          npm test
+      - name: Python package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q pymongo
+          KALKIDB_LIBRARY="$GITHUB_WORKSPACE/target/debug/libkalkidb.so" "$RUNNER_TEMP/venv/bin/python" -m unittest discover -v packages/python/tests
