@@ -214,6 +214,7 @@ pub fn session() -> Session {
         met: true,
         exhaust: false,
         next: None,
+        holds: None,
         last: Default::default(),
     }
 }

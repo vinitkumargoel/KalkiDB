@@ -420,7 +420,10 @@ impl Engine {
             }
             s.sess.met = false; // whoever says hello next is not who said it here before
             store::ME.set(s.counter);
-            self.go(s, body, list, quick, reply)
+            s.sess.holds = None; // a command that failed badly may have left it
+            let r = self.go(s, body, list, quick, reply);
+            s.sess.holds = None; // the caller may come back on another seat, or not at all
+            r
         })
     }
     /// Finds a seat that nobody else has, for as long as f runs.
@@ -455,14 +458,17 @@ impl Engine {
         let Seat { sess, stats, busy, stack, .. } = seat;
         // Like a server's network threads, most commands go without being listed for currentOp. Those that turn out to be long
         // begin again.
-        let (mut listed, mut until, mut waits) = (false, None, None);
+        let (mut listed, mut until, mut waits, mut flushed) = (false, None, None, None);
         // a majority has what is on the disk, and the caller expects to find what it wrote a moment ago
         if srv.repl.is_some() && (settled(body) || tails(srv, body)) {
             let end = srv.db.log.written();
             if quick && srv.db.log.synced() < end {
                 return Ok(Ran::Later);
             }
-            self.flush(end);
+            if settled(body) && srv.db.log.synced() < end {
+                sess.holds = srv.db.log.snapshot(None);
+            }
+            self.flush(srv.db.log.written());
         }
         let lsn = loop {
             let seen = if waits.is_some() { self.news.count() } else { 0 };
@@ -474,6 +480,11 @@ impl Engine {
                 Outcome::Later(t, what) => {
                     fail::check()?;
                     until = Some(t);
+                    if let Some(ts) = sess.holds.as_ref().map(|s| s.ts).filter(|ts| flushed != Some(*ts)) {
+                        self.flush(srv.db.log.written()); // that is all it waits for
+                        flushed = Some(ts);
+                        continue;
+                    }
                     let look = news::look(t);
                     let gone = || sess.gone.load(SeqCst);
                     if let news::News::Of(w) = what {
@@ -571,7 +582,7 @@ impl Seat {
         srv.clients.lock().unwrap().insert(id, who.clone());
         srv.conns.fetch_add(1, Relaxed);
         let here = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let sess = Session { id, who, client: here, server: here, local: true, cert: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, scram: None, gone: Arc::default(), apis: 0, exhaust: false, next: None, packs: vec![], met: false, last: Default::default() };
+        let sess = Session { id, who, client: here, server: here, local: true, cert: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, scram: None, gone: Arc::default(), apis: 0, exhaust: false, next: None, packs: vec![], met: false, last: Default::default(), holds: None };
         Ok(Seat { sess, stats: srv.thread_stats(), counter: store::new_counter(), busy: gate::counter(), stack: Stack::new()? })
     }
 }

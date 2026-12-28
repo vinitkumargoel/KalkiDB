@@ -331,6 +331,16 @@ pub struct Session {
     pub next: Option<Vec<u8>>,
     /// The session of its newest command, and when that was noted.
     pub last: ([u8; 16], i64),
+    /// What its command will read once that is on the disk. Only while the command waits or moves to another thread.
+    pub holds: Option<crate::log::Snap>,
+}
+impl Session {
+    /// A command has run: unless it will run again, nothing is held for it any longer.
+    fn ran(&mut self, r: &Ran) {
+        if self.holds.is_some() && !matches!(r, Ran::Moves | Ran::Waits(..)) {
+            self.holds = None;
+        }
+    }
 }
 
 pub enum Kind {
@@ -632,6 +642,7 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
             Ran::Done(0)
         }
     });
+    sess.ran(&r);
     let mut owes = None;
     let lsn = match r {
         Ran::Done(lsn) => lsn,
@@ -714,6 +725,7 @@ pub fn sent<'a>(body: &'a [u8], list: Option<(&str, &[u8])>) -> Res<&'a str> {
 pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list: Option<(&str, &[u8])>, pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     let at = o.begin();
     let r = guarded(srv, o, |o| command(srv, sess, stats, body, list.as_slice(), pooled, true, until, o));
+    sess.ran(&r);
     let r = match r {
         Ran::Done(lsn) => Outcome::Done(lsn),
         Ran::Owes(lsn, w) => Outcome::Owes(lsn, w),
@@ -1624,17 +1636,31 @@ impl<'a> Cx<'a> {
                 after = after.max(db.window.start());
             }
         }
-        let safe = db.committed.load(Acquire);
-        if safe >= after
-            && safe > 0
-            && let Some(snap) = db.log.snapshot(Some(safe))
-        {
+        let alone = self.srv.repl.as_ref().is_some_and(|r| !r.several());
+        if !alone {
+            self.sess.holds = None; // the set has grown meanwhile, and keeps what a majority has by itself
+        }
+        let snap = loop {
+            let safe = db.committed.load(Acquire);
+            if let Some(s) = self.sess.holds.as_ref().filter(|s| s.ts >= after && s.ts <= safe) {
+                break Some(s.clone());
+            }
+            let snap = if safe >= after && safe > 0 { db.log.snapshot(Some(safe)) } else { None };
+            if snap.is_some() || db.committed.load(Acquire) == safe {
+                break snap;
+            }
+        };
+        if let Some(snap) = snap {
             db.sessions.promises.decided(db, snap.ts)?;
             if told {
                 self.keep(&snap);
             }
             self.run.view = Some(View { snap, txn: None, told });
             return Ok(());
+        }
+        if alone && self.sess.holds.as_ref().is_none_or(|s| s.ts < after) {
+            // Nobody else keeps old versions here. Without this there would be something newer after each flush, for as long as others write.
+            self.sess.holds = db.log.snapshot(None);
         }
         db.log.ask_sync(db.log.written());
         waits::sleeps(waits::Why::Members);

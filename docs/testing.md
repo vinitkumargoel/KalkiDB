@@ -26,6 +26,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/dashboard.mjs` | uses the dashboard in a browser: every screen, both themes, desktop to phone, values that try to become part of the page |
 | `tests/security/` | the same attacks on ours and MongoDB, and attacks on the dashboard ([which there are](../tests/security/README.md)) |
 | `tests/image.py` | the Docker image as [docker.md](docker.md) says to run it: sign-in, health, stops, kills, TLS, backups |
+| `tests/majority.py` | reads with the read concerns majority and snapshot beside writers that never pause, on a slow disk (`fail.c`), in a set of one member, in the library and while a set grows, elects and shrinks: each gets an answer after a flush or two, that holds what was confirmed, and no old version is kept in the end |
 | `tests/waits.py` | makes commands wait for each reason there is, and checks that the server names it |
 | `tests/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory |
 | `tests/shrink.py` | compressed data files (`--compress`) on a small btrfs disk: every document comes back as it was, also after kills, and a full disk refuses writes and takes them again after deletes |

@@ -74,7 +74,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **After a rollback or a first copy** the server starts itself again, in the same process: reading the log from the start is a path that is
   tested by every crash, and nothing in memory can be left over from what was undone.
 - A write concern does not hold a thread: the answer is put aside and sent when enough members have the write.
-- A majority read looks at a snapshot at the commit point. Only sets with several members keep one.
+- A majority read looks at a snapshot at the commit point. Only sets with several members keep one. In a set of one member, a read that finds something
+  newer than the last flush takes a snapshot of that moment, keeps it for itself, and reads it once it is on the disk: after a flush or two, however much others write.
 - **Sign-in:** with `--keyFile`, members sign in to each other by SCRAM-SHA-256 as `__system` in `local`, each proving that it knows the key.
   With `--tlsMode preferTLS` or `requireTLS` they talk over TLS, show `--tlsClusterFile` (or the server's certificate) and check the
   other's against `--tlsCAFile`.
