@@ -200,8 +200,8 @@ c = db.big
 c.insert_many([{"_id": i, "slug": "s%d" % i, "gone": None if i % 500 == 0 else i, "at": i, "few": i % 3, "half": i % 2 if i % 9 else None, "own": i} for i in range(20000)])
 for k in ("slug", "gone", "at", "few"): c.create_index(k)
 c.create_index([("half", 1), ("slug", 1), ("own", 1)])
-def looks(e, sort=None, limit=0):
-    x = db.command("explain", {"aggregate": "big", "pipeline": [{"$match": {"$expr": e}}, *([{"$sort": sort}] if sort else []), *([{"$limit": limit}] if limit else [])], "cursor": {}}, verbosity="executionStats")
+def looks(e, sort=None, limit=0, **more):
+    x = db.command("explain", {"aggregate": "big", "pipeline": [{"$match": {"$expr": e, **more}}, *([{"$sort": sort}] if sort else []), *([{"$limit": limit}] if limit else [])], "cursor": {}}, verbosity="executionStats")
     s = x.get("executionStats") or x["stages"][0]["$cursor"]["executionStats"]
     return s["totalDocsExamined"]
 L = lambda v: {"$literal": v}
@@ -216,6 +216,11 @@ CHEAP = [("in on _id", within("_id", range(5, 15)), None, 0, 10), ("in on a fiel
     ("in on most, and a later field", {"$and": [within("half", [0, 1]), {"$eq": ["$own", L(5)]}]}, None, 0, 1)]
 for name, e, sort, limit, most in CHEAP:
     k = looks(e, sort, limit)
+    if k > most: told("%s looked at %d documents, not %d" % (name, k, most))
+# a range in an expression must not hide what other conditions need
+c.create_index([("few", 1), ("own", 1)])
+for name, e, more, most in [("one field between", {"$gte": ["$few", L(0)]}, {"own": 5}, 1), ("OR beside a range", {"$gte": ["$at", L(18900)]}, {"$or": [{"slug": "s7"}, {"gone": 9}]}, 2)]:
+    k = looks(e, **more)
     if k > most: told("%s looked at %d documents, not %d" % (name, k, most))
 us.drop_database(db.name)
 if them is not None: them.drop_database(db.name)
