@@ -67,9 +67,9 @@ pub fn optimize(v: &mut Vec<Stage>) {
 fn passes_unwind(by: &SortSpec, path: &Path, index: &Option<Path>) -> bool {
     !by.iter().any(|(p, _)| p.s.starts_with('\0') || placed(p) || meet(&p.s, &path.s) || index.as_ref().is_some_and(|x| head(&p.s) == head(&x.s)))
 }
-/// The order that a $limit takes the first documents of, and how many joins, some with the $unwind of what they add or a $set that
-/// takes one of it, stand before it and nothing else. Made first by an index, only what the $limit wants is joined. MongoDB joins
-/// first, so nothing may be able to fail that would then be done for fewer documents, or for more.
+/// The order that a $limit takes the first documents of, and how many joins, some with the $unwind of what they add, stand before
+/// it and nothing else. Made first by an index, only what the $limit wants is joined. MongoDB joins first, so nothing may be able
+/// to fail that would then be done for fewer documents, or for more.
 pub fn order_after_joins(v: &[Stage]) -> Option<(usize, &SortSpec)> {
     let at = v.iter().position(|s| matches!(s, Stage::Sort(_)))?;
     let Stage::Sort(by) = &v[at] else { return None };
@@ -87,14 +87,23 @@ pub fn order_after_joins(v: &[Stage]) -> Option<(usize, &SortSpec)> {
             }
             [.., Stage::Unwind { path, index, .. }] if passes_unwind(by, path, index) => 1,
             [.., Stage::Lookup(l)] if passes_lookup(by, l) => 1,
-            [before @ .., Stage::Project(p)] if matches!(before, [.., Stage::Lookup(_)]) && p.sound(&|e| takes_one(e, before)) && by.iter().all(|(k, _)| !k.s.starts_with('\0') && p.keeps(&k.s)) => {
-                joined = true;
-                1
-            }
             _ => return None,
         };
     }
     joined.then_some((at, by))
+}
+/// The same for $lookups with a $set behind them that takes one of what they found, which never drop a document.
+pub fn order_after_first(v: &[Stage]) -> Option<(usize, &SortSpec)> {
+    let at = v.iter().position(|s| matches!(s, Stage::Sort(_)))?;
+    let Stage::Sort(by) = &v[at] else { return None };
+    let free = |i: usize| match &v[i] {
+        Stage::Lookup(l) => passes_lookup(by, l),
+        Stage::Project(p) => p.sound(&|e| takes_one(e, &v[..i])) && by.iter().all(|(k, _)| p.keeps(&k.s)),
+        _ => false,
+    };
+    // two arrays cannot be sorted by; an _id is none
+    let single = by.iter().filter(|(p, _)| p.s != "_id").count() <= 1;
+    (single && matches!(v[0], Stage::Lookup(_)) && (0..at).all(free)).then_some((at, by))
 }
 /// Does it take one item out of what one of the $lookups at the end of these stages adds? That is an array always.
 fn takes_one(e: &Ex, before: &[Stage]) -> bool {

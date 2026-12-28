@@ -2037,9 +2037,14 @@ impl Cursor {
     }
     /// Gives matching documents to f until it says stop or the query ends (then `done` is set).
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
+        self.within(db, run, u64::MAX, f).map(drop)
+    }
+    /// The same, until about so many keys and documents have been looked at. True: it got to its end before that.
+    pub fn within(&mut self, db: &Db, run: &mut Run, most: u64, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<bool> {
         let mut go = true;
         let tell = self.tells();
-        while go && !self.done && self.left != 0 {
+        let end = (run.docs + run.keys).saturating_add(most);
+        while go && !self.done && self.left != 0 && run.docs + run.keys < end {
             if self.gone(run) {
                 if let Some(now) = db.catalog()?.colls.values().find(|c| c.uuid == self.c.uuid && c.ns != self.c.ns && c.db_name() == self.c.db_name()) {
                     return err(KILLED, format!("collection renamed from '{}' to '{}'. UUID {}", self.c.ns, now.ns, crate::options::shown_uuid(&now.uuid)));
@@ -2130,7 +2135,7 @@ impl Cursor {
                 run.tick((run.docs + run.keys - looked) as i64)?;
             }
         }
-        Ok(())
+        Ok(!go || self.done || self.left == 0)
     }
 }
 /// The projected document (or the whole one) appended to o.
