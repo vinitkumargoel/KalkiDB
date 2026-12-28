@@ -177,12 +177,23 @@ fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
         _ => return None,
     })
 }
-/// Index ranges for conditions that seldom narrow an index much: that a field is there, a rest after division, and that another
-/// condition isn't met.
+/// Index ranges for conditions that seldom narrow an index much, or cannot tell: that a field is there, a rest after division, that
+/// another condition isn't met, and what an expression compares.
 fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {
     match m {
         M::Path(p, P::Exists) if p.s == path => Some(others(vec![])),
         M::Path(p, P::Mod(..)) if p.s == path => Some(vec![Iv::class(10)]),
+        // the keys are the values then, but for a missing field, which has the key of null: both come before all that is asked for here
+        M::Span(p, c, v) if p.s == path && !arrays && !i.cut && (!worded(v) || collation::same(i.def.rule, collation::current())) => {
+            let (k, all) = (Iv::point(&v.el()).lo.0, others(vec![]).remove(0));
+            Some(vec![match c {
+                Cmp::Gt => Iv { lo: (k, false), hi: all.hi },
+                Cmp::Gte => Iv { lo: (k, true), hi: all.hi },
+                Cmp::Lt => Iv { lo: all.lo, hi: (k, false) },
+                Cmp::Lte => Iv { lo: all.lo, hi: (k, true) },
+                Cmp::Eq => return None,
+            }])
+        }
         M::Not(m) if !i.cut => {
             let (p, x) = alone(m)?;
             // the keys left out must be those of this very value
@@ -455,7 +466,7 @@ pub fn filter_fields(m: &M, out: &mut Vec<String>) -> bool {
             out.push(n.path.s.clone());
             false
         }
-        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Schema(_) | M::Text(_) | M::Part(_) => false,
+        M::Expr(_) | M::Where(_) | M::Sample(_) | M::Schema(_) | M::Text(_) | M::Part(_) | M::Span(..) => false,
     }
 }
 
@@ -979,6 +990,9 @@ fn skipping<'a>(d: &'a Data, w: &Want, all: &[M], ps: &[Pred], best: Option<&Can
         return None;
     }
     let sorts = !w.sort.is_empty();
+    // what an expression says of the first field narrows little, and would stand in the way
+    let firm: Vec<M> = if all.iter().any(|m| matches!(m, M::Span(..))) { all.iter().filter(|m| !matches!(m, M::Span(..))).cloned().collect() } else { vec![] };
+    let all = if firm.is_empty() { all } else { &firm[..] };
     // these are read in their own order, on which some rely, and capped ones may be followed at their end
     if best.is_none() && !sorts && (d.ids.up || d.clustered.is_some()) {
         return None;
@@ -1393,7 +1407,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         (reach(c, w, all), n, lead)
     });
     // an $or whose branches can each use an index
-    if best.as_ref().is_none_or(|b| b.bound == 0) && (hinted.is_none() || either) {
+    // or where only a range out of an expression speaks for another index, if they need fewer documents
+    let weak = best.as_ref().filter(|b| b.loose && (!sorts || b.sorted.is_none()) && hinted.is_none() && all.iter().any(|m| matches!(m, M::Span(..)))).map(|b| size(b.i, &b.ranges));
+    if (weak.is_some() || best.as_ref().is_none_or(|b| b.bound == 0)) && (hinted.is_none() || either) {
         for m in all {
             let M::Or(v) = m else { continue };
             if text && !m.has_text() {
@@ -1460,6 +1476,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
                         continue;
                     }
                 }
+                if weak.is_some_and(|n| reads(d, &access) >= n) {
+                    continue;
+                }
                 return ready(access, !sorts);
             }
         }
@@ -1467,7 +1486,9 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     if text {
         return err(291, "error processing query: planner returned error :: caused by :: Failed to produce a solution for TEXT under OR - other non-TEXT clauses under OR have to be indexed as well.");
     }
-    let free = best.as_ref().is_none_or(|b| b.bound == 0) && other.is_none();
+    // (a range out of an expression that leaves most of an index counts for nothing here)
+    let vain = |b: &Cand| b.loose && hinted.is_none() && all.iter().any(|m| matches!(m, M::Span(..))) && size(b.i, &b.ranges) > b.i.tree.len / 2;
+    let free = best.as_ref().is_none_or(|b| b.bound == 0 || vain(b)) && other.is_none();
     let hopping = if w.skips && !near && free { skipping(d, w, all, &ps, best.as_ref(), &|i| hinted.as_ref().map_or(!i.def.hidden, |h| *h == i.def.name) && may(&i.def.name, &i.def.key_doc)) } else { None };
     let Some(mut b) = hopping.or(best) else { return ready(Access::Scan { back: false }, !sorts) };
     let mut trimmed = false;
@@ -1662,7 +1683,7 @@ pub fn shown(i: &Index, filter: &M, key_doc: &[u8], skip: usize, read: &[Range])
         match m {
             M::And(v) | M::Or(v) | M::Xor(v) => v.iter().for_each(|m| values(m, rule, out)),
             M::Not(m) | M::Path(_, P::Elem(m)) => values(m, rule, out),
-            M::Path(_, P::Cmp(_, v)) => add(v),
+            M::Path(_, P::Cmp(_, v)) | M::Span(_, _, v) => add(v),
             M::Path(_, P::In(v, r)) => {
                 v.iter().for_each(add);
                 r.iter().for_each(|r| begin(r, out));

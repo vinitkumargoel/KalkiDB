@@ -200,14 +200,15 @@ c = db.big
 c.insert_many([{"_id": i, "slug": "s%d" % i, "gone": None if i % 500 == 0 else i, "at": i, "few": i % 3, "half": i % 2 if i % 9 else None, "own": i} for i in range(20000)])
 for k in ("slug", "gone", "at", "few"): c.create_index(k)
 c.create_index([("half", 1), ("slug", 1), ("own", 1)])
-def looks(e, sort=None, limit=0):
-    x = db.command("explain", {"aggregate": "big", "pipeline": [{"$match": {"$expr": e}}, *([{"$sort": sort}] if sort else []), *([{"$limit": limit}] if limit else [])], "cursor": {}}, verbosity="executionStats")
+def looks(e, sort=None, limit=0, **more):
+    x = db.command("explain", {"aggregate": "big", "pipeline": [{"$match": {"$expr": e, **more}}, *([{"$sort": sort}] if sort else []), *([{"$limit": limit}] if limit else [])], "cursor": {}}, verbosity="executionStats")
     s = x.get("executionStats") or x["stages"][0]["$cursor"]["executionStats"]
     return s["totalDocsExamined"]
 L = lambda v: {"$literal": v}
 within = lambda f, vs: there(f, {"$or": [{"$eq": ["$" + f, L(v)]} for v in vs]})
 CHEAP = [("in on _id", within("_id", range(5, 15)), None, 0, 10), ("in on a field", within("slug", ["s1", "s2", "none"]), None, 0, 3), ("in with 3,000 values", within("_id", range(3000)), None, 0, 3000),
     ("OR of two fields", {"$or": [there("slug", {"$eq": ["$slug", L("s7")]}), there("_id", {"$eq": ["$_id", L(9)]})]}, None, 0, 2), ("null", there("gone", {"$eq": ["$gone", L(None)]}), None, 0, 40),
+    ("gte with lt", {"$and": [there("at", {"$gte": ["$at", L(9000)]}), there("at", {"$lt": ["$at", L(9050)]})]}, None, 0, 50), ("a page in the middle", {"$lte": ["$at", L(9000)]}, {"at": -1}, 10, 40),
     ("OR of many, by the order", {"$or": [there("few", {"$eq": ["$few", L(1)]}), there("gone", {"$eq": ["$gone", L(5)]})]}, {"at": -1}, 10, 200),
     # each alternative alone would have a third of the documents read
     ("OR of many that share documents", {"$or": [{"$and": [{"$eq": ["$few", L(i % 3)]}, {"$eq": ["$no", L(i)]}]} for i in range(90)]}, None, 0, 20000),
@@ -215,6 +216,11 @@ CHEAP = [("in on _id", within("_id", range(5, 15)), None, 0, 10), ("in on a fiel
     ("in on most, and a later field", {"$and": [within("half", [0, 1]), {"$eq": ["$own", L(5)]}]}, None, 0, 1)]
 for name, e, sort, limit, most in CHEAP:
     k = looks(e, sort, limit)
+    if k > most: told("%s looked at %d documents, not %d" % (name, k, most))
+# a range in an expression must not hide what other conditions need
+c.create_index([("few", 1), ("own", 1)])
+for name, e, more, most in [("one field between", {"$gte": ["$few", L(0)]}, {"own": 5}, 1), ("one field between, by an order", {"$gte": ["$at", L(0)]}, {"own": 5, "sort": {"at": 1}}, 1), ("OR beside a range", {"$gte": ["$at", L(18900)]}, {"$or": [{"slug": "s7"}, {"gone": 9}]}, 2)]:
+    k = looks(e, **more)
     if k > most: told("%s looked at %d documents, not %d" % (name, k, most))
 us.drop_database(db.name)
 if them is not None: them.drop_database(db.name)
