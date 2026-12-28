@@ -181,6 +181,9 @@ pub struct Index {
     pub upto: u32,
     /// No other index has this number, also none made later under the same name.
     pub born: u64,
+    /// Of whatever a snapshot at this optime or later sees in another version, Extra::replaced() was told if its keys here changed.
+    /// Known from the first change on that is remembered while the index is complete.
+    pub from: u64,
 }
 pub const SEEN_I32: u8 = 1;
 pub const SEEN_I64: u8 = 2;
@@ -210,7 +213,7 @@ impl Index {
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
         static BORN: AtomicU64 = AtomicU64::new(0);
-        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 }
+        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)
