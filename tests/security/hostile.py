@@ -587,9 +587,7 @@ def memory(s):
 def boss(k):
     """Signs a connection in."""
     import wire
-    w = object.__new__(wire.Wire)
-    w.run, w.close = lambda cmd: k.ask(cmd["$db"], {a: b for a, b in cmd.items() if a != "$db"}), k.close
-    w.sign_in(*servers.ADMIN)
+    wire.sign_in(lambda cmd: k.ask(cmd["$db"], {a: b for a, b in cmd.items() if a != "$db"}), *servers.ADMIN)
 
 
 SIDES = ("ours", "real")

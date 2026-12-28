@@ -11,9 +11,6 @@ The users are:
 A cell is one user, one command and one database. Commands are written so that being allowed does no harm: they name things
 that are not there or change nothing. Prints one JSON object per user and command, and exits with 1 if a cell differs."""
 import argparse
-import base64
-import hashlib
-import hmac
 import json
 import multiprocessing
 import os
@@ -26,6 +23,7 @@ from bson import Int64, ObjectId
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../harness"))
+import wire
 P = argparse.ArgumentParser()
 P.add_argument("--binary", default=os.path.join(HERE, "../../target/release/kalkidb"))
 P.add_argument("--ours", type=int)
@@ -62,18 +60,10 @@ class Conn:
         return out
 
     def sign_in(self, name, pw, db):
-        bare = f"n={name},r={base64.b64encode(os.urandom(18)).decode()}"
-        a = self.ask(db, {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": ("n,," + bare).encode(), "options": {"skipEmptyExchange": True}})
-        if not a["ok"]:
-            raise RuntimeError(f"port {self.port}: {name} cannot sign in: {a}")
-        first = a["payload"].decode()
-        p = dict(x.split("=", 1) for x in first.split(","))
-        key = hmac.digest(hashlib.pbkdf2_hmac("sha256", pw.encode(), base64.b64decode(p["s"]), int(p["i"])), b"Client Key", "sha256")
-        final = f"c=biws,r={p['r']}"
-        proof = bytes(x ^ y for x, y in zip(key, hmac.digest(hashlib.sha256(key).digest(), f"{bare},{first},{final}".encode(), "sha256")))
-        r = self.ask(db, {"saslContinue": 1, "conversationId": 1, "payload": f"{final},p={base64.b64encode(proof).decode()}".encode()})
-        if not r["ok"]:
-            raise RuntimeError(f"port {self.port}: {name} cannot sign in: {r}")
+        try:
+            wire.sign_in(lambda cmd: self.ask(cmd["$db"], cmd), name, pw, db)
+        except wire.Refused as e:
+            raise RuntimeError(f"port {self.port}: {name} cannot sign in: {e.reply}") from None
         return self
 
 
