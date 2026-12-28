@@ -49,6 +49,7 @@ python3 tests/harness/run.py      # every feature, compared with a real MongoDB 
 | `tests/skipscan.py` | filters on later fields of an index only: hopping from one value of the first field to the next must find what a scan finds, in the right order, also while others write |
 | `tests/chaos/run.py` | replica sets and sharded clusters whose members are killed, cut off, frozen and run out of disk, while transactions and chunk moves go on |
 | `tests/many.py` | `updateMany` and `deleteMany` in collections of all sizes, by one client against a model and by many at once, with transactions: each match must be changed once, and an index counted once, also when the command moves to another thread |
+| `tests/seekscan.py` | conditions on later fields of an index, after one without a condition or with a range: passing over the keys that can't match must find what a scan finds, in the right order, also beside writers, in snapshots and transactions, and give what an older version gives, whose port it takes too |
 | `tests/filterorder.py` | filters whose conditions stand in any order must find what the conditions find one by one |
 | `tests/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
 | `tests/joins.py` | the same as `tests/lookup.py`, and inner pipelines that find the same for every document, in views, transactions and snapshots, and always with the newest writes. `tests/joinstate.py` changes everything that such a pipeline reads between the batches |

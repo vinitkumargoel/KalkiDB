@@ -227,6 +227,7 @@ pub struct Scan {
     hits: Option<Box<Hits>>,
     asked: Asked,
     leap: Option<Leap>,
+    pass: Pass,
     /// So many documents with the best text scores are all that is wanted. 0: there is no telling.
     best: usize,
     /// Entries to look at under one lock.
@@ -268,6 +269,32 @@ impl Leap {
     }
 }
 
+/// For keys that can't match by what a plan's `seek` says: whether they are looked for, to be passed over. As most often there are none,
+/// that begins only after some documents in a row that did not match.
+struct Pass {
+    on: bool,
+    missed: u32,
+    /// So many it takes: more each time that it was in vain.
+    after: u32,
+}
+impl Default for Pass {
+    fn default() -> Pass {
+        Pass { on: false, missed: 0, after: Pass::FEW }
+    }
+}
+impl Pass {
+    const FEW: u32 = 16;
+    /// Notes whether a document matched.
+    #[inline]
+    fn met(&mut self, hit: bool) {
+        self.missed = if hit { 0 } else { self.missed + 1 };
+        self.on |= self.missed >= self.after;
+    }
+    /// Most keys can match, though the documents may not.
+    fn stop(&mut self) {
+        *self = Pass { on: false, missed: 0, after: (self.after * 2).min(1024) };
+    }
+}
 impl Scan {
     fn new(a: Access, q: &Query) -> Scan {
         let seen = match &a {
@@ -276,7 +303,7 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None, best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
+        Scan { past: Past::default(), access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, leap: None, pass: Pass::default(), best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
     }
     /// Is the first of these records not in memory? Then the next ones are asked for with it, and the scan has to let go of its lock.
     fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
@@ -619,7 +646,7 @@ impl Scan {
                         }
                     }
                 }
-                Access::Index { name, ranges, skip, back, covered, on_key, .. } => {
+                Access::Index { name, ranges, skip, back, covered, on_key, seek, .. } => {
                     let ix = d.idx.iter().chain(d.by_id.as_deref()).find(|i| i.def.name == *name && i.done() && (at.born == 0 || at.born == i.born));
                     let Some(ix) = ix else {
                         return err(KILLED, format!("query plan killed :: index '{name}' dropped"));
@@ -661,7 +688,11 @@ impl Scan {
                     // the last of a group is known without looking only where the filter leaves none out
                     let mut leap = self.leap.as_mut().filter(|l| l.pays() && !ix.multikey && !ix.cut && (!l.last || matches!(m, M::True) || ix.implies(m, lo, hi)));
                     let mut then = None;
-                    if !*covered && on_key.is_none() && !keys && leap.is_none() {
+                    // not when arrays or cut keys have come since that the plan did not know of
+                    let seek = seek.as_ref().filter(|s| leap.is_none() && !ix.cut && s.iter().flatten().all(|t| ix.single(t.0)));
+                    let pass = &mut self.pass;
+                    pass.on &= seek.is_some();
+                    if !*covered && on_key.is_none() && !keys && leap.is_none() && !pass.on {
                         // only the documents count: the keys in between need not be read
                         let empty = lo >= hi;
                         let stop = if *back { t.seek_back(lo) } else { t.seek(hi) };
@@ -721,13 +752,21 @@ impl Scan {
                                 t.read(here, &mut at.key);
                                 return Ok(go);
                             }
+                            if seek.is_some() {
+                                pass.met(hit);
+                                if pass.on {
+                                    t.read(here, &mut at.key);
+                                    break;
+                                }
+                            }
                         }
                         continue;
                     }
                     // documents lie all over memory: have the next few on their way while looking at this one
                     const AHEAD: usize = 16;
                     let (mut ahead, mut coming, mut turn) = (p, [NO_RID; AHEAD], 0);
-                    let mut look = |n: usize| {
+                    let mut look = |n: usize, from: Option<Pos>| {
+                        ahead = from.unwrap_or(ahead);
                         for _ in 0..n {
                             let rid = t.rid(ahead).unwrap_or(NO_RID);
                             d.ids.soon(rid);
@@ -742,13 +781,18 @@ impl Scan {
                         }
                     };
                     let near = !*covered && leap.is_none();
-                    if near {
-                        look(AHEAD - 1);
+                    if near && !pass.on {
+                        look(AHEAD - 1, None);
                     }
+                    // Keys that can't match: where the next one that can may be, how many of them came before that place, and how
+                    // many in a row. Only after a few is it looked for, which takes about as long as reading those. `passed`: how many
+                    // more keys could match than could not.
+                    const FEW: usize = 8;
+                    let (mut to, mut before, mut row, mut passed) = (vec![], 0, FEW, 0);
                     let parts = self.fields.as_ref().filter(|_| *covered).and_then(|f| Parts::new(ix, m, f, lo, hi));
                     loop {
-                        if near {
-                            look(1);
+                        if near && (!pass.on || row < FEW) {
+                            look(1, None);
                         }
                         if !t.read(p, &mut buf) || (if *back { buf < *lo } else { buf >= *hi }) {
                             at.n += 1;
@@ -761,6 +805,30 @@ impl Scan {
                         let units = (work::done() - from) / 4000;
                         left -= per + units - paid;
                         paid = units;
+                        if let Some(ways) = seek.filter(|_| pass.on) {
+                            let short = before > 0 && if *back { buf >= to } else { buf < to };
+                            if short || !ix.can(ways, &buf[..buf.len() - 4], *back, &mut to) {
+                                (before, row, passed) = (if short { before + 1 } else { 1 }, row + 1, u32::saturating_sub(passed, 1));
+                                work::check()?;
+                                if left <= 0 {
+                                    std::mem::swap(&mut at.key, &mut buf);
+                                    return Ok(true);
+                                }
+                                p = match before >= FEW {
+                                    true if *back && to <= buf => t.seek_back(&to),
+                                    true if !*back && to > buf => t.seek(&to),
+                                    _ => step(p),
+                                };
+                                if before >= FEW {
+                                    (before, passed, pass.after) = (0, 0, Pass::FEW);
+                                }
+                                continue;
+                            }
+                            if near && row >= FEW {
+                                look(AHEAD, Some(p));
+                            }
+                            (before, row, passed) = (0, 0, passed + 1);
+                        }
                         let (mut go, mut untold) = (true, false);
                         let read = parts.as_ref().map_or(Entry::Unknown, |p| p.read(ix, &buf[..buf.len() - 4], &mut || d.doc(log, rid).unwrap(), &mut fake));
                         if read == Entry::Out {
@@ -803,7 +871,9 @@ impl Scan {
                         if !*covered && on_key.as_ref().is_none_or(|m| untold || m.matches(&fake)) {
                             if rid > 0 && self.tries < TRIES && !log.there(d.ids.off(rid).unwrap()) && {
                                 // of those that follow, the keys may rule out some, and some are passed over
-                                let next = std::iter::successors(Some(p), |p| Some(step(*p)).filter(|p| *p != Pos::END && on_key.is_none() && near)).skip(1).map_while(|p| t.rid(p));
+                                let mut key = vec![];
+                                let can = |p: &Pos| seek.is_none_or(|w| t.read(*p, &mut key) && ix.can(w, &key[..key.len() - 4], *back, &mut to));
+                                let next = std::iter::successors(Some(p), |p| Some(step(*p)).filter(|p| *p != Pos::END && on_key.is_none() && near)).skip(1).take(if seek.is_some() { 4 * MANY } else { usize::MAX }).filter(can).map_while(|p| t.rid(p));
                                 Scan::lacks(&mut self.ahead, &mut self.tries, d, log, [rid].into_iter().chain(next), run)
                             } {
                                 run.keys -= 1;
@@ -823,6 +893,16 @@ impl Scan {
                         if let Some(next) = then.take() {
                             p = next; // that was the last of a group
                             continue;
+                        }
+                        if pass.on && passed >= Pass::FEW {
+                            pass.stop();
+                            if near && on_key.is_none() && !keys {
+                                std::mem::swap(&mut at.key, &mut buf);
+                                break;
+                            }
+                        } else if !pass.on && seek.is_some() {
+                            pass.met(met);
+                            passed = 0;
                         }
                         p = step(p);
                         let Some(l) = leap.as_mut().filter(|_| met) else { continue };
