@@ -75,7 +75,12 @@ class Stream(threading.Thread):
         w.close(); return [e for e in s.got if e[0] <= end]
 
 def write(port, k, stop, sent, moves):
-    """One writer. Everything it changes says when, and it notes the inserts that were confirmed."""
+    """One writer that dies has written less than it should: that fails the run."""
+    try: changes(port, k, stop, sent, moves)
+    except Exception as e: wrong(f"writer {k}: {type(e).__name__}: {e}")
+
+def changes(port, k, stop, sent, moves):
+    """Everything it changes says when, and it notes the inserts that were confirmed."""
     rnd = random.Random(seed * 100 + k); w = Wire(port, timeout=90); n = 0; lsid = {"id": Binary.from_uuid(uuid.UUID(int=seed * 100 + k))}
     num = 0
     def run(cmd, db, **more): return w.run({**cmd, **more, "$db": db})
@@ -238,7 +243,7 @@ def main():
         for i in (2, 3): ask(P, {"addShard": f"shard{i}/127.0.0.1:{P + i}"})
         def moves(w, rnd):
             db = rnd.choice("ab") + "_s"; ns = f"{db}.c{rnd.randrange(4)}"; w.run({"shardCollection": ns, "key": {"_id": "hashed"}, "$db": "admin"})
-            c = w.run({"find": "chunks", "limit": 1, "skip": rnd.randrange(3), "$db": "config"})["cursor"]["firstBatch"]
+            c = w.run({"find": "chunks", "limit": 1, "skip": rnd.randrange(3), "$db": "config"}).get("cursor", {}).get("firstBatch")   # an error has no cursor
             if c: w.run({"moveChunk": ns, "bounds": [c[0]["min"], c[0]["max"]], "to": rnd.choice(["shard2", "shard3"]), "$db": "admin"})
     else:
         n = 3 if a.on == "three" else 1; ports = [P + i for i in range(n)]
