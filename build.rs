@@ -1,13 +1,16 @@
 //! Tells the program which source it was made from. Saved indexes (src/saved.rs) are only good for a program that would make the
-//! same keys, and nothing short of all the source decides that.
+//! same keys, and nothing short of all the source decides that: the data files compiled into it too, such as src/collation.bin.
 use std::path::{Path, PathBuf};
 
-fn files(dir: &Path, all: &mut Vec<PathBuf>) {
+/// `not`: the dashboard's pages, which no key depends on. With them, each change to a page would have every index built again.
+fn files(dir: &Path, not: &Path, all: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
         if p.is_dir() {
-            files(&p, all);
-        } else if p.extension().is_some_and(|x| x == "rs") {
+            if p != not {
+                files(&p, not, all);
+            }
+        } else {
             all.push(p);
         }
     }
@@ -18,7 +21,7 @@ fn main() {
     let src = here.ancestors().map(|d| d.join("src")).find(|s| s.join("store.rs").exists()).expect("the source of the database");
     println!("cargo:rerun-if-changed={}", src.display());
     let mut all = vec![];
-    files(&src, &mut all);
+    files(&src, &src.join("web"), &mut all);
     all.sort();
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut add = |b: &[u8]| {
@@ -31,6 +34,5 @@ fn main() {
         add(&std::fs::read(f).unwrap());
     }
     add(std::env::var("TARGET").unwrap().as_bytes());
-    add(&[std::env::var_os("CARGO_FEATURE_GEO_SCAN").is_some() as u8]);
     println!("cargo:rustc-env=KALKIDB_SOURCE={h}");
 }
